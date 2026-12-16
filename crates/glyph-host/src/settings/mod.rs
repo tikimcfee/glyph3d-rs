@@ -314,7 +314,7 @@ impl SettingsWindow {
         {
             return true;
         }
-        extract_printable_text(logical, text).is_some()
+        crate::input::typed_text(logical, text).is_some()
     }
 
     /// Open the Settings window (keeping current tab & clamped position, ready to type search).
@@ -443,15 +443,4 @@ impl SettingsWindow {
         };
         Rect2D::new(x, y, w, h)
     }
-}
-
-fn extract_printable_text<'a>(logical: &'a Key, text: Option<&'a str>) -> Option<&'a str> {
-    text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
-        .or_else(|| match logical {
-            Key::Named(NamedKey::Space) => Some(" "),
-            Key::Character(s) if !s.is_empty() && !s.chars().any(char::is_control) => {
-                Some(s.as_str())
-            }
-            _ => None,
-        })
 }

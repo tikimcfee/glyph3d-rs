@@ -13,9 +13,9 @@ use std::str::FromStr;
 use glyph_port::Modifiers;
 use glyph_wm::{Direction, Side, WmAction};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use winit::keyboard::{Key, KeyCode, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, NativeKeyCode, PhysicalKey};
 
-use crate::input::HostKeyCommand;
+use crate::input::{HostKeyCommand, ModifierTracker};
 use crate::StageModKey;
 
 /// Stable bindable Stage action identifier.
@@ -669,264 +669,147 @@ impl<'de> Deserialize<'de> for KeyChord {
     }
 }
 
-/// Human-readable display label for a physical [`KeyCode`].
+/// Every key a chord may use: its code, its display name, and any extra lowercase spelling
+/// [`parse_keycode_name`] accepts beyond the display name and winit's name.
+const KEY_NAMES: &[(KeyCode, &str, &[&str])] = &[
+    (KeyCode::KeyA, "A", &[]),
+    (KeyCode::KeyB, "B", &[]),
+    (KeyCode::KeyC, "C", &[]),
+    (KeyCode::KeyD, "D", &[]),
+    (KeyCode::KeyE, "E", &[]),
+    (KeyCode::KeyF, "F", &[]),
+    (KeyCode::KeyG, "G", &[]),
+    (KeyCode::KeyH, "H", &[]),
+    (KeyCode::KeyI, "I", &[]),
+    (KeyCode::KeyJ, "J", &[]),
+    (KeyCode::KeyK, "K", &[]),
+    (KeyCode::KeyL, "L", &[]),
+    (KeyCode::KeyM, "M", &[]),
+    (KeyCode::KeyN, "N", &[]),
+    (KeyCode::KeyO, "O", &[]),
+    (KeyCode::KeyP, "P", &[]),
+    (KeyCode::KeyQ, "Q", &[]),
+    (KeyCode::KeyR, "R", &[]),
+    (KeyCode::KeyS, "S", &[]),
+    (KeyCode::KeyT, "T", &[]),
+    (KeyCode::KeyU, "U", &[]),
+    (KeyCode::KeyV, "V", &[]),
+    (KeyCode::KeyW, "W", &[]),
+    (KeyCode::KeyX, "X", &[]),
+    (KeyCode::KeyY, "Y", &[]),
+    (KeyCode::KeyZ, "Z", &[]),
+    (KeyCode::Digit0, "0", &[]),
+    (KeyCode::Digit1, "1", &[]),
+    (KeyCode::Digit2, "2", &[]),
+    (KeyCode::Digit3, "3", &[]),
+    (KeyCode::Digit4, "4", &[]),
+    (KeyCode::Digit5, "5", &[]),
+    (KeyCode::Digit6, "6", &[]),
+    (KeyCode::Digit7, "7", &[]),
+    (KeyCode::Digit8, "8", &[]),
+    (KeyCode::Digit9, "9", &[]),
+    (KeyCode::ArrowLeft, "Left", &[]),
+    (KeyCode::ArrowRight, "Right", &[]),
+    (KeyCode::ArrowUp, "Up", &[]),
+    (KeyCode::ArrowDown, "Down", &[]),
+    (KeyCode::BracketLeft, "[", &["lbracket"]),
+    (KeyCode::BracketRight, "]", &["rbracket"]),
+    (KeyCode::Backslash, "\\", &[]),
+    (KeyCode::Slash, "/", &[]),
+    (KeyCode::Comma, ",", &[]),
+    (KeyCode::Period, ".", &[]),
+    (KeyCode::Semicolon, ";", &[]),
+    (KeyCode::Quote, "'", &["apostrophe"]),
+    (KeyCode::Minus, "-", &[]),
+    (KeyCode::Equal, "=", &["equals"]),
+    (KeyCode::Backquote, "`", &["grave"]),
+    (KeyCode::Space, "Space", &[]),
+    (KeyCode::Enter, "Enter", &["return"]),
+    (KeyCode::Tab, "Tab", &[]),
+    (KeyCode::Backspace, "Backspace", &[]),
+    (KeyCode::Delete, "Delete", &["del"]),
+    (KeyCode::Insert, "Insert", &["ins"]),
+    (KeyCode::Home, "Home", &[]),
+    (KeyCode::End, "End", &[]),
+    (KeyCode::PageUp, "PageUp", &["pgup"]),
+    (KeyCode::PageDown, "PageDown", &["pgdn"]),
+    (KeyCode::Escape, "Escape", &["esc"]),
+    (KeyCode::F1, "F1", &[]),
+    (KeyCode::F2, "F2", &[]),
+    (KeyCode::F3, "F3", &[]),
+    (KeyCode::F4, "F4", &[]),
+    (KeyCode::F5, "F5", &[]),
+    (KeyCode::F6, "F6", &[]),
+    (KeyCode::F7, "F7", &[]),
+    (KeyCode::F8, "F8", &[]),
+    (KeyCode::F9, "F9", &[]),
+    (KeyCode::F10, "F10", &[]),
+    (KeyCode::F11, "F11", &[]),
+    (KeyCode::F12, "F12", &[]),
+    (KeyCode::F13, "F13", &[]),
+    (KeyCode::F14, "F14", &[]),
+    (KeyCode::F15, "F15", &[]),
+    (KeyCode::F16, "F16", &[]),
+    (KeyCode::F17, "F17", &[]),
+    (KeyCode::F18, "F18", &[]),
+    (KeyCode::F19, "F19", &[]),
+    (KeyCode::F20, "F20", &[]),
+    (KeyCode::F21, "F21", &[]),
+    (KeyCode::F22, "F22", &[]),
+    (KeyCode::F23, "F23", &[]),
+    (KeyCode::F24, "F24", &[]),
+    (KeyCode::Numpad0, "Numpad0", &[]),
+    (KeyCode::Numpad1, "Numpad1", &[]),
+    (KeyCode::Numpad2, "Numpad2", &[]),
+    (KeyCode::Numpad3, "Numpad3", &[]),
+    (KeyCode::Numpad4, "Numpad4", &[]),
+    (KeyCode::Numpad5, "Numpad5", &[]),
+    (KeyCode::Numpad6, "Numpad6", &[]),
+    (KeyCode::Numpad7, "Numpad7", &[]),
+    (KeyCode::Numpad8, "Numpad8", &[]),
+    (KeyCode::Numpad9, "Numpad9", &[]),
+    (KeyCode::NumpadEnter, "NumpadEnter", &[]),
+    (KeyCode::NumpadAdd, "NumpadAdd", &["plus"]),
+    (KeyCode::NumpadSubtract, "NumpadSubtract", &[]),
+    (KeyCode::NumpadMultiply, "NumpadMultiply", &[]),
+    (KeyCode::NumpadDivide, "NumpadDivide", &[]),
+    (KeyCode::NumpadDecimal, "NumpadDecimal", &[]),
+    (KeyCode::NumpadEqual, "NumpadEqual", &[]),
+    (KeyCode::NumpadComma, "NumpadComma", &[]),
+    (KeyCode::PrintScreen, "PrintScreen", &[]),
+    (KeyCode::ScrollLock, "ScrollLock", &[]),
+    (KeyCode::Pause, "Pause", &[]),
+    (KeyCode::CapsLock, "CapsLock", &[]),
+    (KeyCode::NumLock, "NumLock", &[]),
+    (KeyCode::IntlBackslash, "IntlBackslash", &[]),
+    (KeyCode::IntlRo, "IntlRo", &[]),
+    (KeyCode::IntlYen, "IntlYen", &[]),
+    (KeyCode::ContextMenu, "ContextMenu", &["menu"]),
+];
+
+/// Display name of `code` (`"A"`, `"["`, `"Left"`, `"F1"`), or winit's name for keys outside
+/// [`KEY_NAMES`].
 #[must_use]
 pub fn keycode_display_name(code: KeyCode) -> String {
-    match code {
-        KeyCode::KeyA => "A",
-        KeyCode::KeyB => "B",
-        KeyCode::KeyC => "C",
-        KeyCode::KeyD => "D",
-        KeyCode::KeyE => "E",
-        KeyCode::KeyF => "F",
-        KeyCode::KeyG => "G",
-        KeyCode::KeyH => "H",
-        KeyCode::KeyI => "I",
-        KeyCode::KeyJ => "J",
-        KeyCode::KeyK => "K",
-        KeyCode::KeyL => "L",
-        KeyCode::KeyM => "M",
-        KeyCode::KeyN => "N",
-        KeyCode::KeyO => "O",
-        KeyCode::KeyP => "P",
-        KeyCode::KeyQ => "Q",
-        KeyCode::KeyR => "R",
-        KeyCode::KeyS => "S",
-        KeyCode::KeyT => "T",
-        KeyCode::KeyU => "U",
-        KeyCode::KeyV => "V",
-        KeyCode::KeyW => "W",
-        KeyCode::KeyX => "X",
-        KeyCode::KeyY => "Y",
-        KeyCode::KeyZ => "Z",
-        KeyCode::Digit0 => "0",
-        KeyCode::Digit1 => "1",
-        KeyCode::Digit2 => "2",
-        KeyCode::Digit3 => "3",
-        KeyCode::Digit4 => "4",
-        KeyCode::Digit5 => "5",
-        KeyCode::Digit6 => "6",
-        KeyCode::Digit7 => "7",
-        KeyCode::Digit8 => "8",
-        KeyCode::Digit9 => "9",
-        KeyCode::ArrowLeft => "Left",
-        KeyCode::ArrowRight => "Right",
-        KeyCode::ArrowUp => "Up",
-        KeyCode::ArrowDown => "Down",
-        KeyCode::BracketLeft => "[",
-        KeyCode::BracketRight => "]",
-        KeyCode::Backslash => "\\",
-        KeyCode::Slash => "/",
-        KeyCode::Comma => ",",
-        KeyCode::Period => ".",
-        KeyCode::Semicolon => ";",
-        KeyCode::Quote => "'",
-        KeyCode::Minus => "-",
-        KeyCode::Equal => "=",
-        KeyCode::Backquote => "`",
-        KeyCode::Space => "Space",
-        KeyCode::Enter => "Enter",
-        KeyCode::Tab => "Tab",
-        KeyCode::Backspace => "Backspace",
-        KeyCode::Delete => "Delete",
-        KeyCode::Insert => "Insert",
-        KeyCode::Home => "Home",
-        KeyCode::End => "End",
-        KeyCode::PageUp => "PageUp",
-        KeyCode::PageDown => "PageDown",
-        KeyCode::Escape => "Escape",
-        KeyCode::F1 => "F1",
-        KeyCode::F2 => "F2",
-        KeyCode::F3 => "F3",
-        KeyCode::F4 => "F4",
-        KeyCode::F5 => "F5",
-        KeyCode::F6 => "F6",
-        KeyCode::F7 => "F7",
-        KeyCode::F8 => "F8",
-        KeyCode::F9 => "F9",
-        KeyCode::F10 => "F10",
-        KeyCode::F11 => "F11",
-        KeyCode::F12 => "F12",
-        KeyCode::F13 => "F13",
-        KeyCode::F14 => "F14",
-        KeyCode::F15 => "F15",
-        KeyCode::F16 => "F16",
-        KeyCode::F17 => "F17",
-        KeyCode::F18 => "F18",
-        KeyCode::F19 => "F19",
-        KeyCode::F20 => "F20",
-        KeyCode::F21 => "F21",
-        KeyCode::F22 => "F22",
-        KeyCode::F23 => "F23",
-        KeyCode::F24 => "F24",
-        KeyCode::Numpad0 => "Numpad0",
-        KeyCode::Numpad1 => "Numpad1",
-        KeyCode::Numpad2 => "Numpad2",
-        KeyCode::Numpad3 => "Numpad3",
-        KeyCode::Numpad4 => "Numpad4",
-        KeyCode::Numpad5 => "Numpad5",
-        KeyCode::Numpad6 => "Numpad6",
-        KeyCode::Numpad7 => "Numpad7",
-        KeyCode::Numpad8 => "Numpad8",
-        KeyCode::Numpad9 => "Numpad9",
-        KeyCode::NumpadEnter => "NumpadEnter",
-        KeyCode::NumpadAdd => "NumpadAdd",
-        KeyCode::NumpadSubtract => "NumpadSubtract",
-        KeyCode::NumpadMultiply => "NumpadMultiply",
-        KeyCode::NumpadDivide => "NumpadDivide",
-        KeyCode::NumpadDecimal => "NumpadDecimal",
-        KeyCode::NumpadEqual => "NumpadEqual",
-        KeyCode::NumpadComma => "NumpadComma",
-        KeyCode::PrintScreen => "PrintScreen",
-        KeyCode::ScrollLock => "ScrollLock",
-        KeyCode::Pause => "Pause",
-        KeyCode::CapsLock => "CapsLock",
-        KeyCode::NumLock => "NumLock",
-        KeyCode::IntlBackslash => "IntlBackslash",
-        KeyCode::IntlRo => "IntlRo",
-        KeyCode::IntlYen => "IntlYen",
-        KeyCode::ContextMenu => "ContextMenu",
-        other => return format!("{other:?}"),
-    }
-    .to_owned()
+    KEY_NAMES
+        .iter()
+        .find(|(c, _, _)| *c == code)
+        .map_or_else(|| format!("{code:?}"), |(_, name, _)| (*name).to_owned())
 }
 
-/// Parse a physical [`KeyCode`] from either its display symbol (`"["`, `","`, `"Left"`, `"A"`)
-/// or its canonical `winit::keyboard::KeyCode` name (`"BracketLeft"`, `"Comma"`, `"KeyA"`).
+/// Parse a key of [`KEY_NAMES`] from its display name (`"["`, `"Left"`, `"A"`), its winit name
+/// (`"BracketLeft"`, `"ArrowLeft"`, `"KeyA"`) or an alias (`"esc"`), ignoring case.
 #[must_use]
 pub fn parse_keycode_name(raw: &str) -> Option<KeyCode> {
-    let trimmed = raw.trim();
-    match trimmed {
-        "[" => return Some(KeyCode::BracketLeft),
-        "]" => return Some(KeyCode::BracketRight),
-        "\\" => return Some(KeyCode::Backslash),
-        "/" => return Some(KeyCode::Slash),
-        "," => return Some(KeyCode::Comma),
-        "." => return Some(KeyCode::Period),
-        ";" => return Some(KeyCode::Semicolon),
-        "'" => return Some(KeyCode::Quote),
-        "-" => return Some(KeyCode::Minus),
-        "=" => return Some(KeyCode::Equal),
-        "`" => return Some(KeyCode::Backquote),
-        _ => {}
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
-        "a" | "keya" => Some(KeyCode::KeyA),
-        "b" | "keyb" => Some(KeyCode::KeyB),
-        "c" | "keyc" => Some(KeyCode::KeyC),
-        "d" | "keyd" => Some(KeyCode::KeyD),
-        "e" | "keye" => Some(KeyCode::KeyE),
-        "f" | "keyf" => Some(KeyCode::KeyF),
-        "g" | "keyg" => Some(KeyCode::KeyG),
-        "h" | "keyh" => Some(KeyCode::KeyH),
-        "i" | "keyi" => Some(KeyCode::KeyI),
-        "j" | "keyj" => Some(KeyCode::KeyJ),
-        "k" | "keyk" => Some(KeyCode::KeyK),
-        "l" | "keyl" => Some(KeyCode::KeyL),
-        "m" | "keym" => Some(KeyCode::KeyM),
-        "n" | "keyn" => Some(KeyCode::KeyN),
-        "o" | "keyo" => Some(KeyCode::KeyO),
-        "p" | "keyp" => Some(KeyCode::KeyP),
-        "q" | "keyq" => Some(KeyCode::KeyQ),
-        "r" | "keyr" => Some(KeyCode::KeyR),
-        "s" | "keys" => Some(KeyCode::KeyS),
-        "t" | "keyt" => Some(KeyCode::KeyT),
-        "u" | "keyu" => Some(KeyCode::KeyU),
-        "v" | "keyv" => Some(KeyCode::KeyV),
-        "w" | "keyw" => Some(KeyCode::KeyW),
-        "x" | "keyx" => Some(KeyCode::KeyX),
-        "y" | "keyy" => Some(KeyCode::KeyY),
-        "z" | "keyz" => Some(KeyCode::KeyZ),
-        "0" | "digit0" => Some(KeyCode::Digit0),
-        "1" | "digit1" => Some(KeyCode::Digit1),
-        "2" | "digit2" => Some(KeyCode::Digit2),
-        "3" | "digit3" => Some(KeyCode::Digit3),
-        "4" | "digit4" => Some(KeyCode::Digit4),
-        "5" | "digit5" => Some(KeyCode::Digit5),
-        "6" | "digit6" => Some(KeyCode::Digit6),
-        "7" | "digit7" => Some(KeyCode::Digit7),
-        "8" | "digit8" => Some(KeyCode::Digit8),
-        "9" | "digit9" => Some(KeyCode::Digit9),
-        "left" | "arrowleft" => Some(KeyCode::ArrowLeft),
-        "right" | "arrowright" => Some(KeyCode::ArrowRight),
-        "up" | "arrowup" => Some(KeyCode::ArrowUp),
-        "down" | "arrowdown" => Some(KeyCode::ArrowDown),
-        "bracketleft" | "lbracket" => Some(KeyCode::BracketLeft),
-        "bracketright" | "rbracket" => Some(KeyCode::BracketRight),
-        "backslash" => Some(KeyCode::Backslash),
-        "slash" => Some(KeyCode::Slash),
-        "comma" => Some(KeyCode::Comma),
-        "period" => Some(KeyCode::Period),
-        "semicolon" => Some(KeyCode::Semicolon),
-        "quote" | "apostrophe" => Some(KeyCode::Quote),
-        "minus" => Some(KeyCode::Minus),
-        "equal" | "equals" => Some(KeyCode::Equal),
-        "backquote" | "grave" => Some(KeyCode::Backquote),
-        "space" => Some(KeyCode::Space),
-        "enter" | "return" => Some(KeyCode::Enter),
-        "tab" => Some(KeyCode::Tab),
-        "backspace" => Some(KeyCode::Backspace),
-        "delete" | "del" => Some(KeyCode::Delete),
-        "insert" | "ins" => Some(KeyCode::Insert),
-        "home" => Some(KeyCode::Home),
-        "end" => Some(KeyCode::End),
-        "pageup" | "pgup" => Some(KeyCode::PageUp),
-        "pagedown" | "pgdn" => Some(KeyCode::PageDown),
-        "escape" | "esc" => Some(KeyCode::Escape),
-        "f1" => Some(KeyCode::F1),
-        "f2" => Some(KeyCode::F2),
-        "f3" => Some(KeyCode::F3),
-        "f4" => Some(KeyCode::F4),
-        "f5" => Some(KeyCode::F5),
-        "f6" => Some(KeyCode::F6),
-        "f7" => Some(KeyCode::F7),
-        "f8" => Some(KeyCode::F8),
-        "f9" => Some(KeyCode::F9),
-        "f10" => Some(KeyCode::F10),
-        "f11" => Some(KeyCode::F11),
-        "f12" => Some(KeyCode::F12),
-        "f13" => Some(KeyCode::F13),
-        "f14" => Some(KeyCode::F14),
-        "f15" => Some(KeyCode::F15),
-        "f16" => Some(KeyCode::F16),
-        "f17" => Some(KeyCode::F17),
-        "f18" => Some(KeyCode::F18),
-        "f19" => Some(KeyCode::F19),
-        "f20" => Some(KeyCode::F20),
-        "f21" => Some(KeyCode::F21),
-        "f22" => Some(KeyCode::F22),
-        "f23" => Some(KeyCode::F23),
-        "f24" => Some(KeyCode::F24),
-        "numpad0" => Some(KeyCode::Numpad0),
-        "numpad1" => Some(KeyCode::Numpad1),
-        "numpad2" => Some(KeyCode::Numpad2),
-        "numpad3" => Some(KeyCode::Numpad3),
-        "numpad4" => Some(KeyCode::Numpad4),
-        "numpad5" => Some(KeyCode::Numpad5),
-        "numpad6" => Some(KeyCode::Numpad6),
-        "numpad7" => Some(KeyCode::Numpad7),
-        "numpad8" => Some(KeyCode::Numpad8),
-        "numpad9" => Some(KeyCode::Numpad9),
-        "numpadenter" => Some(KeyCode::NumpadEnter),
-        "numpadadd" | "plus" => Some(KeyCode::NumpadAdd),
-        "numpadsubtract" => Some(KeyCode::NumpadSubtract),
-        "numpadmultiply" => Some(KeyCode::NumpadMultiply),
-        "numpaddivide" => Some(KeyCode::NumpadDivide),
-        "numpaddecimal" => Some(KeyCode::NumpadDecimal),
-        "numpadequal" => Some(KeyCode::NumpadEqual),
-        "numpadcomma" => Some(KeyCode::NumpadComma),
-        "printscreen" => Some(KeyCode::PrintScreen),
-        "scrolllock" => Some(KeyCode::ScrollLock),
-        "pause" => Some(KeyCode::Pause),
-        "capslock" => Some(KeyCode::CapsLock),
-        "numlock" => Some(KeyCode::NumLock),
-        "intlbackslash" => Some(KeyCode::IntlBackslash),
-        "intlro" => Some(KeyCode::IntlRo),
-        "intlyen" => Some(KeyCode::IntlYen),
-        "contextmenu" | "menu" => Some(KeyCode::ContextMenu),
-        _ => None,
-    }
+    let wanted = raw.trim().to_ascii_lowercase();
+    KEY_NAMES
+        .iter()
+        .find(|(code, name, aliases)| {
+            name.eq_ignore_ascii_case(&wanted)
+                || format!("{code:?}").eq_ignore_ascii_case(&wanted)
+                || aliases.contains(&wanted.as_str())
+        })
+        .map(|(code, _, _)| *code)
 }
 
 /// Sparse persisted keybinding overrides inside [`crate::live_config::StageLiveConfig`].
@@ -1229,8 +1112,7 @@ pub enum RecorderStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveKeyRecorder {
     target: KeybindAction,
-    winit_mods: Modifiers,
-    held_mod_codes: Vec<KeyCode>,
+    mods: ModifierTracker,
     held_key: Option<KeyCode>,
     captured: Option<KeyChord>,
 }
@@ -1241,8 +1123,7 @@ impl LiveKeyRecorder {
     pub fn start(target: KeybindAction, initial_mods: Modifiers) -> Self {
         Self {
             target,
-            winit_mods: initial_mods,
-            held_mod_codes: Vec::new(),
+            mods: ModifierTracker::with_reported(initial_mods),
             held_key: None,
             captured: None,
         }
@@ -1269,17 +1150,7 @@ impl LiveKeyRecorder {
     /// Currently held modifiers combining `winit::ModifiersChanged` and live physical modifier keys.
     #[must_use]
     pub fn live_modifiers(&self) -> Modifiers {
-        let mut m = self.winit_mods;
-        for &c in &self.held_mod_codes {
-            match c {
-                KeyCode::ControlLeft | KeyCode::ControlRight => m.ctrl = true,
-                KeyCode::AltLeft | KeyCode::AltRight => m.alt = true,
-                KeyCode::ShiftLeft | KeyCode::ShiftRight => m.shift = true,
-                KeyCode::SuperLeft | KeyCode::SuperRight => m.super_key = true,
-                _ => {}
-            }
-        }
-        m
+        self.mods.modifiers()
     }
 
     /// Modifiers to highlight in the live recording pills (captured chord mods while a trigger key
@@ -1339,15 +1210,7 @@ impl LiveKeyRecorder {
     /// Returns `true` when the displayed live state changed (caller should redraw).
     pub fn on_modifiers_changed(&mut self, mods: Modifiers) -> bool {
         let prev = self.display_modifiers();
-        self.winit_mods = mods;
-        // Prune physical modifier codes whose modifier bit was cleared by the OS/seat.
-        self.held_mod_codes.retain(|&c| match c {
-            KeyCode::ControlLeft | KeyCode::ControlRight => mods.ctrl,
-            KeyCode::AltLeft | KeyCode::AltRight => mods.alt,
-            KeyCode::ShiftLeft | KeyCode::ShiftRight => mods.shift,
-            KeyCode::SuperLeft | KeyCode::SuperRight => mods.super_key,
-            _ => false,
-        });
+        self.mods.on_reported(mods);
         self.display_modifiers() != prev
     }
 
@@ -1380,28 +1243,11 @@ impl LiveKeyRecorder {
             );
 
         if is_mod_key {
-            if let Some(c) = code {
-                if pressed {
-                    if !self.held_mod_codes.contains(&c) {
-                        self.held_mod_codes.push(c);
-                    }
-                } else {
-                    self.held_mod_codes.retain(|&held| held != c);
-                    // Clear the matching `winit_mods` bit when no twin modifier remains held.
-                    self.clear_mod_bit_if_unheld(c);
-                }
-            } else {
-                // Logical-only fallback when physical code was Unidentified.
-                match logical {
-                    Key::Named(NamedKey::Shift) => self.winit_mods.shift = pressed,
-                    Key::Named(NamedKey::Control) => self.winit_mods.ctrl = pressed,
-                    Key::Named(NamedKey::Alt) => self.winit_mods.alt = pressed,
-                    Key::Named(NamedKey::Super | NamedKey::Meta) => {
-                        self.winit_mods.super_key = pressed;
-                    }
-                    _ => {}
-                }
-            }
+            let physical = code.map_or(
+                PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+                PhysicalKey::Code,
+            );
+            self.mods.on_key_event(physical, logical, pressed);
             if !pressed {
                 if let Some(chord) = self.captured {
                     return RecorderStep::Committed(self.target, chord);
@@ -1446,44 +1292,6 @@ impl LiveKeyRecorder {
             } else {
                 RecorderStep::Ignored
             }
-        }
-    }
-
-    fn clear_mod_bit_if_unheld(&mut self, released: KeyCode) {
-        match released {
-            KeyCode::ControlLeft | KeyCode::ControlRight
-                if !self
-                    .held_mod_codes
-                    .iter()
-                    .any(|c| matches!(c, KeyCode::ControlLeft | KeyCode::ControlRight)) =>
-            {
-                self.winit_mods.ctrl = false;
-            }
-            KeyCode::AltLeft | KeyCode::AltRight
-                if !self
-                    .held_mod_codes
-                    .iter()
-                    .any(|c| matches!(c, KeyCode::AltLeft | KeyCode::AltRight)) =>
-            {
-                self.winit_mods.alt = false;
-            }
-            KeyCode::ShiftLeft | KeyCode::ShiftRight
-                if !self
-                    .held_mod_codes
-                    .iter()
-                    .any(|c| matches!(c, KeyCode::ShiftLeft | KeyCode::ShiftRight)) =>
-            {
-                self.winit_mods.shift = false;
-            }
-            KeyCode::SuperLeft | KeyCode::SuperRight
-                if !self
-                    .held_mod_codes
-                    .iter()
-                    .any(|c| matches!(c, KeyCode::SuperLeft | KeyCode::SuperRight)) =>
-            {
-                self.winit_mods.super_key = false;
-            }
-            _ => {}
         }
     }
 }

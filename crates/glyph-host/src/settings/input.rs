@@ -84,9 +84,8 @@ impl SettingsWindow {
             if mods.ctrl || mods.alt || mods.super_key {
                 return SettingsOutcome::Ignored;
             }
-            let typed = extract_printable_text(logical, text);
-            if let Some(t) = typed {
-                return self.append_edit_text(t);
+            if let Some(t) = crate::input::typed_text(logical, text) {
+                return self.append_edit_text(&t);
             }
             return SettingsOutcome::Ignored;
         }
@@ -145,12 +144,12 @@ impl SettingsWindow {
                 SettingsOutcome::Ignored
             };
         }
-        if let Some(t) = extract_printable_text(logical, text) {
+        if let Some(t) = crate::input::typed_text(logical, text) {
             if t == "/" && !self.search_focused {
                 self.search_focused = true;
                 return SettingsOutcome::Redraw;
             }
-            return self.append_search_text(t);
+            return self.append_search_text(&t);
         }
 
         SettingsOutcome::Ignored

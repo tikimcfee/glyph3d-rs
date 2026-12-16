@@ -75,12 +75,39 @@ pub fn modifiers_from_winit(state: ModifiersState) -> Modifiers {
     }
 }
 
-/// Live modifier tracker combining `WindowEvent::ModifiersChanged` with physical modifier
-/// press/release transitions (matching `wall-app/src/keys.rs`), so fast `Super+<key>` taps
-/// arriving before `ModifiersChanged` never miss and window blur clears cleanly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModKey {
+    Ctrl,
+    Alt,
+    Shift,
+    Super,
+}
+
+fn mod_key_of(code: KeyCode) -> Option<ModKey> {
+    match code {
+        KeyCode::ControlLeft | KeyCode::ControlRight => Some(ModKey::Ctrl),
+        KeyCode::AltLeft | KeyCode::AltRight => Some(ModKey::Alt),
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => Some(ModKey::Shift),
+        KeyCode::SuperLeft | KeyCode::SuperRight => Some(ModKey::Super),
+        _ => None,
+    }
+}
+
+fn flag(m: &mut Modifiers, key: ModKey) -> &mut bool {
+    match key {
+        ModKey::Ctrl => &mut m.ctrl,
+        ModKey::Alt => &mut m.alt,
+        ModKey::Shift => &mut m.shift,
+        ModKey::Super => &mut m.super_key,
+    }
+}
+
+/// Live modifier tracker combining the OS's modifier reports (`WindowEvent::ModifiersChanged`)
+/// with physical modifier press/release transitions, so fast `Super+<key>` taps arriving before
+/// `ModifiersChanged` never miss and window blur clears cleanly.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModifierTracker {
-    winit_mods: ModifiersState,
+    reported: Modifiers,
     held_mod_codes: Vec<KeyCode>,
 }
 
@@ -91,70 +118,71 @@ impl ModifierTracker {
         Self::default()
     }
 
+    /// A tracker starting from modifiers already reported as held.
+    #[must_use]
+    pub fn with_reported(reported: Modifiers) -> Self {
+        Self {
+            reported,
+            held_mod_codes: Vec::new(),
+        }
+    }
+
     /// Synchronize authoritative OS modifier state from `WindowEvent::ModifiersChanged`.
     pub fn on_modifiers_changed(&mut self, state: ModifiersState) {
-        self.winit_mods = state;
-        self.held_mod_codes.retain(|&c| match c {
-            KeyCode::ControlLeft | KeyCode::ControlRight => state.control_key(),
-            KeyCode::AltLeft | KeyCode::AltRight => state.alt_key(),
-            KeyCode::ShiftLeft | KeyCode::ShiftRight => state.shift_key(),
-            KeyCode::SuperLeft | KeyCode::SuperRight => state.super_key(),
-            _ => false,
+        self.on_reported(modifiers_from_winit(state));
+    }
+
+    /// Take an OS modifier report as truth, forgetting held keys whose modifier it clears.
+    pub fn on_reported(&mut self, reported: Modifiers) {
+        self.reported = reported;
+        self.held_mod_codes.retain(|&c| {
+            let mut m = reported;
+            mod_key_of(c).is_some_and(|k| *flag(&mut m, k))
         });
     }
 
     /// Reflect a physical/logical modifier press or release immediately before `ModifiersChanged`.
     pub fn on_key_event(&mut self, physical: PhysicalKey, logical: &Key, pressed: bool) {
         match physical {
-            PhysicalKey::Code(c)
-                if matches!(
-                    c,
-                    KeyCode::ShiftLeft
-                        | KeyCode::ShiftRight
-                        | KeyCode::ControlLeft
-                        | KeyCode::ControlRight
-                        | KeyCode::AltLeft
-                        | KeyCode::AltRight
-                        | KeyCode::SuperLeft
-                        | KeyCode::SuperRight
-                ) =>
-            {
+            PhysicalKey::Code(c) => {
+                let Some(key) = mod_key_of(c) else {
+                    return;
+                };
                 if pressed {
                     if !self.held_mod_codes.contains(&c) {
                         self.held_mod_codes.push(c);
                     }
                 } else {
                     self.held_mod_codes.retain(|&held| held != c);
-                    self.clear_winit_bit_if_unheld(c);
+                    // The OS report may lag the release: clear it unless the twin key is held.
+                    if !self
+                        .held_mod_codes
+                        .iter()
+                        .any(|&h| mod_key_of(h) == Some(key))
+                    {
+                        *flag(&mut self.reported, key) = false;
+                    }
                 }
             }
-            PhysicalKey::Unidentified(_) => match logical {
-                Key::Named(NamedKey::Shift) => self.winit_mods.set(ModifiersState::SHIFT, pressed),
-                Key::Named(NamedKey::Control) => {
-                    self.winit_mods.set(ModifiersState::CONTROL, pressed);
-                }
-                Key::Named(NamedKey::Alt) => self.winit_mods.set(ModifiersState::ALT, pressed),
-                Key::Named(NamedKey::Super | NamedKey::Meta) => {
-                    self.winit_mods.set(ModifiersState::SUPER, pressed);
-                }
-                _ => {}
-            },
-            _ => {}
+            PhysicalKey::Unidentified(_) => {
+                let key = match logical {
+                    Key::Named(NamedKey::Shift) => ModKey::Shift,
+                    Key::Named(NamedKey::Control) => ModKey::Ctrl,
+                    Key::Named(NamedKey::Alt) => ModKey::Alt,
+                    Key::Named(NamedKey::Super | NamedKey::Meta) => ModKey::Super,
+                    _ => return,
+                };
+                *flag(&mut self.reported, key) = pressed;
+            }
         }
     }
 
-    /// Current effective [`Modifiers`] combining `ModifiersChanged` and live held modifier keys.
+    /// Current effective [`Modifiers`]: the OS report plus every modifier key held.
     #[must_use]
     pub fn modifiers(&self) -> Modifiers {
-        let mut m = modifiers_from_winit(self.winit_mods);
-        for &c in &self.held_mod_codes {
-            match c {
-                KeyCode::ControlLeft | KeyCode::ControlRight => m.ctrl = true,
-                KeyCode::AltLeft | KeyCode::AltRight => m.alt = true,
-                KeyCode::ShiftLeft | KeyCode::ShiftRight => m.shift = true,
-                KeyCode::SuperLeft | KeyCode::SuperRight => m.super_key = true,
-                _ => {}
-            }
+        let mut m = self.reported;
+        for key in self.held_mod_codes.iter().filter_map(|&c| mod_key_of(c)) {
+            *flag(&mut m, key) = true;
         }
         m
     }
@@ -167,46 +195,8 @@ impl ModifierTracker {
 
     /// Clear all held modifiers (call on `WindowEvent::Focused(false)`).
     pub fn clear(&mut self) {
-        self.winit_mods = ModifiersState::empty();
+        self.reported = Modifiers::default();
         self.held_mod_codes.clear();
-    }
-
-    fn clear_winit_bit_if_unheld(&mut self, released: KeyCode) {
-        match released {
-            KeyCode::ControlLeft | KeyCode::ControlRight
-                if !self
-                    .held_mod_codes
-                    .iter()
-                    .any(|c| matches!(c, KeyCode::ControlLeft | KeyCode::ControlRight)) =>
-            {
-                self.winit_mods.remove(ModifiersState::CONTROL);
-            }
-            KeyCode::AltLeft | KeyCode::AltRight
-                if !self
-                    .held_mod_codes
-                    .iter()
-                    .any(|c| matches!(c, KeyCode::AltLeft | KeyCode::AltRight)) =>
-            {
-                self.winit_mods.remove(ModifiersState::ALT);
-            }
-            KeyCode::ShiftLeft | KeyCode::ShiftRight
-                if !self
-                    .held_mod_codes
-                    .iter()
-                    .any(|c| matches!(c, KeyCode::ShiftLeft | KeyCode::ShiftRight)) =>
-            {
-                self.winit_mods.remove(ModifiersState::SHIFT);
-            }
-            KeyCode::SuperLeft | KeyCode::SuperRight
-                if !self
-                    .held_mod_codes
-                    .iter()
-                    .any(|c| matches!(c, KeyCode::SuperLeft | KeyCode::SuperRight)) =>
-            {
-                self.winit_mods.remove(ModifiersState::SUPER);
-            }
-            _ => {}
-        }
     }
 }
 
@@ -217,32 +207,6 @@ pub fn wm_chord_held(mods: Modifiers, wm_mod: StageModKey) -> bool {
         StageModKey::Super => mods.super_key && !mods.ctrl && !mods.alt,
         StageModKey::CtrlAlt => mods.ctrl && mods.alt && !mods.super_key,
     }
-}
-
-/// Match a WM keybinding from a physical key code, current modifiers, and the configured
-/// WM chord (`Mod` = `Super`/`⌘`, or `Ctrl+Alt` where the desktop owns `Super`).
-///
-/// Bindings combine clean-room niri + wall muscle-memory ergonomics:
-/// - `Mod+←/→/↑/↓`: focus neighbor; `Mod+Shift+←/→/↑/↓`: move window
-/// - `Mod+[` / `Mod+]`: consume or expel left/right
-/// - `Mod+R` / `Mod+Shift+R`: cycle width preset forward / backward
-/// - `Mod+F`: toggle full width; `Mod+Shift+F` or `Mod+V`: toggle floating; `Mod+↵`: toggle fullscreen
-/// - `Mod+E`: toggle tabbed column
-/// - `Mod+O`: toggle overview; `Mod+G`: toggle Fit-All / Fit-Most overview; `Mod+Shift+O`: open a second output window
-/// - `Mod+3` or `Mod+P`: toggle Ortho ↔ Perspective 3D
-/// - `Mod+K` or `Mod+Space`: toggle the command palette
-/// - `Mod+T` or `Mod+N`: spawn terminal; `Mod+D`: split terminal vertical (side-by-side); `Mod+Shift+D`: split terminal horizontal (stacked)
-/// - `Mod+B` or `Mod+\`: toggle dock sidebar; `Mod+Shift+B`: open 3D Repo; `Mod+W`: hide terminal / close window; `Mod+X` (×2 in 3s): permanently kill focused
-/// - `Mod+,`: toggle floating Settings window; `Mod+M`: toggle minimap
-/// - `Mod+1..9`: switch workspace (`Mod+Shift+3` reaches workspace 3 while `Mod+3` toggles 3D)
-/// - `Mod+0`: reset camera
-#[must_use]
-pub fn match_wm_keybind(
-    code: KeyCode,
-    mods: Modifiers,
-    wm_mod: StageModKey,
-) -> Option<HostKeyCommand> {
-    crate::keybinds::KeybindRegistry::default_for(wm_mod).lookup_command(code, mods)
 }
 
 /// Apply an `Alt+left-drag` delta in logical pixels to orbit the 3D perspective camera.
@@ -299,7 +263,7 @@ fn non_control_text(s: &str) -> Option<String> {
 
 /// What a press typed: the character without Control's change, never a control character.
 /// Named keys type nothing except the space bar.
-fn typed_text(logical: &Key, text: Option<&str>) -> Option<String> {
+pub(crate) fn typed_text(logical: &Key, text: Option<&str>) -> Option<String> {
     match logical {
         Key::Named(NamedKey::Space) => Some(" ".to_owned()),
         Key::Character(s) => text
@@ -1025,6 +989,14 @@ mod tests {
     use glyph_wm::{Direction, Side, WindowSpec};
 
     use super::*;
+
+    fn match_wm_keybind(
+        code: KeyCode,
+        mods: Modifiers,
+        wm_mod: StageModKey,
+    ) -> Option<HostKeyCommand> {
+        crate::keybinds::KeybindRegistry::default_for(wm_mod).lookup_command(code, mods)
+    }
     use crate::screens::default_camera_for_viewport;
 
     fn super_only() -> Modifiers {
