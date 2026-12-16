@@ -63,9 +63,9 @@ pub struct StageStateFile {
     pub namespace: String,
     pub wm: WmSnapshot,
     pub bindings: Vec<WindowBinding>,
-    /// Read only: older Stages saved the dock here. Boot moves it into stage.json, which owns
-    /// the dock now; it is never written.
-    #[serde(default, skip_serializing)]
+    /// The dock: side, width, collapsed, minimap. When it is `None`, stage.json's dock starts
+    /// Stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dock: Option<DockConfig>,
     /// The local terminal ids Stage last saw listed. At boot a listed id outside this set is new
     /// and opens; one in it without a window was hidden by the user and stays hidden. `None` in
@@ -615,25 +615,23 @@ mod tests {
         let loaded = load_stage_state(&path).expect("load").expect("some");
         assert_eq!(loaded, state);
 
-        // A state file from an older Stage with a `dock` section still loads, dock included; it
-        // is never written back.
+        // The dock round-trips; a state file without one loads with `None`.
         let dock = crate::dock::DockConfig {
             side: glyph_ui::DockSide::Right,
             width: 300.0,
             collapsed: true,
             minimap_visible: false,
         };
-        let mut older = serde_json::to_value(&state).unwrap();
-        older["dock"] = serde_json::to_value(&dock).unwrap();
-        fs::write(&path, older.to_string()).unwrap();
-        let loaded_older = load_stage_state(&path).expect("load older").expect("some");
-        assert_eq!(loaded_older.dock, Some(dock));
-        save_stage_state(&path, &loaded_older).expect("resave");
-        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert!(
-            written.get("dock").is_none(),
-            "the state file no longer carries the dock"
-        );
+        let with_dock = StageStateFile {
+            dock: Some(dock.clone()),
+            ..state.clone()
+        };
+        save_stage_state(&path, &with_dock).expect("save with dock");
+        let loaded = load_stage_state(&path).expect("load").expect("some");
+        assert_eq!(loaded.dock, Some(dock));
+        save_stage_state(&path, &state).expect("save without dock");
+        let loaded = load_stage_state(&path).expect("load").expect("some");
+        assert_eq!(loaded.dock, None);
 
         // No stray temp files remain beside the state file.
         let siblings: Vec<_> = fs::read_dir(path.parent().unwrap())

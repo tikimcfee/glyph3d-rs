@@ -685,6 +685,7 @@ fn settings_and_dock_roundtrip_stage_config_keybinds_and_palette_shortcuts() {
     crate::live_config::save_live_config(&tmp, &cfg).expect("save combined stage.json");
     let loaded =
         crate::live_config::StageLiveConfig::from_json_bytes(&std::fs::read(&tmp).unwrap())
+            .map(|(c, _)| c)
             .expect("load combined stage.json");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(loaded, cfg);
@@ -825,6 +826,7 @@ fn primary_modifier_switches_live_persists_and_resets_in_settings() {
     crate::live_config::save_live_config(&tmp, &cfg).expect("save stage.json");
     let loaded =
         crate::live_config::StageLiveConfig::from_json_bytes(&std::fs::read(&tmp).unwrap())
+            .map(|(c, _)| c)
             .expect("load stage.json");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(loaded.keybinds.wm_mod, Some(StageModKey::CtrlAlt));

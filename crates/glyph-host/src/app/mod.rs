@@ -64,8 +64,7 @@ use crate::keybinds::{KeybindAction, KeybindRegistry};
 use crate::kill_arm::{ArmedKillState, ArmedKillTarget, KillArmOutcome};
 use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
 use crate::live_config::{
-    read_bounded_regular_file, save_live_config, ShaderFileChange, StageConfigPatch,
-    StageLiveConfig, StageWatchers,
+    read_bounded_regular_file, save_live_config, ShaderFileChange, StageLiveConfig, StageWatchers,
 };
 use crate::metrics::{StageDiagnostics, StageMetrics};
 use crate::palette::{running_app_command, CommandPalette, PaletteCommand, PaletteOutcome};
@@ -113,8 +112,6 @@ pub struct StageApp {
     animator: WindowAnimator,
     drag: DragController,
     dock: DockController,
-    /// The user changed the dock since stage.json was last written; the next autosave writes it.
-    dock_unsaved: bool,
     kill_arm: ArmedKillState,
     /// Local `termd_id`s currently being permanently killed so `WmEffect::CloseSurface` does not
     /// log a hide or flash them in `HIDDEN` before the async `send_kill` finishes in `g3d-termd`.
@@ -126,10 +123,11 @@ pub struct StageApp {
     config_gen: u64,
     shader_gen: u64,
     shader_errors: BTreeMap<StageShaderKind, String>,
+    /// What is wrong with stage.json as last read: why it was rejected, or the keys skipped.
     config_error: Option<String>,
-    /// Why the config file on disk was rejected when last loaded; while set, persisting live
-    /// config must not replace that file (see [`save_config_unless_rejected`](config::save_config_unless_rejected)).
-    config_file_rejected: Option<String>,
+    /// stage.json's bytes as Stage last loaded or wrote them; a save replaces only those
+    /// ([`save_config_if_unchanged`](config::save_config_if_unchanged)).
+    config_read: Option<Vec<u8>>,
     watchers: StageWatchers,
     ui_plugins: UiPluginHost,
     plugin_watcher: Option<PluginFileWatcher>,
@@ -222,7 +220,6 @@ impl StageApp {
             animator: WindowAnimator::new(),
             drag: DragController::new(),
             dock: DockController::default(),
-            dock_unsaved: false,
             kill_arm: ArmedKillState::new(),
             pending_kill_termd_ids: HashSet::new(),
             autosave: StateAutosave::new(),
@@ -233,7 +230,7 @@ impl StageApp {
             shader_gen: 0,
             shader_errors: BTreeMap::new(),
             config_error: None,
-            config_file_rejected: None,
+            config_read: None,
             watchers: StageWatchers::default(),
             ui_plugins,
             plugin_watcher: None,

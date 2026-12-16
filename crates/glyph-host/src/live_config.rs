@@ -124,10 +124,16 @@ impl StageLiveConfig {
         self.keybinds.validate()
     }
 
-    /// Parses a config file's bytes: bytes that are not UTF-8 are rejected like
-    /// any other bad file, never treated as missing.
-    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
-        StageConfigPatch::from_json_bytes(raw)?.apply_to(&Self::default())
+    /// Parses a stage.json file's bytes. A key Stage does not know is skipped and returned by
+    /// its full path (`theme.bar_height`), so a removed setting never costs the rest of the
+    /// file. Bad JSON, bytes that are not UTF-8, a wrong type or an out-of-range value reject it.
+    pub fn from_json_bytes(raw: &[u8]) -> Result<(Self, Vec<String>), String> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|e| format!("invalid stage config: not UTF-8 ({e})"))?;
+        let val =
+            serde_json::from_str(text).map_err(|e| format!("invalid stage config JSON: {e}"))?;
+        let (patch, skipped) = StageConfigPatch::parse(val)?;
+        Ok((patch.apply_to(&Self::default())?, skipped))
     }
 }
 
@@ -147,9 +153,22 @@ pub struct StageConfigPatch {
 impl StageConfigPatch {
     /// Parse a patch from a JSON object, refusing keys [`StageLiveConfig`] does not have.
     pub fn from_json_value(val: Value) -> Result<Self, String> {
+        let (patch, unknown) = Self::parse(val)?;
+        match unknown.first() {
+            Some(at) => Err(format!("invalid stage config patch: unknown key `{at}`")),
+            None => Ok(patch),
+        }
+    }
+
+    /// Parse a patch from a JSON object, leaving out the keys [`StageLiveConfig`] does not have
+    /// and returning their paths.
+    fn parse(val: Value) -> Result<(Self, Vec<String>), String> {
         let Value::Object(mut fields) = val else {
             return Err("invalid stage config patch: expected a JSON object".to_owned());
         };
+        let mut unknown = Vec::new();
+        let shape = file_shape()?;
+        drop_unknown_keys(&mut fields, &shape, "", &mut unknown);
         let theme_preset = match fields.remove("theme_preset") {
             None | Some(Value::Null) => None,
             Some(Value::String(name)) => Some(name),
@@ -166,33 +185,14 @@ impl StageConfigPatch {
                     .map_err(|e| format!("invalid stage config patch: keybinds: {e}"))?,
             ),
         };
-        let shape = config_tree(&StageLiveConfig::default())?;
-        check_known_keys(&fields, shape.as_object().expect("config is an object"), "")?;
-        Ok(Self {
-            theme_preset,
-            keybinds,
-            fields,
-        })
-    }
-
-    /// Parse a patch from JSON text, refusing unknown keys.
-    pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let val = serde_json::from_str(raw)
-            .map_err(|e| format!("invalid stage config patch JSON: {e}"))?;
-        Self::from_json_value(val)
-    }
-
-    /// Parse a patch from a file's bytes, refusing bytes that are not UTF-8.
-    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
-        let text = std::str::from_utf8(raw)
-            .map_err(|e| format!("invalid stage config patch: not UTF-8 ({e})"))?;
-        Self::from_json_str(text)
-    }
-
-    /// Whether the patch sets anything under top-level `section` (e.g. `"dock"`).
-    #[must_use]
-    pub fn sets(&self, section: &str) -> bool {
-        self.fields.get(section).is_some_and(|v| !v.is_null())
+        Ok((
+            Self {
+                theme_preset,
+                keybinds,
+                fields,
+            },
+            unknown,
+        ))
     }
 
     /// Whether the patch sets or resets the primary modifier (which then replaces `--stage-mod`).
@@ -234,26 +234,45 @@ fn config_tree(cfg: &StageLiveConfig) -> Result<Value, String> {
     Ok(tree)
 }
 
-/// Refuse the first key of `patch` (at any depth) that `shape` does not have, naming its path.
-fn check_known_keys(
-    patch: &serde_json::Map<String, Value>,
+/// Every key a stage.json may hold, shaped like the file. `keybinds.overrides` is a map of
+/// actions, which its own parser checks.
+fn file_shape() -> Result<serde_json::Map<String, Value>, String> {
+    let mut shape = config_tree(&StageLiveConfig::default())?;
+    let mut keybinds =
+        serde_json::to_value(KeybindConfigPatch::default()).map_err(|e| e.to_string())?;
+    keybinds["overrides"] = Value::Null;
+    shape["keybinds"] = keybinds;
+    match shape {
+        Value::Object(map) => Ok(map),
+        _ => Err("stage config is not an object".to_owned()),
+    }
+}
+
+/// Remove every key of `patch` (at any depth) that `shape` does not have, pushing its path.
+fn drop_unknown_keys(
+    patch: &mut serde_json::Map<String, Value>,
     shape: &serde_json::Map<String, Value>,
     path: &str,
-) -> Result<(), String> {
-    for (key, value) in patch {
+    unknown: &mut Vec<String>,
+) {
+    patch.retain(|key, value| {
         let at = if path.is_empty() {
             key.clone()
         } else {
             format!("{path}.{key}")
         };
-        let Some(slot) = shape.get(key) else {
-            return Err(format!("invalid stage config patch: unknown key `{at}`"));
-        };
-        if let (Value::Object(inner), Value::Object(inner_shape)) = (value, slot) {
-            check_known_keys(inner, inner_shape, &at)?;
+        match (shape.get(key), value) {
+            (None, _) => {
+                unknown.push(at);
+                false
+            }
+            (Some(Value::Object(inner_shape)), Value::Object(inner)) => {
+                drop_unknown_keys(inner, inner_shape, &at, unknown);
+                true
+            }
+            _ => true,
         }
-    }
-    Ok(())
+    });
 }
 
 /// Write `patch` into `dst`: objects merge key by key, `null` leaves `dst` alone, and anything
@@ -290,14 +309,16 @@ fn format_live_config_bytes(cfg: &StageLiveConfig) -> Result<Vec<u8>, String> {
 
 /// Validate `cfg` and write it to `path` with [`local_sock::write_atomic`] (`0o600`), creating a
 /// missing parent directory `0o700` and refusing an untrusted one. A symlinked `path` (a
-/// dotfiles-managed config) is refused rather than replaced.
-pub fn save_live_config(path: &Path, cfg: &StageLiveConfig) -> Result<(), String> {
+/// dotfiles-managed config) is refused rather than replaced. Returns the bytes written.
+pub fn save_live_config(path: &Path, cfg: &StageLiveConfig) -> Result<Vec<u8>, String> {
     cfg.validate()?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         local_sock::ensure_private_dir(parent, "stage config")?;
     }
     let payload = format_live_config_bytes(cfg)?;
-    local_sock::write_atomic(path, &payload).map_err(|e| format!("failed saving stage config: {e}"))
+    local_sock::write_atomic(path, &payload)
+        .map_err(|e| format!("failed saving stage config: {e}"))?;
+    Ok(payload)
 }
 
 // ── Event-driven zero-timer file watchers ────────────────────────────────────
@@ -453,11 +474,9 @@ impl ConfigFileWatcher {
         self.last_bytes.clone()
     }
 
-    /// Update the baseline bytes to match what [`save_live_config`] writes for `cfg`.
-    pub fn record_written_config(&mut self, cfg: &StageLiveConfig) {
-        if let Ok(bytes) = format_live_config_bytes(cfg) {
-            self.last_bytes = Some(bytes);
-        }
+    /// Stage wrote `bytes` to the file: the watcher does not hand them back as a change.
+    pub fn record_written(&mut self, bytes: Vec<u8>) {
+        self.last_bytes = Some(bytes);
     }
 
     /// Drain pending changes on the main thread and return the file's new bytes if they actually
@@ -542,11 +561,20 @@ mod tests {
         }
     }
 
+    impl StageConfigPatch {
+        /// Parse a patch from JSON text, refusing unknown keys.
+        pub(crate) fn from_json_str(raw: &str) -> Result<Self, String> {
+            let val = serde_json::from_str(raw)
+                .map_err(|e| format!("invalid stage config patch JSON: {e}"))?;
+            Self::from_json_value(val)
+        }
+    }
+
     /// Load and validate a live config file from `path` (accepts full or partial JSON config).
     pub(crate) fn load_live_config(path: &Path) -> Result<StageLiveConfig, String> {
         let bytes = read_bounded_regular_file(path)
             .map_err(|e| format!("failed reading stage config {}: {e}", path.display()))?;
-        StageLiveConfig::from_json_bytes(&bytes)
+        StageLiveConfig::from_json_bytes(&bytes).map(|(cfg, _)| cfg)
     }
 
     impl ShaderDirWatcher {

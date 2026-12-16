@@ -127,13 +127,11 @@ impl StageApp {
             }
             HostKeyCommand::ToggleDock => {
                 self.dock.toggle_collapsed();
-                self.sync_dock_layers_all();
-                self.mark_state_dirty();
+                self.dock_changed();
             }
             HostKeyCommand::ToggleMinimap => {
                 self.dock.toggle_minimap();
-                self.sync_dock_layers_all();
-                self.mark_state_dirty();
+                self.dock_changed();
             }
             HostKeyCommand::ToggleNavigationMode => self.toggle_navigation_mode(),
             HostKeyCommand::ToggleSettings => self.toggle_settings(output_id),
@@ -542,7 +540,7 @@ impl StageApp {
             }
             KeyRoute::CancelDockDrag => {
                 if self.dock.cancel_drag_revert() {
-                    self.sync_dock_layers_all();
+                    self.dock_changed();
                 }
                 self.set_output_cursor(output_id, CursorIcon::Default);
                 self.screens.mark_redraw_all();

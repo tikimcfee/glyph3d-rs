@@ -75,7 +75,12 @@ term-session / termd-client ────────────┘
   - *Tier 1 (shaders & config):* `live_config.rs` watches `--stage-shader-dir` and
     `--stage-config` with `PathWatcher`; WGSL passes `naga` validation and the
     stage ABI check (`glyph-compose/src/renderer/reload.rs`) before it reaches the
-    GPU, so a bad edit leaves the live pipelines as they were.
+    GPU, so a bad edit leaves the live pipelines as they were. A key stage.json
+    doesn't know is skipped and named by its path (log, notice, `GetConfig`); a
+    file that can't be read or parsed is rejected. Only an explicit save (Settings,
+    `PatchConfig --persist`) writes stage.json, and only over a file that is missing
+    or still holds what Stage last read. The dock lives in the state file; a
+    stage.json `dock` starts Stage only when the state file has none.
   - *Tier 2 (opt-in dev `cdylib`):* `plugin.rs` (`UiPluginHost`, disabled by default;
     opt in with `--stage-dev-plugins` + `--stage-plugin-dir` / `--stage-ui-plugin`;
     no environment variable turns it on, so apps Stage launches cannot inherit it) verifies allowlisted directory ownership (with
