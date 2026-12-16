@@ -82,8 +82,10 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 - A group is one `g3d-termd` and its terminals. Stage starts in group `default` (`--stage-ns`).
   A window is named by (host or local, group, terminal id) everywhere, the saved layout
   included. A hidden terminal is one in the list with no window. `stagectl --json tree`
-  reports the list as `groups`: each group's state and its terminals, each with `open`.
-- The dock lists every local group, live, with its terminals; a group's header folds it, and
+  reports the list as the dock shows it, as `groups`: each group's state (its terminal count,
+  `connecting`, `not running` or `not reachable`) and its terminals, each with `open`; a
+  folded group lists only those with a window.
+- The dock lists every group, local and on linked machines, live, with its terminals; a group's header folds it, and
   its kill button stops the whole group (`stagectl stop-group GROUP`: the first call arms it
   for 3 s, a second stops it). A terminal made outside Stage in Stage's group opens a window
   without focus and carries a `new` mark until focused.
