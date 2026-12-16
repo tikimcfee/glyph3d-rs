@@ -212,22 +212,22 @@ impl StageApp {
     fn reopen_saved_terminals(&mut self) -> Option<StageStateFile> {
         let mut preloaded_state = self.load_persisted_state_for_boot();
         if let Some(saved) = preloaded_state.as_mut() {
-            saved.read_groups_as(&self.opts.termd_ns);
+            saved.read_groups();
         }
+        // Saved windows reopen from whichever group they belong to; the start group's decide
+        // what boot adopts there.
         let start_group = Some(self.opts.termd_ns.clone());
-        let saved_termd_ids: Option<HashSet<String>> = preloaded_state.as_ref().and_then(|saved| {
-            (saved.namespace == self.opts.termd_ns).then(|| {
-                saved
-                    .bindings
-                    .iter()
-                    .filter_map(|b| match &b.kind {
-                        WindowBindingKind::Terminal { termd_id, ns, .. } if *ns == start_group => {
-                            Some(termd_id.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
+        let saved_termd_ids: Option<HashSet<String>> = preloaded_state.as_ref().map(|saved| {
+            saved
+                .bindings
+                .iter()
+                .filter_map(|b| match &b.kind {
+                    WindowBindingKind::Terminal { termd_id, ns, .. } if *ns == start_group => {
+                        Some(termd_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
         });
 
         if let Some(display) = self.wayland.display() {
@@ -237,14 +237,14 @@ impl StageApp {
                 .set_env(nested_wayland_terminal_env(display, runtime_dir.as_deref()));
         }
         let local = self.terms.local.clone();
-        if let Some(saved) = preloaded_state
-            .as_ref()
-            .filter(|saved| saved.namespace == self.opts.termd_ns)
-        {
-            self.terms.known_local = saved
-                .known_terminals
-                .as_ref()
-                .map(|ids| ids.iter().cloned().collect());
+        if let Some(saved) = preloaded_state.as_ref() {
+            // The ids the file saw are its own namespace's.
+            if saved.namespace == self.opts.termd_ns {
+                self.terms.known_local = saved
+                    .known_terminals
+                    .as_ref()
+                    .map(|ids| ids.iter().cloned().collect());
+            }
             for binding in &saved.bindings {
                 if let WindowBindingKind::Terminal {
                     termd_id,
@@ -315,6 +315,19 @@ impl StageApp {
                         self.persist_disabled = true;
                     }
                 }
+                self.record_diagnostic_error(
+                    "state",
+                    "LAYOUT RESET",
+                    format!(
+                        "saved layout {} was corrupt and set aside{}",
+                        path.display(),
+                        if self.persist_disabled {
+                            "; layout saving is off"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
                 None
             }
             Err(LoadStateError::UnsupportedVersion { found, path }) => {
@@ -323,6 +336,11 @@ impl StageApp {
                     path.display()
                 );
                 self.persist_disabled = true;
+                self.record_diagnostic_error(
+                    "state",
+                    "LAYOUT NOT SAVED",
+                    format!("saved layout {} is from a newer Stage (version {found}); layout saving is off", path.display()),
+                );
                 None
             }
             Err(LoadStateError::Io { path, detail }) => {
@@ -331,20 +349,20 @@ impl StageApp {
                     path.display()
                 );
                 self.persist_disabled = true;
+                self.record_diagnostic_error(
+                    "state",
+                    "LAYOUT NOT SAVED",
+                    format!(
+                        "cannot read saved layout {} ({detail}); layout saving is off",
+                        path.display()
+                    ),
+                );
                 None
             }
         }
     }
 
     pub(super) fn apply_persisted_state(&mut self, primary_out: OutputId, saved: StageStateFile) {
-        if saved.namespace != self.opts.termd_ns {
-            log::info!(
-                "glyph-host: explicit state file namespace {:?} differs from {:?}; applying its layout with matching live windows",
-                saved.namespace,
-                self.opts.termd_ns
-            );
-        }
-
         // Re-open persisted 3D Repo directories if they exist and aren't already open (capped at 4).
         let mut opened_repos: HashSet<PathBuf> = self
             .providers
