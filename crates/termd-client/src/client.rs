@@ -1389,10 +1389,15 @@ impl TermdHandle {
     }
 
     /// Kills every terminal in the connected namespace and stops the daemon.
+    /// Marked closed by this client while the stop is out (the daemon's EOF that follows is no
+    /// loss); a refused stop leaves the connection writable.
     pub fn stop(&self) -> Result<(), Error> {
         self.shared.closed_by_client.store(true, Ordering::Release);
-        let _: Empty = self.request(Op::Stop)?;
-        Ok(())
+        let reply: Result<Empty, Error> = self.request(Op::Stop);
+        if reply.is_err() {
+            self.shared.closed_by_client.store(false, Ordering::Release);
+        }
+        reply.map(|_| ())
     }
 
     /// Starts an in-place daemon brain upgrade (or holder + brain with `holder = true`).
@@ -5278,6 +5283,32 @@ mod tests {
         }
         s.write_all(&frame::encode_json(ty::REPLY, 0, &body))
             .unwrap();
+    }
+
+    /// A stop the daemon refuses leaves the connection writable, so later kills still go out.
+    #[test]
+    fn a_refused_stop_leaves_the_connection_writable() {
+        let scratch = ScratchDir::new("stopno");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, mut dec) = mock_accept(&listener, &mock_welcome("inst-s", 1, 0));
+            let req = read_request(&mut s, &mut dec);
+            assert_eq!(req["op"], "stop");
+            let no = serde_json::json!({"req": req["req"], "ok": false, "error": {"code": "busy", "message": "no"}});
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &no)).unwrap();
+            let kill = read_request(&mut s, &mut dec);
+            assert_eq!(kill["op"], "kill");
+            reply_ok(&mut s, &kill, serde_json::json!({}));
+        });
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        assert!(client.stop().is_err());
+        assert!(
+            client.is_writable(),
+            "a refused stop must not close the connection"
+        );
+        client.kill("t1").unwrap();
+        server.join().unwrap();
     }
 
     #[test]
