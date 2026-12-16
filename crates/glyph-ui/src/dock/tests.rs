@@ -409,3 +409,28 @@ fn the_groups_heading_counts_groups_not_rows() {
     assert_eq!(count(long, 999), "2-3/3");
     assert_eq!(count(group_rows("one", 40), 5), "1");
 }
+
+#[test]
+fn a_terminals_name_comes_before_its_path() {
+    // The name's width allowance and the path beside it, on a dock `width` wide.
+    let row = |width| {
+        let mut model = sample_model(DockSide::Left);
+        model.hidden_terminals = group_rows("g", 1);
+        model.hidden_terminals[1].title = "outside1".into();
+        model.hidden_terminals[1].subtitle = "~/dev/a-project/rmuxai".into();
+        let dl = build_dock_sidebar(&model, (width, 900.0), &ThemeTokens::dark());
+        let name = dl.texts.iter().find(|t| t.text == "outside1").unwrap();
+        let path = dl.texts.iter().find(|t| t.text.ends_with("/rmuxai"));
+        let allowed = name.max_width.unwrap();
+        assert!(allowed > approx_text_width("outside1", name.font_px) + 1.0);
+        assert!(path.is_none_or(|p| name.pos[0] + allowed < p.pos[0]));
+        path.map(|p| p.text.clone())
+    };
+    for width in 150..480 {
+        row(width as f32);
+    }
+    assert_eq!(row(320.0).as_deref(), Some("~/dev/a-project/rmuxai"));
+    assert_eq!(row(240.0).as_deref(), Some("…/a-project/rmuxai"));
+    assert_eq!(row(200.0).as_deref(), Some("…/rmuxai"));
+    assert_eq!(row(160.0), None);
+}

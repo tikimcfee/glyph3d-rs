@@ -98,6 +98,18 @@ fn groups_label(entries: &[DockHiddenTerminalEntry], page: &Page) -> String {
     }
 }
 
+/// `path` in at most `max_chars`: whole, or its last folders behind a `…`. `None` when not even
+/// the last folder fits.
+fn shorten_path(path: &str, max_chars: usize) -> Option<String> {
+    let fits = |text: &str| !text.is_empty() && text.chars().count() <= max_chars;
+    if fits(path) {
+        return Some(path.to_owned());
+    }
+    path.match_indices('/')
+        .map(|(at, _)| format!("…{}", &path[at..]))
+        .find(|tail| fits(tail))
+}
+
 /// How much of a kill's confirm time is left, `0.0` when it isn't armed.
 fn armed_progress(progress: f32) -> f32 {
     if progress.is_finite() {
@@ -430,7 +442,8 @@ impl Painter<'_> {
         self.end_button(row, button);
     }
 
-    /// One line: the title, and the short working directory at the right when it fits.
+    /// One line: the title, and at the right as much of the working directory as that leaves
+    /// room for.
     fn group_title(&mut self, row: &Row, entry: &DockHiddenTerminalEntry, armed: bool) {
         let mut w = (row.right - row.left).max(0.0);
         if w <= 6.0 {
@@ -441,20 +454,22 @@ impl Painter<'_> {
         let title = if let Some(folded) = entry.group {
             let mark = if folded { "+" } else { "-" };
             format!("{mark} {}  ({subtitle})", entry.title)
+        } else if entry.title.trim().is_empty() {
+            entry.termd_id.clone()
         } else {
-            let subtitle_w = approx_text_width(subtitle, self.caption_px);
-            if !subtitle.is_empty() && w > subtitle_w + 48.0 {
-                let x = row.left + w - subtitle_w;
-                let style = self.tag_style(t.text_muted.with_alpha(0.85));
-                self.text_in(subtitle, x, row.rect, subtitle_w + 2.0, style);
-                w = w - subtitle_w - 8.0;
-            }
-            if entry.title.trim().is_empty() {
-                entry.termd_id.clone()
-            } else {
-                entry.title.clone()
-            }
+            entry.title.clone()
         };
+        if entry.group.is_none() {
+            let room = w - approx_text_width(&title, self.small_px) - 10.0;
+            let max_chars = (room / approx_text_width("0", self.caption_px)).max(0.0) as usize;
+            if let Some(path) = shorten_path(subtitle, max_chars) {
+                let path_w = approx_text_width(&path, self.caption_px);
+                let style = self.tag_style(t.text_muted.with_alpha(0.85));
+                let x = row.left + w - path_w;
+                self.text_in(path, x, row.rect, path_w + 2.0, style);
+                w -= path_w + 8.0;
+            }
+        }
         let color = if armed || entry.group.is_some() || entry.open {
             t.text_primary
         } else {
