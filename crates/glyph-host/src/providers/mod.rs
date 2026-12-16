@@ -9,9 +9,9 @@ pub mod wayland;
 
 pub use frame_ring::{ExternalRingProvider, FrameRingManager};
 pub use pixels::PixelSurface;
-pub use remote::{spawn_remote_tty, RemoteStreamProvider};
+pub use remote::RemoteStreamProvider;
 pub use repo_scene::{Scene3DProvider, DEFAULT_SCENE_DEPTH};
-pub use terminal::{TerminalHub, TerminalProvider, DEFAULT_CELL_SIZE};
+pub use terminal::{TerminalProvider, DEFAULT_CELL_SIZE};
 pub use wayland::{w3c_code_to_evdev, WaylandManager, WaylandSurfaceProvider};
 
 use glyph_compose::{StageCompositor, SurfaceOverlay};

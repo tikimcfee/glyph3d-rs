@@ -45,7 +45,7 @@ use glyph_wm::{
     WmEffect, WmState, WorkspaceId,
 };
 use term_cells::Screen;
-use term_session::{DaemonEvent, TermInfo};
+use term_session::{Snapshot, TermInfo, TerminalDirectory, Ticket};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -87,11 +87,14 @@ use crate::palette::{
 use crate::plugin::{PluginConfig, PluginFileWatcher, PluginReloadOutcome, UiPluginHost};
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
 use crate::providers::repo_scene::resolve_default_repo_dir;
-use crate::providers::terminal::{nested_wayland_terminal_env, resolve_bus_stream_socket};
+use crate::providers::terminal::{
+    nested_wayland_terminal_env, parse_remote_tty_target, resolve_bus_stream_socket,
+    TerminalProvider, TerminalSpawner,
+};
 use crate::providers::wayland::{wayland_cursor_shape_to_winit, WaylandRoute};
 use crate::providers::{
-    spawn_remote_tty, ExternalRingProvider, FrameRingManager, HostProvider, ProviderCounts,
-    RemoteStreamProvider, Scene3DProvider, TerminalHub, WaylandManager, WaylandSurfaceProvider,
+    ExternalRingProvider, FrameRingManager, HostProvider, ProviderCounts, RemoteStreamProvider,
+    Scene3DProvider, WaylandManager, WaylandSurfaceProvider,
 };
 use crate::screens::{default_camera_for_viewport, ScreenSet};
 use crate::settings::{SettingsOutcome, SettingsTab, SettingsWindow};
@@ -133,7 +136,6 @@ pub struct StageApp {
     dock_surface_bounds: HashMap<OutputId, (usize, usize)>,
     dock_hidden_bounds: HashMap<OutputId, (usize, usize)>,
     kill_arm: ArmedKillState,
-    cached_termd_list: Vec<TermInfo>,
     /// Local `termd_id`s currently being permanently killed so `WmEffect::CloseSurface` does not
     /// log a hide or flash them in `HIDDEN` before the async `send_kill` finishes in `g3d-termd`.
     pending_kill_termd_ids: HashSet<String>,
@@ -159,7 +161,7 @@ pub struct StageApp {
     debug_overlay: DebugOverlayFlags,
     env_profile_enabled: bool,
     theme: ThemeTokens,
-    terminal_hub: Option<TerminalHub>,
+    terms: terminals::StageTerminals,
     providers: HashMap<SurfaceId, HostProvider>,
     control_server: Option<ControlServer>,
     output_huds: HashMap<OutputId, OutputHudIds>,
@@ -236,6 +238,7 @@ impl StageApp {
             allow_dir: opts.plugin_dir.clone(),
             initial_plugin: opts.ui_plugin.clone(),
         });
+        let terms = terminals::StageTerminals::new(&opts.termd_ns, &proxy);
         Self {
             opts,
             proxy,
@@ -251,7 +254,6 @@ impl StageApp {
             dock_surface_bounds: HashMap::new(),
             dock_hidden_bounds: HashMap::new(),
             kill_arm: ArmedKillState::new(),
-            cached_termd_list: Vec::new(),
             pending_kill_termd_ids: HashSet::new(),
             autosave: StateAutosave::new(),
             state_path,
@@ -273,7 +275,7 @@ impl StageApp {
             debug_overlay: DebugOverlayFlags::default(),
             env_profile_enabled: false,
             theme: ThemeTokens::default(),
-            terminal_hub: None,
+            terms,
             providers: HashMap::new(),
             control_server: None,
             output_huds: HashMap::new(),

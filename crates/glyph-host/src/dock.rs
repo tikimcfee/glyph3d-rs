@@ -203,7 +203,7 @@ pub fn sync_output_dock_and_minimap_layers(
 pub fn provider_kind_badge(provider: Option<&HostProvider>, app_id: &str) -> String {
     match provider {
         Some(HostProvider::Terminal(t)) => {
-            if t.remote().is_some() {
+            if t.is_remote() {
                 "RMT".to_owned()
             } else {
                 "TERM".to_owned()

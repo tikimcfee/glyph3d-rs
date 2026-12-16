@@ -1,0 +1,436 @@
+//! What Stage does with its terminal windows, decided from plain data: the directory's
+//! [`Snapshot`], the open terminal windows, and the requests in flight. Nothing here touches a
+//! socket or a window; `app/terminals.rs` applies the [`Step`]s.
+//!
+//! The rules:
+//! - A window belongs to one terminal (`target`, `id`) for its whole life.
+//! - While its namespace is down a window waits in place, saying why. When the namespace is live
+//!   again it reattaches if termd still lists its terminal, and goes away if not. That is also
+//!   the only way a window leaves the saved layout other than the user closing it.
+//! - A window whose spawn could not run (termd down or missing) spawns again, once per
+//!   snapshot change, when its namespace is live; once attached it is like any other.
+//! - At boot, the first answer about the local namespace decides: live, it adopts what
+//!   [`select_boot_terminals`] picks; down, it spawns the initial shell, which starts termd.
+//! - A terminal that `agent stage` creates (`stage-<n>`) after boot opens a window; any other
+//!   terminal made outside Stage stays under HIDDEN.
+
+use std::collections::{HashMap, HashSet};
+
+use glyph_wm::SurfaceId;
+use term_session::{NsState, Snapshot, Target, Ticket};
+
+use crate::providers::terminal::select_boot_terminals;
+
+/// One open terminal window, as the plan sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowView<'a> {
+    pub surface: SurfaceId,
+    pub target: &'a Target,
+    pub id: &'a str,
+    pub live: bool,
+    /// What the window says while it waits.
+    pub waiting_why: Option<&'a str>,
+    /// A spawn or attach for it is under way.
+    pub in_flight: bool,
+    /// The snapshot version its last attach or spawn was asked at.
+    pub tried_at: Option<u64>,
+    /// It has never attached and knows how to spawn its terminal.
+    pub unborn: bool,
+}
+
+/// What to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Attach the window's terminal to it.
+    Attach { surface: SurfaceId },
+    /// Spawn the window's terminal again: its first spawn could not run.
+    Respawn { surface: SurfaceId },
+    /// Keep waiting, now saying `why`.
+    Wait { surface: SurfaceId, why: String },
+    /// Close the window: its namespace is live and its terminal is gone.
+    Drop { surface: SurfaceId },
+    /// Open a window for local terminal `id` and attach it.
+    Open { id: String },
+    /// Spawn the initial shell in the local namespace.
+    SpawnInitial,
+}
+
+/// The boot decision still to make: the saved terminal ids for this namespace (`None`: no saved
+/// layout).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootPending {
+    pub saved: Option<HashSet<String>>,
+}
+
+/// The steps for this snapshot. `boot` is taken once the local namespace has answered.
+/// `known_local` holds the local ids seen in the last live list (`None` before the first one);
+/// terminals new since then that `agent stage` made get a window.
+#[must_use]
+pub fn plan(
+    snapshot: &Snapshot,
+    local: &Target,
+    windows: &[WindowView<'_>],
+    boot: &mut Option<BootPending>,
+    known_local: Option<&HashSet<String>>,
+) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let local_state = snapshot.namespaces.get(local);
+    let local_busy = windows
+        .iter()
+        .any(|w| w.target == local && (w.live || w.in_flight));
+    let has_local_window = |id: &str| windows.iter().any(|w| w.target == local && w.id == id);
+
+    match (boot.as_ref(), local_state) {
+        (Some(pending), Some(NsState::Live(terms))) => {
+            let ids: Vec<String> = terms.iter().map(|t| t.id.clone()).collect();
+            let picked = select_boot_terminals(&ids, pending.saved.as_ref());
+            steps.extend(
+                picked
+                    .adopt_ids
+                    .into_iter()
+                    .filter(|id| !has_local_window(id))
+                    .map(|id| Step::Open { id }),
+            );
+            if picked.spawn_initial && !local_busy {
+                steps.push(Step::SpawnInitial);
+            }
+            *boot = None;
+        }
+        (Some(_), Some(NsState::Down(_))) => {
+            if !local_busy {
+                steps.push(Step::SpawnInitial);
+            }
+            *boot = None;
+        }
+        (None, Some(NsState::Live(terms))) => {
+            if let Some(known) = known_local {
+                steps.extend(
+                    terms
+                        .iter()
+                        .filter(|t| {
+                            is_staged_id(&t.id)
+                                && !known.contains(&t.id)
+                                && !has_local_window(&t.id)
+                        })
+                        .map(|t| Step::Open { id: t.id.clone() }),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    for w in windows.iter().filter(|w| !w.live && !w.in_flight) {
+        match snapshot.namespaces.get(w.target) {
+            Some(NsState::Live(terms)) => {
+                let fresh = w.tried_at.is_none_or(|v| v < snapshot.version);
+                if terms.iter().any(|t| t.id == w.id) {
+                    if fresh {
+                        steps.push(Step::Attach { surface: w.surface });
+                    }
+                } else if w.unborn {
+                    if fresh {
+                        steps.push(Step::Respawn { surface: w.surface });
+                    }
+                } else {
+                    steps.push(Step::Drop { surface: w.surface });
+                }
+            }
+            Some(NsState::Down(why)) if w.waiting_why != Some(why.as_str()) => {
+                steps.push(Step::Wait {
+                    surface: w.surface,
+                    why: why.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+/// Whether `id` is one `agent stage` makes (`stage-<n>`); Stage's own are `stage-<pid>-<n>`.
+#[must_use]
+pub fn is_staged_id(id: &str) -> bool {
+    id.strip_prefix("stage-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where a finished request goes: the window that asked, if it is still open. A request whose
+/// window was closed meanwhile is discarded.
+pub fn route_done(
+    pending: &mut HashMap<Ticket, SurfaceId>,
+    ticket: Ticket,
+    is_open: impl Fn(SurfaceId) -> bool,
+) -> Option<SurfaceId> {
+    pending.remove(&ticket).filter(|&sid| is_open(sid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use term_session::TermInfo;
+
+    fn info(id: &str) -> TermInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "handle": 1, "pid": 2, "argv": [], "cwd": "/", "cols": 80, "rows": 24,
+            "title": id, "alt": false, "seq": 0, "created_at": 0,
+            "subscribers": { "own": 0, "attach": 0, "watch": 0 }
+        }))
+        .unwrap()
+    }
+
+    fn snap(version: u64, states: Vec<(&Target, NsState)>) -> Snapshot {
+        Snapshot {
+            version,
+            namespaces: states
+                .into_iter()
+                .map(|(t, s)| (t.clone(), s))
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
+    fn live(ids: &[&str]) -> NsState {
+        NsState::Live(ids.iter().map(|id| info(id)).collect())
+    }
+
+    fn waiting<'a>(
+        sid: u64,
+        target: &'a Target,
+        id: &'a str,
+        why: Option<&'a str>,
+    ) -> WindowView<'a> {
+        WindowView {
+            surface: SurfaceId(sid),
+            target,
+            id,
+            live: false,
+            waiting_why: why,
+            in_flight: false,
+            tried_at: None,
+            unborn: false,
+        }
+    }
+
+    fn saved(ids: &[&str]) -> Option<BootPending> {
+        Some(BootPending {
+            saved: Some(ids.iter().map(|s| (*s).to_owned()).collect()),
+        })
+    }
+
+    #[test]
+    fn termd_missing_at_start_spawns_the_initial_shell_once_and_saved_windows_wait() {
+        let local = Target::namespace("ns");
+        let windows = [waiting(1, &local, "t1", None)];
+        let mut boot = saved(&["t1"]);
+        // Still connecting: nothing yet.
+        let s = snap(1, vec![(&local, NsState::Connecting)]);
+        assert!(plan(&s, &local, &windows, &mut boot, None).is_empty());
+        assert!(boot.is_some());
+        // Down: the saved window says why; the initial shell starts termd.
+        let s = snap(2, vec![(&local, NsState::Down("not running".into()))]);
+        let steps = plan(&s, &local, &windows, &mut boot, None);
+        assert_eq!(
+            steps,
+            vec![
+                Step::SpawnInitial,
+                Step::Wait {
+                    surface: SurfaceId(1),
+                    why: "not running".into()
+                }
+            ]
+        );
+        assert!(boot.is_none(), "the boot decision is made once");
+        let again = plan(&s, &local, &windows, &mut boot, None);
+        assert!(!again.contains(&Step::SpawnInitial));
+    }
+
+    #[test]
+    fn boot_live_adopts_saved_terminals_and_drops_the_gone() {
+        let local = Target::namespace("ns");
+        let windows = [
+            waiting(1, &local, "t1", None),
+            waiting(2, &local, "gone", None),
+        ];
+        let mut boot = saved(&["t1", "gone"]);
+        let s = snap(3, vec![(&local, live(&["t1", "hidden"]))]);
+        let steps = plan(&s, &local, &windows, &mut boot, None);
+        assert_eq!(
+            steps,
+            vec![
+                Step::Attach {
+                    surface: SurfaceId(1)
+                },
+                Step::Drop {
+                    surface: SurfaceId(2)
+                }
+            ]
+        );
+        // No saved layout: every live terminal gets a window.
+        let mut fresh = Some(BootPending { saved: None });
+        let steps = plan(&s, &local, &[], &mut fresh, None);
+        assert_eq!(
+            steps,
+            vec![
+                Step::Open {
+                    id: "hidden".into()
+                },
+                Step::Open { id: "t1".into() }
+            ]
+        );
+        // Live and empty with no layout: one initial shell.
+        let mut fresh = Some(BootPending { saved: None });
+        let empty = snap(4, vec![(&local, live(&[]))]);
+        assert_eq!(
+            plan(&empty, &local, &[], &mut fresh, None),
+            vec![Step::SpawnInitial]
+        );
+    }
+
+    #[test]
+    fn dying_and_returning_reattaches_in_place_and_a_terminal_gone_while_down_drops() {
+        let local = Target::namespace("ns");
+        let windows = [
+            waiting(1, &local, "kept", Some("connection to g3d-termd lost")),
+            waiting(
+                2,
+                &local,
+                "ended-while-down",
+                Some("connection to g3d-termd lost"),
+            ),
+        ];
+        let mut boot = None;
+        let down = snap(5, vec![(&local, NsState::Down("holder lost".into()))]);
+        let steps = plan(&down, &local, &windows, &mut boot, None);
+        assert_eq!(steps.len(), 2);
+        assert!(steps
+            .iter()
+            .all(|s| matches!(s, Step::Wait { why, .. } if why == "holder lost")));
+
+        let back = snap(6, vec![(&local, live(&["kept"]))]);
+        assert_eq!(
+            plan(&back, &local, &windows, &mut boot, None),
+            vec![
+                Step::Attach {
+                    surface: SurfaceId(1)
+                },
+                Step::Drop {
+                    surface: SurfaceId(2)
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn requests_in_flight_and_failed_attaches_are_not_repeated_until_the_snapshot_moves() {
+        let local = Target::namespace("ns");
+        let mut asked = waiting(1, &local, "t1", None);
+        asked.in_flight = true;
+        let mut failed = waiting(2, &local, "t2", Some("already_subscribed"));
+        failed.tried_at = Some(7);
+        let s = snap(7, vec![(&local, live(&["t1", "t2"]))]);
+        let mut boot = None;
+        assert!(plan(&s, &local, &[asked, failed], &mut boot, None).is_empty());
+        let s = snap(8, vec![(&local, live(&["t1", "t2"]))]);
+        assert_eq!(
+            plan(&s, &local, &[asked, failed], &mut boot, None),
+            vec![Step::Attach {
+                surface: SurfaceId(2)
+            }]
+        );
+        // A spawn in flight is not dropped for being absent from the list yet.
+        let s = snap(9, vec![(&local, live(&[]))]);
+        assert!(plan(&s, &local, &[asked], &mut boot, None).is_empty());
+    }
+
+    #[test]
+    fn windows_closed_by_the_user_while_down_leave_late_tickets_with_nowhere_to_go() {
+        let mut pending = HashMap::from([(Ticket(1), SurfaceId(10)), (Ticket(2), SurfaceId(11))]);
+        let open = |sid: SurfaceId| sid == SurfaceId(11);
+        assert_eq!(
+            route_done(&mut pending, Ticket(1), open),
+            None,
+            "closed window"
+        );
+        assert_eq!(
+            route_done(&mut pending, Ticket(2), open),
+            Some(SurfaceId(11))
+        );
+        assert_eq!(
+            route_done(&mut pending, Ticket(2), open),
+            None,
+            "taken once"
+        );
+        assert!(pending.is_empty());
+        // A window the user closed is simply not in the plan's input: nothing is asked for it.
+        let local = Target::namespace("ns");
+        let s = snap(10, vec![(&local, live(&["t1"]))]);
+        assert!(plan(&s, &local, &[], &mut None, Some(&HashSet::new())).is_empty());
+    }
+
+    #[test]
+    fn terminals_from_agent_stage_open_and_others_stay_hidden() {
+        assert!(is_staged_id("stage-1") && is_staged_id("stage-42"));
+        assert!(!is_staged_id("stage-123-4") && !is_staged_id("stage-") && !is_staged_id("t1"));
+        let local = Target::namespace("ns");
+        let known: HashSet<String> = ["stage-1".to_owned()].into();
+        let s = snap(
+            11,
+            vec![(&local, live(&["stage-1", "stage-2", "other", "stage-9-1"]))],
+        );
+        assert_eq!(
+            plan(&s, &local, &[], &mut None, Some(&known)),
+            vec![Step::Open {
+                id: "stage-2".into()
+            }]
+        );
+        // Before the first live list nothing counts as new.
+        assert!(plan(&s, &local, &[], &mut None, None).is_empty());
+    }
+
+    #[test]
+    fn remote_windows_follow_their_own_namespace() {
+        let local = Target::namespace("ns");
+        let remote = Target::bus_stream("/run/bus/stream.sock", "box", "agents");
+        let windows = [waiting(3, &remote, "lead", None)];
+        let s = snap(
+            12,
+            vec![
+                (&local, live(&[])),
+                (&remote, NsState::Down("host_offline".into())),
+            ],
+        );
+        assert_eq!(
+            plan(&s, &local, &windows, &mut None, None),
+            vec![Step::Wait {
+                surface: SurfaceId(3),
+                why: "host_offline".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_spawn_that_could_not_run_spawns_again_when_termd_appears() {
+        let local = Target::namespace("ns");
+        let mut first = waiting(1, &local, "stage-9-1", Some("g3d-termd not found"));
+        first.unborn = true;
+        first.tried_at = Some(2);
+        let mut boot = None;
+        // Still down, same snapshot: nothing.
+        let down = snap(
+            2,
+            vec![(&local, NsState::Down("g3d-termd not found".into()))],
+        );
+        assert!(plan(&down, &local, &[first], &mut boot, None).is_empty());
+        // termd appears: the window spawns again, in place, instead of being dropped.
+        let up = snap(3, vec![(&local, live(&[]))]);
+        assert_eq!(
+            plan(&up, &local, &[first], &mut boot, None),
+            vec![Step::Respawn {
+                surface: SurfaceId(1)
+            }]
+        );
+        // Asked at this version already: not again until the snapshot moves.
+        first.tried_at = Some(3);
+        assert!(plan(&up, &local, &[first], &mut boot, None).is_empty());
+    }
+}

@@ -1,12 +1,11 @@
-//! Remote surfaces: terminals on other hosts hosted in [`TerminalHub`] ([`spawn_remote_tty`],
-//! dialed through the local bus's `stream.sock`) and [`RemoteStreamProvider`], a pixel stream
-//! backed by [`glyph_port::remote::RemoteStreamClient`].
+//! [`RemoteStreamProvider`]: a remote pixel stream backed by
+//! [`glyph_port::remote::RemoteStreamClient`]. (Terminals on other hosts are ordinary terminal
+//! windows whose namespace is reached through the bus's `stream.sock`.)
 //!
 //! The pixel stream's wire codec, address rules and RLE4 decoding are `glyph_port::remote`'s
 //! alone; framing, decoding and latest-frame coalescing run on `RemoteStreamClient`'s background
 //! threads so the compositor UI thread never decodes frames or blocks on peer I/O.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use glyph_port::remote::{validate_remote_addr, RemoteStreamClient, RemoteStreamEvent};
@@ -17,20 +16,6 @@ use glyph_port::{
 use glyph_wm::SurfaceId;
 
 use super::pixels::{validate_frame, AckMode, PixelSurface};
-use super::terminal::{TerminalHub, TerminalProvider};
-
-/// Open a remote terminal at `dest` (`<host>`, `<host>/<ns>` or `<host>/<ns>/<terminal_id>`)
-/// through the local bus's `stream.sock` ([`TerminalHub::spawn_remote`]).
-pub fn spawn_remote_tty(
-    hub: &mut TerminalHub,
-    alloc_surface: &mut impl FnMut() -> SurfaceId,
-    dest: &str,
-    command: Option<Vec<String>>,
-    title: Option<String>,
-    bus_stream_socket: Option<PathBuf>,
-) -> Result<TerminalProvider, String> {
-    hub.spawn_remote(alloc_surface, dest, command, title, bus_stream_socket)
-}
 
 /// A remote pixel stream presented as an [`ContentKind::ExternalTexture`] surface.
 ///
@@ -225,15 +210,6 @@ mod tests {
     use super::super::terminal::{parse_remote_tty_target, DEFAULT_REMOTE_NAMESPACE};
     use super::*;
 
-    fn alloc() -> impl FnMut() -> SurfaceId {
-        let mut next = 1u64;
-        move || {
-            let id = SurfaceId(next);
-            next += 1;
-            id
-        }
-    }
-
     #[test]
     fn remote_tty_targets_parse_and_refuse_unsafe_segments() {
         let t = parse_remote_tty_target("build-01").expect("bare host");
@@ -270,67 +246,6 @@ mod tests {
             );
         }
         assert!(parse_remote_tty_target(&"a".repeat(65)).is_err());
-    }
-
-    /// Remote terminals never fall back to `ssh` or a local demo: no terminal connection, no
-    /// `stream.sock`, or a dial that fails is an error naming what to fix.
-    #[test]
-    fn remote_tty_fails_loud_without_a_bus_stream() {
-        let mut offline = TerminalHub::offline("test-ns");
-        let err = spawn_remote_tty(&mut offline, &mut alloc(), "box", None, None, None)
-            .err()
-            .expect("offline hub");
-        assert!(err.contains("offline"), "{err}");
-        assert!(
-            spawn_remote_tty(&mut offline, &mut alloc(), "-x", None, None, None)
-                .err()
-                .expect("bad host")
-                .contains("host")
-        );
-
-        let dir = PathBuf::from(format!("/tmp/ghr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod 0700");
-        }
-        let mut hub = TerminalHub::offline_with_wake("test-ns", Arc::new(|| {}));
-        let err = spawn_remote_tty(&mut hub, &mut alloc(), "box/agents", None, None, None)
-            .err()
-            .expect("no stream.sock");
-        assert!(err.contains("stream.sock"), "{err}");
-        let missing = dir.join("stream.sock");
-        let err = spawn_remote_tty(
-            &mut hub,
-            &mut alloc(),
-            "box/agents",
-            None,
-            None,
-            Some(missing.clone()),
-        )
-        .err()
-        .expect("absent stream.sock");
-        assert!(
-            err.contains("box/agents")
-                && err.contains(&missing.display().to_string())
-                && !err.contains("unsafe mode"),
-            "expected ENOENT dial error (not parent-dir error): {err}"
-        );
-        let err = spawn_remote_tty(
-            &mut hub,
-            &mut alloc(),
-            "box/agents/agent-lead",
-            Some(vec!["htop".to_owned()]),
-            None,
-            Some(missing),
-        )
-        .err()
-        .expect("attach takes no command");
-        assert!(err.contains("no command"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Drive a provider against an in-process Unix-socket producer. Waits are on the
