@@ -389,10 +389,10 @@ impl TerminalDirectory {
 
     fn request(&self, target: &Target, job: Job) -> Ticket {
         let key = target.clone();
-        match job {
-            // Whoever holds a terminal there is told when its group goes, and gets it back.
-            Job::Session(_) => self.watch(&key),
-            _ => watch(&self.shared, &key, false),
+        // Whoever holds a terminal there is told when its group goes, and gets it back. A
+        // capture, kill or stop only uses a live connection: it watches nothing.
+        if matches!(job, Job::Session(_)) {
+            self.watch(&key);
         }
         let ticket = {
             let mut st = self.shared.lock();
@@ -1074,6 +1074,45 @@ fn run_session_job(
             other => other,
         }
         .map_err(|err| format!("attach {id:?} in {}: {err}", label(key))),
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// A capture of a group nobody watches fails at once and leaves nothing watched.
+    #[test]
+    fn a_capture_never_watches() {
+        let (tx, wakes) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let dir = TerminalDirectory::new(
+            HubOptions::default(),
+            Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            }),
+        );
+        let t = Target::Socket("/nonexistent/g3d-capture.sock".into());
+        let ticket = dir.capture(
+            &t,
+            Capture {
+                id: "c1".into(),
+                format: None,
+                history_rows: None,
+                unwrap: None,
+            },
+        );
+        let result = loop {
+            if let Some(c) = dir.take_captured().into_iter().find(|c| c.ticket == ticket) {
+                break c.result;
+            }
+            wakes.recv().expect("directory gone waiting for a capture");
+        };
+        assert!(result.is_err());
+        assert!(dir.snapshot().namespaces.is_empty());
+        assert!(dir.shared.lock().places.is_empty());
     }
 }
 
