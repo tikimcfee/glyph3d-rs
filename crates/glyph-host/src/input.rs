@@ -1623,7 +1623,7 @@ mod tests {
         // Switching to `RowSlide` slides windows left by `-view_offset` while camera stays at anchor.
         let mut rs_cfg = wm.config();
         rs_cfg.navigation_mode = glyph_wm::NavigationMode::RowSlide;
-        wm.apply_config(rs_cfg).expect("apply RowSlide");
+        wm.apply_config(rs_cfg);
         let (rs_target, rs_zoom) =
             crate::camera_framing::compute_ortho_camera(&wm, out_id, viewport, wa, false, 0.55);
         cam.target = rs_target;

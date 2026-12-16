@@ -88,45 +88,6 @@ impl Default for WmConfig {
     }
 }
 
-/// Upper bound for spacing and Z-lift knobs to prevent float overflow into `inf`/`NaN`.
-const MAX_WM_SPACING: f32 = 1e5;
-/// Upper bound for view easing rate and snap distance.
-const MAX_WM_RATE: f32 = 1e4;
-
-impl WmConfig {
-    /// Reject non-finite values, negative spacing, non-positive easing rates/snap thresholds,
-    /// and extreme magnitudes that would overflow layout coordinates into `inf`/`NaN`.
-    pub fn validate(&self) -> Result<(), String> {
-        let non_neg = [
-            ("gap", self.gap),
-            ("pad", self.pad),
-            ("workspace_z_spacing", self.workspace_z_spacing),
-            ("workspace_y_spacing", self.workspace_y_spacing),
-            ("fullscreen_z_lift", self.fullscreen_z_lift),
-            ("floating_z_lift", self.floating_z_lift),
-            ("floating_z_step", self.floating_z_step),
-        ];
-        for (name, v) in non_neg {
-            if !v.is_finite() || v < 0.0 || v > MAX_WM_SPACING {
-                return Err(format!(
-                    "wm.{name} must be finite and in [0, {MAX_WM_SPACING}] (got {v})"
-                ));
-            }
-        }
-        for (name, v) in [
-            ("view_ease_rate", self.view_ease_rate),
-            ("view_snap", self.view_snap),
-        ] {
-            if !v.is_finite() || v <= 0.0 || v > MAX_WM_RATE {
-                return Err(format!(
-                    "wm.{name} must be finite and in (0, {MAX_WM_RATE}] (got {v})"
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Specification for opening a new managed window in [`WmState::open_window`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowSpec {
@@ -1636,9 +1597,8 @@ impl WmState {
         }
     }
 
-    /// Validate and atomically apply a [`WmConfig`], relayouting all workspaces.
-    pub fn apply_config(&mut self, cfg: WmConfig) -> Result<(), String> {
-        cfg.validate()?;
+    /// Apply a [`WmConfig`] (already validated by its owner), relayouting all workspaces.
+    pub fn apply_config(&mut self, cfg: WmConfig) {
         self.gap = cfg.gap;
         self.pad = cfg.pad;
         self.centering = cfg.centering;
@@ -1651,7 +1611,6 @@ impl WmState {
         self.view_ease_rate = cfg.view_ease_rate;
         self.view_snap = cfg.view_snap;
         self.relayout_all();
-        Ok(())
     }
 
     /// Force every managed window to emit a fresh `ConfigureWindow` effect on the next layout pass

@@ -1,0 +1,1074 @@
+//! The one table of Stage settings: each entry is a stage.json key, its label and description,
+//! its Settings tab, its kind (a float carries its range) and how to read and write it.
+//! [`StageLiveConfig::validate`] and the Settings window both read [`SETTINGS`], so adding a
+//! setting means its config field plus one entry here.
+
+use glyph_ui::{Color, SettingsPropertyValue, ThemeTokens};
+use glyph_wm::{Centering, NavigationMode};
+
+use super::SettingsTab::{self, Behavior, Colors, Geometry};
+use crate::dock::{DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
+use crate::live_config::{resolve_theme_preset, StageLiveConfig as Cfg};
+use crate::StageModKey;
+
+/// One Stage setting.
+#[derive(Debug)]
+pub struct Setting {
+    /// Dotted stage.json path, e.g. `wm.gap`.
+    pub key: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub tab: SettingsTab,
+    pub kind: Kind,
+}
+
+/// How a setting is shown, edited and checked.
+#[derive(Clone, Copy, Debug)]
+pub enum Kind {
+    Bool {
+        get: fn(&Cfg) -> bool,
+        set: fn(&mut Cfg, bool),
+    },
+    Float {
+        range: Range,
+        get: fn(&Cfg) -> f32,
+        set: fn(&mut Cfg, f32),
+    },
+    Color {
+        get: fn(&Cfg) -> Color,
+        set: fn(&mut Cfg, Color),
+    },
+    /// One of `choices`, by index. `reset` replaces "set the default's choice" where that is
+    /// not the whole default (a preset's colors, an unset modifier).
+    Enum {
+        choices: &'static [Choice],
+        get: fn(&Cfg) -> usize,
+        set: fn(&mut Cfg, usize),
+        reset: Option<fn(&mut Cfg, &Cfg)>,
+    },
+}
+
+/// The accepted values of a float setting, which both validation and the Settings window use.
+#[derive(Clone, Copy, Debug)]
+pub struct Range {
+    pub min: f32,
+    pub max: f32,
+    /// One stepper click.
+    pub step: f32,
+    pub unit: &'static str,
+}
+
+/// One value of an enum setting.
+#[derive(Clone, Copy, Debug)]
+pub struct Choice {
+    pub label: &'static str,
+    /// What search matches for this value (the label plus any spelling a user may type).
+    pub search: &'static str,
+}
+
+/// The key of the primary-modifier setting, which also replaces a `--stage-mod` given at boot.
+pub const WM_MOD_KEY: &str = "keybinds.wm_mod";
+
+const THEME_PRESETS: [&str; 3] = ["dark", "high_contrast", "warm"];
+const CENTERINGS: [Centering; 3] = [Centering::Never, Centering::OnOverflow, Centering::Always];
+
+const fn range(min: f32, max: f32, step: f32, unit: &'static str) -> Range {
+    Range {
+        min,
+        max,
+        step,
+        unit,
+    }
+}
+
+/// Every Stage setting, in Settings window order within each tab.
+pub static SETTINGS: &[Setting] = &[
+    // Colors & Theme
+    Setting {
+        key: "theme_preset",
+        label: "Theme Preset",
+        description: "Built-in base color palette and sizing preset",
+        tab: Colors,
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Dark",
+                    search: "Dark",
+                },
+                Choice {
+                    label: "High Contrast",
+                    search: "High Contrast high_contrast",
+                },
+                Choice {
+                    label: "Warm",
+                    search: "Warm",
+                },
+            ],
+            get: |c| {
+                let name = c.theme_preset.as_deref().unwrap_or("dark");
+                THEME_PRESETS.iter().position(|&p| p == name).unwrap_or(0)
+            },
+            set: |c, i| {
+                if let Ok((name, tokens)) = resolve_theme_preset(THEME_PRESETS[i]) {
+                    c.theme_preset = Some(name.to_owned());
+                    c.theme = tokens;
+                }
+            },
+            // The preset's colors only: its sizes belong to the Geometry tab.
+            reset: Some(|c, d| {
+                c.theme_preset.clone_from(&d.theme_preset);
+                copy_theme_colors(&mut c.theme, &d.theme);
+            }),
+        },
+    },
+    Setting {
+        key: "compose.clear_color",
+        label: "Canvas Clear Color",
+        description: "Background color cleared behind the 3D Stage",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| Color(c.compose.clear_color),
+            set: |c, v| c.compose.clear_color = v.0,
+        },
+    },
+    Setting {
+        key: "theme.accent",
+        label: "Accent Color",
+        description: "Primary accent highlight for active UI elements",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.accent,
+            set: |c, v| c.theme.accent = v,
+        },
+    },
+    Setting {
+        key: "theme.bg_bar",
+        label: "Bar Background",
+        description: "Background fill for sidebar, rail, and footer chrome",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.bg_bar,
+            set: |c, v| c.theme.bg_bar = v,
+        },
+    },
+    Setting {
+        key: "theme.bg_panel",
+        label: "Panel Background",
+        description: "Base fill for floating cards, menus, and window panels",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.bg_panel,
+            set: |c, v| c.theme.bg_panel = v,
+        },
+    },
+    Setting {
+        key: "theme.bg_raised",
+        label: "Raised Control Fill",
+        description: "Surface fill for buttons, pills, and input boxes",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.bg_raised,
+            set: |c, v| c.theme.bg_raised = v,
+        },
+    },
+    Setting {
+        key: "theme.bg_selected",
+        label: "Selected Fill",
+        description: "Highlight fill for active tabs, rows, and toggles",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.bg_selected,
+            set: |c, v| c.theme.bg_selected = v,
+        },
+    },
+    Setting {
+        key: "theme.bg_scrim",
+        label: "Modal Scrim Tint",
+        description: "Translucent dimming layer behind modal overlays",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.bg_scrim,
+            set: |c, v| c.theme.bg_scrim = v,
+        },
+    },
+    Setting {
+        key: "theme.border_subtle",
+        label: "Subtle Border",
+        description: "Default hairline border and panel divider color",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.border_subtle,
+            set: |c, v| c.theme.border_subtle = v,
+        },
+    },
+    Setting {
+        key: "theme.border_focused",
+        label: "Focused Border",
+        description: "Outline color highlighting the focused window or box",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.border_focused,
+            set: |c, v| c.theme.border_focused = v,
+        },
+    },
+    Setting {
+        key: "theme.border_urgent",
+        label: "Urgent Border",
+        description: "Alert border for urgent badges, warnings, and errors",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.border_urgent,
+            set: |c, v| c.theme.border_urgent = v,
+        },
+    },
+    Setting {
+        key: "theme.text_primary",
+        label: "Primary Text",
+        description: "Main foreground color for labels and titles",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.text_primary,
+            set: |c, v| c.theme.text_primary = v,
+        },
+    },
+    Setting {
+        key: "theme.text_muted",
+        label: "Muted Text",
+        description: "Secondary foreground color for hints and descriptions",
+        tab: Colors,
+        kind: Kind::Color {
+            get: |c| c.theme.text_muted,
+            set: |c, v| c.theme.text_muted = v,
+        },
+    },
+    // Geometry & Layout
+    Setting {
+        key: "wm.gap",
+        label: "Column & Pane Gap",
+        description: "Spacing between neighboring columns and stacked panes",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 200.0, 2.0, "px"),
+            get: |c| c.wm.gap,
+            set: |c, v| c.wm.gap = v,
+        },
+    },
+    Setting {
+        key: "wm.pad",
+        label: "Workspace Outer Padding",
+        description: "Outer margin around the workspace tiled strip",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 200.0, 2.0, "px"),
+            get: |c| c.wm.pad,
+            set: |c, v| c.wm.pad = v,
+        },
+    },
+    Setting {
+        key: "wm.workspace_y_spacing",
+        label: "Workspace Y Spacing",
+        description: "Vertical gap between stacked workspaces in 3D/overview",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 2000.0, 10.0, "px"),
+            get: |c| c.wm.workspace_y_spacing,
+            set: |c, v| c.wm.workspace_y_spacing = v,
+        },
+    },
+    Setting {
+        key: "wm.workspace_z_spacing",
+        label: "Workspace Z Depth Step",
+        description: "Depth offset stepping back each workspace row in 3D",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 2000.0, 10.0, "u"),
+            get: |c| c.wm.workspace_z_spacing,
+            set: |c, v| c.wm.workspace_z_spacing = v,
+        },
+    },
+    Setting {
+        key: "wm.fullscreen_z_lift",
+        label: "Fullscreen Z Lift",
+        description: "Forward Z lift applied to presented fullscreen slabs",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 500.0, 1.0, "u"),
+            get: |c| c.wm.fullscreen_z_lift,
+            set: |c, v| c.wm.fullscreen_z_lift = v,
+        },
+    },
+    Setting {
+        key: "wm.floating_z_lift",
+        label: "Floating Base Z Lift",
+        description: "Base forward Z lift for floating windows over the strip",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 500.0, 1.0, "u"),
+            get: |c| c.wm.floating_z_lift,
+            set: |c, v| c.wm.floating_z_lift = v,
+        },
+    },
+    Setting {
+        key: "wm.floating_z_step",
+        label: "Floating Stack Z Step",
+        description: "Z separation between each stacked floating window",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 100.0, 0.5, "u"),
+            get: |c| c.wm.floating_z_step,
+            set: |c, v| c.wm.floating_z_step = v,
+        },
+    },
+    Setting {
+        key: "theme.font_px",
+        label: "UI Font Size",
+        description: "Base font size for HUD bars, titlebars, and panels",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(8.0, 36.0, 1.0, "px"),
+            get: |c| c.theme.font_px,
+            set: |c, v| c.theme.font_px = v,
+        },
+    },
+    Setting {
+        key: "theme.titlebar_height",
+        label: "Titlebar Height",
+        description: "Height of each window's native Stage titlebar",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(16.0, 56.0, 2.0, "px"),
+            get: |c| c.theme.titlebar_height,
+            set: |c, v| c.theme.titlebar_height = v,
+        },
+    },
+    Setting {
+        key: "theme.spacing",
+        label: "UI Spacing",
+        description: "Standard interior spacing between native UI elements",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 32.0, 1.0, "px"),
+            get: |c| c.theme.spacing,
+            set: |c, v| c.theme.spacing = v,
+        },
+    },
+    Setting {
+        key: "theme.radius_sm",
+        label: "Small Corner Radius",
+        description: "Corner rounding radius for pills, badges, and buttons",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 24.0, 1.0, "px"),
+            get: |c| c.theme.radius_sm,
+            set: |c, v| c.theme.radius_sm = v,
+        },
+    },
+    Setting {
+        key: "theme.radius_md",
+        label: "Medium Corner Radius",
+        description: "Corner rounding radius for floating panels and cards",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 32.0, 1.0, "px"),
+            get: |c| c.theme.radius_md,
+            set: |c, v| c.theme.radius_md = v,
+        },
+    },
+    Setting {
+        key: "theme.border_width",
+        label: "Chrome Border Width",
+        description: "Stroke thickness for window and panel borders",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 8.0, 0.5, "px"),
+            get: |c| c.theme.border_width,
+            set: |c, v| c.theme.border_width = v,
+        },
+    },
+    Setting {
+        key: "compose.floor_grid",
+        label: "3D Floor Grid",
+        description: "Render the procedural reference floor grid in 3D mode",
+        tab: Geometry,
+        kind: Kind::Bool {
+            get: |c| c.compose.floor_grid,
+            set: |c, v| c.compose.floor_grid = v,
+        },
+    },
+    Setting {
+        key: "compose.perspective_yaw_deg",
+        label: "3D Landing Yaw",
+        description: "Horizontal angle (deg) on 3D jump; positive shifts eye right, looking left",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(-75.0, 75.0, 2.0, "deg"),
+            get: |c| c.compose.perspective_yaw_deg,
+            set: |c, v| c.compose.perspective_yaw_deg = v,
+        },
+    },
+    Setting {
+        key: "compose.perspective_pitch_deg",
+        label: "3D Landing Pitch",
+        description: "Vertical tilt (deg) on 3D jump; negative lifts eye above, looking down",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(-75.0, 75.0, 2.0, "deg"),
+            get: |c| c.compose.perspective_pitch_deg,
+            set: |c, v| c.compose.perspective_pitch_deg = v,
+        },
+    },
+    Setting {
+        key: "compose.perspective_rows",
+        label: "3D Landing Rows",
+        description: "Workspace rows framed by default when jumping to 3D Perspective",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(1.0, 8.0, 0.2, "rows"),
+            get: |c| c.compose.perspective_rows,
+            set: |c, v| c.compose.perspective_rows = v,
+        },
+    },
+    Setting {
+        key: "compose.overview_zoom",
+        label: "2D Overview Zoom",
+        description: "Zoom level for standard 2D Overview (Mod+O)",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.15, 1.0, 0.05, "x"),
+            get: |c| c.compose.overview_zoom,
+            set: |c, v| c.compose.overview_zoom = v,
+        },
+    },
+    Setting {
+        key: "compose.fit_all_min_zoom",
+        label: "Fit-All Min Zoom",
+        description: "Minimum readability zoom floor for Fit-All / Fit-Most Overview (Mod+G)",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.08, 0.8, 0.02, "x"),
+            get: |c| c.compose.fit_all_min_zoom,
+            set: |c, v| c.compose.fit_all_min_zoom = v,
+        },
+    },
+    // Behavior & Dock
+    Setting {
+        key: WM_MOD_KEY,
+        label: "Primary Modifier",
+        description: "Primary modifier key for Stage shortcuts and drag",
+        tab: Behavior,
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: StageModKey::Super.display_label(),
+                    search: "Super Cmd Meta",
+                },
+                Choice {
+                    label: StageModKey::CtrlAlt.display_label(),
+                    search: "Ctrl+Alt ctrl-alt",
+                },
+            ],
+            get: |c| usize::from(c.keybinds.wm_mod == Some(StageModKey::CtrlAlt)),
+            set: |c, i| {
+                c.keybinds.wm_mod = Some([StageModKey::Super, StageModKey::CtrlAlt][i]);
+            },
+            // Unset, so the modifier given at boot applies again.
+            reset: Some(|c, d| c.keybinds.wm_mod = d.keybinds.wm_mod),
+        },
+    },
+    Setting {
+        key: "dock.side",
+        label: "Dock Sidebar Edge",
+        description: "Screen edge where the Stage dock sidebar attaches",
+        tab: Behavior,
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Left",
+                    search: "Left",
+                },
+                Choice {
+                    label: "Right",
+                    search: "Right",
+                },
+            ],
+            get: |c| usize::from(c.dock.side == glyph_ui::DockSide::Right),
+            set: |c, i| c.dock.side = [glyph_ui::DockSide::Left, glyph_ui::DockSide::Right][i],
+            reset: None,
+        },
+    },
+    Setting {
+        key: "dock.width",
+        label: "Dock Sidebar Width",
+        description: "Expanded width of the Stage dock sidebar in logical pixels",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(DOCK_MIN_WIDTH, DOCK_MAX_WIDTH, 10.0, "px"),
+            get: |c| c.dock.width,
+            set: |c, v| c.dock.width = v,
+        },
+    },
+    Setting {
+        key: "dock.collapsed",
+        label: "Collapse Dock Sidebar",
+        description: "Collapse the dock sidebar to its compact edge pull-tab",
+        tab: Behavior,
+        kind: Kind::Bool {
+            get: |c| c.dock.collapsed,
+            set: |c, v| c.dock.collapsed = v,
+        },
+    },
+    Setting {
+        key: "dock.minimap_visible",
+        label: "Show Workspace Minimap",
+        description: "Show or hide the Stage workspace minimap overlay",
+        tab: Behavior,
+        kind: Kind::Bool {
+            get: |c| c.dock.minimap_visible,
+            set: |c, v| c.dock.minimap_visible = v,
+        },
+    },
+    Setting {
+        key: "wm.navigation_mode",
+        label: "Navigation Mode",
+        description: "Pan camera across fixed columns, or slide each row",
+        tab: Behavior,
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Camera Pan",
+                    search: "Camera Pan camera_pan",
+                },
+                Choice {
+                    label: "Row Slide",
+                    search: "Row Slide row_slide",
+                },
+            ],
+            get: |c| usize::from(c.wm.navigation_mode == NavigationMode::RowSlide),
+            set: |c, i| {
+                c.wm.navigation_mode = [NavigationMode::CameraPan, NavigationMode::RowSlide][i];
+            },
+            reset: None,
+        },
+    },
+    Setting {
+        key: "wm.centering",
+        label: "Strip Centering Mode",
+        description: "When the horizontal strip scrolls to center focus",
+        tab: Behavior,
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Never",
+                    search: "Never",
+                },
+                Choice {
+                    label: "On Overflow",
+                    search: "On Overflow on_overflow",
+                },
+                Choice {
+                    label: "Always",
+                    search: "Always",
+                },
+            ],
+            get: |c| {
+                CENTERINGS
+                    .iter()
+                    .position(|&m| m == c.wm.centering)
+                    .unwrap_or(1)
+            },
+            set: |c, i| c.wm.centering = CENTERINGS[i],
+            reset: None,
+        },
+    },
+    Setting {
+        key: "anim.enabled",
+        label: "Smooth Animations",
+        description: "Enable smooth easing for moves, fades, and camera motion",
+        tab: Behavior,
+        kind: Kind::Bool {
+            get: |c| c.anim.enabled,
+            set: |c, v| c.anim.enabled = v,
+        },
+    },
+    Setting {
+        key: "wm.view_ease_rate",
+        label: "Strip Scroll Ease Rate",
+        description: "Exponential rate (1/s) for workspace strip scrolling",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(1.0, 100.0, 1.0, "/s"),
+            get: |c| c.wm.view_ease_rate,
+            set: |c, v| c.wm.view_ease_rate = v,
+        },
+    },
+    Setting {
+        key: "wm.view_snap",
+        label: "Strip Scroll Snap Threshold",
+        description: "Distance (px) at which strip scroll snaps to target",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(0.05, 20.0, 0.25, "px"),
+            get: |c| c.wm.view_snap,
+            set: |c, v| c.wm.view_snap = v,
+        },
+    },
+    Setting {
+        key: "anim.pose_ease_rate",
+        label: "Window Move Ease Rate",
+        description: "Exponential rate (1/s) for window pose/size transitions",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(1.0, 100.0, 1.0, "/s"),
+            get: |c| c.anim.pose_ease_rate,
+            set: |c, v| c.anim.pose_ease_rate = v,
+        },
+    },
+    Setting {
+        key: "anim.opacity_ease_rate",
+        label: "Window Fade Ease Rate",
+        description: "Exponential rate (1/s) for window opacity fades",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(1.0, 100.0, 1.0, "/s"),
+            get: |c| c.anim.opacity_ease_rate,
+            set: |c, v| c.anim.opacity_ease_rate = v,
+        },
+    },
+    Setting {
+        key: "anim.camera_lerp_rate",
+        label: "Camera Smooth Rate",
+        description: "Exponential rate (1/s) for 3D camera smoothing",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(1.0, 100.0, 1.0, "/s"),
+            get: |c| c.anim.camera_lerp_rate,
+            set: |c, v| c.anim.camera_lerp_rate = v,
+        },
+    },
+    Setting {
+        key: "anim.geom_snap_px",
+        label: "Window Snap Threshold",
+        description: "Snap distance (px) ending window pose animations",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(0.05, 20.0, 0.25, "px"),
+            get: |c| c.anim.geom_snap_px,
+            set: |c, v| c.anim.geom_snap_px = v,
+        },
+    },
+    Setting {
+        key: "anim.spawn_z_offset",
+        label: "Window Spawn Z Offset",
+        description: "Starting Z offset for newly opened window fly-in",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(-200.0, 200.0, 2.0, "u"),
+            get: |c| c.anim.spawn_z_offset,
+            set: |c, v| c.anim.spawn_z_offset = v,
+        },
+    },
+    Setting {
+        key: "anim.spawn_y_offset",
+        label: "Window Spawn Y Offset",
+        description: "Starting Y offset for newly opened window fly-in",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(-200.0, 200.0, 2.0, "px"),
+            get: |c| c.anim.spawn_y_offset,
+            set: |c, v| c.anim.spawn_y_offset = v,
+        },
+    },
+    Setting {
+        key: "anim.tab_reveal_opacity",
+        label: "Tab Reveal Start Opacity",
+        description: "Initial opacity (0..1) when switching to a hidden tab",
+        tab: Behavior,
+        kind: Kind::Float {
+            range: range(0.0, 1.0, 0.05, ""),
+            get: |c| c.anim.tab_reveal_opacity,
+            set: |c, v| c.anim.tab_reveal_opacity = v,
+        },
+    },
+];
+
+/// A setting value as the window and validation compare it.
+#[derive(Clone, Copy, PartialEq)]
+enum Value {
+    Bool(bool),
+    Float(f32),
+    Color(Color),
+    Enum(usize),
+}
+
+/// `cfg` with the primary modifier Stage is actually using, which may come from `--stage-mod`.
+/// The window reads settings through this view.
+#[must_use]
+pub fn view(cfg: &Cfg, active_wm_mod: StageModKey) -> Cfg {
+    let mut view = cfg.clone();
+    view.keybinds.wm_mod = Some(active_wm_mod);
+    view
+}
+
+/// What a setting resets to: `defaults`, with the theme of `cfg`'s preset (so choosing a preset
+/// does not mark each of its colors as changed).
+fn baseline(cfg: &Cfg, defaults: &Cfg) -> Cfg {
+    let mut base = defaults.clone();
+    if let Some(Ok((_, tokens))) = cfg.theme_preset.as_deref().map(resolve_theme_preset) {
+        base.theme = tokens;
+    }
+    base
+}
+
+fn copy_theme_colors(dst: &mut ThemeTokens, src: &ThemeTokens) {
+    dst.bg_bar = src.bg_bar;
+    dst.bg_panel = src.bg_panel;
+    dst.bg_raised = src.bg_raised;
+    dst.bg_selected = src.bg_selected;
+    dst.bg_scrim = src.bg_scrim;
+    dst.border_subtle = src.border_subtle;
+    dst.border_focused = src.border_focused;
+    dst.border_urgent = src.border_urgent;
+    dst.text_primary = src.text_primary;
+    dst.text_muted = src.text_muted;
+    dst.accent = src.accent;
+}
+
+/// Check every setting of `cfg` against its range (floats) or `0..=1` channels (colors).
+pub fn validate(cfg: &Cfg) -> Result<(), String> {
+    SETTINGS.iter().try_for_each(|s| s.check(cfg))
+}
+
+impl Setting {
+    /// The setting stored at stage.json path `key`.
+    #[must_use]
+    pub fn find(key: &str) -> Option<&'static Self> {
+        SETTINGS.iter().find(|s| s.key == key)
+    }
+
+    /// The settings shown on `tab`, in order.
+    pub fn for_tab(tab: SettingsTab) -> impl Iterator<Item = &'static Self> + Clone {
+        SETTINGS.iter().filter(move |s| s.tab == tab)
+    }
+
+    fn value(&self, cfg: &Cfg) -> Value {
+        match self.kind {
+            Kind::Bool { get, .. } => Value::Bool(get(cfg)),
+            Kind::Float { get, .. } => Value::Float(get(cfg)),
+            Kind::Color { get, .. } => Value::Color(get(cfg)),
+            Kind::Enum { get, .. } => Value::Enum(get(cfg)),
+        }
+    }
+
+    fn set_value(&self, cfg: &mut Cfg, value: Value) {
+        match (self.kind, value) {
+            (Kind::Bool { set, .. }, Value::Bool(v)) => set(cfg, v),
+            (Kind::Float { set, .. }, Value::Float(v)) => set(cfg, v),
+            (Kind::Color { set, .. }, Value::Color(v)) => set(cfg, v),
+            (Kind::Enum { set, .. }, Value::Enum(v)) => set(cfg, v),
+            _ => unreachable!("{} given a value of another kind", self.key),
+        }
+    }
+
+    /// `Err` naming the key when `cfg`'s value is outside what this setting accepts.
+    pub fn check(&self, cfg: &Cfg) -> Result<(), String> {
+        match self.kind {
+            Kind::Float { range, get, .. } => {
+                let v = get(cfg);
+                if v.is_finite() && (range.min..=range.max).contains(&v) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{} must be in [{}, {}] (got {v})",
+                        self.key, range.min, range.max
+                    ))
+                }
+            }
+            Kind::Color { get, .. } => {
+                let c = get(cfg);
+                if c.0
+                    .iter()
+                    .all(|ch| ch.is_finite() && (0.0..=1.0).contains(ch))
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{} channels must be in [0, 1] (got {:?})",
+                        self.key, c.0
+                    ))
+                }
+            }
+            Kind::Bool { .. } | Kind::Enum { .. } => Ok(()),
+        }
+    }
+
+    /// Whether `view`'s value differs from what [`Self::reset`] would give.
+    #[must_use]
+    pub fn is_modified(&self, view: &Cfg, defaults: &Cfg) -> bool {
+        match (self.value(view), self.value(&baseline(view, defaults))) {
+            (Value::Float(a), Value::Float(b)) => (a - b).abs() > 1e-3,
+            (Value::Color(a), Value::Color(b)) => {
+                a.0.iter().zip(b.0).any(|(x, y)| (x - y).abs() > 1e-3)
+            }
+            (a, b) => a != b,
+        }
+    }
+
+    /// Put this setting of `cfg` back to its default.
+    pub fn reset(&self, cfg: &mut Cfg, defaults: &Cfg) {
+        if let Kind::Enum {
+            reset: Some(reset), ..
+        } = self.kind
+        {
+            reset(cfg, defaults);
+        } else {
+            let value = self.value(&baseline(cfg, defaults));
+            self.set_value(cfg, value);
+        }
+    }
+
+    /// Flip a bool setting; `false` for any other kind.
+    pub fn toggle(&self, cfg: &mut Cfg) -> bool {
+        let Kind::Bool { get, set } = self.kind else {
+            return false;
+        };
+        set(cfg, !get(cfg));
+        true
+    }
+
+    /// Move an enum setting of `cfg` to the choice after (or before) the one `view` shows;
+    /// `false` for any other kind.
+    pub fn cycle(&self, view: &Cfg, cfg: &mut Cfg, forward: bool) -> bool {
+        let Kind::Enum {
+            choices, get, set, ..
+        } = self.kind
+        else {
+            return false;
+        };
+        let n = choices.len();
+        let i = get(view);
+        set(
+            cfg,
+            if forward {
+                (i + 1) % n
+            } else {
+                (i + n - 1) % n
+            },
+        );
+        true
+    }
+
+    /// Step a float setting by `direction` steps, kept inside its range; `Ok(false)` when it did
+    /// not move.
+    pub fn step(&self, cfg: &mut Cfg, direction: f32) -> Result<bool, String> {
+        let Kind::Float { range, get, set } = self.kind else {
+            return Ok(false);
+        };
+        let cur = get(cfg);
+        let next =
+            ((cur + range.step * direction).clamp(range.min, range.max) * 100.0).round() / 100.0;
+        let next = next.clamp(range.min, range.max);
+        if (next - cur).abs() < 1e-4 {
+            return Ok(false);
+        }
+        set(cfg, next);
+        cfg.validate()?;
+        Ok(true)
+    }
+
+    /// The text an inline editor starts with; `None` for kinds edited by clicking.
+    #[must_use]
+    pub fn initial_edit_text(&self, cfg: &Cfg) -> Option<String> {
+        match self.kind {
+            Kind::Color { get, .. } => Some(get(cfg).to_hex()),
+            Kind::Float { get, .. } => Some(format_compact_f32(get(cfg))),
+            Kind::Bool { .. } | Kind::Enum { .. } => None,
+        }
+    }
+
+    /// Whether an inline editor for this setting accepts `ch`.
+    #[must_use]
+    pub fn accepts_edit_char(&self, ch: char) -> bool {
+        match self.kind {
+            Kind::Color { .. } => ch == '#' || ch.is_ascii_hexdigit(),
+            Kind::Float { .. } => ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'),
+            Kind::Bool { .. } | Kind::Enum { .. } => false,
+        }
+    }
+
+    /// Parse an inline editor's text into `cfg`.
+    pub fn apply_text(&self, cfg: &mut Cfg, raw: &str) -> Result<(), String> {
+        match self.kind {
+            Kind::Color { set, .. } => set(cfg, parse_hex_flexible(raw)?),
+            Kind::Float { range, set, .. } => {
+                let number = raw
+                    .trim()
+                    .trim_end_matches("rows")
+                    .trim_end_matches("deg")
+                    .trim_end_matches('°')
+                    .trim_end_matches("px")
+                    .trim_end_matches("/s")
+                    .trim_end_matches('x')
+                    .trim();
+                let v: f32 = number
+                    .parse()
+                    .map_err(|_| format!("invalid number '{raw}' for {}", self.label))?;
+                if !v.is_finite() || v < range.min || v > range.max {
+                    return Err(format!(
+                        "{} must be between {} and {}",
+                        self.label,
+                        format_compact_f32(range.min),
+                        format_compact_f32(range.max)
+                    ));
+                }
+                set(cfg, v);
+            }
+            Kind::Bool { .. } | Kind::Enum { .. } => return Ok(()),
+        }
+        cfg.validate()
+    }
+
+    /// The row value the window shows, with the inline editor's `(text, has_error)` if this
+    /// setting is being edited.
+    #[must_use]
+    pub fn view_value(&self, view: &Cfg, edit: Option<(&str, bool)>) -> SettingsPropertyValue {
+        match self.kind {
+            Kind::Bool { get, .. } => SettingsPropertyValue::Bool { value: get(view) },
+            Kind::Enum { choices, get, .. } => SettingsPropertyValue::Enum {
+                value: choices[get(view)].label.to_owned(),
+            },
+            Kind::Float { range, get, .. } => {
+                let (display, editing, has_error) = match edit {
+                    Some((text, err)) => (text.to_owned(), true, err),
+                    None => (format_compact_f32(get(view)), false, false),
+                };
+                SettingsPropertyValue::Float {
+                    display,
+                    unit: range.unit.to_owned(),
+                    editing,
+                    has_error,
+                }
+            }
+            Kind::Color { get, .. } => {
+                let color = get(view);
+                let (rgba, hex, editing, has_error) = match edit {
+                    Some((text, err)) => (
+                        parse_hex_flexible(text).map_or(color.0, |c| c.0),
+                        text.to_owned(),
+                        true,
+                        err,
+                    ),
+                    None => (color.0, color.to_hex(), false, false),
+                };
+                SettingsPropertyValue::Color {
+                    rgba,
+                    hex,
+                    editing,
+                    has_error,
+                }
+            }
+        }
+    }
+
+    /// The current value as search matches it.
+    #[must_use]
+    pub fn search_value_text(&self, view: &Cfg) -> String {
+        match self.kind {
+            Kind::Bool { get, .. } => if get(view) { "on true" } else { "off false" }.to_owned(),
+            Kind::Enum { choices, get, .. } => choices[get(view)].search.to_owned(),
+            Kind::Float { range, get, .. } => {
+                format!("{}{}", format_compact_f32(get(view)), range.unit)
+            }
+            Kind::Color { get, .. } => get(view).to_hex(),
+        }
+    }
+}
+
+fn format_compact_f32(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".to_owned();
+    }
+    let rounded = (v * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 1e-3 {
+        format!("{}", rounded.round() as i64)
+    } else if ((rounded * 10.0) - (rounded * 10.0).round()).abs() < 1e-3 {
+        format!("{rounded:.1}")
+    } else {
+        format!("{rounded:.2}")
+    }
+}
+
+fn parse_hex_flexible(raw: &str) -> Result<Color, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("color hex cannot be empty (expected #RRGGBB or #RRGGBBAA)".to_owned());
+    }
+    let normalized = if trimmed.starts_with('#') {
+        trimmed.to_owned()
+    } else {
+        format!("#{trimmed}")
+    };
+    Color::parse_hex(&normalized)
+        .map_err(|_| format!("invalid color '{trimmed}' (expected #RRGGBB or #RRGGBBAA)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every stage.json leaf outside `keybinds` has exactly one entry, and every entry names a
+    /// real leaf: a new config field without an entry fails here.
+    #[test]
+    fn table_covers_every_config_field_once() {
+        let tree = serde_json::to_value(Cfg::default()).unwrap();
+        let mut leaves = vec!["theme_preset".to_owned()];
+        for (section, body) in tree.as_object().unwrap() {
+            if let Some(fields) = body.as_object().filter(|_| section != "keybinds") {
+                leaves.extend(fields.keys().map(|k| format!("{section}.{k}")));
+            }
+        }
+        leaves.push(WM_MOD_KEY.to_owned());
+        leaves.sort();
+        let mut keys: Vec<String> = SETTINGS.iter().map(|s| s.key.to_owned()).collect();
+        keys.sort();
+        assert_eq!(keys, leaves);
+    }
+
+    /// Validation and the Settings editor accept exactly the same floats.
+    #[test]
+    fn validation_and_editor_share_each_float_range() {
+        for s in SETTINGS {
+            let Kind::Float { range, .. } = s.kind else {
+                continue;
+            };
+            let over = range.max + range.step;
+            for (v, ok) in [(range.min, true), (range.max, true), (over, false)] {
+                let mut cfg = Cfg::default();
+                let typed = s.apply_text(&mut cfg, &v.to_string());
+                assert_eq!(typed.is_ok(), ok, "{} typed {v}: {typed:?}", s.key);
+                let mut direct = Cfg::default();
+                s.set_value(&mut direct, Value::Float(v));
+                let checked = direct.validate();
+                assert_eq!(checked.is_ok(), ok, "{} = {v}: {checked:?}", s.key);
+                if let Err(e) = checked {
+                    assert!(e.contains(s.key), "{e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_tab_lists_its_settings_and_enums_cycle_round() {
+        assert_eq!(Setting::for_tab(SettingsTab::Keybindings).count(), 0);
+        for s in SETTINGS {
+            if let Kind::Enum { choices, .. } = s.kind {
+                let mut cfg = Cfg::default();
+                let start = s.value(&cfg);
+                for _ in 0..choices.len() {
+                    let view = cfg.clone();
+                    assert!(s.cycle(&view, &mut cfg, true));
+                }
+                assert!(start == s.value(&cfg), "{} cycles back", s.key);
+            }
+        }
+    }
+}

@@ -55,15 +55,12 @@ impl Default for DockConfig {
 }
 
 impl DockConfig {
-    /// Validate that `width` is finite and within [`DOCK_MIN_WIDTH`]..=[`DOCK_MAX_WIDTH`].
+    /// Check this dock config against its entries in [`crate::settings::table::SETTINGS`].
     pub fn validate(&self) -> Result<(), String> {
-        if !self.width.is_finite() || self.width < DOCK_MIN_WIDTH || self.width > DOCK_MAX_WIDTH {
-            return Err(format!(
-                "dock.width must be finite and in [{DOCK_MIN_WIDTH}, {DOCK_MAX_WIDTH}] (got {})",
-                self.width
-            ));
-        }
-        Ok(())
+        crate::settings::table::validate(&crate::live_config::StageLiveConfig {
+            dock: self.clone(),
+            ..Default::default()
+        })
     }
 }
 

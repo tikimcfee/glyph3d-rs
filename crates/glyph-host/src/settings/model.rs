@@ -72,17 +72,21 @@ impl SettingsWindow {
 
     fn build_property_row(
         &self,
-        prop: PropId,
-        cfg: &StageLiveConfig,
+        prop: &'static Setting,
+        view: &StageLiveConfig,
         defaults: &StageLiveConfig,
-        active_wm_mod: StageModKey,
     ) -> SettingsPropertyRow {
+        let edit = self
+            .editing
+            .as_ref()
+            .filter(|e| std::ptr::eq(e.prop, prop))
+            .map(|e| (e.buffer.as_str(), e.has_error));
         SettingsPropertyRow {
-            key: prop.key().to_owned(),
-            label: prop.label().to_owned(),
-            description: prop.description().to_owned(),
-            value: prop.view_value(cfg, self.editing.as_ref(), active_wm_mod),
-            modified: prop.is_modified(cfg, defaults, active_wm_mod),
+            key: prop.key.to_owned(),
+            label: prop.label.to_owned(),
+            description: prop.description.to_owned(),
+            value: prop.view_value(view, edit),
+            modified: prop.is_modified(view, defaults),
         }
     }
 
@@ -121,21 +125,15 @@ impl SettingsWindow {
         score_search_fields(query, &fields)
     }
 
-    fn score_property(
-        prop: PropId,
-        tab: SettingsTab,
-        query: &str,
-        cfg: &StageLiveConfig,
-        active_wm_mod: StageModKey,
-    ) -> Option<i32> {
-        let value_text = prop.search_value_text(cfg, active_wm_mod);
+    fn score_property(prop: &'static Setting, query: &str, view: &StageLiveConfig) -> Option<i32> {
+        let value_text = prop.search_value_text(view);
         let mut fields = vec![
-            (prop.label(), 600, MatchMode::Fuzzy),
-            (prop.key(), 540, MatchMode::Fuzzy),
+            (prop.label, 600, MatchMode::Fuzzy),
+            (prop.key, 540, MatchMode::Fuzzy),
             (value_text.as_str(), 260, MatchMode::Fuzzy),
-            (prop.description(), 160, MatchMode::Substring),
+            (prop.description, 160, MatchMode::Substring),
         ];
-        for &tag in tab.category_tags() {
+        for &tag in prop.tab.category_tags() {
             fields.push((tag, 220, MatchMode::CategoryPrefix));
         }
         score_search_fields(query, &fields)
@@ -161,15 +159,12 @@ impl SettingsWindow {
         &self,
         tab: SettingsTab,
         query: &str,
-        cfg: &StageLiveConfig,
-        active_wm_mod: StageModKey,
-    ) -> Vec<(i32, usize, PropId)> {
-        let mut hits: Vec<(i32, usize, PropId)> = PropId::for_tab(tab)
-            .iter()
-            .copied()
+        view: &StageLiveConfig,
+    ) -> Vec<(i32, usize, &'static Setting)> {
+        let mut hits: Vec<(i32, usize, &'static Setting)> = Setting::for_tab(tab)
             .enumerate()
             .filter_map(|(idx, prop)| {
-                Self::score_property(prop, tab, query, cfg, active_wm_mod).map(|s| (s, idx, prop))
+                Self::score_property(prop, query, view).map(|s| (s, idx, prop))
             })
             .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -185,7 +180,7 @@ impl SettingsWindow {
         if query.is_empty() {
             return (self.tab.item_count(), self.tab == SettingsTab::Keybindings);
         }
-        let active_wm_mod = keybinds.wm_mod();
+        let view = table::view(cfg, keybinds.wm_mod());
         if self.search_scope_all {
             let kb_count = KeybindAction::ALL
                 .into_iter()
@@ -198,9 +193,8 @@ impl SettingsWindow {
             ]
             .into_iter()
             .map(|tab| {
-                PropId::for_tab(tab)
-                    .iter()
-                    .filter(|&&p| Self::score_property(p, tab, query, cfg, active_wm_mod).is_some())
+                Setting::for_tab(tab)
+                    .filter(|&p| Self::score_property(p, query, &view).is_some())
                     .count()
             })
             .sum();
@@ -215,11 +209,8 @@ impl SettingsWindow {
                     (count, true)
                 }
                 tab => {
-                    let count = PropId::for_tab(tab)
-                        .iter()
-                        .filter(|&&p| {
-                            Self::score_property(p, tab, query, cfg, active_wm_mod).is_some()
-                        })
+                    let count = Setting::for_tab(tab)
+                        .filter(|&p| Self::score_property(p, query, &view).is_some())
                         .count();
                     (count, false)
                 }
@@ -251,18 +242,16 @@ impl SettingsWindow {
     ) -> SettingsModel {
         let defaults = StageLiveConfig::default();
         let active_wm_mod = keybinds.wm_mod();
+        let view = table::view(cfg, active_wm_mod);
         let query = self.search_query.trim();
         let searching = !query.is_empty();
         let total_searchable = SettingsTab::total_searchable_count();
 
         let (tabs, pane, active_title, active_subtitle, match_count) = if searching {
             let kb_hits = self.matched_keybinds_ranked(query, keybinds);
-            let color_hits =
-                self.matched_props_ranked(SettingsTab::Colors, query, cfg, active_wm_mod);
-            let geom_hits =
-                self.matched_props_ranked(SettingsTab::Geometry, query, cfg, active_wm_mod);
-            let behav_hits =
-                self.matched_props_ranked(SettingsTab::Behavior, query, cfg, active_wm_mod);
+            let color_hits = self.matched_props_ranked(SettingsTab::Colors, query, &view);
+            let geom_hits = self.matched_props_ranked(SettingsTab::Geometry, query, &view);
+            let behav_hits = self.matched_props_ranked(SettingsTab::Behavior, query, &view);
 
             let tab_counts = [
                 (SettingsTab::Keybindings, kb_hits.len()),
@@ -283,7 +272,7 @@ impl SettingsWindow {
             if self.search_scope_all {
                 enum RankedEntry {
                     Keybind(KeybindAction),
-                    Prop(SettingsTab, PropId),
+                    Prop(SettingsTab, &'static Setting),
                 }
                 let mut combined: Vec<(i32, usize, RankedEntry)> = Vec::with_capacity(
                     kb_hits.len() + color_hits.len() + geom_hits.len() + behav_hits.len(),
@@ -312,7 +301,7 @@ impl SettingsWindow {
                         }
                         RankedEntry::Prop(tab, prop) => SettingsSearchItem::Property {
                             category: tab.short_badge().to_owned(),
-                            row: self.build_property_row(prop, cfg, &defaults, active_wm_mod),
+                            row: self.build_property_row(prop, &view, &defaults),
                         },
                     })
                     .collect();
@@ -358,9 +347,7 @@ impl SettingsWindow {
                         };
                         let rows: Vec<SettingsPropertyRow> = hits
                             .into_iter()
-                            .map(|(_, _, prop)| {
-                                self.build_property_row(prop, cfg, &defaults, active_wm_mod)
-                            })
+                            .map(|(_, _, prop)| self.build_property_row(prop, &view, &defaults))
                             .collect();
                         let count = rows.len();
                         (
@@ -398,10 +385,8 @@ impl SettingsWindow {
                     }
                 }
                 tab => {
-                    let rows: Vec<SettingsPropertyRow> = PropId::for_tab(tab)
-                        .iter()
-                        .copied()
-                        .map(|prop| self.build_property_row(prop, cfg, &defaults, active_wm_mod))
+                    let rows: Vec<SettingsPropertyRow> = Setting::for_tab(tab)
+                        .map(|prop| self.build_property_row(prop, &view, &defaults))
                         .collect();
                     SettingsPaneContent::Properties { rows }
                 }

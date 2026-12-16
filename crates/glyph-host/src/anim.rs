@@ -27,10 +27,6 @@ pub const SPAWN_Z_OFFSET: f32 = -18.0;
 pub const SPAWN_Y_OFFSET: f32 = -12.0;
 /// Starting opacity when a hidden tab becomes the active visible tab.
 pub const TAB_REVEAL_OPACITY: f32 = 0.55;
-/// Upper bound on animation exponential rates (1/s) accepted by [`AnimConfig::validate`].
-pub const MAX_ANIM_RATE: f32 = 1e4;
-/// Upper bound on animation snap thresholds and spawn offsets (logical px / world units).
-pub const MAX_ANIM_OFFSET_PX: f32 = 1e5;
 
 /// Live-patchable motion and easing configuration for [`WindowAnimator`] and camera smoothing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,50 +54,6 @@ impl Default for AnimConfig {
             camera_lerp_rate: CAMERA_LERP_RATE,
             enabled: true,
         }
-    }
-}
-
-impl AnimConfig {
-    /// Reject non-finite, non-positive, or out-of-range easing/snap/camera/offset parameters and
-    /// out-of-range `tab_reveal_opacity`.
-    pub fn validate(&self) -> Result<(), String> {
-        for (name, v) in [
-            ("pose_ease_rate", self.pose_ease_rate),
-            ("opacity_ease_rate", self.opacity_ease_rate),
-            ("camera_lerp_rate", self.camera_lerp_rate),
-        ] {
-            if !v.is_finite() || v <= 0.0 || v > MAX_ANIM_RATE {
-                return Err(format!(
-                    "anim.{name} must be finite and in (0, {MAX_ANIM_RATE}] (got {v})"
-                ));
-            }
-        }
-        if !self.geom_snap_px.is_finite()
-            || self.geom_snap_px <= 0.0
-            || self.geom_snap_px > MAX_ANIM_OFFSET_PX
-        {
-            return Err(format!(
-                "anim.geom_snap_px must be finite and in (0, {MAX_ANIM_OFFSET_PX}] (got {})",
-                self.geom_snap_px
-            ));
-        }
-        for (name, v) in [
-            ("spawn_z_offset", self.spawn_z_offset),
-            ("spawn_y_offset", self.spawn_y_offset),
-        ] {
-            if !v.is_finite() || v.abs() > MAX_ANIM_OFFSET_PX {
-                return Err(format!(
-                    "anim.{name} must be finite with |v| <= {MAX_ANIM_OFFSET_PX} (got {v})"
-                ));
-            }
-        }
-        if !self.tab_reveal_opacity.is_finite() || !(0.0..=1.0).contains(&self.tab_reveal_opacity) {
-            return Err(format!(
-                "anim.tab_reveal_opacity must be finite and in [0.0, 1.0] (got {})",
-                self.tab_reveal_opacity
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -154,27 +106,15 @@ impl WindowAnimator {
         Self::default()
     }
 
-    /// Create an empty animator with an explicit validated [`AnimConfig`].
-    pub fn with_config(config: AnimConfig) -> Result<Self, String> {
-        config.validate()?;
-        Ok(Self {
-            entries: HashMap::new(),
-            frame: 0,
-            config,
-        })
-    }
-
     /// Current animation configuration.
     #[must_use]
     pub fn config(&self) -> &AnimConfig {
         &self.config
     }
 
-    /// Validate and replace the live animation configuration.
-    pub fn set_config(&mut self, cfg: AnimConfig) -> Result<(), String> {
-        cfg.validate()?;
+    /// Replace the live animation configuration (validated by its owner).
+    pub fn set_config(&mut self, cfg: AnimConfig) {
         self.config = cfg;
-        Ok(())
     }
 
     /// Number of windows currently tracked by the animator.
@@ -676,83 +616,6 @@ mod tests {
     }
 
     #[test]
-    fn anim_config_validation_and_patch_merge() {
-        let base = AnimConfig::default();
-        assert!(base.validate().is_ok());
-
-        for bad in [
-            AnimConfig {
-                pose_ease_rate: 0.0,
-                ..base.clone()
-            },
-            AnimConfig {
-                pose_ease_rate: -1.0,
-                ..base.clone()
-            },
-            AnimConfig {
-                pose_ease_rate: f32::NAN,
-                ..base.clone()
-            },
-            AnimConfig {
-                opacity_ease_rate: 0.0,
-                ..base.clone()
-            },
-            AnimConfig {
-                geom_snap_px: 0.0,
-                ..base.clone()
-            },
-            AnimConfig {
-                camera_lerp_rate: f32::INFINITY,
-                ..base.clone()
-            },
-            AnimConfig {
-                spawn_z_offset: f32::NEG_INFINITY,
-                ..base.clone()
-            },
-            AnimConfig {
-                spawn_y_offset: f32::NAN,
-                ..base.clone()
-            },
-            AnimConfig {
-                tab_reveal_opacity: -0.01,
-                ..base.clone()
-            },
-            AnimConfig {
-                tab_reveal_opacity: 1.01,
-                ..base.clone()
-            },
-            AnimConfig {
-                pose_ease_rate: MAX_ANIM_RATE + 1.0,
-                ..base.clone()
-            },
-            AnimConfig {
-                camera_lerp_rate: 1.0e6,
-                ..base.clone()
-            },
-            AnimConfig {
-                geom_snap_px: MAX_ANIM_OFFSET_PX + 1.0,
-                ..base.clone()
-            },
-            AnimConfig {
-                spawn_z_offset: -MAX_ANIM_OFFSET_PX - 1.0,
-                ..base.clone()
-            },
-        ] {
-            assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
-        }
-
-        // An invalid config fails cleanly without mutating the animator.
-        let mut animator = WindowAnimator::new();
-        assert!(animator
-            .set_config(AnimConfig {
-                geom_snap_px: -2.0,
-                ..base.clone()
-            })
-            .is_err());
-        assert_eq!(animator.config(), &base);
-    }
-
-    #[test]
     fn disabled_animator_snaps_immediately_on_tick_and_returns_false() {
         let (mut wm, w1, w2) = test_wm();
         let mut anim = WindowAnimator::new();
@@ -761,8 +624,7 @@ mod tests {
         anim.set_config(AnimConfig {
             enabled: false,
             ..AnimConfig::default()
-        })
-        .expect("disable animations");
+        });
 
         // Open a new window and move columns: tick() must snap immediately and return false.
         let w3 = wm
@@ -785,7 +647,7 @@ mod tests {
         assert_eq!(anim.len(), 2);
 
         // Re-enable, start a move mid-flight, then disable mid-flight: next tick snaps & stops.
-        anim.set_config(AnimConfig::default()).expect("re-enable");
+        anim.set_config(AnimConfig::default());
         let prev_w1_x = wm.windows[&w1].pose.translation.x;
         wm.dispatch(WmAction::FocusWindow(w1));
         wm.dispatch(WmAction::MoveDir(Direction::Right));
@@ -798,8 +660,7 @@ mod tests {
         anim.set_config(AnimConfig {
             enabled: false,
             ..AnimConfig::default()
-        })
-        .expect("disable mid-flight");
+        });
         assert!(!anim.tick(&wm, 1.0 / 60.0, None));
         for id in [w1, w2] {
             assert_eq!(

@@ -1,4 +1,5 @@
-use glyph_ui::validate_draw_list;
+use glyph_ui::{validate_draw_list, Color, DockSide, SettingsPropertyValue};
+use glyph_wm::NavigationMode;
 
 use crate::StageModKey;
 
@@ -1373,7 +1374,7 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
     win.handle_text("behavior");
     assert_eq!(
         win.model(&cfg, &reg, None).search.match_count,
-        PropId::for_tab(SettingsTab::Behavior).len()
+        Setting::for_tab(SettingsTab::Behavior).count()
     );
     win.open_tab(SettingsTab::Colors);
     win.handle_text("keybind");

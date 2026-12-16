@@ -4410,8 +4410,8 @@ impl StageApp {
                 > 1e-4
             || (next.compose.perspective_rows - self.live_config.compose.perspective_rows).abs()
                 > 1e-4;
-        self.wm.apply_config(next.wm.clone())?;
-        self.animator.set_config(next.anim.clone())?;
+        self.wm.apply_config(next.wm.clone());
+        self.animator.set_config(next.anim.clone());
         self.screens
             .set_camera_lerp_rate(next.anim.camera_lerp_rate)?;
         self.theme = next.theme.clone();

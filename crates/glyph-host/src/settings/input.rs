@@ -196,11 +196,7 @@ impl SettingsWindow {
             if ch.is_control() || ed.buffer.len() >= 32 {
                 continue;
             }
-            let allowed = match ed.prop.kind() {
-                PropKind::Color => ch == '#' || ch.is_ascii_hexdigit(),
-                PropKind::Float { .. } => ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'),
-                PropKind::Bool | PropKind::Enum => false,
-            };
+            let allowed = ed.prop.accepts_edit_char(ch);
             if allowed {
                 ed.buffer.push(ch);
                 ed.has_error = false;
@@ -224,7 +220,7 @@ impl SettingsWindow {
                 self.editing = None;
                 self.dirty = true;
                 self.set_status(
-                    format!("Updated {} (click Save to persist)", ed.prop.label()),
+                    format!("Updated {} (click Save to persist)", ed.prop.label),
                     SettingsStatusTone::Muted,
                 );
                 SettingsOutcome::ApplyConfig {
@@ -513,8 +509,12 @@ impl SettingsWindow {
 
         // Property row controls.
         if let Some(prop_key) = hit.strip_prefix("settings:prop:edit:") {
-            if let Some(prop) = PropId::from_key(prop_key) {
-                if self.editing.as_ref().is_some_and(|e| e.prop == prop) {
+            if let Some(prop) = Setting::find(prop_key) {
+                if self
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| std::ptr::eq(e.prop, prop))
+                {
                     return SettingsOutcome::Ignored;
                 }
                 if let Some(initial) = prop.initial_edit_text(cfg) {
@@ -527,7 +527,7 @@ impl SettingsWindow {
                     self.set_status(
                         format!(
                             "Editing {} — press Enter to apply, Esc to cancel",
-                            prop.label()
+                            prop.label
                         ),
                         SettingsStatusTone::Muted,
                     );
@@ -537,14 +537,14 @@ impl SettingsWindow {
             return SettingsOutcome::Ignored;
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:toggle:") {
-            if let Some(prop) = PropId::from_key(prop_key) {
+            if let Some(prop) = Setting::find(prop_key) {
                 self.recorder = None;
                 self.editing = None;
                 let mut next = cfg.clone();
-                if prop.toggle_bool(&mut next) {
+                if prop.toggle(&mut next) {
                     self.dirty = true;
                     self.set_status(
-                        format!("Updated {} (click Save to persist)", prop.label()),
+                        format!("Updated {} (click Save to persist)", prop.label),
                         SettingsStatusTone::Muted,
                     );
                     return SettingsOutcome::ApplyConfig {
@@ -569,21 +569,21 @@ impl SettingsWindow {
             return self.handle_step_click(prop_key, 1.0, cfg);
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:reset:") {
-            if let Some(prop) = PropId::from_key(prop_key) {
+            if let Some(prop) = Setting::find(prop_key) {
                 self.recorder = None;
                 self.editing = None;
                 let mut next = cfg.clone();
                 let defaults = StageLiveConfig::default();
-                prop.reset_to_default(&mut next, &defaults);
+                prop.reset(&mut next, &defaults);
                 self.dirty = true;
                 self.set_status(
-                    format!("Reset {} to default", prop.label()),
+                    format!("Reset {} to default", prop.label),
                     SettingsStatusTone::Muted,
                 );
                 return SettingsOutcome::ApplyConfig {
                     next: Box::new(next),
                     persist: false,
-                    clear_cli_wm_mod: prop == PropId::KeybindWmMod,
+                    clear_cli_wm_mod: prop.key == WM_MOD_KEY,
                 };
             }
             return SettingsOutcome::Ignored;
@@ -598,8 +598,8 @@ impl SettingsWindow {
             match self.tab {
                 SettingsTab::Keybindings => next.keybinds.reset_all(),
                 tab => {
-                    for &prop in PropId::for_tab(tab) {
-                        prop.reset_to_default(&mut next, &defaults);
+                    for prop in Setting::for_tab(tab) {
+                        prop.reset(&mut next, &defaults);
                     }
                 }
             }
@@ -661,22 +661,22 @@ impl SettingsWindow {
         cfg: &StageLiveConfig,
         active_wm_mod: StageModKey,
     ) -> SettingsOutcome {
-        let Some(prop) = PropId::from_key(prop_key) else {
+        let Some(prop) = Setting::find(prop_key) else {
             return SettingsOutcome::Ignored;
         };
         self.recorder = None;
         self.editing = None;
         let mut next = cfg.clone();
-        if prop.cycle_enum(&mut next, forward, active_wm_mod) {
+        if prop.cycle(&table::view(cfg, active_wm_mod), &mut next, forward) {
             self.dirty = true;
             self.set_status(
-                format!("Updated {} (click Save to persist)", prop.label()),
+                format!("Updated {} (click Save to persist)", prop.label),
                 SettingsStatusTone::Muted,
             );
             return SettingsOutcome::ApplyConfig {
                 next: Box::new(next),
                 persist: false,
-                clear_cli_wm_mod: prop == PropId::KeybindWmMod,
+                clear_cli_wm_mod: prop.key == WM_MOD_KEY,
             };
         }
         SettingsOutcome::Ignored
@@ -688,17 +688,17 @@ impl SettingsWindow {
         dir: f32,
         cfg: &StageLiveConfig,
     ) -> SettingsOutcome {
-        let Some(prop) = PropId::from_key(prop_key) else {
+        let Some(prop) = Setting::find(prop_key) else {
             return SettingsOutcome::Ignored;
         };
         self.recorder = None;
         self.editing = None;
         let mut next = cfg.clone();
-        match prop.step_float(&mut next, dir) {
+        match prop.step(&mut next, dir) {
             Ok(true) => {
                 self.dirty = true;
                 self.set_status(
-                    format!("Updated {} (click Save to persist)", prop.label()),
+                    format!("Updated {} (click Save to persist)", prop.label),
                     SettingsStatusTone::Muted,
                 );
                 SettingsOutcome::ApplyConfig {

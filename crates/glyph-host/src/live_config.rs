@@ -33,10 +33,6 @@ pub const DEFAULT_FIT_ALL_MIN_ZOOM: f32 = 0.18;
 
 /// Upper bound on live config or shader files read from disk (1 MiB, matching `PathWatcher`).
 pub const MAX_WATCHED_FILE_BYTES: u64 = 1024 * 1024;
-/// Upper bound on theme dimensional tokens (`titlebar_height`, radii, spacing, border).
-pub const MAX_THEME_DIM_PX: f32 = 1e4;
-/// Upper bound on theme font size (`font_px`).
-pub const MAX_THEME_FONT_PX: f32 = 1e3;
 
 fn deserialize_rgba<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f32; 4], D::Error> {
     Color::deserialize(deserializer).map(|c| c.0)
@@ -78,54 +74,6 @@ impl Default for ComposeConfig {
     }
 }
 
-impl ComposeConfig {
-    /// Reject non-finite color channels, out-of-range colors, or invalid camera framing bounds.
-    pub fn validate(&self) -> Result<(), String> {
-        for (idx, ch) in self.clear_color.iter().copied().enumerate() {
-            if !ch.is_finite() || !(0.0..=1.0).contains(&ch) {
-                return Err(format!(
-                    "compose.clear_color[{idx}] must be finite and in [0.0, 1.0] (got {ch})"
-                ));
-            }
-        }
-        if !self.perspective_yaw_deg.is_finite()
-            || !(-75.0..=75.0).contains(&self.perspective_yaw_deg)
-        {
-            return Err(format!(
-                "compose.perspective_yaw_deg must be finite and in [-75.0, 75.0] (got {})",
-                self.perspective_yaw_deg
-            ));
-        }
-        if !self.perspective_pitch_deg.is_finite()
-            || !(-75.0..=75.0).contains(&self.perspective_pitch_deg)
-        {
-            return Err(format!(
-                "compose.perspective_pitch_deg must be finite and in [-75.0, 75.0] (got {})",
-                self.perspective_pitch_deg
-            ));
-        }
-        if !self.perspective_rows.is_finite() || !(1.0..=8.0).contains(&self.perspective_rows) {
-            return Err(format!(
-                "compose.perspective_rows must be finite and in [1.0, 8.0] (got {})",
-                self.perspective_rows
-            ));
-        }
-        if !self.overview_zoom.is_finite() || !(0.15..=1.0).contains(&self.overview_zoom) {
-            return Err(format!(
-                "compose.overview_zoom must be finite and in [0.15, 1.0] (got {})",
-                self.overview_zoom
-            ));
-        }
-        if !self.fit_all_min_zoom.is_finite() || !(0.08..=0.8).contains(&self.fit_all_min_zoom) {
-            return Err(format!(
-                "compose.fit_all_min_zoom must be finite and in [0.08, 0.8] (got {})",
-                self.fit_all_min_zoom
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// Resolve a named theme preset (`"dark"`, `"high_contrast"`, `"warm"`).
 pub fn resolve_theme_preset(name: &str) -> Result<(&'static str, ThemeTokens), String> {
     match name.trim().to_ascii_lowercase().as_str() {
@@ -136,58 +84,6 @@ pub fn resolve_theme_preset(name: &str) -> Result<(&'static str, ThemeTokens), S
             "unknown theme_preset '{other}' (expected 'dark', 'high_contrast', or 'warm')"
         )),
     }
-}
-
-/// Validate all color channels and dimensional tokens in [`ThemeTokens`].
-pub fn validate_theme_tokens(theme: &ThemeTokens) -> Result<(), String> {
-    let colors = [
-        ("bg_bar", theme.bg_bar),
-        ("bg_panel", theme.bg_panel),
-        ("bg_raised", theme.bg_raised),
-        ("bg_selected", theme.bg_selected),
-        ("bg_scrim", theme.bg_scrim),
-        ("border_subtle", theme.border_subtle),
-        ("border_focused", theme.border_focused),
-        ("border_urgent", theme.border_urgent),
-        ("text_primary", theme.text_primary),
-        ("text_muted", theme.text_muted),
-        ("accent", theme.accent),
-    ];
-    for (name, color) in colors {
-        for (idx, ch) in color.0.iter().copied().enumerate() {
-            if !ch.is_finite() || !(0.0..=1.0).contains(&ch) {
-                return Err(format!(
-                    "theme.{name}[{idx}] must be finite and in [0.0, 1.0] (got {ch})"
-                ));
-            }
-        }
-    }
-    for (name, v) in [("titlebar_height", theme.titlebar_height)] {
-        if !v.is_finite() || v <= 0.0 || v > MAX_THEME_DIM_PX {
-            return Err(format!(
-                "theme.{name} must be finite and in (0, {MAX_THEME_DIM_PX}] (got {v})"
-            ));
-        }
-    }
-    if !theme.font_px.is_finite() || theme.font_px <= 0.0 || theme.font_px > MAX_THEME_FONT_PX {
-        return Err(format!(
-            "theme.font_px must be finite and in (0, {MAX_THEME_FONT_PX}] (got {})",
-            theme.font_px
-        ));
-    }
-    for (name, v) in [
-        ("radius_sm", theme.radius_sm),
-        ("radius_md", theme.radius_md),
-        ("spacing", theme.spacing),
-        ("border_width", theme.border_width),
-    ] {
-        if !v.is_finite() || v < 0.0 || v > MAX_THEME_DIM_PX {
-            return Err(format!(
-                "theme.{name} must be finite and in [0, {MAX_THEME_DIM_PX}] (got {v})"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Complete authoritative live-patchable Stage configuration.
@@ -218,18 +114,14 @@ impl Default for StageLiveConfig {
 }
 
 impl StageLiveConfig {
-    /// Validate every subsystem (`theme_preset`, `theme`, `wm`, `anim`, `compose`, `dock`, `keybinds`).
+    /// Check the preset name, every setting against its entry in
+    /// [`crate::settings::table::SETTINGS`], and the keybinding overrides.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref preset) = self.theme_preset {
             let _ = resolve_theme_preset(preset)?;
         }
-        validate_theme_tokens(&self.theme)?;
-        self.wm.validate()?;
-        self.anim.validate()?;
-        self.compose.validate()?;
-        self.dock.validate()?;
-        self.keybinds.validate()?;
-        Ok(())
+        crate::settings::table::validate(self)?;
+        self.keybinds.validate()
     }
 
     /// Parse a full or partial JSON config document layered over defaults, rejecting unknown
@@ -745,11 +637,11 @@ mod tests {
         assert!(bad_font.validate().is_err());
 
         let mut huge_title = base.clone();
-        huge_title.theme.titlebar_height = MAX_THEME_DIM_PX + 1.0;
+        huge_title.theme.titlebar_height = 1000.0;
         assert!(huge_title.validate().is_err());
 
         let mut huge_font = base.clone();
-        huge_font.theme.font_px = MAX_THEME_FONT_PX + 1.0;
+        huge_font.theme.font_px = 1000.0;
         assert!(huge_font.validate().is_err());
 
         let mut huge_gap = base.clone();

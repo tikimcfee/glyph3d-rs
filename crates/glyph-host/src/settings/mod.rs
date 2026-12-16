@@ -11,18 +11,16 @@ use std::path::Path;
 use glam::Vec2;
 use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
-    build_settings, settings_visible_rows, Color, DockSide, SettingsKeybindRow, SettingsModel,
-    SettingsPaneContent, SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel,
-    SettingsSearchItem, SettingsSearchModel, SettingsStatusTone, SettingsTabItem, ThemeTokens,
-    UiDrawList, SETTINGS_DEFAULT_SIZE,
+    build_settings, settings_visible_rows, SettingsKeybindRow, SettingsModel, SettingsPaneContent,
+    SettingsPropertyRow, SettingsRecorderModel, SettingsSearchItem, SettingsSearchModel,
+    SettingsStatusTone, SettingsTabItem, ThemeTokens, UiDrawList, SETTINGS_DEFAULT_SIZE,
 };
-use glyph_wm::{Centering, NavigationMode, Rect2D};
+use glyph_wm::Rect2D;
 use winit::keyboard::{Key, KeyCode, NamedKey};
 use winit::window::CursorIcon;
 
-use crate::dock::{DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
 use crate::keybinds::{KeyChord, KeybindAction, KeybindRegistry, LiveKeyRecorder, RecorderStep};
-use crate::live_config::{resolve_theme_preset, StageLiveConfig};
+use crate::live_config::StageLiveConfig;
 use crate::StageModKey;
 
 /// Category tabs shown in the left pane of the floating Settings window.
@@ -133,7 +131,7 @@ impl SettingsTab {
     fn item_count(self) -> usize {
         match self {
             Self::Keybindings => KeybindAction::ALL.len(),
-            Self::Colors | Self::Geometry | Self::Behavior => PropId::for_tab(self).len(),
+            Self::Colors | Self::Geometry | Self::Behavior => Setting::for_tab(self).count(),
         }
     }
 
@@ -144,18 +142,18 @@ impl SettingsTab {
 
 mod input;
 mod model;
-mod props;
 mod search;
+pub(crate) mod table;
 #[cfg(test)]
 mod tests;
 
-use props::*;
 pub use search::fuzzy_match_score;
 use search::*;
+use table::{Setting, WM_MOD_KEY};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct TextEditState {
-    prop: PropId,
+    prop: &'static Setting,
     buffer: String,
     has_error: bool,
 }
