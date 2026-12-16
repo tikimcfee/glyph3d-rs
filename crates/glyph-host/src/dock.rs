@@ -55,7 +55,7 @@ impl Default for DockConfig {
 }
 
 impl DockConfig {
-    /// Check this dock config against its entries in [`crate::settings::table::SETTINGS`].
+    /// Check this dock config against its entries in the settings table (`settings/table.rs`).
     pub fn validate(&self) -> Result<(), String> {
         crate::settings::table::validate(&crate::live_config::StageLiveConfig {
             dock: self.clone(),

@@ -1,6 +1,6 @@
 //! The one table of Stage settings: each entry is a stage.json key, its label and description,
 //! its Settings tab, its kind (a float carries its range) and how to read and write it.
-//! [`StageLiveConfig::validate`] and the Settings window both read [`SETTINGS`], so adding a
+//! [`Cfg::validate`] and the Settings window both read [`SETTINGS`], so adding a
 //! setting means its config field plus one entry here.
 
 use glyph_ui::{Color, SettingsPropertyValue, ThemeTokens};

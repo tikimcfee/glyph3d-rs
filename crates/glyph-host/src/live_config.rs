@@ -115,7 +115,7 @@ impl Default for StageLiveConfig {
 
 impl StageLiveConfig {
     /// Check the preset name, every setting against its entry in
-    /// [`crate::settings::table::SETTINGS`], and the keybinding overrides.
+    /// the settings table (`settings/table.rs`), and the keybinding overrides.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref preset) = self.theme_preset {
             let _ = resolve_theme_preset(preset)?;

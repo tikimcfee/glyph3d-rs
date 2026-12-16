@@ -344,7 +344,7 @@ const KEY_NAMES: &[(KeyCode, &str, &[&str])] = &[
 ];
 
 /// Display name of `code` (`"A"`, `"["`, `"Left"`, `"F1"`), or winit's name for keys outside
-/// [`KEY_NAMES`].
+/// `KEY_NAMES`.
 #[must_use]
 pub fn keycode_display_name(code: KeyCode) -> String {
     KEY_NAMES
@@ -353,7 +353,7 @@ pub fn keycode_display_name(code: KeyCode) -> String {
         .map_or_else(|| format!("{code:?}"), |(_, name, _)| (*name).to_owned())
 }
 
-/// Parse a key of [`KEY_NAMES`] from its display name (`"["`, `"Left"`, `"A"`), its winit name
+/// Parse a key of `KEY_NAMES` from its display name (`"["`, `"Left"`, `"A"`), its winit name
 /// (`"BracketLeft"`, `"ArrowLeft"`, `"KeyA"`) or an alias (`"esc"`), ignoring case.
 #[must_use]
 pub fn parse_keycode_name(raw: &str) -> Option<KeyCode> {
