@@ -158,48 +158,21 @@ fn match_terminal_to_agent_scoped<'a>(
         None => true,
     };
 
-    if let Some(tid) = termd_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(a) = agents
-            .iter()
-            .find(|a| scope_ok(a) && !a.session.is_empty() && a.session == tid)
-        {
-            return Some(a);
-        }
-        if let Some(stripped) = tid.strip_prefix("agent-") {
-            if let Some(a) = agents
-                .iter()
-                .find(|a| scope_ok(a) && !a.name.is_empty() && a.name == stripped)
-            {
-                return Some(a);
-            }
-        }
-        return agents
-            .iter()
-            .find(|a| scope_ok(a) && !a.name.is_empty() && a.name == tid);
-    }
-
-    let trimmed_title = title.trim();
-    if trimmed_title.is_empty() {
+    // An authoritative termd id is the only key when present; the title only without one.
+    let key = termd_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| title.trim());
+    if key.is_empty() {
         return None;
     }
-
-    if let Some(a) = agents
-        .iter()
-        .find(|a| scope_ok(a) && !a.session.is_empty() && a.session == trimmed_title)
-    {
-        return Some(a);
-    }
-    if let Some(stripped) = trimmed_title.strip_prefix("agent-") {
-        if let Some(a) = agents
-            .iter()
-            .find(|a| scope_ok(a) && !a.name.is_empty() && a.name == stripped)
-        {
-            return Some(a);
-        }
-    }
-    agents
-        .iter()
-        .find(|a| scope_ok(a) && !a.name.is_empty() && a.name == trimmed_title)
+    let find = |f: &dyn Fn(&FleetAgent) -> bool| agents.iter().find(|a| scope_ok(a) && f(a));
+    find(&|a| !a.session.is_empty() && a.session == key)
+        .or_else(|| {
+            let name = key.strip_prefix("agent-")?;
+            find(&|a| !a.name.is_empty() && a.name == name)
+        })
+        .or_else(|| find(&|a| !a.name.is_empty() && a.name == key))
 }
 
 /// Match a terminal surface against known [`FleetAgent`] entries.

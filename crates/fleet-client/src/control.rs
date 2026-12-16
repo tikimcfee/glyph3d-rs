@@ -175,10 +175,6 @@ impl Conn {
             wanted: Wanted::default(),
         }
     }
-
-    fn set_writer(&mut self, writer: Option<UnixStream>) {
-        self.writer = writer;
-    }
 }
 
 struct Shared {
@@ -409,7 +405,7 @@ fn send_locked(conn: &mut Conn, op: ControlOp) -> Result<u64, String> {
 /// Ends the current connection after a failed write (a dead or wedged bus): the reader then
 /// fails what was in flight and redials; new requests wait for the redial.
 fn drop_connection(conn: &mut Conn) {
-    conn.set_writer(None);
+    conn.writer = None;
     conn.redialing = true;
     if let Some(k) = conn.kill.take() {
         let _ = k.shutdown(Shutdown::Both);
@@ -579,7 +575,7 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
     // `subscribe` either lands before (and is replayed) or after (and is sent).
     {
         let mut conn = shared.conn();
-        conn.set_writer(Some(writer));
+        conn.writer = Some(writer);
         conn.redialing = false;
         conn.subscribed = None;
         conn.kill = shared
@@ -652,7 +648,7 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
     // held for the immediate redial.
     let pending = {
         let mut conn = shared.conn();
-        conn.set_writer(None);
+        conn.writer = None;
         conn.kill = None;
         conn.subscribed = None;
         conn.redialing = !shared.stopped.load(Ordering::SeqCst);

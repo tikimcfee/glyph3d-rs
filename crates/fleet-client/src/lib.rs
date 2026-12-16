@@ -16,6 +16,4 @@ pub use control::{
     control_socket_for, default_control_socket_path, find_agent_binary, ControlClient, ControlNote,
     ControlSink, CONTROL_SOCKET_FILE,
 };
-pub use fleet::{
-    Act, Fleet, LinkedHost, Reply, Snapshot, Wake, MAX_QUEUED_EVENTS, MAX_RPC_IN_FLIGHT,
-};
+pub use fleet::{Fleet, LinkedHost, Reply, Snapshot, Wake, MAX_QUEUED_EVENTS, MAX_RPC_IN_FLIGHT};
