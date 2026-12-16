@@ -138,6 +138,9 @@ fi
 EOF
 
 echo "==> Installed Stage: $STAMP"
+if [[ -e "$BIN_DIR/glyph3d-native" ]]; then
+    echo "note: $BIN_DIR/glyph3d-native is an older build (it ran the wall); Stage doesn't use it. Remove it once nothing starts it."
+fi
 echo "    programs: ${BINS[*]} g3d-stage (in $BIN_DIR)"
 echo "    assets:   $SHARE_DIR"
 

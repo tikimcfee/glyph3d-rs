@@ -90,6 +90,8 @@ fn main() -> ExitCode {
     match run_stage(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // Also in the log: `g3d-stage` starts Stage detached, with no stderr to read.
+            tracing::error!("Stage failed: {e}");
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }

@@ -87,7 +87,8 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
   its kill button stops the whole group (`stagectl stop-group GROUP`: the first call arms it
   for 3 s, a second stops it). A terminal made outside Stage in Stage's group opens a window
   without focus and carries a `new` mark until focused.
-- One Stage runs per group: a lock beside the group's state file; a second Stage exits.
+- One Stage runs per group: a lock beside the group's default state file, also when
+  `--stage-state` names another; a second Stage exits.
 - The state file is `<state dir>/glyph-stage/state-<group>.json` (`state_store::default_state_path`).
   It holds the layout, the dock and the groups folded in it. stage.json
   (`$XDG_CONFIG_HOME/glyph3d/stage.json` by default) changes only when a person saves Settings
