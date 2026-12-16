@@ -18,14 +18,6 @@ static ON: AtomicBool = AtomicBool::new(false);
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static T0: OnceLock<Instant> = OnceLock::new();
 
-/// Trace into `dir` from now on, or stop (`None`).
-pub fn set_dir(dir: Option<PathBuf>) {
-    let on = dir.is_some();
-    *DIR.lock().expect("trace dir mutex poisoned") = dir;
-    let _ = T0.get_or_init(Instant::now);
-    ON.store(on, Ordering::Release);
-}
-
 /// Whether tracing is on.
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)

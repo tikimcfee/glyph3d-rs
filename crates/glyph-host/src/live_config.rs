@@ -131,7 +131,7 @@ impl StageLiveConfig {
         StageConfigPatch::from_json_str(raw)?.apply_to(&Self::default())
     }
 
-    /// [`Self::from_json_str`] for a file's bytes: bytes that are not UTF-8 are rejected like
+    /// Parses a config file's bytes: bytes that are not UTF-8 are rejected like
     /// any other bad file, never treated as missing.
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
         StageConfigPatch::from_json_bytes(raw)?.apply_to(&Self::default())

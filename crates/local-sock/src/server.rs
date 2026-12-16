@@ -453,8 +453,8 @@ impl AcceptLoopHandle {
     }
 
     /// Returns `true` while the accept loop has paused listener `POLLIN` due to resource pressure.
-    #[must_use]
-    pub fn is_paused(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
         self.accept_paused.load(Ordering::Acquire)
     }
 

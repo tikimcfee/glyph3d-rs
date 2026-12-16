@@ -650,7 +650,7 @@ impl StageMetrics {
 
     /// Rolling frames-per-second over the last 1 second ending at `now`.
     ///
-    /// When per-output ticks are recorded via [`Self::record_output_frame`], returns the maximum
+    /// When per-output ticks are recorded via `record_output_frame_phases`, returns the maximum
     /// single-output FPS so multi-monitor rendering does not double-count refresh rate.
     /// Returns `0.0` when fewer than 2 ticks fall in the last second or when span is zero.
     #[must_use]

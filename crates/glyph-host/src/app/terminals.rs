@@ -358,7 +358,7 @@ impl StageApp {
     }
 
     /// Brings terminal windows in line with the directory: finished requests attach or say why,
-    /// then [`terminal_plan::plan`]'s steps run. Returns whether anything changed.
+    /// then [`crate::terminal_plan::plan`]'s steps run. Returns whether anything changed.
     pub(super) fn sync_terminals(&mut self) -> bool {
         let snapshot = self.terms.dir.snapshot();
         let moved = snapshot.version != self.terms.snapshot.version;

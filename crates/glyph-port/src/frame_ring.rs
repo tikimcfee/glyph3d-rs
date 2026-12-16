@@ -789,15 +789,6 @@ impl FrameRingReader {
     }
 
     #[must_use]
-    pub fn latest_slot(&self) -> Option<usize> {
-        self.with_control(|ctrl| {
-            unpack_latest(ctrl.latest_packed.load(Ordering::Acquire)).map(|(_, slot)| slot)
-        })
-        .ok()
-        .flatten()
-    }
-
-    #[must_use]
     pub fn slot_state(&self, slot: usize) -> Option<RingSlotState> {
         if slot >= RING_SLOTS {
             return None;
@@ -933,18 +924,6 @@ impl FrameRingReader {
             },
             actual_serial,
         )))
-    }
-
-    /// Acquire one specific `slot` if it is currently `Ready`, copy out its [`PixelFrame`],
-    /// and release it back to `Free`.
-    pub fn read_slot(
-        &self,
-        slot: usize,
-        premultiplied: bool,
-    ) -> Result<Option<PixelFrame>, String> {
-        Ok(self
-            .read_slot_with_serial(slot, premultiplied)?
-            .map(|(frame, _)| frame))
     }
 }
 

@@ -708,7 +708,8 @@ impl TermdHandle {
     }
 
     /// Adjusts the per-request reply timeout for subsequent calls.
-    pub fn set_request_timeout(&self, timeout: Duration) {
+    #[cfg(test)]
+    pub(crate) fn set_request_timeout(&self, timeout: Duration) {
         let millis = u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
@@ -893,14 +894,16 @@ impl TermdHandle {
 
     /// Pipelines all `N` `subscribe` requests in ONE socket write burst (`1 RTT` total), returning
     /// each subscription's individual reply in input order.
-    pub fn subscribe_batch(
+    #[cfg(test)]
+    pub(crate) fn subscribe_batch(
         &self,
         reqs: &[Subscribe],
     ) -> Result<Vec<Result<Subscription, Error>>, Error> {
         self.subscribe_batch_with_conn_suspend(reqs, false)
     }
 
-    /// Same as [`Self::subscribe_batch`], optionally prepending `Op::Suspend { all: Some(true),
+    /// Subscribes to every request in `reqs` in one write burst (one result each), optionally
+    /// prepending `Op::Suspend { all: Some(true),
     /// suspended: true }` as the first request in the same 1-RTT write burst when `conn_suspended`
     /// is true and the daemon advertises `suspend`. Each `Subscribe` in `reqs` carries ONLY its
     /// orthogonal per-handle `suspended` flag.

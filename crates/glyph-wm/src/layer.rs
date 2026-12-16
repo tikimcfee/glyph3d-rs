@@ -33,12 +33,6 @@ impl LayerAnchor {
         left: true,
         right: true,
     };
-    pub const BOTTOM_BAR: Self = Self {
-        top: false,
-        bottom: true,
-        left: true,
-        right: true,
-    };
     pub const LEFT_RAIL: Self = Self {
         top: true,
         bottom: true,

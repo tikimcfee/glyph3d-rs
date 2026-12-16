@@ -452,7 +452,7 @@ impl PointerRouter {
         )
     }
 
-    /// Like [`Self::route_motion`], also hit-testing unclipped `popups` ahead of window slabs so
+    /// Routes pointer motion, hit-testing unclipped `popups` ahead of window slabs so
     /// popup menus overhanging a parent window remain hoverable.
     #[expect(
         clippy::too_many_arguments,
@@ -566,7 +566,7 @@ impl PointerRouter {
         )
     }
 
-    /// Like [`Self::route_button`], also hit-testing unclipped `popups` ahead of window slabs.
+    /// Routes a button press or release, hit-testing unclipped `popups` ahead of window slabs.
     #[expect(
         clippy::too_many_arguments,
         reason = "pure pointer router takes immutable output/camera/wm/hud/popup inputs for deterministic testing"

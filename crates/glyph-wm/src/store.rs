@@ -115,12 +115,14 @@ impl WmSnapshot {
     }
 
     /// The snapshot as indented v1 JSON (for files people read).
-    pub fn to_json_pretty(&self) -> Result<String, StoreError> {
+    #[cfg(test)]
+    pub(crate) fn to_json_pretty(&self) -> Result<String, StoreError> {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
     /// Read a v1 JSON store, refusing any other version before trusting the rest of its shape.
-    pub fn from_json(text: &str) -> Result<Self, StoreError> {
+    #[cfg(test)]
+    pub(crate) fn from_json(text: &str) -> Result<Self, StoreError> {
         #[derive(Deserialize)]
         struct VersionOnly {
             version: u32,

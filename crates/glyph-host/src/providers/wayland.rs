@@ -571,7 +571,7 @@ impl WaylandManager {
         Self::start_with_dmabuf(requested_display, output_size, None, wake)
     }
 
-    /// [`WaylandManager::start`], also advertising `zwp_linux_dmabuf_v1` (and explicit sync) for
+    /// Starts the nested compositor (or a disabled manager), advertising `zwp_linux_dmabuf_v1` (and explicit sync) for
     /// the host GPU's capability table when `dmabuf` is `Some`.
     pub fn start_with_dmabuf(
         requested_display: Option<&str>,
