@@ -637,11 +637,11 @@ mod tests {
         assert!(bad_font.validate().is_err());
 
         let mut huge_title = base.clone();
-        huge_title.theme.titlebar_height = 1000.0;
+        huge_title.theme.titlebar_height = 1e4 + 1.0;
         assert!(huge_title.validate().is_err());
 
         let mut huge_font = base.clone();
-        huge_font.theme.font_px = 1000.0;
+        huge_font.theme.font_px = 1e3 + 1.0;
         assert!(huge_font.validate().is_err());
 
         let mut huge_gap = base.clone();
