@@ -581,6 +581,9 @@ impl StageApp {
                 .tried
                 .retain(|sid, _| providers.contains_key(sid));
         }
+        // A window closed before it was ever focused is no longer new.
+        let providers = &self.providers;
+        self.terms.unseen.retain(|sid| providers.contains_key(sid));
         changed
     }
 
@@ -646,11 +649,9 @@ impl StageApp {
     }
 
     /// Asks the directory for fresh lists (titles change without a follow event) and for one
-    /// connection attempt where a namespace is down. Results arrive through the snapshot, so
-    /// this returns `false`: nothing changed yet.
-    pub(super) fn refresh_hidden_terminals(&mut self) -> bool {
+    /// connection attempt where a namespace is down. Results arrive through the snapshot.
+    pub(super) fn refresh_groups(&self) {
         self.terms.dir.refresh();
-        false
     }
     /// The dock's group list: each group's header, then its terminals. A terminal with a window
     /// among `windows` (the dock's entries for this output) carries that entry.
@@ -1272,6 +1273,25 @@ mod tests {
         app.record_diagnostic_error("terminal", "KILL ERR", "refused");
         app.sync_terminals();
         assert!(app.diagnostics.notice().is_some());
+    }
+
+    #[test]
+    fn a_new_window_closed_unseen_is_forgotten() {
+        let dir = private_dir("unseen-closed");
+        let mut app = test_app(&dir.0);
+        for id in ["first", "away"] {
+            let new = Step::Open {
+                id: id.into(),
+                new: true,
+            };
+            app.apply_terminal_step(new, 1);
+        }
+        let &sid = app.terms.unseen.iter().next().expect("the second is new");
+        let win = app.wm.surface_window[&sid];
+        app.dispatch_wm_action(WmAction::CloseWindow(win));
+        app.drain_wm_effects();
+        app.sync_terminals();
+        assert!(app.terms.unseen.is_empty());
     }
 
     fn terminal_id(app: &StageApp, sid: SurfaceId) -> String {

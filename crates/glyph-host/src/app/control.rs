@@ -135,7 +135,6 @@ impl StageApp {
                 false,
             ),
             ControlCommand::SurfaceTree => {
-                let _ = self.refresh_hidden_terminals();
                 (ControlResponse::ok(id, self.build_surface_tree()), false)
             }
             ControlCommand::DumpScene { output_id } => {
@@ -308,7 +307,6 @@ impl StageApp {
 
     /// `Inspect` also re-evaluates probes; the flag is whether any of them changed.
     fn inspect_reply(&mut self, id: u64) -> (ControlResponse, bool) {
-        let _ = self.refresh_hidden_terminals();
         let probes_changed = self.evaluate_probes();
         let inputs = self.build_inspect_inputs();
         let telemetry = self.build_inspect_telemetry();

@@ -381,8 +381,8 @@ impl StageApp {
 
     fn on_focus_gained(&mut self, output_id: OutputId) {
         self.wm.seat.active_output = Some(output_id);
-        if self.booted && self.refresh_hidden_terminals() {
-            self.screens.mark_redraw_all();
+        if self.booted {
+            self.refresh_groups();
         }
         if let Some(cb) = self.clipboard.as_ref() {
             cb.request_host_sync();
