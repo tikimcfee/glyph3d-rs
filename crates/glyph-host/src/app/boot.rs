@@ -25,7 +25,41 @@ impl StageApp {
         self.env_profile_enabled = gpu.is_profiler_enabled();
         self.gpu = Some(gpu);
 
-        // Open primary OS output window + initialize StageCompositor on its format.
+        let (initial_size, primary_out) = self.open_primary_output(event_loop)?;
+
+        self.bind_control_server();
+        self.bind_surface_port();
+        self.start_wayland(initial_size, primary_out);
+        self.start_fleet_bridge();
+        self.init_palette_and_clipboard(event_loop);
+        self.start_watchers();
+        let preloaded_state = self.reopen_saved_terminals();
+        self.open_initial_repo_scene();
+
+        // Restore persisted workspaces, strip columns, tabs, floating rects, and projection.
+        if let Some(saved) = preloaded_state {
+            self.apply_persisted_state(primary_out, saved);
+        }
+        self.animator.snap_all(&self.wm);
+        self.autosave.mark_saved();
+
+        self.drain_wm_effects();
+        self.sync_output_camera_target(primary_out);
+        if let Some(screen) = self.screens.get_mut(primary_out) {
+            screen.snap_camera();
+        }
+        self.screens.mark_redraw_all();
+        self.booted = true;
+
+        self.launch_initial_apps();
+        Ok(())
+    }
+
+    /// The primary OS output window, and the StageCompositor on its format.
+    fn open_primary_output(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<((u32, u32), OutputId), String> {
         let initial_size = (
             self.opts.window_size.0.max(320),
             self.opts.window_size.1.max(240),
@@ -47,8 +81,10 @@ impl StageApp {
                 screen.target_camera.projection = CameraProjection::Perspective;
             }
         }
+        Ok((initial_size, primary_out))
+    }
 
-        // Bind optional ControlPort Unix socket.
+    fn bind_control_server(&mut self) {
         if let Some(sock_path) = self.opts.control_socket.clone() {
             let wake = self.make_wake_fn();
             match ControlServer::bind(&sock_path, wake) {
@@ -68,8 +104,10 @@ impl StageApp {
                 }
             }
         }
+    }
 
-        // Bind the out-of-process SHM `FrameRing` SurfacePort.
+    /// The out-of-process SHM `FrameRing` SurfacePort.
+    fn bind_surface_port(&mut self) {
         match resolve_surface_socket(self.opts.surface_socket.as_deref())
             .and_then(|surface_sock| FrameRingManager::bind(surface_sock, self.make_wake_fn()))
         {
@@ -87,8 +125,10 @@ impl StageApp {
                 );
             }
         }
+    }
 
-        // Start the nested Wayland compositor before terminals so they inherit its display.
+    /// The nested Wayland compositor; starts before terminals so they inherit its display.
+    fn start_wayland(&mut self, initial_size: (u32, u32), primary_out: OutputId) {
         let dmabuf_cfg = self
             .gpu
             .as_ref()
@@ -108,12 +148,18 @@ impl StageApp {
             self.wayland
                 .set_output_scale(f64::from(screen.scale_factor));
         }
+    }
+
+    fn start_fleet_bridge(&mut self) {
         let fleet_dirty = Arc::clone(&self.fleet_dirty);
         let fleet_wake = self.make_wake_fn();
         self.fleet = FleetBridge::start(Arc::new(move || {
             fleet_dirty.store(true, Ordering::Release);
             fleet_wake();
         }));
+    }
+
+    fn init_palette_and_clipboard(&mut self, event_loop: &ActiveEventLoop) {
         self.palette =
             CommandPalette::new_with_dmabuf(self.opts.wm_mod, self.wayland.dmabuf_enabled());
         self.palette.refresh_shortcuts(&self.keybinds);
@@ -123,10 +169,12 @@ impl StageApp {
         self.palette_layer = self.alloc_layer_id();
         self.perf_hud_layer = self.alloc_layer_id();
         self.settings_layer = self.alloc_layer_id();
+    }
 
-        // Start optional zero-timer file watchers for `--stage-shader-dir` and live config.
-        // Always load/watch explicit `--stage-config`, and also load/watch the default config path
-        // when it already exists on disk so `PatchConfig --persist` survives restart consistently.
+    /// Zero-timer file watchers for `--stage-shader-dir` and live config.
+    /// Always loads/watches explicit `--stage-config`, and also the default config path
+    /// when it already exists on disk so `PatchConfig --persist` survives restart consistently.
+    fn start_watchers(&mut self) {
         let watch_cfg_path = if self.opts.config_path.is_some() {
             self.config_path.clone()
         } else {
@@ -156,8 +204,12 @@ impl StageApp {
             }
         }
         self.load_initial_ui_plugin();
+    }
 
-        // Persisted state decides which terminals reopen; detached ones stay under HIDDEN.
+    /// Persisted state decides which terminals reopen; detached ones stay under HIDDEN.
+    /// Saved local terminals reopen as waiting windows (so the layout restore finds them); the
+    /// local namespace's first answer decides the rest (`terminal_plan`).
+    fn reopen_saved_terminals(&mut self) -> Option<StageStateFile> {
         let mut preloaded_state = self.load_persisted_state_for_boot();
         if let Some(saved) = preloaded_state.as_mut() {
             saved.read_groups_as(&self.opts.termd_ns);
@@ -178,8 +230,6 @@ impl StageApp {
             })
         });
 
-        // Terminals: saved local terminals reopen as waiting windows (so the layout below finds
-        // them); the local namespace's first answer decides the rest (`terminal_plan`).
         if let Some(display) = self.wayland.display() {
             let runtime_dir = self.wayland.runtime_dir();
             self.terms
@@ -226,35 +276,24 @@ impl StageApp {
         });
         self.terms.dir.watch(&local);
         self.terms.dir.watch_local_groups(None);
+        preloaded_state
+    }
 
-        // Optionally open an initial 3D Repo window right next to the terminals.
+    /// An initial 3D Repo window right next to the terminals.
+    fn open_initial_repo_scene(&mut self) {
         if let Some(repo_dir) = self.opts.repo_dir.clone() {
             if let Err(err) = self.spawn_repo_scene(repo_dir, None) {
                 log::warn!("glyph-host: initial 3D Repo scene unavailable: {err}");
             }
         }
+    }
 
-        // Restore persisted workspaces, strip columns, tabs, floating rects, and projection.
-        if let Some(saved) = preloaded_state {
-            self.apply_persisted_state(primary_out, saved);
-        }
-        self.animator.snap_all(&self.wm);
-        self.autosave.mark_saved();
-
-        self.drain_wm_effects();
-        self.sync_output_camera_target(primary_out);
-        if let Some(screen) = self.screens.get_mut(primary_out) {
-            screen.snap_camera();
-        }
-        self.screens.mark_redraw_all();
-        self.booted = true;
-
+    fn launch_initial_apps(&mut self) {
         for spec in self.opts.launch_apps.clone() {
             if let Err(err) = self.launch_wayland_app(&launch_argv(&spec)) {
                 log::warn!("glyph-host: --stage-app {spec:?} failed: {err}");
             }
         }
-        Ok(())
     }
 
     pub(super) fn load_persisted_state_for_boot(&mut self) -> Option<StageStateFile> {

@@ -381,113 +381,11 @@ impl StageApp {
         let (_working_area, placed_layers) = self.wm.layers_for_output(output_id);
         let hud_ids = self.outputs.get(&output_id).map(|o| o.hud);
 
-        let focused_title = self
-            .wm
-            .seat
-            .keyboard_focus
-            .and_then(|wid| self.wm.windows.get(&wid))
-            .map_or_else(|| "No window".to_owned(), |w| w.title.clone());
-        let projection_label = match self.wm.projection {
-            CameraProjection::Ortho => "Ortho 2D".to_owned(),
-            CameraProjection::Perspective => "3D Stage".to_owned(),
-        };
-        let workspaces_summary: Vec<(u64, String, bool, bool)> = out
-            .workspaces
-            .iter()
-            .filter_map(|ws_id| {
-                let ws = self.wm.workspaces.get(ws_id)?;
-                let urgent = ws
-                    .layout
-                    .windows()
-                    .into_iter()
-                    .chain(ws.floating.iter().copied())
-                    .any(|wid| self.wm.windows.get(&wid).is_some_and(|w| w.flags.urgent));
-                Some((
-                    ws.id.0,
-                    ws.name.clone(),
-                    *ws_id == out.active_workspace,
-                    urgent,
-                ))
-            })
-            .collect();
-
-        let now = Instant::now();
-        let mut surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
-            let provider = self.providers.get(&win.surface);
-            let kind = provider_kind_badge(provider, &win.app_id);
-            let badge = local_terminal_badge(&self.fleet, provider, &win.title);
-            (kind, badge)
-        });
-        // Terminals are listed, open or not, in their group below.
-        surfaces.retain(|e| !matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
-        for entry in &mut surfaces {
-            entry.kill_armed_progress = self
-                .kill_arm
-                .window_progress(WindowId(entry.window_id), now);
-        }
-        let total_surfaces = surfaces.len();
-        let hidden_terminals = self.build_hidden_terminal_entries(now);
-        let total_hidden = hidden_terminals.len();
-
         let dock_cfg = self.dock.config().clone();
-        let dock_model = DockSidebarModel {
-            side: dock_cfg.side,
-            output_name: out.name.clone(),
-            workspaces: workspaces_summary,
-            focused_title,
-            projection_label,
-            overview: out.overview,
-            fit_all_overview: out.overview && out.overview_fit_all,
-            minimap_visible: dock_cfg.minimap_visible,
-            settings_open: self.settings.is_open(),
-            window_count: self.wm.windows.len(),
-            notice: self.status_bar_notice(),
-            surfaces,
-            surface_scroll: self.dock.surface_scroll(),
-            hidden_terminals,
-            hidden_scroll: self.dock.hidden_scroll(),
-            moving: self.dock.is_moving(),
-            resizing: self.dock.is_resizing(),
-        };
-
-        let minimap_workspaces: Vec<MinimapWorkspace> = out
-            .workspaces
-            .iter()
-            .filter_map(|ws_id| {
-                let ws = self.wm.workspaces.get(ws_id)?;
-                let windows = ws
-                    .layout
-                    .windows()
-                    .into_iter()
-                    .chain(ws.floating.iter().copied())
-                    .filter_map(|wid| {
-                        let w = self.wm.windows.get(&wid)?;
-                        Some(MinimapWindow {
-                            window_id: wid.0,
-                            rect: [
-                                w.local_rect.x,
-                                w.local_rect.y,
-                                w.local_rect.width,
-                                w.local_rect.height,
-                            ],
-                            focused: w.flags.focused,
-                            urgent: w.flags.urgent,
-                        })
-                    })
-                    .collect();
-                Some(MinimapWorkspace {
-                    workspace_id: ws.id.0,
-                    name: ws.name.clone(),
-                    active: *ws_id == out.active_workspace,
-                    view_offset: ws.view_offset,
-                    view_width: out.logical_size.0,
-                    windows,
-                })
-            })
-            .collect();
-        let minimap_model = MinimapModel {
-            workspaces: minimap_workspaces,
-        };
+        let dock_model = self.dock_sidebar_model(out, output_id, &dock_cfg);
+        let total_surfaces = dock_model.surfaces.len();
+        let total_hidden = dock_model.hidden_terminals.len();
+        let minimap_model = self.minimap_model(out);
 
         let mut built = Vec::with_capacity(placed_layers.len());
         for placed in placed_layers {
@@ -533,8 +431,132 @@ impl StageApp {
             built.push((placed.id, placed.rect, dl));
         }
 
-        // Top-of-stack overlays on the active output:
-        // PerfHud -> live UiTemplates -> floating Settings window -> Command Palette (topmost).
+        let logical_size = out.logical_size;
+        self.push_overlays(output_id, logical_size, &mut built);
+        self.flush_plugin_runtime_events();
+        built
+    }
+
+    fn dock_sidebar_model(
+        &self,
+        out: &glyph_wm::Output,
+        output_id: OutputId,
+        dock_cfg: &crate::dock::DockConfig,
+    ) -> DockSidebarModel {
+        let focused_title = self
+            .wm
+            .seat
+            .keyboard_focus
+            .and_then(|wid| self.wm.windows.get(&wid))
+            .map_or_else(|| "No window".to_owned(), |w| w.title.clone());
+        let projection_label = match self.wm.projection {
+            CameraProjection::Ortho => "Ortho 2D".to_owned(),
+            CameraProjection::Perspective => "3D Stage".to_owned(),
+        };
+        let workspaces_summary: Vec<(u64, String, bool, bool)> = out
+            .workspaces
+            .iter()
+            .filter_map(|ws_id| {
+                let ws = self.wm.workspaces.get(ws_id)?;
+                let urgent = ws
+                    .layout
+                    .windows()
+                    .into_iter()
+                    .chain(ws.floating.iter().copied())
+                    .any(|wid| self.wm.windows.get(&wid).is_some_and(|w| w.flags.urgent));
+                Some((
+                    ws.id.0,
+                    ws.name.clone(),
+                    *ws_id == out.active_workspace,
+                    urgent,
+                ))
+            })
+            .collect();
+
+        let now = Instant::now();
+        let mut surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
+            let provider = self.providers.get(&win.surface);
+            let kind = provider_kind_badge(provider, &win.app_id);
+            let badge = local_terminal_badge(&self.fleet, provider, &win.title);
+            (kind, badge)
+        });
+        // Terminals are listed, open or not, in their group below.
+        surfaces.retain(|e| !matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
+        for entry in &mut surfaces {
+            entry.kill_armed_progress = self
+                .kill_arm
+                .window_progress(WindowId(entry.window_id), now);
+        }
+        let hidden_terminals = self.build_hidden_terminal_entries(now);
+
+        DockSidebarModel {
+            side: dock_cfg.side,
+            output_name: out.name.clone(),
+            workspaces: workspaces_summary,
+            focused_title,
+            projection_label,
+            overview: out.overview,
+            fit_all_overview: out.overview && out.overview_fit_all,
+            minimap_visible: dock_cfg.minimap_visible,
+            settings_open: self.settings.is_open(),
+            window_count: self.wm.windows.len(),
+            notice: self.status_bar_notice(),
+            surfaces,
+            surface_scroll: self.dock.surface_scroll(),
+            hidden_terminals,
+            hidden_scroll: self.dock.hidden_scroll(),
+            moving: self.dock.is_moving(),
+            resizing: self.dock.is_resizing(),
+        }
+    }
+
+    fn minimap_model(&self, out: &glyph_wm::Output) -> MinimapModel {
+        let workspaces: Vec<MinimapWorkspace> = out
+            .workspaces
+            .iter()
+            .filter_map(|ws_id| {
+                let ws = self.wm.workspaces.get(ws_id)?;
+                let windows = ws
+                    .layout
+                    .windows()
+                    .into_iter()
+                    .chain(ws.floating.iter().copied())
+                    .filter_map(|wid| {
+                        let w = self.wm.windows.get(&wid)?;
+                        Some(MinimapWindow {
+                            window_id: wid.0,
+                            rect: [
+                                w.local_rect.x,
+                                w.local_rect.y,
+                                w.local_rect.width,
+                                w.local_rect.height,
+                            ],
+                            focused: w.flags.focused,
+                            urgent: w.flags.urgent,
+                        })
+                    })
+                    .collect();
+                Some(MinimapWorkspace {
+                    workspace_id: ws.id.0,
+                    name: ws.name.clone(),
+                    active: *ws_id == out.active_workspace,
+                    view_offset: ws.view_offset,
+                    view_width: out.logical_size.0,
+                    windows,
+                })
+            })
+            .collect();
+        MinimapModel { workspaces }
+    }
+
+    /// Top-of-stack overlays on the active output:
+    /// PerfHud -> live UiTemplates -> floating Settings window -> Command Palette (topmost).
+    fn push_overlays(
+        &mut self,
+        output_id: OutputId,
+        logical_size: (f32, f32),
+        built: &mut Vec<(LayerSurfaceId, Rect2D, UiDrawList)>,
+    ) {
         let active_output = self.active_overlay_output();
 
         // Native `glyph-ui` PerfHud card (`Mod+F1` / `SetDebugOverlay { perf_hud: true }`).
@@ -542,17 +564,15 @@ impl StageApp {
             let inputs = self.build_inspect_inputs_readonly();
             let telemetry = self.build_inspect_telemetry();
             let perf_model = self.metrics.build_perf_hud_model(&inputs, &telemetry);
-            let dl = self.ui_plugins.build_perf_hud(
-                &perf_model,
-                out.logical_size,
-                &self.live_config.theme,
-            );
+            let dl =
+                self.ui_plugins
+                    .build_perf_hud(&perf_model, logical_size, &self.live_config.theme);
             if let Some(out) = self.outputs.get_mut(&output_id) {
                 out.perf_hud = Some(dl.clone());
             }
             built.push((
                 self.perf_hud_layer,
-                Rect2D::new(0.0, 0.0, out.logical_size.0, out.logical_size.1),
+                Rect2D::new(0.0, 0.0, logical_size.0, logical_size.1),
                 dl,
             ));
         } else {
@@ -562,7 +582,7 @@ impl StageApp {
         }
 
         // Live declarative `UiTemplate` overlay cards (Tier 3a).
-        let cards = self.render_live_templates(out.logical_size, active_output == Some(output_id));
+        let cards = self.render_live_templates(logical_size, active_output == Some(output_id));
         built.extend(
             cards
                 .iter()
@@ -575,7 +595,7 @@ impl StageApp {
         // Native floating two-pane Stage Settings window (`Mod+,`).
         if self.settings.is_open() && active_output == Some(output_id) {
             let (rect, dl) = self.settings.build_draw_list(
-                out.logical_size,
+                logical_size,
                 &self.live_config,
                 &self.keybinds,
                 &self.live_config.theme,
@@ -586,7 +606,7 @@ impl StageApp {
 
         // Command palette: topmost modal overlay, centered on the active output.
         if self.palette.is_open() && active_output == Some(output_id) {
-            let rect = palette_rect(out.logical_size);
+            let rect = palette_rect(logical_size);
             let dl = self.ui_plugins.build_palette(
                 &self.palette.model(),
                 (rect.width, rect.height),
@@ -594,8 +614,6 @@ impl StageApp {
             );
             built.push((self.palette_layer, rect, dl));
         }
-        self.flush_plugin_runtime_events();
-        built
     }
 
     pub(super) fn active_overlay_output(&self) -> Option<OutputId> {

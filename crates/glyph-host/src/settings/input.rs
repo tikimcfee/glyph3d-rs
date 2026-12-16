@@ -372,13 +372,24 @@ impl SettingsWindow {
             self.drag_offset = Some(Vec2::new(pt.x - rect.x, pt.y - rect.y));
             return SettingsOutcome::Redraw;
         }
+        self.handle_search_hit(hit, cfg)
+            .or_else(|| self.handle_tab_hit(hit))
+            .or_else(|| self.handle_scroll_hit(hit, viewport, cfg, keybinds))
+            .or_else(|| self.handle_keybind_hit(hit, mods, cfg, keybinds))
+            .or_else(|| self.handle_property_hit(hit, cfg, keybinds))
+            .or_else(|| self.handle_footer_hit(hit, cfg))
+            .unwrap_or(SettingsOutcome::Ignored)
+    }
+
+    /// The search field: focus, clear, widen to all tabs.
+    fn handle_search_hit(&mut self, hit: &str, cfg: &StageLiveConfig) -> Option<SettingsOutcome> {
         if hit == "settings:search:input" {
             self.recorder = None;
             self.search_focused = true;
             if self.editing.is_some() {
-                return self.commit_text_edit(cfg);
+                return Some(self.commit_text_edit(cfg));
             }
-            return SettingsOutcome::Redraw;
+            return Some(SettingsOutcome::Redraw);
         }
         if hit == "settings:search:clear" {
             self.search_query.clear();
@@ -387,7 +398,7 @@ impl SettingsWindow {
             self.search_focused = true;
             self.recorder = None;
             self.editing = None;
-            return SettingsOutcome::Redraw;
+            return Some(SettingsOutcome::Redraw);
         }
         if hit == "settings:search:scope_all" {
             self.search_scope_all = true;
@@ -395,8 +406,13 @@ impl SettingsWindow {
             self.search_focused = true;
             self.recorder = None;
             self.editing = None;
-            return SettingsOutcome::Redraw;
+            return Some(SettingsOutcome::Redraw);
         }
+        None
+    }
+
+    /// A tab click; with a search query it narrows or widens the search instead.
+    fn handle_tab_hit(&mut self, hit: &str) -> Option<SettingsOutcome> {
         if let Some(tab_id) = hit.strip_prefix("settings:tab:") {
             if let Some(tab) = SettingsTab::parse(tab_id) {
                 if self.has_search_query() {
@@ -409,49 +425,67 @@ impl SettingsWindow {
                     self.scroll_offset = 0;
                     self.recorder = None;
                     self.editing = None;
-                    return SettingsOutcome::Redraw;
+                    return Some(SettingsOutcome::Redraw);
                 }
                 if self.tab != tab {
                     self.tab = tab;
                     self.scroll_offset = 0;
                     self.recorder = None;
                     self.editing = None;
-                    return SettingsOutcome::Redraw;
+                    return Some(SettingsOutcome::Redraw);
                 }
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
+        None
+    }
+
+    fn handle_scroll_hit(
+        &mut self,
+        hit: &str,
+        viewport: (f32, f32),
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> Option<SettingsOutcome> {
         if hit == "settings:scroll_up" {
             if self.scroll_offset > 0 {
                 self.scroll_offset -= 1;
-                return SettingsOutcome::Redraw;
+                return Some(SettingsOutcome::Redraw);
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
         if hit == "settings:scroll_down" {
             let max_s = self.max_scroll_for(viewport, cfg, keybinds);
             if self.scroll_offset < max_s {
                 self.scroll_offset += 1;
-                return SettingsOutcome::Redraw;
+                return Some(SettingsOutcome::Redraw);
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
+        None
+    }
 
-        // Keybindings recording controls.
+    fn handle_keybind_hit(
+        &mut self,
+        hit: &str,
+        mods: Modifiers,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> Option<SettingsOutcome> {
         if hit == "settings:kb:cancel" {
             if self.recorder.take().is_some() {
                 self.set_status("Recording cancelled", SettingsStatusTone::Muted);
-                return SettingsOutcome::Redraw;
+                return Some(SettingsOutcome::Redraw);
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
         if hit == "settings:kb:confirm" {
             if let Some(rec) = self.recorder.take() {
                 if let Some(chord) = rec.captured() {
-                    return self.commit_recorded_chord(rec.target(), chord, cfg, keybinds);
+                    return Some(self.commit_recorded_chord(rec.target(), chord, cfg, keybinds));
                 }
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
         if hit == "settings:kb:unbind" {
             if let Some(rec) = self.recorder.take() {
@@ -463,13 +497,13 @@ impl SettingsWindow {
                     format!("Unbound {} (click Save to persist)", action.label()),
                     SettingsStatusTone::Muted,
                 );
-                return SettingsOutcome::ApplyConfig {
+                return Some(SettingsOutcome::ApplyConfig {
                     next: Box::new(next),
                     persist: false,
                     clear_cli_wm_mod: false,
-                };
+                });
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
         if let Some(action_id) = hit.strip_prefix("settings:kb:rec:") {
             if let Some(action) = KeybindAction::from_id(action_id) {
@@ -482,9 +516,9 @@ impl SettingsWindow {
                     ),
                     SettingsStatusTone::Muted,
                 );
-                return SettingsOutcome::Redraw;
+                return Some(SettingsOutcome::Redraw);
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
         if let Some(action_id) = hit.strip_prefix("settings:kb:reset:") {
             if let Some(action) = KeybindAction::from_id(action_id) {
@@ -497,16 +531,23 @@ impl SettingsWindow {
                     format!("Reset {} to default", action.label()),
                     SettingsStatusTone::Muted,
                 );
-                return SettingsOutcome::ApplyConfig {
+                return Some(SettingsOutcome::ApplyConfig {
                     next: Box::new(next),
                     persist: false,
                     clear_cli_wm_mod: false,
-                };
+                });
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
+        None
+    }
 
-        // Property row controls.
+    fn handle_property_hit(
+        &mut self,
+        hit: &str,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> Option<SettingsOutcome> {
         if let Some(prop_key) = hit.strip_prefix("settings:prop:edit:") {
             if let Some(prop) = Setting::find(prop_key) {
                 if self
@@ -514,7 +555,7 @@ impl SettingsWindow {
                     .as_ref()
                     .is_some_and(|e| std::ptr::eq(e.prop, prop))
                 {
-                    return SettingsOutcome::Ignored;
+                    return Some(SettingsOutcome::Ignored);
                 }
                 if let Some(initial) = prop.initial_edit_text(cfg) {
                     self.recorder = None;
@@ -530,10 +571,10 @@ impl SettingsWindow {
                         ),
                         SettingsStatusTone::Muted,
                     );
-                    return SettingsOutcome::Redraw;
+                    return Some(SettingsOutcome::Redraw);
                 }
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:toggle:") {
             if let Some(prop) = Setting::find(prop_key) {
@@ -546,26 +587,26 @@ impl SettingsWindow {
                         format!("Updated {} (click Save to persist)", prop.label),
                         SettingsStatusTone::Muted,
                     );
-                    return SettingsOutcome::ApplyConfig {
+                    return Some(SettingsOutcome::ApplyConfig {
                         next: Box::new(next),
                         persist: false,
                         clear_cli_wm_mod: false,
-                    };
+                    });
                 }
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:prev:") {
-            return self.handle_enum_click(prop_key, false, cfg, keybinds.wm_mod());
+            return Some(self.handle_enum_click(prop_key, false, cfg, keybinds.wm_mod()));
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:next:") {
-            return self.handle_enum_click(prop_key, true, cfg, keybinds.wm_mod());
+            return Some(self.handle_enum_click(prop_key, true, cfg, keybinds.wm_mod()));
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:dec:") {
-            return self.handle_step_click(prop_key, -1.0, cfg);
+            return Some(self.handle_step_click(prop_key, -1.0, cfg));
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:inc:") {
-            return self.handle_step_click(prop_key, 1.0, cfg);
+            return Some(self.handle_step_click(prop_key, 1.0, cfg));
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:reset:") {
             if let Some(prop) = Setting::find(prop_key) {
@@ -579,16 +620,19 @@ impl SettingsWindow {
                     format!("Reset {} to default", prop.label),
                     SettingsStatusTone::Muted,
                 );
-                return SettingsOutcome::ApplyConfig {
+                return Some(SettingsOutcome::ApplyConfig {
                     next: Box::new(next),
                     persist: false,
                     clear_cli_wm_mod: prop.key == WM_MOD_KEY,
-                };
+                });
             }
-            return SettingsOutcome::Ignored;
+            return Some(SettingsOutcome::Ignored);
         }
+        None
+    }
 
-        // Footer actions.
+    /// Footer actions: reset tab, reset all, save.
+    fn handle_footer_hit(&mut self, hit: &str, cfg: &StageLiveConfig) -> Option<SettingsOutcome> {
         if hit == "settings:reset_tab" {
             self.recorder = None;
             self.editing = None;
@@ -610,11 +654,11 @@ impl SettingsWindow {
                 ),
                 SettingsStatusTone::Muted,
             );
-            return SettingsOutcome::ApplyConfig {
+            return Some(SettingsOutcome::ApplyConfig {
                 next: Box::new(next),
                 persist: false,
                 clear_cli_wm_mod: self.tab == SettingsTab::Behavior,
-            };
+            });
         }
         if hit == "settings:reset_all" {
             self.recorder = None;
@@ -624,11 +668,11 @@ impl SettingsWindow {
                 "Reset all settings & keybindings to defaults (click Save to persist)",
                 SettingsStatusTone::Muted,
             );
-            return SettingsOutcome::ApplyConfig {
+            return Some(SettingsOutcome::ApplyConfig {
                 next: Box::new(StageLiveConfig::default()),
                 persist: false,
                 clear_cli_wm_mod: true,
-            };
+            });
         }
         if hit == "settings:save" {
             self.recorder = None;
@@ -639,18 +683,17 @@ impl SettingsWindow {
                         cur.has_error = true;
                     }
                     self.set_status(err, SettingsStatusTone::Error);
-                    return SettingsOutcome::Redraw;
+                    return Some(SettingsOutcome::Redraw);
                 }
                 self.editing = None;
             }
-            return SettingsOutcome::ApplyConfig {
+            return Some(SettingsOutcome::ApplyConfig {
                 next: Box::new(to_save),
                 persist: true,
                 clear_cli_wm_mod: false,
-            };
+            });
         }
-
-        SettingsOutcome::Ignored
+        None
     }
 
     fn handle_enum_click(
