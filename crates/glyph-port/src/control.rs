@@ -192,6 +192,12 @@ pub enum ControlCommand {
         shader: StageShaderKind,
         source: ShaderSource,
     },
+    /// Focus terminal `id` of group `ns` (`ns@host` for a remote group), or open it beside the
+    /// others, as a click on it in the group list does. It takes the keyboard.
+    OpenTerminal {
+        ns: String,
+        id: String,
+    },
     /// Return the current authoritative live Stage configuration (`ThemeTokens`, WM, anim, compose).
     GetConfig,
     /// Validate and atomically apply a partial JSON patch to live Stage configuration.

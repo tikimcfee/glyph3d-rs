@@ -13,6 +13,7 @@ mod gfx;
 mod live_tests;
 mod nav;
 mod pages;
+mod stage;
 #[cfg(test)]
 mod tests;
 
@@ -54,6 +55,8 @@ pub struct App {
     /// Whether the bus is connected, and why not.
     down: Option<String>,
     pub palette: draw::Palette,
+    /// The control socket of the Stage hosting this window, if any.
+    pub stage: Option<PathBuf>,
 }
 
 impl App {
@@ -68,6 +71,7 @@ impl App {
             version: 0,
             down: None,
             palette: draw::Palette::dark(),
+            stage: None,
         }
     }
 
@@ -81,6 +85,7 @@ impl App {
             version: 0,
             down: Some("connecting".into()),
             palette: draw::Palette::dark(),
+            stage: None,
         };
         app.sync();
         Ok(app)
@@ -106,6 +111,21 @@ impl App {
                 Err(e) => format!("failed: {e}"),
             };
         }
+    }
+
+    /// Shows the agent's terminal in the Stage hosting this window, or says why it can't.
+    fn open(&mut self, host: usize, agent: usize) {
+        let opened = stage::terminal_of(&self.model.view, host, agent).and_then(|(ns, id)| {
+            let socket = self.stage.as_ref().ok_or_else(|| {
+                "Open Agent Manager inside Stage to jump to an agent's terminal.".to_string()
+            })?;
+            stage::open_terminal(socket, &ns, &id)
+        });
+        let name = &self.model.view.hosts[host].agents[agent].name;
+        self.nav.status = match opened {
+            Ok(()) => format!("Opened {name}'s terminal."),
+            Err(why) => why,
+        };
     }
 
     /// Sends a confirmed command to the bus, or says what it would send.
@@ -140,6 +160,10 @@ impl App {
         match self.nav.key(key, &rows, &self.model.view) {
             Outcome::Run(command) => {
                 self.run(&command);
+                false
+            }
+            Outcome::Open { host, agent } => {
+                self.open(host, agent);
                 false
             }
             Outcome::Quit => true,
@@ -389,6 +413,8 @@ fn main() {
     };
     let mut app = app;
     app.palette = palette;
+    // Stage gives the apps it launches its control socket.
+    app.stage = std::env::var_os("GLYPH_STAGE_SOCKET").map(PathBuf::from);
     let mut w = Windowed {
         app,
         gfx: None,

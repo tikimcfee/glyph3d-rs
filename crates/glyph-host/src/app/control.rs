@@ -168,6 +168,16 @@ impl StageApp {
                 };
                 (resp, false)
             }
+            ControlCommand::OpenTerminal { ns, id: term } => {
+                let key = format!("{ns}/{term}");
+                let resp = if self.terms.terminal_key(&key).is_some() {
+                    self.attach_hidden_terminal(&key);
+                    ControlResponse::ok(id, serde_json::json!({ "ns": ns, "id": term }))
+                } else {
+                    ControlResponse::err(id, format!("Stage has no terminal group {ns}"))
+                };
+                (resp, true)
+            }
             ControlCommand::StopGroup { group } => {
                 let resp = match self.trigger_stop_group(&group) {
                     Ok(armed) => ControlResponse::ok(

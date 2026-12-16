@@ -289,3 +289,48 @@ fn dates_read_like_the_usage_page() {
     assert!(line.ends_with("(5h ago)"), "{line}");
     assert_eq!(draw::friendly_dates("no dates here", now), "no dates here");
 }
+
+#[test]
+fn enter_opens_an_agents_terminal_or_says_plainly_why_not() {
+    let mut app = App::fixture();
+    let rows = app.rows();
+    let view = app.model.view.clone();
+    let find = |pred: &dyn Fn(&agent_manager_core::AgentRow, usize) -> bool| {
+        rows.iter().position(|r| match r.item() {
+            Some(Item::Agent { host, agent }) => pred(&view.hosts[host].agents[agent], host),
+            _ => false,
+        })
+    };
+    // Enter on an agent asks to open it; outside Stage the footer says why it can't.
+    let live = find(&|a, h| h == 0 && a.live && a.status != "ended" && !a.session.is_empty());
+    app.nav.select_row(&rows, live.expect("a live local agent"));
+    assert!(!app.key(Key::Enter));
+    assert!(
+        app.nav.status.contains("inside Stage"),
+        "{}",
+        app.nav.status
+    );
+    assert!(app.nav.confirm.is_none(), "Enter never opens an answer");
+    // An ended agent, and one on another host.
+    let ended = find(&|a, _| a.status == "ended").unwrap();
+    app.nav.select_row(&rows, ended);
+    app.key(Key::Enter);
+    assert!(app.nav.status.contains("has ended"), "{}", app.nav.status);
+    let remote = find(&|_, h| h != 0).unwrap();
+    app.nav.select_row(&rows, remote);
+    app.key(Key::Enter);
+    assert!(
+        app.nav.status.contains("only this host"),
+        "{}",
+        app.nav.status
+    );
+    // The group and terminal come from the agent's record.
+    let Some(Item::Agent { host, agent }) = rows[live.unwrap()].item() else {
+        unreachable!()
+    };
+    let a = &view.hosts[host].agents[agent];
+    assert_eq!(
+        crate::stage::terminal_of(&view, host, agent),
+        Ok((a.namespace.clone(), a.session.clone()))
+    );
+}
