@@ -79,7 +79,7 @@ impl App {
             nav: Nav::default(),
             fleet: Some(fleet),
             version: 0,
-            down: Some("Connecting to the bus…".into()),
+            down: Some("connecting".into()),
             palette: draw::Palette::dark(),
         };
         app.sync();
@@ -94,8 +94,9 @@ impl App {
             self.version = snap.version;
             self.model = snap.model.clone();
             self.down = (!snap.connected).then(|| {
-                let why = snap.last_error.as_deref().unwrap_or("no answer yet");
-                format!("Not connected to the bus ({why}). Is `agent` running on this host?")
+                snap.last_error
+                    .clone()
+                    .unwrap_or_else(|| "no answer yet".into())
             });
         }
         for reply in fleet.take_replies() {
@@ -177,8 +178,8 @@ impl App {
         if self.fleet.is_none() {
             return "Demo data (--fixture)".into();
         }
-        if self.down.is_some() {
-            return "Offline".into();
+        if let Some(why) = &self.down {
+            return format!("Offline: {why}");
         }
         let mut s = "Live".to_string();
         if let Some(t) = self.model.read_at {
@@ -194,7 +195,10 @@ impl App {
         let footer = self.source();
         let source = draw::Source {
             footer: &footer,
-            offline: self.down.as_deref(),
+            offline: self
+                .down
+                .is_some()
+                .then_some("Not connected to the bus. Is `agent` running on this host?"),
         };
         let rows = self.rows();
         let (model, nav, now) = (&self.model, &self.nav, self.now());

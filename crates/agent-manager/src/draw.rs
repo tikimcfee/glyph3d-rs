@@ -309,7 +309,7 @@ pub fn screen(
     }
 
     list(&mut pen, nav, rows, at.list, source.offline);
-    if let Some(panel) = at.detail {
+    if let Some(panel) = at.detail.filter(|_| !rows.is_empty()) {
         let item = nav.selected(rows).and_then(|i| rows[i].item());
         detail(&mut pen, model, item, panel, now);
     }
