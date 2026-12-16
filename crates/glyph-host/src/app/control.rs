@@ -168,6 +168,16 @@ impl StageApp {
                 };
                 (resp, false)
             }
+            ControlCommand::StopGroup { group } => {
+                let resp = match self.trigger_stop_group(&group) {
+                    Ok(armed) => ControlResponse::ok(
+                        id,
+                        serde_json::json!({ "group": group, "stopping": !armed }),
+                    ),
+                    Err(e) => ControlResponse::err(id, e),
+                };
+                (resp, false)
+            }
             ControlCommand::RefreshAppCache => (self.refresh_app_cache_reply(id), false),
             ControlCommand::QueryAdapter { name } => (self.query_adapter_reply(id, &name), false),
             ControlCommand::PluginStatus => (self.plugin_status_reply(id), false),

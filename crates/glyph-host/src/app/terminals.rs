@@ -649,30 +649,29 @@ impl StageApp {
     }
     /// The two-step stop of a whole group: the first press arms it (the notice names the group
     /// and its count), the second asks termd to stop it.
-    pub(super) fn trigger_stop_group(&mut self, key: &str) {
+    pub(super) fn trigger_stop_group(&mut self, key: &str) -> Result<bool, String> {
         let Some(target) = self.terms.group_target(key) else {
             let _ = self.kill_arm.cancel();
-            return;
+            return Err(format!("no group {key:?}"));
         };
         let now = Instant::now();
+        self.screens.mark_redraw_all();
         match self
             .kill_arm
             .trigger(ArmedKillTarget::HiddenTerminal(key.to_owned()), now)
         {
-            KillArmOutcome::Armed(_) => self.screens.mark_redraw_all(),
+            KillArmOutcome::Armed(_) => Ok(true),
             KillArmOutcome::Confirmed(_) => {
                 let count = self.terms.terminals_of(&target).len();
-                match self.terms.dir.stop(&target) {
-                    Ok(()) => {
-                        self.diagnostics.record(
-                            "info",
-                            "terminal",
-                            format!("stopping group '{key}' ({count} terminals)"),
-                        );
-                    }
-                    Err(err) => self.record_diagnostic_error("terminal", "STOP ERR", err),
-                }
-                self.screens.mark_redraw_all();
+                self.terms.dir.stop(&target).inspect_err(|err| {
+                    self.record_diagnostic_error("terminal", "STOP ERR", err.clone());
+                })?;
+                self.diagnostics.record(
+                    "info",
+                    "terminal",
+                    format!("stopping group '{key}' ({count} terminals)"),
+                );
+                Ok(false)
             }
         }
     }

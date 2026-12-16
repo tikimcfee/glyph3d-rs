@@ -267,7 +267,9 @@ impl StageApp {
                     self.trigger_kill_hidden_terminal(&termd_id);
                 }
                 DockAction::FoldGroup(key) => self.toggle_group_fold(&key),
-                DockAction::StopGroup(key) => self.trigger_stop_group(&key),
+                DockAction::StopGroup(key) => {
+                    let _ = self.trigger_stop_group(&key);
+                }
                 DockAction::ToggleCollapse
                 | DockAction::FlipSide
                 | DockAction::SetSide(_)

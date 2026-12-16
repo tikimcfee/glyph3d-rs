@@ -152,6 +152,11 @@ pub enum ControlCommand {
     KillApp {
         pid: u32,
     },
+    /// Stop every terminal of terminal group `group` (`ns`, or `ns@host`): the first call
+    /// arms it for 3 s, a second within that stops it through termd.
+    StopGroup {
+        group: String,
+    },
     /// Force-refresh the write-through application launcher cache.
     RefreshAppCache,
     /// Query an optional host adapter by name (e.g. `"fleet"`), keeping `glyph-port` content-agnostic.
