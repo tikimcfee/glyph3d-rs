@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Agent Manager
+GenericName=Fleet of AI agents
+Comment=Agents, tasks, friction, usage and sessions on every linked machine
+Exec=agent-manager
+TryExec=agent-manager
+Terminal=false
+Categories=Development;
+Keywords=agent;fleet;tasks;friction;usage;sessions;
+StartupNotify=true
+StartupWMClass=agent-manager

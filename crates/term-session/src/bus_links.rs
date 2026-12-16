@@ -38,12 +38,7 @@ pub(crate) enum BusLinkEvent {
     /// The local bus is up or down (`up: false` also when a serving `stream.sock` closed).
     Bus { up: bool },
     /// A peer host's link, only when its `ver` is newer than the last one seen on this connection.
-    HostLink {
-        host: String,
-        up: bool,
-        reason: Option<String>,
-        ver: u64,
-    },
+    HostLink { host: String, up: bool },
 }
 
 #[derive(Deserialize)]
@@ -55,8 +50,6 @@ enum WireWatchEvent {
     Link {
         host: String,
         up: bool,
-        #[serde(default)]
-        reason: Option<String>,
         ver: u64,
     },
     #[serde(other)]
@@ -171,21 +164,11 @@ fn read_links(sock: UnixStream, on_event: &(dyn Fn(BusLinkEvent) + Send + Sync))
                     served = true;
                     on_event(BusLinkEvent::Bus { up });
                 }
-                Ok(WireWatchEvent::Link {
-                    host,
-                    up,
-                    reason,
-                    ver,
-                }) => {
+                Ok(WireWatchEvent::Link { host, up, ver }) => {
                     served = true;
                     if seen_ver.get(&host).is_none_or(|&prev| ver > prev) {
                         seen_ver.insert(host.clone(), ver);
-                        on_event(BusLinkEvent::HostLink {
-                            host,
-                            up,
-                            reason,
-                            ver,
-                        });
+                        on_event(BusLinkEvent::HostLink { host, up });
                     }
                 }
                 Ok(WireWatchEvent::Unknown) | Err(_) => {}
@@ -377,15 +360,11 @@ mod tests {
                 BusLinkEvent::HostLink {
                     host: "peer-a".into(),
                     up: true,
-                    reason: None,
-                    ver: 5,
                 },
                 // The stale ver 3 and the repeated ver 5 are dropped.
                 BusLinkEvent::HostLink {
                     host: "peer-a".into(),
                     up: false,
-                    reason: Some("host_offline".into()),
-                    ver: 6,
                 },
             ],
         );

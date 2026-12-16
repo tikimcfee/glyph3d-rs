@@ -27,9 +27,7 @@ pub use coalesce::{
 pub use conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
 pub use directory::{Captured, Done, NsState, Snapshot, TerminalDirectory, Ticket};
 pub use glyph_vt::Theme;
-pub use hub::{
-    DaemonEvent, DaemonState, HubOptions, SessionHub, SessionSeed, SpawnOptions, SubscribeMode,
-};
+pub use hub::{DaemonState, HubOptions, SessionHub, SpawnOptions, SubscribeMode};
 pub use local_sock::fs_watch;
 pub use session::{
     merge_wire_modes, merge_wire_modes_for_proto, CachedLease, ExitInfo, ScreenFillDelta,

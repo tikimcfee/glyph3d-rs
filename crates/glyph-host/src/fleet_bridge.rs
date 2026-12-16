@@ -1,56 +1,27 @@
-//! Optional host-side fleet/agent status adapter (`ControlCommand::QueryAdapter { name: "fleet" }`)
-//! mapping live terminal sessions to titlebar status pills and Command Palette quick-jump entries.
+//! Stage's view of the fleet: titlebar status pills and Command Palette entries for live agents,
+//! served to `ControlCommand::QueryAdapter { name: "fleet" }`.
 //!
-//! Kept strictly inside `glyph-host` so `glyph-wm` and `glyph-port` remain 100% agent-agnostic.
+//! [`fleet_client::Fleet`] owns the bus connection and the model; this module only finds the
+//! socket and projects the model's agents for Stage. Kept inside `glyph-host` so `glyph-wm` and
+//! `glyph-port` stay agent-agnostic.
 //!
-//! ## Transport and model
-//! - [`fleet_client::ControlClient`] owns the one `<bus_dir>/control.sock` connection: the
-//!   socket-parent and peer-UID checks, NDJSON framing, `hello`, the `events_subscribe` replay
-//!   and the zero-timer `SocketWatcher` reconnect. This module never touches the socket.
-//! - [`agent_manager_core::Model`] owns the fleet view and its ordering: `rpc view`
-//!   (`Slice::Agents`) answers, pushed bus events (`Model::on_bus_at` with the event's
-//!   `(bus_instance, host_ver)`) and the read sequence that keeps an older answer from replacing
-//!   a newer one. This module only carries notes into it and projects its view.
-//! - One worker thread (`glyph-fleet-bridge`) is the model's single writer. It blocks on a
-//!   condvar until the client reports a note or a caller asks for a refresh: no timers, no
-//!   polling. Queued events are bounded ([`MAX_QUEUED_EVENTS`]); past that they are dropped and
-//!   the agents slice is read afresh.
-//! - After every change the worker publishes a [`FleetAgent`] projection (live agents only) and
-//!   calls the host's `wake`.
 //! - Degrades to a zero-thread no-op when `GLYPH_NO_FLEET=1` (or `GLYPH_STAGE_NO_FLEET=1`) or
 //!   when no bus installation is found at startup ([`discover_control_socket`]).
 //! - **Namespace scope:** [`match_terminal_to_agent`] requires an exact match on the terminal's
 //!   `termd_id` (or exact title match against an agent's session/name) to avoid false-positive
 //!   status pills.
 
-use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex};
 
-use agent_manager_core::follow::{BusLine, Ended, HostRead, ViewRead};
-use agent_manager_core::state::Effect;
-use agent_manager_core::{Model, Slice, View};
-use agent_wire::{
-    ControlEvent, ControlHelloData, ControlOp, ControlResponse, ManageRequest, ManageViewRequest,
-    OP_VIEW,
-};
-use fleet_client::{ControlClient, ControlNote, ControlSink};
+use agent_manager_core::{Slice, View};
+use fleet_client::Fleet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Client name this bridge sends in `hello`.
 const CLIENT_NAME: &str = "stage";
-
-/// Most `rpc`s in flight on the connection at once (the bus refuses the 17th concurrent one on a
-/// connection); the rest wait here, in order.
-const MAX_RPC_IN_FLIGHT: usize = 12;
-
-/// Bus events queued before the worker counts as too far behind to catch up one by one: past
-/// this they are dropped and the agents slice is read afresh, as on a new subscription.
-pub const MAX_QUEUED_EVENTS: usize = 2048;
-
 /// Lifecycle state reported for a fleet agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentStatus {
@@ -187,48 +158,21 @@ fn match_terminal_to_agent_scoped<'a>(
         None => true,
     };
 
-    if let Some(tid) = termd_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(a) = agents
-            .iter()
-            .find(|a| scope_ok(a) && !a.session.is_empty() && a.session == tid)
-        {
-            return Some(a);
-        }
-        if let Some(stripped) = tid.strip_prefix("agent-") {
-            if let Some(a) = agents
-                .iter()
-                .find(|a| scope_ok(a) && !a.name.is_empty() && a.name == stripped)
-            {
-                return Some(a);
-            }
-        }
-        return agents
-            .iter()
-            .find(|a| scope_ok(a) && !a.name.is_empty() && a.name == tid);
-    }
-
-    let trimmed_title = title.trim();
-    if trimmed_title.is_empty() {
+    // An authoritative termd id is the only key when present; the title only without one.
+    let key = termd_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| title.trim());
+    if key.is_empty() {
         return None;
     }
-
-    if let Some(a) = agents
-        .iter()
-        .find(|a| scope_ok(a) && !a.session.is_empty() && a.session == trimmed_title)
-    {
-        return Some(a);
-    }
-    if let Some(stripped) = trimmed_title.strip_prefix("agent-") {
-        if let Some(a) = agents
-            .iter()
-            .find(|a| scope_ok(a) && !a.name.is_empty() && a.name == stripped)
-        {
-            return Some(a);
-        }
-    }
-    agents
-        .iter()
-        .find(|a| scope_ok(a) && !a.name.is_empty() && a.name == trimmed_title)
+    let find = |f: &dyn Fn(&FleetAgent) -> bool| agents.iter().find(|a| scope_ok(a) && f(a));
+    find(&|a| !a.session.is_empty() && a.session == key)
+        .or_else(|| {
+            let name = key.strip_prefix("agent-")?;
+            find(&|a| !a.name.is_empty() && a.name == name)
+        })
+        .or_else(|| find(&|a| !a.name.is_empty() && a.name == key))
 }
 
 /// Match a terminal surface against known [`FleetAgent`] entries.
@@ -368,9 +312,10 @@ fn project_agents(view: &View, local_host: Option<&str>) -> Vec<FleetAgent> {
         .collect()
 }
 
-/// What the worker publishes for the window thread.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct SharedState {
+/// The projection Stage reads, rebuilt when the fleet publishes a new snapshot.
+#[derive(Clone, Debug, Default)]
+struct Seen {
+    version: u64,
     agents: Vec<FleetAgent>,
     local_host: Option<String>,
     connected: bool,
@@ -378,395 +323,18 @@ struct SharedState {
     stream_socket: Option<PathBuf>,
 }
 
-/// One item queued for the worker in strict FIFO order.
-enum InboxItem {
-    Note(ControlNote),
-    EventsDropped,
-}
-
-/// What wakes the worker.
-#[derive(Default)]
-struct Inbox {
-    notes: VecDeque<InboxItem>,
-    /// `ControlNote::Event`s in `notes` (bounded by [`MAX_QUEUED_EVENTS`]).
-    queued_events: usize,
-    refresh: bool,
-    stopped: bool,
-}
-
-/// Queues a client note. Events past [`MAX_QUEUED_EVENTS`] are all stripped and replaced with a
-/// single [`InboxItem::EventsDropped`] appended at the back of the queue (preserving strict FIFO
-/// ordering relative to earlier `Up`, `Down`, and `Reply` notes).
-fn queue_note(inbox: &mut Inbox, note: ControlNote) {
-    if !matches!(note, ControlNote::Event(_)) {
-        inbox.notes.push_back(InboxItem::Note(note));
-        return;
-    }
-    if inbox.queued_events >= MAX_QUEUED_EVENTS {
-        inbox
-            .notes
-            .retain(|n| !matches!(n, InboxItem::Note(ControlNote::Event(_))));
-        inbox.queued_events = 0;
-        if !matches!(inbox.notes.back(), Some(InboxItem::EventsDropped)) {
-            inbox.notes.push_back(InboxItem::EventsDropped);
-        }
-        return;
-    }
-    inbox.queued_events += 1;
-    inbox.notes.push_back(InboxItem::Note(note));
-}
-
-struct Shared {
-    state: Mutex<SharedState>,
-    inbox: Mutex<Inbox>,
-    ready: Condvar,
-}
-
-impl Shared {
-    fn new(state: SharedState) -> Self {
-        Self {
-            state: Mutex::new(state),
-            inbox: Mutex::new(Inbox::default()),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn state(&self) -> MutexGuard<'_, SharedState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn inbox(&self) -> MutexGuard<'_, Inbox> {
-        self.inbox.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn push_note(&self, note: ControlNote) {
-        queue_note(&mut self.inbox(), note);
-        self.ready.notify_one();
-    }
-
-    fn ask_refresh(&self) {
-        self.inbox().refresh = true;
-        self.ready.notify_one();
-    }
-
-    fn stop(&self) {
-        self.inbox().stopped = true;
-        self.ready.notify_one();
-    }
-}
-
-/// What the worker needs of the bus connection: [`ControlClient`] in production, a scripted
-/// stand-in in tests that drive the model's ordering without a socket.
-trait BusPort {
-    fn request(&self, op: ControlOp) -> Result<u64, String>;
-    fn subscribe(&self, hosts: Vec<String>);
-}
-
-impl BusPort for Arc<ControlClient> {
-    fn request(&self, op: ControlOp) -> Result<u64, String> {
-        ControlClient::request(self, op)
-    }
-
-    fn subscribe(&self, hosts: Vec<String>) {
-        // `false` means already subscribed (or down: the next connection replays it).
-        let _ = ControlClient::subscribe(self, hosts);
-    }
-}
-
-/// An `rpc view` in flight.
-enum Pending {
-    Full(ViewRead),
-    Host(HostRead),
-}
-
-/// The `rpc view` payload for `slices` of `hosts` (empty: every host the bus follows).
-fn view_payload(slices: &[Slice], fresh: bool, hosts: Vec<String>) -> serde_json::Value {
-    let req = ManageViewRequest {
-        manage: ManageRequest {
-            only: slices.to_vec(),
-            fresh,
-            ..ManageRequest::default()
-        },
-        hosts,
-        local: false,
-    };
-    serde_json::to_value(req).unwrap_or(serde_json::Value::Null)
-}
-
-/// The model's single writer: carries client notes into [`Model`] and its effects out as
-/// `rpc view` requests.
-struct Worker<B: BusPort> {
-    bus: B,
-    model: Model,
-    pending: HashMap<u64, Pending>,
-    deferred: VecDeque<(serde_json::Value, Pending)>,
-    hello: Option<ControlHelloData>,
-    down_reason: Option<String>,
-    closing_reason: Option<String>,
-    shared: Arc<Shared>,
-    wake: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl<B: BusPort> Worker<B> {
-    fn new(bus: B, shared: Arc<Shared>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let mut model = Model::with_slices([Slice::Agents]);
-        // Follow from the start; the first read comes with the subscription's `connected` event.
-        let _ = model.start_follow();
-        Self {
-            bus,
-            model,
-            pending: HashMap::new(),
-            deferred: VecDeque::new(),
-            hello: None,
-            down_reason: None,
-            closing_reason: None,
-            shared,
-            wake,
-        }
-    }
-
-    fn handle_note(&mut self, note: ControlNote) {
-        match note {
-            ControlNote::Up(hello) => {
-                self.model.bus_started();
-                self.hello = Some(hello);
-                self.down_reason = None;
-                self.closing_reason = None;
-                // The client replays this on every reconnect; the bus answers each subscription
-                // with a `connected` event, which reads the agents slice.
-                self.bus.subscribe(self.model.follow_hosts());
-            }
-            ControlNote::Down(reason) => {
-                let was_up = self.hello.take().is_some();
-                let effective_reason = self.closing_reason.take().unwrap_or(reason);
-                let _ = self.model.bus_ended(&Ended {
-                    why: effective_reason.clone(),
-                    connected: was_up,
-                });
-                self.down_reason = Some(effective_reason);
-            }
-            ControlNote::Reply(resp) => self.handle_reply(resp),
-            ControlNote::Event(ev) => self.on_event(&ev),
-            ControlNote::Closing(c) => {
-                let msg = if c.message.is_empty() {
-                    format!("control.sock closing ({})", c.reason)
-                } else {
-                    format!("control.sock closing ({}): {}", c.reason, c.message)
-                };
-                log::warn!("glyph-host: {msg}");
-                self.closing_reason = Some(msg);
-            }
-            ControlNote::FocusAnswered => {}
-        }
-        self.publish();
-    }
-
-    fn on_event(&mut self, ev: &ControlEvent) {
-        let Some(line) = BusLine::from_kinded(&ev.event) else {
-            return;
-        };
-        let eff = self.model.on_bus_at(&line, &ev.bus_instance, ev.host_ver);
-        self.dispatch(eff);
-    }
-
-    /// A caller's refresh: read the agents slice using the bus's cached view (`fresh: false`).
-    fn refresh(&mut self) {
-        self.dispatch(Effect::Refresh {
-            slices: vec![Slice::Agents],
-            fresh: false,
-        });
-        self.publish();
-    }
-
-    /// Events were dropped for coming faster than they were handled: read afresh, as a new
-    /// subscription does.
-    fn resync(&mut self) {
-        log::warn!("glyph-host: too many fleet events queued; dropped them and reading afresh");
-        let eff = self.model.on_bus(&BusLine::Connected);
-        self.dispatch(eff);
-        self.publish();
-    }
-
-    fn dispatch(&mut self, eff: Effect) {
-        match eff {
-            // `Run` jobs belong to the manager's CLI runner; task items are slices
-            // this bridge never wants.
-            Effect::None | Effect::Run(_) | Effect::ReadItems(_) => {}
-            Effect::Refresh { slices, fresh } => {
-                if let Some(read) = self.model.begin_refresh_with(&slices, fresh) {
-                    let payload = view_payload(&read.slices, read.fresh, Vec::new());
-                    self.request(payload, Pending::Full(read));
-                }
-            }
-            Effect::ReadHosts(reads) => {
-                for read in reads {
-                    let payload = view_payload(&read.slices, read.fresh, vec![read.host.clone()]);
-                    self.request(payload, Pending::Host(read));
-                }
-            }
-            Effect::RestartFollow { hosts } => self.bus.subscribe(hosts),
-            Effect::Batch(effects) => {
-                for e in effects {
-                    self.dispatch(e);
-                }
-            }
-        }
-    }
-
-    /// Sends one `rpc view` (or queues it while [`MAX_RPC_IN_FLIGHT`] are out); an immediate
-    /// failure (bus down) completes the read with it.
-    fn request(&mut self, payload: serde_json::Value, pending: Pending) {
-        if self.pending.len() >= MAX_RPC_IN_FLIGHT {
-            self.deferred.push_back((payload, pending));
-            return;
-        }
-        let sent = self.bus.request(ControlOp::Rpc {
-            target: String::new(),
-            rpc: OP_VIEW.to_owned(),
-            payload: Some(payload),
-        });
-        match sent {
-            Ok(id) => {
-                self.pending.insert(id, pending);
-            }
-            Err(e) => self.complete(pending, Err(e)),
-        }
-    }
-
-    fn handle_reply(&mut self, resp: ControlResponse) {
-        let Some(pending) = self.pending.remove(&resp.id) else {
-            return;
-        };
-        let result = if resp.ok {
-            match resp.data {
-                Some(raw) => serde_json::from_str::<View>(raw.get())
-                    .map_err(|e| format!("the bus's `view` answer didn't parse: {e}")),
-                None => Err("the bus answered `view` without data".to_owned()),
-            }
-        } else {
-            Err(resp.error)
-        };
-        self.complete(pending, result);
-        while self.pending.len() < MAX_RPC_IN_FLIGHT {
-            let Some((payload, pending)) = self.deferred.pop_front() else {
-                break;
-            };
-            self.request(payload, pending);
-        }
-    }
-
-    fn complete(&mut self, pending: Pending, result: Result<View, String>) {
-        let now = chrono::Utc::now();
-        let eff = match pending {
-            Pending::Full(read) => self.model.full_read_done(&read, result, now),
-            Pending::Host(read) => self.model.host_read_done(&read, result, now),
-        };
-        self.dispatch(eff);
-    }
-
-    /// Projects the model for the window thread, waking it when anything changed.
-    fn publish(&self) {
-        let hello = self.hello.as_ref();
-        let local_host = hello
-            .map(|h| h.local_host.as_str())
-            .filter(|h| !h.is_empty())
-            .or_else(|| Some(self.model.view.host.as_str()).filter(|h| !h.is_empty()))
-            .map(str::to_owned);
-        let next = SharedState {
-            agents: project_agents(&self.model.view, local_host.as_deref()),
-            local_host,
-            connected: hello.is_some(),
-            last_error: self
-                .down_reason
-                .clone()
-                .or_else(|| self.model.load_error.clone()),
-            stream_socket: hello
-                .map(|h| h.stream_socket.as_str())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-        };
-        let changed = {
-            let mut state = self.shared.state();
-            if *state == next {
-                false
-            } else {
-                *state = next;
-                true
-            }
-        };
-        if changed {
-            (self.wake)();
-        }
-    }
-}
-
-enum Work {
-    Stop,
-    Note(ControlNote),
-    EventsDropped,
-    Refresh,
-}
-
-fn next_work(shared: &Shared) -> Work {
-    let mut inbox = shared.inbox();
-    loop {
-        if inbox.stopped {
-            return Work::Stop;
-        }
-        if let Some(item) = inbox.notes.pop_front() {
-            return match item {
-                InboxItem::Note(note) => {
-                    if matches!(note, ControlNote::Event(_)) {
-                        inbox.queued_events = inbox.queued_events.saturating_sub(1);
-                    }
-                    Work::Note(note)
-                }
-                InboxItem::EventsDropped => Work::EventsDropped,
-            };
-        }
-        if std::mem::take(&mut inbox.refresh) {
-            return Work::Refresh;
-        }
-        inbox = shared.ready.wait(inbox).unwrap_or_else(|e| e.into_inner());
-    }
-}
-
-fn run_worker(client: Arc<ControlClient>, shared: Arc<Shared>, wake: Arc<dyn Fn() + Send + Sync>) {
-    let mut worker = Worker::new(client, Arc::clone(&shared), wake);
-    loop {
-        match next_work(&shared) {
-            Work::Stop => break,
-            Work::Note(note) => worker.handle_note(note),
-            Work::EventsDropped => worker.resync(),
-            Work::Refresh => worker.refresh(),
-        }
-    }
-}
-
-/// Optional event-driven fleet status bridge over the local bus's `control.sock`
-/// ([`fleet_client::ControlClient`] + [`agent_manager_core::Model`], one worker thread, zero
-/// polling timers, zero subprocesses).
-///
-/// Degrades to a zero-thread, zero-overhead no-op when `control.sock` is unavailable or disabled
-/// via `GLYPH_NO_FLEET=1` (or `GLYPH_STAGE_NO_FLEET=1`).
+/// Stage's fleet status over [`fleet_client::Fleet`]; a zero-thread no-op when the bus is
+/// unavailable or disabled via `GLYPH_NO_FLEET=1` (or `GLYPH_STAGE_NO_FLEET=1`).
+#[derive(Debug)]
 pub struct FleetBridge {
-    enabled: bool,
-    shared: Arc<Shared>,
-    bus: Option<Arc<ControlClient>>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl std::fmt::Debug for FleetBridge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FleetBridge")
-            .field("enabled", &self.enabled)
-            .field("has_worker", &self.worker.is_some())
-            .finish()
-    }
+    fleet: Option<Fleet>,
+    /// Fixed agents for tests: enabled and read as connected, with no thread.
+    fixed: bool,
+    seen: Mutex<Arc<Seen>>,
 }
 
 impl FleetBridge {
-    /// Auto-discover `<bus_dir>/control.sock` and start the event-driven worker, or return
+    /// Auto-discover `<bus_dir>/control.sock` and start following the agents slice, or return
     /// [`Self::disabled`] (zero threads) if unavailable or opted out via `GLYPH_NO_FLEET`.
     #[must_use]
     pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
@@ -776,33 +344,18 @@ impl FleetBridge {
         }
     }
 
-    /// Start the event-driven bridge against an explicit `control.sock` path (for custom bus
-    /// locations and hermetic tests).
+    /// Start against an explicit `control.sock` path (custom bus locations and hermetic tests).
     #[must_use]
     pub fn start_with_socket(socket_path: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let shared = Arc::new(Shared::new(SharedState::default()));
-        let sink_shared = Arc::clone(&shared);
-        let sink: ControlSink = Arc::new(move |note| sink_shared.push_note(note));
-        let client = match ControlClient::start_with_client_name(socket_path, CLIENT_NAME, sink) {
-            Ok(client) => Arc::new(client),
+        match Fleet::start(socket_path, CLIENT_NAME, wake, &[Slice::Agents]) {
+            Ok(fleet) => Self {
+                fleet: Some(fleet),
+                ..Self::disabled()
+            },
             Err(err) => {
-                log::warn!("glyph-host: fleet bridge disabled: control.sock client failed ({err})");
-                return Self::disabled();
+                log::warn!("glyph-host: fleet bridge disabled: {err}");
+                Self::disabled()
             }
-        };
-        let bg = Arc::clone(&shared);
-        let worker_client = Arc::clone(&client);
-        let worker = thread::Builder::new()
-            .name("glyph-fleet-bridge".to_owned())
-            .spawn(move || run_worker(worker_client, bg, wake))
-            .map_err(|err| log::warn!("glyph-host: fleet bridge worker failed to start ({err})"))
-            .ok();
-        let enabled = worker.is_some();
-        Self {
-            enabled,
-            shared,
-            bus: enabled.then_some(client),
-            worker,
         }
     }
 
@@ -810,80 +363,83 @@ impl FleetBridge {
     #[must_use]
     pub fn disabled() -> Self {
         Self {
-            enabled: false,
-            shared: Arc::new(Shared::new(SharedState::default())),
-            bus: None,
-            worker: None,
+            fleet: None,
+            fixed: false,
+            seen: Mutex::new(Arc::default()),
         }
     }
 
-    /// Whether this bridge is active (live worker or static test snapshot).
+    /// Whether this bridge is active (live fleet or test fixture).
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
-        self.enabled
+        self.fleet.is_some() || self.fixed
+    }
+
+    /// The projection of the fleet's latest snapshot.
+    fn seen(&self) -> Arc<Seen> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fleet) = &self.fleet {
+            let snap = fleet.snapshot();
+            if snap.version != seen.version {
+                *seen = Arc::new(Seen {
+                    version: snap.version,
+                    agents: project_agents(&snap.model.view, snap.local_host.as_deref()),
+                    local_host: snap.local_host.clone(),
+                    connected: snap.connected,
+                    last_error: snap.last_error.clone(),
+                    stream_socket: snap.stream_socket.clone(),
+                });
+            }
+        }
+        Arc::clone(&seen)
     }
 
     /// Local host name reported by the fleet bus `hello` (or its view), if known.
     #[must_use]
     pub fn local_host(&self) -> Option<String> {
-        if !self.enabled {
-            return None;
-        }
-        self.shared.state().local_host.clone()
+        self.seen().local_host.clone()
     }
 
     /// The bus's `stream.sock` as its `hello` names it, while connected.
     #[must_use]
     pub fn stream_socket(&self) -> Option<PathBuf> {
-        if !self.enabled {
-            return None;
-        }
-        self.shared.state().stream_socket.clone()
+        self.seen().stream_socket.clone()
     }
 
-    /// Snapshot clone of known live fleet agents while connected to `control.sock` (or backed by a
-    /// static test fixture). Returns empty while a live worker is disconnected so palette entries
-    /// never display stale agent statuses.
+    /// Known live fleet agents while connected; empty while disconnected so palette entries
+    /// never show stale statuses.
     #[must_use]
     pub fn live_agents(&self) -> Vec<FleetAgent> {
-        if !self.enabled {
-            return Vec::new();
+        let seen = self.seen();
+        if seen.connected {
+            seen.agents.clone()
+        } else {
+            Vec::new()
         }
-        let guard = self.shared.state();
-        if self.worker.is_some() && !guard.connected {
-            return Vec::new();
-        }
-        guard.agents.clone()
     }
 
-    /// Ask the worker to read the agents slice afresh. No-op when disabled or static. A bus that
-    /// is down reconnects on its own (the client watches the socket); nothing here retries.
+    /// Ask the fleet to read the agents slice again. A bus that is down reconnects on its own.
     pub fn request_refresh(&self) {
-        if !self.enabled || self.worker.is_none() {
-            return;
+        if let Some(fleet) = &self.fleet {
+            fleet.refresh();
         }
-        self.shared.ask_refresh();
     }
 
     /// Resolve a titlebar status pill `(label, sRGB color)` for a local terminal window, if it
-    /// matches a known fleet agent on the local host while connected (or in static test fixtures).
-    /// Suppresses stale pills while a live bridge is disconnected from `control.sock`.
+    /// matches a known fleet agent on the local host while connected.
     #[must_use]
     pub fn badge_for_terminal(
         &self,
         termd_id: Option<&str>,
         title: &str,
     ) -> Option<(String, [f32; 4])> {
-        if !self.enabled {
-            return None;
-        }
-        let guard = self.shared.state();
-        if self.worker.is_some() && !guard.connected {
+        let seen = self.seen();
+        if !seen.connected {
             return None;
         }
         let agent = match_terminal_to_agent_scoped(
-            &guard.agents,
-            guard.local_host.as_deref(),
+            &seen.agents,
+            seen.local_host.as_deref(),
             termd_id,
             title,
         )?;
@@ -893,76 +449,58 @@ impl FleetBridge {
     /// JSON response payload for `ControlCommand::QueryAdapter { name: "fleet" }`.
     #[must_use]
     pub fn query_json(&self) -> serde_json::Value {
-        let state = self.shared.state().clone();
+        let seen = self.seen();
         serde_json::json!({
             "adapter": "fleet",
-            "enabled": self.enabled,
-            "connected": state.connected,
+            "enabled": self.is_enabled(),
+            "connected": seen.connected,
             "transport": "control.sock",
-            "local_host": state.local_host,
-            "count": state.agents.len(),
-            "agents": state.agents,
-            "last_error": state.last_error,
+            "local_host": seen.local_host,
+            "count": seen.agents.len(),
+            "agents": seen.agents,
+            "last_error": seen.last_error,
         })
-    }
-}
-
-impl Drop for FleetBridge {
-    fn drop(&mut self) {
-        // Close the socket first so any blocked `write_line` fails immediately instead of stalling
-        // teardown up to `WRITE_TIMEOUT`.
-        if let Some(bus) = self.bus.take() {
-            bus.close();
-        }
-        self.shared.stop();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Condvar;
     use std::time::{Duration, Instant};
 
     use agent_manager_core::{AgentRow, HostView};
-    use agent_wire::{AgentChangeEvent, KindedEvent, StatusEvent, CONTROL_EV_BUS};
+    use agent_wire::{AgentChangeEvent, KindedEvent, StatusEvent, OP_VIEW};
     use fleet_client::fake_bus::FakeBus;
 
     use super::*;
 
     impl FleetBridge {
-        /// Create an enabled bridge backed by static agent data (no thread, no socket) for
-        /// deterministic unit tests.
+        /// An enabled bridge over fixed agents (no thread, no socket), read as connected.
         pub(crate) fn from_static(agents: Vec<FleetAgent>) -> Self {
             Self::from_static_with_host(agents, None)
         }
 
-        /// Create an enabled static bridge scoped to an explicit `local_host` (deterministic tests).
+        /// [`Self::from_static`] scoped to an explicit `local_host`.
         pub(crate) fn from_static_with_host(
             agents: Vec<FleetAgent>,
             local_host: Option<String>,
         ) -> Self {
             Self {
-                enabled: true,
-                shared: Arc::new(Shared::new(SharedState {
+                fleet: None,
+                fixed: true,
+                seen: Mutex::new(Arc::new(Seen {
                     agents,
                     local_host,
-                    ..SharedState::default()
+                    connected: true,
+                    ..Seen::default()
                 })),
-                bus: None,
-                worker: None,
             }
         }
 
-        /// Snapshot clone of the latest known live fleet agents.
+        /// The latest agents, connected or not.
         pub(crate) fn agents(&self) -> Vec<FleetAgent> {
-            if !self.enabled {
-                return Vec::new();
-            }
-            self.shared.state().agents.clone()
+            self.seen().agents.clone()
         }
     }
 
@@ -1106,7 +644,7 @@ mod tests {
 
         let disabled = FleetBridge::disabled();
         assert!(!disabled.is_enabled());
-        assert!(disabled.worker.is_none());
+        assert!(disabled.fleet.is_none());
         assert!(disabled.agents().is_empty());
         assert!(disabled
             .badge_for_terminal(Some("agent-worker"), "worker")
@@ -1203,49 +741,6 @@ mod tests {
         );
     }
 
-    // ── The worker over a scripted bus: the model's ordering, without a socket ──────────────
-
-    /// Records what the worker sends; ids count from 1.
-    #[derive(Default)]
-    struct ScriptBus {
-        sent: RefCell<Vec<(u64, ControlOp)>>,
-        subscribed: RefCell<Vec<Vec<String>>>,
-        next: Cell<u64>,
-        down: Cell<bool>,
-    }
-
-    impl BusPort for ScriptBus {
-        fn request(&self, op: ControlOp) -> Result<u64, String> {
-            if self.down.get() {
-                return Err("the local bus (control.sock) is not connected".to_owned());
-            }
-            let id = self.next.get() + 1;
-            self.next.set(id);
-            self.sent.borrow_mut().push((id, op));
-            Ok(id)
-        }
-
-        fn subscribe(&self, hosts: Vec<String>) {
-            self.subscribed.borrow_mut().push(hosts);
-        }
-    }
-
-    impl ScriptBus {
-        /// The `view` payloads sent so far, with their ids.
-        fn views(&self) -> Vec<(u64, serde_json::Value)> {
-            self.sent
-                .borrow()
-                .iter()
-                .filter_map(|(id, op)| match op {
-                    ControlOp::Rpc { rpc, payload, .. } if rpc == OP_VIEW => {
-                        Some((*id, payload.clone().unwrap_or_default()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        }
-    }
-
     fn row(name: &str, status: &str) -> AgentRow {
         AgentRow {
             name: name.to_owned(),
@@ -1258,37 +753,6 @@ mod tests {
         }
     }
 
-    fn view(host: &str, inst: &str, host_ver: u64, agents: Vec<AgentRow>) -> View {
-        View {
-            host: host.to_owned(),
-            hosts: vec![HostView {
-                host: host.to_owned(),
-                reachable: true,
-                bus_instance: inst.to_owned(),
-                host_ver,
-                agents,
-                ..HostView::default()
-            }],
-            ..View::default()
-        }
-    }
-
-    fn event(inst: &str, host_ver: u64, event: KindedEvent) -> ControlNote {
-        ControlNote::Event(Box::new(ControlEvent {
-            ev: CONTROL_EV_BUS.to_owned(),
-            bus_instance: inst.to_owned(),
-            host_ver,
-            event,
-        }))
-    }
-
-    fn connected() -> KindedEvent {
-        KindedEvent::Connected {
-            at: agent_wire::Time::default(),
-            reason: agent_wire::CONNECTED_START.to_owned(),
-        }
-    }
-
     fn status(host: &str, agent: &str, status: &str, hook: &str) -> KindedEvent {
         KindedEvent::Status(StatusEvent {
             host: host.to_owned(),
@@ -1297,288 +761,6 @@ mod tests {
             event: hook.to_owned(),
             ..StatusEvent::default()
         })
-    }
-
-    fn reply(id: u64, answer: &View) -> ControlNote {
-        let data = serde_json::value::to_raw_value(answer).expect("view json");
-        ControlNote::Reply(ControlResponse {
-            id,
-            ok: true,
-            data: Some(data),
-            ..ControlResponse::default()
-        })
-    }
-
-    fn hello(local_host: &str) -> ControlNote {
-        ControlNote::Up(ControlHelloData {
-            local_host: local_host.to_owned(),
-            stream_socket: "/tmp/bus/stream.sock".to_owned(),
-            ..ControlHelloData::default()
-        })
-    }
-
-    fn scripted() -> (Worker<ScriptBus>, Arc<Shared>, Arc<AtomicUsize>) {
-        let shared = Arc::new(Shared::new(SharedState::default()));
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let w = Arc::clone(&wakes);
-        let worker = Worker::new(
-            ScriptBus::default(),
-            Arc::clone(&shared),
-            Arc::new(move || {
-                w.fetch_add(1, Ordering::SeqCst);
-            }),
-        );
-        (worker, shared, wakes)
-    }
-
-    fn statuses(shared: &Shared) -> Vec<(String, AgentStatus)> {
-        shared
-            .state()
-            .agents
-            .iter()
-            .map(|a| (a.name.clone(), a.status.clone()))
-            .collect()
-    }
-
-    /// `hello` subscribes; the bus's `connected` reads the agents slice of every host; the
-    /// answer is projected and wakes the host.
-    #[test]
-    fn connected_reads_the_agents_slice_and_projects_live_agents() {
-        let (mut w, shared, wakes) = scripted();
-        w.handle_note(hello("node-1"));
-        assert_eq!(*w.bus.subscribed.borrow(), vec![Vec::<String>::new()]);
-        assert!(w.bus.views().is_empty(), "the read waits for `connected`");
-        w.handle_note(event("i1", 1, connected()));
-        let views = w.bus.views();
-        assert_eq!(views.len(), 1);
-        let payload = &views[0].1;
-        assert_eq!(payload["only"], serde_json::json!(["agents"]));
-        assert!(payload.get("hosts").is_none(), "{payload}");
-        assert!(payload.get("local").is_none(), "{payload}");
-
-        let mut gone = row("gone", "ended");
-        gone.live = false;
-        let before = wakes.load(Ordering::SeqCst);
-        w.handle_note(reply(
-            views[0].0,
-            &view("node-1", "i1", 1, vec![row("builder", "processing"), gone]),
-        ));
-        assert_eq!(
-            statuses(&shared),
-            vec![("builder".to_owned(), AgentStatus::Processing)]
-        );
-        assert!(wakes.load(Ordering::SeqCst) > before);
-        let st = shared.state().clone();
-        assert!(st.connected);
-        assert_eq!(st.local_host.as_deref(), Some("node-1"));
-        assert_eq!(
-            st.stream_socket.as_deref(),
-            Some(Path::new("/tmp/bus/stream.sock"))
-        );
-        assert_eq!(st.agents[0].session, "agent-builder");
-        assert_eq!(st.agents[0].host, "node-1");
-    }
-
-    /// Answers can land out of order: a host read started after a whole read answers first, and
-    /// the older whole read landing after it does not replace the newer agents slice.
-    #[test]
-    fn an_older_view_answer_landing_after_a_newer_one_does_not_clobber_it() {
-        let (mut w, shared, _) = scripted();
-        w.handle_note(hello("node-1"));
-        w.handle_note(event("i1", 1, connected()));
-        let first = w.bus.views()[0].0;
-        w.handle_note(reply(
-            first,
-            &view("node-1", "i1", 1, vec![row("builder", "processing")]),
-        ));
-
-        // A turn ends (`Stop` reads that host again) ...
-        w.handle_note(event("i1", 3, status("node-1", "builder", "idle", "Stop")));
-        let host_read = w.bus.views()[1].clone();
-        assert_eq!(host_read.1["hosts"], serde_json::json!(["node-1"]));
-        assert_eq!(
-            statuses(&shared),
-            vec![("builder".to_owned(), AgentStatus::Idle)],
-            "a status event applies in place at once"
-        );
-        // ... then a person's refresh reads every host.
-        w.refresh();
-        let whole = w.bus.views()[2].0;
-        // The whole read (newer) answers first: builder went on to work.
-        w.handle_note(reply(
-            whole,
-            &view("node-1", "i1", 5, vec![row("builder", "processing")]),
-        ));
-        assert_eq!(
-            statuses(&shared),
-            vec![("builder".to_owned(), AgentStatus::Processing)]
-        );
-        // The host read (older, stamped before it) lands last and changes nothing.
-        w.handle_note(reply(
-            host_read.0,
-            &view("node-1", "i1", 3, vec![row("builder", "idle")]),
-        ));
-        assert_eq!(
-            statuses(&shared),
-            vec![("builder".to_owned(), AgentStatus::Processing)],
-            "the older answer must not replace the newer one"
-        );
-    }
-
-    /// A slice that changed while a whole read ran is read again once that read lands, so the
-    /// whole read's older rows never stay.
-    #[test]
-    fn an_event_during_a_whole_read_reads_that_host_again_after_it() {
-        let (mut w, shared, _) = scripted();
-        w.handle_note(hello("node-1"));
-        w.handle_note(event("i1", 1, connected()));
-        let first = w.bus.views()[0].0;
-        w.handle_note(reply(
-            first,
-            &view("node-1", "i1", 1, vec![row("builder", "processing")]),
-        ));
-        w.refresh();
-        let whole = w.bus.views()[1].0;
-        w.handle_note(event("i1", 3, status("node-1", "builder", "idle", "Stop")));
-        assert_eq!(
-            w.bus.views().len(),
-            2,
-            "the host read waits for the whole one"
-        );
-        w.handle_note(reply(
-            whole,
-            &view("node-1", "i1", 2, vec![row("builder", "processing")]),
-        ));
-        let views = w.bus.views();
-        assert_eq!(views.len(), 3, "the changed host is read again");
-        assert_eq!(views[2].1["hosts"], serde_json::json!(["node-1"]));
-        w.handle_note(reply(
-            views[2].0,
-            &view("node-1", "i1", 3, vec![row("builder", "idle")]),
-        ));
-        assert_eq!(
-            statuses(&shared),
-            vec![("builder".to_owned(), AgentStatus::Idle)]
-        );
-    }
-
-    /// Down keeps the last agents, reports why, and a failed read leaves nothing waiting;
-    /// the next `hello` subscribes again.
-    #[test]
-    fn down_reports_why_and_a_failed_read_leaves_nothing_in_flight() {
-        let (mut w, shared, _) = scripted();
-        w.handle_note(hello("node-1"));
-        w.handle_note(event("i1", 1, connected()));
-        let first = w.bus.views()[0].0;
-        w.handle_note(reply(
-            first,
-            &view("node-1", "i1", 1, vec![row("builder", "idle")]),
-        ));
-        w.bus.down.set(true);
-        w.handle_note(ControlNote::Down("control.sock closed".to_owned()));
-        let st = shared.state().clone();
-        assert!(!st.connected);
-        assert_eq!(st.last_error.as_deref(), Some("control.sock closed"));
-        assert_eq!(st.agents.len(), 1, "the last agents stay while down");
-        w.refresh();
-        assert!(w.pending.is_empty() && w.deferred.is_empty());
-        w.bus.down.set(false);
-        w.handle_note(hello("node-1"));
-        assert_eq!(w.bus.subscribed.borrow().len(), 2);
-        assert!(shared.state().connected);
-        // The failed read's error shows until the reconnect's own read lands.
-        assert!(shared.state().last_error.is_some());
-        w.handle_note(event("i2", 1, connected()));
-        let again = w.bus.views().last().expect("the reconnect's read").0;
-        w.handle_note(reply(
-            again,
-            &view("node-1", "i2", 1, vec![row("builder", "idle")]),
-        ));
-        assert_eq!(shared.state().last_error, None);
-    }
-
-    /// Events past the bound are stripped and replaced with one `EventsDropped` marker appended
-    /// AFTER existing non-event notes, preserving strict FIFO order relative to `Up`/`Down`/`Reply`.
-    #[test]
-    fn queued_events_are_bounded_and_preserve_fifo_behind_up_down() {
-        let shared = Shared::new(SharedState::default());
-        {
-            let mut inbox = shared.inbox();
-            queue_note(&mut inbox, ControlNote::Down("x".to_owned()));
-            for v in 0..MAX_QUEUED_EVENTS as u64 {
-                queue_note(&mut inbox, event("i1", v + 1, connected()));
-            }
-            assert_eq!(inbox.queued_events, MAX_QUEUED_EVENTS);
-            queue_note(&mut inbox, event("i1", 9999, connected()));
-            assert_eq!(inbox.queued_events, 0);
-            assert_eq!(inbox.notes.len(), 2, "Down kept ahead of EventsDropped");
-        }
-        // `Down` must be dequeued strictly BEFORE `EventsDropped`.
-        assert!(matches!(
-            next_work(&shared),
-            Work::Note(ControlNote::Down(_))
-        ));
-        assert!(matches!(next_work(&shared), Work::EventsDropped));
-    }
-
-    #[test]
-    fn unreachable_peer_agents_are_omitted_and_closing_reason_surfaces_in_last_error() {
-        let shared = Arc::new(Shared::new(SharedState::default()));
-        let mut w = Worker::new(ScriptBus::default(), Arc::clone(&shared), Arc::new(|| {}));
-        w.handle_note(ControlNote::Up(ControlHelloData {
-            local_host: "node-1".to_owned(),
-            bus_instance: "i1".to_owned(),
-            host_ver: 1,
-            ..ControlHelloData::default()
-        }));
-        w.handle_note(event("i1", 1, connected()));
-        let req_id = w.bus.views().last().expect("read").0;
-        let mixed = View {
-            host: "node-1".to_owned(),
-            hosts: vec![
-                HostView {
-                    host: "node-1".to_owned(),
-                    // Local host stays visible even if a transient read marked reachable=false.
-                    reachable: false,
-                    agents: vec![row("local-a", "idle")],
-                    ..HostView::default()
-                },
-                HostView {
-                    host: "peer-live".to_owned(),
-                    reachable: true,
-                    agents: vec![row("live-remote", "idle")],
-                    ..HostView::default()
-                },
-                HostView {
-                    host: "peer-dead".to_owned(),
-                    reachable: false,
-                    agents: vec![row("stale-remote", "processing")],
-                    ..HostView::default()
-                },
-            ],
-            ..View::default()
-        };
-        w.handle_note(reply(req_id, &mixed));
-        let names: Vec<_> = shared
-            .state()
-            .agents
-            .iter()
-            .map(|a| a.name.clone())
-            .collect();
-        assert_eq!(names, vec!["local-a", "live-remote"]);
-
-        // Closing reason is preferred over generic "control.sock closed" on the following Down.
-        w.handle_note(ControlNote::Closing(agent_wire::ControlClosingEvent {
-            ev: "closing".to_owned(),
-            reason: "too_many_connections".to_owned(),
-            message: "cap 64 reached".to_owned(),
-            limit_bytes: 0,
-        }));
-        w.handle_note(ControlNote::Down("control.sock closed".to_owned()));
-        assert_eq!(
-            shared.state().last_error.as_deref(),
-            Some("control.sock closing (too_many_connections): cap 64 reached")
-        );
     }
 
     // ── End to end over fleet-client's FakeBus ──────────────────────────────────────────────

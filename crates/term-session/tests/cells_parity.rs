@@ -58,6 +58,18 @@ impl ScratchDaemon {
     fn target(&self) -> Target {
         Target::namespace_in(&self.dir, &self.ns)
     }
+
+    /// Starts the scratch daemon (`g3d-termd --daemon`, as a down namespace's spawn does) and
+    /// returns once it listens.
+    fn start(&self) {
+        termd_client::Termd::connect_or_start_with(
+            &self.target(),
+            "scratch-start",
+            termd_client::ConnectOptions::default(),
+            Box::new(|| {}),
+        )
+        .expect("start scratch daemon");
+    }
 }
 
 impl Drop for ScratchDaemon {
@@ -258,7 +270,8 @@ fn connect_pair(
     theme: Theme,
 ) -> Option<(SessionHub, SessionHub, Arc<WakeGate>)> {
     let gate = WakeGate::new();
-    let raw_hub = SessionHub::open_with(
+    daemon.start();
+    let raw_hub = SessionHub::connect_with(
         &daemon.target(),
         HubOptions {
             client_name: "parity-raw".into(),

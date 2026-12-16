@@ -15,30 +15,6 @@ use termd_client::{
     Subscribe, Subscription, Suspend, Target, TermInfo, Termd, TermdHandle, Welcome, WelcomeExt,
 };
 
-/// Initial visibility and ownership-recovery seed handed to a freshly subscribed
-/// [`TerminalSession`] (e.g. preserving `was_durable_owner` or `last_transient_lease` across a
-/// `HostLink(down)` -> `HostLink(up)` remote reconnect).
-#[derive(Clone, Debug)]
-pub struct SessionSeed {
-    pub panel_visible: bool,
-    pub window_suspended: bool,
-    pub saved_lease: Option<CachedLease>,
-    pub was_durable_owner: bool,
-    pub dismissible_on_close: bool,
-}
-
-impl Default for SessionSeed {
-    fn default() -> Self {
-        Self {
-            panel_visible: true,
-            window_suspended: false,
-            saved_lease: None,
-            was_durable_owner: false,
-            dismissible_on_close: false,
-        }
-    }
-}
-
 /// Current lifecycle state of the underlying `g3d-termd` connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DaemonState {
@@ -63,31 +39,6 @@ pub enum DaemonState {
     },
 }
 
-/// Connection-level events reported to the host via [`SessionHub::poll_daemon_events`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum DaemonEvent {
-    /// Connection dropped recoverably and the client is dialing directly.
-    Reconnecting {
-        planned: bool,
-        code: Option<String>,
-        reason: String,
-    },
-    /// Client rode a daemon brain restart and re-subscribed active terminals in a pipelined burst.
-    Reconnected {
-        restart: bool,
-        instance: Option<String>,
-        generation: Option<u64>,
-    },
-    /// Daemon connection ended permanently without automatic recovery.
-    Gone {
-        restart: bool,
-        code: Option<String>,
-        message: String,
-    },
-    /// Requested daemon upgrade failed; previous brain continues serving.
-    UpgradeFailed { message: String },
-}
-
 /// Which `subscribe.mode` a [`SessionHub`] asks for on the terminals it shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SubscribeMode {
@@ -102,7 +53,7 @@ pub enum SubscribeMode {
     Cells,
 }
 
-/// Configuration for [`SessionHub::open_with`].
+/// Configuration for [`SessionHub::connect_with`].
 #[derive(Clone, Debug)]
 pub struct HubOptions {
     pub client_name: String,
@@ -220,7 +171,6 @@ impl Drop for PendingSubscribeGuard<'_> {
 
 struct DaemonTracking {
     state: DaemonState,
-    events: VecDeque<DaemonEvent>,
 }
 
 pub(crate) struct HubInner {
@@ -365,28 +315,6 @@ pub struct SessionHub {
 }
 
 impl SessionHub {
-    /// Connects to `target` (starting `g3d-termd --daemon` if nothing listens) with default
-    /// [`HubOptions`].
-    pub fn open(target: &Target, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, Error> {
-        Self::open_with(target, HubOptions::default(), wake)
-    }
-
-    /// Connects to `target` (starting `g3d-termd --daemon` if nothing listens) with custom
-    /// [`HubOptions`].
-    pub fn open_with(
-        target: &Target,
-        options: HubOptions,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Self, Error> {
-        let termd = Termd::connect_or_start_with(
-            target,
-            &options.client_name,
-            options.connect.clone(),
-            Box::new(|| {}),
-        )?;
-        Self::from_termd(termd, options, wake)
-    }
-
     /// Connects to an already-running daemon or `Target::BusStream` without starting a local daemon.
     pub fn connect_with(
         target: &Target,
@@ -431,7 +359,6 @@ impl SessionHub {
                     generation: welcome.generation,
                     restarted: false,
                 },
-                events: VecDeque::new(),
             }),
             async_queue,
             async_worker: Mutex::new(Some(async_worker)),
@@ -495,24 +422,9 @@ impl SessionHub {
             .clone()
     }
 
-    /// Drains daemon-level events (`Reconnecting`, `Reconnected`, `Gone`, `UpgradeFailed`).
-    pub fn poll_daemon_events(&self) -> Vec<DaemonEvent> {
-        let mut guard = self.inner.daemon.lock().expect("daemon mutex poisoned");
-        guard.events.drain(..).collect()
-    }
-
     /// Lists all live terminals in the connected namespace.
     pub fn list(&self) -> Result<Vec<TermInfo>, Error> {
         self.inner.termd_handle().list()
-    }
-
-    /// Subscribes to existing terminal `id` as [`Role::Own`] (optionally resizing to `size`).
-    pub fn attach_owner(
-        &self,
-        id: &str,
-        size: Option<(u16, u16)>,
-    ) -> Result<TerminalSession, Error> {
-        self.attach_with_role(id, Role::Own, size, 0)
     }
 
     /// Subscribes to existing terminal `id` with `role`, optional owner `size`, and `history_rows`.
@@ -529,28 +441,21 @@ impl SessionHub {
             rows: size.map(|pair| pair.1),
             ..subscribe_raw(id, role)
         };
-        let seed = SessionSeed::default();
-        let effective = self.prepare_subscribe(&opts, &seed);
+        let effective = self.prepare_subscribe(&opts);
         self.inner.after_queued();
         let pending = self.inner.begin_subscribe_n(1);
         let sub = self.inner.termd_handle().subscribe_with(&effective)?;
         let state_events = effective.state_events.unwrap_or(false);
         let cells = effective.mode == Mode::Cells;
-        self.start_subscribed_session(&effective.id, sub, seed, state_events, cells, pending)
+        self.start_subscribed_session(&effective.id, sub, state_events, cells, pending)
     }
 
-    fn prepare_subscribe(&self, opts: &Subscribe, seed: &SessionSeed) -> Subscribe {
+    fn prepare_subscribe(&self, opts: &Subscribe) -> Subscribe {
         let welcome = self.inner.termd_handle().welcome();
         let mut effective = opts.clone();
         self.inner.negotiate_mode(&mut effective, &welcome);
         if effective.state_events.is_none() && welcome.has_feature("state_table") {
             effective.state_events = Some(true);
-        }
-        // Per-handle suspend ONLY (`!seed.panel_visible`): window-wide suspension is orthogonal
-        // and carried by `conn_suspended` (`Op::Suspend { all: true }`), never baked into the
-        // per-handle flag (which `all: false` cannot clear).
-        if effective.suspended.is_none() && welcome.has_feature("suspend") && !seed.panel_visible {
-            effective.suspended = Some(true);
         }
         effective
     }
@@ -559,7 +464,6 @@ impl SessionHub {
         &self,
         id: &str,
         sub: Subscription,
-        seed: SessionSeed,
         state_events: bool,
         cells: bool,
         pending: PendingSubscribeGuard<'_>,
@@ -568,14 +472,13 @@ impl SessionHub {
             self.inner.options.coalesce.inbox_max_bytes,
         ));
         pending.finish(sub.handle, Arc::clone(&inbox));
-        self.spawn_session_with_inbox(id, sub, seed, state_events, cells, inbox)
+        self.spawn_session_with_inbox(id, sub, state_events, cells, inbox)
     }
 
     fn spawn_session_with_inbox(
         &self,
         id: &str,
         sub: Subscription,
-        seed: SessionSeed,
         state_events: bool,
         cells: bool,
         inbox: Arc<SessionInbox>,
@@ -597,10 +500,9 @@ impl SessionHub {
                 size: Some((cols, rows)),
             })
         } else {
-            seed.saved_lease
+            None
         };
-        let initial_durable =
-            (sub.role == Role::Own && !initial_transient) || seed.was_durable_owner;
+        let initial_durable = sub.role == Role::Own && !initial_transient;
 
         match TerminalSession::spawn_worker(
             Arc::clone(&self.inner),
@@ -614,9 +516,9 @@ impl SessionHub {
             cols,
             rows,
             initial_conn_state,
-            seed.panel_visible,
-            seed.window_suspended,
-            seed.dismissible_on_close,
+            true,  // panel_visible
+            false, // window_suspended
+            false, // dismissible_on_close
             state_events,
             cells,
             self.inner.current_theme(),
@@ -664,14 +566,7 @@ impl SessionHub {
             .termd_handle()
             .create_and_subscribe(&create_req, &sub_req)?;
         let _ = Flow::Lossy;
-        self.start_subscribed_session(
-            &created.id,
-            sub,
-            SessionSeed::default(),
-            state_events,
-            cells,
-            pending,
-        )
+        self.start_subscribed_session(&created.id, sub, state_events, cells, pending)
     }
 
     /// Queues a single connection-wide `Op::Suspend { handle: None, all: Some(true), suspended }`
@@ -752,11 +647,6 @@ fn router_loop(termd: Termd, weak: std::sync::Weak<HubInner>) {
                         code: None,
                         message: msg.clone(),
                     };
-                    guard.events.push_back(DaemonEvent::Gone {
-                        restart: false,
-                        code: None,
-                        message: msg,
-                    });
                     true
                 }
             };
@@ -808,11 +698,6 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
                     code: code.clone(),
                     reason: reason.clone(),
                 };
-                guard.events.push_back(DaemonEvent::Reconnecting {
-                    planned: *planned,
-                    code: code.clone(),
-                    reason: reason.clone(),
-                });
             }
             {
                 let table = inner.routing.lock().expect("routing mutex poisoned");
@@ -839,11 +724,6 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
                     generation: *generation,
                     restarted: true,
                 };
-                guard.events.push_back(DaemonEvent::Reconnected {
-                    restart: *restart,
-                    instance: instance.clone(),
-                    generation: *generation,
-                });
             }
             {
                 let table = inner.routing.lock().expect("routing mutex poisoned");
@@ -870,11 +750,6 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
                     code: code.clone(),
                     message: message.clone(),
                 };
-                guard.events.push_back(DaemonEvent::Gone {
-                    restart: *restart,
-                    code: code.clone(),
-                    message: message.clone(),
-                });
             }
             {
                 let table = inner.routing.lock().expect("routing mutex poisoned");
@@ -892,16 +767,8 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
         }
         // Hubs never follow the status document.
         Event::Status(_) => return,
-        Event::UpgradeFailed { message } => {
-            {
-                let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
-                guard.events.push_back(DaemonEvent::UpgradeFailed {
-                    message: message.clone(),
-                });
-            }
-            (inner.wake)();
-            return;
-        }
+        // The previous brain keeps serving: nothing changes for a hub.
+        Event::UpgradeFailed { .. } => return,
     };
 
     let inbox = {
@@ -1117,7 +984,6 @@ mod tests {
         if let Some(join) = hub2.inner.router_thread.lock().unwrap().take() {
             join.join().expect("router_thread exited cleanly");
         }
-        assert!(hub2.poll_daemon_events().is_empty());
         drop(hub2);
 
         let hub3 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))

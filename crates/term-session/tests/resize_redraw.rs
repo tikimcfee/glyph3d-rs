@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use term_cells::Screen;
-use term_session::{CoalescePolicy, HubOptions, SessionHub, Target};
+use term_session::{CoalescePolicy, HubOptions, Role, SessionHub, Target};
 use termd_client::frame::{self, ty, Frame, FrameDecoder, RepaintHead};
 
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -257,7 +257,9 @@ fn post_resize_repaint_and_open_sync_frame_never_publish_mid_frame() {
         Arc::new(|| {}),
     )
     .expect("connect hub");
-    let mut sess = hub.attach_owner("t1", None).expect("attach t1");
+    let mut sess = hub
+        .attach_with_role("t1", Role::Own, None, 0)
+        .expect("attach t1");
 
     // Wait for initial screen (~1,584 visible non-space chars) to publish.
     let start = Instant::now();
@@ -464,7 +466,9 @@ fn clear_after_sync_program_exits_drops_hold_at_safety_timeout_without_lagging_l
         wake_cb,
     )
     .expect("connect hub");
-    let mut sess = hub.attach_owner("t1", None).expect("attach t1");
+    let mut sess = hub
+        .attach_with_role("t1", Role::Own, None, 0)
+        .expect("attach t1");
 
     let wait_for_char =
         |sess: &mut term_session::TerminalSession, needle: char, max: Duration| -> Duration {
@@ -703,7 +707,9 @@ fn slow_open_sync_frame_past_safety_timeout_preserves_uses_sync_frames() {
         Arc::new(|| {}),
     )
     .expect("connect hub");
-    let mut sess = hub.attach_owner("t1", None).expect("attach t1");
+    let mut sess = hub
+        .attach_with_role("t1", Role::Own, None, 0)
+        .expect("attach t1");
 
     let wait_for_char = |sess: &mut term_session::TerminalSession, needle: char, max: Duration| {
         let t0 = Instant::now();

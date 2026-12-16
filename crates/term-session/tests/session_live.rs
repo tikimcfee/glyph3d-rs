@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use term_cells::MouseTracking;
 use term_session::{
-    Capture, CaptureFormat, ConnectOptions, DaemonEvent, DaemonState, HubOptions, Key, KeyAction,
-    SessionHub, SpawnOptions, Target, TerminalSession, View,
+    Capture, CaptureFormat, ConnectOptions, DaemonState, HubOptions, Key, KeyAction, SessionHub,
+    SpawnOptions, Target, TerminalSession, View,
 };
 use termd_client::Termd;
 
@@ -150,6 +150,18 @@ impl ScratchDaemon {
 
     fn target(&self) -> Target {
         Target::namespace_in(&self.dir, &self.ns)
+    }
+
+    /// Starts the scratch daemon (`g3d-termd --daemon`, as a down namespace's spawn does) and
+    /// returns once it listens.
+    fn start(&self) {
+        termd_client::Termd::connect_or_start_with(
+            &self.target(),
+            "scratch-start",
+            termd_client::ConnectOptions::default(),
+            Box::new(|| {}),
+        )
+        .expect("start scratch daemon");
     }
 }
 
@@ -376,7 +388,8 @@ fn flood_single_terminal_and_key_during_flood() {
     }
 
     let wake = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+    scratch.start();
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
         .expect("open scratch hub");
 
     let rss_before = current_rss_kb();
@@ -598,7 +611,8 @@ fn flood_fourteen_terminals_concurrently() {
     }
 
     let wake = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+    scratch.start();
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
         .expect("open scratch hub");
 
     let rss_before = current_rss_kb();
@@ -677,7 +691,8 @@ fn flood_fourteen_terminals_concurrently() {
 fn typing_echo_latency_after_quiet_spell() {
     let scratch = ScratchDaemon::new("echo");
     let wake = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+    scratch.start();
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
         .expect("open scratch hub");
 
     let ready_file = scratch.dir.join("echo-ready");
@@ -773,7 +788,8 @@ fn typing_echo_latency_after_quiet_spell() {
 fn resize_while_output_streams() {
     let scratch = ScratchDaemon::new("resize");
     let wake = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+    scratch.start();
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
         .expect("open scratch hub");
 
     let script = "i=1; while [ $i -le 80 ]; do \
@@ -828,7 +844,8 @@ fn resize_while_output_streams() {
 fn scrollback_view_out_and_back_to_live() {
     let scratch = ScratchDaemon::new("scroll");
     let wake = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+    scratch.start();
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
         .expect("open scratch hub");
 
     let done_file = scratch.dir.join("scroll-done");
@@ -914,7 +931,8 @@ fn scrollback_view_out_and_back_to_live() {
 fn surface_title_pwd_modes_bell_sync2026_selection_and_exit() {
     let scratch = ScratchDaemon::new("surface");
     let wake = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+    scratch.start();
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
         .expect("open scratch hub");
 
     let sub_gate = scratch.dir.join("sub-ready");
@@ -1083,7 +1101,8 @@ fn surface_title_pwd_modes_bell_sync2026_selection_and_exit() {
 fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
     let scratch = ScratchDaemon::new("restart");
     let wake = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+    scratch.start();
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
         .expect("open scratch hub");
 
     let r1 = scratch.dir.join("r1");
@@ -1148,27 +1167,18 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
         .expect("request daemon upgrade/restart");
     println!("[daemon restart] upgrade reply: {upgrade_reply}");
 
-    let mut saw_reconnected = false;
     let survived = wait_for(&wake, &mut seen, Duration::from_secs(15), || {
-        for ev in hub.poll_daemon_events() {
-            if let DaemonEvent::Reconnected { restart, .. } = ev {
-                assert!(restart, "expected planned restart=true on upgrade");
-                saw_reconnected = true;
-            }
-        }
         s1.pump();
         s2.pump();
-        saw_reconnected
-            && matches!(
-                hub.daemon_state(),
-                DaemonState::Connected {
-                    restarted: true,
-                    ..
-                }
-            )
-            && screen_lines(&s1)
-                .iter()
-                .any(|l| l.contains("ALIVE_BANNER_ONE"))
+        matches!(
+            hub.daemon_state(),
+            DaemonState::Connected {
+                restarted: true,
+                ..
+            }
+        ) && screen_lines(&s1)
+            .iter()
+            .any(|l| l.contains("ALIVE_BANNER_ONE"))
             && screen_lines(&s2)
                 .iter()
                 .any(|l| l.contains("ALIVE_BANNER_TWO"))
@@ -1177,7 +1187,8 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
     });
     assert!(
         survived,
-        "screens/titles did not survive upgrade cleanly: reconnected={saw_reconnected} s1={:?} s2={:?}",
+        "screens/titles did not survive upgrade cleanly: {:?} s1={:?} s2={:?}",
+        hub.daemon_state(),
         screen_lines(&s1),
         screen_lines(&s2)
     );
@@ -1195,19 +1206,13 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
         "post-restart input did not echo onto s1 screen"
     );
 
-    // Stop the daemon and confirm `DaemonEvent::Gone` + `DaemonState::Gone`.
+    // Stop the daemon and confirm `DaemonState::Gone`.
     hub.stop().expect("stop scratch daemon");
-    let mut saw_gone = false;
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
-            for ev in hub.poll_daemon_events() {
-                if matches!(ev, DaemonEvent::Gone { .. }) {
-                    saw_gone = true;
-                }
-            }
-            saw_gone && matches!(hub.daemon_state(), DaemonState::Gone { .. })
+            matches!(hub.daemon_state(), DaemonState::Gone { .. })
         }),
-        "hub did not report DaemonEvent::Gone after stop"
+        "hub did not report DaemonState::Gone after stop"
     );
 }
 
@@ -1215,7 +1220,8 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
 fn primary_grow_resize_pulls_scrollback_coalesced_and_burst_settles() {
     let scratch = ScratchDaemon::new("grow");
     let wake = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+    scratch.start();
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
         .expect("open scratch hub");
 
     // 1. Finding T2 repro (`out/wall-port/vt-diff-2026-11-26.md`):
@@ -1415,7 +1421,8 @@ fn primary_grow_resize_pulls_scrollback_coalesced_and_burst_settles() {
 fn key_after_large_paste_stays_in_order() {
     let scratch = ScratchDaemon::new("bigpaste");
     let wake = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake.waker())
+    scratch.start();
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
         .expect("open scratch hub");
 
     let ready_flag = scratch.dir.join("ready");

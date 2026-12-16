@@ -58,6 +58,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-manager"
+version = "0.1.0"
+dependencies = [
+ "agent-manager-core",
+ "agent-wire",
+ "chrono",
+ "fleet-client",
+ "glam",
+ "glyph-compose",
+ "glyph-gpu",
+ "glyph-ui",
+ "glyph-wm",
+ "image",
+ "pollster",
+ "serde_json",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "agent-manager-core"
 version = "0.2.0"
 source = "git+https://github.com/tikimcfee/rmuxai?rev=598c6abc7176fcb43e8dfedd5c5363aa1306c599#598c6abc7176fcb43e8dfedd5c5363aa1306c599"
@@ -1589,7 +1609,9 @@ dependencies = [
 name = "fleet-client"
 version = "0.1.0"
 dependencies = [
+ "agent-manager-core",
  "agent-wire",
+ "chrono",
  "libc",
  "local-sock",
  "log",

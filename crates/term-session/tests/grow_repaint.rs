@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use term_session::{HubOptions, SessionHub, Target, DEFAULT_GROW_REPAINT_SETTLE};
+use term_session::{HubOptions, Role, SessionHub, Target, DEFAULT_GROW_REPAINT_SETTLE};
 use termd_client::frame::{self, ty, Frame, FrameDecoder, RepaintHead};
 
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -241,7 +241,9 @@ fn drag(proto: [u32; 2], after: AfterSize) -> (usize, usize) {
     )
     .expect("connect to the mock");
     assert_eq!(hub.welcome().proto, proto);
-    let mut session = hub.attach_owner("t1", Some((80, 24))).expect("subscribe");
+    let mut session = hub
+        .attach_with_role("t1", Role::Own, Some((80, 24)), 0)
+        .expect("subscribe");
     wait_until("the first screen", || {
         session.pump();
         session.screen().rows == 24 && session.screen().generation > 0
