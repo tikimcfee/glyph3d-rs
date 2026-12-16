@@ -25,25 +25,6 @@ pub enum CliCommand {
     },
     /// Render execution plan (windowed or offscreen).
     Render(RenderPlan),
-    /// Open the 3D-by-default window manager & compositor (`--stage`).
-    Stage {
-        namespace: String,
-        repo_dir: Option<PathBuf>,
-        control_socket: Option<PathBuf>,
-        surface_socket: Option<PathBuf>,
-        wayland_display: Option<String>,
-        launch_apps: Vec<String>,
-        wm_mod: String,
-        wm_mod_explicit: bool,
-        state_path: Option<PathBuf>,
-        shader_dir: Option<PathBuf>,
-        config_path: Option<PathBuf>,
-        log_path: Option<PathBuf>,
-        dev_plugins: bool,
-        plugin_dir: Option<PathBuf>,
-        ui_plugin: Option<PathBuf>,
-        initial_perspective: bool,
-    },
     /// Open the wall's window. `pattern`: show the fixed test screen
     /// instead of live terminals.
     Wall {
@@ -210,65 +191,6 @@ impl Cli {
                 .then_some(self.wall_extra_ns.as_slice()),
             &self.wall_ns,
         );
-        if self.stage
-            || self.stage_repo.is_some()
-            || self.stage_socket.is_some()
-            || self.stage_surface_socket.is_some()
-            || self.stage_wayland.is_some()
-            || !self.stage_app.is_empty()
-            || self.stage_mod.is_some()
-            || self.stage_state.is_some()
-            || self.stage_shader_dir.is_some()
-            || self.stage_config.is_some()
-            || self.stage_log.is_some()
-            || self.stage_dev_plugins
-            || self.stage_plugin_dir.is_some()
-            || self.stage_ui_plugin.is_some()
-            || self.stage_perspective
-        {
-            let env_dev_plugins = std::env::var("GLYPH_STAGE_DEV_PLUGINS")
-                .map(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                })
-                .unwrap_or(false);
-            return CliCommand::Stage {
-                namespace: self.stage_ns.clone(),
-                repo_dir: self.stage_repo.clone().or_else(|| self.load_repo.clone()),
-                control_socket: self.stage_socket.clone(),
-                surface_socket: self.stage_surface_socket.clone(),
-                wayland_display: self.stage_wayland.clone(),
-                launch_apps: self.stage_app.clone(),
-                wm_mod: self.stage_mod.clone().unwrap_or_else(|| "super".to_owned()),
-                wm_mod_explicit: self.stage_mod.is_some(),
-                state_path: self.stage_state.clone(),
-                shader_dir: self.stage_shader_dir.clone().or_else(|| {
-                    std::env::var_os("GLYPH_STAGE_SHADER_DIR")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                }),
-                config_path: self.stage_config.clone().or_else(|| {
-                    std::env::var_os("GLYPH_STAGE_CONFIG")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                }),
-                log_path: self.stage_log.clone(),
-                dev_plugins: self.stage_dev_plugins || env_dev_plugins,
-                plugin_dir: self.stage_plugin_dir.clone().or_else(|| {
-                    std::env::var_os("GLYPH_STAGE_PLUGIN_DIR")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                }),
-                ui_plugin: self.stage_ui_plugin.clone().or_else(|| {
-                    std::env::var_os("GLYPH_STAGE_UI_PLUGIN")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                }),
-                initial_perspective: self.stage_perspective,
-            };
-        }
         if self.wall {
             return CliCommand::Wall {
                 emoji_sheet,

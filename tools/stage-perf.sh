@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stage M5 live introspection & hot-reload measurement harness.
 #
-# Launches an isolated `glyph3d-native --stage` instance in `/tmp` (never touching
+# Launches an isolated `glyph3d-stage` instance in `/tmp` (never touching
 # any live `rs-wall` or `rs-stage` session) and exercises `stagectl` to measure:
 #   1. `Inspect` RPC latency & baseline 7-phase frame timings / RSS / VRAM
 #   2. Cold + warm `PipelineCache` WGSL live reload latency (`stage_shapes.wgsl`) + rollback
@@ -11,12 +11,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-NATIVE_BIN="${STAGE_BIN:-$ROOT/target/debug/glyph3d-native}"
+NATIVE_BIN="${STAGE_BIN:-$ROOT/target/debug/glyph3d-stage}"
 STAGectl_BIN="${STAGECTL_BIN:-$ROOT/target/debug/stagectl}"
 
 if [ "${STAGE_SKIP_BUILD:-0}" != "1" ]; then
-    echo "stage-perf: building fresh glyph3d-native and stagectl..." >&2
-    (cd "$ROOT" && cargo build -p glyph3d-native -p glyph-port --bin stagectl)
+    echo "stage-perf: building fresh glyph3d-stage and stagectl..." >&2
+    (cd "$ROOT" && cargo build -p glyph-host --bin glyph3d-stage -p glyph-port --bin stagectl)
 fi
 
 run_ctl() {
@@ -63,7 +63,6 @@ XDG_CONFIG_HOME="$TMP_DIR/config" \
 XDG_STATE_HOME="$TMP_DIR/state" \
 RUST_LOG="${RUST_LOG:-info,wgpu=warn,naga=warn}" \
     "$NATIVE_BIN" \
-        --stage \
         --stage-ns "$STAGE_NS" \
         --stage-socket "$CTL_SOCK" \
         --stage-surface-socket "$SURF_SOCK" \
@@ -78,7 +77,7 @@ STAGE_PID=$!
 READY=0
 for _ in $(seq 1 150); do
     if ! kill -0 "$STAGE_PID" 2>/dev/null; then
-        echo "stage-perf: glyph3d-native exited early" >&2
+        echo "stage-perf: glyph3d-stage exited early" >&2
         tail -n 30 "$STAGE_LOG" >&2
         exit 1
     fi

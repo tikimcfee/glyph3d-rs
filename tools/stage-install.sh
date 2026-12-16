@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Atomically install Glyph3D Stage (`glyph3d-native`, `stagectl`, `g3d-stage`, and runtime assets).
+# Atomically install Glyph3D Stage (`glyph3d-stage`, `stagectl`, `g3d-stage`, and runtime assets).
 #
 # Usage:
 #   tools/stage-install.sh [--no-build] [--uninstall]
 #
 # What it installs (default prefix: ~/.local):
-#   $G3D_PREFIX/bin/glyph3d-native   Stage & renderer binary
+#   $G3D_PREFIX/bin/glyph3d-stage   Stage binary
 #   $G3D_PREFIX/bin/stagectl         Zero-GUI control CLI for a running Stage
 #   $G3D_PREFIX/bin/g3d-stage        Convenience wrapper (--installed, --fg, or detached launch)
 #   $G3D_PREFIX/share/glyph3d/       Runtime atlas bins, bundled fonts, and BUILD stamp
@@ -50,7 +50,7 @@ case "$OS" in
 esac
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-    rm -f "$BIN_DIR/g3d-stage" "$BIN_DIR/stagectl" "$BIN_DIR/glyph3d-native"
+    rm -f "$BIN_DIR/g3d-stage" "$BIN_DIR/stagectl" "$BIN_DIR/glyph3d-stage"
     rm -rf "$SHARE_DIR"
     if [[ "$OS" == Linux ]]; then
         rm -f "$DESKTOP_FILE"
@@ -80,11 +80,11 @@ write_over() {
 }
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
-    echo "==> Building release binaries (glyph3d-native, stagectl)..."
-    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --release -p glyph3d-native --bin glyph3d-native -p glyph-port --bin stagectl)
+    echo "==> Building release binaries (glyph3d-stage, stagectl)..."
+    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --release -p glyph-host --bin glyph3d-stage -p glyph-port --bin stagectl)
 fi
 
-for req in glyph3d-native stagectl; do
+for req in glyph3d-stage stagectl; do
     if [[ ! -x "$REPO_ROOT/target/release/$req" ]]; then
         echo "error: missing target/release/$req (run without --no-build first)" >&2
         exit 1
@@ -93,7 +93,7 @@ done
 
 echo "==> Installing Stage into $PREFIX..."
 mkdir -p "$BIN_DIR"
-install_over 0755 "$REPO_ROOT/target/release/glyph3d-native" "$BIN_DIR/glyph3d-native"
+install_over 0755 "$REPO_ROOT/target/release/glyph3d-stage" "$BIN_DIR/glyph3d-stage"
 install_over 0755 "$REPO_ROOT/target/release/stagectl" "$BIN_DIR/stagectl"
 
 for atlas_file in emoji-sheet.bin curves.bin glyphmap.bin glyphs.bin codepoints.bin; do
@@ -109,9 +109,9 @@ done
 printf '%s\n' "$BUILD_TEXT" | write_over 0644 "$SHARE_DIR/BUILD"
 
 if [[ "$OS" == Linux && -f "$REPO_ROOT/tools/linux/glyph3d-stage.desktop" ]]; then
-    sed "s|^Exec=glyph3d-native |Exec=$BIN_DIR/glyph3d-native |" \
+    sed "s|^Exec=glyph3d-stage$|Exec=$BIN_DIR/glyph3d-stage|" \
         "$REPO_ROOT/tools/linux/glyph3d-stage.desktop" \
-        | sed "s|^TryExec=glyph3d-native$|TryExec=$BIN_DIR/glyph3d-native|" \
+        | sed "s|^TryExec=glyph3d-stage$|TryExec=$BIN_DIR/glyph3d-stage|" \
         | write_over 0644 "$DESKTOP_FILE"
     command -v update-desktop-database >/dev/null 2>&1 \
         && update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true
@@ -120,23 +120,23 @@ fi
 write_over 0755 "$BIN_DIR/g3d-stage" <<EOF
 #!/bin/sh
 # g3d-stage: open Glyph3D Stage. Written by tools/stage-install.sh.
-BIN="$BIN_DIR/glyph3d-native"
+BIN="$BIN_DIR/glyph3d-stage"
 case "\${1:-}" in
     --installed) echo "\$BIN"; cat "$SHARE_DIR/BUILD"; exit 0 ;;
-    --fg) shift; exec "\$BIN" --stage "\$@" ;;
+    --fg) shift; exec "\$BIN" "\$@" ;;
     -h|--help) exec "\$BIN" --help ;;
 esac
 LOG="\${XDG_STATE_HOME:-\$HOME/.local/state}/glyph-stage/launcher.log"
 mkdir -p "\$(dirname "\$LOG")"
 if command -v setsid >/dev/null 2>&1; then
-    setsid -f "\$BIN" --stage "\$@" >>"\$LOG" 2>&1 </dev/null
+    setsid -f "\$BIN" "\$@" >>"\$LOG" 2>&1 </dev/null
 else
-    nohup "\$BIN" --stage "\$@" >>"\$LOG" 2>&1 </dev/null &
+    nohup "\$BIN" "\$@" >>"\$LOG" 2>&1 </dev/null &
 fi
 EOF
 
 echo "==> Installed Stage: $STAMP"
-echo "    binaries: $BIN_DIR/glyph3d-native, $BIN_DIR/stagectl, $BIN_DIR/g3d-stage"
+echo "    binaries: $BIN_DIR/glyph3d-stage, $BIN_DIR/stagectl, $BIN_DIR/g3d-stage"
 echo "    assets:   $SHARE_DIR"
 
 case ":$PATH:" in

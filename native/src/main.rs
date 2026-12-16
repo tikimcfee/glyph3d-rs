@@ -62,7 +62,6 @@ use glyph_text::atlas;
 const DEFAULT_LOG_FILTER: &str = "glyph3d_native=info,\
 glyph_text=info,glyph_config=info,glyph_gpu=info,\
 glyph_scene_data=info,glyph_layout=info,glyph_library=info,agent_scene=info,glyph_engine=info,\
-glyph_wm=info,glyph_port=info,glyph_ui=info,glyph_compose=info,glyph_host=info,glyph_wayland=info,\
 wall_render=info,wall_agents=info,wall_ui=info,wall_app=info,\
 wgpu=info,naga=warn";
 
@@ -121,13 +120,7 @@ fn main() {
     });
 
     let action = cli.action();
-    #[cfg(feature = "windowed")]
-    let is_stage = matches!(action, CliCommand::Stage { .. });
-    #[cfg(not(feature = "windowed"))]
-    let is_stage = false;
-    if !is_stage {
-        init_default_logging();
-    }
+    init_default_logging();
 
     match action {
         CliCommand::GenerateCompletion { shell } => {
@@ -137,7 +130,6 @@ fn main() {
         #[cfg(not(feature = "wgpu"))]
         CliCommand::GpuInfo(_)
         | CliCommand::Render(_)
-        | CliCommand::Stage { .. }
         | CliCommand::Wall { .. }
         | CliCommand::WallTestPattern { .. }
         | CliCommand::WallChromePattern { .. }
@@ -169,63 +161,6 @@ fn main() {
         } => {
             let load = glyph_engine::repo::load_repo(&dir, &params, strategy);
             load.print_stats();
-        }
-        #[cfg(feature = "windowed")]
-        CliCommand::Stage {
-            namespace,
-            repo_dir,
-            control_socket,
-            surface_socket,
-            wayland_display,
-            launch_apps,
-            wm_mod,
-            wm_mod_explicit,
-            state_path,
-            shader_dir,
-            config_path,
-            log_path,
-            dev_plugins,
-            plugin_dir,
-            ui_plugin,
-            initial_perspective,
-        } => {
-            let log_session = glyph_host::logging::init_stage_logging(
-                &namespace,
-                log_path.as_deref(),
-                DEFAULT_LOG_FILTER,
-            );
-            let wm_mod = glyph_host::StageModKey::parse(&wm_mod).unwrap_or_else(|e| {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            });
-            let opts = glyph_host::StageOptions {
-                termd_ns: namespace,
-                repo_dir,
-                control_socket,
-                surface_socket,
-                wayland_display,
-                launch_apps,
-                wm_mod,
-                wm_mod_explicit,
-                state_path,
-                shader_dir,
-                config_path,
-                log_path: log_session.log_path,
-                dev_plugins,
-                plugin_dir,
-                ui_plugin,
-                initial_perspective,
-                ..Default::default()
-            };
-            if let Err(e) = glyph_host::run_stage(opts) {
-                eprintln!("error: --stage: {e}");
-                std::process::exit(1);
-            }
-        }
-        #[cfg(all(feature = "wgpu", not(feature = "windowed")))]
-        CliCommand::Stage { .. } => {
-            eprintln!("error: --stage needs a window, and this build has none (the `windowed` feature is off)");
-            std::process::exit(1);
         }
         #[cfg(feature = "windowed")]
         CliCommand::Wall {

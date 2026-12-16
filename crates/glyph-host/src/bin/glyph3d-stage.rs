@@ -1,0 +1,147 @@
+//! `glyph3d-stage`: the Stage window host. Flags and environment in, [`run_stage`] out.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use glyph_host::{logging::init_stage_logging, run_stage, StageModKey, StageOptions};
+
+/// Open Stage: terminals, 3D repos, Wayland apps and pixel streams as windows in a 3D strip.
+#[derive(Parser)]
+#[command(name = "glyph3d-stage", version)]
+struct Args {
+    /// `g3d-termd` namespace for Stage's terminals
+    #[arg(long, value_name = "NAME", default_value = "rs-stage")]
+    stage_ns: String,
+    /// Repository directory to open as a live 3D Repo window
+    #[arg(long, value_name = "DIR")]
+    stage_repo: Option<PathBuf>,
+    /// Unix socket path for the ControlPort JSON server (`stagectl`)
+    #[arg(long, value_name = "PATH")]
+    stage_socket: Option<PathBuf>,
+    /// Unix socket path for the out-of-process SurfacePort (`FrameRing`) server
+    #[arg(long, value_name = "PATH")]
+    stage_surface_socket: Option<PathBuf>,
+    /// Nested Linux Wayland display socket name (`none` disables)
+    #[arg(long, value_name = "NAME")]
+    stage_wayland: Option<String>,
+    /// Wayland app command to launch at start (repeatable)
+    #[arg(long, value_name = "CMD")]
+    stage_app: Vec<String>,
+    /// Primary WM modifier key: `super` (default) or `ctrl-alt` (KDE-safe)
+    #[arg(long, value_name = "MOD", value_parser = StageModKey::parse)]
+    stage_mod: Option<StageModKey>,
+    /// JSON file that saves and restores workspaces and terminal bindings
+    #[arg(long, value_name = "PATH")]
+    stage_state: Option<PathBuf>,
+    /// Directory of live-reloaded Stage WGSL shaders (`GLYPH_STAGE_SHADER_DIR`)
+    #[arg(long, value_name = "DIR")]
+    stage_shader_dir: Option<PathBuf>,
+    /// JSON live-configuration file to watch (`GLYPH_STAGE_CONFIG`)
+    #[arg(long, value_name = "PATH")]
+    stage_config: Option<PathBuf>,
+    /// Session log path, or `none` (`GLYPH_STAGE_LOG`)
+    #[arg(long, value_name = "PATH")]
+    stage_log: Option<PathBuf>,
+    /// Enable dev-only `cdylib` UI hot-reload (`GLYPH_STAGE_DEV_PLUGINS=1`)
+    #[arg(long)]
+    stage_dev_plugins: bool,
+    /// Allowlisted directory for dev `cdylib` plugins (`GLYPH_STAGE_PLUGIN_DIR`)
+    #[arg(long, value_name = "DIR")]
+    stage_plugin_dir: Option<PathBuf>,
+    /// Initial, watched UI chrome `cdylib` (`GLYPH_STAGE_UI_PLUGIN`)
+    #[arg(long, value_name = "PATH")]
+    stage_ui_plugin: Option<PathBuf>,
+    /// Start in the 3D perspective camera instead of the orthographic one
+    #[arg(long)]
+    stage_perspective: bool,
+}
+
+impl Args {
+    /// The options these flags mean, with `env` filling the flags left out.
+    fn into_options(self, env: impl Fn(&str) -> Option<String>) -> StageOptions {
+        let env = |key: &str| env(key).filter(|v| !v.is_empty());
+        let path = |flag: Option<PathBuf>, key: &str| flag.or_else(|| env(key).map(PathBuf::from));
+        let env_plugins = env("GLYPH_STAGE_DEV_PLUGINS").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        StageOptions {
+            termd_ns: self.stage_ns,
+            repo_dir: self.stage_repo,
+            control_socket: self.stage_socket,
+            surface_socket: self.stage_surface_socket,
+            wayland_display: self.stage_wayland,
+            launch_apps: self.stage_app,
+            wm_mod: self.stage_mod.unwrap_or(StageModKey::Super),
+            wm_mod_explicit: self.stage_mod.is_some(),
+            state_path: self.stage_state,
+            shader_dir: path(self.stage_shader_dir, "GLYPH_STAGE_SHADER_DIR"),
+            config_path: path(self.stage_config, "GLYPH_STAGE_CONFIG"),
+            log_path: self.stage_log,
+            dev_plugins: self.stage_dev_plugins || env_plugins,
+            plugin_dir: path(self.stage_plugin_dir, "GLYPH_STAGE_PLUGIN_DIR"),
+            ui_plugin: path(self.stage_ui_plugin, "GLYPH_STAGE_UI_PLUGIN"),
+            initial_perspective: self.stage_perspective,
+            ..StageOptions::default()
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let mut opts = Args::parse().into_options(|key| std::env::var(key).ok());
+    opts.log_path = init_stage_logging(&opts.termd_ns, opts.log_path.as_deref()).log_path;
+    match run_stage(opts) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(args: &[&str], env: &[(&str, &str)]) -> StageOptions {
+        let args = std::iter::once("glyph3d-stage").chain(args.iter().copied());
+        Args::try_parse_from(args).unwrap().into_options(|key| {
+            env.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        })
+    }
+
+    #[test]
+    fn no_flags_means_the_default_options() {
+        let want = format!("{:?}", StageOptions::default());
+        assert_eq!(format!("{:?}", options(&[], &[])), want);
+    }
+
+    #[test]
+    fn a_flag_beats_the_environment_and_an_empty_variable_is_unset() {
+        let env = [
+            ("GLYPH_STAGE_CONFIG", "/env.json"),
+            ("GLYPH_STAGE_SHADER_DIR", ""),
+            ("GLYPH_STAGE_DEV_PLUGINS", "on"),
+        ];
+        let o = options(&[], &env);
+        assert_eq!(o.config_path, Some("/env.json".into()));
+        assert_eq!(o.shader_dir, None);
+        assert!(o.dev_plugins);
+        let o = options(&["--stage-config", "/flag.json"], &env);
+        assert_eq!(o.config_path, Some("/flag.json".into()));
+    }
+
+    #[test]
+    fn a_typed_modifier_is_explicit_even_when_it_is_the_default() {
+        assert!(!options(&[], &[]).wm_mod_explicit);
+        assert!(options(&["--stage-mod", "super"], &[]).wm_mod_explicit);
+        let o = options(&["--stage-mod", "ctrl-alt"], &[]);
+        assert_eq!(o.wm_mod, StageModKey::CtrlAlt);
+        assert!(Args::try_parse_from(["glyph3d-stage", "--stage-mod", "hyper"]).is_err());
+    }
+}

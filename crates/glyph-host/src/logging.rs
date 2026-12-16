@@ -24,6 +24,12 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
+/// The log filter when neither `GLYPH_TRACE` nor `RUST_LOG` is set. A record's target is its
+/// crate's module path, so a crate not named here is off.
+const DEFAULT_LOG_FILTER: &str = "glyph_host=info,glyph_wm=info,glyph_port=info,glyph_ui=info,\
+glyph_compose=info,glyph_wayland=info,glyph_text=info,glyph_gpu=info,glyph_scene_data=info,\
+glyph_layout=info,glyph_library=info,agent_scene=info,glyph_engine=info,wgpu=info,naga=warn";
+
 /// Single-step boot rotation threshold (`5 MiB`) for persistent Stage session logs.
 pub const MAX_STAGE_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -487,11 +493,7 @@ impl<'a> MakeWriter<'a> for FileMakeWriter {
 /// Tees `tracing_subscriber` output to `stderr` and the resolved plain non-ANSI log file
 /// (`--stage-log <PATH>` > `GLYPH_STAGE_LOG` > `$XDG_STATE_HOME/glyph-stage/stage-<ns>.log`).
 /// Safe to call once at Stage startup; falls back gracefully to `stderr`-only if file opening fails.
-pub fn init_stage_logging(
-    ns: &str,
-    explicit_path: Option<&Path>,
-    default_filter: &str,
-) -> StageLogSession {
+pub fn init_stage_logging(ns: &str, explicit_path: Option<&Path>) -> StageLogSession {
     let state_dir = stage_state_dir();
     let crash_path = crash_log_path_in(&state_dir, ns);
     let requested_log_path = resolve_stage_log_path(ns, explicit_path);
@@ -514,7 +516,7 @@ pub fn init_stage_logging(
 
     let env_filter = EnvFilter::try_from_env("GLYPH_TRACE")
         .or_else(|_| EnvFilter::try_from_env("RUST_LOG"))
-        .unwrap_or_else(|_| EnvFilter::new(default_filter));
+        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
 
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)

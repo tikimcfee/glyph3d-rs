@@ -62,55 +62,6 @@ pub struct Cli {
     /// the fixed test screen instead of live ones)
     #[arg(long, help_heading = HEADING_MODES)]
     pub wall: bool,
-    /// Open the 3D-by-default window manager & compositor (`glyph-host` / `--stage`)
-    #[arg(long, help_heading = HEADING_MODES)]
-    pub stage: bool,
-    /// `g3d-termd` namespace used by `--stage` (defaults to isolated `rs-stage` so it never
-    /// touches a live `rs-wall` session unless explicitly opted in)
-    #[arg(long, value_name = "NAME", default_value = "rs-stage", help_heading = HEADING_MODES)]
-    pub stage_ns: String,
-    /// Repository directory to open as a live 3D `glyph-engine` Repo window inside `--stage`
-    #[arg(long, value_name = "DIR", help_heading = HEADING_MODES)]
-    pub stage_repo: Option<PathBuf>,
-    /// Optional Unix socket path for `--stage`'s ControlPort JSON server
-    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
-    pub stage_socket: Option<PathBuf>,
-    /// Optional Unix socket path for `--stage`'s out-of-process SHM SurfacePort (`FrameRing`) server
-    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
-    pub stage_surface_socket: Option<PathBuf>,
-    /// Nested Linux Wayland display socket name for `--stage` (`none` disables)
-    #[arg(long, value_name = "NAME", help_heading = HEADING_MODES)]
-    pub stage_wayland: Option<String>,
-    /// Launch a Wayland GUI app command inside `--stage`'s nested compositor (repeatable)
-    #[arg(long, value_name = "CMD", action = ArgAction::Append, help_heading = HEADING_MODES)]
-    pub stage_app: Vec<String>,
-    /// Primary WM modifier key for `--stage`: `super` (default) or `ctrl-alt` (KDE-safe)
-    #[arg(long, value_name = "MOD", help_heading = HEADING_MODES)]
-    pub stage_mod: Option<String>,
-    /// Optional JSON file path to persist and restore `--stage` workspaces and terminal bindings
-    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
-    pub stage_state: Option<PathBuf>,
-    /// Optional directory containing live-reloaded Stage WGSL shaders (`GLYPH_STAGE_SHADER_DIR`)
-    #[arg(long, value_name = "DIR", help_heading = HEADING_MODES)]
-    pub stage_shader_dir: Option<PathBuf>,
-    /// Optional JSON live-configuration file watched by `--stage` (`GLYPH_STAGE_CONFIG`)
-    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
-    pub stage_config: Option<PathBuf>,
-    /// Persistent plain-text session log path for `--stage` (`GLYPH_STAGE_LOG=none|<PATH>`)
-    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
-    pub stage_log: Option<PathBuf>,
-    /// Enable dev-only Tier-2 `cdylib` UI hot-reload in `--stage` (`GLYPH_STAGE_DEV_PLUGINS=1`)
-    #[arg(long, help_heading = HEADING_MODES)]
-    pub stage_dev_plugins: bool,
-    /// Allowlisted directory for Tier-2 dev `cdylib` plugins (`GLYPH_STAGE_PLUGIN_DIR`)
-    #[arg(long, value_name = "DIR", help_heading = HEADING_MODES)]
-    pub stage_plugin_dir: Option<PathBuf>,
-    /// Optional initial/watched Tier-2 UI chrome `cdylib` path (`GLYPH_STAGE_UI_PLUGIN`)
-    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
-    pub stage_ui_plugin: Option<PathBuf>,
-    /// Start `--stage` in 3D perspective camera mode instead of orthographic WM mode
-    #[arg(long, help_heading = HEADING_MODES)]
-    pub stage_perspective: bool,
     /// Open the terminal launcher: pick the wall or a scene and its options,
     /// Enter starts the renderer on them and the menu returns when the window
     /// closes. With --launch-config, the launcher starts from that file.

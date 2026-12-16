@@ -1,6 +1,6 @@
 # Stage
 
-Stage is the 3D window host (`glyph3d-native --stage`, `glyph_host::run_stage`): a
+Stage is the 3D window host (`glyph3d-stage`, `glyph_host::run_stage`): a
 `winit` + `wgpu` window that lays out terminals, 3D repo scenes, nested Wayland
 apps and pixel streams as windows in a 3D strip WM. This page is the canonical
 description of its crates, invariants, control plane, surface providers and known
@@ -12,7 +12,7 @@ boundaries. Crate contracts in `AGENTS.md` § Layout point here.
 glyph-wm ──────────┐
 glyph-port ────────┼──> glyph-compose ──┐
   (+ stagectl)     │                    │
-glyph-ui ──────────┘                    ├──> glyph-host (--stage)
+glyph-ui ──────────┘                    ├──> glyph-host (glyph3d-stage)
   ^ (opt-in dev cdylib: glyph-ui-live)  │
 glyph-plugin-abi ───────────────────────┤
 glyph-wayland ──────────────────────────┤
@@ -26,7 +26,7 @@ term-session / termd-client ────────────┘
 | `glyph-port` | `SurfacePort` (`SurfaceProvider`, `SurfaceMessage`, `CompositorMessage`), the JSON-lines `ControlPort` (`ControlRequest`/`ControlResponse`/`WmEvent`), the SHM `FrameRing`, GPU handle descriptors, the `remote` pixel-stream codec and client, and the `stagectl` binary. Deps: `glyph-wm`, `local-sock`, `term-cells`, `glam`, `memmap2`, serde, `serde_json`, `libc`. | GPU, window, egui, agents |
 | `glyph-ui` | Zero-egui UI toolkit: box/flex layout, theme tokens, SDF/Slug draw IR, chrome builders, `plugin_wire` validation, and zero-dep declarative `UiTemplate` + step-bounded `ProbeExpr`/`ProbeRule` engine. | GPU, winit, egui, `ui-kit` |
 | `glyph-plugin-abi` | Zero-dep C-ABI (`PluginDescriptor`, `HostWriteFn`, `PluginInvokeFn`) and unified `ByteSlicePlugin` `(op, &[u8]) -> Result<Vec<u8>, PluginCallError>` trait shared by Tier-2 `cdylib` and future Tier-3 WASM plugins. | GPU, window, egui, serde, external crates |
-| `glyph-ui-live` | Opt-in dev-only leaf `cdylib` wrapping `glyph-ui` chrome builders behind `glyph-plugin-abi` (outside `glyph3d-native`'s dep tree; built with `--profile hotreload`). | GPU, winit, egui, agents |
+| `glyph-ui-live` | Opt-in dev-only leaf `cdylib` wrapping `glyph-ui` chrome builders behind `glyph-plugin-abi` (outside `glyph3d-stage`'s dep tree; built with `--profile hotreload`). | GPU, winit, egui, agents |
 | `glyph-compose` | Multi-output `wgpu` compositor: ortho/perspective camera, Slug cells, quads, HUD pass, GPU handle import, WGSL pipeline cache. | winit, egui, termd, direct agent/bus deps *(transitive: `glyph-engine` → `agent-scene`)* |
 | `glyph-wayland` | Pure-Rust nested Wayland server and XKB keymap generator (Linux; stub elsewhere). Sits behind `glyph-port` in `glyph-host`. | libwayland, libxkbcommon, agents |
 | `local-sock` | Hardened local Unix-socket and `inotify`/`kqueue` filesystem watch primitives (`fs_watch`): peer-UID checks, private-directory checks, locks, guarded bind/unlink, self-pipes, EMFILE-safe accept loops. `libc` only. | domain types, serialization, async |

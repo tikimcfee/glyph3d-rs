@@ -96,7 +96,7 @@ impl<'de> Deserialize<'de> for StageModKey {
     }
 }
 
-/// Startup configuration for `glyph3d-native --stage`.
+/// Startup configuration for [`run_stage`] (the `glyph3d-stage` binary fills it from its flags).
 #[derive(Clone, Debug)]
 pub struct StageOptions {
     /// `g3d-termd` namespace to attach live terminals from.

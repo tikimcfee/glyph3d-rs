@@ -219,7 +219,7 @@ The full map, with each crate's history and contracts, is
   - `glyph-wayland`: pure-Rust nested Linux Wayland compositor server and XKB v1
     keymap generator (`WaylandHost`, zero `libwayland`/`libxkbcommon`, std only;
     non-Linux stub). Sits strictly behind `glyph-port` in `glyph-host`.
-  - `glyph-host`: thin cross-platform `winit` + `wgpu` display host (`--stage`,
+  - `glyph-host`: thin cross-platform `winit` + `wgpu` display host (`glyph3d-stage`,
     `ScreenSet`, live `g3d-termd` terminal, `glyph-engine` 3D Repo, nested
     Wayland, SHM `FrameRing` and remote providers, Unix-socket `ControlServer`,
     native `glyph-ui` command palette). Under `windowed`; zero egui. The Stage

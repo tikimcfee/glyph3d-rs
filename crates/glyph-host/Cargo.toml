@@ -25,6 +25,7 @@ fleet-client = { path = "../fleet-client" }
 agent-manager-core = { workspace = true }
 agent-wire = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive"] }
 arboard = { version = "3", default-features = false }
 glam = { version = "0.33", features = ["debug-glam-assert"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
