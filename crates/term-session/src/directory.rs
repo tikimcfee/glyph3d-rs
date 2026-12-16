@@ -16,7 +16,7 @@
 //! - Dropping the directory closes its connections and wakes its threads; it waits on nothing
 //!   remote. A dial already under way ends on its own handshake bound and drops what it got.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
@@ -91,6 +91,8 @@ struct State {
     done: Vec<Done>,
     captured: Vec<Captured>,
     next_ticket: u64,
+    /// Ends the local group discovery thread when dropped.
+    groups_watch: Option<WatchWake>,
 }
 
 /// The directory's side of one namespace. `hub` is `Some` exactly while the namespace is `Live`.
@@ -110,6 +112,9 @@ struct Place {
     /// has not finished.
     attempts_begun: u64,
     attempt_done: u64,
+    /// Asked for by name ([`TerminalDirectory::watch`]), so it stays when its daemon ends.
+    /// A group only found by [`TerminalDirectory::watch_local_groups`] leaves with its socket.
+    pinned: bool,
 }
 
 /// Refreshes in flight for one namespace: calls during one cause at most one more.
@@ -174,7 +179,90 @@ impl TerminalDirectory {
 
     /// Starts following `target` (idempotent). Never starts a daemon.
     pub fn watch(&self, target: &Target) {
-        watch(&self.shared, &key(target));
+        let key = key(target);
+        watch(&self.shared, &key);
+        if let Some(place) = self.shared.lock().places.get_mut(&key) {
+            place.pinned = true;
+        }
+    }
+
+    /// Lists every local group (idempotent): scans the termd socket directory now, then follows
+    /// it, watching each group as its daemon's socket appears. A group found this way whose
+    /// socket goes leaves the snapshot; one asked for by [`Self::watch`] stays, `Down`. Works
+    /// when the socket directory does not exist yet. `dir` names the socket directory, as in
+    /// `scan_local_namespaces` (`None`: the standard one).
+    pub fn watch_local_groups(&self, dir: Option<&Path>) {
+        let in_dir = dir.map(Path::to_path_buf);
+        let dir = in_dir
+            .clone()
+            .unwrap_or_else(termd_client::paths::socket_dir);
+        let (mut watcher, wake) = match SocketWatcher::any_in(&dir) {
+            Ok(pair) => pair,
+            Err(err) => {
+                log::warn!("term-session: cannot watch {}: {err}", dir.display());
+                return;
+            }
+        };
+        {
+            let mut st = self.shared.lock();
+            if st.closed || st.groups_watch.is_some() {
+                return;
+            }
+            st.groups_watch = Some(wake);
+        }
+        let weak = Arc::downgrade(&self.shared);
+        let spawned = thread::Builder::new()
+            .name("term-dir:groups".into())
+            .spawn(move || loop {
+                watcher.arm();
+                let found: BTreeSet<Target> =
+                    termd_client::paths::scan_local_namespaces(Some(&dir))
+                        .into_iter()
+                        .map(|ns| match &in_dir {
+                            Some(d) => Target::namespace_in(d, ns),
+                            None => Target::namespace(ns),
+                        })
+                        .collect();
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                for target in &found {
+                    watch(&shared, target);
+                }
+                shared.forget_ended(&found);
+                drop(shared);
+                if watcher.wait() == WatchEvent::Closed {
+                    return;
+                }
+            });
+        if let Err(err) = spawned {
+            log::warn!("term-session: cannot start local group discovery: {err}");
+            self.shared.lock().groups_watch = None;
+        }
+    }
+
+    /// Stops the whole group `target` through termd's own `stop`: every terminal in it ends,
+    /// then the daemon. Off the caller's thread; the snapshot changes as the daemon goes.
+    /// `Err` when the group is not live.
+    pub fn stop(&self, target: &Target) -> Result<(), String> {
+        let key = key(target);
+        let hub = {
+            let st = self.shared.lock();
+            st.places.get(&key).and_then(|p| p.hub.clone())
+        };
+        let Some(hub) = hub else {
+            return Err(format!("{} is not live; cannot stop it", label(&key)));
+        };
+        let name = label(&key);
+        thread::Builder::new()
+            .name(format!("term-dir:stop:{name}"))
+            .spawn(move || {
+                if let Err(err) = hub.stop() {
+                    log::warn!("term-session: stopping {name} failed: {err}");
+                }
+            })
+            .map(|_| ())
+            .map_err(|err| format!("cannot start the stop: {err}"))
     }
 
     /// The current view; readers never change it.
@@ -318,6 +406,7 @@ impl Drop for TerminalDirectory {
                 hubs.extend(place.hub.take());
                 nudges.extend(place.nudge.take());
             }
+            nudges.extend(st.groups_watch.take());
             (hubs, nudges, std::mem::take(&mut st.links))
         };
         self.shared.changed.notify_all();
@@ -370,6 +459,41 @@ impl Shared {
         snap.version += 1;
         snap.namespaces.insert(key.clone(), next);
         true
+    }
+
+    /// Drops each discovered, unpinned local group not in `found`: its controller ends and
+    /// it leaves the snapshot.
+    fn forget_ended(&self, found: &BTreeSet<Target>) {
+        let (changed, hubs) = {
+            let mut st = self.lock();
+            if st.closed {
+                return;
+            }
+            let gone: Vec<Target> = st
+                .places
+                .iter()
+                .filter(|(k, p)| {
+                    matches!(k, Target::Namespace(_) | Target::NamespaceIn { .. })
+                        && !p.pinned
+                        && !found.contains(*k)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut hubs = Vec::new();
+            for k in &gone {
+                if let Some(mut place) = st.places.remove(k) {
+                    hubs.extend(place.hub.take());
+                }
+                let snap = Arc::make_mut(&mut st.snapshot);
+                snap.namespaces.remove(k);
+                snap.version += 1;
+            }
+            (!gone.is_empty(), hubs)
+        };
+        for hub in &hubs {
+            hub.shutdown();
+        }
+        self.after_change(changed);
     }
 
     fn after_change(&self, changed: bool) {

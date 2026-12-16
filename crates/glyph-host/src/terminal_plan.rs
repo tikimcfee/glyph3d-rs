@@ -13,12 +13,14 @@
 //!   [`select_boot_terminals`] picks; down, it spawns the initial shell, which starts termd.
 //! - A local terminal Stage has not seen before (not in the last live list, nor in the one the
 //!   state file kept) opens a window, whoever made it and whatever its id. One Stage has seen
-//!   and that has no window was hidden by the user, and stays under HIDDEN.
+//!   and that has no window was hidden by the user: it stays in the group list without one.
+//! - The dock lists groups: the one Stage started in first, then every other group whose daemon
+//!   is running, each with its terminals. A group whose daemon ended leaves the list.
 
 use std::collections::{HashMap, HashSet};
 
 use glyph_wm::SurfaceId;
-use term_session::{NsState, Snapshot, Target, Ticket};
+use term_session::{NsState, Snapshot, Target, TermInfo, Ticket};
 
 use crate::providers::terminal::select_boot_terminals;
 
@@ -146,6 +148,66 @@ pub fn route_done(
     is_open: impl Fn(SurfaceId) -> bool,
 ) -> Option<SurfaceId> {
     pending.remove(&ticket).filter(|&sid| is_open(sid))
+}
+
+/// One row of the dock's group list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupRow {
+    /// A group's header: its terminal count, or why it is down.
+    Group {
+        target: Target,
+        count: usize,
+        down: Option<String>,
+        folded: bool,
+    },
+    /// One terminal of the group above; `open` when it has a window.
+    Terminal {
+        target: Target,
+        info: TermInfo,
+        open: bool,
+    },
+}
+
+/// The dock's group list: `start` first, then every other group in the snapshot, each header
+/// followed by its terminals by id unless folded. A group not yet answered says connecting;
+/// one down says why in its header.
+#[must_use]
+pub fn group_rows(
+    snapshot: &Snapshot,
+    start: &Target,
+    open: &HashSet<(Target, String)>,
+    folded: &HashSet<Target>,
+) -> Vec<GroupRow> {
+    let mut rows = Vec::new();
+    let mut seen: HashSet<&Target> = HashSet::new();
+    for target in std::iter::once(start).chain(snapshot.namespaces.keys()) {
+        if !seen.insert(target) {
+            continue;
+        }
+        let is_folded = folded.contains(target);
+        let (terms, down): (&[TermInfo], Option<String>) = match snapshot.namespaces.get(target) {
+            Some(NsState::Live(terms)) => (terms, None),
+            Some(NsState::Down(why)) => (&[], Some(why.clone())),
+            Some(NsState::Connecting) | None => (&[], Some("connecting".to_owned())),
+        };
+        rows.push(GroupRow::Group {
+            target: target.clone(),
+            count: terms.len(),
+            down,
+            folded: is_folded,
+        });
+        if is_folded {
+            continue;
+        }
+        let mut sorted: Vec<&TermInfo> = terms.iter().collect();
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        rows.extend(sorted.into_iter().map(|info| GroupRow::Terminal {
+            target: target.clone(),
+            open: open.contains(&(target.clone(), info.id.clone())),
+            info: info.clone(),
+        }));
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -480,5 +542,84 @@ mod tests {
         // Asked at this version already: not again until the snapshot moves.
         first.tried_at = Some(3);
         assert!(plan(&up, &local, &[first], &mut boot, None).is_empty());
+    }
+
+    fn headers(rows: &[GroupRow]) -> Vec<(String, usize, Option<String>)> {
+        rows.iter()
+            .filter_map(|r| match r {
+                GroupRow::Group {
+                    target: Target::Namespace(ns),
+                    count,
+                    down,
+                    ..
+                } => Some((ns.clone(), *count, down.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_group_list_puts_the_start_group_first_and_marks_open_terminals() {
+        let start = Target::namespace("default");
+        let a = Target::namespace("a-tests");
+        let b = Target::namespace("b-agents");
+        let s = snap(
+            3,
+            vec![
+                (&start, live(&["s2", "s1"])),
+                (&a, live(&["x"])),
+                (&b, NsState::Down("daemon gone".into())),
+            ],
+        );
+        let open = HashSet::from([(start.clone(), "s2".to_owned())]);
+        let rows = group_rows(&s, &start, &open, &HashSet::new());
+        assert_eq!(
+            headers(&rows),
+            vec![
+                ("default".into(), 2, None),
+                ("a-tests".into(), 1, None),
+                ("b-agents".into(), 0, Some("daemon gone".into())),
+            ]
+        );
+        let terms: Vec<(&str, bool)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                GroupRow::Terminal { info, open, .. } => Some((info.id.as_str(), *open)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(terms, vec![("s1", false), ("s2", true), ("x", false)]);
+    }
+
+    #[test]
+    fn a_folded_group_keeps_its_count_and_hides_its_terminals() {
+        let start = Target::namespace("default");
+        let a = Target::namespace("a");
+        let s = snap(1, vec![(&start, live(&["s1"])), (&a, live(&["x", "y"]))]);
+        let rows = group_rows(&s, &start, &HashSet::new(), &HashSet::from([a.clone()]));
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(
+            &rows[2],
+            GroupRow::Group {
+                count: 2,
+                folded: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_start_group_is_listed_even_before_it_answers() {
+        let start = Target::namespace("default");
+        let other = Target::namespace("other");
+        let s = snap(2, vec![(&other, NsState::Down("no daemon".into()))]);
+        let rows = group_rows(&s, &start, &HashSet::new(), &HashSet::new());
+        assert_eq!(
+            headers(&rows),
+            vec![
+                ("default".into(), 0, Some("connecting".into())),
+                ("other".into(), 0, Some("no daemon".into())),
+            ]
+        );
     }
 }

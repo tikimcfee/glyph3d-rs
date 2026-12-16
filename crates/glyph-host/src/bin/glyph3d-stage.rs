@@ -11,7 +11,7 @@ use glyph_host::{init_stage_logging, run_stage, StageModKey, StageOptions};
 #[command(name = "glyph3d-stage", version)]
 struct Args {
     /// `g3d-termd` namespace for Stage's terminals
-    #[arg(long, value_name = "NAME", default_value = "rs-stage")]
+    #[arg(long, value_name = "NAME", default_value = "default")]
     stage_ns: String,
     /// Repository directory to open as a live 3D Repo window
     #[arg(long, value_name = "DIR")]

@@ -278,6 +278,10 @@ pub enum DockAction {
     CloseSurface(WindowId),
     AttachHidden(String),
     KillHidden(String),
+    /// Fold or unfold a group in the list.
+    FoldGroup(String),
+    /// Two-step stop of a whole group.
+    StopGroup(String),
     ToggleCollapse,
     FlipSide,
     SetSide(DockSide),
@@ -384,6 +388,12 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
             return Some(DockAction::AttachHidden(rest.to_owned()));
         }
         return None;
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:group:") {
+        return (!rest.is_empty()).then(|| DockAction::FoldGroup(rest.to_owned()));
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:stop_group:") {
+        return (!rest.is_empty()).then(|| DockAction::StopGroup(rest.to_owned()));
     }
     if let Some(rest) = hit_id.strip_prefix("dock:kill_hidden:") {
         if !rest.is_empty() {
@@ -831,6 +841,8 @@ impl DockController {
                     if id == "dock:hidden_list"
                         || id.starts_with("dock:attach:")
                         || id.starts_with("dock:kill_hidden:")
+                        || id.starts_with("dock:group:")
+                        || id.starts_with("dock:stop_group:")
             )
         });
         if !self.config.collapsed && dy.is_finite() && dy.abs() > 1e-4 {

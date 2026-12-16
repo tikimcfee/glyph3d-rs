@@ -456,6 +456,15 @@ impl SocketWatcher {
         Ok((watcher, wake))
     }
 
+    /// Creates an armed watcher that wakes when any entry of `dir` is created, replaced or
+    /// removed (each namespace socket in a socket directory, for example).
+    pub fn any_in(dir: &Path) -> io::Result<(Self, WatchWake)> {
+        let (mut watcher, wake) = Self::new_unarmed(dir.join("*"), None)?;
+        watcher.socket_name = None;
+        watcher.arm();
+        Ok((watcher, wake))
+    }
+
     fn new_unarmed(
         socket_path: PathBuf,
         extra_file: Option<PathBuf>,
@@ -664,7 +673,7 @@ impl SocketWatcher {
                 {
                     relevant = true;
                 } else if Some(ev.wd) == socket_dir_wd && !name.is_empty() {
-                    if self.socket_name.as_deref() == Some(name)
+                    if self.socket_name.as_deref().is_none_or(|s| s == name)
                         || (self.extra_in_socket_dir
                             && self.extra_file_name.as_deref() == Some(name))
                     {
@@ -737,6 +746,12 @@ impl SocketWatcher {
         let (mut watcher, wake) = Self::new_unarmed(socket_path, extra_file)?;
         watcher.arm();
         Ok((watcher, wake))
+    }
+
+    /// Creates an armed watcher that wakes when any entry of `dir` is created, replaced or
+    /// removed (a directory vnode watch reports every entry).
+    pub fn any_in(dir: &Path) -> io::Result<(Self, WatchWake)> {
+        Self::new(dir.join("*"), None)
     }
 
     fn new_unarmed(

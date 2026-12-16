@@ -149,7 +149,7 @@ pub struct StageOptions {
 impl Default for StageOptions {
     fn default() -> Self {
         Self {
-            termd_ns: "rs-stage".to_owned(),
+            termd_ns: "default".to_owned(),
             repo_dir: None,
             control_socket: None,
             surface_socket: None,

@@ -226,6 +226,7 @@ impl StageApp {
             saved: saved_termd_ids,
         });
         self.terms.dir.watch(&local);
+        self.terms.dir.watch_local_groups(None);
 
         // Optionally open an initial 3D Repo window right next to the terminals.
         if let Some(repo_dir) = self.opts.repo_dir.clone() {

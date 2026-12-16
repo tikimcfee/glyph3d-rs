@@ -233,7 +233,7 @@ impl StageApp {
             self.dock_changed();
         }
         for action in actions {
-            if !matches!(action, DockAction::KillHidden(_))
+            if !matches!(action, DockAction::KillHidden(_) | DockAction::StopGroup(_))
                 && matches!(
                     self.kill_arm.armed_target(Instant::now()),
                     Some(ArmedKillTarget::HiddenTerminal(_))
@@ -266,6 +266,8 @@ impl StageApp {
                 DockAction::KillHidden(termd_id) => {
                     self.trigger_kill_hidden_terminal(&termd_id);
                 }
+                DockAction::FoldGroup(key) => self.toggle_group_fold(&key),
+                DockAction::StopGroup(key) => self.trigger_stop_group(&key),
                 DockAction::ToggleCollapse
                 | DockAction::FlipSide
                 | DockAction::SetSide(_)
@@ -597,7 +599,15 @@ impl StageApp {
                     let shortcut = self.keybinds.display_for(KeybindAction::KillFocused);
                     format!("KILL: {shortcut} ({secs}s)")
                 }
-                ArmedKillTarget::HiddenTerminal(_) => format!("KILL HIDDEN: × ({secs}s)"),
+                // A dock key without `/` is a whole group.
+                ArmedKillTarget::HiddenTerminal(key) if !key.contains('/') => {
+                    let count = self
+                        .terms
+                        .group_target(key)
+                        .map_or(0, |t| self.terms.terminals_of(&t).len());
+                    format!("STOP {key}: {count} terminals? × ({secs}s)")
+                }
+                ArmedKillTarget::HiddenTerminal(_) => format!("KILL: × ({secs}s)"),
             };
             return Some((label, [0.98, 0.42, 0.14, 1.0]));
         }
