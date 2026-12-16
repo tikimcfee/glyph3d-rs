@@ -37,9 +37,6 @@ pub const MAX_QUEUED_EVENTS: usize = 2048;
 /// Called after every published change, from the worker thread.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// A change to the model, run on the worker thread; the effect it returns is carried out.
-pub type Act = Box<dyn FnOnce(&mut Model) -> Effect + Send>;
-
 /// What a caller's [`Fleet::rpc`] got back: the bus's `data`, or why it failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
@@ -93,7 +90,7 @@ impl Snapshot {
 enum Item {
     Note(ControlNote),
     EventsDropped,
-    Act(Act),
+    Act(Box<dyn FnOnce(&mut Model) -> Effect + Send>),
     Rpc {
         ticket: u64,
         target: String,
@@ -186,8 +183,8 @@ enum Pending {
     Caller(u64),
 }
 
-/// The `rpc view` payload for `slices` of `hosts` (empty: every host the bus follows).
-fn view_payload(slices: &[Slice], fresh: bool, hosts: Vec<String>) -> serde_json::Value {
+/// `rpc view` for `slices` of `hosts` (empty: every host the bus follows).
+fn view_op(slices: &[Slice], fresh: bool, hosts: Vec<String>) -> ControlOp {
     let req = ManageViewRequest {
         manage: ManageRequest {
             only: slices.to_vec(),
@@ -197,14 +194,10 @@ fn view_payload(slices: &[Slice], fresh: bool, hosts: Vec<String>) -> serde_json
         hosts,
         local: false,
     };
-    serde_json::to_value(req).unwrap_or(serde_json::Value::Null)
-}
-
-fn view_op(payload: serde_json::Value) -> ControlOp {
     ControlOp::Rpc {
         target: String::new(),
         rpc: OP_VIEW.to_owned(),
-        payload: Some(payload),
+        payload: serde_json::to_value(req).ok(),
     }
 }
 
@@ -342,14 +335,14 @@ impl<B: BusPort> Worker<B> {
             }
             Effect::Refresh { slices, fresh } => {
                 if let Some(read) = self.model.begin_refresh_with(&slices, fresh) {
-                    let op = view_op(view_payload(&read.slices, read.fresh, Vec::new()));
+                    let op = view_op(&read.slices, read.fresh, Vec::new());
                     self.request(op, Pending::Full(read));
                 }
             }
             Effect::ReadHosts(reads) => {
                 for read in reads {
-                    let payload = view_payload(&read.slices, read.fresh, vec![read.host.clone()]);
-                    self.request(view_op(payload), Pending::Host(read));
+                    let op = view_op(&read.slices, read.fresh, vec![read.host.clone()]);
+                    self.request(op, Pending::Host(read));
                 }
             }
             Effect::ReadItems(reads) => {
