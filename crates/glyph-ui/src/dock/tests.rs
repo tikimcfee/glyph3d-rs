@@ -1,0 +1,368 @@
+use super::*;
+use crate::plugin_wire::validate_draw_list;
+
+fn center_of(rect: [f32; 4]) -> (f32, f32) {
+    (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+}
+
+fn sample_model(side: DockSide) -> DockSidebarModel {
+    DockSidebarModel {
+        side,
+        output_name: "DP-1".into(),
+        workspaces: vec![
+            (1, "main".into(), true, false),
+            (2, "code".into(), false, false),
+            (3, "alert".into(), false, true),
+        ],
+        focused_title: "shell — glyph3d-rs".into(),
+        projection_label: "Ortho 2D".into(),
+        overview: false,
+        fit_all_overview: false,
+        minimap_visible: true,
+        settings_open: false,
+        window_count: 4,
+        notice: Some(("SHD ERR".into(), [0.96, 0.34, 0.28, 1.0])),
+        surfaces: vec![
+            DockSurfaceEntry {
+                window_id: 10,
+                workspace_id: 1,
+                workspace_name: "main".into(),
+                on_active_workspace: true,
+                title: "shell".into(),
+                kind_badge: "TERM".into(),
+                focused: true,
+                urgent: false,
+                floating: false,
+                inactive_tab: false,
+                status_badge: Some(("RUN".into(), [0.2, 0.8, 0.5, 1.0])),
+                kill_armed_progress: 0.0,
+            },
+            DockSurfaceEntry {
+                window_id: 11,
+                workspace_id: 1,
+                workspace_name: "main".into(),
+                on_active_workspace: true,
+                title: "glyph3d-rs".into(),
+                kind_badge: "REPO".into(),
+                focused: false,
+                urgent: false,
+                floating: false,
+                inactive_tab: true,
+                status_badge: None,
+                kill_armed_progress: 0.0,
+            },
+            DockSurfaceEntry {
+                window_id: 12,
+                workspace_id: 2,
+                workspace_name: "code".into(),
+                on_active_workspace: false,
+                title: "firefox".into(),
+                kind_badge: "APP".into(),
+                focused: false,
+                urgent: true,
+                floating: true,
+                inactive_tab: false,
+                status_badge: None,
+                kill_armed_progress: 0.0,
+            },
+        ],
+        surface_scroll: 0,
+        hidden_terminals: Vec::new(),
+        hidden_scroll: 0,
+        moving: false,
+        resizing: false,
+    }
+}
+
+#[test]
+fn dock_sidebar_left_and_right_pass_validation_and_expose_all_hit_boxes() {
+    let theme = ThemeTokens::dark();
+    for side in [DockSide::Left, DockSide::Right] {
+        let model = sample_model(side);
+        let dl = build_dock_sidebar(&model, (240.0, 900.0), &theme);
+        validate_draw_list(&dl).expect("dock draw list valid");
+
+        let expected_ids = [
+            "dock:drag_move",
+            "dock:flip_side",
+            "dock:toggle_collapse",
+            "ws:1",
+            "ws:2",
+            "ws:3",
+            "toggle_projection",
+            "toggle_overview",
+            "dock:toggle_fit_all",
+            "dock:toggle_minimap",
+            "dock:toggle_settings",
+            "dock:spawn_terminal",
+            "dock:spawn_repo",
+            "dock:toggle_palette",
+            "dock:surface_list",
+            "dock:win:10",
+            "dock:close:10",
+            "dock:win:11",
+            "dock:close:11",
+            "dock:win:12",
+            "dock:close:12",
+            "dock:resize_edge",
+        ];
+        for id in expected_ids {
+            let hb = dl
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing hit box {id} for {side:?}"));
+            let (cx, cy) = center_of(hb.rect);
+            if id != "dock:drag_move" && id != "dock:surface_list" && !id.starts_with("dock:win:") {
+                assert_eq!(
+                    dl.hit_test(cx, cy),
+                    Some(id),
+                    "button {id} shadowed on {side:?}"
+                );
+            }
+        }
+
+        // Clicking left side of a surface row hits `dock:win:10`, while close button hits `dock:close:10`.
+        let row = dl.hit_boxes.iter().find(|h| h.id == "dock:win:10").unwrap();
+        assert_eq!(
+            dl.hit_test(row.rect[0] + 12.0, row.rect[1] + row.rect[3] * 0.5),
+            Some("dock:win:10")
+        );
+        let close = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:close:10")
+            .unwrap();
+        let (ccx, ccy) = center_of(close.rect);
+        assert_eq!(dl.hit_test(ccx, ccy), Some("dock:close:10"));
+
+        // Resize edge sits on the inner edge of the dock.
+        let edge = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:resize_edge")
+            .unwrap();
+        match side {
+            DockSide::Left => {
+                assert!((edge.rect[0] + edge.rect[2] - 240.0).abs() < 1e-3);
+            }
+            DockSide::Right => {
+                assert!(edge.rect[0].abs() < 1e-3);
+            }
+        }
+    }
+}
+
+#[test]
+fn dock_sidebar_scroll_slicing_keeps_visible_window_in_bounds() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.notice = None;
+    model.surfaces = (0..25)
+        .map(|i| DockSurfaceEntry {
+            window_id: 100 + i,
+            workspace_id: 1,
+            workspace_name: "main".into(),
+            on_active_workspace: true,
+            title: format!("Terminal {i}"),
+            kind_badge: "TERM".into(),
+            focused: i == 20,
+            urgent: false,
+            floating: false,
+            inactive_tab: false,
+            status_badge: None,
+            kill_armed_progress: 0.0,
+        })
+        .collect();
+    model.surface_scroll = 999; // Overshoot must clamp cleanly to final page.
+
+    let dl = build_dock_sidebar(&model, (240.0, 520.0), &theme);
+    validate_draw_list(&dl).expect("scrolled dock valid");
+
+    // Final surface (window 124) must be visible, and total visible rows < 25.
+    let win_hits: Vec<&str> = dl
+        .hit_boxes
+        .iter()
+        .filter(|h| h.id.starts_with("dock:win:"))
+        .map(|h| h.id.as_str())
+        .collect();
+    assert!(!win_hits.is_empty() && win_hits.len() < 25);
+    assert_eq!(win_hits.last().copied(), Some("dock:win:124"));
+}
+
+#[test]
+fn collapsed_tab_passes_validation_and_rounds_inner_corners() {
+    let theme = ThemeTokens::dark();
+    for (side, expected_corners, expected_glyph) in
+        [(DockSide::Left, 2 | 4, ">"), (DockSide::Right, 1 | 8, "<")]
+    {
+        let dl = build_dock_collapsed_tab(side, false, DOCK_COLLAPSED_TAB_SIZE, &theme);
+        validate_draw_list(&dl).expect("collapsed tab valid");
+        assert_eq!(dl.rects[0].corners, expected_corners);
+        assert!(dl.texts.iter().any(|t| t.text == expected_glyph));
+        assert_eq!(dl.hit_test(11.0, 28.0), Some("dock:toggle_collapse"));
+
+        let urgent = build_dock_collapsed_tab(side, true, DOCK_COLLAPSED_TAB_SIZE, &theme);
+        validate_draw_list(&urgent).expect("urgent collapsed tab valid");
+        assert_eq!(urgent.rects[0].border, theme.border_urgent.0);
+    }
+}
+
+#[test]
+fn degenerate_dock_sizes_never_produce_invalid_draw_lists() {
+    let theme = ThemeTokens::dark();
+    let model = sample_model(DockSide::Left);
+    for (w, h) in [
+        (0.0, 0.0),
+        (1.0, 1.0),
+        (40.0, 40.0),
+        (180.0, 200.0),
+        (480.0, 1200.0),
+        (f32::NAN, 600.0),
+        (-10.0, 400.0),
+    ] {
+        let dl = build_dock_sidebar(&model, (w, h), &theme);
+        validate_draw_list(&dl).unwrap_or_else(|e| panic!("failed at ({w}, {h}): {e}"));
+        let tab = build_dock_collapsed_tab(DockSide::Right, false, (w, h), &theme);
+        validate_draw_list(&tab).unwrap_or_else(|e| panic!("tab failed at ({w}, {h}): {e}"));
+    }
+}
+
+#[test]
+fn dock_side_helpers_round_trip() {
+    assert_eq!(DockSide::Left.flipped(), DockSide::Right);
+    assert_eq!(DockSide::Right.flipped(), DockSide::Left);
+    assert_eq!(DockSide::parse("left"), Some(DockSide::Left));
+    assert_eq!(DockSide::parse("RIGHT"), Some(DockSide::Right));
+    assert_eq!(DockSide::parse("top"), None);
+    assert_eq!(DockSide::Left.as_str(), "left");
+    assert_eq!(DockSide::Right.as_str(), "right");
+}
+
+#[test]
+fn dock_sidebar_states_reflect_minimap_off_settings_open_moving_resizing_and_empty_surfaces() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Right);
+    model.minimap_visible = false;
+    model.settings_open = true;
+    model.moving = true;
+    model.resizing = true;
+    model.surfaces.clear();
+    model.window_count = 0;
+
+    let dl = build_dock_sidebar(&model, (180.0, 720.0), &theme);
+    validate_draw_list(&dl).expect("all visual state toggles valid");
+    assert!(dl.texts.iter().any(|t| t.text == "Map Off"));
+    assert!(dl.texts.iter().any(|t| t.text == "Settings"));
+    assert!(dl.texts.iter().any(|t| t.text == "MOVE L / R"));
+    assert!(dl.texts.iter().any(|t| t.text == "No other windows"));
+    assert!(dl.rects.iter().any(|r| r.fill == theme.accent.0));
+}
+
+#[test]
+fn single_char_workspace_pill_centers_text_and_reports_exact_surface_capacity() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.notice = None;
+    model.workspaces = vec![(1, "1".into(), true, false), (2, "2".into(), false, false)];
+    model.surfaces = (0..15)
+        .map(|i| DockSurfaceEntry {
+            window_id: 200 + i,
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            on_active_workspace: true,
+            title: format!("win-{i}"),
+            kind_badge: "TERM".into(),
+            ..DockSurfaceEntry::default()
+        })
+        .collect();
+
+    let (dl, capacity) = build_dock_sidebar_with_capacity(&model, (240.0, 560.0), &theme);
+    validate_draw_list(&dl).expect("valid dock");
+    let rendered_rows = dl
+        .hit_boxes
+        .iter()
+        .filter(|h| h.id.starts_with("dock:win:"))
+        .count();
+    assert!(capacity > 0 && capacity < 15);
+    assert_eq!(rendered_rows, capacity);
+
+    // Single-char workspace pill label `"1"` is centered horizontally inside its pill.
+    let pill = dl.hit_boxes.iter().find(|h| h.id == "ws:1").unwrap();
+    let txt = dl.texts.iter().find(|t| t.text == "1").unwrap();
+    let pill_center = pill.rect[0] + pill.rect[2] * 0.5;
+    let est_w = approx_text_width("1", txt.font_px);
+    let text_center = txt.pos[0] + est_w * 0.5;
+    assert!(
+        (pill_center - text_center).abs() < 1.0,
+        "pill center {pill_center} vs text center {text_center}"
+    );
+}
+
+#[test]
+fn dock_hidden_section_and_armed_kill_rows_validate_and_preserve_hit_precedence() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.notice = None;
+    model.surfaces[0].kill_armed_progress = 0.72;
+    model.hidden_terminals = (0..6)
+        .map(|i| DockHiddenTerminalEntry {
+            termd_id: format!("stage-99-{i}"),
+            title: format!("worker-{i}"),
+            subtitle: format!("~/dev/proj-{i}"),
+            status_badge: (i == 0).then(|| ("WAIT".into(), [0.95, 0.75, 0.2, 1.0])),
+            kill_armed_progress: if i == 1 { 0.55 } else { 0.0 },
+            open: i == 0 || i == 2,
+            new: i == 3,
+            group: (i == 0).then_some(false),
+        })
+        .collect();
+
+    for (w, h) in [
+        (240.0, 900.0),
+        (180.0, 600.0),
+        (180.0, 200.0),
+        (480.0, 1200.0),
+    ] {
+        let (dl, _caps) = build_dock_sidebar_with_capacities(&model, (w, h), &theme);
+        validate_draw_list(&dl).unwrap_or_else(|e| panic!("hidden dock failed ({w}x{h}): {e}"));
+    }
+
+    let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 900.0), &theme);
+    assert!(caps.open_surfaces >= 3);
+    assert!(caps.hidden_terminals >= 6);
+    assert!(dl.texts.iter().any(|t| t.text == "GROUPS"));
+    assert!(dl.hit_boxes.iter().any(|h| h.id == "dock:group:stage-99-0"));
+    assert!(dl
+        .hit_boxes
+        .iter()
+        .any(|h| h.id == "dock:stop_group:stage-99-0"));
+    // A group that isn't running has nothing to stop.
+    let mut stopped = model.clone();
+    stopped.hidden_terminals[0].open = false;
+    let (quiet, _) = build_dock_sidebar_with_capacities(&stopped, (240.0, 900.0), &theme);
+    assert!(!quiet
+        .hit_boxes
+        .iter()
+        .any(|h| h.id.starts_with("dock:stop_group:")));
+    assert!(dl.texts.iter().any(|t| t.text == "KILL"));
+    assert!(dl.hit_boxes.iter().any(|h| h.id == "dock:hidden_list"));
+
+    // Clicking left side of hidden row hits `dock:attach:<id>`, while kill button wins on right.
+    let row = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:attach:stage-99-1")
+        .expect("attach hit box");
+    assert_eq!(
+        dl.hit_test(row.rect[0] + 14.0, row.rect[1] + row.rect[3] * 0.5),
+        Some("dock:attach:stage-99-1")
+    );
+    let kill_btn = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:kill_hidden:stage-99-1")
+        .expect("kill hidden hit box");
+    let (kx, ky) = center_of(kill_btn.rect);
+    assert_eq!(dl.hit_test(kx, ky), Some("dock:kill_hidden:stage-99-1"));
+}

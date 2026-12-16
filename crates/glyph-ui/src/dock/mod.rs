@@ -1,0 +1,294 @@
+//! Native zero-`egui` movable left/right dockable, resizable, collapsible sidebar for Stage.
+//!
+//! Renders the dock sidebar (workspaces, projection/overview/minimap/settings controls, quick
+//! launch shortcuts, notice banner, and scrollable open-surface list) and the collapsed edge
+//! pull-tab as pure GPU-ready [`UiDrawList`] primitives.
+
+mod lists;
+mod painter;
+mod sections;
+
+use serde::{Deserialize, Serialize};
+
+use self::painter::Painter;
+use crate::draw::{
+    approx_text_width, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList,
+    UiHitBox, UiRect, UiText,
+};
+use crate::layout::clean_non_neg;
+use crate::theme::ThemeTokens;
+
+/// Width in logical pixels of the interactive inner resize edge on the expanded dock sidebar.
+pub const DOCK_RESIZE_EDGE_PX: f32 = 6.0;
+
+/// Logical `(width, height)` of the vertically centered edge pull-tab when the dock is collapsed.
+pub const DOCK_COLLAPSED_TAB_SIZE: (f32, f32) = (22.0, 56.0);
+
+/// Which horizontal screen edge the Stage dock sidebar attaches to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSide {
+    #[default]
+    Left,
+    Right,
+}
+
+impl DockSide {
+    /// Opposite horizontal edge (`Left <-> Right`).
+    #[must_use]
+    pub const fn flipped(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    /// Canonical lowercase name (`"left"` or `"right"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// Parse `"left"` or `"right"` case-insensitively.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// One open Stage window/surface displayed in the dock sidebar's open-content list.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DockSurfaceEntry {
+    pub window_id: u64,
+    pub workspace_id: u64,
+    pub workspace_name: String,
+    pub on_active_workspace: bool,
+    pub title: String,
+    /// Compact type badge (`"TERM"`, `"RMT"`, `"REPO"`, `"APP"`, `"RING"`, `"STRM"`).
+    pub kind_badge: String,
+    pub focused: bool,
+    pub urgent: bool,
+    pub floating: bool,
+    /// True when this window is an inactive tab inside a tabbed column.
+    pub inactive_tab: bool,
+    /// Optional compact live status pill (e.g. local fleet agent state): `(label, sRGB RGBA)`.
+    #[serde(default)]
+    pub status_badge: Option<(String, [f32; 4])>,
+    /// Remaining permanent-kill arm progress (`1.0` freshly armed -> `0.0` expired/unarmed).
+    #[serde(default)]
+    pub kill_armed_progress: f32,
+}
+
+/// One row of the dock sidebar's `GROUPS` list: a group's header or one of its terminals.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DockHiddenTerminalEntry {
+    /// Stable `g3d-termd` session identifier (used in `dock:attach:<id>` and `dock:kill_hidden:<id>`).
+    pub termd_id: String,
+    /// Display title (live terminal title or `termd_id` fallback).
+    pub title: String,
+    /// Optional compact subtitle (e.g. shortened working directory).
+    #[serde(default)]
+    pub subtitle: String,
+    /// Optional compact live status pill (e.g. local fleet agent state): `(label, sRGB RGBA)`.
+    #[serde(default)]
+    pub status_badge: Option<(String, [f32; 4])>,
+    /// Remaining permanent-kill arm progress (`1.0` freshly armed -> `0.0` expired/unarmed).
+    #[serde(default)]
+    pub kill_armed_progress: f32,
+    /// The terminal has a window. A group's header: the group is running.
+    #[serde(default)]
+    pub open: bool,
+    /// Its window opened without focus and has not been focused since (an accent `new` pill).
+    #[serde(default)]
+    pub new: bool,
+    /// `Some(folded)`: this row is a group's header (`termd_id` is the group, `subtitle` its
+    /// count or why it is down), not a terminal.
+    #[serde(default)]
+    pub group: Option<bool>,
+}
+
+/// Visible row capacities reported by [`build_dock_sidebar_with_capacities`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DockListCapacities {
+    pub open_surfaces: usize,
+    pub hidden_terminals: usize,
+}
+
+/// Data model for the expanded Stage dock sidebar surface.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DockSidebarModel {
+    pub side: DockSide,
+    pub output_name: String,
+    /// Workspaces on this output: `(workspace_id, name, active, urgent)`.
+    pub workspaces: Vec<(u64, String, bool, bool)>,
+    pub focused_title: String,
+    pub projection_label: String,
+    pub overview: bool,
+    /// True when the active overview uses Fit-All / Fit-Most framing (`Mod+G`).
+    #[serde(default)]
+    pub fit_all_overview: bool,
+    pub minimap_visible: bool,
+    pub settings_open: bool,
+    pub window_count: usize,
+    /// Optional compact status notice pill (shader/plugin/config error or active probe).
+    #[serde(default)]
+    pub notice: Option<(String, [f32; 4])>,
+    /// Open windows/surfaces across workspaces on this output.
+    pub surfaces: Vec<DockSurfaceEntry>,
+    /// First visible row index in `surfaces` (for wheel scrolling).
+    #[serde(default)]
+    pub surface_scroll: usize,
+    /// Live detached `g3d-termd` terminals in this namespace not currently open on Stage.
+    #[serde(default)]
+    pub hidden_terminals: Vec<DockHiddenTerminalEntry>,
+    /// First visible row index in `hidden_terminals` (for wheel scrolling).
+    #[serde(default)]
+    pub hidden_scroll: usize,
+    /// True while dragging the dock header to move Left <-> Right.
+    #[serde(default)]
+    pub moving: bool,
+    /// True while dragging the inner resize edge.
+    #[serde(default)]
+    pub resizing: bool,
+}
+
+/// Clamp `scroll` so the open-surfaces list never scrolls past its final page.
+#[must_use]
+pub fn clamp_surface_scroll(scroll: usize, total: usize, visible: usize) -> usize {
+    if visible == 0 || total <= visible {
+        0
+    } else {
+        scroll.min(total - visible)
+    }
+}
+
+/// Build the expanded movable left/right Stage dock sidebar surface.
+///
+/// Emits deterministic, non-overlapping SDF rects, Slug text runs, and interactive hit boxes:
+/// - Header drag handle (`dock:drag_move`), side-flip (`dock:flip_side`), collapse (`dock:toggle_collapse`)
+/// - Workspace pills (`ws:<id>`)
+/// - Toolbar controls (`toggle_projection`, `toggle_overview`, `dock:toggle_minimap`,
+///   `dock:toggle_settings`) and quick launch row (`dock:spawn_terminal`, `dock:spawn_repo`,
+///   `dock:toggle_palette`)
+/// - Scrollable open-content list (`dock:surface_list`, `dock:win:<id>`, `dock:close:<id>`)
+/// - Full-height inner resize edge (`dock:resize_edge`)
+#[must_use]
+pub fn build_dock_sidebar(
+    model: &DockSidebarModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+) -> UiDrawList {
+    build_dock_sidebar_with_capacity(model, size, theme).0
+}
+
+/// Build the expanded Stage dock sidebar and also return the exact number of open-surface rows
+/// (`max_visible`) that fit in the list viewport at `size`, so callers can clamp scroll offsets
+/// without dead-zone overshoot.
+#[must_use]
+pub fn build_dock_sidebar_with_capacity(
+    model: &DockSidebarModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+) -> (UiDrawList, usize) {
+    let (dl, caps) = build_dock_sidebar_with_capacities(model, size, theme);
+    (dl, caps.open_surfaces)
+}
+
+/// Build the expanded Stage dock sidebar and return how many rows fit in each of its lists: the
+/// other windows, and the groups with their terminals.
+#[must_use]
+pub fn build_dock_sidebar_with_capacities(
+    model: &DockSidebarModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+) -> (UiDrawList, DockListCapacities) {
+    let mut dock = Painter::new(model, size, theme);
+    if dock.background().is_none() {
+        return (dock.dl, DockListCapacities::default());
+    }
+    dock.header();
+    dock.notice();
+    dock.workspaces();
+    dock.controls();
+    let capacities = dock.lists();
+    dock.footer();
+    dock.resize_edge();
+    (dock.dl, capacities)
+}
+
+/// Build the compact vertically centered edge pull-tab shown when the dock sidebar is collapsed.
+#[must_use]
+pub fn build_dock_collapsed_tab(
+    side: DockSide,
+    has_notice: bool,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+) -> UiDrawList {
+    let w = clean_non_neg(size.0);
+    let h = clean_non_neg(size.1);
+    let bounds = (w, h);
+    let mut dl = UiDrawList::new(w, h);
+    let Some(rect) = clip_to_bounds([0.0, 0.0, w, h], bounds) else {
+        return dl;
+    };
+
+    // Round only the inner corners so the outer edge sits flush against the screen border.
+    // Corner mask: 1=BL, 2=BR, 4=TR, 8=TL.
+    let corners = match side {
+        DockSide::Left => 2 | 4,
+        DockSide::Right => 1 | 8,
+    };
+    let border = if has_notice {
+        theme.border_urgent.0
+    } else {
+        theme.border_focused.0
+    };
+    dl.rects.push(UiRect {
+        rect,
+        fill: theme.bg_bar.0,
+        border,
+        border_width: safe_border(1.5, rect),
+        radius: safe_radius(theme.radius_md, rect),
+        corners,
+        z: 0.0,
+    });
+
+    let font_px = clean_non_neg(theme.font_px).clamp(9.0, 20.0);
+    let glyph = match side {
+        DockSide::Left => ">",
+        DockSide::Right => "<",
+    };
+    if rect[2] > 6.0 && rect[3] > font_px {
+        let est_w = approx_text_width(glyph, font_px);
+        let tx = rect[0] + ((rect[2] - est_w).max(0.0) * 0.5);
+        dl.texts.push(UiText {
+            pos: [tx, text_y_centered(rect, font_px)],
+            text: glyph.to_owned(),
+            color: if has_notice {
+                theme.border_urgent.0
+            } else {
+                theme.accent.0
+            },
+            font_px,
+            max_width: Some(rect[2]),
+            z: 0.2,
+        });
+    }
+
+    dl.hit_boxes.push(UiHitBox {
+        id: "dock:toggle_collapse".to_owned(),
+        rect,
+    });
+
+    dl
+}
+
+#[cfg(test)]
+mod tests;
