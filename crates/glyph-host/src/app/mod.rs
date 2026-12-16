@@ -168,6 +168,8 @@ pub struct StageApp {
     diagnostics: StageDiagnostics,
     fleet: FleetBridge,
     fleet_dirty: Arc<AtomicBool>,
+    /// Peer hosts whose groups the directory was last told about.
+    remote_hosts: Vec<String>,
     /// Keys whose press the host consumed (WM binding or palette): their release is consumed too.
     swallowed_keys: HashSet<KeyCode>,
     /// The window each held key's press went to; its repeats go nowhere else.
@@ -268,6 +270,7 @@ impl StageApp {
             diagnostics,
             fleet: FleetBridge::disabled(),
             fleet_dirty: Arc::new(AtomicBool::new(false)),
+            remote_hosts: Vec::new(),
             swallowed_keys: HashSet::new(),
             key_press_window: HashMap::new(),
             modifiers: ModifierTracker::new(),

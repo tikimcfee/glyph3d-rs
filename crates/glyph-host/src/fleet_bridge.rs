@@ -320,6 +320,35 @@ struct Seen {
     connected: bool,
     last_error: Option<String>,
     stream_socket: Option<PathBuf>,
+    /// Each reachable peer host and the termd groups it serves.
+    host_groups: Vec<(String, Vec<String>)>,
+}
+
+/// Reachable peer hosts (not `local`) and the termd groups each serves.
+fn project_host_groups(view: &View, local_host: Option<&str>) -> Vec<(String, Vec<String>)> {
+    view.hosts
+        .iter()
+        .filter(|hv| hv.reachable && Some(hv.host.as_str()) != local_host)
+        .map(|hv| (hv.host.clone(), hv.termd_namespaces.clone()))
+        .collect()
+}
+
+/// What to tell the directory when the fleet's hosts move from `prev` to `next`: every host in
+/// `next` with its groups (`true`), and every host that left (`false`, no groups).
+pub fn host_group_changes(
+    prev: &[String],
+    next: &[(String, Vec<String>)],
+) -> Vec<(String, Vec<String>, bool)> {
+    let mut out: Vec<(String, Vec<String>, bool)> = next
+        .iter()
+        .map(|(h, g)| (h.clone(), g.clone(), true))
+        .collect();
+    out.extend(
+        prev.iter()
+            .filter(|h| !next.iter().any(|(n, _)| n == *h))
+            .map(|h| (h.clone(), Vec::new(), false)),
+    );
+    out
 }
 
 /// Stage's fleet status over [`fleet_client::Fleet`]; a zero-thread no-op when the bus is
@@ -341,6 +370,7 @@ fn reproject(seen: &Mutex<Arc<Seen>>, snap: &fleet_client::Snapshot) -> bool {
         connected: snap.connected,
         last_error: snap.last_error.clone(),
         stream_socket: snap.stream_socket.clone(),
+        host_groups: project_host_groups(&snap.model.view, snap.local_host.as_deref()),
     };
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     if **seen == next {
@@ -428,6 +458,17 @@ impl FleetBridge {
         self.seen().stream_socket.clone()
     }
 
+    /// Reachable peer hosts and their termd groups while connected; empty while disconnected.
+    #[must_use]
+    pub fn host_groups(&self) -> Vec<(String, Vec<String>)> {
+        let seen = self.seen();
+        if seen.connected {
+            seen.host_groups.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Known live fleet agents while connected; empty while disconnected so palette entries
     /// never show stale statuses.
     #[must_use]
@@ -496,6 +537,31 @@ mod tests {
     use fleet_client::fake_bus::FakeBus;
 
     use super::*;
+
+    #[test]
+    fn a_host_arriving_changing_and_leaving_changes_its_groups() {
+        let arrive = vec![("peer".to_owned(), vec!["agents".to_owned()])];
+        assert_eq!(
+            host_group_changes(&[], &arrive),
+            vec![("peer".to_owned(), vec!["agents".to_owned()], true)]
+        );
+        let changed = vec![(
+            "peer".to_owned(),
+            vec!["agents".to_owned(), "tests".to_owned()],
+        )];
+        assert_eq!(
+            host_group_changes(&["peer".to_owned()], &changed),
+            vec![(
+                "peer".to_owned(),
+                vec!["agents".to_owned(), "tests".to_owned()],
+                true
+            )]
+        );
+        assert_eq!(
+            host_group_changes(&["peer".to_owned()], &[]),
+            vec![("peer".to_owned(), Vec::new(), false)]
+        );
+    }
 
     impl FleetBridge {
         /// An enabled bridge over fixed agents (no thread, no socket), read as connected.

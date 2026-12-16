@@ -199,7 +199,6 @@ impl StageApp {
     /// Remote groups: `host` serves `groups` (its `termd_namespaces` in the fleet model) while
     /// its link is `up`; when it drops, its groups leave the list. The fleet driver calls this
     /// on each change; the groups show as `ns@host`.
-    #[expect(dead_code, reason = "called by the fleet driver once it moves")]
     pub(super) fn host_groups_changed(&mut self, host: &str, groups: &[String], up: bool) {
         let Some(sock) = resolve_bus_stream_socket(self.fleet.stream_socket()) else {
             return;
