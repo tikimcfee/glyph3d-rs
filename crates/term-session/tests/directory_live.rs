@@ -744,3 +744,26 @@ fn local_groups_come_and_go_with_their_daemons_and_a_pinned_one_stays_down() {
     until(&dir, &wakes, "pinned down", |s| is_down(s, &pinned));
     assert!(ids(&dir.snapshot(), &late).is_some());
 }
+
+#[test]
+fn killing_an_id_kills_it_only_in_its_own_group() {
+    let Some(scratch) = Scratch::new("same-id") else {
+        return;
+    };
+    let (a, b) = (scratch.target("ga"), scratch.target("gb"));
+    scratch.start("ga");
+    scratch.start("gb");
+    create(&scratch.client("ga"), "t1", &["/bin/sh", "-c", "exec cat"]);
+    create(&scratch.client("gb"), "t1", &["/bin/sh", "-c", "exec cat"]);
+    let (dir, wakes) = directory();
+    dir.watch(&a);
+    dir.watch(&b);
+    until(&dir, &wakes, "both list t1", |s| {
+        ids(s, &a) == Some(vec!["t1".into()]) && ids(s, &b) == Some(vec!["t1".into()])
+    });
+    dir.kill(&b, "t1").unwrap();
+    until(&dir, &wakes, "t1 gone from gb", |s| {
+        ids(s, &b) == Some(Vec::new())
+    });
+    assert_eq!(ids(&dir.snapshot(), &a), Some(vec!["t1".into()]));
+}

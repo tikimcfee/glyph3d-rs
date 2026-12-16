@@ -67,11 +67,6 @@ impl StageApp {
         for sid in unregistered {
             self.forget_port_surface(sid);
             if let Some(mut provider) = self.providers.remove(&sid) {
-                if let HostProvider::Terminal(ref t) = provider {
-                    if let Some(tid) = t.termd_id() {
-                        let _ = self.kill_arm.cancel_if_hidden(tid);
-                    }
-                }
                 provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
                 self.pending_gpu_releases
                     .extend(provider.take_retired_buffers());
@@ -116,15 +111,7 @@ impl StageApp {
                     self.window_titlebars.remove(&window);
                     self.mark_state_dirty();
                     self.forget_port_surface(surface);
-                    let mut hid_local_termd_id: Option<String> = None;
                     if let Some(mut provider) = self.providers.remove(&surface) {
-                        if let HostProvider::Terminal(ref t) = provider {
-                            if let Some(tid) = t.termd_id() {
-                                if !self.pending_kill_termd_ids.remove(tid) && !self.shutting_down {
-                                    hid_local_termd_id = Some(tid.to_owned());
-                                }
-                            }
-                        }
                         provider
                             .as_provider_mut()
                             .handle_message(CompositorMessage::CloseRequested { surface });
@@ -139,19 +126,6 @@ impl StageApp {
                         self.schedule_pending_gpu_releases();
                     } else if let Some(comp) = self.compositor.as_mut() {
                         comp.forget_window(window);
-                    }
-                    if let Some(tid) = hid_local_termd_id {
-                        tracing::info!(
-                            target: "glyph_host::terminal",
-                            window_id = window.0,
-                            termd_id = %tid,
-                            "hid terminal (kept PTY running in g3d-termd)"
-                        );
-                        self.diagnostics.record(
-                            "info",
-                            "terminal",
-                            format!("hid terminal '{tid}' (PTY kept alive in g3d-termd)"),
-                        );
                     }
                     if let Some(ctrl) = &self.control_server {
                         ctrl.broadcast_event(&WmEvent::WindowClosed { window });

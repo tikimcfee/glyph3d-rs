@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use glyph_wm::WindowId;
+use term_session::Target;
 
 /// Confirmation window during which a second kill trigger permanently kills the armed target.
 pub const KILL_ARM_DURATION: Duration = Duration::from_secs(3);
@@ -16,8 +17,11 @@ pub const KILL_ARM_DURATION: Duration = Duration::from_secs(3);
 pub enum ArmedKillTarget {
     /// An open Stage window (focused via `Mod+X`).
     Window(WindowId),
-    /// A hidden `g3d-termd` terminal row in the dock sidebar (`dock:kill_hidden:<termd_id>`).
-    HiddenTerminal(String),
+    /// A terminal row in the dock's group list: terminal `id` in group `target`.
+    Terminal(Target, String),
+    /// A whole group, as it was when armed: `live_since` is the snapshot version at which it
+    /// last went live, so a restart in between disarms.
+    Group { target: Target, live_since: u64 },
 }
 
 /// Result of triggering a two-step kill action on `target`.
@@ -109,18 +113,6 @@ impl ArmedKillState {
         false
     }
 
-    /// Disarm if currently armed on hidden terminal `termd_id` (e.g. when it is attached or exits).
-    pub fn cancel_if_hidden(&mut self, termd_id: &str) -> bool {
-        if matches!(
-            self.armed.as_ref().map(|e| &e.target),
-            Some(ArmedKillTarget::HiddenTerminal(id)) if id == termd_id
-        ) {
-            self.armed = None;
-            return true;
-        }
-        false
-    }
-
     /// Disarm when keyboard focus moves away from an armed open window.
     pub fn cancel_if_focus_changed(&mut self, focused: Option<WindowId>) -> bool {
         if matches!(
@@ -166,11 +158,22 @@ impl ArmedKillState {
         }
     }
 
-    /// Remaining fraction in `0.0..=1.0` for hidden terminal `termd_id` (`0.0` when unarmed).
+    /// Remaining fraction in `0.0..=1.0` for terminal `id` in `target` (`0.0` when unarmed).
     #[must_use]
-    pub fn hidden_progress(&self, termd_id: &str, now: Instant) -> f32 {
+    pub fn terminal_progress(&self, target: &Target, id: &str, now: Instant) -> f32 {
         match self.armed.as_ref() {
-            Some(e) if matches!(&e.target, ArmedKillTarget::HiddenTerminal(id) if id == termd_id) => {
+            Some(e) if matches!(&e.target, ArmedKillTarget::Terminal(t, i) if t == target && i == id) => {
+                e.remaining_fraction(now)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Remaining fraction in `0.0..=1.0` for a stop of group `target` (`0.0` when unarmed).
+    #[must_use]
+    pub fn group_progress(&self, target: &Target, now: Instant) -> f32 {
+        match self.armed.as_ref() {
+            Some(e) if matches!(&e.target, ArmedKillTarget::Group { target: t, .. } if t == target) => {
                 e.remaining_fraction(now)
             }
             _ => 0.0,
@@ -275,14 +278,26 @@ mod tests {
         assert!(state.cancel_if_focus_changed(Some(WindowId(4))));
         assert!(!state.is_active(t_expired));
 
+        let a = Target::namespace("a");
+        let b = Target::namespace("b");
+        let row = ArmedKillTarget::Terminal(a.clone(), "term-1".into());
         assert_eq!(
-            state.trigger(ArmedKillTarget::HiddenTerminal("term-1".into()), t_expired),
-            KillArmOutcome::Armed(ArmedKillTarget::HiddenTerminal("term-1".into()))
+            state.trigger(row.clone(), t_expired),
+            KillArmOutcome::Armed(row)
         );
         assert!(!state.is_window_armed(t_expired));
-        assert!((state.hidden_progress("term-1", t_expired) - 1.0).abs() < 1e-4);
+        assert!((state.terminal_progress(&a, "term-1", t_expired) - 1.0).abs() < 1e-4);
+        // The same id in another group is a different terminal.
+        assert_eq!(state.terminal_progress(&b, "term-1", t_expired), 0.0);
+        assert_eq!(
+            state.trigger(
+                ArmedKillTarget::Terminal(b.clone(), "term-1".into()),
+                t_expired
+            ),
+            KillArmOutcome::Armed(ArmedKillTarget::Terminal(b, "term-1".into()))
+        );
         assert!(!state.cancel_if_focus_changed(Some(WindowId(9))));
-        assert!(state.cancel_if_hidden("term-1"));
+        assert!(state.cancel());
         assert!(!state.is_active(t_expired));
     }
 }

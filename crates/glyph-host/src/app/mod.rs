@@ -115,9 +115,6 @@ pub struct StageApp {
     drag: DragController,
     dock: DockController,
     kill_arm: ArmedKillState,
-    /// Local `termd_id`s currently being permanently killed so `WmEffect::CloseSurface` does not
-    /// log a hide or flash them in `HIDDEN` before the async `send_kill` finishes in `g3d-termd`.
-    pending_kill_termd_ids: HashSet<String>,
     autosave: StateAutosave,
     state_path: PathBuf,
     config_path: Option<PathBuf>,
@@ -223,7 +220,6 @@ impl StageApp {
             drag: DragController::new(),
             dock: DockController::default(),
             kill_arm: ArmedKillState::new(),
-            pending_kill_termd_ids: HashSet::new(),
             autosave: StateAutosave::new(),
             state_path,
             config_path,

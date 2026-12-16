@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use glyph_wm::SurfaceId;
 use term_session::{NsState, Snapshot, Target, TermInfo, Ticket};
 
+use crate::kill_arm::ArmedKillTarget;
 use crate::providers::terminal::select_boot_terminals;
 
 /// One open terminal window, as the plan sees it.
@@ -168,6 +169,30 @@ pub fn note_live(prev: &Snapshot, next: &Snapshot, live_since: &mut HashMap<Targ
     }
 }
 
+/// Whether a two-step kill or stop stays armed after the snapshot changed: a terminal while
+/// its group lists it; a group while it is live and has not restarted, however busy it is.
+#[must_use]
+pub fn arm_holds(
+    arm: &ArmedKillTarget,
+    snapshot: &Snapshot,
+    live_since: &HashMap<Target, u64>,
+) -> bool {
+    match arm {
+        ArmedKillTarget::Terminal(target, id) => matches!(
+            snapshot.namespaces.get(target),
+            Some(NsState::Live(terms)) if terms.iter().any(|t| &t.id == id)
+        ),
+        ArmedKillTarget::Group {
+            target,
+            live_since: armed_at,
+        } => {
+            matches!(snapshot.namespaces.get(target), Some(NsState::Live(_)))
+                && live_since.get(target) == Some(armed_at)
+        }
+        ArmedKillTarget::Window(_) => true,
+    }
+}
+
 /// Where a finished request goes: the window that asked, if it is still open. A request whose
 /// window was closed meanwhile is discarded.
 pub fn route_done(
@@ -198,7 +223,8 @@ pub enum GroupRow {
 
 /// The dock's group list: `start` first, then every other group in the snapshot, each header
 /// followed by its terminals by id unless folded. A group not yet answered says connecting;
-/// one down says why in its header.
+/// one down says why in its header, and is left out unless it is `start` or a window is open
+/// in it (a group that ended leaves the list).
 #[must_use]
 pub fn group_rows(
     snapshot: &Snapshot,
@@ -210,6 +236,12 @@ pub fn group_rows(
     let mut seen: HashSet<&Target> = HashSet::new();
     for target in std::iter::once(start).chain(snapshot.namespaces.keys()) {
         if !seen.insert(target) {
+            continue;
+        }
+        let down_unused = target != start
+            && matches!(snapshot.namespaces.get(target), Some(NsState::Down(_)))
+            && !open.iter().any(|(t, _)| t == target);
+        if down_unused {
             continue;
         }
         let is_folded = folded.contains(target);
@@ -651,7 +683,10 @@ mod tests {
                 (&b, NsState::Down("daemon gone".into())),
             ],
         );
-        let open = HashSet::from([(start.clone(), "s2".to_owned())]);
+        let open = HashSet::from([
+            (start.clone(), "s2".to_owned()),
+            (b.clone(), "w".to_owned()),
+        ]);
         let rows = group_rows(&s, &start, &open, &HashSet::new());
         assert_eq!(
             headers(&rows),
@@ -689,16 +724,59 @@ mod tests {
     }
 
     #[test]
+    fn a_down_group_leaves_the_list_unless_a_window_is_open_in_it() {
+        let start = Target::namespace("default");
+        let ended = Target::namespace("ended");
+        let s = snap(2, vec![(&ended, NsState::Down("no daemon".into()))]);
+        let rows = group_rows(&s, &start, &HashSet::new(), &HashSet::new());
+        assert_eq!(headers(&rows).len(), 1);
+        let open = HashSet::from([(ended.clone(), "t1".to_owned())]);
+        let rows = group_rows(&s, &start, &open, &HashSet::new());
+        assert_eq!(
+            headers(&rows)[1],
+            ("ended".into(), 0, Some("no daemon".into()))
+        );
+    }
+
+    #[test]
+    fn a_busy_group_stays_armed_until_it_ends_or_restarts() {
+        let g = Target::namespace("busy");
+        let arm = ArmedKillTarget::Group {
+            target: g.clone(),
+            live_since: 3,
+        };
+        let since = HashMap::from([(g.clone(), 3)]);
+        // Terminals keep coming and going: still armed.
+        for (v, ids) in [(4, vec!["a"]), (5, vec!["a", "b"]), (6, vec![])] {
+            assert!(arm_holds(&arm, &snap(v, vec![(&g, live(&ids))]), &since));
+        }
+        // It ends: disarmed. It restarted in between: disarmed.
+        let down = snap(7, vec![(&g, NsState::Down("gone".into()))]);
+        assert!(!arm_holds(&arm, &down, &since));
+        let restarted = HashMap::from([(g.clone(), 8)]);
+        assert!(!arm_holds(
+            &arm,
+            &snap(8, vec![(&g, live(&[]))]),
+            &restarted
+        ));
+        // A terminal arm holds only while its own group lists it.
+        let other = Target::namespace("other");
+        let t = ArmedKillTarget::Terminal(g.clone(), "a".into());
+        let s = snap(9, vec![(&g, live(&[])), (&other, live(&["a"]))]);
+        assert!(!arm_holds(&t, &s, &since));
+    }
+
+    #[test]
     fn the_start_group_is_listed_even_before_it_answers() {
         let start = Target::namespace("default");
         let other = Target::namespace("other");
-        let s = snap(2, vec![(&other, NsState::Down("no daemon".into()))]);
+        let s = snap(2, vec![(&other, NsState::Connecting)]);
         let rows = group_rows(&s, &start, &HashSet::new(), &HashSet::new());
         assert_eq!(
             headers(&rows),
             vec![
                 ("default".into(), 0, Some("connecting".into())),
-                ("other".into(), 0, Some("no daemon".into())),
+                ("other".into(), 0, Some("connecting".into())),
             ]
         );
     }

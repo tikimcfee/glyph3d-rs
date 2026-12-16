@@ -236,7 +236,7 @@ impl StageApp {
             if !matches!(action, DockAction::KillHidden(_) | DockAction::StopGroup(_))
                 && matches!(
                     self.kill_arm.armed_target(Instant::now()),
-                    Some(ArmedKillTarget::HiddenTerminal(_))
+                    Some(ArmedKillTarget::Terminal(..) | ArmedKillTarget::Group { .. })
                 )
             {
                 let _ = self.kill_arm.cancel();
@@ -603,15 +603,14 @@ impl StageApp {
                     let shortcut = self.keybinds.display_for(KeybindAction::KillFocused);
                     format!("KILL: {shortcut} ({secs}s)")
                 }
-                // A dock key without `/` is a whole group.
-                ArmedKillTarget::HiddenTerminal(key) if !key.contains('/') => {
-                    let count = self
-                        .terms
-                        .group_target(key)
-                        .map_or(0, |t| self.terms.terminals_of(&t).len());
-                    format!("STOP {key}: {count} terminals? × ({secs}s)")
+                ArmedKillTarget::Group { target, .. } => {
+                    let count = self.terms.terminals_of(target).len();
+                    format!(
+                        "STOP {}: {count} terminals? stop ({secs}s)",
+                        terminals::group_key(target)
+                    )
                 }
-                ArmedKillTarget::HiddenTerminal(_) => format!("KILL: × ({secs}s)"),
+                ArmedKillTarget::Terminal(..) => format!("KILL: × ({secs}s)"),
             };
             return Some((label, [0.98, 0.42, 0.14, 1.0]));
         }

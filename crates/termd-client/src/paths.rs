@@ -48,6 +48,7 @@ impl Target {
     }
 
     /// Targets remote `g3d-termd` namespace `(host, ns)` through `rmuxai`'s `stream.sock`.
+    /// Host names are case-insensitive: the host is kept lowercased, so one host is one key.
     pub fn bus_stream(
         socket_path: impl Into<PathBuf>,
         host: impl Into<String>,
@@ -55,7 +56,7 @@ impl Target {
     ) -> Self {
         Target::BusStream {
             socket_path: socket_path.into(),
-            host: host.into(),
+            host: host.into().to_ascii_lowercase(),
             ns: ns.into(),
         }
     }
@@ -415,6 +416,14 @@ fn find_termd_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bus_stream_target_names_its_host_in_one_case() {
+        assert_eq!(
+            Target::bus_stream("/b/stream.sock", "Peer", "agents"),
+            Target::bus_stream("/b/stream.sock", "peer", "agents")
+        );
+    }
 
     #[test]
     fn socket_dir_follows_runtime_else_tmp_uid_rule() {
