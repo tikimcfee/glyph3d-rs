@@ -319,7 +319,6 @@ struct Seen {
     local_host: Option<String>,
     connected: bool,
     last_error: Option<String>,
-    stream_socket: Option<PathBuf>,
     /// Each reachable peer host and the termd groups it serves.
     host_groups: Vec<(String, Vec<String>)>,
 }
@@ -360,7 +359,6 @@ fn reproject(seen: &Mutex<Arc<Seen>>, snap: &fleet_client::Snapshot) -> bool {
         local_host: snap.local_host.clone(),
         connected: snap.connected,
         last_error: snap.last_error.clone(),
-        stream_socket: snap.stream_socket.clone(),
         host_groups: snap
             .linked_hosts()
             .into_iter()
@@ -448,10 +446,11 @@ impl FleetBridge {
         self.seen().local_host.clone()
     }
 
-    /// The bus's `stream.sock` as its `hello` names it, while connected.
+    /// The bus's `stream.sock` ([`Fleet::stream_socket`]), while there is a fleet. It stays
+    /// the same while the bus is down, so the groups watched through it can be let go.
     #[must_use]
     pub fn stream_socket(&self) -> Option<PathBuf> {
-        self.seen().stream_socket.clone()
+        self.fleet.as_deref().map(Fleet::stream_socket)
     }
 
     /// Reachable peer hosts and their termd groups while connected; empty while disconnected.

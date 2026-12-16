@@ -195,9 +195,9 @@ pub fn parse_remote_tty_target(dest: &str) -> Result<RemoteTtyTarget, String> {
     })
 }
 
-/// The local bus's `stream.sock`, in order: `GLYPH_BUS_STREAM_SOCK`, `fallback` (the path the
-/// bus's `hello` names), then beside `control.sock` (`GLYPH_BUS_CONTROL_SOCKET`, else
-/// [`fleet_client::control_socket_for`] the installed `agent`).
+/// The local bus's `stream.sock`, in order: `GLYPH_BUS_STREAM_SOCK`, `fallback` (the fleet's,
+/// [`fleet_client::Fleet::stream_socket`]), then, with no fleet, beside `control.sock`
+/// (`GLYPH_BUS_CONTROL_SOCKET`, else [`fleet_client::control_socket_for`] the installed `agent`).
 #[must_use]
 pub fn resolve_bus_stream_socket(fallback: Option<PathBuf>) -> Option<PathBuf> {
     let env_path = |name: &str| {

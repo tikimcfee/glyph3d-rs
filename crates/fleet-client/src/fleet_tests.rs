@@ -76,6 +76,16 @@ fn statuses(fleet: &Fleet) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Before any `hello` names it, the bus's `stream.sock` is the one beside its `control.sock`.
+#[test]
+fn stream_socket_before_hello_is_beside_control_sock() {
+    let bus = FakeBus::start("node-1");
+    let control = bus.control_path().with_file_name("unbound-control.sock");
+    let fleet =
+        Fleet::start(control.clone(), "test", Arc::new(|| {}), &[Slice::Agents]).expect("start");
+    assert_eq!(fleet.stream_socket(), control.with_file_name("stream.sock"));
+}
+
 #[test]
 fn fleet_reads_the_wanted_slices_follows_events_and_answers_rpcs() {
     let bus = FakeBus::start("node-1");
@@ -385,6 +395,11 @@ fn down_reports_why_and_a_failed_read_leaves_nothing_in_flight() {
     let s = snap(&mut w);
     assert!(!s.connected);
     assert_eq!(s.last_error.as_deref(), Some("control.sock closed"));
+    assert_eq!(
+        s.stream_socket.as_deref(),
+        Some(std::path::Path::new("/tmp/bus/stream.sock")),
+        "the stream socket the bus named stays while it is down"
+    );
     assert_eq!(
         agent_statuses(&w).len(),
         1,
