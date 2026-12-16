@@ -459,6 +459,7 @@ impl TerminalProvider {
         if matches!(&self.backend, TerminalBackend::Waiting { why: w } if w == why) {
             return;
         }
+        log::info!("glyph-host: terminal {:?} waits: {why}", self.id);
         self.backend = TerminalBackend::Waiting {
             why: why.to_owned(),
         };
@@ -855,13 +856,71 @@ fn write_screen_line(screen: &mut Screen, row: u16, text: &str, fg: u32) {
     screen.touch_row(row);
 }
 
-/// `screen` with `why` on its bottom row, dimmed, and the cursor hidden.
+/// `screen` with [`plain_why`] wrapped onto its bottom rows, dimmed, and the cursor hidden.
 fn with_status_line(screen: &Screen, why: &str) -> Screen {
     let mut out = screen.clone();
-    let last = out.rows.saturating_sub(1);
-    write_screen_line(&mut out, last, &format!("[{why}]"), rgb(0x88, 0x94, 0xa8));
+    let lines = wrap_words(plain_why(why), usize::from(out.cols));
+    let first = out.rows.saturating_sub(lines.len() as u16);
+    for (row, line) in (first..out.rows).zip(&lines) {
+        write_screen_line(&mut out, row, line, rgb(0x88, 0x94, 0xa8));
+    }
     out.cursor.visible = false;
     out
+}
+
+/// What a waiting window says about `why`: one plain sentence for the reasons people meet, else
+/// `why` itself. The full reason goes to the log and to Inspect (`waiting`).
+fn plain_why(why: &str) -> &str {
+    let w = why.to_ascii_lowercase();
+    if w.starts_with("termd restarting") {
+        "Reconnecting to the terminal service."
+    } else if w.starts_with("termd disconnected") || w.contains("namespace") && w.contains("gone") {
+        "Disconnected: the terminal service stopped. Waiting for it to come back."
+    } else if ["host_offline", "bus_down", "not_ready", "bus stream"]
+        .iter()
+        .any(|k| w.contains(k))
+    {
+        "The host is not reachable. Waiting for it to come back."
+    } else if [
+        "not running",
+        "no such file",
+        "connection refused",
+        "not found",
+    ]
+    .iter()
+    .any(|k| w.contains(k))
+    {
+        "The terminal service is not running. Waiting for it to start."
+    } else {
+        why
+    }
+}
+
+/// `text` broken at spaces into lines of at most `cols` characters (a longer word is cut).
+fn wrap_words(text: &str, cols: usize) -> Vec<String> {
+    let cols = cols.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        let len = line.chars().count();
+        if len > 0 && len + 1 + word.len() <= cols {
+            line.push(' ');
+            line.extend(&word);
+            continue;
+        }
+        if len > 0 {
+            lines.push(std::mem::take(&mut line));
+        }
+        while word.len() > cols {
+            lines.push(word.drain(..cols).collect());
+        }
+        line = word.into_iter().collect();
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -869,6 +928,59 @@ mod tests {
     use glyph_wm::{ConfigureSerial, WindowConfigure, WindowStateFlags};
 
     use super::*;
+
+    #[test]
+    fn a_waiting_window_says_why_plainly_and_wraps_it_to_its_width() {
+        let lost = "termd disconnected (holder_lost): nothing listens any more: the namespace and \
+                    its terminals are gone";
+        assert_eq!(
+            plain_why(lost),
+            "Disconnected: the terminal service stopped. Waiting for it to come back."
+        );
+        assert_eq!(
+            plain_why("termd restarting: brain exited"),
+            "Reconnecting to the terminal service."
+        );
+        assert_eq!(
+            plain_why("host_offline: peera is away"),
+            "The host is not reachable. Waiting for it to come back."
+        );
+        assert_eq!(
+            plain_why("connect /tmp/x/termd-ns.sock: Connection refused (os error 111)"),
+            "The terminal service is not running. Waiting for it to start."
+        );
+        assert_eq!(plain_why("attaching"), "attaching");
+
+        assert_eq!(
+            wrap_words("Disconnected: the terminal service stopped.", 20),
+            vec!["Disconnected: the", "terminal service", "stopped."]
+        );
+        assert_eq!(wrap_words("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap_words("", 10), vec![""]);
+
+        // On a narrow window every word is on screen, on the bottom rows.
+        let screen = with_status_line(&Screen::new(24, 10), lost);
+        let text: Vec<String> = (0..10)
+            .map(|r| {
+                screen
+                    .row(r)
+                    .iter()
+                    .map(|c| {
+                        char::from_u32(c.content)
+                            .filter(|&ch| ch != '\0')
+                            .unwrap_or(' ')
+                    })
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            text[6..].join(" "),
+            "Disconnected: the terminal service stopped. Waiting for it to come back."
+        );
+        assert!(text[..6].iter().all(String::is_empty));
+    }
 
     #[test]
     fn configure_to_cells_snaps_and_clamps() {
@@ -1050,7 +1162,10 @@ mod tests {
             .iter()
             .filter_map(|c| char::from_u32(c.content))
             .collect();
-        assert!(last.starts_with("[g3d-termd is not running]"), "{last:?}");
+        assert!(
+            last.starts_with("The terminal service is not running."),
+            "{last:?}"
+        );
         assert!(term.poll(0.0).is_empty(), "nothing new, nothing committed");
 
         term.handle_message(CompositorMessage::Configure {

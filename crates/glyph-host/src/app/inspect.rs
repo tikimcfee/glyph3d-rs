@@ -261,6 +261,7 @@ impl StageApp {
                                             "cols": scr.as_ref().map_or(0, |s| s.cols),
                                             "rows": scr.as_ref().map_or(0, |s| s.rows),
                                             "generation": scr.as_ref().map_or(0, |s| s.generation),
+                                            "waiting": t.waiting_why(),
                                         }))
                                     }
                                     _ => None,
