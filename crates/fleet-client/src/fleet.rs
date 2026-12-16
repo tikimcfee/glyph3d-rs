@@ -63,7 +63,8 @@ pub struct Snapshot {
     pub connected: bool,
     /// The bus's own host, from `hello` (or its view).
     pub local_host: Option<String>,
-    /// The bus's `stream.sock`, while connected.
+    /// The bus's `stream.sock` as its last `hello` named it; kept while the bus is down, so a
+    /// reader lets go of what it watched there through the same path.
     pub stream_socket: Option<PathBuf>,
     /// Why the bus is down, or why the last read failed.
     pub last_error: Option<String>,
@@ -74,7 +75,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Peer hosts in the view, in its order.
+    /// Peer hosts in the view, in its order, each with the groups it serves while reachable.
     #[must_use]
     pub fn linked_hosts(&self) -> Vec<LinkedHost> {
         let local = self.local_host.as_deref();
@@ -86,8 +87,11 @@ impl Snapshot {
             .map(|h| LinkedHost {
                 host: h.host.clone(),
                 reachable: h.reachable,
-                // `h.termd_namespaces` once the pinned rmuxai rev carries it.
-                groups: Vec::new(),
+                groups: if h.reachable {
+                    h.termd_namespaces.clone()
+                } else {
+                    Vec::new()
+                },
             })
             .collect()
     }
@@ -227,6 +231,8 @@ pub(crate) struct Worker<B: BusPort> {
     pending: HashMap<u64, Pending>,
     deferred: VecDeque<(ControlOp, Pending)>,
     hello: Option<ControlHelloData>,
+    /// The `stream.sock` the last `hello` named, kept while the bus is down.
+    stream_socket: Option<PathBuf>,
     down_reason: Option<String>,
     closing_reason: Option<String>,
     paused: bool,
@@ -248,6 +254,7 @@ impl<B: BusPort> Worker<B> {
             pending: HashMap::new(),
             deferred: VecDeque::new(),
             hello: None,
+            stream_socket: None,
             down_reason: None,
             closing_reason: None,
             paused: false,
@@ -309,6 +316,9 @@ impl<B: BusPort> Worker<B> {
         match note {
             ControlNote::Up(hello) => {
                 self.model.bus_started();
+                if !hello.stream_socket.is_empty() {
+                    self.stream_socket = Some(PathBuf::from(&hello.stream_socket));
+                }
                 self.hello = Some(hello);
                 self.down_reason = None;
                 self.closing_reason = None;
@@ -504,14 +514,11 @@ impl<B: BusPort> Worker<B> {
         let hello = self.hello.as_ref();
         let connected = hello.is_some();
         let local_host = self.local_host().map(str::to_owned);
-        let stream_socket = hello
-            .map(|h| h.stream_socket.as_str())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
         let last_error = self
             .down_reason
             .clone()
             .or_else(|| self.model.load_error.clone());
+        let stream_socket = self.stream_socket.clone();
         let mut current = lock(&self.shared.snapshot);
         let same = !std::mem::take(&mut self.dirty)
             && self.touched.is_empty()
@@ -669,6 +676,15 @@ impl Fleet {
     #[must_use]
     pub fn snapshot(&self) -> Arc<Snapshot> {
         Arc::clone(&lock(&self.shared.snapshot))
+    }
+
+    /// The bus's `stream.sock`: the one its last `hello` named, else beside `control.sock`.
+    #[must_use]
+    pub fn stream_socket(&self) -> PathBuf {
+        self.snapshot()
+            .stream_socket
+            .clone()
+            .unwrap_or_else(|| self.client.socket_path().with_file_name("stream.sock"))
     }
 
     /// Reads the wanted slices again (from the bus's cache).

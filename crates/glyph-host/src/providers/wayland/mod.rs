@@ -148,7 +148,11 @@ pub type SubsurfaceStack = Vec<Option<(SurfaceKey, (i32, i32))>>;
 pub enum ChildContent {
     /// A `wl_shm` frame to upload.
     Pixels(PixelFrame),
-    /// A DMA-BUF to import zero-copy.
+    /// A DMA-BUF to import zero-copy. Only Linux makes one; matching it stays portable.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "DMA-BUF children are Linux-only")
+    )]
     Gpu(GpuSurfaceHandle),
 }
 

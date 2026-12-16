@@ -76,6 +76,16 @@ fn statuses(fleet: &Fleet) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Before any `hello` names it, the bus's `stream.sock` is the one beside its `control.sock`.
+#[test]
+fn stream_socket_before_hello_is_beside_control_sock() {
+    let bus = FakeBus::start("node-1");
+    let control = bus.control_path().with_file_name("unbound-control.sock");
+    let fleet =
+        Fleet::start(control.clone(), "test", Arc::new(|| {}), &[Slice::Agents]).expect("start");
+    assert_eq!(fleet.stream_socket(), control.with_file_name("stream.sock"));
+}
+
 #[test]
 fn fleet_reads_the_wanted_slices_follows_events_and_answers_rpcs() {
     let bus = FakeBus::start("node-1");
@@ -386,6 +396,11 @@ fn down_reports_why_and_a_failed_read_leaves_nothing_in_flight() {
     assert!(!s.connected);
     assert_eq!(s.last_error.as_deref(), Some("control.sock closed"));
     assert_eq!(
+        s.stream_socket.as_deref(),
+        Some(std::path::Path::new("/tmp/bus/stream.sock")),
+        "the stream socket the bus named stays while it is down"
+    );
+    assert_eq!(
         agent_statuses(&w).len(),
         1,
         "the last view stays while down"
@@ -445,16 +460,31 @@ fn closing_reason_surfaces_in_last_error_and_peers_are_linked_hosts() {
     mixed.hosts.push(HostView {
         host: "peer-dead".to_owned(),
         reachable: false,
+        termd_namespaces: vec!["stale".to_owned()],
+        ..HostView::default()
+    });
+    mixed.hosts.push(HostView {
+        host: "peer-up".to_owned(),
+        reachable: true,
+        termd_namespaces: vec!["default".to_owned(), "ci".to_owned()],
         ..HostView::default()
     });
     w.handle_note(reply(id, &mixed));
     assert_eq!(
         snap(&mut w).linked_hosts(),
-        vec![LinkedHost {
-            host: "peer-dead".to_owned(),
-            reachable: false,
-            groups: Vec::new(),
-        }]
+        vec![
+            LinkedHost {
+                host: "peer-dead".to_owned(),
+                reachable: false,
+                groups: Vec::new(),
+            },
+            LinkedHost {
+                host: "peer-up".to_owned(),
+                reachable: true,
+                groups: vec!["default".to_owned(), "ci".to_owned()],
+            },
+        ],
+        "a reachable peer carries the groups it serves; an unreachable one serves none"
     );
     w.handle_note(ControlNote::Closing(ControlClosingEvent {
         ev: "closing".to_owned(),

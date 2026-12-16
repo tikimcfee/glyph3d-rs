@@ -319,18 +319,8 @@ struct Seen {
     local_host: Option<String>,
     connected: bool,
     last_error: Option<String>,
-    stream_socket: Option<PathBuf>,
     /// Each reachable peer host and the termd groups it serves.
     host_groups: Vec<(String, Vec<String>)>,
-}
-
-/// Reachable peer hosts (not `local`) and the termd groups each serves.
-fn project_host_groups(view: &View, local_host: Option<&str>) -> Vec<(String, Vec<String>)> {
-    view.hosts
-        .iter()
-        .filter(|hv| hv.reachable && Some(hv.host.as_str()) != local_host)
-        .map(|hv| (hv.host.clone(), hv.termd_namespaces.clone()))
-        .collect()
 }
 
 /// What to tell the directory when the fleet's hosts move from `prev` to `next`: every host in
@@ -369,8 +359,12 @@ fn reproject(seen: &Mutex<Arc<Seen>>, snap: &fleet_client::Snapshot) -> bool {
         local_host: snap.local_host.clone(),
         connected: snap.connected,
         last_error: snap.last_error.clone(),
-        stream_socket: snap.stream_socket.clone(),
-        host_groups: project_host_groups(&snap.model.view, snap.local_host.as_deref()),
+        host_groups: snap
+            .linked_hosts()
+            .into_iter()
+            .filter(|h| h.reachable)
+            .map(|h| (h.host, h.groups))
+            .collect(),
     };
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     if **seen == next {
@@ -397,21 +391,23 @@ impl FleetBridge {
     pub fn start_with_socket(socket_path: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let seen: Arc<Mutex<Arc<Seen>>> = Arc::default();
         let me: Arc<OnceLock<Weak<Fleet>>> = Arc::default();
-        let (w_seen, w_me) = (Arc::clone(&seen), Arc::clone(&me));
+        let (w_seen, w_me, w_wake) = (Arc::clone(&seen), Arc::clone(&me), Arc::clone(&wake));
         let on_publish = Arc::new(move || {
             let Some(fleet) = w_me.get().and_then(Weak::upgrade) else {
                 return;
             };
             if reproject(&w_seen, &fleet.snapshot()) {
-                wake();
+                w_wake();
             }
         });
         match Fleet::start(socket_path, CLIENT_NAME, on_publish, &[Slice::Agents]) {
             Ok(fleet) => {
                 let fleet = Arc::new(fleet);
                 let _ = me.set(Arc::downgrade(&fleet));
-                // A publish before `me` was set is read here.
-                reproject(&seen, &fleet.snapshot());
+                // A publish before `me` was set is read (and woken for) here.
+                if reproject(&seen, &fleet.snapshot()) {
+                    wake();
+                }
                 Self {
                     fleet: Some(fleet),
                     fixed: false,
@@ -452,10 +448,11 @@ impl FleetBridge {
         self.seen().local_host.clone()
     }
 
-    /// The bus's `stream.sock` as its `hello` names it, while connected.
+    /// The bus's `stream.sock` ([`Fleet::stream_socket`]), while there is a fleet. It stays
+    /// the same while the bus is down, so the groups watched through it can be let go.
     #[must_use]
     pub fn stream_socket(&self) -> Option<PathBuf> {
-        self.seen().stream_socket.clone()
+        self.fleet.as_deref().map(Fleet::stream_socket)
     }
 
     /// Reachable peer hosts and their termd groups while connected; empty while disconnected.
@@ -923,6 +920,33 @@ mod tests {
         snap.model.view.hosts[0].agents[0].status = "waiting".to_owned();
         assert!(reproject(&seen, &snap));
         assert_eq!(seen.lock().unwrap().agents[0].status, AgentStatus::Waiting);
+    }
+
+    /// The groups Stage shows are each reachable peer's, as the fleet's linked hosts report
+    /// them; the local host and unreachable peers add none.
+    #[test]
+    fn host_groups_are_the_reachable_linked_hosts_groups() {
+        let seen = Mutex::new(Arc::default());
+        let mut snap = fleet_client::Snapshot {
+            connected: true,
+            local_host: Some("node-1".to_owned()),
+            ..fleet_client::Snapshot::default()
+        };
+        snap.model.view = fake_view(Vec::new());
+        snap.model.view.hosts[0].termd_namespaces = vec!["mine".to_owned()];
+        for (host, reachable) in [("peer-a", true), ("peer-b", false)] {
+            snap.model.view.hosts.push(HostView {
+                host: host.to_owned(),
+                reachable,
+                termd_namespaces: vec!["default".to_owned()],
+                ..HostView::default()
+            });
+        }
+        assert!(reproject(&seen, &snap));
+        assert_eq!(
+            seen.lock().unwrap().host_groups,
+            vec![("peer-a".to_owned(), vec!["default".to_owned()])]
+        );
     }
 
     #[test]

@@ -237,6 +237,7 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
 /// Split a freedesktop `Exec=` line into argv, unquoting `"..."`, `'...'`, and `\` escapes,
 /// converting `%%` -> `%`, and stripping freedesktop field codes (`%u`, `%U`, `%f`, `%F`,
 /// `%i`, `%c`, `%k`). Tolerant of malformed lines (never panics).
+#[cfg(any(not(target_os = "macos"), test))]
 #[must_use]
 pub fn parse_desktop_exec(exec_value: &str) -> Vec<String> {
     let (raw_tokens, _) = split_quoted(exec_value);
@@ -255,6 +256,7 @@ pub fn parse_desktop_exec(exec_value: &str) -> Vec<String> {
     out
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn strip_desktop_field_codes(token: &str) -> (String, bool) {
     let mut out = String::with_capacity(token.len());
     let mut stripped = false;
@@ -282,6 +284,7 @@ pub(super) fn strip_desktop_field_codes(token: &str) -> (String, bool) {
     (out, stripped)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn unescape_desktop_string(val: &str) -> String {
     let mut out = String::with_capacity(val.len());
     let mut chars = val.chars();
@@ -306,6 +309,7 @@ pub(super) fn unescape_desktop_string(val: &str) -> String {
     out
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn parse_desktop_keywords(val: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -342,6 +346,7 @@ pub(super) fn parse_desktop_keywords(val: &str) -> Vec<String> {
 /// Outcome of parsing a `.desktop` file: distinguishes an absent/corrupt `[Desktop Entry]`
 /// section from a valid entry that was explicitly hidden (`Hidden=true`/`NoDisplay=true`), so
 /// higher-priority XDG directories properly shadow lower-priority entries per freedesktop spec.
+#[cfg(any(not(target_os = "macos"), test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DesktopParseOutcome {
     Entry(AppEntry),
@@ -351,6 +356,7 @@ pub(super) enum DesktopParseOutcome {
     Invalid,
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -369,6 +375,7 @@ pub(super) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn is_try_exec_available(try_exec: &str, path_env: Option<&OsStr>) -> bool {
     let trimmed = try_exec.trim();
     if trimmed.is_empty() {
@@ -388,6 +395,7 @@ pub(super) fn is_try_exec_available(try_exec: &str, path_env: Option<&OsStr>) ->
         .any(|dir| !dir.as_os_str().is_empty() && is_executable_file(&dir.join(trimmed)))
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn parse_desktop_entry_detailed(
     contents: &str,
     id: &str,
@@ -397,6 +405,7 @@ pub(super) fn parse_desktop_entry_detailed(
     parse_desktop_entry_detailed_with_path(contents, id, source_path, path_env.as_deref())
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(super) fn parse_desktop_entry_detailed_with_path(
     contents: &str,
     id: &str,
@@ -515,6 +524,7 @@ pub(super) fn read_small_text_file(path: &Path, max_bytes: u64) -> Option<String
 
 /// Scan `scan_dirs` for freedesktop `.desktop` application entries (earlier directory wins
 /// per desktop file basename).
+#[cfg(any(not(target_os = "macos"), test))]
 #[must_use]
 pub fn scan_linux_desktop_entries(scan_dirs: &[PathBuf]) -> Vec<AppEntry> {
     let mut seen_ids = HashSet::new();

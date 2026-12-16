@@ -1007,6 +1007,7 @@ fn nearest_rank_percentile(sorted: &[f64], num: usize, den: usize) -> f64 {
 ///
 /// Field layout of `statm` is `size resident shared text lib data dt` (all in pages); field 1
 /// is resident pages.
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn parse_proc_statm_rss_kib(statm: &str, page_size_bytes: u64) -> Option<u64> {
     if page_size_bytes == 0 {

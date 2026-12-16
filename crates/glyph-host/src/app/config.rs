@@ -316,8 +316,59 @@ pub(super) fn save_config_if_unchanged(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::sync::{mpsc, Mutex};
+    use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::app::control::tests::{private_dir, test_app_waking};
+
+    /// With no stage.json yet at the default path, Stage still watches it: after a first Save,
+    /// an edit to the file loads, and the next Save is not refused.
+    #[test]
+    fn a_default_config_created_after_boot_is_watched() {
+        let dir = private_dir("cfg-first-save");
+        let (tx, rx) = mpsc::channel::<()>();
+        let tx = Mutex::new(tx);
+        let mut app = test_app_waking(
+            &dir.0,
+            Arc::new(move || {
+                let _ = tx.lock().map(|t| t.send(()));
+            }),
+        );
+        app.opts.config_path = None;
+        let path = dir.0.join("stage.json");
+        assert_eq!(app.config_path.as_deref(), Some(path.as_path()));
+        app.start_watchers();
+        assert!(
+            app.watchers.config.is_some(),
+            "a missing default path is watched"
+        );
+
+        let mut cfg = app.live_config.clone();
+        cfg.wm.gap = 15.0;
+        app.apply_live_config_inner(cfg, true, false)
+            .expect("first save");
+        assert!(path.is_file());
+
+        let edited = std::fs::read_to_string(&path)
+            .expect("saved")
+            .replace("15.0", "17.0");
+        std::fs::write(&path, edited).expect("edit");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(app.drain_watchers() && app.live_config.wm.gap == 17.0) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the edit never loaded");
+            let _ = rx.recv_timeout(left);
+        }
+
+        let mut cfg = app.live_config.clone();
+        cfg.wm.gap = 19.0;
+        app.apply_live_config_inner(cfg, true, false)
+            .expect("second save");
+        assert!(app.config_error.is_none(), "{:?}", app.config_error);
+        let saved = std::fs::read_to_string(&path).expect("saved");
+        assert!(saved.contains("19.0"), "the second save wrote: {saved}");
+    }
 
     #[test]
     fn default_live_config_path_uses_xdg_or_home_and_never_falls_back_to_tmp() {
