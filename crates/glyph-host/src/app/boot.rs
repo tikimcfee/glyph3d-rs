@@ -171,18 +171,13 @@ impl StageApp {
         self.settings_layer = self.alloc_layer_id();
     }
 
-    /// Zero-timer file watchers for `--stage-shader-dir` and live config.
-    /// Always loads/watches explicit `--stage-config`, and also the default config path
-    /// when it already exists on disk so `PatchConfig --persist` survives restart consistently.
-    fn start_watchers(&mut self) {
-        let watch_cfg_path = if self.opts.config_path.is_some() {
-            self.config_path.clone()
-        } else {
-            self.config_path.clone().filter(|p| p.is_file())
-        };
+    /// Zero-timer file watchers for `--stage-shader-dir` and live config. The config path
+    /// (`--stage-config`, else the default) is watched whether or not the file exists yet, so
+    /// one a first Save or an edit creates loads like any other.
+    pub(super) fn start_watchers(&mut self) {
         self.watchers = StageWatchers::start(
             self.opts.shader_dir.clone(),
-            watch_cfg_path,
+            self.config_path.clone(),
             self.make_wake_fn(),
         );
         if let Some(initial_cfg) = self
