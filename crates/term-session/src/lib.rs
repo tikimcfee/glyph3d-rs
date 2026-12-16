@@ -17,7 +17,6 @@ mod hub;
 mod inbox;
 mod screen_text;
 mod session;
-pub mod trace;
 
 pub use bus_links::default_stream_socket_path;
 pub use coalesce::{
