@@ -25,16 +25,15 @@ use crate::paths::root;
 /// repository's MAIN checkout (the parent of git's common dir, so a worktree
 /// under `.claude/worktrees/` finds the same one). Never `relax` on PATH
 /// (2026-12-04): relax runs from its build directory. Always absolute, since
-/// `relax_test` runs it from each package's directory. `tools/lib/relax.sh` is
-/// the same rule for the wall scripts.
+/// `relax_test` runs it from each package's directory.
 fn relax_bin() -> Result<PathBuf, String> {
     static BIN: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     BIN.get_or_init(find_relax).clone()
 }
 
 fn find_relax() -> Result<PathBuf, String> {
-    // The same rules as tools/lib/relax.sh: empty is unset, a name without a
-    // `/` is bare, and the result must be an executable regular file.
+    // Empty is unset, a name without a `/` is bare, and the result must be an
+    // executable regular file.
     let bin = match std::env::var_os("GLYPH_RELAX").filter(|p| !p.is_empty()) {
         Some(p) => {
             let p = PathBuf::from(p);

@@ -2124,40 +2124,28 @@ dependencies = [
  "glyph-engine",
  "glyph-field",
  "glyph-field-derived",
- "glyph-font",
  "glyph-gpu",
  "glyph-layout",
  "glyph-library",
  "glyph-scene-data",
  "glyph-scene-graph",
  "glyph-text",
- "glyph-vt",
  "image",
  "log",
  "memchr",
  "memmap2",
  "naga",
- "objc2-foundation 0.2.2",
  "pollster",
  "ratatui",
  "rayon",
  "serde",
  "serde_json",
  "simdutf8",
- "term-cells",
- "term-session",
- "termd-client",
  "toml 1.1.6+spec-1.1.0",
  "toml_edit 0.25.13+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
- "wall-agents",
- "wall-app",
- "wall-control",
- "wall-core",
- "wall-history",
  "wall-render",
- "wall-ui",
  "wgpu",
  "wgpu-profiler",
  "winit",
@@ -4915,64 +4903,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wall-agents"
-version = "0.1.0"
-dependencies = [
- "agent-manager-core",
- "agent-wire",
- "chrono",
- "fleet-client",
- "log",
- "serde",
- "serde_json",
- "term-session",
- "termd-client",
- "wall-core",
-]
-
-[[package]]
-name = "wall-app"
-version = "0.1.0"
-dependencies = [
- "agent-manager-core",
- "agent-wire",
- "arboard",
- "block2 0.6.2",
- "egui",
- "glam",
- "glyph-config",
- "glyph-field",
- "glyph-font",
- "glyph-gpu",
- "glyph-text",
- "image",
- "libc",
- "log",
- "serde",
- "serde_json",
- "smithay-clipboard",
- "term-cells",
- "term-session",
- "termd-client",
- "wall-agents",
- "wall-control",
- "wall-core",
- "wall-history",
- "wall-render",
- "wall-ui",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "wall-control"
-version = "0.1.0"
-dependencies = [
- "local-sock",
- "wall-core",
-]
-
-[[package]]
 name = "wall-core"
 version = "0.1.0"
 dependencies = [
@@ -4982,14 +4912,6 @@ dependencies = [
  "serde_json",
  "term-cells",
  "ui-kit",
-]
-
-[[package]]
-name = "wall-history"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "wall-core",
 ]
 
 [[package]]
@@ -5012,36 +4934,6 @@ dependencies = [
  "term-session",
  "wall-core",
  "wgpu",
-]
-
-[[package]]
-name = "wall-ui"
-version = "0.1.0"
-dependencies = [
- "agent-wire",
- "bytemuck",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "glam",
- "glyph-config",
- "glyph-field",
- "glyph-gpu",
- "glyph-text",
- "image",
- "log",
- "naga",
- "pollster",
- "serde_json",
- "term-cells",
- "toml 1.1.6+spec-1.1.0",
- "ttf-parser",
- "ui-kit",
- "unicode-segmentation",
- "wall-core",
- "wall-render",
- "wgpu",
- "winit",
 ]
 
 [[package]]

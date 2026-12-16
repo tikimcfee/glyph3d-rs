@@ -42,8 +42,6 @@ fn all_wgsl_shaders_parse_and_validate() {
         // (glyph_scene/regions.rs). library_faces.wgsl (2026-10-10, the page
         // faces' compute pass) and library_regions.wgsl's compute half were
         // retired 2026-10-26: the host composes both now.
-        // 2026-12-05: wall_ui_composite.wgsl moved to crates/wall-ui/shaders
-        // (that crate's tests/wgsl.rs validates it).
         [
             "composite.wgsl",
             "cull.wgsl",

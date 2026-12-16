@@ -112,14 +112,7 @@ pub struct LaunchConfig {
     pub render_file: Option<PathBuf>,
     /// `--demo`: the quad-field demo scene.
     pub demo: Option<bool>,
-    /// `--wall`: the infinite canvas of live terminals.
-    pub wall: Option<bool>,
-    /// `--wall-ns`: the termd namespace the wall keeps its terminals in.
-    pub wall_ns: Option<String>,
-    /// `--wall-extra-ns`: extra termd namespaces the wall also shows (defaults to `["agents"]`;
-    /// pass `["none"]` to disable).
-    pub wall_extra_ns: Option<Vec<String>>,
-    /// `--emoji-sheet`: custom G3ES colour-emoji sheet path (restart required).
+    /// `--emoji-sheet`: custom G3ES colour-emoji sheet path.
     pub emoji_sheet: Option<PathBuf>,
     /// `--deck-window-limit`: Agent Carrel turn/beat deck window limit (restart required).
     pub deck_window_limit: Option<usize>,
@@ -134,10 +127,6 @@ pub struct LaunchConfig {
     /// rmuxai's `agent`, which lists and reads agent sessions
     /// (`agent_transcript::agent_cli`); unset is `agent` on PATH.
     pub agent_binary: Option<PathBuf>,
-    /// The hosts whose agents the wall lists (passed via `--hosts` to `agent manage view` and
-    /// `agent events`, always including this host): `"all"` (every host on the bus), `"h1,h2"`,
-    /// or `""` for this machine only. Unset is `"all"`.
-    pub agent_hosts: Option<String>,
     /// Where rmuxai looks for each harness's sessions: a path is the only
     /// place it looks, `""` turns the harness off, unset is the app's own
     /// default locations that exist. Passed to rmuxai as its app config
@@ -224,7 +213,7 @@ impl LaunchConfig {
         load_layered_or_default(None).launch
     }
 
-    /// Fold legacy top-level keys that mirror `[wall]`, `[lod]`, `[agent_cards]`, or
+    /// Fold legacy top-level keys that mirror `[lod]`, `[agent_cards]`, or
     /// `[glyph_scene]` entries into `self.settings` for THIS single file so higher-precedence
     /// files always win across [`Self::merge_over`] regardless of whether either file used legacy
     /// top-level syntax or `[section]` table syntax. Within one file, a legacy top-level key
@@ -239,26 +228,6 @@ impl LaunchConfig {
                 tbl.insert(key.to_owned(), value);
             }
         };
-        if let Some(ns) = self.wall_ns.take() {
-            let trimmed = ns.trim();
-            if !trimmed.is_empty() {
-                insert_sec("wall", "namespace", toml::Value::String(trimmed.to_owned()));
-            }
-        }
-        if let Some(extra) = self.wall_extra_ns.take() {
-            let arr = extra.into_iter().map(toml::Value::String).collect();
-            insert_sec("wall", "extra_namespaces", toml::Value::Array(arr));
-        }
-        if let Some(hosts) = self.agent_hosts.take() {
-            insert_sec("wall", "agent_hosts", toml::Value::String(hosts));
-        }
-        if let Some(sheet) = self.emoji_sheet.take() {
-            insert_sec(
-                "wall",
-                "emoji_sheet",
-                toml::Value::String(sheet.to_string_lossy().into_owned()),
-            );
-        }
         if let Some(n) = self.deck_window_limit.take() {
             insert_sec(
                 "agent_cards",
@@ -342,9 +311,6 @@ impl LaunchConfig {
         take_if_some!(repo_engine);
         take_if_some!(render_file);
         take_if_some!(demo);
-        take_if_some!(wall);
-        take_if_some!(wall_ns);
-        take_if_some!(wall_extra_ns);
         take_if_some!(emoji_sheet);
         take_if_some!(deck_window_limit);
         take_if_some!(desk_revision_limit);
@@ -352,7 +318,6 @@ impl LaunchConfig {
         take_if_some!(field_mode);
         take_if_some!(present_mode);
         take_if_some!(agent_binary);
-        take_if_some!(agent_hosts);
         take_if_some!(claude_projects_dir);
         take_if_some!(agy_brain_dir);
         take_if_some!(kimi_sessions_dir);
@@ -425,19 +390,27 @@ pub fn discover_cwd_launch_config() -> Option<PathBuf> {
     .map(Path::to_path_buf)
 }
 
+/// The per-user `config.toml`: `$XDG_CONFIG_HOME/glyph3d/config.toml`, else
+/// `~/.config/glyph3d/config.toml`; on macOS `~/Library/Application Support/glyph3d/config.toml`
+/// unless the XDG-style file exists.
+pub fn default_user_config_path() -> PathBuf {
+    let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(xdg).join("glyph3d/config.toml");
+    }
+    let xdg_style = home.join(".config/glyph3d/config.toml");
+    if cfg!(target_os = "macos") && !xdg_style.is_file() {
+        return home.join("Library/Application Support/glyph3d/config.toml");
+    }
+    xdg_style
+}
+
 /// Result of loading the layered configuration (per-user `config.toml` underneath
 /// `launch_config.toml` or an explicit `--launch-config` path).
 #[derive(Clone, Debug)]
 pub struct LoadedLaunchConfig {
     pub launch: LaunchConfig,
     pub settings: glyph_config::Settings,
-    pub runtime: wall_core::live_config::WallRuntimeConfig,
-    /// Candidate config paths to watch for live edits (low-to-high precedence), including
-    /// the user config path even if it does not yet exist on disk.
-    pub watch_paths: Vec<PathBuf>,
-    /// `true` when `extra_namespaces` / `wall_extra_ns` was explicitly set in a loaded config file
-    /// (distinguishes explicit `extra_namespaces = []` from "unset, use default `["agents"]`").
-    pub extra_namespaces_explicit: bool,
 }
 
 /// Load and merge `user_path` (optional; ignored if missing) underneath `launch_path`
@@ -448,12 +421,9 @@ pub fn load_layered_from_paths(
     require_launch_exists: bool,
 ) -> Result<LoadedLaunchConfig, String> {
     let mut merged = LaunchConfig::default();
-    let mut watch_paths: Vec<PathBuf> = Vec::new();
-
     let same_path = matches!((user_path, launch_path), (Some(u), Some(l)) if u == l);
 
     if let Some(up) = user_path {
-        watch_paths.push(up.to_path_buf());
         if !same_path && up.is_file() {
             let mut user_cfg = LaunchConfig::from_file(up)?;
             user_cfg.normalize_section_aliases();
@@ -462,9 +432,6 @@ pub fn load_layered_from_paths(
     }
 
     if let Some(lp) = launch_path {
-        if !watch_paths.iter().any(|p| p == lp) {
-            watch_paths.push(lp.to_path_buf());
-        }
         if require_launch_exists || lp.is_file() {
             let mut launch_cfg = LaunchConfig::from_file(lp)?;
             launch_cfg.normalize_section_aliases();
@@ -473,17 +440,9 @@ pub fn load_layered_from_paths(
     }
 
     let settings = glyph_config::Settings::with_overrides(merged.settings.clone())?;
-    let raw_wall = merged.settings.get("wall").and_then(|v| v.as_table());
-    let extra_namespaces_explicit = merged.wall_extra_ns.is_some()
-        || raw_wall.is_some_and(|t| t.contains_key("extra_namespaces"));
-    let runtime = build_wall_runtime_config(&merged, &settings, raw_wall)?;
-
     Ok(LoadedLaunchConfig {
         launch: merged,
         settings,
-        runtime,
-        watch_paths,
-        extra_namespaces_explicit,
     })
 }
 
@@ -491,7 +450,7 @@ pub fn load_layered_from_paths(
 /// `explicit_launch` or discovered `launch_config.toml`). Logs any parse error and falls back
 /// to defaults.
 pub fn load_layered_or_default(explicit_launch: Option<&Path>) -> LoadedLaunchConfig {
-    let user_path = wall_core::live_config::default_user_config_path();
+    let user_path = default_user_config_path();
     let launch_path = explicit_launch
         .map(Path::to_path_buf)
         .or_else(discover_cwd_launch_config);
@@ -503,237 +462,13 @@ pub fn load_layered_or_default(explicit_launch: Option<&Path>) -> LoadedLaunchCo
         Ok(loaded) => loaded,
         Err(e) => {
             log::error!("{e}");
-            let settings =
-                glyph_config::Settings::defaults().expect("compiled defaults.toml always parses");
-            let runtime = build_wall_runtime_config(&LaunchConfig::default(), &settings, None)
-                .expect("default wall runtime config is always valid");
             LoadedLaunchConfig {
                 launch: LaunchConfig::default(),
-                settings,
-                runtime,
-                watch_paths: vec![user_path],
-                extra_namespaces_explicit: false,
+                settings: glyph_config::Settings::defaults()
+                    .expect("compiled defaults.toml always parses"),
             }
         }
     }
-}
-
-/// Re-read and validate the layered config files into a fresh [`wall_core::live_config::WallRuntimeConfig`]
-/// for live reload (`t120`).
-pub fn reload_wall_runtime_config(
-    user_path: Option<&Path>,
-    launch_path: Option<&Path>,
-    require_launch_exists: bool,
-) -> Result<wall_core::live_config::WallRuntimeConfig, String> {
-    let loaded = load_layered_from_paths(user_path, launch_path, require_launch_exists)?;
-    Ok(loaded.runtime)
-}
-
-fn toml_value_to_json(raw_key: &str, value: &toml::Value) -> Result<serde_json::Value, String> {
-    match value {
-        toml::Value::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
-        toml::Value::Integer(i) => Ok(serde_json::json!(*i)),
-        toml::Value::Float(f) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| format!("[wall.knobs] {raw_key}: non-finite float {f}")),
-        toml::Value::String(s) => Ok(serde_json::Value::String(s.clone())),
-        other => Err(format!(
-            "[wall.knobs] {raw_key}: expected bool, number, or string, got {}",
-            other.type_str()
-        )),
-    }
-}
-
-/// Build a [`wall_core::live_config::WallRuntimeConfig`] from merged `LaunchConfig`, `Settings`,
-/// and the raw overridden `[wall]` table (so only explicitly configured `[wall]` / `[wall.knobs]`
-/// entries populate `runtime.knobs`, leaving untouched knobs at `WallConfig::default()`).
-pub fn build_wall_runtime_config(
-    cfg: &LaunchConfig,
-    settings: &glyph_config::Settings,
-    raw_wall: Option<&toml::Table>,
-) -> Result<wall_core::live_config::WallRuntimeConfig, String> {
-    use std::collections::BTreeMap;
-    use wall_core::config::check_config;
-    use wall_core::live_config::{
-        parse_config_knob, resolve_extra_namespaces, rgba_f32_to_hex, WallRuntimeConfig,
-        WallStyleConfig,
-    };
-    use wall_core::settings::KnobInput;
-
-    let w = &settings.wall;
-    let has_wall_key = |k: &str| raw_wall.is_some_and(|t| t.contains_key(k));
-
-    // Precedence: top-level LaunchConfig key (backward-compat & TUI launcher) > `[wall]` > defaults.
-    let namespace = cfg
-        .wall_ns
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| w.namespace.trim().to_owned());
-
-    let extra_namespaces = if let Some(list) = cfg.wall_extra_ns.as_deref() {
-        resolve_extra_namespaces(Some(list), &namespace)
-    } else if has_wall_key("extra_namespaces") {
-        resolve_extra_namespaces(Some(&w.extra_namespaces), &namespace)
-    } else {
-        resolve_extra_namespaces(None, &namespace)
-    };
-
-    let agent_hosts = cfg
-        .agent_hosts
-        .clone()
-        .or_else(|| has_wall_key("agent_hosts").then(|| w.agent_hosts.clone()));
-
-    let emoji_sheet = cfg
-        .emoji_sheet
-        .as_deref()
-        .map(|p| expand_home(p).to_string_lossy().into_owned())
-        .or_else(|| {
-            let trimmed = w.emoji_sheet.trim();
-            (!trimmed.is_empty()).then(|| {
-                expand_home(Path::new(trimmed))
-                    .to_string_lossy()
-                    .into_owned()
-            })
-        });
-
-    let mut knobs = BTreeMap::new();
-    let mut insert_checked = |key: &str, input: KnobInput| -> Result<(), String> {
-        let checked = check_config(key, input).map_err(|e| format!("[wall] {e}"))?;
-        knobs.insert(key.to_owned(), checked);
-        Ok(())
-    };
-
-    // Map explicitly overridden `[wall]` fields onto their canonical `WallConfig` knobs.
-    if has_wall_key("agent_teams") || has_wall_key("agentTeams") {
-        insert_checked("agentTeams", KnobInput::Bool(w.agent_teams))?;
-    }
-    if has_wall_key("panel_opacity") {
-        insert_checked(
-            "panelOpacity",
-            KnobInput::Number(f64::from(w.panel_opacity)),
-        )?;
-    }
-    if has_wall_key("cursor_blink_ms") {
-        insert_checked(
-            "cursorBlinkMs",
-            KnobInput::Number(f64::from(w.cursor_blink_ms)),
-        )?;
-    }
-    if has_wall_key("greek_px") {
-        insert_checked("greekPx", KnobInput::Number(f64::from(w.greek_px)))?;
-    }
-    if has_wall_key("line_thickness_scale") {
-        insert_checked(
-            "lineThickness",
-            KnobInput::Number(f64::from(w.line_thickness_scale)),
-        )?;
-    }
-    if has_wall_key("underline_raise") {
-        insert_checked(
-            "underlineRaise",
-            KnobInput::Number(f64::from(w.underline_raise)),
-        )?;
-    }
-    if has_wall_key("curly_amplitude") {
-        insert_checked(
-            "curlyAmplitude",
-            KnobInput::Number(f64::from(w.curly_amplitude)),
-        )?;
-    }
-    if has_wall_key("dim_alpha") {
-        insert_checked("dimAlpha", KnobInput::Number(f64::from(w.dim_alpha)))?;
-    }
-    if has_wall_key("paper_show") {
-        insert_checked("paper", KnobInput::Bool(w.paper_show))?;
-    }
-    if has_wall_key("paper_background") {
-        insert_checked(
-            "background",
-            KnobInput::Text(rgba_f32_to_hex(w.paper_background)),
-        )?;
-    }
-    if has_wall_key("paper_minor_color") {
-        insert_checked(
-            "gridMinor",
-            KnobInput::Text(rgba_f32_to_hex(w.paper_minor_color)),
-        )?;
-    }
-    if has_wall_key("paper_major_color") {
-        insert_checked(
-            "gridMajor",
-            KnobInput::Text(rgba_f32_to_hex(w.paper_major_color)),
-        )?;
-    }
-    if has_wall_key("paper_minor_spacing") {
-        insert_checked(
-            "gridSize",
-            KnobInput::Number(f64::from(w.paper_minor_spacing)),
-        )?;
-    }
-    if has_wall_key("paper_major_every") {
-        insert_checked(
-            "gridMajorEvery",
-            KnobInput::Number(f64::from(w.paper_major_every)),
-        )?;
-    }
-    if has_wall_key("paper_line_px") {
-        insert_checked("gridLinePx", KnobInput::Number(f64::from(w.paper_line_px)))?;
-    }
-    if has_wall_key("paper_min_px") {
-        insert_checked("gridMinPx", KnobInput::Number(f64::from(w.paper_min_px)))?;
-    }
-
-    // Apply explicit `[wall.knobs]` entries (camelCase or snake_case, strictly validated).
-    for (raw_key, raw_val) in &w.knobs {
-        let json_val = toml_value_to_json(raw_key, raw_val)?;
-        let (canonical, checked) =
-            parse_config_knob(raw_key, &json_val).map_err(|e| format!("[wall.knobs] {e}"))?;
-        knobs.insert(canonical.to_owned(), checked);
-    }
-
-    let style = WallStyleConfig {
-        clear_color: w.clear_color,
-        border_width_px: w.border_width_px,
-        border_focused_scale: w.border_focused_scale,
-        border_focused_color: w.border_focused_color,
-        border_unfocused_color: w.border_unfocused_color,
-        cursor_color: w.cursor_color,
-        cursor_fill_opacity: w.cursor_fill_opacity,
-        cursor_border_px: w.cursor_border_px,
-        underline_y: w.underline_y,
-        strike_y: w.strike_y,
-        line_thickness: w.line_thickness,
-        show_glyphs_px: cfg.show_glyphs_px.unwrap_or(settings.lod.show_glyphs_px),
-        far_backdrop_gain: settings.lod.backdrop_gain,
-    };
-
-    Ok(WallRuntimeConfig {
-        namespace,
-        extra_namespaces,
-        agent_hosts,
-        emoji_sheet,
-        agent_binary: cfg
-            .agent_binary
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
-        claude_projects_dir: cfg
-            .claude_projects_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
-        agy_brain_dir: cfg
-            .agy_brain_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
-        kimi_sessions_dir: cfg
-            .kimi_sessions_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
-        present_mode: cfg.present_mode.map(|m| m.to_string()),
-        knobs,
-        style,
-    })
 }
 
 use agent_scene::agent_transcript::agent_cli::home_dir;
@@ -1004,9 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn layered_wall_config_merges_user_under_launch_and_validates_knobs() {
-        use wall_core::settings::KnobValue;
-
+    fn layered_config_merges_user_under_launch() {
         let dir = std::env::temp_dir().join(format!("g3d-layered-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1015,96 +748,26 @@ mod tests {
 
         std::fs::write(
             &user_path,
-            r#"
-[wall]
-namespace = "user-wall"
-extra_namespaces = ["agents", "ops"]
-agent_hosts = "peer-a"
-agentTeams = false
-paper_background = [0.1, 0.2, 0.3, 1.0]
-border_focused_color = [0.2, 0.8, 0.5, 1.0]
-
-[wall.knobs]
-close_hold_ms = 250
-snap = false
-
-[agent_cards]
-deck_window_limit = 42
-"#,
+            "emoji_sheet = \"/user/emoji.bin\"\n[agent_cards]\ndeck_window_limit = 42\n",
         )
         .unwrap();
-
-        std::fs::write(
-            &launch_path,
-            r#"
-[wall]
-extra_namespaces = ["work"]
-
-[wall.knobs]
-snap = true
-"#,
-        )
-        .unwrap();
+        std::fs::write(&launch_path, "[agent_cards]\ndesk_revision_limit = 9\n").unwrap();
 
         let loaded = load_layered_from_paths(Some(&user_path), Some(&launch_path), true).unwrap();
-        assert_eq!(loaded.runtime.namespace, "user-wall");
-        assert_eq!(loaded.runtime.extra_namespaces, vec!["work"]);
-        assert_eq!(loaded.runtime.agent_hosts.as_deref(), Some("peer-a"));
-        assert_eq!(
-            loaded.runtime.knobs.get("agentTeams"),
-            Some(&KnobValue::Bool(false))
-        );
-        assert_eq!(
-            loaded.runtime.knobs.get("closeHoldMs"),
-            Some(&KnobValue::Number(250.0))
-        );
-        assert_eq!(
-            loaded.runtime.knobs.get("snap"),
-            Some(&KnobValue::Bool(true))
-        );
-        assert_eq!(
-            loaded.runtime.knobs.get("background"),
-            Some(&KnobValue::Text("#1a334d".into()))
-        );
-        assert_eq!(
-            loaded.runtime.style.border_focused_color,
-            [0.2, 0.8, 0.5, 1.0]
-        );
         assert_eq!(loaded.settings.agent_cards.deck_window_limit, 42);
+        assert_eq!(loaded.settings.agent_cards.desk_revision_limit, 9);
         assert_eq!(
-            loaded.watch_paths,
-            vec![user_path.clone(), launch_path.clone()]
+            loaded.launch.emoji_sheet.as_deref(),
+            Some(Path::new("/user/emoji.bin"))
         );
-
-        // A retired knob in `[wall.knobs]` loads (dropped), not refused.
-        let retired_path = dir.join("retired-knob.toml");
-        std::fs::write(&retired_path, "[wall.knobs]\ngroupNestDepth = 3\n").unwrap();
-        let loaded_retired = load_layered_from_paths(None, Some(&retired_path), true).unwrap();
-        assert!(!loaded_retired.runtime.knobs.contains_key("groupNestDepth"));
-
-        // Unknown knob in `[wall.knobs]` is rejected naming the key.
-        let bad_path = dir.join("bad-knob.toml");
-        std::fs::write(&bad_path, "[wall.knobs]\nbogus_setting = 1\n").unwrap();
-        let err = load_layered_from_paths(None, Some(&bad_path), true).unwrap_err();
-        assert!(err.contains("bogus_setting"), "{err}");
-
-        // Explicit `extra_namespaces = []` disables the default `"agents"` namespace.
-        let empty_extra = dir.join("empty-extra.toml");
-        std::fs::write(&empty_extra, "[wall]\nextra_namespaces = []\n").unwrap();
-        let loaded_empty = load_layered_from_paths(None, Some(&empty_extra), true).unwrap();
-        assert!(loaded_empty.extra_namespaces_explicit);
-        assert!(loaded_empty.runtime.extra_namespaces.is_empty());
 
         // Legacy top-level keys in lower-precedence user `config.toml` MUST NOT beat
-        // `[wall]` / `[lod]` / `[agent_cards]` tables in higher-precedence `launch_config.toml`.
+        // `[lod]` / `[agent_cards]` tables in higher-precedence `launch_config.toml`.
         let legacy_user = dir.join("legacy-user.toml");
         let section_launch = dir.join("section-launch.toml");
         std::fs::write(
             &legacy_user,
             r#"
-wall_ns = "legacy-ns"
-wall_extra_ns = ["ops"]
-agent_hosts = "h1"
 emoji_sheet = "/legacy/emoji.bin"
 show_glyphs_px = 4.0
 text_detail_px = 18.0
@@ -1117,10 +780,6 @@ max_file_stacks = 7
         std::fs::write(
             &section_launch,
             r#"
-[wall]
-namespace = "proj-ns"
-extra_namespaces = ["work"]
-agent_hosts = "all"
 emoji_sheet = "/proj/emoji.bin"
 
 [lod]
@@ -1136,14 +795,10 @@ max_file_stacks = 14
         .unwrap();
         let layered =
             load_layered_from_paths(Some(&legacy_user), Some(&section_launch), true).unwrap();
-        assert_eq!(layered.runtime.namespace, "proj-ns");
-        assert_eq!(layered.runtime.extra_namespaces, vec!["work"]);
-        assert_eq!(layered.runtime.agent_hosts.as_deref(), Some("all"));
         assert_eq!(
-            layered.runtime.emoji_sheet.as_deref(),
-            Some("/proj/emoji.bin")
+            layered.launch.emoji_sheet.as_deref(),
+            Some(Path::new("/proj/emoji.bin"))
         );
-        assert_eq!(layered.runtime.style.show_glyphs_px, 1.5);
         assert_eq!(layered.settings.lod.show_glyphs_px, 1.5);
         assert_eq!(layered.settings.lod.text_detail_px, 9.0);
         assert_eq!(layered.launch.show_glyphs_px, None);

@@ -3,11 +3,9 @@
 //! coverage.
 //!
 //! Run modes (`--help` has every flag; `cargo glyph run` builds first):
-//!   (no arguments) / `--wall`
-//!                    the wall (`wall/`): the infinite canvas of live
-//!                    terminals in `g3d-termd` (default namespace `rs-wall`).
-//!   `--launcher`     the terminal launcher (`launcher/`): pick the wall or a
-//!                    scene and its options, Enter starts the renderer on them.
+//!   (no arguments)   prints `--help` and exits 2: name a scene.
+//!   `--launcher`     the terminal launcher (`launcher/`): pick a scene and
+//!                    its options, Enter starts the renderer on them.
 //!   `--load-repo DIR`  a repository as a field of files (HyperLayout;
 //!                    `--field-mode derived`, the one field mode since
 //!                    2026-10-31).
@@ -27,16 +25,10 @@ use clap::CommandFactory;
 use glyph3d_native::cli::{parse_cli_from, Cli, CliCommand, FixtureTask};
 #[cfg(feature = "wgpu")]
 use glyph3d_native::cli::{GpuInfoMode, RenderTarget};
-#[cfg(feature = "windowed")]
-use glyph3d_native::launch_config;
 #[cfg(feature = "launcher")]
 use glyph3d_native::launcher;
 #[cfg(feature = "windowed")]
-use glyph3d_native::wall;
-#[cfg(feature = "windowed")]
 use glyph3d_native::windowed;
-#[cfg(all(feature = "windowed", target_os = "macos"))]
-use glyph3d_native::{set_macos_process_name, WALL_MACOS_APP_NAME};
 #[cfg(feature = "wgpu")]
 use glyph_engine::{offscreen, Prefetch, SceneChoice};
 #[cfg(feature = "wgpu")]
@@ -55,14 +47,14 @@ use glyph_text::atlas;
 /// - `glyph_scene_data` (F2), `glyph_layout` (F3): records, `HyperLayout` and repo walks;
 /// - `glyph_library` (F4), `agent_scene` (F5), `glyph_engine` (F6): the library, the
 ///   Agent Carrel, and the scene, repo loads (`focus:`) and offscreen driver;
-/// - `wall_render` (C2), `wall_agents` (B2), `wall_ui` (E2), `wall_app` (G1): the wall.
+/// - `wall_render` (C2): the wall's offscreen renders.
 ///
 /// Crates that never lived in `glyph3d-native` (`term_session` and the like) keep the
 /// default they always had: not named, so off.
 const DEFAULT_LOG_FILTER: &str = "glyph3d_native=info,\
 glyph_text=info,glyph_config=info,glyph_gpu=info,\
 glyph_scene_data=info,glyph_layout=info,glyph_library=info,agent_scene=info,glyph_engine=info,\
-wall_render=info,wall_agents=info,wall_ui=info,wall_app=info,\
+wall_render=info,\
 wgpu=info,naga=warn";
 
 fn init_default_logging() {
@@ -123,6 +115,12 @@ fn main() {
     init_default_logging();
 
     match action {
+        CliCommand::Usage => {
+            // Nothing to show was named: say how to name it, and fail so a
+            // script that forgot its scene does not pass.
+            let _ = Cli::command().print_help();
+            std::process::exit(2);
+        }
         CliCommand::GenerateCompletion { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "glyph3d-native", &mut std::io::stdout());
@@ -130,7 +128,6 @@ fn main() {
         #[cfg(not(feature = "wgpu"))]
         CliCommand::GpuInfo(_)
         | CliCommand::Render(_)
-        | CliCommand::Wall { .. }
         | CliCommand::WallTestPattern { .. }
         | CliCommand::WallChromePattern { .. }
         | CliCommand::WallGolden { .. }
@@ -161,59 +158,6 @@ fn main() {
         } => {
             let load = glyph_engine::repo::load_repo(&dir, &params, strategy);
             load.print_stats();
-        }
-        #[cfg(feature = "windowed")]
-        CliCommand::Wall {
-            emoji_sheet,
-            pattern,
-            namespace,
-            extra_namespaces,
-            frames,
-        } => {
-            #[cfg(target_os = "macos")]
-            set_macos_process_name(WALL_MACOS_APP_NAME);
-            let ctx = {
-                let _s = wall_render::startup::span("gpu_adapter_device");
-                pollster::block_on(gpu::init(None))
-            };
-            // The test pattern needs no daemon: one fixed screen.
-            let namespace = (!pattern).then_some(namespace);
-            let reload_source = cli.wall_reload_source.clone();
-            let agent_launch_override = cli.launch_config.clone();
-            let reload_config: Option<wall_app::app::ConfigReloader> =
-                reload_source.map(|(user_path, launch_path, require_launch)| {
-                    Box::new(move || {
-                        launch_config::reload_wall_runtime_config(
-                            user_path.as_deref(),
-                            launch_path.as_deref(),
-                            require_launch,
-                        )
-                    }) as wall_app::app::ConfigReloader
-                });
-            wall_app::app::run(
-                ctx,
-                wall_app::app::WallOptions {
-                    emoji_sheet,
-                    namespace,
-                    extra_namespaces,
-                    exit_after: frames.map(u64::from),
-                    initial_config: cli.wall_runtime.clone(),
-                    cli_overrides: cli.wall_cli_overrides,
-                    watch_config_paths: cli.wall_watch_paths.clone(),
-                    reload_config,
-                    agent_options: Box::new(move || {
-                        let loaded = launch_config::load_layered_or_default(
-                            agent_launch_override.as_deref(),
-                        );
-                        wall::agents::options_from_launch_config(&loaded.launch)
-                    }),
-                },
-            );
-        }
-        #[cfg(all(feature = "wgpu", not(feature = "windowed")))]
-        CliCommand::Wall { .. } => {
-            eprintln!("error: the wall needs a window, and this build has none (the `windowed` feature is off); render a glyph scene offscreen with --screenshot PATH");
-            std::process::exit(1);
         }
         #[cfg(feature = "wgpu")]
         CliCommand::WallTestPattern {

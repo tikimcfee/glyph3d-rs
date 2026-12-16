@@ -34,8 +34,8 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 
-/// Whether this invocation opens the launcher (`--launcher`; a bare run opens
-/// the wall since milestone 7, 2026-11-26).
+/// Whether this invocation opens the launcher (`--launcher`; a bare run prints
+/// `--help`).
 pub fn wanted(matches: &clap::ArgMatches) -> bool {
     matches.get_flag("launcher")
 }

@@ -25,18 +25,8 @@ pub enum CliCommand {
     },
     /// Render execution plan (windowed or offscreen).
     Render(RenderPlan),
-    /// Open the wall's window. `pattern`: show the fixed test screen
-    /// instead of live terminals.
-    Wall {
-        emoji_sheet: PathBuf,
-        pattern: bool,
-        /// The termd namespace its terminals live in.
-        namespace: String,
-        /// Extra termd namespaces to attach alongside `namespace` (defaults to `["agents"]`).
-        extra_namespaces: Vec<String>,
-        /// Exit after this many frames (`--frames`).
-        frames: Option<u32>,
-    },
+    /// No scene, offscreen render, or check was named: print `--help` and fail.
+    Usage,
     /// Render the wall cell renderer test pattern offscreen.
     WallTestPattern {
         emoji_sheet: PathBuf,
@@ -186,20 +176,6 @@ impl Cli {
         }
 
         let emoji_sheet = resolve_emoji_sheet(self.emoji_sheet.as_deref());
-        let wall_extra_ns = wall_core::live_config::resolve_extra_namespaces(
-            self.wall_extra_ns_explicit
-                .then_some(self.wall_extra_ns.as_slice()),
-            &self.wall_ns,
-        );
-        if self.wall {
-            return CliCommand::Wall {
-                emoji_sheet,
-                pattern: self.wall_test_pattern,
-                namespace: self.wall_ns.clone(),
-                extra_namespaces: wall_extra_ns,
-                frames: self.frames,
-            };
-        }
         if self.wall_test_pattern {
             return CliCommand::WallTestPattern {
                 emoji_sheet,
@@ -236,7 +212,7 @@ impl Cli {
                 zoom: self.zoom,
             };
         }
-        // With no scene, offscreen render, or pick/verb script named, open the wall.
+        // With no scene, offscreen render, or pick/verb script named, there is nothing to show.
         let has_glyph_scene = self.demo
             || self.agent_session.is_some()
             || self.load_repo.is_some()
@@ -246,13 +222,7 @@ impl Cli {
             || !self.ops.is_empty()
             || self.copies != 1;
         if !has_glyph_scene {
-            return CliCommand::Wall {
-                emoji_sheet,
-                pattern: false,
-                namespace: self.wall_ns.clone(),
-                extra_namespaces: wall_extra_ns,
-                frames: self.frames,
-            };
+            return CliCommand::Usage;
         }
         let choice = if self.demo {
             SceneChoice::Demo

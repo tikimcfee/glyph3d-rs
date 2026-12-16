@@ -953,101 +953,12 @@ fn cli_action_dispatch_variants() {
         other => panic!("expected Render, got {other:?}"),
     }
 
-    // 8. Default (no scene flag) with --frames: opens the wall in `rs-wall` and exits after N frames
-    let cli = parse(&["--frames", "60"]);
-    match cli.action() {
-        CliCommand::Wall {
-            pattern,
-            namespace,
-            frames,
-            ..
-        } => {
-            assert!(!pattern);
-            assert_eq!(namespace, "rs-wall");
-            assert_eq!(frames, Some(60));
-        }
-        other => panic!("expected Wall on bare --frames, got {other:?}"),
-    }
-
-    // 9. Bare run (no arguments): opens the wall in `rs-wall`, identical to `--wall`
-    let bare = parse(&[]);
-    let explicit = parse(&["--wall"]);
-    match (bare.action(), explicit.action()) {
-        (
-            CliCommand::Wall {
-                emoji_sheet: sheet_a,
-                pattern: pat_a,
-                namespace: ns_a,
-                extra_namespaces: extra_a,
-                frames: frames_a,
-            },
-            CliCommand::Wall {
-                emoji_sheet: sheet_b,
-                pattern: pat_b,
-                namespace: ns_b,
-                extra_namespaces: extra_b,
-                frames: frames_b,
-            },
-        ) => {
-            assert_eq!(sheet_a, sheet_b);
-            assert!(!pat_a);
-            assert_eq!(pat_a, pat_b);
-            assert_eq!(ns_a, "rs-wall");
-            assert_eq!(ns_a, ns_b);
-            assert_eq!(extra_a, vec!["agents"]);
-            assert_eq!(extra_a, extra_b);
-            assert_eq!(frames_a, None);
-            assert_eq!(frames_a, frames_b);
-        }
-        other => panic!("expected Wall for both bare and --wall, got {other:?}"),
-    }
-
-    // 9b. --wall-extra-ns accepts comma-separated and repeated names, defaults to `agents`
-    // (unless `--wall-ns agents`), and `--wall-extra-ns none` disables extra namespaces.
-    let with_extra = parse(&[
-        "--wall",
-        "--wall-ns",
-        "probe",
-        "--wall-extra-ns",
-        "probe2,probe3",
-        "--wall-extra-ns",
-        "agents",
-    ]);
-    match with_extra.action() {
-        CliCommand::Wall {
-            namespace,
-            extra_namespaces,
-            ..
-        } => {
-            assert_eq!(namespace, "probe");
-            assert_eq!(extra_namespaces, vec!["probe2", "probe3", "agents"]);
-        }
-        other => panic!("expected Wall with extra_namespaces, got {other:?}"),
-    }
-    let with_none = parse(&["--wall", "--wall-extra-ns", "none"]);
-    match with_none.action() {
-        CliCommand::Wall {
-            extra_namespaces, ..
-        } => {
-            assert!(
-                extra_namespaces.is_empty(),
-                "`--wall-extra-ns none` must disable default extra namespaces"
-            );
-        }
-        other => panic!("expected Wall with no extra_namespaces, got {other:?}"),
-    }
-    let primary_agents = parse(&["--wall", "--wall-ns", "agents"]);
-    match primary_agents.action() {
-        CliCommand::Wall {
-            extra_namespaces, ..
-        } => {
-            assert!(
-                extra_namespaces.is_empty(),
-                "`--wall-ns agents` must not duplicate `agents` as an extra namespace"
-            );
-        }
-        other => panic!("expected Wall on agents ns, got {other:?}"),
-    }
+    // 8. No scene named (bare, or only --frames): print help and fail
+    assert!(matches!(parse(&[]).action(), CliCommand::Usage));
+    assert!(matches!(
+        parse(&["--frames", "60"]).action(),
+        CliCommand::Usage
+    ));
 
     // 10. Windowed glyph scene when a scene flag IS given (`--render-file` with `--frames`)
     let cli = parse(&["--render-file", "src/main.rs", "--frames", "1"]);
@@ -1061,16 +972,6 @@ fn cli_action_dispatch_variants() {
         }
         other => panic!("expected Render, got {other:?}"),
     }
-}
-
-#[cfg(all(feature = "windowed", target_os = "macos"))]
-#[test]
-fn macos_process_name_sets_nsprocessinfo_for_winit_menu() {
-    crate::set_macos_process_name(crate::WALL_MACOS_APP_NAME);
-    let got = objc2_foundation::NSProcessInfo::processInfo()
-        .processName()
-        .to_string();
-    assert_eq!(got, crate::WALL_MACOS_APP_NAME);
 }
 
 #[test]
@@ -1300,10 +1201,18 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
         ),
         explicit
     );
-    let cli = parse(&["--emoji-sheet", "/custom/override-sheet.bin"]);
+    let cli = parse(&[
+        "--render-file",
+        "a.rs",
+        "--emoji-sheet",
+        "/custom/override-sheet.bin",
+    ]);
     match cli.action() {
-        CliCommand::Wall { emoji_sheet, .. } => assert_eq!(emoji_sheet, explicit),
-        other => panic!("expected Wall, got {other:?}"),
+        CliCommand::Render(RenderPlan {
+            choice: SceneChoice::Text { emoji_sheet, .. },
+            ..
+        }) => assert_eq!(emoji_sheet, explicit),
+        other => panic!("expected a text Render, got {other:?}"),
     }
 
     // 2. Inside a macOS .app bundle with no repo checkout, Contents/Resources wins.
@@ -1368,9 +1277,8 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
 }
 
 #[test]
-fn wall_user_settings_come_from_config_and_cli_flags_override_one_run() {
+fn user_settings_come_from_config_and_cli_flags_override_one_run() {
     use super::args::parse_cli_from_with_user_config;
-    use wall_core::live_config::WallCliOverrides;
 
     let dir = std::env::temp_dir().join(format!("g3d-cli-user-cfg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1379,11 +1287,7 @@ fn wall_user_settings_come_from_config_and_cli_flags_override_one_run() {
     std::fs::write(
         &user_cfg,
         r#"
-[wall]
-namespace = "my-wall"
-extra_namespaces = []
 emoji_sheet = "/cfg/emoji.bin"
-agent_teams = false
 
 [agent_cards]
 deck_window_limit = 33
@@ -1392,75 +1296,40 @@ max_file_stacks = 17
 "#,
     )
     .unwrap();
+    let sheet = |cli: &Cli| match cli.action() {
+        CliCommand::Render(RenderPlan {
+            choice: SceneChoice::Text { emoji_sheet, .. },
+            ..
+        }) => emoji_sheet,
+        other => panic!("expected a text Render, got {other:?}"),
+    };
 
-    // 1. Bare run inherits user config defaults cleanly (including explicit empty extra_namespaces).
+    // 1. A run inherits the user config's defaults.
     let m = Cli::command()
-        .try_get_matches_from(["glyph3d-native"])
+        .try_get_matches_from(["glyph3d-native", "--render-file", "a.rs"])
         .unwrap();
     let cli = parse_cli_from_with_user_config(m, Some(&user_cfg)).unwrap();
-    assert_eq!(cli.wall_cli_overrides, WallCliOverrides::default());
     assert_eq!(cli.deck_window_limit, 33);
     assert_eq!(cli.desk_revision_limit, 11);
     assert_eq!(cli.max_file_stacks, 17);
-    match cli.action() {
-        CliCommand::Wall {
-            namespace,
-            extra_namespaces,
-            emoji_sheet,
-            ..
-        } => {
-            assert_eq!(namespace, "my-wall");
-            assert!(
-                extra_namespaces.is_empty(),
-                "explicit `extra_namespaces = []` in config must disable default agents"
-            );
-            assert_eq!(emoji_sheet, PathBuf::from("/cfg/emoji.bin"));
-        }
-        other => panic!("expected Wall, got {other:?}"),
-    }
+    assert_eq!(sheet(&cli), PathBuf::from("/cfg/emoji.bin"));
 
-    // 2. CLI flags override one run and record `wall_cli_overrides` so live reloads won't clobber them.
+    // 2. CLI flags override one run.
     let m2 = Cli::command()
         .try_get_matches_from([
             "glyph3d-native",
-            "--wall-ns",
-            "scratch",
-            "--wall-extra-ns",
-            "ops,agents",
+            "--render-file",
+            "a.rs",
             "--emoji-sheet",
             "/cli/emoji.bin",
-            "--show-glyphs-px",
-            "3.25",
             "--deck-window-limit",
             "7",
         ])
         .unwrap();
     let cli2 = parse_cli_from_with_user_config(m2, Some(&user_cfg)).unwrap();
-    assert_eq!(
-        cli2.wall_cli_overrides,
-        WallCliOverrides {
-            namespace: true,
-            extra_namespaces: true,
-            emoji_sheet: true,
-            show_glyphs_px: true,
-        }
-    );
-    assert_eq!(cli2.wall_runtime.style.show_glyphs_px, 3.25);
     assert_eq!(cli2.deck_window_limit, 7);
     assert_eq!(cli2.desk_revision_limit, 11);
-    match cli2.action() {
-        CliCommand::Wall {
-            namespace,
-            extra_namespaces,
-            emoji_sheet,
-            ..
-        } => {
-            assert_eq!(namespace, "scratch");
-            assert_eq!(extra_namespaces, vec!["ops", "agents"]);
-            assert_eq!(emoji_sheet, PathBuf::from("/cli/emoji.bin"));
-        }
-        other => panic!("expected Wall, got {other:?}"),
-    }
+    assert_eq!(sheet(&cli2), PathBuf::from("/cli/emoji.bin"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

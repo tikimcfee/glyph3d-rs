@@ -39,25 +39,6 @@ glyph-field-derived = { path = "../crates/glyph-field-derived", default-features
 # the CPU into the group table, whose changed rows are uploaded
 # (glyph_scene/nodes.rs; a GPU compute pass until 2026-10-26).
 glyph-scene-graph = { path = "../crates/glyph-scene-graph" }
-# The wall's plain terminal screen data seam (2026-11-26): the cell renderer
-# in native/src/wall/ reads Screen/Cell here without depending on any emulator.
-term-cells = { path = "../crates/term-cells" }
-# The wall's rules and its input types (keys named as the web names them),
-# with no window in them (2026-11-26).
-wall-core = { path = "../crates/wall-core" }
-wall-history = { path = "../crates/wall-history" }
-# The wall's live terminals (2026-11-26): the daemon's socket protocol, the
-# emulator that turns a terminal's bytes into a term-cells Screen, and the
-# per-terminal session threads that coalesce floods off the window thread.
-termd-client = { path = "../crates/termd-client" }
-glyph-vt = { path = "../crates/glyph-vt" }
-# The door a command line reaches the running wall by: `wallctl <verb ...>`.
-wall-control = { path = "../crates/wall-control" }
-term-session = { path = "../crates/term-session" }
-# The wall's rmuxai integration (WallAgents, its feed worker, fleet verbs); egui bridge stays here.
-wall-agents = { path = "../crates/wall-agents" }
-# The wall's runtime Slug font encoder, sprites, clusters, and growable atlas.
-glyph-font = { path = "../crates/glyph-font" }
 # The wall's CPU geometry/chrome/labels/replay and wgpu cell/paper/shape renderer.
 wall-render = { path = "../crates/wall-render", default-features = false }
 # The window (`windowed/`), behind the `windowed` feature (2026-10-26): a
@@ -112,11 +93,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 egui = { version = "0.36", optional = true }
 egui-winit = { version = "0.36", optional = true }
 egui-wgpu = { version = "0.36", optional = true }
-# The wall's egui layer (WallUi, the HUD, the composite pass, the panels), under `egui-ui`.
-wall-ui = { path = "../crates/wall-ui", optional = true }
-# The wall's shell (App, the window, scripted input, keys, sessions), under `windowed`;
-# `egui-ui` turns on its egui overlay.
-wall-app = { path = "../crates/wall-app", optional = true, default-features = false }
 # C27 (2026-10-10): the terminal launcher (`--launcher`, `src/launcher/`),
 # moved here from the build tool. Same versions the tool used, so the
 # lockfile resolves nothing new.
@@ -125,12 +101,6 @@ crossterm = { version = "0.28", optional = true }
 # The launcher saves its changes into the user's launch_config.toml in place,
 # comments kept. The version toml 1.1 already resolves.
 toml_edit = { version = "0.25", optional = true }
-
-
-# winit 0.30's macOS menu bar (`About …`, `Hide …`, `Quit …`) reads
-# `NSProcessInfo.processInfo.processName`; same 0.2.2 crate winit links.
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2-foundation = { version = "0.2.2", optional = true, default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
 
 [features]
 default = ["wgpu", "windowed", "egui-ui", "launcher"]
@@ -144,13 +114,13 @@ default = ["wgpu", "windowed", "egui-ui", "launcher"]
 wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-gpu/wgpu", "glyph-engine/wgpu", "wall-render/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
 # The window: `windowed/` and winit (2026-10-26). Off, there is no window
 # (the binary refuses a windowed run).
-windowed = ["wgpu", "dep:winit", "dep:objc2-foundation", "dep:wall-app"]
-# The terminal launcher (`--launcher`). Off, `--launcher` is refused; a bare
-# run opens the wall. It starts this binary's window as a child, so it needs one.
+windowed = ["wgpu", "dep:winit"]
+# The terminal launcher (`--launcher`). Off, `--launcher` is refused. It
+# starts this binary's window as a child, so it needs one.
 launcher = ["windowed", "dep:ratatui", "dep:crossterm", "dep:toml_edit"]
 # Stage K: build the windowed egui overlay. With the feature off (or `--no-ui`
 # at runtime) windowed behavior is exactly pre-K.
-egui-ui = ["windowed", "dep:egui", "dep:egui-winit", "dep:egui-wgpu", "dep:wall-ui", "wall-app/egui-ui"]
+egui-ui = ["windowed", "dep:egui", "dep:egui-winit", "dep:egui-wgpu"]
 
 [dev-dependencies]
 # Stage H: validate the hand-written WGSL in `cargo test` with the exact

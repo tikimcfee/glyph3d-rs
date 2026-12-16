@@ -10,10 +10,9 @@ use std::path::{Path, PathBuf};
 /// the hand-rolled parser's --help (nothing user-facing was dropped).
 const AFTER_LONG_HELP: &str = "\
 MODES:
-  no args / --wall       the wall: the infinite canvas of live terminals
-                         (default namespace: rs-wall)
-  --launcher             the terminal launcher: pick the wall or a scene and
-                         its options, Enter starts this binary on them
+  no args                this help (exit 2): name a scene
+  --launcher             the terminal launcher: pick a scene and its options,
+                         Enter starts this binary on them
   --demo                 windowed: Stage A quad-field demo
   --render-file PATH     windowed: one text file
   --load-repo DIR        windowed: a repository as a field of code pages
@@ -38,8 +37,7 @@ WINDOWED MODE:
   --screenshot-frame N --screenshot-out PATH: scripted capture, keeps running";
 
 const HEADING_MODES: &str = "Modes & Scene Inputs";
-const HEADING_WALL_SETTINGS: &str =
-    "Wall & Agent Settings (config defaults; CLI overrides one run)";
+const HEADING_CONFIG: &str = "Config Files & Assets (config defaults; CLI overrides one run)";
 const HEADING_SCENE_SETTINGS: &str =
     "Scene & Visual Settings (config defaults; CLI overrides one run)";
 const HEADING_DEV_SWITCHES: &str = "Dev, Verification & Scripting Switches";
@@ -57,12 +55,7 @@ const HEADING_DEV_SWITCHES: &str = "Dev, Verification & Scripting Switches";
 )]
 pub struct Cli {
     // ── Modes & Scene Inputs ───────────────────────────────────────────────────
-    /// Open the wall: the infinite canvas of terminals (the default when no
-    /// scene, offscreen render or check flag is given; with --wall-test-pattern,
-    /// the fixed test screen instead of live ones)
-    #[arg(long, help_heading = HEADING_MODES)]
-    pub wall: bool,
-    /// Open the terminal launcher: pick the wall or a scene and its options,
+    /// Open the terminal launcher: pick a scene and its options,
     /// Enter starts the renderer on them and the menu returns when the window
     /// closes. With --launch-config, the launcher starts from that file.
     #[arg(long, help_heading = HEADING_MODES)]
@@ -82,27 +75,13 @@ pub struct Cli {
     #[arg(long, value_name = "SESSION", help_heading = HEADING_MODES)]
     pub agent_session: Option<String>,
 
-    // ── Wall & Agent Settings (config defaults; CLI overrides one run) ─────────
-    /// The termd namespace the wall keeps its terminals in (config: `[wall] namespace`; restart)
-    #[arg(long, value_name = "NAME", default_value = "rs-wall", help_heading = HEADING_WALL_SETTINGS)]
-    pub wall_ns: String,
-    /// Extra termd namespaces whose terminals the wall also shows (Role::Attach + Flow::Lossy,
-    /// detached on close; config: `[wall] extra_namespaces`, live; defaults to `agents`;
-    /// repeatable or comma-separated; pass `none` to disable)
-    #[arg(
-        long,
-        value_name = "NAME",
-        value_delimiter = ',',
-        action = ArgAction::Append,
-        help_heading = HEADING_WALL_SETTINGS
-    )]
-    pub wall_extra_ns: Vec<String>,
-    /// The colour-emoji sheet every glyph scene loads (config: `[wall] emoji_sheet`, restart;
+    // ── Config Files & Assets (config defaults; CLI overrides one run) ─────────
+    /// The colour-emoji sheet every glyph scene loads (config: `emoji_sheet`;
     /// default: assets/atlas/emoji-sheet.bin). Point at another G3ES file to swap without a rebuild.
-    #[arg(long, value_name = "PATH", help_heading = HEADING_WALL_SETTINGS)]
+    #[arg(long, value_name = "PATH", help_heading = HEADING_CONFIG)]
     pub emoji_sheet: Option<PathBuf>,
     /// Path to launch configuration file (layered over user config.toml; default: launch_config.toml if present)
-    #[arg(long, value_name = "PATH", help_heading = HEADING_WALL_SETTINGS)]
+    #[arg(long, value_name = "PATH", help_heading = HEADING_CONFIG)]
     pub launch_config: Option<PathBuf>,
 
     // ── Scene & Visual Settings (config defaults; CLI overrides one run) ───────
@@ -323,22 +302,6 @@ pub struct Cli {
     /// session dirs; else `agent` on PATH).
     #[arg(skip)]
     pub agent: agent_scene::agent_transcript::AgentCli,
-    /// Resolved wall runtime configuration built from the layered config files (`t120`).
-    #[arg(skip)]
-    pub wall_runtime: wall_core::live_config::WallRuntimeConfig,
-    /// Which wall user settings were explicitly overridden via CLI flags for this one run.
-    #[arg(skip)]
-    pub wall_cli_overrides: wall_core::live_config::WallCliOverrides,
-    /// Config paths watched for live wall reloads (low-to-high precedence).
-    #[arg(skip)]
-    pub wall_watch_paths: Vec<PathBuf>,
-    /// Whether `wall_extra_ns` was explicitly specified by config or CLI (distinguishes
-    /// explicit `[]` / `none` from unset default `["agents"]`).
-    #[arg(skip)]
-    pub wall_extra_ns_explicit: bool,
-    /// Layered config inputs captured for live reload (`user_path`, `launch_path`, `require_launch`).
-    #[arg(skip)]
-    pub wall_reload_source: Option<(Option<PathBuf>, Option<PathBuf>, bool)>,
 }
 
 /// The op-stream flags exactly as clap captures them (per-flag vectors).
@@ -408,21 +371,12 @@ pub(crate) fn parse_cli_from_with_user_config(
     explicit_user_config: Option<&Path>,
 ) -> Result<Cli, String> {
     let mut cli = Cli::from_arg_matches(&matches).expect("clap derive round-trip");
-    let typed = |id: &str| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
-
-    cli.wall_cli_overrides = wall_core::live_config::WallCliOverrides {
-        namespace: typed("wall_ns"),
-        extra_namespaces: typed("wall_extra_ns"),
-        emoji_sheet: typed("emoji_sheet"),
-        show_glyphs_px: typed("show_glyphs_px"),
-    };
-    cli.wall_extra_ns_explicit = cli.wall_cli_overrides.extra_namespaces;
 
     let interactive_discover = !cfg!(test) && discovers_launch_config(&cli);
     let user_path = if let Some(p) = explicit_user_config {
         Some(p.to_path_buf())
     } else if interactive_discover {
-        Some(wall_core::live_config::default_user_config_path())
+        Some(crate::launch_config::default_user_config_path())
     } else {
         None
     };
@@ -452,16 +406,7 @@ pub(crate) fn parse_cli_from_with_user_config(
                 .map_err(|e| format!("launch config '{label}': {e}"))?;
         }
         cli.agent = crate::agent_transcript::agent_cli_from_launch_config(&loaded.launch)?;
-        cli.wall_runtime = loaded.runtime.clone();
-        cli.wall_watch_paths = loaded.watch_paths.clone();
-        cli.wall_extra_ns_explicit |= loaded.extra_namespaces_explicit;
-        cli.wall_reload_source = Some((user_path, launch_path, require_launch));
         merge_launch_config(&mut cli, &matches, &loaded);
-    }
-    if cli.wall_cli_overrides.show_glyphs_px {
-        if let Some(px) = cli.show_glyphs_px {
-            cli.wall_runtime.style.show_glyphs_px = px;
-        }
     }
 
     // After the launch config: building an op can read a setting (a recolor
@@ -534,16 +479,9 @@ fn merge_launch_config(
     under!(present_mode);
     under!(Some frames);
 
-    // Wall & Agent settings (`[wall]` / `LaunchConfig`, overridden by one-run CLI flags).
-    if !typed("wall_ns") {
-        cli.wall_ns = loaded.runtime.namespace.clone();
-    }
-    if !typed("wall_extra_ns") && loaded.extra_namespaces_explicit {
-        cli.wall_extra_ns = loaded.runtime.extra_namespaces.clone();
-    }
     if !typed("emoji_sheet") {
-        if let Some(sheet) = &loaded.runtime.emoji_sheet {
-            cli.emoji_sheet = Some(PathBuf::from(sheet));
+        if let Some(sheet) = &cfg.emoji_sheet {
+            cli.emoji_sheet = Some(crate::launch_config::expand_home(sheet));
         }
     }
 
@@ -566,7 +504,6 @@ fn merge_launch_config(
 
     let scene_typed = [
         "demo",
-        "wall",
         "wall_test_pattern",
         "wall_chrome_pattern",
         "wall_replay",
@@ -577,7 +514,6 @@ fn merge_launch_config(
     .into_iter()
     .any(typed);
     if !scene_typed {
-        under!(wall);
         under!(demo);
         under!(Some agent_session);
         under!(Some load_repo);

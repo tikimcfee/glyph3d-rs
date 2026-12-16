@@ -164,15 +164,6 @@ fn draw_section(f: &mut Frame, area: Rect, l: &Launcher, section: Section, title
         .filter(|c| c.section() == section && l.is_applicable(**c))
         .map(|c| control_line(l, *c))
         .collect();
-    if section == Section::Target && l.target == Target::Wall {
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                "The infinite canvas of live terminals",
-                Style::default().fg(Color::Green),
-            ),
-        ]));
-    }
     if section == Section::Target && l.target == Target::Demo {
         lines.push(Line::from(vec![
             Span::raw("  "),
@@ -184,7 +175,7 @@ fn draw_section(f: &mut Frame, area: Rect, l: &Launcher, section: Section, title
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  (configured inside the wall)",
+            "  (not used by this scene)",
             Style::default().fg(Color::DarkGray),
         )));
     }
