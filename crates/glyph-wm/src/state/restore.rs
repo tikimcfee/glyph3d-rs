@@ -78,15 +78,16 @@ impl<'a> Restore<'a> {
 
     /// The saved workspaces, in the order their outputs list them, then any no output lists.
     fn saved_workspaces(&self) -> Vec<&'a WorkspaceSnapshot> {
-        let by_id: BTreeMap<WorkspaceId, &WorkspaceSnapshot> =
-            self.snap.workspaces.iter().map(|ws| (ws.id, ws)).collect();
-        let listed = self.snap.outputs.iter().flat_map(|o| &o.workspaces);
-        let mut seen = BTreeSet::new();
-        listed
-            .chain(self.snap.workspaces.iter().map(|ws| &ws.id))
-            .filter(|&&id| seen.insert(id))
-            .filter_map(|id| by_id.get(id).copied())
-            .collect()
+        let outputs = self.snap.outputs.iter();
+        let listed: Vec<WorkspaceId> = outputs.flat_map(|o| &o.workspaces).copied().collect();
+        let mut all: Vec<&WorkspaceSnapshot> = self.snap.workspaces.iter().collect();
+        all.sort_by_key(|ws| {
+            listed
+                .iter()
+                .position(|&id| id == ws.id)
+                .unwrap_or(usize::MAX)
+        });
+        all
     }
 
     /// The live window for `saved`, if it has one that is not placed yet; it is placed now.
@@ -150,7 +151,7 @@ impl<'a> Restore<'a> {
         };
 
         let id = WorkspaceId(self.wm.alloc_id());
-        self.rebuilt.insert(saved.id, id);
+        self.rebuilt.entry(saved.id).or_insert(id);
         for live in strip.windows() {
             self.wm.window_workspace.insert(live, id);
         }

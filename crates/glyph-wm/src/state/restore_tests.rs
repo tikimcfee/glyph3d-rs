@@ -301,3 +301,23 @@ fn an_output_that_is_gone_does_not_choose_what_the_surviving_one_shows() {
     let active = s.active_workspace().expect("main shows one");
     assert_eq!(s.workspaces[&active].name, "docs");
 }
+
+#[test]
+fn workspaces_saved_under_one_id_all_keep_their_layout() {
+    let (mut snap, ids) = saved();
+    let tiles: Vec<Vec<WindowId>> = snap.workspaces.iter().map(|w| w.windows.clone()).collect();
+    for ws in &mut snap.workspaces {
+        ws.id = WorkspaceId(7);
+    }
+    let (mut s, remap) = live(&["main", "side"], &ids);
+    assert!(s.restore_snapshot(&snap, &remap));
+    for saved in tiles.iter().filter(|t| !t.is_empty()) {
+        let homes: BTreeSet<WorkspaceId> = saved
+            .iter()
+            .map(|w| s.window_workspace[&remap[w]])
+            .collect();
+        assert_eq!(homes.len(), 1, "{saved:?} stay together");
+    }
+    let used: BTreeSet<&WorkspaceId> = remap.values().map(|w| &s.window_workspace[w]).collect();
+    assert_eq!(used.len(), tiles.iter().filter(|t| !t.is_empty()).count());
+}
