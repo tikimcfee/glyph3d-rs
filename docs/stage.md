@@ -136,7 +136,7 @@ through the bus's `stream.sock` (`Target::BusStream`); there is no `ssh` fallbac
 
 - **A setting:** one entry in `SETTINGS` (`glyph-host/src/settings/table.rs`) and the field it
   reads, in `StageLiveConfig` (`glyph-host/src/live_config.rs`) or the part of it that owns the
-  subject: `WmConfig` (`glyph-wm/src/state.rs`), `Theme` (`glyph-ui/src/theme.rs`), or
+  subject: `WmConfig` (`glyph-wm/src/state.rs`), `ThemeTokens` (`glyph-ui/src/theme.rs`), or
   `glyph-host/src/dock.rs` and `anim.rs`. The Settings window, validation and stage.json all
   read that table.
 - **What a group's row says:** `group_entries` in `glyph-host/src/app/terminals.rs`; how it is

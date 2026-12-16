@@ -407,9 +407,13 @@ mod tests {
         assert!(p
             .to_string_lossy()
             .ends_with("glyph-stage-try-surface.sock"));
-        assert_eq!(resolve_surface_socket(None, "try").expect("resolve default"), p);
         assert_eq!(
-            resolve_surface_socket(Some(Path::new("/tmp/x.sock")), "try").expect("resolve explicit"),
+            resolve_surface_socket(None, "try").expect("resolve default"),
+            p
+        );
+        assert_eq!(
+            resolve_surface_socket(Some(Path::new("/tmp/x.sock")), "try")
+                .expect("resolve explicit"),
             PathBuf::from("/tmp/x.sock")
         );
     }
