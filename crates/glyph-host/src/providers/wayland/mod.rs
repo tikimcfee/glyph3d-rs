@@ -915,139 +915,24 @@ impl WaylandSurfaceProvider {
             }
             WaylandEvent::ToplevelLimits {
                 min_size, max_size, ..
-            } => {
-                let defaults = SizeConstraints::default();
-                let mut c = self.meta.constraints;
-                c.min_width = if min_size.0 > 0 {
-                    min_size.0 as f32
-                } else {
-                    defaults.min_width
-                };
-                c.min_height = if min_size.1 > 0 {
-                    min_size.1 as f32
-                } else {
-                    defaults.min_height
-                };
-                c.max_width = (max_size.0 > 0).then_some(max_size.0 as f32);
-                c.max_height = (max_size.1 > 0).then_some(max_size.1 as f32);
-                if c != self.meta.constraints {
-                    self.meta.constraints = c;
-                    self.constraints_dirty = true;
-                }
-            }
+            } => self.set_limits(min_size, max_size),
             WaylandEvent::WindowGeometry {
                 surface,
                 x,
                 y,
                 width,
                 height,
-            } => {
-                if surface == self.key {
-                    self.window_geometry = Some((x, y, width, height));
-                    self.geo_origin = (f64::from(x.max(0)), f64::from(y.max(0)));
-                } else if let Some((_, p)) = self.popups.iter_mut().find(|(k, _)| *k == surface) {
-                    p.geometry = Some((x, y, width, height));
-                }
-            }
+            } => self.window_geometry(surface, x, y, width, height),
             WaylandEvent::FrameRequested { .. } => {
                 self.frame_requested = true;
             }
             WaylandEvent::AckConfigure { .. } => {}
-            WaylandEvent::CommitShm { surface, mut frame } if surface != self.key => {
-                let view = ChildView {
-                    logical: frame.logical_size,
-                    src_crop: frame.src_crop,
-                };
-                let input_region = frame.input_region.take();
-                match shm_to_pixel_frame(frame) {
-                    Ok(pf) => self.child_frame(
-                        surface,
-                        ChildContent::Pixels(pf),
-                        None,
-                        view,
-                        input_region,
-                    ),
-                    Err(err) => log::warn!(
-                        "glyph-host: wayland child surface {surface:?} sent an unusable buffer: {err}"
-                    ),
-                }
+            WaylandEvent::CommitShm { surface, frame } if surface != self.key => {
+                self.child_shm(surface, frame);
             }
-            WaylandEvent::CommitShm { mut frame, .. } => {
-                self.input_region = frame.input_region.take();
-                let buf = (frame.width, frame.height);
-                // At scale 1 without a crop the CPU strips the CSD margins; otherwise the whole
-                // buffer is uploaded and cropped and scaled on the GPU.
-                let plain = frame.src_crop.is_none() && frame.logical_size.is_none_or(|l| l == buf);
-                let cpu_crop = geometry_crop(buf.0, buf.1, self.window_geometry)
-                    .filter(|_| plain)
-                    .map(|(x, y, _, _)| (x, y));
-                let meta = FrameMeta {
-                    buf,
-                    logical: frame.logical_size,
-                    src_crop: frame.src_crop,
-                    cpu_crop,
-                };
-                let converted = if cpu_crop.is_some() {
-                    shm_to_pixel_frame_cropped(frame, self.window_geometry)
-                } else {
-                    shm_to_pixel_frame(frame)
-                };
-                match converted {
-                    Ok(pf) => {
-                        self.pixels.push_frame(pf, None);
-                        self.shm_pending_meta = Some(meta);
-                        self.gpu_pending_meta = None;
-                        self.gpu_in_flight_meta = None;
-                        // Release any unsampled DMA-BUFs immediately; keep `gpu_displayed` intact
-                        // until the replacement SHM frame actually uploads (`mark_shm_presented`).
-                        let key = self.key;
-                        for token in [
-                            self.gpu_pending.take().map(|(_, t)| t),
-                            self.gpu_in_flight.take(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            self.buffer_done_immediate(key, token);
-                        }
-                    }
-                    Err(err) => log::warn!(
-                        "glyph-host: wayland surface {:?} sent an unusable buffer: {err}",
-                        self.key
-                    ),
-                }
-            }
+            WaylandEvent::CommitShm { frame, .. } => self.toplevel_shm(frame),
             #[cfg(target_os = "linux")]
-            WaylandEvent::CommitDmabuf { surface, mut frame } => {
-                let input_region = frame.input_region.take();
-                let (logical, src_crop) = (frame.logical_size, frame.src_crop);
-                let (handle, token) = dmabuf_handle(frame);
-                if surface != self.key {
-                    let view = ChildView { logical, src_crop };
-                    self.child_frame(
-                        surface,
-                        ChildContent::Gpu(handle),
-                        Some(token),
-                        view,
-                        input_region,
-                    );
-                    return;
-                }
-                self.input_region = input_region;
-                let (w, h) = handle.size_px();
-                if let Some((_, old)) = self.gpu_pending.replace((handle, token)) {
-                    self.buffer_done_immediate(surface, old);
-                }
-                self.gpu_pending_meta = Some(FrameMeta {
-                    buf: (w, h),
-                    logical,
-                    src_crop,
-                    cpu_crop: None,
-                });
-                self.shm_pending_meta = None;
-                // Drops any older un-uploaded wl_shm frame and arms one unified monotonic commit.
-                self.pixels.push_gpu_frame(w, h, None);
-            }
+            WaylandEvent::CommitDmabuf { surface, frame } => self.commit_dmabuf(surface, frame),
             #[cfg(not(target_os = "linux"))]
             WaylandEvent::CommitDmabuf { .. } => {}
             WaylandEvent::SurfaceState {
@@ -1055,33 +940,7 @@ impl WaylandSurfaceProvider {
                 logical_size,
                 src_crop,
                 input_region,
-            } => {
-                // Newer than every frame received so far: it applies to all of them.
-                if surface == self.key {
-                    self.input_region = input_region;
-                    for m in [
-                        &mut self.shm_pending_meta,
-                        &mut self.shm_in_flight_meta,
-                        &mut self.gpu_pending_meta,
-                        &mut self.gpu_in_flight_meta,
-                        &mut self.shown_meta,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        m.update(logical_size, src_crop);
-                    }
-                } else if let Some(c) = self.children.get_mut(&surface) {
-                    let view = ChildView {
-                        logical: logical_size,
-                        src_crop,
-                    };
-                    c.input_region = input_region;
-                    c.pending_view = view;
-                    c.in_flight_view = view;
-                    c.view = view;
-                }
-            }
+            } => self.surface_state(surface, logical_size, src_crop, input_region),
             WaylandEvent::PopupNew {
                 surface,
                 parent,
@@ -1122,6 +981,168 @@ impl WaylandSurfaceProvider {
             | WaylandEvent::ToplevelRequest { .. }
             | WaylandEvent::ClientConnected { .. }
             | WaylandEvent::ClientError { .. } => {}
+        }
+    }
+
+    /// Size limits from `xdg_toplevel.set_min_size`/`set_max_size` (0: none).
+    fn set_limits(&mut self, min_size: (u32, u32), max_size: (u32, u32)) {
+        let defaults = SizeConstraints::default();
+        let mut c = self.meta.constraints;
+        c.min_width = if min_size.0 > 0 {
+            min_size.0 as f32
+        } else {
+            defaults.min_width
+        };
+        c.min_height = if min_size.1 > 0 {
+            min_size.1 as f32
+        } else {
+            defaults.min_height
+        };
+        c.max_width = (max_size.0 > 0).then_some(max_size.0 as f32);
+        c.max_height = (max_size.1 > 0).then_some(max_size.1 as f32);
+        if c != self.meta.constraints {
+            self.meta.constraints = c;
+            self.constraints_dirty = true;
+        }
+    }
+
+    /// The toplevel's or a popup's window geometry within its buffer.
+    fn window_geometry(&mut self, surface: SurfaceKey, x: i32, y: i32, width: u32, height: u32) {
+        if surface == self.key {
+            self.window_geometry = Some((x, y, width, height));
+            self.geo_origin = (f64::from(x.max(0)), f64::from(y.max(0)));
+        } else if let Some((_, p)) = self.popups.iter_mut().find(|(k, _)| *k == surface) {
+            p.geometry = Some((x, y, width, height));
+        }
+    }
+
+    /// A popup or subsurface committed a `wl_shm` buffer.
+    fn child_shm(&mut self, surface: SurfaceKey, mut frame: ShmFrame) {
+        let view = ChildView {
+            logical: frame.logical_size,
+            src_crop: frame.src_crop,
+        };
+        let input_region = frame.input_region.take();
+        match shm_to_pixel_frame(frame) {
+            Ok(pf) => self.child_frame(surface, ChildContent::Pixels(pf), None, view, input_region),
+            Err(err) => log::warn!(
+                "glyph-host: wayland child surface {surface:?} sent an unusable buffer: {err}"
+            ),
+        }
+    }
+
+    /// The toplevel committed a `wl_shm` buffer: it replaces any DMA-BUF not yet shown.
+    fn toplevel_shm(&mut self, mut frame: ShmFrame) {
+        self.input_region = frame.input_region.take();
+        let buf = (frame.width, frame.height);
+        // At scale 1 without a crop the CPU strips the CSD margins; otherwise the whole
+        // buffer is uploaded and cropped and scaled on the GPU.
+        let plain = frame.src_crop.is_none() && frame.logical_size.is_none_or(|l| l == buf);
+        let cpu_crop = geometry_crop(buf.0, buf.1, self.window_geometry)
+            .filter(|_| plain)
+            .map(|(x, y, _, _)| (x, y));
+        let meta = FrameMeta {
+            buf,
+            logical: frame.logical_size,
+            src_crop: frame.src_crop,
+            cpu_crop,
+        };
+        let converted = if cpu_crop.is_some() {
+            shm_to_pixel_frame_cropped(frame, self.window_geometry)
+        } else {
+            shm_to_pixel_frame(frame)
+        };
+        match converted {
+            Ok(pf) => {
+                self.pixels.push_frame(pf, None);
+                self.shm_pending_meta = Some(meta);
+                self.gpu_pending_meta = None;
+                self.gpu_in_flight_meta = None;
+                // Release any unsampled DMA-BUFs immediately; keep `gpu_displayed` intact
+                // until the replacement SHM frame actually uploads (`mark_shm_presented`).
+                let key = self.key;
+                for token in [
+                    self.gpu_pending.take().map(|(_, t)| t),
+                    self.gpu_in_flight.take(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.buffer_done_immediate(key, token);
+                }
+            }
+            Err(err) => log::warn!(
+                "glyph-host: wayland surface {:?} sent an unusable buffer: {err}",
+                self.key
+            ),
+        }
+    }
+
+    /// The toplevel or a child committed a DMA-BUF.
+    #[cfg(target_os = "linux")]
+    fn commit_dmabuf(&mut self, surface: SurfaceKey, mut frame: DmabufFrame) {
+        let input_region = frame.input_region.take();
+        let (logical, src_crop) = (frame.logical_size, frame.src_crop);
+        let (handle, token) = dmabuf_handle(frame);
+        if surface != self.key {
+            let view = ChildView { logical, src_crop };
+            self.child_frame(
+                surface,
+                ChildContent::Gpu(handle),
+                Some(token),
+                view,
+                input_region,
+            );
+            return;
+        }
+        self.input_region = input_region;
+        let (w, h) = handle.size_px();
+        if let Some((_, old)) = self.gpu_pending.replace((handle, token)) {
+            self.buffer_done_immediate(surface, old);
+        }
+        self.gpu_pending_meta = Some(FrameMeta {
+            buf: (w, h),
+            logical,
+            src_crop,
+            cpu_crop: None,
+        });
+        self.shm_pending_meta = None;
+        // Drops any older un-uploaded wl_shm frame and arms one unified monotonic commit.
+        self.pixels.push_gpu_frame(w, h, None);
+    }
+
+    /// A commit without a new buffer changed the surface's size, crop or input region.
+    fn surface_state(
+        &mut self,
+        surface: SurfaceKey,
+        logical_size: Option<(u32, u32)>,
+        src_crop: Option<(f64, f64, f64, f64)>,
+        input_region: Option<Vec<InputRegionOp>>,
+    ) {
+        // Newer than every frame received so far: it applies to all of them.
+        if surface == self.key {
+            self.input_region = input_region;
+            for m in [
+                &mut self.shm_pending_meta,
+                &mut self.shm_in_flight_meta,
+                &mut self.gpu_pending_meta,
+                &mut self.gpu_in_flight_meta,
+                &mut self.shown_meta,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                m.update(logical_size, src_crop);
+            }
+        } else if let Some(c) = self.children.get_mut(&surface) {
+            let view = ChildView {
+                logical: logical_size,
+                src_crop,
+            };
+            c.input_region = input_region;
+            c.pending_view = view;
+            c.in_flight_view = view;
+            c.view = view;
         }
     }
 
