@@ -161,8 +161,8 @@ impl StageApp {
                 WmEffect::FocusChanged { previous, current } => {
                     let _ = self.kill_arm.cancel_if_focus_changed(current);
                     // A window opened in the background is seen once it has focus.
-                    if let Some(win) = current.and_then(|w| self.wm.windows.get_mut(&w)) {
-                        win.flags.urgent = false;
+                    if let Some(win) = current.and_then(|w| self.wm.windows.get(&w)) {
+                        self.terms.unseen.remove(&win.surface);
                     }
                     let ring = self.frame_ring.as_ref();
                     if let Some(prev_win) = previous {

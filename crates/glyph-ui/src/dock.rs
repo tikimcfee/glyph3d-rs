@@ -100,6 +100,9 @@ pub struct DockHiddenTerminalEntry {
     /// The terminal has a window.
     #[serde(default)]
     pub open: bool,
+    /// Its window opened without focus and has not been focused since (an accent `new` pill).
+    #[serde(default)]
+    pub new: bool,
     /// `Some(folded)`: this row is a group's header (`termd_id` is the group, `subtitle` its
     /// count or why it is down), not a terminal.
     #[serde(default)]
@@ -1340,9 +1343,11 @@ pub fn build_dock_sidebar_with_capacities(
                     }
 
                     // Optional live agent/status pill right before kill button.
+                    let new_badge = entry.new.then(|| ("new".to_owned(), theme.accent.0));
                     if let Some((badge_label, badge_color)) = entry
                         .status_badge
                         .as_ref()
+                        .or(new_badge.as_ref())
                         .filter(|(l, _)| !l.trim().is_empty())
                     {
                         let bw_pill = (approx_text_width(badge_label.trim(), caption_px) + 8.0)
@@ -1876,6 +1881,7 @@ mod tests {
                 status_badge: (i == 0).then(|| ("WAIT".into(), [0.95, 0.75, 0.2, 1.0])),
                 kill_armed_progress: if i == 1 { 0.55 } else { 0.0 },
                 open: i == 2,
+                new: i == 3,
                 group: (i == 0).then_some(false),
             })
             .collect();
