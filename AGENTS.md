@@ -203,11 +203,11 @@ The full map, with each crate's history and contracts, is
     and serde only: no GPU, window, egui, sockets, terminals or agents.
   - `glyph-port`: versioned `SurfacePort` and JSON-lines `ControlPort` protocol
     contracts, SHM `FrameRing`, the `remote` stream codec and the `stagectl`
-    binary (`glyph-wm`, `local-sock`, `term-cells`, `glam`, `memmap2`, serde,
+    binary (`glyph-wm`, `local-sock`, `term-cells`, `memmap2`, serde,
     `serde_json`, `libc` only). No GPU/window/egui/agents.
   - `glyph-ui`: native zero-`egui` GPU UI toolkit (box/flex layout, deep-merge
     theme tokens, SDF/Slug draw IR, chrome builders, `plugin_wire` validation,
-    declarative `UiTemplate` + `ProbeRule`). `glam`, `serde`, `serde_json` only;
+    declarative `UiTemplate` + `ProbeRule`). `serde`, `serde_json` only;
     no GPU, winit, `ui-kit`, or egui.
   - `glyph-plugin-abi`: zero-dep C-ABI + unified `ByteSlicePlugin` contract
     shared by Tier-2 `cdylib` and future Tier-3 WASM plugins.

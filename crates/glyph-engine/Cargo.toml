@@ -11,8 +11,6 @@ default = ["wgpu"]
 # picks and verbs, the frame), with no wgpu in its tree.
 wgpu = [
     "dep:wgpu",
-    "dep:wgpu-profiler",
-    "dep:pollster",
     "glyph-text/wgpu",
     "glyph-config/wgpu",
     "glyph-gpu/wgpu",
@@ -41,8 +39,6 @@ rayon = "1.10"
 serde_json = "1"
 tracing = "0.1"
 wgpu = { version = "30", optional = true }
-wgpu-profiler = { version = "0.28", optional = true }
-pollster = { version = "0.4", optional = true }
 
 [dev-dependencies]
 # Validate the engine's WGSL with the exact naga version wgpu 30 bundles.

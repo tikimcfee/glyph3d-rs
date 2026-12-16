@@ -1845,11 +1845,9 @@ dependencies = [
  "ash",
  "bytemuck",
  "glam",
- "glyph-engine",
  "glyph-font",
  "glyph-gpu",
  "glyph-port",
- "glyph-scene-graph",
  "glyph-text",
  "glyph-ui",
  "glyph-wm",
@@ -1896,12 +1894,10 @@ dependencies = [
  "image",
  "log",
  "naga",
- "pollster",
  "rayon",
  "serde_json",
  "tracing",
  "wgpu",
- "wgpu-profiler",
 ]
 
 [[package]]
@@ -1963,9 +1959,7 @@ dependencies = [
  "fleet-client",
  "glam",
  "glyph-compose",
- "glyph-config",
  "glyph-engine",
- "glyph-font",
  "glyph-gpu",
  "glyph-layout",
  "glyph-plugin-abi",
@@ -2027,7 +2021,6 @@ version = "0.1.0"
 name = "glyph-port"
 version = "0.1.0"
 dependencies = [
- "glam",
  "glyph-wm",
  "libc",
  "local-sock",
@@ -2077,7 +2070,6 @@ dependencies = [
 name = "glyph-ui"
 version = "0.1.0"
 dependencies = [
- "glam",
  "serde",
  "serde_json",
 ]

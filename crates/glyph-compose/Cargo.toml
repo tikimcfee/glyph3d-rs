@@ -15,18 +15,15 @@ wgpu = [
     "dep:objc2-metal",
     "dep:objc2-io-surface",
     "glyph-gpu/wgpu",
-    "glyph-engine/wgpu",
 ]
 
 [dependencies]
 glyph-wm = { path = "../glyph-wm" }
 glyph-port = { path = "../glyph-port" }
 glyph-ui = { path = "../glyph-ui" }
-glyph-scene-graph = { path = "../glyph-scene-graph" }
 glyph-font = { path = "../glyph-font" }
 glyph-text = { path = "../glyph-text", default-features = false }
 glyph-gpu = { path = "../glyph-gpu", default-features = false }
-glyph-engine = { path = "../glyph-engine", default-features = false }
 term-cells = { path = "../term-cells" }
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.33", features = ["debug-glam-assert"] }
