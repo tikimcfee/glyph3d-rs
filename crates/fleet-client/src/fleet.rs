@@ -303,7 +303,6 @@ impl<B: BusPort> Worker<B> {
                 log::warn!("fleet-client: {msg}");
                 self.closing_reason = Some(msg);
             }
-            ControlNote::FocusAnswered => {}
         }
     }
 

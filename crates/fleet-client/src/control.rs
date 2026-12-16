@@ -1,7 +1,6 @@
 //! Persistent client for the local bus's `<bus_dir>/control.sock` (`rmuxai` `agent bus run`).
 //!
-//! One persistent Unix-socket connection carries every fleet read, action, event and focus
-//! update as newline-delimited JSON ([`agent_wire::ControlRequest`] out;
+//! One persistent Unix-socket connection carries every fleet read, action and event as newline-delimited JSON ([`agent_wire::ControlRequest`] out;
 //! [`agent_wire::ControlResponse`], [`agent_wire::ControlEvent`] and
 //! [`agent_wire::ControlClosingEvent`] in). The bus owns every fact; this client only carries
 //! them.
@@ -14,8 +13,7 @@
 //!   `chmod`s `control.sock` after `bind`+`listen`, so a refused connect simply waits for that
 //!   event; there is no retry timer.
 //! - after every (re)connect it sends `hello`, then replays the wanted state the bus dropped
-//!   with the old connection: the `events_subscribe` filter and this client's focus (which the
-//!   bus clears on EOF by design, so a quitting client needs no clear);
+//!   with the old connection: the `events_subscribe` filter;
 //! - a write that fails (a dead or wedged bus) ends the connection the same way, so nothing
 //!   waits on a connection no one reads; requests made meanwhile wait for the redial.
 //!
@@ -54,45 +52,6 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `hello` capability of a bus that can end a subscription without ending the connection.
 const CAP_EVENTS_UNSUBSCRIBE: &str = "events_unsubscribe";
-
-/// Default client name sent in `hello` when callers use [`ControlClient::start`].
-pub const CLIENT_NAME: &str = "wall";
-
-/// One `focus_set` record as `control.sock` accepts it. Empty strings are omitted on the wire.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FocusRecord {
-    /// The host the focused thing is on; empty for this host.
-    pub target_host: String,
-    /// The termd namespace; empty lets the bus pick (an agent's own).
-    pub ns: String,
-    /// The bare termd terminal id; empty for an agent (the bus fills it in).
-    pub terminal: String,
-    /// The agent, by its name on `target_host`.
-    pub agent: Option<String>,
-    /// The bot this focus is meant for.
-    pub for_bot: Option<String>,
-}
-
-impl FocusRecord {
-    /// A short human form for reports: `helper@laptop-2 for voicebot`,
-    /// `terminal clock-1 in rs-wall on peer-a`.
-    #[must_use]
-    pub fn describe(&self) -> String {
-        let mut out = match &self.agent {
-            Some(a) => a.clone(),
-            None => format!("terminal {} in {}", self.terminal, self.ns),
-        };
-        if !self.target_host.is_empty() {
-            out.push_str(if self.agent.is_some() { "@" } else { " on " });
-            out.push_str(&self.target_host);
-        }
-        if let Some(b) = &self.for_bot {
-            out.push_str(" for ");
-            out.push_str(b);
-        }
-        out
-    }
-}
 
 /// `<agent dir>/.rmuxai/bus/control.sock` for `agent_program` (or `~/.local/bin/agent`).
 #[must_use]
@@ -170,33 +129,19 @@ pub enum ControlNote {
     Event(Box<ControlEvent>),
     /// The bus said why it is about to close this connection.
     Closing(ControlClosingEvent),
-    /// A focus request was answered; read it with [`ControlClient::focus_outcome`].
-    FocusAnswered,
 }
 
 /// Receives [`ControlNote`]s on the reader thread; must not block.
 pub type ControlSink = Arc<dyn Fn(ControlNote) + Send + Sync>;
-
-/// How the bus answered the last focus this client sent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FocusOutcome {
-    /// What was sent: `Some` a `focus_set`, `None` a `focus_clear`.
-    pub sent: Option<FocusRecord>,
-    /// `Err` with the bus's (or the socket's) reason when it failed.
-    pub result: Result<(), String>,
-}
 
 /// Wanted connection state, replayed after every reconnect.
 #[derive(Default)]
 struct Wanted {
     /// `Some(hosts)` while subscribed (empty = every host).
     subscribe: Option<Vec<String>>,
-    /// `Some` while this client wants to hold focus.
-    focus: Option<FocusRecord>,
 }
 
 struct Conn {
-    client_name: String,
     /// Write half while connected and `hello` was answered.
     writer: Option<UnixStream>,
     /// Ids of caller requests awaiting replies on the current connection.
@@ -210,35 +155,15 @@ struct Conn {
     subscribed: Option<Vec<String>>,
     /// A handle to shut this connection down when a write to it fails.
     kill: Option<UnixStream>,
-    /// Ids of internal replays (subscribe, focus) whose replies the client keeps to itself.
+    /// Ids of internal replays (subscribe, unsubscribe) whose replies the client keeps to itself.
     internal: HashMap<u64, &'static str>,
     next_id: u64,
     wanted: Wanted,
-    /// The focus the bus holds for this client as far as this connection knows: what the last
-    /// focus request sent (`None` = cleared, which is also the state on a new connection).
-    focus_sent: Option<FocusRecord>,
-    /// A focus request is in flight; the next goes out when it is answered (newest wins).
-    focus_in_flight: bool,
-    /// Send the wanted focus even if it equals `focus_sent` (a retry the caller asked for).
-    focus_force: bool,
-    /// What the window thread reads without locking `Conn` (which a blocking write holds).
-    board: Arc<Board>,
-}
-
-/// State the window thread reads: kept off the `Conn` mutex, which is held across blocking
-/// socket writes (up to [`WRITE_TIMEOUT`] against a wedged bus).
-#[derive(Default)]
-struct Board {
-    /// Connected and `hello` answered.
-    up: AtomicBool,
-    /// The last focus answer, and a counter bumped on each.
-    focus: Mutex<(u64, Option<FocusOutcome>)>,
 }
 
 impl Conn {
-    fn new(client_name: String, board: Arc<Board>) -> Self {
+    fn new() -> Self {
         Self {
-            client_name,
             writer: None,
             pending: Vec::new(),
             redialing: false,
@@ -248,15 +173,10 @@ impl Conn {
             internal: HashMap::new(),
             next_id: 1,
             wanted: Wanted::default(),
-            focus_sent: None,
-            focus_in_flight: false,
-            focus_force: false,
-            board,
         }
     }
 
     fn set_writer(&mut self, writer: Option<UnixStream>) {
-        self.board.up.store(writer.is_some(), Ordering::SeqCst);
         self.writer = writer;
     }
 }
@@ -266,8 +186,6 @@ struct Shared {
     client_name: String,
     sink: ControlSink,
     conn: Mutex<Conn>,
-    /// The same board `Conn` writes: read without `conn`.
-    board: Arc<Board>,
     /// Full-duplex handle used only to shut the socket down from [`Drop`].
     shutdown: Mutex<Option<UnixStream>>,
     wake: Mutex<Option<WatchWake>>,
@@ -285,21 +203,15 @@ impl Shared {
     }
 }
 
-/// The persistent `control.sock` client. Dropping it closes the connection (the bus clears this
-/// client's focus on that EOF) and joins the reader thread.
+/// The persistent `control.sock` client. Dropping it closes the connection and joins the reader
+/// thread.
 pub struct ControlClient {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ControlClient {
-    /// Starts the reader thread for `socket_path` with the default client name ([`CLIENT_NAME`]),
-    /// reporting through `sink`.
-    pub fn start(socket_path: PathBuf, sink: ControlSink) -> io::Result<Self> {
-        Self::start_with_client_name(socket_path, CLIENT_NAME, sink)
-    }
-
-    /// Starts the reader thread for `socket_path` sending `client_name` in `hello` and focus ops,
+    /// Starts the reader thread for `socket_path` sending `client_name` in `hello`,
     /// reporting through `sink`.
     pub fn start_with_client_name(
         socket_path: PathBuf,
@@ -308,13 +220,11 @@ impl ControlClient {
     ) -> io::Result<Self> {
         let client_name = client_name.into();
         let (watcher, wake) = SocketWatcher::new(socket_path.clone(), None)?;
-        let board = Arc::new(Board::default());
         let shared = Arc::new(Shared {
             socket_path,
-            client_name: client_name.clone(),
+            client_name,
             sink,
-            conn: Mutex::new(Conn::new(client_name, Arc::clone(&board))),
-            board,
+            conn: Mutex::new(Conn::new()),
             shutdown: Mutex::new(None),
             wake: Mutex::new(Some(wake)),
             stopped: AtomicBool::new(false),
@@ -392,9 +302,9 @@ impl ControlClient {
     }
 
     /// Stops wanting events, on this connection (`events_unsubscribe`, which keeps the
-    /// connection, what is in flight on it, and this client's focus) and on later ones. A bus
-    /// that doesn't offer `events_unsubscribe` in its `hello` keeps this connection subscribed
-    /// (ending the connection would fail what is in flight and blink the focus); the caller
+    /// connection and what is in flight on it) and on later ones. A bus that doesn't offer
+    /// `events_unsubscribe` in its `hello` keeps this connection subscribed (ending the
+    /// connection would fail what is in flight); the caller
     /// ignores the events it doesn't want.
     pub fn unsubscribe(&self) {
         let offers = self
@@ -414,38 +324,10 @@ impl ControlClient {
         }
     }
 
-    /// Wants (`Some`) or gives up (`None`) this client's focus, now and on every later
-    /// connection. At most one focus request is in flight: a burst of changes (a lasso sweeping
-    /// across terminals) sends the first and then only the newest, with no timer. Answers are
-    /// reported through [`Self::focus_outcome`] and a [`ControlNote::FocusAnswered`].
-    pub fn set_focus(&self, focus: Option<FocusRecord>) {
-        let mut conn = self.shared.conn();
-        conn.wanted.focus = focus;
-        pump_focus(&mut conn);
-    }
-
-    /// Sends the wanted focus again on the next [`Self::set_focus`], even if unchanged: a retry
-    /// after the bus refused it.
-    pub fn resend_focus(&self) {
-        self.shared.conn().focus_force = true;
-    }
-
-    /// The last focus answer and its counter (`0` before any).
-    #[must_use]
-    pub fn focus_outcome(&self) -> (u64, Option<FocusOutcome>) {
-        self.shared
-            .board
-            .focus
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// Runs `f` while holding the connection lock, as a blocked write does.
+    /// Connected and `hello` answered.
     #[cfg(test)]
-    pub(crate) fn with_conn_held<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _held = self.shared.conn();
-        f()
+    pub(crate) fn is_up(&self) -> bool {
+        self.shared.conn().writer.is_some()
     }
 
     /// The reader thread's kernel tid (`0` until it has started).
@@ -462,12 +344,6 @@ impl ControlClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    /// Whether the client is connected and `hello` was answered.
-    #[must_use]
-    pub fn is_up(&self) -> bool {
-        self.shared.board.up.load(Ordering::SeqCst)
     }
 
     /// Ends the connection for good, at once: a write blocked on a wedged bus fails now, and
@@ -508,52 +384,6 @@ impl Drop for ControlClient {
         }
     }
 }
-
-fn focus_op(client_name: &str, f: Option<FocusRecord>) -> ControlOp {
-    match f {
-        Some(f) => ControlOp::FocusSet {
-            client: client_name.to_string(),
-            target_host: f.target_host,
-            ns: f.ns,
-            terminal: f.terminal,
-            session: String::new(),
-            agent: f.agent,
-            for_bot: f.for_bot,
-        },
-        None => ControlOp::FocusClear {
-            client: client_name.to_string(),
-        },
-    }
-}
-
-/// Sends the wanted focus if it differs from what the bus holds and nothing is in flight.
-fn pump_focus(conn: &mut Conn) {
-    if conn.writer.is_none()
-        || conn.focus_in_flight
-        || (conn.wanted.focus == conn.focus_sent && !conn.focus_force)
-    {
-        return;
-    }
-    conn.focus_force = false;
-    let want = conn.wanted.focus.clone();
-    let op = focus_op(&conn.client_name, want.clone());
-    match send_locked(conn, op) {
-        Ok(id) => {
-            conn.internal.insert(id, INTERNAL_FOCUS);
-            conn.focus_in_flight = true;
-            conn.focus_sent = want;
-        }
-        Err(e) => record_focus(conn, want, Err(e)),
-    }
-}
-
-fn record_focus(conn: &mut Conn, sent: Option<FocusRecord>, result: Result<(), String>) {
-    let mut focus = conn.board.focus.lock().unwrap_or_else(|e| e.into_inner());
-    focus.0 += 1;
-    focus.1 = Some(FocusOutcome { sent, result });
-}
-
-const INTERNAL_FOCUS: &str = "focus";
 
 fn write_line(writer: &mut UnixStream, req: &ControlRequest) -> Result<(), String> {
     let mut line = serde_json::to_vec(req).map_err(|e| format!("encoding request: {e}"))?;
@@ -746,7 +576,7 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
     };
 
     // Up: publish the writer and replay wanted state under one lock, so a concurrent
-    // `subscribe`/`set_focus` either lands before (and is replayed) or after (and is sent).
+    // `subscribe` either lands before (and is replayed) or after (and is sent).
     {
         let mut conn = shared.conn();
         conn.set_writer(Some(writer));
@@ -772,10 +602,6 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
                 drop_connection(&mut conn);
             }
         }
-        // A new connection holds no focus for this client (the bus cleared it on the old one's
-        // EOF, or is new).
-        conn.focus_sent = None;
-        conn.focus_in_flight = false;
         if let Some(hosts) = conn.wanted.subscribe.clone() {
             send_internal(
                 &mut conn,
@@ -788,7 +614,6 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
                 conn.subscribed = Some(hosts);
             }
         }
-        pump_focus(&mut conn);
     }
     *shared.hello.lock().unwrap_or_else(|e| e.into_inner()) = Some(hello_data.clone());
     (shared.sink)(ControlNote::Up(hello_data));
@@ -799,16 +624,7 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
                 ControlLine::Reply(r) => {
                     let mut conn = shared.conn();
                     if let Some(what) = conn.internal.remove(&r.id) {
-                        if what == INTERNAL_FOCUS {
-                            conn.focus_in_flight = false;
-                            let sent = conn.focus_sent.clone();
-                            let result = if r.ok { Ok(()) } else { Err(r.error.clone()) };
-                            record_focus(&mut conn, sent, result);
-                            // A failed set is not retried until the want changes.
-                            pump_focus(&mut conn);
-                            drop(conn);
-                            (shared.sink)(ControlNote::FocusAnswered);
-                        } else if !r.ok {
+                        if !r.ok {
                             drop(conn);
                             log::warn!("control.sock {what}: {}", r.error);
                         }
