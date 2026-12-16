@@ -49,6 +49,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// against a non-termd peer that accepts and closes immediately.
 const MAX_HANDSHAKE_EOF_RETRIES: usize = 8;
 
+/// Longest a reconnecting reader waits on one read or write while it restores subscriptions.
+const RESTORE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Maximum `paste` text chunk size under normal 16 MiB frames (1 MiB, matching `g3d paste`).
 const MAX_PASTE_CHUNK_CAP: usize = 1 << 20;
 
@@ -540,6 +543,15 @@ struct DisconnectFatal {
 }
 
 impl DisconnectFatal {
+    /// An unplanned end: nobody announced a restart.
+    fn new(code: Option<&str>, message: impl Into<String>) -> Self {
+        Self {
+            restart: false,
+            code: code.map(str::to_owned),
+            message: message.into(),
+        }
+    }
+
     fn to_error(&self) -> Error {
         Error::Disconnected {
             restart: self.restart,
@@ -1909,11 +1921,7 @@ fn perform_bus_stream_dial(sock: &mut UnixStream, host: &str, ns: &str) -> Resul
 
 /// Connects to `socket_path`, verifies directory ownership/mode and peer UID, runs the optional
 /// `Target::BusStream` `dial` line, and completes the `HELLO` / `WELCOME` handshake.
-fn dial_once(
-    target: &Target,
-    socket_path: &Path,
-    client_name: &str,
-) -> Result<(UnixStream, FrameDecoder, Welcome), Error> {
+fn dial_once(target: &Target, socket_path: &Path, client_name: &str) -> Result<Dialed, Error> {
     let uid = paths::current_uid();
     paths::check_socket_parent(socket_path, uid)?;
     let mut sock = UnixStream::connect(socket_path)?;
@@ -1977,7 +1985,7 @@ fn dial_once(
 }
 
 enum DialOutcome {
-    Connected(Box<(UnixStream, FrameDecoder, Welcome)>),
+    Connected(Box<Dialed>),
     Closed,
     Redial,
 }
@@ -2139,10 +2147,14 @@ fn push_event(tx: &mpsc::Sender<Event>, wake: &(dyn Fn() + Send), event: Event) 
     true
 }
 
+fn encode_request(req: u64, op: Op) -> Vec<u8> {
+    frame::encode_json(ty::REQUEST, 0, &Request { req, op })
+}
+
 /// Writes `op` without waiting for its reply (the reader drops replies nobody waits on).
 fn send_fire_and_forget(shared: &Arc<Shared>, op: Op) {
     let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
-    let wire_bytes = frame::encode_json(ty::REQUEST, 0, &Request { req, op });
+    let wire_bytes = encode_request(req, op);
     if let Ok(mut guard) = shared.writer.try_lock() {
         if let Some(stream) = guard.as_mut() {
             let _ = stream.write_all(&wire_bytes);
@@ -2440,6 +2452,7 @@ fn fail_all_pending(
     }
 }
 
+type Dialed = (UnixStream, FrameDecoder, Welcome);
 type ClosedHandleNotice = (u32, Option<EndedInfo>);
 
 struct RestoreOutcome {
@@ -2452,182 +2465,213 @@ struct RestoreOutcome {
     early_frames: VecDeque<Frame>,
 }
 
+/// Replaces a dropped connection: redial, put every subscription and follow back, hand over.
+/// `Ok(None)` means the client closed meanwhile; an error ends the connection for good.
 fn reconnect_and_restore(
-    shared: &Arc<Shared>,
+    shared: &Shared,
     target: &Target,
     client_name: &str,
     prev_instance: Option<&str>,
 ) -> Result<Option<RestoreOutcome>, DisconnectFatal> {
-    let socket_path = target.resolve_socket().map_err(|msg| DisconnectFatal {
-        restart: false,
-        code: None,
-        message: msg,
-    })?;
-    let is_bus = target.bus_stream_target().is_some();
-    let max_eof_retries = if is_bus { 1 } else { MAX_HANDSHAKE_EOF_RETRIES };
+    let Some(dialed) = redial_instance(shared, target, client_name, prev_instance)? else {
+        return Ok(None);
+    };
+    let mut restore = Restore::new(shared, dialed);
+    if let Err(fatal) = restore
+        .send_requests()
+        .and_then(|()| restore.read_replies())
+    {
+        let _ = restore.sock.shutdown(Shutdown::Both);
+        return Err(fatal);
+    }
+    restore.hand_over()
+}
 
-    let mut eof_retries = 0usize;
-    let (mut new_sock, mut new_decoder, welcome) = loop {
+/// Dials until the daemon says `WELCOME`. Only a daemon that hangs up mid-handshake is dialed
+/// again (it is restarting); every other failure is final, see [`redial_fatal`].
+fn redial_instance(
+    shared: &Shared,
+    target: &Target,
+    client_name: &str,
+    prev_instance: Option<&str>,
+) -> Result<Option<Dialed>, DisconnectFatal> {
+    let socket_path = target
+        .resolve_socket()
+        .map_err(|msg| DisconnectFatal::new(None, msg))?;
+    let is_bus = target.bus_stream_target().is_some();
+    let max_hangups = if is_bus { 1 } else { MAX_HANDSHAKE_EOF_RETRIES };
+    let mut hangups = 0usize;
+    loop {
         match dial_for_reconnect(shared, target, &socket_path, client_name) {
             Ok(DialOutcome::Closed) => return Ok(None),
-            Ok(DialOutcome::Redial) => {
-                eof_retries = 0;
-                continue;
-            }
-            Ok(DialOutcome::Connected(conn)) => {
-                let (sock, dec, welcome) = *conn;
-                if let Some(expected) = prev_instance {
-                    if welcome.instance.as_deref() != Some(expected) {
-                        let _ = sock.shutdown(Shutdown::Both);
-                        return Err(DisconnectFatal {
-                            restart: false,
-                            code: Some(code::NAMESPACE_RESET.to_owned()),
-                            message: "a different termd namespace instance answered: previous terminals are gone"
-                                .into(),
-                        });
-                    }
+            Ok(DialOutcome::Redial) => hangups = 0,
+            Ok(DialOutcome::Connected(dialed)) => {
+                let (sock, _, welcome) = &*dialed;
+                if prev_instance.is_some() && welcome.instance.as_deref() != prev_instance {
+                    let _ = sock.shutdown(Shutdown::Both);
+                    return Err(DisconnectFatal::new(
+                        Some(code::NAMESPACE_RESET),
+                        "a different termd namespace instance answered: previous terminals are gone",
+                    ));
                 }
-                break (sock, dec, welcome);
-            }
-            Err(Error::BusDial(dial_err)) => {
-                // `stream.sock` answered with a structured bus error (`host_offline`, `not_ready`,
-                // `bus_down`, `timeout`, `refused`, ...): fail immediately with zero retry loop so
-                // `BusLinkWatcher` (or manual Retry on `timeout`) drives recovery.
-                return Err(DisconnectFatal {
-                    restart: false,
-                    code: Some(dial_err.code),
-                    message: dial_err.message,
-                });
-            }
-            Err(err) if err.is_not_running() => {
-                return Err(DisconnectFatal {
-                    restart: false,
-                    code: Some(if is_bus {
-                        code::BUS_DOWN.to_owned()
-                    } else {
-                        code::HOLDER_LOST.to_owned()
-                    }),
-                    message: if is_bus {
-                        "bus stream socket is unavailable".into()
-                    } else {
-                        "nothing listens any more: the namespace and its terminals are gone".into()
-                    },
-                });
-            }
-            Err(Error::Wire(wire)) => {
-                return Err(DisconnectFatal {
-                    restart: false,
-                    code: Some(wire.code),
-                    message: wire.message,
-                });
-            }
-            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(DisconnectFatal {
-                    restart: false,
-                    code: None,
-                    message: format!("unsafe socket on reconnect: {io_err}"),
-                });
-            }
-            Err(Error::Io(ref io_err))
-                if matches!(
-                    io_err.kind(),
-                    io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                ) =>
-            {
-                eof_retries += 1;
-                if eof_retries >= max_eof_retries {
-                    // For `Target::BusStream`, `stream.sock` already answered `{"ok":true}` before
-                    // this EOF (the remote `g3d-termd` closed before `WELCOME`), so do NOT mislabel
-                    // it as `BUS_DOWN`: the bus itself is up and no `Bus(up)` edge will arrive.
-                    return Err(DisconnectFatal {
-                        restart: false,
-                        code: Some(code::HOLDER_LOST.to_owned()),
-                        message: format!("daemon closed during reconnect handshake: {io_err}"),
-                    });
-                }
-            }
-            Err(Error::Io(ref io_err))
-                if matches!(
-                    io_err.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Err(DisconnectFatal {
-                    restart: false,
-                    code: Some(code::TIMEOUT.to_owned()),
-                    message: format!("reconnect handshake timed out: {io_err}"),
-                });
+                return Ok(Some(*dialed));
             }
             Err(err) => {
-                return Err(DisconnectFatal {
-                    restart: false,
-                    code: err.code().map(str::to_owned),
-                    message: err.to_string(),
-                });
+                hangups += usize::from(is_hangup(&err));
+                if !is_hangup(&err) || hangups >= max_hangups {
+                    return Err(redial_fatal(&err, is_bus));
+                }
             }
         }
-    };
-
-    // Pipeline ALL `N` re-subscribes (plus `status_follow` if active) in ONE write burst (`1 RTT`)
-    // before reading replies, buffering any interleaved frames (`EVENT state`, `REPAINT`, `OUTPUT`)
-    // in exact arrival order.
-    let _ = new_sock.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = new_sock.set_write_timeout(Some(Duration::from_secs(10)));
-
-    let (subs_snapshot, status_follow, terminals_follow, conn_suspended) = {
-        let table = shared.subs.lock().expect("subs mutex poisoned");
-        (
-            table.by_handle.values().cloned().collect::<Vec<_>>(),
-            table.status_follow,
-            table.terminals_follow,
-            table.conn_suspended,
-        )
-    };
-
-    let supports_viewport = welcome.has_feature("viewport");
-    let supports_state_table = welcome.has_feature("state_table");
-    let supports_suspend = welcome.has_feature("suspend");
-    let supports_cells = welcome.has_feature("cells");
-    let supports_terminals_follow = welcome.has_feature("terminals_follow");
-
-    let mut burst = Vec::with_capacity(subs_snapshot.len() * 192 + 128);
-    let mut suspend_req: Option<u64> = None;
-    if conn_suspended && supports_suspend {
-        // Restore the orthogonal connection-wide suspend flag BEFORE the N pipelined `Subscribe`
-        // frames so `g3d-termd` inherits `conn_suspended = true` onto every re-subscribed handle
-        // without polluting per-handle `handle_suspended` (which `all: false` cannot clear).
-        let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
-        burst.extend_from_slice(&frame::encode_json(
-            ty::REQUEST,
-            0,
-            &Request {
-                req,
-                op: Op::Suspend(Suspend {
-                    handle: None,
-                    all: Some(true),
-                    suspended: true,
-                }),
-            },
-        ));
-        suspend_req = Some(req);
     }
-    let mut pending_subs: HashMap<u64, TrackedSub> = HashMap::with_capacity(subs_snapshot.len());
-    for mut tracked in subs_snapshot {
-        if tracked.mode == Mode::Cells && !supports_cells {
+}
+
+fn is_hangup(err: &Error) -> bool {
+    matches!(err, Error::Io(io_err) if matches!(
+        io_err.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    ))
+}
+
+fn is_timeout(err: &Error) -> bool {
+    matches!(err, Error::Io(io_err) if matches!(
+        io_err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ))
+}
+
+/// What a failed reconnect dial tells the user.
+fn redial_fatal(err: &Error, is_bus: bool) -> DisconnectFatal {
+    match err {
+        // `stream.sock` answered with a structured bus error (`host_offline`, `not_ready`,
+        // `bus_down`, `timeout`, `refused`, ...): `BusLinkWatcher` (or manual Retry on `timeout`)
+        // drives recovery.
+        Error::BusDial(dial_err) => DisconnectFatal::new(Some(&dial_err.code), &dial_err.message),
+        Error::Wire(wire) => DisconnectFatal::new(Some(&wire.code), &wire.message),
+        _ if err.is_not_running() && is_bus => {
+            DisconnectFatal::new(Some(code::BUS_DOWN), "bus stream socket is unavailable")
+        }
+        _ if err.is_not_running() => DisconnectFatal::new(
+            Some(code::HOLDER_LOST),
+            "nothing listens any more: the namespace and its terminals are gone",
+        ),
+        // On `Target::BusStream` too: `stream.sock` already answered `{"ok":true}`, so the bus is
+        // up and no `Bus(up)` edge will arrive. Never call this `BUS_DOWN`.
+        _ if is_hangup(err) => DisconnectFatal::new(
+            Some(code::HOLDER_LOST),
+            format!("daemon closed during reconnect handshake: {err}"),
+        ),
+        _ if is_timeout(err) => DisconnectFatal::new(
+            Some(code::TIMEOUT),
+            format!("reconnect handshake timed out: {err}"),
+        ),
+        Error::Io(io_err) if io_err.kind() == io::ErrorKind::PermissionDenied => {
+            DisconnectFatal::new(None, format!("unsafe socket on reconnect: {io_err}"))
+        }
+        _ => DisconnectFatal::new(err.code(), err.to_string()),
+    }
+}
+
+/// A fresh connection taking over from a dropped one: what it was asked, what came back, and the
+/// frames that arrived in between.
+struct Restore<'a> {
+    shared: &'a Shared,
+    sock: UnixStream,
+    decoder: FrameDecoder,
+    welcome: Welcome,
+    suspend_req: Option<u64>,
+    status_req: Option<u64>,
+    terminals_req: Option<u64>,
+    /// Re-subscribes still waiting for their reply, by request id.
+    unanswered: HashMap<u64, TrackedSub>,
+    /// The old connection had a terminals follower.
+    terminals_follow: bool,
+    subs: BTreeMap<u32, TrackedSub>,
+    closed_handles: Vec<ClosedHandleNotice>,
+    terminals_snapshot: Option<Vec<TermInfo>>,
+    early_frames: VecDeque<Frame>,
+}
+
+impl<'a> Restore<'a> {
+    fn new(shared: &'a Shared, (sock, decoder, welcome): Dialed) -> Self {
+        Self {
+            shared,
+            sock,
+            decoder,
+            welcome,
+            suspend_req: None,
+            status_req: None,
+            terminals_req: None,
+            unanswered: HashMap::new(),
+            terminals_follow: false,
+            subs: BTreeMap::new(),
+            closed_handles: Vec::new(),
+            terminals_snapshot: None,
+            early_frames: VecDeque::new(),
+        }
+    }
+
+    /// Asks for everything the old connection had in one write (1 RTT) before reading any reply.
+    fn send_requests(&mut self) -> Result<(), DisconnectFatal> {
+        let _ = self.sock.set_read_timeout(Some(RESTORE_IO_TIMEOUT));
+        let _ = self.sock.set_write_timeout(Some(RESTORE_IO_TIMEOUT));
+        let (subs, status_follow, conn_suspended) = {
+            let table = self.shared.subs.lock().expect("subs mutex poisoned");
+            self.terminals_follow = table.terminals_follow;
+            (
+                table.by_handle.values().cloned().collect::<Vec<_>>(),
+                table.status_follow,
+                table.conn_suspended,
+            )
+        };
+
+        let mut burst = Vec::with_capacity(subs.len() * 192 + 128);
+        if conn_suspended && self.welcome.has_feature("suspend") {
+            // Before the subscribes, so every re-subscribed handle inherits it without polluting
+            // per-handle `handle_suspended` (which `all: false` cannot clear).
+            let suspend_all = Op::Suspend(Suspend {
+                handle: None,
+                all: Some(true),
+                suspended: true,
+            });
+            self.suspend_req = Some(self.push_request(&mut burst, suspend_all));
+        }
+        for mut tracked in subs {
+            let resubscribe = Op::Subscribe(self.resubscribe(&mut tracked));
+            let req = self.push_request(&mut burst, resubscribe);
+            self.unanswered.insert(req, tracked);
+        }
+        if let Some(interval_ms) = status_follow {
+            let follow = Op::StatusFollow(StatusFollow { interval_ms });
+            self.status_req = Some(self.push_request(&mut burst, follow));
+        }
+        if self.terminals_follow && self.welcome.has_feature("terminals_follow") {
+            self.terminals_req = Some(self.push_request(&mut burst, Op::TerminalsFollow));
+        }
+        self.sock.write_all(&burst).map_err(|err| {
+            DisconnectFatal::new(None, format!("pipelined re-subscribe write failed: {err}"))
+        })
+    }
+
+    fn push_request(&self, burst: &mut Vec<u8>, op: Op) -> u64 {
+        let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
+        burst.extend_from_slice(&encode_request(req, op));
+        req
+    }
+
+    /// The request that puts `tracked` back, in terms this daemon understands.
+    fn resubscribe(&self, tracked: &mut TrackedSub) -> Subscribe {
+        if tracked.mode == Mode::Cells && !self.welcome.has_feature("cells") {
             // Reconnected to a pre-1.11 daemon (downgrade): `mode: "cells"` would be refused,
             // so resubscribe raw. The session sees `REPAINT`/`OUTPUT` again and falls back to
             // its own VT; the tracked mode stays raw for every later reconnect.
             eprintln!(
                 "termd-client: daemon {:?} lacks feature \"cells\"; resubscribing `{}` in raw mode",
-                welcome.proto, tracked.id
+                self.welcome.proto, tracked.id
             );
             tracked.mode = Mode::Raw;
         }
-        let want_role = if tracked.role == Role::Watch {
-            Role::Watch
-        } else if tracked.state_events {
+        let role = if tracked.state_events && tracked.role != Role::Watch {
             // 1.10 handles always re-subscribe `Attach` so they repaint cleanly without stealing
             // ownership; `term-session`'s single ownership-recovery controller decides recall or
             // vacant durable reclaim from the authoritative `EVENT state`.
@@ -2635,10 +2679,10 @@ fn reconnect_and_restore(
         } else {
             tracked.role
         };
-        let sub_req = Subscribe {
+        Subscribe {
             id: tracked.id.clone(),
             mode: tracked.mode,
-            role: want_role,
+            role,
             history_rows: (tracked.mode != Mode::Cells && tracked.history_rows > 0)
                 .then_some(tracked.history_rows),
             flow: tracked.flow,
@@ -2647,223 +2691,158 @@ fn reconnect_and_restore(
             if_vacant: None,
             transient: None,
             lease: None,
-            viewport: supports_viewport.then_some(tracked.viewport).flatten(),
-            state_events: (tracked.state_events && supports_state_table).then_some(true),
-            suspended: (tracked.handle_suspended && supports_suspend).then_some(true),
+            viewport: tracked
+                .viewport
+                .filter(|_| self.welcome.has_feature("viewport")),
+            state_events: (tracked.state_events && self.welcome.has_feature("state_table"))
+                .then_some(true),
+            suspended: (tracked.handle_suspended && self.welcome.has_feature("suspend"))
+                .then_some(true),
             last_created_at: tracked.last_created_at,
-        };
-        let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
-        burst.extend_from_slice(&frame::encode_json(
-            ty::REQUEST,
-            0,
-            &Request {
-                req,
-                op: Op::Subscribe(sub_req),
-            },
-        ));
-        pending_subs.insert(req, tracked);
-    }
-
-    let mut status_req: Option<u64> = None;
-    if let Some(interval_ms) = status_follow {
-        let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
-        burst.extend_from_slice(&frame::encode_json(
-            ty::REQUEST,
-            0,
-            &Request {
-                req,
-                op: Op::StatusFollow(StatusFollow { interval_ms }),
-            },
-        ));
-        status_req = Some(req);
-    }
-
-    let mut terminals_follow_req: Option<u64> = None;
-    if terminals_follow && supports_terminals_follow {
-        let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
-        burst.extend_from_slice(&frame::encode_json(
-            ty::REQUEST,
-            0,
-            &Request {
-                req,
-                op: Op::TerminalsFollow,
-            },
-        ));
-        terminals_follow_req = Some(req);
-    }
-
-    if !burst.is_empty() {
-        if let Err(io_err) = new_sock.write_all(&burst) {
-            let _ = new_sock.shutdown(Shutdown::Both);
-            return Err(DisconnectFatal {
-                restart: false,
-                code: None,
-                message: format!("pipelined re-subscribe write failed: {io_err}"),
-            });
         }
     }
 
-    let mut early_frames = VecDeque::new();
-    let mut closed_handles = Vec::new();
-    let mut updated_subs = BTreeMap::new();
-    let mut terminals_snapshot: Option<Vec<TermInfo>> = None;
-
-    while !pending_subs.is_empty()
-        || status_req.is_some()
-        || terminals_follow_req.is_some()
-        || suspend_req.is_some()
-    {
-        let frame = match read_next_frame(&mut new_sock, &mut new_decoder) {
-            Ok(f) => f,
-            Err(err) => {
-                let _ = new_sock.shutdown(Shutdown::Both);
-                let code = match &err {
-                    Error::Io(io_err)
-                        if matches!(
-                            io_err.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        Some(code::TIMEOUT.to_owned())
-                    }
-                    _ => err.code().map(str::to_owned),
-                };
-                return Err(DisconnectFatal {
-                    restart: false,
-                    code,
-                    message: format!("pipelined re-subscribe read failed: {err}"),
-                });
-            }
-        };
-        if frame.ty == ty::REPLY {
-            let head: ReplyHead = match serde_json::from_slice(&frame.payload) {
-                Ok(h) => h,
-                Err(err) => {
-                    let _ = new_sock.shutdown(Shutdown::Both);
-                    return Err(DisconnectFatal {
-                        restart: false,
-                        code: None,
-                        message: format!("REPLY JSON during reconnect: {err}"),
-                    });
-                }
-            };
-            if suspend_req == Some(head.req) {
-                suspend_req = None;
-                continue;
-            }
-            if status_req == Some(head.req) {
-                status_req = None;
-                continue;
-            }
-            if terminals_follow_req == Some(head.req) {
-                terminals_follow_req = None;
-                if head.ok {
-                    if let Ok(reply) =
-                        serde_json::from_slice::<TerminalsFollowReply>(&frame.payload)
-                    {
-                        terminals_snapshot = Some(reply.terminals);
-                    }
-                }
-                continue;
-            }
-            if let Some(mut tracked) = pending_subs.remove(&head.req) {
-                if head.ok {
-                    let reply: SubscribeReply = match serde_json::from_slice(&frame.payload) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            let _ = new_sock.shutdown(Shutdown::Both);
-                            return Err(DisconnectFatal {
-                                restart: false,
-                                code: None,
-                                message: format!("subscribe reply JSON during reconnect: {err}"),
-                            });
-                        }
-                    };
-                    tracked.handle = reply.handle;
-                    if let Some(created_at) = reply.created_at {
-                        tracked.last_created_at = Some(created_at);
-                    }
-                    updated_subs.insert(reply.handle, tracked);
+    /// Reads until every request is answered. Anything else that arrives (`EVENT state`,
+    /// `REPAINT`, `OUTPUT`) is kept in exact arrival order for the reader.
+    fn read_replies(&mut self) -> Result<(), DisconnectFatal> {
+        while self.suspend_req.is_some()
+            || self.status_req.is_some()
+            || self.terminals_req.is_some()
+            || !self.unanswered.is_empty()
+        {
+            let frame = read_next_frame(&mut self.sock, &mut self.decoder).map_err(|err| {
+                let code = if is_timeout(&err) {
+                    Some(code::TIMEOUT)
                 } else {
-                    let wire_err = head.error.unwrap_or_else(|| {
-                        WireError::new("unknown", "reply ok=false without error object")
-                    });
-                    if wire_err.code == code::NO_TERMINAL {
-                        closed_handles.push((tracked.handle, wire_err.ended.map(|e| *e)));
-                    } else {
-                        let _ = new_sock.shutdown(Shutdown::Both);
-                        return Err(DisconnectFatal {
-                            restart: false,
-                            code: Some(wire_err.code.clone()),
-                            message: format!("re-subscribe `{}` failed: {wire_err}", tracked.id),
-                        });
-                    }
-                }
-                continue;
+                    err.code()
+                };
+                DisconnectFatal::new(code, format!("pipelined re-subscribe read failed: {err}"))
+            })?;
+            if frame.ty != ty::REPLY || !self.take_reply(&frame.payload)? {
+                self.early_frames.push_back(frame);
             }
         }
-        early_frames.push_back(frame);
+        let _ = self.sock.set_read_timeout(None);
+        let _ = self.sock.set_write_timeout(None);
+        Ok(())
     }
 
-    let _ = new_sock.set_read_timeout(None);
-    let _ = new_sock.set_write_timeout(None);
-
-    let writer_clone = new_sock.try_clone().map_err(|err| DisconnectFatal {
-        restart: false,
-        code: None,
-        message: err.to_string(),
-    })?;
-    let ctl_clone = new_sock.try_clone().map_err(|err| DisconnectFatal {
-        restart: false,
-        code: None,
-        message: err.to_string(),
-    })?;
-    let instance = welcome.instance.clone();
-    let generation = welcome.generation;
-    let max_frame = welcome.max_frame;
-
-    {
-        let mut table = shared.subs.lock().expect("subs mutex poisoned");
-        table.by_handle = updated_subs;
-        if terminals_follow && terminals_snapshot.is_none() {
-            // The new daemon lacks `terminals_follow` or refused it: end the follower's channel
-            // so it sees `Disconnected` instead of waiting on a feed that will never come.
-            table.terminals_follow = false;
+    /// Applies the reply in `payload`, or returns `false` if it answers none of our requests.
+    fn take_reply(&mut self, payload: &[u8]) -> Result<bool, DisconnectFatal> {
+        let head: ReplyHead = serde_json::from_slice(payload).map_err(|err| {
+            DisconnectFatal::new(None, format!("REPLY JSON during reconnect: {err}"))
+        })?;
+        let req = Some(head.req);
+        if self.suspend_req == req {
+            self.suspend_req = None;
+        } else if self.status_req == req {
+            self.status_req = None;
+        } else if self.terminals_req == req {
+            self.terminals_req = None;
+            if head.ok {
+                self.terminals_snapshot = serde_json::from_slice::<TerminalsFollowReply>(payload)
+                    .ok()
+                    .map(|reply| reply.terminals);
+            }
+        } else if let Some(tracked) = self.unanswered.remove(&head.req) {
+            self.take_subscribe_reply(tracked, head, payload)?;
+        } else {
+            return Ok(false);
         }
-    }
-    if terminals_follow && terminals_snapshot.is_none() {
-        if let Ok(mut slot) = shared.terminals_follow_tx.lock() {
-            *slot = None;
-        }
-    }
-    *shared.welcome.lock().expect("welcome mutex poisoned") = welcome;
-    if max_frame > 0 {
-        shared.max_frame.store(max_frame, Ordering::Relaxed);
-    }
-    {
-        let mut ctl = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
-        if shared.closed_by_client.load(Ordering::SeqCst) {
-            let _ = new_sock.shutdown(Shutdown::Both);
-            return Ok(None);
-        }
-        *ctl = Some(ctl_clone);
-    }
-    *shared.writer.lock().expect("writer mutex poisoned") = Some(writer_clone);
-    {
-        let mut state = shared.conn.lock().expect("conn mutex poisoned");
-        state.reconnecting = false;
-        shared.conn_cv.notify_all();
+        Ok(true)
     }
 
-    Ok(Some(RestoreOutcome {
-        sock: new_sock,
-        decoder: new_decoder,
-        instance,
-        generation,
-        closed_handles,
-        terminals_snapshot,
-        early_frames,
-    }))
+    /// A terminal that closed while we were away is reported; any other refusal is final.
+    fn take_subscribe_reply(
+        &mut self,
+        mut tracked: TrackedSub,
+        head: ReplyHead,
+        payload: &[u8],
+    ) -> Result<(), DisconnectFatal> {
+        if head.ok {
+            let reply: SubscribeReply = serde_json::from_slice(payload).map_err(|err| {
+                DisconnectFatal::new(
+                    None,
+                    format!("subscribe reply JSON during reconnect: {err}"),
+                )
+            })?;
+            tracked.handle = reply.handle;
+            tracked.last_created_at = reply.created_at.or(tracked.last_created_at);
+            self.subs.insert(reply.handle, tracked);
+            return Ok(());
+        }
+        let refusal = head
+            .error
+            .unwrap_or_else(|| WireError::new("unknown", "reply ok=false without error object"));
+        if refusal.code != code::NO_TERMINAL {
+            return Err(DisconnectFatal::new(
+                Some(&refusal.code),
+                format!("re-subscribe `{}` failed: {refusal}", tracked.id),
+            ));
+        }
+        self.closed_handles
+            .push((tracked.handle, refusal.ended.map(|ended| *ended)));
+        Ok(())
+    }
+
+    /// Makes this the live connection and wakes every caller waiting to write.
+    fn hand_over(self) -> Result<Option<RestoreOutcome>, DisconnectFatal> {
+        let shared = self.shared;
+        let clone_sock = || {
+            self.sock
+                .try_clone()
+                .map_err(|err| DisconnectFatal::new(None, err.to_string()))
+        };
+        let writer = clone_sock()?;
+        let ctl = clone_sock()?;
+        let instance = self.welcome.instance.clone();
+        let generation = self.welcome.generation;
+        let max_frame = self.welcome.max_frame;
+
+        // The new daemon lacks `terminals_follow` or refused it: end the follower's channel so it
+        // sees `Disconnected` instead of waiting on a feed that will never come.
+        let follower_lost = self.terminals_follow && self.terminals_snapshot.is_none();
+        {
+            let mut table = shared.subs.lock().expect("subs mutex poisoned");
+            table.by_handle = self.subs;
+            if follower_lost {
+                table.terminals_follow = false;
+            }
+        }
+        if follower_lost {
+            if let Ok(mut slot) = shared.terminals_follow_tx.lock() {
+                *slot = None;
+            }
+        }
+        *shared.welcome.lock().expect("welcome mutex poisoned") = self.welcome;
+        if max_frame > 0 {
+            shared.max_frame.store(max_frame, Ordering::Relaxed);
+        }
+        {
+            let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
+            if shared.closed_by_client.load(Ordering::SeqCst) {
+                let _ = self.sock.shutdown(Shutdown::Both);
+                return Ok(None);
+            }
+            *guard = Some(ctl);
+        }
+        *shared.writer.lock().expect("writer mutex poisoned") = Some(writer);
+        {
+            let mut state = shared.conn.lock().expect("conn mutex poisoned");
+            state.reconnecting = false;
+            shared.conn_cv.notify_all();
+        }
+
+        Ok(Some(RestoreOutcome {
+            sock: self.sock,
+            decoder: self.decoder,
+            instance,
+            generation,
+            closed_handles: self.closed_handles,
+            terminals_snapshot: self.terminals_snapshot,
+            early_frames: self.early_frames,
+        }))
+    }
 }
 
 fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result<Vec<u8>, Error>) {
