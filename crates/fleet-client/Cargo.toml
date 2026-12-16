@@ -2,16 +2,18 @@
 name = "fleet-client"
 version = "0.1.0"
 edition = "2021"
-description = "Persistent event-driven client for rmuxai's local <bus_dir>/control.sock (agent-wire NDJSON envelopes, SocketWatcher reconnect, and test-support FakeBus), used by glyph-host."
+description = "The local bus's control.sock client and the Fleet driver (one agent-manager-core Model fed from the bus), with a test-support FakeBus."
 
 [features]
 # `fake_bus`: an in-process control.sock/stream.sock stand-in for host and integration tests.
 test-support = ["dep:libc"]
 
 [dependencies]
+agent-manager-core = { workspace = true }
 agent-wire = { workspace = true }
 libc = { version = "0.2", optional = true }
 local-sock = { path = "../local-sock" }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 log = "0.4"
 serde_json = "1"
 
