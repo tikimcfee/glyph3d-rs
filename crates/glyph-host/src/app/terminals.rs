@@ -451,6 +451,15 @@ impl StageApp {
         self.terms.snapshot = Arc::clone(&snapshot);
         let mut changed = moved;
 
+        // A refused kill or stop leaves its windows and says why; an accepted one changes the
+        // list when termd reports the terminals closed.
+        for acked in self.terms.dir.take_acked() {
+            if let Err(err) = acked.result {
+                changed = true;
+                self.record_diagnostic_error("terminal", "KILL ERR", err);
+            }
+        }
+
         for done in self.terms.dir.take_done() {
             changed = true;
             let providers = &self.providers;
@@ -773,34 +782,21 @@ impl StageApp {
                 );
                 self.screens.mark_redraw_all();
             }
-            KillArmOutcome::Confirmed(_) => match self.terms.dir.kill(&target, &id) {
-                Ok(()) => {
-                    tracing::info!(
-                        target: "glyph_host::terminal",
-                        termd_id = %termd_id,
-                        "permanently killed hidden terminal in g3d-termd"
-                    );
-                    self.diagnostics.record(
-                        "info",
-                        "terminal",
-                        format!("permanently killed hidden terminal '{termd_id}'"),
-                    );
-                    self.screens.mark_redraw_all();
+            KillArmOutcome::Confirmed(_) => {
+                match self.terms.dir.kill(&target, &id) {
+                    Ok(_) => {
+                        self.diagnostics.record(
+                            "info",
+                            "terminal",
+                            format!("closing hidden terminal '{termd_id}'"),
+                        );
+                    }
+                    Err(err) => {
+                        self.record_diagnostic_error("terminal", "KILL ERR", err);
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "glyph_host::terminal",
-                        termd_id = %termd_id,
-                        error = %err,
-                        "permanent kill of hidden terminal failed"
-                    );
-                    self.record_diagnostic_error(
-                        "terminal",
-                        "KILL ERR",
-                        format!("kill hidden terminal '{termd_id}': {err}"),
-                    );
-                }
-            },
+                self.screens.mark_redraw_all();
+            }
         }
     }
 
@@ -848,38 +844,18 @@ impl StageApp {
 
         match target {
             KillTarget::Terminal(target, termd_id) => {
+                // The window closes when termd lists the terminal closed; a refusal keeps it
+                // and shows why.
                 match self.terms.dir.kill(&target, &termd_id) {
-                    Ok(()) => {
-                        tracing::info!(
-                            target: "glyph_host::terminal",
-                            window_id = win_id.0,
-                            termd_id = %termd_id,
-                            "permanently killed focused terminal in g3d-termd"
-                        );
+                    Ok(_) => {
                         self.diagnostics.record(
                             "info",
                             "terminal",
-                            format!(
-                                "permanently killed terminal '{termd_id}' (window {})",
-                                win_id.0
-                            ),
+                            format!("closing terminal '{termd_id}' (window {})", win_id.0),
                         );
-                        self.wm.dispatch(WmAction::CloseWindow(win_id));
-                        self.mark_state_dirty();
                     }
                     Err(err) => {
-                        tracing::warn!(
-                            target: "glyph_host::terminal",
-                            window_id = win_id.0,
-                            termd_id = %termd_id,
-                            error = %err,
-                            "permanent kill of focused terminal failed"
-                        );
-                        self.record_diagnostic_error(
-                            "terminal",
-                            "KILL ERR",
-                            format!("kill terminal '{termd_id}': {err}"),
-                        );
+                        self.record_diagnostic_error("terminal", "KILL ERR", err);
                     }
                 }
             }
