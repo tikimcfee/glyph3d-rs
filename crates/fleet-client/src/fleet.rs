@@ -144,6 +144,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(Arc::new(Snapshot::default())),
+            replies: Mutex::new(Vec::new()),
+            inbox: Mutex::new(Inbox::default()),
+            ready: Condvar::new(),
+        }
+    }
+
     fn push(&self, f: impl FnOnce(&mut Inbox)) {
         f(&mut lock(&self.inbox));
         self.ready.notify_one();
@@ -294,7 +303,6 @@ impl<B: BusPort> Worker<B> {
                 log::warn!("fleet-client: {msg}");
                 self.closing_reason = Some(msg);
             }
-            ControlNote::FocusAnswered => {}
         }
     }
 
@@ -549,12 +557,7 @@ impl Fleet {
         wake: Wake,
         slices: &[Slice],
     ) -> Result<Self, String> {
-        let shared = Arc::new(Shared {
-            snapshot: Mutex::new(Arc::new(Snapshot::default())),
-            replies: Mutex::new(Vec::new()),
-            inbox: Mutex::new(Inbox::default()),
-            ready: Condvar::new(),
-        });
+        let shared = Arc::new(Shared::new());
         let sink_shared = Arc::clone(&shared);
         let sink: ControlSink = Arc::new(move |note| sink_shared.push(|i| queue_note(i, note)));
         let client = Arc::new(

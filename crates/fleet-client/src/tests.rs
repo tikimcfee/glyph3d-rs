@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use agent_wire::{ControlOp, ControlRequest, KindedEvent};
 
-use crate::control::{ControlClient, ControlNote, FocusRecord};
+use crate::control::{ControlClient, ControlNote};
 
 /// Safety ceiling for a wait that should complete at once.
 const CEILING: Duration = Duration::from_secs(10);
@@ -101,7 +101,7 @@ impl Peer {
 
     fn hello_with(&mut self, inst: &str, caps: &[&str]) {
         let req = self.read_req();
-        assert!(matches!(req.op, ControlOp::Hello { ref client } if client == "wall"));
+        assert!(matches!(req.op, ControlOp::Hello { ref client } if client == "test"));
         self.send(serde_json::json!({
             "id": req.id, "ok": true, "bus_instance": inst, "host_ver": 1,
             "data": {"local_host": "h1", "bus_instance": inst, "host_ver": 1,
@@ -113,8 +113,9 @@ impl Peer {
 fn client(path: &Path) -> (ControlClient, mpsc::Receiver<ControlNote>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
-    let c = ControlClient::start(
+    let c = ControlClient::start_with_client_name(
         path.to_path_buf(),
+        "test",
         Arc::new(move |n| {
             let _ = tx.lock().unwrap().send(n);
         }),
@@ -139,12 +140,9 @@ fn expect_up(rx: &mpsc::Receiver<ControlNote>) -> agent_wire::ControlHelloData {
 }
 
 fn expect_down(rx: &mpsc::Receiver<ControlNote>) -> String {
-    loop {
-        match next(rx) {
-            ControlNote::Down(r) => return r,
-            ControlNote::FocusAnswered => {}
-            other => panic!("expected Down, got {other:?}"),
-        }
+    match next(rx) {
+        ControlNote::Down(r) => r,
+        other => panic!("expected Down, got {other:?}"),
     }
 }
 
@@ -353,7 +351,7 @@ fn control_eof_fails_pending_then_reports_down() {
 }
 
 #[test]
-fn control_reconnects_on_socket_event_and_replays_subscribe_and_focus() {
+fn control_reconnects_on_socket_event_and_replays_subscribe() {
     let dir = TmpDir::new("re");
     let path = dir.0.join("control.sock");
     // Start with no bus at all.
@@ -362,11 +360,6 @@ fn control_reconnects_on_socket_event_and_replays_subscribe_and_focus() {
     assert!(down.contains("control.sock"), "{down}");
     // Wanted state set while down is sent on connect.
     c.subscribe(Vec::new());
-    c.set_focus(Some(FocusRecord {
-        ns: "wall".into(),
-        terminal: "t1".into(),
-        ..FocusRecord::default()
-    }));
 
     for (round, inst) in ["i1", "i2"].iter().enumerate() {
         // The bus binds (create + chmod events): the client dials without any timer.
@@ -380,20 +373,8 @@ fn control_reconnects_on_socket_event_and_replays_subscribe_and_focus() {
             matches!(sub.op, ControlOp::EventsSubscribe { ref hosts } if hosts.is_empty()),
             "round {round}: {sub:?}"
         );
-        let focus = p.read_req();
-        assert!(
-            matches!(focus.op, ControlOp::FocusSet { ref client, ref terminal, .. } if client == "wall" && terminal == "t1"),
-            "round {round}: {focus:?}"
-        );
         // Replies to the client's own replays stay internal.
         p.send(serde_json::json!({"id": sub.id, "ok": true}));
-        p.send(serde_json::json!({"id": focus.id, "ok": true}));
-        // A focus change while up is sent at once.
-        if round == 1 {
-            c.set_focus(None);
-            let clear = p.read_req();
-            assert!(matches!(clear.op, ControlOp::FocusClear { ref client } if client == "wall"));
-        }
         // Bus restart: socket unlinked, connection closed.
         drop(l);
         fs::remove_file(&path).unwrap();
@@ -403,14 +384,14 @@ fn control_reconnects_on_socket_event_and_replays_subscribe_and_focus() {
         let down = expect_down(&rx);
         assert!(down.contains("control.sock"), "{down}");
     }
-    // After the clear, a new connection replays only the subscription.
+    // A new connection replays the subscription.
     let l = bind(&path);
     let mut p = Peer::accept(&l);
     p.hello("i3");
     expect_up(&rx);
     assert!(matches!(p.read_req().op, ControlOp::EventsSubscribe { .. }));
     drop(c);
-    assert!(p.read_eof(), "no focus replay after the clear; next is EOF");
+    assert!(p.read_eof(), "nothing else was sent; next is EOF");
 }
 
 /// A bus that refuses before `hello` (connection cap) must not be redialed in a loop: the client
@@ -467,7 +448,7 @@ fn control_stale_socket_parks_then_dials_on_rebind() {
 /// `agent bus run` from a copy under `/tmp` (own data dir, own termd dir and namespace), never
 /// the host's bus. Skipped (and says so) without it.
 #[test]
-fn control_scratch_bus_focus_events_and_restart() {
+fn control_scratch_bus_reads_and_restart() {
     let Some(agent) = std::env::var_os("WALL_SCRATCH_AGENT").map(PathBuf::from) else {
         eprintln!(
             "skipped: set WALL_SCRATCH_AGENT to an `agent` binary to run against a scratch bus"
@@ -507,26 +488,9 @@ fn control_scratch_bus_focus_events_and_restart() {
     let (c, rx) = client(&path);
     expect_down(&rx);
     c.subscribe(Vec::new());
-    c.set_focus(Some(FocusRecord {
-        ns: "wct".into(),
-        terminal: "t1".into(),
-        ..FocusRecord::default()
-    }));
     let bus = start();
     let h = expect_up(&rx);
     assert_eq!(h.local_host, "wct");
-    assert!(h.capabilities.iter().any(|c| c == "focus"));
-    let focus_event = |rx: &mpsc::Receiver<ControlNote>, cleared: bool| loop {
-        if let ControlNote::Event(e) = next(rx) {
-            if let KindedEvent::ClientFocus(f) = &e.event {
-                if f.client == "wall" && f.cleared == cleared {
-                    return e;
-                }
-            }
-        }
-    };
-    let ev = focus_event(&rx, false);
-    assert_eq!(ev.bus_instance, h.bus_instance);
 
     let id = c
         .request(ControlOp::Rpc {
@@ -547,7 +511,7 @@ fn control_scratch_bus_focus_events_and_restart() {
         }
     }
 
-    // Restart the bus: down, then up on a new instance with focus replayed.
+    // Restart the bus: down, then up on a new instance.
     drop(bus);
     loop {
         if let ControlNote::Down(_) = next(&rx) {
@@ -557,66 +521,6 @@ fn control_scratch_bus_focus_events_and_restart() {
     let _bus = start();
     let h2 = expect_up(&rx);
     assert_ne!(h2.bus_instance, h.bus_instance);
-    let ev = focus_event(&rx, false);
-    assert_eq!(ev.bus_instance, h2.bus_instance);
-    c.set_focus(None);
-    focus_event(&rx, true);
-}
-
-/// Focus bursts coalesce on the bus's answers, not a timer: one request in flight, then only the
-/// newest want; a failure is reported and not retried until the want changes.
-#[test]
-fn control_focus_one_in_flight_newest_wins_and_failures_are_reported() {
-    let dir = TmpDir::new("focus");
-    let path = dir.0.join("control.sock");
-    let l = bind(&path);
-    let (c, rx) = client(&path);
-    let mut p = Peer::accept(&l);
-    p.hello("i1");
-    expect_up(&rx);
-    let rec = |t: &str| FocusRecord {
-        ns: "wall".into(),
-        terminal: t.into(),
-        ..FocusRecord::default()
-    };
-    let terminal_of = |req: &ControlRequest| match &req.op {
-        ControlOp::FocusSet { terminal, .. } => terminal.clone(),
-        ControlOp::FocusClear { .. } => "<clear>".into(),
-        other => panic!("not a focus op: {other:?}"),
-    };
-    c.set_focus(Some(rec("a")));
-    let first = p.read_req();
-    assert_eq!(terminal_of(&first), "a");
-    // A sweep while `a` is in flight: nothing more is sent yet.
-    for t in ["b", "c", "d"] {
-        c.set_focus(Some(rec(t)));
-    }
-    p.send(serde_json::json!({"id": first.id, "ok": true}));
-    assert!(matches!(next(&rx), ControlNote::FocusAnswered));
-    assert_eq!(c.focus_outcome().1.unwrap().sent, Some(rec("a")));
-    // The answer releases exactly the newest want.
-    let second = p.read_req();
-    assert_eq!(terminal_of(&second), "d");
-    p.send(serde_json::json!({"id": second.id, "ok": false, "error": "bad terminal"}));
-    assert!(matches!(next(&rx), ControlNote::FocusAnswered));
-    let (answers, outcome) = c.focus_outcome();
-    assert_eq!(answers, 2);
-    assert_eq!(
-        outcome.unwrap(),
-        crate::control::FocusOutcome {
-            sent: Some(rec("d")),
-            result: Err("bad terminal".into())
-        }
-    );
-    // Same want again: not resent. A new want: sent.
-    c.set_focus(Some(rec("d")));
-    c.set_focus(None);
-    let third = p.read_req();
-    assert_eq!(terminal_of(&third), "<clear>");
-    p.send(serde_json::json!({"id": third.id, "ok": true}));
-    assert!(matches!(next(&rx), ControlNote::FocusAnswered));
-    drop(c);
-    assert!(p.read_eof(), "nothing else was sent");
 }
 
 /// A request made right after the bus drops the connection (before or after the client noticed:
@@ -664,7 +568,7 @@ fn control_requests_during_a_redial_are_held_and_sent_after_hello() {
 }
 
 /// On a bus without `events_unsubscribe`, `unsubscribe` keeps the connection (and what is in
-/// flight on it, and the focus) and sends nothing.
+/// flight on it) and sends nothing.
 #[test]
 fn control_unsubscribe_keeps_the_connection_and_requests_in_flight() {
     let dir = TmpDir::new("unsub");
@@ -747,32 +651,6 @@ fn control_unsubscribe_ends_the_subscription_on_the_same_connection() {
     drop(c);
 }
 
-/// The window thread's reads (`is_up`, `focus_outcome`) never take the connection lock, which a
-/// write blocked on a wedged bus holds for up to [`crate::control::WRITE_TIMEOUT`].
-#[test]
-fn control_window_reads_never_wait_on_the_connection_lock() {
-    let dir = TmpDir::new("nolock");
-    let path = dir.0.join("control.sock");
-    let l = bind(&path);
-    let (c, rx) = client(&path);
-    let mut p = Peer::accept(&l);
-    p.hello("i1");
-    expect_up(&rx);
-    // A detached reader, so a regression fails at the ceiling rather than deadlocking.
-    let c = std::sync::Arc::new(c);
-    let (tx, done) = mpsc::channel();
-    let got = c.with_conn_held(|| {
-        let reader = std::sync::Arc::clone(&c);
-        std::thread::spawn(move || {
-            let _ = tx.send((reader.is_up(), reader.focus_outcome().0));
-        });
-        done.recv_timeout(CEILING)
-            .expect("is_up and focus_outcome return while the connection is held")
-    });
-    assert_eq!(got, (true, 0));
-    drop(c);
-}
-
 /// A `closing` after `hello` (`slow_subscriber`) ends that connection, and the client dials
 /// again at once: the bus is there.
 #[test]
@@ -847,7 +725,7 @@ fn control_close_fails_a_blocked_write_at_once() {
 }
 
 #[test]
-fn control_start_with_client_name_sends_custom_client_in_hello_and_focus() {
+fn control_start_with_client_name_sends_custom_client_in_hello() {
     let dir = TmpDir::new("cname");
     let path = dir.0.join("control.sock");
     let l = bind(&path);
@@ -882,17 +760,5 @@ fn control_start_with_client_name_sends_custom_client_in_hello_and_focus() {
         }
     }));
     expect_up(&rx);
-
-    c.set_focus(Some(FocusRecord {
-        terminal: "t9".into(),
-        ns: "rs-stage".into(),
-        ..FocusRecord::default()
-    }));
-    let focus_req = p.read_req();
-    assert!(
-        matches!(&focus_req.op, ControlOp::FocusSet { client, terminal, .. } if client == "stage" && terminal == "t9"),
-        "expected custom client 'stage' in FocusSet, got {:?}",
-        focus_req.op
-    );
     drop(c);
 }
