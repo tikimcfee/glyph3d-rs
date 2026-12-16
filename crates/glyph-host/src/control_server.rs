@@ -1015,7 +1015,7 @@ mod tests {
         // SAFETY: plain socket calls on a descriptor this function owns and closes; the address
         // is zeroed and `bytes` (checked shorter than `sun_path`) is copied into it.
         unsafe {
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
             assert!(fd >= 0, "socket");
             let mut addr: libc::sockaddr_un = std::mem::zeroed();
             addr.sun_family = libc::AF_UNIX as libc::sa_family_t;

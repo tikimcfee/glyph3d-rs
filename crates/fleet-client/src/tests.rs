@@ -10,7 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_wire::{ControlOp, ControlRequest, KindedEvent};
 
@@ -148,7 +148,7 @@ fn expect_down(rx: &mpsc::Receiver<ControlNote>) -> String {
 /// Waits (without sleeping) until the client's reader thread is parked in the watcher's `poll`.
 #[cfg(target_os = "linux")]
 fn wait_parked_in_poll(c: &ControlClient) {
-    let deadline = Instant::now() + CEILING;
+    let deadline = std::time::Instant::now() + CEILING;
     loop {
         let tid = c.reader_tid();
         if tid != 0 {
@@ -165,7 +165,7 @@ fn wait_parked_in_poll(c: &ControlClient) {
             }
         }
         assert!(
-            Instant::now() < deadline,
+            std::time::Instant::now() < deadline,
             "reader thread never parked in poll"
         );
         std::thread::yield_now();

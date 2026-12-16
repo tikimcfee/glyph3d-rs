@@ -765,6 +765,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::sync::atomic::AtomicU64;
 
+    #[cfg(target_os = "linux")]
     impl AcceptLoopHandle {
         /// Returns `true` while the accept loop has paused listener `POLLIN` due to resource pressure.
         pub(crate) fn is_paused(&self) -> bool {

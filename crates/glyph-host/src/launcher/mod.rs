@@ -317,6 +317,14 @@ impl AppLauncher {
         )
     }
 
+    /// Starts a macOS app, which needs no nested Wayland display.
+    #[cfg(target_os = "macos")]
+    pub fn spawn_native_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
+        let working_dir = self.working_dir_for_argv(argv);
+        self.registry
+            .spawn_native_app(argv, Some(&self.app_log_dir), working_dir.as_deref())
+    }
+
     /// Non-blockingly reap exited tracked child processes and return their diagnostic summaries.
     pub fn reap(&mut self) -> Vec<ExitedApp> {
         self.registry.reap()
@@ -392,18 +400,6 @@ mod tests {
     impl TrackedProcessRegistry {
         /// Spawn a native OS application command without a nested Wayland display (macOS `.app`
         /// bundles via `open -n -a ...`). Output and cwd as for [`Self::spawn_isolated_wayland_app`].
-        pub(crate) fn spawn_native_app(
-            &mut self,
-            argv: &[String],
-            app_log_dir: Option<&Path>,
-            working_dir: Option<&Path>,
-        ) -> Result<TrackedAppInfo, String> {
-            check_argv(argv)?;
-            let mut cmd = Command::new(&argv[0]);
-            cmd.args(&argv[1..]);
-            self.spawn_tracked(cmd, argv.to_vec(), None, app_log_dir, working_dir)
-        }
-
         fn wait_terminating_for_test(&mut self) -> Vec<(u32, std::process::ExitStatus)> {
             let mut results = std::mem::take(&mut self.reaped_in_kill);
             let entries = std::mem::take(&mut self.terminating);

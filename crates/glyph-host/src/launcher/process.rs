@@ -410,6 +410,20 @@ impl TrackedProcessRegistry {
         )
     }
 
+    /// Starts a native app as it is: no nested display, no isolated profile.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) fn spawn_native_app(
+        &mut self,
+        argv: &[String],
+        app_log_dir: Option<&Path>,
+        working_dir: Option<&Path>,
+    ) -> Result<TrackedAppInfo, String> {
+        check_argv(argv)?;
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        self.spawn_tracked(cmd, argv.to_vec(), None, app_log_dir, working_dir)
+    }
+
     /// Spawn `cmd` (whose argv is `argv`, already checked) in its own process group, stdin from
     /// `/dev/null` and stdout/stderr into a fresh private log under `app_log_dir` (else
     /// `/dev/null`), in `working_dir` when that is a directory, and track the child.
