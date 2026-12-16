@@ -274,13 +274,6 @@ impl SlugBuffer {
         self.max_slot = self.max_slot.max(slot);
     }
 
-    /// Ensure the glyph-map texture has capacity for `slot` (leaving it `[0, 0, 0, 0]` if unwritten).
-    pub fn reserve_slot(&mut self, slot: u32) {
-        if slot > 0 {
-            self.grow_map(slot);
-        }
-    }
-
     /// Read back a slot's glyph-map entry `[curve_start, curve_count, mode, arg]`.
     pub fn map_entry(&self, slot: u32) -> [u32; 4] {
         let offset = (slot as usize) * (U32S_PER_TEXEL as usize);

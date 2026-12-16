@@ -216,12 +216,6 @@ impl FamilyMetrics {
     pub fn char_size(&self, font_size_px: f32) -> CharSize {
         derive_char_size(self.upem, self.advance_fu, self.extents, font_size_px)
     }
-
-    /// Snapped world-space cell metrics at `font_size_px` and `world_scale`, matching
-    /// `computeCellMetrics` in `core/cellMetrics.js`.
-    pub fn world_cell_metrics(&self, font_size_px: f32, world_scale: f32) -> WorldCellMetrics {
-        compute_cell_metrics(self.char_size(font_size_px), world_scale)
-    }
 }
 
 /// Measure a horizontal box-drawing glyph's stroke thickness (`max_y - min_y` of its control hull),
