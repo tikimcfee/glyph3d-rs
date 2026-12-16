@@ -179,6 +179,12 @@ impl ControlServer {
         })
     }
 
+    /// Bound Unix socket path of this `ControlPort` server.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        self._bound.path()
+    }
+
     /// Non-blockingly drain all pending control requests queued since the last drain.
     pub fn drain_requests(&self) -> Vec<PendingControlRequest> {
         self.accept_handle.rearm_if_paused();
@@ -766,6 +772,7 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::DumpScene { .. }
         | ControlCommand::CaptureOutput { .. }
         | ControlCommand::SetDebugOverlay { .. }
+        | ControlCommand::PatchDebugOverlay { .. }
         | ControlCommand::ReloadShader { .. }
         | ControlCommand::GetConfig
         | ControlCommand::PatchConfig { .. }
@@ -779,6 +786,11 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::RemoveProbe { .. }
         | ControlCommand::ListProbes
         | ControlCommand::SetSettingsWindow { .. }
+        | ControlCommand::AttachTerminal { .. }
+        | ControlCommand::ResetCamera
+        | ControlCommand::SaveState
+        | ControlCommand::TogglePalette { .. }
+        | ControlCommand::SetGuideWindow { .. }
         | ControlCommand::SubscribeEvents => None,
     }
 }

@@ -11,13 +11,14 @@ pub mod remote;
 pub mod surface;
 
 pub use control::{
-    decode_request, decode_response, encode_line, ControlCommand, ControlRequest, ControlResponse,
-    DebugOverlayFlags, ShaderSource, StageDiagnosticEvent, StageShaderKind, WmEvent,
-    CONTROL_VERSION,
+    decode_request, decode_response, encode_line, render_stagectl_verbs_markdown, ControlCommand,
+    ControlRequest, ControlResponse, DebugOverlayFlags, DebugOverlayPatch, ShaderSource, SplitDir,
+    StageDiagnosticEvent, StageShaderKind, StagectlVerbSpec, WmEvent, CONTROL_VERSION,
+    STAGECTL_VERBS,
 };
 pub use frame_ring::{
-    ExternalSurfaceEvent, RingSlotState, SurfacePortRequest, SurfacePortResponse,
-    SurfacePortServer, MAX_RING_DIM, RING_SLOTS,
+    default_control_socket, ExternalSurfaceEvent, RingSlotState, SurfacePortRequest,
+    SurfacePortResponse, SurfacePortServer, MAX_RING_DIM, RING_SLOTS,
 };
 pub use gpu_handle::{
     drm_format_is_opaque, GpuSurfaceHandle, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888,

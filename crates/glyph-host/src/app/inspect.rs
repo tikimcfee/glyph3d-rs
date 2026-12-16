@@ -20,7 +20,10 @@ impl StageApp {
             .map(HostProvider::dmabuf_frames_presented)
             .sum();
         serde_json::json!({
-            "control_socket": self.opts.control_socket.as_ref().map(|p| p.display().to_string()),
+            "control_socket": self
+                .control_server
+                .as_ref()
+                .map(|s| s.socket_path().display().to_string()),
             "surface_socket": self
                 .frame_ring
                 .as_ref()

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use glyph_port::{
-    ControlCommand, ControlRequest, ControlResponse, DebugOverlayFlags, ShaderSource,
-    StageShaderKind,
+    ControlCommand, ControlRequest, ControlResponse, DebugOverlayFlags, DebugOverlayPatch,
+    ShaderSource, SplitDir, StageShaderKind, WmEvent,
 };
 use glyph_wm::{CameraProjection, WmAction};
 use term_session::Target;
@@ -88,6 +88,8 @@ fn spawn_terminal_opens_a_window_that_waits_for_its_terminal() {
         ControlCommand::SpawnTerminal {
             title: Some("t".to_owned()),
             command: None,
+            split: None,
+            cwd: None,
         },
     );
     let window = ok(&resp)["window_id"].as_u64().expect("window id");
@@ -333,6 +335,8 @@ fn probes_install_evaluate_and_remove() {
         ControlCommand::SpawnTerminal {
             title: None,
             command: None,
+            split: None,
+            cwd: None,
         },
     );
     ok(&resp);
@@ -445,4 +449,432 @@ fn opening_the_palette_keeps_a_group_stop_armed() {
     let _ = app.kill_arm.trigger(window, Instant::now());
     app.open_palette_with_prefix(output, None);
     assert_eq!(app.kill_arm.armed_target(Instant::now()), None);
+}
+
+#[test]
+fn resolve_control_socket_handles_default_explicit_and_none_opt_out() {
+    use crate::app::boot::resolve_control_socket;
+
+    let def = resolve_control_socket(None, "work")
+        .expect("default resolves")
+        .expect("default is Some");
+    assert_eq!(
+        def.file_name().and_then(|s| s.to_str()),
+        Some("control-work.sock")
+    );
+
+    assert_eq!(
+        resolve_control_socket(Some(Path::new("none")), "work").unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_control_socket(Some(Path::new("NONE")), "work").unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_control_socket(Some(Path::new("/tmp/custom.sock")), "work").unwrap(),
+        Some(PathBuf::from("/tmp/custom.sock"))
+    );
+}
+
+#[test]
+fn bind_control_server_sets_ports_launcher_and_terminal_env_and_respects_none() {
+    let dir = private_dir("ctl-bind-env");
+    let sock = dir.0.join("control-stage.sock");
+    let mut app = test_app(&dir.0);
+    app.opts.control_socket = Some(sock.clone());
+    app.bind_control_server();
+
+    assert!(app.control_server.is_some());
+    assert_eq!(app.launcher.control_socket(), Some(sock.as_path()));
+    let (ports_resp, _) = send(&mut app, ControlCommand::ListPorts);
+    assert_eq!(
+        ok(&ports_resp)["control_socket"],
+        sock.display().to_string()
+    );
+    let spawn_opts = app.terms.spawner.local("t1".to_owned(), None, None);
+    assert_eq!(
+        spawn_opts
+            .env
+            .as_ref()
+            .and_then(|e| e.get("GLYPH_STAGE_SOCKET"))
+            .and_then(|v| v.as_deref()),
+        Some(sock.to_string_lossy().as_ref())
+    );
+    drop(app.control_server.take());
+    assert!(!sock.exists(), "socket unlinked on drop");
+
+    // Stale leftover socket file at the target path is cleanly taken over on bind.
+    let stale = std::os::unix::net::UnixListener::bind(&sock).expect("create stale socket");
+    drop(stale);
+    assert!(sock.exists(), "uncleaned socket file remains on disk");
+    let mut takeover = test_app(&dir.0);
+    takeover.opts.control_socket = Some(sock.clone());
+    takeover.bind_control_server();
+    assert!(
+        takeover.control_server.is_some(),
+        "ControlServer should take over a stale dead socket cleanly"
+    );
+    drop(takeover.control_server.take());
+    assert!(!sock.exists());
+
+    // Opt-out via `--stage-socket none`: no server, null ListPorts, GLYPH_STAGE_SOCKET unset.
+    let mut disabled = test_app(&dir.0);
+    disabled.opts.control_socket = Some(PathBuf::from("none"));
+    disabled.bind_control_server();
+    assert!(disabled.control_server.is_none());
+    assert_eq!(disabled.launcher.control_socket(), None);
+    let (ports_resp, _) = send(&mut disabled, ControlCommand::ListPorts);
+    assert!(ok(&ports_resp)["control_socket"].is_null());
+    let spawn_opts = disabled.terms.spawner.local("t2".to_owned(), None, None);
+    assert_eq!(
+        spawn_opts
+            .env
+            .as_ref()
+            .and_then(|e| e.get("GLYPH_STAGE_SOCKET")),
+        Some(&None)
+    );
+}
+
+#[test]
+fn spawn_terminal_supports_split_and_explicit_cwd() {
+    let dir = private_dir("ctl-split-cwd");
+    let mut app = test_app(&dir.0);
+
+    // Base terminal.
+    let (r1, _) = send(
+        &mut app,
+        ControlCommand::SpawnTerminal {
+            title: Some("base".to_owned()),
+            command: None,
+            split: None,
+            cwd: None,
+        },
+    );
+    let base_win = glyph_wm::WindowId(ok(&r1)["window_id"].as_u64().unwrap());
+
+    // Vertical split with explicit cwd -> new column right of base, cwd preserved in SpawnOptions.
+    let (r2, mutated) = send(
+        &mut app,
+        ControlCommand::SpawnTerminal {
+            title: Some("right".to_owned()),
+            command: None,
+            split: Some(SplitDir::Vertical),
+            cwd: Some(dir.0.display().to_string()),
+        },
+    );
+    assert!(mutated);
+    let sid2 = glyph_wm::SurfaceId(ok(&r2)["surface_id"].as_u64().unwrap());
+    let Some(crate::providers::HostProvider::Terminal(term2)) = app.providers.get(&sid2) else {
+        panic!("expected terminal provider");
+    };
+    assert_eq!(
+        term2.spawn_options().and_then(|o| o.cwd.as_deref()),
+        Some(dir.0.to_string_lossy().as_ref())
+    );
+    let ws_id = app.wm.active_workspace().unwrap();
+    let cols_after_v = app.wm.workspaces[&ws_id]
+        .layout
+        .save_state()
+        .expect("strip layout state");
+    assert_eq!(cols_after_v["columns"].as_array().unwrap().len(), 2);
+
+    // Horizontal split -> stacked in same column.
+    let (r3, _) = send(
+        &mut app,
+        ControlCommand::SpawnTerminal {
+            title: Some("below".to_owned()),
+            command: None,
+            split: Some(SplitDir::Horizontal),
+            cwd: None,
+        },
+    );
+    ok(&r3);
+    let cols_after_h = app.wm.workspaces[&ws_id]
+        .layout
+        .save_state()
+        .expect("strip layout state");
+    let columns = cols_after_h["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 2);
+    assert_eq!(columns[1]["panes"].as_array().unwrap().len(), 2);
+    assert_ne!(base_win.0, ok(&r2)["window_id"].as_u64().unwrap());
+}
+
+#[test]
+fn patch_debug_overlay_preserves_unspecified_flags_and_reset_clears() {
+    let dir = private_dir("ctl-debug-patch");
+    let mut app = test_app(&dir.0);
+
+    let (r1, m1) = send(
+        &mut app,
+        ControlCommand::PatchDebugOverlay {
+            patch: DebugOverlayPatch {
+                perf_hud: Some(true),
+                ..DebugOverlayPatch::default()
+            },
+        },
+    );
+    assert!(m1 && ok(&r1)["flags"]["perf_hud"] == true);
+
+    let (r2, m2) = send(
+        &mut app,
+        ControlCommand::PatchDebugOverlay {
+            patch: DebugOverlayPatch {
+                clip_boxes: Some(true),
+                ..DebugOverlayPatch::default()
+            },
+        },
+    );
+    assert!(m2);
+    assert_eq!(ok(&r2)["flags"]["perf_hud"], true);
+    assert_eq!(ok(&r2)["flags"]["clip_boxes"], true);
+
+    let (r3, _) = send(
+        &mut app,
+        ControlCommand::PatchDebugOverlay {
+            patch: DebugOverlayPatch {
+                reset: true,
+                overdraw: Some(true),
+                ..DebugOverlayPatch::default()
+            },
+        },
+    );
+    assert_eq!(ok(&r3)["flags"]["perf_hud"], false);
+    assert_eq!(ok(&r3)["flags"]["clip_boxes"], false);
+    assert_eq!(ok(&r3)["flags"]["overdraw"], true);
+}
+
+#[test]
+fn attach_terminal_opens_hidden_focuses_open_and_rejects_unknown() {
+    use term_session::{NsState, Snapshot, TermInfo};
+
+    let dir = private_dir("ctl-attach");
+    let mut app = test_app(&dir.0);
+    let local = app.terms.local.clone();
+    let mut snap = Snapshot::default();
+    let hidden_term: TermInfo = serde_json::from_value(serde_json::json!({
+        "id": "hidden-1",
+        "handle": 1,
+        "pid": 1234,
+        "argv": ["/bin/sh"],
+        "cwd": "/tmp",
+        "cols": 80,
+        "rows": 24,
+        "title": "shell",
+        "alt": false,
+        "seq": 0,
+        "created_at": 0,
+        "subscribers": { "own": 0, "attach": 0, "watch": 0 }
+    }))
+    .expect("term info");
+    snap.namespaces
+        .insert(local.clone(), NsState::Live(vec![hidden_term]));
+    app.terms.set_snapshot_for_test(snap);
+
+    // Attach hidden terminal by bare id -> opens window.
+    let (r1, m1) = send(
+        &mut app,
+        ControlCommand::AttachTerminal {
+            group: None,
+            host: None,
+            id: "hidden-1".to_owned(),
+        },
+    );
+    assert!(m1);
+    assert_eq!(ok(&r1)["already_open"], false);
+    let wid = ok(&r1)["window_id"].as_u64().unwrap();
+
+    // Attaching again focuses the already-open window without opening a duplicate.
+    let (r2, _) = send(
+        &mut app,
+        ControlCommand::AttachTerminal {
+            group: None,
+            host: None,
+            id: "hidden-1".to_owned(),
+        },
+    );
+    assert_eq!(ok(&r2)["already_open"], true);
+    assert_eq!(ok(&r2)["window_id"].as_u64().unwrap(), wid);
+    assert_eq!(app.wm.windows.len(), 1);
+
+    // Unknown id returns error.
+    let (r3, _) = send(
+        &mut app,
+        ControlCommand::AttachTerminal {
+            group: None,
+            host: None,
+            id: "nope".to_owned(),
+        },
+    );
+    assert!(!r3.ok);
+}
+
+#[test]
+fn reset_camera_save_state_palette_and_guide_window_commands_work() {
+    let dir = private_dir("ctl-host-cmds");
+    let mut app = test_app(&dir.0);
+
+    let (r_cam, m_cam) = send(&mut app, ControlCommand::ResetCamera);
+    assert!(m_cam && ok(&r_cam)["reset"] == true);
+
+    let (r_save, m_save) = send(&mut app, ControlCommand::SaveState);
+    assert!(m_save && ok(&r_save)["saved"] == true);
+    assert!(dir.0.join("state.json").exists());
+
+    // Toggle palette open with prefix, then close with None.
+    let (r_pal1, m_pal1) = send(
+        &mut app,
+        ControlCommand::TogglePalette {
+            prefix: Some("repo ".to_owned()),
+        },
+    );
+    assert!(m_pal1 && ok(&r_pal1)["open"] == true && ok(&r_pal1)["query"] == "repo ");
+    let (r_pal2, _) = send(&mut app, ControlCommand::TogglePalette { prefix: None });
+    assert_eq!(ok(&r_pal2)["open"], false);
+
+    // Guide window open closes palette and replies cleanly.
+    let _ = send(
+        &mut app,
+        ControlCommand::TogglePalette {
+            prefix: Some("x".to_owned()),
+        },
+    );
+    assert!(app.palette.is_open());
+    let (r_guide, m_guide) = send(
+        &mut app,
+        ControlCommand::SetGuideWindow {
+            open: true,
+            section: Some("CLI, Agents & Tour".to_owned()),
+        },
+    );
+    assert!(m_guide && ok(&r_guide)["open"] == true);
+    assert!(!app.palette.is_open());
+}
+
+#[cfg(unix)]
+#[test]
+fn press_template_emits_template_clicked_for_buttons_and_removes_on_close() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use glyph_port::encode_line;
+
+    let dir = private_dir("ctl-tpl-click");
+    let sock = dir.0.join("control.sock");
+    let mut app = test_app(&dir.0);
+    app.opts.control_socket = Some(sock.clone());
+    app.bind_control_server();
+
+    // Subscribe to WmEvents over the real ControlServer.
+    let mut stream = UnixStream::connect(&sock).expect("connect control socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let sub_req = ControlRequest {
+        id: 1,
+        command: ControlCommand::SubscribeEvents,
+    };
+    stream
+        .write_all(encode_line(&sub_req).unwrap().as_bytes())
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut ack = String::new();
+    reader.read_line(&mut ack).unwrap();
+    assert!(ack.contains("\"ok\":true"), "{ack}");
+
+    // Install a card matching the exact `stagectl tour` Tier-3a template schema.
+    let tour_card = serde_json::json!({
+        "id": "stage-tour",
+        "title": "Stage Interactive Tour",
+        "anchor": "top_right",
+        "offset": [16.0, 48.0],
+        "width": { "Fixed": 424.0 },
+        "root": {
+            "kind": "box",
+            "id": "tour_card",
+            "flow": "Column",
+            "width": { "Fixed": 424.0 },
+            "padding": { "top": 12.0, "right": 14.0, "bottom": 12.0, "left": 14.0 },
+            "gap": 8.0,
+            "bg": "$theme.bg_panel",
+            "border": "$theme.border_focused",
+            "border_width": 1.5,
+            "radius": 10.0,
+            "children": [
+                {
+                    "kind": "bar",
+                    "id": "tour_progress",
+                    "value": "1",
+                    "max": "6",
+                    "width": 392.0,
+                    "height": 4.0,
+                    "fill": "$theme.accent",
+                    "track": "$theme.bg_raised",
+                    "radius": 2.0
+                },
+                {
+                    "kind": "box",
+                    "id": "tour_btn_next",
+                    "hit_id": "tour:next",
+                    "children": [
+                        { "kind": "text", "text": "[Next]", "color": "$theme.text_primary", "font_px": 11.0 }
+                    ]
+                },
+                {
+                    "kind": "box",
+                    "id": "tour_btn_close",
+                    "hit_id": "close_template:stage-tour",
+                    "children": [
+                        { "kind": "text", "text": "[Close]", "color": "$theme.text_muted", "font_px": 11.0 }
+                    ]
+                }
+            ]
+        }
+    });
+    let (resp, _) = send(
+        &mut app,
+        ControlCommand::UpsertTemplate {
+            template: tour_card,
+        },
+    );
+    ok(&resp);
+    let mut ev_line = String::new();
+    reader.read_line(&mut ev_line).unwrap();
+    let ev: WmEvent = serde_json::from_str(ev_line.trim()).unwrap();
+    assert_eq!(
+        ev,
+        WmEvent::TemplateUpdated {
+            id: "stage-tour".to_owned(),
+            active: true,
+        }
+    );
+
+    // Clicking a non-close button emits WmEvent::TemplateClicked and keeps the template alive.
+    app.press_template("stage-tour", "tour:next");
+    ev_line.clear();
+    reader.read_line(&mut ev_line).unwrap();
+    let ev: WmEvent = serde_json::from_str(ev_line.trim()).unwrap();
+    assert_eq!(
+        ev,
+        WmEvent::TemplateClicked {
+            id: "stage-tour".to_owned(),
+            hit_id: "tour:next".to_owned(),
+        }
+    );
+    assert!(app.templates.contains_key("stage-tour"));
+
+    // Clicking close removes the template and emits TemplateUpdated { active: false }.
+    app.press_template("stage-tour", "close_template:stage-tour");
+    ev_line.clear();
+    reader.read_line(&mut ev_line).unwrap();
+    let ev: WmEvent = serde_json::from_str(ev_line.trim()).unwrap();
+    assert_eq!(
+        ev,
+        WmEvent::TemplateUpdated {
+            id: "stage-tour".to_owned(),
+            active: false,
+        }
+    );
+    assert!(!app.templates.contains_key("stage-tour"));
 }

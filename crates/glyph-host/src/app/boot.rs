@@ -5,6 +5,27 @@ use term_session::Target;
 
 use crate::terminal_plan::BootPending;
 
+/// Resolve Stage's `ControlPort` socket path from `--stage-socket` and the group name:
+/// - `Some("none")` (case-insensitive) disables the control socket (`Ok(None)`),
+/// - `Some(path)` binds that explicit path,
+/// - `None` binds the per-group default socket (`control-<group>.sock` in the private runtime dir).
+pub(crate) fn resolve_control_socket(
+    explicit: Option<&Path>,
+    group: &str,
+) -> Result<Option<PathBuf>, String> {
+    match explicit {
+        Some(path)
+            if path
+                .to_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none")) =>
+        {
+            Ok(None)
+        }
+        Some(path) => Ok(Some(path.to_path_buf())),
+        None => glyph_port::frame_ring::default_control_socket(group).map(Some),
+    }
+}
+
 /// Split a `--stage-app` entry into argv (supports shell-style quotes and escapes).
 /// Returns an empty `Vec` and logs a warning on syntax error (never launches mangled args).
 #[must_use]
@@ -84,26 +105,69 @@ impl StageApp {
         Ok((initial_size, primary_out))
     }
 
-    fn bind_control_server(&mut self) {
-        if let Some(sock_path) = self.opts.control_socket.clone() {
-            let wake = self.make_wake_fn();
-            match ControlServer::bind(&sock_path, wake) {
-                Ok(server) => self.control_server = Some(server),
-                Err(err) => {
-                    tracing::error!(
-                        target: "glyph_host::control",
-                        socket = %sock_path.display(),
-                        error = %err,
-                        "failed starting control server"
-                    );
-                    self.diagnostics.record(
-                        "error",
-                        "control",
-                        format!("control server bind failed: {err}"),
-                    );
+    pub(super) fn bind_control_server(&mut self) {
+        let resolved =
+            resolve_control_socket(self.opts.control_socket.as_deref(), &self.opts.termd_ns);
+        match resolved {
+            Ok(Some(sock_path)) => {
+                let wake = self.make_wake_fn();
+                match ControlServer::bind(&sock_path, wake) {
+                    Ok(server) => {
+                        let bound = server.socket_path().to_path_buf();
+                        self.launcher.set_control_socket(Some(bound));
+                        self.control_server = Some(server);
+                    }
+                    Err(err) => {
+                        self.launcher.set_control_socket(None);
+                        tracing::error!(
+                            target: "glyph_host::control",
+                            socket = %sock_path.display(),
+                            error = %err,
+                            "failed starting control server"
+                        );
+                        self.diagnostics.record(
+                            "error",
+                            "control",
+                            format!("control server bind failed: {err}"),
+                        );
+                    }
                 }
             }
+            Ok(None) => {
+                self.launcher.set_control_socket(None);
+                tracing::info!(
+                    target: "glyph_host::control",
+                    "control server disabled (--stage-socket none)"
+                );
+            }
+            Err(err) => {
+                self.launcher.set_control_socket(None);
+                tracing::error!(
+                    target: "glyph_host::control",
+                    error = %err,
+                    "failed resolving default control socket"
+                );
+                self.diagnostics.record(
+                    "error",
+                    "control",
+                    format!("default control socket unavailable: {err}"),
+                );
+            }
         }
+        self.sync_terminal_env();
+    }
+
+    /// Synchronize the environment injected into Stage-spawned local terminals (`WAYLAND_DISPLAY`
+    /// when nested Wayland is active, plus `GLYPH_STAGE_SOCKET` when `ControlPort` is bound).
+    pub(super) fn sync_terminal_env(&mut self) {
+        let display = self.wayland.display();
+        let runtime_dir = self.wayland.runtime_dir();
+        let control_sock = self.control_server.as_ref().map(ControlServer::socket_path);
+        self.terms.spawner.set_env(stage_terminal_env(
+            display,
+            runtime_dir.as_deref(),
+            control_sock,
+        ));
     }
 
     /// The out-of-process SHM `FrameRing` SurfacePort.
@@ -225,12 +289,7 @@ impl StageApp {
                 .collect()
         });
 
-        if let Some(display) = self.wayland.display() {
-            let runtime_dir = self.wayland.runtime_dir();
-            self.terms
-                .spawner
-                .set_env(nested_wayland_terminal_env(display, runtime_dir.as_deref()));
-        }
+        self.sync_terminal_env();
         let local = self.terms.local.clone();
         if let Some(saved) = preloaded_state.as_ref() {
             // The ids the file saw are its own namespace's.

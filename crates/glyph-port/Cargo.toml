@@ -2,7 +2,12 @@
 name = "glyph-port"
 version = "0.1.0"
 edition = "2021"
+autobins = false
 description = "Versioned SurfacePort and ControlPort protocol contracts decoupling surface providers from the 3D window manager and compositor."
+
+[[bin]]
+name = "stagectl"
+path = "src/bin/stagectl.rs"
 
 [dependencies]
 glyph-wm = { path = "../glyph-wm" }

@@ -243,6 +243,19 @@ impl AppLauncher {
         &self.cache_path
     }
 
+    /// Set the active Stage `ControlPort` socket path exported as `GLYPH_STAGE_SOCKET` into
+    /// launched child apps (`None` unsets any inherited `GLYPH_STAGE_SOCKET`).
+    pub fn set_control_socket(&mut self, socket: Option<PathBuf>) {
+        self.registry.set_control_socket(socket);
+    }
+
+    /// Active Stage `ControlPort` socket path exported to launched apps, if any.
+    #[cfg(test)]
+    #[must_use]
+    pub fn control_socket(&self) -> Option<&Path> {
+        self.registry.control_socket()
+    }
+
     /// Currently loaded in-memory entries (empty until [`Self::ensure_loaded`] / [`Self::entries`]).
     #[must_use]
     pub fn cached_entries(&self) -> &[AppEntry] {
@@ -1781,5 +1794,60 @@ NoDisplay=true
         reg.kill_pid(info.pid).expect("kill tracked sleep");
         let _ = reg.wait_terminating_for_test();
         assert_eq!(reg.resolve_tracked_pid(info.pid), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_exports_or_removes_glyph_stage_socket_for_children() {
+        let root = scratch_dir("stage-sock-env");
+        let log_dir = root.join("logs");
+        let sock = root.join("control-default.sock");
+        let mut reg = TrackedProcessRegistry::new();
+
+        // 1. When set, launched children inherit GLYPH_STAGE_SOCKET.
+        reg.set_control_socket(Some(sock.clone()));
+        let info = reg
+            .spawn_native_app(
+                &[
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "printf 'SOCK=%s' \"$GLYPH_STAGE_SOCKET\"".to_owned(),
+                ],
+                Some(&log_dir),
+                None,
+            )
+            .expect("spawn env probe");
+        let log_path = info.log_path.clone().expect("child log file");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while reg.active_count() > 0 && std::time::Instant::now() < deadline {
+            let _ = reg.reap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let content = fs::read_to_string(&log_path).expect("read child log");
+        assert_eq!(content, format!("SOCK={}", sock.display()));
+
+        // 2. When cleared (e.g. --stage-socket none), GLYPH_STAGE_SOCKET is absent.
+        reg.set_control_socket(None);
+        let info2 = reg
+            .spawn_native_app(
+                &[
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "printf 'SOCK=%s' \"${GLYPH_STAGE_SOCKET-UNSET}\"".to_owned(),
+                ],
+                Some(&log_dir),
+                None,
+            )
+            .expect("spawn unset probe");
+        let log_path2 = info2.log_path.clone().expect("child log file 2");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while reg.active_count() > 0 && std::time::Instant::now() < deadline {
+            let _ = reg.reap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let content2 = fs::read_to_string(&log_path2).expect("read child log 2");
+        assert_eq!(content2, "SOCK=UNSET");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

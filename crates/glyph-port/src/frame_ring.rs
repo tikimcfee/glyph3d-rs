@@ -246,6 +246,29 @@ fn unpack_latest(packed: u64) -> Option<(u64, usize)> {
     (slot < RING_SLOTS).then_some((serial, slot))
 }
 
+/// Stage's default `ControlPort` socket for group `group`: `control-<group>.sock` inside the
+/// private runtime directory (characters outside `[A-Za-z0-9._-]` become `_`, empty defaults to
+/// `"default"`).
+pub fn default_control_socket(group: &str) -> Result<PathBuf, String> {
+    let trimmed = group.trim();
+    let raw = if trimmed.is_empty() {
+        "default"
+    } else {
+        trimmed
+    };
+    let name: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    private_runtime_dir().map(|dir| dir.join(format!("control-{name}.sock")))
+}
+
 /// Private `0o700` directory owned by the current user for ring files and default sockets.
 pub fn private_runtime_dir() -> Result<PathBuf, String> {
     let uid = current_euid();
@@ -3386,5 +3409,25 @@ mod surface_port_teardown_tests {
         drop(server);
         assert_eq!(client.recv_response_timeout(HANG_BOUND), None);
         assert!(client.is_disconnected());
+    }
+
+    #[test]
+    fn default_control_socket_sanitizes_group_name_and_uses_private_runtime_dir() {
+        let def = default_control_socket("default").expect("default socket");
+        assert_eq!(
+            def.file_name().and_then(|s| s.to_str()),
+            Some("control-default.sock")
+        );
+        let empty = default_control_socket("   ").expect("empty falls back to default");
+        assert_eq!(empty, def);
+
+        let sanitized = default_control_socket("team/dev:1 work").expect("sanitized group");
+        assert_eq!(
+            sanitized.file_name().and_then(|s| s.to_str()),
+            Some("control-team_dev_1_work.sock")
+        );
+        let parent = def.parent().expect("socket has parent dir");
+        let meta = std::fs::metadata(parent).expect("private runtime dir exists");
+        assert_eq!(meta.permissions().mode() & 0o077, 0);
     }
 }
