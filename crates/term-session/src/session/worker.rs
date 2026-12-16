@@ -18,7 +18,7 @@ use crate::inbox::{SessionInbox, WorkerControl};
 use crate::screen_text;
 use glyph_vt::{Theme, Vt};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 use term_cells::{Modes, Screen};
 use termd_client::{
@@ -44,7 +44,7 @@ pub(super) struct WorkerStart {
     pub(super) cells_mode: bool,
     pub(super) theme: Theme,
     pub(super) policy: CoalescePolicy,
-    pub(super) vt_mutex: Arc<Mutex<Vt>>,
+    pub(super) vt: Vt,
     pub(super) inbox: Arc<SessionInbox>,
     pub(super) shared: Arc<SessionShared>,
     pub(super) hub_weak: Weak<HubInner>,
@@ -69,7 +69,7 @@ pub(super) struct SessionWorker {
     wake: Arc<dyn Fn() + Send + Sync>,
 
     // The screen being built.
-    vt_mutex: Arc<Mutex<Vt>>,
+    vt: Vt,
     working_screen: Screen,
     theme: Theme,
     fill_scratch: PendingFillDelta,
@@ -138,11 +138,10 @@ pub(super) struct SessionWorker {
 }
 
 impl SessionWorker {
-    pub(super) fn new(start: WorkerStart) -> Self {
+    pub(super) fn new(mut start: WorkerStart) -> Self {
         let mut working_screen = Screen::new(start.cols, start.rows);
         if start.conn_state.is_live() {
-            let mut vt = start.vt_mutex.lock().expect("vt mutex poisoned");
-            vt.fill(&mut working_screen);
+            start.vt.fill(&mut working_screen);
         } else {
             clear_screen_cells(&mut working_screen);
         }
@@ -158,7 +157,7 @@ impl SessionWorker {
             shared: start.shared,
             hub_weak: start.hub_weak,
             wake: start.wake,
-            vt_mutex: start.vt_mutex,
+            vt: start.vt,
             working_screen,
             fill_scratch: PendingFillDelta::default(),
             screen_cleared: !start.conn_state.is_live(),
@@ -280,10 +279,7 @@ impl SessionWorker {
         if self.cells_active {
             self.cells_state.sync_active
         } else {
-            self.vt_mutex
-                .lock()
-                .expect("vt mutex poisoned")
-                .synchronized_output()
+            self.vt.synchronized_output()
         }
     }
 
@@ -434,10 +430,7 @@ impl SessionWorker {
     fn adopt_theme(&mut self) {
         if let Some(next_theme) = self.inbox.take_theme() {
             self.theme = next_theme;
-            {
-                let mut vt = self.vt_mutex.lock().expect("vt mutex poisoned");
-                vt.set_theme(&self.theme);
-            }
+            self.vt.set_theme(&self.theme);
             // Cells sessions re-resolve from the semantic mirror at 0 RTT.
             if let Some(delta) = self
                 .cells_state
@@ -669,16 +662,10 @@ impl SessionWorker {
         if cols == 0 || rows == 0 {
             return;
         }
-        let resized = {
-            let mut vt = self.vt_mutex.lock().expect("vt mutex poisoned");
-            let prev = (vt.cols(), vt.rows());
-            if prev != (cols, rows) {
-                vt.resize(cols, rows);
-                true
-            } else {
-                false
-            }
-        };
+        let resized = (self.vt.cols(), self.vt.rows()) != (cols, rows);
+        if resized {
+            self.vt.resize(cols, rows);
+        }
         if resized {
             self.viewing_scrollback = false;
             self.view_offset_zeroed = true;
@@ -781,20 +768,13 @@ impl SessionWorker {
             self.leave_cells_mode();
         }
         self.parsed_in_batch += bytes.len() as u64;
-        let in_frame_before = self
-            .vt_mutex
-            .lock()
-            .expect("vt mutex poisoned")
-            .synchronized_output();
-        for slice in bytes.chunks(self.policy.feed_quantum_bytes.max(1024)) {
-            let mut vt = self.vt_mutex.lock().expect("vt mutex poisoned");
-            feed_vt_slice(
-                &mut vt,
-                slice,
-                &mut self.vt_errors_since_publish,
-                &self.shared,
-            );
-        }
+        let in_frame_before = self.vt.synchronized_output();
+        feed_vt_slice(
+            &mut self.vt,
+            bytes,
+            &mut self.vt_errors_since_publish,
+            &self.shared,
+        );
         if self.visible() {
             self.coalescer.note_output(Instant::now());
         }
@@ -826,18 +806,13 @@ impl SessionWorker {
             self.leave_cells_mode();
         }
         self.parsed_in_batch += bytes.len() as u64;
-        {
-            let mut vt = self.vt_mutex.lock().expect("vt mutex poisoned");
-            *vt = Vt::new(cols, rows, &self.theme);
-            for slice in bytes.chunks(self.policy.feed_quantum_bytes.max(1024)) {
-                feed_vt_slice(
-                    &mut vt,
-                    slice,
-                    &mut self.vt_errors_since_publish,
-                    &self.shared,
-                );
-            }
-        }
+        self.vt = Vt::new(cols, rows, &self.theme);
+        feed_vt_slice(
+            &mut self.vt,
+            bytes,
+            &mut self.vt_errors_since_publish,
+            &self.shared,
+        );
         self.prev_vt_title.clear();
         self.clear_awaits_frame = false;
         self.on_whole_screen(view);
@@ -1006,18 +981,14 @@ impl SessionWorker {
     }
 
     fn text_weight(&self) -> usize {
-        current_text_weight(self.cells_active, &self.working_screen, &self.vt_mutex)
+        current_text_weight(self.cells_active, &self.working_screen, &self.vt)
     }
 
     fn on_size(&mut self, cols: u16, rows: u16) {
-        let (grew_primary, on_alt) = {
-            let mut vt = self.vt_mutex.lock().expect("vt mutex poisoned");
-            let prev_cols = vt.cols();
-            let prev_rows = vt.rows();
-            let alt = vt.modes().alt_screen;
-            vt.resize(cols, rows);
-            (!alt && (cols > prev_cols || rows > prev_rows), alt)
-        };
+        let (prev_cols, prev_rows) = (self.vt.cols(), self.vt.rows());
+        let on_alt = self.vt.modes().alt_screen;
+        self.vt.resize(cols, rows);
+        let grew_primary = !on_alt && (cols > prev_cols || rows > prev_rows);
         self.viewing_scrollback = false;
         self.view_offset_zeroed = true;
         self.meta_dirty = true;
@@ -1184,12 +1155,9 @@ impl SessionWorker {
         self.cells_state.reset();
         self.cells_fill.take();
         self.cells_changed = false;
-        {
-            let mut vt = self.vt_mutex.lock().expect("vt mutex poisoned");
-            let cols = vt.cols().max(1);
-            let rows = vt.rows().max(1);
-            *vt = Vt::new(cols, rows, &self.theme);
-        }
+        let cols = self.vt.cols().max(1);
+        let rows = self.vt.rows().max(1);
+        self.vt = Vt::new(cols, rows, &self.theme);
         clear_screen_cells(&mut self.working_screen);
         self.clear_awaits_frame = false;
         self.grow_repaint_due = None;
@@ -1422,8 +1390,7 @@ impl SessionWorker {
                     ..ScreenFillDelta::default()
                 };
             }
-            let vt = self.vt_mutex.lock().expect("vt mutex poisoned");
-            return (cleared, vt.cursor_color());
+            return (cleared, self.vt.cursor_color());
         }
         if self.cells_active {
             return (
@@ -1431,12 +1398,11 @@ impl SessionWorker {
                 self.working_screen.cursor_color,
             );
         }
-        let mut vt = self.vt_mutex.lock().expect("vt mutex poisoned");
-        let changed = vt.fill(&mut self.working_screen);
+        let changed = self.vt.fill(&mut self.working_screen);
         let vt_errors = std::mem::take(&mut self.vt_errors_since_publish);
         if changed {
             self.fill_scratch
-                .capture_from_vt(vt.last_fill_delta(), vt_errors);
+                .capture_from_vt(self.vt.last_fill_delta(), vt_errors);
         } else if vt_errors > 0 {
             self.fill_scratch.has_fill = true;
             self.fill_scratch.delta = ScreenFillDelta {
@@ -1444,7 +1410,7 @@ impl SessionWorker {
                 ..ScreenFillDelta::default()
             };
         }
-        (changed, vt.cursor_color())
+        (changed, self.vt.cursor_color())
     }
 
     /// Cells session: every frame is already in `working_screen`, so only the modes and title
@@ -1666,7 +1632,7 @@ mod tests {
             window_suspended: false,
             state_events_active: true,
             cells_mode: false,
-            vt_mutex: Arc::new(Mutex::new(Vt::new(80, 24, &theme))),
+            vt: Vt::new(80, 24, &theme),
             theme,
             policy: CoalescePolicy::default(),
             inbox: Arc::new(SessionInbox::new(4096)),
@@ -1704,7 +1670,7 @@ mod tests {
 
         // Feeding bytes into `Vt` and advancing `bytes_parsed` must NOT advance `published_bytes`
         // while the coalescer has not published yet (or while the panel is hidden).
-        worker.vt_mutex.lock().unwrap().feed(b"hello");
+        worker.vt.feed(b"hello");
         shared.bytes_parsed.fetch_add(5, Ordering::Relaxed);
         assert_eq!(shared.published_bytes.load(Ordering::Acquire), 0);
         worker.panel_visible = false;

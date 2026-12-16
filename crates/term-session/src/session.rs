@@ -634,7 +634,6 @@ impl TerminalSession {
             caller_lease: AtomicBool::new(false),
         });
 
-        let worker_vt = Arc::new(Mutex::new(initial_vt));
         let worker_inbox = Arc::clone(&inbox);
         let worker_shared = Arc::clone(&shared);
         let worker_hub = Arc::downgrade(&hub);
@@ -661,7 +660,7 @@ impl TerminalSession {
                     cells_mode,
                     theme,
                     policy,
-                    vt_mutex: worker_vt,
+                    vt: initial_vt,
                     inbox: worker_inbox,
                     shared: worker_shared,
                     hub_weak: worker_hub,
@@ -1368,11 +1367,11 @@ fn cells_screen_modes(state_modes: Option<WireModes>, sync_active: bool) -> Mode
 
 /// Non-whitespace text on the session's current grid: the local `Vt` for `raw` sessions (it runs
 /// ahead of `working_screen` until the next publish), `working_screen` for `cells` sessions.
-fn current_text_weight(cells_active: bool, working_screen: &Screen, vt_mutex: &Mutex<Vt>) -> usize {
+fn current_text_weight(cells_active: bool, working_screen: &Screen, vt: &Vt) -> usize {
     if cells_active {
         screen_text::text_weight(working_screen)
     } else {
-        vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"))
+        vt_text_weight(vt)
     }
 }
 
