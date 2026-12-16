@@ -310,7 +310,7 @@ impl StageApp {
             .or(self.wm.seat.active_output)
             .or_else(|| self.screens.output_ids().first().copied());
         let dump = target
-            .and_then(|o| self.last_scene_dumps.get(&o).cloned())
+            .and_then(|o| self.outputs.get(&o)?.scene_dump.clone())
             .or_else(|| {
                 self.compositor
                     .as_ref()

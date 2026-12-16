@@ -44,7 +44,8 @@ impl Drop for WorkerBackend {
 
 enum Backend {
     Worker(WorkerBackend),
-    /// A plain in-memory string (headless tests).
+    /// A plain in-memory string, standing in for the OS in tests.
+    #[cfg(test)]
     Memory(Option<String>),
 }
 
@@ -184,23 +185,6 @@ impl HostClipboard {
         }
     }
 
-    /// An in-process synchronous clipboard with no OS behind it (headless tests and tools).
-    #[must_use]
-    pub fn in_memory() -> Self {
-        Self {
-            backend: Backend::Memory(None),
-            last_synced: None,
-        }
-    }
-
-    /// Read the in-memory clipboard synchronously (returns `None` for the async worker backend).
-    pub fn get_text(&mut self) -> Option<String> {
-        match &mut self.backend {
-            Backend::Memory(t) => t.clone().and_then(clamp_clipboard_text),
-            Backend::Worker(_) => None,
-        }
-    }
-
     /// Write `text` to the host clipboard (empty or oversized text is ignored).
     pub fn set_text(&mut self, text: String) {
         let Some(text) = clamp_clipboard_text(text) else {
@@ -212,16 +196,21 @@ impl HostClipboard {
                     let _ = tx.send(WorkerCmd::Write(text));
                 }
             }
+            #[cfg(test)]
             Backend::Memory(t) => *t = Some(text),
         }
     }
 
     /// Queue a non-blocking host clipboard read (called on host window focus gain).
     pub fn request_host_sync(&self) {
-        if let Backend::Worker(w) = &self.backend {
-            if let Some(tx) = &w.tx {
-                let _ = tx.send(WorkerCmd::Read);
+        match &self.backend {
+            Backend::Worker(w) => {
+                if let Some(tx) = &w.tx {
+                    let _ = tx.send(WorkerCmd::Read);
+                }
             }
+            #[cfg(test)]
+            Backend::Memory(_) => {}
         }
     }
 
@@ -237,6 +226,7 @@ impl HostClipboard {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.take()?
             }
+            #[cfg(test)]
             Backend::Memory(t) => t.clone().and_then(clamp_clipboard_text),
         };
         self.apply_host_read(read_result)
@@ -266,26 +256,39 @@ impl HostClipboard {
         self.last_synced = Some(text.clone());
         self.set_text(text);
     }
-
-    /// Synchronous poll helper for in-memory tests (delegates to [`Self::take_host_update`]).
-    pub fn poll_host_clipboard(&mut self) -> Option<String> {
-        self.take_host_update()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    impl HostClipboard {
+        /// An in-process synchronous clipboard with no OS behind it.
+        fn in_memory() -> Self {
+            Self {
+                backend: Backend::Memory(None),
+                last_synced: None,
+            }
+        }
+
+        /// Read the in-memory clipboard synchronously (returns `None` for the async worker backend).
+        fn get_text(&mut self) -> Option<String> {
+            match &mut self.backend {
+                Backend::Memory(t) => t.clone().and_then(clamp_clipboard_text),
+                Backend::Worker(_) => None,
+            }
+        }
+    }
+
     #[test]
     fn guest_selection_reaches_the_host_once_and_never_echoes_back() {
         let mut cb = HostClipboard::in_memory();
         assert_eq!(cb.get_text(), None);
-        assert_eq!(cb.poll_host_clipboard(), None);
+        assert_eq!(cb.take_host_update(), None);
 
         cb.on_guest_selection("from guest".to_owned());
         assert_eq!(cb.get_text().as_deref(), Some("from guest"));
-        assert_eq!(cb.poll_host_clipboard(), None);
+        assert_eq!(cb.take_host_update(), None);
 
         cb.on_guest_selection(String::new());
         assert_eq!(cb.get_text().as_deref(), Some("from guest"));
@@ -295,17 +298,17 @@ mod tests {
     fn host_change_goes_to_the_guest_once_and_its_echo_is_ignored() {
         let mut cb = HostClipboard::in_memory();
         cb.set_text("from host".to_owned());
-        assert_eq!(cb.poll_host_clipboard().as_deref(), Some("from host"));
+        assert_eq!(cb.take_host_update().as_deref(), Some("from host"));
         assert_eq!(
-            cb.poll_host_clipboard(),
+            cb.take_host_update(),
             None,
             "unchanged host text is sent once"
         );
 
         cb.set_text("sentinel".to_owned());
-        let _ = cb.poll_host_clipboard();
+        let _ = cb.take_host_update();
         cb.set_text("from host".to_owned());
-        assert_eq!(cb.poll_host_clipboard().as_deref(), Some("from host"));
+        assert_eq!(cb.take_host_update().as_deref(), Some("from host"));
         cb.set_text("tampered".to_owned());
         cb.on_guest_selection("from host".to_owned());
         assert_eq!(
@@ -316,7 +319,7 @@ mod tests {
 
         cb.on_guest_selection("new guest text".to_owned());
         assert_eq!(cb.get_text().as_deref(), Some("new guest text"));
-        assert_eq!(cb.poll_host_clipboard(), None);
+        assert_eq!(cb.take_host_update(), None);
     }
 
     #[test]
@@ -329,7 +332,7 @@ mod tests {
         if let Backend::Memory(slot) = &mut cb.backend {
             *slot = None;
         }
-        assert_eq!(cb.poll_host_clipboard(), None);
+        assert_eq!(cb.take_host_update(), None);
 
         // Copying the same text again in a guest must propagate now that host cleared.
         cb.on_guest_selection("hello".to_owned());

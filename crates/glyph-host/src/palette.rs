@@ -76,19 +76,6 @@ pub enum PaletteOutcome {
     Execute(HostKeyCommand),
 }
 
-/// Platform-parameterized modifier label shown in shortcut hints
-/// (`"Cmd"` on macOS, `"Super"` elsewhere, or `"Ctrl+Alt"`).
-#[must_use]
-pub const fn mod_label_for(wm_mod: StageModKey, is_macos: bool) -> &'static str {
-    wm_mod.display_label_for(is_macos)
-}
-
-/// Modifier label shown in shortcut hints for the current OS.
-#[must_use]
-pub const fn mod_label(wm_mod: StageModKey) -> &'static str {
-    wm_mod.display_label()
-}
-
 /// The host's built-in palette commands, with shortcut hints from the default keybindings for
 /// `wm_mod` (refreshed from the live ones by `refresh_shortcuts`) and DMA-BUF-aware
 /// `mpv` launch arguments (`--vo=gpu` when DMA-BUF is enabled, `--vo=wlshm` fallback).
@@ -279,38 +266,6 @@ impl CommandPalette {
         self.open
     }
 
-    #[must_use]
-    pub fn query(&self) -> &str {
-        &self.query
-    }
-
-    #[must_use]
-    pub fn selected(&self) -> usize {
-        self.selected
-    }
-
-    #[must_use]
-    pub fn commands(&self) -> &[PaletteCommand] {
-        &self.commands
-    }
-
-    #[must_use]
-    pub fn app_commands(&self) -> &[PaletteCommand] {
-        &self.app_commands
-    }
-
-    #[must_use]
-    pub fn dynamic_commands(&self) -> &[PaletteCommand] {
-        &self.dynamic_commands
-    }
-
-    /// Replace the cached launcher application entries (e.g. `"App: Firefox"`).
-    pub fn set_app_commands(&mut self, apps: Vec<PaletteCommand>) {
-        self.app_search_blobs = apps.iter().map(|c| c.label.to_lowercase()).collect();
-        self.app_commands = apps;
-        self.clamp_selected();
-    }
-
     /// Populate launcher application entries directly from [`AppEntry`] records, indexing
     /// display name, generic name, keywords, desktop id, and executable name for search.
     pub fn set_launcher_apps(&mut self, apps: &[AppEntry]) {
@@ -374,34 +329,6 @@ impl CommandPalette {
         self.open = false;
         self.query.clear();
         self.selected = 0;
-    }
-
-    pub fn toggle(&mut self) {
-        if self.open {
-            self.close();
-        } else {
-            self.open();
-        }
-    }
-
-    /// Indices into [`Self::commands`] whose label contains every whitespace-separated query
-    /// word, ignoring case, in command order.
-    #[must_use]
-    pub fn filtered(&self) -> Vec<usize> {
-        let words: Vec<String> = self
-            .query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-        self.commands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                let label = c.label.to_lowercase();
-                words.iter().all(|w| label.contains(w.as_str()))
-            })
-            .map(|(i, _)| i)
-            .collect()
     }
 
     fn clamp_selected(&mut self) {
@@ -581,11 +508,6 @@ impl CommandPalette {
         self.execute_row(row)
     }
 
-    /// Run visible row `row` directly (alias for [`Self::execute_row`]).
-    pub fn click_item(&mut self, row: usize) -> PaletteOutcome {
-        self.execute_row(row)
-    }
-
     /// Handle a click on a `build_palette` hit box.
     pub fn click_hit(&mut self, hit_id: &str) -> PaletteOutcome {
         match parse_palette_hit(hit_id) {
@@ -682,6 +604,70 @@ mod tests {
     use glyph_ui::{build_palette, ThemeTokens};
 
     use super::*;
+
+    /// Platform-parameterized modifier label shown in shortcut hints
+    /// (`"Cmd"` on macOS, `"Super"` elsewhere, or `"Ctrl+Alt"`).
+    pub(crate) const fn mod_label_for(wm_mod: StageModKey, is_macos: bool) -> &'static str {
+        wm_mod.display_label_for(is_macos)
+    }
+
+    /// Modifier label shown in shortcut hints for the current OS.
+    pub(crate) const fn mod_label(wm_mod: StageModKey) -> &'static str {
+        wm_mod.display_label()
+    }
+
+    impl CommandPalette {
+        pub(crate) fn query(&self) -> &str {
+            &self.query
+        }
+
+        pub(crate) fn selected(&self) -> usize {
+            self.selected
+        }
+
+        pub(crate) fn commands(&self) -> &[PaletteCommand] {
+            &self.commands
+        }
+
+        /// Replace the cached launcher application entries (e.g. `"App: Firefox"`).
+        pub(crate) fn set_app_commands(&mut self, apps: Vec<PaletteCommand>) {
+            self.app_search_blobs = apps.iter().map(|c| c.label.to_lowercase()).collect();
+            self.app_commands = apps;
+            self.clamp_selected();
+        }
+
+        pub(crate) fn toggle(&mut self) {
+            if self.open {
+                self.close();
+            } else {
+                self.open();
+            }
+        }
+
+        /// Indices into [`Self::commands`] whose label contains every whitespace-separated query
+        /// word, ignoring case, in command order.
+        pub(crate) fn filtered(&self) -> Vec<usize> {
+            let words: Vec<String> = self
+                .query
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .collect();
+            self.commands
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    let label = c.label.to_lowercase();
+                    words.iter().all(|w| label.contains(w.as_str()))
+                })
+                .map(|(i, _)| i)
+                .collect()
+        }
+
+        /// Run visible row `row` directly (alias for [`Self::execute_row`]).
+        pub(crate) fn click_item(&mut self, row: usize) -> PaletteOutcome {
+            self.execute_row(row)
+        }
+    }
 
     fn press(key: &str, text: Option<&str>) -> SurfaceInput {
         SurfaceInput::Key {

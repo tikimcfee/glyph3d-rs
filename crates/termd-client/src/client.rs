@@ -707,16 +707,6 @@ impl TermdHandle {
             .clone()
     }
 
-    /// Adjusts the per-request reply timeout for subsequent calls.
-    pub fn set_request_timeout(&self, timeout: Duration) {
-        let millis = u64::try_from(timeout.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        self.shared
-            .request_timeout_ms
-            .store(millis, Ordering::Relaxed);
-    }
-
     /// Lists all live terminals in the connected namespace.
     pub fn list(&self) -> Result<Vec<TermInfo>, Error> {
         let reply: ListReply = self.request(Op::List)?;
@@ -891,16 +881,8 @@ impl TermdHandle {
         self.request_with_effect(Op::Subscribe(opts.clone()), subscribe_pending_effect(opts))
     }
 
-    /// Pipelines all `N` `subscribe` requests in ONE socket write burst (`1 RTT` total), returning
-    /// each subscription's individual reply in input order.
-    pub fn subscribe_batch(
-        &self,
-        reqs: &[Subscribe],
-    ) -> Result<Vec<Result<Subscription, Error>>, Error> {
-        self.subscribe_batch_with_conn_suspend(reqs, false)
-    }
-
-    /// Same as [`Self::subscribe_batch`], optionally prepending `Op::Suspend { all: Some(true),
+    /// Subscribes to every request in `reqs` in one write burst (one result each), optionally
+    /// prepending `Op::Suspend { all: Some(true),
     /// suspended: true }` as the first request in the same 1-RTT write burst when `conn_suspended`
     /// is true and the daemon advertises `suspend`. Each `Subscribe` in `reqs` carries ONLY its
     /// orthogonal per-handle `suspended` flag.
@@ -3328,6 +3310,27 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicUsize;
+
+    impl TermdHandle {
+        /// Adjusts the per-request reply timeout for subsequent calls.
+        pub(crate) fn set_request_timeout(&self, timeout: Duration) {
+            let millis = u64::try_from(timeout.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            self.shared
+                .request_timeout_ms
+                .store(millis, Ordering::Relaxed);
+        }
+
+        /// Pipelines all `N` `subscribe` requests in ONE socket write burst (`1 RTT` total), returning
+        /// each subscription's individual reply in input order.
+        pub(crate) fn subscribe_batch(
+            &self,
+            reqs: &[Subscribe],
+        ) -> Result<Vec<Result<Subscription, Error>>, Error> {
+            self.subscribe_batch_with_conn_suspend(reqs, false)
+        }
+    }
 
     struct ScratchDir(PathBuf);
 

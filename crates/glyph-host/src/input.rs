@@ -420,38 +420,7 @@ impl PointerRouter {
         }
     }
 
-    /// Route pointer motion at logical `screen_px` on `output_id`.
-    ///
-    /// Tests screen-space HUD layers first (`UiDrawList::hit_test`), then casts
-    /// `camera.screen_ray` into `wm.hit_test_ray`, delivering `PointerLeave` to any previous
-    /// surface owner whenever hover transitions.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "pure pointer router takes immutable output/camera/wm/hud inputs for deterministic testing"
-    )]
-    pub fn route_motion(
-        &mut self,
-        output_id: OutputId,
-        screen_px: Vec2,
-        viewport: (f32, f32),
-        camera: &StageCamera,
-        wm: &WmState,
-        hud_layers: &[HudHitRegion],
-        titlebar_height: f32,
-    ) -> PointerMotionResult {
-        self.route_motion_with_popups(
-            output_id,
-            screen_px,
-            viewport,
-            camera,
-            wm,
-            hud_layers,
-            &[],
-            titlebar_height,
-        )
-    }
-
-    /// Like [`Self::route_motion`], also hit-testing unclipped `popups` ahead of window slabs so
+    /// Routes pointer motion, hit-testing unclipped `popups` ahead of window slabs so
     /// popup menus overhanging a parent window remain hoverable.
     #[expect(
         clippy::too_many_arguments,
@@ -531,40 +500,7 @@ impl PointerRouter {
         }
     }
 
-    /// Route a mouse button press/release at logical `screen_px`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "pure pointer router takes immutable output/camera/wm/hud inputs for deterministic testing"
-    )]
-    pub fn route_button(
-        &mut self,
-        output_id: OutputId,
-        screen_px: Vec2,
-        viewport: (f32, f32),
-        camera: &StageCamera,
-        wm: &WmState,
-        hud_layers: &[HudHitRegion],
-        title_bars: &HashMap<WindowId, UiDrawList>,
-        titlebar_height: f32,
-        button: MouseButton,
-        pressed: bool,
-    ) -> PointerButtonResult {
-        self.route_button_with_popups(
-            output_id,
-            screen_px,
-            viewport,
-            camera,
-            wm,
-            hud_layers,
-            &[],
-            title_bars,
-            titlebar_height,
-            button,
-            pressed,
-        )
-    }
-
-    /// Like [`Self::route_button`], also hit-testing unclipped `popups` ahead of window slabs.
+    /// Routes a button press or release, hit-testing unclipped `popups` ahead of window slabs.
     #[expect(
         clippy::too_many_arguments,
         reason = "pure pointer router takes immutable output/camera/wm/hud/popup inputs for deterministic testing"
@@ -714,38 +650,8 @@ impl PointerRouter {
         }
     }
 
-    /// Route a scroll wheel delta at logical `screen_px` to the surface under the cursor.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "pure scroll router takes immutable output/camera/wm/hud inputs for deterministic testing"
-    )]
-    pub fn route_scroll(
-        &mut self,
-        output_id: OutputId,
-        screen_px: Vec2,
-        viewport: (f32, f32),
-        camera: &StageCamera,
-        wm: &WmState,
-        hud_layers: &[HudHitRegion],
-        titlebar_height: f32,
-        dx: f32,
-        dy: f32,
-    ) -> Option<(SurfaceId, SurfaceInput)> {
-        self.route_scroll_with_popups(
-            output_id,
-            screen_px,
-            viewport,
-            camera,
-            wm,
-            hud_layers,
-            &[],
-            titlebar_height,
-            dx,
-            dy,
-        )
-    }
-
-    /// Like [`Self::route_scroll`], also hit-testing unclipped `popups` ahead of window slabs.
+    /// Route a scroll wheel delta at logical `screen_px` to the surface under the cursor,
+    /// hit-testing unclipped `popups` ahead of window slabs.
     #[expect(
         clippy::too_many_arguments,
         reason = "pure scroll router takes immutable output/camera/wm/hud/popup inputs for deterministic testing"
@@ -989,6 +895,66 @@ mod tests {
     use glyph_wm::{Direction, Side, WindowSpec};
 
     use super::*;
+
+    impl PointerRouter {
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the router's inputs, without popups"
+        )]
+        pub(crate) fn route_motion(
+            &mut self,
+            output_id: OutputId,
+            screen_px: Vec2,
+            viewport: (f32, f32),
+            camera: &StageCamera,
+            wm: &WmState,
+            hud_layers: &[HudHitRegion],
+            titlebar_height: f32,
+        ) -> PointerMotionResult {
+            self.route_motion_with_popups(
+                output_id,
+                screen_px,
+                viewport,
+                camera,
+                wm,
+                hud_layers,
+                &[],
+                titlebar_height,
+            )
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the router's inputs, without popups"
+        )]
+        pub(crate) fn route_button(
+            &mut self,
+            output_id: OutputId,
+            screen_px: Vec2,
+            viewport: (f32, f32),
+            camera: &StageCamera,
+            wm: &WmState,
+            hud_layers: &[HudHitRegion],
+            title_bars: &HashMap<WindowId, UiDrawList>,
+            titlebar_height: f32,
+            button: MouseButton,
+            pressed: bool,
+        ) -> PointerButtonResult {
+            self.route_button_with_popups(
+                output_id,
+                screen_px,
+                viewport,
+                camera,
+                wm,
+                hud_layers,
+                &[],
+                title_bars,
+                titlebar_height,
+                button,
+                pressed,
+            )
+        }
+    }
 
     fn match_wm_keybind(
         code: KeyCode,

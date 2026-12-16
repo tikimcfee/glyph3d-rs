@@ -167,7 +167,7 @@ impl StageApp {
         let drag_hint = self.drag.drag_hint_for_output(target_out, &self.wm);
         let clear_color = self.live_config.compose.clear_color;
 
-        let window_draws = Self::build_window_draws(&prepared, self.theme.bg_panel.0);
+        let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
             .iter()
             .map(|(layer_id, rect, dl)| HudLayerDraw {
@@ -256,9 +256,11 @@ impl StageApp {
                     status_badge,
                 };
                 let anim = self.animator.visual_window(win);
-                let title_bar =
-                    self.ui_plugins
-                        .build_title_bar(&title_model, anim.bounds.width, &self.theme);
+                let title_bar = self.ui_plugins.build_title_bar(
+                    &title_model,
+                    anim.bounds.width,
+                    &self.live_config.theme,
+                );
                 self.window_titlebars.insert(win.id, title_bar.clone());
                 let (screen, texture, src_rect, overlays) = match self.providers.get(&win.surface) {
                     Some(slot) => {
@@ -367,7 +369,9 @@ impl StageApp {
                 draw_list: dl.clone(),
             })
             .collect();
-        self.hud_hit_regions.insert(output_id, hit_regions);
+        if let Some(out) = self.outputs.get_mut(&output_id) {
+            out.hit_regions = hit_regions;
+        }
 
         let prepared = self.prepare_output_windows(output_id);
         let hud_build_ms = hud_t0.elapsed().as_secs_f64() * 1000.0;
@@ -376,7 +380,7 @@ impl StageApp {
             return;
         };
 
-        let window_draws = Self::build_window_draws(&prepared, self.theme.bg_panel.0);
+        let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
             .iter()
             .map(|(layer_id, rect, dl)| HudLayerDraw {
@@ -436,9 +440,7 @@ impl StageApp {
 
         compositor.render(gpu, target, &compose_frame);
         let compose_ms = compose_t0.elapsed().as_secs_f64() * 1000.0;
-        if let Some(dump) = compositor.inspect_last_plan() {
-            self.last_scene_dumps.insert(output_id, dump);
-        }
+        let dump = compositor.inspect_last_plan();
 
         let present_t0 = Instant::now();
         gpu.queue.present(frame_tex);
@@ -450,19 +452,21 @@ impl StageApp {
         let gpu_release_ms = rel_t0.elapsed().as_secs_f64() * 1000.0;
 
         let frame_now = Instant::now();
-        let dt_ms = self
-            .last_output_frame_at
-            .insert(output_id, frame_now)
-            .map_or(0.0, |prev| {
-                frame_now.saturating_duration_since(prev).as_secs_f64() * 1000.0
-            });
-        let was_continuous = self
-            .output_continuous_frame
-            .get(&output_id)
-            .copied()
-            .unwrap_or(false);
-        self.output_continuous_frame
-            .insert(output_id, self.prev_control_flow_poll);
+        let (prev_frame_at, was_continuous) = match self.outputs.get_mut(&output_id) {
+            Some(out) => {
+                if dump.is_some() {
+                    out.scene_dump = dump;
+                }
+                let was = (out.last_frame_at, out.continuous_frame);
+                out.last_frame_at = Some(frame_now);
+                out.continuous_frame = self.prev_control_flow_poll;
+                was
+            }
+            None => (None, false),
+        };
+        let dt_ms = prev_frame_at.map_or(0.0, |prev| {
+            frame_now.saturating_duration_since(prev).as_secs_f64() * 1000.0
+        });
         let phases = FramePhases {
             tick_ms: std::mem::take(&mut self.last_tick_phase_ms),
             providers_ms: std::mem::take(&mut self.last_providers_phase_ms),
@@ -477,13 +481,7 @@ impl StageApp {
         self.metrics
             .record_output_frame_phases(output_id, frame_now, phases);
         let active_transition = self.evaluate_probes();
-        let all_outputs = self.screens.output_ids();
-        if consume_probe_redraw_gate(
-            output_id,
-            active_transition,
-            all_outputs,
-            &mut self.probe_redraw_pending,
-        ) {
+        if consume_probe_redraw_gate(output_id, active_transition, &mut self.outputs) {
             self.screens.mark_redraw_all();
         }
 

@@ -6,7 +6,7 @@ use std::time::Instant;
 use glyph_compose::StageCompositor;
 
 use super::templates::RegisteredProbe;
-use super::StageApp;
+use super::{output, StageApp};
 use crate::metrics::{InspectInputs, InspectTelemetry};
 use crate::providers::{HostProvider, ProviderCounts};
 
@@ -131,12 +131,10 @@ impl StageApp {
             .values()
             .map(|out| {
                 let (working_area, _) = self.wm.layers_for_output(out.id);
-                let hud_ids = self.output_huds.get(&out.id).copied();
-                let mut hud_layers: Vec<serde_json::Value> = self
-                    .hud_hit_regions
-                    .get(&out.id)
-                    .into_iter()
-                    .flatten()
+                let state = self.outputs.get(&out.id);
+                let hud_ids = state.map(|o| o.hud);
+                let mut hud_layers: Vec<serde_json::Value> = output::hit_regions(&self.outputs, out.id)
+                    .iter()
                     .map(|hr| {
                         let kind = if hud_ids.is_some_and(|ids| ids.dock == hr.layer_id) {
                             "dock"
@@ -168,7 +166,7 @@ impl StageApp {
                         })
                     })
                     .collect();
-                if let Some(perf_dl) = self.perf_hud_draws.get(&out.id) {
+                if let Some(perf_dl) = state.and_then(|o| o.perf_hud.as_ref()) {
                     let card_rect = perf_dl
                         .rects
                         .first()
@@ -187,7 +185,7 @@ impl StageApp {
                         "hit_boxes": hit_boxes,
                     }));
                 }
-                if let Some(tpl_draws) = self.template_draws.get(&out.id) {
+                if let Some(tpl_draws) = state.map(|o| &o.template_cards) {
                     for rt in tpl_draws {
                         let hit_boxes: Vec<serde_json::Value> = rt
                             .draw_list

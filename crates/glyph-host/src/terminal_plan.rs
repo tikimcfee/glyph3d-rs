@@ -11,8 +11,9 @@
 //!   snapshot change, when its namespace is live; once attached it is like any other.
 //! - At boot, the first answer about the local namespace decides: live, it adopts what
 //!   [`select_boot_terminals`] picks; down, it spawns the initial shell, which starts termd.
-//! - A terminal that `agent stage` creates (`stage-<n>`) after boot opens a window; any other
-//!   terminal made outside Stage stays under HIDDEN.
+//! - A local terminal Stage has not seen before (not in the last live list, nor in the one the
+//!   state file kept) opens a window, whoever made it and whatever its id. One Stage has seen
+//!   and that has no window was hidden by the user, and stays under HIDDEN.
 
 use std::collections::{HashMap, HashSet};
 
@@ -63,8 +64,8 @@ pub struct BootPending {
 }
 
 /// The steps for this snapshot. `boot` is taken once the local namespace has answered.
-/// `known_local` holds the local ids seen in the last live list (`None` before the first one);
-/// terminals new since then that `agent stage` made get a window.
+/// `known_local` holds the local ids seen in the last live list, or kept by the state file
+/// (`None`: neither yet); terminals new since then get a window.
 #[must_use]
 pub fn plan(
     snapshot: &Snapshot,
@@ -80,44 +81,34 @@ pub fn plan(
         .any(|w| w.target == local && (w.live || w.in_flight));
     let has_local_window = |id: &str| windows.iter().any(|w| w.target == local && w.id == id);
 
+    let mut opens: Vec<String> = Vec::new();
+    let mut spawn_initial = false;
     match (boot.as_ref(), local_state) {
         (Some(pending), Some(NsState::Live(terms))) => {
             let ids: Vec<String> = terms.iter().map(|t| t.id.clone()).collect();
             let picked = select_boot_terminals(&ids, pending.saved.as_ref());
-            steps.extend(
-                picked
-                    .adopt_ids
-                    .into_iter()
-                    .filter(|id| !has_local_window(id))
-                    .map(|id| Step::Open { id }),
-            );
-            if picked.spawn_initial && !local_busy {
-                steps.push(Step::SpawnInitial);
-            }
+            opens.extend(picked.adopt_ids);
+            spawn_initial = picked.spawn_initial;
             *boot = None;
         }
         (Some(_), Some(NsState::Down(_))) => {
-            if !local_busy {
-                steps.push(Step::SpawnInitial);
-            }
+            spawn_initial = true;
             *boot = None;
-        }
-        (None, Some(NsState::Live(terms))) => {
-            if let Some(known) = known_local {
-                steps.extend(
-                    terms
-                        .iter()
-                        .filter(|t| {
-                            is_staged_id(&t.id)
-                                && !known.contains(&t.id)
-                                && !has_local_window(&t.id)
-                        })
-                        .map(|t| Step::Open { id: t.id.clone() }),
-                );
-            }
         }
         _ => {}
     }
+    if let (Some(known), Some(NsState::Live(terms))) = (known_local, local_state) {
+        for t in terms {
+            if !known.contains(&t.id) && !opens.contains(&t.id) {
+                opens.push(t.id.clone());
+            }
+        }
+    }
+    opens.retain(|id| !has_local_window(id));
+    if spawn_initial && !local_busy && opens.is_empty() {
+        steps.push(Step::SpawnInitial);
+    }
+    steps.extend(opens.into_iter().map(|id| Step::Open { id }));
 
     for w in windows.iter().filter(|w| !w.live && !w.in_flight) {
         match snapshot.namespaces.get(w.target) {
@@ -145,13 +136,6 @@ pub fn plan(
         }
     }
     steps
-}
-
-/// Whether `id` is one `agent stage` makes (`stage-<n>`); Stage's own are `stage-<pid>-<n>`.
-#[must_use]
-pub fn is_staged_id(id: &str) -> bool {
-    id.strip_prefix("stage-")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Where a finished request goes: the window that asked, if it is still open. A request whose
@@ -361,30 +345,94 @@ mod tests {
             "taken once"
         );
         assert!(pending.is_empty());
-        // A window the user closed is simply not in the plan's input: nothing is asked for it.
+        // A window the user closed is simply not in the plan's input, and its terminal was
+        // listed before: nothing is asked for it.
         let local = Target::namespace("ns");
         let s = snap(10, vec![(&local, live(&["t1"]))]);
-        assert!(plan(&s, &local, &[], &mut None, Some(&HashSet::new())).is_empty());
+        let known: HashSet<String> = ["t1".to_owned()].into();
+        assert!(plan(&s, &local, &[], &mut None, Some(&known)).is_empty());
+    }
+
+    fn opens(steps: &[Step]) -> Vec<&str> {
+        steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Open { id } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
-    fn terminals_from_agent_stage_open_and_others_stay_hidden() {
-        assert!(is_staged_id("stage-1") && is_staged_id("stage-42"));
-        assert!(!is_staged_id("stage-123-4") && !is_staged_id("stage-") && !is_staged_id("t1"));
+    fn a_terminal_made_outside_stage_opens_whatever_its_id_and_a_hidden_one_stays_hidden() {
         let local = Target::namespace("ns");
-        let known: HashSet<String> = ["stage-1".to_owned()].into();
+        // "hid" was listed before and has no window: the user hid it.
+        let known: HashSet<String> = ["open".to_owned(), "hid".to_owned()].into();
+        let windows = [WindowView {
+            live: true,
+            ..waiting(1, &local, "open", None)
+        }];
         let s = snap(
             11,
-            vec![(&local, live(&["stage-1", "stage-2", "other", "stage-9-1"]))],
+            vec![(&local, live(&["open", "hid", "release", "stage-2", "x"]))],
         );
         assert_eq!(
-            plan(&s, &local, &[], &mut None, Some(&known)),
-            vec![Step::Open {
-                id: "stage-2".into()
-            }]
+            opens(&plan(&s, &local, &windows, &mut None, Some(&known))),
+            vec!["release", "stage-2", "x"]
         );
         // Before the first live list nothing counts as new.
-        assert!(plan(&s, &local, &[], &mut None, None).is_empty());
+        assert!(plan(&s, &local, &windows, &mut None, None).is_empty());
+    }
+
+    #[test]
+    fn ten_made_while_away_all_open() {
+        let local = Target::namespace("ns");
+        let ids: Vec<String> = (0..10).map(|i| format!("away-{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let known = HashSet::new();
+        let s = snap(12, vec![(&local, live(&refs))]);
+        assert_eq!(opens(&plan(&s, &local, &[], &mut None, Some(&known))), refs);
+    }
+
+    #[test]
+    fn at_boot_the_state_files_known_ids_tell_new_from_hidden() {
+        let local = Target::namespace("ns");
+        let windows = [waiting(1, &local, "t1", None)];
+        let s = snap(
+            13,
+            vec![(&local, live(&["t1", "hid", "made-while-closed"]))],
+        );
+        // The state file kept what Stage had seen: t1 (a window) and hid (hidden).
+        let known: HashSet<String> = ["t1".to_owned(), "hid".to_owned()].into();
+        let steps = plan(&s, &local, &windows, &mut saved(&["t1"]), Some(&known));
+        assert_eq!(
+            steps,
+            vec![
+                Step::Open {
+                    id: "made-while-closed".into()
+                },
+                Step::Attach {
+                    surface: SurfaceId(1)
+                }
+            ]
+        );
+        // A state file from before kept nothing: unknown ids stay hidden that one time.
+        let steps = plan(&s, &local, &windows, &mut saved(&["t1"]), None);
+        assert_eq!(
+            steps,
+            vec![Step::Attach {
+                surface: SurfaceId(1)
+            }]
+        );
+        // All saved windows gone and a new terminal there: it opens instead of an initial shell.
+        let s = snap(14, vec![(&local, live(&["made-while-closed"]))]);
+        let steps = plan(&s, &local, &[], &mut saved(&["t1"]), Some(&known));
+        assert_eq!(
+            steps,
+            vec![Step::Open {
+                id: "made-while-closed".into()
+            }]
+        );
     }
 
     #[test]

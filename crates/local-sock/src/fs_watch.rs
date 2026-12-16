@@ -23,8 +23,6 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 #[cfg(unix)]
 use std::path::Path;
-#[cfg(unix)]
-use std::time::{Duration, Instant};
 
 /// Why [`SocketWatcher::wait`] returned.
 #[cfg(unix)]
@@ -566,18 +564,6 @@ impl SocketWatcher {
 
     /// Blocks until a watched path changes, a [`WatchWake`] fires, or every wake handle is gone.
     pub fn wait(&mut self) -> WatchEvent {
-        self.wait_inner(None).unwrap_or(WatchEvent::Closed)
-    }
-
-    /// Blocks up to `timeout` for a filesystem event, explicit wake, or closure, returning `None`
-    /// if `timeout` elapses with no event. Used solely to bridge the narrow `bind(2)`-to-`listen(2)`
-    /// scheduler window while staying immediately interruptible by `WatchWake` / `Drop`.
-    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<WatchEvent> {
-        self.wait_inner(Some(timeout))
-    }
-
-    fn wait_inner(&mut self, timeout: Option<Duration>) -> Option<WatchEvent> {
-        let deadline = timeout.map(|d| Instant::now() + d);
         let mut fds = [
             libc::pollfd {
                 fd: self.inotify_fd.as_raw_fd(),
@@ -591,39 +577,26 @@ impl SocketWatcher {
             },
         ];
         loop {
-            let timeout_ms: libc::c_int = match deadline {
-                None => -1,
-                Some(end) => {
-                    let rem = end.checked_duration_since(Instant::now())?;
-                    if rem.is_zero() {
-                        return None;
-                    }
-                    rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
-                }
-            };
             fds[0].revents = 0;
             fds[1].revents = 0;
             // SAFETY: `fds` points to 2 valid `pollfd` entries.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
-            if rc == 0 {
-                return None;
-            }
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
             if rc < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Some(WatchEvent::Closed);
+                return WatchEvent::Closed;
             }
             if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
             {
                 if drain_wake_pipe(self.wake_r.as_raw_fd()) {
-                    return Some(WatchEvent::Closed);
+                    return WatchEvent::Closed;
                 }
-                return Some(WatchEvent::Woken);
+                return WatchEvent::Woken;
             }
             if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
                 if self.drain_inotify() {
-                    return Some(WatchEvent::Changed);
+                    return WatchEvent::Changed;
                 }
                 // Only unrelated sibling files changed in the directory (e.g. `bus.log` or
                 // `bus.sock` beside `mux.sock`): re-arm any dropped watches and keep sleeping.
@@ -840,39 +813,11 @@ impl SocketWatcher {
 
     /// Blocks until a watched path changes, a [`WatchWake`] fires, or every wake handle is gone.
     pub fn wait(&mut self) -> WatchEvent {
-        self.wait_inner(None).unwrap_or(WatchEvent::Closed)
-    }
-
-    /// Blocks up to `timeout` for a `kevent`, explicit wake, or closure, returning `None` if
-    /// `timeout` elapses with no event. Used solely to bridge the narrow `bind(2)`-to-`listen(2)`
-    /// scheduler window while staying immediately interruptible by `WatchWake` / `Drop`.
-    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<WatchEvent> {
-        self.wait_inner(Some(timeout))
-    }
-
-    fn wait_inner(&mut self, timeout: Option<Duration>) -> Option<WatchEvent> {
-        let deadline = timeout.map(|d| Instant::now() + d);
         // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
         let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
         loop {
-            let ts_storage = match deadline {
-                None => None,
-                Some(end) => {
-                    let rem = end.checked_duration_since(Instant::now())?;
-                    if rem.is_zero() {
-                        return None;
-                    }
-                    Some(libc::timespec {
-                        tv_sec: rem.as_secs() as libc::time_t,
-                        tv_nsec: rem.subsec_nanos() as libc::c_long,
-                    })
-                }
-            };
-            let ts_ptr = ts_storage
-                .as_ref()
-                .map_or(std::ptr::null(), std::ptr::from_ref);
-            // SAFETY: `kq_fd` is valid, `events` has room for 8 entries, and `ts_ptr` is null or
-            // points to the initialized `ts_storage` on this stack frame.
+            // SAFETY: `kq_fd` is valid, `events` has room for 8 entries, and a null timeout
+            // blocks until an event arrives.
             let n = unsafe {
                 libc::kevent(
                     self.kq_fd.as_raw_fd(),
@@ -880,17 +825,14 @@ impl SocketWatcher {
                     0,
                     events.as_mut_ptr(),
                     events.len() as libc::c_int,
-                    ts_ptr,
+                    std::ptr::null(),
                 )
             };
-            if n == 0 {
-                return None;
-            }
             if n < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Some(WatchEvent::Closed);
+                return WatchEvent::Closed;
             }
             let count = n as usize;
             let mut woke = false;
@@ -913,13 +855,13 @@ impl SocketWatcher {
                 }
             }
             if closed {
-                return Some(WatchEvent::Closed);
+                return WatchEvent::Closed;
             }
             if woke {
-                return Some(WatchEvent::Woken);
+                return WatchEvent::Woken;
             }
             if changed {
-                return Some(WatchEvent::Changed);
+                return WatchEvent::Changed;
             }
         }
     }
@@ -1893,13 +1835,12 @@ mod tests {
         ))]
         assert!(watcher.watches.iter().any(|(id, _)| *id == new_log_id));
 
-        // Creating the socket file now wakes `wait_timeout` cleanly as `Some(WatchEvent::Changed)`.
-        let _ = watcher.wait_timeout(Duration::from_millis(1));
+        // Creating the socket file now wakes `wait` as `WatchEvent::Changed`. On Linux the
+        // events queued by the setup above are drained first, so only the socket can wake it.
+        #[cfg(target_os = "linux")]
+        watcher.drain_inotify();
         fs::write(&sock, b"").unwrap();
-        assert_eq!(
-            watcher.wait_timeout(Duration::from_secs(5)),
-            Some(WatchEvent::Changed)
-        );
+        assert_eq!(watcher.wait(), WatchEvent::Changed);
     }
 
     #[cfg(target_os = "linux")]

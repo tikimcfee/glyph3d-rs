@@ -39,8 +39,8 @@ pub(super) struct StageTerminals {
     tried: HashMap<SurfaceId, u64>,
     /// The boot decision, until the local namespace first answers.
     pub(super) boot: Option<BootPending>,
-    /// Local ids in the last live list (`None` before the first).
-    known_local: Option<HashSet<String>>,
+    /// Local ids in the last live list, or kept by the state file (`None`: neither yet).
+    pub(super) known_local: Option<HashSet<String>>,
     snapshot: Arc<Snapshot>,
     /// One Stage per namespace: held for the process's life, released by the kernel on exit.
     pub(super) instance_lock: Option<local_sock::SocketLock>,
@@ -49,7 +49,7 @@ pub(super) struct StageTerminals {
 impl StageTerminals {
     pub(super) fn new(namespace: &str, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let options = HubOptions {
-            client_name: "glyph-host-stage".to_owned(),
+            client_name: crate::TERMD_CLIENT_NAME.to_owned(),
             ..HubOptions::default()
         };
         Self {
@@ -115,6 +115,7 @@ impl StageApp {
                 Some(title),
                 &why,
                 SplitPlacement::Default,
+                true,
             )
             .ok_or_else(|| "no active workspace available to host remote tty".to_owned())?;
         let ticket = match spawn {
@@ -126,7 +127,7 @@ impl StageApp {
     }
 
     /// Opens a window for terminal `id` in `target` that waits, saying `why`, until a request
-    /// attaches it.
+    /// attaches it. It takes keyboard focus only when `focus`.
     pub(super) fn open_terminal_window(
         &mut self,
         target: term_session::Target,
@@ -134,24 +135,33 @@ impl StageApp {
         title: Option<String>,
         why: &str,
         split: SplitPlacement,
+        focus: bool,
     ) -> Option<(WindowId, SurfaceId)> {
         let sid = self.alloc_surface_id();
         let provider = TerminalProvider::waiting(sid, target, id, title, why, DEFAULT_CELL_SIZE);
-        self.register_provider_window_split(HostProvider::Terminal(Box::new(provider)), None, split)
+        self.register_provider_window_split(
+            HostProvider::Terminal(Box::new(provider)),
+            None,
+            split,
+            focus,
+        )
     }
     pub(super) fn register_provider_window(
         &mut self,
         provider: HostProvider,
         workspace: Option<WorkspaceId>,
     ) -> Option<(WindowId, SurfaceId)> {
-        self.register_provider_window_split(provider, workspace, SplitPlacement::Default)
+        self.register_provider_window_split(provider, workspace, SplitPlacement::Default, true)
     }
 
+    /// Opens a window for `provider`; it takes keyboard focus when its provider takes focus and
+    /// `focus` says so.
     pub(super) fn register_provider_window_split(
         &mut self,
         provider: HostProvider,
         workspace: Option<WorkspaceId>,
         split: SplitPlacement,
+        focus: bool,
     ) -> Option<(WindowId, SurfaceId)> {
         let meta = provider.as_provider().meta().clone();
         let sid = provider.as_provider().surface_id();
@@ -161,7 +171,7 @@ impl StageApp {
             app_id: meta.app_id,
             constraints: meta.constraints,
             initial_depth: meta.initial_depth,
-            takes_key_focus: meta.takes_key_focus,
+            takes_key_focus: meta.takes_key_focus && focus,
             workspace,
         };
         let win_id = self.wm.open_window_split(spec, split)?;
@@ -233,6 +243,7 @@ impl StageApp {
             HostProvider::Terminal(Box::new(provider)),
             None,
             split,
+            true,
         ) else {
             let err = "no active workspace available to host terminal window".to_owned();
             tracing::error!(target: "glyph_host::terminal", error = %err, "spawn terminal failed");
@@ -347,7 +358,7 @@ impl StageApp {
     }
 
     /// Brings terminal windows in line with the directory: finished requests attach or say why,
-    /// then [`terminal_plan::plan`]'s steps run. Returns whether anything changed.
+    /// then [`crate::terminal_plan::plan`]'s steps run. Returns whether anything changed.
     pub(super) fn sync_terminals(&mut self) -> bool {
         let snapshot = self.terms.dir.snapshot();
         let moved = snapshot.version != self.terms.snapshot.version;
@@ -470,6 +481,9 @@ impl StageApp {
                 }
             }
             Step::Open { id } => {
+                // Someone may be typing elsewhere: the window opens beside the others, marked
+                // in the dock, and takes focus only when it is the first.
+                let focus = self.wm.windows.is_empty();
                 let local = self.terms.local.clone();
                 let title = self
                     .terms
@@ -477,13 +491,17 @@ impl StageApp {
                     .iter()
                     .find(|t| t.id == id)
                     .map(|t| t.title.clone());
-                if let Some((_, sid)) = self.open_terminal_window(
+                if let Some((win_id, sid)) = self.open_terminal_window(
                     local.clone(),
                     id.clone(),
                     title,
                     "attaching",
                     SplitPlacement::Default,
+                    focus,
                 ) {
+                    if !focus {
+                        self.wm.update_window_meta(win_id, None, None, Some(true));
+                    }
                     let ticket = self.terms.dir.attach(&local, &id);
                     self.terms.requests.insert(ticket, sid);
                     self.terms.tried.insert(sid, version);
@@ -558,6 +576,7 @@ impl StageApp {
             title,
             "attaching",
             SplitPlacement::Default,
+            true,
         ) {
             Some((win_id, sid)) => {
                 let ticket = self.terms.dir.attach(&local, termd_id);
@@ -911,7 +930,52 @@ pub(super) fn collect_hidden_terminal_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::control::tests::{private_dir, test_app};
     use crate::app::tests::ScratchDir;
+
+    #[test]
+    fn a_terminal_made_outside_stage_opens_in_the_background_unless_it_is_the_first() {
+        let dir = private_dir("outside-open");
+        let mut app = test_app(&dir.0);
+        app.apply_terminal_step(Step::Open { id: "first".into() }, 1);
+        let first = app
+            .wm
+            .seat
+            .keyboard_focus
+            .expect("the first window takes focus");
+        assert!(!app.wm.windows[&first].flags.urgent);
+        let ws = app.wm.active_workspace().expect("a workspace");
+        let view = app.wm.workspaces[&ws].target_view_offset;
+
+        for i in 0..10 {
+            app.apply_terminal_step(
+                Step::Open {
+                    id: format!("away-{i}"),
+                },
+                2,
+            );
+            app.drain_wm_effects();
+        }
+        assert_eq!(app.wm.windows.len(), 11);
+        assert_eq!(app.wm.seat.keyboard_focus, Some(first), "focus stays put");
+        assert_eq!(
+            app.wm.workspaces[&ws].target_view_offset, view,
+            "the view stays put"
+        );
+        let marked: Vec<WindowId> = app
+            .wm
+            .windows
+            .values()
+            .filter(|w| w.flags.urgent)
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(marked.len(), 10, "each new one is marked in the dock");
+
+        // Focusing one clears its mark.
+        app.dispatch_wm_action(WmAction::FocusWindow(marked[0]));
+        app.drain_wm_effects();
+        assert!(!app.wm.windows[&marked[0]].flags.urgent);
+    }
     use crate::app::wayland::format_exited_app_detail;
     use crate::keybinds::is_modifier_keycode;
 

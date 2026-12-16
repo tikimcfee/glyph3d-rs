@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use glyph_port::{CompositorMessage, SurfaceInput};
 use glyph_wm::{NavigationMode, OutputId, SplitPlacement, SurfaceId, WmAction};
+use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::PhysicalKey;
@@ -24,12 +25,15 @@ use crate::providers::HostProvider;
 
 impl StageApp {
     pub(super) fn set_output_cursor(&mut self, output_id: OutputId, icon: CursorIcon) {
-        if self.last_cursor.get(&output_id).copied() == Some(icon) {
+        let Some(out) = self.outputs.get_mut(&output_id) else {
+            return;
+        };
+        if out.cursor == Some(icon) {
             return;
         }
         if let Some(screen) = self.screens.get(output_id) {
             screen.window.set_cursor(icon);
-            self.last_cursor.insert(output_id, icon);
+            out.cursor = Some(icon);
         }
     }
 
@@ -85,7 +89,9 @@ impl StageApp {
             }
             HostKeyCommand::AddOutputWindow => self.add_output_window_command(event_loop),
             HostKeyCommand::ResetCamera => {
-                self.user_orbited_3d.remove(&output_id);
+                if let Some(out) = self.outputs.get_mut(&output_id) {
+                    out.user_orbited_3d = false;
+                }
                 if let Some(screen) = self.screens.get_mut(output_id) {
                     screen.reset_camera();
                 }
@@ -291,38 +297,16 @@ impl StageApp {
             WindowEvent::Focused(true) => self.on_focus_gained(output_id),
             WindowEvent::Focused(false) => self.on_focus_lost(output_id),
             WindowEvent::Ime(Ime::Commit(text)) => self.on_ime_commit(event_loop, output_id, text),
-            WindowEvent::Resized(new_size) => {
-                if let Some(gpu) = self.gpu.as_ref() {
-                    if let Some((out_id, logical_size, scale)) =
-                        self.screens.resize(gpu, window_id, new_size)
-                    {
-                        self.wayland
-                            .send(glyph_wayland::WaylandCommand::SetOutputSize {
-                                width: logical_size.0.round().max(1.0) as u32,
-                                height: logical_size.1.round().max(1.0) as u32,
-                                // `scale: 0` leaves scale untouched here so `set_output_scale`
-                                // below does not flip scale `1 -> s` on every resize.
-                                scale: 0,
-                            });
-                        self.apply_output_resize(out_id, logical_size, scale);
-                    }
-                }
-            }
+            WindowEvent::Resized(new_size) => self.on_output_resized(window_id, new_size, None),
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 mut inner_size_writer,
             } => {
-                if let (Some(gpu), Some(screen)) =
-                    (self.gpu.as_ref(), self.screens.get_by_window(window_id))
-                {
-                    let cur = screen.window.inner_size();
-                    let _ = inner_size_writer.request_inner_size(cur);
-                    if let Some((out_id, logical_size, scale)) =
-                        self.screens
-                            .update_scale_factor(gpu, window_id, scale_factor, cur)
-                    {
-                        self.apply_output_resize(out_id, logical_size, scale);
-                    }
+                // Keep the physical size: the logical size changes with the scale.
+                if let Some(screen) = self.screens.get_by_window(window_id) {
+                    let size = screen.window.inner_size();
+                    let _ = inner_size_writer.request_inner_size(size);
+                    self.on_output_resized(window_id, size, Some(scale_factor));
                 }
             }
             WindowEvent::ModifiersChanged(new_mods) => {
@@ -366,29 +350,7 @@ impl StageApp {
             self.shutting_down = true;
         }
         if let Some(closed_out) = self.screens.close_window(window_id) {
-            self.hud_hit_regions.remove(&closed_out);
-            self.perf_hud_draws.remove(&closed_out);
-            self.template_draws.remove(&closed_out);
-            self.last_scene_dumps.remove(&closed_out);
-            self.last_output_frame_at.remove(&closed_out);
-            self.output_continuous_frame.remove(&closed_out);
-            self.probe_redraw_pending.remove(&closed_out);
-            self.output_huds.remove(&closed_out);
-            self.dock_surface_bounds.remove(&closed_out);
-            self.dock_hidden_bounds.remove(&closed_out);
-            self.last_cursor.remove(&closed_out);
-            self.metrics.remove_output(closed_out);
-            if self.pointer_output == Some(closed_out) {
-                self.pointer_output = None;
-            }
-            self.drag.cancel();
-            self.dock.clear_output(closed_out);
-            self.settings.on_blur();
-            if self.alt_orbit_drag.is_some_and(|(o, _)| o == closed_out) {
-                self.alt_orbit_drag = None;
-            }
-            self.user_orbited_3d.remove(&closed_out);
-            self.wm.dispatch(WmAction::RemoveOutput(closed_out));
+            self.forget_output(closed_out);
             if !closing_last {
                 self.mark_state_dirty();
             }
@@ -476,8 +438,30 @@ impl StageApp {
         }
     }
 
-    /// A resize or scale change: the WM, the dock layers and every provider learn the new size.
-    fn apply_output_resize(&mut self, out_id: OutputId, logical_size: (f32, f32), scale: f32) {
+    /// A resize or scale change: the swapchain, the WM, the dock layers, every provider and the
+    /// nested Wayland clients learn the output's new size and scale.
+    fn on_output_resized(
+        &mut self,
+        window_id: WinitWindowId,
+        size: PhysicalSize<u32>,
+        scale_factor: Option<f64>,
+    ) {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let Some((out_id, logical_size, scale)) =
+            self.screens.resize(gpu, window_id, size, scale_factor)
+        else {
+            return;
+        };
+        let (width, height) = wayland_output_size(logical_size);
+        // `scale: 0` leaves the scale to `set_output_scale` below.
+        self.wayland
+            .send(glyph_wayland::WaylandCommand::SetOutputSize {
+                width,
+                height,
+                scale: 0,
+            });
         self.wm.dispatch(WmAction::ResizeOutput {
             output: out_id,
             logical_size,
@@ -617,5 +601,38 @@ impl StageApp {
         if let Some(leave) = self.pointer_router.clear_hover() {
             self.route_surface_events(vec![leave]);
         }
+    }
+}
+
+/// The output size nested Wayland clients see for an output of `logical_size`: whole logical
+/// pixels, at least 1x1.
+fn wayland_output_size(logical_size: (f32, f32)) -> (u32, u32) {
+    (
+        logical_size.0.round().max(1.0) as u32,
+        logical_size.1.round().max(1.0) as u32,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wayland_output_size;
+    use crate::screens::physical_to_logical;
+
+    #[test]
+    fn a_scale_change_alone_changes_the_size_wayland_clients_see() {
+        let physical = (2560, 1600);
+        assert_eq!(
+            wayland_output_size(physical_to_logical(physical, 1.0)),
+            (2560, 1600)
+        );
+        assert_eq!(
+            wayland_output_size(physical_to_logical(physical, 2.0)),
+            (1280, 800)
+        );
+        assert_eq!(
+            wayland_output_size(physical_to_logical(physical, 1.5)),
+            (1707, 1067)
+        );
+        assert_eq!(wayland_output_size((0.2, 0.0)), (1, 1));
     }
 }

@@ -171,7 +171,9 @@ fn default_cache_path_with_env(
     is_macos: bool,
 ) -> PathBuf {
     if let Some(xdg) = xdg_cache_home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("glyph-stage").join("apps-v1.json");
+        return PathBuf::from(xdg)
+            .join(crate::APP_NAME)
+            .join("apps-v1.json");
     }
     if let Some(home) = home.filter(|v| !v.is_empty()) {
         let base = PathBuf::from(home);
@@ -179,25 +181,28 @@ fn default_cache_path_with_env(
             return base
                 .join("Library")
                 .join("Caches")
-                .join("glyph-stage")
+                .join(crate::APP_NAME)
                 .join("apps-v1.json");
         }
-        return base.join(".cache").join("glyph-stage").join("apps-v1.json");
+        return base
+            .join(".cache")
+            .join(crate::APP_NAME)
+            .join("apps-v1.json");
     }
     #[cfg(unix)]
     let fallback_dir = {
         let uid = local_sock::current_euid();
-        PathBuf::from("/tmp").join(format!("glyph-stage-uid-{uid}"))
+        PathBuf::from("/tmp").join(format!("{}-uid-{uid}", crate::APP_NAME))
     };
     #[cfg(not(unix))]
-    let fallback_dir = std::env::temp_dir().join("glyph-stage");
+    let fallback_dir = std::env::temp_dir().join(crate::APP_NAME);
     fallback_dir.join("apps-v1.json")
 }
 
 /// Resolve the default launcher cache path:
-/// `$XDG_CACHE_HOME/glyph-stage/apps-v1.json`, else `$HOME/.cache/glyph-stage/apps-v1.json`
-/// (Linux) / `$HOME/Library/Caches/glyph-stage/apps-v1.json` (macOS), else
-/// `/tmp/glyph-stage-uid-<euid>/apps-v1.json`.
+/// `$XDG_CACHE_HOME/<APP_NAME>/apps-v1.json`, else `$HOME/.cache/<APP_NAME>/apps-v1.json`
+/// (Linux) / `$HOME/Library/Caches/<APP_NAME>/apps-v1.json` (macOS), else
+/// `/tmp/<APP_NAME>-uid-<euid>/apps-v1.json` ([`crate::APP_NAME`]).
 #[must_use]
 pub fn default_cache_path() -> PathBuf {
     let xdg = std::env::var_os("XDG_CACHE_HOME");
@@ -667,22 +672,6 @@ fn parse_desktop_entry_detailed_with_path(
     })
 }
 
-/// Parse one freedesktop `.desktop` file (`[Desktop Entry]` section only).
-///
-/// Returns `None` when `NoDisplay=true`, `Hidden=true`, `Type != Application`, or `Name`/`Exec`
-/// are missing or empty.
-#[must_use]
-pub fn parse_desktop_entry(
-    contents: &str,
-    id: &str,
-    source_path: Option<PathBuf>,
-) -> Option<AppEntry> {
-    match parse_desktop_entry_detailed(contents, id, source_path) {
-        DesktopParseOutcome::Entry(entry) => Some(entry),
-        DesktopParseOutcome::Skipped | DesktopParseOutcome::Invalid => None,
-    }
-}
-
 fn read_small_text_file(path: &Path, max_bytes: u64) -> Option<String> {
     String::from_utf8(local_sock::read_bounded(path, max_bytes).ok()?).ok()
 }
@@ -736,6 +725,7 @@ pub fn scan_linux_desktop_entries(scan_dirs: &[PathBuf]) -> Vec<AppEntry> {
     entries
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Lightweight XML `Info.plist` string value lookup for `CFBundleDisplayName` / `CFBundleName`.
 fn extract_xml_plist_string(plist: &str, key: &str) -> Option<String> {
     let key_tag = format!("<key>{key}</key>");
@@ -757,6 +747,7 @@ fn extract_xml_plist_string(plist: &str, key: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Scan `scan_dirs` for macOS `*.app` application bundles (earlier directory wins per bundle name).
 #[must_use]
 pub fn scan_macos_app_bundles(scan_dirs: &[PathBuf]) -> Vec<AppEntry> {
@@ -1253,18 +1244,6 @@ pub fn isolate_app_launch(argv: &[String], profile_root: &Path) -> Result<Isolat
     }
 }
 
-/// Inject isolated nested-compositor profile / single-instance flags for browsers and editors
-/// that would otherwise forward a window open request to an outer desktop session over DBus/IPC.
-///
-/// Convenience wrapper around [`isolate_app_launch`] returning `(argv, isolated_profile)`.
-pub fn isolate_app_argv(
-    argv: &[String],
-    profile_root: &Path,
-) -> Result<(Vec<String>, Option<PathBuf>), String> {
-    let isolated = isolate_app_launch(argv, profile_root)?;
-    Ok((isolated.argv, isolated.isolated_profile))
-}
-
 fn sanitize_app_log_stem(name: &str) -> String {
     let mut stem = String::with_capacity(name.len().min(32));
     for ch in name.chars() {
@@ -1670,20 +1649,6 @@ impl TrackedProcessRegistry {
         )
     }
 
-    /// Spawn a native OS application command without a nested Wayland display (macOS `.app`
-    /// bundles via `open -n -a ...`). Output and cwd as for [`Self::spawn_isolated_wayland_app`].
-    pub fn spawn_native_app(
-        &mut self,
-        argv: &[String],
-        app_log_dir: Option<&Path>,
-        working_dir: Option<&Path>,
-    ) -> Result<TrackedAppInfo, String> {
-        check_argv(argv)?;
-        let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..]);
-        self.spawn_tracked(cmd, argv.to_vec(), None, app_log_dir, working_dir)
-    }
-
     /// Spawn `cmd` (whose argv is `argv`, already checked) in its own process group, stdin from
     /// `/dev/null` and stdout/stderr into a fresh private log under `app_log_dir` (else
     /// `/dev/null`), in `working_dir` when that is a directory, and track the child.
@@ -1916,18 +1881,6 @@ impl TrackedProcessRegistry {
     pub fn active_count(&self) -> usize {
         self.processes.len() + self.terminating.len()
     }
-
-    #[cfg(test)]
-    fn wait_terminating_for_test(&mut self) -> Vec<(u32, std::process::ExitStatus)> {
-        let mut results = std::mem::take(&mut self.reaped_in_kill);
-        let entries = std::mem::take(&mut self.terminating);
-        for (pid, mut entry) in entries {
-            if let Ok(status) = entry.child.wait() {
-                results.push((pid, status));
-            }
-        }
-        results
-    }
 }
 
 /// Lazy-loaded, mtime-validated write-through application launcher and tracked process manager.
@@ -1945,14 +1898,6 @@ pub struct AppLauncher {
 }
 
 impl AppLauncher {
-    /// Create a lazy [`AppLauncher`] using `cache_path` and OS-default scan directories.
-    /// Does NOT scan the filesystem until [`Self::ensure_loaded`], [`Self::entries`], or
-    /// [`Self::refresh`] is called.
-    #[must_use]
-    pub fn new(cache_path: PathBuf) -> Self {
-        Self::with_dirs(cache_path, default_scan_dirs())
-    }
-
     /// Create a lazy [`AppLauncher`] at [`default_cache_path`] with OS-default scan directories,
     /// isolated profiles in `<stage_state_dir>/profiles` and per-app logs in
     /// `<stage_state_dir>/apps` (out of reach of cache cleaners), pruning stale per-app logs beyond
@@ -2008,39 +1953,6 @@ impl AppLauncher {
         &self.cache_path
     }
 
-    #[must_use]
-    pub fn scan_dirs(&self) -> &[PathBuf] {
-        &self.scan_dirs
-    }
-
-    #[must_use]
-    pub fn profile_root(&self) -> &Path {
-        &self.profile_root
-    }
-
-    #[must_use]
-    pub fn app_log_dir(&self) -> &Path {
-        &self.app_log_dir
-    }
-
-    #[must_use]
-    pub fn is_loaded(&self) -> bool {
-        self.loaded
-    }
-
-    /// Whether the most recent load/refresh served entries directly from the JSON cache without
-    /// traversing any scan directories.
-    #[must_use]
-    pub fn last_load_was_cache_hit(&self) -> bool {
-        self.last_load_was_cache_hit
-    }
-
-    /// Number of full directory scans executed by this launcher instance.
-    #[must_use]
-    pub fn scan_count(&self) -> u64 {
-        self.scan_count
-    }
-
     /// Currently loaded in-memory entries (empty until [`Self::ensure_loaded`] / [`Self::entries`]).
     #[must_use]
     pub fn cached_entries(&self) -> &[AppEntry] {
@@ -2051,11 +1963,6 @@ impl AppLauncher {
     /// when already loaded so newly installed apps appear without a manual refresh).
     pub fn ensure_loaded(&mut self) -> &[AppEntry] {
         self.refresh(false)
-    }
-
-    /// Return the application catalog, lazy-loading from cache or scanning on first call.
-    pub fn entries(&mut self) -> &[AppEntry] {
-        self.ensure_loaded()
     }
 
     /// Validate directory mtimes against the on-disk cache (unless `force == true`).
@@ -2120,14 +2027,6 @@ impl AppLauncher {
         )
     }
 
-    /// Spawn a native OS application (e.g. macOS `.app` bundle via `open -n -a ...`) and track
-    /// it in the host's process registry.
-    pub fn spawn_native_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
-        let working_dir = self.working_dir_for_argv(argv);
-        self.registry
-            .spawn_native_app(argv, Some(&self.app_log_dir), working_dir.as_deref())
-    }
-
     /// Non-blockingly reap exited tracked child processes and return their diagnostic summaries.
     pub fn reap(&mut self) -> Vec<ExitedApp> {
         self.registry.reap()
@@ -2165,10 +2064,6 @@ impl AppLauncher {
     pub fn registry(&self) -> &TrackedProcessRegistry {
         &self.registry
     }
-
-    pub fn registry_mut(&mut self) -> &mut TrackedProcessRegistry {
-        &mut self.registry
-    }
 }
 
 #[cfg(test)]
@@ -2176,6 +2071,86 @@ mod tests {
     use std::ffi::OsString;
 
     use super::*;
+
+    /// Parse one freedesktop `.desktop` file (`[Desktop Entry]` section only).
+    ///
+    /// Returns `None` when `NoDisplay=true`, `Hidden=true`, `Type != Application`, or `Name`/`Exec`
+    /// are missing or empty.
+    pub(crate) fn parse_desktop_entry(
+        contents: &str,
+        id: &str,
+        source_path: Option<PathBuf>,
+    ) -> Option<AppEntry> {
+        match parse_desktop_entry_detailed(contents, id, source_path) {
+            DesktopParseOutcome::Entry(entry) => Some(entry),
+            DesktopParseOutcome::Skipped | DesktopParseOutcome::Invalid => None,
+        }
+    }
+
+    /// Inject isolated nested-compositor profile / single-instance flags for browsers and editors
+    /// that would otherwise forward a window open request to an outer desktop session over DBus/IPC.
+    ///
+    /// Convenience wrapper around [`isolate_app_launch`] returning `(argv, isolated_profile)`.
+    pub(crate) fn isolate_app_argv(
+        argv: &[String],
+        profile_root: &Path,
+    ) -> Result<(Vec<String>, Option<PathBuf>), String> {
+        let isolated = isolate_app_launch(argv, profile_root)?;
+        Ok((isolated.argv, isolated.isolated_profile))
+    }
+
+    impl TrackedProcessRegistry {
+        /// Spawn a native OS application command without a nested Wayland display (macOS `.app`
+        /// bundles via `open -n -a ...`). Output and cwd as for [`Self::spawn_isolated_wayland_app`].
+        pub(crate) fn spawn_native_app(
+            &mut self,
+            argv: &[String],
+            app_log_dir: Option<&Path>,
+            working_dir: Option<&Path>,
+        ) -> Result<TrackedAppInfo, String> {
+            check_argv(argv)?;
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            self.spawn_tracked(cmd, argv.to_vec(), None, app_log_dir, working_dir)
+        }
+
+        fn wait_terminating_for_test(&mut self) -> Vec<(u32, std::process::ExitStatus)> {
+            let mut results = std::mem::take(&mut self.reaped_in_kill);
+            let entries = std::mem::take(&mut self.terminating);
+            for (pid, mut entry) in entries {
+                if let Ok(status) = entry.child.wait() {
+                    results.push((pid, status));
+                }
+            }
+            results
+        }
+    }
+
+    impl AppLauncher {
+        pub(crate) fn is_loaded(&self) -> bool {
+            self.loaded
+        }
+
+        /// Whether the most recent load/refresh served entries directly from the JSON cache without
+        /// traversing any scan directories.
+        pub(crate) fn last_load_was_cache_hit(&self) -> bool {
+            self.last_load_was_cache_hit
+        }
+
+        /// Number of full directory scans executed by this launcher instance.
+        pub(crate) fn scan_count(&self) -> u64 {
+            self.scan_count
+        }
+
+        /// Return the application catalog, lazy-loading from cache or scanning on first call.
+        pub(crate) fn entries(&mut self) -> &[AppEntry] {
+            self.ensure_loaded()
+        }
+
+        pub(crate) fn registry_mut(&mut self) -> &mut TrackedProcessRegistry {
+            &mut self.registry
+        }
+    }
 
     fn scratch_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);

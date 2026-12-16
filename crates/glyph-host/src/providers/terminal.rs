@@ -300,11 +300,6 @@ impl TerminalSpawner {
         self.env = env;
     }
 
-    #[must_use]
-    pub fn env(&self) -> &BTreeMap<String, Option<String>> {
-        &self.env
-    }
-
     /// A fresh terminal id, unique to this Stage process.
     pub fn next_id(&mut self) -> String {
         self.next_idx += 1;

@@ -14,34 +14,6 @@ pub use termd_client::Role;
 /// Most recent interactive writer metadata (`g3d-wire` canonical type).
 pub use termd_client::WriterInfo;
 
-/// Reports whether `role` owns the terminal's PTY size (`Role::Own`).
-#[must_use]
-pub const fn role_is_owner(role: Role) -> bool {
-    matches!(role, Role::Own)
-}
-
-/// Short human-facing device/client label from `g3d-termd` `OwnerInfo.client` / `WriterInfo.client`,
-/// stripping legacy rmuxai transport prefixes (`rmuxai-input/`, `rmuxai-screen/`, `rmuxai-attach/`,
-/// `rmuxai-auto/`) when a non-empty device name follows.
-#[must_use]
-pub fn client_display_label(client: &str) -> &str {
-    let trimmed = client.trim();
-    for prefix in [
-        "rmuxai-input/",
-        "rmuxai-screen/",
-        "rmuxai-attach/",
-        "rmuxai-auto/",
-    ] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            let rest = rest.trim();
-            if !rest.is_empty() {
-                return rest;
-            }
-        }
-    }
-    trimmed
-}
-
 /// Why a terminal session's transport is currently reconnecting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -218,29 +190,8 @@ impl PanelConnState {
     }
 
     #[must_use]
-    pub const fn is_reconnecting(&self) -> bool {
-        matches!(self, Self::Reconnecting { .. })
-    }
-
-    #[must_use]
-    pub const fn is_lost(&self) -> bool {
-        matches!(self, Self::Lost { .. })
-    }
-
-    #[must_use]
     pub const fn is_ended(&self) -> bool {
         matches!(self, Self::Ended { .. })
-    }
-
-    #[must_use]
-    pub const fn is_dismissible_ended(&self) -> bool {
-        matches!(
-            self,
-            Self::Ended {
-                dismissible: true,
-                ..
-            }
-        )
     }
 
     /// Host name attached to a remote `Reconnecting`/`Lost` state, if any.
@@ -290,18 +241,6 @@ pub fn parse_remote_terminal_id(id: &str) -> Option<(&str, &str, &str)> {
         .then_some((host, ns, terminal))
 }
 
-/// Reports whether `id` is a canonical `<host>/<ns>/<terminal>` remote terminal id.
-#[must_use]
-pub fn is_remote_terminal_id(id: &str) -> bool {
-    parse_remote_terminal_id(id).is_some()
-}
-
-/// Extracts the remote host segment from a canonical `<host>/<ns>/<terminal>` id.
-#[must_use]
-pub fn remote_terminal_host(id: &str) -> Option<&str> {
-    parse_remote_terminal_id(id).map(|(host, _, _)| host)
-}
-
 /// Builds a validated `<host>/<ns>/<terminal>` remote terminal id.
 #[must_use]
 pub fn remote_terminal_id(host: &str, ns: &str, terminal: &str) -> Option<String> {
@@ -309,20 +248,50 @@ pub fn remote_terminal_id(host: &str, ns: &str, terminal: &str) -> Option<String
         .then(|| format!("{host}/{ns}/{terminal}"))
 }
 
-/// Builds the canonical `<host>/agents/agent-<name>` remote terminal id for an rmuxai agent,
-/// layering agent session naming on top of [`remote_terminal_id`].
-#[must_use]
-pub fn remote_agent_terminal_id(host: &str, agent_name: &str) -> Option<String> {
-    if agent_name.is_empty() {
-        return None;
-    }
-    let terminal = format!("agent-{agent_name}");
-    remote_terminal_id(host, "agents", &terminal)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reports whether `role` owns the terminal's PTY size (`Role::Own`).
+    pub(crate) const fn role_is_owner(role: Role) -> bool {
+        matches!(role, Role::Own)
+    }
+
+    /// Short human-facing device/client label from `g3d-termd` `OwnerInfo.client` / `WriterInfo.client`,
+    /// stripping legacy rmuxai transport prefixes (`rmuxai-input/`, `rmuxai-screen/`, `rmuxai-attach/`,
+    /// `rmuxai-auto/`) when a non-empty device name follows.
+    pub(crate) fn client_display_label(client: &str) -> &str {
+        let trimmed = client.trim();
+        for prefix in [
+            "rmuxai-input/",
+            "rmuxai-screen/",
+            "rmuxai-attach/",
+            "rmuxai-auto/",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    return rest;
+                }
+            }
+        }
+        trimmed
+    }
+
+    /// Reports whether `id` is a canonical `<host>/<ns>/<terminal>` remote terminal id.
+    pub(crate) fn is_remote_terminal_id(id: &str) -> bool {
+        parse_remote_terminal_id(id).is_some()
+    }
+
+    /// Builds the canonical `<host>/agents/agent-<name>` remote terminal id for an rmuxai agent,
+    /// layering agent session naming on top of [`remote_terminal_id`].
+    pub(crate) fn remote_agent_terminal_id(host: &str, agent_name: &str) -> Option<String> {
+        if agent_name.is_empty() {
+            return None;
+        }
+        let terminal = format!("agent-{agent_name}");
+        remote_terminal_id(host, "agents", &terminal)
+    }
 
     #[test]
     fn wire_reasons_and_remote_id_helpers_round_trip() {

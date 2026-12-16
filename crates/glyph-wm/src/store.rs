@@ -113,31 +113,33 @@ impl WmSnapshot {
     pub fn to_json(&self) -> Result<String, StoreError> {
         Ok(serde_json::to_string(self)?)
     }
-
-    /// The snapshot as indented v1 JSON (for files people read).
-    pub fn to_json_pretty(&self) -> Result<String, StoreError> {
-        Ok(serde_json::to_string_pretty(self)?)
-    }
-
-    /// Read a v1 JSON store, refusing any other version before trusting the rest of its shape.
-    pub fn from_json(text: &str) -> Result<Self, StoreError> {
-        #[derive(Deserialize)]
-        struct VersionOnly {
-            version: u32,
-        }
-        let probe: VersionOnly = serde_json::from_str(text)?;
-        if probe.version != STORE_VERSION {
-            return Err(StoreError::Version {
-                found: probe.version,
-            });
-        }
-        Ok(serde_json::from_str(text)?)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl WmSnapshot {
+        /// The snapshot as indented v1 JSON (for files people read).
+        pub(crate) fn to_json_pretty(&self) -> Result<String, StoreError> {
+            Ok(serde_json::to_string_pretty(self)?)
+        }
+
+        /// Read a v1 JSON store, refusing any other version before trusting the rest of its shape.
+        pub(crate) fn from_json(text: &str) -> Result<Self, StoreError> {
+            #[derive(Deserialize)]
+            struct VersionOnly {
+                version: u32,
+            }
+            let probe: VersionOnly = serde_json::from_str(text)?;
+            if probe.version != STORE_VERSION {
+                return Err(StoreError::Version {
+                    found: probe.version,
+                });
+            }
+            Ok(serde_json::from_str(text)?)
+        }
+    }
 
     fn sample() -> WmSnapshot {
         let mut tags = BTreeMap::new();

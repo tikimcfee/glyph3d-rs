@@ -106,27 +106,9 @@ impl WindowAnimator {
         Self::default()
     }
 
-    /// Current animation configuration.
-    #[must_use]
-    pub fn config(&self) -> &AnimConfig {
-        &self.config
-    }
-
     /// Replace the live animation configuration (validated by its owner).
     pub fn set_config(&mut self, cfg: AnimConfig) {
         self.config = cfg;
-    }
-
-    /// Number of windows currently tracked by the animator.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Whether no windows are currently tracked.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     /// Immediately snap every live window in `wm` to its authoritative `(pose, bounds, opacity)`
@@ -318,16 +300,6 @@ impl WindowAnimator {
         animating
     }
 
-    /// Alias for [`Self::sync_and_step`] matching `WmState::tick` naming.
-    pub fn tick(
-        &mut self,
-        wm: &WmState,
-        dt_secs: f32,
-        direct_drag_window: Option<WindowId>,
-    ) -> bool {
-        self.sync_and_step(wm, dt_secs, direct_drag_window)
-    }
-
     /// Return the animated transform, bounds, slot-clamped [`ClipBox`], and opacity for `win`.
     #[must_use]
     pub fn visual_window(&self, win: &Window) -> AnimatedWindow {
@@ -455,7 +427,7 @@ mod tests {
         let (wm, w1, w2) = test_wm();
         let mut anim = WindowAnimator::new();
         anim.snap_all(&wm);
-        assert_eq!(anim.len(), 2);
+        assert_eq!(anim.entries.len(), 2);
         assert!(!anim.sync_and_step(&wm, 1.0 / 60.0, None));
         let v1 = anim.visual_window(&wm.windows[&w1]);
         assert_eq!(v1.transform, wm.windows[&w1].pose);
@@ -573,14 +545,14 @@ mod tests {
         let (mut wm, w1, w2) = test_wm();
         let mut anim = WindowAnimator::new();
         anim.snap_all(&wm);
-        assert_eq!(anim.len(), 2);
+        assert_eq!(anim.entries.len(), 2);
 
         wm.dispatch(WmAction::CloseWindow(w2));
         anim.sync_and_step(&wm, 1.0 / 60.0, None);
-        assert_eq!(anim.len(), 1);
+        assert_eq!(anim.entries.len(), 1);
 
         anim.forget(w1);
-        assert!(anim.is_empty());
+        assert!(anim.entries.is_empty());
     }
 
     #[test]
@@ -632,19 +604,19 @@ mod tests {
             .unwrap();
         wm.dispatch(WmAction::MoveDir(Direction::Left));
 
-        assert!(!anim.tick(&wm, 1.0 / 60.0, None));
+        assert!(!anim.sync_and_step(&wm, 1.0 / 60.0, None));
         for id in [w1, w2, w3] {
             let v = anim.visual_window(&wm.windows[&id]);
             assert_eq!(v.transform, wm.windows[&id].pose);
             assert_eq!(v.bounds, wm.windows[&id].bounds);
             assert_eq!(v.opacity, wm.windows[&id].opacity);
         }
-        assert_eq!(anim.len(), 3);
+        assert_eq!(anim.entries.len(), 3);
 
         // Closing a window while disabled still prunes its entry cleanly.
         wm.dispatch(WmAction::CloseWindow(w3));
-        assert!(!anim.tick(&wm, 1.0 / 60.0, None));
-        assert_eq!(anim.len(), 2);
+        assert!(!anim.sync_and_step(&wm, 1.0 / 60.0, None));
+        assert_eq!(anim.entries.len(), 2);
 
         // Re-enable, start a move mid-flight, then disable mid-flight: next tick snaps & stops.
         anim.set_config(AnimConfig::default());
@@ -652,7 +624,7 @@ mod tests {
         wm.dispatch(WmAction::FocusWindow(w1));
         wm.dispatch(WmAction::MoveDir(Direction::Right));
         assert_ne!(wm.windows[&w1].pose.translation.x, prev_w1_x);
-        assert!(anim.tick(&wm, 1.0 / 60.0, None));
+        assert!(anim.sync_and_step(&wm, 1.0 / 60.0, None));
         assert_ne!(
             anim.visual_window(&wm.windows[&w1]).transform,
             wm.windows[&w1].pose
@@ -661,7 +633,7 @@ mod tests {
             enabled: false,
             ..AnimConfig::default()
         });
-        assert!(!anim.tick(&wm, 1.0 / 60.0, None));
+        assert!(!anim.sync_and_step(&wm, 1.0 / 60.0, None));
         for id in [w1, w2] {
             assert_eq!(
                 anim.visual_window(&wm.windows[&id]).transform,

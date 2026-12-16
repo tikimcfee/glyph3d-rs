@@ -636,7 +636,8 @@ impl StripLayout {
 
     /// The right neighbour's first pane joins the end of the active column (the neighbour goes
     /// when that was its last). The active pane stays active. Whether anything moved.
-    pub fn consume_into_column(&mut self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn consume_into_column(&mut self) -> bool {
         let c = self.active;
         if c + 1 >= self.columns.len() {
             return false;
@@ -664,7 +665,8 @@ impl StripLayout {
 
     /// The active column's last pane leaves as a new column right of it, at its width. The active
     /// column stays active. Whether anything moved.
-    pub fn expel_from_column(&mut self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn expel_from_column(&mut self) -> bool {
         let c = self.active;
         let Some(col) = self.columns.get_mut(c) else {
             return false;
@@ -734,7 +736,8 @@ impl StripLayout {
     }
 
     /// The active column to index `to` (clamped to the last).
-    pub fn move_column_to(&mut self, to: usize) {
+    #[cfg(test)]
+    pub(crate) fn move_column_to(&mut self, to: usize) {
         if self.columns.is_empty() {
             return;
         }
@@ -775,13 +778,6 @@ impl StripLayout {
             InsertPosition::InColumn { column, pane } => {
                 self.add_pane(column, Some(pane), id, true);
             }
-        }
-    }
-
-    /// The active column stacked or tabbed.
-    pub fn set_display(&mut self, display: Display) {
-        if let Some(col) = self.columns.get_mut(self.active) {
-            col.display = display;
         }
     }
 
@@ -863,7 +859,8 @@ impl StripLayout {
     }
 
     /// The active column's width; clears its preset and full width.
-    pub fn set_width(&mut self, width: ColumnWidth) {
+    #[cfg(test)]
+    pub(crate) fn set_width(&mut self, width: ColumnWidth) {
         if let Some(col) = self.columns.get_mut(self.active) {
             col.width = width;
             col.preset = None;
@@ -905,7 +902,8 @@ impl StripLayout {
     }
 
     /// Every pane of the active column back to an equal `Auto` share.
-    pub fn reset_height(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn reset_height(&mut self) {
         if let Some(col) = self.columns.get_mut(self.active) {
             for pane in &mut col.panes {
                 pane.height = PaneHeight::Auto(1.0);
@@ -972,8 +970,8 @@ impl StripLayout {
     }
 
     /// The strip's whole width: every column, the gaps between, and `pad` at each end.
-    #[must_use]
-    pub fn strip_width(&self, view_w: f32, gap: f32, pad: f32) -> f32 {
+    #[cfg(test)]
+    pub(crate) fn strip_width(&self, view_w: f32, gap: f32, pad: f32) -> f32 {
         self.column_spans(view_w, gap, pad)
             .last()
             .map_or(2.0 * pad, |(x, w)| x + w + pad)

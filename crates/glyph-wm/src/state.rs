@@ -334,15 +334,6 @@ impl WmState {
         Some(self.output_anchor(ws, input))
     }
 
-    /// Current eased horizontal scroll offset (`view_offset`) of `output`'s active workspace.
-    #[must_use]
-    pub fn active_view_offset(&self, output: OutputId) -> f32 {
-        self.outputs
-            .get(&output)
-            .and_then(|o| self.workspaces.get(&o.active_workspace))
-            .map_or(0.0, |ws| ws.view_offset)
-    }
-
     /// Target horizontal scroll offset (`target_view_offset`) of `output`'s active workspace.
     #[must_use]
     pub fn active_target_view_offset(&self, output: OutputId) -> f32 {
@@ -1934,8 +1925,13 @@ impl WmState {
     /// Full pointer pick for `output`: visible `Overlay` and `Top` layer surfaces under
     /// `screen_px` (front-most first), then windows along `ray` ([`Self::hit_test_ray`]), then
     /// `Bottom` and `Background` layer surfaces.
-    #[must_use]
-    pub fn hit_test_screen(&self, output: OutputId, screen_px: Vec2, ray: Ray3D) -> PointerHit {
+    #[cfg(test)]
+    pub(crate) fn hit_test_screen(
+        &self,
+        output: OutputId,
+        screen_px: Vec2,
+        ray: Ray3D,
+    ) -> PointerHit {
         let (_, placed) = self.layers_for_output(output);
         let layer_hit = |zs: &[LayerZ]| {
             zs.iter().find_map(|z| {
@@ -2410,15 +2406,6 @@ impl WmState {
         self.relayout_all();
         true
     }
-}
-
-/// Helper to build a default transform + bounds for tests.
-#[must_use]
-pub fn flat_slab(x: f32, y_down: f32, z: f32, width: f32, height: f32) -> (Transform3D, Bounds3D) {
-    (
-        Transform3D::from_translation(Vec3::new(x, -y_down, z)),
-        Bounds3D::flat(width, height),
-    )
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -14,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use term_session::{
-    HubOptions, NsState, Snapshot, SpawnOptions, Target, TerminalDirectory, Ticket,
+    Capture, CaptureFormat, HubOptions, NsState, Snapshot, SpawnOptions, Target, TerminalDirectory,
+    Ticket,
 };
 use termd_client::{find_termd, subscribe_raw, ConnectOptions, Create, Event, Role, Termd};
 
@@ -83,19 +85,37 @@ impl Drop for Scratch {
 /// Stops a holder this test started (its pid from its lock file) and waits for it to exit, so
 /// it writes no last log line into a directory removed under it.
 fn stop_and_wait(pid: i32) {
-    // SAFETY: pidfd_open(2) and kill(2) on a pid read from our scratch lock file; poll(2) on the
-    // pidfd it returned, which becomes readable when that process exits.
+    let exit = Exit::of(pid);
+    // SAFETY: kill(2) on a pid read from our scratch lock file.
     unsafe {
-        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int;
         libc::kill(pid, libc::SIGTERM);
-        if fd >= 0 {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
+    }
+    exit.wait();
+}
+
+/// A pidfd on a holder this test started, opened while it runs.
+struct Exit(Option<OwnedFd>);
+
+impl Exit {
+    fn of(pid: i32) -> Self {
+        // SAFETY: pidfd_open(2) on a pid read from our scratch lock file.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
+        // SAFETY: a non-negative return is a new fd that only this value owns.
+        Self((fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Returns once the process has exited (a pidfd becomes readable then); at once if it had
+    /// already gone when the pidfd was opened.
+    fn wait(self) {
+        let Some(fd) = self.0 else { return };
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll(2) on one valid pollfd that outlives the call.
+        unsafe {
             libc::poll(&mut pfd, 1, -1);
-            libc::close(fd);
         }
     }
 }
@@ -205,10 +225,13 @@ fn missing_then_live_empty_then_others_terminals_then_down_and_back() {
     other.kill("x1").unwrap();
     until(&dir, &wakes, "x1 gone", |s| ids(s, &t) == Some(Vec::new()));
 
-    // The daemon leaves: down. It comes back: live again, on its own.
+    // The daemon leaves: down. It comes back: live again, on its own. The next daemon starts
+    // once the old one has exited: a dial while it is still exiting is reset.
+    let exit = Exit::of(scratch.holder_pids()[0]);
     other.stop().unwrap();
     drop(other);
     until(&dir, &wakes, "down after stop", |s| is_down(s, &t));
+    exit.wait();
     scratch.start("life");
     until(&dir, &wakes, "live again", |s| ids(s, &t).is_some());
 }
@@ -533,6 +556,7 @@ fn a_killed_holder_ends_the_namespace_and_its_sessions() {
         ids(s, &t) == Some(vec!["k1".into()])
     });
     let holder = scratch.holder_pids()[0];
+    let exit = Exit::of(holder);
     // SAFETY: kill(2) on the holder this test started.
     unsafe {
         libc::kill(holder, libc::SIGKILL);
@@ -548,9 +572,94 @@ fn a_killed_holder_ends_the_namespace_and_its_sessions() {
         wakes.recv().expect("wake");
     }
     assert!(!session.is_closed());
+    exit.wait();
     // termd comes back: the terminal is gone, and the new list says so.
     scratch.start("kill9");
     until(&dir, &wakes, "live and empty", |s| {
         ids(s, &t) == Some(Vec::new())
     });
+}
+
+#[test]
+fn reattaching_a_terminal_just_detached_is_never_refused() {
+    let Some(scratch) = Scratch::new("reattach") else {
+        return;
+    };
+    let t = scratch.target("reattach");
+    let (dir, wakes) = directory();
+    let ticket = dir.spawn(&t, SpawnOptions::shell("a1", 80, 24));
+    let mut session = done(&dir, &wakes, ticket).expect("spawn");
+    // Hide then reopen at once. Input queued ahead of the drop's unsubscribe keeps it waiting
+    // while the attach runs on its own thread.
+    for round in 0..200 {
+        for _ in 0..16 {
+            session.input(b"\n").unwrap();
+        }
+        drop(session);
+        let ticket = dir.attach(&t, "a1");
+        session = done(&dir, &wakes, ticket).unwrap_or_else(|err| panic!("round {round}: {err}"));
+    }
+}
+
+#[test]
+fn capture_answers_through_take_captured_and_never_dials() {
+    let Some(scratch) = Scratch::new("capture") else {
+        return;
+    };
+    let t = scratch.target("capture");
+    let (dir, wakes) = directory();
+    let plain = |id: &str| Capture {
+        id: id.into(),
+        format: Some(CaptureFormat::Plain),
+        history_rows: Some(24),
+        unwrap: None,
+    };
+    let captured = |ticket: Ticket| loop {
+        if let Some(c) = dir.take_captured().into_iter().find(|c| c.ticket == ticket) {
+            return c.result;
+        }
+        wakes.recv().expect("directory gone waiting for a capture");
+    };
+
+    // Down: refused at once, and no daemon is started for it.
+    dir.watch(&t);
+    until(&dir, &wakes, "down", |s| is_down(s, &t));
+    assert!(captured(dir.capture(&t, plain("c1"))).is_err());
+    assert!(scratch.holder_pids().is_empty());
+
+    scratch.start("capture");
+    until(&dir, &wakes, "live", |s| ids(s, &t).is_some());
+    let other = scratch.client("capture");
+    let fifo = scratch.dir.join("go");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo(3) on a NUL-terminated path in our private scratch directory.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let script = format!(
+        "read x < '{}'; printf 'marker-42\\033]2;printed\\007'; exec cat",
+        fifo.display()
+    );
+    create(&other, "c1", &["/bin/sh", "-c", &script]);
+    let watch = other
+        .subscribe_with(&subscribe_raw("c1", Role::Watch))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .unwrap()
+        .write_all(b"go\n")
+        .unwrap();
+    // The title follows the marker in the same output, so termd's screen holds the marker.
+    loop {
+        match other.events().recv().unwrap() {
+            Event::Title { handle, title } if handle == watch.handle && title == "printed" => break,
+            _ => {}
+        }
+    }
+    let reply = captured(dir.capture(&t, plain("c1"))).expect("capture");
+    assert!(reply.text.contains("marker-42"));
+    assert!(captured(dir.capture(&t, plain("nope"))).is_err());
+    assert!(
+        dir.take_done().is_empty(),
+        "captures never land in take_done"
+    );
 }

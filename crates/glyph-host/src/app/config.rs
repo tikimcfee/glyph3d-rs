@@ -62,8 +62,7 @@ impl StageApp {
             }
         }
         let titlebar_height_changed =
-            (next.theme.titlebar_height - self.theme.titlebar_height).abs() > 1e-3;
-        let dock_changed = next.dock != self.live_config.dock;
+            (next.theme.titlebar_height - self.live_config.theme.titlebar_height).abs() > 1e-3;
         let compose_3d_changed = (next.compose.perspective_yaw_deg
             - self.live_config.compose.perspective_yaw_deg)
             .abs()
@@ -78,20 +77,16 @@ impl StageApp {
         self.animator.set_config(next.anim.clone());
         self.screens
             .set_camera_lerp_rate(next.anim.camera_lerp_rate)?;
-        self.theme = next.theme.clone();
         self.dock.set_config(next.dock.clone());
         self.sync_dock_layers_all();
-        if dock_changed {
-            self.mark_state_dirty();
-        }
         if compose_3d_changed {
-            self.user_orbited_3d.clear();
+            self.clear_user_orbits();
         }
         if titlebar_height_changed {
             self.wm.force_reconfigure_all();
         }
         if let Some(comp) = self.compositor.as_mut() {
-            comp.set_theme(self.theme.clone());
+            comp.set_theme(next.theme.clone());
             comp.set_floor_grid(next.compose.floor_grid);
         }
         if clear_cli_wm_mod {
@@ -228,7 +223,9 @@ impl StageApp {
         }
         self.debug_overlay = flags;
         if !flags.perf_hud {
-            self.perf_hud_draws.clear();
+            for out in self.outputs.values_mut() {
+                out.perf_hud = None;
+            }
             self.perf_hud_pointer_captured = false;
         }
         if let Some(comp) = self.compositor.as_mut() {

@@ -22,8 +22,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 
 use termd_client::{
-    namespace_left, Error, Role, Target, TermInfo, Termd, TerminalsFollow, TerminalsFollowEvent,
-    WelcomeExt,
+    namespace_left, Capture, CaptureReply, Error, Role, Target, TermInfo, Termd, TerminalsFollow,
+    TerminalsFollowEvent, WelcomeExt,
 };
 
 use crate::bus_links::{path_signature, BusLinkEvent, BusLinkWatcher};
@@ -50,7 +50,8 @@ pub struct Snapshot {
     pub namespaces: BTreeMap<Target, NsState>,
 }
 
-/// Names one [`TerminalDirectory::spawn`] or [`TerminalDirectory::attach`] request.
+/// Names one [`TerminalDirectory::spawn`], [`TerminalDirectory::attach`] or
+/// [`TerminalDirectory::capture`] request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ticket(pub u64);
 
@@ -59,6 +60,13 @@ pub struct Done {
     pub ticket: Ticket,
     pub target: Target,
     pub result: Result<TerminalSession, String>,
+}
+
+/// A finished capture.
+pub struct Captured {
+    pub ticket: Ticket,
+    pub target: Target,
+    pub result: Result<CaptureReply, String>,
 }
 
 /// The one owner of an app's termd connections (see the module docs).
@@ -81,6 +89,7 @@ struct State {
     places: BTreeMap<Target, Place>,
     links: BTreeMap<PathBuf, BusLinkWatcher>,
     done: Vec<Done>,
+    captured: Vec<Captured>,
     next_ticket: u64,
 }
 
@@ -122,8 +131,25 @@ enum Failure {
 }
 
 enum Job {
+    Session(SessionJob),
+    Capture(Box<Capture>),
+}
+
+/// A job that ends in a [`TerminalSession`].
+enum SessionJob {
     Spawn(Box<SpawnOptions>),
     Attach(String),
+}
+
+/// What a job produced, for [`TerminalDirectory::take_done`] or
+/// [`TerminalDirectory::take_captured`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per finished job, moved straight into its list"
+)]
+enum Outcome {
+    Session(Result<TerminalSession, String>),
+    Capture(Result<CaptureReply, String>),
 }
 
 enum Edit {
@@ -159,13 +185,20 @@ impl TerminalDirectory {
     /// Creates a terminal in `target` (watching it first). When a local namespace is down, its
     /// daemon is started first.
     pub fn spawn(&self, target: &Target, opts: SpawnOptions) -> Ticket {
-        self.request(target, Job::Spawn(Box::new(opts)))
+        self.request(target, Job::Session(SessionJob::Spawn(Box::new(opts))))
     }
 
     /// Subscribes to terminal `id` in `target` as `attach`, or `watch` when another client owns
     /// it or it is read-only.
     pub fn attach(&self, target: &Target, id: &str) -> Ticket {
-        self.request(target, Job::Attach(id.to_owned()))
+        self.request(target, Job::Session(SessionJob::Attach(id.to_owned())))
+    }
+
+    /// Captures a terminal's screen (and history) as text, off the caller's thread; the reply
+    /// comes through [`Self::take_captured`]. Fails at once when `target` is not live: a capture
+    /// never asks for a connection attempt.
+    pub fn capture(&self, target: &Target, req: Capture) -> Ticket {
+        self.request(target, Job::Capture(Box::new(req)))
     }
 
     /// Queues a kill of terminal `id`; the list changes when termd reports it closed.
@@ -239,6 +272,11 @@ impl TerminalDirectory {
         std::mem::take(&mut self.shared.lock().done)
     }
 
+    /// Drains finished captures.
+    pub fn take_captured(&self) -> Vec<Captured> {
+        std::mem::take(&mut self.shared.lock().captured)
+    }
+
     fn request(&self, target: &Target, job: Job) -> Ticket {
         let key = key(target);
         watch(&self.shared, &key);
@@ -247,20 +285,23 @@ impl TerminalDirectory {
             st.next_ticket += 1;
             Ticket(st.next_ticket)
         };
+        let capture = matches!(job, Job::Capture(_));
         let shared = Arc::clone(&self.shared);
         let job_key = key.clone();
         let spawned = thread::Builder::new()
             .name("term-dir-job".into())
             .spawn(move || {
-                let result = run_job(&shared, &job_key, job);
-                shared.finish(ticket, job_key, result);
+                let outcome = run_job(&shared, &job_key, job);
+                shared.finish(ticket, job_key, outcome);
             });
         if let Err(err) = spawned {
-            self.shared.finish(
-                ticket,
-                key,
-                Err(format!("cannot start a job thread: {err}")),
-            );
+            let err = format!("cannot start a job thread: {err}");
+            let outcome = if capture {
+                Outcome::Capture(Err(err))
+            } else {
+                Outcome::Session(Err(err))
+            };
+            self.shared.finish(ticket, key, outcome);
         }
         ticket
     }
@@ -500,18 +541,32 @@ impl Shared {
         }
     }
 
-    fn finish(&self, ticket: Ticket, target: Target, result: Result<TerminalSession, String>) {
-        let done = Done {
-            ticket,
-            target,
-            result,
-        };
+    /// The live hub of `key`, without waiting or asking for a connection.
+    fn live_hub(&self, key: &Target) -> Result<SessionHub, String> {
+        let st = self.lock();
+        let hub = st.places.get(key).and_then(|p| p.hub.clone());
+        hub.ok_or_else(|| format!("{} is not live", label(key)))
+    }
+
+    /// Hands a job's outcome to the app; once closed it is dropped here, after the lock.
+    fn finish(&self, ticket: Ticket, target: Target, outcome: Outcome) {
         let refused = {
             let mut st = self.lock();
             if st.closed {
-                Some(done)
+                Some(outcome)
             } else {
-                st.done.push(done);
+                match outcome {
+                    Outcome::Session(result) => st.done.push(Done {
+                        ticket,
+                        target,
+                        result,
+                    }),
+                    Outcome::Capture(result) => st.captured.push(Captured {
+                        ticket,
+                        target,
+                        result,
+                    }),
+                }
                 None
             }
         };
@@ -805,14 +860,34 @@ fn refollow(hub: &SessionHub, follow: &mut TerminalsFollow) -> Result<Edit, Erro
     Ok(Edit::Replace(follow.take_initial()))
 }
 
-fn run_job(shared: &Shared, key: &Target, job: Job) -> Result<TerminalSession, String> {
-    let start = matches!(job, Job::Spawn(_)) && key.bus_stream_target().is_none();
-    let hub = shared.wait_for_hub(key, start)?;
+fn run_job(shared: &Shared, key: &Target, job: Job) -> Outcome {
     match job {
-        Job::Spawn(opts) => hub
+        Job::Capture(req) => Outcome::Capture(shared.live_hub(key).and_then(|hub| {
+            hub.client()
+                .capture(&req)
+                .map_err(|err| format!("capture {:?} in {}: {err}", req.id, label(key)))
+        })),
+        Job::Session(job) => {
+            let start = matches!(job, SessionJob::Spawn(_)) && key.bus_stream_target().is_none();
+            Outcome::Session(
+                shared
+                    .wait_for_hub(key, start)
+                    .and_then(|hub| run_session_job(&hub, key, job)),
+            )
+        }
+    }
+}
+
+fn run_session_job(
+    hub: &SessionHub,
+    key: &Target,
+    job: SessionJob,
+) -> Result<TerminalSession, String> {
+    match job {
+        SessionJob::Spawn(opts) => hub
             .spawn(&opts)
             .map_err(|err| format!("spawn {:?} in {}: {err}", opts.id, label(key))),
-        Job::Attach(id) => match hub.attach_with_role(&id, Role::Attach, None, 0) {
+        SessionJob::Attach(id) => match hub.attach_with_role(&id, Role::Attach, None, 0) {
             Err(Error::Wire(we)) if matches!(we.code.as_str(), "owned" | "read_only") => {
                 hub.attach_with_role(&id, Role::Watch, None, 0)
             }

@@ -63,9 +63,15 @@ pub struct StageStateFile {
     pub namespace: String,
     pub wm: WmSnapshot,
     pub bindings: Vec<WindowBinding>,
-    /// Optional persisted dock sidebar & minimap state (explicit `--stage-config` takes priority).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read only: older Stages saved the dock here. Boot moves it into stage.json, which owns
+    /// the dock now; it is never written.
+    #[serde(default, skip_serializing)]
     pub dock: Option<DockConfig>,
+    /// The local terminal ids Stage last saw listed. At boot a listed id outside this set is new
+    /// and opens; one in it without a window was hidden by the user and stays hidden. `None` in
+    /// a file from an older Stage: unknown ids stay hidden that once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_terminals: Option<BTreeSet<String>>,
 }
 
 impl StageStateFile {
@@ -78,14 +84,8 @@ impl StageStateFile {
             wm,
             bindings,
             dock: None,
+            known_terminals: None,
         }
-    }
-
-    /// Attach persisted [`DockConfig`] to this state document.
-    #[must_use]
-    pub fn with_dock(mut self, dock: DockConfig) -> Self {
-        self.dock = Some(dock);
-        self
     }
 }
 
@@ -131,9 +131,9 @@ pub fn sanitize_namespace(namespace: &str) -> String {
 }
 
 /// Stage's state directory, shared by layout state, session logs, crash reports, per-app logs
-/// and isolated browser profiles: `$XDG_STATE_HOME/glyph-stage`, else
-/// `$HOME/Library/Application Support/glyph-stage` (macOS) or `$HOME/.local/state/glyph-stage`,
-/// else `<temp_dir>/glyph-stage-uid-<euid>`.
+/// and isolated browser profiles: `$XDG_STATE_HOME/<APP_NAME>`, else
+/// `$HOME/Library/Application Support/<APP_NAME>` (macOS) or `$HOME/.local/state/<APP_NAME>`,
+/// else `<temp_dir>/<APP_NAME>-uid-<euid>` ([`crate::APP_NAME`]).
 #[must_use]
 pub fn stage_state_dir() -> PathBuf {
     stage_state_dir_from(
@@ -151,20 +151,21 @@ pub fn stage_state_dir_from(
     is_macos: bool,
 ) -> PathBuf {
     if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("glyph-stage");
+        return PathBuf::from(xdg).join(crate::APP_NAME);
     }
     if let Some(home) = home.filter(|v| !v.is_empty()) {
         let home = PathBuf::from(home);
         return if is_macos {
-            home.join("Library/Application Support/glyph-stage")
+            home.join("Library/Application Support")
+                .join(crate::APP_NAME)
         } else {
-            home.join(".local/state/glyph-stage")
+            home.join(".local/state").join(crate::APP_NAME)
         };
     }
     #[cfg(unix)]
-    let fallback = format!("glyph-stage-uid-{}", local_sock::current_euid());
+    let fallback = format!("{}-uid-{}", crate::APP_NAME, local_sock::current_euid());
     #[cfg(not(unix))]
-    let fallback = "glyph-stage".to_owned();
+    let fallback = crate::APP_NAME.to_owned();
     std::env::temp_dir().join(fallback)
 }
 
@@ -277,14 +278,6 @@ pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, 
         });
     }
     Ok(Some(state))
-}
-
-/// Load a v1 [`StageStateFile`] from `path`.
-///
-/// Returns `Ok(None)` when the file does not exist, rejects unsupported schema versions cleanly,
-/// and returns a descriptive `Err` on malformed JSON without panicking.
-pub fn load_stage_state(path: &Path) -> Result<Option<StageStateFile>, String> {
-    load_stage_state_detailed(path).map_err(|e| e.to_string())
 }
 
 /// Match saved [`WindowBinding`]s (`Terminal` by `termd_id` and `Repo3D` by `path`) to live
@@ -459,6 +452,14 @@ mod tests {
 
     use super::*;
 
+    /// Load a v1 [`StageStateFile`] from `path`.
+    ///
+    /// Returns `Ok(None)` when the file does not exist, rejects unsupported schema versions cleanly,
+    /// and returns a descriptive `Err` on malformed JSON without panicking.
+    pub(crate) fn load_stage_state(path: &Path) -> Result<Option<StageStateFile>, String> {
+        load_stage_state_detailed(path).map_err(|e| e.to_string())
+    }
+
     fn sample_state() -> StageStateFile {
         let mut wm = WmState::new();
         wm.add_output("output-1", (1600.0, 1000.0), 1.0);
@@ -587,23 +588,30 @@ mod tests {
         // Missing file -> Ok(None).
         assert_eq!(load_stage_state(&path).unwrap(), None);
 
-        let state = sample_state().with_dock(crate::dock::DockConfig {
-            side: glyph_ui::DockSide::Right,
-            width: 300.0,
-            collapsed: true,
-            minimap_visible: false,
-        });
+        let state = sample_state();
         save_stage_state(&path, &state).expect("save");
         let loaded = load_stage_state(&path).expect("load").expect("some");
         assert_eq!(loaded, state);
 
-        // Legacy v1 state JSON without a `dock` key still deserializes cleanly with `dock: None`.
-        let mut legacy = serde_json::to_value(&state).unwrap();
-        legacy.as_object_mut().unwrap().remove("dock");
-        fs::write(&path, legacy.to_string()).unwrap();
-        let loaded_legacy = load_stage_state(&path).expect("load legacy").expect("some");
-        assert_eq!(loaded_legacy.dock, None);
-        save_stage_state(&path, &state).expect("resave");
+        // A state file from an older Stage with a `dock` section still loads, dock included; it
+        // is never written back.
+        let dock = crate::dock::DockConfig {
+            side: glyph_ui::DockSide::Right,
+            width: 300.0,
+            collapsed: true,
+            minimap_visible: false,
+        };
+        let mut older = serde_json::to_value(&state).unwrap();
+        older["dock"] = serde_json::to_value(&dock).unwrap();
+        fs::write(&path, older.to_string()).unwrap();
+        let loaded_older = load_stage_state(&path).expect("load older").expect("some");
+        assert_eq!(loaded_older.dock, Some(dock));
+        save_stage_state(&path, &loaded_older).expect("resave");
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            written.get("dock").is_none(),
+            "the state file no longer carries the dock"
+        );
 
         // No stray temp files remain beside the state file.
         let siblings: Vec<_> = fs::read_dir(path.parent().unwrap())

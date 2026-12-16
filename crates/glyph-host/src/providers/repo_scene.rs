@@ -423,60 +423,9 @@ impl Scene3DProvider {
         })
     }
 
-    /// Build a headless/mock-friendly `Scene3DProvider` around any [`SceneLike`] (for unit tests).
-    #[cfg(test)]
-    fn from_scene_for_test(
-        surface_id: SurfaceId,
-        texture_id: u64,
-        title: impl Into<String>,
-        scene: Box<dyn SceneLike>,
-        initial_px: (u32, u32),
-    ) -> Self {
-        let w = initial_px.0.clamp(MIN_SCENE_PX, MAX_SCENE_PX);
-        let h = initial_px.1.clamp(MIN_SCENE_PX, MAX_SCENE_PX);
-        Self {
-            surface_id,
-            texture_id,
-            repo_dir: PathBuf::from("."),
-            meta: SurfaceMeta {
-                title: title.into(),
-                app_id: "glyph.repo3d".to_owned(),
-                kind: ContentKind::Scene3D,
-                constraints: SizeConstraints::default(),
-                initial_depth: DEFAULT_SCENE_DEPTH,
-                takes_key_focus: true,
-            },
-            runtime: MainThreadOnly::new(SceneGpuRuntime {
-                scene,
-                renderer: None,
-                target: None,
-            }),
-            desired_px: (w, h),
-            rendered_px: (w, h),
-            scale_factor: 1.0,
-            focused: false,
-            visible: true,
-            dirty: true,
-            registered_emitted: false,
-            pending_ack: None,
-            commit_serial: 0,
-            content_gen: 1,
-            held_fly_keys: Vec::new(),
-            pointer_pos: (0.0, 0.0),
-            drag_origin: None,
-            drag_button: None,
-            dragged: false,
-        }
-    }
-
     #[must_use]
     pub fn repo_dir(&self) -> &Path {
         &self.repo_dir
-    }
-
-    #[must_use]
-    pub fn texture_id(&self) -> u64 {
-        self.texture_id
     }
 
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
@@ -805,6 +754,53 @@ mod tests {
     use glyph_wm::{ConfigureSerial, WindowConfigure, WindowStateFlags};
 
     use super::*;
+
+    impl Scene3DProvider {
+        /// Build a headless/mock-friendly `Scene3DProvider` around any [`SceneLike`] (for unit tests).
+        fn from_scene_for_test(
+            surface_id: SurfaceId,
+            texture_id: u64,
+            title: impl Into<String>,
+            scene: Box<dyn SceneLike>,
+            initial_px: (u32, u32),
+        ) -> Self {
+            let w = initial_px.0.clamp(MIN_SCENE_PX, MAX_SCENE_PX);
+            let h = initial_px.1.clamp(MIN_SCENE_PX, MAX_SCENE_PX);
+            Self {
+                surface_id,
+                texture_id,
+                repo_dir: PathBuf::from("."),
+                meta: SurfaceMeta {
+                    title: title.into(),
+                    app_id: "glyph.repo3d".to_owned(),
+                    kind: ContentKind::Scene3D,
+                    constraints: SizeConstraints::default(),
+                    initial_depth: DEFAULT_SCENE_DEPTH,
+                    takes_key_focus: true,
+                },
+                runtime: MainThreadOnly::new(SceneGpuRuntime {
+                    scene,
+                    renderer: None,
+                    target: None,
+                }),
+                desired_px: (w, h),
+                rendered_px: (w, h),
+                scale_factor: 1.0,
+                focused: false,
+                visible: true,
+                dirty: true,
+                registered_emitted: false,
+                pending_ack: None,
+                commit_serial: 0,
+                content_gen: 1,
+                held_fly_keys: Vec::new(),
+                pointer_pos: (0.0, 0.0),
+                drag_origin: None,
+                drag_button: None,
+                dragged: false,
+            }
+        }
+    }
 
     #[derive(Default)]
     struct RecordedEvents {

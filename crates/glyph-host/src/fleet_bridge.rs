@@ -817,34 +817,6 @@ impl FleetBridge {
         }
     }
 
-    /// Alias for [`Self::disabled`] (zero-overhead disabled bridge).
-    #[must_use]
-    pub fn start_disabled() -> Self {
-        Self::disabled()
-    }
-
-    /// Create an enabled bridge backed by static agent data (no thread, no socket) for
-    /// deterministic unit tests.
-    #[must_use]
-    pub fn from_static(agents: Vec<FleetAgent>) -> Self {
-        Self::from_static_with_host(agents, None)
-    }
-
-    /// Create an enabled static bridge scoped to an explicit `local_host` (deterministic tests).
-    #[must_use]
-    pub fn from_static_with_host(agents: Vec<FleetAgent>, local_host: Option<String>) -> Self {
-        Self {
-            enabled: true,
-            shared: Arc::new(Shared::new(SharedState {
-                agents,
-                local_host,
-                ..SharedState::default()
-            })),
-            bus: None,
-            worker: None,
-        }
-    }
-
     /// Whether this bridge is active (live worker or static test snapshot).
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
@@ -867,15 +839,6 @@ impl FleetBridge {
             return None;
         }
         self.shared.state().stream_socket.clone()
-    }
-
-    /// Snapshot clone of the latest known live fleet agents.
-    #[must_use]
-    pub fn agents(&self) -> Vec<FleetAgent> {
-        if !self.enabled {
-            return Vec::new();
-        }
-        self.shared.state().agents.clone()
     }
 
     /// Snapshot clone of known live fleet agents while connected to `control.sock` (or backed by a
@@ -969,6 +932,39 @@ mod tests {
     use fleet_client::fake_bus::FakeBus;
 
     use super::*;
+
+    impl FleetBridge {
+        /// Create an enabled bridge backed by static agent data (no thread, no socket) for
+        /// deterministic unit tests.
+        pub(crate) fn from_static(agents: Vec<FleetAgent>) -> Self {
+            Self::from_static_with_host(agents, None)
+        }
+
+        /// Create an enabled static bridge scoped to an explicit `local_host` (deterministic tests).
+        pub(crate) fn from_static_with_host(
+            agents: Vec<FleetAgent>,
+            local_host: Option<String>,
+        ) -> Self {
+            Self {
+                enabled: true,
+                shared: Arc::new(Shared::new(SharedState {
+                    agents,
+                    local_host,
+                    ..SharedState::default()
+                })),
+                bus: None,
+                worker: None,
+            }
+        }
+
+        /// Snapshot clone of the latest known live fleet agents.
+        pub(crate) fn agents(&self) -> Vec<FleetAgent> {
+            if !self.enabled {
+                return Vec::new();
+            }
+            self.shared.state().agents.clone()
+        }
+    }
 
     fn sample_agent(name: &str, status: AgentStatus) -> FleetAgent {
         FleetAgent {
@@ -1108,7 +1104,7 @@ mod tests {
         assert!(!clean_badge.chars().any(char::is_control));
         assert!(clean_badge.contains('…'), "{clean_badge}");
 
-        let disabled = FleetBridge::start_disabled();
+        let disabled = FleetBridge::disabled();
         assert!(!disabled.is_enabled());
         assert!(disabled.worker.is_none());
         assert!(disabled.agents().is_empty());

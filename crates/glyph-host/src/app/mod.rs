@@ -10,6 +10,7 @@ mod frame;
 mod hud;
 mod input;
 mod inspect;
+mod output;
 mod plugins;
 mod remote_stream;
 mod render;
@@ -24,15 +25,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glam::Vec2;
-use glyph_compose::{SceneDump, StageCompositor};
+use glyph_compose::StageCompositor;
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{
     CompositorMessage, DebugOverlayFlags, ShaderSource, StageShaderKind, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
     build_dock_collapsed_tab, build_dock_sidebar_with_capacities, DockHiddenTerminalEntry,
-    DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, ThemeTokens, UiDrawList,
-    UiTemplate,
+    DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
@@ -59,9 +59,7 @@ use crate::dock::{
 };
 use crate::drag::DragController;
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
-use crate::input::{
-    HostKeyCommand, HoverOwner, HudHitRegion, ModifierTracker, PointerRouter, PopupHitRegion,
-};
+use crate::input::{HostKeyCommand, HoverOwner, ModifierTracker, PointerRouter, PopupHitRegion};
 use crate::keybinds::{KeybindAction, KeybindRegistry};
 use crate::kill_arm::{ArmedKillState, ArmedKillTarget, KillArmOutcome};
 use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
@@ -92,8 +90,7 @@ use crate::state_store::{
 use crate::{StageModKey, StageOptions};
 
 use self::config::default_live_config_path;
-use self::hud::OutputHudIds;
-use self::templates::{keep_template_cards, RegisteredProbe, RenderedTemplate};
+use self::templates::RegisteredProbe;
 use self::terminals::{collect_local_agent_palette_jumps, local_terminal_badge};
 
 /// User events waking the `winit` event loop from background threads (zero polling).
@@ -116,9 +113,8 @@ pub struct StageApp {
     animator: WindowAnimator,
     drag: DragController,
     dock: DockController,
-    dock_config_from_explicit_config: bool,
-    dock_surface_bounds: HashMap<OutputId, (usize, usize)>,
-    dock_hidden_bounds: HashMap<OutputId, (usize, usize)>,
+    /// The user changed the dock since stage.json was last written; the next autosave writes it.
+    dock_unsaved: bool,
     kill_arm: ArmedKillState,
     /// Local `termd_id`s currently being permanently killed so `WmEffect::CloseSurface` does not
     /// log a hide or flash them in `HIDDEN` before the async `send_kill` finishes in `g3d-termd`.
@@ -138,33 +134,25 @@ pub struct StageApp {
     ui_plugins: UiPluginHost,
     plugin_watcher: Option<PluginFileWatcher>,
     templates: BTreeMap<String, (LayerSurfaceId, UiTemplate)>,
-    template_draws: HashMap<OutputId, Vec<RenderedTemplate>>,
     template_pointer_captured: bool,
     probes: BTreeMap<String, RegisteredProbe>,
-    probe_redraw_pending: HashSet<OutputId>,
     debug_overlay: DebugOverlayFlags,
     env_profile_enabled: bool,
-    theme: ThemeTokens,
     terms: terminals::StageTerminals,
     providers: HashMap<SurfaceId, HostProvider>,
     control_server: Option<ControlServer>,
-    output_huds: HashMap<OutputId, OutputHudIds>,
-    hud_hit_regions: HashMap<OutputId, Vec<HudHitRegion>>,
+    /// Per-output state; an output's entry goes when it closes.
+    outputs: HashMap<OutputId, output::OutputState>,
     perf_hud_layer: LayerSurfaceId,
-    perf_hud_draws: HashMap<OutputId, UiDrawList>,
     perf_hud_pointer_captured: bool,
-    last_scene_dumps: HashMap<OutputId, SceneDump>,
     last_tick_phase_ms: f64,
     last_providers_phase_ms: f64,
-    last_output_frame_at: HashMap<OutputId, Instant>,
-    output_continuous_frame: HashMap<OutputId, bool>,
     prev_control_flow_poll: bool,
     had_window_event: bool,
     window_titlebars: HashMap<WindowId, UiDrawList>,
     pointer_router: PointerRouter,
     wayland: WaylandManager,
     wayland_cursors: HashMap<glyph_wayland::ClientId, CursorIcon>,
-    last_cursor: HashMap<OutputId, CursorIcon>,
     /// Previously displayed DMA-BUFs waiting to be attached to `queue.on_submitted_work_done`.
     pending_gpu_releases: Vec<(glyph_wayland::SurfaceKey, u32, u64)>,
     /// DMA-BUFs whose GPU submission has completed, ready to send `WaylandCommand::BufferDone`.
@@ -190,9 +178,6 @@ pub struct StageApp {
     pointer_output: Option<OutputId>,
     left_mouse_down: bool,
     alt_orbit_drag: Option<(OutputId, Vec2)>,
-    /// Outputs whose 3D perspective orbit/distance was manually adjusted (`Alt+drag` / `Alt+scroll`)
-    /// so `step_animations` preserves the user's angle/distance until `Mod+0` or leaving 3D mode.
-    user_orbited_3d: HashSet<OutputId>,
     next_surface_id: u64,
     next_texture_id: u64,
     next_layer_id: u64,
@@ -202,7 +187,6 @@ pub struct StageApp {
     booted: bool,
     shutting_down: bool,
     persist_disabled: bool,
-    pending_add_output: bool,
     boot_error: Option<String>,
 }
 
@@ -238,9 +222,7 @@ impl StageApp {
             animator: WindowAnimator::new(),
             drag: DragController::new(),
             dock: DockController::default(),
-            dock_config_from_explicit_config: false,
-            dock_surface_bounds: HashMap::new(),
-            dock_hidden_bounds: HashMap::new(),
+            dock_unsaved: false,
             kill_arm: ArmedKillState::new(),
             pending_kill_termd_ids: HashSet::new(),
             autosave: StateAutosave::new(),
@@ -256,33 +238,24 @@ impl StageApp {
             ui_plugins,
             plugin_watcher: None,
             templates: BTreeMap::new(),
-            template_draws: HashMap::new(),
             template_pointer_captured: false,
             probes: BTreeMap::new(),
-            probe_redraw_pending: HashSet::new(),
             debug_overlay: DebugOverlayFlags::default(),
             env_profile_enabled: false,
-            theme: ThemeTokens::default(),
             terms,
             providers: HashMap::new(),
             control_server: None,
-            output_huds: HashMap::new(),
-            hud_hit_regions: HashMap::new(),
+            outputs: HashMap::new(),
             perf_hud_layer: LayerSurfaceId(u64::MAX - 1),
-            perf_hud_draws: HashMap::new(),
             perf_hud_pointer_captured: false,
-            last_scene_dumps: HashMap::new(),
             last_tick_phase_ms: 0.0,
             last_providers_phase_ms: 0.0,
-            last_output_frame_at: HashMap::new(),
-            output_continuous_frame: HashMap::new(),
             prev_control_flow_poll: false,
             had_window_event: false,
             window_titlebars: HashMap::new(),
             pointer_router: PointerRouter::new(),
             wayland: WaylandManager::disabled(),
             wayland_cursors: HashMap::new(),
-            last_cursor: HashMap::new(),
             pending_gpu_releases: Vec::new(),
             completed_gpu_releases: Arc::new(Mutex::new(Vec::new())),
             in_flight_gpu_callbacks: Arc::new(AtomicUsize::new(0)),
@@ -304,7 +277,6 @@ impl StageApp {
             pointer_output: None,
             left_mouse_down: false,
             alt_orbit_drag: None,
-            user_orbited_3d: HashSet::new(),
             next_surface_id: 1,
             next_texture_id: 1,
             next_layer_id: 1000,
@@ -314,7 +286,6 @@ impl StageApp {
             booted: false,
             shutting_down: false,
             persist_disabled: false,
-            pending_add_output: false,
             boot_error: None,
         }
     }

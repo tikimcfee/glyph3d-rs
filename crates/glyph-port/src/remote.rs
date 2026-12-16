@@ -852,11 +852,6 @@ impl RemoteStreamClient {
         self.send(RemotePacket::Input { event })
     }
 
-    /// Send a liveness `Ping` packet.
-    pub fn send_ping(&self, nonce: u64) -> bool {
-        self.send(RemotePacket::Ping { nonce })
-    }
-
     /// Send a graceful `Close` packet to the remote producer.
     pub fn send_close(&self) -> bool {
         self.send(RemotePacket::Close)

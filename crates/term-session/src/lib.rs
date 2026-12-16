@@ -25,7 +25,7 @@ pub use coalesce::{
     DEFAULT_GROW_REPAINT_SETTLE, DEFAULT_INBOX_MAX_BYTES, DEFAULT_SYNC_TIMEOUT,
 };
 pub use conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
-pub use directory::{Done, NsState, Snapshot, TerminalDirectory, Ticket};
+pub use directory::{Captured, Done, NsState, Snapshot, TerminalDirectory, Ticket};
 pub use glyph_vt::Theme;
 pub use hub::{
     DaemonEvent, DaemonState, HubOptions, SessionHub, SessionSeed, SpawnOptions, SubscribeMode,

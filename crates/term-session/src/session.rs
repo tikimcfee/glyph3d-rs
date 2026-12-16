@@ -82,15 +82,7 @@ impl Default for ScrollbackState {
     }
 }
 
-impl ScrollbackState {
-    pub fn history_len(&self) -> u64 {
-        self.max
-    }
-
-    pub fn is_at_bottom(&self) -> bool {
-        self.at_bottom
-    }
-}
+impl ScrollbackState {}
 
 /// How a terminal's process exited (`Event::Exit`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,6 +397,10 @@ pub(crate) enum AsyncCmd {
     },
     Unsubscribe {
         handle: u32,
+    },
+    /// Answered once every command queued before it has been sent and replied to.
+    Barrier {
+        done: std::sync::mpsc::SyncSender<()>,
     },
 }
 
@@ -734,14 +730,6 @@ impl TerminalSession {
         self.meta.scrollback
     }
 
-    pub fn bell_count(&self) -> u64 {
-        self.meta.bell_total
-    }
-
-    pub fn unread_bells(&self) -> u64 {
-        self.meta.bell_total.saturating_sub(self.seen_bells)
-    }
-
     pub fn take_bell(&mut self) -> u64 {
         let delta = self.meta.bell_total.saturating_sub(self.seen_bells);
         self.seen_bells = self.meta.bell_total;
@@ -772,10 +760,6 @@ impl TerminalSession {
         self.meta.created_at
     }
 
-    pub fn is_transient_owner(&self) -> bool {
-        self.meta.role == Role::Own && self.meta.transient_own
-    }
-
     pub fn cached_lease(&self) -> Option<&CachedLease> {
         self.meta.cached_lease.as_ref()
     }
@@ -784,17 +768,8 @@ impl TerminalSession {
         self.meta.was_durable_owner
     }
 
-    pub fn is_suspended(&self) -> bool {
-        self.meta.suspended
-    }
-
     pub fn is_awaiting_unsuspend_state(&self) -> bool {
         self.shared.awaiting_unsuspend_state.load(Ordering::Acquire)
-    }
-
-    /// Whether this panel itself is shown (`wall.show` vs `wall.hide`).
-    pub fn is_panel_visible(&self) -> bool {
-        self.shared.panel_visible.load(Ordering::Acquire)
     }
 
     /// Effective visibility (`panel_visible && !window_suspended`).
@@ -883,12 +858,6 @@ impl TerminalSession {
 
     pub fn is_live(&self) -> bool {
         self.meta.conn_state.is_live() && !self.is_ended()
-    }
-
-    pub fn set_dismissible_on_close(&self, yes: bool) {
-        self.shared
-            .dismissible_on_close
-            .store(yes, Ordering::Release);
     }
 
     pub fn is_pending_live(&self) -> bool {
@@ -1203,54 +1172,6 @@ impl TerminalSession {
             id: self.id.clone(),
             view,
             inbox: Arc::clone(&self.inbox),
-        });
-    }
-
-    pub fn send_repaint(&self) {
-        if !self.is_live() && !self.is_pending_live() {
-            return;
-        }
-        self.hub.send_async(AsyncCmd::Repaint {
-            handle: self.handle,
-            id: self.id.clone(),
-            shared: Arc::clone(&self.shared),
-            inbox: None,
-        });
-    }
-
-    pub fn send_take(&self, opts: TakeOptions) {
-        if !self.accepts_input() {
-            return;
-        }
-        if self.is_awaiting_unsuspend_state() {
-            // Never blindly send a pre-hide `take` before post-unsuspend `EVENT state` lands;
-            // push a refusal so `wall-core` snaps any preview box back instead of sticking.
-            if let Ok(mut guard) = self.shared.published.lock() {
-                guard.pending_take_refusals.push(TakeRefusal {
-                    code: code::BUSY.to_owned(),
-                    message: "panel is refreshing after show; retry".to_owned(),
-                    owner: None,
-                });
-            }
-            self.shared.has_news.store(true, Ordering::Release);
-            (self.hub.wake_fn())();
-            return;
-        }
-        if opts.size.is_some() {
-            self.shared.resize_asked.store(true, Ordering::Release);
-        }
-        if opts.transient && !opts.recall {
-            self.shared.caller_lease.store(true, Ordering::Release);
-        }
-        self.hub.send_async(AsyncCmd::Take {
-            handle: self.handle,
-            id: self.id.clone(),
-            opts,
-            silent_refusal: false,
-            reclaim_durable: false,
-            shared: Arc::clone(&self.shared),
-            inbox: Arc::clone(&self.inbox),
-            wake: self.hub.wake_fn(),
         });
     }
 
@@ -3663,6 +3584,9 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
             AsyncCmd::Unsubscribe { handle } => {
                 active_pastes.remove(&handle);
                 let _ = termd.unsubscribe(handle);
+            }
+            AsyncCmd::Barrier { done } => {
+                let _ = done.try_send(());
             }
         }
     }

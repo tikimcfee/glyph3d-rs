@@ -115,7 +115,7 @@ pub struct HubOptions {
 impl Default for HubOptions {
     fn default() -> Self {
         Self {
-            client_name: "glyph-stage".into(),
+            client_name: "term-session".into(),
             connect: ConnectOptions::default(),
             theme: Theme::default(),
             coalesce: CoalescePolicy::default(),
@@ -327,6 +327,16 @@ impl HubInner {
         self.async_queue.push(cmd);
     }
 
+    /// Returns once the async worker has sent every command queued before this call and termd
+    /// has answered it, so a subscribe never overtakes the unsubscribe of a session dropped just
+    /// before it (`already_subscribed`). At once when the hub is closing. Never call it from the
+    /// async worker.
+    fn after_queued(&self) {
+        let (done, sent) = std::sync::mpsc::sync_channel(1);
+        self.send_async(AsyncCmd::Barrier { done });
+        let _ = sent.recv();
+    }
+
     fn begin_subscribe_n(&self, count: usize) -> PendingSubscribeGuard<'_> {
         let mut table = self.routing.lock().expect("routing mutex poisoned");
         table.pending_subscribes += count;
@@ -521,6 +531,7 @@ impl SessionHub {
         };
         let seed = SessionSeed::default();
         let effective = self.prepare_subscribe(&opts, &seed);
+        self.inner.after_queued();
         let pending = self.inner.begin_subscribe_n(1);
         let sub = self.inner.termd_handle().subscribe_with(&effective)?;
         let state_events = effective.state_events.unwrap_or(false);
@@ -646,6 +657,7 @@ impl SessionHub {
         };
         self.inner.negotiate_mode(&mut sub_req, &welcome);
         let cells = sub_req.mode == Mode::Cells;
+        self.inner.after_queued();
         let pending = self.inner.begin_subscribe_n(1);
         let (created, sub) = self
             .inner

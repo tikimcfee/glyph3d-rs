@@ -68,21 +68,6 @@ impl RemoteStreamProvider {
         })
     }
 
-    #[must_use]
-    pub fn addr(&self) -> &str {
-        &self.addr
-    }
-
-    #[must_use]
-    pub fn is_connected(&self) -> bool {
-        self.connected && !self.closed
-    }
-
-    #[must_use]
-    pub fn pixels(&self) -> &PixelSurface {
-        &self.pixels
-    }
-
     pub fn pixels_mut(&mut self) -> &mut PixelSurface {
         &mut self.pixels
     }
@@ -206,6 +191,12 @@ mod tests {
         FrameEncoding, Modifiers, PixelFormat, SurfaceInput, REMOTE_PROTOCOL_VERSION,
     };
     use glyph_wm::{ConfigureSerial, WindowConfigure, WindowStateFlags};
+
+    impl RemoteStreamProvider {
+        pub(crate) fn is_connected(&self) -> bool {
+            self.connected && !self.closed
+        }
+    }
 
     use super::super::terminal::{parse_remote_tty_target, DEFAULT_REMOTE_NAMESPACE};
     use super::*;

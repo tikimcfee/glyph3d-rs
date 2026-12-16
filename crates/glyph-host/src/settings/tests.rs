@@ -157,7 +157,7 @@ fn keybindings_recording_shows_live_keys_commits_and_resets_and_blur_cancels() {
     };
     assert!(!persist);
     cfg = *next;
-    reg.set_config(cfg.keybinds.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.keybinds.clone());
     assert!(!win.is_recording());
     assert_eq!(
         reg.display_for(KeybindAction::FocusLeft),
@@ -177,7 +177,7 @@ fn keybindings_recording_shows_live_keys_commits_and_resets_and_blur_cancels() {
         panic!("expected ApplyConfig on reset");
     };
     cfg = *next;
-    reg.set_config(cfg.keybinds.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.keybinds.clone());
     assert!(!reg.is_customized(KeybindAction::FocusLeft));
 
     // Blur cancels active recording cleanly.
@@ -683,7 +683,9 @@ fn settings_and_dock_roundtrip_stage_config_keybinds_and_palette_shortcuts() {
     std::fs::create_dir_all(&dir).expect("create temp config dir");
     let tmp = dir.join("stage.json");
     crate::live_config::save_live_config(&tmp, &cfg).expect("save combined stage.json");
-    let loaded = crate::live_config::load_live_config(&tmp).expect("load combined stage.json");
+    let loaded =
+        crate::live_config::StageLiveConfig::from_json_bytes(&std::fs::read(&tmp).unwrap())
+            .expect("load combined stage.json");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(loaded, cfg);
 
@@ -821,7 +823,9 @@ fn primary_modifier_switches_live_persists_and_resets_in_settings() {
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let tmp = dir.join("stage.json");
     crate::live_config::save_live_config(&tmp, &cfg).expect("save stage.json");
-    let loaded = crate::live_config::load_live_config(&tmp).expect("load stage.json");
+    let loaded =
+        crate::live_config::StageLiveConfig::from_json_bytes(&std::fs::read(&tmp).unwrap())
+            .expect("load stage.json");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(loaded.keybinds.wm_mod, Some(StageModKey::CtrlAlt));
 
@@ -1116,7 +1120,7 @@ fn fuzzy_search_across_keybindings_and_properties_ranks_scopes_and_edits_in_plac
         panic!("expected ApplyConfig committing keybind inside search results");
     };
     cfg = *next;
-    reg.set_config(cfg.keybinds.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.keybinds.clone());
     assert_eq!(reg.display_for(KeybindAction::ToggleMinimap), "Ctrl+Alt+M");
     assert_eq!(win.search_query(), "minimap");
 
@@ -1419,7 +1423,7 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
         KeyChord::parse("Ctrl+Alt+D").unwrap(),
         StageModKey::Super,
     );
-    reg.set_config(cfg.keybinds.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.keybinds.clone());
     let _ = click_hit(
         &mut win,
         "settings:prop:edit:dock.width",

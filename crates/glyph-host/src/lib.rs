@@ -3,30 +3,39 @@
 //! (`term-session` + `g3d-termd`) and 3D Repo (`glyph-engine`) surface providers,
 //! a Unix-socket `ControlPort` server, and ray-plane input routing.
 
-pub mod anim;
-pub mod app;
-pub mod camera_framing;
-pub mod clipboard;
-pub mod control_server;
-pub mod dock;
-pub mod drag;
-pub mod fleet_bridge;
-pub mod input;
-pub mod keybinds;
-pub mod kill_arm;
-pub mod launcher;
-pub mod live_config;
-pub mod logging;
-pub mod metrics;
-pub mod palette;
-pub mod plugin;
-pub mod providers;
-pub mod screens;
-pub mod settings;
-pub mod state_store;
-pub mod terminal_plan;
+mod anim;
+mod app;
+mod camera_framing;
+mod clipboard;
+mod control_server;
+mod dock;
+mod drag;
+mod fleet_bridge;
+mod input;
+mod keybinds;
+mod kill_arm;
+mod launcher;
+mod live_config;
+mod logging;
+
+pub use logging::init_stage_logging;
+mod metrics;
+mod palette;
+mod plugin;
+mod providers;
+mod screens;
+mod settings;
+mod state_store;
+mod terminal_plan;
 
 use std::path::PathBuf;
+
+/// Stage's name on disk: its folder under the state, cache and runtime directories and the
+/// prefix of its per-process files. Renaming Stage starts here and at [`TERMD_CLIENT_NAME`].
+pub const APP_NAME: &str = "glyph-stage";
+
+/// The client name Stage gives g3d-termd; `agent stage` (rmuxai `display_clients`) looks for it.
+pub const TERMD_CLIENT_NAME: &str = "glyph-host-stage";
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
