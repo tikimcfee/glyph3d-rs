@@ -166,6 +166,18 @@ impl ScratchDaemon {
     fn target(&self) -> Target {
         Target::namespace_in(&self.dir, &self.ns)
     }
+
+    /// Starts the scratch daemon (`g3d-termd --daemon`, as a down namespace's spawn does) and
+    /// returns once it listens.
+    fn start(&self) {
+        termd_client::Termd::connect_or_start_with(
+            &self.target(),
+            "scratch-start",
+            termd_client::ConnectOptions::default(),
+            Box::new(|| {}),
+        )
+        .expect("start scratch daemon");
+    }
 }
 
 impl Drop for ScratchDaemon {
@@ -370,7 +382,8 @@ fn roundtrip_29(mode: SubscribeMode) {
     fs::create_dir_all(&markers_dir).expect("create markers dir");
 
     let wake_sig = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(
+    scratch.start();
+    let hub = SessionHub::connect_with(
         &scratch.target(),
         HubOptions {
             subscribe_mode: mode,
