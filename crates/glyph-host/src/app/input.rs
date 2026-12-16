@@ -120,6 +120,9 @@ impl StageApp {
                 );
             }
             HostKeyCommand::KillApp(pid) => self.kill_app_command(pid),
+            HostKeyCommand::StopGroup(key) => {
+                let _ = self.trigger_stop_group(&key);
+            }
             HostKeyCommand::TogglePerfHud => {
                 let mut next = self.debug_overlay;
                 next.toggle_perf_hud();

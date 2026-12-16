@@ -84,6 +84,11 @@ impl StageTerminals {
             .cloned()
     }
 
+    /// The directory's view as Stage last read it.
+    pub(super) fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
     /// The live terminals of `target`, empty unless it is live.
     pub(super) fn terminals_of(&self, target: &Target) -> &[TermInfo] {
         match self.snapshot.namespaces.get(target) {
