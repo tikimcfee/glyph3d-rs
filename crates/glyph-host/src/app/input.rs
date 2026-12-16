@@ -948,29 +948,11 @@ impl StageApp {
                 }
                 // Test `template_draws` BEFORE `perf_hud_draws` to match top-to-bottom paint
                 // stacking (`build_hud_for_output` appends live templates after `PerfHud`).
-                if let Some(tpl_draws) = self.template_draws.get(&output_id) {
-                    let hit = tpl_draws.iter().rev().find_map(|rt| {
-                        let lx = logical_pt.x - rt.rect.x;
-                        let ly = logical_pt.y - rt.rect.y;
-                        if lx < 0.0 || ly < 0.0 || lx > rt.rect.width || ly > rt.rect.height {
-                            return None;
-                        }
-                        rt.draw_list
-                            .hit_test(lx, ly)
-                            .map(|hid| (rt.id.clone(), hid.to_owned()))
-                    });
-                    if let Some((tpl_id, hit_id)) = hit {
-                        if pressed && btn == glyph_port::MouseButton::Left {
-                            self.template_pointer_captured = true;
-                            if hit_id == format!("close_template:{tpl_id}")
-                                || hit_id == "close_template"
-                            {
-                                self.remove_template_by_id(&tpl_id);
-                                self.screens.mark_redraw_all();
-                            }
-                        }
-                        return;
+                if let Some((tpl_id, hit_id)) = self.template_hit(output_id, logical_pt) {
+                    if pressed && btn == glyph_port::MouseButton::Left {
+                        self.press_template(&tpl_id, &hit_id);
                     }
+                    return;
                 }
                 if self.debug_overlay.perf_hud {
                     if let Some(perf_dl) = self.perf_hud_draws.get(&output_id) {

@@ -257,16 +257,7 @@ impl StageApp {
             changed = true;
             self.apply_watched_config_text(&raw_cfg, false);
         }
-        if self
-            .plugin_watcher
-            .as_ref()
-            .is_some_and(PluginFileWatcher::take_changed)
-        {
-            changed = true;
-            if let Err(err) = self.reload_ui_plugin(None) {
-                log::warn!("glyph-host: watched UI plugin reload failed: {err}");
-            }
-        }
+        changed |= self.poll_plugin_watcher();
         changed
     }
 }

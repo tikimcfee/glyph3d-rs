@@ -546,36 +546,13 @@ impl StageApp {
         }
 
         // Live declarative `UiTemplate` overlay cards (Tier 3a).
-        if !self.templates.is_empty() && active_output == Some(output_id) {
-            let output_size = out.logical_size;
-            let inspect_json = self.build_inspect_json(true);
-            let mut rendered = Vec::with_capacity(self.templates.len());
-            for (id, (layer_id, tpl)) in &self.templates {
-                match tpl.render(&inspect_json, output_size, &self.theme) {
-                    Ok(Some((rect, dl))) => {
-                        let r = Rect2D::new(rect[0], rect[1], rect[2], rect[3]);
-                        built.push((*layer_id, r, dl.clone()));
-                        rendered.push(RenderedTemplate {
-                            id: id.clone(),
-                            layer_id: *layer_id,
-                            rect: r,
-                            draw_list: dl,
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        log::warn!("glyph-host: template '{id}' render failed: {err}");
-                    }
-                }
-            }
-            if rendered.is_empty() {
-                self.template_draws.remove(&output_id);
-            } else {
-                self.template_draws.insert(output_id, rendered);
-            }
-        } else {
-            self.template_draws.remove(&output_id);
-        }
+        let cards = self.render_live_templates(out.logical_size, active_output == Some(output_id));
+        built.extend(
+            cards
+                .iter()
+                .map(|c| (c.layer_id, c.rect, c.draw_list.clone())),
+        );
+        keep_template_cards(&mut self.template_draws, output_id, cards);
 
         // Native floating two-pane Stage Settings window (`Mod+,`).
         if self.settings.is_open() && active_output == Some(output_id) {
@@ -640,22 +617,6 @@ impl StageApp {
         if let Some(transient) = self.diagnostics.notice() {
             return Some(transient);
         }
-        let best_probe = self
-            .probes
-            .values()
-            .filter(|p| p.active && !p.label.trim().is_empty())
-            .max_by_key(|p| match p.compiled.rule().severity {
-                ProbeSeverity::Error => 3u8,
-                ProbeSeverity::Warn => 2u8,
-                ProbeSeverity::Info => 1u8,
-            });
-        if let Some(p) = best_probe {
-            let mut text = p.label.trim().to_owned();
-            if text.chars().count() > 24 {
-                text = text.chars().take(23).collect::<String>() + "…";
-            }
-            return Some((text, p.color));
-        }
-        None
+        self.probe_notice()
     }
 }

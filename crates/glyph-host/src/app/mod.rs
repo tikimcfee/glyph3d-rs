@@ -31,13 +31,13 @@ use glyph_compose::{
 };
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{
-    CompositorMessage, ControlCommand, ControlResponse, DebugOverlayFlags, ShaderSource,
-    StageShaderKind, SurfaceInput, SurfaceMessage, WmEvent,
+    CompositorMessage, DebugOverlayFlags, ShaderSource, StageShaderKind, SurfaceInput,
+    SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_dock_collapsed_tab, build_dock_sidebar_with_capacities, CompiledProbe,
-    DockHiddenTerminalEntry, DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace,
-    ProbeRule, ProbeSeverity, ProbeStatus, ThemeTokens, TitleBarModel, UiDrawList, UiTemplate,
+    build_dock_collapsed_tab, build_dock_sidebar_with_capacities, DockHiddenTerminalEntry,
+    DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, ThemeTokens, TitleBarModel,
+    UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
@@ -58,7 +58,7 @@ use crate::camera_framing::{
     compute_perspective_landing, compute_perspective_target, perspective_ortho_equivalent_distance,
 };
 use crate::clipboard::HostClipboard;
-use crate::control_server::{handle_wm_control, ControlServer};
+use crate::control_server::ControlServer;
 use crate::dock::{
     collect_dock_surfaces, dock_layer_layout, provider_kind_badge,
     sync_output_dock_and_minimap_layers, DockAction, DockController,
@@ -81,10 +81,9 @@ use crate::metrics::{
     NOTICE_ACTION_WARN_COLOR,
 };
 use crate::palette::{
-    expand_tilde_path, parse_palette_hit, running_app_command, CommandPalette, PaletteCommand,
-    PaletteOutcome,
+    parse_palette_hit, running_app_command, CommandPalette, PaletteCommand, PaletteOutcome,
 };
-use crate::plugin::{PluginConfig, PluginFileWatcher, PluginReloadOutcome, UiPluginHost};
+use crate::plugin::{PluginConfig, PluginFileWatcher, UiPluginHost};
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
 use crate::providers::repo_scene::resolve_default_repo_dir;
 use crate::providers::terminal::{nested_wayland_terminal_env, resolve_bus_stream_socket};
@@ -94,7 +93,7 @@ use crate::providers::{
     RemoteStreamProvider, Scene3DProvider, TerminalHub, WaylandManager, WaylandSurfaceProvider,
 };
 use crate::screens::{default_camera_for_viewport, ScreenSet};
-use crate::settings::{SettingsOutcome, SettingsTab, SettingsWindow};
+use crate::settings::{SettingsOutcome, SettingsWindow};
 use crate::state_store::{
     load_stage_state_detailed, match_restored_windows, quarantine_corrupt_state,
     resolve_state_path, save_stage_state, LoadStateError, StageStateFile, StateAutosave,
@@ -105,8 +104,7 @@ use crate::{StageModKey, StageOptions};
 use self::config::default_live_config_path;
 use self::hud::OutputHudIds;
 use self::templates::{
-    consume_probe_redraw_gate, RegisteredProbe, RenderedTemplate, MAX_LIVE_PROBES,
-    MAX_LIVE_TEMPLATES,
+    consume_probe_redraw_gate, keep_template_cards, RegisteredProbe, RenderedTemplate,
 };
 use self::terminals::{collect_local_agent_palette_jumps, local_terminal_badge};
 
@@ -223,7 +221,11 @@ pub struct StageApp {
 
 impl StageApp {
     #[must_use]
-    pub fn new(opts: StageOptions, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(
+        opts: StageOptions,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        launcher: AppLauncher,
+    ) -> Self {
         let now = Instant::now();
         let palette = CommandPalette::new(opts.wm_mod);
         let wm_mod_cli_override = opts.wm_mod_explicit.then_some(opts.wm_mod);
@@ -304,7 +306,7 @@ impl StageApp {
             keybinds,
             settings: SettingsWindow::new(),
             settings_layer: LayerSurfaceId(u64::MAX - 2),
-            launcher: AppLauncher::with_default_path(),
+            launcher,
             metrics: StageMetrics::with_start(now),
             diagnostics,
             fleet: FleetBridge::disabled(),
@@ -432,7 +434,7 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = proxy.send_event(HostUserEvent::Wake);
     });
-    let mut app = StageApp::new(opts, wake);
+    let mut app = StageApp::new(opts, wake, AppLauncher::with_default_path());
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("winit event loop error: {e}"))?;

@@ -1,6 +1,65 @@
-//! ControlPort commands: `drain_control_requests` answers every queued request.
+//! ControlPort commands: `drain_control_requests` answers every queued request through
+//! `handle_control_request`, one match with one short method per command. The template,
+//! probe and plugin commands are answered in `templates.rs` and `plugins.rs`.
 
-use super::*;
+use std::path::PathBuf;
+
+use glyph_port::{
+    ControlCommand, ControlRequest, ControlResponse, DebugOverlayFlags, ShaderSource,
+    StageShaderKind,
+};
+use glyph_wm::{OutputId, SurfaceId, WindowId, WmAction};
+use serde::Serialize;
+
+use super::StageApp;
+use crate::control_server::handle_wm_control;
+use crate::keybinds::KeybindConfigPatch;
+use crate::live_config::StageConfigPatch;
+use crate::palette::expand_tilde_path;
+use crate::providers::repo_scene::resolve_default_repo_dir;
+use crate::providers::HostProvider;
+use crate::settings::SettingsTab;
+
+/// Whether `command` can change Stage state, so a successful reply needs a redraw.
+fn command_mutates(command: &ControlCommand) -> bool {
+    !matches!(
+        command,
+        ControlCommand::ListPorts
+            | ControlCommand::Inspect
+            | ControlCommand::ListApps
+            | ControlCommand::QueryAdapter { .. }
+            | ControlCommand::SampleFrames { .. }
+            | ControlCommand::SurfaceTree
+            | ControlCommand::DumpScene { .. }
+            | ControlCommand::CaptureOutput { .. }
+            | ControlCommand::GetConfig
+            | ControlCommand::PluginStatus
+            | ControlCommand::ListTemplates
+            | ControlCommand::ListProbes
+    )
+}
+
+/// The reply to a command that opened a window.
+fn window_reply(id: u64, opened: Result<(WindowId, SurfaceId), String>) -> ControlResponse {
+    match opened {
+        Ok((win_id, sid)) => ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "window_id": win_id.0,
+                "surface_id": sid.0,
+            }),
+        ),
+        Err(e) => ControlResponse::err(id, e),
+    }
+}
+
+/// `value` as the reply, or an error naming `what` failed to serialize.
+pub(super) fn json_reply(id: u64, what: &str, value: impl Serialize) -> ControlResponse {
+    match serde_json::to_value(value) {
+        Ok(val) => ControlResponse::ok(id, val),
+        Err(e) => ControlResponse::err(id, format!("{what} serialize failed: {e}")),
+    }
+}
 
 impl StageApp {
     /// Drain pending control requests, returning `(handled_any, mutated_any)`.
@@ -14,568 +73,8 @@ impl StageApp {
         }
         let mut mutated = false;
         for item in pending {
-            if let ControlCommand::Dispatch { action } = &item.request.command {
-                let close_target = match action {
-                    WmAction::CloseFocused => self.wm.seat.keyboard_focus,
-                    WmAction::CloseWindow(w) => Some(*w),
-                    _ => None,
-                };
-                if let Some(win_id) = close_target {
-                    if let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) {
-                        if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
-                            if !w.is_closed() {
-                                w.request_graceful_close();
-                                self.flush_provider_outboxes();
-                                mutated = true;
-                                let req_id = item.request.id;
-                                item.respond(ControlResponse::ok(
-                                    req_id,
-                                    serde_json::json!({ "close_requested": win_id.0 }),
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(resp) = handle_wm_control(&mut self.wm, &item.request) {
-                if matches!(item.request.command, ControlCommand::Dispatch { .. }) {
-                    self.mark_state_dirty();
-                    mutated = true;
-                }
-                item.respond(resp);
-                continue;
-            }
-            let req_id = item.request.id;
-            let is_mutating = !matches!(
-                item.request.command,
-                ControlCommand::ListPorts
-                    | ControlCommand::Inspect
-                    | ControlCommand::ListApps
-                    | ControlCommand::QueryAdapter { .. }
-                    | ControlCommand::SampleFrames { .. }
-                    | ControlCommand::SurfaceTree
-                    | ControlCommand::DumpScene { .. }
-                    | ControlCommand::CaptureOutput { .. }
-                    | ControlCommand::GetConfig
-                    | ControlCommand::PluginStatus
-                    | ControlCommand::ListTemplates
-                    | ControlCommand::ListProbes
-            );
-            let resp = match item.request.command.clone() {
-                ControlCommand::SpawnTerminal { title, command } => {
-                    match self.spawn_terminal(title, command) {
-                        Ok((win_id, sid)) => ControlResponse::ok(
-                            req_id,
-                            serde_json::json!({
-                                "window_id": win_id.0,
-                                "surface_id": sid.0,
-                            }),
-                        ),
-                        Err(e) => ControlResponse::err(req_id, e),
-                    }
-                }
-                ControlCommand::SpawnRepoScene { path, title } => {
-                    let resolved = if path.trim().is_empty() {
-                        let cwd = std::env::current_dir().ok();
-                        let home = std::env::var_os("HOME")
-                            .filter(|v| !v.is_empty())
-                            .map(PathBuf::from);
-                        resolve_default_repo_dir(
-                            self.opts.repo_dir.as_deref(),
-                            cwd.as_deref(),
-                            home.as_deref(),
-                        )
-                    } else {
-                        Some(expand_tilde_path(path.trim()))
-                    };
-                    match resolved {
-                        Some(dir) => match self.spawn_repo_scene(dir, title) {
-                            Ok((win_id, sid)) => ControlResponse::ok(
-                                req_id,
-                                serde_json::json!({
-                                    "window_id": win_id.0,
-                                    "surface_id": sid.0,
-                                }),
-                            ),
-                            Err(e) => ControlResponse::err(req_id, e),
-                        },
-                        None => {
-                            let err = "no --stage-repo configured and no git repository found below $HOME; pass an explicit path".to_owned();
-                            tracing::warn!(target: "glyph_host::repo", error = %err, "SpawnRepoScene rejected");
-                            self.record_diagnostic_error("repo", "NO REPO", &err);
-                            ControlResponse::err(req_id, err)
-                        }
-                    }
-                }
-                ControlCommand::ListPorts => ControlResponse::ok(req_id, self.list_ports()),
-                ControlCommand::SpawnApp { argv, title } => {
-                    // Wayland clients name their own toplevels; `title` has no channel to them.
-                    if let Some(t) = title {
-                        log::debug!("glyph-host: SpawnApp title {t:?} not applied (client-owned)");
-                    }
-                    match self.launch_wayland_app(&argv) {
-                        Ok(info) => {
-                            let msg = match &info.log_path {
-                                Some(path) => format!(
-                                    "launched {} (pid {}, log={})",
-                                    info.name,
-                                    info.pid,
-                                    path.display()
-                                ),
-                                None => format!("launched {} (pid {})", info.name, info.pid),
-                            };
-                            self.diagnostics.record("info", "app", msg);
-                            self.dismiss_transient_notice_on_user_action();
-                            ControlResponse::ok(
-                                req_id,
-                                serde_json::json!({
-                                    "pid": info.pid,
-                                    "wayland_display": self.wayland.display(),
-                                    "log_path": info.log_path,
-                                }),
-                            )
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "glyph_host::app",
-                                ?argv,
-                                error = %e,
-                                "ControlCommand::SpawnApp failed"
-                            );
-                            self.record_diagnostic_error(
-                                "app",
-                                "APP ERR",
-                                format!("launch {argv:?}: {e}"),
-                            );
-                            ControlResponse::err(req_id, e)
-                        }
-                    }
-                }
-                ControlCommand::SpawnRemoteTty {
-                    host,
-                    command,
-                    title,
-                } => match self.spawn_remote_tty_window(&host, command, title) {
-                    Ok((win_id, sid)) => ControlResponse::ok(
-                        req_id,
-                        serde_json::json!({
-                            "window_id": win_id.0,
-                            "surface_id": sid.0,
-                        }),
-                    ),
-                    Err(e) => ControlResponse::err(req_id, e),
-                },
-                ControlCommand::ConnectRemoteStream { addr, title } => {
-                    match self.connect_remote_stream(&addr, title) {
-                        Ok((win_id, sid)) => ControlResponse::ok(
-                            req_id,
-                            serde_json::json!({
-                                "window_id": win_id.0,
-                                "surface_id": sid.0,
-                            }),
-                        ),
-                        Err(e) => ControlResponse::err(req_id, e),
-                    }
-                }
-                ControlCommand::Inspect => {
-                    let _ = self.refresh_hidden_terminals();
-                    if self.evaluate_probes() {
-                        mutated = true;
-                    }
-                    let inputs = self.build_inspect_inputs();
-                    let telemetry = self.build_inspect_telemetry();
-                    match serde_json::to_value(
-                        self.metrics.snapshot_with_telemetry(inputs, telemetry),
-                    ) {
-                        Ok(val) => ControlResponse::ok(req_id, val),
-                        Err(e) => {
-                            ControlResponse::err(req_id, format!("inspect serialize failed: {e}"))
-                        }
-                    }
-                }
-                ControlCommand::SampleFrames { reset, include_raw } => {
-                    let payload = self.metrics.sample_frames(reset, include_raw);
-                    match serde_json::to_value(payload) {
-                        Ok(val) => ControlResponse::ok(req_id, val),
-                        Err(e) => ControlResponse::err(
-                            req_id,
-                            format!("sample_frames serialize failed: {e}"),
-                        ),
-                    }
-                }
-                ControlCommand::SurfaceTree => {
-                    let _ = self.refresh_hidden_terminals();
-                    ControlResponse::ok(req_id, self.build_surface_tree())
-                }
-                ControlCommand::DumpScene { output_id } => {
-                    let target = output_id
-                        .or(self.wm.seat.active_output)
-                        .or_else(|| self.screens.output_ids().first().copied());
-                    let dump = target
-                        .and_then(|o| self.last_scene_dumps.get(&o).cloned())
-                        .or_else(|| {
-                            self.compositor
-                                .as_ref()
-                                .and_then(StageCompositor::inspect_last_plan)
-                        });
-                    match dump {
-                        Some(d) => match serde_json::to_value(d) {
-                            Ok(val) => ControlResponse::ok(req_id, val),
-                            Err(e) => ControlResponse::err(
-                                req_id,
-                                format!("dump_scene serialize failed: {e}"),
-                            ),
-                        },
-                        None => ControlResponse::err(req_id, "no rendered scene available yet"),
-                    }
-                }
-                ControlCommand::CaptureOutput { output_id, path } => {
-                    match self.capture_output_png(output_id, &path) {
-                        Ok(val) => ControlResponse::ok(req_id, val),
-                        Err(e) => ControlResponse::err(req_id, e),
-                    }
-                }
-                ControlCommand::SetDebugOverlay { flags } => {
-                    self.set_debug_overlay(flags);
-                    ControlResponse::ok(req_id, serde_json::json!({ "flags": self.debug_overlay }))
-                }
-                ControlCommand::ReloadShader { shader, source } => {
-                    match self.reload_shader_source(shader, source) {
-                        Ok(val) => ControlResponse::ok(req_id, val),
-                        Err(e) => {
-                            // Even on reload error, redraw so status bar / PerfHud notice updates.
-                            mutated = true;
-                            ControlResponse::err(req_id, e)
-                        }
-                    }
-                }
-                ControlCommand::GetConfig => ControlResponse::ok(
-                    req_id,
-                    serde_json::json!({
-                        "gen": self.config_gen,
-                        "config": self.live_config,
-                        "error": self.config_error,
-                    }),
-                ),
-                ControlCommand::PatchConfig { patch, persist } => {
-                    match StageConfigPatch::from_json_value(patch).and_then(|p| {
-                        let clear_cli_wm_mod = p
-                            .keybinds
-                            .as_ref()
-                            .is_some_and(crate::keybinds::KeybindConfigPatch::overrides_wm_mod);
-                        let next = p.apply_to(&self.live_config)?;
-                        self.apply_live_config_inner(next, persist, clear_cli_wm_mod)
-                    }) {
-                        Ok(gen) => ControlResponse::ok(
-                            req_id,
-                            serde_json::json!({
-                                "gen": gen,
-                                "persisted": persist,
-                                "config": self.live_config,
-                            }),
-                        ),
-                        Err(e) => ControlResponse::err(req_id, e),
-                    }
-                }
-                ControlCommand::ListApps => {
-                    let payload = self.launcher.list_apps_payload();
-                    match serde_json::to_value(payload) {
-                        Ok(val) => ControlResponse::ok(req_id, val),
-                        Err(e) => {
-                            ControlResponse::err(req_id, format!("list_apps serialize failed: {e}"))
-                        }
-                    }
-                }
-                ControlCommand::KillApp { pid } => match self.launcher.kill_pid(pid) {
-                    Ok(()) => ControlResponse::ok(req_id, serde_json::json!({ "killed": pid })),
-                    Err(e) => ControlResponse::err(req_id, e),
-                },
-                ControlCommand::RefreshAppCache => {
-                    let apps = self.launcher.refresh(true).to_vec();
-                    let count = apps.len();
-                    self.palette.set_launcher_apps(&apps);
-                    ControlResponse::ok(
-                        req_id,
-                        serde_json::json!({
-                            "refreshed": true,
-                            "app_count": count,
-                            "cache_path": self.launcher.cache_path(),
-                        }),
-                    )
-                }
-                ControlCommand::QueryAdapter { name } => {
-                    match name.trim().to_ascii_lowercase().as_str() {
-                        "fleet" => ControlResponse::ok(req_id, self.fleet.query_json()),
-                        other => ControlResponse::err(req_id, format!("unknown adapter '{other}'")),
-                    }
-                }
-                ControlCommand::PluginStatus => {
-                    match serde_json::to_value(self.ui_plugins.status()) {
-                        Ok(val) => ControlResponse::ok(req_id, val),
-                        Err(e) => ControlResponse::err(
-                            req_id,
-                            format!("plugin_status serialize failed: {e}"),
-                        ),
-                    }
-                }
-                ControlCommand::ReloadPlugin { path } => {
-                    match self.reload_ui_plugin(path.as_deref().map(Path::new)) {
-                        Ok(outcome) => match serde_json::to_value(outcome) {
-                            Ok(val) => ControlResponse::ok(req_id, val),
-                            Err(e) => ControlResponse::err(
-                                req_id,
-                                format!("reload_plugin serialize failed: {e}"),
-                            ),
-                        },
-                        Err(e) => ControlResponse::err(req_id, e),
-                    }
-                }
-                ControlCommand::ResetPlugin => {
-                    let gen = self.ui_plugins.reset_to_builtin();
-                    // Stop auto-watching until the next explicit reload so editing an old file
-                    // does not silently re-enable a plugin the user reset to built-in.
-                    self.plugin_watcher = None;
-                    if let Some(srv) = self.control_server.as_ref() {
-                        srv.broadcast_event(&WmEvent::PluginReloaded {
-                            gen,
-                            ok: true,
-                            name: None,
-                            error: None,
-                        });
-                    }
-                    ControlResponse::ok(
-                        req_id,
-                        serde_json::json!({
-                            "gen": gen,
-                            "using_builtin_fallback": true,
-                        }),
-                    )
-                }
-                ControlCommand::UpsertTemplate { template } => {
-                    match serde_json::from_value::<UiTemplate>(template) {
-                        Ok(tpl) => match tpl.validate() {
-                            Ok(()) => {
-                                let id = tpl.id.clone();
-                                if !self.templates.contains_key(&id)
-                                    && self.templates.len() >= MAX_LIVE_TEMPLATES
-                                {
-                                    ControlResponse::err(
-                                        req_id,
-                                        format!(
-                                            "template limit reached ({MAX_LIVE_TEMPLATES}); remove one before adding '{id}'"
-                                        ),
-                                    )
-                                } else {
-                                    let layer_id = self
-                                        .templates
-                                        .get(&id)
-                                        .map(|(lid, _)| *lid)
-                                        .unwrap_or_else(|| self.alloc_layer_id());
-                                    let inspect_json = self.build_inspect_json(true);
-                                    let visible = tpl.is_visible(&inspect_json);
-                                    self.templates.insert(id.clone(), (layer_id, tpl));
-                                    if let Some(srv) = self.control_server.as_ref() {
-                                        srv.broadcast_event(&WmEvent::TemplateUpdated {
-                                            id: id.clone(),
-                                            active: visible,
-                                        });
-                                    }
-                                    ControlResponse::ok(
-                                        req_id,
-                                        serde_json::json!({
-                                            "id": id,
-                                            "visible": visible,
-                                            "active": visible,
-                                            "count": self.templates.len(),
-                                        }),
-                                    )
-                                }
-                            }
-                            Err(e) => {
-                                ControlResponse::err(req_id, format!("invalid template: {e}"))
-                            }
-                        },
-                        Err(e) => {
-                            ControlResponse::err(req_id, format!("invalid template JSON: {e}"))
-                        }
-                    }
-                }
-                ControlCommand::RemoveTemplate { id } => {
-                    let removed = self.remove_template_by_id(&id);
-                    if self.templates.is_empty() {
-                        self.template_pointer_captured = false;
-                    }
-                    ControlResponse::ok(
-                        req_id,
-                        serde_json::json!({
-                            "id": id,
-                            "removed": removed,
-                            "count": self.templates.len(),
-                        }),
-                    )
-                }
-                ControlCommand::ListTemplates => {
-                    let inspect_json = if self.templates.is_empty() {
-                        serde_json::Value::Null
-                    } else {
-                        self.build_inspect_json(true)
-                    };
-                    let items: Vec<serde_json::Value> = self
-                        .templates
-                        .values()
-                        .map(|(_, tpl)| {
-                            let visible = tpl.is_visible(&inspect_json);
-                            serde_json::json!({
-                                "id": tpl.id,
-                                "title": tpl.title,
-                                "anchor": tpl.anchor,
-                                "visible": visible,
-                                "active": visible,
-                            })
-                        })
-                        .collect();
-                    ControlResponse::ok(req_id, serde_json::json!({ "templates": items }))
-                }
-                ControlCommand::UpsertProbe { probe } => {
-                    match serde_json::from_value::<ProbeRule>(probe) {
-                        Ok(rule) => match rule.compile() {
-                            Ok(compiled) => {
-                                let id = compiled.rule().id.clone();
-                                if !self.probes.contains_key(&id)
-                                    && self.probes.len() >= MAX_LIVE_PROBES
-                                {
-                                    ControlResponse::err(
-                                        req_id,
-                                        format!(
-                                            "probe limit reached ({MAX_LIVE_PROBES}); remove one before adding '{id}'"
-                                        ),
-                                    )
-                                } else {
-                                    let inspect_json = self.build_inspect_json(false);
-                                    let eval = compiled.evaluate(&inspect_json, &self.theme);
-                                    let prev = self.probes.get(&id);
-                                    let was_active = prev.is_some_and(|p| p.active);
-                                    let mut trigger_count = prev.map_or(0, |p| p.trigger_count);
-                                    if eval.active && !was_active {
-                                        trigger_count = trigger_count.saturating_add(1);
-                                    }
-                                    let severity = compiled.rule().severity;
-                                    let active = eval.active;
-                                    let label = eval.label.clone();
-                                    let entry = RegisteredProbe {
-                                        compiled,
-                                        active,
-                                        label: eval.label,
-                                        color: eval.color,
-                                        trigger_count,
-                                        last_error: eval.error,
-                                    };
-                                    self.probes.insert(id.clone(), entry);
-                                    if active != was_active {
-                                        if let Some(srv) = self.control_server.as_ref() {
-                                            srv.broadcast_event(&WmEvent::ProbeTriggered {
-                                                id: id.clone(),
-                                                active,
-                                                label: label.clone(),
-                                                severity: severity.as_str().to_owned(),
-                                            });
-                                        }
-                                    }
-                                    ControlResponse::ok(
-                                        req_id,
-                                        serde_json::json!({
-                                            "id": id,
-                                            "active": active,
-                                            "label": label,
-                                            "severity": severity,
-                                            "trigger_count": trigger_count,
-                                            "count": self.probes.len(),
-                                        }),
-                                    )
-                                }
-                            }
-                            Err(e) => ControlResponse::err(req_id, format!("invalid probe: {e}")),
-                        },
-                        Err(e) => ControlResponse::err(req_id, format!("invalid probe JSON: {e}")),
-                    }
-                }
-                ControlCommand::RemoveProbe { id } => {
-                    let removed_entry = self.probes.remove(&id);
-                    let removed = removed_entry.is_some();
-                    if let Some(entry) = removed_entry {
-                        if entry.active {
-                            if let Some(srv) = self.control_server.as_ref() {
-                                srv.broadcast_event(&WmEvent::ProbeTriggered {
-                                    id: id.clone(),
-                                    active: false,
-                                    label: entry.label,
-                                    severity: entry.compiled.rule().severity.as_str().to_owned(),
-                                });
-                            }
-                        }
-                    }
-                    ControlResponse::ok(
-                        req_id,
-                        serde_json::json!({
-                            "id": id,
-                            "removed": removed,
-                            "count": self.probes.len(),
-                        }),
-                    )
-                }
-                ControlCommand::ListProbes => {
-                    if self.evaluate_probes() {
-                        mutated = true;
-                    }
-                    let items: Vec<ProbeStatus> =
-                        self.probes.values().map(RegisteredProbe::status).collect();
-                    ControlResponse::ok(req_id, serde_json::json!({ "probes": items }))
-                }
-                ControlCommand::SetSettingsWindow { open, tab } => {
-                    if open {
-                        match tab {
-                            Some(ref tab_name) => match SettingsTab::parse(tab_name) {
-                                Some(parsed) => {
-                                    self.palette.close();
-                                    self.settings.open_tab(parsed);
-                                    ControlResponse::ok(
-                                        req_id,
-                                        serde_json::json!({
-                                            "open": true,
-                                            "tab": parsed.id(),
-                                        }),
-                                    )
-                                }
-                                None => ControlResponse::err(
-                                    req_id,
-                                    format!(
-                                        "unknown settings tab '{tab_name}' (expected keybindings, colors, geometry, or behavior)"
-                                    ),
-                                ),
-                            },
-                            None => {
-                                self.palette.close();
-                                self.settings.open();
-                                ControlResponse::ok(
-                                    req_id,
-                                    serde_json::json!({
-                                        "open": true,
-                                        "tab": self.settings.active_tab().id(),
-                                    }),
-                                )
-                            }
-                        }
-                    } else {
-                        self.settings.close();
-                        ControlResponse::ok(req_id, serde_json::json!({ "open": false }))
-                    }
-                }
-                _ => ControlResponse::err(req_id, "unsupported control command"),
-            };
-            if is_mutating && resp.ok {
-                mutated = true;
-            }
+            let (resp, changed) = self.handle_control_request(&item.request);
+            mutated |= changed;
             item.respond(resp);
         }
         if mutated {
@@ -584,4 +83,365 @@ impl StageApp {
         }
         (true, mutated)
     }
+
+    /// Answer one request. The flag is `true` when it changed state that needs a redraw.
+    pub(super) fn handle_control_request(
+        &mut self,
+        request: &ControlRequest,
+    ) -> (ControlResponse, bool) {
+        let id = request.id;
+        if let ControlCommand::Dispatch { action } = &request.command {
+            if let Some(resp) = self.request_graceful_close(id, action) {
+                return (resp, true);
+            }
+        }
+        if let Some(resp) = handle_wm_control(&mut self.wm, request) {
+            let dispatched = matches!(request.command, ControlCommand::Dispatch { .. });
+            if dispatched {
+                self.mark_state_dirty();
+            }
+            return (resp, dispatched);
+        }
+        let (resp, redraw) = match request.command.clone() {
+            ControlCommand::SpawnTerminal { title, command } => {
+                (window_reply(id, self.spawn_terminal(title, command)), false)
+            }
+            ControlCommand::SpawnRepoScene { path, title } => {
+                (self.spawn_repo_scene_reply(id, &path, title), false)
+            }
+            ControlCommand::ListPorts => (ControlResponse::ok(id, self.list_ports()), false),
+            ControlCommand::SpawnApp { argv, title } => {
+                (self.spawn_app_reply(id, argv, title), false)
+            }
+            ControlCommand::SpawnRemoteTty {
+                host,
+                command,
+                title,
+            } => (
+                window_reply(id, self.spawn_remote_tty_window(&host, command, title)),
+                false,
+            ),
+            ControlCommand::ConnectRemoteStream { addr, title } => (
+                window_reply(id, self.connect_remote_stream(&addr, title)),
+                false,
+            ),
+            ControlCommand::Inspect => self.inspect_reply(id),
+            ControlCommand::SampleFrames { reset, include_raw } => (
+                json_reply(
+                    id,
+                    "sample_frames",
+                    self.metrics.sample_frames(reset, include_raw),
+                ),
+                false,
+            ),
+            ControlCommand::SurfaceTree => {
+                let _ = self.refresh_hidden_terminals();
+                (ControlResponse::ok(id, self.build_surface_tree()), false)
+            }
+            ControlCommand::DumpScene { output_id } => {
+                (self.dump_scene_reply(id, output_id), false)
+            }
+            ControlCommand::CaptureOutput { output_id, path } => {
+                let resp = match self.capture_output_png(output_id, &path) {
+                    Ok(val) => ControlResponse::ok(id, val),
+                    Err(e) => ControlResponse::err(id, e),
+                };
+                (resp, false)
+            }
+            ControlCommand::SetDebugOverlay { flags } => {
+                (self.set_debug_overlay_reply(id, flags), false)
+            }
+            ControlCommand::ReloadShader { shader, source } => {
+                self.reload_shader_reply(id, shader, source)
+            }
+            ControlCommand::GetConfig => (self.get_config_reply(id), false),
+            ControlCommand::PatchConfig { patch, persist } => {
+                (self.patch_config_reply(id, patch, persist), false)
+            }
+            ControlCommand::ListApps => (
+                json_reply(id, "list_apps", self.launcher.list_apps_payload()),
+                false,
+            ),
+            ControlCommand::KillApp { pid } => {
+                let resp = match self.launcher.kill_pid(pid) {
+                    Ok(()) => ControlResponse::ok(id, serde_json::json!({ "killed": pid })),
+                    Err(e) => ControlResponse::err(id, e),
+                };
+                (resp, false)
+            }
+            ControlCommand::RefreshAppCache => (self.refresh_app_cache_reply(id), false),
+            ControlCommand::QueryAdapter { name } => (self.query_adapter_reply(id, &name), false),
+            ControlCommand::PluginStatus => (self.plugin_status_reply(id), false),
+            ControlCommand::ReloadPlugin { path } => (self.reload_plugin_reply(id, path), false),
+            ControlCommand::ResetPlugin => (self.reset_plugin_reply(id), false),
+            ControlCommand::UpsertTemplate { template } => {
+                (self.upsert_template(id, template), false)
+            }
+            ControlCommand::RemoveTemplate { id: tpl_id } => {
+                (self.remove_template(id, tpl_id), false)
+            }
+            ControlCommand::ListTemplates => (self.list_templates(id), false),
+            ControlCommand::UpsertProbe { probe } => (self.upsert_probe(id, probe), false),
+            ControlCommand::RemoveProbe { id: probe_id } => {
+                (self.remove_probe(id, probe_id), false)
+            }
+            ControlCommand::ListProbes => self.list_probes(id),
+            ControlCommand::SetSettingsWindow { open, tab } => {
+                (self.set_settings_window_reply(id, open, tab), false)
+            }
+            _ => (
+                ControlResponse::err(id, "unsupported control command"),
+                false,
+            ),
+        };
+        let mutated = redraw || (command_mutates(&request.command) && resp.ok);
+        (resp, mutated)
+    }
+
+    /// A user close of a live Wayland window asks the client to close instead of dropping the
+    /// window, so a client can still show its "Save changes?" prompt.
+    fn request_graceful_close(&mut self, id: u64, action: &WmAction) -> Option<ControlResponse> {
+        let win_id = match action {
+            WmAction::CloseFocused => self.wm.seat.keyboard_focus,
+            WmAction::CloseWindow(w) => Some(*w),
+            _ => None,
+        }?;
+        let sid = self.wm.windows.get(&win_id).map(|w| w.surface)?;
+        let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) else {
+            return None;
+        };
+        if w.is_closed() {
+            return None;
+        }
+        w.request_graceful_close();
+        self.flush_provider_outboxes();
+        Some(ControlResponse::ok(
+            id,
+            serde_json::json!({ "close_requested": win_id.0 }),
+        ))
+    }
+
+    fn spawn_repo_scene_reply(
+        &mut self,
+        id: u64,
+        path: &str,
+        title: Option<String>,
+    ) -> ControlResponse {
+        let resolved = if path.trim().is_empty() {
+            let cwd = std::env::current_dir().ok();
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            resolve_default_repo_dir(
+                self.opts.repo_dir.as_deref(),
+                cwd.as_deref(),
+                home.as_deref(),
+            )
+        } else {
+            Some(expand_tilde_path(path.trim()))
+        };
+        match resolved {
+            Some(dir) => window_reply(id, self.spawn_repo_scene(dir, title)),
+            None => {
+                let err = "no --stage-repo configured and no git repository found below $HOME; pass an explicit path".to_owned();
+                tracing::warn!(target: "glyph_host::repo", error = %err, "SpawnRepoScene rejected");
+                self.record_diagnostic_error("repo", "NO REPO", &err);
+                ControlResponse::err(id, err)
+            }
+        }
+    }
+
+    fn spawn_app_reply(
+        &mut self,
+        id: u64,
+        argv: Vec<String>,
+        title: Option<String>,
+    ) -> ControlResponse {
+        // Wayland clients name their own toplevels; `title` has no channel to them.
+        if let Some(t) = title {
+            log::debug!("glyph-host: SpawnApp title {t:?} not applied (client-owned)");
+        }
+        match self.launch_wayland_app(&argv) {
+            Ok(info) => {
+                let msg = match &info.log_path {
+                    Some(path) => format!(
+                        "launched {} (pid {}, log={})",
+                        info.name,
+                        info.pid,
+                        path.display()
+                    ),
+                    None => format!("launched {} (pid {})", info.name, info.pid),
+                };
+                self.diagnostics.record("info", "app", msg);
+                self.dismiss_transient_notice_on_user_action();
+                ControlResponse::ok(
+                    id,
+                    serde_json::json!({
+                        "pid": info.pid,
+                        "wayland_display": self.wayland.display(),
+                        "log_path": info.log_path,
+                    }),
+                )
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "glyph_host::app",
+                    ?argv,
+                    error = %e,
+                    "ControlCommand::SpawnApp failed"
+                );
+                self.record_diagnostic_error("app", "APP ERR", format!("launch {argv:?}: {e}"));
+                ControlResponse::err(id, e)
+            }
+        }
+    }
+
+    /// `Inspect` also re-evaluates probes; the flag is whether any of them changed.
+    fn inspect_reply(&mut self, id: u64) -> (ControlResponse, bool) {
+        let _ = self.refresh_hidden_terminals();
+        let probes_changed = self.evaluate_probes();
+        let inputs = self.build_inspect_inputs();
+        let telemetry = self.build_inspect_telemetry();
+        let snapshot = self.metrics.snapshot_with_telemetry(inputs, telemetry);
+        (json_reply(id, "inspect", snapshot), probes_changed)
+    }
+
+    fn dump_scene_reply(&self, id: u64, output_id: Option<OutputId>) -> ControlResponse {
+        let target = output_id
+            .or(self.wm.seat.active_output)
+            .or_else(|| self.screens.output_ids().first().copied());
+        let dump = target
+            .and_then(|o| self.last_scene_dumps.get(&o).cloned())
+            .or_else(|| {
+                self.compositor
+                    .as_ref()
+                    .and_then(glyph_compose::StageCompositor::inspect_last_plan)
+            });
+        match dump {
+            Some(d) => json_reply(id, "dump_scene", d),
+            None => ControlResponse::err(id, "no rendered scene available yet"),
+        }
+    }
+
+    fn set_debug_overlay_reply(&mut self, id: u64, flags: DebugOverlayFlags) -> ControlResponse {
+        self.set_debug_overlay(flags);
+        ControlResponse::ok(id, serde_json::json!({ "flags": self.debug_overlay }))
+    }
+
+    /// A failed reload still redraws, so the status bar and PerfHud show the error.
+    fn reload_shader_reply(
+        &mut self,
+        id: u64,
+        shader: StageShaderKind,
+        source: ShaderSource,
+    ) -> (ControlResponse, bool) {
+        match self.reload_shader_source(shader, source) {
+            Ok(val) => (ControlResponse::ok(id, val), false),
+            Err(e) => (ControlResponse::err(id, e), true),
+        }
+    }
+
+    fn get_config_reply(&self, id: u64) -> ControlResponse {
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "gen": self.config_gen,
+                "config": self.live_config,
+                "error": self.config_error,
+            }),
+        )
+    }
+
+    fn patch_config_reply(
+        &mut self,
+        id: u64,
+        patch: serde_json::Value,
+        persist: bool,
+    ) -> ControlResponse {
+        let applied = StageConfigPatch::from_json_value(patch).and_then(|p| {
+            let clear_cli_wm_mod = p
+                .keybinds
+                .as_ref()
+                .is_some_and(KeybindConfigPatch::overrides_wm_mod);
+            let next = p.apply_to(&self.live_config)?;
+            self.apply_live_config_inner(next, persist, clear_cli_wm_mod)
+        });
+        match applied {
+            Ok(gen) => ControlResponse::ok(
+                id,
+                serde_json::json!({
+                    "gen": gen,
+                    "persisted": persist,
+                    "config": self.live_config,
+                }),
+            ),
+            Err(e) => ControlResponse::err(id, e),
+        }
+    }
+
+    fn refresh_app_cache_reply(&mut self, id: u64) -> ControlResponse {
+        let apps = self.launcher.refresh(true).to_vec();
+        let count = apps.len();
+        self.palette.set_launcher_apps(&apps);
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "refreshed": true,
+                "app_count": count,
+                "cache_path": self.launcher.cache_path(),
+            }),
+        )
+    }
+
+    fn query_adapter_reply(&self, id: u64, name: &str) -> ControlResponse {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fleet" => ControlResponse::ok(id, self.fleet.query_json()),
+            other => ControlResponse::err(id, format!("unknown adapter '{other}'")),
+        }
+    }
+
+    fn set_settings_window_reply(
+        &mut self,
+        id: u64,
+        open: bool,
+        tab: Option<String>,
+    ) -> ControlResponse {
+        if !open {
+            self.settings.close();
+            return ControlResponse::ok(id, serde_json::json!({ "open": false }));
+        }
+        let Some(tab_name) = tab else {
+            self.palette.close();
+            self.settings.open();
+            return ControlResponse::ok(
+                id,
+                serde_json::json!({
+                    "open": true,
+                    "tab": self.settings.active_tab().id(),
+                }),
+            );
+        };
+        match SettingsTab::parse(&tab_name) {
+            Some(parsed) => {
+                self.palette.close();
+                self.settings.open_tab(parsed);
+                ControlResponse::ok(
+                    id,
+                    serde_json::json!({
+                        "open": true,
+                        "tab": parsed.id(),
+                    }),
+                )
+            }
+            None => ControlResponse::err(
+                id,
+                format!(
+                    "unknown settings tab '{tab_name}' (expected keybindings, colors, geometry, or behavior)"
+                ),
+            ),
+        }
+    }
 }
+
+#[cfg(test)]
+pub(super) mod tests;

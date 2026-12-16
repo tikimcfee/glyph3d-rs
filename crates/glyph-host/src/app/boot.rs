@@ -157,24 +157,7 @@ impl StageApp {
                 log::warn!("glyph-host: initial shader {:?} failed: {err}", kind);
             }
         }
-        if self.opts.dev_plugins && self.opts.ui_plugin.is_some() {
-            match self.ui_plugins.load_from_path(None) {
-                Ok(out) => {
-                    log::info!(
-                        "glyph-host: loaded initial UI plugin '{}' (gen={}, {:.1} ms)",
-                        out.name,
-                        out.gen,
-                        out.reload_ms
-                    );
-                }
-                Err(err) => {
-                    log::warn!("glyph-host: initial UI plugin failed: {err}");
-                }
-            }
-            let wake = self.make_wake_fn();
-            self.plugin_watcher =
-                PluginFileWatcher::start(self.opts.ui_plugin.as_deref(), move || wake());
-        }
+        self.load_initial_ui_plugin();
 
         // Load any persisted Stage state BEFORE discovering terminals so hidden/detached PTYs
         // living in `g3d-termd` stay in `HIDDEN` rather than resurrecting onto Workspace 1.
