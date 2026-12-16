@@ -728,7 +728,7 @@ impl StageApp {
         if let Some(target) = self.terms.group_target(key) {
             let folded = self.terms.is_folded(&target);
             self.terms.folds.insert(key.to_owned(), !folded);
-            self.dock_changed();
+            self.mark_state_dirty();
             self.screens.mark_redraw_all();
         }
     }

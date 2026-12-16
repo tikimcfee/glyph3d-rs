@@ -146,11 +146,11 @@ impl StageApp {
             }
             HostKeyCommand::ToggleDock => {
                 self.dock.toggle_collapsed();
-                self.dock_changed();
+                self.commit_dock_config();
             }
             HostKeyCommand::ToggleMinimap => {
                 self.dock.toggle_minimap();
-                self.dock_changed();
+                self.commit_dock_config();
             }
             HostKeyCommand::ToggleNavigationMode => self.toggle_navigation_mode(),
             HostKeyCommand::ToggleSettings => self.toggle_settings(output_id),
@@ -278,7 +278,10 @@ impl StageApp {
                 self.set_output_cursor(output_id, CursorIcon::Default);
             }
             if self.dock.is_dragging() {
-                self.dock.clear_interaction();
+                let (_, dock_committed) = self.dock.clear_interaction();
+                if dock_committed {
+                    self.commit_dock_config();
+                }
                 self.set_output_cursor(output_id, CursorIcon::Default);
             }
             if self.palette.is_open() {
@@ -418,7 +421,10 @@ impl StageApp {
         }
         self.alt_orbit_drag = None;
         self.drag.cancel();
-        self.dock.clear_interaction();
+        let (_, dock_committed) = self.dock.clear_interaction();
+        if dock_committed {
+            self.commit_dock_config();
+        }
         if self.kill_arm.cancel() {
             self.screens.mark_redraw_all();
         }
@@ -563,7 +569,7 @@ impl StageApp {
             }
             KeyRoute::CancelDockDrag => {
                 if self.dock.cancel_drag_revert() {
-                    self.dock_changed();
+                    self.sync_dock_layers_all();
                 }
                 self.set_output_cursor(output_id, CursorIcon::Default);
                 self.screens.mark_redraw_all();

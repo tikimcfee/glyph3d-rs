@@ -300,8 +300,49 @@ pub(crate) fn reject_symlink_leaf(path: &Path, label: &str) -> Result<(), String
     local_sock::check_replaceable(path).map_err(|e| format!("{label}: {e}"))
 }
 
-fn format_live_config_bytes(cfg: &StageLiveConfig) -> Result<Vec<u8>, String> {
+pub(crate) fn format_live_config_bytes(cfg: &StageLiveConfig) -> Result<Vec<u8>, String> {
     let mut payload = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("failed serializing stage config: {e}"))?;
+    payload.push('\n');
+    Ok(payload.into_bytes())
+}
+
+/// Write validated config bytes to `path` with [`local_sock::write_atomic`] (`0o600`), creating a
+/// missing parent directory `0o700` and refusing an untrusted one or a symlink leaf.
+pub(crate) fn write_private_config_bytes(path: &Path, payload: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        local_sock::ensure_private_dir(parent, "stage config")?;
+    }
+    local_sock::write_atomic(path, payload).map_err(|e| format!("failed saving stage config: {e}"))
+}
+
+/// Patch only the `"dock"` section onto `base_json` (or `{}` when no `stage.json` exists yet)
+/// and return pretty-formatted UTF-8 JSON bytes ending in `'\n'`.
+///
+/// Preserves sparse hand-written config files and unknown keys, and never persists unsaved
+/// in-memory edits from elsewhere in [`StageLiveConfig`].
+pub(crate) fn format_dock_patch_bytes(
+    base_json: Option<&[u8]>,
+    dock: &DockConfig,
+) -> Result<Vec<u8>, String> {
+    dock.validate()?;
+    let mut map = match base_json {
+        Some(raw) => {
+            let text =
+                std::str::from_utf8(raw).map_err(|e| format!("stage config is not UTF-8: {e}"))?;
+            match serde_json::from_str::<Value>(text)
+                .map_err(|e| format!("stage config is not valid JSON: {e}"))?
+            {
+                Value::Object(map) => map,
+                _ => return Err("stage config root must be a JSON object".to_owned()),
+            }
+        }
+        None => serde_json::Map::new(),
+    };
+    let dock_val =
+        serde_json::to_value(dock).map_err(|e| format!("failed serializing dock config: {e}"))?;
+    map.insert("dock".to_owned(), dock_val);
+    let mut payload = serde_json::to_string_pretty(&Value::Object(map))
         .map_err(|e| format!("failed serializing stage config: {e}"))?;
     payload.push('\n');
     Ok(payload.into_bytes())
@@ -310,14 +351,11 @@ fn format_live_config_bytes(cfg: &StageLiveConfig) -> Result<Vec<u8>, String> {
 /// Validate `cfg` and write it to `path` with [`local_sock::write_atomic`] (`0o600`), creating a
 /// missing parent directory `0o700` and refusing an untrusted one. A symlinked `path` (a
 /// dotfiles-managed config) is refused rather than replaced. Returns the bytes written.
-pub fn save_live_config(path: &Path, cfg: &StageLiveConfig) -> Result<Vec<u8>, String> {
+#[cfg(test)]
+pub(crate) fn save_live_config(path: &Path, cfg: &StageLiveConfig) -> Result<Vec<u8>, String> {
     cfg.validate()?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        local_sock::ensure_private_dir(parent, "stage config")?;
-    }
     let payload = format_live_config_bytes(cfg)?;
-    local_sock::write_atomic(path, &payload)
-        .map_err(|e| format!("failed saving stage config: {e}"))?;
+    write_private_config_bytes(path, &payload)?;
     Ok(payload)
 }
 

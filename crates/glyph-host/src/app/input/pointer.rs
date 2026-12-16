@@ -132,7 +132,7 @@ impl StageApp {
         };
         let ev = self.dock.on_mouse_move(output_id, pt, viewport);
         if ev.config_mutated {
-            self.dock_changed();
+            self.sync_dock_layers_all();
         }
         if let Some(icon) = ev.cursor {
             self.set_output_cursor(output_id, icon);
@@ -350,10 +350,13 @@ impl StageApp {
             ButtonStage::DockRelease => {
                 let ev = self.dock.on_mouse_release(btn);
                 if ev.consumed {
+                    if ev.config_committed {
+                        self.commit_dock_config();
+                    }
                     if let Some(icon) = ev.cursor {
                         self.set_output_cursor(output_id, icon);
                     }
-                    if ev.redraw {
+                    if ev.redraw || ev.config_committed {
                         self.screens.mark_redraw_all();
                     }
                 }
@@ -499,7 +502,13 @@ impl StageApp {
         }
         self.dismiss_grabbing_popups_except(None);
         self.leave_hover();
-        self.apply_dock_actions(event_loop, output_id, ev.actions, ev.config_mutated);
+        self.apply_dock_actions(
+            event_loop,
+            output_id,
+            ev.actions,
+            ev.config_mutated,
+            ev.config_committed,
+        );
         if let Some(icon) = ev.cursor {
             self.set_output_cursor(output_id, icon);
         }

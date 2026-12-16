@@ -75,7 +75,7 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 | Terminals and their screens | `g3d-termd`, one daemon per group | `TerminalDirectory` snapshot (read-only) |
 | Groups (namespaces) | each `g3d-termd`; the bus for which hosts serve which groups | the same snapshot |
 | Windows and layout | `glyph-host` (`WmState`), saved by `state_store.rs` | the state file |
-| Dock | `glyph-host/src/dock.rs`, saved in the state file | none |
+| Dock | `glyph-host/src/dock.rs`, saved in stage.json (group folds in the state file) | none |
 | Settings | `glyph-host/src/live_config.rs`, saved in stage.json | none |
 | Fleet (agents, tasks) | the rmuxai bus | `fleet_client::Fleet` snapshot (read-only) |
 
@@ -92,10 +92,11 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 - One Stage runs per group: a lock beside the group's default state file, also when
   `--stage-state` names another; a second Stage exits.
 - The state file is `<state dir>/glyph-stage/state-<group>.json` (`state_store::default_state_path`).
-  It holds the layout, the dock and the groups folded in it. stage.json
-  (`$XDG_CONFIG_HOME/glyph3d/stage.json` by default) changes only when a person saves Settings
-  or on `stagectl config patch --persist`; its dock is only where a Stage with no saved dock
-  starts.
+  It holds the layout and the groups folded in the dock. `stage.json`
+  (`$XDG_CONFIG_HOME/glyph3d/stage.json` by default) is the sole owner of settings and dock
+  geometry/visibility: it reloads live (including `dock`), writes in full when a person saves
+  Settings or on `stagectl config patch --persist`, and updates only its `"dock"` section when
+  toggled or after a dock drag finishes.
 - A stage.json key Stage does not know is skipped and named in a notice; every other setting
   loads. A file that cannot be read or parsed blocks saving.
 - SIGTERM, SIGINT and SIGHUP end Stage through its normal exit, so the layout is saved

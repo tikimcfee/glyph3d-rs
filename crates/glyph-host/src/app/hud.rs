@@ -187,9 +187,12 @@ impl StageApp {
         output_id: OutputId,
         actions: Vec<DockAction>,
         config_mutated: bool,
+        config_committed: bool,
     ) {
-        if config_mutated {
-            self.dock_changed();
+        if config_committed {
+            self.commit_dock_config();
+        } else if config_mutated {
+            self.sync_dock_layers_all();
         }
         for action in actions {
             if !matches!(action, DockAction::KillHidden(_) | DockAction::StopGroup(_))
@@ -276,8 +279,12 @@ impl StageApp {
             self.drag.cancel();
             self.set_output_cursor(output_id, CursorIcon::Default);
         }
-        if self.dock.clear_interaction() {
+        let (dock_was_active, dock_committed) = self.dock.clear_interaction();
+        if dock_was_active {
             self.set_output_cursor(output_id, CursorIcon::Default);
+        }
+        if dock_committed {
+            self.commit_dock_config();
         }
         self.settings.on_blur();
         self.hydrate_palette();

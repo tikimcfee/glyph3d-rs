@@ -10,8 +10,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use glyph_wm::{WindowId, WmSnapshot, STORE_VERSION};
 use serde::{Deserialize, Serialize};
 
-use crate::dock::DockConfig;
-
 /// Current on-disk schema version for [`StageStateFile`].
 pub const STAGE_STATE_VERSION: u32 = 1;
 
@@ -63,10 +61,6 @@ pub struct StageStateFile {
     pub namespace: String,
     pub wm: WmSnapshot,
     pub bindings: Vec<WindowBinding>,
-    /// The dock: side, width, collapsed, minimap. When it is `None`, stage.json's dock starts
-    /// Stage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dock: Option<DockConfig>,
     /// The dock's groups the user folded (`true`) or opened (`false`), by the name the dock
     /// shows. A group not in it starts as it always has.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -87,7 +81,6 @@ impl StageStateFile {
             namespace: namespace.into(),
             wm,
             bindings,
-            dock: None,
             dock_folds: BTreeMap::new(),
             known_terminals: None,
         }
@@ -622,23 +615,27 @@ mod tests {
         let loaded = load_stage_state(&path).expect("load").expect("some");
         assert_eq!(loaded, state);
 
-        // The dock round-trips; a state file without one loads with `None`.
-        let dock = crate::dock::DockConfig {
-            side: glyph_ui::DockSide::Right,
-            width: 300.0,
-            collapsed: true,
-            minimap_visible: false,
-        };
-        let with_dock = StageStateFile {
-            dock: Some(dock.clone()),
-            ..state.clone()
-        };
-        save_stage_state(&path, &with_dock).expect("save with dock");
-        let loaded = load_stage_state(&path).expect("load").expect("some");
-        assert_eq!(loaded.dock, Some(dock));
-        save_stage_state(&path, &state).expect("save without dock");
-        let loaded = load_stage_state(&path).expect("load").expect("some");
-        assert_eq!(loaded.dock, None);
+        // Legacy state files containing a `dock` field load cleanly (unknown fields are ignored)
+        // and re-saving strips `dock` so `stage.json` remains the sole owner of DockConfig.
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy["dock"] = serde_json::json!({
+            "side": "right",
+            "width": 300.0,
+            "collapsed": true,
+            "minimap_visible": false
+        });
+        fs::write(&path, legacy.to_string()).unwrap();
+        let loaded = load_stage_state(&path)
+            .expect("legacy state with dock loads")
+            .expect("some");
+        assert_eq!(loaded, state);
+        save_stage_state(&path, &loaded).expect("re-save without dock");
+        let saved_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            saved_json.get("dock").is_none(),
+            "state file must not serialize dock: {saved_json}"
+        );
 
         // No stray temp files remain beside the state file.
         let siblings: Vec<_> = fs::read_dir(path.parent().unwrap())

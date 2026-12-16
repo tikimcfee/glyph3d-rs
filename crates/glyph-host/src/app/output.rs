@@ -93,7 +93,10 @@ impl StageApp {
     pub(super) fn forget_output(&mut self, closed: OutputId) {
         self.outputs.remove(&closed);
         self.metrics.remove_output(closed);
-        self.dock.clear_output(closed);
+        let (_, dock_committed) = self.dock.clear_output(closed);
+        if dock_committed {
+            self.commit_dock_config();
+        }
         if self.pointer_output == Some(closed) {
             self.pointer_output = None;
         }

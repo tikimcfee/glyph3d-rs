@@ -300,7 +300,11 @@ pub struct DockPointerOutcome {
     pub consumed: bool,
     pub actions: Vec<DockAction>,
     pub cursor: Option<CursorIcon>,
+    /// Live dock geometry or visibility changed (needs layer relayout/redraw).
     pub config_mutated: bool,
+    /// A discrete button toggle or completed drag changed `DockConfig` and should be persisted to
+    /// `stage.json` (`false` during mid-drag motion or when a drag returned to its starting value).
+    pub config_committed: bool,
     pub redraw: bool,
 }
 
@@ -509,15 +513,32 @@ impl DockController {
         }
     }
 
-    /// Clear any active pointer capture/drag on window blur or output close (keeping current width/side).
-    pub fn clear_interaction(&mut self) -> bool {
-        let was_active = self.is_pointer_active();
-        self.drag = DockDragState::Idle;
-        was_active
+    /// End any active pointer capture or drag (keeping current width/side).
+    /// Returns `(was_active, config_committed)` where `config_committed` is `true` only when a
+    /// resize or side-move drag ended with a width/side different from before the drag began.
+    fn finish_drag(&mut self) -> (bool, bool) {
+        match std::mem::replace(&mut self.drag, DockDragState::Idle) {
+            DockDragState::Idle => (false, false),
+            DockDragState::ButtonCapture { .. } => (true, false),
+            DockDragState::Resize { original_width, .. } => {
+                (true, (self.config.width - original_width).abs() > 0.25)
+            }
+            DockDragState::PendingMove { original_side, .. }
+            | DockDragState::MoveSide { original_side, .. } => {
+                (true, self.config.side != original_side)
+            }
+        }
     }
 
-    /// Clear active interaction if it belonged to a closed `output_id`.
-    pub fn clear_output(&mut self, output_id: OutputId) {
+    /// Clear any active pointer capture/drag on window blur or overlay open (keeping current
+    /// width/side). Returns `(was_active, config_committed)`.
+    pub fn clear_interaction(&mut self) -> (bool, bool) {
+        self.finish_drag()
+    }
+
+    /// Clear active interaction if it belonged to a closed `output_id` (keeping current
+    /// width/side). Returns `(was_active, config_committed)`.
+    pub fn clear_output(&mut self, output_id: OutputId) -> (bool, bool) {
         let matches = match self.drag {
             DockDragState::Idle => false,
             DockDragState::ButtonCapture { output, .. }
@@ -526,7 +547,9 @@ impl DockController {
             | DockDragState::MoveSide { output, .. } => output == output_id,
         };
         if matches {
-            self.drag = DockDragState::Idle;
+            self.finish_drag()
+        } else {
+            (false, false)
         }
     }
 
@@ -632,6 +655,7 @@ impl DockController {
                 actions: Vec::new(),
                 cursor: Some(CursorIcon::EwResize),
                 config_mutated: false,
+                config_committed: false,
                 redraw: true,
             };
         }
@@ -647,6 +671,7 @@ impl DockController {
                 actions: Vec::new(),
                 cursor: Some(CursorIcon::Grab),
                 config_mutated: false,
+                config_committed: false,
                 redraw: false,
             };
         }
@@ -657,20 +682,24 @@ impl DockController {
         };
         let mut actions = Vec::new();
         let mut config_mutated = false;
+        let mut config_committed = false;
 
         if let Some(action) = hit_id.and_then(parse_dock_hit_action) {
             match &action {
                 DockAction::ToggleCollapse => {
                     self.config.collapsed = !self.config.collapsed;
                     config_mutated = true;
+                    config_committed = true;
                 }
                 DockAction::FlipSide => {
                     self.config.side = self.config.side.flipped();
                     config_mutated = true;
+                    config_committed = true;
                 }
                 DockAction::ToggleMinimap => {
                     self.config.minimap_visible = !self.config.minimap_visible;
                     config_mutated = true;
+                    config_committed = true;
                 }
                 _ => {}
             }
@@ -682,6 +711,7 @@ impl DockController {
             actions,
             cursor: Some(CursorIcon::Default),
             config_mutated,
+            config_committed,
             redraw: true,
         }
     }
@@ -731,6 +761,7 @@ impl DockController {
                     actions,
                     cursor: Some(CursorIcon::EwResize),
                     config_mutated,
+                    config_committed: false,
                     redraw: true,
                 }
             }
@@ -781,6 +812,7 @@ impl DockController {
             actions,
             cursor: Some(CursorIcon::Grabbing),
             config_mutated,
+            config_committed: false,
             redraw: true,
         }
     }
@@ -798,12 +830,13 @@ impl DockController {
             return DockPointerOutcome::default();
         }
         let was_drag = self.is_dragging();
-        self.drag = DockDragState::Idle;
+        let (_, config_committed) = self.finish_drag();
         DockPointerOutcome {
             consumed: true,
             actions: Vec::new(),
             cursor: Some(CursorIcon::Default),
             config_mutated: false,
+            config_committed,
             redraw: was_drag,
         }
     }
@@ -1011,9 +1044,9 @@ mod tests {
         assert!(ev.consumed);
         assert!(ctrl.is_resizing());
 
-        // Drag right by +100px -> width 340.
+        // Drag right by +100px -> width 340 (live preview only: not committed until release).
         let mv = ctrl.on_mouse_move(out, Vec2::new(338.0, 400.0), viewport);
-        assert!(mv.consumed && mv.config_mutated);
+        assert!(mv.consumed && mv.config_mutated && !mv.config_committed);
         assert_eq!(ctrl.config().width, 340.0);
 
         // Drag way past max -> clamps to DOCK_MAX_WIDTH (480).
@@ -1038,10 +1071,26 @@ mod tests {
         );
         assert!(ev.consumed && ctrl.is_resizing());
         let mv = ctrl.on_mouse_move(out, Vec2::new(1440.0 - 318.0, 300.0), viewport);
-        assert!(mv.config_mutated);
+        assert!(mv.config_mutated && !mv.config_committed);
         assert_eq!(ctrl.config().width, 320.0);
         let rel = ctrl.on_mouse_release(MouseButton::Left);
-        assert!(rel.consumed && !ctrl.is_pointer_active());
+        assert!(rel.consumed && rel.config_committed && !ctrl.is_pointer_active());
+        assert_eq!(ctrl.config().width, 320.0);
+
+        // Dragging away and back to the starting width commits nothing on release.
+        let right_rect = Rect2D::new(1440.0 - 320.0, 0.0, 320.0, 900.0);
+        let _ = ctrl.on_mouse_press(
+            out,
+            Vec2::new(1440.0 - 318.0, 300.0),
+            viewport,
+            Some(right_rect),
+            None,
+            MouseButton::Left,
+        );
+        let _ = ctrl.on_mouse_move(out, Vec2::new(1440.0 - 380.0, 300.0), viewport);
+        let _ = ctrl.on_mouse_move(out, Vec2::new(1440.0 - 318.0, 300.0), viewport);
+        let rel = ctrl.on_mouse_release(MouseButton::Left);
+        assert!(rel.consumed && !rel.config_committed);
         assert_eq!(ctrl.config().width, 320.0);
     }
 
@@ -1074,20 +1123,35 @@ mod tests {
         );
         assert!(ev.consumed);
 
-        // Moving past viewport midpoint snaps to Right.
+        // Moving past viewport midpoint snaps to Right (mid-drag preview, not yet committed).
         let mv = ctrl.on_mouse_move(out, Vec2::new(900.0, start.y), viewport);
-        assert!(mv.consumed && mv.config_mutated);
+        assert!(mv.consumed && mv.config_mutated && !mv.config_committed);
         assert_eq!(ctrl.config().side, DockSide::Right);
         assert_eq!(mv.actions, vec![DockAction::SetSide(DockSide::Right)]);
         assert!(ctrl.is_moving());
 
-        // Moving back left of midpoint snaps back to Left.
+        // Moving back left of midpoint snaps back to Left -> releasing does not commit.
         let mv2 = ctrl.on_mouse_move(out, Vec2::new(300.0, start.y), viewport);
-        assert!(mv2.config_mutated);
+        assert!(mv2.config_mutated && !mv2.config_committed);
         assert_eq!(ctrl.config().side, DockSide::Left);
 
-        let _ = ctrl.on_mouse_release(MouseButton::Left);
+        let rel = ctrl.on_mouse_release(MouseButton::Left);
+        assert!(rel.consumed && !rel.config_committed);
         assert!(!ctrl.is_pointer_active());
+
+        // Releasing on Right commits the side change.
+        let _ = ctrl.on_mouse_press(
+            out,
+            start,
+            viewport,
+            Some(dock_rect),
+            Some(&dl),
+            MouseButton::Left,
+        );
+        let _ = ctrl.on_mouse_move(out, Vec2::new(900.0, start.y), viewport);
+        let rel = ctrl.on_mouse_release(MouseButton::Left);
+        assert!(rel.consumed && rel.config_committed);
+        assert_eq!(ctrl.config().side, DockSide::Right);
     }
 
     #[test]
@@ -1125,15 +1189,18 @@ mod tests {
                 Some(&dl),
                 MouseButton::Left,
             );
-            let _ = ctrl.on_mouse_release(MouseButton::Left);
+            let rel = ctrl.on_mouse_release(MouseButton::Left);
+            assert!(!rel.config_committed);
             res
         };
 
         let r = click_id(&mut ctrl, "dock:toggle_minimap");
+        assert!(r.config_mutated && r.config_committed);
         assert_eq!(r.actions, vec![DockAction::ToggleMinimap]);
         assert!(!ctrl.config().minimap_visible);
 
         let r = click_id(&mut ctrl, "dock:toggle_settings");
+        assert!(!r.config_mutated && !r.config_committed);
         assert_eq!(r.actions, vec![DockAction::ToggleSettings]);
 
         let r = click_id(&mut ctrl, "dock:close:42");
@@ -1366,7 +1433,7 @@ mod tests {
         assert_eq!(ctrl.config().side, DockSide::Left);
         assert!(!ctrl.is_pointer_active());
 
-        // Blur / focus-loss (`clear_interaction`) cleanly cancels resize drag keeping current width.
+        // Blur / focus-loss (`clear_interaction`) ends resize drag keeping & committing new width.
         let _ = ctrl.on_mouse_press(
             out,
             Vec2::new(238.0, 400.0),
@@ -1377,23 +1444,36 @@ mod tests {
         );
         let _ = ctrl.on_mouse_move(out, Vec2::new(300.0, 400.0), viewport);
         assert!(ctrl.is_resizing());
-        assert!(ctrl.clear_interaction());
+        assert_eq!(ctrl.clear_interaction(), (true, true));
         assert!(!ctrl.is_pointer_active());
         assert_eq!(ctrl.config().width, 302.0);
 
-        // Output close clears drag scoped to that output only.
+        // Output close clears drag scoped to that output only and reports whether width changed.
+        let resized_rect = Rect2D::new(0.0, 0.0, 302.0, 900.0);
         let _ = ctrl.on_mouse_press(
             out,
-            Vec2::new(238.0, 400.0),
+            Vec2::new(300.0, 400.0),
             viewport,
-            Some(dock_rect),
+            Some(resized_rect),
             None,
             MouseButton::Left,
         );
-        ctrl.clear_output(OutputId(99));
+        assert_eq!(ctrl.clear_output(OutputId(99)), (false, false));
         assert!(ctrl.is_pointer_active());
-        ctrl.clear_output(out);
+        assert_eq!(ctrl.clear_output(out), (true, false));
         assert!(!ctrl.is_pointer_active());
+
+        let _ = ctrl.on_mouse_press(
+            out,
+            Vec2::new(300.0, 400.0),
+            viewport,
+            Some(resized_rect),
+            None,
+            MouseButton::Left,
+        );
+        let _ = ctrl.on_mouse_move(out, Vec2::new(340.0, 400.0), viewport);
+        assert_eq!(ctrl.clear_output(out), (true, true));
+        assert_eq!(ctrl.config().width, 342.0);
 
         // Right-click inside dock captures press AND matching release so nothing leaks.
         let rc = ctrl.on_mouse_press(

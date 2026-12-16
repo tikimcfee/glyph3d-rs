@@ -63,7 +63,8 @@ use crate::keybinds::{KeybindAction, KeybindRegistry};
 use crate::kill_arm::{ArmedBy, ArmedKillState, ArmedKillTarget, KillArmOutcome};
 use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
 use crate::live_config::{
-    read_bounded_regular_file, save_live_config, ShaderFileChange, StageLiveConfig, StageWatchers,
+    format_dock_patch_bytes, format_live_config_bytes, read_bounded_regular_file,
+    write_private_config_bytes, ShaderFileChange, StageLiveConfig, StageWatchers,
 };
 use crate::metrics::{StageDiagnostics, StageMetrics};
 use crate::palette::{running_app_command, CommandPalette, PaletteCommand, PaletteOutcome};

@@ -80,7 +80,7 @@ impl StageApp {
             .set_camera_lerp_rate(next.anim.camera_lerp_rate)?;
         self.dock.set_config(next.dock.clone());
         if dock_changed {
-            self.dock_changed();
+            self.sync_dock_layers_all();
         }
         if compose_3d_changed {
             self.clear_user_orbits();
@@ -128,13 +128,9 @@ impl StageApp {
         }
     }
 
-    /// Load stage.json's bytes. At boot its dock is the starting dock; after that the state
-    /// file owns the dock and the file's copy is ignored.
+    /// Load stage.json's bytes. Every section—including `dock`—reloads live.
     pub(super) fn apply_watched_config_text(&mut self, raw: &[u8], from_initial_boot: bool) {
-        match StageLiveConfig::from_json_bytes(raw).and_then(|(mut cfg, skipped)| {
-            if !from_initial_boot {
-                cfg.dock = self.dock.config().clone();
-            }
+        match StageLiveConfig::from_json_bytes(raw).and_then(|(cfg, skipped)| {
             let clear_cli_wm_mod =
                 !from_initial_boot && cfg.keybinds.wm_mod != self.live_config.keybinds.wm_mod;
             let gen = self.apply_live_config_inner(cfg, false, clear_cli_wm_mod)?;
@@ -250,6 +246,36 @@ impl StageApp {
         self.screens.mark_redraw_all();
     }
 
+    /// Apply the current [`DockConfig`](crate::dock::DockConfig) live across all outputs and
+    /// persist only the `"dock"` section into `stage.json` (when a config path is available and
+    /// unchanged on disk).
+    pub(super) fn commit_dock_config(&mut self) {
+        self.sync_dock_layers_all();
+        let Some(target) = self.config_path.clone() else {
+            return;
+        };
+        let result = format_dock_patch_bytes(self.config_read.as_deref(), self.dock.config())
+            .and_then(|payload| {
+                save_config_bytes_if_unchanged(&target, &payload, self.config_read.as_deref())
+            });
+        match result {
+            Ok(ConfigSave::Saved(bytes)) => {
+                if let Some(watch) = self.watchers.config.as_mut().filter(|w| w.path() == target) {
+                    watch.record_written(bytes.clone());
+                }
+                self.config_read = Some(bytes);
+            }
+            Ok(ConfigSave::Refused(why)) => {
+                log::warn!("glyph-host: dock config not persisted: {why}");
+                self.record_diagnostic_error("config", "CFG ERR", why);
+            }
+            Err(err) => {
+                log::warn!("glyph-host: failed persisting dock config: {err}");
+                self.record_diagnostic_error("config", "CFG ERR", err);
+            }
+        }
+    }
+
     pub(super) fn drain_watchers(&mut self) -> bool {
         let mut changed = false;
         let shader_edits = self.watchers.take_changed_shaders();
@@ -289,13 +315,13 @@ pub(super) enum ConfigSave {
     Refused(String),
 }
 
-/// Write `cfg` to the config file at `path` only when the file is missing or still holds
+/// Write `payload` to the config file at `path` only when the file is missing or still holds
 /// `last_read`, the bytes Stage last loaded from it or wrote. Anything else (edited since, never
 /// loaded, rejected, unreadable, too large) holds settings Stage doesn't have, which a save
 /// would replace.
-pub(super) fn save_config_if_unchanged(
+pub(super) fn save_config_bytes_if_unchanged(
     path: &Path,
-    cfg: &StageLiveConfig,
+    payload: &[u8],
     last_read: Option<&[u8]>,
 ) -> Result<ConfigSave, String> {
     let why = match read_bounded_regular_file(path) {
@@ -309,8 +335,22 @@ pub(super) fn save_config_if_unchanged(
             "applied live, not saved: {} {why}; fix or remove it to save again",
             path.display()
         ))),
-        None => save_live_config(path, cfg).map(ConfigSave::Saved),
+        None => {
+            write_private_config_bytes(path, payload)?;
+            Ok(ConfigSave::Saved(payload.to_vec()))
+        }
     }
+}
+
+/// Validate `cfg` and write it to `path` via [`save_config_bytes_if_unchanged`].
+pub(super) fn save_config_if_unchanged(
+    path: &Path,
+    cfg: &StageLiveConfig,
+    last_read: Option<&[u8]>,
+) -> Result<ConfigSave, String> {
+    cfg.validate()?;
+    let payload = format_live_config_bytes(cfg)?;
+    save_config_bytes_if_unchanged(path, &payload, last_read)
 }
 
 #[cfg(test)]

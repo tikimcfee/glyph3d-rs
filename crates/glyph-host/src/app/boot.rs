@@ -426,24 +426,6 @@ impl StageApp {
             );
         }
         self.terms.folds = saved.dock_folds;
-        match saved.dock.map(|dock| dock.validate().map(|()| dock)) {
-            Some(Ok(dock)) => {
-                self.dock.set_config(dock);
-                self.dock_changed();
-            }
-            Some(Err(err)) => log::warn!(
-                "glyph-host: ignoring invalid dock in {}: {err}",
-                self.state_path.display()
-            ),
-            None => {}
-        }
-    }
-
-    /// Every dock change (drag, keys, palette, Settings, Escape reverting a drag, the state file
-    /// at boot) ends here: the dock layers show it and the state file saves it.
-    pub(super) fn dock_changed(&mut self) {
-        self.sync_dock_layers_all();
-        self.mark_state_dirty();
     }
 
     pub(super) fn build_stage_state(&self) -> StageStateFile {
@@ -481,7 +463,6 @@ impl StageApp {
             .known_local
             .as_ref()
             .map(|ids| ids.iter().cloned().collect());
-        state.dock = Some(self.dock.config().clone());
         state.dock_folds = self.terms.folds.clone();
         state
     }
@@ -633,34 +614,56 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).expect("written")).expect("json")
     }
 
-    /// Keys, palette and Escape reverting a drag all reach the state file, never stage.json.
+    /// Discrete dock commits and finished drags surgically patch only `"dock"` in `stage.json`
+    /// without writing `state.json`, expanding sparse configs, or leaking unsaved Settings edits;
+    /// mid-drag previews and `Escape` reverts perform zero disk writes; a later Settings Save
+    /// still succeeds cleanly.
     #[test]
-    fn every_dock_change_is_saved_in_the_state_file_only() {
-        let dir = private_dir("dock-state-only");
-        let config = dir.0.join("stage.json");
+    fn dock_commits_patch_only_stage_json_and_never_leak_unsaved_settings() {
+        let dir = private_dir("dock-stage-json-only");
+        let config_path = dir.0.join("stage.json");
         let original = br#"{"wm":{"gap":3.0}}"#;
-        std::fs::write(&config, original).unwrap();
+        std::fs::write(&config_path, original).unwrap();
         let mut app = test_app(&dir.0);
         app.booted = true;
         app.apply_watched_config_text(original, true);
-        let dock = |app: &StageApp| {
-            let state = read_json(&app.state_path);
-            serde_json::from_value::<DockConfig>(state["dock"].clone()).expect("state has a dock")
+
+        // Unsaved live Settings tweak (must NOT leak to stage.json on interactive dock commits).
+        app.live_config.wm.gap = 12.0;
+
+        let disk_dock = || {
+            let doc = read_json(&config_path);
+            serde_json::from_value::<DockConfig>(doc["dock"].clone()).expect("stage.json has dock")
         };
 
+        // 1. Discrete toggle commits only `"dock"` to stage.json and does NOT dirty state.json.
         app.dock.toggle_collapsed();
-        app.dock_changed();
-        assert!(app.autosave.is_dirty());
+        app.commit_dock_config();
+        assert!(
+            !app.autosave.is_dirty(),
+            "dock commit must not dirty state.json"
+        );
+        assert!(disk_dock().collapsed);
+        let doc = read_json(&config_path);
+        assert_eq!(doc["wm"]["gap"], 3.0, "unsaved live wm.gap must not leak");
+        assert!(
+            doc.get("theme").is_none(),
+            "sparse stage.json must not be expanded with defaults"
+        );
         assert!(app.write_stage_state());
-        assert!(dock(&app).collapsed);
+        assert!(
+            read_json(&app.state_path).get("dock").is_none(),
+            "state.json must never store dock"
+        );
 
         app.dock.toggle_collapsed();
         app.dock.toggle_minimap();
-        app.dock_changed();
-        assert!(app.write_stage_state());
-        assert!(!dock(&app).minimap_visible);
+        app.commit_dock_config();
+        assert!(!disk_dock().collapsed);
+        assert!(!disk_dock().minimap_visible);
 
-        // A resize drag saved halfway, then reverted by Escape.
+        // 2. Mid-drag motion and Escape revert perform ZERO writes to stage.json.
+        let before_drag = std::fs::read(&config_path).unwrap();
         let (out, viewport) = (OutputId(1), (1440.0, 900.0));
         let dock_rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
         let at = |x| Vec2::new(x, 400.0);
@@ -673,42 +676,136 @@ mod tests {
             glyph_port::MouseButton::Left,
         );
         assert!(press.consumed && app.dock.is_resizing());
-        assert!(
-            app.dock
-                .on_mouse_move(out, at(338.0), viewport)
-                .config_mutated
+        let mv = app.dock.on_mouse_move(out, at(338.0), viewport);
+        assert!(mv.config_mutated && !mv.config_committed);
+        app.sync_dock_layers_all();
+        assert_eq!(app.live_config.dock.width, 340.0);
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            before_drag,
+            "mid-drag must not write stage.json"
         );
-        app.dock_changed();
-        assert!(app.write_stage_state());
-        assert_eq!(dock(&app).width, 340.0);
         assert!(app.dock.cancel_drag_revert());
-        app.dock_changed();
-        assert!(app.autosave.is_dirty());
-        assert!(app.write_stage_state());
-        assert_eq!(dock(&app).width, 240.0);
+        app.sync_dock_layers_all();
+        assert_eq!(app.live_config.dock.width, 240.0);
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            before_drag,
+            "Escape revert must not write stage.json"
+        );
 
-        assert_eq!(std::fs::read(&config).unwrap(), original);
+        // 3. Completed drag release commits once to stage.json.
+        let _ = app.dock.on_mouse_press(
+            out,
+            at(238.0),
+            viewport,
+            Some(dock_rect),
+            None,
+            glyph_port::MouseButton::Left,
+        );
+        let _ = app.dock.on_mouse_move(out, at(338.0), viewport);
+        app.sync_dock_layers_all();
+        let rel = app.dock.on_mouse_release(glyph_port::MouseButton::Left);
+        assert!(rel.consumed && rel.config_committed);
+        app.commit_dock_config();
+        assert_eq!(disk_dock().width, 340.0);
+        assert_eq!(read_json(&config_path)["wm"]["gap"], 3.0);
+
+        // 4. Subsequent explicit Settings Save succeeds because config_read stayed in sync.
+        let to_save = app.live_config.clone();
+        app.apply_live_config_inner(to_save, true, false)
+            .expect("Settings Save after dock commit succeeds");
+        assert_eq!(read_json(&config_path)["wm"]["gap"], 12.0);
+        assert_eq!(disk_dock().width, 340.0);
     }
 
-    /// stage.json's dock starts Stage when the state file has none; after that, the state file's
-    /// dock wins and an edit to stage.json leaves the dock alone.
+    /// External edits to `stage.json`'s `"dock"` section hot-reload live into both
+    /// `DockController` and `StageLiveConfig` without marking `state.json` dirty.
     #[test]
-    fn the_state_files_dock_wins_over_stage_json_after_boot() {
-        let dir = private_dir("dock-state-wins");
+    fn external_stage_json_dock_edits_hot_reload_live() {
+        let dir = private_dir("dock-hot-reload");
         let mut app = test_app(&dir.0);
-        let file = br#"{"dock":{"side":"left","width":260.0}}"#;
-        app.apply_watched_config_text(file, true);
+        app.booted = true;
+        let initial = br#"{"dock":{"side":"left","width":260.0}}"#;
+        app.apply_watched_config_text(initial, true);
         assert_eq!(app.dock.config().width, 260.0);
 
-        app.dock.set_config(moved_dock());
-        app.dock_changed();
-        app.apply_watched_config_text(
-            br#"{"dock":{"side":"left","width":260.0},"wm":{"gap":5.0}}"#,
-            false,
-        );
-        assert_eq!(app.dock.config(), &moved_dock());
-        assert_eq!(app.live_config.dock, moved_dock());
+        let moved = moved_dock();
+        let edited = serde_json::json!({
+            "dock": moved,
+            "wm": { "gap": 5.0 }
+        });
+        let raw = serde_json::to_vec(&edited).unwrap();
+        app.apply_watched_config_text(&raw, false);
+        assert_eq!(app.dock.config(), &moved);
+        assert_eq!(app.live_config.dock, moved);
         assert_eq!(app.live_config.wm.gap, 5.0);
+        assert!(!app.autosave.is_dirty());
+    }
+
+    /// When `stage.json` was modified externally (or never loaded), an interactive dock commit
+    /// applies live in memory, refuses to overwrite disk, and surfaces a diagnostic `CFG ERR`.
+    #[test]
+    fn commit_dock_config_refuses_to_overwrite_modified_stage_json_but_applies_live() {
+        let dir = private_dir("dock-refuse-overwrite");
+        let config_path = dir.0.join("stage.json");
+        let original = br#"{"wm":{"gap":3.0}}"#;
+        std::fs::write(&config_path, original).unwrap();
+        let mut app = test_app(&dir.0);
+        app.booted = true;
+        app.apply_watched_config_text(original, true);
+
+        let external = br#"{"wm":{"gap":9.0}}"#;
+        std::fs::write(&config_path, external).unwrap();
+
+        app.dock.toggle_collapsed();
+        app.commit_dock_config();
+        assert!(app.dock.config().collapsed);
+        assert!(app.live_config.dock.collapsed);
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            external,
+            "external stage.json must not be overwritten"
+        );
+        let notice = app
+            .diagnostics
+            .notice()
+            .expect("refused dock save must surface diagnostic notice");
+        assert_eq!(notice.0, "CFG ERR");
+    }
+
+    /// When no `stage.json` exists yet, an interactive dock commit creates a minimal `{"dock": ...}`
+    /// file without self-reloading through the watcher; when `stage.json` has unknown keys from
+    /// another version, a dock commit preserves them.
+    #[test]
+    fn dock_commit_creates_missing_stage_json_and_preserves_unknown_keys() {
+        let dir = private_dir("dock-missing-and-unknown");
+        let config_path = dir.0.join("stage.json");
+        let mut app = test_app(&dir.0);
+        app.booted = true;
+        app.start_watchers();
+        assert!(!config_path.exists());
+
+        app.dock.toggle_minimap();
+        app.commit_dock_config();
+        assert!(config_path.is_file());
+        let created = read_json(&config_path);
+        assert_eq!(created.as_object().unwrap().len(), 1);
+        assert_eq!(created["dock"]["minimap_visible"], false);
+        assert!(
+            !app.drain_watchers(),
+            "record_written must prevent self-reload after dock commit"
+        );
+
+        let with_unknown = br#"{"theme":{"bar_height":28.0},"wm":{"gap":4.0}}"#;
+        std::fs::write(&config_path, with_unknown).unwrap();
+        app.apply_watched_config_text(with_unknown, true);
+        app.dock.toggle_collapsed();
+        app.commit_dock_config();
+        let after = read_json(&config_path);
+        assert_eq!(after["theme"]["bar_height"], 28.0);
+        assert_eq!(after["wm"]["gap"], 4.0);
+        assert_eq!(after["dock"]["collapsed"], true);
     }
 
     /// A group folded in the dock's list is still folded after a restart. A state file from
