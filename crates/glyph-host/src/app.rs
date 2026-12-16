@@ -764,7 +764,7 @@ impl StageApp {
             .as_ref()
             .and_then(|w| w.initial_contents())
         {
-            if StageConfigPatch::from_json_str(&initial_cfg)
+            if StageConfigPatch::from_json_bytes(&initial_cfg)
                 .ok()
                 .is_some_and(|p| p.sets("dock"))
             {
@@ -4467,8 +4467,8 @@ impl StageApp {
         }
     }
 
-    fn apply_watched_config_text(&mut self, raw: &str, from_initial_boot: bool) {
-        match StageLiveConfig::from_json_str(raw).and_then(|cfg| {
+    fn apply_watched_config_text(&mut self, raw: &[u8], from_initial_boot: bool) {
+        match StageLiveConfig::from_json_bytes(raw).and_then(|cfg| {
             let clear_cli_wm_mod =
                 !from_initial_boot && cfg.keybinds.wm_mod != self.live_config.keybinds.wm_mod;
             self.config_file_rejected = None;

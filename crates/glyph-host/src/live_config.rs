@@ -237,6 +237,12 @@ impl StageLiveConfig {
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
         StageConfigPatch::from_json_str(raw)?.apply_to(&Self::default())
     }
+
+    /// [`Self::from_json_str`] for a file's bytes: bytes that are not UTF-8 are rejected like
+    /// any other bad file, never treated as missing.
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
+        StageConfigPatch::from_json_bytes(raw)?.apply_to(&Self::default())
+    }
 }
 
 /// A partial stage.json: any subset of [`StageLiveConfig`]'s keys, where `null` leaves a key as
@@ -288,6 +294,13 @@ impl StageConfigPatch {
         let val = serde_json::from_str(raw)
             .map_err(|e| format!("invalid stage config patch JSON: {e}"))?;
         Self::from_json_value(val)
+    }
+
+    /// Parse a patch from a file's bytes, refusing bytes that are not UTF-8.
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|e| format!("invalid stage config patch: not UTF-8 ({e})"))?;
+        Self::from_json_str(text)
     }
 
     /// Whether the patch sets anything under top-level `section` (e.g. `"dock"`).
@@ -381,9 +394,7 @@ pub(crate) fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
 pub fn load_live_config(path: &Path) -> Result<StageLiveConfig, String> {
     let bytes = read_bounded_regular_file(path)
         .map_err(|e| format!("failed reading stage config {}: {e}", path.display()))?;
-    let raw = String::from_utf8(bytes)
-        .map_err(|e| format!("stage config {} is not valid UTF-8: {e}", path.display()))?;
-    StageLiveConfig::from_json_str(&raw)
+    StageLiveConfig::from_json_bytes(&bytes)
 }
 
 /// Refuse to replace a symlink or non-regular file at `path` ([`local_sock::check_replaceable`]).
@@ -575,12 +586,10 @@ impl ConfigFileWatcher {
         self.dirty.load(Ordering::Acquire)
     }
 
-    /// Initial UTF-8 contents captured at watcher startup, if the file already existed.
+    /// The file's bytes captured at watcher startup, if it existed.
     #[must_use]
-    pub fn initial_contents(&self) -> Option<String> {
-        self.last_bytes
-            .as_ref()
-            .and_then(|b| String::from_utf8(b.clone()).ok())
+    pub fn initial_contents(&self) -> Option<Vec<u8>> {
+        self.last_bytes.clone()
     }
 
     /// Update the baseline bytes after this process persists `self.path` itself (via
@@ -596,9 +605,9 @@ impl ConfigFileWatcher {
         }
     }
 
-    /// Drain pending changes on the main thread and return the updated JSON text if the watched
-    /// file's bytes actually changed.
-    pub fn take_changed(&mut self) -> Option<String> {
+    /// Drain pending changes on the main thread and return the file's new bytes if they actually
+    /// changed.
+    pub fn take_changed(&mut self) -> Option<Vec<u8>> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return None;
         }
@@ -608,16 +617,7 @@ impl ConfigFileWatcher {
                     return None;
                 }
                 self.last_bytes = Some(bytes.clone());
-                match String::from_utf8(bytes) {
-                    Ok(text) => Some(text),
-                    Err(err) => {
-                        log::warn!(
-                            "stage config watcher ignoring non-UTF-8 {}: {err}",
-                            self.path.display()
-                        );
-                        None
-                    }
-                }
+                Some(bytes)
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 self.last_bytes = None;
@@ -674,7 +674,7 @@ impl StageWatchers {
     }
 
     /// Drain changed config text from the config file watcher, if active.
-    pub fn take_changed_config(&mut self) -> Option<String> {
+    pub fn take_changed_config(&mut self) -> Option<Vec<u8>> {
         self.config
             .as_mut()
             .and_then(ConfigFileWatcher::take_changed)
@@ -1091,7 +1091,7 @@ mod tests {
         let mut watcher =
             ConfigFileWatcher::start(cfg.clone(), wake).expect("ConfigFileWatcher should start");
         assert!(!watcher.is_dirty());
-        assert_eq!(watcher.initial_contents().as_deref(), Some(v1));
+        assert_eq!(watcher.initial_contents().as_deref(), Some(v1.as_bytes()));
 
         // 1. Sibling file churn + byte-identical atomic replace must emit 0 wakes.
         fs::write(&sibling, "ignored\n").unwrap();
@@ -1112,7 +1112,7 @@ mod tests {
             "sibling + identical save + 1 atomic rename must emit exactly 1 wake"
         );
         assert!(rx.try_recv().is_err());
-        assert_eq!(watcher.take_changed().as_deref(), Some(v2));
+        assert_eq!(watcher.take_changed().as_deref(), Some(v2.as_bytes()));
         assert_eq!(watcher.take_changed(), None);
 
         // 3. In-place save also wakes immediately and delivers updated contents.
@@ -1120,12 +1120,45 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("in-place save of stage.json must wake immediately");
         while rx.try_recv().is_ok() {}
-        assert_eq!(watcher.take_changed().as_deref(), Some(v3));
+        assert_eq!(watcher.take_changed().as_deref(), Some(v3.as_bytes()));
 
         // 4. Drop joins cleanly and disconnects the wake sender.
         drop(watcher);
         while rx.try_recv().is_ok() {}
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_config_file_is_handed_over_and_rejected_not_treated_as_missing() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("config-non-utf8");
+        let cfg = dir.0.join("stage.json");
+        let bad: &[u8] = b"{\"wm\":{\"gap\":8.0}} \xff";
+        fs::write(&cfg, bad).unwrap();
+        let (tx, rx) = mpsc::channel::<()>();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let mut watcher = ConfigFileWatcher::start(cfg.clone(), wake).expect("watcher starts");
+
+        // At boot: the bytes arrive, and loading them fails, so Stage marks the file rejected
+        // and will not save over it.
+        let initial = watcher
+            .initial_contents()
+            .expect("existing file is not missing");
+        let err = StageLiveConfig::from_json_bytes(&initial).expect_err("not UTF-8");
+        assert!(err.contains("UTF-8"), "{err}");
+        assert!(load_live_config(&cfg).is_err());
+
+        // Live: an edit that leaves the file non-UTF-8 is delivered too.
+        fs::write(&cfg, b"{} \xfe").unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("in-place save wakes");
+        let changed = watcher.take_changed().expect("non-UTF-8 edit is delivered");
+        assert!(StageLiveConfig::from_json_bytes(&changed).is_err());
     }
 
     #[test]
