@@ -230,7 +230,9 @@ impl TerminalDirectory {
                 for target in &found {
                     watch(&shared, target);
                 }
-                shared.forget_ended(&found);
+                shared.forget_ended(&found, |k| {
+                    matches!(k, Target::Namespace(_) | Target::NamespaceIn { .. })
+                });
                 drop(shared);
                 if watcher.wait() == WatchEvent::Closed {
                     return;
@@ -240,6 +242,24 @@ impl TerminalDirectory {
             log::warn!("term-session: cannot start local group discovery: {err}");
             self.shared.lock().groups_watch = None;
         }
+    }
+
+    /// Sets the groups `host` serves through the bus at `socket` (its `termd_namespaces`;
+    /// empty when its link is down): each is watched, and an unpinned one it no longer serves
+    /// leaves the snapshot.
+    pub fn set_remote_groups(&self, socket: &Path, host: &str, groups: &[String]) {
+        let found: BTreeSet<Target> = groups
+            .iter()
+            .map(|ns| key(&Target::bus_stream(socket, host, ns)))
+            .collect();
+        for target in &found {
+            watch(&self.shared, target);
+        }
+        let host = host.to_ascii_lowercase();
+        self.shared.forget_ended(&found, |k| {
+            matches!(k, Target::BusStream { socket_path, host: h, .. }
+                if socket_path == socket && *h == host)
+        });
     }
 
     /// Stops the whole group `target` through termd's own `stop`: every terminal in it ends,
@@ -462,9 +482,9 @@ impl Shared {
         true
     }
 
-    /// Drops each discovered, unpinned local group not in `found`: its controller ends and
-    /// it leaves the snapshot.
-    fn forget_ended(&self, found: &BTreeSet<Target>) {
+    /// Drops each unpinned group that `scope` covers and that is not in `found`: its
+    /// controller ends and it leaves the snapshot.
+    fn forget_ended(&self, found: &BTreeSet<Target>, scope: impl Fn(&Target) -> bool) {
         let (changed, hubs) = {
             let mut st = self.lock();
             if st.closed {
@@ -473,11 +493,7 @@ impl Shared {
             let gone: Vec<Target> = st
                 .places
                 .iter()
-                .filter(|(k, p)| {
-                    matches!(k, Target::Namespace(_) | Target::NamespaceIn { .. })
-                        && !p.pinned
-                        && !found.contains(*k)
-                })
+                .filter(|(k, p)| scope(k) && !p.pinned && !found.contains(*k))
                 .map(|(k, _)| k.clone())
                 .collect();
             let mut hubs = Vec::new();

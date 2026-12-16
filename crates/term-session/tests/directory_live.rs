@@ -744,3 +744,24 @@ fn local_groups_come_and_go_with_their_daemons_and_a_pinned_one_stays_down() {
     until(&dir, &wakes, "pinned down", |s| is_down(s, &pinned));
     assert!(ids(&dir.snapshot(), &late).is_some());
 }
+
+#[test]
+fn a_hosts_groups_follow_what_it_serves_and_go_with_its_link() {
+    let Some(scratch) = Scratch::new("remote-groups") else {
+        return;
+    };
+    let sock = scratch.dir.join("stream.sock");
+    let (dir, wakes) = directory();
+    let a = Target::bus_stream(&sock, "box", "agents");
+    let b = Target::bus_stream(&sock, "box", "tests");
+    dir.set_remote_groups(&sock, "Box", &["agents".into(), "tests".into()]);
+    until(&dir, &wakes, "both listed", |s| {
+        state(s, &a).is_some() && state(s, &b).is_some()
+    });
+    dir.set_remote_groups(&sock, "box", &["agents".into()]);
+    until(&dir, &wakes, "tests gone", |s| state(s, &b).is_none());
+    assert!(state(&dir.snapshot(), &a).is_some());
+    // Link down: the host serves nothing.
+    dir.set_remote_groups(&sock, "box", &[]);
+    until(&dir, &wakes, "all gone", |s| s.namespaces.is_empty());
+}
