@@ -233,6 +233,9 @@ fn event_byte_weight(event: &Event) -> usize {
     match event {
         Event::Output { bytes, .. } | Event::Repaint { bytes, .. } => bytes.len().max(64),
         Event::Cells { payload, .. } => payload.len().max(64),
+        Event::Clipboard {
+            selection, text, ..
+        } => 64 + selection.len() + text.len(),
         Event::Title { title, .. } => 64 + title.len(),
         Event::Pwd { pwd, .. } => 64 + pwd.len(),
         Event::State { .. } => 256,

@@ -854,3 +854,76 @@ fn a_reconnect_to_a_pre_1_11_daemon_falls_back_to_the_local_vt() {
     let _ = hub.stop();
     w2.lock().unwrap().shutdown(Shutdown::Both).ok();
 }
+
+#[test]
+fn cells_mode_delivers_event_clipboard_writes_and_clears() {
+    let scratch = ScratchDir::new("cells-clip");
+    let mock = Mock::start(
+        scratch.socket(),
+        vec![welcome([1, 12], true, "inst", 1)],
+        12,
+        2,
+    );
+    let wake = Arc::new(WakeSignal::default());
+    let hub = open_hub(&scratch.socket(), SubscribeMode::Cells, &wake);
+    let w = mock.writer();
+    let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
+    let (sub, _) = mock.next_op("subscribe");
+    assert_eq!(sub["mode"], "cells");
+    send_state(&w, 1, 12, 2, plain_modes());
+    send_cells(
+        &w,
+        &cells_frame(
+            1,
+            1,
+            cells_flags::FULL,
+            (12, 2),
+            &[(0, "cells-ready")],
+            WireStyle::DEFAULT,
+        ),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "cells-ready"
+    }));
+
+    // Send 1.12 EVENT clipboard writes: standard "c", primary clear "p", and an oversized payload.
+    for ev in [
+        serde_json::json!({"ev": "clipboard", "selection": "c", "text": "hello-cells"}),
+        serde_json::json!({"ev": "clipboard", "selection": "p", "text": ""}),
+        serde_json::json!({
+            "ev": "clipboard",
+            "selection": "c",
+            "text": "z".repeat(term_session::MAX_CLIPBOARD_WRITE_BYTES + 1),
+        }),
+    ] {
+        send(&w, &frame::encode_json(ty::EVENT, 1, &ev));
+    }
+
+    let mut received = Vec::new();
+    assert!(wake.wait_until(|| {
+        session.pump();
+        while let Some(cw) = session.take_clipboard_write() {
+            received.push(cw);
+        }
+        received.len() >= 2
+    }));
+    assert_eq!(
+        received,
+        vec![
+            term_session::ClipboardWrite {
+                selection: "c".to_owned(),
+                text: "hello-cells".to_owned(),
+            },
+            term_session::ClipboardWrite {
+                selection: "p".to_owned(),
+                text: String::new(),
+            },
+        ]
+    );
+    assert_eq!(session.take_clipboard_write(), None);
+
+    drop(session);
+    let _ = hub.stop();
+    w.lock().unwrap().shutdown(Shutdown::Both).ok();
+}

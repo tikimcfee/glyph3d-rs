@@ -478,6 +478,13 @@ impl SessionWorker {
                 self.meta_dirty = true;
                 self.coalescer.mark_dirty();
             }
+            Event::Clipboard {
+                selection, text, ..
+            } => {
+                if push_clipboard_write(&mut self.pending_clipboard_writes, selection, text) {
+                    self.coalescer.mark_immediate();
+                }
+            }
             Event::Lagged { .. } => {
                 if self.cells_active {
                     self.cells_state.on_lagged();
@@ -1772,5 +1779,75 @@ mod tests {
             .unwrap()
             .pending_clipboard_writes
             .is_empty());
+    }
+
+    #[test]
+    fn cells_mode_event_clipboard_surfaces_through_session_queue_and_filters_bad_writes() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+        worker.cells_active = true;
+        worker.state_events_active = true;
+        worker.conn_state = PanelConnState::Live {
+            instance: "inst".to_owned(),
+            generation: 1,
+        };
+
+        // Standard clipboard write ("c"), primary clear ("p", ""), default selection ("" -> "c").
+        worker.on_event(Event::Clipboard {
+            handle: 1,
+            selection: "c".to_owned(),
+            text: "from-cells".to_owned(),
+        });
+        worker.on_event(Event::Clipboard {
+            handle: 1,
+            selection: "p".to_owned(),
+            text: String::new(),
+        });
+        worker.on_event(Event::Clipboard {
+            handle: 1,
+            selection: String::new(),
+            text: "default-sel".to_owned(),
+        });
+        // Oversized (> 1 MiB) and invalid selection ("?" / control) are dropped safely.
+        worker.on_event(Event::Clipboard {
+            handle: 1,
+            selection: "c".to_owned(),
+            text: "x".repeat(crate::MAX_CLIPBOARD_WRITE_BYTES + 1),
+        });
+        worker.on_event(Event::Clipboard {
+            handle: 1,
+            selection: "?".to_owned(),
+            text: "nope".to_owned(),
+        });
+        worker.publish(false, false);
+        assert!(shared.has_news.load(Ordering::Acquire));
+
+        let mut drained = Vec::new();
+        while let Some(w) = shared
+            .published
+            .lock()
+            .unwrap()
+            .pending_clipboard_writes
+            .pop_front()
+        {
+            drained.push(w);
+        }
+        assert_eq!(
+            drained,
+            vec![
+                ClipboardWrite {
+                    selection: "c".to_owned(),
+                    text: "from-cells".to_owned(),
+                },
+                ClipboardWrite {
+                    selection: "p".to_owned(),
+                    text: String::new(),
+                },
+                ClipboardWrite {
+                    selection: "c".to_owned(),
+                    text: "default-sel".to_owned(),
+                },
+            ]
+        );
     }
 }

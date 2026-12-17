@@ -675,6 +675,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
         | Event::Title { handle, .. }
         | Event::Modes { handle, .. }
         | Event::Bell { handle }
+        | Event::Clipboard { handle, .. }
         | Event::Pwd { handle, .. }
         | Event::Role { handle, .. }
         | Event::Owner { handle, .. }

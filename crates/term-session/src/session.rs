@@ -280,7 +280,9 @@ struct PublishedMeta {
 }
 
 /// Upper bound on a single `OSC 52` clipboard write accepted from a terminal (1 MiB UTF-8).
-pub const MAX_CLIPBOARD_WRITE_BYTES: usize = 1024 * 1024;
+pub const MAX_CLIPBOARD_WRITE_BYTES: usize = termd_client::MAX_CLIPBOARD_BYTES;
+/// Maximum byte length accepted for an OSC 52 selection target string (e.g. `"c"`, `"p"`, `"cp"`).
+const MAX_CLIPBOARD_SELECTION_BYTES: usize = 16;
 /// Maximum queued unread `OSC 52` clipboard writes retained per session (oldest dropped first).
 const MAX_PENDING_CLIPBOARD_WRITES: usize = 8;
 
@@ -295,14 +297,17 @@ pub struct ClipboardWrite {
     pub text: String,
 }
 
-/// Push a bounded `OSC 52` clipboard write onto `queue`, dropping oversized payloads
-/// (`> MAX_CLIPBOARD_WRITE_BYTES`) and evicting the oldest entry if the queue is full.
+/// Push a bounded `OSC 52` clipboard write onto `queue`, dropping invalid selections or oversized
+/// payloads (`> MAX_CLIPBOARD_WRITE_BYTES`) and evicting the oldest entry if the queue is full.
 pub(crate) fn push_clipboard_write(
     queue: &mut VecDeque<ClipboardWrite>,
     selection: String,
     text: String,
 ) -> bool {
-    if text.len() > MAX_CLIPBOARD_WRITE_BYTES {
+    if text.len() > MAX_CLIPBOARD_WRITE_BYTES || selection.len() > MAX_CLIPBOARD_SELECTION_BYTES {
+        return false;
+    }
+    if !selection.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return false;
     }
     let selection = if selection.is_empty() {
@@ -941,7 +946,7 @@ impl TerminalSession {
     }
 
     /// Pop the next queued `OSC 52` clipboard write emitted by this terminal (`Raw` VT
-    /// `VtEvent::ClipboardWrite`, or `Cells` `Event::Clipboard` once wired), if any.
+    /// `VtEvent::ClipboardWrite` or `Cells` `Event::Clipboard`), if any.
     #[must_use]
     pub fn take_clipboard_write(&self) -> Option<ClipboardWrite> {
         let mut guard = self

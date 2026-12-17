@@ -1701,7 +1701,6 @@ dependencies = [
 [[package]]
 name = "g3d-wire"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=2804d8dcce91750a3d1841e75dc1c6e095790978#2804d8dcce91750a3d1841e75dc1c6e095790978"
 dependencies = [
  "serde",
  "serde_json",

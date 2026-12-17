@@ -1,8 +1,9 @@
-//! Non-blocking client for `g3d-termd` wire protocol 1.11.
+//! Non-blocking client for `g3d-termd` wire protocol 1.12.
 //!
 //! Protocol 1.11 adds `subscribe.mode = "cells"` (feature `cells`): the daemon pushes binary
 //! `CELLS` (`0x86`) frames, surfaced undecoded as [`Event::Cells`] and decoded by callers with
-//! [`cells::decode_cells`] off the reader thread.
+//! [`cells::decode_cells`] off the reader thread. Protocol 1.12 adds write-only `EVENT clipboard`
+//! (feature `clipboard`), surfaced as [`Event::Clipboard`].
 //!
 //! All wire types and framing come directly from `g3d-wire` (`g3d-termd`); this crate owns only
 //! transport (`Target::{Namespace, NamespaceIn, Socket, BusStream}`), the framing reader thread,
@@ -55,7 +56,7 @@ pub use g3d_wire::msg::{
     Resize, Role, Size, StateEvent, StateReason, StateYou, StatusFollow, StatusFollowReply,
     Subscribe, SubscribeReply, SubscriberCounts, Suspend, SyncReply, Take, TakeReply, TermInfo,
     TerminalChange, TerminalsFollowReply, Upgrade, UpgradeReply, ViewReply, Viewport, Welcome,
-    WireError, WriterInfo, WrittenReply, DAEMON_FEATURES, FEATURES, PROTO,
+    WireError, WriterInfo, WrittenReply, DAEMON_FEATURES, FEATURES, MAX_CLIPBOARD_BYTES, PROTO,
 };
 pub use paths::{
     find_termd, scan_local_namespaces, try_scan_local_namespaces, validate_name, Target,

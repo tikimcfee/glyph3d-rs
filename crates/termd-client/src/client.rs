@@ -327,6 +327,13 @@ pub enum Event {
     },
     /// Program emitted `BEL`.
     Bell { handle: u32 },
+    /// (1.12, feature `clipboard`) Write-only clipboard update from the program (e.g. OSC 52)
+    /// delivered on `mode: "cells"` subscriptions (`text` is `""` for an explicit clear).
+    Clipboard {
+        handle: u32,
+        selection: String,
+        text: String,
+    },
     /// Program reported its working directory (legacy pre-1.10 event).
     Pwd { handle: u32, pwd: String },
     /// Subscription's role changed (legacy pre-1.10 event).
@@ -2814,6 +2821,20 @@ fn route_json_event(
             },
         ),
         WireEvent::Bell => push_event(events_tx, wake, Event::Bell { handle }),
+        WireEvent::Clipboard { selection, text } => {
+            if text.len() > g3d_wire::msg::MAX_CLIPBOARD_BYTES {
+                return true;
+            }
+            push_event(
+                events_tx,
+                wake,
+                Event::Clipboard {
+                    handle,
+                    selection,
+                    text,
+                },
+            )
+        }
         WireEvent::Pwd { pwd } => push_event(events_tx, wake, Event::Pwd { handle, pwd }),
         WireEvent::Role { role, reason } => {
             {
@@ -3258,6 +3279,23 @@ mod tests {
             assert_eq!(sub_val["mode"], "cells");
             reply_subscribe(&mut stream, &sub_val, 7);
             stream.write_all(&wire_full).unwrap();
+            let clip_write =
+                serde_json::json!({"ev": "clipboard", "selection": "c", "text": "hello"});
+            stream
+                .write_all(&frame::encode_json(ty::EVENT, 7, &clip_write))
+                .unwrap();
+            let clip_clear = serde_json::json!({"ev": "clipboard", "selection": "p", "text": ""});
+            stream
+                .write_all(&frame::encode_json(ty::EVENT, 7, &clip_clear))
+                .unwrap();
+            let clip_oversized = serde_json::json!({
+                "ev": "clipboard",
+                "selection": "c",
+                "text": "x".repeat(g3d_wire::msg::MAX_CLIPBOARD_BYTES + 1),
+            });
+            stream
+                .write_all(&frame::encode_json(ty::EVENT, 7, &clip_oversized))
+                .unwrap();
             let lagged = serde_json::json!({"ev": "lagged", "dropped": 4096, "seq": 8192});
             stream
                 .write_all(&frame::encode_json(ty::EVENT, 7, &lagged))
@@ -3302,6 +3340,22 @@ mod tests {
         assert_eq!(handle, 7);
         assert_eq!(payload, wire_full_payload(&full));
         assert_eq!(crate::cells::decode_cells(&payload).unwrap(), full);
+        assert_eq!(
+            recv(),
+            Event::Clipboard {
+                handle: 7,
+                selection: "c".to_owned(),
+                text: "hello".to_owned(),
+            }
+        );
+        assert_eq!(
+            recv(),
+            Event::Clipboard {
+                handle: 7,
+                selection: "p".to_owned(),
+                text: String::new(),
+            }
+        );
         assert_eq!(
             recv(),
             Event::Lagged {
