@@ -15,6 +15,8 @@ use glyph_wm::{OutputId, WindowId};
 pub enum MenuTarget {
     /// A window: its title bar, or a terminal's body.
     Window(WindowId),
+    /// A window row (or its close button) in the dock.
+    DockWindow(WindowId),
     /// A terminal's row in the dock's group list, by its dock key (`<group>/<id>`), with or
     /// without a window.
     DockTerminal(String),
@@ -141,14 +143,15 @@ const KILL_HINT: &str = "click 2×";
 const KILL_ARMED_HINT: &str = "again 3s";
 
 /// What the app should do after feeding the menu an event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuOutcome {
     /// Nothing visible changed (the event is still the menu's).
     Ignored,
     /// The selection moved: redraw.
     Updated,
-    /// The menu closed without running anything.
-    Closed,
+    /// The menu closed without running anything, returning the target it had so the app can
+    /// disarm any pending kill and request a redraw.
+    Closed(MenuTarget),
     /// Run this action on the menu's target. The menu is still open: the app closes it, or
     /// (an armed kill) keeps it.
     Run(MenuAction),
@@ -273,7 +276,11 @@ impl ContextMenu {
             return MenuOutcome::Ignored;
         };
         let SurfaceInput::Key {
-            key, code, pressed, ..
+            key,
+            code,
+            pressed,
+            repeat,
+            ..
         } = input
         else {
             return MenuOutcome::Ignored;
@@ -298,8 +305,10 @@ impl ContextMenu {
             })
         };
         if named("Escape") {
-            self.open = None;
-            return MenuOutcome::Closed;
+            return match self.close() {
+                Some(target) => MenuOutcome::Closed(target),
+                None => MenuOutcome::Ignored,
+            };
         }
         let next = if named("ArrowDown") || (named("Tab") && !mods_shift(input)) {
             step(true)
@@ -310,6 +319,9 @@ impl ContextMenu {
         } else if named("End") {
             enabled.last().copied()
         } else if named("Enter") || named("NumpadEnter") || key == " " || named("Space") {
+            if *repeat {
+                return MenuOutcome::Ignored;
+            }
             return match m.selected {
                 Some(row) => self.activate(row),
                 None => MenuOutcome::Ignored,
@@ -475,7 +487,10 @@ mod tests {
         assert!(menu.is_open());
         // A letter is the menu's too, but does nothing.
         assert_eq!(menu.handle_key(&key("a")), MenuOutcome::Ignored);
-        assert_eq!(menu.handle_key(&key("Escape")), MenuOutcome::Closed);
+        assert_eq!(
+            menu.handle_key(&key("Escape")),
+            MenuOutcome::Closed(MenuTarget::Window(WindowId(7)))
+        );
         assert!(!menu.is_open());
         assert_eq!(menu.handle_key(&key("Enter")), MenuOutcome::Ignored);
     }
@@ -504,5 +519,35 @@ mod tests {
         assert!(menu.hover(None));
         assert_eq!(menu.close(), Some(MenuTarget::Window(WindowId(7))));
         assert_eq!(menu.close(), None);
+    }
+
+    #[test]
+    fn repeat_enter_and_space_do_not_bypass_kill_guard() {
+        let mut menu = ContextMenu::default();
+        menu.open(
+            OutputId(1),
+            (0.0, 0.0),
+            MenuTarget::Window(WindowId(7)),
+            &terminal_window(),
+        );
+        assert!(menu.hover(Some(6)));
+        let repeat_enter = SurfaceInput::Key {
+            key: "Enter".into(),
+            code: Some("Enter".into()),
+            text: None,
+            pressed: true,
+            repeat: true,
+            mods: Modifiers::default(),
+        };
+        let repeat_space = SurfaceInput::Key {
+            key: " ".into(),
+            code: Some("Space".into()),
+            text: Some(" ".into()),
+            pressed: true,
+            repeat: true,
+            mods: Modifiers::default(),
+        };
+        assert_eq!(menu.handle_key(&repeat_enter), MenuOutcome::Ignored);
+        assert_eq!(menu.handle_key(&repeat_space), MenuOutcome::Ignored);
     }
 }

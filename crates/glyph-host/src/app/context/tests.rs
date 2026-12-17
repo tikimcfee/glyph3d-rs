@@ -110,12 +110,9 @@ fn rename_from_the_menu_opens_the_prompt_with_the_label_and_enter_asks_termd() {
     app.context_menu_button(out, at, true, MouseButton::Left);
     assert!(!app.context_menu.is_open(), "running a row closes the menu");
     assert_eq!(
-        app.context_capture,
-        Some(MouseButton::Left),
-        "its release is the menu's"
+        app.context_capture, None,
+        "opening the modal rename palette takes ownership of the release so context_capture never leaks"
     );
-    app.context_menu_button(out, at, false, MouseButton::Left);
-    assert_eq!(app.context_capture, None);
 
     let prompt = app
         .palette
@@ -516,5 +513,82 @@ mod live {
         assert_eq!(app.diagnostics.last_error(), None);
         drop(app);
         drop(daemon);
+    }
+
+    #[test]
+    fn escape_on_open_menu_disarms_kill_and_requests_redraw() {
+        let dir = private_dir("ctx-esc-disarm");
+        let mut app = test_app(&dir.0);
+        let out = output(&mut app);
+        let (win, _) = open_terminal(&mut app, "t1");
+        let armed = ArmedKillTarget::Terminal(app.terms.local.clone(), "t1".into());
+
+        app.open_context_menu(out, Vec2::new(100.0, 100.0), MenuTarget::Window(win));
+        let kill = draw_menu(&mut app, out, "Kill Terminal");
+        click(&mut app, out, kill);
+        assert_eq!(app.kill_arm.armed_target(Instant::now()), Some(&armed));
+
+        let esc = glyph_port::SurfaceInput::Key {
+            key: "Escape".into(),
+            code: Some("Escape".into()),
+            text: None,
+            pressed: true,
+            repeat: false,
+            mods: glyph_port::Modifiers::default(),
+        };
+        app.context_menu_key(out, &esc);
+        assert!(!app.context_menu.is_open());
+        assert_eq!(
+            app.kill_arm.armed_target(Instant::now()),
+            None,
+            "Escape closing the menu must disarm a pending kill"
+        );
+    }
+
+    #[test]
+    fn rename_from_menu_clears_context_capture_and_non_left_click_is_ignored() {
+        let dir = private_dir("ctx-capture-btn");
+        let mut app = test_app(&dir.0);
+        let out = output(&mut app);
+        let (win, _) = open_terminal(&mut app, "t1");
+
+        app.open_context_menu(out, Vec2::new(100.0, 100.0), MenuTarget::Window(win));
+        let rename_pt = draw_menu(&mut app, out, "Rename…");
+        // Right-clicking a row on the menu card must NOT activate it.
+        app.context_menu_button(out, rename_pt, true, MouseButton::Right);
+        app.context_menu_button(out, rename_pt, false, MouseButton::Right);
+        assert!(app.context_menu.is_open());
+        assert!(!app.palette.is_open());
+
+        // Left-pressing Rename opens the rename prompt and clears context_capture so no later
+        // unrelated left-release is swallowed after the prompt closes.
+        app.context_menu_button(out, rename_pt, true, MouseButton::Left);
+        assert!(app.palette.is_open());
+        assert_eq!(app.context_capture, None);
+    }
+
+    #[test]
+    fn dock_window_right_click_keeps_focus_and_offers_focus_action() {
+        let dir = private_dir("ctx-dock-win");
+        let mut app = test_app(&dir.0);
+        let out = output(&mut app);
+        let (win1, _) = open_terminal(&mut app, "t1");
+        let (win2, _) = open_terminal(&mut app, "t2");
+        assert_eq!(app.wm.seat.keyboard_focus, Some(win2));
+
+        app.open_context_menu(out, Vec2::new(40.0, 40.0), MenuTarget::DockWindow(win1));
+        assert_eq!(
+            app.wm.seat.keyboard_focus,
+            Some(win2),
+            "right-clicking a dock window row must not jump focus"
+        );
+        assert!(
+            app.context_menu
+                .model()
+                .items
+                .iter()
+                .any(|item| item.label == "Focus"),
+            "unfocused dock window menu must include Focus"
+        );
     }
 }

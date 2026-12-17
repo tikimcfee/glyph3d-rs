@@ -80,8 +80,12 @@ impl StageApp {
         };
         self.close_context_menu();
         self.dismiss_grabbing_popups_except(None);
+        self.settings.on_blur();
+        self.guide.on_blur();
+        self.viewer.on_blur();
         self.leave_hover();
         self.clear_hovered_terminal_link();
+        self.set_output_cursor(output_id, winit::window::CursorIcon::Default);
         self.context_menu
             .open(output_id, (pt.x, pt.y), target, &facts);
         self.screens.mark_redraw_all();
@@ -92,7 +96,11 @@ impl StageApp {
         let Some(target) = self.context_menu.close() else {
             return;
         };
-        if let Some(kill) = self.menu_kill_target(&target) {
+        self.finish_context_menu_close(&target);
+    }
+
+    fn finish_context_menu_close(&mut self, target: &MenuTarget) {
+        if let Some(kill) = self.menu_kill_target(target) {
             if self.kill_arm.cancel_target(&kill) {
                 tracing::info!(target: "glyph_host::action", "context menu closed: kill disarmed");
             }
@@ -118,7 +126,7 @@ impl StageApp {
     fn context_facts(&self, target: &MenuTarget) -> Option<TargetFacts> {
         let now = Instant::now();
         match target {
-            MenuTarget::Window(win) => {
+            MenuTarget::Window(win) | MenuTarget::DockWindow(win) => {
                 let surface = self.wm.windows.get(win)?.surface;
                 let term = match self.providers.get(&surface) {
                     Some(HostProvider::Terminal(t)) => Some(t),
@@ -137,7 +145,7 @@ impl StageApp {
                     terminal: term.is_some(),
                     kill_armed: self.kill_arm.armed_target(now)
                         == Some(&self.window_kill_target(*win)),
-                    from_dock: false,
+                    from_dock: matches!(target, MenuTarget::DockWindow(_)),
                 })
             }
             MenuTarget::DockTerminal(key) => {
@@ -177,7 +185,9 @@ impl StageApp {
     /// The window a menu target shows in, if any.
     fn menu_window(&self, target: &MenuTarget) -> Option<WindowId> {
         match target {
-            MenuTarget::Window(win) => self.wm.windows.contains_key(win).then_some(*win),
+            MenuTarget::Window(win) | MenuTarget::DockWindow(win) => {
+                self.wm.windows.contains_key(win).then_some(*win)
+            }
             MenuTarget::DockTerminal(key) => {
                 let (group, id) = self.terms.terminal_key(key)?;
                 let sid = self.terminal_surface(&group, &id)?;
@@ -194,7 +204,7 @@ impl StageApp {
     /// The terminal (group and id) behind a menu target, if any.
     fn menu_terminal(&self, target: &MenuTarget) -> Option<(Target, String)> {
         match target {
-            MenuTarget::Window(win) => {
+            MenuTarget::Window(win) | MenuTarget::DockWindow(win) => {
                 let sid = self.wm.windows.get(win)?.surface;
                 match self.providers.get(&sid)? {
                     HostProvider::Terminal(t) => Some((t.target().clone(), t.id().to_owned())),
@@ -242,12 +252,12 @@ impl StageApp {
         self.context_capture = Some(btn);
         let row = self.context_menu_hit(output_id, pt);
         match row {
-            Some(Some(row)) => {
+            Some(Some(row)) if btn == MouseButton::Left => {
                 let outcome = self.context_menu.activate(row);
                 self.apply_context_outcome(output_id, outcome);
             }
-            // On the card, but not on an enabled row: nothing.
-            Some(None) => {}
+            // On the card (non-left click or not on an enabled row): nothing.
+            Some(_) => {}
             None => self.close_context_menu(),
         }
     }
@@ -284,7 +294,7 @@ impl StageApp {
         match outcome {
             MenuOutcome::Ignored => {}
             MenuOutcome::Updated => self.screens.mark_redraw_all(),
-            MenuOutcome::Closed => self.close_context_menu(),
+            MenuOutcome::Closed(target) => self.finish_context_menu_close(&target),
             MenuOutcome::Run(action) => self.run_context_action(output_id, action),
         }
     }

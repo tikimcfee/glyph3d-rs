@@ -443,6 +443,8 @@ pub(super) fn opens_context_menu(v: &ButtonView) -> bool {
         && v.right
         && !v.wm_chord
         && !v.over_popup
+        && !v.window_dragging
+        && !v.orbiting
         && (v.over_title_bar || (v.over_terminal_body && (!v.terminal_reports_mouse || v.shift)))
 }
 

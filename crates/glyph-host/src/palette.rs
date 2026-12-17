@@ -655,12 +655,20 @@ impl CommandPalette {
         }
         let count = self.resolved_rows().len();
         if named("ArrowDown") {
+            if self.prompt.is_some() {
+                self.selected = 0;
+                return PaletteOutcome::Ignored;
+            }
             if count > 0 {
                 self.selected = (self.selected.min(count - 1) + 1) % count;
             }
             return PaletteOutcome::Updated;
         }
         if named("ArrowUp") {
+            if self.prompt.is_some() {
+                self.selected = 0;
+                return PaletteOutcome::Ignored;
+            }
             if count > 0 {
                 let cur = self.selected.min(count - 1);
                 self.selected = if cur == 0 { count - 1 } else { cur - 1 };
@@ -1282,8 +1290,14 @@ mod tests {
         let _ = p.handle_text(" split ");
         assert_eq!(p.model().items.len(), 2, "{:?}", p.model().items);
         assert_eq!(p.model().items[0].0, "Rename dev/t3 to “split”");
-        // The hint row does nothing.
+        // The hint row does nothing, and arrows never move selection off row 0.
         assert_eq!(p.execute_row(1), PaletteOutcome::Ignored);
+        assert_eq!(
+            p.handle_key(&key("ArrowDown", None)),
+            PaletteOutcome::Ignored
+        );
+        assert_eq!(p.handle_key(&key("ArrowUp", None)), PaletteOutcome::Ignored);
+        assert_eq!(p.model().selected, 0);
         assert_eq!(
             p.handle_key(&key("Enter", None)),
             PaletteOutcome::Rename {

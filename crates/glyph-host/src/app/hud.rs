@@ -286,6 +286,8 @@ impl StageApp {
     /// menu, other overlays' focus.
     pub(super) fn prepare_palette_open(&mut self, output_id: OutputId) {
         let _ = self.context_menu.close();
+        // The modal palette consumes any in-flight release; don't leave a stale capture behind.
+        self.context_capture = None;
         // A group stop is confirmed from the palette itself, so opening it keeps that arm.
         if !matches!(
             self.kill_arm.armed_target(Instant::now()),

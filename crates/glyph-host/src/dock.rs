@@ -420,7 +420,7 @@ fn context_menu_target(hit_id: &str) -> Option<MenuTarget> {
             Some(MenuTarget::DockTerminal(key))
         }
         DockAction::FocusSurface(win) | DockAction::CloseSurface(win) => {
-            Some(MenuTarget::Window(win))
+            Some(MenuTarget::DockWindow(win))
         }
         _ => None,
     }

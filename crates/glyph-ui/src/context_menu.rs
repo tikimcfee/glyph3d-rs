@@ -169,7 +169,15 @@ pub fn build_context_menu(
     }
     let hazard = [0.98, 0.42, 0.30, 1.0];
     for (i, item) in model.items.iter().enumerate() {
-        if item.separator_before && (i > 0 || !model.title.is_empty()) {
+        let has_sep = item.separator_before && (i > 0 || !model.title.is_empty());
+        let sep_h = if has_sep { SEPARATOR_H } else { 0.0 };
+        let row_y = y + sep_h;
+        // A row the card was too small to hold whole is left out, separator and hit box included.
+        if row_y + row_h > h - PAD + 0.01 {
+            y = row_y + row_h;
+            continue;
+        }
+        if has_sep {
             let line = [
                 PAD + ROW_PAD_X * 0.5,
                 y + SEPARATOR_H * 0.5 - 0.5,
@@ -187,14 +195,9 @@ pub fn build_context_menu(
                     z: 0.1,
                 });
             }
-            y += SEPARATOR_H;
         }
-        let row = [PAD, y, inner_w, row_h];
-        y += row_h;
-        // A row the card was too small to hold whole is left out, hit box and all.
-        if row[1] + row[3] > h - PAD + 0.01 {
-            continue;
-        }
+        let row = [PAD, row_y, inner_w, row_h];
+        y = row_y + row_h;
         let Some(r) = clip_to_bounds(row, (w, h)) else {
             continue;
         };
@@ -220,19 +223,29 @@ pub fn build_context_menu(
         } else {
             approx_text_width(&item.hint, hint)
         };
-        let label_room =
-            (r[2] - 2.0 * ROW_PAD_X - if hint_w > 0.0 { hint_w + HINT_GAP } else { 0.0 }).max(0.0);
+        let inner_left = r[0] + ROW_PAD_X;
+        let inner_right = (r[0] + r[2] - ROW_PAD_X).max(inner_left);
+        let avail_w = inner_right - inner_left;
+        let hint_draw_w = hint_w.min(avail_w);
+        let label_room = (avail_w
+            - if hint_draw_w > 0.0 {
+                hint_draw_w + HINT_GAP
+            } else {
+                0.0
+            })
+        .max(0.0);
         dl.texts.push(UiText {
-            pos: [r[0] + ROW_PAD_X, text_y_centered(r, font)],
+            pos: [inner_left, text_y_centered(r, font)],
             text: item.label.clone(),
             color,
             font_px: font,
             max_width: Some(label_room),
             z: 0.2,
         });
-        if hint_w > 0.0 {
+        if hint_draw_w > 0.0 {
+            let hint_x = (inner_right - hint_draw_w).max(inner_left);
             dl.texts.push(UiText {
-                pos: [r[0] + r[2] - ROW_PAD_X - hint_w, text_y_centered(r, hint)],
+                pos: [hint_x, text_y_centered(r, hint)],
                 text: item.hint.clone(),
                 color: if item.danger && item.enabled {
                     hazard
@@ -240,7 +253,7 @@ pub fn build_context_menu(
                     theme.text_muted.0
                 },
                 font_px: hint,
-                max_width: Some(hint_w + 1.0),
+                max_width: Some((hint_draw_w + 1.0).min(avail_w)),
                 z: 0.2,
             });
         }
