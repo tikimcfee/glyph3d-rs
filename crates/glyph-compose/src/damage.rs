@@ -126,6 +126,7 @@ struct ElementSig {
 #[derive(Clone, Debug)]
 struct LayerSnapshot {
     bounds: DamageRect,
+    rect_hash: u64,
     whole_hash: u64,
     elements: Vec<ElementSig>,
 }
@@ -133,6 +134,7 @@ struct LayerSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowSnapshot {
     bounds: DamageRect,
+    rect_hash: u64,
     version: u64,
 }
 
@@ -168,10 +170,16 @@ impl DamageTracker {
     /// Creates a new tracker for a `(screen_w, screen_h)` surface (first frame emits full damage).
     #[must_use]
     pub fn new(screen_w: u32, screen_h: u32, font_aspect: f32) -> Self {
+        let max_dim = (i32::MAX - 64) as u32;
+        let aspect = if font_aspect.is_finite() {
+            font_aspect.clamp(0.35, 0.9)
+        } else {
+            0.55
+        };
         Self {
-            screen_w: screen_w as i32,
-            screen_h: screen_h as i32,
-            font_aspect: font_aspect.clamp(0.35, 0.9),
+            screen_w: screen_w.min(max_dim) as i32,
+            screen_h: screen_h.min(max_dim) as i32,
+            font_aspect: aspect,
             max_rects: DEFAULT_MAX_DAMAGE_RECTS,
             align_px: 4,
             prev_windows: HashMap::new(),
@@ -187,13 +195,13 @@ impl DamageTracker {
         self
     }
 
-    /// Sets outward pixel alignment (power of two, e.g. `1` or `4`) for emitted rects.
+    /// Sets outward pixel alignment (power of two, `1..=64`) for emitted rects.
     #[must_use]
     pub fn with_align_px(mut self, align_px: u32) -> Self {
         let a = if align_px <= 1 {
             1
         } else {
-            align_px.next_power_of_two().min(64) as i32
+            align_px.min(64).next_power_of_two() as i32
         };
         self.align_px = a;
         self
@@ -243,10 +251,13 @@ impl DamageTracker {
     ) -> Option<Vec<DamageRect>> {
         let mut next_windows = HashMap::with_capacity(windows.len());
         for w in windows {
+            let mut rh = Fnv64::new();
+            hash_rect2d(&mut rh, w.rect);
             next_windows.insert(
                 w.id,
                 WindowSnapshot {
                     bounds: self.clamp_rect(w.rect.x, w.rect.y, w.rect.width, w.rect.height),
+                    rect_hash: rh.finish(),
                     version: w.content_version,
                 },
             );
@@ -284,18 +295,24 @@ impl DamageTracker {
             }
         }
 
-        // 2. Diff HUD layers (with per-element sub-diffing when layer rect stayed fixed)
+        // 2. Diff HUD layers (with per-element sub-diffing when layer rect stayed exact)
         if retain_other_layers {
             for l in updated_layers {
                 let nl = self.snapshot_layer(l.rect, l.draw_list);
                 match self.prev_layers.get(&l.id) {
                     None => push_non_empty(&mut raw_damage, nl.bounds),
-                    Some(ol) if ol.bounds != nl.bounds => {
+                    Some(ol) if ol.bounds != nl.bounds || ol.rect_hash != nl.rect_hash => {
                         push_non_empty(&mut raw_damage, ol.bounds);
-                        push_non_empty(&mut raw_damage, nl.bounds);
+                        if ol.bounds != nl.bounds {
+                            push_non_empty(&mut raw_damage, nl.bounds);
+                        }
                     }
                     Some(ol) if ol.whole_hash != nl.whole_hash => {
+                        let before = raw_damage.len();
                         diff_elements(&ol.elements, &nl.elements, &mut raw_damage);
+                        if raw_damage.len() == before {
+                            push_non_empty(&mut raw_damage, nl.bounds);
+                        }
                     }
                     Some(_) => {}
                 }
@@ -309,12 +326,18 @@ impl DamageTracker {
             for (&id, nl) in &next_layers {
                 match self.prev_layers.get(&id) {
                     None => push_non_empty(&mut raw_damage, nl.bounds),
-                    Some(ol) if ol.bounds != nl.bounds => {
+                    Some(ol) if ol.bounds != nl.bounds || ol.rect_hash != nl.rect_hash => {
                         push_non_empty(&mut raw_damage, ol.bounds);
-                        push_non_empty(&mut raw_damage, nl.bounds);
+                        if ol.bounds != nl.bounds {
+                            push_non_empty(&mut raw_damage, nl.bounds);
+                        }
                     }
                     Some(ol) if ol.whole_hash != nl.whole_hash => {
+                        let before = raw_damage.len();
                         diff_elements(&ol.elements, &nl.elements, &mut raw_damage);
+                        if raw_damage.len() == before {
+                            push_non_empty(&mut raw_damage, nl.bounds);
+                        }
                     }
                     Some(_) => {}
                 }
@@ -349,8 +372,11 @@ impl DamageTracker {
 
     fn snapshot_layer(&self, rect: Rect2D, dl: &UiDrawList) -> LayerSnapshot {
         let bounds = self.clamp_rect(rect.x, rect.y, rect.width, rect.height);
+        let mut rect_h = Fnv64::new();
+        hash_rect2d(&mut rect_h, rect);
+        let rect_hash = rect_h.finish();
         let mut whole = Fnv64::new();
-        hash_rect2d(&mut whole, rect);
+        whole.write_u64(rect_hash);
         let mut elements = Vec::with_capacity(dl.rects.len() + dl.texts.len());
 
         for r in &dl.rects {
@@ -394,16 +420,29 @@ impl DamageTracker {
 
         LayerSnapshot {
             bounds,
+            rect_hash,
             whole_hash: whole.finish(),
             elements,
         }
     }
 
     fn clamp_rect(&self, x: f32, y: f32, w: f32, h: f32) -> DamageRect {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+        {
+            return DamageRect::default();
+        }
         let x0 = (x.floor() as i32).clamp(0, self.screen_w);
         let y0 = (y.floor() as i32).clamp(0, self.screen_h);
         let x1 = ((x + w).ceil() as i32).clamp(x0, self.screen_w);
         let y1 = ((y + h).ceil() as i32).clamp(y0, self.screen_h);
+        if x1 <= x0 || y1 <= y0 {
+            return DamageRect::default();
+        }
         let mask = self.align_px - 1;
         let ax0 = x0 & !mask;
         let ay0 = y0 & !mask;
@@ -467,11 +506,16 @@ fn diff_elements(old: &[ElementSig], new: &[ElementSig], out: &mut Vec<DamageRec
 }
 
 fn rects_near_or_overlapping(a: DamageRect, b: DamageRect, pad: i32) -> bool {
-    let ax1 = a.x + a.w + pad;
-    let ay1 = a.y + a.h + pad;
-    let bx1 = b.x + b.w + pad;
-    let by1 = b.y + b.h + pad;
-    a.x - pad <= bx1 && ax1 >= b.x && a.y - pad <= by1 && ay1 >= b.y
+    let p = i64::from(pad);
+    let ax0 = i64::from(a.x);
+    let ay0 = i64::from(a.y);
+    let ax1 = ax0 + i64::from(a.w);
+    let ay1 = ay0 + i64::from(a.h);
+    let bx0 = i64::from(b.x);
+    let by0 = i64::from(b.y);
+    let bx1 = bx0 + i64::from(b.w);
+    let by1 = by0 + i64::from(b.h);
+    ax0 <= bx1 + p && bx0 <= ax1 + p && ay0 <= by1 + p && by0 <= ay1 + p
 }
 
 fn rect_union(a: DamageRect, b: DamageRect) -> DamageRect {
@@ -633,5 +677,121 @@ mod tests {
         ];
         let dmg = dt.diff_and_commit(&[], &l2).expect("both changed");
         assert_eq!(dmg.len(), 2, "should remain 2 disjoint rects: {dmg:?}");
+    }
+
+    #[test]
+    fn sub_alignment_moves_and_draw_order_swaps_emit_damage() {
+        let mut dt = DamageTracker::new(1404, 1872, 0.52);
+        let mut dl = UiDrawList::new(100.0, 50.0);
+        dl.rects
+            .push(mk_rect([0.0, 0.0, 60.0, 40.0], [1.0, 0.0, 0.0, 1.0]));
+        dl.rects
+            .push(mk_rect([10.0, 0.0, 60.0, 40.0], [0.0, 1.0, 0.0, 1.0]));
+
+        let w1 = [WindowDamageInput {
+            id: 10,
+            rect: Rect2D::new(1.0, 100.0, 98.0, 50.0),
+            content_version: 1,
+        }];
+        let l1 = [LayerDamageInput {
+            id: 1,
+            rect: Rect2D::new(1.0, 0.0, 98.0, 50.0),
+            draw_list: &dl,
+        }];
+        assert_eq!(dt.diff_and_commit(&w1, &l1), Some(vec![]));
+        assert!(dt.layer_hash(1).is_some());
+
+        // Sub-alignment window move (1px -> 2px inside 4px grid) must emit damage.
+        let w2 = [WindowDamageInput {
+            id: 10,
+            rect: Rect2D::new(2.0, 100.0, 98.0, 50.0),
+            content_version: 1,
+        }];
+        let wdmg = dt
+            .diff_and_commit_partial(&w2, &[], true)
+            .expect("sub-alignment window move must emit damage");
+        assert_eq!(wdmg.len(), 1);
+
+        // Sub-alignment layer move must emit damage.
+        let l2 = [LayerDamageInput {
+            id: 1,
+            rect: Rect2D::new(2.0, 0.0, 98.0, 50.0),
+            draw_list: &dl,
+        }];
+        let ldmg = dt
+            .diff_and_commit(&w2, &l2)
+            .expect("sub-alignment layer move must emit damage");
+        assert_eq!(ldmg.len(), 1);
+
+        // Swapping draw order of two equal-z overlapping rects must emit damage.
+        let mut dl_swapped = dl.clone();
+        dl_swapped.rects.swap(0, 1);
+        let l3 = [LayerDamageInput {
+            id: 1,
+            rect: Rect2D::new(2.0, 0.0, 98.0, 50.0),
+            draw_list: &dl_swapped,
+        }];
+        let sdmg = dt
+            .diff_and_commit(&w2, &l3)
+            .expect("equal-z draw order swap must emit damage");
+        assert_eq!(sdmg.len(), 1);
+
+        // invalidate_all forces full screen again.
+        dt.invalidate_all();
+        assert!(dt.is_force_full());
+        assert_eq!(dt.diff_and_commit(&w2, &l3), Some(vec![]));
+    }
+
+    #[test]
+    fn offscreen_zero_rects_alignment_limits_and_symmetric_coalescing() {
+        let mut dt = DamageTracker::new(1366, 768, f32::NAN)
+            .with_align_px(u32::MAX)
+            .with_max_rects(2);
+        let empty = UiDrawList::new(0.0, 0.0);
+        assert_eq!(dt.diff_and_commit(&[], &[]), Some(vec![]));
+
+        let w_bad = [
+            WindowDamageInput {
+                id: 1,
+                rect: Rect2D::new(10.0, 10.0, 0.0, 0.0),
+                content_version: 1,
+            },
+            WindowDamageInput {
+                id: 2,
+                rect: Rect2D::new(1500.0, 10.0, 100.0, 50.0),
+                content_version: 1,
+            },
+        ];
+        assert_eq!(
+            dt.diff_and_commit(&w_bad, &[]),
+            None,
+            "zero-area and offscreen windows must not emit phantom edge damage"
+        );
+        let _ = empty;
+
+        // Symmetric gap check: 20 px gap with pad=12 must be false in BOTH orders.
+        let a = DamageRect {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+        };
+        let b = DamageRect {
+            x: 30,
+            y: 0,
+            w: 10,
+            h: 10,
+        };
+        assert!(!rects_near_or_overlapping(a, b, 12));
+        assert!(!rects_near_or_overlapping(b, a, 12));
+        // 12 px gap must be true in BOTH orders.
+        let c = DamageRect {
+            x: 22,
+            y: 0,
+            w: 10,
+            h: 10,
+        };
+        assert!(rects_near_or_overlapping(a, c, 12));
+        assert!(rects_near_or_overlapping(c, a, 12));
     }
 }

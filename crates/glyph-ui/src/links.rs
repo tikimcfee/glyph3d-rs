@@ -24,8 +24,8 @@ pub enum LinkOrigin {
 
 /// Classifies a host string as [`LinkOrigin::Local`] or [`LinkOrigin::Remote`].
 ///
-/// Treats empty hosts, `"local"`, loopback addresses (`127.0.0.1`, `::1`, `localhost`), and any
-/// hostname matching `local_hostname` (via [`is_same_host`]) as local.
+/// Treats empty hosts, `"local"`, loopback addresses (`127.0.0.1`, `::1`, `[::1]`, `localhost`),
+/// and any hostname matching `local_hostname` (via [`is_same_host`]) as local.
 #[must_use]
 pub fn origin_for_host(host: &str, local_hostname: Option<&str>) -> LinkOrigin {
     let h = host.trim();
@@ -34,6 +34,7 @@ pub fn origin_for_host(host: &str, local_hostname: Option<&str>) -> LinkOrigin {
         || h.eq_ignore_ascii_case("localhost")
         || h == "127.0.0.1"
         || h == "::1"
+        || h == "[::1]"
         || local_hostname.is_some_and(|local| !local.is_empty() && is_same_host(h, local))
     {
         return LinkOrigin::Local;
@@ -66,16 +67,35 @@ pub fn detect_document_mode(path: &Path) -> DocumentMode {
     }
 }
 
-/// Extracts a human-friendly viewer title: first `# ` heading for Markdown documents (when
-/// present), otherwise the file basename or `"File"`.
+/// Extracts a human-friendly viewer title: first `# ` heading outside YAML frontmatter and fenced
+/// code blocks for Markdown documents (when present), otherwise the file basename or `"File"`.
 #[must_use]
 pub fn document_title(path: &Path, mode: DocumentMode, text: &str) -> String {
     if mode == DocumentMode::Markdown {
-        for line in text.lines().take(24) {
-            if let Some(rest) = line.trim().strip_prefix("# ") {
-                let title = rest.trim();
+        let mut lines = text.lines().take(32).peekable();
+        // Skip optional leading YAML frontmatter (`--- ... ---`).
+        if lines.peek().is_some_and(|l| l.trim() == "---") {
+            lines.next();
+            for l in lines.by_ref() {
+                if matches!(l.trim(), "---" | "...") {
+                    break;
+                }
+            }
+        }
+        let mut in_fence = false;
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("# ") {
+                let title = crate::markdown::clean_inline_markdown(rest.trim());
                 if !title.is_empty() {
-                    return title.to_owned();
+                    return title;
                 }
             }
         }
@@ -106,8 +126,9 @@ pub fn decode_viewer_text(path: &Path, bytes: Vec<u8>) -> Result<String, String>
     })
 }
 
-/// Validates raw bytes and constructs a [`LoadedViewerFile`] with canonical title, subtitle, and
-/// [`DocumentMode`].
+/// Validates raw bytes and constructs a [`LoadedViewerFile`] with file-basename title, full-path
+/// subtitle, and [`DocumentMode`] (callers that prefer a Markdown `# ` heading title can pass the
+/// loaded fields to [`document_title`]).
 pub fn loaded_viewer_file(path: PathBuf, bytes: Vec<u8>) -> Result<LoadedViewerFile, String> {
     let text = decode_viewer_text(&path, bytes)?;
     let title = path
@@ -127,19 +148,19 @@ pub fn loaded_viewer_file(path: PathBuf, bytes: Vec<u8>) -> Result<LoadedViewerF
     })
 }
 
-/// Extensible remote file fetcher (for future `rmuxai` bus file-read integration).
+/// Extensible remote file fetcher for viewing files on linked remote hosts.
 pub trait RemoteFileFetcher: Send + Sync {
     /// Fetch up to `max_bytes` of `path` from remote `host`.
     fn fetch_file(&self, host: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
 }
 
-/// Default offline/unapproved remote file fetcher that surfaces an actionable host notice.
+/// Default offline/unconfigured remote file fetcher that surfaces an actionable host notice.
 pub struct DefaultRemoteFileFetcher;
 
 impl RemoteFileFetcher for DefaultRemoteFileFetcher {
     fn fetch_file(&self, host: &str, path: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
         Err(format!(
-            "Remote file on {host}:{path} — host preview fetch pending rmuxai approval"
+            "Remote file on {host}:{path} — remote preview fetch is not configured"
         ))
     }
 }
@@ -1288,6 +1309,10 @@ mod tests {
             LinkOrigin::Local
         );
         assert_eq!(
+            origin_for_host("[::1]", Some("workstation")),
+            LinkOrigin::Local
+        );
+        assert_eq!(
             origin_for_host("peer-box", Some("workstation")),
             LinkOrigin::Remote {
                 host: "peer-box".to_owned()
@@ -1296,7 +1321,8 @@ mod tests {
 
         let md = loaded_viewer_file(
             PathBuf::from("/tmp/README.md"),
-            b"# Welcome\n\nBody.\n".to_vec(),
+            b"---\ntitle: front\n---\n```sh\n# not a heading\n```\n# **Welcome**\n\nBody.\n"
+                .to_vec(),
         )
         .expect("md loads");
         assert_eq!(md.mode, DocumentMode::Markdown);

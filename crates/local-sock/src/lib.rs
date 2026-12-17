@@ -62,3 +62,19 @@ fn detect_local_hostname() -> Option<String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_machine_hostname_returns_non_empty_consistent_value() {
+        let first = local_machine_hostname();
+        let second = local_machine_hostname();
+        assert_eq!(first, second);
+        if let Some(h) = first {
+            assert!(!h.is_empty());
+            assert!(!h.contains('\0'));
+        }
+    }
+}

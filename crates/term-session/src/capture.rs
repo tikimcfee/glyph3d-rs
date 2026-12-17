@@ -65,9 +65,9 @@ pub fn estimate_vt_line_cols(line: &str) -> usize {
                             .unwrap_or(1)
                             .max(1);
                         match b[i] {
-                            b'C' | b'b' => col += param,
+                            b'C' | b'b' => col = col.saturating_add(param),
                             b'G' => col = param.saturating_sub(1),
-                            b'X' => max_col = max_col.max(col + param),
+                            b'X' => max_col = max_col.max(col.saturating_add(param)),
                             _ => {}
                         }
                         max_col = max_col.max(col);
@@ -91,7 +91,9 @@ pub fn estimate_vt_line_cols(line: &str) -> usize {
                     continue;
                 }
                 _ => {
-                    i += 2;
+                    // Only skip the following byte when it is single-byte ASCII; a non-ASCII
+                    // UTF-8 lead byte must not be split mid-character.
+                    i += if b[i + 1].is_ascii() { 2 } else { 1 };
                     continue;
                 }
             }
@@ -101,10 +103,10 @@ pub fn estimate_vt_line_cols(line: &str) -> usize {
         };
         i += ch.len_utf8();
         if ch == '\t' {
-            col += 8 - (col % 8);
+            col = col.saturating_add(8 - (col % 8));
             max_col = max_col.max(col);
         } else if !ch.is_control() {
-            col += if ch.is_ascii() { 1 } else { 2 };
+            col = col.saturating_add(if ch.is_ascii() { 1 } else { 2 });
             max_col = max_col.max(col);
         }
     }
@@ -165,6 +167,7 @@ pub fn parse_vt_capture(text: &str, min_cols: u16, theme: &Theme) -> ParsedScrol
     let hash = hash_scrollback(
         &rows,
         &screen.clusters,
+        &screen.wrapped,
         &screen.hyperlinks,
         &screen.link_spans,
     );
@@ -178,11 +181,13 @@ pub fn parse_vt_capture(text: &str, min_cols: u16, theme: &Theme) -> ParsedScrol
     }
 }
 
-/// Deterministic 64-bit content hash of parsed scrollback rows, clusters, and `OSC 8` links.
+/// Deterministic 64-bit content hash of parsed scrollback rows, clusters, soft-wrap flags, and
+/// `OSC 8` links.
 #[must_use]
 pub fn hash_scrollback(
     rows: &[Vec<Cell>],
     clusters: &[String],
+    wrapped: &[bool],
     hyperlinks: &[String],
     link_spans: &[LinkSpan],
 ) -> u64 {
@@ -203,17 +208,20 @@ pub fn hash_scrollback(
     for cl in clusters {
         h.write_str(cl);
     }
+    h.write_u64(wrapped.len() as u64);
+    for &w in wrapped {
+        h.write_bytes(&[u8::from(w)]);
+    }
     h.write_u64(hyperlinks.len() as u64);
     for uri in hyperlinks {
         h.write_str(uri);
     }
     h.write_u64(link_spans.len() as u64);
     for sp in link_spans {
-        let packed = u64::from(sp.row)
-            | (u64::from(sp.start_col) << 16)
-            | (u64::from(sp.end_col) << 32)
-            | (u64::from(sp.link_id) << 48);
-        h.write_u64(packed);
+        let coords =
+            u64::from(sp.row) | (u64::from(sp.start_col) << 16) | (u64::from(sp.end_col) << 32);
+        h.write_u64(coords);
+        h.write_u64(u64::from(sp.link_id));
     }
     h.finish()
 }
@@ -277,6 +285,60 @@ mod tests {
     fn estimate_vt_line_cols_tracks_csi_cursor_advance_and_tabs() {
         assert_eq!(estimate_vt_line_cols("ab\tc"), 9);
         assert_eq!(estimate_vt_line_cols("a\x1b[10Cb"), 12);
+        assert_eq!(estimate_vt_line_cols("\x1b[5Gx"), 5);
+        assert_eq!(estimate_vt_line_cols("a\x1b[4X"), 5);
+        assert_eq!(estimate_vt_line_cols("a\x1b[3b"), 4);
+        assert_eq!(
+            estimate_vt_line_cols("\x1b]8;;https://example.org\x1b\\ok\x1b]8;;\x1b\\"),
+            2
+        );
+    }
+
+    #[test]
+    fn estimate_vt_line_cols_never_panics_on_non_ascii_esc_or_huge_csi_params() {
+        assert_eq!(estimate_vt_line_cols("\x1bé"), 2);
+        assert_eq!(
+            estimate_vt_line_cols("a\x1b[18446744073709551615C"),
+            usize::MAX
+        );
+        assert_eq!(
+            estimate_vt_line_cols("a\x1b[18446744073709551615X"),
+            usize::MAX
+        );
+        assert_eq!(
+            estimate_vt_line_cols("\x1b[18446744073709551615G\t"),
+            usize::MAX
+        );
+        assert_eq!(
+            estimate_vt_line_cols("\x1b[18446744073709551615G中"),
+            usize::MAX
+        );
+        let empty = parse_vt_capture("", 40, &Theme::default());
+        assert!(empty.rows.is_empty());
+        let nl_only = parse_vt_capture("\n", 40, &Theme::default());
+        assert!(nl_only.rows.is_empty());
+    }
+
+    #[test]
+    fn hash_scrollback_detects_wrapped_and_high_link_id_changes() {
+        let rows = vec![vec![Cell::default()]];
+        let span_lo = vec![LinkSpan {
+            row: 0,
+            start_col: 0,
+            end_col: 1,
+            link_id: 1,
+        }];
+        let span_hi = vec![LinkSpan {
+            row: 0,
+            start_col: 0,
+            end_col: 1,
+            link_id: 1 | (1 << 17),
+        }];
+        let h_base = hash_scrollback(&rows, &[], &[false], &[], &span_lo);
+        let h_wrap = hash_scrollback(&rows, &[], &[true], &[], &span_lo);
+        let h_link = hash_scrollback(&rows, &[], &[false], &[], &span_hi);
+        assert_ne!(h_base, h_wrap, "wrapped flag must affect hash");
+        assert_ne!(h_base, h_link, "upper 16 bits of link_id must affect hash");
     }
 
     #[test]

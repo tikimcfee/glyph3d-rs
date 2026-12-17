@@ -178,18 +178,27 @@ pub fn parse_transcript_events(events: &[serde_json::Value]) -> Vec<ChatEntry> {
             .unwrap_or("")
             .trim();
         let text_entry = |kind: EntryKind, header: &str| {
-            (!text.is_empty()).then(|| (kind, header.to_owned(), text.to_owned()))
+            (!text.is_empty()).then(|| {
+                (
+                    kind,
+                    Some(header.to_owned()),
+                    Some(text.to_owned()),
+                    String::new(),
+                )
+            })
         };
         let parsed = match kind_s {
             "prompt" => text_entry(EntryKind::Me, "ME"),
             "say" => text_entry(EntryKind::Agent, "AGENT"),
             "system" => text_entry(EntryKind::System, "SYSTEM"),
             "tool" => {
-                let name = body_obj
+                let explicit_name = body_obj
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("tool");
-                let summary = body_obj
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let name = explicit_name.unwrap_or("tool");
+                let explicit_summary = body_obj
                     .get("summary")
                     .and_then(|v| v.as_str())
                     .or_else(|| {
@@ -198,63 +207,92 @@ pub fn parse_transcript_events(events: &[serde_json::Value]) -> Vec<ChatEntry> {
                             .and_then(|v| v.get("command").or_else(|| v.get("path")))
                             .and_then(|v| v.as_str())
                     })
-                    .unwrap_or("")
-                    .trim();
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let res_status = body_obj
                     .get("result")
                     .and_then(|r| r.get("status"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let mut line = String::new();
-                if !summary.is_empty() {
-                    line.push_str(summary);
-                }
-                if !res_status.is_empty() && res_status != "ok" {
-                    if !line.is_empty() {
-                        line.push_str("  ");
-                    }
-                    line.push('[');
-                    line.push_str(res_status);
-                    line.push(']');
-                }
+                    .unwrap_or("")
+                    .trim();
+                let err_tag = if !res_status.is_empty() && res_status != "ok" {
+                    format!("[{res_status}]")
+                } else {
+                    String::new()
+                };
                 let kind = if is_read_action_tool(name) {
                     EntryKind::Action
                 } else {
                     EntryKind::Tool
                 };
-                Some((kind, format!("TOOL: {name}"), line))
+                Some((
+                    kind,
+                    explicit_name.map(|n| format!("TOOL: {n}")),
+                    explicit_summary.map(str::to_owned),
+                    err_tag,
+                ))
             }
             "request" => {
-                let summary = body_obj
+                let explicit_summary = body_obj
                     .get("summary")
                     .and_then(|v| v.as_str())
                     .or_else(|| body_obj.get("text").and_then(|v| v.as_str()))
-                    .unwrap_or("Permission prompt")
-                    .trim();
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 Some((
                     EntryKind::Request,
-                    "WAITING APPROVAL".to_owned(),
-                    summary.to_owned(),
+                    Some("WAITING APPROVAL".to_owned()),
+                    explicit_summary.map(str::to_owned),
+                    String::new(),
                 ))
             }
             _ => None,
         };
 
-        let Some((kind, header, body)) = parsed else {
+        let Some((kind, explicit_header, explicit_body, err_tag)) = parsed else {
             continue;
+        };
+
+        let format_body = |base: &str, tag: &str| -> String {
+            match (base.is_empty(), tag.is_empty()) {
+                (false, false) => {
+                    if base.ends_with(tag) {
+                        base.to_owned()
+                    } else {
+                        format!("{base}  {tag}")
+                    }
+                }
+                (false, true) => base.to_owned(),
+                (true, false) => tag.to_owned(),
+                (true, true) => String::new(),
+            }
         };
 
         if op == "update" && !id.is_empty() {
             if let Some(&idx) = by_id.get(&id) {
-                if !body.is_empty() {
-                    entries[idx].body = body;
+                if let Some(h) = explicit_header {
+                    if !h.ends_with(": ") && !h.is_empty() {
+                        entries[idx].header = h;
+                    }
+                    if kind_s == "tool" {
+                        entries[idx].kind = kind;
+                    }
                 }
-                if !header.ends_with(": ") && !header.is_empty() {
-                    entries[idx].header = header;
+                if let Some(b) = explicit_body {
+                    entries[idx].body = format_body(&b, &err_tag);
+                } else if !err_tag.is_empty() {
+                    let prev = entries[idx].body.clone();
+                    entries[idx].body = format_body(&prev, &err_tag);
                 }
                 continue;
             }
         }
+        let header = explicit_header.unwrap_or_else(|| "TOOL: tool".to_owned());
+        let body = match explicit_body {
+            Some(b) => format_body(&b, &err_tag),
+            None if kind == EntryKind::Request => "Permission prompt".to_owned(),
+            None => err_tag,
+        };
         let idx = entries.len();
         if !id.is_empty() {
             by_id.insert(id.clone(), idx);
@@ -506,5 +544,62 @@ mod tests {
             RESPONSE_APPROVE_ALWAYS
         );
         assert_eq!(RespondKind::Deny.wire_response(), RESPONSE_DENY);
+    }
+
+    #[test]
+    fn partial_updates_preserve_existing_tool_and_request_fields() {
+        let events = vec![
+            json!({
+                "id": "t1",
+                "kind": "tool",
+                "tool": { "name": "read_file", "input": { "path": "Cargo.toml" } }
+            }),
+            // Status-only update without name or summary must preserve header & summary.
+            json!({
+                "id": "t1",
+                "kind": "tool",
+                "op": "update",
+                "tool": { "result": { "status": "error" } }
+            }),
+            // Updating tool name from Action -> Tool refreshes EntryKind too.
+            json!({
+                "id": "t2",
+                "kind": "tool",
+                "tool": { "name": "read_file", "summary": "a.rs" }
+            }),
+            json!({
+                "id": "t2",
+                "kind": "tool",
+                "op": "update",
+                "tool": { "name": "write_file" }
+            }),
+            // Request update without summary/text must not clobber the prompt with fallback text.
+            json!({
+                "id": "r1",
+                "kind": "request",
+                "request": { "summary": "Allow git push?" }
+            }),
+            json!({
+                "id": "r1",
+                "kind": "request",
+                "op": "update",
+                "request": {}
+            }),
+        ];
+
+        let parsed = parse_transcript_events(&events);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].header, "TOOL: read_file");
+        assert_eq!(parsed[0].body, "Cargo.toml  [error]");
+        assert_eq!(parsed[0].kind, EntryKind::Action);
+
+        assert_eq!(parsed[1].header, "TOOL: write_file");
+        assert_eq!(parsed[1].kind, EntryKind::Tool);
+        assert_eq!(parsed[1].body, "a.rs");
+
+        assert_eq!(parsed[2].body, "Allow git push?");
+
+        assert_eq!(short_time("2026-12-16T09:42:00"), "09:42");
+        assert_eq!(short_time("not-a-timestamp"), "");
     }
 }

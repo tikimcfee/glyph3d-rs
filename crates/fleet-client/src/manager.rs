@@ -245,12 +245,13 @@ impl ManagerState {
         let hosts = self.available_hosts(view, terminals);
         if hosts.is_empty() {
             self.host_filter = None;
+            self.scroll_px = 0.0;
             self.bump();
             return;
         }
         self.host_filter = match self.host_filter.as_deref() {
             None => Some(hosts[0].clone()),
-            Some(cur) => match hosts.iter().position(|h| h == cur) {
+            Some(cur) => match hosts.iter().position(|h| h.eq_ignore_ascii_case(cur)) {
                 Some(idx) if idx + 1 < hosts.len() => Some(hosts[idx + 1].clone()),
                 _ => None,
             },
@@ -507,8 +508,9 @@ impl ManagerState {
         let summary = totals.text();
         let now = Utc::now();
 
-        let mut rows = Vec::with_capacity(lines.len().min(120) + 1);
-        for line in lines.iter().take(120) {
+        const MAX_SESSION_ROWS: usize = 120;
+        let mut rows = Vec::with_capacity(lines.len().min(MAX_SESSION_ROWS) + 2);
+        for line in lines.iter().take(MAX_SESSION_ROWS) {
             let h = &view.hosts[line.host];
             let s = line.row(view);
             let c = sessions::cells(view, line, now);
@@ -569,6 +571,12 @@ impl ManagerState {
                 title_line: c.title,
             }));
         }
+        if lines.len() > MAX_SESSION_ROWS {
+            rows.push(ManagerRow::Note(format!(
+                "Showing first {MAX_SESSION_ROWS} of {} sessions — narrow host or state filter to see more.",
+                lines.len()
+            )));
+        }
         if rows.is_empty() {
             rows.push(ManagerRow::Note(
                 "No sessions match the current filters.".to_owned(),
@@ -582,7 +590,11 @@ impl ManagerState {
             .iter()
             .filter(|c| self.host_matches(&c.host))
             .collect();
-        let summary = format!("{} live terminals", filtered.len());
+        let summary = format!(
+            "{} live terminal{}",
+            filtered.len(),
+            if filtered.len() == 1 { "" } else { "s" }
+        );
         let mut rows = Vec::new();
         let mut last_grp = String::new();
         for c in filtered {
@@ -776,11 +788,30 @@ mod tests {
 
         st.set_agent_filter(AgentFilter::Ended);
         let (rows, _) = st.project_rows(&view, Some("workstation"), &[]);
+        let mut ended_rows = 0usize;
         for r in &rows {
             if let ManagerRow::Agent(a) = r {
                 assert!(a.is_ended, "Ended filter must only include ended agents");
+                ended_rows += 1;
             }
         }
+        assert_eq!(ended_rows, counts.ended);
+
+        st.set_agent_filter(AgentFilter::Idle);
+        let (idle_rows, _) = st.project_rows(&view, Some("workstation"), &[]);
+        let idle_count = idle_rows
+            .iter()
+            .filter(|r| matches!(r, ManagerRow::Agent(a) if !a.is_ended && !a.is_active))
+            .count();
+        assert_eq!(idle_count, counts.idle);
+
+        st.set_agent_filter(AgentFilter::Active);
+        let (active_rows, _) = st.project_rows(&view, Some("workstation"), &[]);
+        let active_count = active_rows
+            .iter()
+            .filter(|r| matches!(r, ManagerRow::Agent(a) if a.is_active))
+            .count();
+        assert_eq!(active_count, counts.active);
     }
 
     #[test]
@@ -792,16 +823,30 @@ mod tests {
 
         let hosts = st.available_hosts(&view, &terms);
         assert!(hosts.len() >= 2);
+        assert!(st.tracked_session_count(&view) > 0);
         let (all_rows, summary) = st.project_rows(&view, Some(&hosts[0]), &terms);
         assert!(!all_rows.is_empty());
         assert!(!summary.is_empty());
 
+        // Case-insensitive host_filter advances cleanly instead of resetting to None.
+        st.host_filter = Some(hosts[0].to_ascii_uppercase());
+        st.cycle_host(&view, &terms);
+        assert_eq!(st.host_filter.as_deref(), Some(hosts[1].as_str()));
+
+        st.host_filter = None;
         st.cycle_host(&view, &terms);
         assert_eq!(st.host_filter.as_deref(), Some(hosts[0].as_str()));
         for _ in 0..hosts.len() {
             st.cycle_host(&view, &terms);
         }
         assert!(st.host_filter.is_none());
+
+        st.toggle_session_stale();
+        assert!(st.session_filter.stale_only);
+        st.toggle_session_untracked();
+        assert!(st.session_filter.show_untracked);
+        let local_idle = st.local_untrackable_idle_sessions(&view, Some(&view.hosts[0].host));
+        assert!(local_idle.iter().all(|k| !k.is_empty()));
     }
 
     #[test]
@@ -826,12 +871,12 @@ mod tests {
 
         st.host_filter = Some("node-a".to_owned());
         let (filtered, summary) = st.project_rows(&view, None, &terms);
-        assert_eq!(summary, "1 live terminals");
+        assert_eq!(summary, "1 live terminal");
         assert_eq!(filtered.len(), 2);
     }
 
     #[test]
-    fn cleanup_confirm_warns_for_running_agent() {
+    fn confirmation_builders_cover_agents_sessions_and_terminals() {
         let view = fixture::view(fixture::default_now());
         let h = &view.hosts[0];
         let active = h
@@ -846,6 +891,31 @@ mod tests {
             ManagerAction::CleanupAgent {
                 host: h.host.clone(),
                 name: active.name.clone(),
+            }
+        );
+
+        assert!(ManagerState::build_cleanup_ended_confirm(vec![]).is_none());
+        let bulk = ManagerState::build_cleanup_ended_confirm(vec![
+            ("node-a".into(), "a1".into()),
+            ("node-b".into(), "a2".into()),
+        ])
+        .expect("bulk confirm");
+        assert!(bulk.title.contains("2 ended agents"));
+
+        assert!(ManagerState::build_untrack_local_confirm(vec![], false, "none").is_none());
+        let untrack =
+            ManagerState::build_untrack_local_confirm(vec!["claude:s1".into()], true, "s1")
+                .expect("untrack confirm");
+        assert!(untrack.body.contains("RUNNING"));
+
+        let kill = ManagerState::build_kill_terminal_confirm("node-a", "default", "t1", "shell");
+        assert!(kill.title.contains("shell"));
+        assert_eq!(
+            kill.action,
+            ManagerAction::KillTerminal {
+                host: "node-a".into(),
+                ns: "default".into(),
+                id: "t1".into(),
             }
         );
     }
