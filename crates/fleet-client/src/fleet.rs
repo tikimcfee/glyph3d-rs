@@ -24,11 +24,17 @@ use agent_manager_core::follow::{BusLine, Ended, HostRead, ItemRead, ViewRead};
 use agent_manager_core::state::{Effect, Job};
 use agent_manager_core::{Model, Slice, TaskReply, View};
 use agent_wire::{
-    ControlEvent, ControlHelloData, ControlOp, ControlResponse, KindedEvent, ManageRequest,
-    ManageViewRequest, OP_VIEW,
+    CleanupRequest, ControlEvent, ControlHelloData, ControlOp, ControlResponse, KindedEvent,
+    ManageRequest, ManageTrackRequest, ManageUntrackRequest, ManageViewRequest, RespondRequest,
+    ResumeRequest, ReviveRequest, TranscriptRequest, OP_CLEANUP, OP_MANAGE_TRACK,
+    OP_MANAGE_UNTRACK, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_TRANSCRIPT, OP_VIEW,
 };
 
 use crate::control::{ControlClient, ControlNote, ControlSink};
+use crate::transcript::RespondKind;
+
+/// Default byte cap for [`Fleet::request_transcript`] tail fetches (`192 KiB`).
+pub const DEFAULT_TRANSCRIPT_MAX_BYTES: usize = 192 * 1024;
 
 /// Most `rpc`s in flight on the connection at once (the bus refuses the 17th concurrent one on a
 /// connection).
@@ -711,6 +717,83 @@ impl Fleet {
         };
         self.shared.push(|i| i.items.push_back(item));
         ticket
+    }
+
+    /// Requests the trailing page of `agent`'s transcript on `host` (`OP_TRANSCRIPT`).
+    pub fn request_transcript(&self, host: &str, agent: &str, max_bytes: usize) -> u64 {
+        let req = TranscriptRequest {
+            agent: agent.to_owned(),
+            tail: true,
+            max_bytes,
+            ..TranscriptRequest::default()
+        };
+        let payload = serde_json::to_value(req).expect("TranscriptRequest serializes");
+        self.rpc(host, OP_TRANSCRIPT, payload)
+    }
+
+    /// Answers a waiting permission prompt on `agent@host` (`OP_RESPOND`).
+    ///
+    /// Pass the agent's `status_at` captured when the user initiated the action as
+    /// `expect_prompt` so the bus refuses the answer if the prompt changed in flight.
+    pub fn respond(&self, host: &str, agent: &str, kind: RespondKind, expect_prompt: &str) -> u64 {
+        let req = RespondRequest {
+            agent: agent.to_owned(),
+            response: kind.wire_response().to_owned(),
+            force: false,
+            expect_tool: String::new(),
+            expect_prompt: expect_prompt.to_owned(),
+            text: String::new(),
+        };
+        let payload = serde_json::to_value(req).expect("RespondRequest serializes");
+        self.rpc(host, OP_RESPOND, payload)
+    }
+
+    /// Cleans up one agent on `host` (`OP_CLEANUP`, local or remote).
+    pub fn cleanup_agent(&self, host: &str, agent: &str) -> u64 {
+        let req = CleanupRequest {
+            agent: agent.to_owned(),
+            cleaned_by: String::new(),
+        };
+        let payload = serde_json::to_value(req).expect("CleanupRequest serializes");
+        self.rpc(host, OP_CLEANUP, payload)
+    }
+
+    /// Revives an ended agent on `host` (`OP_REVIVE`, local or remote).
+    pub fn revive_agent(&self, host: &str, agent: &str) -> u64 {
+        let req = ReviveRequest {
+            agent: agent.to_owned(),
+            ..ReviveRequest::default()
+        };
+        let payload = serde_json::to_value(req).expect("ReviveRequest serializes");
+        self.rpc(host, OP_REVIVE, payload)
+    }
+
+    /// Resumes an ended agent on `host` (`OP_RESUME`, local or remote).
+    pub fn resume_agent(&self, host: &str, agent: &str) -> u64 {
+        let req = ResumeRequest {
+            agent: agent.to_owned(),
+            resumed_by: String::new(),
+        };
+        let payload = serde_json::to_value(req).expect("ResumeRequest serializes");
+        self.rpc(host, OP_RESUME, payload)
+    }
+
+    /// Stops tracking local-host sessions (`OP_MANAGE_UNTRACK`, always local bus).
+    pub fn untrack_local_sessions(&self, keys: Vec<String>, force: bool) -> u64 {
+        let req = ManageUntrackRequest {
+            keys,
+            force,
+            ..ManageUntrackRequest::default()
+        };
+        let payload = serde_json::to_value(req).expect("ManageUntrackRequest serializes");
+        self.rpc("", OP_MANAGE_UNTRACK, payload)
+    }
+
+    /// Re-tracks local-host sessions (`OP_MANAGE_TRACK`, always local bus).
+    pub fn track_local_sessions(&self, keys: Vec<String>) -> u64 {
+        let req = ManageTrackRequest { keys, all: false };
+        let payload = serde_json::to_value(req).expect("ManageTrackRequest serializes");
+        self.rpc("", OP_MANAGE_TRACK, payload)
     }
 
     /// Paused, the fleet unsubscribes, drops events with no wake and reads nothing (for a screen

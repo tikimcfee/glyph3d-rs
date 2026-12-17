@@ -736,3 +736,81 @@ fn a_follow_up_read_waits_behind_deferred_rpcs() {
     assert_eq!(w.deferred.len(), 1, "the follow-up read waits its turn");
     assert!(matches!(&w.deferred[0].1, Pending::Host(_)));
 }
+
+#[test]
+fn typed_fleet_rpcs_emit_canonical_wire_ops_and_payloads() {
+    let bus = FakeBus::start("node-1");
+    bus.set_view(fake_view(vec![row("builder", "ended")]));
+    let wakes = Arc::new(Wakes::default());
+    let fleet = Fleet::start(
+        bus.control_path(),
+        "test",
+        wakes.callback(),
+        &[Slice::Agents],
+    )
+    .expect("start");
+    wakes.wait_for("connected", || fleet.snapshot().connected);
+
+    let t_tr = fleet.request_transcript("node-2", "builder", DEFAULT_TRANSCRIPT_MAX_BYTES);
+    let t_resp = fleet.respond(
+        "node-2",
+        "builder",
+        RespondKind::ApproveAlways,
+        "T-prompt-1",
+    );
+    let t_clean = fleet.cleanup_agent("node-2", "builder");
+    let t_rev = fleet.revive_agent("node-2", "builder");
+    let t_res = fleet.resume_agent("node-2", "builder");
+    let t_untrack = fleet.untrack_local_sessions(vec!["claude:s1".to_owned()], true);
+    let t_track = fleet.track_local_sessions(vec!["claude:s1".to_owned()]);
+
+    let expected_tickets = [t_tr, t_resp, t_clean, t_rev, t_res, t_untrack, t_track];
+    let mut got = Vec::new();
+    wakes.wait_for("all typed rpc replies", || {
+        got.extend(fleet.take_replies());
+        expected_tickets
+            .iter()
+            .all(|t| got.iter().any(|r| r.ticket == *t))
+    });
+
+    let tr = &bus.requests_of(OP_TRANSCRIPT)[0];
+    assert_eq!(tr.target, "node-2");
+    let tr_req: TranscriptRequest = serde_json::from_value(tr.payload.clone()).expect("transcript");
+    assert_eq!(tr_req.agent, "builder");
+    assert!(tr_req.tail);
+    assert_eq!(tr_req.max_bytes, DEFAULT_TRANSCRIPT_MAX_BYTES);
+
+    let resp = &bus.requests_of(OP_RESPOND)[0];
+    assert_eq!(resp.target, "node-2");
+    let resp_req: RespondRequest = serde_json::from_value(resp.payload.clone()).expect("respond");
+    assert_eq!(resp_req.agent, "builder");
+    assert_eq!(resp_req.response, agent_wire::RESPONSE_APPROVE_ALWAYS);
+    assert_eq!(resp_req.expect_prompt, "T-prompt-1");
+
+    let clean = &bus.requests_of(OP_CLEANUP)[0];
+    assert_eq!(clean.target, "node-2");
+    let clean_req: CleanupRequest = serde_json::from_value(clean.payload.clone()).expect("cleanup");
+    assert_eq!(clean_req.agent, "builder");
+
+    let rev = &bus.requests_of(OP_REVIVE)[0];
+    let rev_req: ReviveRequest = serde_json::from_value(rev.payload.clone()).expect("revive");
+    assert_eq!(rev_req.agent, "builder");
+
+    let res = &bus.requests_of(OP_RESUME)[0];
+    let res_req: ResumeRequest = serde_json::from_value(res.payload.clone()).expect("resume");
+    assert_eq!(res_req.agent, "builder");
+
+    let untrack = &bus.requests_of(OP_MANAGE_UNTRACK)[0];
+    assert_eq!(untrack.target, "");
+    let untrack_req: ManageUntrackRequest =
+        serde_json::from_value(untrack.payload.clone()).expect("untrack");
+    assert_eq!(untrack_req.keys, vec!["claude:s1".to_owned()]);
+    assert!(untrack_req.force);
+
+    let track = &bus.requests_of(OP_MANAGE_TRACK)[0];
+    assert_eq!(track.target, "");
+    let track_req: ManageTrackRequest =
+        serde_json::from_value(track.payload.clone()).expect("track");
+    assert_eq!(track_req.keys, vec!["claude:s1".to_owned()]);
+    assert!(!track_req.all);
+}
