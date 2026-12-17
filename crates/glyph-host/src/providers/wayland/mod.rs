@@ -795,6 +795,7 @@ mod tests {
                 code: code.map(str::to_owned),
                 text: None,
                 pressed,
+                repeat: false,
                 mods: Modifiers::default(),
             },
         }
@@ -1039,6 +1040,7 @@ mod tests {
                 pressed: true,
                 x: 5.0,
                 y: 6.0,
+                mods: Modifiers::default(),
             },
         });
         p.handle_message(CompositorMessage::Input {
@@ -1048,6 +1050,7 @@ mod tests {
                 dy: 1.0,
                 x: 5.0,
                 y: 6.0,
+                mods: Modifiers::default(),
             },
         });
         p.handle_message(CompositorMessage::Input {
@@ -1211,7 +1214,11 @@ mod tests {
         // Pointer at (5, 6) inside the logical window maps to (6, 7) in buffer space.
         p.handle_message(CompositorMessage::Input {
             surface: SurfaceId(40),
-            event: SurfaceInput::PointerMotion { x: 5.0, y: 6.0 },
+            event: SurfaceInput::PointerMotion {
+                x: 5.0,
+                y: 6.0,
+                mods: Modifiers::default(),
+            },
         });
         let cmds = p.take_commands();
         assert!(
@@ -1269,6 +1276,7 @@ mod tests {
 
 #[cfg(test)]
 mod m3_tests {
+    use glyph_port::Modifiers;
     #[cfg(target_os = "linux")]
     use glyph_wm::{ConfigureSerial, WindowStateFlags};
 
@@ -1731,12 +1739,17 @@ mod m3_tests {
             "a grabbing popup takes the keyboard: {cmds:?}"
         );
         // Inside the popup (its geometry spans 100..140 x 50..70): popup-local coordinates.
-        p.handle_message(input(SurfaceInput::PointerMotion { x: 110.0, y: 60.0 }));
+        p.handle_message(input(SurfaceInput::PointerMotion {
+            x: 110.0,
+            y: 60.0,
+            mods: Modifiers::default(),
+        }));
         p.handle_message(input(SurfaceInput::PointerButton {
             button: MouseButton::Left,
             pressed: true,
             x: 110.0,
             y: 60.0,
+            mods: Modifiers::default(),
         }));
         let cmds = p.take_commands();
         assert!(
@@ -1755,6 +1768,7 @@ mod m3_tests {
             pressed: false,
             x: 110.0,
             y: 60.0,
+            mods: Modifiers::default(),
         }));
         let _ = p.take_commands();
         // Animated menus keep getting frame callbacks.
@@ -1774,6 +1788,7 @@ mod m3_tests {
                 pressed,
                 x: 500.0,
                 y: 500.0,
+                mods: Modifiers::default(),
             }));
         }
         let cmds = p.take_commands();
@@ -1796,7 +1811,11 @@ mod m3_tests {
             .texture_id;
         assert_eq!(p.stale_child_texture_ids(), [popup_tex]);
         assert_eq!(p.overlays().len(), 2);
-        p.handle_message(input(SurfaceInput::PointerMotion { x: 110.0, y: 60.0 }));
+        p.handle_message(input(SurfaceInput::PointerMotion {
+            x: 110.0,
+            y: 60.0,
+            mods: Modifiers::default(),
+        }));
         let cmds = p.take_commands();
         assert!(
             matches!(
@@ -1947,6 +1966,7 @@ mod m3_tests {
 
 #[cfg(test)]
 mod m4_tests {
+    use glyph_port::Modifiers;
     use glyph_wm::{ConfigureSerial, WindowStateFlags};
 
     use super::*;
@@ -2043,7 +2063,11 @@ mod m4_tests {
 
     fn motion(p: &mut WaylandSurfaceProvider, x: f32, y: f32) -> Vec<WaylandCommand> {
         p.take_commands();
-        p.handle_message(input(SurfaceInput::PointerMotion { x, y }));
+        p.handle_message(input(SurfaceInput::PointerMotion {
+            x,
+            y,
+            mods: Modifiers::default(),
+        }));
         p.take_commands()
     }
 
@@ -2283,6 +2307,7 @@ mod m4_tests {
             pressed: true,
             x: 20.0,
             y: 30.0,
+            mods: Modifiers::default(),
         }));
         let cmds = p.take_commands();
         assert!(
@@ -2325,6 +2350,7 @@ mod m4_tests {
             pressed: true,
             x: 65.0,
             y: 55.0,
+            mods: Modifiers::default(),
         }));
         let cmds = p.take_commands();
         assert!(
@@ -2381,6 +2407,7 @@ mod m4_tests {
             pressed: true,
             x: 70.0,
             y: 60.0,
+            mods: Modifiers::default(),
         }));
         let cmds = p.take_commands();
         assert!(cmds.iter().any(
@@ -2389,7 +2416,11 @@ mod m4_tests {
 
         // Drag outside subsurface onto toplevel (200, 200): MUST stay grabbed on key(10) with
         // local coords (150, 160), no PointerLeave/PointerEnter to key(3) mid-drag!
-        p.handle_message(input(SurfaceInput::PointerMotion { x: 200.0, y: 200.0 }));
+        p.handle_message(input(SurfaceInput::PointerMotion {
+            x: 200.0,
+            y: 200.0,
+            mods: Modifiers::default(),
+        }));
         let drag_cmds = p.take_commands();
         assert!(
             !drag_cmds
@@ -2412,6 +2443,7 @@ mod m4_tests {
             pressed: false,
             x: 200.0,
             y: 200.0,
+            mods: Modifiers::default(),
         }));
         let rel_cmds = p.take_commands();
         assert!(rel_cmds.iter().any(|c| matches!(
@@ -2428,7 +2460,11 @@ mod m4_tests {
         )));
 
         // Move back onto subsurface key(10), then remove it from the tree: must emit PointerLeave(key(10)).
-        p.handle_message(input(SurfaceInput::PointerMotion { x: 70.0, y: 60.0 }));
+        p.handle_message(input(SurfaceInput::PointerMotion {
+            x: 70.0,
+            y: 60.0,
+            mods: Modifiers::default(),
+        }));
         p.take_commands();
         p.handle_wayland_event(WaylandEvent::SubsurfaceTree {
             parent: key(3),

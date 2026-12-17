@@ -104,6 +104,16 @@ pub enum HostUserEvent {
     Exit,
 }
 
+/// Destination for an asynchronous host clipboard read queued by [`HostClipboard::request_read_target`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PasteTarget {
+    Palette,
+    ViewerSearch,
+    GuideSearch,
+    SettingsText,
+    Surface(SurfaceId),
+}
+
 /// Top-level `glyph-host` multi-output compositor application.
 pub struct StageApp {
     opts: StageOptions,
@@ -113,6 +123,8 @@ pub struct StageApp {
     compositor: Option<StageCompositor>,
     // Declared before `screens` so any Wayland clipboard drops before its display window.
     clipboard: Option<HostClipboard>,
+    pending_paste_reqs: HashMap<u64, PasteTarget>,
+    next_clipboard_req_id: u64,
     screens: ScreenSet,
     wm: WmState,
     animator: WindowAnimator,
@@ -232,6 +244,8 @@ impl StageApp {
             gpu: None,
             compositor: None,
             clipboard: None,
+            pending_paste_reqs: HashMap::new(),
+            next_clipboard_req_id: 1,
             screens: ScreenSet::new(),
             wm: WmState::new(),
             animator: WindowAnimator::new(),
@@ -335,6 +349,37 @@ impl StageApp {
 
     fn make_wake_fn(&self) -> Arc<dyn Fn() + Send + Sync> {
         Arc::clone(&self.wake)
+    }
+
+    /// Which Stage UI text field currently owns text input focus (matching `on_ime_commit`
+    /// precedence), or `None` when keyboard input targets a window surface.
+    pub(super) fn active_ui_text_target(&self) -> Option<PasteTarget> {
+        if self.palette.is_open() {
+            Some(PasteTarget::Palette)
+        } else if self.viewer.is_open() && self.viewer.is_search_focused() {
+            Some(PasteTarget::ViewerSearch)
+        } else if self.guide.is_open() && self.guide.is_search_focused() {
+            Some(PasteTarget::GuideSearch)
+        } else if self.settings.is_open()
+            && !self.settings.is_recording()
+            && (self.settings.is_editing_text() || self.settings.is_search_focused())
+        {
+            Some(PasteTarget::SettingsText)
+        } else {
+            None
+        }
+    }
+
+    /// Keep macOS `WindowExtMacOS::set_option_as_alt` aligned with focus: `None` while any Stage
+    /// UI text field is focused (so Option-composed characters work in search/palette/settings),
+    /// otherwise the configured `terminal.macos_option_as_alt` mode.
+    pub(super) fn sync_macos_option_as_alt(&mut self) {
+        let mode = if self.active_ui_text_target().is_some() {
+            crate::live_config::MacosOptionAsAlt::None
+        } else {
+            self.live_config.terminal.macos_option_as_alt
+        };
+        self.screens.sync_macos_option_as_alt(mode);
     }
 }
 

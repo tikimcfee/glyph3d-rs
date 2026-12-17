@@ -517,6 +517,22 @@ impl CommandPalette {
         }
     }
 
+    /// Current palette query text (for Copy/Cut).
+    #[must_use]
+    pub fn query_text(&self) -> &str {
+        &self.query
+    }
+
+    /// Clear the palette query text (returns `Updated` if non-empty).
+    pub fn clear_query(&mut self) -> PaletteOutcome {
+        if !self.open || self.query.is_empty() {
+            return PaletteOutcome::Ignored;
+        }
+        self.query.clear();
+        self.selected = 0;
+        PaletteOutcome::Updated
+    }
+
     /// Append committed IME/composed text into the palette query while open.
     pub fn handle_text(&mut self, text: &str) -> PaletteOutcome {
         if !self.open {
@@ -549,6 +565,7 @@ impl CommandPalette {
             text,
             pressed,
             mods,
+            ..
         } = input
         else {
             return PaletteOutcome::Ignored;
@@ -676,6 +693,7 @@ mod tests {
             code: None,
             text: text.map(str::to_owned),
             pressed: true,
+            repeat: false,
             mods: Modifiers::default(),
         }
     }
@@ -838,6 +856,7 @@ mod tests {
             code: Some("KeyA".to_owned()),
             text: Some("a".to_owned()),
             pressed: true,
+            repeat: false,
             mods: Modifiers {
                 ctrl: true,
                 ..Modifiers::default()
@@ -849,6 +868,7 @@ mod tests {
             code: Some("KeyA".to_owned()),
             text: None,
             pressed: false,
+            repeat: false,
             mods: Modifiers::default(),
         };
         assert_eq!(p.handle_key(&release), PaletteOutcome::Ignored);

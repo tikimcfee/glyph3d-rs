@@ -14,6 +14,8 @@ use glyph_ui::{UiDrawList, UiRect};
 use glyph_wm::{ClipBox, Transform3D};
 use term_cells::{attrs, Screen};
 
+use crate::frame::{snap_row_span_to_wide, RowSelection};
+
 /// Shader flag bit: the draw's oriented clip box is active.
 pub const FLAG_CLIP: u32 = 1;
 /// Shader flag bit: the colour target is an sRGB format (shaders output linear).
@@ -445,12 +447,14 @@ impl StageFont {
     /// and Slug ink — excluding the whole-panel background and cursor fill).
     ///
     /// Pass `block_cursor_col = Some(col)` when a visible block cursor sits on `row` so the glyph
-    /// underneath reads inverted against `screen.default_bg`.
+    /// underneath reads inverted against `screen.default_bg`, and `selection` when cells on `row`
+    /// carry an active text-selection highlight.
     pub fn build_terminal_row(
         &mut self,
         screen: &Screen,
         row: usize,
         block_cursor_col: Option<usize>,
+        selection: Option<RowSelection>,
         out: &mut Vec<CellInstance>,
     ) {
         let cols = usize::from(screen.cols);
@@ -459,18 +463,42 @@ impl StageFont {
             .cells
             .get(row * cols..(row + 1) * cols)
             .unwrap_or(&[]);
+        let sel_span = selection.and_then(|s| {
+            let (lo, hi) = snap_row_span_to_wide(cells, (s.start_col, s.end_col))?;
+            let bg = if (s.bg >> 24) == 0 {
+                s.bg | 0xFF00_0000
+            } else {
+                s.bg
+            };
+            let fg =
+                s.fg.map(|c| if (c >> 24) == 0 { c | 0xFF00_0000 } else { c });
+            Some((usize::from(lo), usize::from(hi), bg, fg))
+        });
         let y = row as f32;
         for (col, cell) in cells.iter().enumerate() {
             let x = col as f32;
             let span = f32::from(cell.width.max(1));
-            if cell.bg >> 24 != 0 && cell.bg != default_bg_opaque {
+            let selected = sel_span.is_some_and(|(lo, hi, _, _)| col >= lo && col < hi);
+            if selected {
+                if cell.width != 0 {
+                    let (_, _, sel_bg, _) = sel_span.expect("selected implies Some");
+                    out.push(CellInstance::fill([x, y, span, 1.0], sel_bg, z::TERM_FILL));
+                }
+            } else if cell.bg >> 24 != 0 && cell.bg != default_bg_opaque {
                 out.push(CellInstance::fill([x, y, span, 1.0], cell.bg, z::TERM_FILL));
             }
             if cell.width == 0 {
                 continue;
             }
-            let mut fg = cell.fg;
-            if cell.attrs & attrs::DIM != 0 {
+            let mut fg = if selected {
+                sel_span
+                    .and_then(|(_, _, _, sel_fg)| sel_fg)
+                    .unwrap_or(cell.fg)
+            } else {
+                cell.fg
+            };
+            let custom_sel_fg = selected && sel_span.is_some_and(|(_, _, _, f)| f.is_some());
+            if !custom_sel_fg && cell.attrs & attrs::DIM != 0 {
                 let a = (fg >> 24) / 2;
                 fg = (fg & 0x00FF_FFFF) | (a << 24);
             }
@@ -702,5 +730,50 @@ mod tests {
 
         let over_u = hazard_draw_uniform(base, 2.5, 1.0, -3.0, -1.0);
         assert_eq!(over_u.aux, [1.0, 4.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn cell_selection_row_spans_and_wide_char_snapping() {
+        use crate::frame::CellSelection;
+        use term_cells::Cell;
+
+        let stream = CellSelection {
+            start_row: 1,
+            start_col: 3,
+            end_row: 3,
+            end_col: 5,
+            block: false,
+            bg: term_cells::rgb(56, 77, 115),
+            fg: Some(term_cells::rgb(255, 255, 255)),
+        };
+        assert_eq!(stream.row_span(0, 10), None);
+        assert_eq!(stream.row_span(1, 10), Some((3, 10)));
+        assert_eq!(stream.row_span(2, 10), Some((0, 10)));
+        assert_eq!(stream.row_span(3, 10), Some((0, 5)));
+        assert_eq!(stream.row_span(4, 10), None);
+
+        let block = CellSelection {
+            block: true,
+            ..stream
+        };
+        assert_eq!(block.row_span(1, 10), Some((3, 5)));
+        assert_eq!(block.row_span(2, 10), Some((3, 5)));
+        assert_eq!(block.row_span(3, 10), Some((3, 5)));
+
+        // Row with wide char at cols 2..4 (`width=2` at 2, `width=0` at 3).
+        let mut row = vec![Cell::BLANK; 6];
+        row[2] = Cell {
+            content: '中' as u32,
+            width: 2,
+            ..Cell::BLANK
+        };
+        row[3] = Cell {
+            content: 0,
+            width: 0,
+            ..Cell::BLANK
+        };
+        // Starting on tail (col 3) widens left to 2; ending on head (col 3) widens right to 4.
+        assert_eq!(snap_row_span_to_wide(&row, (3, 5)), Some((2, 5)));
+        assert_eq!(snap_row_span_to_wide(&row, (1, 3)), Some((1, 4)));
     }
 }

@@ -100,7 +100,7 @@ impl WaylandSurfaceProvider {
                     });
                 }
             }
-            SurfaceInput::PointerMotion { x, y } => {
+            SurfaceInput::PointerMotion { x, y, .. } => {
                 self.ensure_pointer_at(x, y, time_ms);
             }
             SurfaceInput::PointerLeave => {
@@ -114,6 +114,7 @@ impl WaylandSurfaceProvider {
                 pressed,
                 x,
                 y,
+                ..
             } => {
                 let Some(linux_button) = mouse_button_to_linux(button) else {
                     return;
@@ -152,7 +153,7 @@ impl WaylandSurfaceProvider {
                     }
                 }
             }
-            SurfaceInput::Scroll { dx, dy, x, y } => {
+            SurfaceInput::Scroll { dx, dy, x, y, .. } => {
                 if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
                     return;
                 }

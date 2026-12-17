@@ -543,7 +543,7 @@ impl Scene3DProvider {
                     self.dirty = true;
                 }
             }
-            SurfaceInput::PointerMotion { x, y } => {
+            SurfaceInput::PointerMotion { x, y, .. } => {
                 let (px, py) = (x * scale, y * scale);
                 let (prev_x, prev_y) = self.pointer_pos;
                 self.pointer_pos = (px, py);
@@ -571,6 +571,7 @@ impl Scene3DProvider {
                 pressed,
                 x,
                 y,
+                ..
             } => {
                 let (px, py) = (x * scale, y * scale);
                 self.pointer_pos = (px, py);
@@ -888,6 +889,7 @@ mod tests {
                 code: Some("KeyW".to_owned()),
                 text: Some("w".to_owned()),
                 pressed: true,
+                repeat: false,
                 mods: Modifiers::default(),
             },
         });
@@ -901,6 +903,7 @@ mod tests {
                 dy: 2.5,
                 x: 100.0,
                 y: 100.0,
+                mods: Modifiers::default(),
             },
         });
 
@@ -912,6 +915,7 @@ mod tests {
                 pressed: true,
                 x: 120.0,
                 y: 80.0,
+                mods: Modifiers::default(),
             },
         });
         provider.handle_message(CompositorMessage::Input {
@@ -921,6 +925,7 @@ mod tests {
                 pressed: false,
                 x: 120.0,
                 y: 80.0,
+                mods: Modifiers::default(),
             },
         });
 
@@ -932,11 +937,16 @@ mod tests {
                 pressed: true,
                 x: 200.0,
                 y: 200.0,
+                mods: Modifiers::default(),
             },
         });
         provider.handle_message(CompositorMessage::Input {
             surface: SurfaceId(5),
-            event: SurfaceInput::PointerMotion { x: 225.0, y: 210.0 },
+            event: SurfaceInput::PointerMotion {
+                x: 225.0,
+                y: 210.0,
+                mods: Modifiers::default(),
+            },
         });
         provider.handle_message(CompositorMessage::Input {
             surface: SurfaceId(5),
@@ -945,6 +955,7 @@ mod tests {
                 pressed: false,
                 x: 225.0,
                 y: 210.0,
+                mods: Modifiers::default(),
             },
         });
 
@@ -988,6 +999,7 @@ mod tests {
                 code: Some("KeyW".to_owned()),
                 text: Some("w".to_owned()),
                 pressed: true,
+                repeat: false,
                 mods: Modifiers::default(),
             },
         });
@@ -1000,6 +1012,7 @@ mod tests {
                 code: Some("KeyW".to_owned()),
                 text: None,
                 pressed: false,
+                repeat: false,
                 mods: Modifiers {
                     shift: true,
                     ..Modifiers::default()
@@ -1021,6 +1034,7 @@ mod tests {
                 code: Some("KeyA".to_owned()),
                 text: Some("ф".to_owned()),
                 pressed: true,
+                repeat: false,
                 mods: Modifiers::default(),
             },
         });

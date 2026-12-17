@@ -54,6 +54,7 @@ impl StageApp {
         self.start_fleet_bridge();
         self.init_palette_and_clipboard(event_loop);
         self.start_watchers();
+        self.sync_macos_option_as_alt();
         let preloaded_state = self.reopen_saved_terminals();
         self.open_initial_repo_scene();
 

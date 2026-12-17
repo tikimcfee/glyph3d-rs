@@ -205,7 +205,8 @@ pub mod shaders {
 pub use batch::{CellInstance, DrawUniform, ShapeInstance, StageFont};
 pub use camera::{StageCamera, DEFAULT_Z_MAX, DEFAULT_Z_MIN};
 pub use frame::{
-    ComposeFrame, GlyphRenderMode, HudLayerDraw, SurfaceOverlay, WindowContent, WindowDraw,
+    snap_row_span_to_wide, CellSelection, ComposeFrame, GlyphRenderMode, HudLayerDraw,
+    RowSelection, SurfaceOverlay, WindowContent, WindowDraw,
 };
 #[cfg(feature = "wgpu")]
 pub use renderer::{

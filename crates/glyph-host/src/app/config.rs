@@ -103,7 +103,13 @@ impl StageApp {
         if !next.links.remote_oauth_ssh_forward {
             self.loopback_bridge.cleanup();
         }
+        for provider in self.providers.values_mut() {
+            if let HostProvider::Terminal(term) = provider {
+                term.set_config(next.terminal.clone());
+            }
+        }
         self.live_config = next;
+        self.sync_macos_option_as_alt();
         self.config_gen = self.config_gen.saturating_add(1);
         if !self.live_config.anim.enabled {
             self.wm.snap_views();

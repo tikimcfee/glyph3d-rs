@@ -186,6 +186,7 @@ impl StageCompositor {
             screen,
             cell_size,
             cursor_visible,
+            selection,
         } = &slab.w.content
         else {
             return;
@@ -198,6 +199,7 @@ impl StageCompositor {
             screen,
             cell: (cell_size.0.max(0.0), cell_size.1.max(0.0)),
             cursor_visible: *cursor_visible,
+            selection: *selection,
             atlas: slab.atlas,
         };
         let cache = self

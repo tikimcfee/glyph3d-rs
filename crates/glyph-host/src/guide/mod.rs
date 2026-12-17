@@ -498,6 +498,22 @@ impl GuideWindow {
         GuideOutcome::Ignored
     }
 
+    /// Current search query text (for Copy/Cut when search is focused).
+    #[must_use]
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    /// Clear the active search query (for Cut / `Cmd+Backspace`).
+    pub fn clear_search_query(&mut self) -> GuideOutcome {
+        if !self.is_search_focused() || self.search_query.is_empty() {
+            return GuideOutcome::Ignored;
+        }
+        self.search_query.clear();
+        self.scroll_offset = 0;
+        GuideOutcome::Redraw
+    }
+
     /// Append committed IME text into the search box when search is focused.
     pub fn handle_text(&mut self, text: &str) -> GuideOutcome {
         if !self.open || !self.search_focused {

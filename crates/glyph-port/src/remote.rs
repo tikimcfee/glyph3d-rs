@@ -1153,6 +1153,7 @@ mod tests {
                     code: Some("Enter".to_owned()),
                     text: Some("\r".to_owned()),
                     pressed: true,
+                    repeat: false,
                     mods: Modifiers::default(),
                 },
             },
@@ -1326,6 +1327,7 @@ mod tests {
             pressed: true,
             x: 10.0,
             y: 20.0,
+            mods: Modifiers::default(),
         }));
         assert!(client.send_close());
 
@@ -1342,6 +1344,7 @@ mod tests {
                 pressed: true,
                 x: 10.0,
                 y: 20.0,
+                mods: Modifiers::default(),
             }
         }));
         assert!(server_received.contains(&RemotePacket::Close));

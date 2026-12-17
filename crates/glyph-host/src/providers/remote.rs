@@ -345,6 +345,7 @@ mod tests {
                 code: Some("KeyQ".to_owned()),
                 text: Some("q".to_owned()),
                 pressed: true,
+                repeat: false,
                 mods: Modifiers::default(),
             },
         });

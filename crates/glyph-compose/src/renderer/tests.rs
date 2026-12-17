@@ -223,6 +223,7 @@ fn assert_full_scene(comp: &mut StageCompositor, gpu: &GpuContext, cam: StageCam
                 screen: &screen,
                 cell_size: CELL,
                 cursor_visible: false,
+                selection: None,
             },
             overlays: &[],
             glyph_mode: None,
@@ -408,6 +409,7 @@ fn gpu_terminal_instances_upload_only_when_the_screen_changes() {
                 screen,
                 cell_size: CELL,
                 cursor_visible: true,
+                selection: None,
             },
             overlays: &[],
             glyph_mode: None,
@@ -1937,6 +1939,7 @@ fn gpu_hazard_overlay_unarmed_or_invalid_progress_is_bit_identical() {
                 screen: &screen,
                 cell_size: CELL,
                 cursor_visible: false,
+                selection: None,
             },
             overlays: &[],
             glyph_mode: None,
@@ -1992,6 +1995,7 @@ fn gpu_hazard_overlay_renders_diagonal_stripes_countdown_bar_and_keeps_content_r
                 screen: &screen,
                 cell_size: CELL,
                 cursor_visible: false,
+                selection: None,
             },
             overlays: &[],
             glyph_mode: None,
@@ -2184,6 +2188,7 @@ fn gpu_stage1_tbdr_elisions_skip_redundant_shapes_and_empty_passes() {
             screen: &screen,
             cell_size,
             cursor_visible: false,
+            selection: None,
         },
         overlays: &[],
         glyph_mode: None,
@@ -2337,6 +2342,7 @@ fn gpu_stage2_cached_atlas_matches_analytic_slug_and_hits_steady_state() {
                 screen: &screen,
                 cell_size,
                 cursor_visible: true,
+                selection: None,
             },
             overlays: &[],
             glyph_mode: None,
@@ -2484,6 +2490,7 @@ fn gpu_stage2_explicit_mode_precedence_and_oversized_fallback() {
             screen: &screen,
             cell_size: (12.0, 24.0),
             cursor_visible: false,
+            selection: None,
         },
         overlays: &[],
         glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
@@ -2502,6 +2509,7 @@ fn gpu_stage2_explicit_mode_precedence_and_oversized_fallback() {
             screen: &screen,
             cell_size: (12.0, 24.0),
             cursor_visible: false,
+            selection: None,
         },
         overlays: &[],
         glyph_mode: None,
@@ -2592,6 +2600,7 @@ fn gpu_stage2_explicit_mode_precedence_and_oversized_fallback() {
             screen: &screen,
             cell_size: (40.0, 80.0),
             cursor_visible: false,
+            selection: None,
         },
         overlays: &[],
         glyph_mode: Some(mode),
@@ -2674,6 +2683,7 @@ fn gpu_stage2_incremental_row_gen_rebuilds_only_dirty_rows() {
                 screen: s,
                 cell_size,
                 cursor_visible,
+                selection: None,
             },
             overlays: &[],
             glyph_mode: None,
@@ -2821,6 +2831,7 @@ fn gpu_stage2_midframe_atlas_wrap_replans_both_windows_cleanly() {
                 screen: &s1,
                 cell_size,
                 cursor_visible: false,
+                selection: None,
             },
             overlays: &[],
             glyph_mode: None,
@@ -2839,6 +2850,7 @@ fn gpu_stage2_midframe_atlas_wrap_replans_both_windows_cleanly() {
                 screen: &s2,
                 cell_size,
                 cursor_visible: false,
+                selection: None,
             },
             overlays: &[],
             glyph_mode: None,
@@ -2899,5 +2911,101 @@ fn gpu_stage2_midframe_atlas_wrap_replans_both_windows_cleanly() {
     assert!(
         max_diff <= 4,
         "both windows after mid-frame wrap must match AnalyticSlug (max_diff={max_diff})"
+    );
+}
+
+#[test]
+fn terminal_selection_rebuilds_only_affected_rows_and_renders_highlight() {
+    use crate::frame::CellSelection;
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let cell_size = (10.0, 20.0);
+    let screen = Screen::new(10, 6);
+    let (bw, bh) = (100.0, 120.0);
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+
+    let render = |comp: &mut StageCompositor, sel: Option<CellSelection>| {
+        let win = WindowDraw {
+            id: WindowId(98),
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: true,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: &screen,
+                cell_size,
+                cursor_visible: false,
+                selection: sel,
+            },
+            overlays: &[],
+            glyph_mode: None,
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        let px = comp.render_to_rgba(&gpu, bw as u32, bh as u32, &frame);
+        (px, comp.stats())
+    };
+
+    let (_px0, s0) = render(&mut comp, None);
+    assert_eq!(s0.terminal_rows_rebuilt, 6);
+
+    // Selecting row 2 cols 1..5 rebuilds ONLY row 2 and paints the selection bg color.
+    let sel1 = CellSelection {
+        start_row: 2,
+        start_col: 1,
+        end_row: 2,
+        end_col: 5,
+        block: false,
+        bg: term_cells::rgb(40, 180, 240),
+        fg: Some(term_cells::rgb(255, 255, 255)),
+    };
+    let (px1, s1) = render(&mut comp, Some(sel1));
+    assert_eq!(s1.terminal_uploads, 1);
+    assert_eq!(s1.terminal_rows_rebuilt, 1, "only row 2 changed: {s1:?}");
+    let tw = bw as usize;
+    let sel_px = ((2 * 20 + 10) * tw + (2 * 10 + 5)) * 4;
+    assert!(
+        px1[sel_px + 2] > 200 && px1[sel_px] < 90,
+        "selected cell must show blue-cyan highlight: {:?}",
+        &px1[sel_px..sel_px + 4]
+    );
+
+    // Re-rendering with the exact same selection does 0 uploads and 0 rebuilds.
+    let (_px_same, s_same) = render(&mut comp, Some(sel1));
+    assert_eq!(s_same.terminal_uploads, 0);
+    assert_eq!(s_same.terminal_rows_rebuilt, 0);
+
+    // Extending selection on row 2 to row 3 rebuilds only row 2 (span 1..5 -> 1..10) + row 3.
+    let sel2 = CellSelection {
+        end_row: 3,
+        end_col: 4,
+        ..sel1
+    };
+    let (_px2, s2) = render(&mut comp, Some(sel2));
+    assert_eq!(
+        s2.terminal_rows_rebuilt, 2,
+        "only rows 2 and 3 changed: {s2:?}"
+    );
+
+    // Clearing selection rebuilds only rows 2 and 3.
+    let (_px3, s3) = render(&mut comp, None);
+    assert_eq!(
+        s3.terminal_rows_rebuilt, 2,
+        "clearing rebuilds only rows 2 and 3: {s3:?}"
     );
 }

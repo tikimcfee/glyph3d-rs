@@ -102,11 +102,15 @@ pub enum SurfaceInput {
         code: Option<String>,
         text: Option<String>,
         pressed: bool,
+        #[serde(default)]
+        repeat: bool,
         mods: Modifiers,
     },
     PointerMotion {
         x: f32,
         y: f32,
+        #[serde(default)]
+        mods: Modifiers,
     },
     PointerLeave,
     PointerButton {
@@ -114,12 +118,16 @@ pub enum SurfaceInput {
         pressed: bool,
         x: f32,
         y: f32,
+        #[serde(default)]
+        mods: Modifiers,
     },
     Scroll {
         dx: f32,
         dy: f32,
         x: f32,
         y: f32,
+        #[serde(default)]
+        mods: Modifiers,
     },
     Paste(String),
 }
@@ -310,6 +318,7 @@ mod tests {
                 code: Some("KeyA".to_owned()),
                 text: Some("a".to_owned()),
                 pressed: true,
+                repeat: true,
                 mods: Modifiers {
                     shift: false,
                     ctrl: true,
@@ -317,37 +326,51 @@ mod tests {
                     super_key: false,
                 },
             },
-            SurfaceInput::PointerMotion { x: 123.5, y: 45.25 },
+            SurfaceInput::PointerMotion {
+                x: 123.5,
+                y: 45.25,
+                mods: Modifiers {
+                    shift: true,
+                    ctrl: false,
+                    alt: false,
+                    super_key: false,
+                },
+            },
             SurfaceInput::PointerLeave,
             SurfaceInput::PointerButton {
                 button: MouseButton::Left,
                 pressed: true,
                 x: 10.0,
                 y: 20.0,
+                mods: Modifiers::default(),
             },
             SurfaceInput::PointerButton {
                 button: MouseButton::Right,
                 pressed: false,
                 x: 10.0,
                 y: 20.0,
+                mods: Modifiers::default(),
             },
             SurfaceInput::PointerButton {
                 button: MouseButton::Middle,
                 pressed: true,
                 x: 10.0,
                 y: 20.0,
+                mods: Modifiers::default(),
             },
             SurfaceInput::PointerButton {
                 button: MouseButton::Other(4),
                 pressed: true,
                 x: 10.0,
                 y: 20.0,
+                mods: Modifiers::default(),
             },
             SurfaceInput::Scroll {
                 dx: 0.0,
                 dy: -3.0,
                 x: 50.0,
                 y: 60.0,
+                mods: Modifiers::default(),
             },
             SurfaceInput::Paste("hello\nworld".to_owned()),
         ];

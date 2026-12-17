@@ -238,6 +238,7 @@ impl StageApp {
                 titlebar_height,
             )
         };
+        let mods = self.modifiers.modifiers();
         let res = self.pointer_router.route_motion_with_popups(
             output_id,
             pt,
@@ -247,6 +248,7 @@ impl StageApp {
             hud,
             &popups,
             titlebar_height,
+            mods,
         );
         let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
         let dock_cursor = dock
@@ -271,6 +273,13 @@ impl StageApp {
                     .get(&w.client_id())
                     .copied()
                     .unwrap_or(CursorIcon::Default),
+                Some(HostProvider::Terminal(term)) => {
+                    if term.wants_text_cursor(mods) {
+                        CursorIcon::Text
+                    } else {
+                        CursorIcon::Default
+                    }
+                }
                 _ => CursorIcon::Default,
             }
         } else {
@@ -308,6 +317,7 @@ impl StageApp {
         let mut next = 0;
         while let Some(&stage) = stages.get(next) {
             if self.apply_button_stage(event_loop, output_id, pt, pressed, btn, stage) {
+                self.sync_macos_option_as_alt();
                 return;
             }
             next += 1;
@@ -327,14 +337,18 @@ impl StageApp {
                 next = 0;
             }
         }
+        self.sync_macos_option_as_alt();
     }
 
     fn button_view(&self, output_id: OutputId, pt: Vec2, pressed: bool, left: bool) -> ButtonView {
         let overlay_here = self.active_overlay_output() == Some(output_id);
+        let mods = self.modifiers.modifiers();
         ButtonView {
             pressed,
             left,
-            alt: self.modifiers.alt_key(),
+            alt: mods.alt,
+            shift: mods.shift,
+            super_key: mods.super_key,
             palette_open: self.palette.is_open(),
             viewer_here: self.viewer.is_open() && overlay_here,
             guide_here: self.guide.is_open() && overlay_here,
@@ -748,6 +762,7 @@ impl StageApp {
         };
         let popups = self.active_popup_hit_regions(output_id);
         let hud = output::hit_regions(&self.outputs, output_id);
+        let mods = self.modifiers.modifiers();
         let res = self.pointer_router.route_button_with_popups(
             output_id,
             pt,
@@ -760,6 +775,7 @@ impl StageApp {
             self.live_config.theme.titlebar_height,
             btn,
             pressed,
+            mods,
         );
         if pressed {
             // Dismiss any grabbing Wayland popup when the user clicks outside its surface
@@ -921,6 +937,7 @@ impl StageApp {
         };
         let popups = self.active_popup_hit_regions(output_id);
         let hud = output::hit_regions(&self.outputs, output_id);
+        let mods = self.modifiers.modifiers();
         if let Some(ev) = self.pointer_router.route_scroll_with_popups(
             output_id,
             pt,
@@ -932,6 +949,7 @@ impl StageApp {
             self.live_config.theme.titlebar_height,
             dx,
             dy,
+            mods,
         ) {
             self.route_surface_events(vec![ev]);
             self.screens.mark_redraw(output_id);

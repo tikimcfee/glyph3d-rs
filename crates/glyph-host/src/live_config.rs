@@ -87,6 +87,46 @@ pub fn resolve_theme_preset(name: &str) -> Result<(&'static str, ThemeTokens), S
     }
 }
 
+/// How macOS Option (`⌥`) behaves in focused Stage terminals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacosOptionAsAlt {
+    /// Both left and right Option keys act as Alt/Meta (`ESC` prefix).
+    #[default]
+    Both,
+    /// Only left Option acts as Alt/Meta; right Option types macOS composed characters.
+    Left,
+    /// Only right Option acts as Alt/Meta; left Option types macOS composed characters.
+    Right,
+    /// Neither Option key acts as Alt/Meta (macOS composed characters everywhere).
+    None,
+}
+
+/// Live-patchable terminal editing, selection, and clipboard settings (`terminal.*`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalConfig {
+    /// How macOS Option (`⌥`) acts as Alt in focused terminals (`"both"`, `"left"`, `"right"`, `"none"`).
+    pub macos_option_as_alt: MacosOptionAsAlt,
+    /// Automatically clear an active terminal text selection when typing.
+    pub selection_clear_on_typing: bool,
+    /// Automatically copy completed mouse selections (`PRIMARY` on Linux; clipboard on macOS).
+    pub copy_on_select: bool,
+    /// Allow terminal programs to write the host clipboard via `OSC 52` (reads `?` remain blocked).
+    pub osc52_clipboard: bool,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            macos_option_as_alt: MacosOptionAsAlt::Both,
+            selection_clear_on_typing: true,
+            copy_on_select: !cfg!(target_os = "macos"),
+            osc52_clipboard: true,
+        }
+    }
+}
+
 /// Complete authoritative live-patchable Stage configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -98,6 +138,7 @@ pub struct StageLiveConfig {
     pub compose: ComposeConfig,
     pub dock: DockConfig,
     pub links: LinksConfig,
+    pub terminal: TerminalConfig,
     pub keybinds: KeybindConfig,
 }
 
@@ -111,6 +152,7 @@ impl Default for StageLiveConfig {
             compose: ComposeConfig::default(),
             dock: DockConfig::default(),
             links: LinksConfig::default(),
+            terminal: TerminalConfig::default(),
             keybinds: KeybindConfig::default(),
         }
     }

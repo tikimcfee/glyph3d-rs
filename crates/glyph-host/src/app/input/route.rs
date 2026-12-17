@@ -35,6 +35,9 @@ pub(super) struct KeyView {
     pub(super) settings_editing_text: bool,
     /// Settings' fuzzy search takes this key.
     pub(super) settings_search_key: bool,
+    /// A Stage UI text input is focused (command palette, Settings inline editor / search,
+    /// Guide search, or File Viewer search).
+    pub(super) ui_text_focused: bool,
     pub(super) kill_armed: bool,
     pub(super) dock_dragging: bool,
     pub(super) window_dragging: bool,
@@ -44,6 +47,17 @@ pub(super) struct KeyView {
     pub(super) focus_moved_since_press: bool,
 }
 
+/// Clipboard / line-editing chord intercepted when a Stage UI text field has focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UiTextChord {
+    Copy,
+    Paste,
+    Cut,
+    ClearLine,
+    /// Swallowed so `Cmd+A`/`Ctrl+A` in a single-line Stage UI text field never triggers a WM chord.
+    SelectAll,
+}
+
 /// Where a key event goes.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum KeyRoute {
@@ -51,6 +65,8 @@ pub(super) enum KeyRoute {
     SettingsRecord,
     /// The release of a key whose press Stage took.
     ReleaseSwallowed,
+    /// A clipboard or text-editing chord inside a focused Stage UI text field.
+    UiTextEdit(UiTextChord),
     /// Settings' inline editor takes the press; a release goes nowhere.
     SettingsEdit,
     /// Escape disarms a pending kill.
@@ -92,6 +108,7 @@ impl KeyRoute {
         matches!(
             self,
             Self::SettingsRecord
+                | Self::UiTextEdit(_)
                 | Self::SettingsEdit
                 | Self::CancelKillArm
                 | Self::CancelDockDrag
@@ -124,14 +141,60 @@ pub(super) fn command_repeats(cmd: &HostKeyCommand) -> bool {
     )
 }
 
+/// Detect a clipboard / line-editing chord when a Stage UI text input is focused.
+pub(super) fn detect_ui_text_chord(
+    code: Option<KeyCode>,
+    mods: Modifiers,
+    keybind: Option<&HostKeyCommand>,
+    is_macos: bool,
+) -> Option<UiTextChord> {
+    if matches!(keybind, Some(HostKeyCommand::Copy)) {
+        return Some(UiTextChord::Copy);
+    }
+    if matches!(keybind, Some(HostKeyCommand::Paste)) {
+        return Some(UiTextChord::Paste);
+    }
+    let primary_mod = if is_macos {
+        mods.super_key && !mods.ctrl && !mods.alt
+    } else {
+        mods.ctrl && !mods.super_key && !mods.alt
+    };
+    if primary_mod && !mods.shift {
+        match code {
+            Some(KeyCode::KeyC) => return Some(UiTextChord::Copy),
+            Some(KeyCode::KeyV) => return Some(UiTextChord::Paste),
+            Some(KeyCode::KeyX) => return Some(UiTextChord::Cut),
+            Some(KeyCode::KeyA) => return Some(UiTextChord::SelectAll),
+            Some(KeyCode::Backspace) if is_macos => return Some(UiTextChord::ClearLine),
+            _ => {}
+        }
+    }
+    if mods.ctrl && !mods.super_key && !mods.alt && !mods.shift && code == Some(KeyCode::KeyU) {
+        return Some(UiTextChord::ClearLine);
+    }
+    None
+}
+
 /// Route a key event. `dismiss_notice` is whether the press also dismisses a transient notice.
 pub(super) fn route_key(v: &KeyView) -> (KeyRoute, bool) {
+    route_key_for_os(v, cfg!(target_os = "macos"))
+}
+
+pub(super) fn route_key_for_os(v: &KeyView, is_macos: bool) -> (KeyRoute, bool) {
     let dismiss_notice = v.pressed && !v.palette_open && !v.code.is_some_and(is_modifier_keycode);
     if v.settings_recording && !v.palette_open {
         return (KeyRoute::SettingsRecord, false);
     }
     if !v.pressed && v.swallowed {
         return (KeyRoute::ReleaseSwallowed, false);
+    }
+    if v.pressed && v.ui_text_focused {
+        if let Some(chord) = detect_ui_text_chord(v.code, v.mods, v.keybind.as_ref(), is_macos) {
+            if v.repeat {
+                return (KeyRoute::IgnoreCommandRepeat, dismiss_notice);
+            }
+            return (KeyRoute::UiTextEdit(chord), dismiss_notice);
+        }
     }
     if v.settings_editing_text && !v.palette_open {
         return (KeyRoute::SettingsEdit, false);
@@ -192,6 +255,8 @@ pub(super) struct ButtonView {
     /// The left button.
     pub(super) left: bool,
     pub(super) alt: bool,
+    pub(super) shift: bool,
+    pub(super) super_key: bool,
     pub(super) palette_open: bool,
     /// File Viewer is open and drawn on this output.
     pub(super) viewer_here: bool,
@@ -305,7 +370,7 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
     if v.pressed {
         stages.push(S::DockPress);
     }
-    if v.left && v.alt && v.pressed {
+    if v.left && v.alt && !v.super_key && !v.shift && v.pressed {
         stages.push(S::OrbitStart);
         return stages;
     }

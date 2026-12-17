@@ -33,7 +33,7 @@ pub(super) struct HoveredTerminalLink {
     pub(super) link: ResolvedTerminalLink,
 }
 
-fn rgba_f32_to_u32(rgba: [f32; 4]) -> u32 {
+pub(super) fn rgba_f32_to_u32(rgba: [f32; 4]) -> u32 {
     let ch = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
     term_cells::rgba(ch(rgba[0]), ch(rgba[1]), ch(rgba[2]), ch(rgba[3]))
 }
@@ -82,11 +82,13 @@ fn apply_link_underlines_to_screen(
 }
 
 impl StageApp {
-    /// Whether the link hover/click modifier (`Ctrl` or `Cmd`/`Super`, without `Alt`) is held.
+    /// Whether the link hover/click modifier (`Ctrl` or `Cmd`/`Super`, without `Alt` or `Shift`)
+    /// is held. Requiring `!m.shift` ensures `Shift+Ctrl/Cmd+Click` extends or bypasses selection
+    /// cleanly instead of accidentally opening links.
     #[must_use]
     pub(super) fn link_modifier_held(&self) -> bool {
         let m = self.modifiers.modifiers();
-        (m.ctrl || m.super_key) && !m.alt
+        (m.ctrl || m.super_key) && !m.alt && !m.shift
     }
 
     /// Look up the fallback directory from `TermInfo.cwd` for `term` when live OSC 7 `pwd()` is
@@ -216,8 +218,28 @@ impl StageApp {
         };
         let was_active = self.hovered_link.is_some();
         let active = self.update_hovered_terminal_link(output_id, pt);
+        let hovered_terminal_icon = match self.pointer_router.hovered() {
+            Some(HoverOwner::WindowSurface(_, sid)) => match self.providers.get(&sid) {
+                Some(HostProvider::Terminal(term)) => {
+                    Some(if term.wants_text_cursor(self.modifiers.modifiers()) {
+                        CursorIcon::Text
+                    } else {
+                        CursorIcon::Default
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         if active {
             self.set_output_cursor(output_id, CursorIcon::Pointer);
+        } else if let Some(icon) = hovered_terminal_icon {
+            if was_active {
+                if let Some(out) = prev_output.filter(|&o| o != output_id) {
+                    self.set_output_cursor(out, CursorIcon::Default);
+                }
+            }
+            self.set_output_cursor(output_id, icon);
         } else if was_active {
             if let Some(out) = prev_output {
                 self.set_output_cursor(out, CursorIcon::Default);

@@ -48,6 +48,8 @@ pub enum KeybindAction {
     ToggleFullscreen,
     CloseFocused,
     KillFocused,
+    Copy,
+    Paste,
     TogglePalette,
     ToggleSettings,
     ToggleDock,
@@ -76,7 +78,7 @@ pub enum KeybindAction {
 
 impl KeybindAction {
     /// Complete ordered list of every bindable Stage action.
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 44] = [
         Self::FocusLeft,
         Self::FocusRight,
         Self::FocusUp,
@@ -95,6 +97,8 @@ impl KeybindAction {
         Self::ToggleFullscreen,
         Self::CloseFocused,
         Self::KillFocused,
+        Self::Copy,
+        Self::Paste,
         Self::TogglePalette,
         Self::ToggleSettings,
         Self::ToggleDock,
@@ -143,6 +147,8 @@ impl KeybindAction {
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::CloseFocused => "close_focused",
             Self::KillFocused => "kill_focused",
+            Self::Copy => "copy",
+            Self::Paste => "paste",
             Self::TogglePalette => "toggle_palette",
             Self::ToggleSettings => "toggle_settings",
             Self::ToggleDock => "toggle_dock",
@@ -198,6 +204,8 @@ impl KeybindAction {
             Self::ToggleFullscreen => "Toggle Fullscreen",
             Self::CloseFocused => "Close Focused Window",
             Self::KillFocused => "Kill Focused (Permanent)",
+            Self::Copy => "Copy Selection",
+            Self::Paste => "Paste Clipboard",
             Self::TogglePalette => "Toggle Command Palette",
             Self::ToggleSettings => "Toggle Settings Window",
             Self::ToggleDock => "Toggle Dock Sidebar",
@@ -249,6 +257,8 @@ impl KeybindAction {
             Self::KillFocused => {
                 "Press twice within 3s to permanently kill focused terminal or app"
             }
+            Self::Copy => "Copy selected terminal or input text to clipboard (clears selection)",
+            Self::Paste => "Paste clipboard text into focused terminal or text field",
             Self::TogglePalette => "Open or close the live command palette overlay",
             Self::ToggleSettings => "Open or close this floating Stage Settings window",
             Self::ToggleDock => "Collapse or expand the Stage dock sidebar",
@@ -301,6 +311,7 @@ impl KeybindAction {
             | Self::ToggleFullscreen
             | Self::CloseFocused
             | Self::KillFocused => "Window",
+            Self::Copy | Self::Paste => "Clipboard",
             Self::TogglePalette
             | Self::ToggleSettings
             | Self::ToggleDock
@@ -354,6 +365,8 @@ impl KeybindAction {
             Self::ToggleFullscreen => HostKeyCommand::Wm(WmAction::ToggleFullscreen),
             Self::CloseFocused => HostKeyCommand::Wm(WmAction::CloseFocused),
             Self::KillFocused => HostKeyCommand::KillFocused,
+            Self::Copy => HostKeyCommand::Copy,
+            Self::Paste => HostKeyCommand::Paste,
             Self::TogglePalette => HostKeyCommand::TogglePalette,
             Self::ToggleSettings => HostKeyCommand::ToggleSettings,
             Self::ToggleDock => HostKeyCommand::ToggleDock,
@@ -411,6 +424,50 @@ impl KeybindAction {
             Self::ToggleFullscreen => (KeyCode::Enter, false),
             Self::CloseFocused => (KeyCode::KeyW, false),
             Self::KillFocused => (KeyCode::KeyX, false),
+            Self::Copy => {
+                #[cfg(target_os = "macos")]
+                {
+                    return Some(KeyChord {
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                        super_key: true,
+                        code: KeyCode::KeyC,
+                    });
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return Some(KeyChord {
+                        ctrl: true,
+                        alt: false,
+                        shift: true,
+                        super_key: false,
+                        code: KeyCode::KeyC,
+                    });
+                }
+            }
+            Self::Paste => {
+                #[cfg(target_os = "macos")]
+                {
+                    return Some(KeyChord {
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                        super_key: true,
+                        code: KeyCode::KeyV,
+                    });
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return Some(KeyChord {
+                        ctrl: true,
+                        alt: false,
+                        shift: true,
+                        super_key: false,
+                        code: KeyCode::KeyV,
+                    });
+                }
+            }
             Self::TogglePalette => (KeyCode::KeyK, false),
             Self::ToggleSettings => (KeyCode::Comma, false),
             Self::ToggleDock => (KeyCode::KeyB, false),
@@ -443,7 +500,6 @@ impl KeybindAction {
     #[must_use]
     pub const fn default_alias(self, wm_mod: StageModKey) -> Option<KeyChord> {
         let code = match self {
-            Self::ToggleFloating => KeyCode::KeyV,
             Self::ToggleProjection => KeyCode::KeyP,
             Self::TogglePalette => KeyCode::Space,
             Self::SpawnTerminal => KeyCode::KeyN,

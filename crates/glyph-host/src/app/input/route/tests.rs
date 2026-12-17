@@ -201,6 +201,8 @@ fn only_moving_and_resizing_repeat_their_command() {
         (HostKeyCommand::TogglePalette, false),
         (HostKeyCommand::Wm(WmAction::CloseFocused), false),
         (HostKeyCommand::Wm(WmAction::ToggleFullscreen), false),
+        (HostKeyCommand::Copy, false),
+        (HostKeyCommand::Paste, false),
     ];
     for (cmd, repeats) in cases {
         assert_eq!(command_repeats(&cmd), repeats, "{cmd:?}");
@@ -422,6 +424,24 @@ fn button_precedence_table() {
                 ..left_press()
             },
             vec![S::DockPress, S::OrbitStart],
+        ),
+        (
+            "Super+Alt+press bypasses orbit so terminals receive block selection drag",
+            ButtonView {
+                alt: true,
+                super_key: true,
+                ..left_press()
+            },
+            vec![S::DockPress, S::DragPress, S::Router],
+        ),
+        (
+            "Shift+Alt+press bypasses orbit so terminals receive Shift-bypass selection",
+            ButtonView {
+                alt: true,
+                shift: true,
+                ..left_press()
+            },
+            vec![S::DockPress, S::DragPress, S::Router],
         ),
         (
             "the orbit's release ends it, Alt held or not",
@@ -684,4 +704,79 @@ fn wheel_precedence_table() {
     for (what, view, want) in cases {
         assert_eq!(route_wheel(&view), want, "{what}");
     }
+}
+
+#[test]
+fn ui_text_chords_route_before_keybinds_and_settings_edit() {
+    let cmd = Modifiers {
+        super_key: true,
+        ..Modifiers::default()
+    };
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+
+    // macOS Cmd+V in Settings inline editor pastes instead of triggering a WM keybind or literal edit.
+    let v = KeyView {
+        ui_text_focused: true,
+        settings_editing_text: true,
+        mods: cmd,
+        keybind: Some(HostKeyCommand::Paste),
+        ..press(KeyCode::KeyV)
+    };
+    assert_eq!(
+        route_key_for_os(&v, true).0,
+        KeyRoute::UiTextEdit(UiTextChord::Paste)
+    );
+    assert!(route_key_for_os(&v, true).0.swallows_press());
+
+    // macOS Cmd+Backspace clears the UI text field.
+    let clear = KeyView {
+        ui_text_focused: true,
+        palette_open: true,
+        mods: cmd,
+        ..press(KeyCode::Backspace)
+    };
+    assert_eq!(
+        route_key_for_os(&clear, true).0,
+        KeyRoute::UiTextEdit(UiTextChord::ClearLine)
+    );
+
+    // Linux Ctrl+C / Ctrl+V / Ctrl+X and Ctrl+Shift+C all hit UiTextEdit in focused UI inputs.
+    for (code, mods, kb, want) in [
+        (KeyCode::KeyC, ctrl, None, UiTextChord::Copy),
+        (
+            KeyCode::KeyC,
+            ctrl_shift,
+            Some(HostKeyCommand::Copy),
+            UiTextChord::Copy,
+        ),
+        (KeyCode::KeyV, ctrl, None, UiTextChord::Paste),
+        (KeyCode::KeyX, ctrl, None, UiTextChord::Cut),
+        (KeyCode::KeyU, ctrl, None, UiTextChord::ClearLine),
+    ] {
+        let view = KeyView {
+            ui_text_focused: true,
+            mods,
+            keybind: kb,
+            ..press(code)
+        };
+        assert_eq!(route_key_for_os(&view, false).0, KeyRoute::UiTextEdit(want));
+    }
+
+    // Settings keybind recording STILL takes priority over UiTextEdit so Copy/Paste can be rebound.
+    let rec = KeyView {
+        settings_recording: true,
+        ui_text_focused: true,
+        mods: cmd,
+        keybind: Some(HostKeyCommand::Copy),
+        ..press(KeyCode::KeyC)
+    };
+    assert_eq!(route_key_for_os(&rec, true).0, KeyRoute::SettingsRecord);
 }

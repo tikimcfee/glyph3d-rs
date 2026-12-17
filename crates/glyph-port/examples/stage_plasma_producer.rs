@@ -256,7 +256,7 @@ fn main() -> ExitCode {
                     focused = f;
                 }
                 SurfacePortResponse::Input { event } => match event {
-                    SurfaceInput::PointerMotion { x, y } => {
+                    SurfaceInput::PointerMotion { x, y, .. } => {
                         cursor.x = x;
                         cursor.y = y;
                         cursor.active = true;

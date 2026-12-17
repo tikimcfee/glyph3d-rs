@@ -13,6 +13,8 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId as WinitWindowId};
 
+use crate::live_config::MacosOptionAsAlt;
+
 /// Smooth exponential camera convergence rate (1/seconds).
 pub const CAMERA_LERP_RATE: f32 = 14.0;
 const CAMERA_EPS: f32 = 1e-3;
@@ -98,6 +100,8 @@ pub struct ScreenSet {
     by_window: HashMap<WinitWindowId, OutputId>,
     preferred_format: Option<wgpu::TextureFormat>,
     camera_lerp_rate: f32,
+    #[cfg(target_os = "macos")]
+    macos_option_as_alt: MacosOptionAsAlt,
 }
 
 impl Default for ScreenSet {
@@ -114,6 +118,8 @@ impl ScreenSet {
             by_window: HashMap::new(),
             preferred_format: None,
             camera_lerp_rate: CAMERA_LERP_RATE,
+            #[cfg(target_os = "macos")]
+            macos_option_as_alt: MacosOptionAsAlt::Both,
         }
     }
 
@@ -155,6 +161,8 @@ impl ScreenSet {
                 .map_err(|e| format!("failed to create output window {title:?}: {e}"))?,
         );
         window.set_ime_allowed(true);
+        #[cfg(target_os = "macos")]
+        apply_macos_option_as_alt(&window, self.macos_option_as_alt);
 
         let surface = gpu
             .instance
@@ -301,6 +309,38 @@ impl ScreenSet {
         }
         Ok(())
     }
+
+    /// Synchronize macOS `OptionAsAlt` across every Stage OS window (no-op on non-macOS).
+    /// Call with [`MacosOptionAsAlt::None`] while a Stage UI text box has focus so macOS dead
+    /// keys and composed symbols remain usable in search inputs and the command palette.
+    pub fn sync_macos_option_as_alt(&mut self, mode: MacosOptionAsAlt) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.macos_option_as_alt == mode {
+                return;
+            }
+            self.macos_option_as_alt = mode;
+            for screen in self.screens.values() {
+                apply_macos_option_as_alt(&screen.window, mode);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = mode;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_option_as_alt(window: &Window, mode: MacosOptionAsAlt) {
+    use winit::platform::macos::{OptionAsAlt as WinitOptAlt, WindowExtMacOS};
+    let want = match mode {
+        MacosOptionAsAlt::Both => WinitOptAlt::Both,
+        MacosOptionAsAlt::Left => WinitOptAlt::OnlyLeft,
+        MacosOptionAsAlt::Right => WinitOptAlt::OnlyRight,
+        MacosOptionAsAlt::None => WinitOptAlt::None,
+    };
+    window.set_option_as_alt(want);
 }
 
 /// Convert physical pixel size to logical coordinates using `scale_factor`.

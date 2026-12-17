@@ -757,6 +757,24 @@ impl FileViewerWindow {
         ViewerOutcome::Ignored
     }
 
+    /// Current search query text (for Copy/Cut when search is focused).
+    #[must_use]
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    /// Clear the active search query (for Cut / `Cmd+Backspace`).
+    pub fn clear_search_query(&mut self) -> ViewerOutcome {
+        if !self.is_search_focused() || self.search_query.is_empty() {
+            return ViewerOutcome::Ignored;
+        }
+        self.search_query.clear();
+        if let Some(doc) = self.current.as_mut() {
+            doc.scroll_offset = 0;
+        }
+        ViewerOutcome::Redraw
+    }
+
     /// Append committed text / IME input into the active viewer search bar.
     pub fn handle_text(&mut self, text: &str) -> ViewerOutcome {
         if !self.is_search_focused() || text.is_empty() {

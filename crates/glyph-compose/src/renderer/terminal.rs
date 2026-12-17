@@ -7,6 +7,7 @@ use term_cells::{Cursor, CursorShape, Screen};
 
 use super::{partition_cached_cells, AtlasPass, GrowBuffer};
 use crate::batch::{z, CellInstance, StageFont};
+use crate::frame::{CellSelection, RowSelection};
 
 /// A terminal as its window shows it this frame.
 pub(super) struct TermView<'a> {
@@ -14,6 +15,8 @@ pub(super) struct TermView<'a> {
     /// Logical pixels per cell, never negative.
     pub cell: (f32, f32),
     pub cursor_visible: bool,
+    /// Optional active text selection highlight (rebuilds only affected rows).
+    pub selection: Option<CellSelection>,
     /// The coverage atlas its glyphs come from (`None`: analytic).
     pub atlas: Option<AtlasPass>,
 }
@@ -70,13 +73,14 @@ struct Layout {
     tiles: Option<(u64, [u32; 3])>,
 }
 
-/// What is drawn around the rows: a change rebuilds only rows the block cursor left or entered.
+/// What is drawn around the rows: a change rebuilds only rows whose cursor or selection span changed.
 #[derive(Clone, Copy, PartialEq)]
 struct Header {
     cursor: Cursor,
     cursor_visible: bool,
     default_fg: u32,
     cursor_color: u32,
+    selection: Option<CellSelection>,
 }
 
 /// Everything the uploaded cells depend on.
@@ -107,6 +111,7 @@ impl Shown {
                 cursor_visible: view.cursor_visible,
                 default_fg: screen.default_fg,
                 cursor_color: screen.cursor_color,
+                selection: view.selection.filter(|s| !s.is_empty()),
             },
             generation: screen.generation,
         }
@@ -117,6 +122,7 @@ impl Shown {
 struct CachedRow {
     row_gen: u64,
     block_cursor_col: Option<usize>,
+    selected_row: Option<RowSelection>,
     cells: Vec<CellInstance>,
     /// Glyphs too large for an atlas tile, drawn analytic.
     overflow: Vec<CellInstance>,
@@ -208,19 +214,26 @@ impl TermCache {
         let mut rebuilt = 0;
         self.rows
             .resize_with(usize::from(view.screen.rows), CachedRow::default);
+        let active_selection = view.selection.filter(|s| !s.is_empty());
         for (r, row) in self.rows.iter_mut().enumerate() {
             let row_gen = view.row_gen(r);
             let block_cursor_col = block_cursor
                 .filter(|c| usize::from(c.row) == r)
                 .map(|c| usize::from(c.col));
-            if !all && row.row_gen == row_gen && row.block_cursor_col == block_cursor_col {
+            let selected_row =
+                active_selection.and_then(|sel| sel.row_selection(r as u16, view.screen.cols));
+            if !all
+                && row.row_gen == row_gen
+                && row.block_cursor_col == block_cursor_col
+                && row.selected_row == selected_row
+            {
                 continue;
             }
             row.cells.clear();
             row.overflow.clear();
             if let (Some(pass), Some(atlas)) = (view.atlas, atlas.as_deref_mut()) {
                 raw.clear();
-                font.build_terminal_row(view.screen, r, block_cursor_col, raw);
+                font.build_terminal_row(view.screen, r, block_cursor_col, selected_row, raw);
                 partition_cached_cells(
                     raw,
                     view.cell,
@@ -230,10 +243,17 @@ impl TermCache {
                     &mut row.overflow,
                 );
             } else {
-                font.build_terminal_row(view.screen, r, block_cursor_col, &mut row.cells);
+                font.build_terminal_row(
+                    view.screen,
+                    r,
+                    block_cursor_col,
+                    selected_row,
+                    &mut row.cells,
+                );
             }
             row.row_gen = row_gen;
             row.block_cursor_col = block_cursor_col;
+            row.selected_row = selected_row;
             rebuilt += 1;
         }
         rebuilt

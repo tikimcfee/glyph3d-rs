@@ -2696,7 +2696,11 @@ mod tests {
         server.send(
             surface_id,
             SurfacePortResponse::Input {
-                event: SurfaceInput::PointerMotion { x: 5.5, y: 7.25 },
+                event: SurfaceInput::PointerMotion {
+                    x: 5.5,
+                    y: 7.25,
+                    mods: crate::Modifiers::default(),
+                },
             },
         );
 
@@ -2710,7 +2714,11 @@ mod tests {
         assert_eq!(
             r2,
             SurfacePortResponse::Input {
-                event: SurfaceInput::PointerMotion { x: 5.5, y: 7.25 }
+                event: SurfaceInput::PointerMotion {
+                    x: 5.5,
+                    y: 7.25,
+                    mods: crate::Modifiers::default(),
+                },
             }
         );
 

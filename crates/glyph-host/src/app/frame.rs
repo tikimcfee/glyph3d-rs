@@ -92,6 +92,9 @@ impl StageApp {
             }
         }
         self.schedule_pending_gpu_releases();
+        if self.drain_terminal_side_effects() {
+            any_changed = true;
+        }
         if hovered_surface_committed {
             self.refresh_hovered_terminal_link_from_cursor();
         }
@@ -484,6 +487,7 @@ impl StageApp {
             self.wayland
                 .send(glyph_wayland::WaylandCommand::SetSelection { text });
         }
+        let clipboard_reads_dirty = self.drain_clipboard_reads();
         let watchers_dirty = self.drain_watchers();
         // Run `drain_control_requests` BEFORE recording this turn's wake so read-only `Inspect`
         // queries on an idle compositor honestly observe `wake_hz == 0.0` rather than counting
@@ -531,6 +535,7 @@ impl StageApp {
         }
 
         let redraw_needed = providers_dirty
+            || clipboard_reads_dirty
             || animating
             || offscreen_rendered
             || pixels_uploaded

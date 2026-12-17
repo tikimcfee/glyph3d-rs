@@ -72,14 +72,20 @@ Each workspace (Workspaces `1` through `9`, switched via `Mod+1`..`9` with `Shif
 - **Focus & move**: `Mod+Arrow` moves keyboard focus; `Shift+Mod+Arrow` moves the focused window or column.
 - **Columns & stacking**: `Mod+[` and `Mod+]` consume a neighboring window into the focused column or expel a window out into its own column.
 - **Sizing**: `Mod+R` / `Shift+Mod+R` cycles column width presets; `Mod+F` toggles full viewport width.
-- **Presentation**: `Mod+E` switches a stacked column to tabbed mode; `Shift+Mod+F` (or `Mod+V`) toggles floating; `Mod+Enter` toggles fullscreen.
+- **Presentation**: `Mod+E` switches a stacked column to tabbed mode; `Shift+Mod+F` toggles floating; `Mod+Enter` toggles fullscreen.
 
-### Terminals & Splits
+### Terminals, Selection & Splits
 
 - `Mod+T` (or `Mod+N`) spawns a new terminal in Stage's active group.
 - `Mod+D` splits right (vertical split, side-by-side) and inherits the focused terminal's working directory.
 - `Shift+Mod+D` splits down (horizontal split, stacked in the same column) and inherits the focused terminal's working directory.
 - Terminals created outside Stage inside Stage's active group open automatically without stealing focus and display a `new` badge until focused.
+- **Text selection & clipboard**:
+  - Drag across terminal cells to select text (double-click selects a word, triple-click selects a logical line across soft wraps, fourth click resets to cell mode). `Shift+Click` extends an active selection, and `Cmd/Super+Alt+Drag` selects a rectangular column block.
+  - Hold `Shift` while clicking or dragging inside mouse-tracking TUIs (`vim`, `tmux`, `htop`) to bypass TUI mouse reporting and select terminal text directly. Clicking an unfocused mouse-tracking terminal focuses it without sending a stray click into the TUI.
+  - Press `Cmd+C` / `Cmd+V` on macOS or `Ctrl+Shift+C` / `Ctrl+Shift+V` on Linux to copy (which automatically clears the selection) and paste. On Linux, selecting text writes to `PRIMARY` (`terminal.copy_on_select`, on by default on Linux and off on macOS) and middle-click pastes from `PRIMARY`.
+  - Terminal `OSC 52` clipboard writes (for example from remote `tmux` or `nvim`) are forwarded when `terminal.osc52_clipboard` is enabled (on by default; read queries `?` are always blocked).
+- **macOS keyboard editing**: `terminal.macos_option_as_alt` defaults to `"both"` so `Option` acts as `Alt`/Meta in terminals while automatically disabling for Option-composed characters inside Stage UI inputs (Command Palette, Settings, Guide, and File Viewer search). In legacy shells (`kitty_keyboard == 0`), `Option+Left`/`Option+Right` jump words, `Cmd+Backspace` deletes to line start, and unbound `Cmd+<char>` chords are suppressed. Stage UI text inputs also support `Cmd`/`Ctrl`+`C`/`V`/`X` and `Cmd+Backspace` / `Ctrl+U`.
 
 ### Mouse Interactions
 
@@ -263,11 +269,13 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 | Window | Cycle Column Width (Next) | `Super+R` | — | `cycle_width_forward` | Advance focused column to the next width preset |
 | Window | Cycle Column Width (Prev) | `Shift+Super+R` | — | `cycle_width_backward` | Step focused column to the previous width preset |
 | Window | Toggle Full Width | `Super+F` | — | `toggle_full_width` | Toggle full viewport width on the focused column |
-| Window | Toggle Floating | `Shift+Super+F` | `Super+V` | `toggle_floating` | Switch focused window between tiled and floating |
+| Window | Toggle Floating | `Shift+Super+F` | — | `toggle_floating` | Switch focused window between tiled and floating |
 | Window | Toggle Tabbed Column | `Super+E` | — | `toggle_tabbed` | Switch focused column between stacked and tabbed mode |
 | Window | Toggle Fullscreen | `Super+Enter` | — | `toggle_fullscreen` | Toggle fullscreen presentation for focused window |
 | Window | Close Focused Window | `Super+W` | — | `close_focused` | Hide focused terminal (keeps PTY running) or close window |
 | Window | Kill Focused (Permanent) | `Super+X` | — | `kill_focused` | Press twice within 3s to permanently kill focused terminal or app |
+| Clipboard | Copy Selection | `Ctrl+Shift+C` (`Cmd+C` on macOS) | — | `copy` | Copy selected terminal or input text to clipboard (clears selection) |
+| Clipboard | Paste Clipboard | `Ctrl+Shift+V` (`Cmd+V` on macOS) | — | `paste` | Paste clipboard text into focused terminal or text field |
 | Stage | Toggle Command Palette | `Super+K` | `Super+Space` | `toggle_palette` | Open or close the live command palette overlay |
 | Stage | Toggle Settings Window | `Super+,` | — | `toggle_settings` | Open or close this floating Stage Settings window |
 | Stage | Toggle Dock Sidebar | `Super+B` | `Super+\` | `toggle_dock` | Collapse or expand the Stage dock sidebar |
@@ -351,6 +359,10 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `anim.spawn_y_offset` | Window Spawn Y Offset | `-12px` | `-100000..=100000px` (UI `-200..=200px`) | Starting Y offset for newly opened window fly-in |
 | Behavior & Dock | `anim.tab_reveal_opacity` | Tab Reveal Start Opacity | `0.55` | `0..=1` | Initial opacity (0..1) when switching to a hidden tab |
 | Behavior & Dock | `links.remote_oauth_ssh_forward` | Remote OAuth SSH Forward | `false` | `true` / `false` | Opt-in SSH loopback forwarding when clicking remote OAuth callbacks |
+| Behavior & Dock | `terminal.macos_option_as_alt` | macOS Option as Alt | `Both` | `Both` / `Left` / `Right` / `None` | Which macOS Option key sends Alt/Meta (ESC) in focused terminals |
+| Behavior & Dock | `terminal.selection_clear_on_typing` | Clear Selection on Typing | `true` | `true` / `false` | Automatically clear active terminal text selection when typing |
+| Behavior & Dock | `terminal.copy_on_select` | Copy on Select | `true` (`false` on macOS) | `true` / `false` | Copy completed terminal selections automatically (PRIMARY on Linux, clipboard on macOS) |
+| Behavior & Dock | `terminal.osc52_clipboard` | Allow OSC 52 Clipboard Writes | `true` | `true` / `false` | Allow terminal programs to write to the host clipboard via OSC 52 (reads stay blocked) |
 <!-- END:stage-settings -->
 
 ## stagectl Reference

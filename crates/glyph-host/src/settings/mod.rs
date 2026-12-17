@@ -269,6 +269,39 @@ impl SettingsWindow {
         self.dirty
     }
 
+    /// Current active text buffer (inline property editor when editing, else focused search query).
+    #[must_use]
+    pub fn active_text(&self) -> Option<&str> {
+        if let Some(ed) = self.editing.as_ref().filter(|_| self.open) {
+            Some(&ed.buffer)
+        } else if self.is_search_focused() {
+            Some(&self.search_query)
+        } else {
+            None
+        }
+    }
+
+    /// Clear the active text buffer (inline editor or focused search box, for Cut / `Cmd+Backspace`).
+    pub fn clear_active_text(&mut self) -> SettingsOutcome {
+        if !self.open || self.is_recording() {
+            return SettingsOutcome::Ignored;
+        }
+        if let Some(ed) = self.editing.as_mut() {
+            if ed.buffer.is_empty() {
+                return SettingsOutcome::Ignored;
+            }
+            ed.buffer.clear();
+            ed.has_error = false;
+            return SettingsOutcome::Redraw;
+        }
+        if self.is_search_focused() && !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.scroll_offset = 0;
+            return SettingsOutcome::Redraw;
+        }
+        SettingsOutcome::Ignored
+    }
+
     /// Current fuzzy search query text.
     #[cfg(test)]
     pub(crate) fn search_query(&self) -> &str {

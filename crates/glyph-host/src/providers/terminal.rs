@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use glyph_port::{
     CompositorMessage, ContentKind, Modifiers, MouseButton, SurfaceInput, SurfaceMessage,
@@ -17,14 +18,20 @@ use glyph_ui::links::{classify_uri, is_same_host, link_at_byte, resolve_file_ref
 use glyph_wm::{ConfigureSerial, SizeConstraints, SurfaceId};
 use term_cells::{rgb, Cell, LogicalCellSpan, MouseTracking, Screen};
 use term_session::{
-    Key, KeyAction, Mouse, MouseAction, MouseButton as WireMouseButton, OptionAsAlt,
-    PanelConnState, Role, SpawnOptions, Target, TerminalSession, View,
+    ClipboardWrite, Key, KeyAction, Mouse, MouseAction, MouseButton as WireMouseButton,
+    OptionAsAlt, PanelConnState, Role, SelectionBounds, SelectionMode, SpawnOptions, Target,
+    TerminalSelection, TerminalSession, View,
 };
 
 use crate::links::{local_machine_hostname, LinkOrigin, ResolvedTerminalLink};
+use crate::live_config::TerminalConfig;
 
 /// Default logical cell pitch `(width, height)` for discrete terminal sizing.
 pub const DEFAULT_CELL_SIZE: (f32, f32) = (9.0, 18.0);
+/// Minimum pointer travel (logical px) before a left press begins a cell selection drag.
+pub const DRAG_SLOP_PX: f32 = 4.0;
+/// Maximum interval between consecutive left presses on the same cell to count as a multi-click.
+const MULTI_CLICK_TIMEOUT: Duration = Duration::from_millis(400);
 const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 6;
 const MAX_COLS: u16 = 1024;
@@ -357,12 +364,158 @@ impl TerminalSpawner {
     }
 }
 
+/// Action chosen by macOS legacy (`kitty_keyboard == 0`) terminal editing rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MacosLegacyKeyAction {
+    /// Forward normally as a `Key` event to `g3d-termd`.
+    Forward,
+    /// Emit raw legacy bytes instead of a `Key` event (press / repeat only).
+    SendBytes(&'static [u8]),
+    /// Suppress the event so unbound `Cmd+<char>` never leaks raw text into a legacy shell.
+    Suppress,
+}
+
+/// Returns `true` when W3C logical `key` names a standalone modifier / lock key whose press should
+/// not dismiss an active text selection.
+#[must_use]
+pub(crate) fn is_modifier_key_name(key: &str) -> bool {
+    matches!(
+        key,
+        "Shift"
+            | "Control"
+            | "Alt"
+            | "Meta"
+            | "Super"
+            | "AltGraph"
+            | "CapsLock"
+            | "NumLock"
+            | "ScrollLock"
+            | "Fn"
+            | "Hyper"
+            | "Symbol"
+    )
+}
+
+/// Evaluate macOS legacy (`kitty_keyboard == 0`) terminal editing chords:
+/// - `Option+Left` / `Option+Right` -> `\x1bb` / `\x1bf` (backward / forward word)
+/// - `Cmd+Backspace` -> `\x15` (kill line backward)
+/// - unbound `Cmd+Left` / `Cmd+Right` -> `\x01` / `\x05` (beginning / end of line)
+/// - unbound `Cmd+<char>` (no `Ctrl`/`Alt`) -> suppressed so raw letters never leak to the shell.
+///
+/// Inactive on non-macOS hosts or whenever the application enabled Kitty keyboard protocol
+/// (`kitty_keyboard != 0`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure testable helper evaluating macOS legacy key rules across OS, mode, and wire key fields"
+)]
+#[must_use]
+pub(crate) fn macos_legacy_key_action(
+    is_macos: bool,
+    kitty_keyboard: u8,
+    pressed: bool,
+    key: &str,
+    code: Option<&str>,
+    text: Option<&str>,
+    mods: Modifiers,
+    option_as_alt: OptionAsAlt,
+) -> MacosLegacyKeyAction {
+    if !is_macos || kitty_keyboard != 0 {
+        return MacosLegacyKeyAction::Forward;
+    }
+
+    if mods.alt && !mods.ctrl && !mods.super_key && !mods.shift {
+        if key == "ArrowLeft" || code == Some("ArrowLeft") {
+            return if pressed {
+                MacosLegacyKeyAction::SendBytes(b"\x1bb")
+            } else {
+                MacosLegacyKeyAction::Suppress
+            };
+        }
+        if key == "ArrowRight" || code == Some("ArrowRight") {
+            return if pressed {
+                MacosLegacyKeyAction::SendBytes(b"\x1bf")
+            } else {
+                MacosLegacyKeyAction::Suppress
+            };
+        }
+    }
+
+    if mods.super_key && !mods.ctrl {
+        if !mods.alt && !mods.shift {
+            if key == "Backspace" || code == Some("Backspace") {
+                return if pressed {
+                    MacosLegacyKeyAction::SendBytes(b"\x15")
+                } else {
+                    MacosLegacyKeyAction::Suppress
+                };
+            }
+            if key == "ArrowLeft" || code == Some("ArrowLeft") {
+                return if pressed {
+                    MacosLegacyKeyAction::SendBytes(b"\x01")
+                } else {
+                    MacosLegacyKeyAction::Suppress
+                };
+            }
+            if key == "ArrowRight" || code == Some("ArrowRight") {
+                return if pressed {
+                    MacosLegacyKeyAction::SendBytes(b"\x05")
+                } else {
+                    MacosLegacyKeyAction::Suppress
+                };
+            }
+        }
+        let suppresses_char = !mods.alt || option_as_alt == OptionAsAlt::False;
+        let is_char = !is_modifier_key_name(key)
+            && (text.is_some_and(|t| !t.is_empty()) || key.chars().count() == 1);
+        if suppresses_char && is_char {
+            return MacosLegacyKeyAction::Suppress;
+        }
+    }
+
+    MacosLegacyKeyAction::Forward
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PointerCapture {
+    None,
+    /// Press was forwarded to a `MouseTracking` TUI.
+    Tui(MouseButton),
+    /// Press on an unfocused `MouseTracking` TUI: suppressed until release so clicking to focus
+    /// never injects a stray click into the TUI.
+    SuppressedUnfocused(MouseButton),
+    /// Left press waiting to cross [`DRAG_SLOP_PX`] before beginning cell selection.
+    SelectionArmed {
+        start_px: (f32, f32),
+        start_frac: (f64, f64),
+        block: bool,
+    },
+    /// Active drag selection (Cell, Word, or Line).
+    Selecting,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+enum MockSent {
+    Key(Key),
+    Input(Vec<u8>),
+    Paste(String),
+    Mouse(Mouse),
+    View(View),
+}
+
 enum TerminalBackend {
     Live(Box<TerminalSession>),
     /// Not attached: its namespace is down, or an attach or spawn is under way. Keeps the last
     /// screen, with why on its bottom row.
     Waiting {
         why: String,
+    },
+    /// In-memory mock session used only by unit tests to inspect emitted wire events.
+    #[cfg(test)]
+    Mock {
+        handle: u32,
+        modes: term_cells::Modes,
+        sent: Vec<MockSent>,
     },
 }
 
@@ -395,7 +548,20 @@ pub struct TerminalProvider {
     last_sent_cells: (u16, u16),
     scroll_accum: f32,
     focused: bool,
-    mouse_pressed: Option<MouseButton>,
+    pointer_capture: PointerCapture,
+    last_mouse_cell: Option<(u16, u16)>,
+    last_click_at: Option<Instant>,
+    last_click_cell: Option<(u16, u16)>,
+    click_count: u8,
+    config: TerminalConfig,
+    active_option_as_alt: OptionAsAlt,
+    selection: TerminalSelection,
+    selection_dirty: bool,
+    last_scrollback_offset: u64,
+    last_alt_screen: bool,
+    pending_copy_on_select: Option<String>,
+    pending_middle_paste: bool,
+    pending_clipboard_writes: Vec<ClipboardWrite>,
     unregistered: bool,
     registered_emitted: bool,
 }
@@ -446,7 +612,20 @@ impl TerminalProvider {
             last_sent_cells: (DEFAULT_COLS, DEFAULT_ROWS),
             scroll_accum: 0.0,
             focused: false,
-            mouse_pressed: None,
+            pointer_capture: PointerCapture::None,
+            last_mouse_cell: None,
+            last_click_at: None,
+            last_click_cell: None,
+            click_count: 0,
+            config: TerminalConfig::default(),
+            active_option_as_alt: OptionAsAlt::Auto,
+            selection: TerminalSelection::new(),
+            selection_dirty: false,
+            last_scrollback_offset: 0,
+            last_alt_screen: false,
+            pending_copy_on_select: None,
+            pending_middle_paste: false,
+            pending_clipboard_writes: Vec::new(),
             unregistered: false,
             registered_emitted: false,
         }
@@ -477,11 +656,16 @@ impl TerminalProvider {
     pub fn attach(&mut self, session: TerminalSession) {
         self.unborn = None;
         // The next poll commits the live screen and reports a title change.
+        self.last_scrollback_offset = session.scrollback().offset;
+        self.last_alt_screen = session.modes().alt_screen;
         self.backend = TerminalBackend::Live(Box::new(session));
         self.closing = false;
         self.kept_dirty = false;
         self.last_screen_gen = u64::MAX;
         self.last_sent_cells = (0, 0);
+        self.pointer_capture = PointerCapture::None;
+        self.last_mouse_cell = None;
+        self.clear_selection();
         self.send_size(self.focused);
     }
 
@@ -496,7 +680,10 @@ impl TerminalProvider {
         };
         self.closing = false;
         self.label_kept_screen(why);
-        self.mouse_pressed = None;
+        self.pointer_capture = PointerCapture::None;
+        self.last_mouse_cell = None;
+        self.last_scrollback_offset = 0;
+        self.last_alt_screen = false;
     }
 
     /// Termd was asked to kill this terminal (`true`): the last screen stays and says so. It
@@ -507,6 +694,155 @@ impl TerminalProvider {
             _ if closing => self.label_kept_screen("Closing."),
             TerminalBackend::Waiting { why } => self.label_kept_screen(&why.clone()),
             TerminalBackend::Live(_) => self.last_screen_gen = u64::MAX,
+            #[cfg(test)]
+            TerminalBackend::Mock { .. } => {}
+        }
+    }
+
+    /// Apply live terminal behavior settings (`terminal.*` from `StageLiveConfig`).
+    pub fn set_config(&mut self, config: TerminalConfig) {
+        self.config = config;
+    }
+
+    /// Set the effective `option_as_alt` mode applied to the next dispatched key event.
+    pub fn set_active_option_as_alt(&mut self, mode: OptionAsAlt) {
+        self.active_option_as_alt = mode;
+    }
+
+    /// Current non-empty visible selection bounds in cell coordinates (`None` when empty).
+    #[must_use]
+    pub fn selection_bounds(&self) -> Option<SelectionBounds> {
+        self.selection.bounds()
+    }
+
+    /// True when this terminal currently has a non-empty text selection.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        !self.selection.is_empty()
+    }
+
+    /// Clear any active text selection. Returns `true` when a visible selection was cleared.
+    pub fn clear_selection(&mut self) -> bool {
+        if self.selection.clear() {
+            self.selection_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Copy the active selection text and automatically clear the selection highlight.
+    /// Returns `None` when no text is selected.
+    pub fn copy_and_clear_selection(&mut self) -> Option<String> {
+        if !self.has_selection() {
+            return None;
+        }
+        let text = self.selection.text(&self.cached_screen);
+        self.clear_selection();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Drain whether the visual selection changed since the last render / check.
+    pub fn take_selection_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.selection_dirty)
+    }
+
+    /// Drain any finalized selection text queued by `terminal.copy_on_select`.
+    pub fn take_copy_on_select(&mut self) -> Option<String> {
+        self.pending_copy_on_select.take()
+    }
+
+    /// Drain whether a middle-click requested a Linux `PRIMARY` paste into this terminal.
+    pub fn take_middle_paste_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_middle_paste)
+    }
+
+    /// Drain any `OSC 52` clipboard writes accepted while `terminal.osc52_clipboard` is enabled.
+    pub fn take_clipboard_writes(&mut self) -> Vec<ClipboardWrite> {
+        std::mem::take(&mut self.pending_clipboard_writes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_clipboard_write_for_test(&mut self, write: ClipboardWrite) {
+        if self.config.osc52_clipboard {
+            self.pending_clipboard_writes.push(write);
+        }
+    }
+
+    /// Whether hovering this terminal should display an I-beam text cursor (`CursorIcon::Text`):
+    /// true when the terminal handles clicks as text selection (no TUI mouse tracking, `Shift`
+    /// bypass held, or currently dragging a selection).
+    #[must_use]
+    pub fn wants_text_cursor(&self, mods: Modifiers) -> bool {
+        if matches!(
+            self.pointer_capture,
+            PointerCapture::SelectionArmed { .. } | PointerCapture::Selecting
+        ) {
+            return true;
+        }
+        self.backend_modes().mouse == MouseTracking::Off || mods.shift
+    }
+
+    fn backend_modes(&self) -> term_cells::Modes {
+        match &self.backend {
+            TerminalBackend::Live(session) => session.modes(),
+            TerminalBackend::Waiting { .. } => term_cells::Modes::default(),
+            #[cfg(test)]
+            TerminalBackend::Mock { modes, .. } => *modes,
+        }
+    }
+
+    fn backend_handle(&self) -> Option<u32> {
+        match &self.backend {
+            TerminalBackend::Live(session) => Some(session.handle()),
+            TerminalBackend::Waiting { .. } => None,
+            #[cfg(test)]
+            TerminalBackend::Mock { handle, .. } => Some(*handle),
+        }
+    }
+
+    fn send_wire_key(&mut self, wire_key: Key) {
+        match &mut self.backend {
+            TerminalBackend::Live(session) => session.send_key(wire_key),
+            TerminalBackend::Waiting { .. } => {}
+            #[cfg(test)]
+            TerminalBackend::Mock { sent, .. } => sent.push(MockSent::Key(wire_key)),
+        }
+    }
+
+    fn send_wire_input(&mut self, bytes: Vec<u8>) {
+        match &mut self.backend {
+            TerminalBackend::Live(session) => session.send_input(bytes),
+            TerminalBackend::Waiting { .. } => {}
+            #[cfg(test)]
+            TerminalBackend::Mock { sent, .. } => sent.push(MockSent::Input(bytes)),
+        }
+    }
+
+    fn send_wire_paste(&mut self, text: String) {
+        match &mut self.backend {
+            TerminalBackend::Live(session) => session.send_paste(text),
+            TerminalBackend::Waiting { .. } => {}
+            #[cfg(test)]
+            TerminalBackend::Mock { sent, .. } => sent.push(MockSent::Paste(text)),
+        }
+    }
+
+    fn send_wire_mouse(&mut self, mouse: Mouse) {
+        match &mut self.backend {
+            TerminalBackend::Live(session) => session.send_mouse(mouse),
+            TerminalBackend::Waiting { .. } => {}
+            #[cfg(test)]
+            TerminalBackend::Mock { sent, .. } => sent.push(MockSent::Mouse(mouse)),
+        }
+    }
+
+    fn send_wire_view(&mut self, view: View) {
+        match &mut self.backend {
+            TerminalBackend::Live(session) => session.send_view(view),
+            TerminalBackend::Waiting { .. } => {}
+            #[cfg(test)]
+            TerminalBackend::Mock { sent, .. } => sent.push(MockSent::View(view)),
         }
     }
 
@@ -531,6 +867,8 @@ impl TerminalProvider {
         match &self.backend {
             TerminalBackend::Waiting { why } => Some(why),
             TerminalBackend::Live(_) => None,
+            #[cfg(test)]
+            TerminalBackend::Mock { .. } => None,
         }
     }
 
@@ -562,6 +900,8 @@ impl TerminalProvider {
                 session.pwd().map(str::trim).filter(|dir| !dir.is_empty())
             }
             TerminalBackend::Waiting { .. } => None,
+            #[cfg(test)]
+            TerminalBackend::Mock { .. } => None,
         }
     }
 
@@ -659,137 +999,411 @@ impl TerminalProvider {
         });
     }
 
-    fn px_to_cell(&self, x: f32, y: f32) -> (f64, f64) {
-        let col = (f64::from(x.max(0.0)) / f64::from(self.cell_size.0.max(1.0))).floor();
-        let row = (f64::from(y.max(0.0)) / f64::from(self.cell_size.1.max(1.0))).floor();
+    fn px_to_frac_cell(&self, x: f32, y: f32) -> (f64, f64) {
+        let cw = f64::from(self.cell_size.0.max(1.0));
+        let ch = f64::from(self.cell_size.1.max(1.0));
+        let fx = if x.is_finite() {
+            f64::from(x.max(0.0)) / cw
+        } else {
+            0.0
+        };
+        let fy = if y.is_finite() {
+            f64::from(y.max(0.0)) / ch
+        } else {
+            0.0
+        };
+        (fx, fy)
+    }
+
+    fn frac_cell_to_cell(&self, fx: f64, fy: f64) -> (u16, u16) {
+        let max_col = self.cached_screen.cols.saturating_sub(1);
+        let max_row = self.cached_screen.rows.saturating_sub(1);
+        let col = (fx.floor() as u64).min(u64::from(max_col)) as u16;
+        let row = (fy.floor() as u64).min(u64::from(max_row)) as u16;
         (col, row)
     }
 
     fn handle_input(&mut self, event: SurfaceInput) {
-        let (col_px, row_px) = match &event {
-            SurfaceInput::PointerMotion { x, y }
-            | SurfaceInput::PointerButton { x, y, .. }
-            | SurfaceInput::Scroll { x, y, .. } => self.px_to_cell(*x, *y),
-            _ => (0.0, 0.0),
-        };
+        self.handle_input_at(event, Instant::now(), cfg!(target_os = "macos"));
+    }
 
-        match &mut self.backend {
-            TerminalBackend::Live(session) => match event {
-                SurfaceInput::Key {
-                    key,
-                    code,
-                    text,
+    fn handle_input_at(&mut self, event: SurfaceInput, now: Instant, is_macos: bool) {
+        match event {
+            SurfaceInput::Key {
+                key,
+                code,
+                text,
+                pressed,
+                repeat,
+                mods,
+            } => {
+                let Some(handle) = self.backend_handle() else {
+                    return;
+                };
+                let kitty_keyboard = self.backend_modes().kitty_keyboard;
+                let legacy_action = macos_legacy_key_action(
+                    is_macos,
+                    kitty_keyboard,
                     pressed,
+                    &key,
+                    code.as_deref(),
+                    text.as_deref(),
                     mods,
-                } => {
-                    // termd's key op names keys as the web does: `code` is the physical key,
-                    // `key` the logical one (kept on release, so Ctrl+<punct> and key-up
-                    // events stay exact).
-                    let wire_key = Key {
-                        handle: session.handle(),
-                        code: wire_key_code(code.as_deref(), &key),
-                        key,
-                        mods: wire_mod_names(mods),
-                        text: if pressed {
-                            text.unwrap_or_default()
-                        } else {
-                            String::new()
-                        },
-                        action: Some(if pressed {
-                            KeyAction::Press
-                        } else {
-                            KeyAction::Release
-                        }),
-                        option_as_alt: OptionAsAlt::Auto,
-                    };
-                    session.send_key(wire_key);
-                }
-                SurfaceInput::Paste(text) => {
-                    session.send_paste(text);
-                }
-                SurfaceInput::PointerButton {
-                    button, pressed, ..
-                } => {
-                    self.mouse_pressed = if pressed { Some(button) } else { None };
-                    if session.modes().mouse != MouseTracking::Off {
-                        session.send_mouse(Mouse {
-                            handle: session.handle(),
-                            action: if pressed {
-                                MouseAction::Press
-                            } else {
-                                MouseAction::Release
-                            },
-                            button: wire_mouse_button(button),
-                            col: col_px,
-                            row: row_px,
-                            mods: Vec::new(),
-                        });
-                    }
-                }
-                SurfaceInput::PointerMotion { .. } => {
-                    let tracking = session.modes().mouse;
-                    let should_report = match tracking {
-                        MouseTracking::Any => true,
-                        MouseTracking::Button => self.mouse_pressed.is_some(),
-                        _ => false,
-                    };
-                    if should_report {
-                        let button = self
-                            .mouse_pressed
-                            .map_or(WireMouseButton::None, wire_mouse_button);
-                        session.send_mouse(Mouse {
-                            handle: session.handle(),
-                            action: MouseAction::Move,
-                            button,
-                            col: col_px,
-                            row: row_px,
-                            mods: Vec::new(),
-                        });
-                    }
-                }
-                SurfaceInput::PointerLeave => {
-                    self.mouse_pressed = None;
-                    self.scroll_accum = 0.0;
-                }
-                SurfaceInput::Scroll { dy, .. } => {
-                    if !dy.is_finite() || dy == 0.0 {
-                        return;
-                    }
-                    if self.scroll_accum != 0.0 && self.scroll_accum.signum() != dy.signum() {
-                        self.scroll_accum = 0.0;
-                    }
-                    self.scroll_accum += dy;
-                    let lines = self.scroll_accum.trunc() as i32;
-                    if lines == 0 {
-                        return;
-                    }
-                    self.scroll_accum -= lines as f32;
-                    if session.modes().alt_screen || session.modes().mouse != MouseTracking::Off {
-                        let button = if lines > 0 {
-                            WireMouseButton::WheelUp
-                        } else {
-                            WireMouseButton::WheelDown
-                        };
-                        for _ in 0..lines.unsigned_abs().min(32) {
-                            session.send_mouse(Mouse {
-                                handle: session.handle(),
-                                action: MouseAction::Press,
-                                button,
-                                col: col_px,
-                                row: row_px,
-                                mods: Vec::new(),
-                            });
+                    self.active_option_as_alt,
+                );
+                match legacy_action {
+                    MacosLegacyKeyAction::Suppress => {}
+                    MacosLegacyKeyAction::SendBytes(bytes) => {
+                        if pressed
+                            && self.config.selection_clear_on_typing
+                            && !is_modifier_key_name(&key)
+                        {
+                            self.clear_selection();
                         }
-                    } else {
-                        session.send_view(View::Delta(i64::from(lines)));
+                        self.send_wire_input(bytes.to_vec());
                     }
-                }
-            },
-            TerminalBackend::Waiting { .. } => {
-                if matches!(event, SurfaceInput::PointerLeave) {
-                    self.mouse_pressed = None;
+                    MacosLegacyKeyAction::Forward => {
+                        if pressed
+                            && self.config.selection_clear_on_typing
+                            && !is_modifier_key_name(&key)
+                        {
+                            self.clear_selection();
+                        }
+                        // termd's key op names keys as the web does: `code` is the physical key,
+                        // `key` the logical one (kept on release, so Ctrl+<punct> and key-up
+                        // events stay exact).
+                        let action = if !pressed {
+                            KeyAction::Release
+                        } else if repeat {
+                            KeyAction::Repeat
+                        } else {
+                            KeyAction::Press
+                        };
+                        let wire_key = Key {
+                            handle,
+                            code: wire_key_code(code.as_deref(), &key),
+                            key,
+                            mods: wire_mod_names(mods),
+                            text: if pressed {
+                                text.unwrap_or_default()
+                            } else {
+                                String::new()
+                            },
+                            action: Some(action),
+                            option_as_alt: self.active_option_as_alt,
+                        };
+                        self.send_wire_key(wire_key);
+                    }
                 }
             }
+            SurfaceInput::Paste(text) => {
+                if self.backend_handle().is_none() || text.is_empty() {
+                    return;
+                }
+                if self.config.selection_clear_on_typing {
+                    self.clear_selection();
+                }
+                self.send_wire_paste(text);
+            }
+            SurfaceInput::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+                mods,
+            } => {
+                let (fx, fy) = self.px_to_frac_cell(x, y);
+                let cell = self.frac_cell_to_cell(fx, fy);
+                if pressed {
+                    self.handle_pointer_press(button, (x, y), (fx, fy), cell, mods, now);
+                } else {
+                    self.handle_pointer_release(button, cell, mods);
+                }
+            }
+            SurfaceInput::PointerMotion { x, y, mods } => {
+                let (fx, fy) = self.px_to_frac_cell(x, y);
+                let cell = self.frac_cell_to_cell(fx, fy);
+                self.handle_pointer_motion((x, y), (fx, fy), cell, mods);
+            }
+            SurfaceInput::PointerLeave => {
+                if self.pointer_capture == PointerCapture::Selecting && self.config.copy_on_select {
+                    let text = self.selection.text(&self.cached_screen);
+                    if !text.is_empty() {
+                        self.pending_copy_on_select = Some(text);
+                    }
+                }
+                self.pointer_capture = PointerCapture::None;
+                self.last_mouse_cell = None;
+                self.scroll_accum = 0.0;
+            }
+            SurfaceInput::Scroll { dy, x, y, mods, .. } => {
+                let Some(handle) = self.backend_handle() else {
+                    return;
+                };
+                if !dy.is_finite() || dy == 0.0 {
+                    return;
+                }
+                if self.scroll_accum != 0.0 && self.scroll_accum.signum() != dy.signum() {
+                    self.scroll_accum = 0.0;
+                }
+                self.scroll_accum += dy;
+                let lines = self.scroll_accum.trunc() as i32;
+                if lines == 0 {
+                    return;
+                }
+                self.scroll_accum -= lines as f32;
+                let modes = self.backend_modes();
+                let (fx, fy) = self.px_to_frac_cell(x, y);
+                let cell = self.frac_cell_to_cell(fx, fy);
+                if modes.alt_screen || modes.mouse != MouseTracking::Off {
+                    let button = if lines > 0 {
+                        WireMouseButton::WheelUp
+                    } else {
+                        WireMouseButton::WheelDown
+                    };
+                    let wire_mods = wire_mod_names(mods);
+                    for _ in 0..lines.unsigned_abs().min(32) {
+                        self.send_wire_mouse(Mouse {
+                            handle,
+                            action: MouseAction::Press,
+                            button,
+                            col: f64::from(cell.0),
+                            row: f64::from(cell.1),
+                            mods: wire_mods.clone(),
+                        });
+                    }
+                } else {
+                    self.send_wire_view(View::Delta(i64::from(lines)));
+                }
+            }
+        }
+    }
+
+    fn handle_pointer_press(
+        &mut self,
+        button: MouseButton,
+        px: (f32, f32),
+        frac: (f64, f64),
+        cell: (u16, u16),
+        mods: Modifiers,
+        now: Instant,
+    ) {
+        let mouse_tracking = self.backend_modes().mouse;
+        let send_to_tui = mouse_tracking != MouseTracking::Off && !mods.shift;
+        if send_to_tui {
+            if !self.focused {
+                // Click-to-focus on an unfocused MouseTracking TUI must never inject a stray click.
+                self.pointer_capture = PointerCapture::SuppressedUnfocused(button);
+                if button == MouseButton::Left {
+                    self.clear_selection();
+                }
+                return;
+            }
+            let Some(handle) = self.backend_handle() else {
+                return;
+            };
+            self.pointer_capture = PointerCapture::Tui(button);
+            self.last_mouse_cell = Some(cell);
+            if button == MouseButton::Left {
+                self.clear_selection();
+            }
+            self.send_wire_mouse(Mouse {
+                handle,
+                action: MouseAction::Press,
+                button: wire_mouse_button(button),
+                col: f64::from(cell.0),
+                row: f64::from(cell.1),
+                mods: wire_mod_names(mods),
+            });
+            return;
+        }
+
+        match button {
+            MouseButton::Middle => {
+                if self.backend_handle().is_some() {
+                    self.pending_middle_paste = true;
+                }
+            }
+            MouseButton::Left => {
+                let same_cell_multiclick = self
+                    .last_click_at
+                    .is_some_and(|t| now.saturating_duration_since(t) <= MULTI_CLICK_TIMEOUT)
+                    && self.last_click_cell == Some(cell);
+                let block = mods.alt && mods.super_key;
+                if mods.shift && !block && !same_cell_multiclick && !self.selection.is_empty() {
+                    if self.selection.extend(&self.cached_screen, frac.0, frac.1) {
+                        self.selection_dirty = true;
+                    }
+                    self.pointer_capture = PointerCapture::Selecting;
+                    self.last_click_at = Some(now);
+                    self.last_click_cell = Some(cell);
+                    self.click_count = 1;
+                    return;
+                }
+
+                if same_cell_multiclick {
+                    self.click_count = if self.click_count >= 3 {
+                        1
+                    } else {
+                        self.click_count + 1
+                    };
+                } else {
+                    self.click_count = 1;
+                }
+                self.last_click_at = Some(now);
+                self.last_click_cell = Some(cell);
+
+                match self.click_count {
+                    2 => {
+                        self.selection.start(
+                            &self.cached_screen,
+                            frac.0,
+                            frac.1,
+                            SelectionMode::Word,
+                            false,
+                        );
+                        self.selection_dirty = true;
+                        self.pointer_capture = PointerCapture::Selecting;
+                    }
+                    3 => {
+                        self.selection.start(
+                            &self.cached_screen,
+                            frac.0,
+                            frac.1,
+                            SelectionMode::Line,
+                            false,
+                        );
+                        self.selection_dirty = true;
+                        self.pointer_capture = PointerCapture::Selecting;
+                    }
+                    _ => {
+                        self.clear_selection();
+                        self.pointer_capture = PointerCapture::SelectionArmed {
+                            start_px: px,
+                            start_frac: frac,
+                            block,
+                        };
+                    }
+                }
+            }
+            MouseButton::Right | MouseButton::Other(_) => {}
+        }
+    }
+
+    fn handle_pointer_motion(
+        &mut self,
+        px: (f32, f32),
+        frac: (f64, f64),
+        cell: (u16, u16),
+        mods: Modifiers,
+    ) {
+        match self.pointer_capture {
+            PointerCapture::SuppressedUnfocused(_) => {}
+            PointerCapture::SelectionArmed {
+                start_px,
+                start_frac,
+                block,
+            } => {
+                let dx = px.0 - start_px.0;
+                let dy = px.1 - start_px.1;
+                if dx.hypot(dy) >= DRAG_SLOP_PX {
+                    self.selection.start(
+                        &self.cached_screen,
+                        start_frac.0,
+                        start_frac.1,
+                        SelectionMode::Cell,
+                        block,
+                    );
+                    self.selection.extend(&self.cached_screen, frac.0, frac.1);
+                    self.selection_dirty = true;
+                    self.pointer_capture = PointerCapture::Selecting;
+                }
+            }
+            PointerCapture::Selecting => {
+                if self.selection.extend(&self.cached_screen, frac.0, frac.1) {
+                    self.selection_dirty = true;
+                }
+            }
+            PointerCapture::Tui(button) => {
+                let tracking = self.backend_modes().mouse;
+                if !matches!(tracking, MouseTracking::Button | MouseTracking::Any) {
+                    return;
+                }
+                if self.last_mouse_cell == Some(cell) {
+                    return;
+                }
+                let Some(handle) = self.backend_handle() else {
+                    return;
+                };
+                self.last_mouse_cell = Some(cell);
+                self.send_wire_mouse(Mouse {
+                    handle,
+                    action: MouseAction::Move,
+                    button: wire_mouse_button(button),
+                    col: f64::from(cell.0),
+                    row: f64::from(cell.1),
+                    mods: wire_mod_names(mods),
+                });
+            }
+            PointerCapture::None => {
+                if self.backend_modes().mouse == MouseTracking::Any && !mods.shift {
+                    if self.last_mouse_cell == Some(cell) {
+                        return;
+                    }
+                    let Some(handle) = self.backend_handle() else {
+                        return;
+                    };
+                    self.last_mouse_cell = Some(cell);
+                    self.send_wire_mouse(Mouse {
+                        handle,
+                        action: MouseAction::Move,
+                        button: WireMouseButton::None,
+                        col: f64::from(cell.0),
+                        row: f64::from(cell.1),
+                        mods: wire_mod_names(mods),
+                    });
+                }
+            }
+        }
+    }
+
+    fn handle_pointer_release(&mut self, button: MouseButton, cell: (u16, u16), mods: Modifiers) {
+        match self.pointer_capture {
+            PointerCapture::SuppressedUnfocused(b) if b == button => {
+                self.pointer_capture = PointerCapture::None;
+            }
+            PointerCapture::SelectionArmed { .. } if button == MouseButton::Left => {
+                self.pointer_capture = PointerCapture::None;
+            }
+            PointerCapture::Selecting if button == MouseButton::Left => {
+                self.pointer_capture = PointerCapture::None;
+                if self.config.copy_on_select {
+                    let text = self.selection.text(&self.cached_screen);
+                    if !text.is_empty() {
+                        self.pending_copy_on_select = Some(text);
+                    }
+                }
+            }
+            PointerCapture::Tui(b) if b == button => {
+                self.pointer_capture = PointerCapture::None;
+                self.last_mouse_cell = Some(cell);
+                if !matches!(
+                    self.backend_modes().mouse,
+                    MouseTracking::Off | MouseTracking::X10
+                ) {
+                    if let Some(handle) = self.backend_handle() {
+                        self.send_wire_mouse(Mouse {
+                            handle,
+                            action: MouseAction::Release,
+                            button: wire_mouse_button(button),
+                            col: f64::from(cell.0),
+                            row: f64::from(cell.1),
+                            mods: wire_mod_names(mods),
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -821,6 +1435,11 @@ impl SurfaceProvider for TerminalProvider {
         match &mut self.backend {
             TerminalBackend::Live(session) => {
                 let _pumped = session.pump();
+                while let Some(write) = session.take_clipboard_write() {
+                    if self.config.osc52_clipboard {
+                        self.pending_clipboard_writes.push(write);
+                    }
+                }
                 for refusal in session.take_refusals() {
                     log::info!(
                         "glyph-host: terminal {:?} resize/lease refused ({}): {}",
@@ -866,15 +1485,46 @@ impl SurfaceProvider for TerminalProvider {
 
                 // The session blanks its screen while it reconnects; the window keeps the last one.
                 kept = self.closing || matches!(session.conn_state(), PanelConnState::Reconnecting);
+                let fill_delta = session.take_fill_delta();
+                let scrollback_offset = session.scrollback().offset;
+                let alt_screen = session.modes().alt_screen;
                 let gen = session.screen().generation;
-                if !kept && lost.is_none() && gen != self.last_screen_gen {
-                    self.cached_screen = Arc::new(session.screen().clone());
-                    self.kept_base = Arc::clone(&self.cached_screen);
-                    self.last_screen_gen = gen;
-                    fresh = true;
+                if !kept && lost.is_none() {
+                    if alt_screen != self.last_alt_screen {
+                        self.last_alt_screen = alt_screen;
+                        if self.selection.clear() {
+                            self.selection_dirty = true;
+                        }
+                    }
+                    if gen != self.last_screen_gen {
+                        self.cached_screen = Arc::new(session.screen().clone());
+                        self.kept_base = Arc::clone(&self.cached_screen);
+                        self.last_screen_gen = gen;
+                        fresh = true;
+                    }
+                    if scrollback_offset != self.last_scrollback_offset {
+                        if fill_delta.as_ref().is_some_and(|d| d.resized) {
+                            if self.selection.clear() {
+                                self.selection_dirty = true;
+                            }
+                        } else if self.selection.shift_for_scrollback(
+                            self.last_scrollback_offset,
+                            scrollback_offset,
+                            self.cached_screen.rows,
+                        ) {
+                            self.selection_dirty = true;
+                        }
+                        self.last_scrollback_offset = scrollback_offset;
+                    } else if let Some(delta) = fill_delta {
+                        if self.selection.sync_after_fill(&self.cached_screen, &delta) {
+                            self.selection_dirty = true;
+                        }
+                    }
                 }
             }
             TerminalBackend::Waiting { .. } => {}
+            #[cfg(test)]
+            TerminalBackend::Mock { .. } => {}
         }
         // A lost connection shows its kept screen, saying why, on this same tick.
         if let Some(why) = &lost {
@@ -1564,6 +2214,701 @@ mod tests {
                     col_end: 7
                 },
             ]
+        );
+    }
+
+    fn mock_terminal(lines: &[&str], modes: term_cells::Modes, focused: bool) -> TerminalProvider {
+        let mut screen = Screen::new(32, 6);
+        for (r, line) in lines.iter().enumerate() {
+            write_screen_line(&mut screen, r as u16, line, rgb(0xff, 0xff, 0xff));
+        }
+        let mut term = TerminalProvider::waiting(
+            SurfaceId(99),
+            Target::namespace("test"),
+            "mock-term".into(),
+            None,
+            "mock",
+            (10.0, 20.0),
+        );
+        term.cached_screen = Arc::new(screen);
+        term.backend = TerminalBackend::Mock {
+            handle: 7,
+            modes,
+            sent: Vec::new(),
+        };
+        term.focused = focused;
+        term
+    }
+
+    fn take_mock_sent(term: &mut TerminalProvider) -> Vec<MockSent> {
+        match &mut term.backend {
+            TerminalBackend::Mock { sent, .. } => std::mem::take(sent),
+            _ => panic!("expected mock backend"),
+        }
+    }
+
+    #[test]
+    fn drag_slop_multi_click_shift_extend_block_and_copy_clear() {
+        let mut term = mock_terminal(
+            &["hello world foo", "alpha beta  bar", "gamma delta baz"],
+            term_cells::Modes::default(),
+            true,
+        );
+        term.set_config(TerminalConfig {
+            copy_on_select: true,
+            ..TerminalConfig::default()
+        });
+        let t0 = Instant::now();
+
+        // 1. Movement below DRAG_SLOP_PX (3px < 4px) does not start a selection.
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 2.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t0,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerMotion {
+                x: 5.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t0,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: 5.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t0,
+            false,
+        );
+        assert!(!term.has_selection());
+        assert_eq!(term.take_copy_on_select(), None);
+
+        // 2. Drag >= DRAG_SLOP_PX selects cell range, copy_on_select emits on release,
+        //    and copy_and_clear_selection copies & clears automatically.
+        let t1 = t0 + Duration::from_secs(1);
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 1.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t1,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerMotion {
+                x: 52.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t1,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: 52.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t1,
+            false,
+        );
+        assert!(term.take_selection_dirty());
+        assert_eq!(term.take_copy_on_select().as_deref(), Some("hello"));
+        assert_eq!(term.copy_and_clear_selection().as_deref(), Some("hello"));
+        assert!(!term.has_selection());
+        assert!(term.take_selection_dirty());
+
+        // 3. Multi-click cycle: 1=arm, 2=word, 3=line, 4=cell (clears & arms).
+        let t2 = t1 + Duration::from_secs(1);
+        for (step, dt_ms) in [(1, 0), (2, 80), (3, 160), (4, 240)] {
+            let at = t2 + Duration::from_millis(dt_ms);
+            term.handle_input_at(
+                SurfaceInput::PointerButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    x: 65.0,
+                    y: 10.0,
+                    mods: Modifiers::default(),
+                },
+                at,
+                false,
+            );
+            term.handle_input_at(
+                SurfaceInput::PointerButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    x: 65.0,
+                    y: 10.0,
+                    mods: Modifiers::default(),
+                },
+                at,
+                false,
+            );
+            match step {
+                1 => assert!(!term.has_selection()),
+                2 => assert_eq!(term.take_copy_on_select().as_deref(), Some("world")),
+                3 => assert_eq!(
+                    term.take_copy_on_select().as_deref(),
+                    Some("hello world foo")
+                ),
+                4 => assert!(!term.has_selection(), "4th click wraps back to cell mode"),
+                _ => unreachable!(),
+            }
+        }
+
+        // 4. Shift+Click extends an existing selection.
+        let t3 = t2 + Duration::from_secs(1);
+        // Double-click "hello" at col 2, row 0.
+        for dt_ms in [0, 50] {
+            let at = t3 + Duration::from_millis(dt_ms);
+            term.handle_input_at(
+                SurfaceInput::PointerButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    x: 22.0,
+                    y: 10.0,
+                    mods: Modifiers::default(),
+                },
+                at,
+                false,
+            );
+            term.handle_input_at(
+                SurfaceInput::PointerButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    x: 22.0,
+                    y: 10.0,
+                    mods: Modifiers::default(),
+                },
+                at,
+                false,
+            );
+        }
+        assert_eq!(term.take_copy_on_select().as_deref(), Some("hello"));
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 85.0,
+                y: 10.0,
+                mods: shift,
+            },
+            t3 + Duration::from_millis(120),
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: 85.0,
+                y: 10.0,
+                mods: shift,
+            },
+            t3 + Duration::from_millis(130),
+            false,
+        );
+        assert_eq!(term.take_copy_on_select().as_deref(), Some("hello world"));
+
+        // 5. Super+Alt+Drag performs rectangular block selection.
+        let block_mods = Modifiers {
+            alt: true,
+            super_key: true,
+            ..Modifiers::default()
+        };
+        let t4 = t3 + Duration::from_secs(1);
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 60.0,
+                y: 5.0,
+                mods: block_mods,
+            },
+            t4,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerMotion {
+                x: 100.0,
+                y: 45.0,
+                mods: block_mods,
+            },
+            t4,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: 100.0,
+                y: 45.0,
+                mods: block_mods,
+            },
+            t4,
+            false,
+        );
+        assert!(term.selection_bounds().expect("block bounds").block);
+        assert_eq!(
+            term.copy_and_clear_selection().as_deref(),
+            Some("worl\nbeta\ndelt")
+        );
+
+        // 6. Middle-click requests PRIMARY paste.
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Middle,
+                pressed: true,
+                x: 10.0,
+                y: 10.0,
+                mods: Modifiers::default(),
+            },
+            t4,
+            false,
+        );
+        assert!(term.take_middle_paste_request());
+        assert!(!term.take_middle_paste_request());
+    }
+
+    #[test]
+    fn tui_mouse_tracking_suppresses_unfocused_dedups_motion_and_allows_shift_bypass() {
+        let tui_modes = term_cells::Modes {
+            mouse: MouseTracking::Button,
+            ..term_cells::Modes::default()
+        };
+        let mut term = mock_terminal(&["vim buffer text"], tui_modes, false);
+        let t0 = Instant::now();
+
+        // While unfocused, TUI click + drag + release is suppressed (zero Mouse events sent).
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 12.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t0,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerMotion {
+                x: 42.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t0,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: 42.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t0,
+            false,
+        );
+        assert!(
+            take_mock_sent(&mut term).is_empty(),
+            "click-to-focus on MouseTracking TUI must not send mouse events"
+        );
+
+        // Once focused, pointer events forward with mods and deduplicate moves within the same cell.
+        term.focused = true;
+        assert!(!term.wants_text_cursor(Modifiers::default()));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 11.0,
+                y: 5.0,
+                mods: ctrl,
+            },
+            t0,
+            false,
+        );
+        // Same cell (col 1, row 0) -> deduplicated.
+        term.handle_input_at(
+            SurfaceInput::PointerMotion {
+                x: 18.0,
+                y: 8.0,
+                mods: ctrl,
+            },
+            t0,
+            false,
+        );
+        // Moves to cell (col 2, row 0) -> emitted once.
+        term.handle_input_at(
+            SurfaceInput::PointerMotion {
+                x: 24.0,
+                y: 8.0,
+                mods: ctrl,
+            },
+            t0,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerMotion {
+                x: 28.0,
+                y: 8.0,
+                mods: ctrl,
+            },
+            t0,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: 28.0,
+                y: 8.0,
+                mods: ctrl,
+            },
+            t0,
+            false,
+        );
+        let sent = take_mock_sent(&mut term);
+        assert_eq!(
+            sent.len(),
+            3,
+            "expected press + 1 deduped move + release: {sent:?}"
+        );
+        assert!(matches!(
+            &sent[0],
+            MockSent::Mouse(m) if m.action == MouseAction::Press && m.col == 1.0 && m.mods == ["Control"]
+        ));
+        assert!(matches!(
+            &sent[1],
+            MockSent::Mouse(m) if m.action == MouseAction::Move && m.col == 2.0 && m.mods == ["Control"]
+        ));
+        assert!(matches!(
+            &sent[2],
+            MockSent::Mouse(m) if m.action == MouseAction::Release && m.col == 2.0
+        ));
+
+        // Holding Shift switches cursor to text I-beam and bypasses TUI mouse tracking even if
+        // Shift is released mid-drag before mouse-up.
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert!(term.wants_text_cursor(shift));
+        let t1 = t0 + Duration::from_secs(1);
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 1.0,
+                y: 5.0,
+                mods: shift,
+            },
+            t1,
+            false,
+        );
+        // Shift released mid-drag: still selects host text and never leaks to TUI.
+        term.handle_input_at(
+            SurfaceInput::PointerMotion {
+                x: 32.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t1,
+            false,
+        );
+        term.handle_input_at(
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: 32.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            t1,
+            false,
+        );
+        assert!(take_mock_sent(&mut term).is_empty());
+        assert_eq!(term.copy_and_clear_selection().as_deref(), Some("vim"));
+    }
+
+    #[test]
+    fn typing_clears_selection_while_modifiers_preserve_it_and_repeat_option_as_alt_flow() {
+        let mut term = mock_terminal(&["hello world"], term_cells::Modes::default(), true);
+        term.selection.set(&term.cached_screen, 0, 0, 5, 0, false);
+        assert!(term.has_selection());
+
+        // Modifier-only key press does NOT clear selection.
+        term.handle_input_at(
+            SurfaceInput::Key {
+                key: "Meta".into(),
+                code: Some("MetaLeft".into()),
+                text: None,
+                pressed: true,
+                repeat: false,
+                mods: Modifiers {
+                    super_key: true,
+                    ..Modifiers::default()
+                },
+            },
+            Instant::now(),
+            false,
+        );
+        assert!(term.has_selection());
+
+        // Repeat + explicit active_option_as_alt flow into wire Key, and typing clears selection.
+        term.set_active_option_as_alt(OptionAsAlt::True);
+        term.handle_input_at(
+            SurfaceInput::Key {
+                key: "a".into(),
+                code: Some("KeyA".into()),
+                text: Some("a".into()),
+                pressed: true,
+                repeat: true,
+                mods: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            },
+            Instant::now(),
+            false,
+        );
+        assert!(!term.has_selection());
+        let sent = take_mock_sent(&mut term);
+        assert!(matches!(
+            sent.last(),
+            Some(MockSent::Key(k))
+                if k.action == Some(KeyAction::Repeat)
+                    && k.option_as_alt == OptionAsAlt::True
+                    && k.key == "a"
+        ));
+    }
+
+    #[test]
+    fn macos_legacy_key_rules_apply_only_on_macos_when_kitty_keyboard_is_off() {
+        let opt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let cmd = Modifiers {
+            super_key: true,
+            ..Modifiers::default()
+        };
+        let cmd_opt = Modifiers {
+            alt: true,
+            super_key: true,
+            ..Modifiers::default()
+        };
+        // Option+Left/Right -> ESC b / ESC f
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                true,
+                "ArrowLeft",
+                Some("ArrowLeft"),
+                None,
+                opt,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::SendBytes(b"\x1bb")
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                false,
+                "ArrowLeft",
+                Some("ArrowLeft"),
+                None,
+                opt,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::Suppress
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                true,
+                "ArrowRight",
+                Some("ArrowRight"),
+                None,
+                opt,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::SendBytes(b"\x1bf")
+        );
+        // Cmd+Backspace -> Ctrl+U (\x15), unbound Cmd+Left/Right -> Ctrl+A/E (\x01/\x05)
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                true,
+                "Backspace",
+                Some("Backspace"),
+                None,
+                cmd,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::SendBytes(b"\x15")
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                true,
+                "ArrowLeft",
+                Some("ArrowLeft"),
+                None,
+                cmd,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::SendBytes(b"\x01")
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                true,
+                "ArrowRight",
+                Some("ArrowRight"),
+                None,
+                cmd,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::SendBytes(b"\x05")
+        );
+        // Unbound Cmd+<char> suppressed; Cmd+Option+<char> suppressed when option_as_alt=False
+        // (matching g3d-termd), forwarded when option_as_alt=True.
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                true,
+                "k",
+                Some("KeyK"),
+                Some("k"),
+                cmd,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::Suppress
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                true,
+                "å",
+                Some("KeyA"),
+                Some("å"),
+                cmd_opt,
+                OptionAsAlt::False,
+            ),
+            MacosLegacyKeyAction::Suppress
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                true,
+                "b",
+                Some("KeyB"),
+                Some("b"),
+                cmd_opt,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::Forward
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                0,
+                true,
+                "Enter",
+                Some("Enter"),
+                None,
+                cmd,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::Forward
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                1,
+                true,
+                "ArrowLeft",
+                Some("ArrowLeft"),
+                None,
+                opt,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::Forward
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                true,
+                1,
+                true,
+                "k",
+                Some("KeyK"),
+                Some("k"),
+                cmd,
+                OptionAsAlt::True,
+            ),
+            MacosLegacyKeyAction::Forward
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                false,
+                0,
+                true,
+                "ArrowLeft",
+                Some("ArrowLeft"),
+                None,
+                opt,
+                OptionAsAlt::Auto,
+            ),
+            MacosLegacyKeyAction::Forward
+        );
+        assert_eq!(
+            macos_legacy_key_action(
+                false,
+                0,
+                true,
+                "k",
+                Some("KeyK"),
+                Some("k"),
+                cmd,
+                OptionAsAlt::Auto,
+            ),
+            MacosLegacyKeyAction::Forward
         );
     }
 }

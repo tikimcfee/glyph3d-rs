@@ -5,10 +5,10 @@
 use super::{
     cell_modes_to_wire_modes, cells_screen_modes, clear_opens_frame, clear_screen_cells,
     current_text_weight, daemon_repaints_after_grow, daemon_speaks_1_11, epoch_now_ms,
-    feed_vt_slice, merge_wire_modes_for_proto, release_clear_hold_on_safety_timeout,
-    step_cells_clear_hold, sync_screen_into, wire_modes_to_cell_modes, AsyncCmd, CachedLease,
-    ExitInfo, PendingFillDelta, ScreenFillDelta, ScrollbackState, SessionShared, StateCursor,
-    TakeRefusal,
+    feed_vt_slice, merge_wire_modes_for_proto, push_clipboard_write,
+    release_clear_hold_on_safety_timeout, step_cells_clear_hold, sync_screen_into,
+    wire_modes_to_cell_modes, AsyncCmd, CachedLease, ClipboardWrite, ExitInfo, PendingFillDelta,
+    ScreenFillDelta, ScrollbackState, SessionShared, StateCursor, TakeRefusal,
 };
 use crate::cells::{Applied, CellsState, CellsStep};
 use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
@@ -16,7 +16,8 @@ use crate::conn::{PanelConnState, PanelExitInfo};
 use crate::hub::HubInner;
 use crate::inbox::{SessionInbox, WorkerControl};
 use crate::screen_text;
-use glyph_vt::{Theme, Vt};
+use glyph_vt::{Theme, Vt, VtEvent};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -110,6 +111,7 @@ pub(super) struct SessionWorker {
     scrollback_max: u64,
     view_offset_zeroed: bool,
     bell_delta: u64,
+    pending_clipboard_writes: VecDeque<ClipboardWrite>,
     exit_info: Option<ExitInfo>,
     closed: bool,
     last_error: Option<(String, String)>,
@@ -191,6 +193,7 @@ impl SessionWorker {
             scrollback_max: 0,
             view_offset_zeroed: false,
             bell_delta: 0,
+            pending_clipboard_writes: VecDeque::new(),
             exit_info: None,
             closed: false,
             last_error: None,
@@ -764,6 +767,22 @@ impl SessionWorker {
             &mut self.vt_errors_since_publish,
             &self.shared,
         );
+        let mut had_clipboard = false;
+        for ev in self.vt.drain_events() {
+            if let VtEvent::ClipboardWrite { selection, text } = ev {
+                let sel = if selection == 0 {
+                    "c".to_owned()
+                } else {
+                    char::from(selection).to_string()
+                };
+                if push_clipboard_write(&mut self.pending_clipboard_writes, sel, text) {
+                    had_clipboard = true;
+                }
+            }
+        }
+        if had_clipboard {
+            self.coalescer.mark_immediate();
+        }
         if self.visible() {
             self.coalescer.note_output(Instant::now());
         }
@@ -802,6 +821,9 @@ impl SessionWorker {
             &mut self.vt_errors_since_publish,
             &self.shared,
         );
+        // Repaints replay terminal history/preamble: discard side-channel events so
+        // reconnects never re-fire stale OSC 52 clipboard writes.
+        let _ = self.vt.drain_events().count();
         self.prev_vt_title.clear();
         self.clear_awaits_frame = false;
         self.on_whole_screen(view);
@@ -1562,10 +1584,20 @@ impl SessionWorker {
         updated |= replace_if_changed(&mut meta.exit, &self.exit_info);
         updated |= replace_if_changed(&mut meta.closed, &self.closed);
         updated |= replace_if_changed(&mut meta.last_error, &self.last_error);
+        let mut clipboard_pushed = false;
+        while let Some(write) = self.pending_clipboard_writes.pop_front() {
+            if push_clipboard_write(
+                &mut slot.pending_clipboard_writes,
+                write.selection,
+                write.text,
+            ) {
+                clipboard_pushed = true;
+            }
+        }
         if updated {
             meta.meta_gen += 1;
         }
-        copied || updated
+        copied || updated || clipboard_pushed
     }
 
     fn published_modes(&self, base: Modes, sync_active: bool, daemon_proto_1_11: bool) -> Modes {
@@ -1677,5 +1709,68 @@ mod tests {
         assert!(woke.load(Ordering::Acquire));
         let slot = shared.published.lock().unwrap();
         assert_eq!(slot.screen.row(0)[0].content, u32::from('h'));
+    }
+
+    #[test]
+    fn osc52_clipboard_writes_queue_bounded_and_repaint_does_not_replay_them() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+        worker.conn_state = PanelConnState::Live {
+            instance: "inst".to_owned(),
+            generation: 1,
+        };
+
+        // OSC 52 write ("hello" = aGVsbG8=) on live output queues cleanly and wakes.
+        worker.on_output(b"\x1b]52;c;aGVsbG8=\x07");
+        worker.publish(false, false);
+        assert!(shared.has_news.load(Ordering::Acquire));
+        assert_eq!(
+            shared
+                .published
+                .lock()
+                .unwrap()
+                .pending_clipboard_writes
+                .pop_front(),
+            Some(ClipboardWrite {
+                selection: "c".to_owned(),
+                text: "hello".to_owned(),
+            })
+        );
+
+        // Explicit OSC 52 clear (`ESC ] 52 ; p ; BEL`) queues an empty `text` write.
+        worker.on_output(b"\x1b]52;p;\x07");
+        worker.publish(false, false);
+        assert_eq!(
+            shared
+                .published
+                .lock()
+                .unwrap()
+                .pending_clipboard_writes
+                .pop_front(),
+            Some(ClipboardWrite {
+                selection: "p".to_owned(),
+                text: String::new(),
+            })
+        );
+
+        // OSC 52 query (`?`) is never queued as a clipboard write.
+        worker.on_output(b"\x1b]52;c;?\x07");
+        worker.publish(false, false);
+        assert!(shared
+            .published
+            .lock()
+            .unwrap()
+            .pending_clipboard_writes
+            .is_empty());
+
+        // Repaint preamble containing OSC 52 must NOT re-emit stale clipboard writes.
+        worker.on_repaint(80, 24, false, b"\x1b]52;c;aGVsbG8=\x07");
+        worker.publish(false, false);
+        assert!(shared
+            .published
+            .lock()
+            .unwrap()
+            .pending_clipboard_writes
+            .is_empty());
     }
 }

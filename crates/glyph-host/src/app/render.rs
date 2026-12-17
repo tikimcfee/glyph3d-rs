@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glyph_compose::{
-    ComposeFrame, HudLayerDraw, StageTarget, SurfaceOverlay, WindowContent, WindowDraw,
+    CellSelection, ComposeFrame, HudLayerDraw, StageTarget, SurfaceOverlay, WindowContent,
+    WindowDraw,
 };
 use glyph_ui::{TitleBarModel, UiDrawList};
 use glyph_wm::{CameraProjection, OutputId, WindowId, WorkspaceId};
 use term_cells::Screen;
 
+use super::links::rgba_f32_to_u32;
 use super::templates::consume_probe_redraw_gate;
 use super::terminals::local_terminal_badge;
 use super::StageApp;
@@ -67,6 +69,7 @@ pub(super) struct PreparedWindow {
     pub(super) opacity: f32,
     pub(super) title_bar: UiDrawList,
     pub(super) screen: Option<(Arc<Screen>, (f32, f32))>,
+    pub(super) selection: Option<CellSelection>,
     pub(super) texture: Option<glyph_port::ExternalTextureDesc>,
     pub(super) src_rect: Option<[f32; 4]>,
     pub(super) overlays: Vec<SurfaceOverlay>,
@@ -262,23 +265,40 @@ impl StageApp {
                     &self.live_config.theme,
                 );
                 self.window_titlebars.insert(win.id, title_bar.clone());
-                let (screen, texture, src_rect, overlays) = match self.providers.get(&win.surface) {
-                    Some(slot) => {
-                        let s = slot.as_provider().cell_screen().zip(slot.cell_size()).map(
-                            |(scr, cell_size)| {
-                                (
-                                    self.screen_with_hovered_link(win.id, win.surface, &scr),
-                                    cell_size,
-                                )
-                            },
-                        );
-                        let t = slot.as_provider().external_texture();
-                        let sr = slot.as_provider().texture_src_rect();
-                        let o = slot.overlays();
-                        (s, t, sr, o)
-                    }
-                    None => (None, None, None, Vec::new()),
-                };
+                let (screen, selection, texture, src_rect, overlays) =
+                    match self.providers.get(&win.surface) {
+                        Some(slot) => {
+                            let s = slot.as_provider().cell_screen().zip(slot.cell_size()).map(
+                                |(scr, cell_size)| {
+                                    (
+                                        self.screen_with_hovered_link(win.id, win.surface, &scr),
+                                        cell_size,
+                                    )
+                                },
+                            );
+                            let sel = match slot {
+                                HostProvider::Terminal(term) => {
+                                    term.selection_bounds().map(|b| CellSelection {
+                                        start_row: b.start_row,
+                                        start_col: b.start_col,
+                                        end_row: b.end_row,
+                                        end_col: b.end_col,
+                                        block: b.block,
+                                        bg: rgba_f32_to_u32(self.live_config.theme.bg_selected.0),
+                                        fg: Some(rgba_f32_to_u32(
+                                            self.live_config.theme.text_primary.0,
+                                        )),
+                                    })
+                                }
+                                _ => None,
+                            };
+                            let t = slot.as_provider().external_texture();
+                            let sr = slot.as_provider().texture_src_rect();
+                            let o = slot.overlays();
+                            (s, sel, t, sr, o)
+                        }
+                        None => (None, None, None, None, Vec::new()),
+                    };
                 let kill_arm_progress = self
                     .kill_arm
                     .progress(&self.window_kill_target(win.id), now);
@@ -294,6 +314,7 @@ impl StageApp {
                     opacity: anim.opacity,
                     title_bar,
                     screen,
+                    selection,
                     texture,
                     src_rect,
                     overlays,
@@ -317,6 +338,7 @@ impl StageApp {
                         screen: screen.as_ref(),
                         cell_size: *cell_size,
                         cursor_visible: screen.cursor.visible && pw.focused,
+                        selection: pw.selection,
                     }
                 } else if let Some(tex) = pw.texture {
                     WindowContent::Texture {

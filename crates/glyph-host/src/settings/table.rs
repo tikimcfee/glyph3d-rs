@@ -8,7 +8,7 @@ use glyph_wm::{Centering, NavigationMode};
 
 use super::SettingsTab::{self, Behavior, Colors, Geometry};
 use crate::dock::{DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
-use crate::live_config::{resolve_theme_preset, StageLiveConfig as Cfg};
+use crate::live_config::{resolve_theme_preset, MacosOptionAsAlt, StageLiveConfig as Cfg};
 use crate::StageModKey;
 
 /// One Stage setting.
@@ -109,6 +109,12 @@ pub const WM_MOD_KEY: &str = "keybinds.wm_mod";
 
 const THEME_PRESETS: [&str; 3] = ["dark", "high_contrast", "warm"];
 const CENTERINGS: [Centering; 3] = [Centering::Never, Centering::OnOverflow, Centering::Always];
+const MACOS_OPTION_MODES: [MacosOptionAsAlt; 4] = [
+    MacosOptionAsAlt::Both,
+    MacosOptionAsAlt::Left,
+    MacosOptionAsAlt::Right,
+    MacosOptionAsAlt::None,
+];
 
 /// A range the editor and stage.json share; widen what stage.json accepts with
 /// [`Range::accept`] or [`Range::above`].
@@ -740,6 +746,70 @@ pub static SETTINGS: &[Setting] = &[
         kind: Kind::Bool {
             get: |c| c.links.remote_oauth_ssh_forward,
             set: |c, v| c.links.remote_oauth_ssh_forward = v,
+        },
+    },
+    Setting {
+        key: "terminal.macos_option_as_alt",
+        label: "macOS Option as Alt",
+        description: "Which macOS Option key sends Alt/Meta (ESC) in focused terminals",
+        tab: Behavior,
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Both",
+                    search: "Both both Option Alt Meta",
+                },
+                Choice {
+                    label: "Left",
+                    search: "Left left Option Alt Meta",
+                },
+                Choice {
+                    label: "Right",
+                    search: "Right right Option Alt Meta",
+                },
+                Choice {
+                    label: "None",
+                    search: "None none Option composed",
+                },
+            ],
+            get: |c| {
+                MACOS_OPTION_MODES
+                    .iter()
+                    .position(|&m| m == c.terminal.macos_option_as_alt)
+                    .unwrap_or(0)
+            },
+            set: |c, i| c.terminal.macos_option_as_alt = MACOS_OPTION_MODES[i],
+            reset: None,
+        },
+    },
+    Setting {
+        key: "terminal.selection_clear_on_typing",
+        label: "Clear Selection on Typing",
+        description: "Automatically clear active terminal text selection when typing",
+        tab: Behavior,
+        kind: Kind::Bool {
+            get: |c| c.terminal.selection_clear_on_typing,
+            set: |c, v| c.terminal.selection_clear_on_typing = v,
+        },
+    },
+    Setting {
+        key: "terminal.copy_on_select",
+        label: "Copy on Select",
+        description: "Copy completed terminal selections automatically (PRIMARY on Linux, clipboard on macOS)",
+        tab: Behavior,
+        kind: Kind::Bool {
+            get: |c| c.terminal.copy_on_select,
+            set: |c, v| c.terminal.copy_on_select = v,
+        },
+    },
+    Setting {
+        key: "terminal.osc52_clipboard",
+        label: "Allow OSC 52 Clipboard Writes",
+        description: "Allow terminal programs to write to the host clipboard via OSC 52 (reads stay blocked)",
+        tab: Behavior,
+        kind: Kind::Bool {
+            get: |c| c.terminal.osc52_clipboard,
+            set: |c, v| c.terminal.osc52_clipboard = v,
         },
     },
 ];

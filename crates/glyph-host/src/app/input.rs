@@ -16,11 +16,13 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::PhysicalKey;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
-use self::route::{route_key, KeyRoute, KeyView};
-use super::StageApp;
+use self::route::{route_key, KeyRoute, KeyView, UiTextChord};
+use super::{PasteTarget, StageApp};
+use crate::clipboard::ClipboardTarget;
 use crate::input::{key_event_to_surface_input, mouse_button_from_winit, HostKeyCommand};
 use crate::kill_arm::ArmedBy;
 use crate::metrics::NOTICE_ACTION_WARN_COLOR;
+use crate::palette::PaletteOutcome;
 use crate::providers::repo_scene::resolve_default_repo_dir;
 use crate::providers::HostProvider;
 
@@ -155,9 +157,286 @@ impl StageApp {
             HostKeyCommand::ToggleNavigationMode => self.toggle_navigation_mode(),
             HostKeyCommand::ToggleSettings => self.toggle_settings(output_id),
             HostKeyCommand::ToggleGuide => self.toggle_guide(output_id),
+            HostKeyCommand::Copy => self.handle_host_copy(),
+            HostKeyCommand::Paste => self.handle_host_paste(),
         }
+        self.sync_macos_option_as_alt();
         self.drain_wm_effects();
         self.screens.mark_redraw_all();
+    }
+
+    /// Write text copied from Stage (terminal selection, UI text field, or OSC 52 `"c"`) to the
+    /// host OS clipboard and publish it to nested Wayland clients.
+    pub(super) fn write_stage_clipboard(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(cb) = self.clipboard.as_mut() {
+            cb.write_from_stage(text.clone());
+        }
+        self.wayland
+            .send(glyph_wayland::WaylandCommand::SetSelection { text });
+    }
+
+    /// Queue a non-blocking OS clipboard / Linux `PRIMARY` read whose completion is routed to
+    /// `target` inside [`Self::drain_clipboard_reads`].
+    pub(super) fn queue_clipboard_paste(
+        &mut self,
+        target: PasteTarget,
+        clipboard_target: ClipboardTarget,
+    ) {
+        let Some(cb) = self.clipboard.as_mut() else {
+            return;
+        };
+        if self.pending_paste_reqs.len() >= 32 {
+            self.pending_paste_reqs.clear();
+        }
+        let req_id = self.next_clipboard_req_id;
+        self.next_clipboard_req_id = self.next_clipboard_req_id.wrapping_add(1).max(1);
+        self.pending_paste_reqs.insert(req_id, target);
+        if clipboard_target == ClipboardTarget::Clipboard {
+            cb.request_read(req_id);
+        } else {
+            cb.request_read_target(req_id, clipboard_target);
+        }
+    }
+
+    /// Drain completed non-blocking clipboard reads and deliver them to the target UI input or
+    /// terminal surface. Returns `true` when any UI or surface state changed.
+    pub(super) fn drain_clipboard_reads(&mut self) -> bool {
+        let Some(cb) = self.clipboard.as_mut() else {
+            return false;
+        };
+        let results = cb.drain_read_results();
+        if results.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for res in results {
+            let Some(target) = self.pending_paste_reqs.remove(&res.req_id) else {
+                continue;
+            };
+            let Some(text) = res.text else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            match target {
+                PasteTarget::Palette => {
+                    if self.palette.is_open() {
+                        let clean = sanitize_single_line_paste(&text);
+                        if !clean.is_empty()
+                            && self.palette.handle_text(&clean) == PaletteOutcome::Updated
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+                PasteTarget::ViewerSearch => {
+                    if self.viewer.is_open() && self.viewer.is_search_focused() {
+                        let clean = sanitize_single_line_paste(&text);
+                        if !clean.is_empty() {
+                            let outcome = self.viewer.handle_text(&clean);
+                            self.apply_viewer_outcome(outcome);
+                            changed = true;
+                        }
+                    }
+                }
+                PasteTarget::GuideSearch => {
+                    if self.guide.is_open() && self.guide.is_search_focused() {
+                        let clean = sanitize_single_line_paste(&text);
+                        if !clean.is_empty() {
+                            let outcome = self.guide.handle_text(&clean);
+                            self.apply_guide_outcome(outcome);
+                            changed = true;
+                        }
+                    }
+                }
+                PasteTarget::SettingsText => {
+                    if self.settings.is_open()
+                        && !self.settings.is_recording()
+                        && (self.settings.is_editing_text() || self.settings.is_search_focused())
+                    {
+                        let clean = sanitize_single_line_paste(&text);
+                        if !clean.is_empty() {
+                            let outcome = self.settings.handle_text(&clean);
+                            self.apply_settings_outcome(outcome);
+                            changed = true;
+                        }
+                    }
+                }
+                PasteTarget::Surface(surface) => {
+                    if self.providers.contains_key(&surface) {
+                        self.route_surface_events(vec![(surface, SurfaceInput::Paste(text))]);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.screens.mark_redraw_all();
+        }
+        changed
+    }
+
+    /// Copy the focused terminal's active selection to the clipboard and automatically clear the
+    /// selection highlight.
+    pub(super) fn handle_host_copy(&mut self) {
+        let Some(win_id) = self.wm.seat.keyboard_focus else {
+            return;
+        };
+        let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+            return;
+        };
+        let copied = match self.providers.get_mut(&surface) {
+            Some(HostProvider::Terminal(term)) => term.copy_and_clear_selection(),
+            _ => None,
+        };
+        if let Some(text) = copied {
+            self.write_stage_clipboard(text);
+            self.screens.mark_redraw_all();
+        }
+    }
+
+    /// Queue an asynchronous OS clipboard paste into the focused terminal surface.
+    pub(super) fn handle_host_paste(&mut self) {
+        let Some(win_id) = self.wm.seat.keyboard_focus else {
+            return;
+        };
+        let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+            return;
+        };
+        if matches!(
+            self.providers.get(&surface),
+            Some(HostProvider::Terminal(_))
+        ) {
+            self.queue_clipboard_paste(PasteTarget::Surface(surface), ClipboardTarget::Clipboard);
+        }
+    }
+
+    /// Apply a clipboard or line-editing chord to whichever Stage UI text input is focused.
+    fn handle_ui_text_chord(&mut self, chord: UiTextChord) {
+        let Some(target) = self.active_ui_text_target() else {
+            return;
+        };
+        let read_target_text = |app: &Self| -> String {
+            match target {
+                PasteTarget::Palette => app.palette.query_text().to_owned(),
+                PasteTarget::ViewerSearch => app.viewer.search_query().to_owned(),
+                PasteTarget::GuideSearch => app.guide.search_query().to_owned(),
+                PasteTarget::SettingsText => app.settings.active_text().unwrap_or("").to_owned(),
+                PasteTarget::Surface(_) => String::new(),
+            }
+        };
+        let clear_target = |app: &mut Self| match target {
+            PasteTarget::Palette => {
+                if app.palette.clear_query() == PaletteOutcome::Updated {
+                    app.screens.mark_redraw_all();
+                }
+            }
+            PasteTarget::ViewerSearch => {
+                let outcome = app.viewer.clear_search_query();
+                app.apply_viewer_outcome(outcome);
+            }
+            PasteTarget::GuideSearch => {
+                let outcome = app.guide.clear_search_query();
+                app.apply_guide_outcome(outcome);
+            }
+            PasteTarget::SettingsText => {
+                let outcome = app.settings.clear_active_text();
+                app.apply_settings_outcome(outcome);
+            }
+            PasteTarget::Surface(_) => {}
+        };
+        match chord {
+            UiTextChord::Copy => {
+                let text = read_target_text(self);
+                if !text.is_empty() {
+                    self.write_stage_clipboard(text);
+                }
+            }
+            UiTextChord::Cut => {
+                let text = read_target_text(self);
+                if !text.is_empty() {
+                    self.write_stage_clipboard(text);
+                }
+                clear_target(self);
+            }
+            UiTextChord::ClearLine => {
+                clear_target(self);
+            }
+            UiTextChord::Paste => {
+                self.queue_clipboard_paste(target, ClipboardTarget::Clipboard);
+            }
+            UiTextChord::SelectAll => {}
+        }
+    }
+
+    /// Drain selection redraw flags, `copy_on_select`, middle-click `PRIMARY` paste requests, and
+    /// `OSC 52` clipboard writes from all live/waiting terminal providers.
+    pub(super) fn drain_terminal_side_effects(&mut self) -> bool {
+        let mut changed = false;
+        let mut copy_on_select_texts = Vec::new();
+        let mut middle_paste_surfaces = Vec::new();
+        let mut osc52_writes = Vec::new();
+        for (&sid, provider) in &mut self.providers {
+            if let HostProvider::Terminal(term) = provider {
+                if term.take_selection_dirty() {
+                    changed = true;
+                }
+                if let Some(text) = term.take_copy_on_select() {
+                    copy_on_select_texts.push(text);
+                }
+                if term.take_middle_paste_request() {
+                    middle_paste_surfaces.push(sid);
+                }
+                osc52_writes.extend(term.take_clipboard_writes());
+            }
+        }
+        for text in copy_on_select_texts {
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    cb.set_primary_text(text);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                self.write_stage_clipboard(text);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        for sid in middle_paste_surfaces {
+            self.queue_clipboard_paste(PasteTarget::Surface(sid), ClipboardTarget::Primary);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = middle_paste_surfaces;
+
+        for write in osc52_writes {
+            let sel = write.selection.as_str();
+            let targets_clipboard = sel.is_empty() || sel.contains('c') || sel.contains('0');
+            let targets_primary = sel.contains('p') || sel.contains('s');
+            if targets_clipboard {
+                if write.text.is_empty() {
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        cb.clear_target(ClipboardTarget::Clipboard);
+                    }
+                } else {
+                    self.write_stage_clipboard(write.text.clone());
+                }
+            }
+            if targets_primary {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    if write.text.is_empty() {
+                        cb.clear_target(ClipboardTarget::Primary);
+                    } else {
+                        cb.set_primary_text(write.text);
+                    }
+                }
+            }
+        }
+        changed
     }
 
     fn split_terminal(&mut self, placement: SplitPlacement) {
@@ -328,6 +607,9 @@ impl StageApp {
                     .handle_message(CompositorMessage::Input { surface, event });
             }
         }
+        if self.drain_terminal_side_effects() {
+            self.screens.mark_redraw_all();
+        }
     }
 
     pub(super) fn handle_window_event(
@@ -474,6 +756,7 @@ impl StageApp {
         self.wayland.release_all_keys();
         self.leave_hover();
         self.send_focus_to_focused_window(false);
+        self.sync_macos_option_as_alt();
     }
 
     fn on_ime_commit(&mut self, event_loop: &ActiveEventLoop, output_id: OutputId, text: String) {
@@ -564,6 +847,22 @@ impl StageApp {
             && (self.guide.is_search_focused() || self.settings.is_search_focused());
         let guide_blocked_by_settings_search =
             !self.guide.is_search_focused() && self.settings.is_search_focused();
+        let ui_text_focused = self.active_ui_text_target().is_some();
+        let focused_is_terminal = self
+            .wm
+            .seat
+            .keyboard_focus
+            .and_then(|win_id| self.wm.windows.get(&win_id))
+            .and_then(|win| self.providers.get(&win.surface))
+            .is_some_and(|p| matches!(p, HostProvider::Terminal(_)));
+        let looked_up = code.and_then(|c| self.keybinds.lookup_command(c, mods));
+        // Only intercept `Copy`/`Paste` keybinds when a Stage UI text field or a Stage terminal
+        // owns focus so nested Wayland GUI apps keep their own `Ctrl+Shift+C/V` shortcuts.
+        let keybind = looked_up.filter(|cmd| {
+            !matches!(cmd, HostKeyCommand::Copy | HostKeyCommand::Paste)
+                || ui_text_focused
+                || focused_is_terminal
+        });
         let view = KeyView {
             pressed,
             repeat: event.repeat,
@@ -590,10 +889,11 @@ impl StageApp {
                 event.text.as_deref(),
                 mods,
             ),
+            ui_text_focused,
             kill_armed: self.kill_arm.is_active(Instant::now()),
             dock_dragging: self.dock.is_dragging(),
             window_dragging: self.drag.is_active(),
-            keybind: code.and_then(|c| self.keybinds.lookup_command(c, mods)),
+            keybind,
             focus_moved_since_press: code
                 .and_then(|c| self.key_press_window.get(&c))
                 .is_some_and(|w| self.wm.seat.keyboard_focus != Some(*w)),
@@ -622,6 +922,11 @@ impl StageApp {
             KeyRoute::ReleaseSwallowed => {
                 if let Some(c) = code {
                     self.swallowed_keys.remove(&c);
+                }
+            }
+            KeyRoute::UiTextEdit(chord) => {
+                if pressed {
+                    self.handle_ui_text_chord(chord);
                 }
             }
             KeyRoute::ViewerEscape | KeyRoute::Viewer => {
@@ -689,6 +994,13 @@ impl StageApp {
                 }
                 if let Some(win_id) = self.wm.seat.keyboard_focus {
                     if let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) {
+                        if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&surface)
+                        {
+                            let opt_mode = self.modifiers.effective_macos_option_as_alt(
+                                self.live_config.terminal.macos_option_as_alt,
+                            );
+                            term.set_active_option_as_alt(opt_mode);
+                        }
                         let input = key_event_to_surface_input(event, mods);
                         self.route_surface_events(vec![(surface, input)]);
                         self.screens.mark_redraw(output_id);
@@ -696,6 +1008,7 @@ impl StageApp {
                 }
             }
         }
+        self.sync_macos_option_as_alt();
     }
 
     /// Hand a key press to the floating File Viewer modal.
@@ -767,6 +1080,27 @@ impl StageApp {
     }
 }
 
+/// Flatten newlines/tabs and drop other control characters when pasting into a single-line
+/// Stage UI text input (palette, Settings, Guide, or File Viewer search).
+pub(super) fn sanitize_single_line_paste(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The output size nested Wayland clients see for an output of `logical_size`: whole logical
 /// pixels, at least 1x1.
 fn wayland_output_size(logical_size: (f32, f32)) -> (u32, u32) {
@@ -778,8 +1112,14 @@ fn wayland_output_size(logical_size: (f32, f32)) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::wayland_output_size;
+    use super::route::UiTextChord;
+    use super::{sanitize_single_line_paste, wayland_output_size};
+    use crate::app::control::tests::{private_dir, test_app};
+    use crate::clipboard::HostClipboard;
+    use crate::providers::HostProvider;
     use crate::screens::physical_to_logical;
+    use glyph_port::{Modifiers, MouseButton, SurfaceInput};
+    use glyph_wm::{SplitPlacement, WmAction};
 
     #[test]
     fn a_scale_change_alone_changes_the_size_wayland_clients_see() {
@@ -797,5 +1137,178 @@ mod tests {
             (1707, 1067)
         );
         assert_eq!(wayland_output_size((0.2, 0.0)), (1, 1));
+    }
+
+    #[test]
+    fn single_line_paste_sanitizes_newlines_and_control_chars() {
+        assert_eq!(
+            sanitize_single_line_paste("foo\r\nbar\nbaz\tqux\x07!"),
+            "foo bar baz qux!"
+        );
+    }
+
+    #[test]
+    fn ui_text_chords_and_terminal_copy_clear_round_trip_through_clipboard() {
+        let dir = private_dir("clip-flow");
+        let mut app = test_app(&dir.0);
+        app.clipboard = Some(HostClipboard::in_memory());
+        app.wm.add_output("out-1", (1200.0, 800.0), 1.0);
+
+        // 1. Open palette, type, copy, cut, paste (twice -> never deduplicated!), and clear.
+        app.palette.open();
+        let _ = app.palette.handle_text("hello");
+        app.handle_ui_text_chord(UiTextChord::Copy);
+        assert_eq!(
+            app.clipboard
+                .as_ref()
+                .unwrap()
+                .get_text_in_memory()
+                .as_deref(),
+            Some("hello")
+        );
+        assert_eq!(app.palette.query_text(), "hello");
+
+        app.handle_ui_text_chord(UiTextChord::Cut);
+        assert_eq!(app.palette.query_text(), "");
+        assert_eq!(
+            app.clipboard
+                .as_ref()
+                .unwrap()
+                .get_text_in_memory()
+                .as_deref(),
+            Some("hello")
+        );
+
+        // Paste a multi-line clipboard string into palette twice: both pastes land cleanly.
+        app.clipboard
+            .as_mut()
+            .unwrap()
+            .write_from_stage("alpha\nbeta".to_owned());
+        app.handle_ui_text_chord(UiTextChord::Paste);
+        assert!(app.drain_clipboard_reads());
+        assert_eq!(app.palette.query_text(), "alpha beta");
+
+        app.handle_ui_text_chord(UiTextChord::Paste);
+        assert!(app.drain_clipboard_reads());
+        assert_eq!(app.palette.query_text(), "alpha betaalpha beta");
+
+        app.handle_ui_text_chord(UiTextChord::ClearLine);
+        assert_eq!(app.palette.query_text(), "");
+        app.palette.close();
+
+        // 2. Open a terminal window, drag-select text on its waiting screen, and verify
+        //    `handle_host_copy` writes clipboard AND clears the selection automatically.
+        let (win_id, sid) = app
+            .open_terminal_window(
+                term_session::Target::namespace("test"),
+                "t1".into(),
+                None,
+                "ready",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("open terminal");
+        app.wm.dispatch(WmAction::FocusWindow(win_id));
+        app.drain_wm_effects();
+
+        // Select "ready" on bottom row (row 31, y = 31 * 18 + 5 = 563) via drag >= 4px.
+        app.route_surface_events(vec![
+            (
+                sid,
+                SurfaceInput::PointerButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    x: 1.0,
+                    y: 563.0,
+                    mods: Modifiers::default(),
+                },
+            ),
+            (
+                sid,
+                SurfaceInput::PointerMotion {
+                    x: 46.0,
+                    y: 563.0,
+                    mods: Modifiers::default(),
+                },
+            ),
+            (
+                sid,
+                SurfaceInput::PointerButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    x: 46.0,
+                    y: 563.0,
+                    mods: Modifiers::default(),
+                },
+            ),
+        ]);
+        let has_sel_before = match app.providers.get(&sid) {
+            Some(HostProvider::Terminal(t)) => t.selection_bounds().is_some(),
+            _ => false,
+        };
+        assert!(has_sel_before, "drag must create a terminal selection");
+
+        app.handle_host_copy();
+        assert_eq!(
+            app.clipboard
+                .as_ref()
+                .unwrap()
+                .get_text_in_memory()
+                .as_deref(),
+            Some("ready")
+        );
+        let has_sel_after = match app.providers.get(&sid) {
+            Some(HostProvider::Terminal(t)) => t.selection_bounds().is_some(),
+            _ => false,
+        };
+        assert!(
+            !has_sel_after,
+            "Copy must automatically clear the terminal selection"
+        );
+
+        // 3. OSC 52 clipboard ("c"), primary ("p"), and empty clear ("c", "") route cleanly.
+        if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid) {
+            t.push_clipboard_write_for_test(term_session::ClipboardWrite {
+                selection: "c".to_owned(),
+                text: "osc52-clip".to_owned(),
+            });
+            t.push_clipboard_write_for_test(term_session::ClipboardWrite {
+                selection: "p".to_owned(),
+                text: "osc52-prim".to_owned(),
+            });
+        }
+        let _ = app.drain_terminal_side_effects();
+        assert_eq!(
+            app.clipboard
+                .as_ref()
+                .unwrap()
+                .get_text_in_memory()
+                .as_deref(),
+            Some("osc52-clip")
+        );
+        assert_eq!(
+            app.clipboard
+                .as_ref()
+                .unwrap()
+                .get_primary_in_memory()
+                .as_deref(),
+            Some("osc52-prim")
+        );
+        if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid) {
+            t.push_clipboard_write_for_test(term_session::ClipboardWrite {
+                selection: "c".to_owned(),
+                text: String::new(),
+            });
+        }
+        let _ = app.drain_terminal_side_effects();
+        assert_eq!(app.clipboard.as_ref().unwrap().get_text_in_memory(), None);
+        assert_eq!(
+            app.clipboard
+                .as_ref()
+                .unwrap()
+                .get_primary_in_memory()
+                .as_deref(),
+            Some("osc52-prim")
+        );
     }
 }

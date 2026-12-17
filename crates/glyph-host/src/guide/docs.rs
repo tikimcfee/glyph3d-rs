@@ -53,10 +53,19 @@ fn format_float_range(r: Range) -> String {
 
 fn format_setting_default_and_values(s: &Setting, defaults: &StageLiveConfig) -> (String, String) {
     match s.kind {
-        Kind::Bool { get, .. } => (
-            format!("`{}`", get(defaults)),
-            "`true` / `false`".to_owned(),
-        ),
+        Kind::Bool { get, .. } => {
+            if s.key == "terminal.copy_on_select" {
+                (
+                    "`true` (`false` on macOS)".to_owned(),
+                    "`true` / `false`".to_owned(),
+                )
+            } else {
+                (
+                    format!("`{}`", get(defaults)),
+                    "`true` / `false`".to_owned(),
+                )
+            }
+        }
         Kind::Color { get, .. } => (
             format!("`{}`", get(defaults).to_hex()),
             "`#RRGGBB` / `#RRGGBBAA`".to_owned(),
@@ -92,9 +101,13 @@ pub fn render_stage_keybinds_table() -> String {
     out.push_str("| Group | Action | Default | Alias | ID | Description |\n");
     out.push_str("|---|---|---|---|---|---|\n");
     for action in KeybindAction::ALL {
-        let default_str = action
-            .default_chord(StageModKey::Super)
-            .map_or_else(|| "—".to_owned(), |c| format!("`{}`", c.format_canonical()));
+        let default_str = match action {
+            KeybindAction::Copy => "`Ctrl+Shift+C` (`Cmd+C` on macOS)".to_owned(),
+            KeybindAction::Paste => "`Ctrl+Shift+V` (`Cmd+V` on macOS)".to_owned(),
+            _ => action
+                .default_chord(StageModKey::Super)
+                .map_or_else(|| "—".to_owned(), |c| format!("`{}`", c.format_canonical())),
+        };
         let alias_str = action
             .default_alias(StageModKey::Super)
             .map_or_else(|| "—".to_owned(), |c| format!("`{}`", c.format_canonical()));

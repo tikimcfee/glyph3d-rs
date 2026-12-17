@@ -15,6 +15,7 @@ use glyph_wm::{
 use winit::event::{ElementState, KeyEvent, MouseButton as WinitMouseButton};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
+use crate::live_config::MacosOptionAsAlt;
 use crate::StageModKey;
 
 const ORBIT_SENSITIVITY_RAD_PER_PX: f32 = 0.0065;
@@ -35,6 +36,10 @@ pub enum HostKeyCommand {
     SpawnRepoAt(PathBuf),
     /// Two-step permanent kill (`Mod+X` twice within 3 s): arm on first press, permanently kill on second.
     KillFocused,
+    /// Copy the focused terminal's selection (clearing it) or active UI text input to clipboard.
+    Copy,
+    /// Paste clipboard text into the focused terminal or active UI text input.
+    Paste,
     AddOutputWindow,
     ResetCamera,
     /// Open or close the live command palette.
@@ -197,6 +202,49 @@ impl ModifierTracker {
         self.modifiers().alt
     }
 
+    /// Resolve effective `term_session::OptionAsAlt` for a keypress given the configured
+    /// [`MacosOptionAsAlt`] mode and which physical Option/Alt key(s) (`AltLeft`/`AltRight`)
+    /// are currently held.
+    #[must_use]
+    pub fn effective_macos_option_as_alt(
+        &self,
+        mode: MacosOptionAsAlt,
+    ) -> term_session::OptionAsAlt {
+        self.effective_macos_option_as_alt_for_os(mode, cfg!(target_os = "macos"))
+    }
+
+    /// Pure testable core of [`Self::effective_macos_option_as_alt`].
+    #[must_use]
+    pub fn effective_macos_option_as_alt_for_os(
+        &self,
+        mode: MacosOptionAsAlt,
+        is_macos: bool,
+    ) -> term_session::OptionAsAlt {
+        if !is_macos {
+            return term_session::OptionAsAlt::Auto;
+        }
+        let left = self.held_mod_codes.contains(&KeyCode::AltLeft);
+        let right = self.held_mod_codes.contains(&KeyCode::AltRight);
+        match mode {
+            MacosOptionAsAlt::Both => term_session::OptionAsAlt::True,
+            MacosOptionAsAlt::None => term_session::OptionAsAlt::False,
+            MacosOptionAsAlt::Left => {
+                if right && !left {
+                    term_session::OptionAsAlt::False
+                } else {
+                    term_session::OptionAsAlt::True
+                }
+            }
+            MacosOptionAsAlt::Right => {
+                if left && !right {
+                    term_session::OptionAsAlt::False
+                } else {
+                    term_session::OptionAsAlt::True
+                }
+            }
+        }
+    }
+
     /// Clear all held modifiers (call on `WindowEvent::Focused(false)`).
     pub fn clear(&mut self) {
         self.reported = Modifiers::default();
@@ -309,6 +357,7 @@ pub fn key_parts_to_surface_input(
     logical: &Key,
     text: Option<&str>,
     state: ElementState,
+    repeat: bool,
     mods: Modifiers,
 ) -> SurfaceInput {
     let pressed = state == ElementState::Pressed;
@@ -322,6 +371,7 @@ pub fn key_parts_to_surface_input(
         code: w3c_code_of(physical),
         text: if pressed { typed } else { None },
         pressed,
+        repeat: pressed && repeat,
         mods: mods_for_key(physical, logical, pressed, mods),
     }
 }
@@ -334,6 +384,7 @@ pub fn key_event_to_surface_input(ev: &KeyEvent, mods: Modifiers) -> SurfaceInpu
         &ev.logical_key,
         ev.text.as_deref(),
         ev.state,
+        ev.repeat,
         mods,
     )
 }
@@ -440,6 +491,7 @@ impl PointerRouter {
         hud_layers: &[HudHitRegion],
         popups: &[PopupHitRegion],
         titlebar_height: f32,
+        mods: Modifiers,
     ) -> PointerMotionResult {
         if let Some((cap_win, cap_sid, _)) = self.captured {
             let local = project_onto_window_content(
@@ -460,6 +512,7 @@ impl PointerRouter {
                     SurfaceInput::PointerMotion {
                         x: local.x,
                         y: local.y,
+                        mods,
                     },
                 )],
             };
@@ -493,6 +546,7 @@ impl PointerRouter {
                 SurfaceInput::PointerMotion {
                     x: local.x,
                     y: local.y,
+                    mods,
                 },
             ));
         }
@@ -522,6 +576,7 @@ impl PointerRouter {
         titlebar_height: f32,
         button: MouseButton,
         pressed: bool,
+        mods: Modifiers,
     ) -> PointerButtonResult {
         let mut surface_events = Vec::new();
 
@@ -547,6 +602,7 @@ impl PointerRouter {
                             pressed: false,
                             x: local.x,
                             y: local.y,
+                            mods,
                         },
                     ));
                     let (new_owner, _, _) = resolve_hit(
@@ -638,6 +694,7 @@ impl PointerRouter {
                         pressed,
                         x: local.x,
                         y: local.y,
+                        mods,
                     },
                 ));
                 PointerButtonResult {
@@ -672,6 +729,7 @@ impl PointerRouter {
         titlebar_height: f32,
         dx: f32,
         dy: f32,
+        mods: Modifiers,
     ) -> Option<(SurfaceId, SurfaceInput)> {
         let (owner, _, local_opt) = resolve_hit(
             output_id,
@@ -693,6 +751,7 @@ impl PointerRouter {
                         dy,
                         x: local.x,
                         y: local.y,
+                        mods,
                     },
                 ))
             }
@@ -924,6 +983,7 @@ mod tests {
                 hud_layers,
                 &[],
                 titlebar_height,
+                Modifiers::default(),
             )
         }
 
@@ -956,6 +1016,7 @@ mod tests {
                 titlebar_height,
                 button,
                 pressed,
+                Modifiers::default(),
             )
         }
     }
@@ -1022,7 +1083,8 @@ mod tests {
             match_wm_keybind(KeyCode::KeyF, super_shift(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleFloating))
         );
-        assert_eq!(
+        // Mod+V is no longer aliased to ToggleFloating so macOS Cmd+V maps cleanly to Paste.
+        assert_ne!(
             match_wm_keybind(KeyCode::KeyV, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleFloating))
         );
@@ -1276,6 +1338,7 @@ mod tests {
             &bracket,
             Some("\u{1b}"),
             ElementState::Pressed,
+            true,
             ctrl,
         );
         assert_eq!(
@@ -1285,6 +1348,7 @@ mod tests {
                 code: Some("BracketLeft".to_owned()),
                 text: Some("[".to_owned()),
                 pressed: true,
+                repeat: true,
                 mods: ctrl,
             }
         );
@@ -1293,11 +1357,12 @@ mod tests {
             &bracket,
             None,
             ElementState::Released,
+            true,
             ctrl,
         );
         assert!(matches!(
             release,
-            SurfaceInput::Key { ref key, text: None, pressed: false, .. } if key == "["
+            SurfaceInput::Key { ref key, text: None, pressed: false, repeat: false, .. } if key == "["
         ));
 
         let enter = key_parts_to_surface_input(
@@ -1305,6 +1370,7 @@ mod tests {
             &Key::Named(NamedKey::Enter),
             Some("\r"),
             ElementState::Pressed,
+            false,
             Modifiers::default(),
         );
         assert!(matches!(
@@ -1318,6 +1384,7 @@ mod tests {
             &Key::Named(NamedKey::Space),
             Some(" "),
             ElementState::Pressed,
+            false,
             Modifiers::default(),
         );
         assert!(matches!(
@@ -1331,6 +1398,7 @@ mod tests {
             &Key::Named(NamedKey::Super),
             None,
             ElementState::Pressed,
+            false,
             Modifiers::default(),
         );
         assert!(matches!(
@@ -1343,6 +1411,7 @@ mod tests {
             &Key::Named(NamedKey::Control),
             None,
             ElementState::Released,
+            false,
             ctrl,
         );
         assert!(matches!(ctrl_up, SurfaceInput::Key { mods, .. } if !mods.ctrl));
@@ -1674,11 +1743,12 @@ mod tests {
             &[],
             &[popup],
             24.0,
+            Modifiers::default(),
         );
         assert_eq!(m.owner, Some(HoverOwner::WindowSurface(w1, s1)));
         assert!(matches!(
             m.surface_events.as_slice(),
-            [(s, SurfaceInput::PointerMotion { x, y })]
+            [(s, SurfaceInput::PointerMotion { x, y, .. })]
                 if *s == s1 && (*x - (w1_bounds.width + 60.0)).abs() < 1.0 && (*y - 80.0).abs() < 1.0
         ));
         let click = router.route_button_with_popups(
@@ -1693,11 +1763,66 @@ mod tests {
             24.0,
             MouseButton::Left,
             true,
+            Modifiers::default(),
         );
         assert_eq!(click.focus_window, Some(w1));
         assert!(matches!(
             click.surface_events.as_slice(),
             [(s, SurfaceInput::PointerButton { pressed: true, .. })] if *s == s1
         ));
+    }
+
+    #[test]
+    fn modifier_tracker_resolves_macos_option_as_alt_per_side() {
+        use crate::live_config::MacosOptionAsAlt;
+        use term_session::OptionAsAlt;
+        use winit::keyboard::{Key, NamedKey, PhysicalKey};
+
+        let mut tracker = ModifierTracker::new();
+        assert_eq!(
+            tracker.effective_macos_option_as_alt_for_os(MacosOptionAsAlt::Both, false),
+            OptionAsAlt::Auto
+        );
+
+        tracker.on_key_event(
+            PhysicalKey::Code(KeyCode::AltLeft),
+            &Key::Named(NamedKey::Alt),
+            true,
+        );
+        assert_eq!(
+            tracker.effective_macos_option_as_alt_for_os(MacosOptionAsAlt::Both, true),
+            OptionAsAlt::True
+        );
+        assert_eq!(
+            tracker.effective_macos_option_as_alt_for_os(MacosOptionAsAlt::Left, true),
+            OptionAsAlt::True
+        );
+        assert_eq!(
+            tracker.effective_macos_option_as_alt_for_os(MacosOptionAsAlt::Right, true),
+            OptionAsAlt::False
+        );
+        assert_eq!(
+            tracker.effective_macos_option_as_alt_for_os(MacosOptionAsAlt::None, true),
+            OptionAsAlt::False
+        );
+
+        tracker.on_key_event(
+            PhysicalKey::Code(KeyCode::AltLeft),
+            &Key::Named(NamedKey::Alt),
+            false,
+        );
+        tracker.on_key_event(
+            PhysicalKey::Code(KeyCode::AltRight),
+            &Key::Named(NamedKey::Alt),
+            true,
+        );
+        assert_eq!(
+            tracker.effective_macos_option_as_alt_for_os(MacosOptionAsAlt::Left, true),
+            OptionAsAlt::False
+        );
+        assert_eq!(
+            tracker.effective_macos_option_as_alt_for_os(MacosOptionAsAlt::Right, true),
+            OptionAsAlt::True
+        );
     }
 }

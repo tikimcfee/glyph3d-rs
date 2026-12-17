@@ -279,12 +279,51 @@ struct PublishedMeta {
     meta_gen: u64,
 }
 
+/// Upper bound on a single `OSC 52` clipboard write accepted from a terminal (1 MiB UTF-8).
+pub const MAX_CLIPBOARD_WRITE_BYTES: usize = 1024 * 1024;
+/// Maximum queued unread `OSC 52` clipboard writes retained per session (oldest dropped first).
+const MAX_PENDING_CLIPBOARD_WRITES: usize = 8;
+
+/// One `OSC 52` clipboard write emitted by a terminal (`Raw` `VtEvent::ClipboardWrite` or
+/// `Cells` `Event::Clipboard`).
+///
+/// `selection` names the OSC 52 target (`"c"` clipboard, `"p"` primary, etc.). An empty `text`
+/// represents an explicit `OSC 52 ; <sel> ; ST` clear.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardWrite {
+    pub selection: String,
+    pub text: String,
+}
+
+/// Push a bounded `OSC 52` clipboard write onto `queue`, dropping oversized payloads
+/// (`> MAX_CLIPBOARD_WRITE_BYTES`) and evicting the oldest entry if the queue is full.
+pub(crate) fn push_clipboard_write(
+    queue: &mut VecDeque<ClipboardWrite>,
+    selection: String,
+    text: String,
+) -> bool {
+    if text.len() > MAX_CLIPBOARD_WRITE_BYTES {
+        return false;
+    }
+    let selection = if selection.is_empty() {
+        "c".to_owned()
+    } else {
+        selection
+    };
+    while queue.len() >= MAX_PENDING_CLIPBOARD_WRITES {
+        queue.pop_front();
+    }
+    queue.push_back(ClipboardWrite { selection, text });
+    true
+}
+
 struct PublishedSlot {
     screen: Screen,
     meta: PublishedMeta,
     pending_delta: PendingFillDelta,
     pending_notices: Vec<String>,
     pending_take_refusals: Vec<TakeRefusal>,
+    pending_clipboard_writes: VecDeque<ClipboardWrite>,
 }
 
 pub(crate) struct SessionShared {
@@ -599,6 +638,7 @@ impl TerminalSession {
                 pending_delta: PendingFillDelta::default(),
                 pending_notices: Vec::new(),
                 pending_take_refusals: Vec::new(),
+                pending_clipboard_writes: VecDeque::new(),
             }),
             has_news: AtomicBool::new(false),
             bytes_parsed: AtomicU64::new(0),
@@ -898,6 +938,18 @@ impl TerminalSession {
 
     pub fn take_refusals(&mut self) -> Vec<TakeRefusal> {
         std::mem::take(&mut self.last_take_refusals)
+    }
+
+    /// Pop the next queued `OSC 52` clipboard write emitted by this terminal (`Raw` VT
+    /// `VtEvent::ClipboardWrite`, or `Cells` `Event::Clipboard` once wired), if any.
+    #[must_use]
+    pub fn take_clipboard_write(&self) -> Option<ClipboardWrite> {
+        let mut guard = self
+            .shared
+            .published
+            .lock()
+            .expect("published mutex poisoned");
+        guard.pending_clipboard_writes.pop_front()
     }
 
     /// Stream text of the displayed screen between two cell boundaries (`Vt::text` rules;
@@ -1917,6 +1969,7 @@ mod tests {
                 pending_delta: PendingFillDelta::default(),
                 pending_notices: Vec::new(),
                 pending_take_refusals: Vec::new(),
+                pending_clipboard_writes: VecDeque::new(),
             }),
             has_news: AtomicBool::new(false),
             bytes_parsed: AtomicU64::new(0),

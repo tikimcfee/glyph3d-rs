@@ -277,11 +277,14 @@ impl StageApp {
     /// `focus` says so.
     pub(super) fn register_provider_window_split(
         &mut self,
-        provider: HostProvider,
+        mut provider: HostProvider,
         workspace: Option<WorkspaceId>,
         split: SplitPlacement,
         focus: bool,
     ) -> Option<(WindowId, SurfaceId)> {
+        if let HostProvider::Terminal(term) = &mut provider {
+            term.set_config(self.live_config.terminal.clone());
+        }
         let meta = provider.as_provider().meta().clone();
         let sid = provider.as_provider().surface_id();
         let spec = WindowSpec {

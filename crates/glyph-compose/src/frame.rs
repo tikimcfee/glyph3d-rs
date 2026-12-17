@@ -23,6 +23,99 @@ pub enum GlyphRenderMode {
     CachedAtlas,
 }
 
+/// Cell-coordinate text selection highlight for one terminal window.
+///
+/// - Stream (`block == false`): `(start_row, start_col)..(end_row, end_col)` (`end_col`
+///   exclusive), selecting full rows `0..cols` on interior rows.
+/// - Column block (`block == true`): rows `start_row..=end_row` and columns `start_col..end_col`
+///   on every row.
+/// - `bg` replaces each selected cell's fill (`term_cells::rgba` packing; alpha 0 promoted to
+///   opaque `0xFF`). `fg` optionally replaces each selected cell's text colour (`None` keeps cell
+///   foreground).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CellSelection {
+    pub start_row: u16,
+    pub start_col: u16,
+    pub end_row: u16,
+    pub end_col: u16,
+    pub block: bool,
+    pub bg: u32,
+    pub fg: Option<u32>,
+}
+
+/// Per-row selected column span and highlight colours passed into `StageFont::build_terminal_row`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RowSelection {
+    pub start_col: u16,
+    pub end_col: u16,
+    pub bg: u32,
+    pub fg: Option<u32>,
+}
+
+impl CellSelection {
+    /// True when this selection covers zero cells.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        if self.block {
+            self.start_row > self.end_row || self.start_col >= self.end_col
+        } else {
+            self.start_row > self.end_row
+                || (self.start_row == self.end_row && self.start_col >= self.end_col)
+        }
+    }
+
+    /// Selected column span `[lo, hi)` on `row` for a grid of `cols` columns (`None` when `row`
+    /// has no selected cells).
+    #[must_use]
+    pub fn row_span(self, row: u16, cols: u16) -> Option<(u16, u16)> {
+        if self.is_empty() || row < self.start_row || row > self.end_row {
+            return None;
+        }
+        let lo = if self.block || row == self.start_row {
+            self.start_col.min(cols)
+        } else {
+            0
+        };
+        let hi = if self.block || row == self.end_row {
+            self.end_col.min(cols)
+        } else {
+            cols
+        };
+        (hi > lo).then_some((lo, hi))
+    }
+
+    /// Per-row highlight descriptor for `row`, or `None` if no cells on `row` are selected.
+    #[must_use]
+    pub fn row_selection(self, row: u16, cols: u16) -> Option<RowSelection> {
+        let (start_col, end_col) = self.row_span(row, cols)?;
+        Some(RowSelection {
+            start_col,
+            end_col,
+            bg: self.bg,
+            fg: self.fg,
+        })
+    }
+}
+
+/// Expand a non-empty column span `(lo, hi)` on `row` so neither boundary cuts a 2-column wide
+/// character (`width == 2` head + `width == 0` tail) in half.
+#[must_use]
+pub fn snap_row_span_to_wide(row: &[term_cells::Cell], span: (u16, u16)) -> Option<(u16, u16)> {
+    let cols = row.len().min(usize::from(u16::MAX)) as u16;
+    let mut lo = span.0.min(cols);
+    let mut hi = span.1.min(cols);
+    if hi <= lo {
+        return None;
+    }
+    if lo > 0 && row[usize::from(lo)].width == 0 && row[usize::from(lo - 1)].width == 2 {
+        lo -= 1;
+    }
+    if hi < cols && row[usize::from(hi - 1)].width == 2 && row[usize::from(hi)].width == 0 {
+        hi += 1;
+    }
+    (hi > lo).then_some((lo, hi))
+}
+
 /// Renderable content payload inside one 3D window slab.
 pub enum WindowContent<'a> {
     /// Live character cell grid rendered with the native Slug terminal shader.
@@ -30,6 +123,7 @@ pub enum WindowContent<'a> {
         screen: &'a Screen,
         cell_size: (f32, f32),
         cursor_visible: bool,
+        selection: Option<CellSelection>,
     },
     /// Registered GPU texture (e.g. live `glyph-engine` 3D Repo render target or external surface).
     Texture {

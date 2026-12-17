@@ -16,6 +16,7 @@ mod directory;
 mod hub;
 mod inbox;
 mod screen_text;
+pub mod selection;
 mod session;
 
 pub use bus_links::default_stream_socket_path;
@@ -28,9 +29,11 @@ pub use directory::{Acked, Captured, Done, NsState, Snapshot, TerminalDirectory,
 pub use glyph_vt::Theme;
 pub use hub::{DaemonState, HubOptions, SessionHub, SpawnOptions, SubscribeMode};
 pub use local_sock::fs_watch;
+pub use selection::{SelectionBounds, SelectionMode, TerminalSelection, WORD_BOUNDARY_DEFAULT};
 pub use session::{
-    merge_wire_modes, merge_wire_modes_for_proto, CachedLease, ExitInfo, ScreenFillDelta,
-    ScrollbackState, SessionStats, StateCursor, TakeRefusal, TerminalSession,
+    merge_wire_modes, merge_wire_modes_for_proto, CachedLease, ClipboardWrite, ExitInfo,
+    ScreenFillDelta, ScrollbackState, SessionStats, StateCursor, TakeRefusal, TerminalSession,
+    MAX_CLIPBOARD_WRITE_BYTES,
 };
 pub use term_cells::{Modes, MouseTracking, Screen};
 pub use termd_client::{

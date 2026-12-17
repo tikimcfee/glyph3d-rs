@@ -69,6 +69,12 @@ fn full_file() -> Value {
             "collapsed": true,
             "minimap_visible": false
         },
+        "terminal": {
+            "macos_option_as_alt": "left",
+            "selection_clear_on_typing": false,
+            "copy_on_select": !TerminalConfig::default().copy_on_select,
+            "osc52_clipboard": false
+        },
         "keybinds": {
             "wm_mod": "ctrl-alt",
             "overrides": { "save_state": "Ctrl+Alt+S", "toggle_minimap": null }
@@ -139,6 +145,10 @@ fn full_expected() -> StageLiveConfig {
     d.width = 300.0;
     d.collapsed = true;
     d.minimap_visible = false;
+    c.terminal.macos_option_as_alt = MacosOptionAsAlt::Left;
+    c.terminal.selection_clear_on_typing = false;
+    c.terminal.copy_on_select = !TerminalConfig::default().copy_on_select;
+    c.terminal.osc52_clipboard = false;
     c.keybinds.wm_mod = Some(StageModKey::CtrlAlt);
     c.keybinds.overrides.insert(
         KeybindAction::SaveState,

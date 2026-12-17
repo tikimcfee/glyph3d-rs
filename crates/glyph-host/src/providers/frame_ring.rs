@@ -623,6 +623,7 @@ mod tests {
             code: Some("KeyA".to_owned()),
             text: Some("a".to_owned()),
             pressed: true,
+            repeat: false,
             mods: Modifiers::default(),
         };
         p.handle_message(CompositorMessage::Input {
