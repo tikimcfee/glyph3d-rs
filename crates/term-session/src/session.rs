@@ -136,6 +136,9 @@ pub struct ScreenFillDelta {
     pub within_margins: bool,
     pub rewritten_cols: Vec<(u16, u16)>,
     pub vt_errors: u64,
+    /// True when this fill included a whole-screen scrollback viewport repaint (entering, moving
+    /// within, or returning from scrollback) rather than live in-place cell writes.
+    pub scrollback_repaint: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -151,6 +154,7 @@ impl PendingFillDelta {
         self.delta.scrolled_top = d.scrolled_top;
         self.delta.within_margins = d.within_margins();
         self.delta.vt_errors = vt_errors;
+        self.delta.scrollback_repaint = false;
         self.delta.rewritten_cols.clear();
         if !d.resized {
             let rw = d.rewritten_cols();
@@ -171,6 +175,7 @@ impl PendingFillDelta {
             self.delta.scrolled_top = next.scrolled_top;
             self.delta.within_margins = next.within_margins;
             self.delta.vt_errors = next.vt_errors;
+            self.delta.scrollback_repaint = next.scrollback_repaint;
             self.delta.rewritten_cols.clear();
             if !next.resized && !next.rewritten_cols.is_empty() {
                 self.delta
@@ -184,9 +189,11 @@ impl PendingFillDelta {
             self.delta.resized = true;
             self.delta.scrolled_top = 0;
             self.delta.within_margins = false;
+            self.delta.scrollback_repaint = false;
             self.delta.rewritten_cols.clear();
             return;
         }
+        self.delta.scrollback_repaint |= next.scrollback_repaint;
 
         let prev_whole_scroll = !self.delta.within_margins && self.delta.scrolled_top > 0;
         let next_whole_scroll = !next.within_margins && next.scrolled_top > 0;
@@ -878,8 +885,9 @@ impl TerminalSession {
         }
     }
 
-    /// Swaps in any finished screen/metadata published by `SessionWorker` since the last
-    /// call. Returns `true` iff the visible screen, metadata, notices, or refusals changed.
+    /// Swaps in any finished screen/metadata published by `SessionWorker` since the last call.
+    /// Returns `true` iff the visible screen, metadata, notices, refusals, fill delta, or queued
+    /// `OSC 52` clipboard writes changed.
     pub fn pump(&mut self) -> bool {
         if !self.shared.has_news.swap(false, Ordering::Acquire) {
             return false;
@@ -894,6 +902,7 @@ impl TerminalSession {
         let fill_delta = guard.pending_delta.take();
         let notices = std::mem::take(&mut guard.pending_notices);
         let refusals = std::mem::take(&mut guard.pending_take_refusals);
+        let has_clipboard = !guard.pending_clipboard_writes.is_empty();
         let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
         if meta_changed {
             self.meta = guard.meta.clone();
@@ -930,7 +939,12 @@ impl TerminalSession {
                 None => self.last_fill_delta = Some(next),
             }
         }
-        screen_changed || meta_changed || has_notices || has_refusals || has_fill_delta
+        screen_changed
+            || meta_changed
+            || has_notices
+            || has_refusals
+            || has_fill_delta
+            || has_clipboard
     }
 
     pub fn take_fill_delta(&mut self) -> Option<ScreenFillDelta> {
@@ -2264,6 +2278,7 @@ mod tests {
             within_margins,
             rewritten_cols,
             vt_errors: 0,
+            scrollback_repaint: false,
         }
     }
 

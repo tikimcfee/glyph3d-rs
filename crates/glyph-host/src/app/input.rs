@@ -375,11 +375,21 @@ impl StageApp {
 
     /// Drain selection redraw flags, `copy_on_select`, middle-click `PRIMARY` paste requests, and
     /// `OSC 52` clipboard writes from all live/waiting terminal providers.
+    ///
+    /// Security isolation: `OSC 52` clipboard writes are drained from every terminal (so stale
+    /// writes never accumulate and fire later upon focus), but only writes from the currently
+    /// keyboard-focused terminal are forwarded to the host / nested Wayland clipboard.
     pub(super) fn drain_terminal_side_effects(&mut self) -> bool {
         let mut changed = false;
         let mut copy_on_select_texts = Vec::new();
         let mut middle_paste_surfaces = Vec::new();
         let mut osc52_writes = Vec::new();
+        let focused_surface = self
+            .wm
+            .seat
+            .keyboard_focus
+            .and_then(|win_id| self.wm.windows.get(&win_id))
+            .map(|w| w.surface);
         for (&sid, provider) in &mut self.providers {
             if let HostProvider::Terminal(term) = provider {
                 if term.take_selection_dirty() {
@@ -391,7 +401,10 @@ impl StageApp {
                 if term.take_middle_paste_request() {
                     middle_paste_surfaces.push(sid);
                 }
-                osc52_writes.extend(term.take_clipboard_writes());
+                let writes = term.take_clipboard_writes();
+                if focused_surface == Some(sid) {
+                    osc52_writes.extend(writes);
+                }
             }
         }
         for text in copy_on_select_texts {
@@ -422,6 +435,10 @@ impl StageApp {
                     if let Some(cb) = self.clipboard.as_mut() {
                         cb.clear_target(ClipboardTarget::Clipboard);
                     }
+                    self.wayland
+                        .send(glyph_wayland::WaylandCommand::SetSelection {
+                            text: String::new(),
+                        });
                 } else {
                     self.write_stage_clipboard(write.text.clone());
                 }
@@ -1309,6 +1326,52 @@ mod tests {
                 .get_primary_in_memory()
                 .as_deref(),
             Some("osc52-prim")
+        );
+
+        // 4. Unfocused background terminal OSC 52 writes are drained & discarded (never clobber
+        //    the clipboard now or when later focused).
+        let (bg_win, bg_sid) = app
+            .open_terminal_window(
+                term_session::Target::namespace("test"),
+                "t2-bg".into(),
+                None,
+                "bg",
+                SplitPlacement::Default,
+                false,
+            )
+            .expect("open background terminal");
+        app.wm.dispatch(WmAction::FocusWindow(win_id));
+        app.drain_wm_effects();
+        app.clipboard
+            .as_mut()
+            .unwrap()
+            .write_from_stage("keep-me".to_owned());
+        if let Some(HostProvider::Terminal(bg)) = app.providers.get_mut(&bg_sid) {
+            bg.push_clipboard_write_for_test(term_session::ClipboardWrite {
+                selection: "c".to_owned(),
+                text: "clobbered-by-bg".to_owned(),
+            });
+        }
+        let _ = app.drain_terminal_side_effects();
+        assert_eq!(
+            app.clipboard
+                .as_ref()
+                .unwrap()
+                .get_text_in_memory()
+                .as_deref(),
+            Some("keep-me")
+        );
+        // Focusing the background terminal later must NOT replay the dropped write.
+        app.wm.dispatch(WmAction::FocusWindow(bg_win));
+        app.drain_wm_effects();
+        let _ = app.drain_terminal_side_effects();
+        assert_eq!(
+            app.clipboard
+                .as_ref()
+                .unwrap()
+                .get_text_in_memory()
+                .as_deref(),
+            Some("keep-me")
         );
     }
 }

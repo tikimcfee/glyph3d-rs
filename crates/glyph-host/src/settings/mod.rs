@@ -296,6 +296,7 @@ impl SettingsWindow {
         }
         if self.is_search_focused() && !self.search_query.is_empty() {
             self.search_query.clear();
+            self.search_scope_all = true;
             self.scroll_offset = 0;
             return SettingsOutcome::Redraw;
         }

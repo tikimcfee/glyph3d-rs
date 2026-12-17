@@ -708,6 +708,7 @@ impl CellsState {
             within_margins,
             rewritten_cols: trim_rewritten(rewritten),
             vt_errors: 0,
+            scrollback_repaint: false,
         }
     }
 
@@ -1613,6 +1614,7 @@ mod tests {
                 within_margins: d.within_margins(),
                 rewritten_cols: trim_rewritten(d.rewritten_cols().to_vec()),
                 vt_errors: 0,
+                scrollback_repaint: false,
             },
         )
     }

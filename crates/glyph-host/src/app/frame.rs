@@ -493,6 +493,9 @@ impl StageApp {
         // queries on an idle compositor honestly observe `wake_hz == 0.0` rather than counting
         // their own probe wakeup.
         let (ctrl_handled, ctrl_mutated) = self.drain_control_requests();
+        if ctrl_mutated {
+            self.sync_macos_option_as_alt();
+        }
 
         let providers_t0 = Instant::now();
         let wayland_events = self.drain_wayland_events();

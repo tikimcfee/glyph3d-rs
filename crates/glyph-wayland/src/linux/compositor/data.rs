@@ -344,8 +344,13 @@ impl Compositor {
         }
     }
 
-    /// The host's text is now the selection (a host app copied): offered to clients as text.
+    /// The host's text is now the selection (a host app copied): offered to clients as text, or
+    /// clears the nested selection when `text` is empty (e.g. an explicit `OSC 52` clear).
     pub fn set_host_selection(&mut self, core: &mut Core, board: Board, text: String) {
+        if text.is_empty() {
+            self.replace_selection(core, board, None);
+            return;
+        }
         let text: Arc<str> = text.into();
         self.replace_selection(core, board, Some(Source::Host(text.clone())));
         self.board(board).text = Some(text);

@@ -141,7 +141,7 @@ pub(crate) fn text_weight(screen: &Screen) -> usize {
         .count()
 }
 
-fn is_spacer_head(screen: &Screen, y: usize, x: usize) -> bool {
+pub(crate) fn is_spacer_head(screen: &Screen, y: usize, x: usize) -> bool {
     let cols = usize::from(screen.cols);
     x + 1 == cols
         && y + 1 < usize::from(screen.rows)

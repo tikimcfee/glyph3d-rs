@@ -901,13 +901,21 @@ fn cells_mode_delivers_event_clipboard_writes_and_clears() {
     }
 
     let mut received = Vec::new();
+    let mut pumped_for_clipboard = false;
     assert!(wake.wait_until(|| {
-        session.pump();
+        let pumped = session.pump();
         while let Some(cw) = session.take_clipboard_write() {
+            if pumped {
+                pumped_for_clipboard = true;
+            }
             received.push(cw);
         }
         received.len() >= 2
     }));
+    assert!(
+        pumped_for_clipboard,
+        "TerminalSession::pump() must return true on bare OSC 52 Event::Clipboard writes"
+    );
     assert_eq!(
         received,
         vec![

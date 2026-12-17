@@ -107,6 +107,7 @@ pub(super) struct SessionWorker {
     mouse_sgr: bool,
     state_modes: Option<WireModes>,
     viewing_scrollback: bool,
+    pending_scrollback_repaint: bool,
     scrollback_offset: u64,
     scrollback_max: u64,
     view_offset_zeroed: bool,
@@ -189,6 +190,7 @@ impl SessionWorker {
             mouse_sgr: false,
             state_modes: None,
             viewing_scrollback: false,
+            pending_scrollback_repaint: false,
             scrollback_offset: 0,
             scrollback_max: 0,
             view_offset_zeroed: false,
@@ -849,6 +851,9 @@ impl SessionWorker {
         }
         self.screen_cleared = false;
         self.cleared_for_delta = false;
+        if view || self.viewing_scrollback {
+            self.pending_scrollback_repaint = true;
+        }
         if self.viewing_scrollback != view {
             self.viewing_scrollback = view;
             self.meta_dirty = true;
@@ -1008,6 +1013,7 @@ impl SessionWorker {
         self.vt.resize(cols, rows);
         let grew_primary = !on_alt && (cols > prev_cols || rows > prev_rows);
         self.viewing_scrollback = false;
+        self.pending_scrollback_repaint = false;
         self.view_offset_zeroed = true;
         self.meta_dirty = true;
         self.synth_dirty = true;
@@ -1176,6 +1182,7 @@ impl SessionWorker {
         self.clear_awaits_frame = false;
         self.grow_repaint_due = None;
         self.viewing_scrollback = false;
+        self.pending_scrollback_repaint = false;
         self.view_offset_zeroed = true;
         self.screen_cleared = true;
         self.cleared_for_delta = true;
@@ -1407,20 +1414,27 @@ impl SessionWorker {
             return (cleared, self.vt.cursor_color());
         }
         if self.cells_active {
-            return (
-                self.finish_cells_screen(sync_active),
-                self.working_screen.cursor_color,
-            );
+            let changed = self.finish_cells_screen(sync_active);
+            if std::mem::take(&mut self.pending_scrollback_repaint) {
+                self.fill_scratch.has_fill = true;
+                self.fill_scratch.delta.scrollback_repaint = true;
+            }
+            return (changed, self.working_screen.cursor_color);
         }
         let changed = self.vt.fill(&mut self.working_screen);
         let vt_errors = std::mem::take(&mut self.vt_errors_since_publish);
+        let scrollback_repaint = std::mem::take(&mut self.pending_scrollback_repaint);
         if changed {
             self.fill_scratch
                 .capture_from_vt(self.vt.last_fill_delta(), vt_errors);
-        } else if vt_errors > 0 {
+            if scrollback_repaint {
+                self.fill_scratch.delta.scrollback_repaint = true;
+            }
+        } else if vt_errors > 0 || scrollback_repaint {
             self.fill_scratch.has_fill = true;
             self.fill_scratch.delta = ScreenFillDelta {
                 vt_errors,
+                scrollback_repaint,
                 ..ScreenFillDelta::default()
             };
         }

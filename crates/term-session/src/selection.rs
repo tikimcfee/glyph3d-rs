@@ -576,10 +576,13 @@ impl TerminalSelection {
         is_space(code) || self.boundary.contains(&code)
     }
 
-    fn select_word(&mut self, screen: &Screen, mut x: usize, y: usize) {
+    fn select_word(&mut self, screen: &Screen, mut x: usize, mut y: usize) {
         let cols = usize::from(screen.cols);
         let rows = usize::from(screen.rows);
-        if x > 0 && cell_width(screen, y, x) == 0 {
+        if screen_text::is_spacer_head(screen, y, x) {
+            y += 1;
+            x = 0;
+        } else if x > 0 && cell_width(screen, y, x) == 0 {
             x -= 1;
         }
         let kind = self.is_boundary(cell_code(screen, y, x));
@@ -594,6 +597,12 @@ impl TerminalSelection {
             } else {
                 (sy, sx - 1)
             };
+            if screen_text::is_spacer_head(screen, py, px) {
+                if px == 0 {
+                    break;
+                }
+                px -= 1;
+            }
             if px > 0 && cell_width(screen, py, px) == 0 {
                 px -= 1;
             }
@@ -607,7 +616,7 @@ impl TerminalSelection {
         let mut ey = y;
         let mut ex = x + usize::from(cell_width(screen, y, x).max(1));
         loop {
-            let (ny, nx) = if ex >= cols {
+            let (mut ny, mut nx) = if ex >= cols {
                 if ey + 1 >= rows || !row_wraps_into_next(screen, ey) {
                     break;
                 }
@@ -615,6 +624,10 @@ impl TerminalSelection {
             } else {
                 (ey, ex)
             };
+            if screen_text::is_spacer_head(screen, ny, nx) {
+                ny += 1;
+                nx = 0;
+            }
             if self.is_boundary(cell_code(screen, ny, nx)) != kind {
                 break;
             }
@@ -741,6 +754,7 @@ mod tests {
                 within_margins: d.within_margins(),
                 rewritten_cols: d.rewritten_cols().to_vec(),
                 vt_errors: 0,
+                scrollback_repaint: false,
             }
         };
 
@@ -787,5 +801,23 @@ mod tests {
         // Scrolling 3 more lines up pushes row 2 -> row 5 (off bottom) -> clears.
         assert!(sel.shift_for_scrollback(1, 4, 5));
         assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn word_selection_crosses_wide_char_soft_wrap_spacer_head() {
+        // Width 5: "abcd" occupies cols 0..4, wide '中' wraps to row 1 col 0 leaving a Ghostty
+        // wrap spacer head at (0, 4) with wrapped[0] == true.
+        let (_vt, screen) = fill_from_vt(5, 3, "abcd中ef ".as_bytes());
+        assert!(screen_text::is_spacer_head(&screen, 0, 4));
+        let mut sel = TerminalSelection::new();
+        // Double-click on 'a' (before spacer) selects the entire word across the soft wrap.
+        sel.start(&screen, 0.5, 0.5, SelectionMode::Word, false);
+        assert_eq!(sel.text(&screen), "abcd中ef");
+        // Double-click on '中' (after spacer) selects the exact same full word.
+        sel.start(&screen, 0.5, 1.5, SelectionMode::Word, false);
+        assert_eq!(sel.text(&screen), "abcd中ef");
+        // Double-click directly on the spacer head cell (0, 4) also selects the full word.
+        sel.start(&screen, 4.5, 0.5, SelectionMode::Word, false);
+        assert_eq!(sel.text(&screen), "abcd中ef");
     }
 }

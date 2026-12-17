@@ -557,7 +557,8 @@ pub struct TerminalProvider {
     active_option_as_alt: OptionAsAlt,
     selection: TerminalSelection,
     selection_dirty: bool,
-    last_scrollback_offset: u64,
+    displayed_scrollback_offset: u64,
+    pending_scrollback_shift: bool,
     last_alt_screen: bool,
     pending_copy_on_select: Option<String>,
     pending_middle_paste: bool,
@@ -621,7 +622,8 @@ impl TerminalProvider {
             active_option_as_alt: OptionAsAlt::Auto,
             selection: TerminalSelection::new(),
             selection_dirty: false,
-            last_scrollback_offset: 0,
+            displayed_scrollback_offset: 0,
+            pending_scrollback_shift: false,
             last_alt_screen: false,
             pending_copy_on_select: None,
             pending_middle_paste: false,
@@ -656,7 +658,8 @@ impl TerminalProvider {
     pub fn attach(&mut self, session: TerminalSession) {
         self.unborn = None;
         // The next poll commits the live screen and reports a title change.
-        self.last_scrollback_offset = session.scrollback().offset;
+        self.displayed_scrollback_offset = session.scrollback().offset;
+        self.pending_scrollback_shift = false;
         self.last_alt_screen = session.modes().alt_screen;
         self.backend = TerminalBackend::Live(Box::new(session));
         self.closing = false;
@@ -682,7 +685,8 @@ impl TerminalProvider {
         self.label_kept_screen(why);
         self.pointer_capture = PointerCapture::None;
         self.last_mouse_cell = None;
-        self.last_scrollback_offset = 0;
+        self.displayed_scrollback_offset = 0;
+        self.pending_scrollback_shift = false;
         self.last_alt_screen = false;
     }
 
@@ -1502,23 +1506,15 @@ impl SurfaceProvider for TerminalProvider {
                         self.last_screen_gen = gen;
                         fresh = true;
                     }
-                    if scrollback_offset != self.last_scrollback_offset {
-                        if fill_delta.as_ref().is_some_and(|d| d.resized) {
-                            if self.selection.clear() {
-                                self.selection_dirty = true;
-                            }
-                        } else if self.selection.shift_for_scrollback(
-                            self.last_scrollback_offset,
-                            scrollback_offset,
-                            self.cached_screen.rows,
-                        ) {
-                            self.selection_dirty = true;
-                        }
-                        self.last_scrollback_offset = scrollback_offset;
-                    } else if let Some(delta) = fill_delta {
-                        if self.selection.sync_after_fill(&self.cached_screen, &delta) {
-                            self.selection_dirty = true;
-                        }
+                    if sync_selection_after_screen_poll(
+                        &mut self.selection,
+                        &self.cached_screen,
+                        &mut self.displayed_scrollback_offset,
+                        &mut self.pending_scrollback_shift,
+                        scrollback_offset,
+                        fill_delta.as_ref(),
+                    ) {
+                        self.selection_dirty = true;
                     }
                 }
             }
@@ -1583,6 +1579,68 @@ impl SurfaceProvider for TerminalProvider {
     fn cell_screen(&self) -> Option<Arc<Screen>> {
         Some(Arc::clone(&self.cached_screen))
     }
+}
+
+/// Synchronize an active [`TerminalSelection`] across one `TerminalProvider::poll()` tick.
+///
+/// `WorkerControl::ViewReply` (which updates `scrollback_offset`) and the matching whole-screen
+/// `CELLS FULL`/`REPAINT` (stamped `delta.scrollback_repaint == true`) arrive on separate queues
+/// and may publish on different ticks in either order. This state machine keeps selection locked
+/// to the actually displayed screen in all three orderings (same-tick, `ViewReply`-first, and
+/// `FULL`-first) without falsely clearing or misaligning the selection.
+fn sync_selection_after_screen_poll(
+    selection: &mut TerminalSelection,
+    screen: &Screen,
+    displayed_scrollback_offset: &mut u64,
+    pending_scrollback_shift: &mut bool,
+    scrollback_offset: u64,
+    fill_delta: Option<&term_session::ScreenFillDelta>,
+) -> bool {
+    if fill_delta.is_some_and(|d| d.resized) {
+        *displayed_scrollback_offset = scrollback_offset;
+        *pending_scrollback_shift = false;
+        return selection.clear();
+    }
+
+    let scrollback_repaint = fill_delta.is_some_and(|d| d.scrollback_repaint);
+    if scrollback_repaint {
+        if scrollback_offset != *displayed_scrollback_offset {
+            let dirty = selection.shift_for_scrollback(
+                *displayed_scrollback_offset,
+                scrollback_offset,
+                screen.rows,
+            );
+            *displayed_scrollback_offset = scrollback_offset;
+            *pending_scrollback_shift = false;
+            return dirty;
+        }
+        // The scrolled screen frame landed before `ViewReply` updated `scrollback_offset`:
+        // hold the selection across this viewport repaint and shift once `ViewReply` arrives.
+        *pending_scrollback_shift = true;
+        return false;
+    }
+
+    if *pending_scrollback_shift && scrollback_offset != *displayed_scrollback_offset {
+        let dirty = selection.shift_for_scrollback(
+            *displayed_scrollback_offset,
+            scrollback_offset,
+            screen.rows,
+        );
+        *displayed_scrollback_offset = scrollback_offset;
+        *pending_scrollback_shift = false;
+        return dirty;
+    }
+
+    // If `ViewReply` landed first (before the scrolled `FULL`/`REPAINT`), wait for the matching
+    // `scrollback_repaint` screen update so selection never misaligns against the old screen.
+    if scrollback_offset != *displayed_scrollback_offset {
+        return false;
+    }
+
+    if let Some(delta) = fill_delta {
+        return selection.sync_after_fill(screen, delta);
+    }
+    false
 }
 
 /// Pure screen-cell link lookup shared by [`TerminalProvider::link_at_px`] and unit tests.
@@ -2910,5 +2968,96 @@ mod tests {
             ),
             MacosLegacyKeyAction::Forward
         );
+    }
+
+    #[test]
+    fn scrollback_selection_sync_handles_same_tick_and_both_split_tick_orderings() {
+        let screen = Screen::new(20, 6);
+        let full_scrollback_delta = term_session::ScreenFillDelta {
+            resized: false,
+            scrolled_top: 0,
+            within_margins: false,
+            rewritten_cols: vec![(0, 20); 6],
+            vt_errors: 0,
+            scrollback_repaint: true,
+        };
+
+        // 1. Same-tick: ViewReply + scrollback FULL arrive together -> shifts cleanly, never clears.
+        let mut sel = TerminalSelection::new();
+        sel.set(&screen, 2, 1, 8, 1, false);
+        let (mut disp, mut pending) = (0u64, false);
+        assert!(sync_selection_after_screen_poll(
+            &mut sel,
+            &screen,
+            &mut disp,
+            &mut pending,
+            2,
+            Some(&full_scrollback_delta),
+        ));
+        assert_eq!((sel.r0, sel.r1), (3, 3));
+        assert_eq!((disp, pending), (2, false));
+
+        // 2. Split-tick (ViewReply first, FULL second): tick 1 holds alignment on old screen,
+        //    tick 2 shifts cleanly on scrollback_repaint without overlaps_rewritten clearing it.
+        let mut sel = TerminalSelection::new();
+        sel.set(&screen, 2, 1, 8, 1, false);
+        let (mut disp, mut pending) = (0u64, false);
+        assert!(!sync_selection_after_screen_poll(
+            &mut sel,
+            &screen,
+            &mut disp,
+            &mut pending,
+            2,
+            None,
+        ));
+        assert_eq!((sel.r0, sel.r1, disp), (1, 1, 0));
+        assert!(sync_selection_after_screen_poll(
+            &mut sel,
+            &screen,
+            &mut disp,
+            &mut pending,
+            2,
+            Some(&full_scrollback_delta),
+        ));
+        assert_eq!((sel.r0, sel.r1, disp, pending), (3, 3, 2, false));
+
+        // 3. Split-tick (FULL first, ViewReply second): tick 1 preserves selection across full
+        //    repaint, tick 2 applies the deferred shift when ViewReply lands.
+        let mut sel = TerminalSelection::new();
+        sel.set(&screen, 2, 1, 8, 1, false);
+        let (mut disp, mut pending) = (0u64, false);
+        assert!(!sync_selection_after_screen_poll(
+            &mut sel,
+            &screen,
+            &mut disp,
+            &mut pending,
+            0,
+            Some(&full_scrollback_delta),
+        ));
+        assert_eq!((sel.r0, sel.r1, disp, pending), (1, 1, 0, true));
+        assert!(sync_selection_after_screen_poll(
+            &mut sel,
+            &screen,
+            &mut disp,
+            &mut pending,
+            2,
+            None,
+        ));
+        assert_eq!((sel.r0, sel.r1, disp, pending), (3, 3, 2, false));
+
+        // 4. Normal live rewrite (scrollback_repaint == false) over selected cols still clears.
+        let live_rewrite = term_session::ScreenFillDelta {
+            rewritten_cols: vec![(0, 0), (0, 0), (0, 0), (0, 10)],
+            ..term_session::ScreenFillDelta::default()
+        };
+        assert!(sync_selection_after_screen_poll(
+            &mut sel,
+            &screen,
+            &mut disp,
+            &mut pending,
+            2,
+            Some(&live_rewrite),
+        ));
+        assert!(sel.is_empty());
     }
 }
