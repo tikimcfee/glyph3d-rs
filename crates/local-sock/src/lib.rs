@@ -32,3 +32,33 @@ pub use server::{
     AcceptConfig, AcceptHandler, AcceptLoopHandle, AcceptLoopState, BindError, BindOptions,
     BoundSocket, ClientSlotGuard, SocketLock,
 };
+
+/// Cached hostname of the local machine (`gethostname(2)` on Unix, falling back to `HOSTNAME`).
+#[must_use]
+pub fn local_machine_hostname() -> Option<&'static str> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(detect_local_hostname).as_deref()
+}
+
+fn detect_local_hostname() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid writable storage of length `buf.len()`; `gethostname` writes at
+        // most `buf.len()` bytes and we search for NUL within `buf.len()`.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}

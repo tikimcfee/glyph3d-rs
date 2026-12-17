@@ -6,7 +6,143 @@
 //! lexical path resolution against `OSC 7` / plain `cwd`, and OAuth loopback callback detection
 //! (`localhost`, `127.0.0.1`, `[::1]` on unprivileged ports `>= 1024`).
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
+
+use crate::markdown::DocumentMode;
+
+/// Maximum local or remote file size loaded into a File / Markdown Viewer modal (`2 MiB`).
+pub const MAX_VIEWER_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Whether a resolved link came from the local machine or a remote host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkOrigin {
+    Local,
+    Remote { host: String },
+}
+
+/// Classifies a host string as [`LinkOrigin::Local`] or [`LinkOrigin::Remote`].
+///
+/// Treats empty hosts, `"local"`, loopback addresses (`127.0.0.1`, `::1`, `localhost`), and any
+/// hostname matching `local_hostname` (via [`is_same_host`]) as local.
+#[must_use]
+pub fn origin_for_host(host: &str, local_hostname: Option<&str>) -> LinkOrigin {
+    let h = host.trim();
+    if h.is_empty()
+        || h.eq_ignore_ascii_case("local")
+        || h.eq_ignore_ascii_case("localhost")
+        || h == "127.0.0.1"
+        || h == "::1"
+        || local_hostname.is_some_and(|local| !local.is_empty() && is_same_host(h, local))
+    {
+        return LinkOrigin::Local;
+    }
+    LinkOrigin::Remote { host: h.to_owned() }
+}
+
+/// Validated text/Markdown document ready for a File Viewer modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedViewerFile {
+    pub path: PathBuf,
+    pub title: String,
+    pub subtitle: String,
+    pub mode: DocumentMode,
+    pub text: String,
+}
+
+/// Chooses [`DocumentMode::Markdown`] for `.md`/`.markdown`/`.mdx` paths and
+/// [`DocumentMode::PlainText`] for all other source/text files.
+#[must_use]
+pub fn detect_document_mode(path: &Path) -> DocumentMode {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("md" | "markdown" | "mdx") => DocumentMode::Markdown,
+        _ => DocumentMode::PlainText,
+    }
+}
+
+/// Extracts a human-friendly viewer title: first `# ` heading for Markdown documents (when
+/// present), otherwise the file basename or `"File"`.
+#[must_use]
+pub fn document_title(path: &Path, mode: DocumentMode, text: &str) -> String {
+    if mode == DocumentMode::Markdown {
+        for line in text.lines().take(24) {
+            if let Some(rest) = line.trim().strip_prefix("# ") {
+                let title = rest.trim();
+                if !title.is_empty() {
+                    return title.to_owned();
+                }
+            }
+        }
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("File")
+        .to_owned()
+}
+
+/// Validates bounded file bytes for text/Markdown viewing (rejecting NUL bytes and invalid UTF-8).
+pub fn decode_viewer_text(path: &Path, bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.len() as u64 > MAX_VIEWER_FILE_BYTES {
+        return Err(format!("{} exceeds 2 MiB viewer limit", path.display()));
+    }
+    if bytes.contains(&0) {
+        return Err(format!(
+            "{} appears to be a binary file (contains NUL bytes)",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "{} is not valid UTF-8 text (binary file cannot be previewed)",
+            path.display()
+        )
+    })
+}
+
+/// Validates raw bytes and constructs a [`LoadedViewerFile`] with canonical title, subtitle, and
+/// [`DocumentMode`].
+pub fn loaded_viewer_file(path: PathBuf, bytes: Vec<u8>) -> Result<LoadedViewerFile, String> {
+    let text = decode_viewer_text(&path, bytes)?;
+    let title = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("File")
+        .to_owned();
+    let subtitle = path.display().to_string();
+    let mode = detect_document_mode(&path);
+    Ok(LoadedViewerFile {
+        path,
+        title,
+        subtitle,
+        mode,
+        text,
+    })
+}
+
+/// Extensible remote file fetcher (for future `rmuxai` bus file-read integration).
+pub trait RemoteFileFetcher: Send + Sync {
+    /// Fetch up to `max_bytes` of `path` from remote `host`.
+    fn fetch_file(&self, host: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
+}
+
+/// Default offline/unapproved remote file fetcher that surfaces an actionable host notice.
+pub struct DefaultRemoteFileFetcher;
+
+impl RemoteFileFetcher for DefaultRemoteFileFetcher {
+    fn fetch_file(&self, host: &str, path: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
+        Err(format!(
+            "Remote file on {host}:{path} — host preview fetch pending rmuxai approval"
+        ))
+    }
+}
 
 /// Parsed file path reference with optional source location and remote host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1138,5 +1274,36 @@ mod tests {
         ] {
             assert_eq!(detect_oauth_loopback(bad), None, "must reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn origin_for_host_and_viewer_decode_enforce_local_and_binary_rules() {
+        assert_eq!(origin_for_host("", Some("workstation")), LinkOrigin::Local);
+        assert_eq!(
+            origin_for_host("local", Some("workstation")),
+            LinkOrigin::Local
+        );
+        assert_eq!(
+            origin_for_host("workstation.local", Some("workstation")),
+            LinkOrigin::Local
+        );
+        assert_eq!(
+            origin_for_host("peer-box", Some("workstation")),
+            LinkOrigin::Remote {
+                host: "peer-box".to_owned()
+            }
+        );
+
+        let md = loaded_viewer_file(
+            PathBuf::from("/tmp/README.md"),
+            b"# Welcome\n\nBody.\n".to_vec(),
+        )
+        .expect("md loads");
+        assert_eq!(md.mode, DocumentMode::Markdown);
+        assert_eq!(md.title, "README.md");
+        assert_eq!(document_title(&md.path, md.mode, &md.text), "Welcome");
+
+        let err = decode_viewer_text(Path::new("/tmp/a.bin"), b"abc\0def".to_vec()).unwrap_err();
+        assert!(err.contains("binary"));
     }
 }

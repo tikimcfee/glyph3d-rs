@@ -38,9 +38,11 @@ pub use guide::{
 };
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
 pub use links::{
-    classify_uri, detect_oauth_loopback, is_same_host, link_at_byte, percent_decode,
-    resolve_file_ref, scan_links, DetectedLink, FileRefTarget, LinkKind, LoopbackAuthTarget,
-    LoopbackKind, ResolvedFilePath,
+    classify_uri, decode_viewer_text, detect_document_mode, detect_oauth_loopback, document_title,
+    is_same_host, link_at_byte, loaded_viewer_file, origin_for_host, percent_decode,
+    resolve_file_ref, scan_links, DefaultRemoteFileFetcher, DetectedLink, FileRefTarget, LinkKind,
+    LinkOrigin, LoadedViewerFile, LoopbackAuthTarget, LoopbackKind, RemoteFileFetcher,
+    ResolvedFilePath, MAX_VIEWER_FILE_BYTES,
 };
 pub use plugin_wire::{
     validate_draw_list, MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput,

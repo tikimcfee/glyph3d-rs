@@ -11,22 +11,20 @@
 //!   tracked by child PID and cleaned up on drop.
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::ErrorKind;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 
-use glyph_ui::links::{classify_uri, LinkKind, ResolvedFilePath};
-use glyph_ui::DocumentMode;
+use glyph_ui::links::{classify_uri, loaded_viewer_file, LinkKind, ResolvedFilePath};
+pub use glyph_ui::links::{
+    detect_document_mode, LinkOrigin, LoadedViewerFile, RemoteFileFetcher, MAX_VIEWER_FILE_BYTES,
+};
+pub use local_sock::local_machine_hostname;
 use serde::{Deserialize, Serialize};
 use term_cells::LogicalCellSpan;
 
 use crate::palette::expand_tilde_path;
-
-/// Maximum local file size loaded into the floating File/Markdown Viewer modal (`2 MiB`).
-pub const MAX_VIEWER_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Live-patchable clickable-link and remote OAuth settings (`stage.json` `"links"` section).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,13 +33,6 @@ pub struct LinksConfig {
     /// Opt-in local SSH loopback forwarding (`127.0.0.1:<port>:127.0.0.1:<port>`) when clicking an
     /// OAuth loopback callback URL inside a remote terminal (`false` by default).
     pub remote_oauth_ssh_forward: bool,
-}
-
-/// Whether a resolved link came from a local terminal/document or a remote terminal host.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LinkOrigin {
-    Local,
-    Remote { host: String },
 }
 
 /// One clickable link resolved under a terminal cell, ready for hover underline, preview, and
@@ -176,43 +167,6 @@ pub fn validate_remote_host(host: &str) -> Result<(), String> {
         return Err(format!("invalid remote host {host:?}"));
     }
     termd_client::validate_name("host", trimmed).map_err(|e| format!("invalid remote host: {e}"))
-}
-
-/// Cached hostname of this local machine (used to normalize `OSC 7` / `OSC 8`
-/// `file://$HOSTNAME/...` URIs as local rather than remote).
-#[must_use]
-pub fn local_machine_hostname() -> Option<&'static str> {
-    static HOST: OnceLock<Option<String>> = OnceLock::new();
-    HOST.get_or_init(detect_local_hostname).as_deref()
-}
-
-fn detect_local_hostname() -> Option<String> {
-    #[cfg(unix)]
-    {
-        let mut buf = [0u8; 256];
-        // SAFETY: `buf` is valid writable storage of length `buf.len()`; `gethostname` writes at
-        // most `buf.len()` bytes and we NUL-terminate defensively before reading.
-        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-        if rc == 0 {
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            if let Ok(s) = std::str::from_utf8(&buf[..end]) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
-            }
-        }
-    }
-    std::env::var("HOSTNAME")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
-/// Extensible remote file fetcher (for future `rmuxai` bus file-read integration).
-pub trait RemoteFileFetcher: Send + Sync {
-    /// Fetch up to `max_bytes` of `path` from remote `host`.
-    fn fetch_file(&self, host: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
 }
 
 /// Handle describing one active local loopback forward established by a [`RemoteLoopbackBridge`].
@@ -385,107 +339,35 @@ impl Drop for SshLoopbackBridge {
     }
 }
 
-/// Validated text/Markdown document loaded from disk for the floating File Viewer modal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadedViewerFile {
-    pub path: PathBuf,
-    pub title: String,
-    pub subtitle: String,
-    pub mode: DocumentMode,
-    pub text: String,
-}
-
-/// Choose [`DocumentMode::Markdown`] for `.md`/`.markdown`/`.mdx` paths and
-/// [`DocumentMode::PlainText`] for all other source/text files.
-#[must_use]
-pub fn detect_document_mode(path: &Path) -> DocumentMode {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("md" | "markdown" | "mdx") => DocumentMode::Markdown,
-        _ => DocumentMode::PlainText,
-    }
-}
-
 /// Validate and read a local text or Markdown file for the floating viewer modal.
 ///
 /// Enforces:
-/// - `O_NONBLOCK` open on Unix followed by `fstat` regular-file verification (never blocks on
-///   FIFOs/devices or opens directories),
+/// - `O_NONBLOCK` open on Unix followed by `fstat` regular-file verification (via
+///   [`local_sock::read_bounded`]; never blocks on FIFOs/devices or opens directories),
 /// - strict [`MAX_VIEWER_FILE_BYTES`] (`2 MiB`) size limit,
-/// - NUL-byte and UTF-8 binary guard.
+/// - NUL-byte and UTF-8 binary guard (via [`glyph_ui::links::loaded_viewer_file`]).
 pub fn load_local_viewer_file(raw_path: &Path) -> Result<LoadedViewerFile, String> {
     if raw_path.as_os_str().is_empty() {
         return Err("file path must not be empty".to_owned());
     }
     let expanded = expand_tilde_path(&raw_path.to_string_lossy());
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts
-        .open(&expanded)
-        .map_err(|e| format!("cannot open {}: {e}", expanded.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot stat {}: {e}", expanded.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", expanded.display()));
-    }
-    if meta.len() > MAX_VIEWER_FILE_BYTES {
-        return Err(format!(
-            "{} exceeds 2 MiB viewer limit ({} bytes)",
-            expanded.display(),
-            meta.len()
-        ));
-    }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
-    file.take(MAX_VIEWER_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("failed reading {}: {e}", expanded.display()))?;
-    if bytes.len() as u64 > MAX_VIEWER_FILE_BYTES {
-        return Err(format!("{} exceeds 2 MiB viewer limit", expanded.display()));
-    }
-    if bytes.contains(&0) {
-        return Err(format!(
-            "{} appears to be a binary file (contains NUL bytes)",
-            expanded.display()
-        ));
-    }
-    let text = String::from_utf8(bytes).map_err(|_| {
-        format!(
-            "{} is not valid UTF-8 text (binary file cannot be previewed)",
-            expanded.display()
-        )
+    let bytes = local_sock::read_bounded(&expanded, MAX_VIEWER_FILE_BYTES).map_err(|e| {
+        if e.kind() == ErrorKind::InvalidData {
+            format!("{} exceeds 2 MiB viewer limit", expanded.display())
+        } else {
+            format!("cannot read {}: {e}", expanded.display())
+        }
     })?;
     let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
-    let title = canonical
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("File")
-        .to_owned();
-    let subtitle = canonical.display().to_string();
-    let mode = detect_document_mode(&canonical);
-    Ok(LoadedViewerFile {
-        path: canonical,
-        title,
-        subtitle,
-        mode,
-        text,
-    })
+    loaded_viewer_file(canonical, bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glyph_ui::DocumentMode;
     use std::fs;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
