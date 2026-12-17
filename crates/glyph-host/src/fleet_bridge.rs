@@ -396,7 +396,7 @@ impl FleetBridge {
             let Some(fleet) = w_me.get().and_then(Weak::upgrade) else {
                 return;
             };
-            if reproject(&w_seen, &fleet.snapshot()) {
+            if reproject(&w_seen, &fleet.snapshot()) || fleet.has_replies() {
                 w_wake();
             }
         });
@@ -483,6 +483,24 @@ impl FleetBridge {
         if let Some(fleet) = &self.fleet {
             fleet.refresh();
         }
+    }
+
+    /// Request one bounded regular-file read from `host` over the fleet bus (`OP_READ_FILE`).
+    /// Returns `None` when the fleet bridge is disabled.
+    #[must_use]
+    pub fn read_file(&self, host: &str, path: &str, max_bytes: u64) -> Option<u64> {
+        self.fleet
+            .as_deref()
+            .map(|f| f.read_file(host, path, max_bytes))
+    }
+
+    /// Drain pending RPC replies (such as `read_file` responses) in arrival order.
+    #[must_use]
+    pub fn take_replies(&self) -> Vec<fleet_client::Reply> {
+        self.fleet
+            .as_deref()
+            .map(Fleet::take_replies)
+            .unwrap_or_default()
     }
 
     /// Resolve a titlebar status pill `(label, sRGB color)` for a local terminal window, if it

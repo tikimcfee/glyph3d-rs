@@ -474,6 +474,7 @@ impl StageApp {
                 self.host_groups_changed(&host, &groups, up);
             }
             self.remote_hosts = next.into_iter().map(|(h, _)| h).collect();
+            self.drain_fleet_replies();
         }
         if fleet_dirty && self.palette.is_open() {
             self.hydrate_palette_dynamic();

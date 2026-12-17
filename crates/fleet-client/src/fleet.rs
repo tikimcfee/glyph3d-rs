@@ -25,9 +25,10 @@ use agent_manager_core::state::{Effect, Job};
 use agent_manager_core::{Model, Slice, TaskReply, View};
 use agent_wire::{
     CleanupRequest, ControlEvent, ControlHelloData, ControlOp, ControlResponse, KindedEvent,
-    ManageRequest, ManageTrackRequest, ManageUntrackRequest, ManageViewRequest, RespondRequest,
-    ResumeRequest, ReviveRequest, TranscriptRequest, OP_CLEANUP, OP_MANAGE_TRACK,
-    OP_MANAGE_UNTRACK, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_TRANSCRIPT, OP_VIEW,
+    ManageRequest, ManageTrackRequest, ManageUntrackRequest, ManageViewRequest, ReadFileRequest,
+    ReadFileResponse, RespondRequest, ResumeRequest, ReviveRequest, TranscriptRequest, OP_CLEANUP,
+    OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_READ_FILE, OP_RESPOND, OP_RESUME, OP_REVIVE,
+    OP_TRANSCRIPT, OP_VIEW,
 };
 
 use crate::control::{ControlClient, ControlNote, ControlSink};
@@ -640,6 +641,51 @@ impl std::fmt::Debug for Fleet {
     }
 }
 
+/// Decoded outcome of one `OP_READ_FILE` [`Reply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadFileOutcome {
+    /// File fit within `max_bytes` and decoded cleanly from base64.
+    Loaded {
+        /// Resolved path read on the serving host.
+        path: String,
+        /// Exact raw file bytes.
+        bytes: Vec<u8>,
+    },
+    /// File exceeded the requested soft cap; callers may prompt and retry up to `ceiling_bytes`.
+    TooLarge {
+        path: String,
+        size: u64,
+        max_bytes: u64,
+        ceiling_bytes: u64,
+    },
+}
+
+/// Decodes a [`Reply`] returned for [`Fleet::read_file`] (`OP_READ_FILE`).
+pub fn decode_read_file_reply(reply: &Reply) -> Result<ReadFileOutcome, String> {
+    let raw = match &reply.result {
+        Ok(raw) if !raw.is_empty() => raw,
+        Ok(_) => return Err("empty read_file reply".to_owned()),
+        Err(err) => return Err(err.clone()),
+    };
+    let resp: ReadFileResponse =
+        serde_json::from_str(raw).map_err(|e| format!("bad read_file reply: {e}"))?;
+    if resp.too_large {
+        return Ok(ReadFileOutcome::TooLarge {
+            path: resp.path,
+            size: resp.size,
+            max_bytes: resp.max_bytes,
+            ceiling_bytes: resp.ceiling_bytes,
+        });
+    }
+    let bytes = resp
+        .decode_content()
+        .map_err(|e| format!("bad read_file content: {e}"))?;
+    Ok(ReadFileOutcome::Loaded {
+        path: resp.path,
+        bytes,
+    })
+}
+
 impl Fleet {
     /// Connects to `socket` as `client_name` (reconnecting on its own) and follows `slices`.
     ///
@@ -796,6 +842,18 @@ impl Fleet {
         self.rpc("", OP_MANAGE_TRACK, payload)
     }
 
+    /// Reads one bounded regular file on `host` (`OP_READ_FILE`, empty `host` = local bus).
+    /// `max_bytes == 0` uses the bus default (2 MiB); replies decode via
+    /// [`decode_read_file_reply`].
+    pub fn read_file(&self, host: &str, path: &str, max_bytes: u64) -> u64 {
+        let req = ReadFileRequest {
+            path: path.to_owned(),
+            max_bytes,
+        };
+        let payload = serde_json::to_value(req).expect("ReadFileRequest serializes");
+        self.rpc(host, OP_READ_FILE, payload)
+    }
+
     /// Paused, the fleet unsubscribes, drops events with no wake and reads nothing (for a screen
     /// that is off); unpaused, it subscribes again and reads afresh once.
     pub fn set_paused(&self, paused: bool) {
@@ -803,6 +861,12 @@ impl Fleet {
             i.paused = paused;
             i.items.push_back(Item::Pause(paused));
         });
+    }
+
+    /// Whether any replies to [`Fleet::rpc`] are waiting for [`Fleet::take_replies`].
+    #[must_use]
+    pub fn has_replies(&self) -> bool {
+        !lock(&self.shared.replies).is_empty()
     }
 
     /// Replies to [`Fleet::rpc`] that arrived since the last call, in arrival order.

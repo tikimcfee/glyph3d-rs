@@ -29,6 +29,17 @@ const MAX_SEARCH_QUERY_CHARS: usize = 64;
 const MAX_HISTORY_DEPTH: usize = 64;
 const WHEEL_SCROLL_LINES: usize = 3;
 
+/// Pending confirmation to load a remote file larger than the default 2 MiB preview cap
+/// (still bounded by `OP_READ_FILE`'s 8 MiB ceiling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LargeRemoteConfirm {
+    pub host: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub size: u64,
+    pub push_history: bool,
+}
+
 /// Host action requested by [`FileViewerWindow`] after handling an input event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewerOutcome {
@@ -45,6 +56,8 @@ pub enum ViewerOutcome {
         base_dir: Option<PathBuf>,
         origin: LinkOrigin,
     },
+    /// User confirmed loading a large remote file up to the bus read ceiling.
+    ConfirmLargeRemote(LargeRemoteConfirm),
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +75,8 @@ struct ViewerDoc {
     scroll_offset: usize,
     /// One-shot line number to center once the live viewport dimensions are known.
     pending_center_line: Option<u32>,
+    /// Present when this document is a large-remote-file confirmation prompt.
+    large_confirm: Option<LargeRemoteConfirm>,
 }
 
 /// Pure state machine for the native floating File / Markdown Viewer modal.
@@ -194,7 +209,11 @@ impl FileViewerWindow {
                 }
                 self.history.push(prev);
             }
-        } else {
+        } else if self
+            .current
+            .as_ref()
+            .is_none_or(|d| d.large_confirm.is_none())
+        {
             self.history.clear();
         }
         let subtitle = match &origin {
@@ -223,12 +242,58 @@ impl FileViewerWindow {
             focus_line: clean_line,
             scroll_offset: 0,
             pending_center_line: clean_line,
+            large_confirm: None,
         };
         self.current = Some(doc);
         self.open = true;
         self.search_query.clear();
         self.search_focused = false;
         self.last_draw = None;
+    }
+
+    /// Open a confirmation prompt for a remote file larger than `max_bytes` (and within
+    /// `ceiling_bytes`). Pressing `Enter` or clicking the link emits
+    /// [`ViewerOutcome::ConfirmLargeRemote`].
+    pub fn open_large_remote_confirm(
+        &mut self,
+        confirm: LargeRemoteConfirm,
+        max_bytes: u64,
+        ceiling_bytes: u64,
+    ) {
+        let size_s = glyph_ui::links::format_byte_size(confirm.size);
+        let cap_s = glyph_ui::links::format_byte_size(max_bytes);
+        let ceil_s = glyph_ui::links::format_byte_size(ceiling_bytes);
+        let md = format!(
+            "# Large Remote File\n\n\
+             **Host:** `{host}`\n\
+             **Path:** `{path}`\n\
+             **Size:** {size_s} (default preview cap is {cap_s}; bus ceiling is {ceil_s})\n\n\
+             [Load full file ({size_s})]({path})\n\n\
+             Press **Enter** or click the link above to fetch the full file, or **Esc** to cancel.\n",
+            host = confirm.host,
+            path = confirm.path,
+        );
+        let path = PathBuf::from(&confirm.path);
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Large File")
+            .to_owned();
+        let loaded = LoadedViewerFile {
+            path,
+            title,
+            subtitle: confirm.path.clone(),
+            mode: DocumentMode::Markdown,
+            text: md,
+        };
+        let origin = LinkOrigin::Remote {
+            host: confirm.host.clone(),
+        };
+        self.open_loaded(loaded, origin, None, confirm.push_history);
+        if let Some(doc) = self.current.as_mut() {
+            doc.large_confirm = Some(confirm);
+        }
     }
 
     /// Pop the `< Back` history stack and restore the previous document, returning `true` when
@@ -542,6 +607,16 @@ impl FileViewerWindow {
         if mods.ctrl || mods.alt || mods.super_key {
             return false;
         }
+        if !self.search_focused
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|d| d.large_confirm.is_some())
+            && (matches!(code, Some(KeyCode::Enter | KeyCode::NumpadEnter))
+                || matches!(logical, Key::Named(NamedKey::Enter)))
+        {
+            return true;
+        }
         let is_nav = matches!(
             code,
             Some(
@@ -725,6 +800,14 @@ impl FileViewerWindow {
             };
         }
 
+        if !self.search_focused
+            && (matches!(code, Some(KeyCode::Enter | KeyCode::NumpadEnter))
+                || matches!(logical, Key::Named(NamedKey::Enter)))
+        {
+            if let Some(confirm) = self.current.as_ref().and_then(|d| d.large_confirm.clone()) {
+                return ViewerOutcome::ConfirmLargeRemote(confirm);
+            }
+        }
         if self.search_focused
             && (matches!(code, Some(KeyCode::Enter | KeyCode::NumpadEnter))
                 || matches!(logical, Key::Named(NamedKey::Enter)))
@@ -938,25 +1021,31 @@ impl FileViewerWindow {
             }
             other => {
                 if let Some(link_idx) = parse_guide_link_hit(other) {
-                    let win_size = self.window_size(viewport);
-                    let model = self.build_model(viewport, theme.font_px);
-                    if let Some(span) = guide_link_at(&model, win_size, link_idx) {
-                        let base_dir = self
-                            .current
-                            .as_ref()
-                            .and_then(|d| d.path.parent().map(Path::to_path_buf));
-                        let origin = self
-                            .current
-                            .as_ref()
-                            .map_or(LinkOrigin::Local, |d| d.origin.clone());
-                        ViewerOutcome::OpenLink {
-                            target: span.target,
-                            raw: span.raw,
-                            base_dir,
-                            origin,
-                        }
+                    if let Some(confirm) =
+                        self.current.as_ref().and_then(|d| d.large_confirm.clone())
+                    {
+                        ViewerOutcome::ConfirmLargeRemote(confirm)
                     } else {
-                        ViewerOutcome::Ignored
+                        let win_size = self.window_size(viewport);
+                        let model = self.build_model(viewport, theme.font_px);
+                        if let Some(span) = guide_link_at(&model, win_size, link_idx) {
+                            let base_dir = self
+                                .current
+                                .as_ref()
+                                .and_then(|d| d.path.parent().map(Path::to_path_buf));
+                            let origin = self
+                                .current
+                                .as_ref()
+                                .map_or(LinkOrigin::Local, |d| d.origin.clone());
+                            ViewerOutcome::OpenLink {
+                                target: span.target,
+                                raw: span.raw,
+                                base_dir,
+                                origin,
+                            }
+                        } else {
+                            ViewerOutcome::Ignored
+                        }
                     }
                 } else if let Some(sec_id) = other
                     .strip_prefix("guide:tab:")
@@ -1216,5 +1305,61 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_remote_confirm_triggers_on_enter_and_preserves_history_on_load() {
+        let mut viewer = FileViewerWindow::new();
+        let theme = ThemeTokens::dark();
+        let vp = (1280.0, 800.0);
+        viewer.open_loaded(
+            LoadedViewerFile {
+                path: PathBuf::from("/tmp/origin.md"),
+                title: "Origin".into(),
+                subtitle: "/tmp/origin.md".into(),
+                mode: DocumentMode::Markdown,
+                text: "# Origin\n".into(),
+            },
+            LinkOrigin::Local,
+            None,
+            false,
+        );
+        let confirm = LargeRemoteConfirm {
+            host: "remote-a".into(),
+            path: "/var/log/huge.txt".into(),
+            line: Some(12),
+            size: 5 * 1024 * 1024,
+            push_history: true,
+        };
+        viewer.open_large_remote_confirm(confirm.clone(), 2 * 1024 * 1024, 8 * 1024 * 1024);
+        assert!(viewer.can_go_back());
+        let outcome = viewer.handle_key_event(
+            Some(KeyCode::Enter),
+            &Key::Named(NamedKey::Enter),
+            None,
+            Modifiers::default(),
+            vp,
+            &theme,
+        );
+        assert_eq!(outcome, ViewerOutcome::ConfirmLargeRemote(confirm));
+
+        // Replacing the confirm prompt with the fetched document keeps `< Back` history intact.
+        viewer.open_loaded(
+            LoadedViewerFile {
+                path: PathBuf::from("/var/log/huge.txt"),
+                title: "huge.txt".into(),
+                subtitle: "/var/log/huge.txt".into(),
+                mode: DocumentMode::PlainText,
+                text: "loaded\n".into(),
+            },
+            LinkOrigin::Remote {
+                host: "remote-a".into(),
+            },
+            Some(12),
+            false,
+        );
+        assert!(viewer.can_go_back());
+        assert!(viewer.go_back());
+        assert_eq!(viewer.active_path(), Some(Path::new("/tmp/origin.md")));
     }
 }

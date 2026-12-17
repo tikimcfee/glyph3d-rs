@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use glam::Vec2;
 use glyph_ui::links::{
-    detect_oauth_loopback, is_same_host, resolve_file_ref, LinkKind, ResolvedFilePath,
+    decode_viewer_text_bounded, detect_oauth_loopback, document_title, format_byte_size,
+    is_same_host, resolve_file_ref, LinkKind, ResolvedFilePath,
 };
 use glyph_wm::{OutputId, SurfaceId, WindowId};
 use term_cells::{attrs, Screen};
@@ -22,7 +23,19 @@ use crate::links::{
 use crate::metrics::NOTICE_ACTION_WARN_COLOR;
 use crate::providers::terminal::TerminalProvider;
 use crate::providers::HostProvider;
-use crate::viewer::ViewerOutcome;
+use crate::viewer::{LargeRemoteConfirm, ViewerOutcome};
+
+const NOTICE_INFO_COLOR: [f32; 4] = [0.38, 0.72, 0.98, 1.0];
+
+/// In-flight non-blocking `OP_READ_FILE` fetch awaiting its bus reply.
+#[derive(Clone, Debug)]
+pub(super) struct PendingRemoteFile {
+    pub(super) host: String,
+    pub(super) path: String,
+    pub(super) line: Option<u32>,
+    pub(super) push_viewer_history: bool,
+    pub(super) max_bytes: u64,
+}
 
 /// Active hovered link inside a terminal window while `Ctrl` or `Cmd`/`Super` is held.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -455,12 +468,35 @@ impl StageApp {
                     }
                 }
             }
+            if let Some(ticket) = self
+                .fleet
+                .read_file(host, &resolved.path, MAX_VIEWER_FILE_BYTES)
+            {
+                self.pending_remote_files.insert(
+                    ticket,
+                    PendingRemoteFile {
+                        host: host.to_owned(),
+                        path: resolved.path.clone(),
+                        line: resolved.line,
+                        push_viewer_history,
+                        max_bytes: MAX_VIEWER_FILE_BYTES,
+                    },
+                );
+                self.record_diagnostic_notice(
+                    "info",
+                    "viewer",
+                    format!("LOADING {host}: {}", short_basename(&resolved.path)),
+                    format!("Reading remote file {host}:{}", resolved.path),
+                    NOTICE_INFO_COLOR,
+                );
+                return;
+            }
             self.record_diagnostic_notice(
                 "info",
                 "links",
                 format!("REMOTE {host}: {}", short_basename(&resolved.path)),
                 format!(
-                    "Remote file on {host}: {} (raw: {raw}); remote file viewer fetch is not connected yet",
+                    "Remote file on {host}: {} (raw: {raw}); fleet bus is offline",
                     resolved.path
                 ),
                 NOTICE_ACTION_WARN_COLOR,
@@ -506,6 +542,133 @@ impl StageApp {
             } => {
                 self.activate_link(target, &raw, None, origin, base_dir.as_deref(), true);
                 self.screens.mark_redraw_all();
+            }
+            ViewerOutcome::ConfirmLargeRemote(confirm) => {
+                if let Some(ticket) =
+                    self.fleet
+                        .read_file(&confirm.host, &confirm.path, confirm.size)
+                {
+                    let label = short_basename(&confirm.path).to_owned();
+                    let host = confirm.host.clone();
+                    let path = confirm.path.clone();
+                    let size = confirm.size;
+                    self.pending_remote_files.insert(
+                        ticket,
+                        PendingRemoteFile {
+                            host: confirm.host,
+                            path: confirm.path,
+                            line: confirm.line,
+                            push_viewer_history: false,
+                            max_bytes: size,
+                        },
+                    );
+                    self.record_diagnostic_notice(
+                        "info",
+                        "viewer",
+                        format!("LOADING {host}: {label} ({})", format_byte_size(size)),
+                        format!("Reading full remote file {host}:{path}"),
+                        NOTICE_INFO_COLOR,
+                    );
+                } else {
+                    self.record_diagnostic_error(
+                        "viewer",
+                        "REMOTE FILE ERR",
+                        format!("Fleet bus is offline for {}:{}", confirm.host, confirm.path),
+                    );
+                }
+                self.screens.mark_redraw_all();
+            }
+        }
+    }
+
+    /// Drain pending fleet bus RPC replies (e.g., `OP_READ_FILE` responses) and open loaded
+    /// documents or oversized-file confirmation prompts in the File Viewer.
+    pub(super) fn drain_fleet_replies(&mut self) {
+        let replies = self.fleet.take_replies();
+        if replies.is_empty() {
+            return;
+        }
+        for reply in replies {
+            let Some(pending) = self.pending_remote_files.remove(&reply.ticket) else {
+                continue;
+            };
+            match fleet_client::decode_read_file_reply(&reply) {
+                Ok(fleet_client::ReadFileOutcome::Loaded { path, bytes }) => {
+                    let resolved_path = if path.is_empty() { pending.path } else { path };
+                    let pb = PathBuf::from(&resolved_path);
+                    match decode_viewer_text_bounded(&pb, bytes, pending.max_bytes) {
+                        Ok(text) => {
+                            let mode = detect_document_mode(&pb);
+                            let title = document_title(&pb, mode, &text);
+                            let loaded = LoadedViewerFile {
+                                mode,
+                                subtitle: resolved_path,
+                                path: pb,
+                                title,
+                                text,
+                            };
+                            self.diagnostics.clear_notice();
+                            self.prepare_viewer_open();
+                            self.viewer.open_loaded(
+                                loaded,
+                                LinkOrigin::Remote { host: pending.host },
+                                pending.line,
+                                pending.push_viewer_history,
+                            );
+                            self.screens.mark_redraw_all();
+                        }
+                        Err(err) => {
+                            self.record_diagnostic_error(
+                                "viewer",
+                                "VIEW ERR",
+                                format!("{}:{err}", pending.host),
+                            );
+                        }
+                    }
+                }
+                Ok(fleet_client::ReadFileOutcome::TooLarge {
+                    path,
+                    size,
+                    max_bytes,
+                    ceiling_bytes,
+                }) => {
+                    let resolved_path = if path.is_empty() { pending.path } else { path };
+                    if size <= ceiling_bytes {
+                        self.diagnostics.clear_notice();
+                        self.prepare_viewer_open();
+                        self.viewer.open_large_remote_confirm(
+                            LargeRemoteConfirm {
+                                host: pending.host,
+                                path: resolved_path,
+                                line: pending.line,
+                                size,
+                                push_history: pending.push_viewer_history,
+                            },
+                            max_bytes,
+                            ceiling_bytes,
+                        );
+                        self.screens.mark_redraw_all();
+                    } else {
+                        self.record_diagnostic_error(
+                            "viewer",
+                            "VIEW ERR",
+                            format!(
+                                "{}:{} is {} (exceeds {} remote read limit)",
+                                pending.host,
+                                resolved_path,
+                                format_byte_size(size),
+                                format_byte_size(ceiling_bytes)
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.record_diagnostic_error(
+                        "viewer",
+                        "REMOTE FILE ERR",
+                        format!("{}:{}: {err}", pending.host, pending.path),
+                    );
+                }
             }
         }
     }

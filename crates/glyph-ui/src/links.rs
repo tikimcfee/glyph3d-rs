@@ -12,8 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::markdown::DocumentMode;
 
-/// Maximum local or remote file size loaded into a File / Markdown Viewer modal (`2 MiB`).
+/// Default soft file size limit loaded into a File / Markdown Viewer modal (`2 MiB`).
 pub const MAX_VIEWER_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Hard confirmed file size ceiling for bounded remote file reads (`8 MiB`, matching `OP_READ_FILE`).
+pub const MAX_VIEWER_FILE_CEILING_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Whether a resolved link came from the local machine or a remote host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,10 +110,34 @@ pub fn document_title(path: &Path, mode: DocumentMode, text: &str) -> String {
         .to_owned()
 }
 
-/// Validates bounded file bytes for text/Markdown viewing (rejecting NUL bytes and invalid UTF-8).
-pub fn decode_viewer_text(path: &Path, bytes: Vec<u8>) -> Result<String, String> {
-    if bytes.len() as u64 > MAX_VIEWER_FILE_BYTES {
-        return Err(format!("{} exceeds 2 MiB viewer limit", path.display()));
+/// Human-friendly IEC byte size formatting (`890 B`, `412 KiB`, `2.0 MiB`).
+#[must_use]
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Validates bounded file bytes for text/Markdown viewing (rejecting oversized payloads, NUL bytes,
+/// and invalid UTF-8).
+pub fn decode_viewer_text_bounded(
+    path: &Path,
+    bytes: Vec<u8>,
+    max_bytes: u64,
+) -> Result<String, String> {
+    let cap = max_bytes.min(MAX_VIEWER_FILE_CEILING_BYTES);
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "{} exceeds {} viewer limit",
+            path.display(),
+            format_byte_size(cap)
+        ));
     }
     if bytes.contains(&0) {
         return Err(format!(
@@ -124,6 +151,11 @@ pub fn decode_viewer_text(path: &Path, bytes: Vec<u8>) -> Result<String, String>
             path.display()
         )
     })
+}
+
+/// Validates bounded file bytes against the default 2 MiB preview cap (`MAX_VIEWER_FILE_BYTES`).
+pub fn decode_viewer_text(path: &Path, bytes: Vec<u8>) -> Result<String, String> {
+    decode_viewer_text_bounded(path, bytes, MAX_VIEWER_FILE_BYTES)
 }
 
 /// Validates raw bytes and constructs a [`LoadedViewerFile`] with file-basename title, full-path

@@ -814,3 +814,59 @@ fn typed_fleet_rpcs_emit_canonical_wire_ops_and_payloads() {
     assert_eq!(track_req.keys, vec!["claude:s1".to_owned()]);
     assert!(!track_req.all);
 }
+
+#[test]
+fn read_file_rpc_and_decode_round_trip() {
+    let raw_loaded = serde_json::to_string(&agent_wire::ReadFileResponse {
+        path: "/tmp/hello.rs".into(),
+        size: 11,
+        max_bytes: agent_wire::DEFAULT_READ_FILE_BYTES,
+        ceiling_bytes: agent_wire::MAX_READ_FILE_BYTES,
+        too_large: false,
+        content_base64: agent_wire::ReadFileResponse::encode_content(b"fn main(){}"),
+    })
+    .unwrap();
+    let loaded = decode_read_file_reply(&Reply {
+        ticket: 1,
+        result: Ok(raw_loaded),
+    })
+    .unwrap();
+    assert_eq!(
+        loaded,
+        ReadFileOutcome::Loaded {
+            path: "/tmp/hello.rs".into(),
+            bytes: b"fn main(){}".to_vec(),
+        }
+    );
+
+    let raw_big = serde_json::to_string(&agent_wire::ReadFileResponse {
+        path: "/tmp/big.log".into(),
+        size: 5 << 20,
+        max_bytes: agent_wire::DEFAULT_READ_FILE_BYTES,
+        ceiling_bytes: agent_wire::MAX_READ_FILE_BYTES,
+        too_large: true,
+        content_base64: String::new(),
+    })
+    .unwrap();
+    let big = decode_read_file_reply(&Reply {
+        ticket: 2,
+        result: Ok(raw_big),
+    })
+    .unwrap();
+    assert_eq!(
+        big,
+        ReadFileOutcome::TooLarge {
+            path: "/tmp/big.log".into(),
+            size: 5 << 20,
+            max_bytes: agent_wire::DEFAULT_READ_FILE_BYTES,
+            ceiling_bytes: agent_wire::MAX_READ_FILE_BYTES,
+        }
+    );
+
+    let err = decode_read_file_reply(&Reply {
+        ticket: 3,
+        result: Err("not a regular file".into()),
+    })
+    .unwrap_err();
+    assert_eq!(err, "not a regular file");
+}
