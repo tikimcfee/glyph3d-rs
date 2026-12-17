@@ -9,6 +9,7 @@
 //! namespace holds.
 
 pub mod bus_links;
+pub mod capture;
 mod cells;
 pub mod coalesce;
 pub mod conn;
@@ -20,6 +21,9 @@ pub mod selection;
 mod session;
 
 pub use bus_links::default_stream_socket_path;
+pub use capture::{
+    estimate_vt_line_cols, hash_scrollback, parse_vt_capture, w3c_code_for_char, ParsedScrollback,
+};
 pub use coalesce::{
     CoalescePolicy, DEFAULT_COALESCE_INTERVAL, DEFAULT_FEED_QUANTUM_BYTES,
     DEFAULT_GROW_REPAINT_SETTLE, DEFAULT_INBOX_MAX_BYTES, DEFAULT_SYNC_TIMEOUT,

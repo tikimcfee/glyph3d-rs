@@ -9,6 +9,7 @@
 
 pub mod batch;
 pub mod camera;
+pub mod damage;
 pub mod fonts;
 pub mod frame;
 #[cfg(feature = "wgpu")]
@@ -204,6 +205,9 @@ pub mod shaders {
 
 pub use batch::{CellInstance, DrawUniform, ShapeInstance, StageFont};
 pub use camera::{StageCamera, DEFAULT_Z_MAX, DEFAULT_Z_MIN};
+pub use damage::{
+    DamageRect, DamageTracker, LayerDamageInput, WindowDamageInput, DEFAULT_MAX_DAMAGE_RECTS,
+};
 pub use frame::{
     snap_row_span_to_wide, CellSelection, ComposeFrame, GlyphRenderMode, HudLayerDraw,
     RowSelection, SurfaceOverlay, WindowContent, WindowDraw,
