@@ -5,6 +5,7 @@
 
 mod boot;
 mod config;
+mod context;
 mod control;
 mod frame;
 mod hud;
@@ -52,6 +53,7 @@ use crate::camera_framing::{
     compute_perspective_landing, compute_perspective_target, perspective_ortho_equivalent_distance,
 };
 use crate::clipboard::HostClipboard;
+use crate::context_menu::ContextMenu;
 use crate::control_server::ControlServer;
 use crate::dock::{
     collect_dock_surfaces, dock_layer_layout, provider_kind_badge,
@@ -175,6 +177,12 @@ pub struct StageApp {
     frame_ring: Option<FrameRingManager>,
     palette: CommandPalette,
     palette_layer: LayerSurfaceId,
+    /// The right-click menu (`app/context.rs`).
+    context_menu: ContextMenu,
+    context_menu_layer: LayerSurfaceId,
+    /// The button whose press opened, ran or dismissed the context menu: its release is the
+    /// menu's too, so it never reaches the window underneath.
+    context_capture: Option<glyph_port::MouseButton>,
     wm_mod_cli_override: Option<StageModKey>,
     keybinds: KeybindRegistry,
     settings: SettingsWindow,
@@ -289,6 +297,9 @@ impl StageApp {
             frame_ring: None,
             palette,
             palette_layer: LayerSurfaceId(u64::MAX),
+            context_menu: ContextMenu::default(),
+            context_menu_layer: LayerSurfaceId(u64::MAX - 5),
+            context_capture: None,
             wm_mod_cli_override,
             keybinds,
             settings: SettingsWindow::new(),

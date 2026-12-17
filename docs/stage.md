@@ -74,6 +74,7 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 | State | Owner | Stage's copy |
 |---|---|---|
 | Terminals and their screens | `g3d-termd`, one daemon per group | `TerminalDirectory` snapshot (read-only) |
+| Terminal labels (1.13) | `g3d-termd` (`set_label`, `labeled` events) | the snapshot's `TermInfo.label`, shown on title bars and dock rows |
 | Groups (namespaces) | each `g3d-termd`; the bus for which hosts serve which groups | the same snapshot |
 | Windows and layout | `glyph-host` (`WmState`), saved by `state_store.rs` | the state file |
 | Dock | `glyph-host/src/dock.rs`, saved in stage.json (group folds in the state file) | none |
@@ -156,6 +157,11 @@ through the bus's `stream.sock` (`Target::BusStream`); there is no `ssh` fallbac
   `to_host_command`, and its `id`, `label`, `description` and `group`). If it needs a new `HostKeyCommand` (`glyph-host/src/input.rs`), handle
   it in `dispatch_host_key_command` (`glyph-host/src/app/input.rs`).
 - **A palette entry:** `builtin_commands` in `glyph-host/src/palette.rs`.
+- **A context-menu row:** a `MenuAction` and its row in `menu_items`
+  (`glyph-host/src/context_menu.rs`, pure and table-tested), and what it does in
+  `run_context_action` (`glyph-host/src/app/context.rs`). When a right-click opens the menu
+  (title bars; a terminal's body unless its program reports the mouse, or with `Shift`) is
+  `opens_context_menu` in `app/input/route.rs`; `glyph-ui/src/context_menu.rs` draws it.
 
 ## Three features kept on purpose
 

@@ -329,6 +329,17 @@ pub enum ControlCommand {
         host: Option<String>,
         id: String,
     },
+    /// Set a terminal's shared label in its `g3d-termd` (protocol 1.13), or clear it with an
+    /// empty `label`: the terminal of `window`, or `target` (`<group>/<id>`, or an id in Stage's
+    /// own group), or the focused terminal when neither is given. Every client that lists the
+    /// terminal (Stage's title bar and dock, TinyTab, `g3d`) sees the change.
+    RenameTerminal {
+        label: String,
+        #[serde(default)]
+        window: Option<WindowId>,
+        #[serde(default)]
+        target: Option<String>,
+    },
     /// Reset the active output's 3D camera orbit, zoom, and perspective offset to defaults.
     ResetCamera,
     /// Persist the current WM layout and window bindings to disk immediately.
@@ -548,6 +559,11 @@ pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
         verb: "attach",
         syntax: "attach <ID> [--group GROUP] [--host HOST]",
         summary: "Focus an open terminal or re-open a hidden terminal from a live group",
+    },
+    StagectlVerbSpec {
+        verb: "rename",
+        syntax: "rename <LABEL> [--window ID | --target GROUP/ID] [--clear]",
+        summary: "Set (or clear) a terminal's shared label; the focused terminal by default",
     },
     StagectlVerbSpec {
         verb: "save",

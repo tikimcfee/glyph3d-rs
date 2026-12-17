@@ -43,6 +43,8 @@ pub(super) struct StageTerminals {
     pub(super) requests: HashMap<Ticket, SurfaceId>,
     /// Kills termd has not answered, by the window that says it is closing.
     kills: HashMap<Ticket, SurfaceId>,
+    /// Label changes termd has not answered, by the terminal's dock key.
+    pub(super) labels: HashMap<Ticket, String>,
     /// The snapshot version each waiting window last asked to attach at.
     tried: HashMap<SurfaceId, u64>,
     /// The boot decision, until the local namespace first answers.
@@ -77,6 +79,7 @@ impl StageTerminals {
             spawner: TerminalSpawner::default(),
             requests: HashMap::new(),
             kills: HashMap::new(),
+            labels: HashMap::new(),
             tried: HashMap::new(),
             boot: None,
             known_local: None,
@@ -251,14 +254,8 @@ impl StageApp {
         focus: bool,
     ) -> Option<(WindowId, SurfaceId)> {
         let listed = self.terms.terminals_of(target).iter().find(|t| t.id == id);
-        let title = listed.map(|t| {
-            let lbl = t.label.trim();
-            if !lbl.is_empty() {
-                lbl.to_owned()
-            } else {
-                t.title.clone()
-            }
-        });
+        let title = listed.map(|t| t.title.clone());
+        let label = listed.map(|t| t.label.clone());
         let opened = self.open_terminal_window(
             target.clone(),
             id.to_owned(),
@@ -267,9 +264,60 @@ impl StageApp {
             SplitPlacement::Default,
             focus,
         )?;
+        if let Some(label) = label {
+            self.show_terminal_label(opened.1, &label);
+        }
         let ticket = self.terms.dir.attach(target, id);
         self.terms.requests.insert(ticket, opened.1);
         Some(opened)
+    }
+
+    /// Shows each terminal window's shared label as termd last listed it (title bar, and the
+    /// dock's window rows, which read the window's title). Windows whose group is not listed
+    /// live keep the label they had. Returns whether any title changed.
+    pub(super) fn sync_terminal_labels(&mut self) -> bool {
+        let terms = &self.terms;
+        let retitled: Vec<(SurfaceId, String)> = self
+            .providers
+            .iter_mut()
+            .filter_map(|(&sid, p)| {
+                let HostProvider::Terminal(t) = p else {
+                    return None;
+                };
+                let info = terms
+                    .terminals_of(t.target())
+                    .iter()
+                    .find(|i| i.id == t.id())?;
+                t.set_label(&info.label).map(|title| (sid, title))
+            })
+            .collect();
+        let changed = !retitled.is_empty();
+        for (sid, title) in retitled {
+            self.set_window_title(sid, title);
+        }
+        if changed {
+            self.screens.mark_redraw_all();
+        }
+        changed
+    }
+
+    /// Shows `label` (`""`: none) on terminal window `sid` now.
+    fn show_terminal_label(&mut self, sid: SurfaceId, label: &str) {
+        let title = self.terminal_mut(sid).and_then(|t| t.set_label(label));
+        if let Some(title) = title {
+            self.set_window_title(sid, title);
+        }
+    }
+
+    fn set_window_title(&mut self, sid: SurfaceId, title: String) {
+        if let Some(win) = self
+            .wm
+            .surface_window
+            .get(&sid)
+            .and_then(|w| self.wm.windows.get_mut(w))
+        {
+            win.title = title;
+        }
     }
 
     pub(super) fn register_provider_window(
@@ -513,6 +561,14 @@ impl StageApp {
         // A refused kill or stop leaves its windows as they were and says why; an accepted one
         // changes the list when termd reports the terminals closed.
         for acked in self.terms.dir.take_acked() {
+            // A refused label change says why; an accepted one arrives as a `labeled` event.
+            if let Some(key) = self.terms.labels.remove(&acked.ticket) {
+                if let Err(err) = acked.result {
+                    changed = true;
+                    self.record_diagnostic_error("terminal", "LABEL ERR", format!("{key}: {err}"));
+                }
+                continue;
+            }
             let window = self.terms.kills.remove(&acked.ticket);
             if let Err(err) = acked.result {
                 changed = true;
@@ -579,6 +635,9 @@ impl StageApp {
         for step in steps {
             changed = true;
             self.apply_terminal_step(step, snapshot.version);
+        }
+        if changed {
+            self.sync_terminal_labels();
         }
 
         if moved {
@@ -831,7 +890,7 @@ impl StageApp {
 
     /// Asks termd to kill terminal `id` of `target`. Its window, if it has one, says it is
     /// closing until termd lists the terminal closed; a refusal puts it back and shows why.
-    fn kill_terminal(&mut self, target: &Target, id: &str) {
+    pub(super) fn kill_terminal(&mut self, target: &Target, id: &str) {
         match self.terms.dir.kill(target, id) {
             Ok(ticket) => {
                 if let Some(sid) = self.terminal_surface(target, id) {

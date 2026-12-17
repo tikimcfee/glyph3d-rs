@@ -787,6 +787,7 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::ListProbes
         | ControlCommand::SetSettingsWindow { .. }
         | ControlCommand::AttachTerminal { .. }
+        | ControlCommand::RenameTerminal { .. }
         | ControlCommand::ResetCamera
         | ControlCommand::SaveState
         | ControlCommand::TogglePalette { .. }

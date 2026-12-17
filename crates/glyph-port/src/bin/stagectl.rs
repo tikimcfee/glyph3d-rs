@@ -208,6 +208,8 @@ fn is_subcommand_value_flag(arg: &str, subcommand: Option<&str>) -> bool {
             | "--host"
             | "--line"
             | "--step"
+            | "--window"
+            | "--target"
     )
 }
 
@@ -339,6 +341,7 @@ fn parse_subcommand(
         "dispatch" => parse_dispatch_subcommand(args),
         "spawn" => parse_spawn_subcommand(args, literal_from),
         "attach" => parse_attach_subcommand(args, literal_from),
+        "rename" => parse_rename_subcommand(args, literal_from),
         "palette" => parse_palette_subcommand(args, literal_from),
         "guide" => parse_guide_subcommand(args),
         "viewer" => parse_viewer_subcommand(args, literal_from),
@@ -1003,6 +1006,80 @@ fn parse_attach_subcommand(args: &[String], literal_from: usize) -> Result<Parse
         group,
         host,
         id,
+    }))
+}
+
+const RENAME_USAGE: &str =
+    "usage: stagectl rename <LABEL> [--window ID | --target GROUP/ID] [--clear]";
+
+fn parse_rename_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
+    let mut label: Option<String> = None;
+    let mut window: Option<WindowId> = None;
+    let mut target: Option<String> = None;
+    let mut clear = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let is_lit = i >= literal_from;
+        let flag = |name: &str| -> Option<Result<(String, usize), String>> {
+            if is_lit {
+                return None;
+            }
+            if arg == name {
+                return Some(
+                    args.get(i + 1)
+                        .filter(|v| !v.trim().is_empty())
+                        .map(|v| (v.clone(), 2))
+                        .ok_or_else(|| format!("{name} requires a value")),
+                );
+            }
+            split_flag_value(arg, name).map(|v| {
+                if v.trim().is_empty() {
+                    Err(format!("{name} requires a value"))
+                } else {
+                    Ok((v.to_owned(), 1))
+                }
+            })
+        };
+        if let Some(found) = flag("--window") {
+            let (val, used) = found?;
+            window = Some(WindowId(parse_u64_arg("--window", &val)?));
+            i += used;
+        } else if let Some(found) = flag("--target") {
+            let (val, used) = found?;
+            target = Some(val);
+            i += used;
+        } else if !is_lit && arg == "--clear" {
+            clear = true;
+            i += 1;
+        } else if !is_lit && arg.starts_with('-') {
+            return Err(format!(
+                "unknown option '{arg}' for 'rename' ({RENAME_USAGE})"
+            ));
+        } else if label.is_none() {
+            label = Some(arg.clone());
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected extra argument '{arg}' for 'rename' (quote a label with spaces)"
+            ));
+        }
+    }
+    if window.is_some() && target.is_some() {
+        return Err(format!(
+            "--window and --target cannot both be set ({RENAME_USAGE})"
+        ));
+    }
+    let label = match (clear, label) {
+        (true, None) => String::new(),
+        (true, Some(_)) => return Err(format!("--clear takes no LABEL ({RENAME_USAGE})")),
+        (false, Some(l)) if !l.trim().is_empty() => l,
+        (false, _) => return Err(format!("missing LABEL (or --clear) ({RENAME_USAGE})")),
+    };
+    Ok(ParsedAction::Command(ControlCommand::RenameTerminal {
+        label,
+        window,
+        target,
     }))
 }
 
@@ -2048,6 +2125,14 @@ fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse) -> String
             ) {
                 (Some(wid), Some(true)) => format!("focused window {wid}"),
                 (Some(wid), Some(false)) => format!("attached terminal in window {wid}"),
+                _ => pretty(),
+            }
+        }
+        ControlCommand::RenameTerminal { .. } => {
+            let label = result.get("label").and_then(serde_json::Value::as_str);
+            match (str_field(result, "terminal"), label) {
+                (Some(key), Some("")) => format!("clearing the label of {key}"),
+                (Some(key), Some(label)) => format!("labelling {key} \"{}\"", one_line(label)),
                 _ => pretty(),
             }
         }
@@ -4137,6 +4222,57 @@ mod tests {
     }
 
     #[test]
+    fn rename_parses_label_target_window_and_clear() {
+        let cmd = |args: &[&str]| match parse_cli(s(args), Some(OsString::from("/tmp/s.sock"))) {
+            Ok(CliOutcome::Run {
+                action: ParsedAction::Command(c),
+                ..
+            }) => c,
+            other => panic!("{args:?} -> {other:?}"),
+        };
+        assert_eq!(
+            cmd(&["rename", "build worker"]),
+            ControlCommand::RenameTerminal {
+                label: "build worker".to_owned(),
+                window: None,
+                target: None,
+            }
+        );
+        assert_eq!(
+            cmd(&["rename", "x", "--window", "12"]),
+            ControlCommand::RenameTerminal {
+                label: "x".to_owned(),
+                window: Some(WindowId(12)),
+                target: None,
+            }
+        );
+        // `--target` names the terminal, `--group` before the verb still names Stage's socket.
+        assert_eq!(
+            cmd(&[
+                "--group",
+                "work",
+                "rename",
+                "--target=dev/t3",
+                "--",
+                "--looks-like-a-flag"
+            ]),
+            ControlCommand::RenameTerminal {
+                label: "--looks-like-a-flag".to_owned(),
+                window: None,
+                target: Some("dev/t3".to_owned()),
+            }
+        );
+        assert_eq!(
+            cmd(&["rename", "--clear", "--target", "dev/t3"]),
+            ControlCommand::RenameTerminal {
+                label: String::new(),
+                window: None,
+                target: Some("dev/t3".to_owned()),
+            }
+        );
+    }
+
+    #[test]
     fn invalid_new_subcommand_arguments_return_usage_error() {
         for bad in [
             &["wm"][..],
@@ -4153,6 +4289,12 @@ mod tests {
             &["spawn", "remote"],
             &["spawn", "stream"],
             &["attach"],
+            &["rename"],
+            &["rename", "--clear", "x"],
+            &["rename", "x", "--window", "3", "--target", "g/t1"],
+            &["rename", "x", "--window", "three"],
+            &["rename", "x", "y"],
+            &["rename", "--bogus"],
             &["guide"],
             &["guide", "bogus"],
             &["viewer"],

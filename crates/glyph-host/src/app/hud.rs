@@ -91,6 +91,11 @@ impl StageApp {
             PaletteOutcome::Updated => {
                 self.screens.mark_redraw_all();
             }
+            PaletteOutcome::Rename { key, label } => {
+                self.dismiss_transient_notice_on_user_action();
+                self.rename_terminal_key(&key, &label);
+                self.screens.mark_redraw_all();
+            }
             PaletteOutcome::Ignored => {}
         }
     }
@@ -256,6 +261,8 @@ impl StageApp {
                         HostKeyCommand::SpawnRepoScene,
                     );
                 }
+                // `dock_press` opens the menu itself, at the pointer.
+                DockAction::ContextMenu(_) => {}
                 DockAction::TogglePalette => {
                     self.dispatch_host_key_command(
                         event_loop,
@@ -268,6 +275,17 @@ impl StageApp {
     }
 
     pub(super) fn open_palette_with_prefix(&mut self, output_id: OutputId, prefix: Option<&str>) {
+        self.prepare_palette_open(output_id);
+        match prefix {
+            Some(p) => self.palette.open_prefilled(p),
+            None => self.palette.open(),
+        }
+    }
+
+    /// What opening the palette (or the rename prompt) ends first: arms, drags, the context
+    /// menu, other overlays' focus.
+    pub(super) fn prepare_palette_open(&mut self, output_id: OutputId) {
+        let _ = self.context_menu.close();
         // A group stop is confirmed from the palette itself, so opening it keeps that arm.
         if !matches!(
             self.kill_arm.armed_target(Instant::now()),
@@ -291,10 +309,6 @@ impl StageApp {
         self.viewer.on_blur();
         self.clear_hovered_terminal_link();
         self.hydrate_palette();
-        match prefix {
-            Some(p) => self.palette.open_prefilled(p),
-            None => self.palette.open(),
-        }
     }
 
     pub(super) fn dismiss_transient_notice_on_user_action(&mut self) {
@@ -525,7 +539,7 @@ impl StageApp {
 
     /// Top-of-stack overlays on the active output:
     /// PerfHud -> live UiTemplates -> floating Settings -> floating Guide -> floating File Viewer
-    /// -> Command Palette (topmost).
+    /// -> Command Palette -> context menu (topmost).
     fn push_overlays(
         &mut self,
         output_id: OutputId,
@@ -609,13 +623,25 @@ impl StageApp {
 
         // Command palette: topmost modal overlay, centered on the active output.
         if self.palette.is_open() && active_output == Some(output_id) {
-            let rect = palette_rect(logical_size);
+            let mut rect = palette_rect(logical_size);
+            if self.palette.rename_prompt().is_some() {
+                // The rename prompt is one field and two rows: the card fits them.
+                rect.height = rect.height.min(glyph_ui::palette_height_for_rows(
+                    2,
+                    &self.live_config.theme,
+                ));
+            }
             let dl = self.ui_plugins.build_palette(
                 &self.palette.model(),
                 (rect.width, rect.height),
                 &self.live_config.theme,
             );
             built.push((self.palette_layer, rect, dl));
+        }
+
+        // The right-click menu: at the pointer, on the output it was opened on.
+        if let Some(layer) = self.context_menu_overlay(output_id, logical_size) {
+            built.push(layer);
         }
     }
 

@@ -11,10 +11,13 @@ use super::route::{
     route_button, route_motion, route_wheel, ButtonStage, ButtonView, MotionStage, MotionView,
     WheelStage, WheelView,
 };
+use crate::app::context::ContextSpot;
 use crate::app::{output, StageApp};
 use crate::camera_framing::perspective_ortho_equivalent_distance;
+use crate::context_menu::MenuTarget;
+use crate::dock::DockAction;
 use crate::drag::DragCursorHint;
-use crate::input::{apply_alt_orbit_drag, hit_popup_region, HoverOwner};
+use crate::input::{apply_alt_orbit_drag, hit_popup_region, wm_chord_held, HoverOwner};
 use crate::palette::{parse_palette_hit, PaletteOutcome};
 use crate::providers::HostProvider;
 use crate::settings::SettingsOutcome;
@@ -39,6 +42,7 @@ impl StageApp {
         let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = MotionView {
             palette_open: self.palette.is_open(),
+            context_menu_open: self.context_menu.is_open(),
             viewer_here: overlay_here,
             viewer_open: self.viewer.is_open(),
             viewer_captured: self.viewer.has_pointer_capture(),
@@ -55,6 +59,10 @@ impl StageApp {
         for stage in route_motion(&view) {
             let consumed = match stage {
                 MotionStage::Palette => true,
+                MotionStage::ContextMenu => {
+                    self.context_menu_motion(output_id, pt);
+                    true
+                }
                 MotionStage::ViewerCapture | MotionStage::ViewerHover => {
                     self.viewer_motion(output_id, pt)
                 }
@@ -313,7 +321,7 @@ impl StageApp {
             .get(&window_id)
             .copied()
             .unwrap_or(Vec2::ZERO);
-        let mut stages = route_button(&self.button_view(output_id, pt, pressed, left));
+        let mut stages = route_button(&self.button_view(output_id, pt, pressed, btn));
         let mut next = 0;
         while let Some(&stage) = stages.get(next) {
             if self.apply_button_stage(event_loop, output_id, pt, pressed, btn, stage) {
@@ -325,7 +333,7 @@ impl StageApp {
                 // A press Settings declines can still apply its result (a click outside commits an
                 // edit, which may change the title bar height and so what lies under the
                 // pointer): route the rest of the press against the state that leaves.
-                stages = route_button(&self.button_view(output_id, pt, pressed, left));
+                stages = route_button(&self.button_view(output_id, pt, pressed, btn));
                 stages.retain(|s| {
                     !matches!(
                         s,
@@ -340,12 +348,37 @@ impl StageApp {
         self.sync_macos_option_as_alt();
     }
 
-    fn button_view(&self, output_id: OutputId, pt: Vec2, pressed: bool, left: bool) -> ButtonView {
+    fn button_view(
+        &self,
+        output_id: OutputId,
+        pt: Vec2,
+        pressed: bool,
+        btn: MouseButton,
+    ) -> ButtonView {
         let overlay_here = self.active_overlay_output() == Some(output_id);
         let mods = self.modifiers.modifiers();
+        let left = btn == MouseButton::Left;
+        let right = btn == MouseButton::Right;
+        // Only a right press can open the menu: look under the pointer for it alone.
+        let spot = (pressed && right && !self.context_menu.is_open())
+            .then(|| self.context_spot(output_id, pt))
+            .flatten();
         ButtonView {
             pressed,
             left,
+            right,
+            context_menu_open: self.context_menu.is_open(),
+            context_release_captured: self.context_capture == Some(btn),
+            wm_chord: wm_chord_held(mods, self.keybinds.wm_mod()),
+            over_title_bar: matches!(spot, Some(ContextSpot::TitleBar(_))),
+            over_terminal_body: matches!(spot, Some(ContextSpot::TerminalBody { .. })),
+            terminal_reports_mouse: matches!(
+                spot,
+                Some(ContextSpot::TerminalBody {
+                    reports_mouse: true,
+                    ..
+                })
+            ),
             alt: mods.alt,
             shift: mods.shift,
             super_key: mods.super_key,
@@ -413,6 +446,23 @@ impl StageApp {
         match stage {
             ButtonStage::Palette => {
                 self.palette_button(event_loop, output_id, pt, left_press, pressed);
+                true
+            }
+            ButtonStage::ContextMenu => {
+                self.context_menu_button(output_id, pt, pressed, btn);
+                true
+            }
+            ButtonStage::ContextMenuOpen => {
+                let window = match self.context_spot(output_id, pt) {
+                    Some(
+                        ContextSpot::TitleBar(w) | ContextSpot::TerminalBody { window: w, .. },
+                    ) => Some(w),
+                    None => None,
+                };
+                if let Some(win) = window {
+                    self.context_capture = Some(btn);
+                    self.open_context_menu(output_id, pt, MenuTarget::Window(win));
+                }
                 true
             }
             ButtonStage::ViewerRelease => {
@@ -674,10 +724,21 @@ impl StageApp {
         }
         self.dismiss_grabbing_popups_except(None);
         self.leave_hover();
+        // A right-click on a terminal or window row opens the menu; its release is the menu's,
+        // so the dock lets go of the press it captured.
+        let (menus, actions): (Vec<_>, Vec<_>) = ev
+            .actions
+            .into_iter()
+            .partition(|a| matches!(a, DockAction::ContextMenu(_)));
+        if let Some(DockAction::ContextMenu(target)) = menus.into_iter().next() {
+            let _ = self.dock.clear_interaction();
+            self.context_capture = Some(btn);
+            self.open_context_menu(output_id, pt, target);
+        }
         self.apply_dock_actions(
             event_loop,
             output_id,
-            ev.actions,
+            actions,
             ev.config_mutated,
             ev.config_committed,
         );
@@ -813,6 +874,7 @@ impl StageApp {
         let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = WheelView {
             palette_open: self.palette.is_open(),
+            context_menu_open: self.context_menu.is_open(),
             viewer_here: self.viewer.is_open() && overlay_here,
             guide_here: self.guide.is_open() && overlay_here,
             settings_here: self.settings.is_open() && overlay_here,

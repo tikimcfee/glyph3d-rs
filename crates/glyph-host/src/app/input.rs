@@ -159,6 +159,7 @@ impl StageApp {
             HostKeyCommand::ToggleGuide => self.toggle_guide(output_id),
             HostKeyCommand::Copy => self.handle_host_copy(),
             HostKeyCommand::Paste => self.handle_host_paste(),
+            HostKeyCommand::RenameTerminal => self.rename_focused_terminal(output_id),
         }
         self.sync_macos_option_as_alt();
         self.drain_wm_effects();
@@ -456,7 +457,7 @@ impl StageApp {
         changed
     }
 
-    fn split_terminal(&mut self, placement: SplitPlacement) {
+    pub(super) fn split_terminal(&mut self, placement: SplitPlacement) {
         let cwd = self.focused_terminal_cwd();
         let _ = self.spawn_terminal_with_placement(None, None, cwd, placement);
     }
@@ -745,6 +746,8 @@ impl StageApp {
         self.key_press_window.clear();
         self.left_mouse_down = false;
         self.link_click_captured = false;
+        self.context_capture = None;
+        self.close_context_menu();
         self.perf_hud_pointer_captured = false;
         self.template_pointer_captured = false;
         if self.pointer_output == Some(output_id) {
@@ -777,7 +780,8 @@ impl StageApp {
     }
 
     fn on_ime_commit(&mut self, event_loop: &ActiveEventLoop, output_id: OutputId, text: String) {
-        if text.is_empty() {
+        // The context menu is modal: composed text never reaches the window under it.
+        if text.is_empty() || self.context_menu.is_open() {
             return;
         }
         if self.palette.is_open() {
@@ -887,6 +891,8 @@ impl StageApp {
             mods,
             swallowed: code.is_some_and(|c| self.swallowed_keys.contains(&c)),
             palette_open: self.palette.is_open(),
+            rename_open: self.palette.rename_prompt().is_some(),
+            context_menu_open: self.context_menu.is_open(),
             viewer_open: self.viewer.is_open(),
             viewer_key: !viewer_blocked_by_other_search
                 && self
@@ -940,6 +946,10 @@ impl StageApp {
                 if let Some(c) = code {
                     self.swallowed_keys.remove(&c);
                 }
+            }
+            KeyRoute::ContextMenu => {
+                let input = key_event_to_surface_input(event, mods);
+                self.context_menu_key(output_id, &input);
             }
             KeyRoute::UiTextEdit(chord) => {
                 if pressed {

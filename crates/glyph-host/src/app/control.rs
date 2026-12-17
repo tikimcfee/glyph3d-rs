@@ -213,6 +213,14 @@ impl StageApp {
                 host,
                 id: term_id,
             } => (self.attach_terminal_reply(id, group, host, &term_id), false),
+            ControlCommand::RenameTerminal {
+                label,
+                window,
+                target,
+            } => (
+                self.rename_terminal_reply(id, &label, window, target.as_deref()),
+                false,
+            ),
             ControlCommand::ResetCamera => (self.reset_camera_reply(id), false),
             ControlCommand::SaveState => (self.save_state_reply(id), false),
             ControlCommand::TogglePalette { prefix } => {
@@ -483,6 +491,56 @@ impl StageApp {
                     "unknown settings tab '{tab_name}' (expected keybindings, colors, geometry, or behavior)"
                 ),
             ),
+        }
+    }
+
+    /// `stagectl rename`: the terminal of `window`, or `target` (`<group>/<id>`, or an id in
+    /// Stage's own group), or the focused one. The reply names the terminal and the label sent;
+    /// termd's `labeled` event updates the title bar and dock when it lands.
+    fn rename_terminal_reply(
+        &mut self,
+        req_id: u64,
+        label: &str,
+        window: Option<WindowId>,
+        target: Option<&str>,
+    ) -> ControlResponse {
+        let terminal = match (window, target.map(str::trim)) {
+            (Some(_), Some(_)) => Err("give --window or --target, not both".to_owned()),
+            (Some(win), None) => self
+                .window_terminal(win)
+                .ok_or_else(|| format!("window {} is not a terminal window", win.0)),
+            (None, Some(key)) => {
+                let resolved = match key.split_once('/') {
+                    Some(_) => self.terms.terminal_key(key),
+                    None => Some((self.terms.local.clone(), key.to_owned())),
+                };
+                resolved
+                    .filter(|(group, id)| {
+                        self.terminal_surface(group, id).is_some()
+                            || self.terms.terminals_of(group).iter().any(|t| t.id == *id)
+                    })
+                    .ok_or_else(|| format!("no terminal {key:?} (expected <group>/<id>)"))
+            }
+            (None, None) => self
+                .wm
+                .seat
+                .keyboard_focus
+                .and_then(|win| self.window_terminal(win))
+                .ok_or_else(|| "no focused terminal (pass --window or --target)".to_owned()),
+        };
+        let (group, id) = match terminal {
+            Ok(t) => t,
+            Err(err) => return ControlResponse::err(req_id, err),
+        };
+        match self.rename_terminal(&group, &id, label) {
+            Ok(sent) => ControlResponse::ok(
+                req_id,
+                serde_json::json!({
+                    "terminal": format!("{}/{id}", group_key(&group)),
+                    "label": sent,
+                }),
+            ),
+            Err(err) => ControlResponse::err(req_id, err),
         }
     }
 

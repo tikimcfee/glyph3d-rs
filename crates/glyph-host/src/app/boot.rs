@@ -232,6 +232,7 @@ impl StageApp {
         cb.request_host_sync();
         self.clipboard = Some(cb);
         self.palette_layer = self.alloc_layer_id();
+        self.context_menu_layer = self.alloc_layer_id();
         self.perf_hud_layer = self.alloc_layer_id();
         self.settings_layer = self.alloc_layer_id();
         self.guide_layer = self.alloc_layer_id();

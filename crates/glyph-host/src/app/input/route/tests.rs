@@ -780,3 +780,281 @@ fn ui_text_chords_route_before_keybinds_and_settings_edit() {
     };
     assert_eq!(route_key_for_os(&rec, true).0, KeyRoute::SettingsRecord);
 }
+
+#[test]
+fn the_context_menu_and_rename_prompt_take_keys_before_anything_under_them() {
+    use KeyRoute as R;
+    let esc = press(KeyCode::Escape);
+    let menu = |v: KeyView| KeyView {
+        context_menu_open: true,
+        ..v
+    };
+    let rename = |v: KeyView| KeyView {
+        palette_open: true,
+        rename_open: true,
+        ui_text_focused: true,
+        ..v
+    };
+    let cases: Vec<(&str, KeyView, KeyRoute)> = vec![
+        (
+            "the menu takes typing: nothing reaches the window",
+            menu(press(KeyCode::KeyA)),
+            R::ContextMenu,
+        ),
+        (
+            "the menu takes a bound chord too",
+            menu(bind(press(KeyCode::KeyH))),
+            R::ContextMenu,
+        ),
+        (
+            "Escape closes the menu before it disarms a kill or ends a drag",
+            menu(KeyView {
+                kill_armed: true,
+                dock_dragging: true,
+                window_dragging: true,
+                ..esc.clone()
+            }),
+            R::ContextMenu,
+        ),
+        (
+            "the menu takes a copy chord: there is no text field under it",
+            menu(KeyView {
+                ui_text_focused: true,
+                keybind: Some(HostKeyCommand::Copy),
+                ..press(KeyCode::KeyC)
+            }),
+            R::ContextMenu,
+        ),
+        (
+            "a key the menu took keeps its release",
+            menu(KeyView {
+                swallowed: true,
+                ..release(KeyCode::ArrowDown)
+            }),
+            R::ReleaseSwallowed,
+        ),
+        (
+            "the release of a key pressed before the menu opened goes where its press did",
+            menu(release(KeyCode::KeyA)),
+            R::Focused,
+        ),
+        (
+            "Escape in the rename prompt cancels it before disarming a kill",
+            rename(KeyView {
+                kill_armed: true,
+                dock_dragging: true,
+                ..esc.clone()
+            }),
+            R::Palette,
+        ),
+        (
+            "typing goes to the rename prompt, not the window",
+            rename(press(KeyCode::KeyA)),
+            R::Palette,
+        ),
+        (
+            "Enter goes to the rename prompt",
+            rename(press(KeyCode::Enter)),
+            R::Palette,
+        ),
+        (
+            "paste in the rename prompt is the prompt's",
+            rename(KeyView {
+                keybind: Some(HostKeyCommand::Paste),
+                ..press(KeyCode::KeyV)
+            }),
+            R::UiTextEdit(UiTextChord::Paste),
+        ),
+        (
+            "the palette (not the rename prompt) keeps the group-stop Escape order",
+            KeyView {
+                palette_open: true,
+                kill_armed: true,
+                ..esc
+            },
+            R::CancelKillArm,
+        ),
+    ];
+    for (what, view, want) in cases {
+        assert_eq!(route_key(&view).0, want, "{what}");
+        if want == R::ContextMenu {
+            assert!(want.swallows_press(), "{what}: its release must not leak");
+        }
+    }
+}
+
+fn right_press() -> ButtonView {
+    ButtonView {
+        pressed: true,
+        right: true,
+        has_screen: true,
+        ..ButtonView::default()
+    }
+}
+
+#[test]
+fn a_right_click_opens_the_menu_unless_the_program_or_the_wm_owns_it() {
+    use ButtonStage as S;
+    let opens = vec![S::DockPress, S::ContextMenuOpen];
+    let passes = vec![S::DockPress, S::DragPress, S::Router];
+    let body = |reports_mouse: bool| ButtonView {
+        over_terminal_body: true,
+        terminal_reports_mouse: reports_mouse,
+        ..right_press()
+    };
+    let cases: Vec<(&str, ButtonView, Vec<ButtonStage>)> = vec![
+        (
+            "a title bar",
+            ButtonView {
+                over_title_bar: true,
+                ..right_press()
+            },
+            opens.clone(),
+        ),
+        (
+            "a title bar even when its program reports the mouse",
+            ButtonView {
+                over_title_bar: true,
+                terminal_reports_mouse: true,
+                ..right_press()
+            },
+            opens.clone(),
+        ),
+        (
+            "a terminal body without mouse reports",
+            body(false),
+            opens.clone(),
+        ),
+        (
+            "a terminal body whose program asked for mouse reports: the program's",
+            body(true),
+            passes.clone(),
+        ),
+        (
+            "Shift takes it back from the program",
+            ButtonView {
+                shift: true,
+                ..body(true)
+            },
+            opens.clone(),
+        ),
+        (
+            "the WM chord's right press resizes",
+            ButtonView {
+                wm_chord: true,
+                ..body(false)
+            },
+            passes.clone(),
+        ),
+        (
+            "over a Wayland popup: the popup's",
+            ButtonView {
+                over_popup: true,
+                ..body(false)
+            },
+            vec![S::DockPress, S::Router],
+        ),
+        (
+            "a non-terminal body (no spot): the app's",
+            right_press(),
+            passes.clone(),
+        ),
+        (
+            "a left press on a title bar is a focus or drag, never the menu",
+            ButtonView {
+                over_title_bar: true,
+                ..left_press()
+            },
+            vec![S::DockPress, S::DragPress, S::Router],
+        ),
+        (
+            "a right release never opens it",
+            ButtonView {
+                pressed: false,
+                over_title_bar: true,
+                ..right_press()
+            },
+            vec![
+                S::ViewerRelease,
+                S::GuideRelease,
+                S::SettingsRelease,
+                S::Router,
+            ],
+        ),
+        (
+            "Settings under the pointer takes the press first",
+            ButtonView {
+                settings_here: true,
+                over_title_bar: true,
+                ..right_press()
+            },
+            vec![S::SettingsPress, S::DockPress, S::ContextMenuOpen],
+        ),
+    ];
+    for (what, view, want) in cases {
+        assert_eq!(route_button(&view), want, "{what}");
+    }
+}
+
+#[test]
+fn the_open_context_menu_is_modal_for_buttons_motion_and_wheel() {
+    use ButtonStage as S;
+    let open = ButtonView {
+        context_menu_open: true,
+        over_template: true,
+        over_perf_hud: true,
+        dock_pointer_active: true,
+        window_dragging: true,
+        ..left_press()
+    };
+    assert_eq!(
+        route_button(&open),
+        vec![S::ContextMenu],
+        "a press anywhere is the menu's"
+    );
+    assert_eq!(
+        route_button(&ButtonView {
+            pressed: false,
+            ..open
+        }),
+        vec![S::ContextMenu]
+    );
+    // After a press closed it, that press's release is still the menu's: no orphan release
+    // reaches the window (or a mouse-reporting program) under it.
+    let captured = ButtonView {
+        context_release_captured: true,
+        ..left_release()
+    };
+    assert_eq!(route_button(&captured), vec![S::ContextMenu]);
+    assert_eq!(
+        route_button(&ButtonView {
+            pressed: true,
+            ..captured
+        }),
+        vec![S::DockPress, S::DragPress, S::Router],
+        "a capture only holds a release"
+    );
+    assert_eq!(
+        route_button(&ButtonView {
+            palette_open: true,
+            ..open
+        }),
+        vec![S::Palette],
+        "the palette (rename prompt) outranks it"
+    );
+
+    let motion = MotionView {
+        context_menu_open: true,
+        window_dragging: true,
+        dock_pointer_active: true,
+        ..MotionView::default()
+    };
+    assert_eq!(route_motion(&motion), vec![MotionStage::ContextMenu]);
+    let wheel = WheelView {
+        context_menu_open: true,
+        has_screen: true,
+        alt: true,
+        ..WheelView::default()
+    };
+    assert!(route_wheel(&wheel).is_empty());
+}

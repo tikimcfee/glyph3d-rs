@@ -92,6 +92,8 @@ Each workspace (Workspaces `1` through `9`, switched via `Mod+1`..`9` with `Shif
 - **Drag title bar**: Reorder a tiled window onto another column/edge, or drag a floating window across the viewport.
 - **Drag border / corner (floating windows)**: Resize floating windows directly by dragging any edge or corner. `Mod+Left-drag` moves a floating window and `Mod+Right-drag` resizes it. Tiled column widths adjust via `Mod+R` / `Shift+Mod+R` / `Mod+F` (or `stagectl wm width|full-width`).
 - **Clickable terminal & guide links (`Ctrl+Click` / `Cmd+Click`)**: Hold `Ctrl` or `Cmd`/`Super` over any `OSC 8` hyperlink, URL (`http(s)://`, `mailto:`), or file path (`src/main.rs:42`, `docs/stage.md#L10-L20`, `file://...`) inside a terminal to underline it and preview its target in the dock notice banner. Click to open web URLs in your default browser (or show an actionable loopback notice for remote OAuth callbacks unless `links.remote_oauth_ssh_forward` is enabled in Settings → Behavior & Dock) and open local Markdown/text files in Stage's floating File Viewer modal (or launch it directly via `stagectl viewer open <PATH> [--line N] | close`). Links inside the User Guide and File Viewer are directly clickable, with `< Back` history navigation for relative file links.
+- **Right-click menu**: Right-click a window's title bar, a terminal's body, or a terminal or window row in the dock for its menu: `Copy` (with a selection) and `Paste`, `Rename…`, `Split Right` / `Split Down`, `Open` (a hidden terminal) or `Focus`, `Hide Window` (`Close Window` for apps), and `Kill Terminal`, which takes two clicks within 3 s like `Mod+X`. A program that asked for mouse reports (`vim`, `tmux`, `htop`) keeps right-clicks in its body; hold `Shift` or use the title bar for Stage's menu. The arrows, `Enter` and `Esc` work the open menu; a click outside closes it.
+- **Renaming terminals**: `Rename…` (menu) or `Rename Terminal…` (palette, for the focused terminal) opens a one-line prompt holding the terminal's label: `Enter` sets it, an empty name clears it (the window shows the program's own title again), `Esc` cancels. The label lives in `g3d-termd` (protocol 1.13), so TinyTab, `g3d rename` and every Stage show it at once; `stagectl rename <LABEL> [--window ID | --target GROUP/ID] [--clear]` does the same from scripts.
 - **Cancel active drag**: Press `Esc` while dragging to revert a dock drag or pre-drop tiled reorder; pressing `Esc` during a floating window move or resize ends the drag in place.
 
 ### Command Palette, 3D Repos & Wayland Apps
@@ -178,6 +180,8 @@ stagectl wm projection 3d
 stagectl wm reset-camera
 stagectl spawn term --split v --cwd .
 stagectl attach <ID>
+stagectl rename "build worker"            # the focused terminal; --target dev/t3, --window 7
+stagectl rename --clear --target dev/t3
 stagectl guide open keybindings
 stagectl settings open colors
 stagectl save
@@ -221,7 +225,7 @@ stagectl watch
 
 TinyTab is a lightweight companion terminal-tab and fleet client maintained in its own repository. Stage and TinyTab share the exact same underlying infrastructure:
 
-- **Shared terminal daemons**: Both attach to the same `g3d-termd` groups. Terminals opened in TinyTab or via the `g3d` CLI appear live in Stage's dock, and terminals opened in Stage appear in TinyTab.
+- **Shared terminal daemons**: Both attach to the same `g3d-termd` groups. Terminals opened in TinyTab or via the `g3d` CLI appear live in Stage's dock, and terminals opened in Stage appear in TinyTab. A terminal's label (set from either, or `g3d rename`) shows in both at once.
 - **Shared fleet model**: Both read the same `rmuxai` bus state via `fleet_client::Fleet`, keeping agent statuses and peer-host groups consistent across both interfaces.
 - **Independent lifecycle**: Because neither client owns PTY processes, you can switch freely between Stage and TinyTab—or run both side by side—without interrupting active shells or agent tasks.
 
@@ -384,6 +388,7 @@ Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (`
 | `stagectl dispatch <JSON>` | Send a raw WmAction JSON object directly to the WM |
 | `stagectl spawn <term [--split v\|h] [--cwd DIR] \| repo [PATH] \| app <CMD...> \| remote <HOST> \| stream <ADDR>>` | Open a terminal, 3D repo, Wayland app, remote TTY, or pixel stream |
 | `stagectl attach <ID> [--group GROUP] [--host HOST]` | Focus an open terminal or re-open a hidden terminal from a live group |
+| `stagectl rename <LABEL> [--window ID \| --target GROUP/ID] [--clear]` | Set (or clear) a terminal's shared label; the focused terminal by default |
 | `stagectl save` | Persist the current Stage layout and window bindings immediately |
 | `stagectl palette [PREFIX]` | Toggle the Command Palette, or open it prefilled with PREFIX |
 | `stagectl config <get \| patch <JSON> [--persist]>` | Fetch or live-patch Stage configuration (dock, theme, wm, keybinds) |

@@ -1,6 +1,8 @@
 //! Live command palette (`Mod+K` / `Mod+Space`): a native `glyph-ui` overlay that filters
 //! the host's built-in, dynamic, and cached desktop app commands as you type, and supports
 //! freeform command execution (`run <cmd>`, `> <cmd>`, or unmatched command lines).
+//! It also serves as the terminal rename prompt ([`CommandPalette::open_rename`]): the query is
+//! the new label and `Enter` returns [`PaletteOutcome::Rename`].
 //!
 //! [`CommandPalette`] is pure state: the app feeds it key events and `palette:<idx>` clicks
 //! and acts on the returned [`PaletteOutcome`]; [`CommandPalette::model`] is what
@@ -74,6 +76,18 @@ pub enum PaletteOutcome {
     Closed,
     /// Run this command (the palette has closed).
     Execute(HostKeyCommand),
+    /// Set the shared label of the terminal with dock key `key` (`<group>/<id>`) to `label`
+    /// (empty clears it). The rename prompt has closed.
+    Rename { key: String, label: String },
+}
+
+/// The rename the palette is prompting for (see [`CommandPalette::open_rename`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenamePrompt {
+    /// The terminal's dock key (`<group>/<id>`).
+    pub key: String,
+    /// Its label when the prompt opened: the query starts as this.
+    pub current: String,
 }
 
 /// The host's built-in palette commands, with shortcut hints from the default keybindings for
@@ -111,6 +125,7 @@ pub fn builtin_commands_with_dmabuf(
             HostKeyCommand::Wm(WmAction::ToggleFitAllOverview),
         ),
         cmd("New Terminal", HostKeyCommand::SpawnTerminal),
+        cmd("Rename Terminal…", HostKeyCommand::RenameTerminal),
         cmd(
             "Split Terminal Right (Vertical)",
             HostKeyCommand::SplitTerminalVertical,
@@ -214,6 +229,7 @@ pub fn parse_palette_hit(hit_id: &str) -> Option<usize> {
 #[derive(Clone, Debug)]
 enum ResolvedAction {
     Execute(HostKeyCommand),
+    Rename,
     HintOnly,
 }
 
@@ -236,6 +252,8 @@ pub struct CommandPalette {
     /// Lowercased search index parallel to `app_commands` (includes keywords/generic_name/id).
     app_search_blobs: Vec<String>,
     dynamic_commands: Vec<PaletteCommand>,
+    /// Open as the rename prompt: the query is the new label.
+    prompt: Option<RenamePrompt>,
 }
 
 impl CommandPalette {
@@ -259,6 +277,7 @@ impl CommandPalette {
             app_commands: Vec::new(),
             app_search_blobs: Vec::new(),
             dynamic_commands: Vec::new(),
+            prompt: None,
         }
     }
 
@@ -317,6 +336,21 @@ impl CommandPalette {
         self.open = true;
         self.query.clear();
         self.selected = 0;
+        self.prompt = None;
+    }
+
+    /// Opens as the rename prompt for `prompt`, its query the current label.
+    pub fn open_rename(&mut self, prompt: RenamePrompt) {
+        self.open = true;
+        self.query.clone_from(&prompt.current);
+        self.selected = 0;
+        self.prompt = Some(prompt);
+    }
+
+    /// The rename it is prompting for, while open as the rename prompt.
+    #[must_use]
+    pub fn rename_prompt(&self) -> Option<&RenamePrompt> {
+        self.prompt.as_ref().filter(|_| self.open)
     }
 
     /// Open pre-populated with `prefix` (e.g. `"repo "` when `+Repo` has no default git root).
@@ -324,12 +358,14 @@ impl CommandPalette {
         self.open = true;
         self.query = prefix.to_owned();
         self.selected = 0;
+        self.prompt = None;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.query.clear();
         self.selected = 0;
+        self.prompt = None;
     }
 
     fn clamp_selected(&mut self) {
@@ -394,6 +430,9 @@ impl CommandPalette {
     }
 
     fn resolved_rows(&self) -> Vec<ResolvedRow> {
+        if let Some(prompt) = &self.prompt {
+            return Self::rename_rows(prompt, self.query.trim());
+        }
         let trimmed_start = self.query.trim_start();
         let trimmed = trimmed_start.trim();
 
@@ -470,6 +509,30 @@ impl CommandPalette {
         rows
     }
 
+    /// The rename prompt's two rows: what `Enter` does, and how to cancel or clear.
+    fn rename_rows(prompt: &RenamePrompt, label: &str) -> Vec<ResolvedRow> {
+        let key = &prompt.key;
+        let first = if label.is_empty() {
+            format!("Clear the label of {key}")
+        } else if label == prompt.current.trim() {
+            format!("Keep {key} as “{label}”")
+        } else {
+            format!("Rename {key} to “{label}”")
+        };
+        vec![
+            ResolvedRow {
+                label: first,
+                shortcut: "enter".to_owned(),
+                action: ResolvedAction::Rename,
+            },
+            ResolvedRow {
+                label: "Esc cancels · an empty name shows the program's own title".to_owned(),
+                shortcut: String::new(),
+                action: ResolvedAction::HintOnly,
+            },
+        ]
+    }
+
     /// What `glyph_ui::build_palette` draws.
     #[must_use]
     pub fn model(&self) -> PaletteModel {
@@ -493,6 +556,15 @@ impl CommandPalette {
                 let command = command.clone();
                 self.close();
                 PaletteOutcome::Execute(command)
+            }
+            Some(ResolvedRow {
+                action: ResolvedAction::Rename,
+                ..
+            }) => {
+                let label = self.query.trim().to_owned();
+                let key = self.prompt.take().map(|p| p.key).unwrap_or_default();
+                self.close();
+                PaletteOutcome::Rename { key, label }
             }
             Some(ResolvedRow {
                 action: ResolvedAction::HintOnly,
@@ -1181,5 +1253,74 @@ mod tests {
                 .any(|(label, _)| label == "Open 3D Repo"),
             "bare `repo` query must still match built-in Open 3D Repo entry"
         );
+    }
+
+    #[test]
+    fn the_rename_prompt_starts_at_the_label_and_enter_returns_the_trimmed_text() {
+        let mut p = CommandPalette::new(StageModKey::Super);
+        p.open_rename(RenamePrompt {
+            key: "dev/t3".to_owned(),
+            current: "builder".to_owned(),
+        });
+        assert_eq!(p.query_text(), "builder");
+        let model = p.model();
+        assert_eq!(model.items[0].0, "Keep dev/t3 as “builder”");
+        assert!(model.items[1].0.starts_with("Esc cancels"));
+
+        // Typing edits the label; the commands are not searched.
+        let key = |k: &str, text: Option<&str>| SurfaceInput::Key {
+            key: k.to_owned(),
+            code: None,
+            text: text.map(str::to_owned),
+            pressed: true,
+            repeat: false,
+            mods: Modifiers::default(),
+        };
+        for _ in 0..7 {
+            let _ = p.handle_key(&key("Backspace", None));
+        }
+        let _ = p.handle_text(" split ");
+        assert_eq!(p.model().items.len(), 2, "{:?}", p.model().items);
+        assert_eq!(p.model().items[0].0, "Rename dev/t3 to “split”");
+        // The hint row does nothing.
+        assert_eq!(p.execute_row(1), PaletteOutcome::Ignored);
+        assert_eq!(
+            p.handle_key(&key("Enter", None)),
+            PaletteOutcome::Rename {
+                key: "dev/t3".to_owned(),
+                label: "split".to_owned(),
+            }
+        );
+        assert!(!p.is_open() && p.rename_prompt().is_none());
+
+        // Emptied, Enter clears the label; Escape cancels without renaming.
+        p.open_rename(RenamePrompt {
+            key: "dev/t3".to_owned(),
+            current: "x".to_owned(),
+        });
+        let _ = p.clear_query();
+        assert_eq!(p.model().items[0].0, "Clear the label of dev/t3");
+        assert_eq!(
+            p.click_hit("palette:0"),
+            PaletteOutcome::Rename {
+                key: "dev/t3".to_owned(),
+                label: String::new(),
+            }
+        );
+        p.open_rename(RenamePrompt {
+            key: "dev/t3".to_owned(),
+            current: "x".to_owned(),
+        });
+        assert_eq!(p.handle_key(&key("Escape", None)), PaletteOutcome::Closed);
+        assert!(p.rename_prompt().is_none());
+
+        // Opening the palette normally leaves rename mode behind.
+        p.open_rename(RenamePrompt {
+            key: "dev/t3".to_owned(),
+            current: String::new(),
+        });
+        p.open();
+        assert!(p.rename_prompt().is_none());
+        assert!(p.model().items.iter().any(|(l, _)| l == "Rename Terminal…"));
     }
 }

@@ -15,6 +15,7 @@ use glyph_wm::{
 use serde::{Deserialize, Serialize};
 use winit::window::CursorIcon;
 
+use crate::context_menu::MenuTarget;
 use crate::input::parse_hud_hit_action;
 use crate::providers::HostProvider;
 
@@ -292,6 +293,8 @@ pub enum DockAction {
     SpawnTerminal,
     SpawnRepoScene,
     TogglePalette,
+    /// A right-click on a window or terminal row: the context menu for it.
+    ContextMenu(MenuTarget),
 }
 
 /// Outcome of routing one pointer event through [`DockController`].
@@ -406,6 +409,21 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
         return None;
     }
     parse_hud_hit_action(hit_id).map(DockAction::Wm)
+}
+
+/// What a right-click on dock hit id `hit_id` opens the context menu on: a terminal row of the
+/// group list (`dock:attach:<group>/<id>`, with or without a window, or its kill button) or a
+/// row of the window list (`dock:win:<id>`, or its close button).
+fn context_menu_target(hit_id: &str) -> Option<MenuTarget> {
+    match parse_dock_hit_action(hit_id)? {
+        DockAction::AttachHidden(key) | DockAction::KillHidden(key) => {
+            Some(MenuTarget::DockTerminal(key))
+        }
+        DockAction::FocusSurface(win) | DockAction::CloseSurface(win) => {
+            Some(MenuTarget::Window(win))
+        }
+        _ => None,
+    }
 }
 
 impl DockController {
@@ -620,21 +638,25 @@ impl DockController {
         if !rect.contains(screen_px) {
             return DockPointerOutcome::default();
         }
+        let lx = screen_px.x - rect.x;
+        let ly = screen_px.y - rect.y;
+        let hit_id = dock_draw_list.and_then(|dl| dl.hit_test(lx, ly));
+
         // Any click inside the dock surface is captured so neither press nor release leaks below.
         if button != MouseButton::Left {
             self.drag = DockDragState::ButtonCapture {
                 output: output_id,
                 button,
             };
+            let menu = (button == MouseButton::Right)
+                .then(|| hit_id.and_then(context_menu_target))
+                .flatten();
             return DockPointerOutcome {
                 consumed: true,
+                actions: menu.map(DockAction::ContextMenu).into_iter().collect(),
                 ..DockPointerOutcome::default()
             };
         }
-
-        let lx = screen_px.x - rect.x;
-        let ly = screen_px.y - rect.y;
-        let hit_id = dock_draw_list.and_then(|dl| dl.hit_test(lx, ly));
 
         if !self.config.collapsed
             && (is_on_dock_resize_edge(self.config.side, rect, screen_px)

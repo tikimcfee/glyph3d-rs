@@ -4,6 +4,7 @@
 //! used by both screen-space HUD layer surfaces and in-world window chrome/panels.
 
 pub mod chrome;
+pub mod context_menu;
 pub mod dock;
 pub mod draw;
 pub mod guide;
@@ -17,8 +18,12 @@ pub mod theme;
 
 pub use chrome::{
     build_minimap, build_palette, build_perf_hud, build_status_bar, build_status_bar_ext,
-    build_title_bar, build_window_frame, MinimapModel, MinimapWindow, MinimapWorkspace,
-    PaletteModel, PerfHudModel, StatusBarModel, TitleBarModel,
+    build_title_bar, build_window_frame, palette_height_for_rows, MinimapModel, MinimapWindow,
+    MinimapWorkspace, PaletteModel, PerfHudModel, StatusBarModel, TitleBarModel,
+};
+pub use context_menu::{
+    build_context_menu, context_menu_rect, context_menu_size, parse_context_menu_hit,
+    ContextMenuItem, ContextMenuModel,
 };
 pub use dock::{
     build_dock_collapsed_tab, build_dock_sidebar, build_dock_sidebar_with_capacities,

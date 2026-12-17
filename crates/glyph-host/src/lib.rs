@@ -8,6 +8,7 @@ mod anim;
 mod app;
 mod camera_framing;
 mod clipboard;
+mod context_menu;
 mod control_server;
 mod dock;
 mod drag;

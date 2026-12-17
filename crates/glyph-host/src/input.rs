@@ -40,6 +40,8 @@ pub enum HostKeyCommand {
     Copy,
     /// Paste clipboard text into the focused terminal or active UI text input.
     Paste,
+    /// Open the rename prompt for the focused terminal's shared label.
+    RenameTerminal,
     AddOutputWindow,
     ResetCamera,
     /// Open or close the live command palette.

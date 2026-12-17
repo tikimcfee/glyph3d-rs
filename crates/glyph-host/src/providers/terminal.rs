@@ -525,6 +525,11 @@ enum TerminalBackend {
 pub struct TerminalProvider {
     surface_id: SurfaceId,
     meta: SurfaceMeta,
+    /// The shared label termd holds for this terminal (empty: none). The window shows it in
+    /// place of [`Self::program_title`]; termd owns it, this is the last value it listed.
+    label: String,
+    /// The program's own title (OSC), or the one the window opened with, or the terminal id.
+    program_title: String,
     cell_size: (f32, f32),
     target: Target,
     id: String,
@@ -567,6 +572,15 @@ pub struct TerminalProvider {
     registered_emitted: bool,
 }
 
+/// What a terminal's title bar shows: its shared label, else the program's title.
+fn shown_title<'a>(label: &'a str, program_title: &'a str) -> &'a str {
+    if label.is_empty() {
+        program_title
+    } else {
+        label
+    }
+}
+
 impl TerminalProvider {
     /// A window for terminal `id` in `target` that is not attached yet, saying `why`.
     #[must_use]
@@ -584,7 +598,7 @@ impl TerminalProvider {
         let base = Screen::new(DEFAULT_COLS, DEFAULT_ROWS);
         let screen = with_status_line(&base, why);
         let meta = SurfaceMeta {
-            title,
+            title: title.clone(),
             app_id: "glyph.terminal".to_owned(),
             kind: ContentKind::CellGrid,
             constraints: terminal_constraints(cell_size),
@@ -594,6 +608,8 @@ impl TerminalProvider {
         Self {
             surface_id,
             meta,
+            label: String::new(),
+            program_title: title,
             cell_size,
             target,
             id,
@@ -652,6 +668,30 @@ impl TerminalProvider {
     #[must_use]
     pub fn spawn_options(&self) -> Option<&SpawnOptions> {
         self.unborn.as_deref()
+    }
+
+    /// Sets the shared label termd listed for this terminal (`""`: none). Returns the window's
+    /// new title when that changed it: the label when there is one, else the program's title.
+    pub fn set_label(&mut self, label: &str) -> Option<String> {
+        label.trim().clone_into(&mut self.label);
+        let shown = shown_title(&self.label, &self.program_title);
+        if shown == self.meta.title {
+            return None;
+        }
+        self.meta.title = shown.to_owned();
+        Some(self.meta.title.clone())
+    }
+
+    /// The shared label (empty: none).
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Whether the program asked for mouse reports, so a click in its body is the program's.
+    #[must_use]
+    pub fn reports_mouse(&self) -> bool {
+        self.backend_modes().mouse != MouseTracking::Off
     }
 
     /// Shows `session` in this window, in place, and asks for the window's size.
@@ -1457,8 +1497,12 @@ impl SurfaceProvider for TerminalProvider {
                 }
 
                 let live_title = session.title();
-                if !live_title.trim().is_empty() && live_title != self.meta.title {
-                    self.meta.title = live_title.to_owned();
+                if !live_title.trim().is_empty() && live_title != self.program_title {
+                    live_title.clone_into(&mut self.program_title);
+                }
+                let shown = shown_title(&self.label, &self.program_title);
+                if shown != self.meta.title {
+                    self.meta.title = shown.to_owned();
                     out.push(SurfaceMessage::UpdateMeta {
                         surface: self.surface_id,
                         title: Some(self.meta.title.clone()),

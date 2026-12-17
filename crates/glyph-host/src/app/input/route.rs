@@ -24,6 +24,10 @@ pub(super) struct KeyView {
     /// The key's press was taken by Stage, so its release (and repeats) must not leak.
     pub(super) swallowed: bool,
     pub(super) palette_open: bool,
+    /// The palette is open as the terminal rename prompt.
+    pub(super) rename_open: bool,
+    /// The right-click context menu is open: it is modal.
+    pub(super) context_menu_open: bool,
     pub(super) viewer_open: bool,
     /// File Viewer takes this key (scroll nav, back history, section switch, or search typing).
     pub(super) viewer_key: bool,
@@ -65,6 +69,8 @@ pub(super) enum KeyRoute {
     SettingsRecord,
     /// The release of a key whose press Stage took.
     ReleaseSwallowed,
+    /// The open context menu takes every press (arrows, `Enter`, `Escape`; others do nothing).
+    ContextMenu,
     /// A clipboard or text-editing chord inside a focused Stage UI text field.
     UiTextEdit(UiTextChord),
     /// Settings' inline editor takes the press; a release goes nowhere.
@@ -108,6 +114,7 @@ impl KeyRoute {
         matches!(
             self,
             Self::SettingsRecord
+                | Self::ContextMenu
                 | Self::UiTextEdit(_)
                 | Self::SettingsEdit
                 | Self::CancelKillArm
@@ -188,6 +195,14 @@ pub(super) fn route_key_for_os(v: &KeyView, is_macos: bool) -> (KeyRoute, bool) 
     if !v.pressed && v.swallowed {
         return (KeyRoute::ReleaseSwallowed, false);
     }
+    // The menu is modal and topmost: no key reaches a window, a chord or an arm under it.
+    if v.pressed && v.context_menu_open && !v.palette_open {
+        return (KeyRoute::ContextMenu, dismiss_notice);
+    }
+    // Escape in the rename prompt cancels the rename before anything else it could mean.
+    if v.pressed && v.rename_open && v.code == Some(KeyCode::Escape) {
+        return (KeyRoute::Palette, dismiss_notice);
+    }
     if v.pressed && v.ui_text_focused {
         if let Some(chord) = detect_ui_text_chord(v.code, v.mods, v.keybind.as_ref(), is_macos) {
             if v.repeat {
@@ -254,10 +269,24 @@ pub(super) struct ButtonView {
     pub(super) pressed: bool,
     /// The left button.
     pub(super) left: bool,
+    /// The right button.
+    pub(super) right: bool,
     pub(super) alt: bool,
     pub(super) shift: bool,
     pub(super) super_key: bool,
     pub(super) palette_open: bool,
+    /// The right-click context menu is open: it is modal.
+    pub(super) context_menu_open: bool,
+    /// The context menu took this button's press: its release is the menu's too.
+    pub(super) context_release_captured: bool,
+    /// The WM chord (`Mod`) is held: a right press is a window move or resize, never the menu.
+    pub(super) wm_chord: bool,
+    /// The pointer is on a window's title bar.
+    pub(super) over_title_bar: bool,
+    /// The pointer is on a terminal's body.
+    pub(super) over_terminal_body: bool,
+    /// That terminal's program asked for mouse reports (`MouseTracking` is not `Off`).
+    pub(super) terminal_reports_mouse: bool,
     /// File Viewer is open and drawn on this output.
     pub(super) viewer_here: bool,
     /// Guide is open and drawn on this output.
@@ -290,6 +319,9 @@ pub(super) struct ButtonView {
 pub(super) enum ButtonStage {
     /// The command palette is modal: it takes every button event.
     Palette,
+    /// The open context menu is modal: a press runs a row or dismisses it; a release it
+    /// captured ends there.
+    ContextMenu,
     /// File Viewer ends its own drag or capture on release, if it has one.
     ViewerRelease,
     /// Guide ends its own drag or capture on release, if it has one.
@@ -320,6 +352,8 @@ pub(super) enum ButtonStage {
     OrbitEnd,
     /// `Ctrl`/`Cmd+Left-Click` on a terminal link (bypasses window drags and `MouseTracking` TUIs).
     TerminalLinkClick,
+    /// A right press that opens the context menu on a window (see [`opens_context_menu`]).
+    ContextMenuOpen,
     /// A press that may start a window move or resize.
     DragPress,
     /// The release that ends a window move or resize.
@@ -332,6 +366,9 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
     use ButtonStage as S;
     if v.palette_open {
         return vec![S::Palette];
+    }
+    if v.context_menu_open || (!v.pressed && v.context_release_captured) {
+        return vec![S::ContextMenu];
     }
     let mut stages = Vec::new();
     if !v.pressed {
@@ -384,6 +421,10 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
     if v.pressed && v.left && v.link_click_candidate && !v.over_popup {
         stages.push(S::TerminalLinkClick);
     }
+    if opens_context_menu(v) {
+        stages.push(S::ContextMenuOpen);
+        return stages;
+    }
     if v.pressed && !v.over_popup {
         stages.push(S::DragPress);
     } else if !v.pressed && v.window_dragging {
@@ -393,10 +434,24 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
     stages
 }
 
+/// Whether a button press on a window opens Stage's context menu: a right press on a title bar,
+/// or on a terminal's body unless its program asked for mouse reports (then the click is the
+/// program's; `Shift` takes it back, as it does for selection). Never with the WM chord held
+/// (that right press resizes) or over a Wayland popup.
+pub(super) fn opens_context_menu(v: &ButtonView) -> bool {
+    v.pressed
+        && v.right
+        && !v.wm_chord
+        && !v.over_popup
+        && (v.over_title_bar || (v.over_terminal_body && (!v.terminal_reports_mouse || v.shift)))
+}
+
 /// What a pointer move's routing depends on.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct MotionView {
     pub(super) palette_open: bool,
+    /// The context menu is open: the move only selects its row under the pointer.
+    pub(super) context_menu_open: bool,
     pub(super) viewer_here: bool,
     pub(super) viewer_open: bool,
     /// File Viewer is dragging its window or holds the pointer.
@@ -420,6 +475,8 @@ pub(super) struct MotionView {
 pub(super) enum MotionStage {
     /// The palette is open: the move only updates the pointer position.
     Palette,
+    /// The context menu is open: the move selects the row under the pointer.
+    ContextMenu,
     /// File Viewer's own drag or capture.
     ViewerCapture,
     /// Guide's own drag or capture.
@@ -446,6 +503,9 @@ pub(super) fn route_motion(v: &MotionView) -> Vec<MotionStage> {
     use MotionStage as S;
     if v.palette_open {
         return vec![S::Palette];
+    }
+    if v.context_menu_open {
+        return vec![S::ContextMenu];
     }
     let mut stages = Vec::new();
     if v.viewer_here && v.viewer_captured {
@@ -486,6 +546,8 @@ pub(super) fn route_motion(v: &MotionView) -> Vec<MotionStage> {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct WheelView {
     pub(super) palette_open: bool,
+    /// The context menu is open: the wheel goes nowhere.
+    pub(super) context_menu_open: bool,
     /// File Viewer is open and drawn on this output.
     pub(super) viewer_here: bool,
     /// Guide is open and drawn on this output.
@@ -515,7 +577,7 @@ pub(super) enum WheelStage {
 
 pub(super) fn route_wheel(v: &WheelView) -> Vec<WheelStage> {
     use WheelStage as S;
-    if v.palette_open {
+    if v.palette_open || v.context_menu_open {
         return Vec::new();
     }
     let mut stages = Vec::new();

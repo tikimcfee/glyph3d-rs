@@ -1293,6 +1293,19 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
     dl
 }
 
+/// The palette card height that shows exactly `rows` item rows under the query line at
+/// `theme`'s sizes (the same arithmetic [`build_palette`] lays out with).
+#[must_use]
+pub fn palette_height_for_rows(rows: usize, theme: &ThemeTokens) -> f32 {
+    let font_px = clean_non_neg(theme.font_px).max(8.0);
+    let query_h = font_px + 1.0 + 12.0;
+    let row_h = (font_px + 12.0).max(20.0);
+    let rows_f = rows.max(1) as f32;
+    let list_h = rows_f * row_h + (rows_f - 1.0) * 4.0;
+    // Padding, the query, the divider and the two gaps around it, then the rows.
+    2.0 * clean_non_neg(theme.spacing) + query_h + 1.0 + 2.0 * 6.0 + list_h + 1.0
+}
+
 /// Build the command palette modal overlay card with query prompt line, filtered item rows,
 /// shortcut hints, selected row highlight, and per-row hit boxes (`"palette:<index>"`).
 #[must_use]
@@ -2090,6 +2103,33 @@ mod tests {
             dl.hit_test(ws_hb.rect[0] + 6.0, ws_hb.rect[1] + ws_hb.rect[3] * 0.5),
             Some("minimap:ws:7")
         );
+    }
+
+    #[test]
+    fn palette_height_for_rows_fits_exactly_that_many_rows() {
+        for theme in [ThemeTokens::dark(), ThemeTokens::high_contrast()] {
+            let model = PaletteModel {
+                query: "rename".into(),
+                items: (0..5)
+                    .map(|i| (format!("Row {i}"), String::new()))
+                    .collect(),
+                selected: 0,
+            };
+            for rows in 1..=3 {
+                let h = palette_height_for_rows(rows, &theme);
+                let dl = build_palette(&model, (520.0, h), &theme);
+                let shown = dl
+                    .hit_boxes
+                    .iter()
+                    .filter(|b| crate::draw::clean_finite(b.rect[3]) > 0.0)
+                    .filter(|b| b.id.matches(':').count() == 1)
+                    .count();
+                assert_eq!(shown, rows, "height {h} for {rows} rows");
+                for b in &dl.hit_boxes {
+                    assert!(b.rect[1] + b.rect[3] <= h, "{} spills past {h}", b.id);
+                }
+            }
+        }
     }
 
     #[test]
