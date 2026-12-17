@@ -251,7 +251,14 @@ impl StageApp {
         focus: bool,
     ) -> Option<(WindowId, SurfaceId)> {
         let listed = self.terms.terminals_of(target).iter().find(|t| t.id == id);
-        let title = listed.map(|t| t.title.clone());
+        let title = listed.map(|t| {
+            let lbl = t.label.trim();
+            if !lbl.is_empty() {
+                lbl.to_owned()
+            } else {
+                t.title.clone()
+            }
+        });
         let opened = self.open_terminal_window(
             target.clone(),
             id.to_owned(),
@@ -1154,10 +1161,18 @@ pub(super) fn group_entries(
                 open,
             } => {
                 let key = format!("{}/{id}", group_key(target));
-                let title = match info.as_ref().map(|i| i.title.trim()) {
-                    Some(title) if !title.is_empty() => title.to_owned(),
-                    _ => id.clone(),
-                };
+                let title = info
+                    .as_ref()
+                    .and_then(|i| {
+                        let lbl = i.label.trim();
+                        if !lbl.is_empty() {
+                            Some(lbl)
+                        } else {
+                            let t = i.title.trim();
+                            (!t.is_empty()).then_some(t)
+                        }
+                    })
+                    .map_or_else(|| id.clone(), str::to_owned);
                 DockHiddenTerminalEntry {
                     // Local agents only: a remote terminal with the same id is another one.
                     status_badge: matches!(
@@ -1776,16 +1791,19 @@ mod tests {
             cols: 80,
             rows: 24,
             title: title.to_owned(),
+            label: String::new(),
             alt: false,
             seq: 0,
             created_at: 0,
             subscribers: Default::default(),
             owner: None,
         };
+        let mut labeled = mk_info("t-hid-a", "worker", "/var/example-user");
+        labeled.label = "build-worker".to_owned();
         let cached = vec![
             mk_info("t-open", "editor", "/var/example-user/dev"),
             mk_info("t-hid-b", "", "/var/example-user/dev/repo"),
-            mk_info("t-hid-a", "worker", "/var/example-user"),
+            labeled,
         ];
         let ns = Target::namespace("g");
         let snapshot = Snapshot {
@@ -1813,7 +1831,7 @@ mod tests {
         assert_eq!((rows[0].title.as_str(), rows[0].group), ("g", Some(false)));
         assert_eq!(rows[0].subtitle, "3");
         assert_eq!(rows[1].termd_id, "g/t-hid-a");
-        assert_eq!(rows[1].title, "worker");
+        assert_eq!(rows[1].title, "build-worker");
         assert_eq!(rows[1].subtitle, "~");
         assert_eq!(rows[1].kill_armed_progress, 0.0);
 

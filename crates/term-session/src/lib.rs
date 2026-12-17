@@ -41,10 +41,10 @@ pub use session::{
 };
 pub use term_cells::{Modes, MouseTracking, Screen};
 pub use termd_client::{
-    code, subscribe_cells, subscribe_raw, BusDialError, Capture, CaptureFormat, CaptureReply,
-    Colors, ConnectOptions, EndedInfo, Error, Flow, IfExists, Key, KeyAction, Mode,
+    code, sanitize_label, subscribe_cells, subscribe_raw, BusDialError, Capture, CaptureFormat,
+    CaptureReply, Colors, ConnectOptions, EndedInfo, Error, Flow, IfExists, Key, KeyAction, Mode,
     Modes as WireModes, Mouse, MouseAction, MouseButton, OptionAsAlt, OwnerInfo, ReleaseReply,
-    Role, Size, StateEvent, StateReason, StateYou, Subscribe, SubscribeExt, Suspend, SyncReply,
-    TakeOptions, TakeReply, Target, TermInfo, View, ViewReply, Welcome, WelcomeExt, WireError,
-    WriterInfo,
+    Role, SetLabel, SetLabelReply, Size, StateEvent, StateReason, StateYou, Subscribe,
+    SubscribeExt, Suspend, SyncReply, TakeOptions, TakeReply, Target, TermInfo, View, ViewReply,
+    Welcome, WelcomeExt, WireError, WriterInfo, MAX_LABEL_BYTES,
 };

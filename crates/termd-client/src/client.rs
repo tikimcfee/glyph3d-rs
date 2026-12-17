@@ -22,10 +22,10 @@ use crate::frame::{self, ty, Frame, FrameDecoder};
 use crate::msg::{
     Capture, CaptureReply, Create, CreateReply, Empty, EndedInfo, Event as WireEvent, HandleOnly,
     Hello, Key, Kill, ListReply, Mode, Mouse, Op, OwnerInfo, Paste, Release, ReleaseReply,
-    RepaintOp, ReplyHead, Request, Resize, Role, Size, StateEvent, StatusFollow, StatusFollowReply,
-    Subscribe, SubscribeReply, Suspend, SyncReply, Take, TakeReply, TermInfo, TerminalChange,
-    TerminalsFollowReply, Upgrade, UpgradeReply, View as WireView, ViewReply, Viewport, Welcome,
-    WireError, WriterInfo, WrittenReply, PROTO,
+    RepaintOp, ReplyHead, Request, Resize, Role, SetLabel, SetLabelReply, Size, StateEvent,
+    StatusFollow, StatusFollowReply, Subscribe, SubscribeReply, Suspend, SyncReply, Take,
+    TakeReply, TermInfo, TerminalChange, TerminalsFollowReply, Upgrade, UpgradeReply,
+    View as WireView, ViewReply, Viewport, Welcome, WireError, WriterInfo, WrittenReply, PROTO,
 };
 use crate::paths::{self, Target};
 use crate::Subscription;
@@ -419,6 +419,12 @@ pub enum TerminalsFollowEvent {
     },
     /// A terminal closed and its handle was retired (final event for this terminal).
     Closed { id: String, handle: u32 },
+    /// (1.13) A terminal's label was set, changed, or cleared (`""`).
+    Labeled {
+        id: String,
+        handle: u32,
+        label: String,
+    },
     /// This follower fell behind the daemon's queue bound; call `terminals_follow` again to resync.
     Lagged,
     /// The followed namespace is leaving on purpose (`exit_reason`: `stop`, `sigterm`, `idle`, ...).
@@ -743,6 +749,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::Viewport(_) => "viewport",
         Op::Sync(_) => "sync",
         Op::Suspend(_) => "suspend",
+        Op::SetLabel(_) => "set_label",
     }
 }
 
@@ -1061,6 +1068,14 @@ impl TermdHandle {
             signal: Some(signal.to_owned()),
         }))?;
         Ok(())
+    }
+
+    /// (1.13) Sets or clears (`""`) terminal `id`'s shared display label in `g3d-termd`.
+    pub fn set_label(&self, id: &str, label: &str) -> Result<SetLabelReply, Error> {
+        self.request(Op::SetLabel(SetLabel {
+            id: id.to_owned(),
+            label: label.to_owned(),
+        }))
     }
 
     /// Fetches the daemon's status document once.
@@ -2965,6 +2980,9 @@ fn route_json_event(
                 }),
                 TerminalChange::Closed { id, handle } => {
                     Some(TerminalsFollowEvent::Closed { id, handle })
+                }
+                TerminalChange::Labeled { id, handle, label } => {
+                    Some(TerminalsFollowEvent::Labeled { id, handle, label })
                 }
                 TerminalChange::Unknown => None,
             };

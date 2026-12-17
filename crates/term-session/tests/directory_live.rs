@@ -209,6 +209,7 @@ fn create(client: &Termd, id: &str, argv: &[&str]) {
             scrollback_bytes: None,
             colors: None,
             cell_px: None,
+            label: None,
         })
         .unwrap();
 }
@@ -919,4 +920,43 @@ fn killing_an_id_kills_it_only_in_its_own_group() {
         ids(s, &b) == Some(Vec::new())
     });
     assert_eq!(ids(&dir.snapshot(), &a), Some(vec!["t1".into()]));
+}
+
+#[test]
+fn set_label_updates_live_directory_snapshot_and_clears() {
+    use term_session::WelcomeExt;
+    let Some(scratch) = Scratch::new("label") else {
+        return;
+    };
+    let target = scratch.target("lbl");
+    scratch.start("lbl");
+    let client = scratch.client("lbl");
+    if !client.welcome().has_feature("label") {
+        return;
+    }
+    create(&client, "t1", &["/bin/sh", "-c", "exec cat"]);
+    let (dir, wakes) = directory();
+    dir.watch(&target);
+    until(&dir, &wakes, "t1 listed", |s| {
+        ids(s, &target) == Some(vec!["t1".into()])
+    });
+
+    let ticket = dir.set_label(&target, "t1", "builder · main").unwrap();
+    let acked = Mutex::new(Vec::new());
+    until(&dir, &wakes, "label pushed to snapshot and acked", |s| {
+        let mut a = acked.lock().unwrap();
+        a.extend(dir.take_acked());
+        matches!(
+            s.namespaces.get(&target),
+            Some(NsState::Live(terms)) if terms.iter().any(|t| t.id == "t1" && t.label == "builder · main")
+        ) && a.iter().any(|r| r.ticket == ticket && r.result.is_ok())
+    });
+
+    dir.set_label(&target, "t1", "").unwrap();
+    until(&dir, &wakes, "label cleared in snapshot", |s| {
+        matches!(
+            s.namespaces.get(&target),
+            Some(NsState::Live(terms)) if terms.iter().any(|t| t.id == "t1" && t.label.is_empty())
+        )
+    });
 }

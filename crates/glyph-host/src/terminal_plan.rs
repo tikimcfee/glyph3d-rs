@@ -268,6 +268,10 @@ pub enum GroupState {
 }
 
 /// One row of the dock's group list.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "transient dock row list; TermInfo carries label alongside metadata"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroupRow {
     /// A group's header.

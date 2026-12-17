@@ -548,6 +548,7 @@ impl SessionHub {
             scrollback_bytes: opts.scrollback_bytes,
             colors: opts.colors.clone(),
             cell_px: opts.cell_px,
+            label: None,
         };
         let welcome = self.inner.termd_handle().welcome();
         let state_events = welcome.has_feature("state_table");
@@ -589,6 +590,11 @@ impl SessionHub {
     /// Kills terminal `id` in `g3d-termd` synchronously.
     pub fn kill(&self, id: &str) -> Result<(), Error> {
         self.inner.termd_handle().kill(id)
+    }
+
+    /// (1.13) Sets or clears (`""`) terminal `id`'s shared label in `g3d-termd` synchronously.
+    pub fn set_label(&self, id: &str, label: &str) -> Result<termd_client::SetLabelReply, Error> {
+        self.inner.termd_handle().set_label(id, label)
     }
 
     /// Queues a `kill` request for terminal `id` on the background IO thread.

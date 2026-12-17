@@ -157,6 +157,7 @@ enum Job {
     Session(SessionJob),
     Capture(Box<Capture>),
     Kill(String),
+    SetLabel { id: String, label: String },
     Stop,
 }
 
@@ -181,6 +182,11 @@ enum Outcome {
 enum Edit {
     Replace(Vec<TermInfo>),
     Upsert(TermInfo),
+    Relabel {
+        id: String,
+        handle: u32,
+        label: String,
+    },
     Remove(String),
 }
 
@@ -336,6 +342,22 @@ impl TerminalDirectory {
         Ok(self.request(target, Job::Kill(id.to_owned())))
     }
 
+    /// (1.13) Sets or clears (`""`) terminal `id`'s shared label off the caller's thread;
+    /// termd's answer comes through [`Self::take_acked`], and the snapshot updates live from the
+    /// `labeled` follow event. `Err` when the group is not live.
+    pub fn set_label(&self, target: &Target, id: &str, label: &str) -> Result<Ticket, String> {
+        self.shared
+            .live_hub(target)
+            .map_err(|err| format!("{err}; cannot label {id:?}"))?;
+        Ok(self.request(
+            target,
+            Job::SetLabel {
+                id: id.to_owned(),
+                label: label.to_owned(),
+            },
+        ))
+    }
+
     /// Suspends (or resumes) output on every connection, now and on those made later.
     pub fn suspend_all(&self, suspended: bool) {
         let mut st = self.shared.lock();
@@ -419,7 +441,7 @@ impl TerminalDirectory {
         let failed: fn(String) -> Outcome = match job {
             Job::Capture(_) => |e| Outcome::Capture(Err(e)),
             Job::Session(_) => |e| Outcome::Session(Err(e)),
-            Job::Kill(_) | Job::Stop => |e| Outcome::Ack(Err(e)),
+            Job::Kill(_) | Job::SetLabel { .. } | Job::Stop => |e| Outcome::Ack(Err(e)),
         };
         let shared = Arc::clone(&self.shared);
         let job_key = key.clone();
@@ -620,6 +642,11 @@ impl Shared {
                     terms.retain(|t| t.id != info.id);
                     terms.push(info);
                     terms = sorted(terms);
+                }
+                Edit::Relabel { id, handle, label } => {
+                    if let Some(t) = terms.iter_mut().find(|t| t.handle == handle || t.id == id) {
+                        t.label = label;
+                    }
                 }
                 Edit::Remove(id) => terms.retain(|t| t.id != id),
             }
@@ -1021,6 +1048,9 @@ fn follow_until_down(
         let edit = match follow.recv() {
             Ok(TerminalsFollowEvent::Snapshot(list)) => Edit::Replace(list),
             Ok(TerminalsFollowEvent::Created(info)) => Edit::Upsert(*info),
+            Ok(TerminalsFollowEvent::Labeled { id, handle, label }) => {
+                Edit::Relabel { id, handle, label }
+            }
             Ok(TerminalsFollowEvent::Closed { id, .. }) => Edit::Remove(id),
             Ok(TerminalsFollowEvent::Exited { .. }) => continue,
             Ok(TerminalsFollowEvent::NamespaceExiting { exit_reason }) => {
@@ -1092,6 +1122,12 @@ fn run_job(shared: &Shared, key: &Target, job: Job) -> Outcome {
             hub.client()
                 .kill(&id)
                 .map_err(|err| format!("kill {id:?} in {}: {err}", label(key)))
+        })),
+        Job::SetLabel { id, label: text } => Outcome::Ack(shared.live_hub(key).and_then(|hub| {
+            hub.client()
+                .set_label(&id, &text)
+                .map(|_| ())
+                .map_err(|err| format!("label {id:?} in {}: {err}", label(key)))
         })),
         Job::Stop => Outcome::Ack(shared.live_hub(key).and_then(|hub| {
             hub.stop()

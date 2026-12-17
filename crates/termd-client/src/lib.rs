@@ -53,11 +53,13 @@ pub use g3d_wire::msg::{
     GridColor, GridCursor, GridRow, GridRun, HandleOnly, Hello, HolderInfo, IfExists, Key,
     KeyAction, Kill, ListReply, Mode, Modes, Mouse, MouseAction, MouseButton, MouseFormat,
     MouseTracking, Op, OptionAsAlt, OwnerInfo, Paste, Release, ReleaseReply, RepaintOp, Request,
-    Resize, Role, Size, StateEvent, StateReason, StateYou, StatusFollow, StatusFollowReply,
-    Subscribe, SubscribeReply, SubscriberCounts, Suspend, SyncReply, Take, TakeReply, TermInfo,
-    TerminalChange, TerminalsFollowReply, Upgrade, UpgradeReply, ViewReply, Viewport, Welcome,
-    WireError, WriterInfo, WrittenReply, DAEMON_FEATURES, FEATURES, MAX_CLIPBOARD_BYTES, PROTO,
+    Resize, Role, SetLabel, SetLabelReply, Size, StateEvent, StateReason, StateYou, StatusFollow,
+    StatusFollowReply, Subscribe, SubscribeReply, SubscriberCounts, Suspend, SyncReply, Take,
+    TakeReply, TermInfo, TerminalChange, TerminalsFollowReply, Upgrade, UpgradeReply, ViewReply,
+    Viewport, Welcome, WireError, WriterInfo, WrittenReply, DAEMON_FEATURES, FEATURES,
+    MAX_CLIPBOARD_BYTES, PROTO,
 };
+pub use g3d_wire::{sanitize_label, MAX_LABEL_BYTES};
 pub use paths::{
     find_termd, scan_local_namespaces, try_scan_local_namespaces, validate_name, Target,
     MAX_SOCKET_PATH_BYTES,
