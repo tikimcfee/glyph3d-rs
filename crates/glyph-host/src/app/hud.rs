@@ -2,6 +2,7 @@
 
 use super::output::OutputState;
 use super::*;
+use crate::metrics::{NOTICE_ACTION_ERROR_COLOR, NOTICE_ACTION_WARN_COLOR};
 
 /// Command palette card size (logical px) and its top offset as a fraction of output height.
 pub(super) const PALETTE_SIZE: (f32, f32) = (560.0, 360.0);
@@ -692,8 +693,8 @@ impl StageApp {
         if self.ui_plugins.last_error().is_some() {
             return Some(("PLG ERR".to_owned(), [0.96, 0.34, 0.28, 1.0]));
         }
-        if self.config_error.is_some() {
-            return Some(("CFG ERR".to_owned(), [0.96, 0.68, 0.24, 1.0]));
+        if self.config_status.is_hard_error() {
+            return Some(("CFG ERR".to_owned(), NOTICE_ACTION_ERROR_COLOR));
         }
         if let Some(transient) = self.diagnostics.notice() {
             return Some(transient);
@@ -703,6 +704,9 @@ impl StageApp {
                 hovered.link.preview_label(),
                 self.live_config.theme.accent.0,
             ));
+        }
+        if let Some(skipped) = self.config_status.skipped_keys_hud_notice() {
+            return Some((skipped, NOTICE_ACTION_WARN_COLOR));
         }
         self.probe_notice()
     }
@@ -793,5 +797,70 @@ mod tests {
         });
         let (two, _) = app.status_bar_notice().expect("armed notice");
         assert!(two.starts_with("STOP sidecar: 2 terminals ("), "{two}");
+    }
+
+    #[test]
+    fn status_bar_notice_distinguishes_skipped_unknown_keys_from_hard_config_errors() {
+        let dir = private_dir("hud-cfg-notice");
+        let mut app = test_app(&dir.0);
+        assert_eq!(app.status_bar_notice(), None);
+
+        // Single skipped unknown key -> informative warning, not opaque CFG ERR.
+        app.apply_watched_config_text(br#"{"theme": {"bar_height": 28.0}}"#, true);
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG: unknown theme.bar_height".to_owned(),
+                NOTICE_ACTION_WARN_COLOR,
+            ))
+        );
+
+        // Multiple skipped unknown keys -> count + truncated key list.
+        app.apply_watched_config_text(
+            br#"{"theme": {"bar_height": 28.0}, "wm": {"legacy_spacing": 4.0}}"#,
+            false,
+        );
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG: 2 unknown keys (theme.bar_height, …)".to_owned(),
+                NOTICE_ACTION_WARN_COLOR,
+            ))
+        );
+
+        // Transient action errors (e.g. a refused dock save) surface above soft skipped-key
+        // warnings, and dismissing them reveals the skipped-key notice again.
+        app.record_diagnostic_error("config", "CFG ERR", "refused save");
+        assert_eq!(
+            app.status_bar_notice(),
+            Some(("CFG ERR".to_owned(), NOTICE_ACTION_ERROR_COLOR))
+        );
+        app.dismiss_transient_notice_on_user_action();
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG: 2 unknown keys (theme.bar_height, …)".to_owned(),
+                NOTICE_ACTION_WARN_COLOR,
+            ))
+        );
+
+        // Hard parse/validation errors stay CFG ERR and outrank transient diagnostics.
+        app.apply_watched_config_text(br#"{"wm": {"gap": "wide"}}"#, false);
+        app.record_diagnostic_notice(
+            "warn",
+            "links",
+            "LINK WARN",
+            "minor warning",
+            NOTICE_ACTION_WARN_COLOR,
+        );
+        assert_eq!(
+            app.status_bar_notice(),
+            Some(("CFG ERR".to_owned(), NOTICE_ACTION_ERROR_COLOR))
+        );
+
+        // Clean reload clears the hard error and allows transient/clean state to show.
+        app.dismiss_transient_notice_on_user_action();
+        app.apply_watched_config_text(br#"{"wm": {"gap": 4.0}}"#, false);
+        assert_eq!(app.status_bar_notice(), None);
     }
 }

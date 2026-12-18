@@ -98,7 +98,7 @@ impl StageApp {
                 .iter()
                 .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
                 .collect(),
-            config_error: self.config_error.clone(),
+            config_error: self.config_status.inspect_error().map(str::to_owned),
             plugin_gen: self.ui_plugins.plugin_gen(),
             plugin_generations_loaded: self.ui_plugins.generations_loaded(),
             plugin_error: self.ui_plugins.last_error().map(str::to_owned),

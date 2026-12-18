@@ -402,7 +402,7 @@ impl StageApp {
             serde_json::json!({
                 "gen": self.config_gen,
                 "config": self.live_config,
-                "error": self.config_error,
+                "error": self.config_status.inspect_error(),
             }),
         )
     }

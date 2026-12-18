@@ -50,7 +50,7 @@ impl StageApp {
             })?;
             match save_config_if_unchanged(&target, &next, self.config_read.as_deref())? {
                 ConfigSave::Saved(bytes) => {
-                    self.config_error = None;
+                    self.config_status = ConfigStatus::Clean;
                     if let Some(watch) =
                         self.watchers.config.as_mut().filter(|w| w.path() == target)
                     {
@@ -147,8 +147,8 @@ impl StageApp {
         }) {
             Ok((gen, skipped)) => {
                 self.config_read = Some(raw.to_vec());
-                self.config_error = skipped_keys_notice(&skipped);
-                match &self.config_error {
+                self.config_status = ConfigStatus::from_skipped(skipped);
+                match self.config_status.inspect_error() {
                     Some(notice) => {
                         log::warn!("glyph-host: live config reloaded (gen={gen}); {notice}")
                     }
@@ -157,7 +157,7 @@ impl StageApp {
             }
             Err(err) => {
                 log::warn!("glyph-host: watched config reload rejected: {err}");
-                self.config_error = Some(err);
+                self.config_status = ConfigStatus::Error(err);
             }
         }
         self.screens.mark_redraw_all();
@@ -307,12 +307,143 @@ impl StageApp {
     }
 }
 
+/// Maximum displayed character count for a skipped-unknown-key HUD notice pill before ellipsis
+/// truncation, keeping the single-line dock notice legible without dropping the key name.
+const MAX_SKIPPED_KEY_NOTICE_CHARS: usize = 48;
+
+/// Outcome of the last `stage.json` read or save.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum ConfigStatus {
+    /// Loaded cleanly (or no file loaded yet).
+    #[default]
+    Clean,
+    /// Loaded and applied, but one or more unknown keys were skipped (soft warning; saving stays
+    /// enabled).
+    SkippedKeys {
+        keys: Vec<String>,
+        /// Full diagnostic text exposed by `Inspect` and `GetConfig` (and logged on reload).
+        message: String,
+    },
+    /// Failed to read, parse, validate, or apply (hard error; saving is blocked until fixed).
+    Error(String),
+}
+
+impl ConfigStatus {
+    pub(super) fn from_skipped(keys: Vec<String>) -> Self {
+        match skipped_keys_notice(&keys) {
+            Some(message) => Self::SkippedKeys { keys, message },
+            None => Self::Clean,
+        }
+    }
+
+    /// Diagnostic text for `ControlCommand::Inspect`, `GetConfig`, and reload logs.
+    pub(super) fn inspect_error(&self) -> Option<&str> {
+        match self {
+            Self::Clean => None,
+            Self::SkippedKeys { message, .. } => Some(message.as_str()),
+            Self::Error(err) => Some(err.as_str()),
+        }
+    }
+
+    /// Whether the last config load failed with a hard parse, validation, or apply error.
+    pub(super) fn is_hard_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+
+    /// Concise single-line HUD notice label when the only issue is skipped unknown keys.
+    pub(super) fn skipped_keys_hud_notice(&self) -> Option<String> {
+        match self {
+            Self::SkippedKeys { keys, .. } => format_skipped_keys_hud_notice(keys),
+            Self::Clean | Self::Error(_) => None,
+        }
+    }
+}
+
 /// The notice for keys stage.json holds that Stage skipped, by full path.
 fn skipped_keys_notice(skipped: &[String]) -> Option<String> {
     (!skipped.is_empty()).then(|| {
         let keys: Vec<String> = skipped.iter().map(|k| format!("`{k}`")).collect();
         format!("stage.json: skipped unknown key(s) {}", keys.join(", "))
     })
+}
+
+fn sanitize_notice_key(key: &str) -> String {
+    if key.is_empty() {
+        return "\"\"".to_owned();
+    }
+    key.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Concise single-line HUD label naming skipped unknown keys from `stage.json`, cleanly truncated
+/// on UTF-8 char boundaries to [`MAX_SKIPPED_KEY_NOTICE_CHARS`].
+fn format_skipped_keys_hud_notice(keys: &[String]) -> Option<String> {
+    let cleaned: Vec<String> = keys.iter().map(|k| sanitize_notice_key(k)).collect();
+    match cleaned.as_slice() {
+        [] => None,
+        [only] => Some(truncate_chars_with_ellipsis(
+            &format!("CFG: unknown {only}"),
+            MAX_SKIPPED_KEY_NOTICE_CHARS,
+        )),
+        many => {
+            let prefix = format!("CFG: {} unknown keys (", many.len());
+            let full = format!("{prefix}{})", many.join(", "));
+            if full.chars().count() <= MAX_SKIPPED_KEY_NOTICE_CHARS {
+                return Some(full);
+            }
+            let prefix_chars = prefix.chars().count();
+            // Reserve 4 chars for `", …)"` when listing one or more complete key paths.
+            let list_budget = MAX_SKIPPED_KEY_NOTICE_CHARS.saturating_sub(prefix_chars + 4);
+            let mut shown = String::new();
+            let mut shown_chars = 0usize;
+            let mut shown_count = 0usize;
+            for (idx, key) in many.iter().enumerate() {
+                let key_chars = key.chars().count();
+                let sep_chars = if idx == 0 { 0 } else { 2 };
+                // Leave at least one omitted key since `full` already exceeded the cap.
+                if idx + 1 < many.len() && shown_chars + sep_chars + key_chars <= list_budget {
+                    if idx > 0 {
+                        shown.push_str(", ");
+                    }
+                    shown.push_str(key);
+                    shown_chars += sep_chars + key_chars;
+                    shown_count += 1;
+                } else {
+                    break;
+                }
+            }
+            if shown_count > 0 {
+                return Some(format!("{prefix}{shown}, …)"));
+            }
+            // Even the first key alone exceeds `list_budget`: show a truncated prefix of the first
+            // key (reserving 2 chars for `"…)"`), ensuring at least one char is elided so `"…)"`
+            // never looks attached to a complete key without a comma.
+            let first_budget = MAX_SKIPPED_KEY_NOTICE_CHARS.saturating_sub(prefix_chars + 2);
+            let head_len = first_budget.min(many[0].chars().count().saturating_sub(1));
+            if head_len >= 4 {
+                let head: String = many[0].chars().take(head_len).collect();
+                Some(format!("{prefix}{head}…)"))
+            } else {
+                Some(truncate_chars_with_ellipsis(
+                    &format!("CFG: {} unknown keys", many.len()),
+                    MAX_SKIPPED_KEY_NOTICE_CHARS,
+                ))
+            }
+        }
+    }
 }
 
 /// Outcome of [`save_config_if_unchanged`].
@@ -414,7 +545,7 @@ mod tests {
         cfg.wm.gap = 19.0;
         app.apply_live_config_inner(cfg, true, false)
             .expect("second save");
-        assert!(app.config_error.is_none(), "{:?}", app.config_error);
+        assert_eq!(app.config_status, ConfigStatus::Clean);
         let saved = std::fs::read_to_string(&path).expect("saved");
         assert!(saved.contains("19.0"), "the second save wrote: {saved}");
     }
@@ -460,10 +591,16 @@ mod config_save_tests {
         assert_eq!(app.live_config.theme.font_px, 17.0);
         assert_eq!(app.live_config.wm.gap, 7.0);
         let notice = app
-            .config_error
-            .clone()
-            .expect("the skipped key is reported");
+            .config_status
+            .inspect_error()
+            .expect("the skipped key is reported")
+            .to_owned();
         assert!(notice.contains("`theme.bar_height`"), "{notice}");
+        assert!(!app.config_status.is_hard_error());
+        assert_eq!(
+            app.config_status.skipped_keys_hud_notice().as_deref(),
+            Some("CFG: unknown theme.bar_height")
+        );
 
         let next = edit(&app);
         app.apply_live_config_inner(next, true, false)
@@ -473,7 +610,9 @@ mod config_save_tests {
             saved.contains("\"font_px\": 15.0") && !saved.contains("\"bar_height\""),
             "{saved}"
         );
-        assert_eq!(app.config_error, None);
+        assert_eq!(app.config_status, ConfigStatus::Clean);
+        assert_eq!(app.config_status.inspect_error(), None);
+        assert_eq!(app.config_status.skipped_keys_hud_notice(), None);
     }
 
     /// A file that is not what Stage last read is never saved over: written by hand after
@@ -506,7 +645,9 @@ mod config_save_tests {
         let rejected = br#"{"wm": {"gap": "wide"}}"#.to_vec();
         std::fs::write(&path, &rejected).unwrap();
         app.apply_watched_config_text(&rejected, false);
-        assert!(app.config_error.is_some());
+        assert!(app.config_status.is_hard_error());
+        assert!(app.config_status.inspect_error().is_some());
+        assert_eq!(app.config_status.skipped_keys_hud_notice(), None);
         refused(&mut app, &rejected);
 
         let mut large = br#"{"wm": {"gap": 9.0}}"#.to_vec();
@@ -539,5 +680,148 @@ mod config_save_tests {
         let next = edit(&app);
         app.apply_live_config_inner(next, true, false)
             .expect("and saved again");
+    }
+
+    #[test]
+    fn format_skipped_keys_hud_notice_covers_single_multi_truncation_and_utf8() {
+        let fmt = |keys: &[&str]| {
+            let owned: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+            format_skipped_keys_hud_notice(&owned)
+        };
+
+        assert_eq!(fmt(&[]), None);
+        assert_eq!(
+            fmt(&["theme.bar_height"]).as_deref(),
+            Some("CFG: unknown theme.bar_height")
+        );
+
+        let long_single = fmt(&["theme.this_is_a_very_long_removed_setting_name_from_v1"])
+            .expect("long single key");
+        assert!(long_single.starts_with("CFG: unknown "), "{long_single}");
+        assert!(long_single.ends_with('…'), "{long_single}");
+        assert_eq!(long_single.chars().count(), MAX_SKIPPED_KEY_NOTICE_CHARS);
+
+        let utf8_single =
+            fmt(&["theme.日本語のとても長い設定キー名前テスト項目で上限を超える文字列"])
+                .expect("utf8 single key");
+        assert!(utf8_single.ends_with('…'), "{utf8_single}");
+        assert_eq!(utf8_single.chars().count(), MAX_SKIPPED_KEY_NOTICE_CHARS);
+
+        assert_eq!(
+            fmt(&["theme.bar_height", "wm.old"]).as_deref(),
+            Some("CFG: 2 unknown keys (theme.bar_height, wm.old)")
+        );
+        assert_eq!(
+            fmt(&["theme.bar_height", "wm.legacy_spacing"]).as_deref(),
+            Some("CFG: 2 unknown keys (theme.bar_height, …)")
+        );
+        assert_eq!(
+            fmt(&["theme.bar_height", "wm.a", "wm.b", "dock.extra"]).as_deref(),
+            Some("CFG: 4 unknown keys (theme.bar_height, wm.a, …)")
+        );
+
+        // First key right past `list_budget` (24 chars vs 23-char budget): must elide at least
+        // one character of the first key so `…)` never attaches directly to an intact key name.
+        let boundary_key = "theme.abc_def_ghi_jkl_mn";
+        assert_eq!(boundary_key.chars().count(), 24);
+        let boundary = fmt(&[boundary_key, "wm.b"]).expect("boundary multi");
+        assert!(boundary.ends_with("…)"), "{boundary}");
+        assert!(
+            !boundary.contains(&format!("{boundary_key}…)")),
+            "should elide at least one char before …): {boundary}"
+        );
+        assert!(
+            boundary.chars().count() <= MAX_SKIPPED_KEY_NOTICE_CHARS,
+            "{boundary}"
+        );
+
+        let huge_first = fmt(&[
+            "theme.extremely_long_removed_setting_name_exceeding_budget",
+            "wm.old",
+        ])
+        .expect("huge first key");
+        assert!(
+            huge_first.starts_with("CFG: 2 unknown keys ("),
+            "{huge_first}"
+        );
+        assert!(huge_first.ends_with("…)"), "{huge_first}");
+        assert_eq!(huge_first.chars().count(), MAX_SKIPPED_KEY_NOTICE_CHARS);
+
+        assert_eq!(
+            fmt(&["theme.bad\nkey\tname"]).as_deref(),
+            Some("CFG: unknown theme.bad key name")
+        );
+        assert_eq!(fmt(&[""]).as_deref(), Some("CFG: unknown \"\""));
+    }
+
+    #[test]
+    fn watched_config_transitions_between_skipped_keys_hard_error_and_clean() {
+        let dir = private_dir("cfg-status-transitions");
+        let path = dir.0.join("stage.json");
+        let mut app = test_app(&dir.0);
+        assert_eq!(app.config_status, ConfigStatus::Clean);
+        assert_eq!(app.status_bar_notice(), None);
+
+        // 1. Soft skipped-unknown-key notice (never overwrites disk on boot).
+        let with_unknown = br#"{"theme": {"bar_height": 28.0}, "wm": {"gap": 5.0}}"#;
+        std::fs::write(&path, with_unknown).unwrap();
+        app.apply_watched_config_text(with_unknown, true);
+        assert_eq!(std::fs::read(&path).unwrap(), with_unknown);
+        assert!(!app.config_status.is_hard_error());
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG: unknown theme.bar_height".to_owned(),
+                crate::metrics::NOTICE_ACTION_WARN_COLOR
+            ))
+        );
+        let inspect = app.build_inspect_json(false);
+        assert!(
+            inspect["config_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("`theme.bar_height`")),
+            "{}",
+            inspect["config_error"]
+        );
+
+        // 2. Both an unknown key and an out-of-range value -> hard CFG ERR (blocks saving).
+        let unknown_and_invalid = br#"{"theme": {"bar_height": 28.0}, "wm": {"gap": -1.0}}"#;
+        std::fs::write(&path, unknown_and_invalid).unwrap();
+        app.apply_watched_config_text(unknown_and_invalid, false);
+        assert!(app.config_status.is_hard_error());
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG ERR".to_owned(),
+                crate::metrics::NOTICE_ACTION_ERROR_COLOR
+            ))
+        );
+        assert!(
+            app.apply_live_config_inner(edit(&app), true, false)
+                .is_err(),
+            "hard config error must continue blocking save"
+        );
+
+        // 3. Invalid JSON syntax -> hard CFG ERR.
+        let bad_json = b"{not json";
+        std::fs::write(&path, bad_json).unwrap();
+        app.apply_watched_config_text(bad_json, false);
+        assert!(app.config_status.is_hard_error());
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG ERR".to_owned(),
+                crate::metrics::NOTICE_ACTION_ERROR_COLOR
+            ))
+        );
+
+        // 4. Clean reload clears both HUD notice and inspect `config_error`.
+        let clean = br#"{"wm": {"gap": 6.0}}"#;
+        std::fs::write(&path, clean).unwrap();
+        app.apply_watched_config_text(clean, false);
+        assert_eq!(app.config_status, ConfigStatus::Clean);
+        assert_eq!(app.live_config.wm.gap, 6.0);
+        assert_eq!(app.status_bar_notice(), None);
+        assert!(app.build_inspect_json(false)["config_error"].is_null());
     }
 }

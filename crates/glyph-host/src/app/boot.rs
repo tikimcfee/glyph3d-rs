@@ -835,6 +835,13 @@ mod tests {
             .notice()
             .expect("refused dock save must surface diagnostic notice");
         assert_eq!(notice.0, "CFG ERR");
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG ERR".to_owned(),
+                crate::metrics::NOTICE_ACTION_ERROR_COLOR
+            ))
+        );
     }
 
     /// When no `stage.json` exists yet, an interactive dock commit creates a minimal `{"dock": ...}`
@@ -863,12 +870,47 @@ mod tests {
         let with_unknown = br#"{"theme":{"bar_height":28.0},"wm":{"gap":4.0}}"#;
         std::fs::write(&config_path, with_unknown).unwrap();
         app.apply_watched_config_text(with_unknown, true);
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG: unknown theme.bar_height".to_owned(),
+                crate::metrics::NOTICE_ACTION_WARN_COLOR
+            ))
+        );
         app.dock.toggle_collapsed();
         app.commit_dock_config();
         let after = read_json(&config_path);
         assert_eq!(after["theme"]["bar_height"], 28.0);
         assert_eq!(after["wm"]["gap"], 4.0);
         assert_eq!(after["dock"]["collapsed"], true);
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG: unknown theme.bar_height".to_owned(),
+                crate::metrics::NOTICE_ACTION_WARN_COLOR
+            ))
+        );
+
+        // An external edit that causes a refused dock save still surfaces `CFG ERR` over the
+        // soft skipped-key notice until dismissed.
+        std::fs::write(&config_path, br#"{"wm":{"gap":9.0}}"#).unwrap();
+        app.dock.toggle_collapsed();
+        app.commit_dock_config();
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG ERR".to_owned(),
+                crate::metrics::NOTICE_ACTION_ERROR_COLOR
+            ))
+        );
+        app.dismiss_transient_notice_on_user_action();
+        assert_eq!(
+            app.status_bar_notice(),
+            Some((
+                "CFG: unknown theme.bar_height".to_owned(),
+                crate::metrics::NOTICE_ACTION_WARN_COLOR
+            ))
+        );
     }
 
     /// A group folded in the dock's list is still folded after a restart. A state file from

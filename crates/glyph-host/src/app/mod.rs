@@ -140,8 +140,8 @@ pub struct StageApp {
     config_gen: u64,
     shader_gen: u64,
     shader_errors: BTreeMap<StageShaderKind, String>,
-    /// What is wrong with stage.json as last read: why it was rejected, or the keys skipped.
-    config_error: Option<String>,
+    /// Outcome of the last `stage.json` read or save (clean, skipped unknown keys, or hard error).
+    config_status: config::ConfigStatus,
     /// stage.json's bytes as Stage last loaded or wrote them; a save replaces only those
     /// ([`save_config_if_unchanged`](config::save_config_if_unchanged)).
     config_read: Option<Vec<u8>>,
@@ -268,7 +268,7 @@ impl StageApp {
             config_gen: 0,
             shader_gen: 0,
             shader_errors: BTreeMap::new(),
-            config_error: None,
+            config_status: config::ConfigStatus::Clean,
             config_read: None,
             watchers: StageWatchers::default(),
             ui_plugins,
