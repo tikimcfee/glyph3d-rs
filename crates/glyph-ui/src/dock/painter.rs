@@ -181,9 +181,9 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// A hairline across the column at the cursor.
+    /// A whisper-quiet hairline across the column at the cursor.
     pub fn divider(&mut self) {
-        let fill = self.theme.border_subtle.with_alpha(0.55);
+        let fill = self.theme.border_subtle.with_alpha(0.32);
         self.boxed(
             [self.x, self.y, self.w, 1.0],
             BoxStyle::flat(fill, 0.0, 0.08),
@@ -201,13 +201,13 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// A thin vertical bar down the left of `rect`: active, focused, urgent or armed.
+    /// A slim vertical accent bar down the left of `rect`: active, focused, urgent or armed.
     pub fn side_bar(&mut self, rect: [f32; 4], inset: (f32, f32), fill: Color) {
         let h = rect[3] - inset.1 * 2.0;
         if rect[3] > 8.0 {
             self.boxed(
-                [rect[0] + inset.0, rect[1] + inset.1, 2.5, h.max(2.0)],
-                BoxStyle::flat(fill, 1.25, 0.15),
+                [rect[0] + inset.0, rect[1] + inset.1, 2.0, h.max(2.0)],
+                BoxStyle::flat(fill, 1.0, 0.15),
             );
         }
     }
@@ -247,35 +247,35 @@ impl<'a> Painter<'a> {
         Some(r)
     }
 
-    /// A button that looks pressed, with an accent bar, while `active`.
+    /// A borderless tonal button with a slim accent bar while `active`.
     pub fn button(&mut self, rect: [f32; 4], id: &str, label: &str, active: bool, px: f32) {
-        let pad = (if active { 9.0 } else { 5.0 }, 5.0);
+        let pad = (if active { 8.0 } else { 5.0 }, 5.0);
         let look = self.selectable(active);
         let Some(r) = self.pill(rect, id, (label, px), pad, look) else {
             return;
         };
         if active && r[2] > 10.0 {
-            self.side_bar(r, (3.0, 4.0), self.theme.accent);
+            self.side_bar(r, (3.0, 5.0), self.theme.accent);
         }
     }
 
-    /// Colours and border width of something that is selected or not.
+    /// Borderless tonal colours of something that is selected or not.
     pub fn selectable(&self, selected: bool) -> (Ink, f32) {
         let t = self.theme;
         if selected {
             let ink = Ink {
                 fill: t.bg_selected,
-                border: t.border_focused,
+                border: Color([0.0; 4]),
                 text: t.text_primary,
             };
-            (ink, 1.5)
+            (ink, 0.0)
         } else {
             let ink = Ink {
-                fill: t.bg_raised,
-                border: t.border_subtle,
+                fill: t.bg_raised.with_alpha(0.50),
+                border: Color([0.0; 4]),
                 text: t.text_muted,
             };
-            (ink, 1.0)
+            (ink, 0.0)
         }
     }
 }

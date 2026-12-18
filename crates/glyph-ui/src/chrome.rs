@@ -157,9 +157,9 @@ impl BarPill {
             id: id.into(),
             label: label.to_owned(),
             width,
-            fill: theme.bg_raised,
-            border: theme.border_subtle,
-            border_width: 1.0,
+            fill: theme.bg_raised.with_alpha(0.55),
+            border: Color([0.0; 4]),
+            border_width: 0.0,
             text: theme.text_muted,
             inset: |centered, _| centered,
             margin: 8.0,
@@ -228,12 +228,15 @@ fn status_bar_left(
         pill.inset = |centered, _| centered.min(8.0);
         let urgent = urgent_workspaces.contains(id);
         if urgent || *active {
-            pill.border_width = 1.5;
             pill.text = theme.text_primary;
-            (pill.fill, pill.border) = if urgent {
-                (theme.border_urgent.with_alpha(0.28), theme.border_urgent)
+            (pill.fill, pill.border, pill.border_width) = if urgent {
+                (
+                    theme.border_urgent.with_alpha(0.24),
+                    theme.border_urgent,
+                    1.0,
+                )
             } else {
-                (theme.bg_selected, theme.border_focused)
+                (theme.bg_selected, Color([0.0; 4]), 0.0)
             };
         }
         pills.push(pill);
@@ -278,15 +281,15 @@ fn status_bar_right(
     pill.text = theme.text_primary;
     let lower = projection.to_ascii_lowercase();
     if lower.contains("3d") || lower.contains("persp") {
-        (pill.fill, pill.border, pill.border_width) = (theme.bg_selected, theme.accent, 1.5);
+        (pill.fill, pill.border, pill.border_width) = (theme.bg_selected, Color([0.0; 4]), 0.0);
     }
     pills.push(pill);
 
     let width = fitted("OVERVIEW", 16.0, 66.0);
     let mut pill = BarPill::new("toggle_overview", "OVERVIEW", width, theme);
     if model.overview {
-        (pill.fill, pill.border) = (theme.bg_selected, theme.border_focused);
-        (pill.border_width, pill.text) = (1.5, theme.text_primary);
+        (pill.fill, pill.border) = (theme.bg_selected, Color([0.0; 4]));
+        (pill.border_width, pill.text) = (0.0, theme.text_primary);
     }
     pills.push(pill);
 
@@ -753,32 +756,80 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
     let font_px = clean_non_neg(theme.font_px).max(8.0);
     let badge_font_px = (font_px - 2.0).max(8.0);
     let tab_font_px = (font_px - 1.0).max(8.0);
-    let pad_x = 6.0_f32.min(w * 0.25);
+    let pad_x = 10.0_f32.min(w * 0.25);
     let pad_y = 3.0_f32.min(h * 0.25);
     let gap = 6.0_f32.min(w * 0.1);
 
-    let border = if model.urgent {
-        theme.border_urgent.0
+    // Tonal surface elevation distinguishes focused/urgent titlebars without duplicating the
+    // slab's outer focus frame as a second full-box border.
+    let fill = if model.urgent {
+        let b = theme.bg_raised.0;
+        let u = theme.border_urgent.0;
+        [
+            b[0] + (u[0] - b[0]) * 0.16,
+            b[1] + (u[1] - b[1]) * 0.16,
+            b[2] + (u[2] - b[2]) * 0.16,
+            b[3].max(0.96),
+        ]
     } else if model.focused {
-        theme.border_focused.0
-    } else {
-        theme.border_subtle.0
-    };
-    let fill = if model.focused {
         theme.bg_raised.0
     } else {
-        theme.bg_panel.0
+        theme.bg_bar.with_alpha(0.96).0
     };
 
     dl.rects.push(UiRect {
         rect: bar_rect,
         fill,
-        border,
-        border_width: safe_border(theme.border_width, bar_rect),
-        radius: safe_radius(theme.radius_sm, bar_rect),
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: safe_radius(theme.radius_md, bar_rect),
         corners: 4 | 8,
         z: 0.0,
     });
+
+    // Subtle bottom hairline separating titlebar chrome from window content.
+    if h >= 4.0 {
+        let sep_color = if model.urgent {
+            theme.border_urgent.with_alpha(0.65).0
+        } else if model.focused {
+            theme.border_subtle.with_alpha(0.55).0
+        } else {
+            theme.border_subtle.with_alpha(0.30).0
+        };
+        if let Some(sep_rect) = clip_to_bounds([0.0, h - 1.0, w, 1.0], (w, h)) {
+            dl.rects.push(UiRect {
+                rect: sep_rect,
+                fill: sep_color,
+                border: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                corners: 0,
+                z: 0.05,
+            });
+        }
+    }
+
+    // Slim left accent indicator on focused or urgent windows (pad_x keeps text aligned whether lit or not).
+    if (model.focused || model.urgent) && w >= 16.0 && h >= 10.0 {
+        let stripe_color = if model.urgent {
+            theme.border_urgent.0
+        } else {
+            theme.accent.with_alpha(0.78).0
+        };
+        let inset_y = (h * 0.24).clamp(3.0, 6.0);
+        let stripe_h = (h - inset_y * 2.0).max(2.0);
+        if let Some(stripe_rect) = clip_to_bounds([4.0, inset_y, 2.0, stripe_h], (w, h)) {
+            dl.rects.push(UiRect {
+                rect: stripe_rect,
+                fill: stripe_color,
+                border: [0.0; 4],
+                border_width: 0.0,
+                radius: safe_radius(1.0, stripe_rect),
+                corners: 0,
+                z: 0.08,
+            });
+        }
+    }
 
     // Base drag handle hit box covers the full titlebar; tab chips and close button are pushed
     // afterwards so reverse-order hit_test gives them priority over dragging.
@@ -870,7 +921,7 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
 
     let solved = solve_layout(&root, (w, h));
 
-    // Compact app_id pill badge.
+    // Compact borderless app_id pill badge.
     if show_app_badge {
         if let Some(rect) =
             find_rect(&solved, "titlebar:app_id").and_then(|r| clip_to_bounds(r, (w, h)))
@@ -878,16 +929,12 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
             dl.rects.push(UiRect {
                 rect,
                 fill: if model.focused {
-                    theme.bg_selected.with_alpha(0.75).0
+                    theme.bg_selected.with_alpha(0.55).0
                 } else {
-                    theme.bg_bar.0
+                    theme.bg_panel.with_alpha(0.65).0
                 },
-                border: if model.focused {
-                    theme.accent.with_alpha(0.65).0
-                } else {
-                    theme.border_subtle.0
-                },
-                border_width: safe_border(1.0, rect),
+                border: [0.0; 4],
+                border_width: 0.0,
                 radius: safe_radius(theme.radius_sm, rect),
                 corners: 0,
                 z: 0.1,
@@ -899,9 +946,9 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
                     pos: [tx, text_y_centered(rect, badge_font_px)],
                     text: model.app_id.clone(),
                     color: if model.focused {
-                        theme.accent.0
+                        theme.accent.with_alpha(0.95).0
                     } else {
-                        theme.text_muted.0
+                        theme.text_muted.with_alpha(0.75).0
                     },
                     font_px: badge_font_px,
                     max_width: Some((rect[2] - 8.0).max(0.0)),
@@ -916,24 +963,26 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
             let hit_id = format!("tab:{tab_id}");
             if let Some(rect) = find_rect(&solved, &hit_id).and_then(|r| clip_to_bounds(r, (w, h)))
             {
-                let (tab_fill, tab_border, tab_text) = if *tab_active {
-                    (
-                        theme.bg_selected.0,
-                        if model.urgent {
-                            theme.border_urgent.0
-                        } else {
-                            theme.border_focused.0
-                        },
-                        theme.text_primary.0,
-                    )
+                let (tab_fill, tab_border, tab_bw, tab_text) = if *tab_active {
+                    let (b, bw) = if model.urgent {
+                        (theme.border_urgent.0, 1.0)
+                    } else {
+                        ([0.0; 4], 0.0)
+                    };
+                    (theme.bg_selected.0, b, bw, theme.text_primary.0)
                 } else {
-                    (theme.bg_panel.0, theme.border_subtle.0, theme.text_muted.0)
+                    (
+                        theme.bg_panel.with_alpha(0.55).0,
+                        [0.0; 4],
+                        0.0,
+                        theme.text_muted.0,
+                    )
                 };
                 dl.rects.push(UiRect {
                     rect,
                     fill: tab_fill,
                     border: tab_border,
-                    border_width: safe_border(if *tab_active { 1.25 } else { 1.0 }, rect),
+                    border_width: safe_border(tab_bw, rect),
                     radius: safe_radius(theme.radius_sm, rect),
                     corners: 0,
                     z: 0.12,
@@ -962,7 +1011,7 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
                     color: if model.focused {
                         theme.text_primary.0
                     } else {
-                        theme.text_primary.with_alpha(0.82).0
+                        theme.text_muted.0
                     },
                     font_px,
                     max_width: Some((rect[2] - 4.0).max(0.0)),
@@ -972,7 +1021,7 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
         }
     }
 
-    // Optional status pill badge right before the close button.
+    // Optional borderless low-contrast status pill badge right before the close button.
     if let Some((badge_label, badge_color)) = status_badge {
         if let Some(rect) =
             find_rect(&solved, "titlebar:status_badge").and_then(|r| clip_to_bounds(r, (w, h)))
@@ -982,9 +1031,9 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
             let b = clean_finite(badge_color[2]).clamp(0.0, 1.0);
             dl.rects.push(UiRect {
                 rect,
-                fill: [r, g, b, 0.22],
-                border: [r, g, b, 0.85],
-                border_width: safe_border(1.0, rect),
+                fill: [r, g, b, 0.18],
+                border: [0.0; 4],
+                border_width: 0.0,
                 radius: safe_radius(theme.radius_sm, rect),
                 corners: 0,
                 z: 0.1,
@@ -995,7 +1044,7 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
                 dl.texts.push(UiText {
                     pos: [rect[0] + pad, text_y_centered(rect, badge_font_px)],
                     text: badge_label.clone(),
-                    color: [r, g, b, 1.0],
+                    color: [r, g, b, 0.95],
                     font_px: badge_font_px,
                     max_width: Some((rect[2] - 8.0).max(0.0)),
                     z: 0.2,
@@ -1004,21 +1053,27 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
         }
     }
 
-    // Crisp close button.
+    // Quiet borderless close button (urgent retains a warm coral outline).
     if let Some(rect) = find_rect(&solved, &close_id).and_then(|r| clip_to_bounds(r, (w, h))) {
         dl.rects.push(UiRect {
             rect,
             fill: if model.urgent {
-                theme.border_urgent.with_alpha(0.25).0
+                theme.border_urgent.with_alpha(0.22).0
+            } else if model.focused {
+                theme.bg_panel.with_alpha(0.55).0
             } else {
-                theme.bg_panel.0
+                theme.bg_panel.with_alpha(0.32).0
             },
             border: if model.urgent {
-                theme.border_urgent.0
+                theme.border_urgent.with_alpha(0.80).0
             } else {
-                theme.border_subtle.0
+                [0.0; 4]
             },
-            border_width: safe_border(1.0, rect),
+            border_width: if model.urgent {
+                safe_border(1.0, rect)
+            } else {
+                0.0
+            },
             radius: safe_radius(theme.radius_sm, rect),
             corners: 0,
             z: 0.15,
@@ -1032,9 +1087,9 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
                 color: if model.urgent {
                     theme.border_urgent.0
                 } else if model.focused {
-                    theme.text_primary.0
+                    theme.text_primary.with_alpha(0.82).0
                 } else {
-                    theme.text_muted.0
+                    theme.text_muted.with_alpha(0.70).0
                 },
                 font_px: glyph_px,
                 max_width: Some(rect[2]),
@@ -1135,16 +1190,12 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
         dl.rects.push(UiRect {
             rect: row_rect,
             fill: if ws.active {
-                theme.bg_selected.with_alpha(0.42).0
+                theme.bg_selected.with_alpha(0.32).0
             } else {
-                theme.bg_raised.with_alpha(0.65).0
+                theme.bg_raised.with_alpha(0.35).0
             },
-            border: if ws.active {
-                theme.border_focused.0
-            } else {
-                theme.border_subtle.0
-            },
-            border_width: safe_border(if ws.active { 1.25 } else { 1.0 }, row_rect),
+            border: [0.0; 4],
+            border_width: 0.0,
             radius: safe_radius(theme.radius_sm, row_rect),
             corners: 0,
             z: 0.1,
@@ -1246,21 +1297,22 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
             let mh = (wh * scale_y).max(2.0_f32.min(th));
 
             if let Some(mrect) = clip_to_rect([mx, my, mw, mh], track_rect) {
-                let (wfill, wborder) = if win.urgent {
+                let (wfill, wborder, wbw) = if win.urgent {
                     (
                         theme.border_urgent.with_alpha(0.42).0,
                         theme.border_urgent.0,
+                        1.0,
                     )
                 } else if win.focused {
-                    (theme.bg_selected.0, theme.border_focused.0)
+                    (theme.bg_selected.0, theme.border_focused.0, 1.0)
                 } else {
-                    (theme.bg_raised.0, theme.border_subtle.0)
+                    (theme.bg_raised.with_alpha(0.75).0, [0.0; 4], 0.0)
                 };
                 dl.rects.push(UiRect {
                     rect: mrect,
                     fill: wfill,
                     border: wborder,
-                    border_width: safe_border(1.0, mrect),
+                    border_width: safe_border(wbw, mrect),
                     radius: safe_radius(2.0, mrect),
                     corners: 0,
                     z: 0.15,
@@ -1277,10 +1329,18 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
             let vx = tx + (v0 - min_x) * scale_x;
             let v_rect_w = (vw * scale_x).max(2.0_f32.min(tw));
             if let Some(vrect) = clip_to_rect([vx, ty, v_rect_w, th], track_rect) {
+                let (vfill, vborder) = if ws.active {
+                    (theme.accent.with_alpha(0.10).0, theme.accent.0)
+                } else {
+                    (
+                        theme.accent.with_alpha(0.04).0,
+                        theme.accent.with_alpha(0.38).0,
+                    )
+                };
                 dl.rects.push(UiRect {
                     rect: vrect,
-                    fill: theme.accent.with_alpha(0.12).0,
-                    border: theme.accent.0,
+                    fill: vfill,
+                    border: vborder,
                     border_width: safe_border(theme.border_width, vrect),
                     radius: safe_radius(2.0, vrect),
                     corners: 0,
@@ -1817,9 +1877,35 @@ mod tests {
         };
         let dl = build_title_bar(&single, 520.0, &theme);
         assert_valid_draw_list(&dl);
-        assert_eq!(dl.rects[0].border, theme.border_focused.0);
+        // No duplicate full-box focus border around the titlebar; tonal lift + slim left accent cue instead.
+        assert_eq!(dl.rects[0].fill, theme.bg_raised.0);
+        assert_eq!(dl.rects[0].border_width, 0.0);
+        assert!(!dl.rects.iter().any(|r| r.border == theme.border_focused.0));
+        assert!(dl
+            .rects
+            .iter()
+            .any(|r| r.fill == theme.accent.with_alpha(0.78).0 && r.rect[2] <= 3.0));
         assert!(dl.texts.iter().any(|t| t.text == "nvim"));
         assert!(dl.texts.iter().any(|t| t.text == "Editor"));
+
+        // Unfocused titlebar drops to quieter recessed surface and muted title without accent stripe.
+        let unfocused = TitleBarModel {
+            focused: false,
+            ..single.clone()
+        };
+        let dl_unfocused = build_title_bar(&unfocused, 520.0, &theme);
+        assert_valid_draw_list(&dl_unfocused);
+        assert_eq!(dl_unfocused.rects[0].fill, theme.bg_bar.with_alpha(0.96).0);
+        assert!(!dl_unfocused
+            .rects
+            .iter()
+            .any(|r| r.fill == theme.accent.with_alpha(0.78).0));
+        let unfoc_title = dl_unfocused
+            .texts
+            .iter()
+            .find(|t| t.text == "Editor")
+            .unwrap();
+        assert_eq!(unfoc_title.color, theme.text_muted.0);
 
         let close_hb = dl.hit_boxes.iter().find(|h| h.id == "close:42").unwrap();
         let (cx, cy) = center_of(close_hb.rect);
@@ -1829,13 +1915,17 @@ mod tests {
             Some("titlebar:42")
         );
 
-        // Urgent titlebar uses urgent border.
+        // Urgent titlebar shows warm coral left accent bar & bottom hairline without a heavy full-box border.
         let urgent = TitleBarModel {
             urgent: true,
             ..single
         };
         let dl_urgent = build_title_bar(&urgent, 520.0, &theme);
-        assert_eq!(dl_urgent.rects[0].border, theme.border_urgent.0);
+        assert_eq!(dl_urgent.rects[0].border_width, 0.0);
+        assert!(dl_urgent
+            .rects
+            .iter()
+            .any(|r| r.fill == theme.border_urgent.0));
 
         // Tabbed column titlebar: tabs.len() > 1 produces non-overlapping tab chips above drag handle.
         let tabbed = TitleBarModel {
@@ -1877,7 +1967,7 @@ mod tests {
         assert!(dl_tabs
             .rects
             .iter()
-            .any(|r| r.fill == theme.bg_selected.0 && r.border == theme.border_focused.0));
+            .any(|r| r.fill == theme.bg_selected.0 && r.border_width == 0.0));
     }
 
     #[test]
@@ -1901,9 +1991,8 @@ mod tests {
         let badge_rect = dl
             .rects
             .iter()
-            .find(|r| r.fill == [0.2, 0.8, 0.5, 0.22] && r.border == [0.2, 0.8, 0.5, 0.85])
+            .find(|r| r.fill == [0.2, 0.8, 0.5, 0.18] && r.border_width == 0.0)
             .expect("status badge rect");
-        assert!((badge_rect.border_width - 1.0).abs() < 1e-6);
         assert!((badge_rect.z - 0.1).abs() < 1e-6);
 
         let badge_text = dl
@@ -1911,7 +2000,7 @@ mod tests {
             .iter()
             .find(|t| t.text == "RUN")
             .expect("status badge text");
-        assert_eq!(badge_text.color, [0.2, 0.8, 0.5, 1.0]);
+        assert_eq!(badge_text.color, [0.2, 0.8, 0.5, 0.95]);
         assert!(badge_text.pos[0] >= badge_rect.rect[0]);
         assert!(badge_text.pos[0] <= badge_rect.rect[0] + badge_rect.rect[2]);
 
@@ -1947,9 +2036,7 @@ mod tests {
             let pill = dl_tabs
                 .rects
                 .iter()
-                .find(|r| {
-                    r.fill == [0.95, 0.68, 0.18, 0.22] && r.border == [0.95, 0.68, 0.18, 0.85]
-                })
+                .find(|r| r.fill == [0.95, 0.68, 0.18, 0.18] && r.border_width == 0.0)
                 .expect("tabbed status badge rect");
             assert!(dl_tabs.texts.iter().any(|t| t.text == "WAIT"));
 

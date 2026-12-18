@@ -2,11 +2,12 @@
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
 use super::{clamp_surface_scroll, DockHiddenTerminalEntry, DockListCapacities, DockSurfaceEntry};
-use crate::draw::{approx_text_width, clean_color};
+use crate::draw::{approx_text_width, clean_color, clip_to_bounds};
 use crate::theme::Color;
 
-const LIST_PAD: f32 = 4.0;
-const ROW_GAP: f32 = 4.0;
+const LIST_PAD_Y: f32 = 2.0;
+const ROW_GAP: f32 = 3.0;
+const CHILD_INDENT: f32 = 8.0;
 const WINDOW_ROW_H: f32 = 28.0;
 const GROUP_ROW_H: f32 = 24.0;
 
@@ -24,7 +25,7 @@ struct Page {
 
 impl Page {
     fn new(scroll: usize, total: usize, box_h: f32, row_h: f32) -> Self {
-        let inner_h = (box_h - LIST_PAD * 2.0).max(0.0);
+        let inner_h = (box_h - LIST_PAD_Y * 2.0).max(0.0);
         let capacity = if inner_h >= row_h {
             ((inner_h + ROW_GAP) / (row_h + ROW_GAP)).floor() as usize
         } else {
@@ -67,18 +68,18 @@ struct EndButton {
     border_width: f32,
 }
 
-/// Height of a list box that shows `count` rows without scrolling.
+/// Height of a list region that shows `count` rows without scrolling.
 fn box_height(count: usize, row_h: f32) -> f32 {
     let count = count as f32;
-    count * row_h + (count - 1.0).max(0.0) * ROW_GAP + LIST_PAD * 2.0
+    count * row_h + (count - 1.0).max(0.0) * ROW_GAP + LIST_PAD_Y * 2.0
 }
 
 /// Each entry with its row's rect, top to bottom inside `list`.
 fn rows<T>(list: [f32; 4], row_h: f32, entries: &[T]) -> impl Iterator<Item = ([f32; 4], &T)> {
-    let w = (list[2] - LIST_PAD * 2.0).max(0.0);
-    let mut y = list[1] + LIST_PAD;
+    let w = list[2].max(0.0);
+    let mut y = list[1] + LIST_PAD_Y;
     entries.iter().map(move |entry| {
-        let rect = [list[0] + LIST_PAD, y, w, row_h];
+        let rect = [list[0], y, w, row_h];
         y += row_h + ROW_GAP;
         (rect, entry)
     })
@@ -171,11 +172,11 @@ impl Painter<'_> {
         let page = Page::new(model.surface_scroll, model.surfaces.len(), h, WINDOW_ROW_H);
         self.heading("OTHER WINDOWS", &page.label());
         self.y += self.caption_h + 4.0;
-        if let Some(list) = self.list_box(h, "dock:surface_list", (0.55, 0.6)) {
+        if let Some(list) = self.list_region(h, "dock:surface_list") {
             if page.total == 0 && list[2] > 16.0 && list[3] > self.small_px + 4.0 {
-                let style = self.title_style(self.theme.text_muted, 0.2);
-                let pos = [list[0] + 8.0, list[1] + 8.0];
-                self.text("No other windows", pos, (list[2] - 16.0).max(0.0), style);
+                let style = self.title_style(self.theme.text_muted.with_alpha(0.75), 0.2);
+                let pos = [list[0] + 4.0, list[1] + 6.0];
+                self.text("No other windows", pos, (list[2] - 8.0).max(0.0), style);
             }
             let shown = &model.surfaces[page.start..page.end];
             for (rect, entry) in rows(list, WINDOW_ROW_H, shown) {
@@ -195,7 +196,7 @@ impl Painter<'_> {
         self.y += 7.0;
         self.heading("GROUPS", &groups_label(&model.hidden_terminals, &page));
         self.y += self.caption_h + 4.0;
-        if let Some(list) = self.list_box(h, "dock:hidden_list", (0.45, 0.55)) {
+        if let Some(list) = self.list_region(h, "dock:hidden_list") {
             let shown = &model.hidden_terminals[page.start..page.end];
             for (rect, entry) in rows(list, GROUP_ROW_H, shown) {
                 self.group_row(rect, entry);
@@ -204,15 +205,9 @@ impl Painter<'_> {
         page.capacity
     }
 
-    fn list_box(&mut self, h: f32, id: &str, alpha: (f32, f32)) -> Option<[f32; 4]> {
-        let style = BoxStyle {
-            fill: self.theme.bg_panel.with_alpha(alpha.0),
-            border: self.theme.border_subtle.with_alpha(alpha.1),
-            border_width: 1.0,
-            radius: self.theme.radius_sm,
-            z: 0.06,
-        };
-        let r = self.boxed([self.x, self.y, self.w, h], style)?;
+    /// Open, borderless scroll region on the dock canvas (registers the wheel-scroll hit box).
+    fn list_region(&mut self, h: f32, id: &str) -> Option<[f32; 4]> {
+        let r = clip_to_bounds([self.x, self.y, self.w, h], self.bounds)?;
         self.hit(id, r);
         Some(r)
     }
@@ -220,17 +215,21 @@ impl Painter<'_> {
     fn window_row(&mut self, rect: [f32; 4], entry: &DockSurfaceEntry) {
         let t = self.theme;
         let armed = armed_progress(entry.kill_armed_progress);
+        let no_border = Color([0.0; 4]);
         let look = if armed > 0.0 {
-            (Color([0.95, 0.25, 0.12, 0.28]), HAZARD, 1.75)
+            (Color([0.95, 0.25, 0.12, 0.24]), HAZARD, 1.25)
         } else if entry.urgent {
-            (t.border_urgent.with_alpha(0.24), t.border_urgent, 1.5)
+            (
+                t.border_urgent.with_alpha(0.18),
+                t.border_urgent.with_alpha(0.85),
+                1.0,
+            )
         } else if entry.focused {
-            (t.bg_selected, t.border_focused, 1.5)
+            (t.bg_selected.with_alpha(0.88), no_border, 0.0)
         } else if entry.on_active_workspace {
-            (t.bg_raised.with_alpha(0.75), t.border_subtle, 1.0)
+            (t.bg_panel.with_alpha(0.45), no_border, 0.0)
         } else {
-            let border = t.border_subtle.with_alpha(0.55);
-            (t.bg_panel.with_alpha(0.8), border, 1.0)
+            (t.bg_panel.with_alpha(0.22), no_border, 0.0)
         };
         let Some(r) = self.row_box(rect, look, armed) else {
             return;
@@ -245,12 +244,12 @@ impl Painter<'_> {
             entry.focused.then_some(t.accent)
         };
         if let Some(color) = bar.filter(|_| r[2] > 12.0) {
-            self.side_bar(r, (2.5, 4.0), color);
+            self.side_bar(r, (2.5, 5.0), color);
         }
 
         let mut row = Row {
             rect: r,
-            left: r[0] + if bar.is_some() { 8.0 } else { 5.0 },
+            left: r[0] + if bar.is_some() { 8.0 } else { 6.0 },
             right: r[0] + r[2] - 4.0,
             tag_h: (r[3] - 10.0).max(12.0),
         };
@@ -268,15 +267,19 @@ impl Painter<'_> {
             max_px: self.small_px,
             wide: false,
             ink: Ink {
-                fill: t.bg_panel.with_alpha(0.75),
-                border: t.border_subtle.with_alpha(0.75),
-                text: if entry.focused {
-                    t.text_primary
+                fill: if entry.focused {
+                    t.bg_raised.with_alpha(0.35)
                 } else {
-                    t.text_muted
+                    Color([0.0; 4])
+                },
+                border: Color([0.0; 4]),
+                text: if entry.focused {
+                    t.text_primary.with_alpha(0.82)
+                } else {
+                    t.text_muted.with_alpha(0.75)
                 },
             },
-            border_width: 1.0,
+            border_width: 0.0,
         };
         self.end_button(row, button);
     }
@@ -290,8 +293,8 @@ impl Painter<'_> {
         }
         if !entry.on_active_workspace && !entry.workspace_name.is_empty() {
             let ink = Ink {
-                fill: self.theme.bg_bar,
-                border: self.theme.border_subtle.with_alpha(0.6),
+                fill: self.theme.bg_raised.with_alpha(0.55),
+                border: Color([0.0; 4]),
                 text: self.theme.text_muted,
             };
             let label = format!("@{}", entry.workspace_name);
@@ -308,14 +311,14 @@ impl Painter<'_> {
         let t = self.theme;
         let ink = if entry.focused {
             Ink {
-                fill: t.bg_panel.with_alpha(0.8),
-                border: t.accent.with_alpha(0.65),
+                fill: t.accent.with_alpha(0.16),
+                border: Color([0.0; 4]),
                 text: t.accent,
             }
         } else {
             Ink {
-                fill: t.bg_bar,
-                border: t.border_subtle.with_alpha(0.65),
+                fill: t.bg_raised.with_alpha(0.55),
+                border: Color([0.0; 4]),
                 text: t.text_muted,
             }
         };
@@ -357,26 +360,43 @@ impl Painter<'_> {
         self.text_in(title, row.left, row.rect, w, style);
     }
 
-    /// A group's header (a click folds it) or one of its terminals (a click opens it, or
-    /// focuses its window).
+    /// A group's header (a click folds it) or one of its indented terminals (a click opens it,
+    /// or focuses its window).
     fn group_row(&mut self, rect: [f32; 4], entry: &DockHiddenTerminalEntry) {
         let t = self.theme;
         let armed = armed_progress(entry.kill_armed_progress);
         let header = entry.group.is_some();
         let window = entry.window.as_ref();
-        let look = if armed > 0.0 {
-            (Color([0.95, 0.22, 0.12, 0.30]), HAZARD, 1.75)
-        } else if header {
-            (t.bg_bar.with_alpha(0.95), t.accent.with_alpha(0.45), 1.0)
-        } else if window.is_some_and(|w| w.urgent) {
-            (t.border_urgent.with_alpha(0.24), t.border_urgent, 1.5)
-        } else if window.is_some_and(|w| w.focused) {
-            (t.bg_selected, t.border_focused, 1.5)
+        let row_rect = if header {
+            rect
         } else {
-            let border = t.border_subtle.with_alpha(0.55);
-            (t.bg_panel.with_alpha(0.75), border, 1.0)
+            let indent = CHILD_INDENT.min((rect[2] * 0.15).max(0.0));
+            [
+                rect[0] + indent,
+                rect[1],
+                (rect[2] - indent).max(0.0),
+                rect[3],
+            ]
         };
-        let Some(r) = self.row_box(rect, look, armed) else {
+        let no_border = Color([0.0; 4]);
+        let look = if armed > 0.0 {
+            (Color([0.95, 0.22, 0.12, 0.24]), HAZARD, 1.25)
+        } else if header {
+            (t.bg_panel.with_alpha(0.72), no_border, 0.0)
+        } else if window.is_some_and(|w| w.urgent) {
+            (
+                t.border_urgent.with_alpha(0.18),
+                t.border_urgent.with_alpha(0.85),
+                1.0,
+            )
+        } else if window.is_some_and(|w| w.focused) {
+            (t.bg_selected.with_alpha(0.88), no_border, 0.0)
+        } else if entry.open {
+            (t.bg_panel.with_alpha(0.30), no_border, 0.0)
+        } else {
+            (no_border, no_border, 0.0)
+        };
+        let Some(r) = self.row_box(row_rect, look, armed) else {
             return;
         };
         let action = if header { "group" } else { "attach" };
@@ -387,19 +407,21 @@ impl Painter<'_> {
                 HAZARD_BAR
             } else if window.is_some_and(|w| w.urgent) {
                 t.border_urgent
-            } else if entry.open {
+            } else if window.is_some_and(|w| w.focused) {
                 t.accent
+            } else if entry.open {
+                t.accent.with_alpha(0.45)
             } else {
-                t.text_muted.with_alpha(0.45)
+                t.text_muted.with_alpha(0.25)
             };
-            self.side_bar(r, (2.5, 5.0), color);
+            self.side_bar(r, (2.0, 5.0), color);
         }
 
         let mut row = Row {
             rect: r,
-            left: r[0] + 8.0,
+            left: r[0] + if header { 6.0 } else { 8.0 },
             right: r[0] + r[2] - 4.0,
-            tag_h: (r[3] - 12.0).max(12.0),
+            tag_h: (r[3] - 10.0).max(12.0),
         };
         // An open window's × hides it, as in `OTHER WINDOWS`; a terminal without one is killed,
         // and a group stopped (one that isn't running has nothing to stop).
@@ -424,24 +446,28 @@ impl Painter<'_> {
         let t = self.theme;
         let header = entry.group.is_some();
         let wide = (armed || header) && row.rect[2] > 84.0;
-        let quiet = |border| Ink {
-            fill: t.bg_bar.with_alpha(0.85),
-            border,
-            text: t.text_muted,
-        };
-        let (label, max_px, ink) = if armed {
+        let (label, max_px, ink, border_width) = if armed {
             let ink = Ink {
                 fill: Color([0.92, 0.20, 0.14, 0.92]),
                 border: Color([1.0, 0.76, 0.18, 1.0]),
                 text: t.text_primary,
             };
-            (if wide { "KILL" } else { "!" }, self.caption_px, ink)
+            (if wide { "KILL" } else { "!" }, self.caption_px, ink, 1.25)
         } else if wide {
-            // Stopping a group is bigger than closing one terminal.
-            ("stop", self.caption_px, quiet(HAZARD.with_alpha(0.55)))
+            let ink = Ink {
+                fill: t.bg_raised.with_alpha(0.45),
+                border: Color([0.0; 4]),
+                text: t.text_muted.with_alpha(0.82),
+            };
+            ("stop", self.caption_px, ink, 0.0)
         } else {
-            // Ending a terminal, unlike hiding a window: the hazard border.
-            ("×", self.small_px, quiet(HAZARD.with_alpha(0.55)))
+            // Subtle warm-tinted floating × distinguishes killing a hidden terminal from hiding.
+            let ink = Ink {
+                fill: Color([0.0; 4]),
+                border: Color([0.0; 4]),
+                text: Color([0.88, 0.50, 0.40, 0.80]),
+            };
+            ("×", self.small_px, ink, 0.0)
         };
         let action = if header { "stop_group" } else { "kill_hidden" };
         let button = EndButton {
@@ -450,13 +476,12 @@ impl Painter<'_> {
             max_px,
             wide,
             ink,
-            border_width: if armed { 1.25 } else { 1.0 },
+            border_width,
         };
         self.end_button(row, button);
     }
 
-    /// One line: the title, and at the right as much of the working directory as that leaves
-    /// room for.
+    /// One line: group header (`▸ name  count`) or terminal (`title` + shortened path at right).
     fn group_title(&mut self, row: &Row, entry: &DockHiddenTerminalEntry, armed: bool) {
         let mut w = (row.right - row.left).max(0.0);
         if w <= 6.0 {
@@ -464,10 +489,57 @@ impl Painter<'_> {
         }
         let t = self.theme;
         let subtitle = entry.subtitle.trim();
-        let title = if let Some(folded) = entry.group {
-            let mark = if folded { "+" } else { "-" };
-            format!("{mark} {}  ({subtitle})", entry.title)
-        } else if entry.title.trim().is_empty() {
+        if let Some(folded) = entry.group {
+            let chevron = if folded { "▶" } else { "▼" };
+            let chev_w = approx_text_width("▼ ", self.caption_px);
+            let chev_style = self.tag_style(t.text_muted.with_alpha(0.75));
+            self.text_in(chevron, row.left, row.rect, chev_w, chev_style);
+
+            let name_x = row.left + chev_w;
+            let name_avail = (w - chev_w).max(0.0);
+            if name_avail <= 4.0 {
+                return;
+            }
+            let name_style = self.title_style(
+                if armed {
+                    t.text_primary
+                } else {
+                    t.text_primary.with_alpha(0.92)
+                },
+                0.22,
+            );
+            if !subtitle.is_empty() {
+                let sub_w = approx_text_width(subtitle, self.caption_px);
+                let name_w = approx_text_width(&entry.title, self.small_px);
+                let sub_style = self.tag_style(t.text_muted.with_alpha(0.68));
+                if name_w + 8.0 + sub_w <= name_avail {
+                    self.text_in(&entry.title, name_x, row.rect, name_w + 2.0, name_style);
+                    self.text_in(
+                        subtitle,
+                        name_x + name_w + 8.0,
+                        row.rect,
+                        sub_w + 2.0,
+                        sub_style,
+                    );
+                    return;
+                } else if name_avail > sub_w + 24.0 {
+                    let clip_w = (name_avail - sub_w - 6.0).max(0.0);
+                    self.text_in(&entry.title, name_x, row.rect, clip_w, name_style);
+                    self.text_in(
+                        subtitle,
+                        row.left + w - sub_w,
+                        row.rect,
+                        sub_w + 2.0,
+                        sub_style,
+                    );
+                    return;
+                }
+            }
+            self.text_in(&entry.title, name_x, row.rect, name_avail, name_style);
+            return;
+        }
+
+        let title = if entry.title.trim().is_empty() {
             entry.termd_id.clone()
         } else {
             entry.title.clone()
@@ -477,21 +549,21 @@ impl Painter<'_> {
             Some(w) if w.inactive_tab => format!("[T] {title}"),
             _ => title,
         };
-        if entry.group.is_none() {
-            let room = w - approx_text_width(&title, self.small_px) - 10.0;
-            let max_chars = (room / approx_text_width("0", self.caption_px)).max(0.0) as usize;
-            if let Some(path) = shorten_path(subtitle, max_chars) {
-                let path_w = approx_text_width(&path, self.caption_px);
-                let style = self.tag_style(t.text_muted.with_alpha(0.85));
-                let x = row.left + w - path_w;
-                self.text_in(path, x, row.rect, path_w + 2.0, style);
-                w -= path_w + 8.0;
-            }
+        let room = w - approx_text_width(&title, self.small_px) - 10.0;
+        let max_chars = (room / approx_text_width("0", self.caption_px)).max(0.0) as usize;
+        if let Some(path) = shorten_path(subtitle, max_chars) {
+            let path_w = approx_text_width(&path, self.caption_px);
+            let style = self.tag_style(t.text_muted.with_alpha(0.68));
+            let x = row.left + w - path_w;
+            self.text_in(path, x, row.rect, path_w + 2.0, style);
+            w -= path_w + 8.0;
         }
-        let color = if armed || entry.group.is_some() || entry.open {
+        let color = if armed || entry.window.as_ref().is_some_and(|w| w.focused) {
             t.text_primary
+        } else if entry.open {
+            t.text_primary.with_alpha(0.86)
         } else {
-            t.text_primary.with_alpha(0.76)
+            t.text_muted.with_alpha(0.88)
         };
         let style = self.title_style(color, 0.22);
         self.text_in(title, row.left, row.rect, w, style);
@@ -504,14 +576,18 @@ impl Painter<'_> {
         (fill, border, border_width): (Color, Color, f32),
         armed: f32,
     ) -> Option<[f32; 4]> {
-        let style = BoxStyle {
-            fill,
-            border,
-            border_width,
-            radius: self.theme.radius_sm,
-            z: 0.1,
+        let r = if fill.0[3] > 0.0 || (border_width > 0.0 && border.0[3] > 0.0) {
+            let style = BoxStyle {
+                fill,
+                border,
+                border_width,
+                radius: self.theme.radius_sm,
+                z: 0.1,
+            };
+            self.boxed(rect, style)?
+        } else {
+            clip_to_bounds(rect, self.bounds)?
         };
-        let r = self.boxed(rect, style)?;
         if armed > 0.0 && r[2] > 6.0 && r[3] > 6.0 {
             let w = ((r[2] - 4.0) * armed).max(2.0);
             self.boxed(
@@ -524,21 +600,28 @@ impl Painter<'_> {
 
     /// Painted after its row's own hit box, so it wins the click.
     fn end_button(&mut self, row: &mut Row, button: EndButton) {
-        let h = (row.rect[3] - 10.0).clamp(12.0, 18.0);
+        let h = (row.rect[3] - 8.0).clamp(12.0, 18.0);
         let w = if button.wide { 34.0 } else { h };
         if row.right - w <= row.left + 24.0 {
             return;
         }
         let x = row.right - w;
         let y = row.rect[1] + (row.rect[3] - h) * 0.5;
-        let style = BoxStyle {
-            fill: button.ink.fill,
-            border: button.ink.border,
-            border_width: button.border_width,
-            radius: 3.0,
-            z: 0.16,
+        let r = if button.ink.fill.0[3] > 0.0
+            || (button.border_width > 0.0 && button.ink.border.0[3] > 0.0)
+        {
+            let style = BoxStyle {
+                fill: button.ink.fill,
+                border: button.ink.border,
+                border_width: button.border_width,
+                radius: 3.0,
+                z: 0.16,
+            };
+            self.boxed([x, y, w, h], style)
+        } else {
+            clip_to_bounds([x, y, w, h], self.bounds)
         };
-        if let Some(r) = self.boxed([x, y, w, h], style) {
+        if let Some(r) = r {
             let px = button.max_px.min(r[3] * 0.72).max(8.0);
             let spare = (r[2] - approx_text_width(button.label, px)).max(0.0);
             let style = TextStyle {
@@ -555,9 +638,9 @@ impl Painter<'_> {
     fn status_tag(&mut self, row: &mut Row, label: &str, color: [f32; 4], max_w: f32, room: f32) {
         let color = Color(clean_color(color));
         let ink = Ink {
-            fill: color.with_alpha(0.22),
-            border: color.with_alpha(0.85),
-            text: color.with_alpha(1.0),
+            fill: color.with_alpha(0.16),
+            border: Color([0.0; 4]),
+            text: color.with_alpha(0.95),
         };
         self.tag(row, label.trim(), (22.0, max_w), room, ink);
     }
@@ -578,16 +661,7 @@ impl Painter<'_> {
 
     fn tag_box(&mut self, row: &Row, x: f32, w: f32, ink: Ink) -> Option<[f32; 4]> {
         let y = row.rect[1] + (row.rect[3] - row.tag_h) * 0.5;
-        self.boxed(
-            [x, y, w, row.tag_h],
-            BoxStyle {
-                fill: ink.fill,
-                border: ink.border,
-                border_width: 1.0,
-                radius: 3.0,
-                z: 0.15,
-            },
-        )
+        self.boxed([x, y, w, row.tag_h], BoxStyle::flat(ink.fill, 3.0, 0.15))
     }
 
     fn tag_style(&self, color: Color) -> TextStyle {

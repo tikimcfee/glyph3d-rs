@@ -1,6 +1,6 @@
 //! How one window is drawn: [`StageCompositor::plan_window`] and its steps, back to front.
 
-use glam::Mat4;
+use glam::{Mat4, Vec3, Vec4};
 use glyph_gpu::gpu::GpuContext;
 use glyph_wm::{ClipBox, Rect2D};
 
@@ -131,7 +131,7 @@ impl StageCompositor {
         self.plan_texture(plan, &slab);
         self.plan_overlays(plan, &slab, OverlayBand::Above, &base);
         self.plan_slab_text(plan, &slab);
-        self.plan_frame(plan, &slab);
+        self.plan_frame(plan, pass, &slab);
         self.plan_kill_warning(plan, &slab);
         self.plan_overlays(plan, &slab, OverlayBand::Popup, &pass.uniform(w, None));
     }
@@ -383,24 +383,44 @@ impl StageCompositor {
         plan.cached_text(draw, raw, pass.scale, &mut cache.atlas)
     }
 
-    /// The border: focus and urgency in colour and width. An invisible one isn't drawn, so tiled
-    /// GPUs don't shade a full slab of discarded fragments.
-    fn plan_frame(&self, plan: &mut Plan, slab: &Slab<'_>) {
+    /// The outset window frame: focus and urgency as a thin non-overlapping hairline outside
+    /// `slab.rect()` plus a subtle outer halo, leaving terminal/app content pixels untouched.
+    /// An invisible one isn't drawn, so tiled GPUs don't shade discarded fragments.
+    fn plan_frame(&self, plan: &mut Plan, pass: &PlanPass, slab: &Slab<'_>) {
+        const SHAPE_MODE_OUTSET_FRAME: f32 = 3.0;
         let theme = &self.theme;
-        let width = theme.border_width.max(1.0);
-        let (color, width) = if slab.w.urgent {
-            (theme.border_urgent.0, width * 2.0)
-        } else if slab.w.focused {
-            (theme.border_focused.0, width * 2.0)
+        let base_w = if theme.border_width.is_finite() {
+            theme.border_width.clamp(0.75, 2.0)
         } else {
-            (theme.border_subtle.0, width)
+            1.0
         };
-        if color[3] <= 0.0 {
+        let (color, width, glow, glow_w) = if slab.w.urgent {
+            let c = theme.border_urgent.0;
+            let bw = (base_w * 1.25).clamp(1.25, 1.75);
+            (c, bw, [c[0], c[1], c[2], c[3] * 0.28], 3.0_f32)
+        } else if slab.w.focused {
+            let c = theme.border_focused.0;
+            let bw = (base_w * 1.2).clamp(1.15, 1.5);
+            let hairline = [c[0], c[1], c[2], (c[3] * 0.92).min(0.92)];
+            (hairline, bw, [c[0], c[1], c[2], c[3] * 0.22], 2.75_f32)
+        } else {
+            let bw = base_w.clamp(0.75, 1.25);
+            (theme.border_subtle.0, bw, [0.0; 4], 0.0_f32)
+        };
+        if color[3] <= 0.0 && glow[3] <= 0.0 {
             return;
         }
-        let (fill, radius) = ([0.0; 4], theme.radius_md);
-        let border = ShapeInstance::new(slab.rect(), fill, color, width, radius, z::FRAME);
-        let frame = plan.shapes(slab.draw, |out| out.push(border));
+        // Expand the slab's clip box outward just enough for the outset hairline + halo + AA
+        // fringe so the frame sits cleanly outside content without clipping itself away.
+        let pad_world = (width + glow_w + 1.5) * slab.w.transform.scale.abs();
+        let clip = slab.w.clip.as_ref().map(|c| expand_clip_box(c, pad_world));
+        let mut uniform = pass.uniform(slab.w, clip.as_ref());
+        uniform.aux[0] = glow_w;
+        let draw = plan.push_draw(uniform);
+        let mut border =
+            ShapeInstance::new(slab.rect(), glow, color, width, theme.radius_md, z::FRAME);
+        border.style[3] = SHAPE_MODE_OUTSET_FRAME;
+        let frame = plan.shapes(draw, |out| out.push(border));
         plan.world.extend(frame);
     }
 
@@ -422,5 +442,165 @@ impl StageCompositor {
         let stripes = hazard_overlay(rect, border, self.theme.radius_md, z::HAZARD);
         let hazard = plan.shapes(draw, |out| out.push(stripes));
         plan.world.extend(hazard);
+    }
+}
+
+/// Expand a `ClipBox` outward along its local X and Y axes by `pad_world` world units so an outset
+/// window frame survives its own slab clip while remaining bounded by rotated/slot-clamped clips.
+fn expand_clip_box(clip: &ClipBox, pad_world: f32) -> ClipBox {
+    if !(pad_world.is_finite() && pad_world > 0.0) {
+        return *clip;
+    }
+    let m = clip.world_to_unit;
+    let scale_axis = |row: Vec4| {
+        let inv_half = row.truncate().length();
+        if inv_half.is_finite() && inv_half > 1e-6 {
+            1.0 / (1.0 + pad_world * inv_half)
+        } else {
+            1.0
+        }
+    };
+    let sx = scale_axis(m.row(0));
+    let sy = scale_axis(m.row(1));
+    ClipBox {
+        world_to_unit: Mat4::from_scale(Vec3::new(sx, sy, 1.0)) * m,
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use crate::camera::StageCamera;
+    use crate::frame::ComposeFrame;
+    use crate::renderer::OFFSCREEN_FORMAT;
+    use glyph_ui::{Color, ThemeTokens, UiDrawList, UiRect};
+    use glyph_wm::{Bounds3D, OutputId, Transform3D, WindowId};
+
+    #[test]
+    fn expand_clip_box_admits_outset_margin_and_keeps_far_points_clipped() {
+        let slab = Transform3D::from_translation(Vec3::new(100.0, -50.0, 0.0));
+        let bounds = Bounds3D::flat(200.0, 120.0);
+        let clip = ClipBox::from_slab(slab, bounds);
+        let expanded = expand_clip_box(&clip, 4.0);
+        let model = slab_model(slab);
+
+        // A point 2 px outside the left/top edges is rejected by the raw clip, admitted by expanded.
+        let outside_near = model.transform_point3(Vec3::new(-2.0, -2.0, z::FRAME));
+        assert!(!clip.contains_world(outside_near));
+        assert!(expanded.contains_world(outside_near));
+
+        // A point 6 px outside remains clipped.
+        let outside_far = model.transform_point3(Vec3::new(-6.0, 60.0, z::FRAME));
+        assert!(!expanded.contains_world(outside_far));
+
+        // Degenerate zero-scale clip stays completely clipped after expansion.
+        let zero = ClipBox::from_slab(
+            Transform3D {
+                scale: 0.0,
+                ..Transform3D::IDENTITY
+            },
+            bounds,
+        );
+        assert!(!expand_clip_box(&zero, 4.0).contains_world(Vec3::ZERO));
+    }
+
+    #[test]
+    fn gpu_outset_focus_frame_never_overlaps_slab_content_and_paints_outside() {
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+        let mut theme = ThemeTokens::dark();
+        theme.radius_md = 0.0;
+        theme.border_width = 1.0;
+        theme.border_focused = Color::rgba(0.2, 0.5, 1.0, 1.0);
+        theme.border_urgent = Color::rgba(1.0, 0.3, 0.2, 1.0);
+        comp.set_theme(theme);
+
+        const W: u32 = 240;
+        const H: u32 = 160;
+        let slab = Transform3D::from_translation(Vec3::new(60.0, -40.0, 0.0));
+        let bounds = Bounds3D::flat(120.0, 80.0);
+        let clip = ClipBox::from_slab(slab, bounds);
+        let mut content_ui = UiDrawList::new(120.0, 80.0);
+        content_ui.rects.push(UiRect {
+            rect: [0.0, 0.0, 120.0, 80.0],
+            fill: [0.1, 0.9, 0.2, 1.0],
+            border: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            corners: 0,
+            z: 0.0,
+        });
+        let cam = StageCamera {
+            target: Vec3::new(W as f32 * 0.5, -(H as f32) * 0.5, 0.0),
+            ..StageCamera::default()
+        };
+        let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * W + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        let render = |comp: &mut StageCompositor, focused: bool, urgent: bool| {
+            let windows = [WindowDraw {
+                id: WindowId(1),
+                transform: slab,
+                bounds,
+                clip: Some(clip),
+                focused,
+                urgent,
+                kill_arm_progress: 0.0,
+                opacity: 1.0,
+                title_bar: None,
+                content: WindowContent::Ui(&content_ui),
+                overlays: &[],
+                glyph_mode: None,
+            }];
+            let frame = ComposeFrame {
+                output_id: OutputId(1),
+                camera: cam,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+                windows: &windows,
+                hud_layers: &[],
+                drag_hint: None,
+                glyph_mode: None,
+            };
+            comp.render_to_rgba(&gpu, W, H, &frame)
+        };
+
+        // Focused: leftmost content pixel (x=60, local 0.5) stays pure green (zero overlap);
+        // exterior pixel (x=59, local -0.5) is blue hairline; halo decays cleanly before x=52.
+        let focused_buf = render(&mut comp, true, false);
+        let inside_left = px_at(&focused_buf, 60, 80);
+        assert!(
+            inside_left[1] > 200 && inside_left[2] < 70,
+            "outset focus frame must not overlap content pixel 0: got {inside_left:?}"
+        );
+        let outside_hairline = px_at(&focused_buf, 59, 80);
+        assert!(
+            outside_hairline[2] > 180 && outside_hairline[0] < 140,
+            "outset focus hairline must paint outside slab edge: got {outside_hairline:?}"
+        );
+        let outside_halo = px_at(&focused_buf, 57, 80);
+        assert!(
+            outside_halo[2] > 10,
+            "outset focus halo should feather softly outside hairline: got {outside_halo:?}"
+        );
+        let outside_far = px_at(&focused_buf, 52, 80);
+        assert!(
+            outside_far[0] < 5 && outside_far[1] < 5 && outside_far[2] < 5,
+            "outset focus frame must not bleed into neighbor gaps: got {outside_far:?}"
+        );
+
+        // Urgent: distinct warm coral hairline outside slab, still zero overlap on content pixel 0.
+        let urgent_buf = render(&mut comp, false, true);
+        let urgent_inside = px_at(&urgent_buf, 60, 80);
+        assert!(
+            urgent_inside[1] > 200 && urgent_inside[0] < 70,
+            "outset urgent frame must not overlap content pixel 0: got {urgent_inside:?}"
+        );
+        let urgent_outside = px_at(&urgent_buf, 59, 80);
+        assert!(
+            urgent_outside[0] > 200 && urgent_outside[2] < 80,
+            "outset urgent hairline must paint warm coral outside slab: got {urgent_outside:?}"
+        );
     }
 }

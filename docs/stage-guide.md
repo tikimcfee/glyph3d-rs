@@ -315,17 +315,17 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 |---|---|---|---|---|---|
 | Colors & Theme | `theme_preset` | Theme Preset | `Dark` | `Dark` / `High Contrast` / `Warm` | Built-in base color palette and sizing preset |
 | Colors & Theme | `compose.clear_color` | Canvas Clear Color | `#0d0f17` | `#RRGGBB` / `#RRGGBBAA` | Background color cleared behind the 3D Stage |
-| Colors & Theme | `theme.accent` | Accent Color | `#6bbdff` | `#RRGGBB` / `#RRGGBBAA` | Primary accent highlight for active UI elements |
-| Colors & Theme | `theme.bg_bar` | Bar Background | `#14171ff0` | `#RRGGBB` / `#RRGGBBAA` | Background fill for sidebar, rail, and footer chrome |
-| Colors & Theme | `theme.bg_panel` | Panel Background | `#1c1f29f5` | `#RRGGBB` / `#RRGGBBAA` | Base fill for floating cards, menus, and window panels |
-| Colors & Theme | `theme.bg_raised` | Raised Control Fill | `#292e3dfa` | `#RRGGBB` / `#RRGGBBAA` | Surface fill for buttons, pills, and input boxes |
-| Colors & Theme | `theme.bg_selected` | Selected Fill | `#384d73fa` | `#RRGGBB` / `#RRGGBBAA` | Highlight fill for active tabs, rows, and toggles |
+| Colors & Theme | `theme.accent` | Accent Color | `#75b3f2` | `#RRGGBB` / `#RRGGBBAA` | Primary accent highlight for active UI elements |
+| Colors & Theme | `theme.bg_bar` | Bar Background | `#13161df2` | `#RRGGBB` / `#RRGGBBAA` | Background fill for sidebar, rail, and footer chrome |
+| Colors & Theme | `theme.bg_panel` | Panel Background | `#1b1e28f5` | `#RRGGBB` / `#RRGGBBAA` | Base fill for floating cards, menus, and window panels |
+| Colors & Theme | `theme.bg_raised` | Raised Control Fill | `#252a37f5` | `#RRGGBB` / `#RRGGBBAA` | Surface fill for buttons, pills, and input boxes |
+| Colors & Theme | `theme.bg_selected` | Selected Fill | `#2e405eeb` | `#RRGGBB` / `#RRGGBBAA` | Highlight fill for active tabs, rows, and toggles |
 | Colors & Theme | `theme.bg_scrim` | Modal Scrim Tint | `#05080d9e` | `#RRGGBB` / `#RRGGBBAA` | Translucent dimming layer behind modal overlays |
-| Colors & Theme | `theme.border_subtle` | Subtle Border | `#3d4557d9` | `#RRGGBB` / `#RRGGBBAA` | Default hairline border and panel divider color |
-| Colors & Theme | `theme.border_focused` | Focused Border | `#61adff` | `#RRGGBB` / `#RRGGBBAA` | Outline color highlighting the focused window or box |
-| Colors & Theme | `theme.border_urgent` | Urgent Border | `#ff6b47` | `#RRGGBB` / `#RRGGBBAA` | Alert border for urgent badges, warnings, and errors |
-| Colors & Theme | `theme.text_primary` | Primary Text | `#ebf0fa` | `#RRGGBB` / `#RRGGBBAA` | Main foreground color for labels and titles |
-| Colors & Theme | `theme.text_muted` | Muted Text | `#99a6bd` | `#RRGGBB` / `#RRGGBBAA` | Secondary foreground color for hints and descriptions |
+| Colors & Theme | `theme.border_subtle` | Subtle Border | `#4752665c` | `#RRGGBB` / `#RRGGBBAA` | Default hairline border and panel divider color |
+| Colors & Theme | `theme.border_focused` | Focused Border | `#6ba6ebe0` | `#RRGGBB` / `#RRGGBBAA` | Outline color highlighting the focused window or box |
+| Colors & Theme | `theme.border_urgent` | Urgent Border | `#f57057f2` | `#RRGGBB` / `#RRGGBBAA` | Alert border for urgent badges, warnings, and errors |
+| Colors & Theme | `theme.text_primary` | Primary Text | `#e8edf7` | `#RRGGBB` / `#RRGGBBAA` | Main foreground color for labels and titles |
+| Colors & Theme | `theme.text_muted` | Muted Text | `#94a1b8` | `#RRGGBB` / `#RRGGBBAA` | Secondary foreground color for hints and descriptions |
 | Geometry | `wm.gap` | Column & Pane Gap | `8px` | `0..=100000px` (UI `0..=200px`) | Spacing between neighboring columns and stacked panes |
 | Geometry | `wm.pad` | Workspace Outer Padding | `8px` | `0..=100000px` (UI `0..=200px`) | Outer margin around the workspace tiled strip |
 | Geometry | `wm.workspace_y_spacing` | Workspace Y Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Vertical gap between stacked workspaces in 3D/overview |
@@ -336,9 +336,9 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Geometry | `theme.font_px` | UI Font Size | `13px` | `>0..=1000px` (UI `8..=36px`) | Base font size for HUD bars, titlebars, and panels |
 | Geometry | `theme.titlebar_height` | Titlebar Height | `24px` | `>0..=10000px` (UI `16..=56px`) | Height of each window's native Stage titlebar |
 | Geometry | `theme.spacing` | UI Spacing | `8px` | `0..=10000px` (UI `0..=32px`) | Standard interior spacing between native UI elements |
-| Geometry | `theme.radius_sm` | Small Corner Radius | `4px` | `0..=10000px` (UI `0..=24px`) | Corner rounding radius for pills, badges, and buttons |
+| Geometry | `theme.radius_sm` | Small Corner Radius | `5px` | `0..=10000px` (UI `0..=24px`) | Corner rounding radius for pills, badges, and buttons |
 | Geometry | `theme.radius_md` | Medium Corner Radius | `8px` | `0..=10000px` (UI `0..=32px`) | Corner rounding radius for floating panels and cards |
-| Geometry | `theme.border_width` | Chrome Border Width | `1.5px` | `0..=10000px` (UI `0..=8px`) | Stroke thickness for window and panel borders |
+| Geometry | `theme.border_width` | Chrome Border Width | `1px` | `0..=10000px` (UI `0..=8px`) | Stroke thickness for window and panel borders |
 | Geometry | `compose.floor_grid` | 3D Floor Grid | `true` | `true` / `false` | Render the procedural reference floor grid in 3D mode |
 | Geometry | `compose.perspective_yaw_deg` | 3D Landing Yaw | `16deg` | `-75..=75deg` | Horizontal angle (deg) on 3D jump; positive shifts eye right, looking left |
 | Geometry | `compose.perspective_pitch_deg` | 3D Landing Pitch | `-19.5deg` | `-75..=75deg` | Vertical tilt (deg) on 3D jump; negative lifts eye above, looking down |

@@ -17,13 +17,7 @@ impl Painter<'_> {
         let (w, h) = self.bounds;
         self.boxed(
             [0.0, 0.0, w, h],
-            BoxStyle {
-                fill: self.theme.bg_bar.with_alpha(1.0),
-                border: self.theme.border_subtle,
-                border_width: 1.0,
-                radius: 0.0,
-                z: 0.0,
-            },
+            BoxStyle::flat(self.theme.bg_bar.with_alpha(1.0), 0.0, 0.0),
         )
     }
 
@@ -34,17 +28,16 @@ impl Painter<'_> {
             return;
         }
         let t = self.theme;
-        let (fill, border, border_width) = if self.model.moving {
-            (t.bg_selected, t.accent, 1.5)
+        let style = if self.model.moving {
+            BoxStyle {
+                fill: t.bg_selected,
+                border: t.accent.with_alpha(0.75),
+                border_width: 1.0,
+                radius: t.radius_sm,
+                z: 0.08,
+            }
         } else {
-            (t.bg_panel, t.border_subtle, 1.0)
-        };
-        let style = BoxStyle {
-            fill,
-            border,
-            border_width,
-            radius: t.radius_sm,
-            z: 0.08,
+            BoxStyle::flat(t.bg_panel.with_alpha(0.60), t.radius_sm, 0.08)
         };
         if let Some(r) = self.boxed([self.x, self.y, self.w, h], style) {
             self.hit("dock:drag_move", r);
@@ -108,9 +101,9 @@ impl Painter<'_> {
         }
         let color = Color(clean_color(*color));
         let style = BoxStyle {
-            fill: color.with_alpha(0.24),
-            border: color.with_alpha(1.0),
-            border_width: 1.25,
+            fill: color.with_alpha(0.18),
+            border: color.with_alpha(0.65),
+            border_width: 1.0,
             radius: self.theme.radius_sm,
             z: 0.1,
         };
@@ -147,11 +140,11 @@ impl Painter<'_> {
             }
             let look = if *urgent {
                 let ink = Ink {
-                    fill: self.theme.border_urgent.with_alpha(0.28),
-                    border: self.theme.border_urgent,
+                    fill: self.theme.border_urgent.with_alpha(0.22),
+                    border: self.theme.border_urgent.with_alpha(0.85),
                     text: self.theme.text_primary,
                 };
-                (ink, 1.5)
+                (ink, 1.0)
             } else {
                 self.selectable(*active)
             };
@@ -207,11 +200,30 @@ impl Painter<'_> {
         self.button_row(self.halves(), panels, CONTROL_H, small_px, BUTTON_GAP);
 
         let launch = [
-            ("dock:spawn_terminal", "+Term", false),
-            ("dock:spawn_repo", "+Repo", false),
-            ("dock:toggle_palette", "Cmd", false),
+            ("dock:spawn_terminal", "+Term"),
+            ("dock:spawn_repo", "+Repo"),
+            ("dock:toggle_palette", "Cmd"),
         ];
-        self.button_row(thirds, launch, BAR_H, caption_px, SECTION_GAP);
+        if self.y + BAR_H <= self.max_y {
+            let quiet = (
+                Ink {
+                    fill: self.theme.bg_panel.with_alpha(0.75),
+                    border: Color([0.0; 4]),
+                    text: self.theme.text_muted,
+                },
+                0.0,
+            );
+            for ((x, w), (id, label)) in thirds.into_iter().zip(launch) {
+                self.pill(
+                    [x, self.y, w, BAR_H],
+                    id,
+                    (label, caption_px),
+                    (5.0, 5.0),
+                    quiet,
+                );
+            }
+            self.y += BAR_H + SECTION_GAP;
+        }
     }
 
     /// A row of `(id, label, active)` buttons in `columns`, when there is room for it.
@@ -254,13 +266,11 @@ impl Painter<'_> {
         let Some(y) = self.footer_y.filter(|_| self.w >= 24.0) else {
             return;
         };
-        let style = BoxStyle {
-            fill: self.theme.bg_panel,
-            border: self.theme.border_subtle.with_alpha(0.65),
-            border_width: 1.0,
-            radius: self.theme.radius_sm,
-            z: 0.08,
-        };
+        let style = BoxStyle::flat(
+            self.theme.bg_panel.with_alpha(0.50),
+            self.theme.radius_sm,
+            0.08,
+        );
         let focused = self.model.focused_title.trim();
         let text = if focused.is_empty() {
             format!("{} open", self.model.window_count)
@@ -274,19 +284,22 @@ impl Painter<'_> {
     /// wins over whatever it overlaps.
     pub fn resize_edge(&mut self) {
         let (w, h) = self.bounds;
+        let line_w = if self.model.resizing {
+            2.0_f32
+        } else {
+            1.0_f32
+        }
+        .min(w);
         let (edge_x, line_x) = match self.model.side {
-            DockSide::Left => (w - self.resize_w, (w - 2.0).max(0.0)),
+            DockSide::Left => (w - self.resize_w, (w - line_w).max(0.0)),
             DockSide::Right => (0.0, 0.0),
         };
         let fill = if self.model.resizing {
             self.theme.accent
         } else {
-            self.theme.border_subtle.with_alpha(0.75)
+            self.theme.border_subtle.with_alpha(0.55)
         };
-        self.boxed(
-            [line_x, 0.0, 2.0_f32.min(w), h],
-            BoxStyle::flat(fill, 0.0, 0.3),
-        );
+        self.boxed([line_x, 0.0, line_w, h], BoxStyle::flat(fill, 0.0, 0.3));
         if let Some(r) = clip_to_bounds([edge_x, 0.0, self.resize_w, h], self.bounds) {
             self.hit("dock:resize_edge", r);
         }

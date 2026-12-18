@@ -253,13 +253,13 @@ pub fn build_dock_collapsed_tab(
     let border = if has_notice {
         theme.border_urgent.0
     } else {
-        theme.border_focused.0
+        theme.border_subtle.with_alpha(0.65).0
     };
     dl.rects.push(UiRect {
         rect,
         fill: theme.bg_bar.0,
         border,
-        border_width: safe_border(1.5, rect),
+        border_width: safe_border(1.0, rect),
         radius: safe_radius(theme.radius_md, rect),
         corners,
         z: 0.0,

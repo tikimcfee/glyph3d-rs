@@ -455,21 +455,59 @@ fn an_open_terminals_cross_hides_its_window_and_a_hidden_ones_kills() {
     assert!(shown.contains(&"dock:close:77".to_owned()), "{shown:?}");
     assert!(!shown.contains(&"dock:kill_hidden:g/0".to_owned()));
     assert!(shown.contains(&"dock:kill_hidden:g/1".to_owned()));
-    // Focused, it looks like the focused window in OTHER WINDOWS.
+    // Focused, it uses the calm borderless tonal fill + left accent indicator like OTHER WINDOWS.
+    let group_hdr = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:group:g")
+        .unwrap();
     let row = dl
         .hit_boxes
         .iter()
         .find(|h| h.id == "dock:attach:g/0")
         .unwrap();
+    assert!(
+        row.rect[0] > group_hdr.rect[0],
+        "child terminal row should indent under its group header"
+    );
     let boxed = dl
         .rects
         .iter()
         .find(|r| r.rect == row.rect)
         .expect("its box");
-    assert_eq!(boxed.border, theme.border_focused.0);
-    // Armed from its window (Mod+X), the row offers the KILL that confirms it.
+    assert_eq!(boxed.border_width, 0.0);
+    assert_eq!(boxed.fill[..3], theme.bg_selected.0[..3]);
+    // Group header is a borderless tonal strip, and neither list container draws a border box.
+    let hdr_box = dl
+        .rects
+        .iter()
+        .find(|r| r.rect == group_hdr.rect)
+        .expect("group header strip");
+    assert_eq!(hdr_box.border_width, 0.0);
+    for list_id in ["dock:surface_list", "dock:hidden_list"] {
+        let list_hb = dl.hit_boxes.iter().find(|h| h.id == list_id).unwrap();
+        assert!(
+            !dl.rects
+                .iter()
+                .any(|r| r.rect == list_hb.rect && r.border_width > 0.0),
+            "{list_id} container must not draw an enclosing border"
+        );
+    }
+    // Armed from its window (Mod+X), the row offers the KILL that confirms it and gets a warning border.
     model.hidden_terminals[1].kill_armed_progress = 0.5;
-    let shown = ids(&build_dock_sidebar(&model, (240.0, 900.0), &theme));
+    let dl_armed = build_dock_sidebar(&model, (240.0, 900.0), &theme);
+    let shown = ids(&dl_armed);
     assert!(shown.contains(&"dock:kill_hidden:g/0".to_owned()));
     assert!(!shown.contains(&"dock:close:77".to_owned()));
+    let armed_row = dl_armed
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:attach:g/0")
+        .unwrap();
+    let armed_box = dl_armed
+        .rects
+        .iter()
+        .find(|r| r.rect == armed_row.rect)
+        .expect("armed row box");
+    assert!(armed_box.border_width > 0.0);
 }

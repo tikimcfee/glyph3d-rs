@@ -20,6 +20,10 @@
 //     45-degree amber/dark caution stripes on the rounded border (`style.x` width), a subtle
 //     translucent caution wash over the interior, and top/bottom depleting countdown bars driven
 //     by `draw.aux = [progress, stripe_period_px, bar_height_px, wash_alpha]` and `draw.color`.
+//   - Outset frame mode (`style.w == 3`): non-overlapping window focus/border indicator drawn
+//     strictly outside `rect` (`d > 0` of the slab SDF): a crisp hairline of width `style.x`
+//     in `border`, plus an optional soft quadratic outer halo of width `draw.aux.x` in `fill`.
+//     Interior pixels (`d <= -0.5 * aa`) discard so window content is never overlapped.
 
 const FLAG_CLIP: u32 = 1u;
 const FLAG_TARGET_SRGB: u32 = 2u;
@@ -73,6 +77,7 @@ struct VsOut {
 
 const MODE_GRID: f32 = 1.0;
 const MODE_HAZARD: f32 = 2.0;
+const MODE_OUTSET_FRAME: f32 = 3.0;
 
 // Fringe (local px) added around every rect so the analytic AA edge is not cut off.
 const AA_MARGIN: f32 = 1.0;
@@ -119,7 +124,13 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
     let corner = quad_corner(vi);
     let half = 0.5 * max(inst.rect.zw, vec2<f32>(0.0));
     let center = inst.rect.xy + half;
-    let p = (corner * 2.0 - 1.0) * (half + vec2<f32>(AA_MARGIN));
+    let glow_w = select(0.0, max(draw.aux.x, 0.0), inst.style.w == MODE_OUTSET_FRAME);
+    let margin = select(
+        AA_MARGIN,
+        max(inst.style.x, 0.0) + glow_w + AA_MARGIN + 1.0,
+        inst.style.w == MODE_OUTSET_FRAME,
+    );
+    let p = (corner * 2.0 - 1.0) * (half + vec2<f32>(margin));
     let local = vec4<f32>(center + p, draw.params.y + inst.style.z, 1.0);
     let world = draw.model * local;
 
@@ -291,6 +302,49 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         let c = col * outer * clamp(draw.params.x, 0.0, 1.0);
+        if c.a <= 1.0 / 1024.0 {
+            discard;
+        }
+        if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
+            return OVERDRAW_HEAT;
+        }
+        return c;
+    }
+
+    if in.grid.w == MODE_OUTSET_FRAME {
+        // +Y is down: p.y < 0 is the top edge.
+        var r = in.radii.w;
+        if in.p.x < 0.0 && in.p.y < 0.0 {
+            r = in.radii.x;
+        } else if in.p.x >= 0.0 && in.p.y < 0.0 {
+            r = in.radii.y;
+        } else if in.p.x >= 0.0 && in.p.y >= 0.0 {
+            r = in.radii.z;
+        }
+
+        // Exact signed distance to the slab rect: d <= 0 is content interior, d > 0 is outset.
+        let d = sd_round_box(in.p, in.half_size, r);
+        let bw = in.border_width;
+        let glow_w = max(draw.aux.x, 0.0);
+
+        // Box-filter coverage of [0, bw] outside the slab: 0.0 on interior pixels (d <= -0.5 * aa),
+        // crisp hairline strictly outside the slab boundary.
+        let outside = clamp(0.5 + d / aa, 0.0, 1.0);
+        var hairline = 0.0;
+        if bw > 0.0 && in.border.a > 0.0 {
+            hairline = outside - clamp(0.5 + (d - bw) / aa, 0.0, 1.0);
+        }
+        var col = in.border * hairline;
+
+        // Soft quadratic outer halo strictly outside the slab when enabled (focused/urgent).
+        if glow_w > 0.0 && in.fill.a > 0.0 && outside > 0.0 {
+            let t = clamp((d - bw) / glow_w, 0.0, 1.0);
+            let falloff = (1.0 - t) * (1.0 - t);
+            let halo = in.fill * (falloff * outside);
+            col = col + halo * (1.0 - col.a);
+        }
+
+        let c = col * clamp(draw.params.x, 0.0, 1.0);
         if c.a <= 1.0 / 1024.0 {
             discard;
         }
