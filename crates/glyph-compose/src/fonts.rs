@@ -15,9 +15,9 @@ use glyph_font::{
 use crate::batch::StageFont;
 
 /// Default Stage optical weight (`wght` OpenType axis) for Monaspace Neon.
-/// Slightly above 400 so strokes match Ghostty/CoreText optical presence on dark panels
-/// without altering `glyph-font`'s shared `native/` defaults.
-pub const DEFAULT_STAGE_FONT_WEIGHT: f32 = 450.0;
+/// Tuned above 400 so strokes read with balanced optical presence alongside Stage's wider
+/// reconstruction filter without altering `glyph-font`'s shared `native/` defaults.
+pub const DEFAULT_STAGE_FONT_WEIGHT: f32 = 520.0;
 /// Minimum accepted Stage variable-font optical weight (`MonaspaceNeonVar.ttf` floor).
 pub const MIN_STAGE_FONT_WEIGHT: f32 = 200.0;
 /// Maximum accepted Stage variable-font optical weight (`MonaspaceNeonVar.ttf` ceiling).

@@ -3145,13 +3145,12 @@ fn gpu_slug_vertical_stems_have_smooth_midtones_and_live_text_config_takes_effec
         &gpu,
         crate::batch::TextRenderConfig {
             gamma: 2.0,
-            softness: 1.15,
-            font_weight: 450.0,
+            ..crate::batch::TextRenderConfig::default()
         },
     );
     let px_soft_gamma = render_with(&mut comp, GlyphRenderMode::AnalyticSlug);
     assert!(
         differing_pixels(&px_default, &px_soft_gamma) > 500,
-        "live gamma 1.35 -> 2.0 must visibly soften light-on-dark edge pixels"
+        "live gamma default -> 2.0 must visibly change light-on-dark edge pixels"
     );
 }

@@ -146,7 +146,8 @@ fn fs_cell_cached(in: VsOut) -> @location(0) vec4<f32> {
 
     var cov = 1.0;
     if in.kind == KIND_GLYPH {
-        cov = textureSampleLevel(glyph_atlas, glyph_samp, in.atlas_uv, 0.0).r;
+        let encoded = textureSampleLevel(glyph_atlas, glyph_samp, in.atlas_uv, 0.0).r;
+        cov = encoded * encoded;
         if (flags & FLAG_TARGET_SRGB) != 0u {
             let text_gamma = select(1.0, draw.color.x, draw.color.x > 0.0);
             cov = apply_text_gamma(cov, in.luma, text_gamma);

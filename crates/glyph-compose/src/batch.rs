@@ -33,6 +33,10 @@ pub const FLAG_SRC_RECT: u32 = 32;
 /// constant heat increment, drawn by the additive debug pipelines (`1 << 6`: bit 5 is
 /// [`FLAG_SRC_RECT`]).
 pub const FLAG_DEBUG_OVERDRAW: u32 = 64;
+/// Shader flag bit (`stage_cells.wgsl` glyph cache bake): encode baked scalar coverage as
+/// `sqrt(cov)` in `R8Unorm` (decoded via `v * v` in `stage_cells_cached.wgsl`), preserving
+/// sub-1% coverage precision under perceptual `text_gamma < 1.0`.
+pub const FLAG_BAKE_SQRT: u32 = 128;
 
 /// `ShapeInstance::style[3]`: draw the rect as a procedural floor grid.
 pub const SHAPE_MODE_GRID: f32 = 1.0;
@@ -60,10 +64,10 @@ pub const KIND_FILL: u32 = 0;
 pub const KIND_GLYPH: u32 = 1;
 
 /// Default luminance-aware perceptual gamma applied to glyph coverage on sRGB targets
-/// (`1.0` = pure linear; `~1.35` = Ghostty `linear-corrected` balance).
-pub const DEFAULT_TEXT_GAMMA: f32 = 1.35;
-/// Default reconstruction filter width multiplier (`1.0` = 1 px box; `~1.15` = smooth AA).
-pub const DEFAULT_TEXT_SOFTNESS: f32 = 1.15;
+/// (`1.0` = pure linear; `0.75` pairs full optical presence with Stage's `1.6x` AA filter).
+pub const DEFAULT_TEXT_GAMMA: f32 = 0.75;
+/// Default reconstruction filter width multiplier (`1.0` = 1 px box; `1.6` = smooth wide AA).
+pub const DEFAULT_TEXT_SOFTNESS: f32 = 1.6;
 
 /// Live-tunable text rendering parameters consumed by `StageCompositor` and `stage_cells*.wgsl`.
 #[derive(Clone, Copy, Debug, PartialEq)]

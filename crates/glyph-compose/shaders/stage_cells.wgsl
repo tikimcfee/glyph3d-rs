@@ -38,6 +38,7 @@ const FLAG_TARGET_SRGB: u32 = 2u;
 // heat increment instead, drawn by the compositor's additive (One/One, no depth) debug pipelines
 // so overlapping draws accumulate toward warm orange/white.
 const FLAG_DEBUG_OVERDRAW: u32 = 64u;
+const FLAG_BAKE_SQRT: u32 = 128u;
 const OVERDRAW_HEAT: vec4<f32> = vec4<f32>(0.10, 0.035, 0.012, 0.10);
 
 const KIND_FILL: u32 = 0u;
@@ -574,6 +575,8 @@ fn fs_cell(in: VsOut) -> @location(0) vec4<f32> {
         if (flags & FLAG_TARGET_SRGB) != 0u {
             let text_gamma = select(1.0, draw.color.x, draw.color.x > 0.0);
             cov = apply_text_gamma(cov, in.luma, text_gamma);
+        } else if (flags & FLAG_BAKE_SQRT) != 0u {
+            cov = sqrt(max(cov, 0.0));
         }
     }
 

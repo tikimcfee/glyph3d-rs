@@ -502,7 +502,7 @@ pub static SETTINGS: &[Setting] = &[
     Setting {
         key: "compose.text_gamma",
         label: "Text Perceptual Gamma",
-        description: "Luminance-aware coverage gamma (1.0 = pure linear, ~1.35 = Ghostty linear-corrected)",
+        description: "Luminance-aware coverage gamma (1.0 = pure linear; default 0.75)",
         tab: Geometry,
         kind: Kind::Float {
             range: range(0.5, 2.5, 0.05, ""),
@@ -513,7 +513,7 @@ pub static SETTINGS: &[Setting] = &[
     Setting {
         key: "compose.text_softness",
         label: "Text AA Softness",
-        description: "Slug reconstruction filter width scale (1.0 = crisp 1px, ~1.15 = smoother edges)",
+        description: "Slug reconstruction filter width scale (1.0 = crisp 1px; default 1.6x)",
         tab: Geometry,
         kind: Kind::Float {
             range: range(0.8, 2.0, 0.05, "x"),
@@ -524,7 +524,7 @@ pub static SETTINGS: &[Setting] = &[
     Setting {
         key: "compose.font_weight",
         label: "Text Optical Weight",
-        description: "Monaspace Neon variable-font weight axis (200..800; default 450)",
+        description: "Monaspace Neon variable-font weight axis (200..800; default 520)",
         tab: Geometry,
         kind: Kind::Float {
             range: range(200.0, 800.0, 10.0, ""),

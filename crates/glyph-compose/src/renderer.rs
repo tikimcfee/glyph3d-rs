@@ -40,7 +40,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::batch::{
     floor_grid, floor_model, hud_view_proj, push_ui_rects, CellInstance, DrawUniform,
-    ShapeInstance, StageFont, TextRenderConfig, DRAW_UNIFORM_SIZE, FLAG_DEBUG_OVERDRAW, KIND_GLYPH,
+    ShapeInstance, StageFont, TextRenderConfig, DRAW_UNIFORM_SIZE, FLAG_BAKE_SQRT,
+    FLAG_DEBUG_OVERDRAW, KIND_GLYPH,
 };
 use crate::fonts::{load_stage_font, load_stage_font_with_weight};
 use crate::frame::{ComposeFrame, GlyphRenderMode};
@@ -1992,7 +1993,9 @@ fn glyph_bake_draw_uniform(width: u16, height: u16, softness: f32) -> DrawUnifor
         false,
     );
     // `FLAG_TARGET_SRGB` is clear during bake, so raw linear geometric coverage is baked at the
-    // exact active `softness` filter width; perceptual `text_gamma` applies in `stage_cells_cached`.
+    // exact active `softness` filter width and sqrt-encoded in `R8Unorm` (`FLAG_BAKE_SQRT`) so
+    // low coverages keep sub-LSB precision when `stage_cells_cached` applies `text_gamma < 1.0`.
+    bake_draw.add_flags(FLAG_BAKE_SQRT);
     bake_draw.color = [1.0, softness, 0.0, 0.0];
     bake_draw
 }

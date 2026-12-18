@@ -31,9 +31,9 @@ pub const DEFAULT_PERSPECTIVE_ROWS: f32 = 3.2;
 pub const DEFAULT_OVERVIEW_ZOOM: f32 = 0.55;
 /// Default minimum zoom floor for Fit-All / Fit-Most Overview (`Mod+G`).
 pub const DEFAULT_FIT_ALL_MIN_ZOOM: f32 = 0.18;
-/// Default perceptual text gamma (`1.0` = pure linear; `~1.35` = Ghostty `linear-corrected`).
+/// Default perceptual text gamma (`1.0` = pure linear; `0.75` default paired with `1.6x` AA).
 pub const DEFAULT_TEXT_GAMMA: f32 = glyph_compose::batch::DEFAULT_TEXT_GAMMA;
-/// Default Slug reconstruction filter width multiplier (`1.0` = 1 px box; `~1.15` = smooth AA).
+/// Default Slug reconstruction filter width multiplier (`1.0` = 1 px box; `1.6` = smooth AA).
 pub const DEFAULT_TEXT_SOFTNESS: f32 = glyph_compose::batch::DEFAULT_TEXT_SOFTNESS;
 /// Default Monaspace Neon optical weight (`wght` axis in `[200, 800]`).
 pub const DEFAULT_FONT_WEIGHT: f32 = glyph_compose::fonts::DEFAULT_STAGE_FONT_WEIGHT;
@@ -67,9 +67,9 @@ pub struct ComposeConfig {
     pub overview_zoom: f32,
     /// Minimum readability zoom floor for Fit-All / Fit-Most Overview (`Mod+G`, `[0.08, 0.8]`).
     pub fit_all_min_zoom: f32,
-    /// Luminance-aware perceptual text gamma (`[0.5, 2.5]`; `1.0` = linear, `~1.35` = Ghostty-like).
+    /// Luminance-aware perceptual text gamma (`[0.5, 2.5]`; `1.0` = linear, `0.75` default).
     pub text_gamma: f32,
-    /// Slug reconstruction filter width multiplier (`[0.8, 2.0]`; `1.0` = 1 px, `~1.15` = smooth).
+    /// Slug reconstruction filter width multiplier (`[0.8, 2.0]`; `1.0` = 1 px, `1.6` default).
     pub text_softness: f32,
     /// Variable-font optical weight (`wght` axis for Monaspace Neon, `[200.0, 800.0]`).
     pub font_weight: f32,
