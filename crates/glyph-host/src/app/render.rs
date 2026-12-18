@@ -191,6 +191,14 @@ impl StageApp {
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return Err("GPU compositor not initialized".to_owned());
         };
+        compositor.set_text_render_config(
+            gpu,
+            glyph_compose::batch::TextRenderConfig {
+                gamma: self.live_config.compose.text_gamma,
+                softness: self.live_config.compose.text_softness,
+                font_weight: self.live_config.compose.font_weight,
+            },
+        );
         let rgba = compositor.try_render_to_rgba_scaled(
             gpu,
             width,
@@ -414,6 +422,14 @@ impl StageApp {
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return;
         };
+        compositor.set_text_render_config(
+            gpu,
+            glyph_compose::batch::TextRenderConfig {
+                gamma: self.live_config.compose.text_gamma,
+                softness: self.live_config.compose.text_softness,
+                font_weight: self.live_config.compose.font_weight,
+            },
+        );
 
         let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds

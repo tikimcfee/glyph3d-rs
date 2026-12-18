@@ -61,7 +61,10 @@ fn full_file() -> Value {
             "perspective_pitch_deg": -25.0,
             "perspective_rows": 4.0,
             "overview_zoom": 0.6,
-            "fit_all_min_zoom": 0.2
+            "fit_all_min_zoom": 0.2,
+            "text_gamma": 1.3,
+            "text_softness": 1.25,
+            "font_weight": 480.0
         },
         "dock": {
             "side": "right",
@@ -73,7 +76,8 @@ fn full_file() -> Value {
             "macos_option_as_alt": "left",
             "selection_clear_on_typing": false,
             "copy_on_select": !TerminalConfig::default().copy_on_select,
-            "osc52_clipboard": false
+            "osc52_clipboard": false,
+            "cell_height": 22.0
         },
         "keybinds": {
             "wm_mod": "ctrl-alt",
@@ -140,6 +144,9 @@ fn full_expected() -> StageLiveConfig {
     k.perspective_rows = 4.0;
     k.overview_zoom = 0.6;
     k.fit_all_min_zoom = 0.2;
+    k.text_gamma = 1.3;
+    k.text_softness = 1.25;
+    k.font_weight = 480.0;
     let d = &mut c.dock;
     d.side = glyph_ui::DockSide::Right;
     d.width = 300.0;
@@ -149,6 +156,7 @@ fn full_expected() -> StageLiveConfig {
     c.terminal.selection_clear_on_typing = false;
     c.terminal.copy_on_select = !TerminalConfig::default().copy_on_select;
     c.terminal.osc52_clipboard = false;
+    c.terminal.cell_height = 22.0;
     c.keybinds.wm_mod = Some(StageModKey::CtrlAlt);
     c.keybinds.overrides.insert(
         KeybindAction::SaveState,
@@ -403,7 +411,11 @@ const ACCEPTED: &[(&str, f32, f32, bool)] = &[
     ("compose.perspective_rows", 1.0, 8.0, false),
     ("compose.overview_zoom", 0.15, 1.0, false),
     ("compose.fit_all_min_zoom", 0.08, 0.8, false),
+    ("compose.text_gamma", 0.5, 2.5, false),
+    ("compose.text_softness", 0.8, 2.0, false),
+    ("compose.font_weight", 200.0, 800.0, false),
     ("dock.width", 180.0, 480.0, false),
+    ("terminal.cell_height", 14.0, 36.0, false),
 ];
 
 const COLORS: &[&str] = &[
@@ -455,7 +467,11 @@ fn float_field<'a>(c: &'a mut StageLiveConfig, key: &str) -> &'a mut f32 {
         "compose.perspective_rows" => &mut c.compose.perspective_rows,
         "compose.overview_zoom" => &mut c.compose.overview_zoom,
         "compose.fit_all_min_zoom" => &mut c.compose.fit_all_min_zoom,
+        "compose.text_gamma" => &mut c.compose.text_gamma,
+        "compose.text_softness" => &mut c.compose.text_softness,
+        "compose.font_weight" => &mut c.compose.font_weight,
         "dock.width" => &mut c.dock.width,
+        "terminal.cell_height" => &mut c.terminal.cell_height,
         other => panic!("no float {other}"),
     }
 }

@@ -31,6 +31,14 @@ pub const DEFAULT_PERSPECTIVE_ROWS: f32 = 3.2;
 pub const DEFAULT_OVERVIEW_ZOOM: f32 = 0.55;
 /// Default minimum zoom floor for Fit-All / Fit-Most Overview (`Mod+G`).
 pub const DEFAULT_FIT_ALL_MIN_ZOOM: f32 = 0.18;
+/// Default perceptual text gamma (`1.0` = pure linear; `~1.35` = Ghostty `linear-corrected`).
+pub const DEFAULT_TEXT_GAMMA: f32 = glyph_compose::batch::DEFAULT_TEXT_GAMMA;
+/// Default Slug reconstruction filter width multiplier (`1.0` = 1 px box; `~1.15` = smooth AA).
+pub const DEFAULT_TEXT_SOFTNESS: f32 = glyph_compose::batch::DEFAULT_TEXT_SOFTNESS;
+/// Default Monaspace Neon optical weight (`wght` axis in `[200, 800]`).
+pub const DEFAULT_FONT_WEIGHT: f32 = glyph_compose::fonts::DEFAULT_STAGE_FONT_WEIGHT;
+/// Default terminal logical cell height (`20.0 px` line pitch on `9.0 px` cells).
+pub const DEFAULT_TERMINAL_CELL_HEIGHT: f32 = crate::providers::terminal::DEFAULT_CELL_SIZE.1;
 
 /// Upper bound on live config or shader files read from disk (1 MiB, matching `PathWatcher`).
 pub const MAX_WATCHED_FILE_BYTES: u64 = 1024 * 1024;
@@ -59,6 +67,12 @@ pub struct ComposeConfig {
     pub overview_zoom: f32,
     /// Minimum readability zoom floor for Fit-All / Fit-Most Overview (`Mod+G`, `[0.08, 0.8]`).
     pub fit_all_min_zoom: f32,
+    /// Luminance-aware perceptual text gamma (`[0.5, 2.5]`; `1.0` = linear, `~1.35` = Ghostty-like).
+    pub text_gamma: f32,
+    /// Slug reconstruction filter width multiplier (`[0.8, 2.0]`; `1.0` = 1 px, `~1.15` = smooth).
+    pub text_softness: f32,
+    /// Variable-font optical weight (`wght` axis for Monaspace Neon, `[200.0, 800.0]`).
+    pub font_weight: f32,
 }
 
 impl Default for ComposeConfig {
@@ -71,6 +85,9 @@ impl Default for ComposeConfig {
             perspective_rows: DEFAULT_PERSPECTIVE_ROWS,
             overview_zoom: DEFAULT_OVERVIEW_ZOOM,
             fit_all_min_zoom: DEFAULT_FIT_ALL_MIN_ZOOM,
+            text_gamma: DEFAULT_TEXT_GAMMA,
+            text_softness: DEFAULT_TEXT_SOFTNESS,
+            font_weight: DEFAULT_FONT_WEIGHT,
         }
     }
 }
@@ -103,7 +120,7 @@ pub enum MacosOptionAsAlt {
 }
 
 /// Live-patchable terminal editing, selection, and clipboard settings (`terminal.*`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
     /// How macOS Option (`⌥`) acts as Alt in focused terminals (`"both"`, `"left"`, `"right"`, `"none"`).
@@ -114,6 +131,8 @@ pub struct TerminalConfig {
     pub copy_on_select: bool,
     /// Allow terminal programs to write the host clipboard via `OSC 52` (reads `?` remain blocked).
     pub osc52_clipboard: bool,
+    /// Terminal logical cell height / line pitch in logical pixels (`[14.0, 36.0]`).
+    pub cell_height: f32,
 }
 
 impl Default for TerminalConfig {
@@ -123,6 +142,7 @@ impl Default for TerminalConfig {
             selection_clear_on_typing: true,
             copy_on_select: !cfg!(target_os = "macos"),
             osc52_clipboard: true,
+            cell_height: DEFAULT_TERMINAL_CELL_HEIGHT,
         }
     }
 }

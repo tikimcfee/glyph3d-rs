@@ -59,6 +59,58 @@ pub const KIND_FILL: u32 = 0;
 /// `CellInstance::kind`: one Slug glyph from the font atlas.
 pub const KIND_GLYPH: u32 = 1;
 
+/// Default luminance-aware perceptual gamma applied to glyph coverage on sRGB targets
+/// (`1.0` = pure linear; `~1.35` = Ghostty `linear-corrected` balance).
+pub const DEFAULT_TEXT_GAMMA: f32 = 1.35;
+/// Default reconstruction filter width multiplier (`1.0` = 1 px box; `~1.15` = smooth AA).
+pub const DEFAULT_TEXT_SOFTNESS: f32 = 1.15;
+
+/// Live-tunable text rendering parameters consumed by `StageCompositor` and `stage_cells*.wgsl`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextRenderConfig {
+    /// Perceptual coverage gamma (`1.0` = pure linear; `> 1.0` softens light-on-dark glare and
+    /// strengthens dark-on-light strokes). Clamped to `[0.5, 2.5]`.
+    pub gamma: f32,
+    /// Reconstruction filter footprint scale (`1.0` = exact 1 px; `> 1.0` widens anti-aliasing).
+    /// Clamped to `[0.8, 2.0]`.
+    pub softness: f32,
+    /// Monaspace Neon variable-font optical weight (`wght` in `[200.0, 800.0]`).
+    pub font_weight: f32,
+}
+
+impl Default for TextRenderConfig {
+    fn default() -> Self {
+        Self {
+            gamma: DEFAULT_TEXT_GAMMA,
+            softness: DEFAULT_TEXT_SOFTNESS,
+            font_weight: crate::fonts::DEFAULT_STAGE_FONT_WEIGHT,
+        }
+    }
+}
+
+impl TextRenderConfig {
+    /// Clamp every field to its valid rendering range (non-finite inputs fall back to defaults).
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let gamma = if self.gamma.is_finite() {
+            self.gamma.clamp(0.5, 2.5)
+        } else {
+            DEFAULT_TEXT_GAMMA
+        };
+        let softness = if self.softness.is_finite() {
+            self.softness.clamp(0.8, 2.0)
+        } else {
+            DEFAULT_TEXT_SOFTNESS
+        };
+        let font_weight = crate::fonts::clamp_stage_font_weight(self.font_weight);
+        Self {
+            gamma,
+            softness,
+            font_weight,
+        }
+    }
+}
+
 /// Local-z layers of one window slab (local units toward the viewer; larger = nearer).
 pub mod z {
     /// The window's backing panel.
@@ -457,6 +509,38 @@ impl StageFont {
         selection: Option<RowSelection>,
         out: &mut Vec<CellInstance>,
     ) {
+        self.build_terminal_row_fitted(screen, row, None, block_cursor_col, selection, out);
+    }
+
+    /// Like [`Self::build_terminal_row`], optionally fitting non-sprite outline glyphs to their
+    /// integer-pixel-snapped natural aspect ratio inside `cell_size` (preserving airy vertical
+    /// breathing room without stretching letters, while keeping box-drawing/block sprites full-cell
+    /// so adjacent rows tile seamlessly).
+    pub fn build_terminal_row_fitted(
+        &mut self,
+        screen: &Screen,
+        row: usize,
+        cell_size: Option<(f32, f32)>,
+        block_cursor_col: Option<usize>,
+        selection: Option<RowSelection>,
+        out: &mut Vec<CellInstance>,
+    ) {
+        // Compute vertical inset `(y_off, h_frac)` in cell units for non-sprite outline glyphs.
+        // Snapping height and offset to integer logical pixels keeps `CachedAtlas` and
+        // `AnalyticSlug` aligned pixel-for-pixel on integer cell grids.
+        let (glyph_y_off, glyph_h) = match cell_size {
+            Some((cw, ch)) if cw > 0.5 && ch > 0.5 && self.aspect > 0.0 => {
+                let nat_h = (cw / self.aspect).round().clamp(1.0, ch);
+                if nat_h + 0.5 < ch {
+                    let y_off_px = ((ch - nat_h) * 0.5).floor();
+                    (y_off_px / ch, nat_h / ch)
+                } else {
+                    (0.0, 1.0)
+                }
+            }
+            _ => (0.0, 1.0),
+        };
+
         let cols = usize::from(screen.cols);
         let default_bg_opaque = screen.default_bg | 0xFF00_0000;
         let cells = screen
@@ -514,14 +598,18 @@ impl StageFont {
                 };
                 let (top, h) = self.underline;
                 out.push(CellInstance::fill(
-                    [x, y + top, span, h],
+                    [x, y + glyph_y_off + top * glyph_h, span, h * glyph_h],
                     color,
                     z::TERM_LINES,
                 ));
             }
             if cell.attrs & attrs::STRIKE != 0 {
                 let (top, h) = self.strike;
-                out.push(CellInstance::fill([x, y + top, span, h], fg, z::TERM_LINES));
+                out.push(CellInstance::fill(
+                    [x, y + glyph_y_off + top * glyph_h, span, h * glyph_h],
+                    fg,
+                    z::TERM_LINES,
+                ));
             }
             if cell.attrs & attrs::CONCEAL != 0 {
                 continue;
@@ -529,8 +617,13 @@ impl StageFont {
             let resolved = self.atlas.resolve_cell(self.family, screen, cell);
             if resolved.slot != BLANK_SLOT {
                 let w = f32::from(resolved.span_cols.max(1));
+                let (gy, gh) = if self.atlas.is_sprite_slot(resolved.slot) {
+                    (y, 1.0)
+                } else {
+                    (y + glyph_y_off, glyph_h)
+                };
                 out.push(CellInstance::glyph(
-                    [x, y, w, 1.0],
+                    [x, gy, w, gh],
                     resolved.slot,
                     fg,
                     z::TERM_INK,
@@ -775,5 +868,36 @@ mod tests {
         // Starting on tail (col 3) widens left to 2; ending on head (col 3) widens right to 4.
         assert_eq!(snap_row_span_to_wide(&row, (3, 5)), Some((2, 5)));
         assert_eq!(snap_row_span_to_wide(&row, (1, 3)), Some((1, 4)));
+    }
+
+    #[test]
+    fn terminal_row_fitted_insets_outlines_and_keeps_sprites_full_cell() {
+        let dir = crate::fonts::find_bundled_fonts_dir().expect("bundled fonts");
+        let mut font = crate::fonts::load_stage_font(Some(&dir)).expect("load stage font");
+        let mut screen = Screen::new(4, 1);
+        screen.row_mut(0)[0].content = 'H' as u32;
+        screen.row_mut(0)[1].content = '│' as u32;
+        screen.row_mut(0)[2].content = '█' as u32;
+
+        let mut out = Vec::new();
+        font.build_terminal_row_fitted(&screen, 0, Some((9.0, 20.0)), None, None, &mut out);
+        let glyphs: Vec<&CellInstance> = out.iter().filter(|c| c.kind == KIND_GLYPH).collect();
+        assert_eq!(glyphs.len(), 3, "H + box-drawing │ + block █");
+
+        // Outline glyph 'H' fits naturally inside the 20px cell with symmetric breathing room.
+        let h_rect = glyphs[0].rect;
+        assert!(
+            h_rect[1] > 0.0 && h_rect[3] < 1.0,
+            "outline rect {h_rect:?}"
+        );
+        // Integer pixel snapped: rect.y * 20 and rect.h * 20 are integers.
+        let y_px = h_rect[1] * 20.0;
+        let h_px = h_rect[3] * 20.0;
+        assert!((y_px - y_px.round()).abs() < 1e-4, "y_px={y_px}");
+        assert!((h_px - h_px.round()).abs() < 1e-4, "h_px={h_px}");
+
+        // Box-drawing & block sprites stay full-cell [x, 0, 1, 1] so rows join with zero seams.
+        assert_eq!(glyphs[1].rect, [1.0, 0.0, 1.0, 1.0]);
+        assert_eq!(glyphs[2].rect, [2.0, 0.0, 1.0, 1.0]);
     }
 }

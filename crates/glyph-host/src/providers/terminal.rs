@@ -27,7 +27,7 @@ use crate::links::{local_machine_hostname, LinkOrigin, ResolvedTerminalLink};
 use crate::live_config::TerminalConfig;
 
 /// Default logical cell pitch `(width, height)` for discrete terminal sizing.
-pub const DEFAULT_CELL_SIZE: (f32, f32) = (9.0, 18.0);
+pub const DEFAULT_CELL_SIZE: (f32, f32) = (9.0, 20.0);
 /// Minimum pointer travel (logical px) before a left press begins a cell selection drag.
 pub const DRAG_SLOP_PX: f32 = 4.0;
 /// Maximum interval between consecutive left presses on the same cell to count as a multi-click.
@@ -549,6 +549,7 @@ pub struct TerminalProvider {
     commit_serial: u64,
     content_gen: u64,
     pending_ack: Option<ConfigureSerial>,
+    last_configure_size: Option<(f32, f32)>,
     desired_cells: (u16, u16),
     last_sent_cells: (u16, u16),
     scroll_accum: f32,
@@ -625,6 +626,7 @@ impl TerminalProvider {
             commit_serial: 0,
             content_gen: 1,
             pending_ack: None,
+            last_configure_size: None,
             desired_cells: (DEFAULT_COLS, DEFAULT_ROWS),
             last_sent_cells: (DEFAULT_COLS, DEFAULT_ROWS),
             scroll_accum: 0.0,
@@ -745,7 +747,18 @@ impl TerminalProvider {
 
     /// Apply live terminal behavior settings (`terminal.*` from `StageLiveConfig`).
     pub fn set_config(&mut self, config: TerminalConfig) {
+        let height_changed = (config.cell_height - self.config.cell_height).abs() > 1e-3
+            && config.cell_height.is_finite()
+            && config.cell_height >= 14.0;
         self.config = config;
+        if height_changed {
+            self.cell_size.1 = self.config.cell_height;
+            self.meta.constraints = terminal_constraints(self.cell_size);
+            if let Some((w, h)) = self.last_configure_size {
+                self.desired_cells = configure_to_cells(w, h, self.cell_size);
+                self.send_size(self.focused);
+            }
+        }
     }
 
     /// Set the effective `option_as_alt` mode applied to the next dispatched key event.
@@ -1591,6 +1604,7 @@ impl SurfaceProvider for TerminalProvider {
     fn handle_message(&mut self, msg: CompositorMessage) {
         match msg {
             CompositorMessage::Configure { configure, .. } => {
+                self.last_configure_size = Some((configure.width, configure.height));
                 let (cols, rows) =
                     configure_to_cells(configure.width, configure.height, self.cell_size);
                 self.pending_ack = Some(configure.serial);
@@ -3103,5 +3117,32 @@ mod tests {
             Some(&live_rewrite),
         ));
         assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn live_cell_height_config_updates_constraints_and_resizes_terminal() {
+        let mut term = mock_terminal(&["hello"], term_cells::Modes::default(), true);
+        term.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(99),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(1),
+                width: 900.0,
+                height: 600.0,
+                depth: 0.0,
+                flags: WindowStateFlags::default(),
+            },
+        });
+        let _ = take_mock_sent(&mut term);
+        assert_eq!(term.cell_size(), (10.0, 20.0));
+        assert_eq!(term.meta().constraints.step_y, Some(20.0));
+
+        // Patching cell_height to 24px updates cell_size, constraints, and desired PTY rows.
+        term.set_config(TerminalConfig {
+            cell_height: 24.0,
+            ..TerminalConfig::default()
+        });
+        assert_eq!(term.cell_size(), (10.0, 24.0));
+        assert_eq!(term.meta().constraints.step_y, Some(24.0));
+        assert_eq!(term.desired_cells, (90, 25));
     }
 }

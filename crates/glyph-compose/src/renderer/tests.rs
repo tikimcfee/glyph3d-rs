@@ -3009,3 +3009,149 @@ fn terminal_selection_rebuilds_only_affected_rows_and_renders_highlight() {
         "clearing rebuilds only rows 2 and 3: {s3:?}"
     );
 }
+
+#[test]
+fn gpu_slug_vertical_stems_have_smooth_midtones_and_live_text_config_takes_effect() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    let mut screen = Screen::new(32, 3);
+    screen.default_bg = term_cells::rgb(12, 16, 24);
+    screen.default_fg = term_cells::rgb(228, 234, 244);
+    let rows = [
+        "Il1|![]{}() HHH MMM NNN ||| iii",
+        "The quick brown fox jumps 012345",
+        "=== --- ___ ooo eee ccc sss ggg",
+    ];
+    let default_fg = screen.default_fg;
+    for (r, line) in rows.iter().enumerate() {
+        for (c, ch) in line.chars().enumerate() {
+            let cell = &mut screen.row_mut(r as u16)[c];
+            cell.content = ch as u32;
+            cell.fg = default_fg;
+        }
+        screen.touch_row(r as u16);
+    }
+    screen.cursor.visible = false;
+
+    let cell_size = (9.0f32, 20.0f32);
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let (tw, th) = (bw as u32, bh as u32);
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+    let render_with = |comp: &mut StageCompositor, mode: GlyphRenderMode| {
+        let win = WindowDraw {
+            id: WindowId(91),
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: &screen,
+                cell_size,
+                cursor_visible: false,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: Some(mode),
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.05, 0.06, 0.09, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, tw, th, &frame)
+    };
+
+    // 1. Default config eliminates the 0.50..0.87 midtone gap on vertical stems.
+    let px_default = render_with(&mut comp, GlyphRenderMode::AnalyticSlug);
+    let bg_luma = (12.0 + 16.0 + 24.0) / (3.0 * 255.0);
+    let fg_luma = (228.0 + 234.0 + 244.0) / (3.0 * 255.0);
+    let mut ink_total = 0usize;
+    let mut mid_50_87 = 0usize;
+    for px in px_default.as_chunks::<4>().0 {
+        let l = (f32::from(px[0]) + f32::from(px[1]) + f32::from(px[2])) / (3.0 * 255.0);
+        if l > bg_luma + 0.02 {
+            ink_total += 1;
+            let norm = ((l - bg_luma) / (fg_luma - bg_luma)).clamp(0.0, 1.0);
+            if (0.50..0.875).contains(&norm) {
+                mid_50_87 += 1;
+            }
+        }
+    }
+    let mid_frac = mid_50_87 as f32 / ink_total.max(1) as f32;
+    assert!(
+        ink_total > 800 && mid_frac >= 0.20,
+        "vertical stems must populate smooth 0.50..0.87 midtones (ink={ink_total}, mid_frac={mid_frac:.3})"
+    );
+
+    // 2. CachedAtlas matches AnalyticSlug tightly under non-unit gamma & softness.
+    let px_cached = render_with(&mut comp, GlyphRenderMode::CachedAtlas);
+    let max_diff = px_default
+        .iter()
+        .zip(px_cached.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 4,
+        "CachedAtlas must match AnalyticSlug under perceptual gamma+softness (max_diff={max_diff})"
+    );
+
+    // 3. Live TextRenderConfig updates (gamma + weight) measurably change rendered ink energy.
+    let ink_energy = |buf: &[u8]| -> u64 {
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+            .sum()
+    };
+    comp.set_text_render_config(
+        &gpu,
+        crate::batch::TextRenderConfig {
+            gamma: 1.0,
+            softness: 1.0,
+            font_weight: 300.0,
+        },
+    );
+    let px_light = render_with(&mut comp, GlyphRenderMode::AnalyticSlug);
+    comp.set_text_render_config(
+        &gpu,
+        crate::batch::TextRenderConfig {
+            gamma: 1.0,
+            softness: 1.0,
+            font_weight: 700.0,
+        },
+    );
+    let px_heavy = render_with(&mut comp, GlyphRenderMode::AnalyticSlug);
+    assert!(
+        ink_energy(&px_heavy) > ink_energy(&px_light) + 100_000,
+        "live font_weight 300 -> 700 must measurably thicken rendered strokes ({} vs {})",
+        ink_energy(&px_heavy),
+        ink_energy(&px_light)
+    );
+    comp.set_text_render_config(
+        &gpu,
+        crate::batch::TextRenderConfig {
+            gamma: 2.0,
+            softness: 1.15,
+            font_weight: 450.0,
+        },
+    );
+    let px_soft_gamma = render_with(&mut comp, GlyphRenderMode::AnalyticSlug);
+    assert!(
+        differing_pixels(&px_default, &px_soft_gamma) > 500,
+        "live gamma 1.35 -> 2.0 must visibly soften light-on-dark edge pixels"
+    );
+}

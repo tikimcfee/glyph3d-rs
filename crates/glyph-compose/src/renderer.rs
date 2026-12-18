@@ -40,9 +40,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::batch::{
     floor_grid, floor_model, hud_view_proj, push_ui_rects, CellInstance, DrawUniform,
-    ShapeInstance, StageFont, DRAW_UNIFORM_SIZE, FLAG_DEBUG_OVERDRAW, KIND_GLYPH,
+    ShapeInstance, StageFont, TextRenderConfig, DRAW_UNIFORM_SIZE, FLAG_DEBUG_OVERDRAW, KIND_GLYPH,
 };
-use crate::fonts::load_stage_font;
+use crate::fonts::{load_stage_font, load_stage_font_with_weight};
 use crate::frame::{ComposeFrame, GlyphRenderMode};
 use crate::gpu_import;
 use crate::shaders::{
@@ -230,7 +230,7 @@ struct GlyphCacheGpu {
     view: wgpu::TextureView,
     sample_bind_group: wgpu::BindGroup,
     bake_pipeline: wgpu::RenderPipeline,
-    _bake_draw_buf: wgpu::Buffer,
+    bake_draw_buf: wgpu::Buffer,
     bake_draw_bind_group: wgpu::BindGroup,
     bake_instances: GrowBuffer,
 }
@@ -420,6 +420,7 @@ pub struct StageCompositor {
     theme: ThemeTokens,
     floor_grid: bool,
     glyph_mode: GlyphRenderMode,
+    text_config: TextRenderConfig,
     debug_overlay: DebugOverlayFlags,
     font: Option<StageFont>,
     draw_bgl: wgpu::BindGroupLayout,
@@ -627,6 +628,7 @@ impl StageCompositor {
             wgpu::BufferUsages::VERTEX,
             64 * 1024,
         );
+        let text_config = TextRenderConfig::default();
         let glyph_cache = create_glyph_cache(
             gpu,
             &draw_bgl,
@@ -640,6 +642,7 @@ impl StageCompositor {
             },
             &cells_module,
             &sampler,
+            text_config.softness,
         );
 
         let mut me = Self {
@@ -649,6 +652,7 @@ impl StageCompositor {
             theme: ThemeTokens::default(),
             floor_grid: true,
             glyph_mode: GlyphRenderMode::default(),
+            text_config,
             debug_overlay: DebugOverlayFlags::default(),
             font,
             draw_bgl,
@@ -733,6 +737,95 @@ impl StageCompositor {
     /// Set the compositor's default [`GlyphRenderMode`].
     pub fn set_glyph_mode(&mut self, mode: GlyphRenderMode) {
         self.glyph_mode = mode;
+    }
+
+    /// Current live-tunable text rendering configuration (`gamma`, `softness`, `font_weight`).
+    #[must_use]
+    pub const fn text_render_config(&self) -> TextRenderConfig {
+        self.text_config
+    }
+
+    /// Update live-tunable text rendering parameters (`gamma`, `softness`, `font_weight`).
+    ///
+    /// Cheap no-op when unchanged. Changing `softness` invalidates the cached coverage atlas so
+    /// tiles re-bake at the new filter width; changing `font_weight` reloads Stage's bundled font
+    /// at the new variable `wght` axis and invalidates terminal/atlas caches.
+    pub fn set_text_render_config(&mut self, gpu: &GpuContext, cfg: TextRenderConfig) {
+        let next = cfg.sanitized();
+        let prev = self.text_config;
+        let gamma_changed = (next.gamma - prev.gamma).abs() > 1e-4;
+        let softness_changed = (next.softness - prev.softness).abs() > 1e-4;
+        let weight_changed = (next.font_weight - prev.font_weight).abs() > 0.5;
+        if !gamma_changed && !softness_changed && !weight_changed {
+            return;
+        }
+        self.text_config.gamma = next.gamma;
+        if softness_changed {
+            self.text_config.softness = next.softness;
+            if let Some(cache) = self.glyph_cache.as_mut() {
+                let bake_draw = glyph_bake_draw_uniform(
+                    cache.atlas.width(),
+                    cache.atlas.height(),
+                    next.softness,
+                );
+                gpu.queue
+                    .write_buffer(&cache.bake_draw_buf, 0, bytemuck::bytes_of(&bake_draw));
+                cache.atlas.clear();
+            }
+        }
+        if weight_changed {
+            self.text_config.font_weight = next.font_weight;
+            if self.font.is_some() {
+                match load_stage_font_with_weight(None, next.font_weight) {
+                    Ok(mut fresh) => {
+                        let _ = fresh.atlas.take_dirty();
+                        let banded = BandedSlugBuffer::new(4, 2);
+                        let curves = create_uint_texture(
+                            gpu,
+                            "glyph-compose banded slug curves",
+                            Some(banded.curve_texture()),
+                        );
+                        let glyphmap = create_uint_texture(
+                            gpu,
+                            "glyph-compose banded slug glyphmap",
+                            Some(banded.glyphmap_texture()),
+                        );
+                        let bind_group =
+                            glyph_bind_group(&gpu.device, &self.glyph_bgl, &curves, &glyphmap);
+                        let mut g = GlyphTextures {
+                            banded,
+                            curves,
+                            glyphmap,
+                            bind_group,
+                            synced_slots: 0,
+                        };
+                        let n_slots = fresh.atlas.slot_count();
+                        if n_slots > 0 {
+                            let _ = sync_banded_slots(
+                                gpu,
+                                &self.glyph_bgl,
+                                &fresh.atlas,
+                                0..n_slots,
+                                &mut g,
+                            );
+                            g.synced_slots = n_slots;
+                        }
+                        self.glyphs = g;
+                        self.font = Some(fresh);
+                        self.terminals.clear();
+                        if let Some(cache) = self.glyph_cache.as_mut() {
+                            cache.atlas.clear();
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "glyph-compose: font reload at wght={} failed ({e}); keeping previous font",
+                            next.font_weight
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Whether the GPU adapter supports the shared coverage cache required by
@@ -1560,6 +1653,22 @@ impl StageCompositor {
             plan.hud.extend(text.into_iter().flatten());
         }
 
+        let text_params = [self.text_config.gamma, self.text_config.softness, 0.0, 0.0];
+        for cmd in plan.world.iter().chain(plan.hud.iter()) {
+            match *cmd {
+                Cmd::Cells { draw, .. }
+                | Cmd::CellsCached { draw, .. }
+                | Cmd::Terminal { draw, .. }
+                | Cmd::TerminalCached { draw, .. }
+                | Cmd::TerminalOverflow { draw, .. } => {
+                    if let Some(d) = plan.draws.get_mut(draw as usize) {
+                        d.color = text_params;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         self.stats.draws = plan.draws.len() as u32;
         self.stats.shape_instances = plan.shapes.len() as u32;
         self.stats.cell_instances = (plan.cells.len() + plan.cached_cells.len()) as u32;
@@ -1873,6 +1982,21 @@ fn pick_glyph_cache_format(adapter: &wgpu::Adapter) -> Option<wgpu::TextureForma
     None
 }
 
+fn glyph_bake_draw_uniform(width: u16, height: u16, softness: f32) -> DrawUniform {
+    let mut bake_draw = DrawUniform::new(
+        hud_view_proj((f32::from(width), f32::from(height))),
+        Mat4::IDENTITY,
+        None,
+        1.0,
+        0.0,
+        false,
+    );
+    // `FLAG_TARGET_SRGB` is clear during bake, so raw linear geometric coverage is baked at the
+    // exact active `softness` filter width; perceptual `text_gamma` applies in `stage_cells_cached`.
+    bake_draw.color = [1.0, softness, 0.0, 0.0];
+    bake_draw
+}
+
 fn create_glyph_cache(
     gpu: &GpuContext,
     draw_bgl: &wgpu::BindGroupLayout,
@@ -1880,6 +2004,7 @@ fn create_glyph_cache(
     factory: &PipelineFactory<'_>,
     cells_module: &wgpu::ShaderModule,
     sampler: &wgpu::Sampler,
+    text_softness: f32,
 ) -> Option<GlyphCacheGpu> {
     let format = pick_glyph_cache_format(&gpu.adapter)?;
     let max_dim = gpu.device.limits().max_texture_dimension_2d;
@@ -1918,14 +2043,7 @@ fn create_glyph_cache(
         ],
     });
     let bake_pipeline = factory.build_glyph_bake(cells_module, format);
-    let bake_draw = DrawUniform::new(
-        hud_view_proj((f32::from(dim), f32::from(dim))),
-        Mat4::IDENTITY,
-        None,
-        1.0,
-        0.0,
-        false,
-    );
+    let bake_draw = glyph_bake_draw_uniform(dim, dim, text_softness);
     let bake_draw_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("glyph-compose glyph cache bake uniform"),
         size: DRAW_UNIFORM_SIZE,
@@ -1948,7 +2066,7 @@ fn create_glyph_cache(
         view,
         sample_bind_group,
         bake_pipeline,
-        _bake_draw_buf: bake_draw_buf,
+        bake_draw_buf,
         bake_draw_bind_group,
         bake_instances,
     })

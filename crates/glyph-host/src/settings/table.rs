@@ -499,6 +499,50 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, v| c.compose.fit_all_min_zoom = v,
         },
     },
+    Setting {
+        key: "compose.text_gamma",
+        label: "Text Perceptual Gamma",
+        description: "Luminance-aware coverage gamma (1.0 = pure linear, ~1.35 = Ghostty linear-corrected)",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.5, 2.5, 0.05, ""),
+            get: |c| c.compose.text_gamma,
+            set: |c, v| c.compose.text_gamma = v,
+        },
+    },
+    Setting {
+        key: "compose.text_softness",
+        label: "Text AA Softness",
+        description: "Slug reconstruction filter width scale (1.0 = crisp 1px, ~1.15 = smoother edges)",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.8, 2.0, 0.05, "x"),
+            get: |c| c.compose.text_softness,
+            set: |c, v| c.compose.text_softness = v,
+        },
+    },
+    Setting {
+        key: "compose.font_weight",
+        label: "Text Optical Weight",
+        description: "Monaspace Neon variable-font weight axis (200..800; default 450)",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(200.0, 800.0, 10.0, ""),
+            get: |c| c.compose.font_weight,
+            set: |c, v| c.compose.font_weight = v,
+        },
+    },
+    Setting {
+        key: "terminal.cell_height",
+        label: "Terminal Line Height",
+        description: "Vertical cell pitch for terminals in logical pixels (default 20px)",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(14.0, 36.0, 1.0, "px"),
+            get: |c| c.terminal.cell_height,
+            set: |c, v| c.terminal.cell_height = v,
+        },
+    },
     // Behavior & Dock
     Setting {
         key: WM_MOD_KEY,

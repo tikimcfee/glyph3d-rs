@@ -345,6 +345,10 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Geometry | `compose.perspective_rows` | 3D Landing Rows | `3.2rows` | `1..=8rows` | Workspace rows framed by default when jumping to 3D Perspective |
 | Geometry | `compose.overview_zoom` | 2D Overview Zoom | `0.55x` | `0.15..=1x` | Zoom level for standard 2D Overview (Mod+O) |
 | Geometry | `compose.fit_all_min_zoom` | Fit-All Min Zoom | `0.18x` | `0.08..=0.8x` | Minimum readability zoom floor for Fit-All / Fit-Most Overview (Mod+G) |
+| Geometry | `compose.text_gamma` | Text Perceptual Gamma | `1.35` | `0.5..=2.5` | Luminance-aware coverage gamma (1.0 = pure linear, ~1.35 = Ghostty linear-corrected) |
+| Geometry | `compose.text_softness` | Text AA Softness | `1.15x` | `0.8..=2x` | Slug reconstruction filter width scale (1.0 = crisp 1px, ~1.15 = smoother edges) |
+| Geometry | `compose.font_weight` | Text Optical Weight | `450` | `200..=800` | Monaspace Neon variable-font weight axis (200..800; default 450) |
+| Geometry | `terminal.cell_height` | Terminal Line Height | `20px` | `14..=36px` | Vertical cell pitch for terminals in logical pixels (default 20px) |
 | Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
 | Behavior & Dock | `dock.side` | Dock Sidebar Edge | `Left` | `Left` / `Right` | Screen edge where the Stage dock sidebar attaches |
 | Behavior & Dock | `dock.width` | Dock Sidebar Width | `240px` | `180..=480px` | Expanded width of the Stage dock sidebar in logical pixels |

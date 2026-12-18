@@ -53,6 +53,7 @@ struct VsOut {
     @location(1) world: vec3<f32>,
     @location(2) @interpolate(flat) color: vec4<f32>,
     @location(3) @interpolate(flat) kind: u32,
+    @location(4) @interpolate(flat) luma: f32,
 };
 
 fn quad_corner(vi: u32) -> vec2<f32> {
@@ -94,12 +95,22 @@ fn srgb_to_output(c: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+fn apply_text_gamma(cov: f32, luma: f32, gamma: f32) -> f32 {
+    if cov <= 0.0 || cov >= 1.0 || abs(gamma - 1.0) <= 1e-4 {
+        return cov;
+    }
+    let polarity = clamp(2.0 * luma - 0.65, -1.0, 1.0);
+    let eff_gamma = pow(gamma, polarity);
+    return pow(cov, eff_gamma);
+}
+
 @vertex
 fn vs_cell_cached(@builtin(vertex_index) vi: u32, inst: CellIn) -> VsOut {
     let corner = quad_corner(vi);
     var out: VsOut;
     out.kind = inst.kind;
     let rgba = unpack_rgba8(inst.color);
+    out.luma = dot(rgba.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     out.color = vec4<f32>(srgb_to_output(rgba.rgb), rgba.a);
     out.atlas_uv = vec2<f32>(0.0);
 
@@ -136,6 +147,10 @@ fn fs_cell_cached(in: VsOut) -> @location(0) vec4<f32> {
     var cov = 1.0;
     if in.kind == KIND_GLYPH {
         cov = textureSampleLevel(glyph_atlas, glyph_samp, in.atlas_uv, 0.0).r;
+        if (flags & FLAG_TARGET_SRGB) != 0u {
+            let text_gamma = select(1.0, draw.color.x, draw.color.x > 0.0);
+            cov = apply_text_gamma(cov, in.luma, text_gamma);
+        }
     }
 
     let a = in.color.a * cov * clamp(draw.params.x, 0.0, 1.0);

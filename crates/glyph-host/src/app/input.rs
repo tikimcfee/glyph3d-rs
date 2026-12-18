@@ -1238,7 +1238,8 @@ mod tests {
         app.wm.dispatch(WmAction::FocusWindow(win_id));
         app.drain_wm_effects();
 
-        // Select "ready" on bottom row (row 31, y = 31 * 18 + 5 = 563) via drag >= 4px.
+        // Select "ready" on bottom row (row 31) via drag >= 4px.
+        let bottom_y = 31.0 * crate::providers::terminal::DEFAULT_CELL_SIZE.1 + 5.0;
         app.route_surface_events(vec![
             (
                 sid,
@@ -1246,7 +1247,7 @@ mod tests {
                     button: MouseButton::Left,
                     pressed: true,
                     x: 1.0,
-                    y: 563.0,
+                    y: bottom_y,
                     mods: Modifiers::default(),
                 },
             ),
@@ -1254,7 +1255,7 @@ mod tests {
                 sid,
                 SurfaceInput::PointerMotion {
                     x: 46.0,
-                    y: 563.0,
+                    y: bottom_y,
                     mods: Modifiers::default(),
                 },
             ),
@@ -1264,7 +1265,7 @@ mod tests {
                     button: MouseButton::Left,
                     pressed: false,
                     x: 46.0,
-                    y: 563.0,
+                    y: bottom_y,
                     mods: Modifiers::default(),
                 },
             ),

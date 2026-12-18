@@ -69,6 +69,8 @@ struct Layout {
     cols: u16,
     rows: u16,
     default_bg: u32,
+    /// Bits of `(cell_w, cell_h)` used for aspect-fitted outline glyph placement.
+    cell_bits: [u32; 2],
     /// The atlas epoch, and the bits of the cell size and scale its tiles were baked at.
     tiles: Option<(u64, [u32; 3])>,
 }
@@ -99,6 +101,7 @@ impl Shown {
                 cols: screen.cols,
                 rows: screen.rows,
                 default_bg: screen.default_bg,
+                cell_bits: [view.cell.0.to_bits(), view.cell.1.to_bits()],
                 tiles: view.atlas.map(|a| {
                     (
                         a.epoch,
@@ -233,7 +236,14 @@ impl TermCache {
             row.overflow.clear();
             if let (Some(pass), Some(atlas)) = (view.atlas, atlas.as_deref_mut()) {
                 raw.clear();
-                font.build_terminal_row(view.screen, r, block_cursor_col, selected_row, raw);
+                font.build_terminal_row_fitted(
+                    view.screen,
+                    r,
+                    Some(view.cell),
+                    block_cursor_col,
+                    selected_row,
+                    raw,
+                );
                 partition_cached_cells(
                     raw,
                     view.cell,
@@ -243,9 +253,10 @@ impl TermCache {
                     &mut row.overflow,
                 );
             } else {
-                font.build_terminal_row(
+                font.build_terminal_row_fitted(
                     view.screen,
                     r,
+                    Some(view.cell),
                     block_cursor_col,
                     selected_row,
                     &mut row.cells,
