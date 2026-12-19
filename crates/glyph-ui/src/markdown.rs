@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::display_width::{display_width, grapheme_clusters};
 use crate::layout::clean_non_neg;
 use crate::links::{classify_uri, scan_links, LinkKind};
 
@@ -853,36 +854,38 @@ pub fn parse_guide_markdown(markdown: &str) -> Vec<GuideSection> {
     sections
 }
 
-/// Wrap `text` into lines of at most `max_chars` Unicode scalar values, preferring word
-/// boundaries and breaking oversized words strictly on UTF-8 `char` boundaries.
+/// Wrap `text` into lines of at most `max_chars` monospace display columns, preferring word
+/// boundaries and breaking oversized words strictly on extended grapheme cluster boundaries
+/// (never splitting UTF-8 chars, combining sequences, ZWJ emoji, skin-tone modifiers, variation
+/// selectors, or regional indicator flag pairs).
 #[must_use]
 pub fn wrap_chars(text: &str, max_chars: usize) -> Vec<String> {
     let limit = max_chars.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
-    let mut cur_len = 0usize;
+    let mut cur_cols = 0usize;
 
     for word in text.split_whitespace() {
-        let word_len = word.chars().count();
-        if cur_len == 0 {
-            if word_len <= limit {
+        let word_cols = display_width(word);
+        if current.is_empty() {
+            if word_cols <= limit {
                 current.push_str(word);
-                cur_len = word_len;
+                cur_cols = word_cols;
             } else {
-                push_hard_wrapped(&mut lines, &mut current, &mut cur_len, word, limit);
+                push_hard_wrapped(&mut lines, &mut current, &mut cur_cols, word, limit);
             }
-        } else if cur_len + 1 + word_len <= limit {
+        } else if cur_cols + 1 + word_cols <= limit {
             current.push(' ');
             current.push_str(word);
-            cur_len += 1 + word_len;
+            cur_cols += 1 + word_cols;
         } else {
             lines.push(std::mem::take(&mut current));
-            cur_len = 0;
-            if word_len <= limit {
+            cur_cols = 0;
+            if word_cols <= limit {
                 current.push_str(word);
-                cur_len = word_len;
+                cur_cols = word_cols;
             } else {
-                push_hard_wrapped(&mut lines, &mut current, &mut cur_len, word, limit);
+                push_hard_wrapped(&mut lines, &mut current, &mut cur_cols, word, limit);
             }
         }
     }
@@ -895,17 +898,17 @@ pub fn wrap_chars(text: &str, max_chars: usize) -> Vec<String> {
 fn push_hard_wrapped(
     lines: &mut Vec<String>,
     current: &mut String,
-    cur_len: &mut usize,
+    cur_cols: &mut usize,
     word: &str,
     limit: usize,
 ) {
-    for ch in word.chars() {
-        if *cur_len >= limit {
+    for (cluster, width) in grapheme_clusters(word) {
+        if !current.is_empty() && *cur_cols + width > limit {
             lines.push(std::mem::take(current));
-            *cur_len = 0;
+            *cur_cols = 0;
         }
-        current.push(ch);
-        *cur_len += 1;
+        current.push_str(cluster);
+        *cur_cols += width;
     }
 }
 
@@ -975,8 +978,9 @@ fn project_links_for_chunk(
     }
 }
 
-/// Wrap `text` on word/char boundaries while projecting character-indexed [`WrappedLinkSpan`]s
-/// accurately onto every resulting visual line.
+/// Wrap `text` on word / extended-grapheme-cluster boundaries by monospace display columns
+/// while projecting Unicode-scalar-indexed [`WrappedLinkSpan`]s accurately onto every resulting
+/// visual line.
 #[must_use]
 pub fn wrap_text_with_links(
     text: &str,
@@ -992,10 +996,11 @@ pub fn wrap_text_with_links(
     let limit = max_chars.max(1);
     let mut out: Vec<(String, Vec<WrappedLinkSpan>)> = Vec::new();
     let mut cur_text = String::new();
-    let mut cur_len = 0usize;
+    let mut cur_cols = 0usize;
+    let mut cur_chars = 0usize;
     let mut cur_links: Vec<WrappedLinkSpan> = Vec::new();
 
-    // Walk words tracking exact char offsets in `text` (no `Vec<char>` allocation).
+    // Walk words tracking exact scalar offsets in `text` (no `Vec<char>` allocation).
     let mut char_pos = 0usize;
     let mut iter = text.char_indices().peekable();
     while let Some(&(byte_start, first_ch)) = iter.peek() {
@@ -1015,18 +1020,20 @@ pub fn wrap_text_with_links(
             char_pos += 1;
         }
         let word = &text[byte_start..word_byte_end];
-        let word_len = char_pos - word_char_start;
+        let word_chars = char_pos - word_char_start;
+        let word_cols = display_width(word);
 
         let place_hard_wrapped =
             |out: &mut Vec<(String, Vec<WrappedLinkSpan>)>,
              cur_text: &mut String,
-             cur_len: &mut usize,
+             cur_cols: &mut usize,
+             cur_chars: &mut usize,
              cur_links: &mut Vec<WrappedLinkSpan>| {
                 let mut chunk_orig = word_char_start;
-                let mut chunk_out_start = *cur_len;
+                let mut chunk_out_start = *cur_chars;
                 let mut chunk_chars = 0usize;
-                for ch in word.chars() {
-                    if *cur_len >= limit {
+                for (cluster, cluster_cols) in grapheme_clusters(word) {
+                    if !cur_text.is_empty() && *cur_cols + cluster_cols > limit {
                         project_links_for_chunk(
                             chunk_orig,
                             chunk_orig + chunk_chars,
@@ -1035,14 +1042,17 @@ pub fn wrap_text_with_links(
                             cur_links,
                         );
                         out.push((std::mem::take(cur_text), std::mem::take(cur_links)));
-                        *cur_len = 0;
+                        *cur_cols = 0;
+                        *cur_chars = 0;
                         chunk_orig += chunk_chars;
                         chunk_out_start = 0;
                         chunk_chars = 0;
                     }
-                    cur_text.push(ch);
-                    *cur_len += 1;
-                    chunk_chars += 1;
+                    let n_chars = cluster.chars().count();
+                    cur_text.push_str(cluster);
+                    *cur_cols += cluster_cols;
+                    *cur_chars += n_chars;
+                    chunk_chars += n_chars;
                 }
                 if chunk_chars > 0 {
                     project_links_for_chunk(
@@ -1055,33 +1065,50 @@ pub fn wrap_text_with_links(
                 }
             };
 
-        if cur_len == 0 {
-            if word_len <= limit {
+        if cur_text.is_empty() {
+            if word_cols <= limit {
                 cur_text.push_str(word);
                 project_links_for_chunk(word_char_start, char_pos, 0, links, &mut cur_links);
-                cur_len = word_len;
+                cur_cols = word_cols;
+                cur_chars = word_chars;
             } else {
-                place_hard_wrapped(&mut out, &mut cur_text, &mut cur_len, &mut cur_links);
+                place_hard_wrapped(
+                    &mut out,
+                    &mut cur_text,
+                    &mut cur_cols,
+                    &mut cur_chars,
+                    &mut cur_links,
+                );
             }
-        } else if cur_len + 1 + word_len <= limit {
+        } else if cur_cols + 1 + word_cols <= limit {
             cur_text.push(' ');
-            cur_len += 1;
-            let out_start = cur_len;
+            cur_cols += 1;
+            cur_chars += 1;
+            let out_start = cur_chars;
             cur_text.push_str(word);
             project_links_for_chunk(word_char_start, char_pos, out_start, links, &mut cur_links);
-            cur_len += word_len;
+            cur_cols += word_cols;
+            cur_chars += word_chars;
         } else {
             out.push((
                 std::mem::take(&mut cur_text),
                 std::mem::take(&mut cur_links),
             ));
-            cur_len = 0;
-            if word_len <= limit {
+            cur_cols = 0;
+            cur_chars = 0;
+            if word_cols <= limit {
                 cur_text.push_str(word);
                 project_links_for_chunk(word_char_start, char_pos, 0, links, &mut cur_links);
-                cur_len = word_len;
+                cur_cols = word_cols;
+                cur_chars = word_chars;
             } else {
-                place_hard_wrapped(&mut out, &mut cur_text, &mut cur_len, &mut cur_links);
+                place_hard_wrapped(
+                    &mut out,
+                    &mut cur_text,
+                    &mut cur_cols,
+                    &mut cur_chars,
+                    &mut cur_links,
+                );
             }
         }
     }
@@ -1091,7 +1118,8 @@ pub fn wrap_text_with_links(
     out
 }
 
-/// Wrap a literal code / plain-text line while projecting autolinks onto wrapped segments.
+/// Wrap a literal code / plain-text line on extended grapheme cluster boundaries by monospace
+/// display columns while projecting autolinks onto wrapped segments.
 fn wrap_literal_line_with_links(
     line: &str,
     max_chars: usize,
@@ -1102,17 +1130,18 @@ fn wrap_literal_line_with_links(
         return vec![(String::new(), Vec::new())];
     }
     let src_links = autolinks_for_text(line);
+    let prefix_cols = display_width(cont_prefix);
     let prefix_chars = cont_prefix.chars().count();
     let mut out = Vec::new();
     let mut buf = String::new();
     let mut line_links = Vec::new();
-    let mut count = 0usize;
+    let mut cur_cols = 0usize;
     let mut seg_orig_start = 0usize;
     let mut seg_out_start = 0usize;
     let mut seg_chars = 0usize;
 
-    for ch in line.chars() {
-        if count >= limit {
+    for (cluster, cluster_cols) in grapheme_clusters(line) {
+        if seg_chars > 0 && cur_cols + cluster_cols > limit {
             project_links_for_chunk(
                 seg_orig_start,
                 seg_orig_start + seg_chars,
@@ -1123,13 +1152,14 @@ fn wrap_literal_line_with_links(
             out.push((std::mem::take(&mut buf), std::mem::take(&mut line_links)));
             seg_orig_start += seg_chars;
             buf.push_str(cont_prefix);
-            count = prefix_chars;
+            cur_cols = prefix_cols;
             seg_out_start = prefix_chars;
             seg_chars = 0;
         }
-        buf.push(ch);
-        count += 1;
-        seg_chars += 1;
+        let n_chars = cluster.chars().count();
+        buf.push_str(cluster);
+        cur_cols += cluster_cols;
+        seg_chars += n_chars;
     }
     if !buf.is_empty() {
         project_links_for_chunk(
@@ -1327,7 +1357,7 @@ fn push_block_lines(
             indent,
             text,
         } => {
-            let extra_indent = usize::from(*indent) * 3 + marker.chars().count() + 2;
+            let extra_indent = usize::from(*indent) * 3 + display_width(marker) + 2;
             let limit = body_chars.saturating_sub(extra_indent).max(14);
             let effective = if block_links.is_empty() {
                 autolinks_for_text(text)
@@ -1395,7 +1425,7 @@ fn push_table_lines(
     let col0_max = rows
         .iter()
         .filter_map(|r| r.first())
-        .map(|c| c.chars().count())
+        .map(|c| display_width(c))
         .max()
         .unwrap_or(0);
     let compact_two_col = headers.len() == 2 && col0_max > 0 && col0_max + 14 <= limit;
@@ -1624,5 +1654,80 @@ mod tests {
                 .collect::<String>(),
             "https://example.org/help"
         );
+    }
+
+    #[test]
+    fn wrap_chars_and_links_never_split_grapheme_clusters_and_respect_display_columns() {
+        let sample = "👨‍👩‍👧👍🏽❤️❤︎🇺🇸🇯🇵e\u{0301}漢語";
+        let expected_clusters: Vec<&str> = grapheme_clusters(sample)
+            .map(|(cluster, _)| cluster)
+            .collect();
+        for width in [1, 2, 3, 4, 5, 7] {
+            let wrapped = wrap_chars(sample, width);
+            assert!(!wrapped.is_empty());
+            let rejoined: String = wrapped.concat();
+            assert_eq!(rejoined, sample, "width={width} lost or mutated text");
+            // Every wrapped line must re-segment into a contiguous run of whole original clusters.
+            let line_clusters: Vec<&str> = wrapped
+                .iter()
+                .flat_map(|line| grapheme_clusters(line).map(|(c, _)| c))
+                .collect();
+            assert_eq!(
+                line_clusters, expected_clusters,
+                "width={width} split a grapheme cluster: {wrapped:?}"
+            );
+            if width >= 2 {
+                for line in &wrapped {
+                    assert!(
+                        display_width(line) <= width,
+                        "width={width}: line {line:?} has display_width {}",
+                        display_width(line)
+                    );
+                }
+            }
+        }
+
+        // Wrapped link with wide emoji & combining marks preserves exact scalar link offsets.
+        let md = "👨‍👩‍👧 e\u{0301} [漢語Guide](https://example.org/u) 🇺🇸";
+        let (clean, links) = flatten_inline_spans(md);
+        let wrapped = wrap_text_with_links(&clean, &links, 7);
+        assert!(wrapped.len() >= 2);
+        let recovered: Vec<String> = wrapped
+            .iter()
+            .flat_map(|(line, ls)| {
+                ls.iter().map(|sp| {
+                    line.chars()
+                        .skip(sp.char_start)
+                        .take(sp.char_end - sp.char_start)
+                        .collect::<String>()
+                })
+            })
+            .collect();
+        assert_eq!(recovered.concat(), "漢語Guide");
+
+        // Literal code-line wrapping never splits clusters either.
+        let literal = "👨‍👩‍👧👍🏽🇺🇸🇯🇵https://example.org/x";
+        let lit_wrapped = wrap_literal_line_with_links(literal, 9, "  ");
+        assert!(lit_wrapped.len() >= 2);
+        let lit_clusters: Vec<&str> = lit_wrapped
+            .iter()
+            .enumerate()
+            .flat_map(|(idx, (line, _))| {
+                let body = if idx == 0 {
+                    line.as_str()
+                } else {
+                    line.strip_prefix("  ").unwrap_or(line.as_str())
+                };
+                grapheme_clusters(body).map(|(c, _)| c)
+            })
+            .collect();
+        let expected_lit: Vec<&str> = grapheme_clusters(literal).map(|(c, _)| c).collect();
+        assert_eq!(lit_clusters, expected_lit);
+        for (line, _) in &lit_wrapped {
+            assert!(
+                display_width(line) <= 9,
+                "literal line overflowed: {line:?}"
+            );
+        }
     }
 }

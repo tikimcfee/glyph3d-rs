@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::display_width::display_width;
 use crate::layout::clean_non_neg;
 
 /// Instanced rounded/bordered rectangle emitted by `glyph-ui`.
@@ -75,10 +76,10 @@ impl UiDrawList {
 /// Average glyph advance as a fraction of the font size, for text width estimates.
 const TEXT_ADVANCE: f32 = 0.6;
 
-/// Estimated width of `text` at `font_px`.
+/// Estimated width of `text` at `font_px`, measured in Unicode display columns.
 #[inline]
 pub(crate) fn approx_text_width(text: &str, font_px: f32) -> f32 {
-    text.chars().count() as f32 * clean_non_neg(font_px) * TEXT_ADVANCE
+    display_width(text) as f32 * clean_non_neg(font_px) * TEXT_ADVANCE
 }
 
 /// `v`, or `0.0` when it is not finite.
@@ -141,4 +142,23 @@ pub(crate) fn safe_border(border_width: f32, rect: [f32; 4]) -> f32 {
     clean_non_neg(border_width)
         .min(rect[2] * 0.5)
         .min(rect[3] * 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approx_text_width_uses_display_columns() {
+        let px = 14.0;
+        let col = approx_text_width("a", px);
+        assert!((approx_text_width("漢", px) - 2.0 * col).abs() < 1e-5);
+        assert!((approx_text_width("🔥", px) - 2.0 * col).abs() < 1e-5);
+        assert!((approx_text_width("👨‍👩‍👧", px) - 2.0 * col).abs() < 1e-5);
+        assert!((approx_text_width("👍🏽", px) - 2.0 * col).abs() < 1e-5);
+        assert!((approx_text_width("❤️", px) - 2.0 * col).abs() < 1e-5);
+        assert!((approx_text_width("❤︎", px) - col).abs() < 1e-5);
+        assert!((approx_text_width("🇺🇸", px) - 2.0 * col).abs() < 1e-5);
+        assert!((approx_text_width("e\u{0301}", px) - col).abs() < 1e-5);
+    }
 }

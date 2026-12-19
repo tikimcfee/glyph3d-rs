@@ -5,6 +5,7 @@
 
 pub mod chrome;
 pub mod context_menu;
+pub mod display_width;
 pub mod dock;
 pub mod draw;
 pub mod guide;
@@ -27,6 +28,9 @@ pub use chrome::{
 pub use context_menu::{
     build_context_menu, context_menu_rect, context_menu_size, parse_context_menu_hit,
     ContextMenuItem, ContextMenuModel,
+};
+pub use display_width::{
+    display_width, grapheme_clusters, truncate_to_cols, truncate_with_ellipsis, GraphemeClusters,
 };
 pub use dock::{
     build_dock_collapsed_tab, build_dock_sidebar, build_dock_sidebar_with_capacities,

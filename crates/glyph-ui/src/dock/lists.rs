@@ -2,6 +2,7 @@
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
 use super::{clamp_surface_scroll, DockHiddenTerminalEntry, DockListCapacities, DockSurfaceEntry};
+use crate::display_width::display_width;
 use crate::draw::{approx_text_width, clean_color, clip_to_bounds};
 use crate::theme::Color;
 
@@ -99,10 +100,10 @@ fn groups_label(entries: &[DockHiddenTerminalEntry], page: &Page) -> String {
     }
 }
 
-/// `path` in at most `max_chars`: whole, or its last folders behind a `…`. `None` when not even
-/// the last folder fits.
-fn shorten_path(path: &str, max_chars: usize) -> Option<String> {
-    let fits = |text: &str| !text.is_empty() && text.chars().count() <= max_chars;
+/// `path` in at most `max_cols` display columns: whole, or its last folders behind a `…`.
+/// `None` when not even the last folder fits.
+fn shorten_path(path: &str, max_cols: usize) -> Option<String> {
+    let fits = |text: &str| !text.is_empty() && display_width(text) <= max_cols;
     if fits(path) {
         return Some(path.to_owned());
     }
@@ -573,8 +574,8 @@ impl Painter<'_> {
             _ => title,
         };
         let room = w - approx_text_width(&title, self.small_px) - 10.0;
-        let max_chars = (room / approx_text_width("0", self.caption_px)).max(0.0) as usize;
-        if let Some(path) = shorten_path(subtitle, max_chars) {
+        let max_cols = (room / approx_text_width("0", self.caption_px)).max(0.0) as usize;
+        if let Some(path) = shorten_path(subtitle, max_cols) {
             let path_w = approx_text_width(&path, self.caption_px);
             let style = self.tag_style(t.text_muted.with_alpha(0.68));
             let x = row.left + w - path_w;
@@ -701,5 +702,23 @@ impl Painter<'_> {
             color,
             z,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorten_path_counts_display_columns_for_cjk_and_emoji() {
+        // "~/漢語/app" has 8 scalars but 10 display columns (2 wide CJK chars).
+        assert_eq!(
+            shorten_path("~/漢語/app", 10).as_deref(),
+            Some("~/漢語/app")
+        );
+        assert_eq!(shorten_path("~/漢語/app", 8).as_deref(), Some("…/app"));
+        // "~/👨‍👩‍👧/a" has 9 scalars but only 6 display columns.
+        assert_eq!(shorten_path("~/👨‍👩‍👧/a", 6).as_deref(), Some("~/👨‍👩‍👧/a"));
+        assert_eq!(shorten_path("~/👨‍👩‍👧/a", 5).as_deref(), Some("…/a"));
     }
 }

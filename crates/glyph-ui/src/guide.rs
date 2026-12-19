@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::display_width::display_width;
 use crate::draw::{
     clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList, UiHitBox,
     UiRect, UiText,
@@ -346,7 +347,7 @@ struct Painter<'a> {
 
 impl Painter<'_> {
     fn text_width(&self, text: &str, font_px: f32) -> f32 {
-        text.chars().count() as f32 * font_px * self.char_aspect
+        display_width(text) as f32 * font_px * self.char_aspect
     }
 
     fn clip(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
@@ -791,25 +792,19 @@ impl Painter<'_> {
         }
     }
 
-    fn emit_line_links(
-        &mut self,
-        text_x: f32,
-        line_y: f32,
-        line_h: f32,
-        max_w: f32,
-        font_px: f32,
-        links: &[WrappedLinkSpan],
-    ) {
-        if links.is_empty() {
+    fn emit_line_links(&mut self, rect: [f32; 4], font_px: f32, line: &GuideDisplayLine) {
+        if line.links.is_empty() {
             return;
         }
+        let [text_x, line_y, max_w, line_h] = rect;
         let adv = (font_px * self.char_aspect).max(1.0);
         let accent = self.theme.accent.with_alpha(0.75);
-        for span in links {
+        for span in &line.links {
             let idx = self.next_link_idx;
             self.next_link_idx += 1;
-            let x0 = text_x + span.char_start as f32 * adv;
-            let raw_w = (span.char_end.saturating_sub(span.char_start) as f32 * adv).max(adv);
+            let (col_start, col_len) = link_span_columns(&line.text, span);
+            let x0 = text_x + col_start as f32 * adv;
+            let raw_w = (col_len as f32 * adv).max(adv);
             let clamped_w = raw_w.min((text_x + max_w - x0).max(0.0));
             if clamped_w <= 1.0 {
                 continue;
@@ -850,7 +845,7 @@ impl Painter<'_> {
                 if let Some(u) = self.clip([x, y + h - 2.0, (w * 0.35).min(180.0), 1.0]) {
                     self.flat(u, t.accent.with_alpha(0.35), 0.0, 0.1);
                 }
-                self.emit_line_links(x, y, h, w, self.font_px, &line.links);
+                self.emit_line_links([x, y, w, h], self.font_px, line);
             }
             GuideLineKind::Paragraph => {
                 self.text(
@@ -861,7 +856,7 @@ impl Painter<'_> {
                     w,
                     0.12,
                 );
-                self.emit_line_links(x, y, h, w, small_px, &line.links);
+                self.emit_line_links([x, y, w, h], small_px, line);
             }
             GuideLineKind::Bullet {
                 marker,
@@ -889,7 +884,7 @@ impl Painter<'_> {
                     text_w,
                     0.12,
                 );
-                self.emit_line_links(x + text_offset, y, h, text_w, small_px, &line.links);
+                self.emit_line_links([x + text_offset, y, text_w, h], small_px, line);
             }
             GuideLineKind::Code { first, last } => {
                 let corners = match (*first, *last) {
@@ -917,7 +912,7 @@ impl Painter<'_> {
                     text_w,
                     0.14,
                 );
-                self.emit_line_links(x + 10.0, y, h, text_w, tiny_px, &line.links);
+                self.emit_line_links([x + 10.0, y, text_w, h], tiny_px, line);
             }
             GuideLineKind::SourceLine {
                 line_no,
@@ -955,7 +950,7 @@ impl Painter<'_> {
                     code_w,
                     0.14,
                 );
-                self.emit_line_links(code_x, y, h, code_w, tiny_px, &line.links);
+                self.emit_line_links([code_x, y, code_w, h], tiny_px, line);
             }
             GuideLineKind::TableHeader => {
                 if let Some(bg) = self.clip([x, y, w, h]) {
@@ -989,7 +984,7 @@ impl Painter<'_> {
                     text_w,
                     0.14,
                 );
-                self.emit_line_links(x + pad_x, y, h, text_w, tiny_px, &line.links);
+                self.emit_line_links([x + pad_x, y, text_w, h], tiny_px, line);
             }
             GuideLineKind::Rule => {
                 if let Some(r) = self.clip([x, y + h * 0.5, w, 1.0]) {
@@ -1105,6 +1100,33 @@ impl Painter<'_> {
             0.12,
         );
     }
+}
+
+/// Maps a scalar-indexed [`WrappedLinkSpan`] on `line_text` to `(start_col, span_cols)` in
+/// monospace display columns, so wide CJK/emoji and multi-scalar clusters align link underlines
+/// and hit boxes with the rendered glyphs.
+fn link_span_columns(line_text: &str, span: &WrappedLinkSpan) -> (usize, usize) {
+    let mut byte_start = line_text.len();
+    let mut byte_end = line_text.len();
+    let mut total_chars = 0usize;
+    for (idx, (byte_idx, _)) in line_text.char_indices().enumerate() {
+        if idx == span.char_start {
+            byte_start = byte_idx;
+        }
+        if idx == span.char_end {
+            byte_end = byte_idx;
+        }
+        total_chars = idx + 1;
+    }
+    if span.char_start >= span.char_end || byte_end < byte_start {
+        byte_end = byte_start;
+    }
+    let extra_start = span.char_start.saturating_sub(total_chars);
+    let extra_end = span.char_end.saturating_sub(total_chars);
+    let col_start = display_width(&line_text[..byte_start]) + extra_start;
+    let col_len =
+        display_width(&line_text[byte_start..byte_end]) + extra_end.saturating_sub(extra_start);
+    (col_start, col_len)
 }
 
 #[cfg(test)]
@@ -1374,6 +1396,53 @@ echo <!-- kept inside code -->
             assert_eq!(m.effective_char_aspect(), DEFAULT_CHAR_ASPECT);
             assert_eq!(hb_of(&dl, "guide:link:0"), hb_of(&dl_wide, "guide:link:0"));
         }
+    }
+
+    #[test]
+    fn emoji_and_cjk_links_align_underlines_and_hit_boxes_by_display_columns() {
+        let theme = ThemeTokens::dark();
+        // "👨‍👩‍👧 " = 3 display cols (6 scalars); "漢語" = 4 display cols (2 scalars);
+        // " é " = 3 display cols (4 scalars); "Docs" = 4 display cols.
+        let md = "## Unicode\n\n👨‍👩‍👧 [漢語](https://example.org) e\u{0301} [Docs](https://example.org/d)\n";
+        let w = guide_content_width_px_for(GUIDE_DEFAULT_SIZE, false);
+        let (sections, lines) =
+            layout_document(DocumentMode::Markdown, "u.md", md, w, theme.font_px);
+        let model = GuideModel {
+            window_title: "u.md".to_owned(),
+            show_sidebar: Some(false),
+            char_aspect: 0.5,
+            tabs: vec![GuideTabItem {
+                id: sections[0].id.clone(),
+                title: sections[0].title.clone(),
+                active: true,
+                match_count: None,
+            }],
+            active_title: "Unicode".to_owned(),
+            active_index: 0,
+            section_count: 1,
+            lines,
+            ..GuideModel::default()
+        };
+        let dl = build_guide(&model, GUIDE_DEFAULT_SIZE, &theme);
+        let small_px = (theme.font_px - 1.5).clamp(8.5, 15.0);
+        let adv = small_px * 0.5;
+        let hb0 = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "guide:link:0")
+            .unwrap()
+            .rect;
+        let hb1 = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "guide:link:1")
+            .unwrap()
+            .rect;
+        assert!((hb0[0] - (CONTENT_PAD + 3.0 * adv)).abs() < 0.01);
+        assert!((hb0[2] - 4.0 * adv).abs() < 0.01);
+        // Preceding "👨‍👩‍👧 漢語 é " = 2 + 1 + 4 + 1 + 1 + 1 = 10 display cols.
+        assert!((hb1[0] - (CONTENT_PAD + 10.0 * adv)).abs() < 0.01);
+        assert!((hb1[2] - 4.0 * adv).abs() < 0.01);
     }
 
     #[test]
