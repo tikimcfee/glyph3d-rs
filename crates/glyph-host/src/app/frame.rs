@@ -125,7 +125,11 @@ impl StageApp {
                 WmEffect::OverviewChanged { output, overview } => {
                     self.overview_changed(output, overview)
                 }
-                WmEffect::WorkingAreaChanged { output, .. } | WmEffect::Damage { output } => {
+                WmEffect::WorkingAreaChanged { output, .. } => {
+                    self.sync_camera_for_output(output);
+                    self.screens.mark_redraw(output);
+                }
+                WmEffect::Damage { output } => {
                     self.screens.mark_redraw(output);
                 }
             }
@@ -248,24 +252,14 @@ impl StageApp {
                             }
                         }
                     }
-                    self.sync_output_camera_target(*out_id);
-                    if !self.live_config.anim.enabled {
-                        if let Some(screen) = self.screens.get_mut(*out_id) {
-                            screen.snap_camera();
-                        }
-                    }
+                    self.sync_camera_for_output(*out_id);
                     self.screens.mark_redraw(*out_id);
                 }
             }
             CameraProjection::Ortho => {
                 self.clear_user_orbits();
                 for out_id in &output_ids {
-                    self.sync_output_camera_target(*out_id);
-                    if !self.live_config.anim.enabled {
-                        if let Some(screen) = self.screens.get_mut(*out_id) {
-                            screen.snap_camera();
-                        }
-                    }
+                    self.sync_camera_for_output(*out_id);
                     self.screens.mark_redraw(*out_id);
                 }
             }
@@ -276,16 +270,38 @@ impl StageApp {
     }
 
     fn overview_changed(&mut self, output: OutputId, overview: bool) {
-        self.sync_output_camera_target(output);
-        if !self.live_config.anim.enabled {
-            if let Some(screen) = self.screens.get_mut(output) {
-                screen.snap_camera();
-            }
-        }
+        self.sync_camera_for_output(output);
         if let Some(ctrl) = &self.control_server {
             ctrl.broadcast_event(&WmEvent::OverviewChanged { output, overview });
         }
         self.screens.mark_redraw(output);
+    }
+
+    /// Recompute `out_id`'s framed `target_camera` and snap immediately when animations are off.
+    pub(super) fn sync_camera_for_output(&mut self, out_id: OutputId) {
+        self.sync_output_camera_target(out_id);
+        if !self.live_config.anim.enabled {
+            if let Some(screen) = self.screens.get_mut(out_id) {
+                screen.snap_camera();
+            }
+        }
+    }
+
+    /// Recompute framed `target_camera` across all outputs (snapping when animations are off).
+    pub(super) fn sync_cameras_all(&mut self) {
+        let output_ids = self.screens.output_ids();
+        for out_id in output_ids {
+            self.sync_camera_for_output(out_id);
+        }
+    }
+
+    /// Recompute `out_id`'s framed `target_camera` and snap unconditionally (boot / restore / new
+    /// output).
+    pub(super) fn sync_and_snap_camera(&mut self, out_id: OutputId) {
+        self.sync_output_camera_target(out_id);
+        if let Some(screen) = self.screens.get_mut(out_id) {
+            screen.snap_camera();
+        }
     }
 
     /// Compute and apply the framed `target_camera` for `out_id` based on current projection,
@@ -435,12 +451,19 @@ impl StageApp {
         };
 
         // Sync each output's target camera to the active workspace's framing (Ortho 1:1, standard
-        // overview, Fit-All / Fit-Most overview, or angled 3D Perspective landing).
+        // overview, Fit-All / Fit-Most overview, or angled 3D Perspective landing). While actively
+        // dragging the dock resize edge in Overview or 3D Perspective, snap the camera 1:1 so the
+        // scene slides immediately with the pointer with zero rubber-band lag (`Super+B` toggle
+        // glides smoothly via `step_camera`).
+        let dock_resizing = self.dock.is_resizing();
         let output_ids = self.screens.output_ids();
         for out_id in output_ids {
             self.sync_output_camera_target(out_id);
+            let snap_for_dock_drag = dock_resizing
+                && (self.wm.projection == CameraProjection::Perspective
+                    || self.wm.outputs.get(&out_id).is_some_and(|o| o.overview));
             if let Some(screen) = self.screens.get_mut(out_id) {
-                if anim_enabled {
+                if anim_enabled && !snap_for_dock_drag {
                     if screen.step_camera(dt) {
                         animating = true;
                     }

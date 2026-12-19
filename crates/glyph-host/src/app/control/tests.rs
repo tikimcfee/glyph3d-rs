@@ -1200,3 +1200,111 @@ fn sidebar_toggle_and_width_resize_immediately_reflow_tiled_panes_and_configure_
         .iter()
         .any(|e| matches!(e, WmEffect::ConfigureWindow { window, .. } if *window == w2)));
 }
+
+#[test]
+fn sidebar_toggle_in_overview_and_3d_freezes_panes_and_minimap_then_reflows_in_2d() {
+    use glyph_wm::{CameraProjection, SurfaceId, WindowSpec, WmEffect};
+
+    let dir = private_dir("sidebar-overview-3d-freeze");
+    let mut app = test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out);
+
+    // Start with sidebar collapsed so panes fill full 1280px width.
+    app.dock.toggle_collapsed();
+    app.sync_dock_layers_all();
+    let w1 = app
+        .wm
+        .open_window(WindowSpec::new(SurfaceId(921), "term-1", "term"))
+        .expect("open w1");
+    let w2 = app
+        .wm
+        .open_window(WindowSpec::new(SurfaceId(922), "term-2", "term"))
+        .expect("open w2");
+    let _ = app.wm.drain_effects();
+
+    let la_closed = app.wm.layout_area(out);
+    assert_eq!(la_closed, app.wm.working_area(out));
+    let w1_bounds_closed = app.wm.windows[&w1].bounds;
+    let w2_bounds_closed = app.wm.windows[&w2].bounds;
+
+    // Enter Overview (`Mod+O`) -> opening & widening the sidebar must keep panes frozen and emit
+    // ZERO ConfigureWindow effects while updating live working_area (and preserving layout_area).
+    app.wm.dispatch(WmAction::ToggleOverview);
+    let _ = app.wm.drain_effects();
+    app.dock.toggle_collapsed();
+    let mut cfg = app.dock.config().clone();
+    cfg.width = 300.0;
+    app.dock.set_config(cfg);
+    app.sync_dock_layers_all();
+
+    let fx_ov = app.wm.drain_effects();
+    assert!(
+        !fx_ov
+            .iter()
+            .any(|e| matches!(e, WmEffect::ConfigureWindow { .. })),
+        "sidebar open in Overview must not send ConfigureWindow to tiled panes"
+    );
+    assert!(
+        fx_ov
+            .iter()
+            .any(|e| matches!(e, WmEffect::WorkingAreaChanged { output, .. } if *output == out)),
+        "sidebar open in Overview must emit WorkingAreaChanged for camera translation"
+    );
+    assert_eq!(app.wm.windows[&w1].bounds, w1_bounds_closed);
+    assert_eq!(app.wm.windows[&w2].bounds, w2_bounds_closed);
+    assert_eq!(app.wm.layout_area(out), la_closed);
+    assert!((app.wm.working_area(out).x - 300.0).abs() < 1.0);
+
+    // Minimap strip track uses pinned `layout_area.width`, and SurfaceTree reports both areas.
+    let minimap = app.minimap_model(&app.wm.outputs[&out]);
+    assert!(
+        (minimap.workspaces[0].view_width - la_closed.width).abs() < 1.0,
+        "minimap view_width should track pinned layout_area in Overview"
+    );
+    let (r_tree, _) = send(&mut app, ControlCommand::SurfaceTree);
+    let out_json = &ok(&r_tree)["outputs"][0];
+    assert_eq!(out_json["working_area"][0].as_f64(), Some(300.0));
+    assert_eq!(out_json["layout_area"][0].as_f64(), Some(0.0));
+    assert_eq!(
+        out_json["layout_area"][2].as_f64(),
+        Some(f64::from(la_closed.width))
+    );
+
+    // Transition Overview -> 3D Perspective without returning to 2D: layout remains pinned; closing
+    // sidebar in 3D still emits ZERO ConfigureWindow effects and leaves bounds untouched.
+    app.wm
+        .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+    app.wm.dispatch(WmAction::ToggleOverview);
+    let _ = app.wm.drain_effects();
+    app.dock.toggle_collapsed();
+    app.sync_dock_layers_all();
+    let fx_3d = app.wm.drain_effects();
+    assert!(
+        !fx_3d
+            .iter()
+            .any(|e| matches!(e, WmEffect::ConfigureWindow { .. })),
+        "sidebar close in 3D must not send ConfigureWindow"
+    );
+    assert_eq!(app.wm.windows[&w1].bounds, w1_bounds_closed);
+    assert_eq!(app.wm.windows[&w2].bounds, w2_bounds_closed);
+
+    // Re-open sidebar while still in 3D, then exit back to normal 2D Ortho -> immediate reflow!
+    app.dock.toggle_collapsed();
+    app.sync_dock_layers_all();
+    let _ = app.wm.drain_effects();
+    app.wm
+        .dispatch(WmAction::SetProjection(CameraProjection::Ortho));
+    let fx_2d = app.wm.drain_effects();
+    assert!(fx_2d
+        .iter()
+        .any(|e| matches!(e, WmEffect::ConfigureWindow { window, .. } if *window == w1)));
+    assert!(fx_2d
+        .iter()
+        .any(|e| matches!(e, WmEffect::ConfigureWindow { window, .. } if *window == w2)));
+    assert_eq!(app.wm.layout_area(out), app.wm.working_area(out));
+    assert!(
+        app.wm.windows[&w1].bounds.width < w1_bounds_closed.width - 100.0,
+        "exiting 3D with 300px sidebar must reflow panes cleanly to working_area"
+    );
+}

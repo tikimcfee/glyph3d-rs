@@ -11,8 +11,8 @@ use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::UiDrawList;
 use glyph_wm::state::{FLOAT_MIN_HEIGHT, FLOAT_MIN_WIDTH};
 use glyph_wm::{
-    CameraProjection, GutterOrientation, HitTarget, LayoutInput, NavigationMode, OutputId, Ray3D,
-    Rect2D, SplitGutter, WindowId, WmAction, WmState, WorkspaceId,
+    CameraProjection, GutterOrientation, HitTarget, NavigationMode, OutputId, Ray3D, Rect2D,
+    SplitGutter, WindowId, WmAction, WmState, WorkspaceId,
 };
 use winit::window::CursorIcon;
 
@@ -365,15 +365,15 @@ fn screen_to_output_local(
     let out = wm.outputs.get(&output_id)?;
     let ws_id = out.active_workspace;
     let ws = wm.workspaces.get(&ws_id)?;
-    let wa = wm.working_area(output_id);
+    let la = wm.layout_area(output_id);
     let ray = camera.screen_ray(screen_px, viewport);
     let world_ydown = ray_on_z_plane(ray, ws.world_origin.z)?;
     let pan_offset = match wm.navigation_mode {
         NavigationMode::CameraPan => ws.view_offset,
         NavigationMode::RowSlide => 0.0,
     };
-    let local_x = wa.x + (world_ydown.x - ws.world_origin.x) - pan_offset;
-    let local_y = wa.y + (world_ydown.y + ws.world_origin.y);
+    let local_x = la.x + (world_ydown.x - ws.world_origin.x) - pan_offset;
+    let local_y = la.y + (world_ydown.y + ws.world_origin.y);
     Some((ws_id, Vec2::new(local_x, local_y)))
 }
 
@@ -398,7 +398,7 @@ fn screen_to_workspace_strip(
 ) -> Option<(WorkspaceId, Vec2)> {
     let out = wm.outputs.get(&output_id)?;
     let ray = camera.screen_ray(screen_px, viewport);
-    let wa = wm.working_area(output_id);
+    let la = wm.layout_area(output_id);
 
     let scroll_x_for = |view_offset: f32| match wm.navigation_mode {
         NavigationMode::CameraPan => 0.0,
@@ -406,12 +406,7 @@ fn screen_to_workspace_strip(
     };
 
     if out.overview || wm.projection == CameraProjection::Perspective {
-        let layout_input = LayoutInput {
-            working_area: wa,
-            gap: wm.gap,
-            pad: wm.pad,
-            centering: wm.centering,
-        };
+        let layout_input = wm.layout_input(output_id);
         let mut best: Option<(f32, f32, WorkspaceId, Vec2)> = None;
         for &ws_id in &out.workspaces {
             let Some(ws) = wm.workspaces.get(&ws_id) else {
@@ -425,10 +420,10 @@ fn screen_to_workspace_strip(
             let strip_y = world_ydown.y + ws.world_origin.y;
             let content_w = ws.layout.content_width(layout_input);
             let (x_min, x_max) = match wm.navigation_mode {
-                NavigationMode::CameraPan => (0.0, content_w.max(wa.width)),
+                NavigationMode::CameraPan => (0.0, content_w.max(la.width)),
                 NavigationMode::RowSlide => (
                     (-ws.view_offset).min(0.0),
-                    (content_w - ws.view_offset).max(wa.width),
+                    (content_w - ws.view_offset).max(la.width),
                 ),
             };
             let x_dist = if world_rel_x < x_min {
@@ -440,8 +435,8 @@ fn screen_to_workspace_strip(
             };
             let y_dist = if strip_y < 0.0 {
                 -strip_y
-            } else if strip_y > wa.height {
-                strip_y - wa.height
+            } else if strip_y > la.height {
+                strip_y - la.height
             } else {
                 0.0
             };
@@ -2420,6 +2415,52 @@ mod tests {
         assert_eq!(
             picked_ws, ws_col2,
             "3D Perspective 2D scoring must resolve (0, 2) cleanly"
+        );
+
+        // Even after opening a 260px sidebar while pinned in 3D Perspective (working_area !=
+        // layout_area), split-gutter hit-testing via `screen_to_output_local` and workspace
+        // picking via `screen_to_workspace_strip` stay aligned with the pinned `layout_area`.
+        wm.dispatch(WmAction::FocusWindow(w1));
+        wm.open_window(WindowSpec::new(SurfaceId(103), "c", "term"))
+            .unwrap();
+        wm.add_layer_surface(
+            out_id,
+            SurfaceId(9099),
+            glyph_wm::LayerZ::Top,
+            glyph_wm::LayerAnchor::LEFT_RAIL,
+            (260.0, 0.0),
+            [0.0; 4],
+            260.0,
+            glyph_wm::KeyboardInteractivity::None,
+        );
+        wm.snap_views();
+        let wa_open = wm.working_area(out_id);
+        let la_pinned = wm.layout_area(out_id);
+        assert_ne!(wa_open, la_pinned);
+        let p3_shifted = crate::camera_framing::compute_perspective_landing(
+            &wm,
+            out_id,
+            VP,
+            wa_open,
+            &crate::live_config::ComposeConfig::default(),
+            StageCamera::default().fov_y,
+        );
+        let gutter = wm
+            .split_gutters(out_id)
+            .into_iter()
+            .next()
+            .expect("column gutter between two panes on ws0");
+        let ws0_origin = wm.workspaces[&ws0].world_origin;
+        let gutter_world = ws0_origin
+            + glam::Vec3::new(
+                (gutter.rect.x + gutter.rect.width * 0.5) - la_pinned.x,
+                -((gutter.rect.y + gutter.rect.height * 0.5) - la_pinned.y),
+                0.0,
+            );
+        let gutter_px = project(&p3_shifted, gutter_world);
+        assert!(
+            hit_split_gutter(&wm, out_id, gutter_px, VP, &p3_shifted).is_some(),
+            "split gutter in 3D with pinned layout_area != working_area must still hit cleanly"
         );
     }
 }

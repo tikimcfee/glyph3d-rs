@@ -951,8 +951,8 @@ impl StageApp {
         }
     }
 
-    fn minimap_model(&self, out: &glyph_wm::Output) -> MinimapModel {
-        let view_width = self.wm.working_area(out.id).width.max(1.0);
+    pub(super) fn minimap_model(&self, out: &glyph_wm::Output) -> MinimapModel {
+        let view_width = self.wm.layout_area(out.id).width.max(1.0);
         let workspaces: Vec<MinimapWorkspace> = out
             .workspaces
             .iter()
@@ -1693,15 +1693,7 @@ impl StageApp {
             }
 
             if projection_changed {
-                let output_ids = self.screens.output_ids();
-                for out_id in output_ids {
-                    self.sync_output_camera_target(out_id);
-                    if !self.live_config.anim.enabled {
-                        if let Some(screen) = self.screens.get_mut(out_id) {
-                            screen.snap_camera();
-                        }
-                    }
-                }
+                self.sync_cameras_all();
             }
 
             if pending_ipc.is_empty() || summary.capped {

@@ -229,15 +229,7 @@ impl StageApp {
             self.wm.snap_views();
             self.animator.snap_all(&self.wm);
         }
-        let output_ids = self.screens.output_ids();
-        for out_id in output_ids {
-            self.sync_output_camera_target(out_id);
-            if !self.live_config.anim.enabled {
-                if let Some(screen) = self.screens.get_mut(out_id) {
-                    screen.snap_camera();
-                }
-            }
-        }
+        self.sync_cameras_all();
         if let Some(srv) = self.control_server.as_ref() {
             srv.broadcast_event(&WmEvent::ConfigReloaded {
                 gen: self.config_gen,

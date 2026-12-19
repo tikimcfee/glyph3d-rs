@@ -216,6 +216,50 @@ fn clamp_axis_to_frame(focus: f32, min_v: f32, max_v: f32, half_vis: f32) -> f32
     }
 }
 
+/// Effective viewport rectangle, falling back to full `logical_size` when `rect` is degenerate.
+#[inline]
+fn effective_rect(rect: Rect2D, logical_size: (f32, f32)) -> Rect2D {
+    if rect.width > 1.0 && rect.height > 1.0 {
+        rect
+    } else {
+        Rect2D::new(0.0, 0.0, logical_size.0.max(1.0), logical_size.1.max(1.0))
+    }
+}
+
+/// World-space center of `output_id`'s active workspace strip viewport using laid-out `layout_area`
+/// (pinned in Overview / 3D Perspective so toggling overlays never shifts world anchors).
+#[inline]
+fn active_workspace_world_center(wm: &WmState, output_id: OutputId, la: Rect2D) -> Vec3 {
+    let anchor = wm.active_output_anchor(output_id).unwrap_or(Vec3::ZERO);
+    Vec3::new(
+        anchor.x + la.x + la.width * 0.5,
+        anchor.y - la.y - la.height * 0.5,
+        anchor.z,
+    )
+}
+
+/// World units subtended by one logical screen pixel at perspective `distance`.
+#[inline]
+fn world_per_px(distance: f32, half_tan: f32, vp_h: f32) -> f32 {
+    (2.0 * distance.max(10.0) * half_tan) / vp_h.max(1.0)
+}
+
+/// Horizontal world-space target shift so a 3D perspective focus point projects to the center of
+/// live `working_area` (clearing a left/right dock without altering camera distance or zoom).
+#[inline]
+fn perspective_dock_shift_x(
+    wa: Rect2D,
+    vp_w: f32,
+    vp_h: f32,
+    distance: f32,
+    half_tan: f32,
+    yaw: f32,
+) -> f32 {
+    let wa_cx = wa.x + wa.width * 0.5;
+    let vp_cx = vp_w * 0.5;
+    (wa_cx - vp_cx) * world_per_px(distance, half_tan, vp_h) / yaw.cos().abs().max(0.3)
+}
+
 /// Distance at which a straight-on perspective camera (`yaw = 0`, `pitch = 0`) frames exactly
 /// `logical_h` world units vertically — used to seed the `Ortho -> Perspective` fly-out transition
 /// cleanly from 1:1 view without a harsh jump.
@@ -248,6 +292,10 @@ fn ortho_target_for_working_area(
 /// Compute `(target, zoom)` for standard 2D Orthographic mode (`1:1` normal view or `Mod+O`
 /// overview).
 ///
+/// World-space anchors come from `wm.layout_area(output_id)` (pinned while in Overview) while
+/// screen centering uses live `working_area`, so toggling or dragging the sidebar in Overview
+/// produces pure horizontal camera translation at constant `zoom` without resizing windows.
+///
 /// - In [`NavigationMode::CameraPan`] (default): `1:1` pans horizontally by the active
 ///   workspace's `target_view_offset` across fixed world columns; `Mod+O` overview focuses
 ///   directly on the focused tiled window's fixed world center (falling back to the panned
@@ -263,40 +311,38 @@ pub fn compute_ortho_camera(
     overview: bool,
     overview_zoom: f32,
 ) -> (Vec3, f32) {
-    let anchor = wm.active_output_anchor(output_id).unwrap_or(Vec3::ZERO);
-    let wa = if working_area.width > 1.0 && working_area.height > 1.0 {
-        working_area
-    } else {
-        Rect2D::new(0.0, 0.0, logical_size.0.max(1.0), logical_size.1.max(1.0))
-    };
+    let wa = effective_rect(working_area, logical_size);
+    let la = effective_rect(wm.layout_area(output_id), logical_size);
+    let active_center = active_workspace_world_center(wm, output_id, la);
     let zoom = if overview {
         overview_zoom.clamp(0.15, 0.95)
     } else {
         1.0
     };
-    let active_cx = anchor.x + wa.x + wa.width * 0.5;
-    let active_cy = anchor.y - wa.y - wa.height * 0.5;
     let (cx, cy) = match wm.navigation_mode {
         NavigationMode::CameraPan => {
-            let panned_cx = active_cx + wm.active_target_view_offset(output_id);
+            let panned_cx = active_center.x + wm.active_target_view_offset(output_id);
             if overview {
                 focused_tiled_world_center(wm, output_id)
-                    .map_or((panned_cx, active_cy), |(fx, fy, _)| (fx, fy))
+                    .map_or((panned_cx, active_center.y), |(fx, fy, _)| (fx, fy))
             } else {
-                (panned_cx, active_cy)
+                (panned_cx, active_center.y)
             }
         }
-        NavigationMode::RowSlide => (active_cx, active_cy),
+        NavigationMode::RowSlide => (active_center.x, active_center.y),
     };
-    let target = ortho_target_for_working_area(cx, cy, anchor.z, logical_size, wa, zoom);
+    let target = ortho_target_for_working_area(cx, cy, active_center.z, logical_size, wa, zoom);
     (target, zoom)
 }
 
 /// Compute `(target, zoom)` for Fit-All / Fit-Most 2D Orthographic Overview (`Mod+G`).
 ///
+/// Fits the laid-out world content (anchored by `wm.layout_area(output_id)`) cleanly inside live
+/// `working_area` (with [`FIT_ALL_MARGIN_FRAC`] margin clearing the dock).
+///
 /// - In [`NavigationMode::CameraPan`]: fits the true fixed world bounding box tightly inside
-///   `working_area` (with [`FIT_ALL_MARGIN_FRAC`] margin clearing the dock); when Fit-Most kicks
-///   in below `min_zoom`, tracks `(focused_wx, focused_wy)` smoothly with zero wasted margin.
+///   `working_area`; when Fit-Most kicks in below `min_zoom`, tracks `(focused_wx, focused_wy)`
+///   smoothly with zero wasted margin.
 /// - In [`NavigationMode::RowSlide`]: anchors horizontal focus on `active_cx` and sizes zoom
 ///   against the `view_offset`-invariant unscrolled extent so sliding one row never drifts other
 ///   rows on screen.
@@ -308,28 +354,23 @@ pub fn compute_fit_all_ortho(
     working_area: Rect2D,
     min_zoom: f32,
 ) -> (Vec3, f32) {
-    let anchor = wm.active_output_anchor(output_id).unwrap_or(Vec3::ZERO);
-    let wa = if working_area.width > 1.0 && working_area.height > 1.0 {
-        working_area
-    } else {
-        Rect2D::new(0.0, 0.0, logical_size.0.max(1.0), logical_size.1.max(1.0))
-    };
+    let wa = effective_rect(working_area, logical_size);
+    let la = effective_rect(wm.layout_area(output_id), logical_size);
+    let active_center = active_workspace_world_center(wm, output_id, la);
     let min_z = min_zoom.clamp(0.08, FIT_ALL_MAX_ZOOM);
-    let active_cx = anchor.x + wa.x + wa.width * 0.5;
-    let active_cy = anchor.y - wa.y - wa.height * 0.5;
     let avail_w = (wa.width * (1.0 - 2.0 * FIT_ALL_MARGIN_FRAC)).max(1.0);
     let avail_h = (wa.height * (1.0 - 2.0 * FIT_ALL_MARGIN_FRAC)).max(1.0);
 
     match wm.navigation_mode {
         NavigationMode::CameraPan => {
-            let fallback_x = active_cx + wm.active_target_view_offset(output_id);
+            let fallback_x = active_center.x + wm.active_target_view_offset(output_id);
             let Some(bbox) = collect_output_window_bbox(wm, output_id) else {
                 let zoom = FIT_ALL_MAX_ZOOM;
                 return (
                     ortho_target_for_working_area(
                         fallback_x,
-                        active_cy,
-                        anchor.z,
+                        active_center.y,
+                        active_center.z,
                         logical_size,
                         wa,
                         zoom,
@@ -342,10 +383,11 @@ pub fn compute_fit_all_ortho(
             let half_vis_w = avail_w / (2.0 * zoom);
             let half_vis_h = avail_h / (2.0 * zoom);
             let (focus_x, focus_y) = focused_tiled_world_center(wm, output_id)
-                .map_or((fallback_x, active_cy), |(fx, fy, _)| (fx, fy));
+                .map_or((fallback_x, active_center.y), |(fx, fy, _)| (fx, fy));
             let cx = clamp_axis_to_frame(focus_x, bbox.min_x, bbox.max_x, half_vis_w);
             let cy = clamp_axis_to_frame(focus_y, bbox.min_y, bbox.max_y, half_vis_h);
-            let target = ortho_target_for_working_area(cx, cy, anchor.z, logical_size, wa, zoom);
+            let target =
+                ortho_target_for_working_area(cx, cy, active_center.z, logical_size, wa, zoom);
             (target, zoom)
         }
         NavigationMode::RowSlide => {
@@ -353,9 +395,9 @@ pub fn compute_fit_all_ortho(
                 let zoom = FIT_ALL_MAX_ZOOM;
                 return (
                     ortho_target_for_working_area(
-                        active_cx,
-                        active_cy,
-                        anchor.z,
+                        active_center.x,
+                        active_center.y,
+                        active_center.z,
                         logical_size,
                         wa,
                         zoom,
@@ -363,17 +405,23 @@ pub fn compute_fit_all_ortho(
                     zoom,
                 );
             };
-            let max_half_x = (bbox.max_x - active_cx)
+            let max_half_x = (bbox.max_x - active_center.x)
                 .abs()
-                .max((active_cx - bbox.min_x).abs())
-                .max(wa.width * 0.5);
+                .max((active_center.x - bbox.min_x).abs())
+                .max(la.width * 0.5);
             let span_x = (2.0 * max_half_x).max(1.0);
             let raw_zoom = (avail_w / span_x).min(avail_h / bbox.height());
             let zoom = raw_zoom.clamp(min_z, FIT_ALL_MAX_ZOOM);
             let half_vis_h = avail_h / (2.0 * zoom);
-            let cy = clamp_axis_to_frame(active_cy, bbox.min_y, bbox.max_y, half_vis_h);
-            let target =
-                ortho_target_for_working_area(active_cx, cy, anchor.z, logical_size, wa, zoom);
+            let cy = clamp_axis_to_frame(active_center.y, bbox.min_y, bbox.max_y, half_vis_h);
+            let target = ortho_target_for_working_area(
+                active_center.x,
+                cy,
+                active_center.z,
+                logical_size,
+                wa,
+                zoom,
+            );
             (target, zoom)
         }
     }
@@ -396,21 +444,14 @@ pub fn compute_fit_all_perspective(
     fov_y: f32,
     min_zoom: f32,
 ) -> (Vec3, f32) {
-    let anchor = wm.active_output_anchor(output_id).unwrap_or(Vec3::ZERO);
     let vp_w = logical_size.0.max(1.0);
     let vp_h = logical_size.1.max(1.0);
-    let wa = if working_area.width > 1.0 && working_area.height > 1.0 {
-        working_area
-    } else {
-        Rect2D::new(0.0, 0.0, vp_w, vp_h)
-    };
+    let wa = effective_rect(working_area, logical_size);
+    let la = effective_rect(wm.layout_area(output_id), logical_size);
+    let active_center = active_workspace_world_center(wm, output_id, la);
     let half_tan = (fov_y.clamp(0.05, 3.0) * 0.5).tan().max(1e-3);
     let min_z = min_zoom.clamp(0.08, FIT_ALL_MAX_ZOOM);
     let max_d = (vp_h / (2.0 * half_tan * min_z)).clamp(2500.0, PERSPECTIVE_FIT_ALL_MAX_DISTANCE);
-    let active_cx = anchor.x + wa.x + wa.width * 0.5;
-    let active_cy = anchor.y - wa.y - wa.height * 0.5;
-    let wa_cx = wa.x + wa.width * 0.5;
-    let vp_cx = vp_w * 0.5;
     let wa_h_frac = (wa.height / vp_h).clamp(0.1, 1.0);
     let wa_aspect = (wa.width / vp_h).max(0.1);
     let margin = 1.0 / (1.0 - 2.0 * FIT_ALL_MARGIN_FRAC);
@@ -418,12 +459,14 @@ pub fn compute_fit_all_perspective(
 
     match wm.navigation_mode {
         NavigationMode::CameraPan => {
-            let fallback_x = active_cx + wm.active_target_view_offset(output_id);
+            let fallback_x = active_center.x + wm.active_target_view_offset(output_id);
             let Some(bbox) = collect_output_window_bbox(wm, output_id) else {
-                let d = (wa.height * 1.4 / (2.0 * half_tan)).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
-                let world_per_px = (2.0 * d * half_tan) / vp_h;
-                let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
-                return (Vec3::new(fallback_x - dock_shift_x, active_cy, anchor.z), d);
+                let d = (la.height * 1.4 / (2.0 * half_tan)).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
+                let dock_shift_x = perspective_dock_shift_x(wa, vp_w, vp_h, d, half_tan, yaw);
+                return (
+                    Vec3::new(fallback_x - dock_shift_x, active_center.y, active_center.z),
+                    d,
+                );
             };
             let d_h = (bbox.height() * margin) / (2.0 * half_tan * wa_h_frac);
             let d_w = (bbox.width() * margin) / (2.0 * half_tan * wa_aspect);
@@ -431,33 +474,40 @@ pub fn compute_fit_all_perspective(
             let half_vis_h = distance * half_tan * wa_h_frac / margin;
             let half_vis_w = distance * half_tan * wa_aspect / margin;
             let (focus_x, focus_y) = focused_tiled_world_center(wm, output_id)
-                .map_or((fallback_x, active_cy), |(fx, fy, _)| (fx, fy));
+                .map_or((fallback_x, active_center.y), |(fx, fy, _)| (fx, fy));
             let cx = clamp_axis_to_frame(focus_x, bbox.min_x, bbox.max_x, half_vis_w);
             let cy = clamp_axis_to_frame(focus_y, bbox.min_y, bbox.max_y, half_vis_h);
-            let world_per_px = (2.0 * distance * half_tan) / vp_h;
-            let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
-            (Vec3::new(cx - dock_shift_x, cy, anchor.z), distance)
+            let dock_shift_x = perspective_dock_shift_x(wa, vp_w, vp_h, distance, half_tan, yaw);
+            (Vec3::new(cx - dock_shift_x, cy, active_center.z), distance)
         }
         NavigationMode::RowSlide => {
             let Some(bbox) = collect_output_unscrolled_bbox(wm, output_id) else {
-                let d = (wa.height * 1.4 / (2.0 * half_tan)).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
-                let world_per_px = (2.0 * d * half_tan) / vp_h;
-                let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
-                return (Vec3::new(active_cx - dock_shift_x, active_cy, anchor.z), d);
+                let d = (la.height * 1.4 / (2.0 * half_tan)).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
+                let dock_shift_x = perspective_dock_shift_x(wa, vp_w, vp_h, d, half_tan, yaw);
+                return (
+                    Vec3::new(
+                        active_center.x - dock_shift_x,
+                        active_center.y,
+                        active_center.z,
+                    ),
+                    d,
+                );
             };
-            let max_half_x = (bbox.max_x - active_cx)
+            let max_half_x = (bbox.max_x - active_center.x)
                 .abs()
-                .max((active_cx - bbox.min_x).abs())
-                .max(wa.width * 0.5);
+                .max((active_center.x - bbox.min_x).abs())
+                .max(la.width * 0.5);
             let span_x = (2.0 * max_half_x).max(1.0);
             let d_h = (bbox.height() * margin) / (2.0 * half_tan * wa_h_frac);
             let d_w = (span_x * margin) / (2.0 * half_tan * wa_aspect);
             let distance = d_h.max(d_w).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
             let half_vis_h = distance * half_tan * wa_h_frac / margin;
-            let cy = clamp_axis_to_frame(active_cy, bbox.min_y, bbox.max_y, half_vis_h);
-            let world_per_px = (2.0 * distance * half_tan) / vp_h;
-            let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
-            (Vec3::new(active_cx - dock_shift_x, cy, anchor.z), distance)
+            let cy = clamp_axis_to_frame(active_center.y, bbox.min_y, bbox.max_y, half_vis_h);
+            let dock_shift_x = perspective_dock_shift_x(wa, vp_w, vp_h, distance, half_tan, yaw);
+            (
+                Vec3::new(active_center.x - dock_shift_x, cy, active_center.z),
+                distance,
+            )
         }
     }
 }
@@ -466,8 +516,9 @@ pub fn compute_fit_all_perspective(
 ///
 /// - Eye positioned **above** (`pitch < 0`) and **to the right** (`yaw > 0`), looking **down and
 ///   to the left** across the workspace grid.
-/// - Pulled back to frame `cfg.perspective_rows` (~3–4 rows × ~2–3 columns) focused on the active
-///   window/viewport and shifted horizontally to clear the dock exclusive zone.
+/// - Pulled back to frame `cfg.perspective_rows` (~3–4 rows × ~2–3 columns) using pinned
+///   `wm.layout_area(output_id)` height so `distance` stays constant across sidebar/bar toggles,
+///   while shifting horizontally against live `working_area` to clear the dock.
 #[must_use]
 pub fn compute_perspective_landing(
     wm: &WmState,
@@ -477,20 +528,15 @@ pub fn compute_perspective_landing(
     cfg: &ComposeConfig,
     fov_y: f32,
 ) -> StageCamera {
-    let vp_w = logical_size.0.max(1.0);
-    let vp_h = logical_size.1.max(1.0);
-    let wa = if working_area.width > 1.0 && working_area.height > 1.0 {
-        working_area
-    } else {
-        Rect2D::new(0.0, 0.0, vp_w, vp_h)
-    };
+    let wa = effective_rect(working_area, logical_size);
+    let la = effective_rect(wm.layout_area(output_id), logical_size);
     let yaw = cfg.perspective_yaw_deg.clamp(-75.0, 75.0).to_radians();
     let pitch = cfg.perspective_pitch_deg.clamp(-75.0, 75.0).to_radians();
     let rows = cfg.perspective_rows.clamp(1.0, 8.0);
     let fov = fov_y.clamp(0.05, 3.0);
     let half_tan = (fov * 0.5).tan().max(1e-3);
 
-    let row_pitch = (wa.height + wm.workspace_y_spacing).max(1.0);
+    let row_pitch = (la.height + wm.workspace_y_spacing).max(1.0);
     let distance = ((rows * row_pitch * pitch.cos().abs().max(0.25)) / (2.0 * half_tan))
         .clamp(PERSPECTIVE_MIN_DISTANCE, PERSPECTIVE_MAX_DISTANCE);
 
@@ -510,6 +556,10 @@ pub fn compute_perspective_landing(
 }
 
 /// Compute the 3D perspective `target` for `output_id` at `(yaw, pitch, distance)`.
+///
+/// World focus derives from `wm.layout_area(output_id)` (pinned in 3D) while horizontal screen
+/// offset derives from live `working_area`, so toggling or resizing the sidebar translates the
+/// 3D scene horizontally with constant `distance` and zero window resize.
 ///
 /// - In [`NavigationMode::CameraPan`] (default): focuses directly on the focused tiled window's
 ///   true world center `(focused_wx, focused_wy)` (falling back to `(active_cx + target_view_offset,
@@ -532,34 +582,26 @@ pub fn compute_perspective_target(
     distance: f32,
     fov_y: f32,
 ) -> Vec3 {
-    let anchor = wm.active_output_anchor(output_id).unwrap_or(Vec3::ZERO);
     let vp_w = logical_size.0.max(1.0);
     let vp_h = logical_size.1.max(1.0);
-    let wa = if working_area.width > 1.0 && working_area.height > 1.0 {
-        working_area
-    } else {
-        Rect2D::new(0.0, 0.0, vp_w, vp_h)
-    };
+    let wa = effective_rect(working_area, logical_size);
+    let la = effective_rect(wm.layout_area(output_id), logical_size);
+    let active_center = active_workspace_world_center(wm, output_id, la);
     let half_tan = (fov_y.clamp(0.05, 3.0) * 0.5).tan().max(1e-3);
 
-    let active_cx = anchor.x + wa.x + wa.width * 0.5;
-    let active_cy = anchor.y - wa.y - wa.height * 0.5;
     let (cx, cy) = match wm.navigation_mode {
         NavigationMode::CameraPan => {
-            let panned_cx = active_cx + wm.active_target_view_offset(output_id);
+            let panned_cx = active_center.x + wm.active_target_view_offset(output_id);
             focused_tiled_world_center(wm, output_id)
-                .map_or((panned_cx, active_cy), |(fx, fy, _)| (fx, fy))
+                .map_or((panned_cx, active_center.y), |(fx, fy, _)| (fx, fy))
         }
-        NavigationMode::RowSlide => (active_cx, active_cy),
+        NavigationMode::RowSlide => (active_center.x, active_center.y),
     };
 
-    let wa_cx = wa.x + wa.width * 0.5;
-    let vp_cx = vp_w * 0.5;
-    let world_per_px = (2.0 * distance.max(10.0) * half_tan) / vp_h;
-    let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
+    let dock_shift_x = perspective_dock_shift_x(wa, vp_w, vp_h, distance, half_tan, yaw);
     let _ = pitch;
 
-    Vec3::new(cx - dock_shift_x, cy, anchor.z)
+    Vec3::new(cx - dock_shift_x, cy, active_center.z)
 }
 
 #[cfg(test)]
@@ -1253,5 +1295,214 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overview_sidebar_toggle_is_pure_horizontal_translation_with_frozen_layout_and_zoom() {
+        let (mut wm, out) = wm_with_dock(0.0);
+        let w1 = wm
+            .open_window(WindowSpec::new(SurfaceId(1), "a", "term"))
+            .unwrap();
+        let w2 = wm
+            .open_window(WindowSpec::new(SurfaceId(2), "b", "term"))
+            .unwrap();
+        wm.dispatch(WmAction::FocusWindow(w1));
+        wm.snap_views();
+
+        let vp = (1440.0, 900.0);
+        let cfg = ComposeConfig::default();
+
+        // Enter standard Overview (`Mod+O`) while sidebar is closed.
+        wm.dispatch(WmAction::ToggleOverview);
+        let _ = wm.drain_effects();
+        let poses_before = [wm.windows[&w1].pose, wm.windows[&w2].pose];
+        let bounds_before = [wm.windows[&w1].bounds, wm.windows[&w2].bounds];
+        let la_pinned = wm.layout_area(out);
+        assert_eq!(la_pinned, Rect2D::new(0.0, 0.0, 1440.0, 900.0));
+        let (t0, z0) =
+            compute_ortho_camera(&wm, out, vp, wm.working_area(out), true, cfg.overview_zoom);
+
+        // Open a 240px left sidebar in Overview: zero window resize, identical zoom, pure X shift.
+        let dock_layer = wm
+            .add_layer_surface(
+                out,
+                SurfaceId(9010),
+                LayerZ::Top,
+                LayerAnchor::LEFT_RAIL,
+                (240.0, 0.0),
+                [0.0; 4],
+                240.0,
+                KeyboardInteractivity::None,
+            )
+            .expect("dock layer");
+        let effects = wm.drain_effects();
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, glyph_wm::WmEffect::ConfigureWindow { .. })),
+            "opening sidebar in Overview must emit zero ConfigureWindow effects"
+        );
+        assert_eq!([wm.windows[&w1].pose, wm.windows[&w2].pose], poses_before);
+        assert_eq!(
+            [wm.windows[&w1].bounds, wm.windows[&w2].bounds],
+            bounds_before
+        );
+        assert_eq!(wm.layout_area(out), la_pinned);
+        let wa_open = wm.working_area(out);
+        assert_eq!(wa_open, Rect2D::new(240.0, 0.0, 1200.0, 900.0));
+
+        let (t1, z1) = compute_ortho_camera(&wm, out, vp, wa_open, true, cfg.overview_zoom);
+        assert_eq!(
+            z1, z0,
+            "Overview zoom must stay identical when sidebar opens"
+        );
+        assert!(
+            (t1.y - t0.y).abs() < 1e-4 && (t1.z - t0.z).abs() < 1e-4,
+            "Overview sidebar toggle must translate horizontally only: t0={t0:?} t1={t1:?}"
+        );
+        assert!(
+            ((t1.x - t0.x) - (-120.0 / z0)).abs() < 1e-3,
+            "expected pure horizontal shift -120/z0 ({}), got {}",
+            -120.0 / z0,
+            t1.x - t0.x
+        );
+
+        // Focused window center projects squarely to the live working_area horizontal center.
+        let cam1 = StageCamera {
+            projection: CameraProjection::Ortho,
+            target: t1,
+            zoom: z1,
+            ..StageCamera::default()
+        };
+        let win1 = &wm.windows[&w1];
+        let w1_center = Vec3::new(
+            win1.pose.translation.x + win1.bounds.width * 0.5,
+            win1.pose.translation.y - win1.bounds.height * 0.5,
+            win1.pose.translation.z,
+        );
+        let px = ndc_to_px(cam1.view_proj(vp).project_point3(w1_center), vp);
+        assert!(
+            (px.x - (wa_open.x + wa_open.width * 0.5)).abs() < 1.0,
+            "focused pane center ({px:?}) must land at live working_area center ({})",
+            wa_open.x + wa_open.width * 0.5
+        );
+
+        // Widen sidebar to 380px (simulating live drag): linear horizontal shift, constant zoom.
+        if let Some(layer) = wm.layers.get_mut(&dock_layer) {
+            layer.size = (380.0, 0.0);
+            layer.exclusive_zone = 380.0;
+        }
+        wm.relayout_all();
+        let _ = wm.drain_effects();
+        let (t2, z2) =
+            compute_ortho_camera(&wm, out, vp, wm.working_area(out), true, cfg.overview_zoom);
+        assert_eq!(z2, z0);
+        assert!(((t2.x - t0.x) - (-190.0 / z0)).abs() < 1e-3);
+
+        // Exit Overview back to normal 2D Ortho -> panes immediately reconcile to live working_area!
+        wm.dispatch(WmAction::ToggleOverview);
+        assert_eq!(wm.layout_area(out), wm.working_area(out));
+        assert!(
+            wm.windows[&w1].bounds.width < bounds_before[0].width - 100.0,
+            "exiting Overview with 380px sidebar must reflow panes to live working_area"
+        );
+    }
+
+    #[test]
+    fn perspective_sidebar_toggle_is_pure_horizontal_translation_with_frozen_layout_and_distance() {
+        let (mut wm, out) = wm_with_dock(0.0);
+        let w1 = wm
+            .open_window(WindowSpec::new(SurfaceId(1), "a", "term"))
+            .unwrap();
+        let w2 = wm
+            .open_window(WindowSpec::new(SurfaceId(2), "b", "term"))
+            .unwrap();
+        wm.dispatch(WmAction::FocusWindow(w1));
+        wm.snap_views();
+
+        let vp = (1440.0, 900.0);
+        let cfg = ComposeConfig::default();
+        let fov = StageCamera::default().fov_y;
+
+        // Enter 3D Perspective (`Mod+3`) with sidebar closed.
+        wm.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+        let _ = wm.drain_effects();
+        let poses_before = [wm.windows[&w1].pose, wm.windows[&w2].pose];
+        let bounds_before = [wm.windows[&w1].bounds, wm.windows[&w2].bounds];
+        let cam0 = compute_perspective_landing(&wm, out, vp, wm.working_area(out), &cfg, fov);
+
+        // Open a 280px left sidebar AND a 28px top bar while in 3D Perspective.
+        wm.add_layer_surface(
+            out,
+            SurfaceId(9011),
+            LayerZ::Top,
+            LayerAnchor::LEFT_RAIL,
+            (280.0, 0.0),
+            [0.0; 4],
+            280.0,
+            KeyboardInteractivity::None,
+        );
+        wm.add_layer_surface(
+            out,
+            SurfaceId(9012),
+            LayerZ::Top,
+            LayerAnchor::TOP_BAR,
+            (0.0, 28.0),
+            [0.0; 4],
+            28.0,
+            KeyboardInteractivity::None,
+        );
+        let effects = wm.drain_effects();
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, glyph_wm::WmEffect::ConfigureWindow { .. })),
+            "toggling sidebar/top-bar in 3D must emit zero ConfigureWindow effects"
+        );
+        assert_eq!([wm.windows[&w1].pose, wm.windows[&w2].pose], poses_before);
+        assert_eq!(
+            [wm.windows[&w1].bounds, wm.windows[&w2].bounds],
+            bounds_before
+        );
+
+        let wa_open = wm.working_area(out);
+        let cam1 = compute_perspective_landing(&wm, out, vp, wa_open, &cfg, fov);
+        assert_eq!(
+            cam1.distance, cam0.distance,
+            "3D perspective distance must remain bit-identical across sidebar/bar toggles"
+        );
+        assert_eq!((cam1.yaw, cam1.pitch), (cam0.yaw, cam0.pitch));
+        assert!(
+            (cam1.target.y - cam0.target.y).abs() < 1e-4
+                && (cam1.target.z - cam0.target.z).abs() < 1e-4,
+            "3D sidebar toggle must translate horizontally only: cam0={:?} cam1={:?}",
+            cam0.target,
+            cam1.target
+        );
+        assert!(
+            cam1.target.x < cam0.target.x - 100.0,
+            "left sidebar must shift camera target left to slide 3D scene right: {} vs {}",
+            cam1.target.x,
+            cam0.target.x
+        );
+
+        // Focused pane center projects right onto live working_area horizontal center (clearing dock).
+        let win1 = &wm.windows[&w1];
+        let w1_center = Vec3::new(
+            win1.pose.translation.x + win1.bounds.width * 0.5,
+            win1.pose.translation.y - win1.bounds.height * 0.5,
+            win1.pose.translation.z,
+        );
+        let px = ndc_to_px(cam1.view_proj(vp).project_point3(w1_center), vp);
+        assert!(
+            (px.x - (wa_open.x + wa_open.width * 0.5)).abs() < 24.0,
+            "focused 3D pane center ({px:?}) must land near live working_area center ({})",
+            wa_open.x + wa_open.width * 0.5
+        );
+
+        // Returning to normal 2D Ortho immediately reconciles panes to live working_area.
+        wm.dispatch(WmAction::SetProjection(CameraProjection::Ortho));
+        assert_eq!(wm.layout_area(out), wm.working_area(out));
+        assert!(wm.windows[&w1].bounds.width < bounds_before[0].width - 100.0);
     }
 }

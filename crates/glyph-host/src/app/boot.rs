@@ -66,10 +66,7 @@ impl StageApp {
         self.autosave.mark_saved();
 
         self.drain_wm_effects();
-        self.sync_output_camera_target(primary_out);
-        if let Some(screen) = self.screens.get_mut(primary_out) {
-            screen.snap_camera();
-        }
+        self.sync_and_snap_camera(primary_out);
         self.screens.mark_redraw_all();
         self.booted = true;
 
@@ -492,10 +489,7 @@ impl StageApp {
                     .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
             }
             self.clear_user_orbits();
-            self.sync_output_camera_target(primary_out);
-            if let Some(screen) = self.screens.get_mut(primary_out) {
-                screen.snap_camera();
-            }
+            self.sync_and_snap_camera(primary_out);
             log::info!(
                 "glyph-host: restored stage layout from {} ({} matched window(s), {} workspace(s))",
                 self.state_path.display(),
@@ -639,10 +633,7 @@ impl StageApp {
             scale_factor,
         });
         self.install_output_hud_layers(out_id);
-        self.sync_output_camera_target(out_id);
-        if let Some(screen) = self.screens.get_mut(out_id) {
-            screen.snap_camera();
-        }
+        self.sync_and_snap_camera(out_id);
         Ok(out_id)
     }
 }

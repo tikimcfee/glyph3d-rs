@@ -145,6 +145,7 @@ impl StageApp {
             .values()
             .map(|out| {
                 let (working_area, _) = self.wm.layers_for_output(out.id);
+                let layout_area = self.wm.layout_area(out.id);
                 let hud_layers = self.hud_layers_json(out);
 
                 let workspaces: Vec<serde_json::Value> = out
@@ -180,6 +181,7 @@ impl StageApp {
                     "overview": out.overview,
                     "projection": self.wm.projection,
                     "working_area": [working_area.x, working_area.y, working_area.width, working_area.height],
+                    "layout_area": [layout_area.x, layout_area.y, layout_area.width, layout_area.height],
                     "workspaces": workspaces,
                     "hud_layers": hud_layers,
                 })
