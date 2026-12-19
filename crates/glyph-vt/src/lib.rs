@@ -10,7 +10,7 @@
 //! the visible screen (`max_scrollback = 0`), and resolves cells into final sRGB
 //! colours on a [`term_cells::Screen`], touching only rows that changed.
 
-mod cell_width;
+pub mod cell_width;
 mod term;
 
 use std::collections::HashMap;

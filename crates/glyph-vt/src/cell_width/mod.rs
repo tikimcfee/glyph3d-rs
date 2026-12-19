@@ -5,7 +5,7 @@
 //! Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors.
 //!
 //! Port of ghostty `src/unicode/` semantics (which uses generated uucode
-//! tables): cell width clamped to [0,2], and UAX #29 extended grapheme
+//! tables): cell width clamped to `[0, 2]`, and UAX #29 extended grapheme
 //! cluster boundary rules for mode 2027 grapheme clustering.
 //!
 //! LANE CONTRACT: implement with embedded static range tables (sorted

@@ -1,6 +1,7 @@
 //! Styled `g3d-termd` `CaptureFormat::Vt` scrollback parser, O(1) content hashing, and W3C
 //! key-code helpers shared across Stage frontends.
 
+use glyph_vt::cell_width::char_width;
 use glyph_vt::{Theme, Vt};
 use term_cells::{Cell, LinkSpan, Screen};
 
@@ -41,14 +42,20 @@ impl Fnv64 {
     }
 }
 
-/// Upper bound on visible columns for one `CaptureFormat::Vt` line, accounting for wide scalars
-/// and cursor-advance / erase-char CSI sequences (`C`, `G`, `X`, `b`).
+/// Upper bound on visible columns for one `CaptureFormat::Vt` line, accounting for Unicode cell
+/// widths ([`glyph_vt::cell_width::char_width`]), `VS16` widening under mode `?2027`, tabs, and
+/// cursor-advance / erase-char / repeat CSI sequences (`C`, `G`, `X`, `b`).
 #[must_use]
 pub fn estimate_vt_line_cols(line: &str) -> usize {
     let b = line.as_bytes();
     let mut i = 0usize;
     let mut col = 0usize;
     let mut max_col = 0usize;
+    // Width of the cell immediately to the left of the cursor (`0` if none / reset by cursor move)
+    // so a following `U+FE0F` (VS16) can conservatively account for 1 -> 2 widening under `?2027h`.
+    let mut prev_cell_width = 0usize;
+    // Width of the last printed graphic character for CSI `b` (`REP`).
+    let mut last_rep_width = 1usize;
     while i < b.len() {
         if b[i] == 0x1B && i + 1 < b.len() {
             match b[i + 1] {
@@ -65,9 +72,22 @@ pub fn estimate_vt_line_cols(line: &str) -> usize {
                             .unwrap_or(1)
                             .max(1);
                         match b[i] {
-                            b'C' | b'b' => col = col.saturating_add(param),
-                            b'G' => col = param.saturating_sub(1),
-                            b'X' => max_col = max_col.max(col.saturating_add(param)),
+                            b'C' => {
+                                col = col.saturating_add(param);
+                                prev_cell_width = 0;
+                            }
+                            b'b' => {
+                                col = col.saturating_add(param.saturating_mul(last_rep_width));
+                                prev_cell_width = last_rep_width;
+                            }
+                            b'G' => {
+                                col = param.saturating_sub(1);
+                                prev_cell_width = 0;
+                            }
+                            b'X' => {
+                                max_col = max_col.max(col.saturating_add(param));
+                                prev_cell_width = 0;
+                            }
                             _ => {}
                         }
                         max_col = max_col.max(col);
@@ -94,6 +114,7 @@ pub fn estimate_vt_line_cols(line: &str) -> usize {
                     // Only skip the following byte when it is single-byte ASCII; a non-ASCII
                     // UTF-8 lead byte must not be split mid-character.
                     i += if b[i + 1].is_ascii() { 2 } else { 1 };
+                    prev_cell_width = 0;
                     continue;
                 }
             }
@@ -105,9 +126,23 @@ pub fn estimate_vt_line_cols(line: &str) -> usize {
         if ch == '\t' {
             col = col.saturating_add(8 - (col % 8));
             max_col = max_col.max(col);
-        } else if !ch.is_control() {
-            col = col.saturating_add(if ch.is_ascii() { 1 } else { 2 });
-            max_col = max_col.max(col);
+            prev_cell_width = 0;
+        } else if ch.is_control() {
+            prev_cell_width = 0;
+        } else {
+            let cp = ch as u32;
+            let w = usize::from(char_width(cp));
+            if w > 0 {
+                col = col.saturating_add(w);
+                max_col = max_col.max(col);
+                prev_cell_width = w;
+                last_rep_width = w;
+            } else if cp == 0xFE0F && prev_cell_width == 1 {
+                // Mode `?2027h` widens a 1-column base cell to 2 columns on `VS16`.
+                col = col.saturating_add(1);
+                max_col = max_col.max(col);
+                prev_cell_width = 2;
+            }
         }
     }
     max_col
@@ -295,8 +330,42 @@ mod tests {
     }
 
     #[test]
+    fn estimate_vt_line_cols_uses_unicode_cell_widths() {
+        // Narrow non-ASCII (Latin-1, box drawing, Greek, arrows) occupy 1 col, not 2.
+        assert_eq!(estimate_vt_line_cols("café"), 4);
+        assert_eq!(estimate_vt_line_cols("───│"), 4);
+        assert_eq!(estimate_vt_line_cols("αβγ→"), 4);
+        // Combining marks and zero-width format chars add 0 cols.
+        assert_eq!(estimate_vt_line_cols("e\u{0301}"), 1);
+        assert_eq!(estimate_vt_line_cols("a\u{200B}b"), 2);
+        // Wide CJK and single emoji occupy 2 cols.
+        assert_eq!(estimate_vt_line_cols("漢"), 2);
+        assert_eq!(estimate_vt_line_cols("a漢b"), 4);
+        assert_eq!(estimate_vt_line_cols("🔥"), 2);
+        assert_eq!(estimate_vt_line_cols("😀"), 2);
+        // VS16 conservatively widens width-1 base to 2 cols (upper bound for `?2027h`), while
+        // VS15 keeps it at 1 col.
+        assert_eq!(estimate_vt_line_cols("❤"), 1);
+        assert_eq!(estimate_vt_line_cols("❤️"), 2);
+        assert_eq!(estimate_vt_line_cols("❤︎"), 1);
+        // Without `?2027h`, Vt prints ZWJ / skin-tone / flag scalars separately, so the upper
+        // bound must stay >= the unclustered column sum so `parse_vt_capture` never wraps.
+        assert_eq!(estimate_vt_line_cols("👨‍👩‍👧"), 6);
+        assert_eq!(estimate_vt_line_cols("👍🏽"), 4);
+        assert_eq!(estimate_vt_line_cols("🇺🇸"), 4);
+        // CSI REP (`b`) repeats the previous character's width.
+        assert_eq!(estimate_vt_line_cols("漢\x1b[2b"), 6);
+        // `parse_vt_capture` with `?2027h` + VS16 heart never wraps or clamps to 1 col.
+        let parsed = parse_vt_capture("\x1b[?2027h❤️", 1, &Theme::default());
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].len(), 2);
+        assert_eq!(parsed.rows[0][0].width, 2);
+    }
+
+    #[test]
     fn estimate_vt_line_cols_never_panics_on_non_ascii_esc_or_huge_csi_params() {
-        assert_eq!(estimate_vt_line_cols("\x1bé"), 2);
+        assert_eq!(estimate_vt_line_cols("\x1bé"), 1);
+        assert_eq!(estimate_vt_line_cols("\x1b漢"), 2);
         assert_eq!(
             estimate_vt_line_cols("a\x1b[18446744073709551615C"),
             usize::MAX
