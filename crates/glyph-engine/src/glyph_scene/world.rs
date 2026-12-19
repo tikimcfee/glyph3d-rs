@@ -170,8 +170,8 @@ pub fn build_world_blocks_scene(
         emoji.as_deref().map(|s| s.index()),
     );
     let group_ids: Vec<u32> = load.files.iter().map(|f| f.group_id).collect();
-    let slot_ink = atlas.slot_ink_table();
-    let staged = load.into_staged(None, &slot_ink);
+    let slot_ink = load.needs_slot_ink().then(|| atlas.slot_ink_table());
+    let staged = load.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
 
     let scene = GlyphScene::new(atlas, staged, CameraMode::Fly, false, field_mode);
     finish_world_blocks_scene(scene, blocks, &group_ids, empty)
@@ -212,8 +212,8 @@ pub fn build_world_blocks_scene_shared(
         );
         let group_ids: Vec<u32> = load.files.iter().map(|f| f.group_id).collect();
         let trie = Arc::clone(&load.trie);
-        let slot_ink = atlas.slot_ink_table();
-        let staged = load.into_staged(None, &slot_ink);
+        let slot_ink = load.needs_slot_ink().then(|| atlas.slot_ink_table());
+        let staged = load.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
         (staged, group_ids, trie)
     };
 
@@ -257,8 +257,8 @@ pub fn build_repo_world_scene(
         atlas.family,
         emoji.as_deref().map(|s| s.index()),
     )?;
-    let slot_ink = atlas.slot_ink_table();
-    let staged = load.into_staged(None, &slot_ink);
+    let slot_ink = load.needs_slot_ink().then(|| atlas.slot_ink_table());
+    let staged = load.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
     let mut scene = GlyphScene::new(atlas, staged, CameraMode::Fly, true, field_mode);
     scene.set_environment(EnvironmentMode::Ground, None);
     Ok(scene)
@@ -299,8 +299,8 @@ pub fn build_repo_world_scene_shared(
             emoji.as_deref().map(|s| s.index()),
         )?;
         let trie = Arc::clone(&load.trie);
-        let slot_ink = atlas.slot_ink_table();
-        let staged = load.into_staged(None, &slot_ink);
+        let slot_ink = load.needs_slot_ink().then(|| atlas.slot_ink_table());
+        let staged = load.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
         (staged, trie)
     };
     let mut scene = GlyphScene::new_shared(

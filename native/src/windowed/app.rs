@@ -1036,8 +1036,8 @@ fn poll_live(
         let t_fold = t_all.elapsed();
         let t_st = Instant::now();
         let trie = Arc::clone(&load.trie);
-        let slot_ink = atlas.slot_ink_table();
-        let staged = load.into_staged(None, &slot_ink);
+        let slot_ink = load.needs_slot_ink().then(|| atlas.slot_ink_table());
+        let staged = load.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
         (staged, trie, t_fold, t_st.elapsed())
     };
     let t_atlas = t.elapsed().saturating_sub(t_fold);

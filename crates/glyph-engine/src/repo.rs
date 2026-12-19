@@ -654,12 +654,17 @@ fn try_load_views_with_atlas(
 
     // Every strategy runs HyperLayout against the live FontAtlas + TrieSnapshot;
     // with a GPU home it emits straight into DerivedField host blocks.
+    // Flat-painted loads derive far-LOD backdrop tints purely from file
+    // extension + glyph density (`into_staged`), never reading per-glyph
+    // `emoji_tint_pairs`, so skip collecting them during Pass 2.
+    let painted_flat = matches!(paint_mode, Paint::Flat(_));
     let mut backend = match home {
         Some(home) => {
             glyph_layout::layout::LayoutEngine::hyper_for_field(home.clone(), params.field_mode)
         }
         None => glyph_layout::layout::LayoutEngine::hyper(),
-    };
+    }
+    .with_emoji_tints(!painted_flat);
     let mut snapshot = TrieSnapshot::new(font_atlas, family, Face::Regular, emoji_index);
     let t = Instant::now();
     let sp_backend = tracing::info_span!("repo.backend").entered();
@@ -902,7 +907,7 @@ fn try_load_views_with_atlas(
         bounds_min,
         bounds_max,
         stats,
-        painted_flat: matches!(paint_mode, Paint::Flat(_)),
+        painted_flat,
         root: root.to_path_buf(),
         controller,
         trie: Arc::new(snapshot),
@@ -910,6 +915,14 @@ fn try_load_views_with_atlas(
 }
 
 impl RepoLoad {
+    /// Whether [`Self::into_staged`] needs the atlas's `slot_ink_table`
+    /// (`false` for flat-painted loads, whose far-LOD backdrop tint comes from
+    /// file extension + glyph density rather than per-glyph emoji ink).
+    #[inline]
+    pub const fn needs_slot_ink(&self) -> bool {
+        !self.painted_flat
+    }
+
     /// Convert into the renderer's staged form. `focus` selects one file
     /// (first rel-path containing the substring) for the camera to frame.
     pub fn into_staged(self, focus: Option<&str>, slot_ink: &[Option<[f32; 4]>]) -> StagedText {
@@ -1324,4 +1337,116 @@ fn segment_local_box(v: &FileView) -> ([f32; 3], [f32; 3]) {
             v.ink.max[2],
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Flat-painted repo loads derive far-LOD backdrop tints from file
+    /// extension + glyph density and never consume `emoji_tint_pairs`, so
+    /// `try_load_views_with_atlas` wires `with_emoji_tints(false)` and skips
+    /// per-glyph tint pair collection. Colored (`Paint::ByteSpans` /
+    /// `Paint::PerRecord`) layouts keep emoji tint tracking enabled by default.
+    #[test]
+    fn flat_paint_repo_load_skips_emoji_tint_pairs_while_colored_paint_retains_them() {
+        let mut atlas = EngineAtlas::open_default();
+        let emoji = atlas.emoji_source.clone();
+        let emoji_idx = emoji.as_deref().map(|s| s.index());
+        let src =
+            b"fn main() { /* \xF0\x9F\x94\xA5 \xF0\x9F\x9A\x80 \xF0\x9F\x8E\x89 */ let x = 42; }\n"
+                .to_vec();
+        let params = RepoParams::default();
+        let home = glyph_gpu::budget::SlotHome::host();
+
+        // 1. Flat-painted repo load via `load_texts_with_atlas` (Derived emitted path).
+        let flat_load = load_texts_with_atlas(
+            vec![("emoji_sample.rs".to_string(), src.clone())],
+            vec![[0.0; 3]],
+            &params,
+            Some(&home),
+            &mut atlas.font_atlas,
+            atlas.family,
+            emoji_idx,
+        )
+        .expect("flat repo load");
+        assert!(flat_load.painted_flat);
+        assert!(!flat_load.needs_slot_ink());
+        let flat_emitted = flat_load
+            .arena
+            .emitted_slots()
+            .expect("Derived host home must emit HostSlots");
+        assert!(
+            flat_emitted.file_tints.iter().any(|t| t.has_emoji),
+            "fixture must trigger emoji detection so skipping pairs is non-vacuous"
+        );
+        assert!(
+            flat_emitted.emoji_tint_pairs.iter().all(Vec::is_empty),
+            "Paint::Flat repo load must skip emoji_tint_pairs collection"
+        );
+        let flat_slots_count = flat_load.files[0].slot_count;
+        assert!(flat_slots_count > 10);
+
+        // Verify staging flat load with empty slot_ink produces the exact same
+        // extension-based far-LOD tint as staging with a populated slot_ink table.
+        let slot_ink = atlas.slot_ink_table();
+        let flat_load_b = load_texts_with_atlas(
+            vec![("emoji_sample.rs".to_string(), src.clone())],
+            vec![[0.0; 3]],
+            &params,
+            Some(&home),
+            &mut atlas.font_atlas,
+            atlas.family,
+            emoji_idx,
+        )
+        .expect("second flat repo load");
+        let staged_empty_ink = flat_load.into_staged(None, &[]);
+        let staged_full_ink = flat_load_b.into_staged(None, &slot_ink);
+        assert_eq!(
+            staged_empty_ink.segments[0].tint, staged_full_ink.segments[0].tint,
+            "flat-painted staging must not depend on slot_ink_table"
+        );
+
+        // 2. Colored (`Paint::ByteSpans`) layout through `LayoutEngine::hyper_for_field`
+        //    retains full per-glyph `(glyph_id, color)` emoji tint pairs by default.
+        let style_runs = [glyph_scene_data::layout_types::ByteSpan {
+            start: 0,
+            end: src.len() as u32,
+            color: 0xFFFF_CC88,
+        }];
+        let item_params = file_item_params(&params, src.len(), 1);
+        let colored_items = [LayoutItem {
+            bytes: &src,
+            params: item_params,
+            group_id: 0,
+            paint: Paint::ByteSpans(&style_runs),
+        }];
+        let mut colored_engine =
+            glyph_layout::layout::LayoutEngine::hyper_for_field(home, params.field_mode);
+        let mut colored_arena = GlyphArena::new();
+        let mut snapshot = TrieSnapshot::new(
+            &mut atlas.font_atlas,
+            atlas.family,
+            Face::Regular,
+            emoji_idx,
+        );
+        let (placements, _) = colored_engine
+            .run_with_atlas(
+                &colored_items,
+                &mut colored_arena,
+                &mut atlas.font_atlas,
+                &mut snapshot,
+            )
+            .expect("colored layout");
+        let colored_emitted = colored_arena
+            .emitted_slots()
+            .expect("colored Derived layout must emit HostSlots");
+        assert!(colored_emitted.file_tints[0].has_emoji);
+        assert_eq!(
+            colored_emitted.emoji_tint_pairs[0].len(),
+            placements[0].slot_count as usize * 2,
+            "colored layout must retain full (glyph_id, color) emoji tint pairs"
+        );
+        assert_eq!(placements[0].slot_count as usize, flat_slots_count);
+    }
 }

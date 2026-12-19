@@ -447,8 +447,8 @@ pub fn build_text_scene(
         atlas.family,
         emoji.as_deref().map(|s| s.index()),
     )?;
-    let slot_ink = atlas.slot_ink_table();
-    let mut staged = loaded.into_staged(None, &slot_ink);
+    let slot_ink = loaded.needs_slot_ink().then(|| atlas.slot_ink_table());
+    let mut staged = loaded.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
     if let Some(pick) = &mut staged.pick {
         pick.content = Some(content);
     }
@@ -518,8 +518,11 @@ fn build_scene_impl(
                         loaded.stats.blanks,
                     );
                     let trie = Arc::clone(&loaded.trie);
-                    let slot_ink = atlas.slot_ink_table();
-                    (loaded.into_staged(None, &slot_ink), trie)
+                    let slot_ink = loaded.needs_slot_ink().then(|| atlas.slot_ink_table());
+                    (
+                        loaded.into_staged(None, slot_ink.as_deref().unwrap_or(&[])),
+                        trie,
+                    )
                 };
                 let mut scene = GlyphScene::new_shared(
                     Arc::clone(pipelines),
@@ -562,8 +565,8 @@ fn build_scene_impl(
                 loaded.stats.instances,
                 loaded.stats.blanks,
             );
-            let slot_ink = atlas.slot_ink_table();
-            let staged = loaded.into_staged(None, &slot_ink);
+            let slot_ink = loaded.needs_slot_ink().then(|| atlas.slot_ink_table());
+            let staged = loaded.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
             let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
             scene.set_probe_cluster_mode(matches!(cluster_mode, fold::ClusterMode::Cluster));
             glyph(scene)
@@ -706,8 +709,11 @@ fn build_scene_impl(
                     );
                     loaded.print_stats();
                     let trie = Arc::clone(&loaded.trie);
-                    let slot_ink = atlas.slot_ink_table();
-                    (loaded.into_staged(focus.as_deref(), &slot_ink), trie)
+                    let slot_ink = loaded.needs_slot_ink().then(|| atlas.slot_ink_table());
+                    (
+                        loaded.into_staged(focus.as_deref(), slot_ink.as_deref().unwrap_or(&[])),
+                        trie,
+                    )
                 };
                 let staged_dur = t_staged_all.elapsed();
                 let t_scene = std::time::Instant::now();
@@ -765,8 +771,8 @@ fn build_scene_impl(
             loaded.print_stats();
 
             let t_staged = std::time::Instant::now();
-            let slot_ink = atlas.slot_ink_table();
-            let staged = loaded.into_staged(focus.as_deref(), &slot_ink);
+            let slot_ink = loaded.needs_slot_ink().then(|| atlas.slot_ink_table());
+            let staged = loaded.into_staged(focus.as_deref(), slot_ink.as_deref().unwrap_or(&[]));
             let staged_dur = t_staged.elapsed();
 
             let t_scene = std::time::Instant::now();
@@ -853,8 +859,11 @@ fn try_build_scene_impl(
                         loaded.stats.blanks,
                     );
                     let trie = Arc::clone(&loaded.trie);
-                    let slot_ink = atlas.slot_ink_table();
-                    (loaded.into_staged(None, &slot_ink), trie)
+                    let slot_ink = loaded.needs_slot_ink().then(|| atlas.slot_ink_table());
+                    (
+                        loaded.into_staged(None, slot_ink.as_deref().unwrap_or(&[])),
+                        trie,
+                    )
                 };
                 let mut scene = GlyphScene::new_shared(
                     Arc::clone(pipelines),
@@ -899,8 +908,8 @@ fn try_build_scene_impl(
                 loaded.stats.instances,
                 loaded.stats.blanks,
             );
-            let slot_ink = atlas.slot_ink_table();
-            let staged = loaded.into_staged(None, &slot_ink);
+            let slot_ink = loaded.needs_slot_ink().then(|| atlas.slot_ink_table());
+            let staged = loaded.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
             let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
             scene.set_probe_cluster_mode(matches!(cluster_mode, fold::ClusterMode::Cluster));
             Ok(glyph(scene))
@@ -1048,8 +1057,11 @@ fn try_build_scene_impl(
                         emoji.as_deref().map(|s| s.index()),
                     )?;
                     let trie = Arc::clone(&loaded.trie);
-                    let slot_ink = atlas.slot_ink_table();
-                    (loaded.into_staged(focus.as_deref(), &slot_ink), trie)
+                    let slot_ink = loaded.needs_slot_ink().then(|| atlas.slot_ink_table());
+                    (
+                        loaded.into_staged(focus.as_deref(), slot_ink.as_deref().unwrap_or(&[])),
+                        trie,
+                    )
                 };
                 let staged_dur = t_staged_all.elapsed();
                 let t_scene = std::time::Instant::now();
@@ -1110,8 +1122,8 @@ fn try_build_scene_impl(
             )?;
 
             let t_staged = std::time::Instant::now();
-            let slot_ink = atlas.slot_ink_table();
-            let staged = loaded.into_staged(focus.as_deref(), &slot_ink);
+            let slot_ink = loaded.needs_slot_ink().then(|| atlas.slot_ink_table());
+            let staged = loaded.into_staged(focus.as_deref(), slot_ink.as_deref().unwrap_or(&[]));
             let staged_dur = t_staged.elapsed();
 
             let t_scene = std::time::Instant::now();
