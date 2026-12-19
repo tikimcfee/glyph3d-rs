@@ -3,7 +3,7 @@
 //! Layout:
 //!   w0 (offset 0):  `x: f32` (pen origin X; `ItemParamsGpu::origin_x` adds unconditionally)
 //!   w1 (offset 4):  `row: u32` (`row:24 | x_page:8`)
-//!   w2 (offset 8):  `glyph_and_wrap: u32` (`glyph_id:20 | wrap_segment:10 | span_cols_minus_1:2`)
+//!   w2 (offset 8):  `glyph_and_wrap: u32` (`glyph_id:18 | wrap_segment:12 | span_cols_minus_1:2`)
 //!   w3 (offset 12): `color: u32` (packed sRGB RGBA8; alpha scales `group_alpha`)
 //!   w4 (offset 16): `item_and_group: u32` (`item:20 | override:12`)
 
@@ -98,13 +98,13 @@ impl DerivedSlot {
         }
     }
 
-    /// 20-bit atlas glyph slot ID (`0` = blank).
+    /// 18-bit atlas glyph slot ID (`0` = blank).
     #[inline(always)]
     pub fn glyph_id(&self) -> u32 {
         glyph_id_of(self.glyph_and_wrap)
     }
 
-    /// 10-bit WrapBack depth-fan segment (`0..=1023`).
+    /// 12-bit WrapBack depth-fan segment (`0..=4095`).
     #[inline(always)]
     pub fn wrap_segment(&self) -> u32 {
         wrap_segment_of(self.glyph_and_wrap)

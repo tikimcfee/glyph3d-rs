@@ -11,7 +11,7 @@
 // DerivedSlot (20 B, zero dual-meaning bits):
 //   w0    x: f32               pen origin X (`item.origin_x` adds unconditionally)
 //   w1    row: u32             `row:24 | x_page:8`
-//   w2    glyph_and_wrap: u32  `glyph_id:20 | wrap_segment:10 | span_cols_minus_1:2`
+//   w2    glyph_and_wrap: u32  `glyph_id:18 | wrap_segment:12 | span_cols_minus_1:2`
 //   w3    color: u32           packed sRGB RGBA8 (alpha scales `group_alpha`)
 //   w4    item_and_group: u32  `item:20 | override:12`
 //
@@ -208,8 +208,8 @@ fn vs_glyph_core(
     );
     let c = corners[vi];
 
-    let glyph_id = inst.glyph_and_wrap & 0xFFFFFu;
-    let wrap_segment = (inst.glyph_and_wrap >> 20u) & 0x3FFu;
+    let glyph_id = inst.glyph_and_wrap & 0x3FFFFu;
+    let wrap_segment = (inst.glyph_and_wrap >> 18u) & 0xFFFu;
     let span_cols = ((inst.glyph_and_wrap >> 30u) & 0x3u) + 1u;
 
     let yz = derive_yz(inst.row, wrap_segment, item);

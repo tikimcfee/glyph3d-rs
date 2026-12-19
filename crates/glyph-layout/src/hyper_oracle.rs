@@ -1400,12 +1400,12 @@ mod tests {
     ///
     /// COLUMN PAGES and WRAP SEGMENTS come in two shapes, because the Derived
     /// slot's column-page lane holds 255 (`glyph_field_derived::X_PAGE_MAX`)
-    /// and its wrap-segment lane holds 1,023 (`glyph_field_derived::WRAP_MAX`).
-    /// At six cells a page (or wrap 5, 7, 100), the short text fits inside the
+    /// and its wrap-segment lane holds 4,095 (`glyph_field_derived::WRAP_MAX`).
+    /// At six cells a page (or wrap 5, 7), the short text fits inside the
     /// lane, and the two ~135 KiB long lines exceed the lane: a load lays those
     /// out EMPTY (`layout_hyper::derived_lane_overflow`), and the device tier
-    /// holds them to that. At 2,048 cells a page (and wrap 600), the long lines
-    /// stay inside both lanes across their chunk cuts. Until 2026-11-27 there
+    /// holds them to that. At 2,048 cells a page (and wrap 100, 600), the long
+    /// lines stay inside both lanes across their chunk cuts. Until 2026-11-27 there
     /// was only the six-cell shape, and the device tier emitted the long lines
     /// anyway: in release both sides clamped the lane through the same
     /// `pack_row` and agreed, and in a debug build `pack_row`'s assertion
@@ -1523,9 +1523,9 @@ mod tests {
                 );
                 assert!(d.seam.is_ok(), "{at}: {:?}", d.seam);
                 // What the device tier compared of the column-page and wrap-segment lanes,
-                // and what it held to "laid out empty" instead (X_PAGE_MAX = 255, WRAP_MAX = 1023).
+                // and what it held to "laid out empty" instead (X_PAGE_MAX = 255, WRAP_MAX = 4095).
                 let lane = glyph_field_derived::X_PAGE_MAX;
-                let wrap_overflows_long = wrap > 0 && wrap <= 100;
+                let wrap_overflows_long = wrap > 0 && wrap <= 7;
                 match (cols, wrap_overflows_long) {
                     (6, _) => {
                         assert_eq!(

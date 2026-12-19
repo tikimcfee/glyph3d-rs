@@ -5,9 +5,9 @@
 //! ## Lane Map in `DerivedSlot` (20 B)
 //! - `w0`: `x: f32` (pen origin X; `ItemParamsGpu::origin_x` is added unconditionally)
 //! - `w1`: `row: u32` — `row:24 | x_page:8` ([`pack_row`]; 16,777,215 rows, 255 column pages)
-//! - `w2`: `glyph_and_wrap: u32` — `glyph_id:20 | wrap_segment:10 | span_cols_minus_1:2`
-//!   ([`pack_glyph_and_wrap`]; **zero dual-meaning bits**: 1,048,575 glyph slots,
-//!   1,023 WrapBack segments, 1..=4 cell-grid column span)
+//! - `w2`: `glyph_and_wrap: u32` — `glyph_id:18 | wrap_segment:12 | span_cols_minus_1:2`
+//!   ([`pack_glyph_and_wrap`]; **zero dual-meaning bits**: 262,143 glyph slots,
+//!   4,095 WrapBack segments, 1..=4 cell-grid column span)
 //! - `w3`: `color: u32` — packed sRGB RGBA8 (alpha byte scales `group_alpha`)
 //! - `w4`: `item_and_group: u32` — `item:20 | override:12` ([`item_lane`] / [`override_lane`];
 //!   1,048,575 items, 4,095 deduplicated group overrides)
@@ -49,15 +49,15 @@ pub fn x_page_of(lane: u32) -> u32 {
 // ── glyph_id / wrap_segment / span_cols lane (w2) ───────────────────────────
 
 /// Bits of `w2` that hold the atlas glyph slot ID.
-pub const GLYPH_ID_BITS: u32 = 20;
-/// Largest glyph slot ID a Derived slot can carry (`1_048_575`).
+pub const GLYPH_ID_BITS: u32 = 18;
+/// Largest glyph slot ID a Derived slot can carry (`262_143`).
 pub const GLYPH_ID_MAX: u32 = (1 << GLYPH_ID_BITS) - 1;
 
 /// Bits of `w2` that hold the WrapBack depth-fan wrap segment.
-pub const WRAP_BITS: u32 = 10;
+pub const WRAP_BITS: u32 = 12;
 /// Bit shift of `wrap_segment` inside `w2`.
 pub const WRAP_SHIFT: u32 = GLYPH_ID_BITS;
-/// Largest WrapBack segment a Derived slot can carry (`1_023`).
+/// Largest WrapBack segment a Derived slot can carry (`4_095`).
 pub const WRAP_MAX: u32 = (1 << WRAP_BITS) - 1;
 
 /// Bit shift of `span_cols - 1` inside `w2` (2 bits, encoding `1..=4` cells).
@@ -90,13 +90,13 @@ pub fn pack_glyph_and_wrap(glyph_id: u32, wrap_segment: u32, span_cols: u32) -> 
     g | (w << WRAP_SHIFT) | (s << SPAN_SHIFT)
 }
 
-/// Extract the 20-bit `glyph_id` from `w2`.
+/// Extract the 18-bit `glyph_id` from `w2`.
 #[inline(always)]
 pub fn glyph_id_of(lane: u32) -> u32 {
     lane & GLYPH_ID_MAX
 }
 
-/// Extract the 10-bit `wrap_segment` (`0..=1023`) from `w2`.
+/// Extract the 12-bit `wrap_segment` (`0..=4095`) from `w2`.
 #[inline(always)]
 pub fn wrap_segment_of(lane: u32) -> u32 {
     (lane >> WRAP_SHIFT) & WRAP_MAX
@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn glyph_wrap_span_lane_has_zero_overlap() {
         for g in [0u32, 1, 65_535, 70_000, GLYPH_ID_MAX] {
-            for w in [0u32, 1, 512, WRAP_MAX] {
+            for w in [0u32, 1, 512, 2_499, WRAP_MAX] {
                 for s in SPAN_MIN..=SPAN_MAX {
                     let packed = pack_glyph_and_wrap(g, w, s);
                     assert_eq!(glyph_id_of(packed), g);
@@ -259,8 +259,8 @@ mod tests {
         assert!(wgsl.contains("let override_idx = inst.item_and_group >> 20u;"));
         assert!(wgsl.contains("var group_id = item.group;"));
         assert!(wgsl.contains("group_id = group_overrides[override_idx];"));
-        assert!(wgsl.contains("let glyph_id = inst.glyph_and_wrap & 0xFFFFFu;"));
-        assert!(wgsl.contains("let wrap_segment = (inst.glyph_and_wrap >> 20u) & 0x3FFu;"));
+        assert!(wgsl.contains("let glyph_id = inst.glyph_and_wrap & 0x3FFFFu;"));
+        assert!(wgsl.contains("let wrap_segment = (inst.glyph_and_wrap >> 18u) & 0xFFFu;"));
         assert!(wgsl.contains("let span_cols = ((inst.glyph_and_wrap >> 30u) & 0x3u) + 1u;"));
         assert!(
             wgsl.contains("@group(2) @binding(2) var<storage, read> group_overrides: array<u32>;")
