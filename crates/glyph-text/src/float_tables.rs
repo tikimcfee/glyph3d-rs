@@ -26,7 +26,7 @@
 //! | glyph map | `glyphmap.bin`, 1024x10 | 1024 | 1 per atlas slot | `[curve_start, curve_count, mode, emoji_cell]` |
 //! | curves | `curves.bin`, 1024x161 | 1024 | 2 per curve | `[p0.x, p0.y, p1.x, p1.y]`, `[p2.x, p2.y, 0, 0]` |
 //! | groups | `GroupRow`, 96 B | 1020 | 6 per group | the row's six vec4s, in order |
-//! | item table | `ItemParamsGpu`, 64 B | 1024 | 4 per item | its sixteen words, in order |
+//! | item table | `ItemParamsGpu`, 80 B | 1020 | 5 per item | its twenty words, in order |
 //! | advances | `atlas::slot_advances` | 1024 | 1 per slot, R | the advance |
 //! | group overrides | the Derived field's u32 table | 1024 | 1 per override, R | the group row |
 //!
@@ -38,9 +38,11 @@
 //! (0..=65535): the shader keeps its `/ 65535.0`. The group table is 1020
 //! wide so a group's six texels never straddle a row (170 groups a row),
 //! which is what lets [`group_rows_rect`] name a dirty span as one rectangle.
-//! The item table's ints are `page_rows`, `pages_wide`, `page_cols`,
-//! `scroll_rows` (i32, texel 2), `has_page` and `group` (texel 3, lanes 0
-//! and 2), and `_pad2` (texel 3 lane 3, 0); every other lane is f32.
+//! The item table is also 1020 wide (204 whole 5-texel items per row, zero
+//! straddling). Its integer lanes are `page_rows`, `pages_wide`, `page_cols`,
+//! `scroll_rows` (i32, texel 2), `flags` and `group` (texel 3, lanes 0 and 2),
+//! and `_pad0` (texel 4, lane 3, 0); every other lane is f32 (`origin_x` at
+//! texel 3 lane 3, `cell_w`/`glyph_h`/`glyph_y_off` at texel 4 lanes 0..2).
 
 use std::path::Path;
 
@@ -65,8 +67,10 @@ pub const TABLE_WIDTH: u32 = ATLAS_TEX_WIDTH;
 pub const GROUP_TEXELS: u32 = 6;
 pub const GROUP_TABLE_WIDTH: u32 = 1020;
 const GROUPS_PER_ROW: u32 = GROUP_TABLE_WIDTH / GROUP_TEXELS;
-/// Texels per item (`ItemParamsGpu`'s sixteen words): 256 items a row.
-pub const ITEM_TEXELS: u32 = 4;
+/// Texels per item (`ItemParamsGpu`'s twenty words = 80 B) and the item
+/// table's width: 204 whole items a row.
+pub const ITEM_TEXELS: u32 = 5;
+pub const ITEM_TABLE_WIDTH: u32 = 1020;
 
 /// One table as a float texture: `width x height` texels of `channels`
 /// floats each (4 for `VecRGBAf32`, 1 for `VecRf32`), row-major. Texels past
@@ -225,14 +229,14 @@ pub fn group_rows_rect(start: u32, end: u32) -> Option<TexelRect> {
     })
 }
 
-/// The item table, four texels per item: the f32 fields as they are, the
-/// int fields exact.
+/// The item table, five texels per item (80 B flat `ItemParamsGpu`):
+/// the f32 fields as they are, the int fields exact.
 pub fn item_texels(items: &[ItemParamsGpu]) -> FloatTexture {
-    let mut texture = zeroed(TABLE_WIDTH, 4, items.len() * ITEM_TEXELS as usize);
+    let mut texture = zeroed(ITEM_TABLE_WIDTH, 4, items.len() * ITEM_TEXELS as usize);
     for (i, p) in items.iter().enumerate() {
         let int = |v: i32, lane| exact_i32(v, "item_table", "item", i, lane);
         let uint = |v: u32, lane| exact_u32(v, "item_table", "item", i, lane);
-        let texels: [f32; 16] = [
+        let texels: [f32; 20] = [
             p.line_height,
             p.origin_y,
             p.origin_z,
@@ -245,12 +249,16 @@ pub fn item_texels(items: &[ItemParamsGpu]) -> FloatTexture {
             int(p.pages_wide, "pages_wide"),
             int(p.page_cols, "page_cols"),
             int(p.scroll_rows, "scroll_rows"),
-            uint(p.has_page, "has_page"),
+            uint(p.flags, "flags"),
             p.line_height_lo,
             uint(p.group, "group"),
-            uint(p._pad2, "_pad2"),
+            p.origin_x,
+            p.cell_w,
+            p.glyph_h,
+            p.glyph_y_off,
+            uint(p._pad0, "_pad0"),
         ];
-        texture.data[i * 16..][..16].copy_from_slice(&texels);
+        texture.data[i * 20..][..20].copy_from_slice(&texels);
     }
     texture
 }
@@ -349,7 +357,7 @@ mod tests {
     fn back_items(t: &FloatTexture, n: usize) -> Vec<ItemParamsGpu> {
         (0..n)
             .map(|i| {
-                let d = &t.data[i * 16..][..16];
+                let d = &t.data[i * 20..][..20];
                 ItemParamsGpu {
                     line_height: d[0],
                     origin_y: d[1],
@@ -363,10 +371,14 @@ mod tests {
                     pages_wide: back_i32(d[9]),
                     page_cols: back_i32(d[10]),
                     scroll_rows: back_i32(d[11]),
-                    has_page: back_u32(d[12]),
+                    flags: back_u32(d[12]),
                     line_height_lo: d[13],
                     group: back_u32(d[14]),
-                    _pad2: back_u32(d[15]),
+                    origin_x: d[15],
+                    cell_w: d[16],
+                    glyph_h: d[17],
+                    glyph_y_off: d[18],
+                    _pad0: back_u32(d[19]),
                 }
             })
             .collect()
@@ -459,12 +471,12 @@ mod tests {
         let item = ItemParamsGpu {
             page_rows: (EXACT_INT_LIMIT - 1) as i32,
             scroll_rows: -((EXACT_INT_LIMIT - 1) as i32),
-            has_page: 1,
+            flags: glyph_field::ITEM_FLAG_HAS_PAGE | glyph_field::ITEM_FLAG_ASPECT_EMOJI,
             group: EXACT_INT_LIMIT - 1,
             ..ItemParamsGpu::default()
         };
         let items = item_texels(&[item]);
-        let int_lanes: Vec<f32> = [8, 9, 10, 11, 12, 14, 15]
+        let int_lanes: Vec<f32> = [8, 9, 10, 11, 12, 14, 19]
             .iter()
             .map(|&l| items.data[l])
             .collect();
@@ -542,31 +554,35 @@ mod tests {
                 pages_wide: 4,
                 page_cols: 0,
                 scroll_rows: -3,
-                has_page: 1,
+                flags: glyph_field::ITEM_FLAG_HAS_PAGE | glyph_field::ITEM_FLAG_TOP_ANCHORED,
                 line_height_lo: -2.9e-8,
                 group: 29_000,
-                _pad2: 0,
+                origin_x: 14.5,
+                cell_w: 9.0,
+                glyph_h: 15.0,
+                glyph_y_off: 1.5,
+                _pad0: 0,
             },
             ItemParamsGpu {
                 page_rows: top,
                 pages_wide: -top,
                 page_cols: top,
                 scroll_rows: -top,
-                has_page: EXACT_INT_LIMIT - 1,
+                flags: EXACT_INT_LIMIT - 1,
                 group: EXACT_INT_LIMIT - 1,
                 ..ItemParamsGpu::default()
             },
         ];
         let t = item_texels(&items);
-        assert_eq!((t.width, t.height, t.channels), (1024, 1, 4));
+        assert_eq!((t.width, t.height, t.channels), (ITEM_TABLE_WIDTH, 1, 4));
         let back = back_items(&t, items.len());
         assert_eq!(
             bytemuck::cast_slice::<_, u8>(&back),
             bytemuck::cast_slice::<_, u8>(&items),
             "bit for bit"
         );
-        // 257 items need a second row: 256 a row.
-        assert_eq!(item_texels(&vec![ItemParamsGpu::default(); 257]).height, 2);
+        // 205 items need a second row: 204 whole 5-texel items per 1020-wide row.
+        assert_eq!(item_texels(&vec![ItemParamsGpu::default(); 205]).height, 2);
     }
 
     #[test]

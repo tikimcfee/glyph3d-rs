@@ -34,37 +34,7 @@ pub const SPARSE_EMOJI_INIT_ROWS: u32 = 2;
 /// ~5.6 MiB/layer; all 3,985 cells in Noto Color Emoji fit in 64 layers < 256 WebGPU limit).
 pub const SPARSE_EMOJI_MAX_ROWS: u32 = 8;
 
-/// Uniform buffer payload describing the live [`SparseEmojiTexture`] grid geometry.
-///
-/// Layout (32 bytes, std140 / WGSL uniform aligned):
-/// ```wgsl
-/// struct EmojiAtlasParams {
-///     cell_size: vec2<u32>,   // offset 0  (8 B): cell width, height in texels (e.g. 136, 128)
-///     cols: u32,              // offset 8  (4 B): cells per row (0 while placeholder is bound)
-///     rows: u32,              // offset 12 (4 B): rows per layer (0 while placeholder is bound)
-///     layer_size: vec2<f32>,  // offset 16 (8 B): layer width, height in texels as f32
-///     layers: u32,            // offset 24 (4 B): allocated array layers (0 while placeholder)
-///     mip_levels: u32,        // offset 28 (4 B): mip levels per layer (1 while placeholder, 4 for 136x128)
-/// };
-/// ```
-#[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct EmojiAtlasParams {
-    pub cell_size: [u32; 2],
-    pub cols: u32,
-    pub rows: u32,
-    pub layer_size: [f32; 2],
-    pub layers: u32,
-    pub mip_levels: u32,
-}
-
-const _: () = assert!(std::mem::size_of::<EmojiAtlasParams>() == 32);
-
-impl Default for EmojiAtlasParams {
-    fn default() -> Self {
-        SparseEmojiGrid::empty().to_params()
-    }
-}
+pub use glyph_field::EmojiAtlasParams;
 
 /// Pure geometry and growth schedule for [`SparseEmojiTexture`] (host-side, no `wgpu` needed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -227,10 +227,14 @@ impl From<&ItemParams> for glyph_field::ItemParamsGpu {
             pages_wide: p.pages_wide,
             page_cols: p.page_cols,
             scroll_rows: p.scroll_rows,
-            has_page: if p.has_page { 1 } else { 0 },
+            flags: if p.has_page {
+                glyph_field::ITEM_FLAG_HAS_PAGE
+            } else {
+                0
+            },
             line_height_lo,
             group: 0,
-            _pad2: 0,
+            ..Self::default()
         }
     }
 }

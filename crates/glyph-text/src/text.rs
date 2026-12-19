@@ -79,6 +79,16 @@ pub struct WorldEntry {
     pub flags: u32,
 }
 
+impl<T: ResolveGlyph + ?Sized> ResolveGlyph for std::sync::Arc<T> {
+    fn resolve(&self, cp: u32) -> WorldEntry {
+        (**self).resolve(cp)
+    }
+
+    fn cluster_table(&self) -> Option<(&[u32], u32, f32)> {
+        (**self).cluster_table()
+    }
+}
+
 impl ResolveGlyph for TrieTable {
     fn resolve(&self, cp: u32) -> WorldEntry {
         let e = self.lookup(cp);

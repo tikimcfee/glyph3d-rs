@@ -15,12 +15,11 @@
 //! Plus the colour-emoji sheet (2026-09-10, `out/EMOJI.md`):
 //!   emoji-sheet.bin (G3ES) — the vendored font's PNG bytes verbatim, one cell
 //!                            per bitmap glyph, keyed by the font's glyph id
-//! [`EmojiSheet`] parses it; [`EmojiTexture`] decodes every cell into an
-//! `Rgba8UnormSrgb` 2D-array texture with box-filtered mips and uploads it.
-//! The sheet is the ONE thing here that is decoded rather than copied, so the
-//! decode is where platform differences could enter — which is why the
-//! decoder is the `image` crate's PNG path and nothing else, the filter is
-//! integer arithmetic, and a unit test pins both on a known 2×2 image.
+//! [`EmojiSheet`] parses it on the CPU; GPU upload now goes lazily cell-by-cell
+//! through [`crate::SparseEmojiSource`] + [`crate::SparseEmojiTexture`] +
+//! [`crate::SharedGlyphAtlas`] (the eager 362 MiB full-sheet mip cache was
+//! retired in Wave 2). [`box_down_straight`] and [`mip_levels_for`] are shared
+//! with [`crate::sparse_emoji`], pinned by unit tests on a known 2×2 image.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -120,14 +119,6 @@ pub struct TrieTable {
     /// Direct 256-entry fast-path table for all single-byte characters.
     /// Unmapped bytes / multibyte UTF-8 lead/continuation bytes have `glyph_id == u32::MAX`.
     pub fast_byte_table: [AsciiFastEntry; 256],
-    /// Precomputed device-side tables (indices, measures, counts) in world units.
-    pub device_block_indices: Vec<u32>,
-    pub device_measures: Vec<f32>,
-    pub device_counts: Vec<u32>,
-    /// Precomputed cluster tables: candidacy bitmap and pair filter.
-    pub cluster_bitmap: Vec<u32>,
-    pub pair_secondary_offsets: Vec<u32>,
-    pub pair_secondary_values: Vec<u32>,
 }
 
 /// Precomputed fast-path metadata for single-byte ASCII characters (0x00..=0x7F).
@@ -151,47 +142,6 @@ pub struct AsciiFastEntry {
 
 impl AsciiFastEntry {
     pub const SENTINEL: u32 = u32::MAX;
-}
-
-fn compute_cluster_tables(sequences: &[u32], seq_max: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-    if sequences.is_empty() {
-        return (Vec::new(), Vec::new(), Vec::new());
-    }
-    let stride = 2 + seq_max as usize;
-    let mut bitmap = vec![0u32; 0x110000 / 32 + 1];
-    for i in (0..sequences.len()).step_by(stride) {
-        let cp = sequences[i + 2] as usize;
-        bitmap[cp >> 5] |= 1 << (cp & 31);
-    }
-    assert!(
-        (0..sequences.len())
-            .step_by(stride)
-            .all(|e| (0..sequences[e + 1] as usize).all(|k| sequences[e + 2 + k] != 0)),
-        "sequence entry with a zero element would break the pair filter's sentinel"
-    );
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
-    for e in (0..sequences.len()).step_by(stride) {
-        if sequences[e + 1] >= 2 {
-            pairs.push((sequences[e + 2], sequences[e + 3]));
-        }
-    }
-    pairs.sort_unstable();
-    pairs.dedup();
-    let mut offsets = vec![0u32; 0x110000 + 2];
-    for &(first, _) in &pairs {
-        offsets[first as usize + 1] += 1;
-    }
-    for i in 1..offsets.len() {
-        offsets[i] += offsets[i - 1];
-    }
-    let mut cursor = offsets.clone();
-    let mut values = vec![0u32; pairs.len()];
-    for &(first, second) in &pairs {
-        let s = cursor[first as usize] as usize;
-        values[s] = second;
-        cursor[first as usize] += 1;
-    }
-    (bitmap, offsets, values)
 }
 
 impl TrieTable {
@@ -287,20 +237,6 @@ impl TrieTable {
             .collect();
         let mut ascii_table = [None; 128];
         let em = metrics.em_height_fu;
-        let stride = entry_stride as usize;
-        let n = blocks.len() / stride;
-        let mut device_measures = Vec::with_capacity(n * 2);
-        let mut device_counts = Vec::with_capacity(n * 2);
-        for e in 0..n {
-            let o = e * stride;
-            device_counts.push(blocks[o]);
-            device_measures.push(crate::text::fu_to_world(blocks[o + 1] as i32, em));
-            device_measures.push(crate::text::fu_to_world(blocks[o + 2] as i32, em));
-            device_counts.push(blocks[o + 3]);
-        }
-        let device_block_indices = block_index.clone();
-        let (cluster_bitmap, pair_secondary_offsets, pair_secondary_values) =
-            compute_cluster_tables(&sequences, seq_max);
 
         let mut t = Self {
             metrics,
@@ -324,12 +260,6 @@ impl TrieTable {
                 is_newline: false,
                 seq_lead: false,
             }; 256],
-            device_block_indices,
-            device_measures,
-            device_counts,
-            cluster_bitmap,
-            pair_secondary_offsets,
-            pair_secondary_values,
         };
         // THE INVARIANTS HyperLayout's ASCII fast paths rest on, checked
         // against the table itself (`layout_hyper/char_resolve.rs`):
@@ -525,73 +455,20 @@ impl TrieTable {
     }
 }
 
-/// The atlas on the host (2026-10-31: no device type in it — the scene and
-/// layout read it, and a renderer uploads it: [`AtlasGpu`] for wgpu, the
-/// float tables for makepad).
+/// Legacy host-side baked atlas container (kept lean without eager emoji PNG
+/// decoding or the retired 362 MiB mip cache; GPU rendering uses
+/// [`crate::SharedGlyphAtlas`] + [`crate::SparseEmojiTexture`]).
 pub struct Atlas {
     /// The Slug curve and glyph-map texel payloads, as read.
     pub curves: SlugTexels,
     pub glyphmap: SlugTexels,
     pub metrics: PrimaryMetrics,
-    /// The CPU-side codepoint→slot trie (Stage E1: shared with the engine
-    /// cross-check via [`TrieTable`]).
-    pub trie: TrieTable,
-    /// The colour-emoji sheet, decoded with its mip chain; the shader's
-    /// mode-1 branch samples it once a renderer uploads it.
-    pub emoji: EmojiLevels,
-    /// Per SLOT, what a bitmap glyph's pixels average to — linear rgb,
-    /// alpha-weighted, plus its mean alpha — for the far-LOD backdrop tint
-    /// (`glyph_scene::seg_tint`), which otherwise only knows the instance's
-    /// text colour, a colour an emoji does not display. `None` for every
-    /// slot that is not a bitmap with a cell.
-    pub slot_ink: Vec<Option<[f32; 4]>>,
-    /// Per-slot advance in world units ([`slot_advances`]), which a renderer
-    /// uploads as a resident storage buffer.
+    /// The CPU-side codepoint→slot trie (shared via `Arc`).
+    pub trie: Arc<TrieTable>,
+    /// Lazy sparse emoji source backed by `emoji-sheet.bin` (0 PNGs decoded on load).
+    pub emoji_source: Arc<crate::SparseEmojiSource>,
+    /// Per-slot advance in world units ([`slot_advances`]).
     pub glyph_advances: Vec<f32>,
-}
-
-#[cfg(feature = "wgpu")]
-/// The atlas on a wgpu device: what [`Atlas`] uploads to.
-pub struct AtlasGpu {
-    pub curves: wgpu::Texture,
-    pub glyphmap: wgpu::Texture,
-    pub emoji: EmojiTexture,
-    pub glyph_advances: wgpu::Buffer,
-}
-
-#[cfg(feature = "wgpu")]
-impl AtlasGpu {
-    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &Atlas) -> Self {
-        let curves = upload_uint_texture(
-            device,
-            queue,
-            "slug curves",
-            atlas.curves.width(),
-            atlas.curves.height(),
-            atlas.curves.payload(),
-        );
-        let glyphmap = upload_uint_texture(
-            device,
-            queue,
-            "slug glyphmap",
-            atlas.glyphmap.width(),
-            atlas.glyphmap.height(),
-            atlas.glyphmap.payload(),
-        );
-        let emoji = EmojiTexture::upload(device, queue, &atlas.emoji);
-        use wgpu::util::DeviceExt;
-        let glyph_advances = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("glyph advances"),
-            contents: bytemuck::cast_slice(&atlas.glyph_advances),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-        Self {
-            curves,
-            glyphmap,
-            emoji,
-            glyph_advances,
-        }
-    }
 }
 
 // ── the colour-emoji sheet (G3ES) ─────────────────────────────────────────
@@ -906,438 +783,16 @@ pub fn box_down_straight(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "wgpu")]
-/// The sheet on the device: an `Rgba8UnormSrgb` 2D-array texture, one layer
-/// per sheet layer, `mip_levels` levels, straight alpha. The shader (step 5)
-/// samples with filtering and premultiplies after the sample. Views are the
-/// scene's to make (a D2Array view per bind group, as for the Slug textures).
-pub struct EmojiTexture {
-    pub texture: wgpu::Texture,
-    /// Bytes uploaded across all layers and levels.
-    pub texture_bytes: u64,
-}
-
-const CACHE_MAGIC: &[u8; 4] = b"G3MC"; // Glyph3D Mip Cache
-const CACHE_VERSION: u32 = 1;
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct CacheHeader {
-    magic: [u8; 4],
-    version: u32,
-    source_len: u64,
-    source_mtime_secs: u64,
-    layers: u32,
-    layer_w: u32,
-    layer_h: u32,
-    mip_levels: u32,
-    cell_count: u32,
-    _reserved0: u32,
-    _reserved: [u8; 16],
-}
-
-enum CachedLevels {
-    Mmap {
-        mmap: memmap2::Mmap,
-        data_offset: usize,
-        total_bytes: usize,
-    },
-    Owned(Vec<Vec<Vec<u8>>>),
-}
-
-struct CachedEmoji {
-    levels: CachedLevels,
-    cell_ink: Vec<[f32; 4]>,
-}
-
-fn try_load_cache(
-    cache_path: &Path,
-    sheet_path: &Path,
-    sheet: &EmojiSheet,
-    mip_levels: u32,
-) -> Option<CachedEmoji> {
-    let meta = std::fs::metadata(sheet_path).ok()?;
-    let source_len = meta.len();
-    let source_mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let file = std::fs::File::open(cache_path).ok()?;
-    // SAFETY: the cache is this renderer's own derived file and is only ever replaced
-    // whole (`save_cache` writes a .tmp and renames it), never rewritten in place, so
-    // the mapped bytes cannot change under the mapping. Another process truncating it
-    // in place would break this; nothing in the tree does.
-    let mmap = unsafe { memmap2::Mmap::map(&file).ok()? };
-    let _ = mmap.advise(memmap2::Advice::WillNeed);
-    if mmap.len() < std::mem::size_of::<CacheHeader>() {
-        return None;
-    }
-    let hdr: CacheHeader = *bytemuck::from_bytes(&mmap[..std::mem::size_of::<CacheHeader>()]);
-
-    if hdr.magic != *CACHE_MAGIC
-        || hdr.version != CACHE_VERSION
-        || hdr.source_len != source_len
-        || hdr.source_mtime_secs != source_mtime_secs
-        || hdr.layers != sheet.layers
-        || hdr.layer_w != sheet.layer_w
-        || hdr.layer_h != sheet.layer_h
-        || hdr.mip_levels != mip_levels
-        || hdr.cell_count as usize != sheet.cells.len()
-    {
-        return None;
-    }
-
-    let ink_offset = std::mem::size_of::<CacheHeader>();
-    let ink_bytes = hdr.cell_count as usize * std::mem::size_of::<[f32; 4]>();
-    if mmap.len() < ink_offset + ink_bytes {
-        return None;
-    }
-    let cell_ink: Vec<[f32; 4]> =
-        bytemuck::cast_slice(&mmap[ink_offset..ink_offset + ink_bytes]).to_vec();
-
-    let data_offset = ink_offset + ink_bytes;
-    let mut total_bytes = 0usize;
-    for _ in 0..hdr.layers {
-        let (mut w, mut h) = (hdr.layer_w, hdr.layer_h);
-        for _ in 0..hdr.mip_levels {
-            total_bytes += (w * h * 4) as usize;
-            w /= 2;
-            h /= 2;
-        }
-    }
-    if mmap.len() < data_offset + total_bytes {
-        return None;
-    }
-
-    Some(CachedEmoji {
-        levels: CachedLevels::Mmap {
-            mmap,
-            data_offset,
-            total_bytes,
-        },
-        cell_ink,
-    })
-}
-
-fn save_cache(
-    cache_path: &Path,
-    sheet_path: &Path,
-    sheet: &EmojiSheet,
-    mip_levels: u32,
-    levels: &[Vec<Vec<u8>>],
-    cell_ink: &[[f32; 4]],
-) -> Result<(), std::io::Error> {
-    use std::io::Write;
-    let meta = std::fs::metadata(sheet_path)?;
-    let source_len = meta.len();
-    let source_mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let hdr = CacheHeader {
-        magic: *CACHE_MAGIC,
-        version: CACHE_VERSION,
-        source_len,
-        source_mtime_secs,
-        layers: sheet.layers,
-        layer_w: sheet.layer_w,
-        layer_h: sheet.layer_h,
-        mip_levels,
-        cell_count: sheet.cells.len() as u32,
-        _reserved0: 0,
-        _reserved: [0; 16],
-    };
-
-    let tmp_path = cache_path.with_extension("cache.tmp");
-    let file = std::fs::File::create(&tmp_path)?;
-    let mut writer = std::io::BufWriter::with_capacity(16 * 1024 * 1024, file);
-    writer.write_all(bytemuck::bytes_of(&hdr))?;
-    writer.write_all(bytemuck::cast_slice(cell_ink))?;
-    for chain in levels {
-        for data in chain {
-            writer.write_all(data)?;
-        }
-    }
-    writer.flush()?;
-    drop(writer);
-    std::fs::rename(&tmp_path, cache_path)?;
-    Ok(())
-}
-
-/// The emoji sheet's texels on the host, ready to upload (2026-10-26, split
-/// from the wgpu upload so a host with its own renderer, the makepad port,
-/// loads the same bytes): the sheet parsed, and every layer's mip chain
-/// from the mip cache beside it, or decoded and box-filtered (and the cache
-/// written) when there is none.
-pub struct EmojiLevels {
-    pub sheet: EmojiSheet,
-    pub mip_levels: u32,
-    /// Per cell: alpha-weighted mean linear rgb + mean alpha (see
-    /// `EmojiSheet::decode_layers`).
-    pub cell_ink: Vec<[f32; 4]>,
-    levels: CachedLevels,
-}
-
-impl EmojiLevels {
-    pub fn load(path: &Path) -> Self {
-        let t0 = std::time::Instant::now();
-        let sheet = EmojiSheet::load(path);
-        let t_parse = t0.elapsed();
-        let mip_levels = mip_levels_for(sheet.cell_w, sheet.cell_h);
-        let cache_path = path.with_extension("cache");
-
-        let (levels, cell_ink, from_cache, t_decode, t_mips) =
-            match try_load_cache(&cache_path, path, &sheet, mip_levels) {
-                Some(cached) => {
-                    let t_cache = t0.elapsed() - t_parse;
-                    (
-                        cached.levels,
-                        cached.cell_ink,
-                        true,
-                        std::time::Duration::ZERO,
-                        t_cache,
-                    )
-                }
-                None => {
-                    let (level0, cell_ink) = sheet.decode_layers();
-                    let t_decode = t0.elapsed() - t_parse;
-                    let mut levels: Vec<Vec<Vec<u8>>> = Vec::with_capacity(sheet.layers as usize);
-                    for base in level0 {
-                        let mut chain = vec![base];
-                        let (mut w, mut h) = (sheet.layer_w, sheet.layer_h);
-                        for _ in 1..mip_levels {
-                            let next = box_down_straight(
-                                chain.last().expect("a chain starts with its base level"),
-                                w,
-                                h,
-                            );
-                            w /= 2;
-                            h /= 2;
-                            chain.push(next);
-                        }
-                        levels.push(chain);
-                    }
-                    let t_mips = t0.elapsed() - t_parse - t_decode;
-                    if let Err(e) =
-                        save_cache(&cache_path, path, &sheet, mip_levels, &levels, &cell_ink)
-                    {
-                        log::warn!(
-                            "failed to write atlas mip cache to {}: {e}",
-                            cache_path.display()
-                        );
-                    }
-                    (
-                        CachedLevels::Owned(levels),
-                        cell_ink,
-                        false,
-                        t_decode,
-                        t_mips,
-                    )
-                }
-            };
-        let levels = Self {
-            sheet,
-            mip_levels,
-            cell_ink,
-            levels,
-        };
-        let sheet = &levels.sheet;
-        log::info!(
-            "emoji sheet: {} cells ({}x{}, {} ppem, bearing y {}, advance {} px) in {} layer(s) of {}x{}, \
-             {} mip levels, {:.1} MiB of texels; {} codepoints, {} sequences carried; font sha256 {:08x}…; \
-             parse {:.1} ms, decode {:.1} ms on {} threads, mips {:.1} ms{}",
-            sheet.cells.len(),
-            sheet.cell_w,
-            sheet.cell_h,
-            sheet.ppem,
-            sheet.bearing_y,
-            sheet.advance_px,
-            sheet.layers,
-            sheet.layer_w,
-            sheet.layer_h,
-            mip_levels,
-            levels.byte_len() as f64 / (1 << 20) as f64,
-            sheet.codepoints.len(),
-            sheet.sequence_count,
-            sheet.font_sha256[0].swap_bytes(),
-            t_parse.as_secs_f64() * 1e3,
-            t_decode.as_secs_f64() * 1e3,
-            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
-            t_mips.as_secs_f64() * 1e3,
-            if from_cache { " (cached)" } else { "" },
-        );
-        levels
-    }
-
-    /// Every layer's chain in bytes: layers × levels of `w × h × 4`.
-    pub fn byte_len(&self) -> usize {
-        let mut total = 0usize;
-        for _ in 0..self.sheet.layers {
-            let (mut w, mut h) = (self.sheet.layer_w, self.sheet.layer_h);
-            for _ in 0..self.mip_levels {
-                total += (w * h * 4) as usize;
-                w /= 2;
-                h /= 2;
-            }
-        }
-        total
-    }
-
-    /// The texels into `dst` (exactly [`Self::byte_len`] bytes): layer-major,
-    /// each layer's levels from 0 down, rows tight, sRGB-encoded RGBA8 with
-    /// straight alpha — what the device upload stages.
-    pub fn copy_into(&self, dst: &mut [u8]) {
-        assert_eq!(
-            dst.len(),
-            self.byte_len(),
-            "the destination holds every layer's chain"
-        );
-        match &self.levels {
-            CachedLevels::Mmap {
-                mmap,
-                data_offset,
-                total_bytes,
-            } => {
-                use rayon::prelude::*;
-                const CHUNK_SIZE: usize = 32 * 1024 * 1024;
-                // `try_load_cache` accepted the cache only with layers, layer
-                // size and mip count equal to the sheet's, so its data is
-                // `byte_len` long.
-                let src = &mmap[*data_offset..*data_offset + *total_bytes];
-                dst.par_chunks_mut(CHUNK_SIZE)
-                    .zip(src.par_chunks(CHUNK_SIZE))
-                    .for_each(|(d, s)| d.copy_from_slice(s));
-            }
-            CachedLevels::Owned(layers) => {
-                let mut cursor = 0;
-                for chain in layers {
-                    for data in chain {
-                        dst[cursor..cursor + data.len()].copy_from_slice(data);
-                        cursor += data.len();
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl EmojiTexture {
-    /// The decoded levels onto the device, one layer per sheet layer.
-    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, host: &EmojiLevels) -> Self {
-        let t0 = std::time::Instant::now();
-        let total_texture_bytes = host.byte_len() as u64;
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("emoji sheet"),
-            size: wgpu::Extent3d {
-                width: host.sheet.layer_w,
-                height: host.sheet.layer_h,
-                depth_or_array_layers: host.sheet.layers,
-            },
-            mip_level_count: host.mip_levels,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("emoji sheet staging"),
-            size: total_texture_bytes,
-            usage: wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
-        });
-        {
-            let mut mapped = staging
-                .slice(..)
-                .get_mapped_range_mut()
-                .expect("staging mapped range");
-            let dest_ptr = mapped.slice(..).as_raw_element_ptr().as_ptr();
-            // SAFETY: the staging buffer was created mapped, `total_texture_bytes`
-            // = `host.byte_len()` long, and this scope's mapping is its only view.
-            let dst =
-                unsafe { std::slice::from_raw_parts_mut(dest_ptr, total_texture_bytes as usize) };
-            host.copy_into(dst);
-        }
-        let (sheet, mip_levels) = (&host.sheet, host.mip_levels);
-        staging.unmap();
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("emoji texture blit"),
-        });
-        let mut buffer_offset = 0u64;
-        for layer in 0..sheet.layers {
-            let (mut w, mut h) = (sheet.layer_w, sheet.layer_h);
-            for level in 0..mip_levels {
-                assert!(
-                    (w * 4).is_multiple_of(UPLOAD_PITCH_ALIGN),
-                    "emoji mip {level}: pitch {} not aligned",
-                    w * 4
-                );
-                let bytes = (w * h * 4) as u64;
-                encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &staging,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: buffer_offset,
-                            bytes_per_row: Some(w * 4),
-                            rows_per_image: Some(h),
-                        },
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: level,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: layer,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                buffer_offset += bytes;
-                w /= 2;
-                h /= 2;
-            }
-        }
-        queue.submit([encoder.finish()]);
-        let texture_bytes = total_texture_bytes;
-        log::info!(
-            "emoji sheet uploaded: {:.1} MiB in {} layer(s) of {} mip levels, enqueue {:.1} ms",
-            texture_bytes as f64 / (1 << 20) as f64,
-            sheet.layers,
-            mip_levels,
-            t0.elapsed().as_secs_f64() * 1e3,
-        );
-        Self {
-            texture,
-            texture_bytes,
-        }
-    }
-}
-
-/// Per-slot advance in world units: the `glyph_advances` table every glyph
-/// shader reads by atlas slot. A bitmap slot with a cell, and every slot
-/// past the web's 4,431 (the appended emoji and sequence slots), takes the
-/// trie's bitmap advance; every other slot the primary font's cell.
+/// Per-slot advance in world units for the baked `TrieTable`.
+/// A bitmap slot with a cell (`TrieTable::is_emoji_glyph`) takes the trie's
+/// bitmap advance; every other slot takes the primary font's cell advance.
 pub fn slot_advances(trie: &TrieTable) -> Vec<f32> {
     let em = trie.metrics.em_height_fu;
     let primary_adv = crate::text::fu_to_world(trie.metrics.advance_fu as i32, em);
     let bitmap_adv = crate::text::fu_to_world(trie.bitmap_advance_fu, em);
-    (0..trie.slot_count as usize)
+    (0..trie.slot_count)
         .map(|s| {
-            if trie.emoji_cell[s].is_some() || s >= 4431 {
+            if trie.is_emoji_glyph(s) {
                 bitmap_adv
             } else {
                 primary_adv
@@ -1446,67 +901,17 @@ fn check_magic(words: &[u32], expected: &str, path: &Path) {
     );
 }
 
-#[cfg(feature = "wgpu")]
-/// Upload a raw u32 texel payload as a 1024-wide Rgba32Uint texture.
-fn upload_uint_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    width: u32,
-    height: u32,
-    payload: &[u32],
-) -> wgpu::Texture {
-    assert_eq!(
-        payload.len(),
-        (width * height * 4) as usize,
-        "{label}: payload size mismatch"
-    );
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba32Uint,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        bytemuck::cast_slice(payload),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 16), // RGBA32Uint = 16 B/texel; 1024*16 is 256-aligned
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    texture
-}
-
 impl Atlas {
     /// Load from the workspace atlas directory (`<crate>/../assets/atlas`),
-    /// with the emoji sheet at `emoji_sheet` (the `--emoji-sheet` flag; the
-    /// default is the committed one beside the other bins).
+    /// with the emoji sheet at `emoji_sheet` (indexed lazily via
+    /// [`crate::SparseEmojiSource`]; zero PNGs decoded at load).
     pub fn load(emoji_sheet: &Path) -> Self {
         Self::load_from(&crate::atlas_dir(), emoji_sheet)
     }
 
     pub fn load_from(dir: &Path, emoji_sheet: &Path) -> Self {
-        let ((curves, glyphmap), trie, emoji) = std::thread::scope(|s| {
+        let use_default_trie = dir == crate::atlas_dir();
+        let ((curves, glyphmap), trie, emoji_source) = std::thread::scope(|s| {
             let h_bins = s.spawn(|| {
                 std::thread::scope(|s2| {
                     let h_cv = s2.spawn(|| SlugTexels::read(&dir.join("curves.bin"), "G3CV"));
@@ -1514,12 +919,22 @@ impl Atlas {
                     (h_cv.join().expect("curves read"), gm)
                 })
             });
-            let h_emoji = s.spawn(|| EmojiLevels::load(emoji_sheet));
-            let trie = TrieTable::load(dir);
+            let h_emoji = s.spawn(|| {
+                Arc::new(
+                    crate::SparseEmojiSource::load(emoji_sheet).unwrap_or_else(|e| {
+                        panic!("failed to open {}: {e}", emoji_sheet.display())
+                    }),
+                )
+            });
+            let trie = if use_default_trie {
+                default_trie()
+            } else {
+                Arc::new(TrieTable::load(dir))
+            };
             (
                 h_bins.join().expect("bins read"),
                 trie,
-                h_emoji.join().expect("emoji sheet load"),
+                h_emoji.join().expect("emoji sheet open"),
             )
         });
 
@@ -1545,16 +960,6 @@ impl Atlas {
             metrics.em_height_fu,
         );
 
-        let slot_ink: Vec<Option<[f32; 4]>> = trie
-            .emoji_cell
-            .iter()
-            .map(|c| c.map(|c| emoji.cell_ink[c as usize]))
-            .collect();
-        log::info!(
-            "slot ink: {} of {} slots are bitmap cells with a mean colour for the backdrop",
-            slot_ink.iter().filter(|s| s.is_some()).count(),
-            slot_ink.len()
-        );
         let glyph_advances = slot_advances(&trie);
 
         Self {
@@ -1562,8 +967,7 @@ impl Atlas {
             glyphmap,
             metrics,
             trie,
-            emoji,
-            slot_ink,
+            emoji_source,
             glyph_advances,
         }
     }

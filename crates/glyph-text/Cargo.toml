@@ -6,9 +6,10 @@ description = "Text metrics, layout fold, codepoint trie, Slug/emoji atlas, and 
 
 [features]
 default = ["wgpu"]
-# Upload atlas and emoji textures onto a wgpu device (`AtlasGpu`, `EmojiTexture`).
-# Off, the crate is the host side alone (no wgpu in its tree).
-wgpu = ["dep:wgpu"]
+# Upload sparse emoji and shared banded Slug atlas textures onto a wgpu device
+# (`SharedGlyphAtlas`, `SparseEmojiTexture`). Off, the crate is the host side
+# alone (no wgpu in its tree).
+wgpu = ["dep:wgpu", "glyph-field/wgpu"]
 # Optional: `WrapMode` and `ClusterMode` as clap `ValueEnum`s.
 clap = ["dep:clap"]
 
