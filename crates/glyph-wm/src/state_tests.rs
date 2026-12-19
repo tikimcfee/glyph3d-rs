@@ -2681,3 +2681,74 @@ fn restore_snapshot_syncs_pinned_layout_insets_for_restored_mode() {
     assert!(dst.restore_snapshot(&snap_2d, &remap));
     assert_eq!(dst.outputs[&o_dst].pinned_layout_insets, None);
 }
+
+#[test]
+fn tiled_terminal_keeps_allocated_slot_frame_on_zoomed_constraints_while_floating_clamps() {
+    let mut s = WmState::new();
+    s.gap = 10.0;
+    s.pad = 10.0;
+    s.centering = Centering::Never;
+    let (_o, _w) = s.add_output("narrow", (420.0, 600.0), 1.0);
+    s.drain_effects();
+
+    let mut spec_a = WindowSpec::new(SurfaceId(10), "term-a", "terminal");
+    spec_a.constraints = SizeConstraints {
+        min_width: 180.0,
+        min_height: 120.0,
+        step_x: Some(9.0),
+        step_y: Some(20.0),
+        ..SizeConstraints::default()
+    };
+    let mut spec_b = WindowSpec::new(SurfaceId(11), "term-b", "terminal");
+    spec_b.constraints = spec_a.constraints;
+
+    let a = s.open_window(spec_a).expect("open term-a");
+    let b = s.open_window(spec_b).expect("open term-b");
+    s.drain_effects();
+
+    // Two side-by-side splits in 400px usable width -> 195px each (NOT truncated to 189px!).
+    close(s.windows[&a].bounds.width, 195.0);
+    close(s.windows[&b].bounds.width, 195.0);
+    close(s.windows[&a].bounds.height, 580.0);
+
+    // Zoom term-a to extreme 48px cell height (step_x=22, step_y=48, min_width=176):
+    // frame stays exact 195x580 (neither shrinks to 176 nor clips/overflows right edge!).
+    s.windows.get_mut(&a).unwrap().constraints = SizeConstraints {
+        min_width: 176.0,
+        min_height: 96.0,
+        step_x: Some(22.0),
+        step_y: Some(48.0),
+        ..SizeConstraints::default()
+    };
+    s.relayout_all();
+    close(s.windows[&a].bounds.width, 195.0);
+    close(s.windows[&a].bounds.height, 580.0);
+
+    // Even if a caller supplies an oversized min_width on a discrete-stepped tiled terminal,
+    // tiled bounds still stay anchored to the allocated slot (195px) rather than overflowing.
+    s.windows.get_mut(&a).unwrap().constraints.min_width = 440.0;
+    s.relayout_all();
+    close(s.windows[&a].bounds.width, 195.0);
+
+    // Floating windows with discrete steps still clamp & snap to their SizeConstraints.
+    s.windows.get_mut(&b).unwrap().constraints = SizeConstraints {
+        min_width: 180.0,
+        min_height: 120.0,
+        step_x: Some(20.0),
+        step_y: Some(20.0),
+        ..SizeConstraints::default()
+    };
+    s.dispatch(WmAction::FocusWindow(b));
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: b,
+        x: 20.0,
+        y: 20.0,
+        width: 50.0,
+        height: 40.0,
+    });
+    assert!(s.windows[&b].bounds.width >= 180.0);
+    assert!(s.windows[&b].bounds.height >= 120.0);
+    close(s.windows[&b].bounds.width % 20.0, 0.0);
+    close(s.windows[&b].bounds.height % 20.0, 0.0);
+}

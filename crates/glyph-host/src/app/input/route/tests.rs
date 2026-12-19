@@ -225,6 +225,9 @@ fn only_moving_and_resizing_repeat_their_command() {
         (HostKeyCommand::TogglePalette, false),
         (HostKeyCommand::Wm(WmAction::CloseFocused), false),
         (HostKeyCommand::Wm(WmAction::ToggleFullscreen), false),
+        (HostKeyCommand::ContentZoomIn, true),
+        (HostKeyCommand::ContentZoomOut, true),
+        (HostKeyCommand::ContentZoomReset, false),
         (HostKeyCommand::Copy, false),
         (HostKeyCommand::Paste, false),
     ];

@@ -217,9 +217,19 @@ impl StageApp {
         if !next.links.remote_oauth_ssh_forward {
             self.loopback_bridge.cleanup();
         }
-        for provider in self.providers.values_mut() {
+        self.viewer.set_default_text_scale(next.viewer.text_scale);
+        self.guide.set_default_text_scale(next.viewer.text_scale);
+        let font_aspect = self.compositor_font_aspect();
+        for (&sid, provider) in &mut self.providers {
             if let HostProvider::Terminal(term) = provider {
+                term.set_font_aspect(font_aspect);
                 term.set_config(next.terminal.clone());
+                if let Some(&win_id) = self.wm.surface_window.get(&sid) {
+                    if let Some(win) = self.wm.windows.get_mut(&win_id) {
+                        win.constraints =
+                            glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;
+                    }
+                }
             }
         }
         self.live_config = next;

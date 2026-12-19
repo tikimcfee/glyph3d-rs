@@ -122,6 +122,11 @@ pub(super) enum PasteTarget {
     Surface(SurfaceId),
 }
 
+/// Persistence key in [`StageStateFile::pane_font_sizes`] for the File Viewer modal.
+pub(super) const VIEWER_ZOOM_KEY: &str = "viewer";
+/// Persistence key in [`StageStateFile::pane_font_sizes`] for the User Guide window.
+pub(super) const GUIDE_ZOOM_KEY: &str = "guide";
+
 /// Top-level `glyph-host` multi-output compositor application.
 pub struct StageApp {
     opts: StageOptions,
@@ -145,6 +150,9 @@ pub struct StageApp {
     kill_arm: ArmedKillState,
     autosave: StateAutosave,
     state_path: PathBuf,
+    /// Per-pane saved font-size overrides (logical px), persisted in `state.json` under
+    /// `pane_font_sizes`. Keyed by `"term:<group>/<termd_id>"`, `"viewer"`, or `"guide"`.
+    pane_font_sizes: BTreeMap<String, f32>,
     config_path: Option<PathBuf>,
     /// Optional base `stage.json` used to seed an isolated instance's config once on first boot.
     isolated_config_seed: Option<PathBuf>,
@@ -310,6 +318,7 @@ impl StageApp {
             kill_arm: ArmedKillState::new(),
             autosave: StateAutosave::new(),
             state_path,
+            pane_font_sizes: BTreeMap::new(),
             config_path,
             isolated_config_seed,
             live_config: StageLiveConfig::default(),
@@ -439,6 +448,36 @@ impl StageApp {
 
     fn make_wake_fn(&self) -> Arc<dyn Fn() + Send + Sync> {
         Arc::clone(&self.wake)
+    }
+
+    /// Active monospace aspect ratio (`advance / em_height`) from the live compositor font,
+    /// falling back to [`crate::providers::terminal::DEFAULT_FONT_ASPECT`] in headless tests.
+    pub(super) fn compositor_font_aspect(&self) -> f32 {
+        self.compositor
+            .as_ref()
+            .and_then(|c| c.font())
+            .map(|f| f.aspect)
+            .filter(|a| a.is_finite() && *a > 0.2 && *a <= 1.2)
+            .unwrap_or(crate::providers::terminal::DEFAULT_FONT_ASPECT)
+    }
+
+    /// True when the active output is currently in Overview mode.
+    pub(super) fn active_output_in_overview(&self) -> bool {
+        self.wm
+            .seat
+            .active_output
+            .and_then(|o| self.wm.outputs.get(&o))
+            .is_some_and(|o| o.overview)
+    }
+
+    /// Whether a blocking chrome overlay or UI text input owns keyboard focus, preventing content
+    /// zoom chords from silently scaling a background pane.
+    pub(super) fn zoom_blocked_by_chrome(&self) -> bool {
+        self.palette.is_open()
+            || self.spawn_modal.is_open()
+            || self.context_menu.is_open()
+            || self.settings.is_open()
+            || self.active_ui_text_target().is_some()
     }
 
     /// Which Stage UI text field currently owns text input focus (matching `on_ime_commit`

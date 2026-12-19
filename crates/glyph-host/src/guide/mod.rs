@@ -9,9 +9,10 @@ pub mod docs;
 use glam::Vec2;
 use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
-    build_guide, guide_content_width_px, guide_link_at, guide_visible_lines, layout_guide_section,
-    parse_guide_link_hit, parse_guide_markdown, slugify_heading, GuideDisplayLine, GuideLineKind,
-    GuideModel, GuideSection, GuideTabItem, LinkKind, ThemeTokens, UiDrawList, GUIDE_DEFAULT_SIZE,
+    build_guide, guide_content_width_px, guide_link_at, guide_visible_lines_for,
+    layout_guide_section_with_aspect, parse_guide_link_hit, parse_guide_markdown, slugify_heading,
+    GuideDisplayLine, GuideLineKind, GuideModel, GuideSection, GuideTabItem, LinkKind, ThemeTokens,
+    UiDrawList, CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX, GUIDE_DEFAULT_SIZE,
 };
 use glyph_wm::Rect2D;
 use winit::keyboard::{Key, KeyCode, NamedKey};
@@ -51,6 +52,8 @@ pub struct GuideWindow {
     last_draw: Option<UiDrawList>,
     last_viewport: (f32, f32),
     last_font_px: f32,
+    default_text_scale: f32,
+    content_font_override: Option<f32>,
     char_aspect: f32,
 }
 
@@ -83,6 +86,8 @@ impl GuideWindow {
             last_draw: None,
             last_viewport: GUIDE_DEFAULT_SIZE,
             last_font_px: ThemeTokens::dark().font_px,
+            default_text_scale: crate::live_config::DEFAULT_VIEWER_TEXT_SCALE,
+            content_font_override: None,
             char_aspect: glyph_ui::guide::DEFAULT_CHAR_ASPECT,
         }
     }
@@ -93,6 +98,104 @@ impl GuideWindow {
         if aspect.is_finite() && aspect > 0.1 && aspect <= 2.0 {
             self.char_aspect = aspect;
         }
+    }
+
+    /// Update the configured default viewer/guide content scale multiplier (`viewer.text_scale`).
+    pub fn set_default_text_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.default_text_scale = scale.clamp(
+                crate::live_config::MIN_VIEWER_TEXT_SCALE,
+                crate::live_config::MAX_VIEWER_TEXT_SCALE,
+            );
+            if self.content_font_override.is_none() {
+                self.last_draw = None;
+            }
+        }
+    }
+
+    /// Configured default content font size (`theme_font_px * default_text_scale`, clamped).
+    #[must_use]
+    pub fn default_font_px(&self, theme_font_px: f32) -> f32 {
+        let base = if theme_font_px.is_finite() && theme_font_px > 0.0 {
+            theme_font_px
+        } else {
+            ThemeTokens::dark().font_px
+        };
+        (base * self.default_text_scale).clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX)
+    }
+
+    /// Effective content font size in logical pixels for `theme_font_px`: per-pane override when
+    /// set, else [`Self::default_font_px`].
+    #[must_use]
+    pub fn effective_font_px(&self, theme_font_px: f32) -> f32 {
+        let raw = self
+            .content_font_override
+            .unwrap_or_else(|| self.default_font_px(theme_font_px));
+        raw.clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX)
+    }
+
+    /// Per-pane saved font-size override (logical px), or `None` when following Settings default.
+    #[must_use]
+    pub const fn font_px_override(&self) -> Option<f32> {
+        self.content_font_override
+    }
+
+    /// Set (or clear with `None`) the Guide window's per-pane font-size override, re-anchoring
+    /// scroll position proportionally.
+    pub fn set_font_px_override(&mut self, override_px: Option<f32>, theme_font_px: f32) -> bool {
+        let normalized = override_px
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX).round());
+        let old_eff = self.effective_font_px(theme_font_px);
+        let override_changed = match (self.content_font_override, normalized) {
+            (Some(a), Some(b)) => (a - b).abs() > 1e-3,
+            (None, None) => false,
+            _ => true,
+        };
+        let old_total = self
+            .build_model(self.last_viewport, theme_font_px)
+            .lines
+            .len();
+        let old_scroll = self.scroll_offset;
+        self.content_font_override = normalized;
+        let new_eff = self.effective_font_px(theme_font_px);
+        if (new_eff - old_eff).abs() > 1e-3 {
+            let win_size = self.window_size(self.last_viewport);
+            let new_total = self
+                .build_model(self.last_viewport, theme_font_px)
+                .lines
+                .len();
+            let new_visible = guide_visible_lines_for(win_size, new_eff).max(1);
+            let new_max = new_total.saturating_sub(new_visible);
+            self.scroll_offset = if old_total > 0 {
+                let frac = (old_scroll as f32 / old_total as f32).clamp(0.0, 1.0);
+                ((frac * new_total as f32).round() as usize).min(new_max)
+            } else {
+                0
+            };
+            self.last_draw = None;
+            return true;
+        }
+        if override_changed {
+            self.last_draw = None;
+        }
+        override_changed
+    }
+
+    /// Step the Guide window's content font size by `delta_px` (e.g. `+2.0` / `-2.0`).
+    pub fn step_font_size(&mut self, delta_px: f32, theme_font_px: f32) -> (bool, f32) {
+        let cur = self.effective_font_px(theme_font_px);
+        let next = (cur + delta_px)
+            .clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX)
+            .round();
+        let changed = self.set_font_px_override(Some(next), theme_font_px);
+        (changed, self.effective_font_px(theme_font_px))
+    }
+
+    /// Reset the Guide window's content font size back to the Settings default.
+    pub fn reset_font_size(&mut self, theme_font_px: f32) -> (bool, f32) {
+        let changed = self.set_font_px_override(None, theme_font_px);
+        (changed, self.effective_font_px(theme_font_px))
     }
 
     /// Whether the floating Guide window is currently visible.
@@ -413,7 +516,8 @@ impl GuideWindow {
 
         // Scroll navigation keys.
         let win_size = self.window_size(viewport);
-        let visible = guide_visible_lines(win_size).max(1);
+        let eff_px = self.effective_font_px(theme.font_px);
+        let visible = guide_visible_lines_for(win_size, eff_px).max(1);
         let page = visible.saturating_sub(2).max(1);
         let max_s = self.max_scroll_for(viewport, theme.font_px);
         let prev_scroll = self.scroll_offset;
@@ -565,6 +669,7 @@ impl GuideWindow {
     }
 
     fn build_model(&self, viewport: (f32, f32), font_px: f32) -> GuideModel {
+        let eff_px = self.effective_font_px(font_px);
         let win_size = self.window_size(viewport);
         let content_w = guide_content_width_px(win_size);
         let query = self.search_query.trim();
@@ -572,7 +677,7 @@ impl GuideWindow {
         if query.is_empty() {
             let active = self.sections.get(self.active_section);
             let lines = active
-                .map(|s| layout_guide_section(s, content_w, font_px))
+                .map(|s| layout_guide_section_with_aspect(s, content_w, eff_px, self.char_aspect))
                 .unwrap_or_default();
             let tabs = self
                 .sections
@@ -585,10 +690,11 @@ impl GuideWindow {
                     match_count: None,
                 })
                 .collect();
-            let visible = guide_visible_lines(win_size).max(1);
+            let visible = guide_visible_lines_for(win_size, eff_px).max(1);
             let scroll_offset = self.scroll_offset.min(lines.len().saturating_sub(visible));
             return GuideModel {
                 char_aspect: self.char_aspect,
+                content_font_px: Some(eff_px),
                 tabs,
                 active_title: active.map_or_else(|| "Guide".to_owned(), |s| s.title.clone()),
                 active_index: self.active_section,
@@ -611,7 +717,8 @@ impl GuideWindow {
         let mut total_matches = 0usize;
 
         for (idx, sec) in self.sections.iter().enumerate() {
-            let sec_lines = layout_guide_section(sec, content_w, font_px);
+            let sec_lines =
+                layout_guide_section_with_aspect(sec, content_w, eff_px, self.char_aspect);
             let matched: Vec<GuideDisplayLine> = sec_lines
                 .into_iter()
                 .filter(|line| {
@@ -653,10 +760,11 @@ impl GuideWindow {
             ));
         }
 
-        let visible = guide_visible_lines(win_size).max(1);
+        let visible = guide_visible_lines_for(win_size, eff_px).max(1);
         let scroll_offset = self.scroll_offset.min(lines.len().saturating_sub(visible));
         GuideModel {
             char_aspect: self.char_aspect,
+            content_font_px: Some(eff_px),
             tabs,
             active_title: self
                 .sections
@@ -674,8 +782,9 @@ impl GuideWindow {
     }
 
     fn max_scroll_for(&self, viewport: (f32, f32), font_px: f32) -> usize {
+        let eff_px = self.effective_font_px(font_px);
         let model = self.build_model(viewport, font_px);
-        let visible = guide_visible_lines(self.window_size(viewport)).max(1);
+        let visible = guide_visible_lines_for(self.window_size(viewport), eff_px).max(1);
         model.lines.len().saturating_sub(visible)
     }
 
@@ -1256,5 +1365,44 @@ mod tests {
                 raw: "https://example.org/docs".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn guide_zoom_scaling_reanchors_scroll_and_respects_default_scale() {
+        let theme = ThemeTokens::dark();
+        let mut md = String::from("## Long Guide\n\n");
+        for i in 1..=80 {
+            md.push_str(&format!(
+                "- Bullet item {i} describing Stage content scaling and readability.\n"
+            ));
+        }
+        let mut g = GuideWindow::from_markdown(&md);
+        g.open();
+        let _ = g.build_draw_list(vp(), &theme);
+        g.scroll_offset = 25;
+        let _ = g.build_draw_list(vp(), &theme);
+
+        for px in [10.0_f32, 13.0, 24.0, 36.0] {
+            let _ = g.set_font_px_override(Some(px), theme.font_px);
+            assert_eq!(g.effective_font_px(theme.font_px), px);
+            let (_rect, dl) = g.build_draw_list(vp(), &theme);
+            let (_, body_px, _) = glyph_ui::content_font_sizes(px);
+            assert!(
+                dl.texts.iter().any(|t| (t.font_px - body_px).abs() < 0.05),
+                "guide body must render at {body_px}px for base {px}px"
+            );
+            assert!(
+                g.scroll_offset > 0,
+                "proportional scroll re-anchor must stay scrolled into doc at {px}px"
+            );
+        }
+
+        // Settings default scale leaves explicit override intact until reset.
+        g.set_default_text_scale(1.4);
+        assert_eq!(g.effective_font_px(theme.font_px), 36.0);
+        let (changed, reset_px) = g.reset_font_size(theme.font_px);
+        assert!(changed);
+        assert_eq!(g.font_px_override(), None);
+        assert!((reset_px - 18.2).abs() < 0.05);
     }
 }

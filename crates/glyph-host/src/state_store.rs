@@ -76,6 +76,10 @@ pub struct StageStateFile {
     /// a file from an older Stage: unknown ids stay hidden that once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_terminals: Option<BTreeSet<String>>,
+    /// Per-pane saved content font sizes in logical pixels, keyed by stable content identity:
+    /// `"term:<group>/<termd_id>"` for terminals, `"viewer"` for File Viewer, `"guide"` for Guide.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pane_font_sizes: BTreeMap<String, f32>,
 }
 
 impl StageStateFile {
@@ -91,6 +95,7 @@ impl StageStateFile {
             dock_machine_folds: BTreeSet::new(),
             recent_palette_commands: Vec::new(),
             known_terminals: None,
+            pane_font_sizes: BTreeMap::new(),
         }
     }
 

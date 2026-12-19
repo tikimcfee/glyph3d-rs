@@ -316,6 +316,9 @@ impl StageApp {
         self.sync_terminal_env();
         let local = self.terms.local.clone();
         if let Some(saved) = preloaded_state.as_ref() {
+            // Restore saved per-pane font sizes BEFORE opening saved terminal windows so every
+            // restored terminal starts with its saved `(cw, ch)` and `SizeConstraints`.
+            self.restore_pane_font_sizes(&saved.pane_font_sizes);
             // The ids the file saw are its own namespace's.
             if saved.namespace == self.opts.termd_ns {
                 self.terms.known_local = saved
@@ -447,7 +450,58 @@ impl StageApp {
         }
     }
 
+    /// Load sanitized per-pane font-size overrides from persisted state into `self.pane_font_sizes`
+    /// and apply them onto `viewer`, `guide`, and any currently open terminal panes.
+    pub(super) fn restore_pane_font_sizes(&mut self, saved: &BTreeMap<String, f32>) {
+        self.pane_font_sizes.clear();
+        for (key, &raw_px) in saved {
+            if !raw_px.is_finite() || raw_px <= 0.0 {
+                continue;
+            }
+            let clamped = if key.starts_with("term:") {
+                raw_px
+                    .clamp(
+                        crate::providers::terminal::MIN_TERMINAL_CELL_HEIGHT,
+                        crate::providers::terminal::MAX_TERMINAL_CELL_HEIGHT,
+                    )
+                    .round()
+            } else {
+                raw_px
+                    .clamp(glyph_ui::CONTENT_MIN_FONT_PX, glyph_ui::CONTENT_MAX_FONT_PX)
+                    .round()
+            };
+            self.pane_font_sizes.insert(key.clone(), clamped);
+        }
+
+        let theme_font_px = self.live_config.theme.font_px;
+        let viewer_override = self.pane_font_sizes.get(VIEWER_ZOOM_KEY).copied();
+        let _ = self
+            .viewer
+            .set_font_px_override(viewer_override, theme_font_px);
+        let guide_override = self.pane_font_sizes.get(GUIDE_ZOOM_KEY).copied();
+        let _ = self
+            .guide
+            .set_font_px_override(guide_override, theme_font_px);
+
+        let aspect = self.compositor_font_aspect();
+        for (&sid, provider) in &mut self.providers {
+            if let HostProvider::Terminal(term) = provider {
+                term.set_font_aspect(aspect);
+                let key = terminals::term_zoom_key(term.target(), term.id());
+                let saved_px = self.pane_font_sizes.get(&key).copied();
+                let _ = term.set_font_size_override(saved_px, None);
+                if let Some(&win_id) = self.wm.surface_window.get(&sid) {
+                    if let Some(win) = self.wm.windows.get_mut(&win_id) {
+                        win.constraints =
+                            glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn apply_persisted_state(&mut self, primary_out: OutputId, saved: StageStateFile) {
+        self.restore_pane_font_sizes(&saved.pane_font_sizes);
         // Re-open persisted 3D Repo directories if they exist and aren't already open (capped at 4).
         let mut opened_repos: HashSet<PathBuf> = self
             .providers
@@ -554,6 +608,7 @@ impl StageApp {
         state.dock_folds = self.terms.folds.clone();
         state.dock_machine_folds = self.dock.collapsed_machines().clone();
         state.recent_palette_commands = self.palette.recent_labels().to_vec();
+        state.pane_font_sizes = self.pane_font_sizes.clone();
         state
     }
 

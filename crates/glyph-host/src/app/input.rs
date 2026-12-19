@@ -17,14 +17,138 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
 use self::route::{route_key, KeyRoute, KeyView, UiTextChord};
-use super::{PasteTarget, StageApp};
+use super::terminals::term_zoom_key;
+use super::{PasteTarget, StageApp, GUIDE_ZOOM_KEY, VIEWER_ZOOM_KEY};
 use crate::clipboard::ClipboardTarget;
 use crate::input::{key_event_to_surface_input, mouse_button_from_winit, HostKeyCommand};
 use crate::kill_arm::ArmedBy;
 use crate::metrics::NOTICE_ACTION_WARN_COLOR;
 use crate::palette::PaletteOutcome;
 use crate::providers::repo_scene::resolve_default_repo_dir;
+use crate::providers::terminal::{
+    MAX_TERMINAL_CELL_HEIGHT, MIN_TERMINAL_CELL_HEIGHT, TERMINAL_ZOOM_STEP_PX,
+};
 use crate::providers::HostProvider;
+use crate::viewer::VIEWER_ZOOM_STEP_PX;
+
+/// Transient HUD notice color for content font-size zoom feedback.
+const ZOOM_NOTICE_COLOR: [f32; 4] = [0.24, 0.78, 0.96, 1.0];
+/// Maximum character budget of the dock transient notice pill (`metrics::MAX_TRANSIENT_NOTICE_CHARS`).
+const ZOOM_NOTICE_MAX_CHARS: usize = 28;
+
+/// Content zoom operation shared by keyboard bindings, Command Palette, and `ControlPort`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Get/Set variants consumed by ControlPort zoom handler in the next commit"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ZoomAction {
+    Get,
+    In { repeat: bool },
+    Out { repeat: bool },
+    Reset,
+    Set(f32),
+}
+
+/// Kind of content pane resolved by a zoom query or mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ZoomTargetKind {
+    Terminal,
+    Viewer,
+    Guide,
+    Other,
+}
+
+impl ZoomTargetKind {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by ControlPort zoom reply serialization in the next commit"
+        )
+    )]
+    #[must_use]
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::Viewer => "viewer",
+            Self::Guide => "guide",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Structured result of querying or mutating a content pane's font size.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "fields consumed by ControlPort zoom reply serialization in the next commit"
+    )
+)]
+#[derive(Clone, Debug)]
+pub(super) struct ZoomResult {
+    pub(super) kind: ZoomTargetKind,
+    pub(super) target: String,
+    pub(super) window_id: Option<WindowId>,
+    pub(super) font_px: f32,
+    pub(super) default_font_px: f32,
+    pub(super) override_font_px: Option<f32>,
+    pub(super) scale: f32,
+    pub(super) cell_size: Option<(f32, f32)>,
+    pub(super) cols: Option<u16>,
+    pub(super) rows: Option<u16>,
+    pub(super) changed: bool,
+}
+
+/// Format `(pill_label, full_log_message)` for a terminal zoom notice so the dock pill (capped at
+/// 28 chars) always keeps the new pixel size and `(cols×rows)` suffix intact.
+pub(super) fn format_terminal_zoom_notice(
+    title: &str,
+    px: f32,
+    cols: u16,
+    rows: u16,
+    is_reset: bool,
+) -> (String, String) {
+    let clean = title.trim();
+    let display_name = if clean.is_empty() { "shell" } else { clean };
+    let px_i = px.round() as i32;
+    let suffix = if is_reset {
+        format!(": default ({px_i}px)")
+    } else {
+        format!(": {px_i}px ({cols}×{rows})")
+    };
+    let full = if is_reset {
+        format!("Terminal {display_name}: default ({px_i}px, {cols}×{rows})")
+    } else {
+        format!("Terminal {display_name}: {px_i}px ({cols}×{rows})")
+    };
+    let suffix_chars = suffix.chars().count();
+    let budget = ZOOM_NOTICE_MAX_CHARS.saturating_sub(suffix_chars);
+    let prefixed = format!("Terminal {display_name}");
+    let prefix = if prefixed.chars().count() <= budget {
+        prefixed
+    } else if display_name.chars().count() <= budget {
+        display_name.to_owned()
+    } else {
+        glyph_ui::truncate_with_ellipsis(display_name, budget.max(1)).into_owned()
+    };
+    (format!("{prefix}{suffix}"), full)
+}
+
+fn format_doc_zoom_notice(name: &str, px: f32, base_px: f32, is_reset: bool) -> (String, String) {
+    let px_i = px.round() as i32;
+    let scale = (px / base_px.max(1.0)).max(0.1);
+    let msg = if is_reset {
+        format!("{name}: default ({px_i}px)")
+    } else {
+        format!("{name}: {px_i}px ({scale:.1}×)")
+    };
+    (msg.clone(), msg)
+}
 
 impl StageApp {
     pub(super) fn set_output_cursor(&mut self, output_id: OutputId, icon: CursorIcon) {
@@ -84,6 +208,16 @@ impl StageApp {
         event_loop: &ActiveEventLoop,
         output_id: OutputId,
         cmd: HostKeyCommand,
+    ) {
+        self.dispatch_host_key_command_with_repeat(event_loop, output_id, cmd, false);
+    }
+
+    pub(super) fn dispatch_host_key_command_with_repeat(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        output_id: OutputId,
+        cmd: HostKeyCommand,
+        repeat: bool,
     ) {
         tracing::info!(
             target: "glyph_host::action",
@@ -166,10 +300,310 @@ impl StageApp {
             HostKeyCommand::Copy => self.handle_host_copy(),
             HostKeyCommand::Paste => self.handle_host_paste(),
             HostKeyCommand::RenameTerminal => self.rename_focused_terminal(output_id),
+            HostKeyCommand::ContentZoomIn => {
+                let _ = self.dispatch_content_zoom(ZoomAction::In { repeat });
+            }
+            HostKeyCommand::ContentZoomOut => {
+                let _ = self.dispatch_content_zoom(ZoomAction::Out { repeat });
+            }
+            HostKeyCommand::ContentZoomReset => {
+                let _ = self.dispatch_content_zoom(ZoomAction::Reset);
+            }
         }
         self.sync_macos_option_as_alt();
         self.drain_wm_effects();
         self.screens.mark_redraw_all();
+    }
+
+    /// True when content zoom chords (`Super+= / - / 0`) should pass straight through to a
+    /// focused nested Wayland app rather than being intercepted by Stage.
+    pub(super) fn should_pass_zoom_to_wayland(&self) -> bool {
+        if self.zoom_blocked_by_chrome()
+            || self.viewer.is_open()
+            || self.guide.is_open()
+            || self.active_output_in_overview()
+        {
+            return false;
+        }
+        self.wm
+            .seat
+            .keyboard_focus
+            .and_then(|win_id| self.wm.windows.get(&win_id))
+            .and_then(|win| self.providers.get(&win.surface))
+            .is_some_and(|p| matches!(p, HostProvider::Wayland(_)))
+    }
+
+    /// Apply a zoom action to the top-most eligible focused content pane following strict focus
+    /// safety:
+    /// 1. Any blocking chrome modal (`Settings`, `CommandPalette`, `SpawnModal`, `ContextMenu`,
+    ///    or focused UI text input) returns `None` (no-op; never scales a background pane).
+    /// 2. Open `FileViewer` modal -> zooms `FileViewer`.
+    /// 3. Open `Guide` modal -> zooms `Guide`.
+    /// 4. Overview active -> returns `None` (no-op).
+    /// 5. Focused zoomable WM window (e.g. `Terminal`) -> zooms that pane.
+    pub(super) fn dispatch_content_zoom(&mut self, action: ZoomAction) -> Option<ZoomResult> {
+        if self.zoom_blocked_by_chrome() {
+            return None;
+        }
+        if self.viewer.is_open() {
+            return Some(self.apply_content_zoom_to_viewer(action, true));
+        }
+        if self.guide.is_open() {
+            return Some(self.apply_content_zoom_to_guide(action, true));
+        }
+        if self.active_output_in_overview() {
+            return None;
+        }
+        let win_id = self.wm.seat.keyboard_focus?;
+        let sid = self.wm.windows.get(&win_id).map(|w| w.surface)?;
+        self.apply_content_zoom_to_surface(win_id, sid, action, true)
+    }
+
+    /// Query or mutate the File Viewer's per-pane content font size.
+    pub(super) fn apply_content_zoom_to_viewer(
+        &mut self,
+        action: ZoomAction,
+        emit_notice: bool,
+    ) -> ZoomResult {
+        let base_px = self.live_config.theme.font_px;
+        let default_font_px = self.viewer.default_font_px(base_px);
+        let changed = match action {
+            ZoomAction::Get => false,
+            ZoomAction::In { .. } => self.viewer.step_font_size(VIEWER_ZOOM_STEP_PX, base_px).0,
+            ZoomAction::Out { .. } => self.viewer.step_font_size(-VIEWER_ZOOM_STEP_PX, base_px).0,
+            ZoomAction::Reset => self.viewer.reset_font_size(base_px).0,
+            ZoomAction::Set(px) => self.viewer.set_font_px_override(Some(px), base_px),
+        };
+        let font_px = self.viewer.effective_font_px(base_px);
+        let override_font_px = self.viewer.font_px_override();
+        let map_changed = match override_font_px {
+            Some(ov) => self
+                .pane_font_sizes
+                .insert(VIEWER_ZOOM_KEY.to_owned(), ov)
+                .is_none_or(|prev| (prev - ov).abs() > 1e-3),
+            None => self.pane_font_sizes.remove(VIEWER_ZOOM_KEY).is_some(),
+        };
+        if !matches!(action, ZoomAction::Get) {
+            if map_changed {
+                self.mark_state_dirty();
+            }
+            if changed || map_changed {
+                self.screens.mark_redraw_all();
+            }
+            if emit_notice {
+                let (pill, msg) = format_doc_zoom_notice(
+                    "File Viewer",
+                    font_px,
+                    base_px,
+                    matches!(action, ZoomAction::Reset),
+                );
+                self.record_diagnostic_notice("info", "zoom", pill, msg, ZOOM_NOTICE_COLOR);
+            }
+        }
+        ZoomResult {
+            kind: ZoomTargetKind::Viewer,
+            target: VIEWER_ZOOM_KEY.to_owned(),
+            window_id: None,
+            font_px,
+            default_font_px,
+            override_font_px,
+            scale: font_px / base_px.max(1.0),
+            cell_size: None,
+            cols: None,
+            rows: None,
+            changed: changed || map_changed,
+        }
+    }
+
+    /// Query or mutate the User Guide's per-pane content font size.
+    pub(super) fn apply_content_zoom_to_guide(
+        &mut self,
+        action: ZoomAction,
+        emit_notice: bool,
+    ) -> ZoomResult {
+        let base_px = self.live_config.theme.font_px;
+        let default_font_px = self.guide.default_font_px(base_px);
+        let changed = match action {
+            ZoomAction::Get => false,
+            ZoomAction::In { .. } => self.guide.step_font_size(VIEWER_ZOOM_STEP_PX, base_px).0,
+            ZoomAction::Out { .. } => self.guide.step_font_size(-VIEWER_ZOOM_STEP_PX, base_px).0,
+            ZoomAction::Reset => self.guide.reset_font_size(base_px).0,
+            ZoomAction::Set(px) => self.guide.set_font_px_override(Some(px), base_px),
+        };
+        let font_px = self.guide.effective_font_px(base_px);
+        let override_font_px = self.guide.font_px_override();
+        let map_changed = match override_font_px {
+            Some(ov) => self
+                .pane_font_sizes
+                .insert(GUIDE_ZOOM_KEY.to_owned(), ov)
+                .is_none_or(|prev| (prev - ov).abs() > 1e-3),
+            None => self.pane_font_sizes.remove(GUIDE_ZOOM_KEY).is_some(),
+        };
+        if !matches!(action, ZoomAction::Get) {
+            if map_changed {
+                self.mark_state_dirty();
+            }
+            if changed || map_changed {
+                self.screens.mark_redraw_all();
+            }
+            if emit_notice {
+                let (pill, msg) = format_doc_zoom_notice(
+                    "Guide",
+                    font_px,
+                    base_px,
+                    matches!(action, ZoomAction::Reset),
+                );
+                self.record_diagnostic_notice("info", "zoom", pill, msg, ZOOM_NOTICE_COLOR);
+            }
+        }
+        ZoomResult {
+            kind: ZoomTargetKind::Guide,
+            target: GUIDE_ZOOM_KEY.to_owned(),
+            window_id: None,
+            font_px,
+            default_font_px,
+            override_font_px,
+            scale: font_px / base_px.max(1.0),
+            cell_size: None,
+            cols: None,
+            rows: None,
+            changed: changed || map_changed,
+        }
+    }
+
+    /// Query or mutate one WM surface's content font size (terminals and any future zoomable
+    /// `HostProvider`). Returns `None` for non-zoomable surfaces (e.g. Wayland, 3D Repo).
+    pub(super) fn apply_content_zoom_to_surface(
+        &mut self,
+        win_id: WindowId,
+        sid: SurfaceId,
+        action: ZoomAction,
+        emit_notice: bool,
+    ) -> Option<ZoomResult> {
+        let font_aspect = self.compositor_font_aspect();
+        let title = self
+            .wm
+            .windows
+            .get(&win_id)
+            .map(|w| w.title.clone())
+            .unwrap_or_default();
+
+        match self.providers.get_mut(&sid)? {
+            HostProvider::Terminal(term) => {
+                term.set_font_aspect(font_aspect);
+                let zoom_key = term_zoom_key(term.target(), term.id());
+                let default_font_px = self
+                    .live_config
+                    .terminal
+                    .cell_height
+                    .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
+                    .round();
+                let now = Instant::now();
+                let changed = match action {
+                    ZoomAction::Get => false,
+                    ZoomAction::In { repeat } => {
+                        term.step_font_size(TERMINAL_ZOOM_STEP_PX, now, repeat).0
+                    }
+                    ZoomAction::Out { repeat } => {
+                        term.step_font_size(-TERMINAL_ZOOM_STEP_PX, now, repeat).0
+                    }
+                    ZoomAction::Reset => term.reset_font_size(now).0,
+                    ZoomAction::Set(px) => term.set_font_size_override(Some(px), None),
+                };
+                let font_px = term.effective_font_px();
+                let override_font_px = term.font_size_override();
+                let cell_size = term.cell_size();
+                let (cols, rows) = term.desired_cells();
+                let fresh_constraints =
+                    glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;
+                let fallback_name = term.id().to_owned();
+
+                if let Some(win) = self.wm.windows.get_mut(&win_id) {
+                    win.constraints = fresh_constraints;
+                }
+
+                let map_changed = match override_font_px {
+                    Some(ov) => self
+                        .pane_font_sizes
+                        .insert(zoom_key.clone(), ov)
+                        .is_none_or(|prev| (prev - ov).abs() > 1e-3),
+                    None => self.pane_font_sizes.remove(&zoom_key).is_some(),
+                };
+
+                if !matches!(action, ZoomAction::Get) {
+                    self.clear_hovered_terminal_link();
+                    self.refresh_hovered_terminal_link_from_cursor();
+                    if map_changed {
+                        self.mark_state_dirty();
+                    }
+                    if changed || map_changed {
+                        self.screens.mark_redraw_all();
+                    }
+                    if emit_notice {
+                        let name = if title.trim().is_empty() {
+                            fallback_name.as_str()
+                        } else {
+                            title.as_str()
+                        };
+                        let (pill, msg) = format_terminal_zoom_notice(
+                            name,
+                            font_px,
+                            cols,
+                            rows,
+                            matches!(action, ZoomAction::Reset),
+                        );
+                        self.record_diagnostic_notice("info", "zoom", pill, msg, ZOOM_NOTICE_COLOR);
+                    }
+                }
+
+                Some(ZoomResult {
+                    kind: ZoomTargetKind::Terminal,
+                    target: zoom_key,
+                    window_id: Some(win_id),
+                    font_px,
+                    default_font_px,
+                    override_font_px,
+                    scale: font_px / default_font_px.max(1.0),
+                    cell_size: Some(cell_size),
+                    cols: Some(cols),
+                    rows: Some(rows),
+                    changed: changed || map_changed,
+                })
+            }
+            other => {
+                let current_px = other.font_px()?;
+                let changed = match action {
+                    ZoomAction::Get => false,
+                    ZoomAction::In { .. } => {
+                        other.set_font_px_override(Some(current_px + VIEWER_ZOOM_STEP_PX), None)
+                    }
+                    ZoomAction::Out { .. } => {
+                        other.set_font_px_override(Some(current_px - VIEWER_ZOOM_STEP_PX), None)
+                    }
+                    ZoomAction::Reset => other.set_font_px_override(None, None),
+                    ZoomAction::Set(px) => other.set_font_px_override(Some(px), None),
+                };
+                let font_px = other.font_px().unwrap_or(current_px);
+                let override_font_px = other.font_px_override();
+                let cell_size = other.cell_size();
+                if !matches!(action, ZoomAction::Get) && changed {
+                    self.screens.mark_redraw_all();
+                }
+                Some(ZoomResult {
+                    kind: ZoomTargetKind::Other,
+                    target: format!("window:{}", win_id.0),
+                    window_id: Some(win_id),
+                    font_px,
+                    default_font_px: font_px,
+                    override_font_px,
+                    scale: 1.0,
+                    cell_size,
+                    cols: None,
+                    rows: None,
+                    changed,
+                })
+            }
+        }
     }
 
     /// Write text copied from Stage (terminal selection, UI text field, or OSC 52 `"c"`) to the
@@ -904,10 +1338,15 @@ impl StageApp {
         let looked_up = code.and_then(|c| self.keybinds.lookup_command(c, mods));
         // Only intercept `Copy`/`Paste` keybinds when a Stage UI text field or a Stage terminal
         // owns focus so nested Wayland GUI apps keep their own `Ctrl+Shift+C/V` shortcuts.
-        let keybind = looked_up.filter(|cmd| {
-            !matches!(cmd, HostKeyCommand::Copy | HostKeyCommand::Paste)
-                || ui_text_focused
-                || focused_is_terminal
+        // Pass `ContentZoom*` chords through to a focused Wayland app whenever no Stage overlay,
+        // chrome modal, or Overview intercepts keyboard focus.
+        let zoom_passes_to_wayland = self.should_pass_zoom_to_wayland();
+        let keybind = looked_up.filter(|cmd| match cmd {
+            HostKeyCommand::Copy | HostKeyCommand::Paste => ui_text_focused || focused_is_terminal,
+            HostKeyCommand::ContentZoomIn
+            | HostKeyCommand::ContentZoomOut
+            | HostKeyCommand::ContentZoomReset => !zoom_passes_to_wayland,
+            _ => true,
         });
         let view = KeyView {
             pressed,
@@ -1017,7 +1456,12 @@ impl StageApp {
                 // Release any modifiers/keys held in the Wayland seat before a WM chord
                 // runs so switching focus or opening the palette never latches Ctrl/Alt.
                 self.wayland.release_all_keys();
-                self.dispatch_host_key_command(event_loop, output_id, cmd);
+                self.dispatch_host_key_command_with_repeat(
+                    event_loop,
+                    output_id,
+                    cmd,
+                    event.repeat,
+                );
             }
             KeyRoute::IgnoreCommandRepeat
             | KeyRoute::IgnoreMovedRepeat
@@ -1433,5 +1877,317 @@ mod tests {
                 .as_deref(),
             Some("keep-me")
         );
+    }
+
+    #[test]
+    fn content_zoom_focus_safety_wayland_passthrough_notices_and_persistence() {
+        use super::{
+            format_terminal_zoom_notice, ZoomAction, ZoomTargetKind, GUIDE_ZOOM_KEY,
+            VIEWER_ZOOM_KEY,
+        };
+        use crate::app::terminals::term_zoom_key;
+        use crate::context_menu::{MenuTarget, TargetFacts};
+        use crate::fleet_spawn::RosterSnapshot;
+        use crate::providers::WaylandSurfaceProvider;
+        use glyph_ui::links::{LinkOrigin, LoadedViewerFile};
+        use glyph_ui::DocumentMode;
+        use glyph_wayland::{ClientId, SurfaceKey};
+        use std::path::PathBuf;
+
+        // 1. Notice formatter preserves `px (cols×rows)` suffix within 28-char pill budget.
+        let (short_pill, short_full) = format_terminal_zoom_notice("zsh", 24.0, 82, 28, false);
+        assert_eq!(short_pill, "Terminal zsh: 24px (82×28)");
+        assert_eq!(short_full, "Terminal zsh: 24px (82×28)");
+        assert!(short_pill.chars().count() <= 28);
+
+        let (long_pill, long_full) =
+            format_terminal_zoom_notice("very-long-workspace-terminal-title", 24.0, 82, 28, false);
+        assert!(
+            long_pill.chars().count() <= 28,
+            "pill too long: {long_pill}"
+        );
+        assert!(
+            long_pill.ends_with(": 24px (82×28)"),
+            "size & grid suffix must never be clipped: {long_pill}"
+        );
+        assert!(long_full.contains("very-long-workspace-terminal-title"));
+
+        let dir = private_dir("zoom-focus-persist");
+        let mut app = test_app(&dir.0);
+        app.booted = true;
+        let (out_id, _ws) = app.wm.add_output("out-1", (1280.0, 800.0), 1.0);
+        app.drain_wm_effects();
+
+        let local_target = app.terms.local.clone();
+        let (win_a, sid_a) = app
+            .open_terminal_window(
+                local_target.clone(),
+                "term-a".into(),
+                Some("zsh".into()),
+                "ready",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("open term-a");
+        let (_win_b, sid_b) = app
+            .open_terminal_window(
+                local_target.clone(),
+                "term-b".into(),
+                Some("bash".into()),
+                "ready",
+                SplitPlacement::Default,
+                false,
+            )
+            .expect("open term-b");
+        app.wm.dispatch(WmAction::FocusWindow(win_a));
+        app.drain_wm_effects();
+
+        // 2. Focus safety: blocking chrome modals NEVER silently zoom a background terminal.
+        app.settings.open();
+        assert!(app
+            .dispatch_content_zoom(ZoomAction::In { repeat: false })
+            .is_none());
+        app.settings.close();
+
+        app.palette.open();
+        assert!(app
+            .dispatch_content_zoom(ZoomAction::In { repeat: false })
+            .is_none());
+        app.palette.close();
+
+        let roster = RosterSnapshot::default();
+        app.spawn_modal.open(
+            glyph_ui::SpawnMode::Agent,
+            None,
+            Vec::new(),
+            &roster,
+            false,
+            None,
+            "~".into(),
+            Vec::new(),
+            "default".into(),
+            "agent-1".into(),
+        );
+        assert!(app
+            .dispatch_content_zoom(ZoomAction::In { repeat: false })
+            .is_none());
+        app.spawn_modal.close();
+
+        app.context_menu.open(
+            out_id,
+            (40.0, 40.0),
+            MenuTarget::Window(win_a),
+            &TargetFacts {
+                title: "zsh".into(),
+                window: Some(win_a),
+                focused: true,
+                terminal_window: true,
+                terminal: true,
+                ..TargetFacts::default()
+            },
+        );
+        assert!(app
+            .dispatch_content_zoom(ZoomAction::In { repeat: false })
+            .is_none());
+        app.close_context_menu();
+
+        // Overview mode -> no-op, terminal stays at 20px.
+        app.wm.dispatch(WmAction::ToggleOverview);
+        app.drain_wm_effects();
+        assert!(app
+            .dispatch_content_zoom(ZoomAction::In { repeat: false })
+            .is_none());
+        app.wm.dispatch(WmAction::ToggleOverview);
+        app.drain_wm_effects();
+
+        // 3. Focused terminal zoom: updates override, cell_size, notice, and pane_font_sizes.
+        let res = app
+            .dispatch_content_zoom(ZoomAction::Set(26.0))
+            .expect("zoom focused term-a");
+        assert_eq!(res.kind, ZoomTargetKind::Terminal);
+        assert_eq!(res.kind.as_str(), "terminal");
+        assert_eq!(res.window_id, Some(win_a));
+        assert_eq!(res.font_px, 26.0);
+        assert_eq!(res.default_font_px, 20.0);
+        assert_eq!(res.override_font_px, Some(26.0));
+        assert!((res.scale - 1.3).abs() < 0.01);
+        assert!(res.cell_size.is_some() && res.cols.is_some() && res.rows.is_some());
+        assert!(res.changed);
+        let notice = app.diagnostics.notice().expect("zoom notice emitted").0;
+        assert!(
+            notice.contains("26px"),
+            "notice must include new size: {notice}"
+        );
+        let key_a = term_zoom_key(&local_target, "term-a");
+        assert_eq!(app.pane_font_sizes.get(&key_a), Some(&26.0));
+        assert!(app.autosave.is_dirty());
+
+        // 4. Precedence: FileViewer > Guide > Terminal, and Viewer search focus blocks zoom.
+        app.guide.open();
+        let g_res = app
+            .dispatch_content_zoom(ZoomAction::Set(18.0))
+            .expect("zoom open guide");
+        assert_eq!(g_res.kind, ZoomTargetKind::Guide);
+        assert_eq!(g_res.target, GUIDE_ZOOM_KEY);
+        assert_eq!(g_res.font_px, 18.0);
+        assert_eq!(app.pane_font_sizes.get(GUIDE_ZOOM_KEY), Some(&18.0));
+
+        app.viewer.open_loaded(
+            LoadedViewerFile {
+                path: PathBuf::from("/tmp/readme.md"),
+                title: "readme.md".into(),
+                subtitle: "/tmp/readme.md".into(),
+                mode: DocumentMode::Markdown,
+                text: "# Hello\n\nBody text.\n".into(),
+            },
+            LinkOrigin::Local,
+            None,
+            false,
+        );
+        // Viewer open takes precedence over Guide!
+        let v_res = app
+            .dispatch_content_zoom(ZoomAction::Set(20.0))
+            .expect("zoom open viewer");
+        assert_eq!(v_res.kind, ZoomTargetKind::Viewer);
+        assert_eq!(v_res.target, VIEWER_ZOOM_KEY);
+        assert_eq!(v_res.font_px, 20.0);
+        assert_eq!(app.pane_font_sizes.get(VIEWER_ZOOM_KEY), Some(&20.0));
+        assert_eq!(app.guide.effective_font_px(13.0), 18.0);
+
+        // Focusing Viewer search input (`UiTextEdit`) blocks zoom!
+        let _ = app.viewer.handle_key_event(
+            Some(winit::keyboard::KeyCode::Slash),
+            &winit::keyboard::Key::Character("/".into()),
+            Some("/"),
+            Modifiers::default(),
+            (1280.0, 800.0),
+            &app.live_config.theme,
+        );
+        assert!(app.viewer.is_search_focused());
+        assert!(app
+            .dispatch_content_zoom(ZoomAction::In { repeat: false })
+            .is_none());
+        app.viewer.close();
+        app.guide.close();
+
+        // 5. Wayland pass-through: focused Wayland app passes zoom chords through when clear,
+        //    but NOT while Settings/Guide/Overview intercepts focus.
+        let wl_sid = app.alloc_surface_id();
+        let wl_provider = WaylandSurfaceProvider::new(
+            wl_sid,
+            SurfaceKey {
+                client: ClientId(7),
+                object_id: 1,
+            },
+            77,
+            "browser".into(),
+            "Browser".into(),
+            std::time::Instant::now(),
+        );
+        let (wl_win, _) = app
+            .register_provider_window(HostProvider::Wayland(Box::new(wl_provider)), None)
+            .expect("open wayland window");
+        app.wm.dispatch(WmAction::FocusWindow(wl_win));
+        app.drain_wm_effects();
+        assert!(app.should_pass_zoom_to_wayland());
+        assert!(app
+            .dispatch_content_zoom(ZoomAction::In { repeat: false })
+            .is_none());
+
+        app.settings.open();
+        assert!(!app.should_pass_zoom_to_wayland());
+        app.settings.close();
+        app.wm.dispatch(WmAction::ToggleOverview);
+        assert!(!app.should_pass_zoom_to_wayland());
+        app.wm.dispatch(WmAction::ToggleOverview);
+
+        // 6. Settings default change updates un-overridden term-b only, preserving term-a/viewer/guide.
+        let mut next_cfg = app.live_config.clone();
+        next_cfg.terminal.cell_height = 24.0;
+        next_cfg.viewer.text_scale = 1.4;
+        app.apply_live_config_inner(next_cfg, false, false)
+            .expect("apply live config");
+        let px_a = match app.providers.get(&sid_a) {
+            Some(HostProvider::Terminal(t)) => t.effective_font_px(),
+            _ => panic!("missing term-a"),
+        };
+        let px_b = match app.providers.get(&sid_b) {
+            Some(HostProvider::Terminal(t)) => t.effective_font_px(),
+            _ => panic!("missing term-b"),
+        };
+        assert_eq!(px_a, 26.0, "explicitly zoomed term-a must stay 26px");
+        assert_eq!(
+            px_b, 24.0,
+            "un-overridden term-b must track new default 24px"
+        );
+        assert_eq!(app.viewer.effective_font_px(13.0), 20.0);
+        assert_eq!(app.guide.effective_font_px(13.0), 18.0);
+
+        // 7. Hide (CloseWindow) retains saved zoom -> reattach restores 26px immediately!
+        app.wm.dispatch(WmAction::CloseWindow(win_a));
+        app.drain_wm_effects();
+        assert_eq!(
+            app.pane_font_sizes.get(&key_a),
+            Some(&26.0),
+            "hiding a terminal must retain its saved font size"
+        );
+        let (reattached_win, reattached_sid) = app
+            .open_terminal_window(
+                local_target.clone(),
+                "term-a".into(),
+                Some("zsh".into()),
+                "reattached",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("reopen term-a");
+        let reattached_px = match app.providers.get(&reattached_sid) {
+            Some(HostProvider::Terminal(t)) => t.effective_font_px(),
+            _ => panic!("missing reattached term-a"),
+        };
+        assert_eq!(reattached_px, 26.0, "reattached terminal must restore 26px");
+
+        // 8. State file persistence round-trip survives Stage restart.
+        assert!(app.write_stage_state());
+        let mut restarted = test_app(&dir.0);
+        let (r_out, _) = restarted.wm.add_output("out-1", (1280.0, 800.0), 1.0);
+        let saved = restarted
+            .load_persisted_state_for_boot()
+            .expect("saved state file");
+        assert_eq!(saved.pane_font_sizes.get(&key_a), Some(&26.0));
+        assert_eq!(saved.pane_font_sizes.get(VIEWER_ZOOM_KEY), Some(&20.0));
+        assert_eq!(saved.pane_font_sizes.get(GUIDE_ZOOM_KEY), Some(&18.0));
+        restarted.apply_persisted_state(r_out, saved);
+        assert_eq!(restarted.viewer.effective_font_px(13.0), 20.0);
+        assert_eq!(restarted.guide.effective_font_px(13.0), 18.0);
+        let (_, r_sid_a) = restarted
+            .open_terminal_window(
+                local_target.clone(),
+                "term-a".into(),
+                Some("zsh".into()),
+                "restarted",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("reopen term-a after restart");
+        let restarted_px = match restarted.providers.get(&r_sid_a) {
+            Some(HostProvider::Terminal(t)) => t.effective_font_px(),
+            _ => panic!("missing restarted term-a"),
+        };
+        assert_eq!(restarted_px, 26.0);
+
+        // 9. Query (`Get`) and Reset (`Super+0`) clears override back to Settings default.
+        app.wm.dispatch(WmAction::FocusWindow(reattached_win));
+        app.drain_wm_effects();
+        let got = app
+            .apply_content_zoom_to_surface(reattached_win, reattached_sid, ZoomAction::Get, false)
+            .expect("get zoom");
+        assert_eq!(got.font_px, 26.0);
+        let reset = app
+            .dispatch_content_zoom(ZoomAction::Reset)
+            .expect("reset focused term-a");
+        assert_eq!(reset.font_px, 24.0);
+        assert_eq!(reset.override_font_px, None);
+        assert!(!app.pane_font_sizes.contains_key(&key_a));
     }
 }

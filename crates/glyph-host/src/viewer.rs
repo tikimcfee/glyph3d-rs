@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use glam::Vec2;
 use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
-    build_guide, guide_content_width_px_for, guide_link_at, guide_visible_lines, layout_document,
-    layout_guide_section, layout_plain_text, parse_guide_link_hit, DocumentMode, GuideDisplayLine,
-    GuideLineKind, GuideModel, GuideSection, GuideTabItem, LinkKind, ThemeTokens, UiDrawList,
+    build_guide, guide_content_width_px_for, guide_link_at, guide_visible_lines_for,
+    layout_document, layout_guide_section_with_aspect, layout_plain_text_with_aspect,
+    parse_guide_link_hit, DocumentMode, GuideDisplayLine, GuideLineKind, GuideModel, GuideSection,
+    GuideTabItem, LinkKind, ThemeTokens, UiDrawList, CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX,
     GUIDE_DEFAULT_SIZE,
 };
 use glyph_wm::Rect2D;
@@ -28,6 +29,8 @@ use crate::links::{load_local_viewer_file, LinkOrigin, LoadedViewerFile};
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
 const MAX_HISTORY_DEPTH: usize = 64;
 const WHEEL_SCROLL_LINES: usize = 3;
+/// Step size (logical px) for File Viewer interactive content zoom.
+pub const VIEWER_ZOOM_STEP_PX: f32 = 2.0;
 
 /// Pending confirmation to load a remote file larger than the default 2 MiB preview cap
 /// (still bounded by `OP_READ_FILE`'s 8 MiB ceiling).
@@ -93,6 +96,8 @@ pub struct FileViewerWindow {
     last_draw: Option<UiDrawList>,
     last_viewport: (f32, f32),
     last_font_px: f32,
+    default_text_scale: f32,
+    content_font_override: Option<f32>,
     char_aspect: f32,
 }
 
@@ -118,6 +123,8 @@ impl FileViewerWindow {
             last_draw: None,
             last_viewport: GUIDE_DEFAULT_SIZE,
             last_font_px: ThemeTokens::dark().font_px,
+            default_text_scale: crate::live_config::DEFAULT_VIEWER_TEXT_SCALE,
+            content_font_override: None,
             char_aspect: glyph_ui::guide::DEFAULT_CHAR_ASPECT,
         }
     }
@@ -128,6 +135,117 @@ impl FileViewerWindow {
         if aspect.is_finite() && aspect > 0.1 && aspect <= 2.0 {
             self.char_aspect = aspect;
         }
+    }
+
+    /// Update the configured default viewer content scale multiplier (`viewer.text_scale`).
+    pub fn set_default_text_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.default_text_scale = scale.clamp(
+                crate::live_config::MIN_VIEWER_TEXT_SCALE,
+                crate::live_config::MAX_VIEWER_TEXT_SCALE,
+            );
+            if self.content_font_override.is_none() {
+                self.last_draw = None;
+            }
+        }
+    }
+
+    /// Configured default content font size (`theme_font_px * default_text_scale`, clamped).
+    #[must_use]
+    pub fn default_font_px(&self, theme_font_px: f32) -> f32 {
+        let base = if theme_font_px.is_finite() && theme_font_px > 0.0 {
+            theme_font_px
+        } else {
+            ThemeTokens::dark().font_px
+        };
+        (base * self.default_text_scale).clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX)
+    }
+
+    /// Effective content font size in logical pixels for `theme_font_px`: per-pane override when
+    /// set, else [`Self::default_font_px`].
+    #[must_use]
+    pub fn effective_font_px(&self, theme_font_px: f32) -> f32 {
+        let raw = self
+            .content_font_override
+            .unwrap_or_else(|| self.default_font_px(theme_font_px));
+        raw.clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX)
+    }
+
+    /// Per-pane saved font-size override (logical px), or `None` when following Settings default.
+    #[must_use]
+    pub const fn font_px_override(&self) -> Option<f32> {
+        self.content_font_override
+    }
+
+    /// Set (or clear with `None`) the File Viewer's per-pane font-size override, re-anchoring
+    /// scroll position cleanly to the current source line or proportional document offset.
+    pub fn set_font_px_override(&mut self, override_px: Option<f32>, theme_font_px: f32) -> bool {
+        let normalized = override_px
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX).round());
+        let old_eff = self.effective_font_px(theme_font_px);
+        let override_changed = match (self.content_font_override, normalized) {
+            (Some(a), Some(b)) => (a - b).abs() > 1e-3,
+            (None, None) => false,
+            _ => true,
+        };
+        let old_anchor = self.current.as_ref().map(|doc| {
+            let old_model = self.build_model(self.last_viewport, theme_font_px);
+            let top_src_line = old_model
+                .lines
+                .get(doc.scroll_offset)
+                .and_then(|l| l.source_line);
+            (doc.scroll_offset, old_model.lines.len(), top_src_line)
+        });
+        self.content_font_override = normalized;
+        let new_eff = self.effective_font_px(theme_font_px);
+        if (new_eff - old_eff).abs() > 1e-3 {
+            if let Some((old_scroll, old_total, top_src_line)) = old_anchor {
+                let win_size = self.window_size(self.last_viewport);
+                let new_model = self.build_model(self.last_viewport, theme_font_px);
+                let new_visible = guide_visible_lines_for(win_size, new_eff).max(1);
+                let new_max = new_model.lines.len().saturating_sub(new_visible);
+                let anchored = if let Some(src_line) = top_src_line {
+                    new_model
+                        .lines
+                        .iter()
+                        .position(|l| l.source_line.is_some_and(|n| n >= src_line))
+                        .unwrap_or(new_max)
+                        .min(new_max)
+                } else if old_total > 0 {
+                    let frac = (old_scroll as f32 / old_total as f32).clamp(0.0, 1.0);
+                    (frac * new_model.lines.len() as f32).round() as usize
+                } else {
+                    0
+                }
+                .min(new_max);
+                if let Some(doc) = self.current.as_mut() {
+                    doc.scroll_offset = anchored;
+                }
+            }
+            self.last_draw = None;
+            return true;
+        }
+        if override_changed {
+            self.last_draw = None;
+        }
+        override_changed
+    }
+
+    /// Step the File Viewer's content font size by `delta_px` (e.g. `+2.0` / `-2.0`).
+    pub fn step_font_size(&mut self, delta_px: f32, theme_font_px: f32) -> (bool, f32) {
+        let cur = self.effective_font_px(theme_font_px);
+        let next = (cur + delta_px)
+            .clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX)
+            .round();
+        let changed = self.set_font_px_override(Some(next), theme_font_px);
+        (changed, self.effective_font_px(theme_font_px))
+    }
+
+    /// Reset the File Viewer's content font size back to the Settings default.
+    pub fn reset_font_size(&mut self, theme_font_px: f32) -> (bool, f32) {
+        let changed = self.set_font_px_override(None, theme_font_px);
+        (changed, self.effective_font_px(theme_font_px))
     }
 
     /// Whether the floating File Viewer modal is currently visible.
@@ -380,8 +498,9 @@ impl FileViewerWindow {
             return;
         };
         let win_size = self.window_size(viewport);
+        let eff_px = self.effective_font_px(font_px);
         let model = self.build_model(viewport, font_px);
-        let visible = guide_visible_lines(win_size).max(1);
+        let visible = guide_visible_lines_for(win_size, eff_px).max(1);
         let max_s = model.lines.len().saturating_sub(visible);
         let hit_idx = model
             .lines
@@ -402,6 +521,7 @@ impl FileViewerWindow {
         let Some(doc) = self.current.as_ref() else {
             return GuideModel::default();
         };
+        let eff_px = self.effective_font_px(font_px);
         let win_size = self.window_size(viewport);
         let show_sidebar = doc.mode == DocumentMode::Markdown && doc.sections.len() > 1;
         let content_w = guide_content_width_px_for(win_size, show_sidebar);
@@ -410,7 +530,7 @@ impl FileViewerWindow {
         let make_plain_lines = || {
             doc.plain_text
                 .as_deref()
-                .map(|src| layout_plain_text(src, content_w, font_px))
+                .map(|src| layout_plain_text_with_aspect(src, content_w, eff_px, self.char_aspect))
                 .unwrap_or_default()
         };
 
@@ -420,7 +540,9 @@ impl FileViewerWindow {
                 DocumentMode::Markdown => doc
                     .sections
                     .get(doc.active_section)
-                    .map(|s| layout_guide_section(s, content_w, font_px))
+                    .map(|s| {
+                        layout_guide_section_with_aspect(s, content_w, eff_px, self.char_aspect)
+                    })
                     .unwrap_or_default(),
             };
             let tabs = doc
@@ -434,7 +556,7 @@ impl FileViewerWindow {
                     match_count: None,
                 })
                 .collect();
-            let visible = guide_visible_lines(win_size).max(1);
+            let visible = guide_visible_lines_for(win_size, eff_px).max(1);
             let scroll_offset = doc.scroll_offset.min(lines.len().saturating_sub(visible));
             let active_title = match doc.mode {
                 DocumentMode::PlainText => doc.title.clone(),
@@ -450,6 +572,7 @@ impl FileViewerWindow {
                 can_go_back: !self.history.is_empty(),
                 focus_line: doc.focus_line,
                 char_aspect: self.char_aspect,
+                content_font_px: Some(eff_px),
                 tabs,
                 active_title,
                 active_index: doc.active_section,
@@ -492,7 +615,8 @@ impl FileViewerWindow {
             }
             DocumentMode::Markdown => {
                 for (idx, sec) in doc.sections.iter().enumerate() {
-                    let sec_lines = layout_guide_section(sec, content_w, font_px);
+                    let sec_lines =
+                        layout_guide_section_with_aspect(sec, content_w, eff_px, self.char_aspect);
                     let matched: Vec<GuideDisplayLine> = sec_lines
                         .into_iter()
                         .filter(|line| {
@@ -538,7 +662,7 @@ impl FileViewerWindow {
             ));
         }
 
-        let visible = guide_visible_lines(win_size).max(1);
+        let visible = guide_visible_lines_for(win_size, eff_px).max(1);
         let scroll_offset = doc.scroll_offset.min(lines.len().saturating_sub(visible));
         GuideModel {
             window_title: doc.title.clone(),
@@ -547,6 +671,7 @@ impl FileViewerWindow {
             can_go_back: !self.history.is_empty(),
             focus_line: doc.focus_line,
             char_aspect: self.char_aspect,
+            content_font_px: Some(eff_px),
             tabs,
             active_title: doc.title.clone(),
             active_index: doc.active_section,
@@ -560,8 +685,9 @@ impl FileViewerWindow {
     }
 
     fn max_scroll_for(&self, viewport: (f32, f32), font_px: f32) -> usize {
+        let eff_px = self.effective_font_px(font_px);
         let model = self.build_model(viewport, font_px);
-        let visible = guide_visible_lines(self.window_size(viewport)).max(1);
+        let visible = guide_visible_lines_for(self.window_size(viewport), eff_px).max(1);
         model.lines.len().saturating_sub(visible)
     }
 
@@ -763,7 +889,8 @@ impl FileViewerWindow {
 
         // Scroll navigation.
         let win_size = self.window_size(viewport);
-        let visible = guide_visible_lines(win_size).max(1);
+        let eff_px = self.effective_font_px(theme.font_px);
+        let visible = guide_visible_lines_for(win_size, eff_px).max(1);
         let page = visible.saturating_sub(2).max(1);
         let max_s = self.max_scroll_for(viewport, theme.font_px);
         let cur_scroll = self.current.as_ref().map_or(0, |d| d.scroll_offset);
@@ -1296,7 +1423,11 @@ mod tests {
                 .and_then(|d| d.pending_center_line),
             None
         );
-        let visible_small = guide_visible_lines(small_viewer.window_size(small_vp)).max(1);
+        let visible_small = guide_visible_lines_for(
+            small_viewer.window_size(small_vp),
+            small_viewer.effective_font_px(big_font_theme.font_px),
+        )
+        .max(1);
         let scroll_small = small_viewer.current.as_ref().expect("doc").scroll_offset;
         assert!(
             44 >= scroll_small && 44 < scroll_small + visible_small,
@@ -1361,5 +1492,59 @@ mod tests {
         assert!(viewer.can_go_back());
         assert!(viewer.go_back());
         assert_eq!(viewer.active_path(), Some(Path::new("/tmp/origin.md")));
+    }
+
+    #[test]
+    fn viewer_zoom_scaling_reanchors_scroll_and_respects_default_scale() {
+        let theme = ThemeTokens::dark();
+        let vp = (1400.0, 900.0);
+        let mut viewer = FileViewerWindow::new();
+        let source: String = (1..=120)
+            .map(|i| format!("let line_{i} = \"sample source content for wrapping\";\n"))
+            .collect();
+        viewer.open_loaded(
+            LoadedViewerFile {
+                path: PathBuf::from("/tmp/sample.rs"),
+                title: "sample.rs".into(),
+                subtitle: "/tmp/sample.rs".into(),
+                mode: DocumentMode::PlainText,
+                text: source,
+            },
+            LinkOrigin::Local,
+            Some(60),
+            false,
+        );
+        let _ = viewer.build_draw_list(vp, &theme);
+        assert_eq!(viewer.effective_font_px(theme.font_px), 13.0);
+        let scroll_at_13 = viewer.current.as_ref().expect("doc").scroll_offset;
+        assert!(scroll_at_13 > 0, "focus_line=60 must scroll into document");
+
+        // Scale across 10px, 13px, 24px, 36px: zero panic, draw lists emit scaled text, and
+        // scroll stays anchored near source line 60.
+        for px in [10.0_f32, 13.0, 24.0, 36.0] {
+            let _ = viewer.set_font_px_override(Some(px), theme.font_px);
+            assert_eq!(viewer.effective_font_px(theme.font_px), px);
+            let (_rect, dl) = viewer.build_draw_list(vp, &theme);
+            let (_, _, code_px) = glyph_ui::content_font_sizes(px);
+            assert!(
+                dl.texts.iter().any(|t| (t.font_px - code_px).abs() < 0.05),
+                "viewer source lines must render at {code_px}px for base {px}px"
+            );
+            assert!(
+                viewer.current.as_ref().expect("doc").scroll_offset > 0,
+                "scroll must stay re-anchored in document at {px}px"
+            );
+        }
+
+        // Changing default_text_scale does NOT overwrite an explicit per-pane override.
+        viewer.set_default_text_scale(1.5);
+        assert_eq!(viewer.effective_font_px(theme.font_px), 36.0);
+        // Reset clears override back to theme.font_px * default_text_scale (13 * 1.5 = 19.5).
+        let (changed, reset_px) = viewer.reset_font_size(theme.font_px);
+        assert!(changed);
+        assert_eq!(viewer.font_px_override(), None);
+        assert!((reset_px - 19.5).abs() < 0.01);
+        let (_rect, dl) = viewer.build_draw_list(vp, &theme);
+        assert!(!dl.texts.is_empty());
     }
 }

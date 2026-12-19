@@ -80,6 +80,12 @@ impl StageApp {
             }
             self.forget_port_surface(sid);
             if let Some(mut provider) = self.providers.remove(&sid) {
+                if let HostProvider::Terminal(term) = &provider {
+                    let zoom_key = terminals::term_zoom_key(term.target(), term.id());
+                    if self.pane_font_sizes.remove(&zoom_key).is_some() {
+                        self.mark_state_dirty();
+                    }
+                }
                 provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
                 self.pending_gpu_releases
                     .extend(provider.take_retired_buffers());
@@ -658,11 +664,19 @@ impl StageApp {
                 wayland_frame_requested |= w.take_frame_requested();
             }
         }
+        // Flush any due debounced content-zoom PTY resizes before polling providers.
+        let mut zoom_resize_flushed = false;
+        for provider in self.providers.values_mut() {
+            zoom_resize_flushed |= provider.flush_debounced_resize(now);
+        }
         // Upload/import frames BEFORE `poll_providers` so failed GPU imports cancel their pending
         // commit/ack before `WmState` observes them.
         let pixels_uploaded = self.upload_provider_pixels();
-        let providers_dirty =
-            self.poll_providers(dt) || wayland_events || ring_events || wayland_frame_requested;
+        let providers_dirty = self.poll_providers(dt)
+            || wayland_events
+            || ring_events
+            || wayland_frame_requested
+            || zoom_resize_flushed;
         let fleet_spawn_dirty = self.drain_fleet_spawn_events();
         let repo_loads_dirty = self.drain_pending_repo_loads();
         self.drain_wm_effects();
@@ -744,12 +758,19 @@ impl StageApp {
             .kill_arm
             .next_deadline()
             .map(|d| (now + Duration::from_millis(33)).min(d));
-        let wait_deadline = match (self.autosave.next_deadline(), kill_arm_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let zoom_resize_deadline = self
+            .providers
+            .values()
+            .filter_map(HostProvider::next_resize_deadline)
+            .min();
+        let wait_deadline = [
+            self.autosave.next_deadline(),
+            kill_arm_deadline,
+            zoom_resize_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         if will_poll {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {

@@ -157,6 +157,11 @@ impl StageTerminals {
     }
 }
 
+/// Persistence key in [`StageStateFile::pane_font_sizes`] for one terminal (`term:<group>/<id>`).
+pub(super) fn term_zoom_key(target: &Target, id: &str) -> String {
+    format!("term:{}/{id}", group_key(target))
+}
+
 /// A group's name in the dock and its hit ids: the namespace, `ns@host` for a remote one.
 /// Never contains `/`, which separates it from a terminal id.
 pub(super) fn group_key(target: &Target) -> String {
@@ -803,8 +808,14 @@ impl StageApp {
         split: SplitPlacement,
         focus: bool,
     ) -> Option<(WindowId, SurfaceId)> {
+        let font_aspect = self.compositor_font_aspect();
         if let HostProvider::Terminal(term) = &mut provider {
+            term.set_font_aspect(font_aspect);
             term.set_config(self.live_config.terminal.clone());
+            let zoom_key = term_zoom_key(term.target(), term.id());
+            if let Some(saved_px) = self.pane_font_sizes.get(&zoom_key).copied() {
+                let _ = term.set_font_size_override(Some(saved_px), None);
+            }
             term.set_isolated(self.opts.isolated);
         }
         let meta = provider.as_provider().meta().clone();
@@ -1373,6 +1384,52 @@ impl StageApp {
             self.terms
                 .tried
                 .retain(|sid, _| providers.contains_key(sid));
+            // Prune saved zoom sizes for terminals that no longer exist in any live namespace
+            // (permanently killed/exited, including hidden ones), while preserving hidden live
+            // terminals, unborn/in-flight spawns, offline remote groups, and Viewer/Guide keys.
+            if self.terms.boot.is_none() {
+                let open_term_keys: HashSet<String> = providers
+                    .values()
+                    .filter_map(|p| match p {
+                        HostProvider::Terminal(t) => Some(term_zoom_key(t.target(), t.id())),
+                        _ => None,
+                    })
+                    .collect();
+                let mut live_by_group: HashMap<String, HashSet<&str>> = HashMap::new();
+                for (target, ns_state) in &snapshot.namespaces {
+                    if let NsState::Live(terms) = ns_state {
+                        let gkey = group_key(target);
+                        let set = live_by_group.entry(gkey).or_default();
+                        for info in terms {
+                            set.insert(info.id.as_str());
+                        }
+                    }
+                }
+                let local_group = group_key(&self.terms.local);
+                let asked = &self.terms.asked;
+                let before_len = self.pane_font_sizes.len();
+                self.pane_font_sizes.retain(|key, _| {
+                    let Some(rest) = key.strip_prefix("term:") else {
+                        return true;
+                    };
+                    if open_term_keys.contains(key) {
+                        return true;
+                    }
+                    let Some((gkey, tid)) = rest.split_once('/') else {
+                        return true;
+                    };
+                    if gkey == local_group && asked.contains(tid) {
+                        return true;
+                    }
+                    match live_by_group.get(gkey) {
+                        Some(live_ids) => live_ids.contains(tid),
+                        None => true,
+                    }
+                });
+                if self.pane_font_sizes.len() != before_len {
+                    self.mark_state_dirty();
+                }
+            }
         }
         // A window closed before it was ever focused is no longer new.
         let providers = &self.providers;
@@ -1437,6 +1494,10 @@ impl StageApp {
                         termd_id = %t.id(),
                         "terminal gone from its live namespace; closing its window"
                     );
+                    let zoom_key = term_zoom_key(t.target(), t.id());
+                    if self.pane_font_sizes.remove(&zoom_key).is_some() {
+                        self.mark_state_dirty();
+                    }
                 }
                 if let Some(&win_id) = self.wm.surface_window.get(&surface) {
                     self.wm.dispatch(WmAction::CloseWindow(win_id));

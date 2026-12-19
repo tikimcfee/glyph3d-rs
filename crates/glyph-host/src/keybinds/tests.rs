@@ -394,8 +394,8 @@ fn keybind_config_patch_applies_overrides_and_resets() {
 fn all_default_chords_and_aliases_roundtrip_display_and_json() {
     for wm_mod in [StageModKey::Super, StageModKey::CtrlAlt] {
         for action in KeybindAction::ALL {
-            for chord in [action.default_chord(wm_mod), action.default_alias(wm_mod)]
-                .into_iter()
+            for chord in std::iter::once(action.default_chord(wm_mod))
+                .chain(action.default_aliases(wm_mod))
                 .flatten()
             {
                 assert!(
@@ -424,8 +424,8 @@ fn default_chords_and_aliases_have_zero_conflicts() {
                 reg.conflicts_for(action).is_empty(),
                 "default conflict for {action:?} under {wm_mod:?}"
             );
-            for chord in [action.default_chord(wm_mod), action.default_alias(wm_mod)]
-                .into_iter()
+            for chord in std::iter::once(action.default_chord(wm_mod))
+                .chain(action.default_aliases(wm_mod))
                 .flatten()
             {
                 if let Some(prev) = seen.insert(chord, action) {
@@ -642,7 +642,7 @@ fn pivot_coupled_resize_equalize_and_vim_focus_aliases_work_without_conflicts() 
         }))
     );
     assert_eq!(
-        reg.lookup_command(KeyCode::Equal, super_only),
+        reg.lookup_command(KeyCode::Equal, super_ctrl),
         Some(HostKeyCommand::Wm(WmAction::EqualizeSplits))
     );
     assert_eq!(
@@ -690,5 +690,152 @@ fn pivot_coupled_resize_equalize_and_vim_focus_aliases_work_without_conflicts() 
             dx_px: COUPLED_RESIZE_STEP_PX,
             dy_px: 0.0,
         }))
+    );
+    assert_eq!(
+        reg_ca.lookup_command(KeyCode::Equal, ca_super),
+        Some(HostKeyCommand::Wm(WmAction::EqualizeSplits))
+    );
+}
+
+#[test]
+fn content_zoom_keybinds_aliases_plus_parse_and_reassigned_bindings() {
+    // `+` key parsing accepts standalone/trailing `+` as NumpadAdd while rejecting malformed chords.
+    assert_eq!(
+        KeyChord::parse("+").unwrap(),
+        KeyChord {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            super_key: false,
+            code: KeyCode::NumpadAdd,
+        }
+    );
+    assert_eq!(
+        KeyChord::parse("Super++").unwrap(),
+        KeyChord {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            super_key: true,
+            code: KeyCode::NumpadAdd,
+        }
+    );
+    assert_eq!(
+        KeyChord::parse("Ctrl+Shift++").unwrap(),
+        KeyChord {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            super_key: false,
+            code: KeyCode::NumpadAdd,
+        }
+    );
+    assert!(KeyChord::parse("Ctrl+").is_err());
+    assert!(KeyChord::parse("Super+++").is_err());
+
+    for wm_mod in [StageModKey::Super, StageModKey::CtrlAlt] {
+        let reg = KeybindRegistry::default_for(wm_mod);
+        let base = match wm_mod {
+            StageModKey::Super => Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            },
+            StageModKey::CtrlAlt => Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        };
+        let shifted = Modifiers {
+            shift: true,
+            ..base
+        };
+        let eq_mods = match wm_mod {
+            StageModKey::Super => Modifiers {
+                ctrl: true,
+                super_key: true,
+                ..Modifiers::default()
+            },
+            StageModKey::CtrlAlt => Modifiers {
+                ctrl: true,
+                alt: true,
+                super_key: true,
+                ..Modifiers::default()
+            },
+        };
+
+        // ContentZoomIn: Mod+=, Mod+Shift+=, Mod+NumpadAdd
+        assert_eq!(
+            reg.lookup_command(KeyCode::Equal, base),
+            Some(HostKeyCommand::ContentZoomIn)
+        );
+        assert_eq!(
+            reg.lookup_command(KeyCode::Equal, shifted),
+            Some(HostKeyCommand::ContentZoomIn)
+        );
+        assert_eq!(
+            reg.lookup_command(KeyCode::NumpadAdd, base),
+            Some(HostKeyCommand::ContentZoomIn)
+        );
+
+        // ContentZoomOut: Mod+-, Mod+Shift+-, Mod+NumpadSubtract
+        assert_eq!(
+            reg.lookup_command(KeyCode::Minus, base),
+            Some(HostKeyCommand::ContentZoomOut)
+        );
+        assert_eq!(
+            reg.lookup_command(KeyCode::Minus, shifted),
+            Some(HostKeyCommand::ContentZoomOut)
+        );
+        assert_eq!(
+            reg.lookup_command(KeyCode::NumpadSubtract, base),
+            Some(HostKeyCommand::ContentZoomOut)
+        );
+
+        // ContentZoomReset: Mod+0, Mod+Numpad0
+        assert_eq!(
+            reg.lookup_command(KeyCode::Digit0, base),
+            Some(HostKeyCommand::ContentZoomReset)
+        );
+        assert_eq!(
+            reg.lookup_command(KeyCode::Numpad0, base),
+            Some(HostKeyCommand::ContentZoomReset)
+        );
+
+        // Reassigned EqualizeSplits & ResetCamera
+        assert_eq!(
+            reg.lookup_command(KeyCode::Equal, eq_mods),
+            Some(HostKeyCommand::Wm(WmAction::EqualizeSplits))
+        );
+        assert_eq!(
+            reg.lookup_command(KeyCode::Digit0, shifted),
+            Some(HostKeyCommand::ResetCamera)
+        );
+    }
+
+    // Overriding ContentZoomIn disables its default aliases cleanly.
+    let mut cfg = KeybindConfig::default();
+    cfg.set_for(
+        KeybindAction::ContentZoomIn,
+        KeyChord::parse("Ctrl+Alt+F8").unwrap(),
+        StageModKey::Super,
+    );
+    let custom = KeybindRegistry::new(StageModKey::Super, cfg);
+    let super_only = Modifiers {
+        super_key: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(custom.lookup(KeyCode::Equal, super_only), None);
+    assert_eq!(custom.lookup(KeyCode::NumpadAdd, super_only), None);
+    assert_eq!(
+        custom.lookup(
+            KeyCode::F8,
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            }
+        ),
+        Some(KeybindAction::ContentZoomIn)
     );
 }

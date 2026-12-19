@@ -108,9 +108,17 @@ pub fn render_stage_keybinds_table() -> String {
                 .default_chord(StageModKey::Super)
                 .map_or_else(|| "—".to_owned(), |c| format!("`{}`", c.format_canonical())),
         };
-        let alias_str = action
-            .default_alias(StageModKey::Super)
-            .map_or_else(|| "—".to_owned(), |c| format!("`{}`", c.format_canonical()));
+        let aliases: Vec<String> = action
+            .default_aliases(StageModKey::Super)
+            .into_iter()
+            .flatten()
+            .map(|c| format!("`{}`", c.format_canonical()))
+            .collect();
+        let alias_str = if aliases.is_empty() {
+            "—".to_owned()
+        } else {
+            aliases.join(", ")
+        };
         let _ = writeln!(
             out,
             "| {} | {} | {} | {} | `{}` | {} |",

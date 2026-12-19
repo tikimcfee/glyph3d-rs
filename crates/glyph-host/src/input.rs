@@ -80,6 +80,12 @@ pub enum HostKeyCommand {
     ToggleMinimap,
     /// Toggle horizontal navigation mode between Camera Pan (default) and Row Slide.
     ToggleNavigationMode,
+    /// Increase content font size of the focused zoomable pane (`Mod+=` / `Shift+Mod+=` / `Mod+NumpadAdd`).
+    ContentZoomIn,
+    /// Decrease content font size of the focused zoomable pane (`Mod+-` / `Shift+Mod+-` / `Mod+NumpadSubtract`).
+    ContentZoomOut,
+    /// Reset content font size of the focused zoomable pane to the configured default (`Mod+0` / `Mod+Numpad0`).
+    ContentZoomReset,
 }
 
 /// Convert `winit::keyboard::ModifiersState` into `glyph_port::Modifiers`.
@@ -1078,6 +1084,38 @@ mod tests {
         );
         assert_eq!(
             match_wm_keybind(KeyCode::Equal, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ContentZoomIn)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::Equal, super_shift(), StageModKey::Super),
+            Some(HostKeyCommand::ContentZoomIn)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::NumpadAdd, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ContentZoomIn)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::Minus, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ContentZoomOut)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::Minus, super_shift(), StageModKey::Super),
+            Some(HostKeyCommand::ContentZoomOut)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::NumpadSubtract, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ContentZoomOut)
+        );
+        assert_eq!(
+            match_wm_keybind(
+                KeyCode::Equal,
+                Modifiers {
+                    ctrl: true,
+                    super_key: true,
+                    ..Modifiers::default()
+                },
+                StageModKey::Super
+            ),
             Some(HostKeyCommand::Wm(WmAction::EqualizeSplits))
         );
         assert_eq!(
@@ -1171,6 +1209,14 @@ mod tests {
         );
         assert_eq!(
             match_wm_keybind(KeyCode::Digit0, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ContentZoomReset)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::Numpad0, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ContentZoomReset)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::Digit0, super_shift(), StageModKey::Super),
             Some(HostKeyCommand::ResetCamera)
         );
         assert_eq!(

@@ -2401,21 +2401,44 @@ impl WmState {
             });
         }
         let focus = self.seat.keyboard_focus;
+        let floating_set: BTreeSet<WindowId> = ws.floating.iter().copied().collect();
         let maximized_set: BTreeSet<WindowId> = placed
             .iter()
             .filter(|p| {
                 presented != Some(p.id)
-                    && !ws.floating.contains(&p.id)
+                    && !floating_set.contains(&p.id)
                     && ws.layout.is_window_full_width(p.id)
             })
             .map(|p| p.id)
             .collect();
         for p in placed {
+            let is_floating = floating_set.contains(&p.id);
+            let is_fullscreen = presented == Some(p.id);
             let serial_needed = {
                 let Some(win) = self.windows.get_mut(&p.id) else {
                     continue;
                 };
-                let (cw, ch) = win.constraints.clamp_size(p.bounds.width, p.bounds.height);
+                // Floating windows always clamp & snap to their `SizeConstraints`. Tiled and
+                // fullscreen windows with discrete cell-step constraints (e.g. terminals) keep
+                // their allocated slot bounds fixed so live font-size zoom reflows `cols × rows`
+                // inside a steady tiled frame and never clips rightmost columns in narrow splits.
+                let discrete_stepped =
+                    win.constraints.step_x.is_some() || win.constraints.step_y.is_some();
+                let (cw, ch) = if !is_floating && (is_fullscreen || discrete_stepped) {
+                    let mut w = p.bounds.width.max(1.0);
+                    let mut h = p.bounds.height.max(1.0);
+                    if !is_fullscreen {
+                        if let Some(mw) = win.constraints.max_width {
+                            w = w.min(mw.max(win.constraints.min_width));
+                        }
+                        if let Some(mh) = win.constraints.max_height {
+                            h = h.min(mh.max(win.constraints.min_height));
+                        }
+                    }
+                    (w, h)
+                } else {
+                    win.constraints.clamp_size(p.bounds.width, p.bounds.height)
+                };
                 win.pose = p.pose;
                 win.bounds = Bounds3D::volume(cw, ch, p.bounds.depth);
                 // Clip to the layout slot so oversized min-width constraints never bleed over neighbors.
@@ -2428,7 +2451,7 @@ impl WmState {
                 win.visible = p.shown;
                 win.local_rect = p.local_rect;
                 win.flags.focused = focus == Some(p.id);
-                win.flags.fullscreen = presented == Some(p.id);
+                win.flags.fullscreen = is_fullscreen;
                 win.flags.maximized = maximized_set.contains(&p.id);
                 configure
                     && win.configured.is_none_or(|c| {

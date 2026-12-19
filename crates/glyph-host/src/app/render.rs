@@ -177,20 +177,29 @@ impl StageApp {
             return false;
         }
         world_field.invalidate_for_atlas_reload();
+        let fresh_aspect = compositor.font().map(|f| f.aspect);
         let mut reload_errors = Vec::new();
         for provider in providers.values_mut() {
-            if let HostProvider::Scene3D(scene3d) = provider {
-                match scene3d.reload_for_shared_atlas(gpu, compositor) {
-                    Ok(()) => {
-                        let _ = scene3d.render_if_needed(gpu, compositor, elapsed);
-                    }
-                    Err(err) => {
-                        reload_errors.push(format!(
-                            "3D repo '{}' reload after font_weight change failed: {err}",
-                            scene3d.repo_dir().display()
-                        ));
+            match provider {
+                HostProvider::Scene3D(scene3d) => {
+                    match scene3d.reload_for_shared_atlas(gpu, compositor) {
+                        Ok(()) => {
+                            let _ = scene3d.render_if_needed(gpu, compositor, elapsed);
+                        }
+                        Err(err) => {
+                            reload_errors.push(format!(
+                                "3D repo '{}' reload after font_weight change failed: {err}",
+                                scene3d.repo_dir().display()
+                            ));
+                        }
                     }
                 }
+                HostProvider::Terminal(term) => {
+                    if let Some(aspect) = fresh_aspect {
+                        term.set_font_aspect(aspect);
+                    }
+                }
+                _ => {}
             }
         }
         for err in reload_errors {

@@ -39,6 +39,18 @@ pub const DEFAULT_TEXT_SOFTNESS: f32 = glyph_compose::batch::DEFAULT_TEXT_SOFTNE
 pub const DEFAULT_FONT_WEIGHT: f32 = glyph_compose::fonts::DEFAULT_STAGE_FONT_WEIGHT;
 /// Default terminal logical cell height (`20.0 px` line pitch on `9.0 px` cells).
 pub const DEFAULT_TERMINAL_CELL_HEIGHT: f32 = crate::providers::terminal::DEFAULT_CELL_SIZE.1;
+/// Minimum configurable terminal cell height in logical pixels.
+pub const MIN_TERMINAL_CELL_HEIGHT: f32 = crate::providers::terminal::MIN_TERMINAL_CELL_HEIGHT;
+/// Maximum configurable terminal cell height in logical pixels.
+pub const MAX_TERMINAL_CELL_HEIGHT: f32 = crate::providers::terminal::MAX_TERMINAL_CELL_HEIGHT;
+/// Default text scale multiplier for File Viewer and User Guide content panes.
+pub const DEFAULT_VIEWER_TEXT_SCALE: f32 = 1.0;
+/// Minimum configurable File Viewer / User Guide text scale multiplier.
+pub const MIN_VIEWER_TEXT_SCALE: f32 = 0.6;
+/// Maximum configurable File Viewer / User Guide text scale multiplier.
+pub const MAX_VIEWER_TEXT_SCALE: f32 = 3.0;
+/// Step size for File Viewer / User Guide text scale setting.
+pub const VIEWER_TEXT_SCALE_STEP: f32 = 0.1;
 
 /// Upper bound on live config or shader files read from disk (1 MiB, matching `PathWatcher`).
 pub const MAX_WATCHED_FILE_BYTES: u64 = 1024 * 1024;
@@ -131,7 +143,7 @@ pub struct TerminalConfig {
     pub copy_on_select: bool,
     /// Allow terminal programs to write the host clipboard via `OSC 52` (reads `?` remain blocked).
     pub osc52_clipboard: bool,
-    /// Terminal logical cell height / line pitch in logical pixels (`[14.0, 36.0]`).
+    /// Terminal logical cell height / font pitch in logical pixels (`[12.0, 48.0]`).
     pub cell_height: f32,
 }
 
@@ -166,6 +178,22 @@ impl Default for PaletteConfig {
     }
 }
 
+/// Live-patchable File Viewer and User Guide content presentation settings (`viewer.*`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewerConfig {
+    /// Default text scale multiplier for File Viewer and Guide content (`[0.6, 3.0]`, default `1.0`).
+    pub text_scale: f32,
+}
+
+impl Default for ViewerConfig {
+    fn default() -> Self {
+        Self {
+            text_scale: DEFAULT_VIEWER_TEXT_SCALE,
+        }
+    }
+}
+
 /// Complete authoritative live-patchable Stage configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -179,6 +207,7 @@ pub struct StageLiveConfig {
     pub palette: PaletteConfig,
     pub links: LinksConfig,
     pub terminal: TerminalConfig,
+    pub viewer: ViewerConfig,
     pub keybinds: KeybindConfig,
 }
 
@@ -194,6 +223,7 @@ impl Default for StageLiveConfig {
             palette: PaletteConfig::default(),
             links: LinksConfig::default(),
             terminal: TerminalConfig::default(),
+            viewer: ViewerConfig::default(),
             keybinds: KeybindConfig::default(),
         }
     }

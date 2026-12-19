@@ -14,6 +14,8 @@ pub use repo_scene::Scene3DProvider;
 pub use terminal::TerminalProvider;
 pub use wayland::{WaylandManager, WaylandSurfaceProvider};
 
+use std::time::Instant;
+
 use glyph_compose::{StageCompositor, SurfaceOverlay};
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{GpuSurfaceHandle, PixelFrame, SurfaceProvider};
@@ -335,6 +337,55 @@ impl HostProvider {
         match self {
             Self::Terminal(t) => Some(t.cell_size()),
             _ => None,
+        }
+    }
+
+    /// Effective content font size in logical pixels for zoomable providers (`None` for pixel/3D
+    /// surfaces whose internal content scale is client- or camera-owned).
+    #[must_use]
+    pub fn font_px(&self) -> Option<f32> {
+        match self {
+            Self::Terminal(t) => Some(t.effective_font_px()),
+            _ => None,
+        }
+    }
+
+    /// Explicit per-pane font size override (`None` when following global default or unsupported).
+    #[must_use]
+    pub fn font_px_override(&self) -> Option<f32> {
+        match self {
+            Self::Terminal(t) => t.font_size_override(),
+            _ => None,
+        }
+    }
+
+    /// Apply (or clear with `None`) a per-pane font size override on zoomable providers.
+    /// Returns `true` when the provider's content sizing changed.
+    pub fn set_font_px_override(
+        &mut self,
+        override_px: Option<f32>,
+        debounce_at: Option<Instant>,
+    ) -> bool {
+        match self {
+            Self::Terminal(t) => t.set_font_size_override(override_px, debounce_at),
+            _ => false,
+        }
+    }
+
+    /// Earliest pending debounced resize deadline across zoomable providers.
+    #[must_use]
+    pub fn next_resize_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Terminal(t) => t.next_pty_resize_deadline(),
+            _ => None,
+        }
+    }
+
+    /// Flush any due debounced resize at `now`. Returns `true` when a resize was dispatched.
+    pub fn flush_debounced_resize(&mut self, now: Instant) -> bool {
+        match self {
+            Self::Terminal(t) => t.flush_debounced_resize(now),
+            _ => false,
         }
     }
 

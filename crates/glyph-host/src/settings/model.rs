@@ -102,12 +102,17 @@ impl SettingsWindow {
         let mac_display = keybinds
             .primary_chord(action)
             .map_or_else(String::new, |c| c.format_display_for(true));
-        let alias_display = keybinds
-            .alias_chord(action)
-            .map_or_else(String::new, KeyChord::format_display);
-        let alias_canonical = keybinds
-            .alias_chord(action)
-            .map_or_else(String::new, KeyChord::format_canonical);
+        let aliases = keybinds.alias_chords(action);
+        let alias_display = aliases
+            .iter()
+            .map(|c| c.format_display())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let alias_canonical = aliases
+            .iter()
+            .map(|c| c.format_canonical())
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut fields = vec![
             (action.label(), 600, MatchMode::Fuzzy),
             (display.as_str(), 580, MatchMode::Fuzzy),

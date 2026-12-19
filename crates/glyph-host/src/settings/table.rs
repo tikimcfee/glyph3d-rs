@@ -8,7 +8,11 @@ use glyph_wm::{Centering, NavigationMode};
 
 use super::SettingsTab::{self, Behavior, Colors, Geometry};
 use crate::dock::{DockGroupSort, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
-use crate::live_config::{resolve_theme_preset, MacosOptionAsAlt, StageLiveConfig as Cfg};
+use crate::live_config::{
+    resolve_theme_preset, MacosOptionAsAlt, StageLiveConfig as Cfg, MAX_TERMINAL_CELL_HEIGHT,
+    MAX_VIEWER_TEXT_SCALE, MIN_TERMINAL_CELL_HEIGHT, MIN_VIEWER_TEXT_SCALE, VIEWER_TEXT_SCALE_STEP,
+};
+use crate::providers::terminal::TERMINAL_ZOOM_STEP_PX;
 use crate::StageModKey;
 
 /// One Stage setting.
@@ -545,13 +549,34 @@ pub static SETTINGS: &[Setting] = &[
     },
     Setting {
         key: "terminal.cell_height",
-        label: "Terminal Line Height",
-        description: "Vertical cell pitch for terminals in logical pixels (default 20px)",
+        label: "Terminal Font Size",
+        description: "Default terminal cell height in logical pixels (aspect-locked width; default 20px)",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(14.0, 36.0, 1.0, "px"),
+            range: range(
+                MIN_TERMINAL_CELL_HEIGHT,
+                MAX_TERMINAL_CELL_HEIGHT,
+                TERMINAL_ZOOM_STEP_PX,
+                "px",
+            ),
             get: |c| c.terminal.cell_height,
             set: |c, v| c.terminal.cell_height = v,
+        },
+    },
+    Setting {
+        key: "viewer.text_scale",
+        label: "Viewer Text Scale",
+        description: "Default content text scale multiplier for File Viewer and Guide (default 1x)",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(
+                MIN_VIEWER_TEXT_SCALE,
+                MAX_VIEWER_TEXT_SCALE,
+                VIEWER_TEXT_SCALE_STEP,
+                "x",
+            ),
+            get: |c| c.viewer.text_scale,
+            set: |c, v| c.viewer.text_scale = v,
         },
     },
     Setting {

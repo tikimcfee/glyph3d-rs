@@ -93,6 +93,9 @@ pub fn categorize_command(command: &HostKeyCommand, label: &str) -> PaletteCateg
             | WmAction::SwitchWorkspace(_),
         )
         | HostKeyCommand::ResetCamera
+        | HostKeyCommand::ContentZoomIn
+        | HostKeyCommand::ContentZoomOut
+        | HostKeyCommand::ContentZoomReset
         | HostKeyCommand::ToggleNavigationMode
         | HostKeyCommand::AddOutputWindow
         | HostKeyCommand::ToggleDock
@@ -277,6 +280,9 @@ pub fn builtin_commands_with_dmabuf(
             )),
         },
         cmd("Reset Camera", HostKeyCommand::ResetCamera),
+        cmd("Zoom In Content", HostKeyCommand::ContentZoomIn),
+        cmd("Zoom Out Content", HostKeyCommand::ContentZoomOut),
+        cmd("Reset Content Zoom", HostKeyCommand::ContentZoomReset),
         cmd("Toggle Perf HUD", HostKeyCommand::TogglePerfHud),
         cmd("Open Settings", HostKeyCommand::ToggleSettings),
         cmd("Open User Guide", HostKeyCommand::ToggleGuide),

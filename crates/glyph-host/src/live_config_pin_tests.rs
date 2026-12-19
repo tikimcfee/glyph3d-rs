@@ -85,6 +85,9 @@ fn full_file() -> Value {
             "osc52_clipboard": false,
             "cell_height": 22.0
         },
+        "viewer": {
+            "text_scale": 1.3
+        },
         "keybinds": {
             "wm_mod": "ctrl-alt",
             "overrides": { "save_state": "Ctrl+Alt+S", "toggle_minimap": null }
@@ -167,6 +170,7 @@ fn full_expected() -> StageLiveConfig {
     c.terminal.copy_on_select = !TerminalConfig::default().copy_on_select;
     c.terminal.osc52_clipboard = false;
     c.terminal.cell_height = 22.0;
+    c.viewer.text_scale = 1.3;
     c.keybinds.wm_mod = Some(StageModKey::CtrlAlt);
     c.keybinds.overrides.insert(
         KeybindAction::SaveState,
@@ -315,7 +319,9 @@ fn unknown_keys_are_skipped_by_a_file_and_rejected_by_a_patch_by_path() {
             "keybinds.no_such_key".to_owned(),
         ),
     ];
-    for section in ["theme", "wm", "anim", "compose", "dock", "palette"] {
+    for section in [
+        "theme", "wm", "anim", "compose", "dock", "palette", "viewer",
+    ] {
         docs.push((
             json!({ section: { "no_such_key": 1 } }),
             format!("{section}.no_such_key"),
@@ -427,7 +433,8 @@ const ACCEPTED: &[(&str, f32, f32, bool)] = &[
     ("dock.width", 180.0, 480.0, false),
     ("palette.width", 320.0, 960.0, false),
     ("palette.height", 240.0, 900.0, false),
-    ("terminal.cell_height", 14.0, 36.0, false),
+    ("terminal.cell_height", 12.0, 48.0, false),
+    ("viewer.text_scale", 0.6, 3.0, false),
 ];
 
 const COLORS: &[&str] = &[
@@ -486,6 +493,7 @@ fn float_field<'a>(c: &'a mut StageLiveConfig, key: &str) -> &'a mut f32 {
         "palette.width" => &mut c.palette.width,
         "palette.height" => &mut c.palette.height,
         "terminal.cell_height" => &mut c.terminal.cell_height,
+        "viewer.text_scale" => &mut c.viewer.text_scale,
         other => panic!("no float {other}"),
     }
 }

@@ -137,20 +137,22 @@ impl KeyRoute {
     }
 }
 
-/// Whether holding a chord repeats its command: only moving and resizing do. Anything else
-/// (a new terminal, a kill, a toggle) runs once per press.
+/// Whether holding a chord repeats its command: moving, resizing, and content zoom in/out do.
+/// Anything else (a new terminal, a kill, a toggle, zoom reset) runs once per press.
 pub(super) fn command_repeats(cmd: &HostKeyCommand) -> bool {
     matches!(
         cmd,
-        HostKeyCommand::Wm(
-            WmAction::FocusDir(_)
-                | WmAction::MoveDir(_)
-                | WmAction::MoveFloating { .. }
-                | WmAction::ResizeFloating { .. }
-                | WmAction::ResizeFocusedCoupled { .. }
-                | WmAction::CycleWidthPreset { .. }
-                | WmAction::CycleHeightPreset { .. }
-        )
+        HostKeyCommand::ContentZoomIn
+            | HostKeyCommand::ContentZoomOut
+            | HostKeyCommand::Wm(
+                WmAction::FocusDir(_)
+                    | WmAction::MoveDir(_)
+                    | WmAction::MoveFloating { .. }
+                    | WmAction::ResizeFloating { .. }
+                    | WmAction::ResizeFocusedCoupled { .. }
+                    | WmAction::CycleWidthPreset { .. }
+                    | WmAction::CycleHeightPreset { .. }
+            )
     )
 }
 

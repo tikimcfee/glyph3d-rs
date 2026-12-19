@@ -167,18 +167,36 @@ impl KeyChord {
         self.format_display_for(cfg!(target_os = "macos"))
     }
 
-    /// Parse a chord string such as `"Super+,"`, `"Ctrl+Alt+Shift+F"`, `"Ctrl+Super+K"`, or `"F12"`.
+    /// Parse a chord string such as `"Super+,"`, `"Super++"`, `"Ctrl+Alt+Shift+F"`,
+    /// `"Ctrl+Super+K"`, or `"F12"`.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("keybinding chord cannot be empty".to_owned());
         }
-        let tokens: Vec<&str> = trimmed.split('+').map(str::trim).collect();
-        if tokens.iter().any(|t| t.is_empty()) {
-            return Err(format!("malformed keybinding chord '{raw}'"));
-        }
-        let Some((key_tok, mod_toks)) = tokens.split_last() else {
-            return Err(format!("malformed keybinding chord '{raw}'"));
+        // Handle literal `+` as the trigger key (`"+"`, `"Super++"`, `"Ctrl+Shift++"`), while
+        // still rejecting trailing separators like `"Ctrl+"` or `"Super+++"`.
+        let (mod_toks, key_tok): (Vec<&str>, &str) = if trimmed == "+" {
+            (Vec::new(), "+")
+        } else if let Some(prefix) = trimmed.strip_suffix("++") {
+            let prefix = prefix.trim();
+            if prefix.is_empty() {
+                return Err(format!("malformed keybinding chord '{raw}'"));
+            }
+            let mods: Vec<&str> = prefix.split('+').map(str::trim).collect();
+            if mods.iter().any(|t| t.is_empty()) {
+                return Err(format!("malformed keybinding chord '{raw}'"));
+            }
+            (mods, "+")
+        } else {
+            let tokens: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+            if tokens.iter().any(|t| t.is_empty()) {
+                return Err(format!("malformed keybinding chord '{raw}'"));
+            }
+            let Some((key_tok, mod_toks)) = tokens.split_last() else {
+                return Err(format!("malformed keybinding chord '{raw}'"));
+            };
+            (mod_toks.to_vec(), *key_tok)
         };
         let mut mods = Modifiers::default();
         for tok in mod_toks {
@@ -347,7 +365,7 @@ const KEY_NAMES: &[(KeyCode, &str, &[&str])] = &[
     (KeyCode::Numpad8, "Numpad8", &[]),
     (KeyCode::Numpad9, "Numpad9", &[]),
     (KeyCode::NumpadEnter, "NumpadEnter", &[]),
-    (KeyCode::NumpadAdd, "NumpadAdd", &["plus"]),
+    (KeyCode::NumpadAdd, "NumpadAdd", &["plus", "+"]),
     (KeyCode::NumpadSubtract, "NumpadSubtract", &[]),
     (KeyCode::NumpadMultiply, "NumpadMultiply", &[]),
     (KeyCode::NumpadDivide, "NumpadDivide", &[]),

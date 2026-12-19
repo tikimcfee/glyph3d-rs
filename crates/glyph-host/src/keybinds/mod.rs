@@ -69,6 +69,9 @@ pub enum KeybindAction {
     ToggleOverview,
     ToggleFitAllOverview,
     ResetCamera,
+    ContentZoomIn,
+    ContentZoomOut,
+    ContentZoomReset,
     AddOutputWindow,
     SpawnTerminal,
     SplitTerminalVertical,
@@ -88,7 +91,7 @@ pub enum KeybindAction {
 
 impl KeybindAction {
     /// Complete ordered list of every bindable Stage action.
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 54] = [
         Self::FocusLeft,
         Self::FocusRight,
         Self::FocusUp,
@@ -125,6 +128,9 @@ impl KeybindAction {
         Self::ToggleOverview,
         Self::ToggleFitAllOverview,
         Self::ResetCamera,
+        Self::ContentZoomIn,
+        Self::ContentZoomOut,
+        Self::ContentZoomReset,
         Self::AddOutputWindow,
         Self::SpawnTerminal,
         Self::SplitTerminalVertical,
@@ -182,6 +188,9 @@ impl KeybindAction {
             Self::ToggleOverview => "toggle_overview",
             Self::ToggleFitAllOverview => "toggle_fit_all_overview",
             Self::ResetCamera => "reset_camera",
+            Self::ContentZoomIn => "content_zoom_in",
+            Self::ContentZoomOut => "content_zoom_out",
+            Self::ContentZoomReset => "content_zoom_reset",
             Self::AddOutputWindow => "add_output_window",
             Self::SpawnTerminal => "spawn_terminal",
             Self::SplitTerminalVertical => "split_terminal_vertical",
@@ -246,6 +255,9 @@ impl KeybindAction {
             Self::ToggleOverview => "Toggle Overview",
             Self::ToggleFitAllOverview => "Fit-All Overview",
             Self::ResetCamera => "Reset Camera",
+            Self::ContentZoomIn => "Zoom In Content",
+            Self::ContentZoomOut => "Zoom Out Content",
+            Self::ContentZoomReset => "Reset Content Zoom",
             Self::AddOutputWindow => "Open Second Output",
             Self::SpawnTerminal => "New Terminal",
             Self::SplitTerminalVertical => "Split Terminal Right (Vertical)",
@@ -314,6 +326,15 @@ impl KeybindAction {
                 "Pull camera back to fit all (or most) open windows across workspaces"
             }
             Self::ResetCamera => "Reset 3D camera orbit, pan, and zoom to defaults",
+            Self::ContentZoomIn => {
+                "Increase font size of the focused terminal, file viewer, or guide"
+            }
+            Self::ContentZoomOut => {
+                "Decrease font size of the focused terminal, file viewer, or guide"
+            }
+            Self::ContentZoomReset => {
+                "Reset focused terminal, file viewer, or guide font size to default"
+            }
             Self::AddOutputWindow => "Open an additional Stage OS output window",
             Self::SpawnTerminal => "Spawn a new live terminal window",
             Self::SplitTerminalVertical => {
@@ -372,6 +393,9 @@ impl KeybindAction {
             | Self::ToggleOverview
             | Self::ToggleFitAllOverview
             | Self::ResetCamera
+            | Self::ContentZoomIn
+            | Self::ContentZoomOut
+            | Self::ContentZoomReset
             | Self::AddOutputWindow
             | Self::SpawnTerminal
             | Self::SplitTerminalVertical
@@ -446,6 +470,9 @@ impl KeybindAction {
             Self::ToggleOverview => HostKeyCommand::Wm(WmAction::ToggleOverview),
             Self::ToggleFitAllOverview => HostKeyCommand::Wm(WmAction::ToggleFitAllOverview),
             Self::ResetCamera => HostKeyCommand::ResetCamera,
+            Self::ContentZoomIn => HostKeyCommand::ContentZoomIn,
+            Self::ContentZoomOut => HostKeyCommand::ContentZoomOut,
+            Self::ContentZoomReset => HostKeyCommand::ContentZoomReset,
             Self::AddOutputWindow => HostKeyCommand::AddOutputWindow,
             Self::SpawnTerminal => HostKeyCommand::SpawnTerminal,
             Self::SplitTerminalVertical => HostKeyCommand::SplitTerminalVertical,
@@ -496,7 +523,9 @@ impl KeybindAction {
             Self::ResizeDown => {
                 return Some(KeyChord::with_wm_mod_ctrl(KeyCode::ArrowDown, wm_mod))
             }
-            Self::EqualizeSplits => (KeyCode::Equal, false),
+            Self::EqualizeSplits => {
+                return Some(KeyChord::with_wm_mod_ctrl(KeyCode::Equal, wm_mod))
+            }
             Self::ConsumeOrExpelLeft | Self::ConsumeOrExpelRight => return None,
             Self::CycleWidthForward => (KeyCode::KeyR, false),
             Self::CycleWidthBackward => (KeyCode::KeyR, true),
@@ -558,7 +587,10 @@ impl KeybindAction {
             Self::ToggleProjection => (KeyCode::Digit3, false),
             Self::ToggleOverview => (KeyCode::KeyO, false),
             Self::ToggleFitAllOverview => (KeyCode::KeyG, false),
-            Self::ResetCamera => (KeyCode::Digit0, false),
+            Self::ResetCamera => (KeyCode::Digit0, true),
+            Self::ContentZoomIn => (KeyCode::Equal, false),
+            Self::ContentZoomOut => (KeyCode::Minus, false),
+            Self::ContentZoomReset => (KeyCode::Digit0, false),
             Self::AddOutputWindow => (KeyCode::KeyO, true),
             Self::SpawnTerminal => (KeyCode::KeyT, false),
             Self::SplitTerminalVertical => (KeyCode::KeyD, false),
@@ -578,22 +610,71 @@ impl KeybindAction {
         Some(KeyChord::with_wm_mod(code, wm_mod, shift))
     }
 
-    /// Secondary built-in alias chord active while the user has not overridden this action.
+    /// Secondary built-in alias chords active while the user has not overridden this action.
     #[must_use]
-    pub const fn default_alias(self, wm_mod: StageModKey) -> Option<KeyChord> {
+    pub const fn default_aliases(self, wm_mod: StageModKey) -> [Option<KeyChord>; 2] {
         match self {
-            Self::FocusLeft => Some(KeyChord::with_wm_mod(KeyCode::KeyH, wm_mod, false)),
-            Self::FocusRight => Some(KeyChord::with_wm_mod(KeyCode::KeyL, wm_mod, false)),
-            Self::FocusDown => Some(KeyChord::with_wm_mod(KeyCode::KeyJ, wm_mod, false)),
-            Self::ResizeLeft => Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyH, wm_mod)),
-            Self::ResizeRight => Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyL, wm_mod)),
-            Self::ResizeUp => Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyK, wm_mod)),
-            Self::ResizeDown => Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyJ, wm_mod)),
-            Self::ToggleProjection => Some(KeyChord::with_wm_mod(KeyCode::KeyP, wm_mod, false)),
-            Self::TogglePalette => Some(KeyChord::with_wm_mod(KeyCode::Space, wm_mod, false)),
-            Self::SpawnTerminal => Some(KeyChord::with_wm_mod(KeyCode::KeyN, wm_mod, false)),
-            Self::ToggleDock => Some(KeyChord::with_wm_mod(KeyCode::Backslash, wm_mod, false)),
-            _ => None,
+            Self::FocusLeft => [
+                Some(KeyChord::with_wm_mod(KeyCode::KeyH, wm_mod, false)),
+                None,
+            ],
+            Self::FocusRight => [
+                Some(KeyChord::with_wm_mod(KeyCode::KeyL, wm_mod, false)),
+                None,
+            ],
+            Self::FocusDown => [
+                Some(KeyChord::with_wm_mod(KeyCode::KeyJ, wm_mod, false)),
+                None,
+            ],
+            Self::ResizeLeft => [
+                Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyH, wm_mod)),
+                None,
+            ],
+            Self::ResizeRight => [
+                Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyL, wm_mod)),
+                None,
+            ],
+            Self::ResizeUp => [
+                Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyK, wm_mod)),
+                None,
+            ],
+            Self::ResizeDown => [
+                Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyJ, wm_mod)),
+                None,
+            ],
+            Self::ToggleProjection => [
+                Some(KeyChord::with_wm_mod(KeyCode::KeyP, wm_mod, false)),
+                None,
+            ],
+            Self::TogglePalette => [
+                Some(KeyChord::with_wm_mod(KeyCode::Space, wm_mod, false)),
+                None,
+            ],
+            Self::SpawnTerminal => [
+                Some(KeyChord::with_wm_mod(KeyCode::KeyN, wm_mod, false)),
+                None,
+            ],
+            Self::ToggleDock => [
+                Some(KeyChord::with_wm_mod(KeyCode::Backslash, wm_mod, false)),
+                None,
+            ],
+            Self::ContentZoomIn => [
+                Some(KeyChord::with_wm_mod(KeyCode::Equal, wm_mod, true)),
+                Some(KeyChord::with_wm_mod(KeyCode::NumpadAdd, wm_mod, false)),
+            ],
+            Self::ContentZoomOut => [
+                Some(KeyChord::with_wm_mod(KeyCode::Minus, wm_mod, true)),
+                Some(KeyChord::with_wm_mod(
+                    KeyCode::NumpadSubtract,
+                    wm_mod,
+                    false,
+                )),
+            ],
+            Self::ContentZoomReset => [
+                Some(KeyChord::with_wm_mod(KeyCode::Numpad0, wm_mod, false)),
+                None,
+            ],
+            _ => [None, None],
         }
     }
 }
@@ -760,13 +841,17 @@ impl KeybindRegistry {
         }
     }
 
-    /// Active secondary default alias for `action` (only active when `action` is not overridden).
+    /// Active secondary default alias chords for `action` (only active when `action` is not overridden).
     #[must_use]
-    pub fn alias_chord(&self, action: KeybindAction) -> Option<KeyChord> {
+    pub fn alias_chords(&self, action: KeybindAction) -> Vec<KeyChord> {
         if self.config.overrides.contains_key(&action) {
-            None
+            Vec::new()
         } else {
-            action.default_alias(self.wm_mod)
+            action
+                .default_aliases(self.wm_mod)
+                .into_iter()
+                .flatten()
+                .collect()
         }
     }
 
@@ -819,7 +904,7 @@ impl KeybindRegistry {
             if self.config.overrides.contains_key(&action) {
                 continue;
             }
-            if let Some(alias) = action.default_alias(self.wm_mod) {
+            for alias in action.default_aliases(self.wm_mod).into_iter().flatten() {
                 if alias.matches(code, mods) {
                     return Some(action);
                 }

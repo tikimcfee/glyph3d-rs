@@ -28,16 +28,69 @@ use crate::live_config::TerminalConfig;
 
 /// Default logical cell pitch `(width, height)` for discrete terminal sizing.
 pub const DEFAULT_CELL_SIZE: (f32, f32) = (9.0, 20.0);
+/// Default monospace aspect ratio (`MonaspaceNeonVar.ttf`: `1240 / 2290`).
+pub const DEFAULT_FONT_ASPECT: f32 = 0.541_484_7;
+/// Line-height leading ratio (`20 / 17`) preserving exact `(9.0, 20.0)` at the default `20 px` cell height.
+pub const DEFAULT_CELL_LEADING_RATIO: f32 = 20.0 / 17.0;
+/// Minimum supported terminal cell height in logical pixels.
+pub const MIN_TERMINAL_CELL_HEIGHT: f32 = 12.0;
+/// Maximum supported terminal cell height in logical pixels.
+pub const MAX_TERMINAL_CELL_HEIGHT: f32 = 48.0;
+/// Step size (logical px) for terminal font-size zoom in/out.
+pub const TERMINAL_ZOOM_STEP_PX: f32 = 2.0;
+/// Trailing-edge debounce window for rapid terminal zoom PTY resizes (`SIGWINCH` coalescing).
+pub const ZOOM_PTY_RESIZE_DEBOUNCE: Duration = Duration::from_millis(90);
 /// Minimum pointer travel (logical px) before a left press begins a cell selection drag.
 pub const DRAG_SLOP_PX: f32 = 4.0;
 /// Maximum interval between consecutive left presses on the same cell to count as a multi-click.
 const MULTI_CLICK_TIMEOUT: Duration = Duration::from_millis(400);
 const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 6;
+const MIN_ZOOMED_COLS: u16 = 4;
+const MIN_ZOOMED_ROWS: u16 = 2;
+/// Baseline physical slot floor (`180 × 120 px`) matching `MIN_SPLIT_COL_PX` so zoomed terminals
+/// reflow cleanly inside narrow tiled splits instead of overflowing and clipping right columns.
+const BASE_MIN_SLOT_WIDTH_PX: f32 = 180.0;
+const BASE_MIN_SLOT_HEIGHT_PX: f32 = 120.0;
 const MAX_COLS: u16 = 1024;
 const MAX_ROWS: u16 = 512;
 const DEFAULT_COLS: u16 = 100;
 const DEFAULT_ROWS: u16 = 32;
+
+/// Derive crisp integer-snapped `(cell_w, cell_h)` from `cell_height_px` and live monospace
+/// `font_aspect` (`advance / em_height`), preserving ~`1.18×` line leading so `20 px` with
+/// `MonaspaceNeon` (`aspect ≈ 0.5415`) produces exact `(9.0, 20.0)`.
+#[must_use]
+pub fn derive_terminal_cell_size(cell_height_px: f32, font_aspect: f32) -> (f32, f32) {
+    let aspect = if font_aspect.is_finite() && font_aspect > 0.2 && font_aspect <= 1.2 {
+        font_aspect
+    } else {
+        DEFAULT_FONT_ASPECT
+    };
+    let ch = if cell_height_px.is_finite() {
+        cell_height_px
+            .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
+            .round()
+    } else {
+        DEFAULT_CELL_SIZE.1
+    };
+    let cw = ((ch / DEFAULT_CELL_LEADING_RATIO) * aspect)
+        .round()
+        .max(5.0);
+    (cw, ch)
+}
+
+#[must_use]
+fn min_cols_for_cell(cw: f32) -> u16 {
+    let cw = cw.max(1.0);
+    ((BASE_MIN_SLOT_WIDTH_PX / cw).floor() as u16).clamp(MIN_ZOOMED_COLS, MIN_COLS)
+}
+
+#[must_use]
+fn min_rows_for_cell(ch: f32) -> u16 {
+    let ch = ch.max(1.0);
+    ((BASE_MIN_SLOT_HEIGHT_PX / ch).floor() as u16).clamp(MIN_ZOOMED_ROWS, MIN_ROWS)
+}
 
 /// Convert a logical compositor configure `(width, height)` into discrete terminal `(cols, rows)`.
 #[must_use]
@@ -46,8 +99,10 @@ pub fn configure_to_cells(width: f32, height: f32, cell_size: (f32, f32)) -> (u1
     let ch = cell_size.1.max(1.0);
     let w = if width.is_finite() { width } else { 0.0 };
     let h = if height.is_finite() { height } else { 0.0 };
-    let cols = ((w / cw).floor() as i64).clamp(i64::from(MIN_COLS), i64::from(MAX_COLS)) as u16;
-    let rows = ((h / ch).floor() as i64).clamp(i64::from(MIN_ROWS), i64::from(MAX_ROWS)) as u16;
+    let min_cols = i64::from(min_cols_for_cell(cw));
+    let min_rows = i64::from(min_rows_for_cell(ch));
+    let cols = ((w / cw).floor() as i64).clamp(min_cols, i64::from(MAX_COLS)) as u16;
+    let rows = ((h / ch).floor() as i64).clamp(min_rows, i64::from(MAX_ROWS)) as u16;
     (cols, rows)
 }
 
@@ -97,8 +152,8 @@ pub fn terminal_constraints(cell_size: (f32, f32)) -> SizeConstraints {
     let cw = cell_size.0.max(1.0);
     let ch = cell_size.1.max(1.0);
     SizeConstraints {
-        min_width: cw * f32::from(MIN_COLS),
-        min_height: ch * f32::from(MIN_ROWS),
+        min_width: cw * f32::from(min_cols_for_cell(cw)),
+        min_height: ch * f32::from(min_rows_for_cell(ch)),
         max_width: None,
         max_height: None,
         step_x: Some(cw),
@@ -578,6 +633,18 @@ pub struct TerminalProvider {
     /// The program's own title (OSC), or the one the window opened with, or the terminal id.
     program_title: String,
     cell_size: (f32, f32),
+    /// Live monospace character aspect (`StageFontMetrics::aspect`), used to keep `(cw, ch)` true
+    /// when font size changes.
+    font_aspect: f32,
+    /// Optional per-pane font-size override (logical cell height in px, `12..=48`). When `None`,
+    /// this terminal follows `self.config.cell_height`.
+    font_size_override: Option<f32>,
+    /// Whether `self.meta.constraints` changed and must be emitted via `SurfaceMessage::UpdateMeta`.
+    constraints_dirty: bool,
+    /// Pending trailing-edge PTY resize deadline during rapid zoom key-repeat / multi-tap.
+    pending_pty_resize_at: Option<Instant>,
+    /// Timestamp of the last interactive zoom step (distinguishes single taps from rapid bursts).
+    last_zoom_at: Option<Instant>,
     target: Target,
     /// Whether `target` is this Stage's own locked home namespace (`self.terms.local`).
     home_namespace: bool,
@@ -711,6 +778,11 @@ impl TerminalProvider {
             label: String::new(),
             program_title: title,
             cell_size,
+            font_aspect: DEFAULT_FONT_ASPECT,
+            font_size_override: None,
+            constraints_dirty: false,
+            pending_pty_resize_at: None,
+            last_zoom_at: None,
             target,
             home_namespace: true,
             isolated: false,
@@ -852,19 +924,166 @@ impl TerminalProvider {
     }
 
     /// Apply live terminal behavior settings (`terminal.*` from `StageLiveConfig`).
+    ///
+    /// When this terminal has no explicit per-pane font-size override (`font_size_override == None`),
+    /// changing `config.cell_height` derives integer-snapped `(cell_w, cell_h)` together from
+    /// `font_aspect`, marks `constraints_dirty` so `WmState` receives updated `SizeConstraints`,
+    /// and reflows `desired_cells` into the fixed window frame.
     pub fn set_config(&mut self, config: TerminalConfig) {
         let height_changed = (config.cell_height - self.config.cell_height).abs() > 1e-3
             && config.cell_height.is_finite()
-            && config.cell_height >= 14.0;
+            && config.cell_height >= MIN_TERMINAL_CELL_HEIGHT;
         self.config = config;
-        if height_changed {
-            self.cell_size.1 = self.config.cell_height;
-            self.meta.constraints = terminal_constraints(self.cell_size);
+        if height_changed && self.font_size_override.is_none() {
+            let _ = self.apply_effective_cell_size(None);
+        }
+    }
+
+    /// Update the live monospace font aspect (`StageFontMetrics::aspect`) so zoomed cell widths
+    /// stay aspect-true for the active font family.
+    pub fn set_font_aspect(&mut self, aspect: f32) -> bool {
+        if !aspect.is_finite() || aspect <= 0.2 || aspect > 1.2 {
+            return false;
+        }
+        if (aspect - self.font_aspect).abs() <= 1e-4 {
+            return false;
+        }
+        self.font_aspect = aspect;
+        self.apply_effective_cell_size(None)
+    }
+
+    /// Current effective terminal font size (cell height in logical px): per-pane override when
+    /// set, else `config.cell_height`.
+    #[must_use]
+    pub fn effective_font_px(&self) -> f32 {
+        let raw = self.font_size_override.unwrap_or(self.config.cell_height);
+        if raw.is_finite() {
+            raw.clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
+                .round()
+        } else {
+            DEFAULT_CELL_SIZE.1
+        }
+    }
+
+    /// Per-pane saved font size override (logical px), or `None` when following Settings default.
+    #[must_use]
+    pub const fn font_size_override(&self) -> Option<f32> {
+        self.font_size_override
+    }
+
+    /// Current desired `(cols, rows)` computed for the window's configured content area.
+    #[must_use]
+    pub const fn desired_cells(&self) -> (u16, u16) {
+        self.desired_cells
+    }
+
+    /// Set (or clear with `None`) this terminal's per-pane font size override.
+    ///
+    /// Visual `cell_size` updates immediately (0 ms frame feedback). When `debounce_at` is `Some`,
+    /// the PTY `send_size` call is deferred until [`Self::flush_debounced_resize`] reaches that
+    /// deadline, coalescing rapid `SIGWINCH` bursts.
+    pub fn set_font_size_override(
+        &mut self,
+        override_px: Option<f32>,
+        debounce_at: Option<Instant>,
+    ) -> bool {
+        let normalized = override_px.filter(|v| v.is_finite()).map(|v| {
+            v.clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
+                .round()
+        });
+        let override_changed = match (self.font_size_override, normalized) {
+            (Some(a), Some(b)) => (a - b).abs() > 1e-3,
+            (None, None) => false,
+            _ => true,
+        };
+        self.font_size_override = normalized;
+        let cell_changed = self.apply_effective_cell_size(debounce_at);
+        override_changed || cell_changed
+    }
+
+    /// Step this terminal's font size by `delta_px` (e.g. `+2.0` / `-2.0`).
+    ///
+    /// Discrete single taps send the PTY resize immediately (`0 ms`); rapid multi-taps within
+    /// [`ZOOM_PTY_RESIZE_DEBOUNCE`] or key-repeat presses (`repeat == true`) coalesce PTY resizes
+    /// on a trailing deadline while updating visual `cell_size` immediately.
+    pub fn step_font_size(&mut self, delta_px: f32, now: Instant, repeat: bool) -> (bool, f32) {
+        let cur = self.effective_font_px();
+        let next = (cur + delta_px)
+            .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
+            .round();
+        let rapid = repeat
+            || self
+                .last_zoom_at
+                .is_some_and(|t| now.saturating_duration_since(t) < ZOOM_PTY_RESIZE_DEBOUNCE);
+        self.last_zoom_at = Some(now);
+        let debounce_at = rapid.then_some(now + ZOOM_PTY_RESIZE_DEBOUNCE);
+        let changed = self.set_font_size_override(Some(next), debounce_at);
+        (changed, self.effective_font_px())
+    }
+
+    /// Clear any per-pane font-size override so this terminal tracks `config.cell_height` again,
+    /// flushing any pending debounced PTY resize immediately.
+    pub fn reset_font_size(&mut self, now: Instant) -> (bool, f32) {
+        self.last_zoom_at = Some(now);
+        let changed = self.set_font_size_override(None, None);
+        let flushed = if self.pending_pty_resize_at.take().is_some() {
             if let Some((w, h)) = self.last_configure_size {
                 self.desired_cells = configure_to_cells(w, h, self.cell_size);
                 self.send_size(AttachResizeTrigger::PassiveConfigure);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        (changed || flushed, self.effective_font_px())
+    }
+
+    /// Pending debounced PTY resize deadline, if any (for `ControlFlow::WaitUntil`).
+    #[must_use]
+    pub const fn next_pty_resize_deadline(&self) -> Option<Instant> {
+        self.pending_pty_resize_at
+    }
+
+    /// Flush a pending debounced PTY resize if `now` has reached its deadline.
+    pub fn flush_debounced_resize(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.pending_pty_resize_at else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        self.pending_pty_resize_at = None;
+        if let Some((w, h)) = self.last_configure_size {
+            self.desired_cells = configure_to_cells(w, h, self.cell_size);
+            self.send_size(AttachResizeTrigger::PassiveConfigure);
+            return true;
+        }
+        false
+    }
+
+    fn apply_effective_cell_size(&mut self, debounce_at: Option<Instant>) -> bool {
+        let next_cell = derive_terminal_cell_size(self.effective_font_px(), self.font_aspect);
+        let changed = (next_cell.0 - self.cell_size.0).abs() > 1e-3
+            || (next_cell.1 - self.cell_size.1).abs() > 1e-3;
+        if !changed {
+            return false;
+        }
+        self.cell_size = next_cell;
+        self.meta.constraints = terminal_constraints(self.cell_size);
+        self.constraints_dirty = true;
+        self.kept_dirty = true;
+        if let Some((w, h)) = self.last_configure_size {
+            self.desired_cells = configure_to_cells(w, h, self.cell_size);
+            if let Some(deadline) = debounce_at {
+                self.pending_pty_resize_at = Some(deadline);
+            } else {
+                self.pending_pty_resize_at = None;
+                self.send_size(AttachResizeTrigger::PassiveConfigure);
             }
         }
+        true
     }
 
     /// Set the effective `option_as_alt` mode applied to the next dispatched key event.
@@ -1776,6 +1995,14 @@ impl SurfaceProvider for TerminalProvider {
         if let Some(why) = &lost {
             self.wait(why);
         }
+        if std::mem::take(&mut self.constraints_dirty) {
+            out.push(SurfaceMessage::UpdateMeta {
+                surface: self.surface_id,
+                title: None,
+                urgent: None,
+                constraints: Some(self.meta.constraints),
+            });
+        }
         let dirty = if kept || lost.is_some() {
             std::mem::take(&mut self.kept_dirty)
         } else {
@@ -1802,6 +2029,7 @@ impl SurfaceProvider for TerminalProvider {
                     configure_to_cells(configure.width, configure.height, self.cell_size);
                 self.pending_ack = Some(configure.serial);
                 self.desired_cells = (cols, rows);
+                self.pending_pty_resize_at = None;
 
                 self.send_size(AttachResizeTrigger::PassiveConfigure);
             }
@@ -3495,14 +3723,27 @@ mod tests {
         assert_eq!(term.cell_size(), (10.0, 20.0));
         assert_eq!(term.meta().constraints.step_y, Some(20.0));
 
-        // Patching cell_height to 24px updates cell_size, constraints, and desired PTY rows.
+        // Patching cell_height to 24px updates BOTH cell width (aspect-locked) and height,
+        // emits UpdateMeta with refreshed SizeConstraints, and reflows desired PTY cols × rows.
         term.set_config(TerminalConfig {
             cell_height: 24.0,
             ..TerminalConfig::default()
         });
-        assert_eq!(term.cell_size(), (10.0, 24.0));
+        assert_eq!(term.cell_size(), (11.0, 24.0));
+        assert_eq!(term.meta().constraints.step_x, Some(11.0));
         assert_eq!(term.meta().constraints.step_y, Some(24.0));
-        assert_eq!(term.desired_cells, (90, 25));
+        assert_eq!(term.desired_cells, (81, 25));
+        let msgs = term.poll(0.0);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                SurfaceMessage::UpdateMeta {
+                    constraints: Some(c),
+                    ..
+                } if c.step_x == Some(11.0) && c.step_y == Some(24.0)
+            )),
+            "cell_height change must emit UpdateMeta with updated SizeConstraints: {msgs:?}"
+        );
     }
 
     #[test]
@@ -3688,5 +3929,144 @@ mod tests {
             foreign_opts.env.is_none(),
             "foreign-namespace spawns must not leak this Stage's socket/Wayland env"
         );
+    }
+
+    #[test]
+    fn terminal_zoom_aspect_locked_integer_scaling_narrow_split_reflow_and_debounce() {
+        // 1. Exact integer-snapped (cw, ch) derivation preserving default (9, 20) at 20px.
+        assert_eq!(
+            derive_terminal_cell_size(20.0, DEFAULT_FONT_ASPECT),
+            (9.0, 20.0)
+        );
+        assert_eq!(
+            derive_terminal_cell_size(12.0, DEFAULT_FONT_ASPECT),
+            (6.0, 12.0)
+        );
+        assert_eq!(
+            derive_terminal_cell_size(24.0, DEFAULT_FONT_ASPECT),
+            (11.0, 24.0)
+        );
+        assert_eq!(
+            derive_terminal_cell_size(48.0, DEFAULT_FONT_ASPECT),
+            (22.0, 48.0)
+        );
+
+        // 2. Fixed narrow split (200x240px): zooming updates both cw & ch, emits updated
+        //    SizeConstraints, and reflows (cols, rows) strictly inside the narrow slot.
+        let mut term = mock_terminal(&["narrow"], term_cells::Modes::default(), true);
+        term.cell_size = DEFAULT_CELL_SIZE;
+        term.set_font_aspect(DEFAULT_FONT_ASPECT);
+        term.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(99),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(1),
+                width: 200.0,
+                height: 240.0,
+                depth: 0.0,
+                flags: WindowStateFlags::default(),
+            },
+        });
+        assert_eq!(term.cell_size(), (9.0, 20.0));
+        assert_eq!(term.desired_cells(), (22, 12));
+        let _ = take_mock_sent(&mut term);
+        let _ = term.poll(0.0);
+
+        let t0 = Instant::now();
+        // Discrete zoom in: immediate visual update + immediate PTY resize + constraints update.
+        let (changed, px) = term.step_font_size(TERMINAL_ZOOM_STEP_PX, t0, false);
+        assert!(changed);
+        assert_eq!(px, 22.0);
+        assert_eq!(term.font_size_override(), Some(22.0));
+        assert_eq!(
+            term.cell_size(),
+            derive_terminal_cell_size(22.0, DEFAULT_FONT_ASPECT)
+        );
+        assert_eq!(term.next_pty_resize_deadline(), None);
+        let (cw, ch) = term.cell_size();
+        let (cols, rows) = term.desired_cells();
+        assert!(f32::from(cols) * cw <= 200.0 + 1e-3);
+        assert!(f32::from(rows) * ch <= 240.0 + 1e-3);
+        assert_eq!(
+            take_mock_sent(&mut term),
+            vec![MockSent::Resize(cols, rows)]
+        );
+        let msgs = term.poll(0.0);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                SurfaceMessage::UpdateMeta {
+                    constraints: Some(c),
+                    ..
+                } if c.step_x == Some(cw) && c.step_y == Some(ch) && c.min_width <= 180.0
+            )),
+            "zoom must emit updated SizeConstraints with min_width <= 180px: {msgs:?}"
+        );
+
+        // 3. Rapid key-repeat burst coalesces PTY resizes on deterministic Instant deadline
+        //    (zero wall-clock sleeps!) while visual cell_size updates immediately.
+        let t1 = t0 + Duration::from_millis(20);
+        let (changed1, px1) = term.step_font_size(TERMINAL_ZOOM_STEP_PX, t1, true);
+        assert!(changed1 && px1 == 24.0);
+        assert_eq!(term.cell_size(), (11.0, 24.0));
+        assert!(
+            take_mock_sent(&mut term).is_empty(),
+            "rapid repeat must defer PTY SIGWINCH"
+        );
+        assert_eq!(
+            term.next_pty_resize_deadline(),
+            Some(t1 + ZOOM_PTY_RESIZE_DEBOUNCE)
+        );
+
+        let t2 = t0 + Duration::from_millis(40);
+        let (changed2, px2) = term.step_font_size(TERMINAL_ZOOM_STEP_PX, t2, true);
+        assert!(changed2 && px2 == 26.0);
+        assert_eq!(
+            term.cell_size(),
+            derive_terminal_cell_size(26.0, DEFAULT_FONT_ASPECT)
+        );
+        assert!(take_mock_sent(&mut term).is_empty());
+        assert!(!term.flush_debounced_resize(t2 + Duration::from_millis(50)));
+        assert!(take_mock_sent(&mut term).is_empty());
+
+        // Reaching trailing deadline flushes exactly one coalesced PTY resize.
+        assert!(term.flush_debounced_resize(t2 + ZOOM_PTY_RESIZE_DEBOUNCE));
+        assert_eq!(term.next_pty_resize_deadline(), None);
+        let (final_cols, final_rows) = term.desired_cells();
+        assert_eq!(
+            take_mock_sent(&mut term),
+            vec![MockSent::Resize(final_cols, final_rows)]
+        );
+
+        // 4. Extreme 48px zoom inside 200x240 narrow slot still fits without right-edge overflow.
+        let _ = term.set_font_size_override(Some(48.0), None);
+        assert_eq!(term.cell_size(), (22.0, 48.0));
+        let (c48, r48) = term.desired_cells();
+        assert_eq!((c48, r48), (9, 5));
+        assert!(f32::from(c48) * 22.0 <= 200.0);
+        assert!(f32::from(r48) * 48.0 <= 240.0);
+        let _ = take_mock_sent(&mut term);
+
+        // 5. Settings default change does NOT clobber an overridden terminal, but reset restores
+        //    the new Settings default and flushes any pending resize immediately.
+        let cfg = TerminalConfig {
+            cell_height: 24.0,
+            ..TerminalConfig::default()
+        };
+        term.set_config(cfg);
+        assert_eq!(
+            term.effective_font_px(),
+            48.0,
+            "override must survive Settings default update"
+        );
+        let t3 = t2 + Duration::from_millis(200);
+        let _ = term.step_font_size(-TERMINAL_ZOOM_STEP_PX, t3, true);
+        assert!(term.next_pty_resize_deadline().is_some());
+        let (reset_changed, reset_px) = term.reset_font_size(t3 + Duration::from_millis(5));
+        assert!(reset_changed);
+        assert_eq!(reset_px, 24.0);
+        assert_eq!(term.font_size_override(), None);
+        assert_eq!(term.cell_size(), (11.0, 24.0));
+        assert_eq!(term.next_pty_resize_deadline(), None);
+        assert!(!take_mock_sent(&mut term).is_empty());
     }
 }
