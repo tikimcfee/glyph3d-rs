@@ -38,8 +38,14 @@ pub mod metrics;
 pub mod raster;
 pub mod sprites;
 pub mod system;
+pub mod text_run;
 
-pub use atlas::{Face, FamilyId, FontAtlas, FontError, ResolvedCell, Slot, SlotInfo, SlotKind};
+#[cfg(feature = "term-cells")]
+pub use atlas::ResolvedCell;
+pub use atlas::{
+    Face, FamilyId, FontAtlas, FontError, MissingGlyphPolicy, ResolvedTextGlyph, Slot, SlotInfo,
+    SlotKind,
+};
 pub use banded::{
     encode_banded_glyph_texels, BandedDirty, BandedSlugBuffer, FULL_CELL_BBOX_U32,
     MAX_BANDED_CURVES,
@@ -56,7 +62,7 @@ pub use constants::{
     GLYPH_MODE_SPRITE, MAP_INITIAL_ROWS, TEXELS_PER_CURVE, TEXTURE_WIDTH, U32S_PER_CURVE,
     U32S_PER_TEXEL,
 };
-pub use emoji::{EmojiSheetError, EmojiSheetIndex, EmojiSource};
+pub use emoji::{EmojiSheetError, EmojiSheetIndex, EmojiSource, G3esCellEntry};
 pub use encode::{
     compute_bbox, encode_composite_part_curves, encode_glyph, encode_raw_curves,
     extract_raw_curves, is_cff_face, reverse_curves, CompositePart, Curve, CurveBBox, EncodedGlyph,
@@ -64,8 +70,9 @@ pub use encode::{
 };
 pub use families::{
     bundled_family_spec, cousine_family_spec, default_font_chain, default_font_chain_lazy,
-    fallback_font_chain, monaspace_family_spec, FaceSpec, FontSource, FontSpec, Variation,
-    DEFAULT_FONT_FAMILY, MONASPACE_ARGON_FAMILY, MONASPACE_NEON_FAMILY,
+    fallback_font_chain, monaspace_family_spec, FaceSpec, FontChainBuilder, FontSource, FontSpec,
+    Variation, DEFAULT_FONT_FAMILY, DEFAULT_SYSTEM_MONOSPACE_FAMILIES, MONASPACE_ARGON_FAMILY,
+    MONASPACE_NEON_FAMILY,
 };
 pub use metrics::{
     compute_cell_metrics, compute_sprite_metrics, derive_char_size, snap_cell_dimension, CharSize,
@@ -77,5 +84,10 @@ pub use sprites::{
     SPRITE_VERSION,
 };
 pub use system::{
-    normalize_family_key, resolve_family_chain, resolve_family_spec, system_font_dirs,
+    find_os_fallback_font_for_codepoint, normalize_family_key, resolve_family_chain,
+    resolve_family_spec, system_font_dirs, OsFallbackFont,
+};
+pub use text_run::{
+    char_display_width, cluster_display_width, grapheme_clusters, is_blank_cluster,
+    is_non_printing_or_zero_width, text_display_cols, GraphemeClusters,
 };

@@ -10,12 +10,14 @@
 //! [`EmojiSource`] write `[0, 0, GLYPH_MODE_BITMAP (1), emoji_cell]` — the exact format
 //! `assets/atlas/glyphmap.bin` and `glyph-compose`'s `stage_cells.wgsl` expect.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
+#[cfg(feature = "term-cells")]
 use term_cells::{attrs, Cell, Screen, CLUSTER_BASE};
 use ttf_parser::{Face as TtfFace, GlyphId, Rect, Tag};
 
@@ -29,6 +31,9 @@ use crate::encode::{
 use crate::families::{FaceSpec, FontSource, FontSpec, Variation};
 use crate::metrics::{FamilyMetrics, FontExtents};
 use crate::sprites::{encode_sprite, is_sprite_codepoint, SpriteMetrics};
+use crate::text_run::{
+    cluster_display_width, grapheme_clusters, is_blank_cluster, is_non_printing_or_zero_width,
+};
 
 /// Vertical gap between a base glyph's ink and a mark placed above or below it, in ems
 /// (matches `MARK_GAP = 1 / 16` in `FontChain.js` and HarfBuzz's fallback mark positioning).
@@ -83,6 +88,7 @@ impl Face {
 }
 
 /// Result of resolving a [`term_cells::Cell`] for the cell renderer ([`FontAtlas::resolve_cell`]).
+#[cfg(feature = "term-cells")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedCell {
     /// Atlas slot id (`BLANK_SLOT` / `0` for blank, space, uncovered, or trailing wide cells).
@@ -90,6 +96,36 @@ pub struct ResolvedCell {
     /// Terminal columns spanned by this cell (`0` = trailing half of a wide character,
     /// `1` = normal cell, `2` = wide character / wide emoji).
     pub span_cols: u8,
+}
+
+/// How [`FontAtlas`] handles a genuinely uncovered printable codepoint (after sprites,
+/// primary family, bundled fallbacks, attached [`EmojiSource`], and optional OS script fallback).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MissingGlyphPolicy {
+    /// Return [`BLANK_SLOT`] (`0`) for uncovered codepoints (default on raw [`FontAtlas::load`]).
+    #[default]
+    Blank,
+    /// Return the `U+FFFD` replacement glyph slot so missing printable glyphs render visibly
+    /// as tofu instead of invisible holes. Whitespace, control characters, zero-width
+    /// joiners/format chars, variation selectors, and combining marks still resolve to
+    /// [`BLANK_SLOT`].
+    ReplacementChar,
+}
+
+/// One shaped grapheme cluster produced by [`FontAtlas::resolve_text`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedTextGlyph {
+    /// Atlas slot id (always non-zero; blank/whitespace clusters advance `col_offset` without
+    /// emitting an entry).
+    pub slot: Slot,
+    /// Starting display column offset from the start of the text run (0-based).
+    pub col_offset: u32,
+    /// Monospace display columns spanned by this cluster (`1` for narrow, `2` for wide CJK/emoji).
+    pub span_cols: u8,
+    /// True when `slot` is a colour-emoji bitmap slot (`GLYPH_MODE_BITMAP`).
+    pub is_bitmap: bool,
+    /// True when `slot` is a generated terminal cell sprite (`GLYPH_MODE_SPRITE`).
+    pub is_sprite: bool,
 }
 
 /// Errors produced when loading or configuring a [`FontAtlas`].
@@ -289,10 +325,24 @@ struct Family {
 pub struct FontAtlas {
     fonts: Vec<FontEntry>,
     families: Vec<Family>,
+    /// Ordered shared fallback font indices (bundled fallbacks + dynamically discovered OS
+    /// script fallbacks), inherited automatically by every family including those added via
+    /// [`Self::register_family`].
+    shared_fallbacks: Vec<usize>,
     buffer: SlugBuffer,
     next_slot: Slot,
     /// Optional colour-emoji bitmap sheet index / callback.
     emoji_source: Option<Arc<dyn EmojiSource>>,
+    /// When `true`, probe the host OS once on miss for an outline font covering a printable
+    /// codepoint and append any found font to every family's fallback route.
+    os_script_fallback: bool,
+    /// Codepoints already probed via OS script fallback (including misses so uncovered chars
+    /// never re-spawn a subprocess).
+    os_fallback_probed: HashSet<u32>,
+    /// `(path, face_index)` keys of fonts already loaded into `self.fonts` to avoid duplicate loads.
+    os_fallback_loaded_keys: HashSet<(PathBuf, u32)>,
+    /// Policy for genuinely uncovered printable codepoints.
+    missing_glyph_policy: MissingGlyphPolicy,
     /// `(font_index, gid) -> Slot` for font-backed outline slots.
     slot_by_glyph: HashMap<(usize, u16), Slot>,
     /// `(family_idx, codepoint) -> Slot` for generated cell sprite slots (mode 3).
@@ -308,7 +358,7 @@ pub struct FontAtlas {
     /// `(family_idx, face_bits) -> (cluster_text -> Slot)` fast cache for multi-codepoint
     /// clusters; two-level map enables zero-allocation `&str` lookups on cache hits.
     cluster_cache: HashMap<(usize, u8), HashMap<String, Slot>>,
-    /// Monotonic token incremented on every atlas construction and [`Self::set_emoji_source`].
+    /// Monotonic token incremented on every atlas construction and routing configuration change.
     routing_epoch: u64,
     /// Per-slot provenance tables.
     slot_sources: HashMap<Slot, (usize, u16)>,
@@ -461,13 +511,25 @@ impl FontAtlas {
             families.push(make_family(i, Some(id.clone()), &fonts)?);
         }
 
+        let mut os_fallback_loaded_keys = HashSet::new();
+        for spec in specs {
+            if let FontSource::Path(ref p) = spec.source {
+                os_fallback_loaded_keys.insert((p.clone(), spec.face_index));
+            }
+        }
+
         let ascii_cache = vec![[u32::MAX; 128]; families.len().saturating_mul(4)];
         Ok(Self {
             fonts,
             families,
+            shared_fallbacks: fallbacks,
             buffer: SlugBuffer::with_initial_rows(curve_rows, map_rows),
             next_slot: 1,
             emoji_source: None,
+            os_script_fallback: false,
+            os_fallback_probed: HashSet::new(),
+            os_fallback_loaded_keys,
+            missing_glyph_policy: MissingGlyphPolicy::Blank,
             slot_by_glyph: HashMap::new(),
             sprite_by_key: HashMap::new(),
             bitmap_by_cell: HashMap::new(),
@@ -489,18 +551,210 @@ impl FontAtlas {
         self
     }
 
+    /// Attach a shared colour-emoji bitmap source (builder style; accepts `Arc<T>` via coercion).
+    pub fn with_shared_emoji_source(mut self, source: Arc<dyn EmojiSource>) -> Self {
+        self.set_emoji_source(Some(source));
+        self
+    }
+
+    /// Enable or disable zero-boot on-miss OS script fallback discovery (builder style).
+    pub fn with_os_script_fallback(mut self, enabled: bool) -> Self {
+        self.set_os_script_fallback(enabled);
+        self
+    }
+
+    /// Enable or disable zero-boot on-miss OS script fallback discovery.
+    ///
+    /// Invalidates lookup caches and advances [`Self::routing_epoch`] when the flag changes.
+    pub fn set_os_script_fallback(&mut self, enabled: bool) {
+        if self.os_script_fallback != enabled {
+            self.os_script_fallback = enabled;
+            self.invalidate_routing_caches();
+        }
+    }
+
+    /// Whether on-miss OS script fallback discovery is enabled.
+    #[inline]
+    pub const fn os_script_fallback(&self) -> bool {
+        self.os_script_fallback
+    }
+
+    /// Number of unique codepoints probed through the OS script fallback so far.
+    #[inline]
+    pub fn os_fallback_probe_count(&self) -> usize {
+        self.os_fallback_probed.len()
+    }
+
+    /// Set the missing-glyph policy for genuinely uncovered printable codepoints (builder style).
+    pub fn with_missing_glyph_policy(mut self, policy: MissingGlyphPolicy) -> Self {
+        self.set_missing_glyph_policy(policy);
+        self
+    }
+
+    /// Set the missing-glyph policy for genuinely uncovered printable codepoints.
+    ///
+    /// Invalidates lookup caches and advances [`Self::routing_epoch`] when the policy changes.
+    pub fn set_missing_glyph_policy(&mut self, policy: MissingGlyphPolicy) {
+        if self.missing_glyph_policy != policy {
+            self.missing_glyph_policy = policy;
+            self.invalidate_routing_caches();
+        }
+    }
+
+    /// Active missing-glyph policy.
+    #[inline]
+    pub const fn missing_glyph_policy(&self) -> MissingGlyphPolicy {
+        self.missing_glyph_policy
+    }
+
     /// Replace or clear the attached colour-emoji bitmap source.
     ///
     /// Clears the per-codepoint/cluster routing caches so subsequent lookups reflect the new
     /// source; already-allocated slots stay valid.
     pub fn set_emoji_source(&mut self, source: Option<Arc<dyn EmojiSource>>) {
         self.emoji_source = source;
+        self.invalidate_routing_caches();
+    }
+
+    fn invalidate_routing_caches(&mut self) {
         self.lookup_cache.clear();
         for table in &mut self.ascii_cache {
             table.fill(u32::MAX);
         }
         self.cluster_cache.clear();
         self.routing_epoch = next_routing_epoch();
+    }
+
+    /// Registered family string identifiers in `FamilyId` order.
+    pub fn family_ids(&self) -> Vec<&str> {
+        self.families
+            .iter()
+            .filter_map(|f| f.id.as_deref())
+            .collect()
+    }
+
+    /// Dynamically register an additional primary font family (e.g. for a runtime font swap or
+    /// optical weight variant) while preserving all existing slots, attached [`EmojiSource`],
+    /// bundled fallbacks, and already-discovered OS script fallbacks.
+    pub fn register_family(&mut self, spec: FontSpec) -> Result<FamilyId, FontError> {
+        if let Some(ref id) = spec.family {
+            if self
+                .families
+                .iter()
+                .any(|f| f.id.as_deref() == Some(id.as_str()))
+            {
+                return Err(FontError::DuplicateFamily(id.clone()));
+            }
+        }
+
+        let upright_idx = self.fonts.len();
+        let upright_entry = if spec.lazy {
+            FontEntry::lazy(
+                spec.name.clone(),
+                upright_idx,
+                PendingFont::Upright(Box::new(spec.clone())),
+            )
+        } else {
+            let bytes = load_source(&spec.name, &spec.source)?;
+            let loaded = build_loaded_font(
+                spec.name.clone(),
+                bytes,
+                spec.face_index,
+                spec.variations.clone(),
+                spec.include_line_gap,
+                spec.line_height_scale,
+                None,
+            )?;
+            FontEntry::eager(loaded, upright_idx)
+        };
+
+        const FACE_SUFFIXES: [(Face, &str); 3] = [
+            (Face::Bold, " Bold"),
+            (Face::Italic, " Italic"),
+            (Face::BoldItalic, " Bold Italic"),
+        ];
+        let mut face_entries: Vec<(Face, FontEntry)> = Vec::new();
+        let face_specs = [&spec.bold, &spec.italic, &spec.bold_italic];
+        for ((face_kind, suffix), maybe_face) in FACE_SUFFIXES.iter().zip(face_specs) {
+            let Some(face_spec) = maybe_face else {
+                continue;
+            };
+            let face_name = format!("{}{}", spec.name, suffix);
+            let idx = upright_idx + 1 + face_entries.len();
+            let entry = if spec.lazy {
+                FontEntry::lazy(
+                    face_name,
+                    idx,
+                    PendingFont::Face {
+                        face_spec: face_spec.clone(),
+                        include_line_gap: spec.include_line_gap,
+                        line_height_scale: spec.line_height_scale,
+                        upright_idx,
+                    },
+                )
+            } else {
+                let upright = upright_entry
+                    .loaded
+                    .get()
+                    .and_then(|o| o.as_ref())
+                    .expect("eager upright font must be loaded");
+                let loaded = load_face_spec(
+                    &face_name,
+                    face_spec,
+                    spec.include_line_gap,
+                    spec.line_height_scale,
+                    upright_idx,
+                    upright,
+                )?;
+                FontEntry::eager(loaded, idx)
+            };
+            face_entries.push((*face_kind, entry));
+        }
+
+        let metrics_cell = OnceLock::new();
+        if let Some(Some(font)) = upright_entry.loaded.get() {
+            let face = parse_and_vary(&font.name, &font.bytes, font.face_index, &font.variations)?;
+            let m = FamilyMetrics::from_face_scaled(
+                &face,
+                spec.include_line_gap,
+                spec.line_height_scale,
+            );
+            let _ = metrics_cell.set(m);
+        }
+
+        if let FontSource::Path(ref p) = spec.source {
+            self.os_fallback_loaded_keys
+                .insert((p.clone(), spec.face_index));
+        }
+
+        self.fonts.push(upright_entry);
+        for (face_kind, entry) in face_entries {
+            let idx = self.fonts.len();
+            self.fonts.push(entry);
+            self.fonts[upright_idx].faces[face_kind.as_index()] = Some(idx);
+        }
+
+        let mut route = Vec::with_capacity(1 + self.shared_fallbacks.len());
+        route.push(upright_idx);
+        for &fb in &self.shared_fallbacks {
+            if fb != upright_idx {
+                route.push(fb);
+            }
+        }
+
+        let family_id = FamilyId(self.families.len());
+        self.families.push(Family {
+            id: spec.family,
+            primary: upright_idx,
+            include_line_gap: spec.include_line_gap,
+            line_height_scale: spec.line_height_scale,
+            route,
+            metrics: metrics_cell,
+        });
+        for _ in 0..4 {
+            self.ascii_cache.push([u32::MAX; 128]);
+        }
+        Ok(family_id)
     }
 
     /// Monotonic routing token unique to this atlas instance and its current emoji source.
@@ -611,6 +865,7 @@ impl FontAtlas {
     /// - Extracts bold/italic [`Face`] from `cell.attrs` (`term_cells::attrs::face`).
     /// - Resolves scalars through [`Self::glyph_u32`] and clusters (`>= CLUSTER_BASE`) through
     ///   [`Self::cluster`], covering sprites, outline glyphs, composites, and colour emoji.
+    #[cfg(feature = "term-cells")]
     pub fn resolve_cell(&mut self, family: FamilyId, screen: &Screen, cell: &Cell) -> ResolvedCell {
         let span_cols = cell.width.min(2);
         if span_cols == 0 || cell.content == 0 || cell.content == 0x20 {
@@ -640,6 +895,54 @@ impl FontAtlas {
         };
 
         ResolvedCell { slot, span_cols }
+    }
+
+    /// Shape a UTF-8 string into grapheme-cluster-aware [`ResolvedTextGlyph`] runs.
+    ///
+    /// Uses the same grapheme segmentation, ZWJ / VS16 / VS15 / skin-tone / flag / keycap /
+    /// combining-mark / East Asian Wide width rules as terminals (and [`crate::text_display_cols`])
+    /// so UI labels, titles, and docks render emoji, CJK, and clusters identically to terminals.
+    pub fn resolve_text(
+        &mut self,
+        family: FamilyId,
+        face: Face,
+        text: &str,
+    ) -> Vec<ResolvedTextGlyph> {
+        let mut out = Vec::with_capacity(text.len().min(64));
+        let _ = self.resolve_text_into(family, face, text, &mut out);
+        out
+    }
+
+    /// Like [`Self::resolve_text`], appending into `out` and returning the total display columns
+    /// consumed by `text`.
+    pub fn resolve_text_into(
+        &mut self,
+        family: FamilyId,
+        face: Face,
+        text: &str,
+        out: &mut Vec<ResolvedTextGlyph>,
+    ) -> u32 {
+        let mut col_offset = 0u32;
+        if family.0 >= self.families.len() || text.is_empty() {
+            return 0;
+        }
+        for cluster in grapheme_clusters(text) {
+            let span_cols = cluster_display_width(cluster);
+            if span_cols > 0 && !is_blank_cluster(cluster) {
+                let slot = self.cluster(family, face, cluster);
+                if slot != BLANK_SLOT {
+                    out.push(ResolvedTextGlyph {
+                        slot,
+                        col_offset,
+                        span_cols,
+                        is_bitmap: self.is_bitmap_slot(slot),
+                        is_sprite: self.is_sprite_slot(slot),
+                    });
+                }
+            }
+            col_offset = col_offset.saturating_add(u32::from(span_cols));
+        }
+        col_offset
     }
 
     /// Look up (and encode on first use) the atlas [`Slot`] for `(family, face, codepoint)`.
@@ -698,6 +1001,23 @@ impl FontAtlas {
                 if let Some(cell) = self.emoji_cell_for_cp(codepoint) {
                     resolved = self.ensure_bitmap_slot(cell);
                 }
+            }
+            if resolved == BLANK_SLOT {
+                if let Some(new_font_idx) = self.try_discover_os_fallback(codepoint) {
+                    if let Some(gid) = self
+                        .ensure_font(new_font_idx)
+                        .and_then(|f| f.glyph_id(codepoint))
+                    {
+                        resolved = self.ensure_font_glyph(new_font_idx, gid);
+                    }
+                }
+            }
+            if resolved == BLANK_SLOT
+                && self.missing_glyph_policy == MissingGlyphPolicy::ReplacementChar
+                && codepoint != 0xFFFD
+                && !is_non_printing_or_zero_width(codepoint)
+            {
+                resolved = self.ensure_replacement_slot(fam_idx, face);
             }
             resolved
         };
@@ -807,12 +1127,18 @@ impl FontAtlas {
         if is_sprite_codepoint(base_cp) || (!force_text && base_cp >= 0x1F000) {
             return self.glyph(family, face, base);
         }
-        let Some(upright_idx) = self.route_upright(fam_idx, base_cp) else {
-            return if force_text {
-                BLANK_SLOT
-            } else {
-                self.glyph(family, face, base)
-            };
+        let upright_idx = match self.route_upright(fam_idx, base_cp) {
+            Some(idx) => idx,
+            None => match self.try_discover_os_fallback(base_cp) {
+                Some(idx) => idx,
+                None => {
+                    return if force_text {
+                        self.glyph_outline_or_sprite(fam_idx, face, base_cp)
+                    } else {
+                        self.glyph(family, face, base)
+                    };
+                }
+            },
         };
 
         // Choose the face font for the base if available and covering `base`.
@@ -1036,12 +1362,69 @@ impl FontAtlas {
 
     fn glyph_outline_or_sprite(&mut self, fam_idx: usize, face: Face, codepoint: u32) -> Slot {
         if is_sprite_codepoint(codepoint) {
-            self.ensure_sprite(fam_idx, codepoint)
-        } else {
-            match self.resolve_font_glyph(fam_idx, face, codepoint) {
-                Some((font_idx, gid)) => self.ensure_font_glyph(font_idx, gid),
-                None => BLANK_SLOT,
+            return self.ensure_sprite(fam_idx, codepoint);
+        }
+        if let Some((font_idx, gid)) = self.resolve_font_glyph(fam_idx, face, codepoint) {
+            return self.ensure_font_glyph(font_idx, gid);
+        }
+        if let Some(new_font_idx) = self.try_discover_os_fallback(codepoint) {
+            if let Some(gid) = self
+                .ensure_font(new_font_idx)
+                .and_then(|f| f.glyph_id(codepoint))
+            {
+                return self.ensure_font_glyph(new_font_idx, gid);
             }
+        }
+        if self.missing_glyph_policy == MissingGlyphPolicy::ReplacementChar
+            && codepoint != 0xFFFD
+            && !is_non_printing_or_zero_width(codepoint)
+        {
+            return self.ensure_replacement_slot(fam_idx, face);
+        }
+        BLANK_SLOT
+    }
+
+    fn try_discover_os_fallback(&mut self, codepoint: u32) -> Option<usize> {
+        if !self.os_script_fallback || is_non_printing_or_zero_width(codepoint) {
+            return None;
+        }
+        if !self.os_fallback_probed.insert(codepoint) {
+            return None;
+        }
+        let os_font = crate::system::find_os_fallback_font_for_codepoint(
+            codepoint,
+            &self.os_fallback_loaded_keys,
+        )?;
+        let line_height_scale = self.families.first().map_or(1.0, |f| f.line_height_scale);
+        let loaded = build_loaded_font(
+            os_font.name,
+            os_font.bytes,
+            os_font.face_index,
+            Vec::new(),
+            false,
+            line_height_scale,
+            None,
+        )
+        .ok()?;
+        self.os_fallback_loaded_keys
+            .insert((os_font.path, os_font.face_index));
+        let new_idx = self.fonts.len();
+        self.fonts.push(FontEntry::eager(loaded, new_idx));
+        self.shared_fallbacks.push(new_idx);
+        for fam in &mut self.families {
+            fam.route.push(new_idx);
+        }
+        Some(new_idx)
+    }
+
+    fn ensure_replacement_slot(&mut self, fam_idx: usize, face: Face) -> Slot {
+        if let Some((font_idx, gid)) = self
+            .resolve_font_glyph(fam_idx, face, 0xFFFD)
+            .or_else(|| self.resolve_font_glyph(fam_idx, Face::Regular, 0xFFFD))
+        {
+            self.ensure_font_glyph(font_idx, gid)
+        } else {
+            BLANK_SLOT
         }
     }
 

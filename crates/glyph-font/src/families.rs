@@ -4,6 +4,25 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::atlas::{FamilyId, FontAtlas, FontError, MissingGlyphPolicy};
+use crate::constants::{CURVE_INITIAL_ROWS, MAP_INITIAL_ROWS};
+use crate::emoji::EmojiSource;
+use crate::system::resolve_family_spec;
+
+/// File whose presence marks a directory as holding the bundled wall/Stage fonts.
+const BUNDLED_FONT_MARKER: &str = "Cousine-Regular.ttf";
+
+/// System monospace families tried in order when bundled fonts are unavailable.
+pub const DEFAULT_SYSTEM_MONOSPACE_FAMILIES: &[&str] = &[
+    "Monaspace Neon",
+    "DejaVu Sans Mono",
+    "Menlo",
+    "SF Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Cousine",
+];
+
 /// Default family identifier (index 0 of [`default_font_chain`]).
 pub const DEFAULT_FONT_FAMILY: &str = "cousine";
 
@@ -190,6 +209,71 @@ impl FontSpec {
         self.bold_italic = bold_italic;
         self
     }
+
+    /// Override the `wght` axis on variable faces of this spec (clamped to the font's `wght`
+    /// range, scaling bold/bold-italic proportionally by `+300` up to the axis ceiling).
+    ///
+    /// No-op for static fonts that do not declare a `wght` variation axis or for non-finite input.
+    pub fn apply_weight_override(&mut self, regular_wght: f32) {
+        if !regular_wght.is_finite() {
+            return;
+        }
+        let has_wght = self.variations.iter().any(|v| v.tag == *b"wght");
+        if !has_wght {
+            return;
+        }
+        let (min_w, max_w) =
+            probe_wght_range(&self.source, self.face_index).unwrap_or((200.0, 800.0));
+        let reg = regular_wght.clamp(min_w, max_w);
+        let bold = (reg + 300.0).min(max_w);
+        set_wght_variation(&mut self.variations, reg);
+        if let Some(italic) = self.italic.as_mut() {
+            if italic.variations.iter().any(|v| v.tag == *b"wght") {
+                set_wght_variation(&mut italic.variations, reg);
+            }
+        }
+        if let Some(b) = self.bold.as_mut() {
+            if b.variations.iter().any(|v| v.tag == *b"wght") {
+                set_wght_variation(&mut b.variations, bold);
+            }
+        }
+        if let Some(bi) = self.bold_italic.as_mut() {
+            if bi.variations.iter().any(|v| v.tag == *b"wght") {
+                set_wght_variation(&mut bi.variations, bold);
+            }
+        }
+    }
+
+    /// Builder-style wrapper around [`Self::apply_weight_override`].
+    pub fn with_weight_override(mut self, regular_wght: f32) -> Self {
+        self.apply_weight_override(regular_wght);
+        self
+    }
+}
+
+fn set_wght_variation(variations: &mut Vec<Variation>, wght: f32) {
+    if let Some(v) = variations.iter_mut().find(|v| v.tag == *b"wght") {
+        v.value = wght;
+    } else {
+        variations.push(Variation::new(*b"wght", wght));
+    }
+}
+
+fn probe_wght_range(source: &FontSource, face_index: u32) -> Option<(f32, f32)> {
+    let owned: Vec<u8>;
+    let bytes: &[u8] = match source {
+        FontSource::Path(p) => {
+            owned = std::fs::read(p).ok()?;
+            &owned
+        }
+        FontSource::Bytes(b) => b,
+    };
+    let face = ttf_parser::Face::parse(bytes, face_index).ok()?;
+    let wght_tag = ttf_parser::Tag::from_bytes(b"wght");
+    face.variation_axes()
+        .into_iter()
+        .find(|a| a.tag == wght_tag)
+        .map(|a| (a.min_value, a.max_value))
 }
 
 /// Build a Monaspace variable-font family spec (`wght` 400/700, `slnt` 0/-11, `line_gap: false`),
@@ -314,4 +398,260 @@ pub fn default_font_chain_lazy(fonts_dir: &Path, eager_family: &str) -> Vec<Font
             spec.with_lazy(!is_eager)
         })
         .collect()
+}
+
+/// Canonical unified font-chain builder shared by Stage (`glyph-compose`) and the 3D engine
+/// (`glyph-engine`).
+///
+/// Builds a [`FontAtlas`] with:
+/// - An active primary family (bundled `monaspace-neon`, `cousine`, `monaspace-argon`, or any
+///   system monospace family) with optional variable-font `wght` override.
+/// - Cleanly registered sibling bundled families (lazy) so runtime active-family swaps stay
+///   orthogonal to shared fallbacks and [`EmojiSource`].
+/// - Shared lazy bundled symbol fallbacks (`MesloLGS NF Mono`, `DejaVu Sans`).
+/// - Pluggable colour [`EmojiSource`] (`Arc<dyn EmojiSource>` or concrete type).
+/// - Zero-boot on-miss OS script fallback discovery (enabled by default; 0 ms / 0 subprocesses at
+///   startup).
+/// - [`MissingGlyphPolicy::ReplacementChar`] by default (`U+FFFD` tofu for genuinely uncovered
+///   printable codepoints, never whitespace/controls/zero-width/combining marks).
+pub struct FontChainBuilder {
+    fonts_dir: Option<PathBuf>,
+    primary_family: String,
+    weight_override: Option<f32>,
+    line_height_scale: f64,
+    include_bundled_siblings: bool,
+    emoji_source: Option<Arc<dyn EmojiSource>>,
+    os_script_fallback: bool,
+    missing_glyph_policy: MissingGlyphPolicy,
+    curve_rows: u32,
+    map_rows: u32,
+}
+
+impl Default for FontChainBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FontChainBuilder {
+    /// Start a builder with canonical Stage/engine defaults:
+    /// `monaspace-neon` primary, lazy siblings + symbol fallbacks, on-miss OS script fallback on,
+    /// and [`MissingGlyphPolicy::ReplacementChar`].
+    pub fn new() -> Self {
+        Self {
+            fonts_dir: None,
+            primary_family: MONASPACE_NEON_FAMILY.to_owned(),
+            weight_override: None,
+            line_height_scale: 1.0,
+            include_bundled_siblings: true,
+            emoji_source: None,
+            os_script_fallback: true,
+            missing_glyph_policy: MissingGlyphPolicy::ReplacementChar,
+            curve_rows: CURVE_INITIAL_ROWS,
+            map_rows: MAP_INITIAL_ROWS,
+        }
+    }
+
+    /// Directory containing bundled fonts (`assets/fonts/`).
+    pub fn fonts_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.fonts_dir = Some(dir.into());
+        self
+    }
+
+    /// Optional bundled font directory (passes through `None` cleanly for system-only fallback).
+    pub fn optional_fonts_dir(mut self, dir: Option<&Path>) -> Self {
+        self.fonts_dir = dir.map(Path::to_path_buf);
+        self
+    }
+
+    /// Active primary family name (`"monaspace-neon"`, `"cousine"`, `"monaspace-argon"`,
+    /// or any system monospace family such as `"Menlo"` or `"DejaVu Sans Mono"`).
+    pub fn primary_family(mut self, family: impl Into<String>) -> Self {
+        self.primary_family = family.into();
+        self
+    }
+
+    /// Optional variable-font `wght` axis override applied to the active primary family
+    /// (e.g. `Some(520.0)` for Stage). Static families ignore this cleanly.
+    pub fn weight_override(mut self, wght: Option<f32>) -> Self {
+        self.weight_override = wght;
+        self
+    }
+
+    /// Vertical line-height multiplier applied to the chain (`1.0` = natural extents).
+    pub fn line_height_scale(mut self, scale: f64) -> Self {
+        self.line_height_scale = scale;
+        self
+    }
+
+    /// Whether to register the other bundled families lazily alongside the active primary
+    /// so runtime family swaps require no atlas rebuild (default: `true`).
+    pub fn include_bundled_siblings(mut self, include: bool) -> Self {
+        self.include_bundled_siblings = include;
+        self
+    }
+
+    /// Attach a shared colour-emoji source (`Arc<SparseEmojiSource>` coerces directly).
+    pub fn emoji_source(mut self, source: Arc<dyn EmojiSource>) -> Self {
+        self.emoji_source = Some(source);
+        self
+    }
+
+    /// Attach a colour-emoji source by value (wraps it in an `Arc`).
+    pub fn with_emoji_source(mut self, source: impl EmojiSource + 'static) -> Self {
+        self.emoji_source = Some(Arc::new(source));
+        self
+    }
+
+    /// Enable or disable zero-boot on-miss OS script fallback discovery (default: `true`).
+    pub fn os_script_fallback(mut self, enabled: bool) -> Self {
+        self.os_script_fallback = enabled;
+        self
+    }
+
+    /// Set the missing-glyph policy for genuinely uncovered printable codepoints
+    /// (default: [`MissingGlyphPolicy::ReplacementChar`]).
+    pub fn missing_glyph_policy(mut self, policy: MissingGlyphPolicy) -> Self {
+        self.missing_glyph_policy = policy;
+        self
+    }
+
+    /// Override initial Slug `curves` and `glyphmap` texture row capacities.
+    pub fn initial_rows(mut self, curve_rows: u32, map_rows: u32) -> Self {
+        self.curve_rows = curve_rows;
+        self.map_rows = map_rows;
+        self
+    }
+
+    /// Build the [`FontAtlas`] and return `(atlas, active_family_id)`.
+    pub fn build(self) -> Result<(FontAtlas, FamilyId), FontError> {
+        let bundled_dir = self
+            .fonts_dir
+            .as_deref()
+            .filter(|d| d.join(BUNDLED_FONT_MARKER).is_file());
+
+        let loaded = if let Some(dir) = bundled_dir {
+            self.try_build_with_bundled_dir(dir)
+        } else {
+            None
+        };
+
+        let (mut atlas, active_family) = match loaded {
+            Some(Ok(pair)) => pair,
+            Some(Err(first_err)) => self.build_system_fallback(Some(first_err))?,
+            None => self.build_system_fallback(None)?,
+        };
+
+        if let Some(emoji) = self.emoji_source {
+            atlas.set_emoji_source(Some(emoji));
+        }
+        atlas.set_os_script_fallback(self.os_script_fallback);
+        atlas.set_missing_glyph_policy(self.missing_glyph_policy);
+
+        Ok((atlas, active_family))
+    }
+
+    fn try_build_with_bundled_dir(
+        &self,
+        dir: &Path,
+    ) -> Option<Result<(FontAtlas, FamilyId), FontError>> {
+        if let Some(matched) = bundled_family_spec(dir, &self.primary_family) {
+            let active_id = matched
+                .family
+                .clone()
+                .unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_owned());
+            let mut specs = if self.include_bundled_siblings {
+                default_font_chain_lazy(dir, &active_id)
+            } else {
+                let mut chain = vec![matched];
+                chain.extend(
+                    fallback_font_chain(dir)
+                        .into_iter()
+                        .map(|s| s.with_lazy(true)),
+                );
+                chain
+            };
+            for spec in &mut specs {
+                spec.line_height_scale = self.line_height_scale;
+                if spec.family.as_deref() == Some(active_id.as_str()) {
+                    if let Some(wght) = self.weight_override {
+                        spec.apply_weight_override(wght);
+                    }
+                }
+            }
+            let res = FontAtlas::load_with_initial_rows(&specs, self.curve_rows, self.map_rows)
+                .map(|atlas| {
+                    let fam = atlas
+                        .family_id(&active_id)
+                        .unwrap_or_else(|| atlas.default_family());
+                    (atlas, fam)
+                });
+            return Some(res);
+        }
+
+        // System primary family requested alongside bundled fallbacks & lazy sibling families.
+        if let Ok(mut primary) = resolve_family_spec(dir, &self.primary_family) {
+            primary.line_height_scale = self.line_height_scale;
+            if let Some(wght) = self.weight_override {
+                primary.apply_weight_override(wght);
+            }
+            let primary_id = primary.family.clone();
+            let mut specs = vec![primary];
+            for fb in fallback_font_chain(dir) {
+                specs.push(
+                    fb.with_line_height_scale(self.line_height_scale)
+                        .with_lazy(true),
+                );
+            }
+            if self.include_bundled_siblings {
+                for sib in default_font_chain(dir) {
+                    if sib.family.is_some() && sib.family != primary_id {
+                        specs.push(
+                            sib.with_line_height_scale(self.line_height_scale)
+                                .with_lazy(true),
+                        );
+                    }
+                }
+            }
+            let res = FontAtlas::load_with_initial_rows(&specs, self.curve_rows, self.map_rows)
+                .map(|atlas| {
+                    let fam = atlas.default_family();
+                    (atlas, fam)
+                });
+            return Some(res);
+        }
+
+        None
+    }
+
+    fn build_system_fallback(
+        &self,
+        initial_err: Option<FontError>,
+    ) -> Result<(FontAtlas, FamilyId), FontError> {
+        let probe_dir = self.fonts_dir.as_deref().unwrap_or_else(|| Path::new("."));
+        let mut last_err = initial_err;
+        let candidates = std::iter::once(self.primary_family.as_str())
+            .chain(DEFAULT_SYSTEM_MONOSPACE_FAMILIES.iter().copied());
+        for name in candidates {
+            let loaded = resolve_family_spec(probe_dir, name).and_then(|mut spec| {
+                spec.line_height_scale = self.line_height_scale;
+                if let Some(wght) = self.weight_override {
+                    spec.apply_weight_override(wght);
+                }
+                FontAtlas::load_with_initial_rows(
+                    std::slice::from_ref(&spec),
+                    self.curve_rows,
+                    self.map_rows,
+                )
+            });
+            match loaded {
+                Ok(atlas) => {
+                    let fam = atlas.default_family();
+                    return Ok((atlas, fam));
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| FontError::FamilyNotFound(self.primary_family.clone())))
+    }
 }

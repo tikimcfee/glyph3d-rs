@@ -22,9 +22,11 @@
 //!
 //! If no bundled or installed font matches, returns [`FontError::FamilyNotFound`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+use std::time::Duration;
 
 use ttf_parser::{name_id, Face as TtfFace, PlatformId, Tag};
 
@@ -244,37 +246,289 @@ fn system_index() -> &'static SystemFontIndex {
     SYSTEM_INDEX.get_or_init(|| scan_dirs(&system_font_dirs()))
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Result of an on-miss OS script fallback font probe.
+#[derive(Clone, Debug)]
+pub struct OsFallbackFont {
+    pub name: String,
+    pub path: PathBuf,
+    pub face_index: u32,
+    pub bytes: Arc<[u8]>,
+}
+
+/// Timeout applied to fontconfig (`fc-match` / `fc-list`) child processes.
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+const FC_COMMAND_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Run a child command with a wall-clock timeout while draining stdout on a helper thread so
+/// large outputs never deadlock on a full pipe.
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+fn run_cmd_stdout_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let buf = reader.join().ok()?;
+    if status.is_some_and(|s| s.success()) {
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    } else {
+        None
+    }
+}
+
+fn extract_face_display_name(face: &TtfFace<'_>, path: &Path) -> String {
+    let mut typographic: Option<String> = None;
+    let mut family: Option<String> = None;
+    for rec in face.names() {
+        let Some(s) = decode_name_record(&rec) else {
+            continue;
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match rec.name_id {
+            name_id::TYPOGRAPHIC_FAMILY if typographic.is_none() => {
+                typographic = Some(trimmed.to_owned());
+            }
+            name_id::FAMILY if family.is_none() => {
+                family = Some(trimmed.to_owned());
+            }
+            _ => {}
+        }
+    }
+    typographic.or(family).unwrap_or_else(|| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("system-font")
+            .to_owned()
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+fn try_load_os_fallback_face(path: &Path, face_index: u32, ch: char) -> Option<OsFallbackFont> {
+    if !is_font_extension(path) {
+        return None;
+    }
+    let bytes: Arc<[u8]> = Arc::from(std::fs::read(path).ok()?);
+    let face = TtfFace::parse(&bytes, face_index).ok()?;
+    // Skip bitmap-only fonts (e.g. NotoColorEmoji.ttf, Apple Color Emoji.ttc).
+    if face.units_per_em() == 0 {
+        return None;
+    }
+    if !face.glyph_index(ch).is_some_and(|g| g.0 != 0) {
+        return None;
+    }
+    let name = extract_face_display_name(&face, path);
+    Some(OsFallbackFont {
+        name,
+        path: path.to_path_buf(),
+        face_index,
+        bytes,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "android"))]
+fn try_load_best_collection_face(
+    path: &Path,
+    ch: char,
+    already_loaded: &HashSet<(PathBuf, u32)>,
+) -> Option<OsFallbackFont> {
+    if !is_font_extension(path) || !path.is_file() {
+        return None;
+    }
+    let bytes: Arc<[u8]> = Arc::from(std::fs::read(path).ok()?);
+    let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+    let mut best: Option<(u32, u32, String)> = None; // (rank, face_index, name)
+    for face_index in 0..count {
+        if already_loaded.contains(&(path.to_path_buf(), face_index)) {
+            continue;
+        }
+        let Ok(face) = TtfFace::parse(&bytes, face_index) else {
+            continue;
+        };
+        if face.units_per_em() == 0 {
+            continue;
+        }
+        if !face.glyph_index(ch).is_some_and(|g| g.0 != 0) {
+            continue;
+        }
+        let italic_penalty = u32::from(face.is_italic() || face.is_oblique()) * 1000;
+        let weight_dist = (i32::from(face.weight().to_number()) - 400).unsigned_abs();
+        let rank = italic_penalty + weight_dist;
+        if best
+            .as_ref()
+            .is_none_or(|&(best_rank, _, _)| rank < best_rank)
+        {
+            best = Some((rank, face_index, extract_face_display_name(&face, path)));
+        }
+    }
+    best.map(|(_, face_index, name)| OsFallbackFont {
+        name,
+        path: path.to_path_buf(),
+        face_index,
+        bytes,
+    })
+}
+
+/// Probe the host OS once for an outline font covering `codepoint`, skipping bitmap-only fonts
+/// (`units_per_em() == 0`) and any `(path, face_index)` already present in `already_loaded`.
+///
+/// Called only on cache misses for printable codepoints when OS script fallback is enabled
+/// (0 ms and 0 subprocesses at startup).
+pub fn find_os_fallback_font_for_codepoint(
+    codepoint: u32,
+    already_loaded: &HashSet<(PathBuf, u32)>,
+) -> Option<OsFallbackFont> {
+    let ch = char::from_u32(codepoint)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        const MACOS_SCRIPT_FONTS: &[&str] = &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/System/Library/Fonts/Apple Symbols.ttf",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/GeezaPro.ttc",
+            "/System/Library/Fonts/Kohinoor.ttc",
+            "/System/Library/Fonts/Thonburi.ttc",
+            "/System/Library/Fonts/NotoSansArmenian.ttc",
+            "/System/Library/Fonts/NotoSansKannada.ttc",
+        ];
+        for path_str in MACOS_SCRIPT_FONTS {
+            let path = Path::new(path_str);
+            if let Some(found) = try_load_best_collection_face(path, ch, already_loaded) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        const ANDROID_PRIORITY_FONTS: &[&str] = &[
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSerifCJK-Regular.ttc",
+            "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+            "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
+            "/system/fonts/DroidSansFallback.ttf",
+        ];
+        let mut checked_paths = HashSet::new();
+        for path_str in ANDROID_PRIORITY_FONTS {
+            let path = PathBuf::from(path_str);
+            checked_paths.insert(path.clone());
+            if let Some(found) = try_load_best_collection_face(&path, ch, already_loaded) {
+                return Some(found);
+            }
+        }
+        let mut more = Vec::new();
+        collect_font_files(Path::new("/system/fonts"), &mut more);
+        for path in more {
+            if !checked_paths.insert(path.clone()) {
+                continue;
+            }
+            if let Some(found) = try_load_best_collection_face(&path, ch, already_loaded) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    {
+        // Ask fontconfig for outline-capable candidates matching `:charset=<hex>` in priority order.
+        // We check the first few non-bitmap candidates with `ttf-parser` because fontconfig still
+        // returns its default font on uncovered codepoints (exit 0), and may rank bitmap fonts
+        // (e.g. `NotoColorEmoji.ttf`) ahead of outline fallbacks.
+        let pattern = format!(":charset={codepoint:x}:scalable=true:outline=true");
+        let stdout = run_cmd_stdout_with_timeout(
+            "fc-match",
+            &["-s", "-f", "%{file}\t%{index}\t%{outline}\n", &pattern],
+            FC_COMMAND_TIMEOUT,
+        )?;
+        let mut seen = HashSet::new();
+        let mut inspected = 0usize;
+        for line in stdout.lines() {
+            if inspected >= 12 {
+                break;
+            }
+            let mut parts = line.split('\t');
+            let Some(file) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let face_index = parts
+                .next()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let outline = parts.next().map(str::trim).unwrap_or("");
+            if outline.eq_ignore_ascii_case("false") {
+                continue;
+            }
+            let path = PathBuf::from(file);
+            if !is_font_extension(&path) {
+                continue;
+            }
+            let key = (path.clone(), face_index);
+            if already_loaded.contains(&key) || !seen.insert(key) {
+                continue;
+            }
+            inspected += 1;
+            if let Some(found) = try_load_os_fallback_face(&path, face_index, ch) {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn fc_list_candidates(name: &str) -> Vec<ScannedFace> {
-    let Ok(output) = std::process::Command::new("fc-list")
-        .args([":", "family", "file", "index"])
-        .output()
-    else {
+    // Use explicit format string for unambiguous parsing: `<path>\t<family>\n`
+    let Some(stdout) = run_cmd_stdout_with_timeout(
+        "fc-list",
+        &["-f", "%{file}\t%{family}\n"],
+        FC_COMMAND_TIMEOUT,
+    ) else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
     let want = normalize_family_key(name);
     let mut by_key: HashMap<String, Vec<ScannedFace>> = HashMap::new();
     let mut seen_paths: Vec<PathBuf> = Vec::new();
-    let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
-        // `fc-list : family file index` formats lines as: `<file>: <families>:index=<n>`
-        // or `<families>:file=<path>:index=<n>` depending on format string; use `-f` instead below.
-        let _ = line;
-    }
-    // Use explicit format string for unambiguous parsing: `<path>\t<family>\n`
-    let Ok(output) = std::process::Command::new("fc-list")
-        .args(["-f", "%{file}\t%{family}\n"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
         let Some((file, families)) = line.split_once('\t') else {
             continue;
         };
@@ -409,7 +663,7 @@ pub fn resolve_family_spec(fonts_dir: &Path, family_name: &str) -> Result<FontSp
             return Ok(spec);
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     {
         let fc_faces = fc_list_candidates(trimmed);
         if !fc_faces.is_empty() {
