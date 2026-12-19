@@ -24,6 +24,12 @@ pub trait EmojiSource: Send + Sync {
     /// sequence such as a ZWJ family, flag, skin-tone modifier, keycap, or VS16 presentation),
     /// or `None` if the sheet has no bitmap cell for it.
     fn cell_for(&self, text: &str) -> Option<u32>;
+
+    /// Optional batch hint to pre-decode unseen emoji cells for `keys` (for example in parallel
+    /// across worker threads) before serial [`Self::cell_for`] resolution.
+    ///
+    /// Implementations that decode eagerly or perform no deferred work inherit this no-op.
+    fn predecode_keys(&self, _keys: &[&str]) {}
 }
 
 impl<F> EmojiSource for F

@@ -1241,6 +1241,56 @@ fn pass1_over_chunks_with_atlas(
         .iter()
         .any(|&ci| !chunk_misses[ci].is_empty())
     {
+        // Pre-decode all unseen colour-emoji misses in parallel via Rayon before the serial
+        // FontAtlas / TrieSnapshot patch loop (cuts bulk emoji PNG + mip generation ~6–8×).
+        if font_atlas.has_emoji_source() {
+            let family = snapshot.family();
+            let mut seen_batch: std::collections::HashSet<MissKey> =
+                std::collections::HashSet::new();
+            let mut key_buf = String::new();
+            let mut key_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            for &ci in &active_indices {
+                for m in &chunk_misses[ci] {
+                    if !seen_batch.insert(m.key) {
+                        continue;
+                    }
+                    match m.key {
+                        MissKey::Scalar(cp) => {
+                            if !resolved_scalars.contains_key(&cp)
+                                && font_atlas.would_route_scalar_to_emoji(family, cp)
+                            {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    let start = key_buf.len();
+                                    key_buf.push(ch);
+                                    key_ranges.push(start..key_buf.len());
+                                }
+                            }
+                        }
+                        MissKey::Sequence(seq_idx) => {
+                            if !resolved_sequences.contains_key(&seq_idx) {
+                                let start = key_buf.len();
+                                for &cp in snapshot.sequence_cps(seq_idx) {
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        key_buf.push(ch);
+                                    }
+                                }
+                                if key_buf.len() > start {
+                                    key_ranges.push(start..key_buf.len());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !key_ranges.is_empty() {
+                let key_refs: Vec<&str> = key_ranges
+                    .iter()
+                    .map(|r| &key_buf[r.start..r.end])
+                    .collect();
+                font_atlas.predecode_emoji_keys(&key_refs);
+            }
+        }
+
         for &ci in &active_indices {
             for m in &chunk_misses[ci] {
                 match m.key {

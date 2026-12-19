@@ -14,7 +14,7 @@
 //!   (0 emoji VRAM at boot), grows `8×2 (1 layer) → 8×4 → 8×8 (1 layer) → 8×8 × N layers`
 //!   via `copy_texture_to_texture` across all mip levels, and uploads only pending cells.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -201,9 +201,16 @@ impl SheetBytes {
     }
 }
 
+type DecodedEmojiCell = (Vec<EmojiMipLevel>, [f32; 4]);
+
 #[derive(Default)]
 struct SparseState {
     sheet_to_sparse: HashMap<u32, u32>,
+    /// Speculatively parallel-decoded `(mips, cell_ink)` keyed by `sheet_cell`, awaiting
+    /// commit by [`SparseEmojiSource::allocate_sheet_cell`] so `sparse_idx` assignment order
+    /// stays 100% bit-identical to serial lookup order and unused speculative entries never
+    /// allocate GPU cells.
+    predecoded: HashMap<u32, DecodedEmojiCell>,
     cell_inks: Vec<[f32; 4]>,
     pending: Vec<PendingEmojiCell>,
 }
@@ -305,22 +312,181 @@ impl SparseEmojiSource {
     /// Drain all newly decoded cells waiting for GPU upload.
     pub fn drain_pending(&self) -> Vec<PendingEmojiCell> {
         let mut state = self.state.lock().expect("sparse emoji mutex poisoned");
+        state.predecoded.clear();
         std::mem::take(&mut state.pending)
     }
 
     #[cfg(feature = "wgpu")]
     fn drain_pending_with_meta(&self) -> (Vec<PendingEmojiCell>, u32, u64) {
         let mut state = self.state.lock().expect("sparse emoji mutex poisoned");
+        state.predecoded.clear();
         let pending = std::mem::take(&mut state.pending);
         let total = state.cell_inks.len() as u32;
         let rev = self.revision.load(Ordering::Acquire);
         (pending, total, rev)
     }
 
+    fn decode_sheet_cells_parallel(
+        &self,
+        to_decode: &[u32],
+    ) -> Vec<(u32, Option<DecodedEmojiCell>)> {
+        let cell_w = self.index.cell_w();
+        let cell_h = self.index.cell_h();
+        let mip_levels = self.mip_levels;
+        let raw_bytes = self.bytes.as_slice();
+
+        let decoded: Vec<(u32, Option<DecodedEmojiCell>)> = if to_decode.len() == 1 {
+            let sc = to_decode[0];
+            vec![(
+                sc,
+                self.index
+                    .cell_png_slice(raw_bytes, sc)
+                    .and_then(|png| decode_cell_mips_and_ink(png, cell_w, cell_h, mip_levels, sc)),
+            )]
+        } else {
+            use rayon::prelude::*;
+            to_decode
+                .par_iter()
+                .map(|&sc| {
+                    let res = self.index.cell_png_slice(raw_bytes, sc).and_then(|png| {
+                        decode_cell_mips_and_ink(png, cell_w, cell_h, mip_levels, sc)
+                    });
+                    (sc, res)
+                })
+                .collect()
+        };
+        decoded
+    }
+
+    /// Pre-decode all unseen colour-emoji cells matching `keys` in parallel using Rayon,
+    /// assigning dense `sparse_idx` values in exact first-seen `keys` order and committing
+    /// them in one batch under the mutex.
+    ///
+    /// Guarantees identical `sparse_idx` ordering, premul-space mip chains, and `cell_ink`
+    /// values as sequential [`EmojiSource::cell_for`] calls while scaling PNG decoding and
+    /// mip generation across all CPU cores.
+    pub fn predecode_cells(&self, keys: &[&str]) {
+        if keys.is_empty() {
+            return;
+        }
+        let to_decode: Vec<u32> = {
+            let state = self.state.lock().expect("sparse emoji mutex poisoned");
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for &key in keys {
+                let Some(sheet_cell) = self.index.cell_for(key) else {
+                    continue;
+                };
+                if !state.sheet_to_sparse.contains_key(&sheet_cell)
+                    && !state.predecoded.contains_key(&sheet_cell)
+                    && seen.insert(sheet_cell)
+                {
+                    out.push(sheet_cell);
+                }
+            }
+            out
+        };
+        if !to_decode.is_empty() {
+            let decoded = self.decode_sheet_cells_parallel(&to_decode);
+            let mut state = self.state.lock().expect("sparse emoji mutex poisoned");
+            for (sheet_cell, res) in decoded {
+                if let Some(pair) = res {
+                    if !state.sheet_to_sparse.contains_key(&sheet_cell) {
+                        state.predecoded.entry(sheet_cell).or_insert(pair);
+                    }
+                }
+            }
+        }
+
+        // Commit in exact caller `keys` order so dense `sparse_idx` values match serial calls.
+        let mut state = self.state.lock().expect("sparse emoji mutex poisoned");
+        let mut added = 0u64;
+        for &key in keys {
+            let Some(sheet_cell) = self.index.cell_for(key) else {
+                continue;
+            };
+            if state.sheet_to_sparse.contains_key(&sheet_cell) {
+                continue;
+            }
+            let Some((mips, cell_ink)) = state.predecoded.remove(&sheet_cell) else {
+                continue;
+            };
+            let sparse_idx = state.cell_inks.len() as u32;
+            state.sheet_to_sparse.insert(sheet_cell, sparse_idx);
+            state.cell_inks.push(cell_ink);
+            state.pending.push(PendingEmojiCell {
+                sparse_idx,
+                sheet_cell,
+                mips,
+                cell_ink,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.allocated_count
+                .store(state.cell_inks.len() as u32, Ordering::Release);
+            self.revision.fetch_add(added, Ordering::AcqRel);
+        }
+    }
+
+    /// Stage parallel PNG + mip decoding for unseen cells matching `keys` without assigning
+    /// `sparse_idx` values yet. Subsequent [`EmojiSource::cell_for`] calls consume the
+    /// predecoded results in O(1), preserving bit-exact `sparse_idx` ordering even when
+    /// interleaved with outline/OS-fallback routing decisions.
+    fn stage_predecoded_cells(&self, keys: &[&str]) {
+        if keys.is_empty() {
+            return;
+        }
+        let to_decode: Vec<u32> = {
+            let state = self.state.lock().expect("sparse emoji mutex poisoned");
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for &key in keys {
+                let Some(sheet_cell) = self.index.cell_for(key) else {
+                    continue;
+                };
+                if !state.sheet_to_sparse.contains_key(&sheet_cell)
+                    && !state.predecoded.contains_key(&sheet_cell)
+                    && seen.insert(sheet_cell)
+                {
+                    out.push(sheet_cell);
+                }
+            }
+            out
+        };
+        if to_decode.is_empty() {
+            return;
+        }
+        let decoded = self.decode_sheet_cells_parallel(&to_decode);
+        let mut state = self.state.lock().expect("sparse emoji mutex poisoned");
+        for (sheet_cell, res) in decoded {
+            if let Some(pair) = res {
+                if !state.sheet_to_sparse.contains_key(&sheet_cell) {
+                    state.predecoded.entry(sheet_cell).or_insert(pair);
+                }
+            }
+        }
+    }
+
     fn allocate_sheet_cell(&self, sheet_cell: u32) -> Option<u32> {
         {
-            let state = self.state.lock().expect("sparse emoji mutex poisoned");
+            let mut state = self.state.lock().expect("sparse emoji mutex poisoned");
             if let Some(&sparse_idx) = state.sheet_to_sparse.get(&sheet_cell) {
+                return Some(sparse_idx);
+            }
+            if let Some((mips, cell_ink)) = state.predecoded.remove(&sheet_cell) {
+                let sparse_idx = state.cell_inks.len() as u32;
+                state.sheet_to_sparse.insert(sheet_cell, sparse_idx);
+                state.cell_inks.push(cell_ink);
+                state.pending.push(PendingEmojiCell {
+                    sparse_idx,
+                    sheet_cell,
+                    mips,
+                    cell_ink,
+                });
+                self.allocated_count
+                    .store(sparse_idx + 1, Ordering::Release);
+                self.revision.fetch_add(1, Ordering::AcqRel);
                 return Some(sparse_idx);
             }
         }
@@ -362,6 +528,113 @@ impl EmojiSource for SparseEmojiSource {
         let sheet_cell = self.index.cell_for(text)?;
         self.allocate_sheet_cell(sheet_cell)
     }
+
+    fn predecode_keys(&self, keys: &[&str]) {
+        self.stage_predecoded_cells(keys);
+    }
+}
+
+/// Minimum pending cell count above which [`SparseEmojiTexture::sync`] merges contiguous
+/// per-layer cell runs into 2D staging rectangles instead of emitting individual cell blits.
+#[cfg(feature = "wgpu")]
+const BULK_UPLOAD_THRESHOLD: usize = 4;
+
+/// A contiguous 2D rectangle of pending cells within one layer of a [`SparseEmojiGrid`]
+/// (every cell in `[row_start..row_end) × [col_start..col_end)` is present, with zero gaps
+/// so neighboring already-uploaded cells are never overwritten).
+#[cfg(any(feature = "wgpu", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CellUploadRect {
+    layer: u32,
+    col_start: u32,
+    col_end: u32,
+    row_start: u32,
+    row_end: u32,
+    /// `(col, row, pending_idx)` for every cell covered by this rectangle.
+    cells: Vec<(u32, u32, usize)>,
+}
+
+/// Group `pending` cells by `(layer, row, col)` into maximal gap-free 2D rectangles per layer.
+#[cfg(any(feature = "wgpu", test))]
+fn plan_cell_upload_rects(
+    grid: SparseEmojiGrid,
+    pending: &[PendingEmojiCell],
+) -> Vec<CellUploadRect> {
+    let mut located: Vec<(u32, u32, u32, usize)> = Vec::with_capacity(pending.len());
+    for (idx, cell) in pending.iter().enumerate() {
+        if let Some((layer, col, row)) = grid.cell_coords(cell.sparse_idx) {
+            located.push((layer, row, col, idx));
+        } else {
+            log::warn!(
+                "sparse emoji: cell {} out of bounds for grid {}x{}x{}",
+                cell.sparse_idx,
+                grid.cols,
+                grid.rows,
+                grid.layers,
+            );
+        }
+    }
+    located.sort_unstable_by_key(|&(layer, row, col, idx)| (layer, row, col, idx));
+
+    // Collapse any duplicate coordinates (keeping the last pending entry for that slot).
+    let mut deduped: Vec<(u32, u32, u32, usize)> = Vec::with_capacity(located.len());
+    for item in located {
+        if let Some(last) = deduped.last_mut() {
+            if last.0 == item.0 && last.1 == item.1 && last.2 == item.2 {
+                *last = item;
+                continue;
+            }
+        }
+        deduped.push(item);
+    }
+
+    let mut rects: Vec<CellUploadRect> = Vec::new();
+    let mut i = 0usize;
+    while i < deduped.len() {
+        let layer = deduped[i].0;
+        let mut layer_rects: Vec<CellUploadRect> = Vec::new();
+
+        while i < deduped.len() && deduped[i].0 == layer {
+            let row = deduped[i].1;
+            while i < deduped.len() && deduped[i].0 == layer && deduped[i].1 == row {
+                let col_start = deduped[i].2;
+                let mut col_end = col_start + 1;
+                let mut run_cells = vec![(col_start, row, deduped[i].3)];
+                i += 1;
+                while i < deduped.len()
+                    && deduped[i].0 == layer
+                    && deduped[i].1 == row
+                    && deduped[i].2 == col_end
+                {
+                    run_cells.push((col_end, row, deduped[i].3));
+                    col_end += 1;
+                    i += 1;
+                }
+
+                if let Some(prev) = layer_rects
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.row_end == row && r.col_start == col_start && r.col_end == col_end)
+                {
+                    prev.row_end = row + 1;
+                    prev.cells.extend(run_cells);
+                } else {
+                    layer_rects.push(CellUploadRect {
+                        layer,
+                        col_start,
+                        col_end,
+                        row_start: row,
+                        row_end: row + 1,
+                        cells: run_cells,
+                    });
+                }
+            }
+        }
+
+        rects.extend(layer_rects);
+    }
+
+    rects
 }
 
 fn decode_cell_mips_and_ink(
@@ -624,46 +897,121 @@ impl SparseEmojiTexture {
             rebound = true;
         }
 
-        for cell in pending {
-            let Some((layer, col, row)) = self.grid.cell_coords(cell.sparse_idx) else {
-                log::warn!(
-                    "sparse emoji: cell {} out of bounds for grid {}x{}x{}",
-                    cell.sparse_idx,
-                    self.grid.cols,
-                    self.grid.rows,
-                    self.grid.layers,
-                );
-                continue;
-            };
-            for (mip_idx, mip) in cell.mips.iter().enumerate() {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.texture,
-                        mip_level: mip_idx as u32,
-                        origin: wgpu::Origin3d {
-                            x: col * mip.width,
-                            y: row * mip.height,
-                            z: layer,
+        if pending.len() <= BULK_UPLOAD_THRESHOLD {
+            for cell in &pending {
+                let Some((layer, col, row)) = self.grid.cell_coords(cell.sparse_idx) else {
+                    log::warn!(
+                        "sparse emoji: cell {} out of bounds for grid {}x{}x{}",
+                        cell.sparse_idx,
+                        self.grid.cols,
+                        self.grid.rows,
+                        self.grid.layers,
+                    );
+                    continue;
+                };
+                self.write_single_cell(queue, layer, col, row, cell);
+            }
+        } else {
+            let rects = plan_cell_upload_rects(self.grid, &pending);
+            let mut scratch: Vec<u8> = Vec::new();
+            for rect in rects {
+                if rect.cells.len() == 1 {
+                    let (col, row, idx) = rect.cells[0];
+                    self.write_single_cell(queue, rect.layer, col, row, &pending[idx]);
+                    continue;
+                }
+                let span_cols = rect.col_end - rect.col_start;
+                let span_rows = rect.row_end - rect.row_start;
+                let mip_count = pending[rect.cells[0].2].mips.len();
+                for mip_idx in 0..mip_count {
+                    let first_mip = &pending[rect.cells[0].2].mips[mip_idx];
+                    let cw = first_mip.width;
+                    let ch = first_mip.height;
+                    let rect_w = span_cols * cw;
+                    let rect_h = span_rows * ch;
+                    let dst_row_bytes = (rect_w * 4) as usize;
+                    let cell_row_bytes = (cw * 4) as usize;
+                    let total_bytes = dst_row_bytes * (rect_h as usize);
+                    scratch.resize(total_bytes, 0);
+
+                    for &(col, row, idx) in &rect.cells {
+                        let mip = &pending[idx].mips[mip_idx];
+                        let lc = (col - rect.col_start) as usize;
+                        let lr = (row - rect.row_start) as usize;
+                        let x_off = lc * cell_row_bytes;
+                        let y_base = lr * (ch as usize);
+                        for py in 0..(ch as usize) {
+                            let src_start = py * cell_row_bytes;
+                            let dst_start = (y_base + py) * dst_row_bytes + x_off;
+                            scratch[dst_start..dst_start + cell_row_bytes]
+                                .copy_from_slice(&mip.rgba[src_start..src_start + cell_row_bytes]);
+                        }
+                    }
+
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.texture,
+                            mip_level: mip_idx as u32,
+                            origin: wgpu::Origin3d {
+                                x: rect.col_start * cw,
+                                y: rect.row_start * ch,
+                                z: rect.layer,
+                            },
+                            aspect: wgpu::TextureAspect::All,
                         },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &mip.rgba,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(mip.width * 4),
-                        rows_per_image: Some(mip.height),
-                    },
-                    wgpu::Extent3d {
-                        width: mip.width,
-                        height: mip.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                        &scratch[..total_bytes],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(rect_w * 4),
+                            rows_per_image: Some(rect_h),
+                        },
+                        wgpu::Extent3d {
+                            width: rect_w,
+                            height: rect_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
             }
         }
 
         self.revision = rev;
         rebound
+    }
+
+    fn write_single_cell(
+        &self,
+        queue: &wgpu::Queue,
+        layer: u32,
+        col: u32,
+        row: u32,
+        cell: &PendingEmojiCell,
+    ) {
+        for (mip_idx, mip) in cell.mips.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: mip_idx as u32,
+                    origin: wgpu::Origin3d {
+                        x: col * mip.width,
+                        y: row * mip.height,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &mip.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mip.width * 4),
+                    rows_per_image: Some(mip.height),
+                },
+                wgpu::Extent3d {
+                    width: mip.width,
+                    height: mip.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     /// `D2Array` view over the active sparse emoji texture (changes only when [`Self::sync`]
@@ -928,6 +1276,282 @@ mod tests {
             let safe = gles_safe_d2_array_layers(n);
             assert!(safe >= n.max(2), "n={n} -> {safe}");
             assert!(!safe.is_multiple_of(6), "n={n} -> {safe}");
+        }
+    }
+
+    #[test]
+    fn parallel_predecode_cells_matches_serial_indices_mips_and_ink_bit_for_bit() {
+        let keys: Vec<&str> = vec![
+            "🔥",
+            "🚀",
+            "😀",
+            "\u{2764}\u{FE0F}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "\u{1F44D}\u{1F3FD}",
+            "1\u{FE0F}\u{20E3}",
+            "1\u{20E3}", // duplicate sheet cell of keycap above
+            "\u{1F1FA}\u{1F1F8}",
+            "not-an-emoji",
+            "🔥", // repeated key
+            "🦀",
+            "🎉",
+            "⚡",
+            "✅",
+            "🌟",
+            "🎯",
+            "🧩",
+        ];
+
+        let serial = SparseEmojiSource::open_default().expect("open serial emoji sheet");
+        let serial_indices: Vec<Option<u32>> = keys.iter().map(|k| serial.cell_for(k)).collect();
+        let serial_pending = serial.drain_pending();
+
+        let parallel = SparseEmojiSource::open_default().expect("open parallel emoji sheet");
+        parallel.predecode_cells(&keys);
+        assert_eq!(parallel.allocated_count(), serial.allocated_count());
+        assert_eq!(parallel.revision(), serial.revision());
+        let parallel_indices: Vec<Option<u32>> =
+            keys.iter().map(|k| parallel.cell_for(k)).collect();
+        assert_eq!(
+            parallel_indices, serial_indices,
+            "parallel predecode must assign identical dense sparse_idx values"
+        );
+        // Calling predecode_cells again with already-decoded keys is a no-op.
+        let rev_before = parallel.revision();
+        parallel.predecode_cells(&keys);
+        assert_eq!(parallel.revision(), rev_before);
+
+        let parallel_pending = parallel.drain_pending();
+        assert_eq!(parallel_pending.len(), serial_pending.len());
+        for (a, b) in parallel_pending.iter().zip(&serial_pending) {
+            assert_eq!(a.sparse_idx, b.sparse_idx);
+            assert_eq!(a.sheet_cell, b.sheet_cell);
+            assert_eq!(a.cell_ink, b.cell_ink);
+            assert_eq!(a.mips, b.mips);
+        }
+    }
+
+    #[test]
+    fn staged_predecode_keys_preserves_cell_for_order_and_skips_unused() {
+        let src = SparseEmojiSource::open_default().expect("open emoji sheet");
+        // Stage 4 keys in one order, then resolve only 2 of them in reversed order.
+        src.predecode_keys(&["🚀", "🔥", "🎉", "🦀"]);
+        assert_eq!(
+            src.allocated_count(),
+            0,
+            "staging must not allocate sparse_idx before cell_for"
+        );
+        assert_eq!(src.revision(), 0);
+
+        let idx_crab = src.cell_for("🦀").expect("crab emoji");
+        let idx_fire = src.cell_for("🔥").expect("fire emoji");
+        assert_eq!(idx_crab, 0, "first cell_for must get sparse_idx 0");
+        assert_eq!(idx_fire, 1, "second cell_for must get sparse_idx 1");
+        assert_eq!(
+            src.allocated_count(),
+            2,
+            "unconsumed staged keys must never allocate GPU cells"
+        );
+        let pending = src.drain_pending();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].sparse_idx, 0);
+        assert_eq!(pending[1].sparse_idx, 1);
+    }
+
+    #[test]
+    fn plan_cell_upload_rects_merges_full_layers_and_preserves_gaps() {
+        let grid = SparseEmojiGrid::required(136, 128, 70); // 8x8x2
+        let make_dummy = |sparse_idx: u32| PendingEmojiCell {
+            sparse_idx,
+            sheet_cell: sparse_idx,
+            mips: Vec::new(),
+            cell_ink: [0.0; 4],
+        };
+
+        // 70 dense cells -> layer 0 full 8x8 rect (64 cells) + layer 1 partial row 0..6 (6 cells).
+        let dense: Vec<PendingEmojiCell> = (0..70).map(make_dummy).collect();
+        let rects = plan_cell_upload_rects(grid, &dense);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(
+            (
+                rects[0].layer,
+                rects[0].col_start,
+                rects[0].col_end,
+                rects[0].row_start,
+                rects[0].row_end,
+                rects[0].cells.len()
+            ),
+            (0, 0, 8, 0, 8, 64)
+        );
+        assert_eq!(
+            (
+                rects[1].layer,
+                rects[1].col_start,
+                rects[1].col_end,
+                rects[1].row_start,
+                rects[1].row_end,
+                rects[1].cells.len()
+            ),
+            (1, 0, 6, 0, 1, 6)
+        );
+
+        // Scattered cells with a gap at col 2 on row 0 and row 1:
+        // (0,0),(1,0),(0,1),(1,1) -> 2x2 rect; (4,0),(5,0),(4,1),(5,1) -> 2x2 rect; gap untouched!
+        let scattered: Vec<PendingEmojiCell> = [0, 1, 4, 5, 8, 9, 12, 13]
+            .into_iter()
+            .map(make_dummy)
+            .collect();
+        let srects = plan_cell_upload_rects(grid, &scattered);
+        assert_eq!(srects.len(), 2);
+        assert_eq!(
+            (
+                srects[0].col_start,
+                srects[0].col_end,
+                srects[0].row_start,
+                srects[0].row_end
+            ),
+            (0, 2, 0, 2)
+        );
+        assert_eq!(
+            (
+                srects[1].col_start,
+                srects[1].col_end,
+                srects[1].row_start,
+                srects[1].row_end
+            ),
+            (4, 6, 0, 2)
+        );
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn batched_sparse_emoji_texture_sync_matches_single_cell_upload_bit_for_bit() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut fut = pin!(fut);
+            loop {
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(out) => return out,
+                    Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sparse_emoji batch parity test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        // Pick 70 distinct emoji keys from emoji-sheet.bin (spans layer 0 full 8x8 + layer 1 partial row).
+        let src_ref = SparseEmojiSource::open_default().expect("open emoji-sheet.bin");
+        let keys: Vec<String> = src_ref
+            .index()
+            .codepoints()
+            .iter()
+            .filter_map(|&(cp, _)| char::from_u32(cp).map(|c| c.to_string()))
+            .take(70)
+            .collect();
+        assert_eq!(keys.len(), 70);
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+
+        // Texture A: upload 1 cell at a time (exercises single-cell write_texture path).
+        let src_single = SparseEmojiSource::open_default().expect("open emoji-sheet.bin");
+        let mut tex_single = SparseEmojiTexture::new(&device, &queue);
+        for &k in &key_refs {
+            let _ = src_single.cell_for(k);
+            let _ = tex_single.sync(&device, &queue, &src_single);
+        }
+
+        // Texture B: parallel predecode + bulk batched sync (exercises 2D rect staging path).
+        let src_batch = SparseEmojiSource::open_default().expect("open emoji-sheet.bin");
+        let mut tex_batch = SparseEmojiTexture::new(&device, &queue);
+        src_batch.predecode_cells(&key_refs);
+        let _ = tex_batch.sync(&device, &queue, &src_batch);
+
+        assert_eq!(tex_single.grid(), tex_batch.grid());
+        let grid = tex_batch.grid();
+        let (lw, lh) = grid.layer_dims();
+
+        // Read back every layer and every mip level of both textures and verify 100% byte equality.
+        let readback_mip = |tex: &wgpu::Texture, layer: u32, mip: u32| -> Vec<u8> {
+            let mw = (lw >> mip).max(1);
+            let mh = (lh >> mip).max(1);
+            let unpadded = mw * 4;
+            let padded = unpadded.div_ceil(256) * 256;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("emoji parity readback"),
+                size: u64::from(padded * mh),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(mh),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: mw,
+                    height: mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().expect("map recv").expect("map ok");
+            let mapped = slice.get_mapped_range().expect("readback range mapped");
+            let mut out = Vec::with_capacity((unpadded * mh) as usize);
+            for row in 0..mh {
+                let start = (row * padded) as usize;
+                out.extend_from_slice(&mapped[start..start + unpadded as usize]);
+            }
+            drop(mapped);
+            buf.unmap();
+            out
+        };
+
+        for layer in 0..grid.layers {
+            for mip in 0..grid.mip_levels {
+                let a = readback_mip(tex_single.texture(), layer, mip);
+                let b = readback_mip(tex_batch.texture(), layer, mip);
+                assert_eq!(a, b, "batched upload mismatch at layer {layer}, mip {mip}");
+            }
         }
     }
 }

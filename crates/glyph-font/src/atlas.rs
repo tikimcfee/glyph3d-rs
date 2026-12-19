@@ -747,6 +747,26 @@ impl FontAtlas {
         self.emoji_source.is_some()
     }
 
+    /// Hint the attached [`EmojiSource`] to pre-decode unseen emoji cells for `keys` (for
+    /// example in parallel via Rayon in `SparseEmojiSource`) before serial layout miss patching.
+    pub fn predecode_emoji_keys(&self, keys: &[&str]) {
+        if !keys.is_empty() {
+            if let Some(ref source) = self.emoji_source {
+                source.predecode_keys(keys);
+            }
+        }
+    }
+
+    /// Return `true` iff [`Self::glyph_u32`] for `codepoint` unconditionally prefers the attached
+    /// [`EmojiSource`] ahead of outline fonts (matching the exact sprite and
+    /// `cp >= 0x1F000 || is_bmp_emoji_presentation(cp)` precedence without allocating slots or
+    /// speculating across lazy OS fallback discovery).
+    pub fn would_route_scalar_to_emoji(&self, _family: FamilyId, codepoint: u32) -> bool {
+        self.emoji_source.is_some()
+            && !is_sprite_codepoint(codepoint)
+            && (codepoint >= 0x1F000 || is_bmp_emoji_presentation(codepoint))
+    }
+
     /// Replace or clear the attached colour-emoji bitmap source.
     ///
     /// Clears the per-codepoint/cluster routing caches so subsequent lookups reflect the new
