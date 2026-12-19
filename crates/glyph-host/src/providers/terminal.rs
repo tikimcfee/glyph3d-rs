@@ -1998,20 +1998,50 @@ fn write_screen_line(screen: &mut Screen, row: u16, text: &str, fg: u32) {
         return;
     }
     let cols = screen.cols as usize;
-    let cells = screen.row_mut(row);
-    for cell in cells.iter_mut() {
+    let row_start = usize::from(row) * cols;
+    for cell in &mut screen.cells[row_start..row_start + cols] {
         *cell = Cell::BLANK;
     }
-    for (col, ch) in text.chars().take(cols).enumerate() {
-        cells[col] = Cell {
-            content: ch as u32,
+    let mut col = 0usize;
+    for (cluster, width) in glyph_ui::grapheme_clusters(text) {
+        if width == 0 {
+            continue;
+        }
+        if col + width > cols {
+            break;
+        }
+        let mut chars = cluster.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        let content = if chars.next().is_none() {
+            first as u32
+        } else {
+            let idx = u32::try_from(screen.clusters.len()).unwrap_or(u32::MAX);
+            screen.clusters.push(cluster.to_owned());
+            term_cells::CLUSTER_BASE.saturating_add(idx)
+        };
+        screen.cells[row_start + col] = Cell {
+            content,
             fg,
             bg: 0,
             ul: 0,
             attrs: 0,
-            width: 1,
+            width: width as u8,
             _pad: 0,
         };
+        if width == 2 {
+            screen.cells[row_start + col + 1] = Cell {
+                content: 0,
+                fg: 0,
+                bg: 0,
+                ul: 0,
+                attrs: 0,
+                width: 0,
+                _pad: 0,
+            };
+        }
+        col += width;
     }
     screen.touch_row(row);
 }
@@ -2056,26 +2086,38 @@ fn plain_why(why: &str) -> &str {
     }
 }
 
-/// `text` broken at spaces into lines of at most `cols` characters (a longer word is cut).
+/// `text` broken at spaces into lines of at most `cols` display columns (a longer word is cut
+/// on extended grapheme cluster boundaries).
 fn wrap_words(text: &str, cols: usize) -> Vec<String> {
     let cols = cols.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
+    let mut line_cols = 0usize;
     for word in text.split_whitespace() {
-        let mut word: Vec<char> = word.chars().collect();
-        let len = line.chars().count();
-        if len > 0 && len + 1 + word.len() <= cols {
+        let word_cols = glyph_ui::display_width(word);
+        if line_cols > 0 && line_cols + 1 + word_cols <= cols {
             line.push(' ');
-            line.extend(&word);
+            line.push_str(word);
+            line_cols += 1 + word_cols;
             continue;
         }
-        if len > 0 {
+        if !line.is_empty() {
             lines.push(std::mem::take(&mut line));
+            line_cols = 0;
         }
-        while word.len() > cols {
-            lines.push(word.drain(..cols).collect());
+        if word_cols <= cols {
+            line.push_str(word);
+            line_cols = word_cols;
+            continue;
         }
-        line = word.into_iter().collect();
+        for (cluster, w) in glyph_ui::grapheme_clusters(word) {
+            if !line.is_empty() && line_cols + w > cols {
+                lines.push(std::mem::take(&mut line));
+                line_cols = 0;
+            }
+            line.push_str(cluster);
+            line_cols += w;
+        }
     }
     if !line.is_empty() || lines.is_empty() {
         lines.push(line);
@@ -2140,6 +2182,54 @@ mod tests {
             "Disconnected: the terminal service stopped. Waiting for it to come back."
         );
         assert!(text[..6].iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn write_screen_line_and_wrap_words_handle_wide_cjk_emoji_and_combining_clusters() {
+        let fg = rgb(0xee, 0xf2, 0xf7);
+
+        // Wide CJK glyphs occupy 2 cells (width=2 lead + width=0 continuation).
+        let mut screen = Screen::new(8, 2);
+        write_screen_line(&mut screen, 0, "A日本B", fg);
+        let row0 = screen.row(0);
+        assert_eq!((row0[0].content, row0[0].width), ('A' as u32, 1));
+        assert_eq!((row0[1].content, row0[1].width), ('日' as u32, 2));
+        assert_eq!((row0[2].content, row0[2].width), (0, 0));
+        assert_eq!((row0[3].content, row0[3].width), ('本' as u32, 2));
+        assert_eq!((row0[4].content, row0[4].width), (0, 0));
+        assert_eq!((row0[5].content, row0[5].width), ('B' as u32, 1));
+        assert_eq!(row0[6], Cell::BLANK);
+
+        // A wide character that would straddle the right edge stops cleanly rather than overflowing.
+        let mut narrow = Screen::new(4, 1);
+        write_screen_line(&mut narrow, 0, "ABC日", fg);
+        assert_eq!(narrow.row(0)[2].content, 'C' as u32);
+        assert_eq!(narrow.row(0)[3], Cell::BLANK);
+
+        // Multi-scalar clusters (combining mark, skin-tone, ZWJ family, VS16) intern intact into
+        // `screen.clusters` with accurate display column widths.
+        let mut rich = Screen::new(10, 1);
+        write_screen_line(&mut rich, 0, "e\u{0301}👍🏽👨‍👩‍👧❤️", fg);
+        let r = rich.row(0);
+        assert_eq!(r[0].width, 1);
+        assert_eq!(rich.content_str(&r[0]), "e\u{0301}");
+        assert_eq!(r[1].width, 2);
+        assert_eq!(r[2].width, 0);
+        assert_eq!(rich.content_str(&r[1]), "👍🏽");
+        assert_eq!(r[3].width, 2);
+        assert_eq!(r[4].width, 0);
+        assert_eq!(rich.content_str(&r[3]), "👨‍👩‍👧");
+        assert_eq!(r[5].width, 2);
+        assert_eq!(r[6].width, 0);
+        assert_eq!(rich.content_str(&r[5]), "❤️");
+        assert_eq!(r[7], Cell::BLANK);
+
+        // `wrap_words` wraps by display columns and never splits grapheme clusters.
+        assert_eq!(wrap_words("日本語テスト", 4), vec!["日本", "語テ", "スト"]);
+        assert_eq!(wrap_words("👨‍👩‍👧👍🏽❤️", 4), vec!["👨‍👩‍👧👍🏽", "❤️"]);
+        assert_eq!(wrap_words("café\u{0301} ok", 7), vec!["café\u{0301} ok"]);
+        // Narrow 1-col wrap with wide clusters still terminates cleanly.
+        assert_eq!(wrap_words("日本", 1), vec!["日", "本"]);
     }
 
     #[test]

@@ -92,18 +92,11 @@ fn format_line_suffix(line: Option<u32>, col: Option<u32>) -> String {
     }
 }
 
-fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars || max_chars < 4 {
+fn truncate_preview(text: &str, max_cols: usize) -> String {
+    if glyph_ui::display_width(text) <= max_cols || max_cols < 4 {
         return text.to_owned();
     }
-    let keep = max_chars - 1;
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars().take(keep) {
-        out.push(ch);
-    }
-    out.push('…');
-    out
+    glyph_ui::truncate_with_ellipsis(text, max_cols).into_owned()
 }
 
 /// Strictly validate a URL before handing it to the OS desktop opener (`open` / `xdg-open`).

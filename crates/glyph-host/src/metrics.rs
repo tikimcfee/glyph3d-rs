@@ -291,16 +291,8 @@ impl StageDiagnostics {
             self.transient_notice = None;
             return;
         }
-        let clipped = if trimmed.chars().count() > MAX_TRANSIENT_NOTICE_CHARS {
-            let mut s: String = trimmed
-                .chars()
-                .take(MAX_TRANSIENT_NOTICE_CHARS - 1)
-                .collect();
-            s.push('…');
-            s
-        } else {
-            trimmed.to_owned()
-        };
+        let clipped =
+            glyph_ui::truncate_with_ellipsis(trimmed, MAX_TRANSIENT_NOTICE_CHARS).into_owned();
         self.transient_notice = Some((clipped, color));
     }
 

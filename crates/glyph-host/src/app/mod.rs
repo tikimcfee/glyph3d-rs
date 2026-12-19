@@ -128,6 +128,10 @@ pub struct StageApp {
     /// Wakes the event loop from another thread (`HostUserEvent::Wake` in `run_stage_app`).
     wake: Arc<dyn Fn() + Send + Sync>,
     gpu: Option<GpuContext>,
+    /// Shared unified glyph-field pipeline cache & `@group(1)` glyph + sparse colour-emoji atlas
+    /// united across `StageCompositor`, `WorldFieldHost`, and every `Scene3DProvider`.
+    shared_pipelines: Option<Arc<Mutex<glyph_field_derived::DerivedPipelines>>>,
+    shared_atlas: Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
     compositor: Option<StageCompositor>,
     // Declared before `screens` so any Wayland clipboard drops before its display window.
     clipboard: Option<HostClipboard>,
@@ -288,6 +292,8 @@ impl StageApp {
             opts,
             wake,
             gpu: None,
+            shared_pipelines: None,
+            shared_atlas: None,
             compositor: None,
             clipboard: None,
             pending_paste_reqs: HashMap::new(),

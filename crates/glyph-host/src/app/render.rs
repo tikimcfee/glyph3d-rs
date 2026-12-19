@@ -107,6 +107,98 @@ impl StageApp {
         uploaded
     }
 
+    /// Sync `live_config.compose` text rendering settings into `StageCompositor`.
+    ///
+    /// When a `font_weight` change reloads the shared `FontAtlas` in place via
+    /// [`glyph_text::SharedGlyphAtlas::replace_font_atlas`] (which preserves the `"cousine"`
+    /// sibling family for 3D scenes), invalidates `world_field` so `sync_live_world` rebuilds on
+    /// this frame and reloads open `Scene3DProvider` (`+Repo`) windows against the fresh shared
+    /// atlas so no 3D scene retains stale slot indices.
+    pub(super) fn sync_text_render_config(&mut self) -> bool {
+        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
+            return false;
+        };
+        Self::sync_text_render_config_inner(
+            gpu,
+            compositor,
+            &self.live_config.compose,
+            &mut self.world_field,
+            &mut self.providers,
+            &mut self.diagnostics,
+            self.start_time.elapsed().as_secs_f32(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn sync_text_render_config_with_gpu(
+        &mut self,
+        gpu: &glyph_gpu::gpu::GpuContext,
+    ) -> bool {
+        let Some(compositor) = self.compositor.as_mut() else {
+            return false;
+        };
+        Self::sync_text_render_config_inner(
+            gpu,
+            compositor,
+            &self.live_config.compose,
+            &mut self.world_field,
+            &mut self.providers,
+            &mut self.diagnostics,
+            self.start_time.elapsed().as_secs_f32(),
+        )
+    }
+
+    fn sync_text_render_config_inner(
+        gpu: &glyph_gpu::gpu::GpuContext,
+        compositor: &mut glyph_compose::StageCompositor,
+        compose_cfg: &crate::live_config::ComposeConfig,
+        world_field: &mut super::world::WorldFieldHost,
+        providers: &mut std::collections::HashMap<glyph_wm::SurfaceId, HostProvider>,
+        diagnostics: &mut crate::metrics::StageDiagnostics,
+        elapsed: f32,
+    ) -> bool {
+        let cfg = glyph_compose::batch::TextRenderConfig {
+            gamma: compose_cfg.text_gamma,
+            softness: compose_cfg.text_softness,
+            font_weight: compose_cfg.font_weight,
+        };
+        let gen_before = compositor
+            .shared_atlas()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation();
+        compositor.set_text_render_config(gpu, cfg);
+        let gen_after = compositor
+            .shared_atlas()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation();
+        if gen_after == gen_before {
+            return false;
+        }
+        world_field.invalidate_for_atlas_reload();
+        let mut reload_errors = Vec::new();
+        for provider in providers.values_mut() {
+            if let HostProvider::Scene3D(scene3d) = provider {
+                match scene3d.reload_for_shared_atlas(gpu, compositor) {
+                    Ok(()) => {
+                        let _ = scene3d.render_if_needed(gpu, compositor, elapsed);
+                    }
+                    Err(err) => {
+                        reload_errors.push(format!(
+                            "3D repo '{}' reload after font_weight change failed: {err}",
+                            scene3d.repo_dir().display()
+                        ));
+                    }
+                }
+            }
+        }
+        for err in reload_errors {
+            diagnostics.record("warn", "repo", err);
+        }
+        true
+    }
+
     pub(super) fn render_offscreen_providers(&mut self) -> bool {
         // Avoid accumulating unresolved `GpuProfiler` timestamp queries on minimized 0x0 windows
         // where `render_output` skips presenting and never calls `end_frame()`.
@@ -119,6 +211,7 @@ impl StageApp {
         if !any_visible_output {
             return false;
         }
+        self.sync_text_render_config();
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return false;
         };
@@ -166,6 +259,7 @@ impl StageApp {
         let path = PathBuf::from(path_str);
         verify_capture_target_path(&path)?;
 
+        self.sync_text_render_config();
         let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(target_out);
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let drag_hint = self.drag.drag_hint_for_output(target_out, &self.wm);
@@ -192,14 +286,6 @@ impl StageApp {
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return Err("GPU compositor not initialized".to_owned());
         };
-        compositor.set_text_render_config(
-            gpu,
-            glyph_compose::batch::TextRenderConfig {
-                gamma: self.live_config.compose.text_gamma,
-                softness: self.live_config.compose.text_softness,
-                font_weight: self.live_config.compose.font_weight,
-            },
-        );
         let world_field = &mut self.world_field;
         let rgba = compositor.try_render_to_rgba_scaled_with_bg(
             gpu,
@@ -208,7 +294,7 @@ impl StageApp {
             scale_factor,
             &compose_frame,
             |tex, cv, dv, fmt, w, h| {
-                world_active && world_field.render_into(gpu, tex, cv, dv, fmt, w, h, elapsed, true)
+                world_active && world_field.render_into(gpu, tex, cv, dv, fmt, w, h, elapsed)
             },
         )?;
         let bytes = write_png_atomic(&path, width, height, rgba)?;
@@ -510,6 +596,7 @@ impl StageApp {
             return;
         }
         let hud_t0 = Instant::now();
+        self.sync_text_render_config();
         let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(output_id);
         let elapsed = self.start_time.elapsed().as_secs_f32();
         // Exclude modal overlays, `perf_hud_layer`, live `UiTemplate` layers, and sandboxed live
@@ -532,14 +619,6 @@ impl StageApp {
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return;
         };
-        compositor.set_text_render_config(
-            gpu,
-            glyph_compose::batch::TextRenderConfig {
-                gamma: self.live_config.compose.text_gamma,
-                softness: self.live_config.compose.text_softness,
-                font_weight: self.live_config.compose.font_weight,
-            },
-        );
 
         let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
@@ -609,7 +688,6 @@ impl StageApp {
                 width,
                 height,
                 elapsed,
-                false,
             );
         if world_drawn {
             compositor.render_over_background(gpu, target, &compose_frame);

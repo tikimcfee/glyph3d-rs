@@ -54,6 +54,7 @@ impl StageApp {
         self.start_fleet_bridge();
         self.init_palette_and_clipboard(event_loop);
         self.start_watchers();
+        self.sync_text_render_config();
         self.sync_macos_option_as_alt();
         let preloaded_state = self.reopen_saved_terminals();
         self.open_initial_repo_scene();
@@ -90,7 +91,14 @@ impl StageApp {
             .preferred_format()
             .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
         let gpu_ref = self.gpu.as_ref().ok_or("GPU context missing after init")?;
-        self.compositor = Some(StageCompositor::new(gpu_ref, format));
+        let compositor = StageCompositor::new(gpu_ref, format);
+        let shared_pipelines = Arc::clone(compositor.shared_pipelines());
+        let shared_atlas = Arc::clone(compositor.shared_atlas());
+        self.world_field
+            .bind_shared(Arc::clone(&shared_pipelines), Arc::clone(&shared_atlas));
+        self.shared_pipelines = Some(shared_pipelines);
+        self.shared_atlas = Some(shared_atlas);
+        self.compositor = Some(compositor);
 
         if self.opts.initial_perspective {
             self.wm

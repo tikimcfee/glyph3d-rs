@@ -201,13 +201,7 @@ pub(crate) fn sanitize_badge_name(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned();
-    let count = cleaned.chars().count();
-    if count <= MAX_BADGE_NAME_CHARS {
-        return cleaned;
-    }
-    let mut truncated: String = cleaned.chars().take(MAX_BADGE_NAME_CHARS - 1).collect();
-    truncated.push('…');
-    truncated
+    glyph_ui::truncate_with_ellipsis(&cleaned, MAX_BADGE_NAME_CHARS).into_owned()
 }
 
 /// Format a titlebar status pill for a matched [`FleetAgent`].

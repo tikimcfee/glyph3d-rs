@@ -482,50 +482,42 @@ fn sanitize_notice_key(key: &str) -> String {
         .collect()
 }
 
-fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
+fn truncate_cols_with_ellipsis(text: &str, max_cols: usize) -> String {
+    glyph_ui::truncate_with_ellipsis(text, max_cols).into_owned()
 }
 
 /// Concise single-line HUD label naming skipped unknown keys from `stage.json`, cleanly truncated
-/// on UTF-8 char boundaries to [`MAX_SKIPPED_KEY_NOTICE_CHARS`].
+/// on extended grapheme cluster boundaries to [`MAX_SKIPPED_KEY_NOTICE_CHARS`] display columns.
 fn format_skipped_keys_hud_notice(keys: &[String]) -> Option<String> {
     let cleaned: Vec<String> = keys.iter().map(|k| sanitize_notice_key(k)).collect();
     match cleaned.as_slice() {
         [] => None,
-        [only] => Some(truncate_chars_with_ellipsis(
+        [only] => Some(truncate_cols_with_ellipsis(
             &format!("CFG: unknown {only}"),
             MAX_SKIPPED_KEY_NOTICE_CHARS,
         )),
         many => {
             let prefix = format!("CFG: {} unknown keys (", many.len());
             let full = format!("{prefix}{})", many.join(", "));
-            if full.chars().count() <= MAX_SKIPPED_KEY_NOTICE_CHARS {
+            if glyph_ui::display_width(&full) <= MAX_SKIPPED_KEY_NOTICE_CHARS {
                 return Some(full);
             }
-            let prefix_chars = prefix.chars().count();
-            // Reserve 4 chars for `", …)"` when listing one or more complete key paths.
-            let list_budget = MAX_SKIPPED_KEY_NOTICE_CHARS.saturating_sub(prefix_chars + 4);
+            let prefix_cols = glyph_ui::display_width(&prefix);
+            // Reserve 4 display columns for `", …)"` when listing one or more complete key paths.
+            let list_budget = MAX_SKIPPED_KEY_NOTICE_CHARS.saturating_sub(prefix_cols + 4);
             let mut shown = String::new();
-            let mut shown_chars = 0usize;
+            let mut shown_cols = 0usize;
             let mut shown_count = 0usize;
             for (idx, key) in many.iter().enumerate() {
-                let key_chars = key.chars().count();
-                let sep_chars = if idx == 0 { 0 } else { 2 };
+                let key_cols = glyph_ui::display_width(key);
+                let sep_cols = if idx == 0 { 0 } else { 2 };
                 // Leave at least one omitted key since `full` already exceeded the cap.
-                if idx + 1 < many.len() && shown_chars + sep_chars + key_chars <= list_budget {
+                if idx + 1 < many.len() && shown_cols + sep_cols + key_cols <= list_budget {
                     if idx > 0 {
                         shown.push_str(", ");
                     }
                     shown.push_str(key);
-                    shown_chars += sep_chars + key_chars;
+                    shown_cols += sep_cols + key_cols;
                     shown_count += 1;
                 } else {
                     break;
@@ -535,15 +527,15 @@ fn format_skipped_keys_hud_notice(keys: &[String]) -> Option<String> {
                 return Some(format!("{prefix}{shown}, …)"));
             }
             // Even the first key alone exceeds `list_budget`: show a truncated prefix of the first
-            // key (reserving 2 chars for `"…)"`), ensuring at least one char is elided so `"…)"`
+            // key (reserving 2 cols for `"…)"`), ensuring at least one column is elided so `"…)"`
             // never looks attached to a complete key without a comma.
-            let first_budget = MAX_SKIPPED_KEY_NOTICE_CHARS.saturating_sub(prefix_chars + 2);
-            let head_len = first_budget.min(many[0].chars().count().saturating_sub(1));
-            if head_len >= 4 {
-                let head: String = many[0].chars().take(head_len).collect();
+            let first_budget = MAX_SKIPPED_KEY_NOTICE_CHARS.saturating_sub(prefix_cols + 2);
+            let head_budget = first_budget.min(glyph_ui::display_width(&many[0]).saturating_sub(1));
+            let head = glyph_ui::truncate_to_cols(&many[0], head_budget);
+            if glyph_ui::display_width(head) >= 4 {
                 Some(format!("{prefix}{head}…)"))
             } else {
-                Some(truncate_chars_with_ellipsis(
+                Some(truncate_cols_with_ellipsis(
                     &format!("CFG: {} unknown keys", many.len()),
                     MAX_SKIPPED_KEY_NOTICE_CHARS,
                 ))
@@ -1171,7 +1163,11 @@ mod config_save_tests {
             fmt(&["theme.日本語のとても長い設定キー名前テスト項目で上限を超える文字列"])
                 .expect("utf8 single key");
         assert!(utf8_single.ends_with('…'), "{utf8_single}");
-        assert_eq!(utf8_single.chars().count(), MAX_SKIPPED_KEY_NOTICE_CHARS);
+        let utf8_cols = glyph_ui::display_width(&utf8_single);
+        assert!(
+            (MAX_SKIPPED_KEY_NOTICE_CHARS - 1..=MAX_SKIPPED_KEY_NOTICE_CHARS).contains(&utf8_cols),
+            "wide CJK HUD notice must fit within display-column budget: {utf8_single:?} ({utf8_cols} cols)"
+        );
 
         assert_eq!(
             fmt(&["theme.bar_height", "wm.old"]).as_deref(),

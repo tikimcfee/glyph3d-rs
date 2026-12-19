@@ -222,10 +222,7 @@ impl StageApp {
                 ProbeSeverity::Warn => 2u8,
                 ProbeSeverity::Info => 1u8,
             })?;
-        let mut text = p.label.trim().to_owned();
-        if text.chars().count() > 24 {
-            text = text.chars().take(23).collect::<String>() + "…";
-        }
+        let text = glyph_ui::truncate_with_ellipsis(p.label.trim(), 24).into_owned();
         Some((text, p.color))
     }
 

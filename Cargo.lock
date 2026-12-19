@@ -1964,6 +1964,7 @@ dependencies = [
  "glam",
  "glyph-compose",
  "glyph-engine",
+ "glyph-field-derived",
  "glyph-gpu",
  "glyph-layout",
  "glyph-live-api",

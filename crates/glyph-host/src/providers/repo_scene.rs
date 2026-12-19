@@ -3,6 +3,7 @@
 
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
 use glyph_compose::StageCompositor;
@@ -11,6 +12,7 @@ use glyph_engine::{
     try_build_scene_with_options, CameraMode, SceneChoice, SceneCullOptions, SceneLike, SceneLoad,
     SceneRenderer,
 };
+use glyph_field_derived::DerivedPipelines;
 use glyph_gpu::gpu::GpuContext;
 use glyph_layout::repo::{RepoLayoutMode, Strategy, MAX_FILE_BYTES, SKIP_DIRS, SOURCE_EXTENSIONS};
 use glyph_port::{
@@ -18,6 +20,7 @@ use glyph_port::{
     SurfaceMeta, SurfaceProvider,
 };
 use glyph_text::fold::{ClusterMode, TabWidth, WrapMode};
+use glyph_text::SharedGlyphAtlas;
 use glyph_wm::{ConfigureSerial, SizeConstraints, SurfaceId};
 
 /// Default 3D slab depth for a Repo scene window in world units.
@@ -221,6 +224,11 @@ impl<T> MainThreadOnly<T> {
         );
     }
 
+    fn get(&self) -> &T {
+        self.assert_owner();
+        &self.value
+    }
+
     fn get_mut(&mut self) -> &mut T {
         self.assert_owner();
         &mut self.value
@@ -295,6 +303,44 @@ struct SceneGpuRuntime {
     scene: Box<dyn SceneLike>,
     renderer: Option<Box<dyn SceneRenderer>>,
     target: Option<OffscreenTarget>,
+    shared_pipelines: Option<Arc<Mutex<DerivedPipelines>>>,
+    shared_atlas: Option<Arc<Mutex<SharedGlyphAtlas>>>,
+}
+
+type BuiltScene = (Box<dyn SceneLike>, Box<dyn SceneRenderer>);
+
+fn build_repo_scene_and_renderer(
+    gpu: &GpuContext,
+    repo_dir: &Path,
+    width: u32,
+    height: u32,
+    shared_pipelines: &Arc<Mutex<DerivedPipelines>>,
+    shared_atlas: &Arc<Mutex<SharedGlyphAtlas>>,
+) -> Result<BuiltScene, String> {
+    let choice = SceneChoice::Repo {
+        dir: repo_dir.to_path_buf(),
+        strategy: Strategy::Hyper,
+        focus: None,
+        wrap_mode: WrapMode::Back,
+        z_wrap_spacing: 0.0,
+        cluster_mode: ClusterMode::Leader,
+        tab_width: TabWidth::new(4).unwrap_or(TabWidth::ONE_CELL),
+        layout_mode: RepoLayoutMode::Shelf,
+        emoji_sheet: glyph_text::default_emoji_sheet(),
+    };
+
+    let load =
+        SceneLoad::of(gpu).with_shared(Arc::clone(shared_pipelines), Arc::clone(shared_atlas));
+    let mut scene =
+        try_build_scene_with_options(&load, &choice, CameraMode::Fly, SceneCullOptions::default())?;
+    scene.set_viewport(width, height);
+    let renderer = scene.make_renderer_shared(
+        gpu,
+        SCENE_COLOR_FORMAT,
+        Arc::clone(shared_pipelines),
+        Arc::clone(shared_atlas),
+    );
+    Ok((scene, renderer))
 }
 
 /// Interactive 3D `glyph-engine` Repo provider implementing [`glyph_port::SurfaceProvider`].
@@ -350,25 +396,6 @@ impl Scene3DProvider {
                 .map_or_else(|| "Repo 3D".to_owned(), |name| format!("3D: {name}"))
         });
 
-        let choice = SceneChoice::Repo {
-            dir: repo_dir.clone(),
-            strategy: Strategy::Hyper,
-            focus: None,
-            wrap_mode: WrapMode::Back,
-            z_wrap_spacing: 0.0,
-            cluster_mode: ClusterMode::Leader,
-            tab_width: TabWidth::new(4).unwrap_or(TabWidth::ONE_CELL),
-            layout_mode: RepoLayoutMode::Shelf,
-            emoji_sheet: glyph_text::default_emoji_sheet(),
-        };
-
-        let load = SceneLoad::of(gpu);
-        let mut scene = try_build_scene_with_options(
-            &load,
-            &choice,
-            CameraMode::Fly,
-            SceneCullOptions::default(),
-        )?;
         let max_dim = gpu
             .device
             .limits()
@@ -376,9 +403,10 @@ impl Scene3DProvider {
             .min(MAX_SCENE_PX);
         let w = initial_px.0.clamp(MIN_SCENE_PX, max_dim);
         let h = initial_px.1.clamp(MIN_SCENE_PX, max_dim);
-        scene.set_viewport(w, h);
-
-        let renderer = scene.make_renderer(gpu, SCENE_COLOR_FORMAT);
+        let shared_pipelines = Arc::clone(compositor.shared_pipelines());
+        let shared_atlas = Arc::clone(compositor.shared_atlas());
+        let (scene, renderer) =
+            build_repo_scene_and_renderer(gpu, &repo_dir, w, h, &shared_pipelines, &shared_atlas)?;
         let target = OffscreenTarget::new(gpu, w, h);
         compositor.register_texture(texture_id, target.compositor_view());
 
@@ -404,6 +432,8 @@ impl Scene3DProvider {
                 scene,
                 renderer: Some(renderer),
                 target: Some(target),
+                shared_pipelines: Some(shared_pipelines),
+                shared_atlas: Some(shared_atlas),
             }),
             desired_px: (w, h),
             rendered_px: (w, h),
@@ -426,6 +456,68 @@ impl Scene3DProvider {
     #[must_use]
     pub fn repo_dir(&self) -> &Path {
         &self.repo_dir
+    }
+
+    /// Borrow the host-shared `@group(1)` GPU glyph + sparse colour-emoji atlas bound to this
+    /// 3D repo scene (`None` only for headless mock test scenes).
+    #[cfg(test)]
+    #[must_use]
+    pub fn shared_atlas(&self) -> Option<&Arc<Mutex<SharedGlyphAtlas>>> {
+        self.runtime.get().shared_atlas.as_ref()
+    }
+
+    /// Borrow the host-shared unified glyph-field pipeline cache bound to this 3D repo scene
+    /// (`None` only for headless mock test scenes).
+    #[cfg(test)]
+    #[must_use]
+    pub fn shared_pipelines(&self) -> Option<&Arc<Mutex<DerivedPipelines>>> {
+        self.runtime.get().shared_pipelines.as_ref()
+    }
+
+    /// Current 3D fly camera pose `(eye, yaw, pitch)` in radians, if supported by the scene.
+    #[cfg(test)]
+    #[must_use]
+    pub fn cam_pose(&self) -> Option<([f32; 3], f32, f32)> {
+        self.runtime.get().scene.cam_pose()
+    }
+
+    /// Pin the 3D fly camera pose `(eye, yaw, pitch)` in radians and mark the surface dirty.
+    #[cfg(test)]
+    pub fn set_cam_pose(&mut self, eye: [f32; 3], yaw: f32, pitch: f32) {
+        self.runtime.get_mut().scene.set_cam_pose(eye, yaw, pitch);
+        self.dirty = true;
+    }
+
+    /// Rebuild the underlying 3D scene and shared [`SceneRenderer`] against `compositor`'s
+    /// refreshed [`SharedGlyphAtlas`] (for example after `set_text_render_config` invoked
+    /// `SharedGlyphAtlas::replace_font_atlas`), preserving camera pose and viewport dimensions.
+    pub fn reload_for_shared_atlas(
+        &mut self,
+        gpu: &GpuContext,
+        compositor: &StageCompositor,
+    ) -> Result<(), String> {
+        let shared_pipelines = Arc::clone(compositor.shared_pipelines());
+        let shared_atlas = Arc::clone(compositor.shared_atlas());
+        let (w, h) = self.rendered_px;
+        let saved_pose = self.runtime.get().scene.cam_pose();
+        let (mut scene, renderer) = build_repo_scene_and_renderer(
+            gpu,
+            &self.repo_dir,
+            w,
+            h,
+            &shared_pipelines,
+            &shared_atlas,
+        )?;
+        if let Some((eye, yaw, pitch)) = saved_pose {
+            scene.set_cam_pose(eye, yaw, pitch);
+        }
+        let rt = self.runtime.get_mut();
+        rt.scene = scene;
+        rt.renderer = Some(renderer);
+        rt.shared_pipelines = Some(shared_pipelines);
+        rt.shared_atlas = Some(shared_atlas);
+        self.dirty = true;
+        Ok(())
     }
 
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
@@ -783,6 +875,8 @@ mod tests {
                     scene,
                     renderer: None,
                     target: None,
+                    shared_pipelines: None,
+                    shared_atlas: None,
                 }),
                 desired_px: (w, h),
                 rendered_px: (w, h),
