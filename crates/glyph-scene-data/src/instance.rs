@@ -18,17 +18,15 @@
 
 use bytemuck::{Pod, Zeroable};
 
-pub use glyph_field::{GlyphInstance, GroupRow};
+pub use glyph_field::{FieldParams, GlyphInstance, GroupRow};
 
-/// Stage L (L1): the frame uniform — was CameraUniform (just view_proj).
-/// re_renderer's FrameUniformBuffer borrow: everything a frame needs behind
-/// the one reserved binding. `view_proj` stays at offset 0, byte-for-byte
-/// the same 64 B; the appended lanes bind to the UNCHANGED WGSL uniform
-/// block (glyph_field.wgsl `struct Camera` = 64 B minimum binding size ≤
-/// this 104 B buffer — no shader bytes move; the extra lanes are consumed by
-/// a future stage that changes the shader anyway). `flags` bit 0 is reserved
-/// `deterministic_rendering` (re_renderer's RenderMode::Deterministic idea);
-/// 0 everywhere today — nothing consumes it yet.
+/// Alias to the unified 48 B [`FieldParams`] uniform (`@group(0) @binding(1)`).
+pub type Params = FieldParams;
+
+/// Frame uniform — 112 B (`7 × vec4`, strict 16-byte uniform alignment),
+/// bound at `@group(0) @binding(0)`. `view_proj` sits at offset 0..64,
+/// `eye` + `_pad0` at 64..80, `viewport` + `px_scale` + `time` at 80..96,
+/// and `flags` + `_pad1` at 96..112.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, encase::ShaderType)]
 pub struct FrameUniform {
@@ -39,33 +37,13 @@ pub struct FrameUniform {
     pub px_scale: f32,
     pub time: f32,
     pub flags: u32,
-    pub _pad1: u32,
+    pub _pad1: [u32; 3],
 }
 
-/// GlyphField.js GLYPH_LOD_DEFAULTS + group count, one uniform block (`Params`
-/// in the glyph shaders; `FrameData::params` hands it to a host).
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct Params {
-    pub max_groups: u32,
-    pub greek_mode: u32, // 0 = disabled, 1 = smooth blend (default), 2 = pure hard bypass
-    pub _pad1: u32,
-    pub _pad2: u32,
-    pub dilate_px: f32,
-    pub soften: f32,
-    pub min_lo: f32,
-    pub min_hi: f32,
-    /// Emoji sheet geometry, mirrored from the G3ES header (atlas.rs) so the
-    /// vertex stage can place a cell from its index alone. WGSL `vec2<u32>` /
-    /// `vec2<f32>` are 8-byte aligned; this 32-byte tail keeps the struct at a
-    /// 16-byte multiple (64 B).
-    pub emoji_cell: [u32; 2],
-    pub emoji_cols: u32,
-    pub emoji_rows: u32,
-    pub emoji_layer: [f32; 2],
-    pub greek_onset_px: f32,
-    pub _pad3: u32,
-}
+const _: () = {
+    assert!(std::mem::size_of::<FrameUniform>() == 112);
+    assert!(std::mem::size_of::<FrameUniform>().is_multiple_of(16));
+};
 
 // vec4s) are mirrored by hand in the repr(C) structs above — the Stage G
 // strided-color bug came from exactly this mirroring. encase's derive computes
@@ -78,19 +56,14 @@ mod layout_tests {
     use super::*;
     use encase::{ShaderSize, ShaderType};
 
-    /// Stage L (L1): the widened frame uniform. `view_proj` is pinned at
-    /// 0..64 — the unchanged WGSL `Camera` block binds those first 64 B, and
-    /// the minimum-binding-size rule lets the larger buffer carry the
-    /// appended lanes without a shader edit. NOTE: repr(C) arrays are
-    /// align-4 in Rust (no GPU vec alignment), so there is NO tail padding —
-    /// Rust and encase agree at 104 B.
     #[test]
     fn frame_uniform_size_and_offsets() {
         assert_eq!(
             std::mem::size_of::<FrameUniform>(),
-            104,
-            "repr(C) size (align-4 arrays: no tail pad)"
+            112,
+            "FrameUniform must be 112 B (7 × vec4, strict 16 B uniform alignment)"
         );
+        assert_eq!(std::mem::size_of::<FrameUniform>() % 16, 0);
         let expected = [
             ("view_proj", 0),
             ("eye", 64),
@@ -108,17 +81,33 @@ mod layout_tests {
                 "field {name} offset"
             );
         }
-        // Encase uniform-space size agrees with repr(C); both are ≥ the WGSL
-        // block's 64 B minimum binding size.
-        assert_eq!(<FrameUniform as ShaderSize>::SHADER_SIZE.get(), 104);
+        assert_eq!(<FrameUniform as ShaderSize>::SHADER_SIZE.get(), 112);
+
+        let sample = FrameUniform {
+            view_proj: [
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0,
+            ],
+            eye: [17.0, 18.0, 19.0],
+            _pad0: 0.0,
+            viewport: [1600.0, 1000.0],
+            px_scale: 866.0,
+            time: 1.5,
+            flags: 1,
+            _pad1: [0; 3],
+        };
+        let mut buf = Vec::<u8>::new();
+        encase::StorageBuffer::new(&mut buf).write(&sample).unwrap();
+        assert_eq!(buf.len(), 112);
+        assert_eq!(&buf[..], bytemuck::bytes_of(&sample));
     }
 
     #[test]
     fn params_size_and_alignment() {
         assert_eq!(
             std::mem::size_of::<Params>(),
-            64,
-            "Params must be 64 B (16-byte multiple)"
+            48,
+            "Params (FieldParams) must be 48 B (3 × vec4)"
         );
         assert_eq!(std::mem::align_of::<Params>(), 4);
     }

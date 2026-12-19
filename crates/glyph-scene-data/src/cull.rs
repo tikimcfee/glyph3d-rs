@@ -65,10 +65,15 @@ pub struct SegCull {
     pub blocks: Vec<BlockCull>,
 }
 
-/// Stage F — world cell footprint used for ink-density estimates: em advance
-/// 1229/2320 ≈ 0.53 world units × 1.25 line pitch. Approximation only; it
-/// feeds the backdrop haze alpha, never any layout decision.
-pub const GLYPH_CELL_AREA: f32 = (1229.0 / 2320.0) * 1.25;
+/// World cell footprint (`advance_world × LINE_HEIGHT_FACTOR`) derived from
+/// live primary font metrics ([`glyph_text::atlas::PrimaryMetrics`]) for
+/// far-LOD ink-density estimates. Approximation only; feeds the backdrop haze
+/// alpha, never any layout decision.
+#[inline]
+pub fn glyph_cell_area(metrics: glyph_text::atlas::PrimaryMetrics) -> f32 {
+    glyph_text::text::fu_to_world(metrics.advance_fu as i32, metrics.em_height_fu)
+        * glyph_text::text::LINE_HEIGHT_FACTOR
+}
 
 /// Stage F — one far-LOD backdrop quad, 48 B, mirrors `BackdropInst` in
 /// cull.wgsl: world rect + premultiplied-ready color (rgb linear, a = E) + far-Z reading depth.
@@ -79,4 +84,27 @@ pub struct BackdropInst {
     pub max: [f32; 2],
     pub rgba: [f32; 4],
     pub depth: [f32; 4],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glyph_cell_area;
+    use glyph_text::atlas::PrimaryMetrics;
+
+    #[test]
+    fn glyph_cell_area_uses_live_primary_metrics() {
+        let cousine = PrimaryMetrics {
+            upem: 2048,
+            advance_fu: 1229,
+            em_height_fu: 2320,
+        };
+        let wider = PrimaryMetrics {
+            upem: 1000,
+            advance_fu: 620,
+            em_height_fu: 1000,
+        };
+        assert!((glyph_cell_area(cousine) - (1229.0 / 2320.0) * 1.25).abs() < 1e-6);
+        assert!((glyph_cell_area(wider) - 0.62 * 1.25).abs() < 1e-6);
+        assert!(glyph_cell_area(wider) > glyph_cell_area(cousine));
+    }
 }

@@ -18,14 +18,14 @@ pub mod verb;
 pub mod views;
 
 pub use cull::{
-    BackdropInst, BlockCull, SegCull, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN, GLYPH_CELL_AREA,
+    glyph_cell_area, BackdropInst, BlockCull, SegCull, BLOCK_CULL_PAD_MAX, BLOCK_CULL_PAD_MIN,
     PICK_AABB_PAD_Z, SEG_CULL_PAD_MAX, SEG_CULL_PAD_MIN, SUBSEG_BLOCK_SIZE,
 };
 pub use frame::{
     ChunkRanges, EnvUniform, FrameCosts, FrameData, FrameSelection, RegionCost, RegionInstance,
     RegionParams, UploadCost,
 };
-pub use instance::{FrameUniform, GlyphInstance, GroupRow, Params};
+pub use instance::{FieldParams, FrameUniform, GlyphInstance, GroupRow, Params};
 pub use mesh::{face_instance, FaceSpec, MeshInstance, MeshVertex, UnitMesh};
 pub use pick::{PickCommand, PickContext, PickFileInfo, PickGlyph, PickHit};
 pub use tint::{seg_tint, srgb_to_linear_table, SegTintAccum};

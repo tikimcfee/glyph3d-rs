@@ -7,7 +7,7 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 
 use super::cull::BackdropInst;
-use super::instance::{FrameUniform, GroupRow, Params};
+use super::instance::{FieldParams, FrameUniform, GroupRow};
 use super::mesh::MeshInstance;
 
 /// `struct Env` in environment.wgsl: two mat4 then eleven vec4, 304 B. Pinned
@@ -84,66 +84,132 @@ pub struct RegionCost {
 
 /// Slot ranges per chunk, chunk-major and ascending within a chunk (the
 /// order the glyph pass records, so the within-pixel blend order is fixed):
-/// one flat list and each chunk's start in it.
+/// one flat `(chunk, range)` slice and each chunk's start offset in it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChunkRanges {
-    ranges: Vec<Range<u32>>,
-    /// `starts[k]..starts[k + 1]` are chunk k's ranges (`chunk_count() + 1`
+    pairs: Vec<(u32, Range<u32>)>,
+    /// `starts[k]..starts[k + 1]` are chunk k's entries (`chunk_count() + 1`
     /// entries).
     starts: Vec<usize>,
 }
 
 impl ChunkRanges {
-    /// From (chunk, range) pairs in chunk-major order over `chunk_count`
-    /// chunks (a pair past the last chunk is refused).
+    /// From `(chunk, range)` pairs over `chunk_count` chunks in O(`chunk_count` + `pairs.len()`),
+    /// preserving within-chunk order (a pair past the last chunk panics).
     pub fn from_pairs(pairs: &[(u32, Range<u32>)], chunk_count: u32) -> Self {
-        let mut starts = Vec::with_capacity(chunk_count as usize + 1);
-        let mut ranges = Vec::with_capacity(pairs.len());
-        starts.push(0);
-        for k in 0..chunk_count {
-            ranges.extend(
-                pairs
-                    .iter()
-                    .filter(|(c, _)| *c == k)
-                    .map(|(_, r)| r.clone()),
+        let n = chunk_count as usize;
+        let mut starts = vec![0usize; n + 1];
+        let mut prev_chunk = 0u32;
+        let mut in_order = true;
+        for &(c, _) in pairs {
+            assert!(
+                c < chunk_count,
+                "every glyph range names a chunk below {chunk_count}"
             );
-            starts.push(ranges.len());
+            if c < prev_chunk {
+                in_order = false;
+            }
+            prev_chunk = c;
+            starts[c as usize + 1] += 1;
         }
-        assert_eq!(
-            ranges.len(),
-            pairs.len(),
-            "every glyph range names a chunk below {chunk_count}"
-        );
-        Self { ranges, starts }
+        for k in 1..=n {
+            starts[k] += starts[k - 1];
+        }
+        let sorted = if in_order {
+            pairs.to_vec()
+        } else {
+            let mut out = vec![(0u32, 0u32..0u32); pairs.len()];
+            let mut write_pos = starts[..n].to_vec();
+            for (c, r) in pairs {
+                let idx = &mut write_pos[*c as usize];
+                out[*idx] = (*c, r.clone());
+                *idx += 1;
+            }
+            out
+        };
+        Self {
+            pairs: sorted,
+            starts,
+        }
+    }
+
+    /// Take ownership of `pairs` over `chunk_count` chunks in O(`chunk_count` + `pairs.len()`):
+    /// zero extra allocation/copy when `pairs` is already chunk-major (the common cull output).
+    pub fn from_vec(pairs: Vec<(u32, Range<u32>)>, chunk_count: u32) -> Self {
+        let n = chunk_count as usize;
+        let mut starts = vec![0usize; n + 1];
+        let mut prev_chunk = 0u32;
+        let mut in_order = true;
+        for &(c, _) in &pairs {
+            assert!(
+                c < chunk_count,
+                "every glyph range names a chunk below {chunk_count}"
+            );
+            if c < prev_chunk {
+                in_order = false;
+            }
+            prev_chunk = c;
+            starts[c as usize + 1] += 1;
+        }
+        for k in 1..=n {
+            starts[k] += starts[k - 1];
+        }
+        let sorted = if in_order {
+            pairs
+        } else {
+            let mut out = vec![(0u32, 0u32..0u32); pairs.len()];
+            let mut write_pos = starts[..n].to_vec();
+            for (c, r) in pairs {
+                let idx = &mut write_pos[c as usize];
+                out[*idx] = (c, r);
+                *idx += 1;
+            }
+            out
+        };
+        Self {
+            pairs: sorted,
+            starts,
+        }
     }
 
     pub fn chunk_count(&self) -> usize {
         self.starts.len().saturating_sub(1)
     }
 
-    /// Chunk `k`'s ranges (empty past the last chunk).
-    pub fn chunk(&self, k: usize) -> &[Range<u32>] {
+    /// Chunk `k`'s `(chunk, range)` entries (empty past the last chunk).
+    pub fn chunk_pairs(&self, k: usize) -> &[(u32, Range<u32>)] {
         match (self.starts.get(k), self.starts.get(k + 1)) {
-            (Some(&a), Some(&b)) => &self.ranges[a..b],
+            (Some(&a), Some(&b)) => &self.pairs[a..b],
             _ => &[],
         }
     }
 
-    /// (chunk, range) pairs in record order (the wgpu glyph pass's form).
-    pub fn pairs(&self) -> Vec<(u32, Range<u32>)> {
-        (0..self.chunk_count())
-            .flat_map(|k| self.chunk(k).iter().map(move |r| (k as u32, r.clone())))
-            .collect()
+    /// Zero-allocation iterator over chunk `k`'s slot ranges (empty past the last chunk).
+    pub fn chunk(
+        &self,
+        k: usize,
+    ) -> impl DoubleEndedIterator<Item = &Range<u32>> + ExactSizeIterator + '_ {
+        self.chunk_pairs(k).iter().map(|(_, r)| r)
+    }
+
+    /// `(chunk, range)` slice in record order — zero allocation per frame, directly
+    /// passable to `GlyphFieldGpu::record_draws`.
+    #[inline]
+    pub fn pairs(&self) -> &[(u32, Range<u32>)] {
+        &self.pairs
     }
 
     /// Ranges over every chunk.
     pub fn range_count(&self) -> usize {
-        self.ranges.len()
+        self.pairs.len()
     }
 
     /// Slots over every range.
     pub fn slot_count(&self) -> u64 {
-        self.ranges.iter().map(|r| u64::from(r.end - r.start)).sum()
+        self.pairs
+            .iter()
+            .map(|(_, r)| u64::from(r.end - r.start))
+            .sum()
     }
 }
 
@@ -201,7 +267,7 @@ pub struct FrameData<'a> {
     pub picked_region: Option<usize>,
     // ── slow groups ──
     pub params_generation: u64,
-    pub params: Params,
+    pub params: FieldParams,
     /// The group table (96 B rows) and the runs changed this frame.
     pub groups_generation: u64,
     pub group_rows: Ref<'a, Vec<GroupRow>>,
@@ -215,25 +281,16 @@ pub struct FrameData<'a> {
     pub meshes_generation: u64,
     pub quads: &'a [MeshInstance],
     pub cubes: &'a [MeshInstance],
-    // ── what a renderer draws the glyphs from (2026-10-26; the wgpu half
-    // syncs its device copy from the field itself, 2026-10-31) ──
-    /// The field's slots on the host, in blocks that are its chunks. A
-    /// consumer holding the blocks' `Arc`s sees a written block as a new
-    /// one; one holding none reads `HostSlots::version`.
-    pub slots: Ref<'a, glyph_field::HostSlots>,
-    /// The Derived field's group overrides table (index 0 unused), and its
-    /// version, bumped by every write to it.
-    pub group_overrides: Ref<'a, [u32]>,
-    pub group_overrides_version: u64,
-    /// The item table the Derived shader reads, fixed for the scene's life.
-    pub item_table: &'a [glyph_field::ItemParamsGpu],
-    /// The atlas the scene was staged against (glyph map, curves, advances,
-    /// the emoji sheet's levels), fixed for the scene's life: a host
-    /// renderer's static tables, held by the `Arc` as long as it needs them.
-    pub atlas: &'a std::sync::Arc<glyph_text::atlas::Atlas>,
+    // ── glyph field & live trie snapshot ──
+    /// The glyph field backing this frame (`GlyphFieldGpu::sync` syncs dirty
+    /// slot sub-ranges, item table, and group overrides directly from it).
+    pub field: &'a dyn glyph_field::GlyphField,
+    /// The live lock-free `TrieSnapshot` (primary font metrics + resolved
+    /// codepoints/sequences) the scene was staged against.
+    pub trie: &'a std::sync::Arc<glyph_text::TrieSnapshot>,
     // ── for the wgpu half only ──
     pub costs: FrameCosts,
-    /// The frame uniform the stored fields' shaders read.
+    /// The 112 B frame uniform (`@group(0) @binding(0)`).
     pub uniform: FrameUniform,
 }
 
@@ -249,16 +306,43 @@ mod tests {
     }
 
     #[test]
-    fn chunk_ranges_keep_record_order_and_hand_out_per_chunk_slices() {
+    fn chunk_ranges_keep_record_order_and_zero_alloc_pairs_slice() {
         let pairs = vec![(0, 0..4), (0, 9..12), (2, 1..2)];
         let c = ChunkRanges::from_pairs(&pairs, 3);
         assert_eq!(c.chunk_count(), 3);
-        assert_eq!(c.chunk(0), &[0..4, 9..12]);
-        assert!(c.chunk(1).is_empty());
-        assert_eq!(c.chunk(2), std::slice::from_ref(&(1..2)));
-        assert!(c.chunk(7).is_empty());
-        assert_eq!(c.pairs(), pairs);
+        assert_eq!(c.chunk(0).cloned().collect::<Vec<_>>(), vec![0..4, 9..12]);
+        assert_eq!(c.chunk(1).len(), 0);
+        assert_eq!(c.chunk(2).cloned().collect::<Vec<_>>(), vec![1..2]);
+        assert_eq!(c.chunk(7).len(), 0);
+        assert_eq!(c.pairs(), pairs.as_slice());
+        // Calling pairs() twice returns the exact same slice pointer (zero allocation).
+        assert_eq!(c.pairs().as_ptr(), c.pairs().as_ptr());
         assert_eq!((c.range_count(), c.slot_count()), (3, 8));
         assert_eq!(ChunkRanges::from_pairs(&[], 0).chunk_count(), 0);
+    }
+
+    #[test]
+    fn chunk_ranges_linear_sort_handles_out_of_order_and_zero_copy_from_vec() {
+        // Out-of-order input must bucket into chunk-major order preserving within-chunk order.
+        let unsorted = vec![(2, 10..20), (0, 1..3), (2, 30..40), (0, 5..8), (1, 0..1)];
+        let expected = vec![(0, 1..3), (0, 5..8), (1, 0..1), (2, 10..20), (2, 30..40)];
+        let from_slice = ChunkRanges::from_pairs(&unsorted, 3);
+        let from_owned = ChunkRanges::from_vec(unsorted, 3);
+        assert_eq!(from_slice, from_owned);
+        assert_eq!(from_slice.pairs(), expected.as_slice());
+
+        // In-order `from_vec` reuses the exact caller Vec allocation (zero copy).
+        let in_order = vec![(0, 0..10), (1, 5..9), (3, 2..6)];
+        let orig_ptr = in_order.as_ptr();
+        let reused = ChunkRanges::from_vec(in_order, 4);
+        assert_eq!(reused.pairs().as_ptr(), orig_ptr);
+        assert_eq!(reused.chunk_pairs(2).len(), 0);
+        assert_eq!(reused.chunk_pairs(3), &[(3, 2..6)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "every glyph range names a chunk below 2")]
+    fn chunk_ranges_rejects_out_of_bounds_chunk() {
+        let _ = ChunkRanges::from_pairs(&[(2, 0..1)], 2);
     }
 }
