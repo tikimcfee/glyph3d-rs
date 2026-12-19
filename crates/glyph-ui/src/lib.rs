@@ -12,6 +12,7 @@ pub mod guide;
 pub mod layout;
 pub mod links;
 pub mod markdown;
+pub mod palette;
 pub mod plugin_wire;
 pub mod settings;
 pub mod spawn_modal;
@@ -19,11 +20,10 @@ pub mod template;
 pub mod theme;
 
 pub use chrome::{
-    build_empty_viewport_cue, build_minimap, build_palette, build_perf_hud, build_status_bar,
-    build_status_bar_ext, build_title_bar, build_window_frame, palette_height_for_rows,
-    EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, PaletteModel,
-    PerfHudModel, StatusBarModel, TitleBarModel, EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID,
-    EMPTY_VIEWPORT_SPAWN_HIT_ID,
+    build_empty_viewport_cue, build_minimap, build_perf_hud, build_status_bar,
+    build_status_bar_ext, build_title_bar, build_window_frame, EmptyViewportCueModel, MinimapModel,
+    MinimapWindow, MinimapWorkspace, PerfHudModel, StatusBarModel, TitleBarModel,
+    EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID, EMPTY_VIEWPORT_SPAWN_HIT_ID,
 };
 pub use context_menu::{
     build_context_menu, context_menu_rect, context_menu_size, parse_context_menu_hit,
@@ -38,7 +38,7 @@ pub use dock::{
     DockListCapacities, DockLiveAppEntry, DockLiveSummary, DockSide, DockSidebarModel,
     DockSurfaceEntry, DockTab, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
 };
-pub use draw::{UiDrawList, UiHitBox, UiRect, UiText};
+pub use draw::{UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText};
 pub use guide::{
     build_guide, clean_inline_markdown, guide_content_width_px, guide_content_width_px_for,
     guide_link_at, guide_rendered_links, guide_visible_lines, layout_document,
@@ -56,9 +56,14 @@ pub use links::{
     LinkOrigin, LoadedViewerFile, LoopbackAuthTarget, LoopbackKind, RemoteFileFetcher,
     ResolvedFilePath, MAX_VIEWER_FILE_BYTES,
 };
+pub use palette::{
+    build_palette, palette_height_for_rows, palette_list_metrics, PaletteEntry, PaletteListMetrics,
+    PaletteModel, PALETTE_DEFAULT_HEIGHT, PALETTE_DEFAULT_WIDTH, PALETTE_MAX_HEIGHT,
+    PALETTE_MAX_WIDTH, PALETTE_MIN_HEIGHT, PALETTE_MIN_WIDTH,
+};
 pub use plugin_wire::{
     validate_draw_list, MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput,
-    WindowFrameInput,
+    WindowFrameInput, MAX_PLUGIN_CLIPS,
 };
 pub use settings::{
     build_settings, settings_visible_rows, SettingsKeybindRow, SettingsModel, SettingsPaneContent,

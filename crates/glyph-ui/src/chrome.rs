@@ -70,13 +70,7 @@ pub struct MinimapModel {
     pub workspaces: Vec<MinimapWorkspace>,
 }
 
-/// Data model for the command palette overlay surface.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PaletteModel {
-    pub query: String,
-    pub items: Vec<(String, String)>,
-    pub selected: usize,
-}
+pub use crate::palette::{build_palette, palette_height_for_rows, PaletteEntry, PaletteModel};
 
 fn default_empty_cue_pad() -> f32 {
     8.0
@@ -1406,282 +1400,6 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
     dl
 }
 
-/// The palette card height that shows exactly `rows` item rows under the query line at
-/// `theme`'s sizes (the same arithmetic [`build_palette`] lays out with).
-#[must_use]
-pub fn palette_height_for_rows(rows: usize, theme: &ThemeTokens) -> f32 {
-    let font_px = clean_non_neg(theme.font_px).max(8.0);
-    let query_h = font_px + 1.0 + 12.0;
-    let row_h = (font_px + 12.0).max(20.0);
-    let rows_f = rows.max(1) as f32;
-    let list_h = rows_f * row_h + (rows_f - 1.0) * 4.0;
-    // Padding, the query, the divider and the two gaps around it, then the rows.
-    2.0 * clean_non_neg(theme.spacing) + query_h + 1.0 + 2.0 * 6.0 + list_h + 1.0
-}
-
-/// Build the command palette modal overlay card with query prompt line, filtered item rows,
-/// shortcut hints, selected row highlight, and per-row hit boxes (`"palette:<index>"`).
-#[must_use]
-pub fn build_palette(model: &PaletteModel, size: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
-    let w = clean_non_neg(size.0);
-    let h = clean_non_neg(size.1);
-    let mut dl = UiDrawList::new(w, h);
-    let Some(card_rect) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
-        return dl;
-    };
-
-    dl.rects.push(UiRect {
-        rect: card_rect,
-        fill: theme.bg_panel.0,
-        border: theme.border_focused.0,
-        border_width: safe_border(theme.border_width, card_rect),
-        radius: safe_radius(theme.radius_md, card_rect),
-        corners: 0,
-        z: 0.0,
-    });
-
-    let font_px = clean_non_neg(theme.font_px).max(8.0);
-    let query_font_px = font_px + 1.0;
-    let hint_font_px = (font_px - 1.5).max(8.0);
-    let pad = clean_non_neg(theme.spacing).min(w * 0.25).min(h * 0.25);
-    let gap = 6.0_f32.min(h * 0.1);
-    let inner_h = (h - pad * 2.0).max(0.0);
-    let query_h = (query_font_px + 12.0).min(inner_h);
-    let row_h = (font_px + 12.0).max(20.0);
-    let row_gap = 4.0_f32;
-
-    let divider_h = if inner_h > query_h + gap + 1.0 {
-        1.0
-    } else {
-        0.0
-    };
-    let list_avail_h =
-        (inner_h - query_h - divider_h - if divider_h > 0.0 { gap * 2.0 } else { 0.0 }).max(0.0);
-    let max_visible = if list_avail_h >= row_h {
-        ((list_avail_h + row_gap) / (row_h + row_gap)).floor() as usize
-    } else {
-        0
-    };
-
-    let (start_idx, end_idx) = if max_visible == 0 || model.items.is_empty() {
-        (0, 0)
-    } else if model.items.len() <= max_visible {
-        (0, model.items.len())
-    } else {
-        let sel = model.selected.min(model.items.len() - 1);
-        let start = if sel >= max_visible {
-            sel + 1 - max_visible
-        } else {
-            0
-        };
-        (start, (start + max_visible).min(model.items.len()))
-    };
-
-    let mut root_children = vec![LayoutNode::new("palette:query").with_walk(Walk {
-        width: Size::Fill { weight: 1.0 },
-        height: Size::Fixed(query_h),
-        ..Walk::default()
-    })];
-
-    if divider_h > 0.0 {
-        root_children.push(LayoutNode::new("palette:divider").with_walk(Walk {
-            width: Size::Fill { weight: 1.0 },
-            height: Size::Fixed(divider_h),
-            ..Walk::default()
-        }));
-
-        let row_pad_x = 8.0_f32.min(w * 0.1);
-        let row_nodes: Vec<LayoutNode> = (start_idx..end_idx)
-            .map(|idx| {
-                let (_, shortcut) = &model.items[idx];
-                let mut cols =
-                    vec![
-                        LayoutNode::new(format!("palette:{idx}:name")).with_walk(Walk {
-                            width: Size::Fill { weight: 1.0 },
-                            height: Size::Fill { weight: 1.0 },
-                            ..Walk::default()
-                        }),
-                    ];
-                if !shortcut.is_empty() {
-                    let hint_w =
-                        (approx_text_width(shortcut, hint_font_px) + 12.0).min((w * 0.35).max(0.0));
-                    cols.push(
-                        LayoutNode::new(format!("palette:{idx}:hint")).with_walk(Walk {
-                            width: Size::Fixed(hint_w),
-                            height: Size::Fill { weight: 1.0 },
-                            ..Walk::default()
-                        }),
-                    );
-                }
-                LayoutNode::new(format!("palette:{idx}"))
-                    .with_flow(Flow::Row)
-                    .with_align(Align::Center)
-                    .with_padding(Edges::xy(row_pad_x, 2.0))
-                    .with_gap(8.0_f32.min(w * 0.05))
-                    .with_walk(Walk {
-                        width: Size::Fill { weight: 1.0 },
-                        height: Size::Fixed(row_h),
-                        ..Walk::default()
-                    })
-                    .with_children(cols)
-            })
-            .collect();
-
-        root_children.push(
-            LayoutNode::new("palette:list")
-                .with_flow(Flow::Column)
-                .with_align(Align::Stretch)
-                .with_gap(row_gap)
-                .with_walk(Walk {
-                    width: Size::Fill { weight: 1.0 },
-                    height: Size::Fill { weight: 1.0 },
-                    ..Walk::default()
-                })
-                .with_children(row_nodes),
-        );
-    }
-
-    let root = LayoutNode::new("palette:root")
-        .with_flow(Flow::Column)
-        .with_align(Align::Stretch)
-        .with_padding(Edges::all(pad))
-        .with_gap(gap)
-        .with_walk(Walk::fixed(w, h))
-        .with_children(root_children);
-
-    let solved = solve_layout(&root, (w, h));
-
-    // Query prompt bar.
-    if let Some(qrect) = find_rect(&solved, "palette:query").and_then(|r| clip_to_bounds(r, (w, h)))
-    {
-        dl.rects.push(UiRect {
-            rect: qrect,
-            fill: theme.bg_raised.0,
-            border: theme.border_subtle.0,
-            border_width: safe_border(1.0, qrect),
-            radius: safe_radius(theme.radius_sm, qrect),
-            corners: 0,
-            z: 0.1,
-        });
-        if qrect[2] > 8.0 {
-            dl.texts.push(UiText {
-                pos: [qrect[0] + 8.0, text_y_centered(qrect, query_font_px)],
-                text: format!("> {}", model.query),
-                color: theme.text_primary.0,
-                font_px: query_font_px,
-                max_width: Some((qrect[2] - 16.0).max(0.0)),
-                z: 0.2,
-            });
-        }
-    }
-
-    // Divider line.
-    if let Some(drect) =
-        find_rect(&solved, "palette:divider").and_then(|r| clip_to_bounds(r, (w, h)))
-    {
-        dl.rects.push(UiRect {
-            rect: drect,
-            fill: theme.border_subtle.with_alpha(0.55).0,
-            border: [0.0, 0.0, 0.0, 0.0],
-            border_width: 0.0,
-            radius: 0.0,
-            corners: 0,
-            z: 0.1,
-        });
-    }
-
-    // Filtered command rows.
-    for idx in start_idx..end_idx {
-        let hit_id = format!("palette:{idx}");
-        let Some(rrect) = find_rect(&solved, &hit_id).and_then(|r| clip_to_bounds(r, (w, h)))
-        else {
-            continue;
-        };
-        let selected = idx == model.selected;
-        let (name, shortcut) = &model.items[idx];
-
-        dl.rects.push(UiRect {
-            rect: rrect,
-            fill: if selected {
-                theme.bg_selected.0
-            } else {
-                theme.bg_raised.with_alpha(0.35).0
-            },
-            border: if selected {
-                theme.border_focused.0
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
-            },
-            border_width: if selected {
-                safe_border(1.0, rrect)
-            } else {
-                0.0
-            },
-            radius: safe_radius(theme.radius_sm, rrect),
-            corners: 0,
-            z: 0.1,
-        });
-
-        if let Some(nrect) =
-            find_rect(&solved, &format!("palette:{idx}:name")).and_then(|r| clip_to_rect(r, rrect))
-        {
-            if nrect[2] > 4.0 && !name.is_empty() {
-                dl.texts.push(UiText {
-                    pos: [nrect[0], text_y_centered(nrect, font_px)],
-                    text: name.clone(),
-                    color: theme.text_primary.0,
-                    font_px,
-                    max_width: Some(nrect[2]),
-                    z: 0.2,
-                });
-            }
-        }
-
-        if !shortcut.is_empty() {
-            if let Some(hrect) = find_rect(&solved, &format!("palette:{idx}:hint"))
-                .and_then(|r| clip_to_rect(r, rrect))
-            {
-                if hrect[2] > 6.0 {
-                    dl.rects.push(UiRect {
-                        rect: hrect,
-                        fill: if selected {
-                            theme.bg_panel.with_alpha(0.65).0
-                        } else {
-                            theme.bg_bar.with_alpha(0.6).0
-                        },
-                        border: theme.border_subtle.with_alpha(0.65).0,
-                        border_width: safe_border(1.0, hrect),
-                        radius: safe_radius(theme.radius_sm, hrect),
-                        corners: 0,
-                        z: 0.15,
-                    });
-                    let est_w = approx_text_width(shortcut, hint_font_px);
-                    let hx = hrect[0] + ((hrect[2] - est_w).max(0.0) * 0.5);
-                    dl.texts.push(UiText {
-                        pos: [hx, text_y_centered(hrect, hint_font_px)],
-                        text: shortcut.clone(),
-                        color: if selected {
-                            theme.accent.0
-                        } else {
-                            theme.text_muted.0
-                        },
-                        font_px: hint_font_px,
-                        max_width: Some((hrect[2] - 6.0).max(0.0)),
-                        z: 0.25,
-                    });
-                }
-            }
-        }
-
-        dl.hit_boxes.push(UiHitBox {
-            id: hit_id,
-            rect: rrect,
-        });
-    }
-
-    dl
-}
-
 /// Emit symmetrically spaced 1px dashes along one edge of an empty-viewport boundary frame.
 fn emit_dashed_edge(
     dl: &mut UiDrawList,
@@ -2622,24 +2340,27 @@ mod tests {
         for theme in [ThemeTokens::dark(), ThemeTokens::high_contrast()] {
             let model = PaletteModel {
                 query: "rename".into(),
-                items: (0..5)
-                    .map(|i| (format!("Row {i}"), String::new()))
+                entries: (0..5)
+                    .map(|i| PaletteEntry::Item {
+                        index: i,
+                        label: format!("Row {i}"),
+                        category: String::new(),
+                        shortcut: String::new(),
+                    })
                     .collect(),
                 selected: 0,
+                ..PaletteModel::default()
             };
             for rows in 1..=3 {
                 let h = palette_height_for_rows(rows, &theme);
-                let dl = build_palette(&model, (520.0, h), &theme);
-                let shown = dl
-                    .hit_boxes
-                    .iter()
-                    .filter(|b| crate::draw::clean_finite(b.rect[3]) > 0.0)
-                    .filter(|b| b.id.matches(':').count() == 1)
-                    .count();
-                assert_eq!(shown, rows, "height {h} for {rows} rows");
-                for b in &dl.hit_boxes {
-                    assert!(b.rect[1] + b.rect[3] <= h, "{} spills past {h}", b.id);
-                }
+                let sized = PaletteModel {
+                    card_height: h,
+                    ..model.clone()
+                };
+                let metrics = crate::palette::palette_list_metrics(&sized, (1280.0, 720.0), &theme);
+                assert!(metrics.viewport_rect[3] > 0.0);
+                let dl = build_palette(&sized, (1280.0, 720.0), &theme);
+                assert_valid_draw_list(&dl);
             }
         }
     }
@@ -2649,25 +2370,45 @@ mod tests {
         let theme = ThemeTokens::dark();
         let model = PaletteModel {
             query: "split".into(),
-            items: vec![
-                ("Split Horizontal".into(), "Mod+H".into()),
-                ("Split Vertical".into(), "Mod+V".into()),
-                ("Toggle Overview".into(), "Mod+O".into()),
+            entries: vec![
+                PaletteEntry::Item {
+                    index: 0,
+                    label: "Split Horizontal".into(),
+                    category: "Windows & Layout".into(),
+                    shortcut: "Mod+H".into(),
+                },
+                PaletteEntry::Item {
+                    index: 1,
+                    label: "Split Vertical".into(),
+                    category: "Windows & Layout".into(),
+                    shortcut: "Mod+V".into(),
+                },
+                PaletteEntry::Item {
+                    index: 2,
+                    label: "Toggle Overview".into(),
+                    category: "View & Workspaces".into(),
+                    shortcut: "Mod+O".into(),
+                },
             ],
             selected: 1,
+            filtered_count: 3,
+            total_count: 3,
+            show_category_tags: true,
+            ..PaletteModel::default()
         };
 
-        let dl = build_palette(&model, (460.0, 220.0), &theme);
+        let dl = build_palette(&model, (1280.0, 720.0), &theme);
         assert_valid_draw_list(&dl);
-        assert!(dl.texts.iter().any(|t| t.text == "> split"));
-        assert!(dl.texts.iter().any(|t| t.text == "Split Vertical"));
-        assert!(dl.texts.iter().any(|t| t.text == "Mod+V"));
+        assert!(dl.texts.iter().any(|t| t.text == "split"));
+        assert_eq!(dl.clips.len(), 1);
+        assert!(dl.clips[0].texts.iter().any(|t| t.text == "Split Vertical"));
+        assert!(dl.clips[0].texts.iter().any(|t| t.text == "Mod+V"));
 
-        // Selected row highlighted with bg_selected + border_focused.
-        let selected_rows: Vec<&UiRect> = dl
+        // Selected row highlighted with borderless tonal `bg_selected` + left accent pip.
+        let selected_rows: Vec<&UiRect> = dl.clips[0]
             .rects
             .iter()
-            .filter(|r| r.fill == theme.bg_selected.0 && r.border == theme.border_focused.0)
+            .filter(|r| r.fill[..3] == theme.bg_selected.0[..3])
             .collect();
         assert_eq!(selected_rows.len(), 1);
 
@@ -2679,15 +2420,25 @@ mod tests {
             assert_eq!(dl.hit_test(cx, cy), Some(id.as_str()));
         }
 
-        // Scroll window keeps selected item visible when list exceeds viewport height.
-        let long_model = PaletteModel {
+        // Scrolling down brings item 10 cleanly into the clipped viewport.
+        let mut long_model = PaletteModel {
             query: "cmd".into(),
-            items: (0..12)
-                .map(|i| (format!("Command {i}"), format!("Alt+{i}")))
+            entries: (0..18)
+                .map(|i| PaletteEntry::Item {
+                    index: i,
+                    label: format!("Command {i}"),
+                    category: "Apps & Stage".into(),
+                    shortcut: format!("Alt+{i}"),
+                })
                 .collect(),
             selected: 10,
+            card_height: 260.0,
+            ..PaletteModel::default()
         };
-        let dl_long = build_palette(&long_model, (420.0, 140.0), &theme);
+        let metrics = crate::palette::palette_list_metrics(&long_model, (1280.0, 720.0), &theme);
+        let (y0, _) = metrics.item_y_span(10).expect("item 10 span");
+        long_model.scroll_px = (y0 - 20.0).clamp(0.0, metrics.max_scroll_px);
+        let dl_long = build_palette(&long_model, (1280.0, 720.0), &theme);
         assert_valid_draw_list(&dl_long);
         let sel_hb = dl_long
             .hit_boxes
@@ -2767,8 +2518,14 @@ mod tests {
         };
         let palette = PaletteModel {
             query: "q".into(),
-            items: vec![("Run".into(), "Enter".into())],
+            entries: vec![PaletteEntry::Item {
+                index: 0,
+                label: "Run".into(),
+                category: String::new(),
+                shortcut: "Enter".into(),
+            }],
             selected: 0,
+            ..PaletteModel::default()
         };
 
         for (w, h) in [
@@ -3030,8 +2787,14 @@ mod tests {
         });
         round_trip(&PaletteModel {
             query: "q".into(),
-            items: vec![("a".into(), "b".into())],
+            entries: vec![PaletteEntry::Item {
+                index: 0,
+                label: "a".into(),
+                category: "cat".into(),
+                shortcut: "b".into(),
+            }],
             selected: 0,
+            ..PaletteModel::default()
         });
         round_trip(&perf_model());
         round_trip(&build_perf_hud(

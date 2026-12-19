@@ -3,8 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::chrome::{MinimapModel, PaletteModel, PerfHudModel, StatusBarModel, TitleBarModel};
-use crate::draw::UiDrawList;
+use crate::chrome::{MinimapModel, PerfHudModel, StatusBarModel, TitleBarModel};
+use crate::draw::{UiDrawList, UiRect, UiText};
+use crate::palette::PaletteModel;
 use crate::theme::ThemeTokens;
 
 /// Maximum logical canvas extent accepted from a plugin draw list (px).
@@ -29,6 +30,8 @@ pub const MAX_PLUGIN_TEXT_RUN_BYTES: usize = 4_096;
 pub const MAX_PLUGIN_TOTAL_TEXT_BYTES: usize = 65_536;
 /// Maximum number of hit boxes accepted from one plugin invocation.
 pub const MAX_PLUGIN_HIT_BOXES: usize = 2_048;
+/// Maximum number of GPU-clipped scroll regions accepted from one plugin invocation.
+pub const MAX_PLUGIN_CLIPS: usize = 64;
 /// Maximum byte length of a [`crate::draw::UiHitBox::id`].
 pub const MAX_PLUGIN_HIT_ID_BYTES: usize = 256;
 /// Valid corner bitmask (`0` = all corners, bits `1=BL, 2=BR, 4=TR, 8=TL`).
@@ -84,6 +87,81 @@ pub struct WindowFrameInput {
     pub theme: ThemeTokens,
 }
 
+fn validate_rect(r: &UiRect, label: &str) -> Result<(), String> {
+    if r.rect
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > MAX_PLUGIN_COORD_PX)
+        || r.rect[2] < 0.0
+        || r.rect[3] < 0.0
+    {
+        return Err(format!("{label} has invalid geometry {:?}", r.rect));
+    }
+    if r.fill
+        .iter()
+        .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
+        || r.border
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
+    {
+        return Err(format!("{label} has out-of-range or non-finite color"));
+    }
+    if !r.radius.is_finite()
+        || r.radius < 0.0
+        || r.radius > MAX_PLUGIN_COORD_PX
+        || !r.border_width.is_finite()
+        || r.border_width < 0.0
+        || r.border_width > MAX_PLUGIN_COORD_PX
+        || !r.z.is_finite()
+        || r.z.abs() > MAX_PLUGIN_Z_ABS
+    {
+        return Err(format!("{label} has invalid radius/border_width/z"));
+    }
+    if r.corners > MAX_PLUGIN_CORNER_MASK {
+        return Err(format!(
+            "{label} has invalid corner mask 0x{:x} (max 0x{:x})",
+            r.corners, MAX_PLUGIN_CORNER_MASK
+        ));
+    }
+    Ok(())
+}
+
+fn validate_text(t: &UiText, label: &str, total_text_bytes: &mut usize) -> Result<(), String> {
+    if t.text.len() > MAX_PLUGIN_TEXT_RUN_BYTES {
+        return Err(format!(
+            "{label} byte length {} exceeds cap {}",
+            t.text.len(),
+            MAX_PLUGIN_TEXT_RUN_BYTES
+        ));
+    }
+    *total_text_bytes = total_text_bytes.saturating_add(t.text.len());
+    if *total_text_bytes > MAX_PLUGIN_TOTAL_TEXT_BYTES {
+        return Err(format!(
+            "UiDrawList total text bytes {total_text_bytes} exceeds cap {MAX_PLUGIN_TOTAL_TEXT_BYTES}"
+        ));
+    }
+    if !t.pos[0].is_finite()
+        || t.pos[0].abs() > MAX_PLUGIN_COORD_PX
+        || !t.pos[1].is_finite()
+        || t.pos[1].abs() > MAX_PLUGIN_COORD_PX
+        || !t.font_px.is_finite()
+        || t.font_px < MIN_PLUGIN_FONT_PX
+        || t.font_px > MAX_PLUGIN_FONT_PX
+        || !t.z.is_finite()
+        || t.z.abs() > MAX_PLUGIN_Z_ABS
+        || t.color
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
+    {
+        return Err(format!("{label} has invalid pos/font_px/z/color"));
+    }
+    if let Some(mw) = t.max_width {
+        if !mw.is_finite() || mw < 0.0 || mw > MAX_PLUGIN_COORD_PX {
+            return Err(format!("{label} has invalid max_width {mw}"));
+        }
+    }
+    Ok(())
+}
+
 /// Validate a [`UiDrawList`] produced by an external plugin or template before handing it to the
 /// compositor: rejects non-finite numbers, negative sizes, and runaway primitive counts.
 pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
@@ -97,18 +175,29 @@ pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
     {
         return Err(format!("invalid UiDrawList canvas size ({w}, {h})"));
     }
-    if dl.rects.len() > MAX_PLUGIN_RECTS {
+    if dl.clips.len() > MAX_PLUGIN_CLIPS {
         return Err(format!(
-            "UiDrawList rect count {} exceeds cap {}",
-            dl.rects.len(),
-            MAX_PLUGIN_RECTS
+            "UiDrawList clip count {} exceeds cap {}",
+            dl.clips.len(),
+            MAX_PLUGIN_CLIPS
         ));
     }
-    if dl.texts.len() > MAX_PLUGIN_TEXTS {
+    let total_rects = dl
+        .rects
+        .len()
+        .saturating_add(dl.clips.iter().map(|c| c.rects.len()).sum());
+    if total_rects > MAX_PLUGIN_RECTS {
         return Err(format!(
-            "UiDrawList text count {} exceeds cap {}",
-            dl.texts.len(),
-            MAX_PLUGIN_TEXTS
+            "UiDrawList rect count {total_rects} exceeds cap {MAX_PLUGIN_RECTS}"
+        ));
+    }
+    let total_texts = dl
+        .texts
+        .len()
+        .saturating_add(dl.clips.iter().map(|c| c.texts.len()).sum());
+    if total_texts > MAX_PLUGIN_TEXTS {
+        return Err(format!(
+            "UiDrawList text count {total_texts} exceeds cap {MAX_PLUGIN_TEXTS}"
         ));
     }
     if dl.hit_boxes.len() > MAX_PLUGIN_HIT_BOXES {
@@ -119,75 +208,27 @@ pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
         ));
     }
     for (idx, r) in dl.rects.iter().enumerate() {
-        if r.rect
-            .iter()
-            .any(|v| !v.is_finite() || v.abs() > MAX_PLUGIN_COORD_PX)
-            || r.rect[2] < 0.0
-            || r.rect[3] < 0.0
-        {
-            return Err(format!("rect[{idx}] has invalid geometry {:?}", r.rect));
-        }
-        if r.fill
-            .iter()
-            .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
-            || r.border
-                .iter()
-                .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
-        {
-            return Err(format!("rect[{idx}] has out-of-range or non-finite color"));
-        }
-        if !r.radius.is_finite()
-            || r.radius < 0.0
-            || r.radius > MAX_PLUGIN_COORD_PX
-            || !r.border_width.is_finite()
-            || r.border_width < 0.0
-            || r.border_width > MAX_PLUGIN_COORD_PX
-            || !r.z.is_finite()
-            || r.z.abs() > MAX_PLUGIN_Z_ABS
-        {
-            return Err(format!("rect[{idx}] has invalid radius/border_width/z"));
-        }
-        if r.corners > MAX_PLUGIN_CORNER_MASK {
-            return Err(format!(
-                "rect[{idx}] has invalid corner mask 0x{:x} (max 0x{:x})",
-                r.corners, MAX_PLUGIN_CORNER_MASK
-            ));
-        }
+        validate_rect(r, &format!("rect[{idx}]"))?;
     }
     let mut total_text_bytes: usize = 0;
     for (idx, t) in dl.texts.iter().enumerate() {
-        if t.text.len() > MAX_PLUGIN_TEXT_RUN_BYTES {
-            return Err(format!(
-                "text[{idx}] byte length {} exceeds cap {}",
-                t.text.len(),
-                MAX_PLUGIN_TEXT_RUN_BYTES
-            ));
-        }
-        total_text_bytes = total_text_bytes.saturating_add(t.text.len());
-        if total_text_bytes > MAX_PLUGIN_TOTAL_TEXT_BYTES {
-            return Err(format!(
-                "UiDrawList total text bytes {total_text_bytes} exceeds cap {MAX_PLUGIN_TOTAL_TEXT_BYTES}"
-            ));
-        }
-        if !t.pos[0].is_finite()
-            || t.pos[0].abs() > MAX_PLUGIN_COORD_PX
-            || !t.pos[1].is_finite()
-            || t.pos[1].abs() > MAX_PLUGIN_COORD_PX
-            || !t.font_px.is_finite()
-            || t.font_px < MIN_PLUGIN_FONT_PX
-            || t.font_px > MAX_PLUGIN_FONT_PX
-            || !t.z.is_finite()
-            || t.z.abs() > MAX_PLUGIN_Z_ABS
-            || t.color
-                .iter()
-                .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
+        validate_text(t, &format!("text[{idx}]"), &mut total_text_bytes)?;
+    }
+    for (ci, clip) in dl.clips.iter().enumerate() {
+        if clip
+            .rect
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > MAX_PLUGIN_COORD_PX)
+            || clip.rect[2] < 0.0
+            || clip.rect[3] < 0.0
         {
-            return Err(format!("text[{idx}] has invalid pos/font_px/z/color"));
+            return Err(format!("clip[{ci}] has invalid geometry {:?}", clip.rect));
         }
-        if let Some(mw) = t.max_width {
-            if !mw.is_finite() || mw < 0.0 || mw > MAX_PLUGIN_COORD_PX {
-                return Err(format!("text[{idx}] has invalid max_width {mw}"));
-            }
+        for (ri, r) in clip.rects.iter().enumerate() {
+            validate_rect(r, &format!("clip[{ci}].rect[{ri}]"))?;
+        }
+        for (ti, t) in clip.texts.iter().enumerate() {
+            validate_text(t, &format!("clip[{ci}].text[{ti}]"), &mut total_text_bytes)?;
         }
     }
     for (idx, h) in dl.hit_boxes.iter().enumerate() {
@@ -285,10 +326,19 @@ mod tests {
         round_trip(&PaletteInput {
             model: PaletteModel {
                 query: "spl".into(),
-                items: vec![("split right".into(), "⌘D".into())],
+                entries: vec![crate::palette::PaletteEntry::Item {
+                    index: 0,
+                    label: "split right".into(),
+                    category: "Windows & Layout".into(),
+                    shortcut: "⌘D".into(),
+                }],
                 selected: 0,
+                filtered_count: 1,
+                total_count: 10,
+                show_category_tags: true,
+                ..PaletteModel::default()
             },
-            size: (600.0, 400.0),
+            size: (1280.0, 720.0),
             theme: theme.clone(),
         });
         round_trip(&PerfHudInput {

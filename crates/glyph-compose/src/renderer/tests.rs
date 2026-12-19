@@ -5639,3 +5639,124 @@ fn gpu_back_to_back_glyph_bake_submits_rotate_disjoint_bake_slots_in_gles_and_de
         }
     }
 }
+
+#[test]
+fn gpu_hud_clip_region_clips_shapes_cached_text_and_field_text_on_all_edges() {
+    use glyph_ui::{UiClipRegion, UiDrawList, UiRect, UiText};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    // Non-zero layer origin `(40, 30)` + clip rect `[60, 50, 160, 100]` ->
+    // screen-space clip bounds `x in [100..260]`, `y in [80..180]`.
+    let layer_x = 40.0_f32;
+    let layer_y = 30.0_f32;
+    let clip_rect = [60.0_f32, 50.0, 160.0, 100.0];
+    let sx0 = (layer_x + clip_rect[0]) as u32; // 100
+    let sy0 = (layer_y + clip_rect[1]) as u32; // 80
+    let sx1 = (layer_x + clip_rect[0] + clip_rect[2]) as u32; // 260
+    let sy1 = (layer_y + clip_rect[1] + clip_rect[3]) as u32; // 180
+
+    let mut hud = UiDrawList::new(400.0, 300.0);
+    let mut region = UiClipRegion {
+        rect: clip_rect,
+        rects: Vec::new(),
+        texts: Vec::new(),
+    };
+    // Oversized teal shape extending 40px past ALL four clip edges.
+    region.rects.push(UiRect {
+        rect: [20.0, 10.0, 240.0, 180.0],
+        fill: [0.05, 0.55, 0.70, 1.0],
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: 0.0,
+        corners: 0,
+        z: 0.1,
+    });
+    // Oversized bright white text runs straddling left, right, top, and bottom clip edges.
+    for (y, font_px, line) in [
+        (40.0, 22.0, "MMMMMMMMMMMMMMMMMMMMMM"),
+        (88.0, 24.0, "MMMMMMMMMMMMMMMMMMMMMM"),
+        (138.0, 22.0, "MMMMMMMMMMMMMMMMMMMMMM"),
+        (72.0, 48.0, "🔥🚀🔥🚀🔥🚀"),
+    ] {
+        region.texts.push(UiText {
+            pos: [16.0, y],
+            text: line.to_owned(),
+            color: [1.0, 1.0, 1.0, 1.0],
+            font_px,
+            max_width: None,
+            z: 0.25,
+        });
+    }
+    hud.clips.push(region);
+
+    let hud_layers = [HudLayerDraw {
+        layer_id: LayerSurfaceId(401),
+        rect: Rect2D::new(layer_x, layer_y, 400.0, 300.0),
+        draw_list: &hud,
+    }];
+
+    // Verify Cached monochrome text (`Cmd::CellsCached`, +Y down clip), Slug/Field text + emoji
+    // (`Cmd::FieldText`, +Y up clip), AND GLES 3.1 downlevel `GlesDrawUniform` clip!
+    for (glyph_mode, gles) in [
+        (GlyphRenderMode::CachedAtlas, false),
+        (GlyphRenderMode::AnalyticSlug, false),
+        (GlyphRenderMode::AnalyticSlug, true),
+    ] {
+        comp.set_gles_downlevel(gles);
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: ortho_camera(),
+            clear_color: CLEAR,
+            windows: &[],
+            hud_layers: &hud_layers,
+            drag_hint: None,
+            glyph_mode: Some(glyph_mode),
+        };
+        let buf = comp.render_to_rgba(&gpu, W, H, &frame);
+        let bg = pixel(&buf, 2, 2);
+
+        // 1. Inside the clip rect, both teal shape pixels AND bright text pixels must appear.
+        let mut inside_shape = 0usize;
+        let mut inside_bright_text = 0usize;
+        for y in (sy0 + 2)..(sy1 - 2) {
+            for x in (sx0 + 2)..(sx1 - 2) {
+                let p = pixel(&buf, x, y);
+                if p[1] > 100 && p[2] > 140 {
+                    inside_shape += 1;
+                }
+                if p[0] > 210 && p[1] > 210 && p[2] > 210 {
+                    inside_bright_text += 1;
+                }
+            }
+        }
+        assert!(
+            inside_shape > 1000,
+            "{glyph_mode:?} gles={gles}: expected clipped shape pixels inside region, got {inside_shape}"
+        );
+        assert!(
+            inside_bright_text > 80,
+            "{glyph_mode:?} gles={gles}: expected clipped text pixels inside region, got {inside_bright_text}"
+        );
+
+        // 2. Outside ALL four clip edges (left, right, top, bottom), ZERO pixels may bleed!
+        let mut bleed = 0usize;
+        for y in 30..250 {
+            for x in 40..360 {
+                let outside = x < sx0.saturating_sub(1)
+                    || x > sx1 + 1
+                    || y < sy0.saturating_sub(1)
+                    || y > sy1 + 1;
+                if outside && pixel(&buf, x, y) != bg {
+                    bleed += 1;
+                }
+            }
+        }
+        assert_eq!(
+            bleed, 0,
+            "{glyph_mode:?} gles={gles}: found {bleed} leaked pixels outside UiClipRegion [{sx0}..{sx1}, {sy0}..{sy1}]"
+        );
+    }
+    comp.set_gles_downlevel(false);
+}

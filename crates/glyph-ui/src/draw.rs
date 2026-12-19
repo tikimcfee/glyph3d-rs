@@ -41,6 +41,20 @@ pub struct UiHitBox {
     pub rect: [f32; 4],
 }
 
+/// Axis-aligned GPU-clipped sub-region inside a [`UiDrawList`] for pixel-smooth scrolling.
+///
+/// Shapes in `rects` and text runs in `texts` are rendered in surface-local logical coordinates
+/// and hardware-clipped by the compositor's fragment shader strictly to `rect`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiClipRegion {
+    /// Clip viewport `[x, y, width, height]` in surface-local logical pixels (top-left origin, +Y down).
+    pub rect: [f32; 4],
+    #[serde(default)]
+    pub rects: Vec<UiRect>,
+    #[serde(default)]
+    pub texts: Vec<UiText>,
+}
+
 /// Complete retained/emitted draw list for one `glyph-ui` surface.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiDrawList {
@@ -48,6 +62,9 @@ pub struct UiDrawList {
     pub rects: Vec<UiRect>,
     pub texts: Vec<UiText>,
     pub hit_boxes: Vec<UiHitBox>,
+    /// Optional GPU-clipped scroll viewports drawn atop unclipped `rects`/`texts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<UiClipRegion>,
 }
 
 impl UiDrawList {
@@ -58,6 +75,7 @@ impl UiDrawList {
             rects: Vec::new(),
             texts: Vec::new(),
             hit_boxes: Vec::new(),
+            clips: Vec::new(),
         }
     }
 
@@ -69,6 +87,39 @@ impl UiDrawList {
             (x >= rx && x <= rx + rw && y >= ry && y <= ry + rh).then_some(hb.id.as_str())
         })
     }
+
+    /// Intersect `rect` with `clip` (and surface bounds) before pushing a hit box.
+    ///
+    /// Keeps scrolled items outside their visible clip viewport from intercepting clicks on
+    /// headers, footers, or surrounding chrome.
+    pub fn push_clipped_hit_box(&mut self, id: impl Into<String>, rect: [f32; 4], clip: [f32; 4]) {
+        if let Some(inter) = intersect_rects(rect, clip) {
+            if let Some(bounded) = clip_to_bounds(inter, self.size) {
+                self.hit_boxes.push(UiHitBox {
+                    id: id.into(),
+                    rect: bounded,
+                });
+            }
+        }
+    }
+}
+
+/// Intersection of two axis-aligned `[x, y, width, height]` rectangles; `None` if empty or invalid.
+pub(crate) fn intersect_rects(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    if a.iter().any(|v| !v.is_finite()) || b.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    if a[2] <= 0.0 || a[3] <= 0.0 || b[2] <= 0.0 || b[3] <= 0.0 {
+        return None;
+    }
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    (w > 0.0 && h > 0.0 && x0.is_finite() && y0.is_finite() && w.is_finite() && h.is_finite())
+        .then_some([x0, y0, w, h])
 }
 
 // Geometry helpers shared by the builders (chrome, dock, settings, templates).
@@ -160,5 +211,36 @@ mod tests {
         assert!((approx_text_width("❤︎", px) - col).abs() < 1e-5);
         assert!((approx_text_width("🇺🇸", px) - 2.0 * col).abs() < 1e-5);
         assert!((approx_text_width("e\u{0301}", px) - col).abs() < 1e-5);
+    }
+
+    #[test]
+    fn push_clipped_hit_box_intersects_with_clip_and_drops_outside_rows() {
+        let mut dl = UiDrawList::new(400.0, 300.0);
+        let clip = [20.0, 60.0, 360.0, 180.0];
+        // Fully above clip -> dropped.
+        dl.push_clipped_hit_box("above", [20.0, 10.0, 360.0, 30.0], clip);
+        // Half-clipped across top edge -> clamped to [60..75].
+        dl.push_clipped_hit_box("top_half", [20.0, 45.0, 360.0, 30.0], clip);
+        // Half-clipped across bottom edge -> clamped to [225..240].
+        dl.push_clipped_hit_box("bottom_half", [20.0, 225.0, 360.0, 30.0], clip);
+        // Fully below clip -> dropped.
+        dl.push_clipped_hit_box("below", [20.0, 250.0, 360.0, 30.0], clip);
+
+        assert_eq!(dl.hit_boxes.len(), 2);
+        assert_eq!(dl.hit_boxes[0].id, "top_half");
+        assert_eq!(dl.hit_boxes[0].rect, [20.0, 60.0, 360.0, 15.0]);
+        assert_eq!(dl.hit_boxes[1].id, "bottom_half");
+        assert_eq!(dl.hit_boxes[1].rect, [20.0, 225.0, 360.0, 15.0]);
+        // Clicks just outside clip never hit scrolled items.
+        assert_eq!(dl.hit_test(100.0, 55.0), None);
+        assert_eq!(dl.hit_test(100.0, 65.0), Some("top_half"));
+        assert_eq!(dl.hit_test(100.0, 235.0), Some("bottom_half"));
+        assert_eq!(dl.hit_test(100.0, 245.0), None);
+
+        // Empty `clips` omits the field on JSON serialization, keeping wire output compact.
+        let json = serde_json::to_string(&dl).expect("serialize");
+        assert!(!json.contains("\"clips\""));
+        let back: UiDrawList = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, dl);
     }
 }

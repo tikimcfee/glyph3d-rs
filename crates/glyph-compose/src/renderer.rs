@@ -2916,6 +2916,83 @@ impl StageCompositor {
                 );
                 plan.hud.extend(text.into_iter().flatten());
             }
+            for region in &list.clips {
+                let [rx, ry, rw, rh] = region.rect;
+                if !rx.is_finite()
+                    || !ry.is_finite()
+                    || !rw.is_finite()
+                    || !rh.is_finite()
+                    || rw <= 0.0
+                    || rh <= 0.0
+                    || (region.rects.is_empty() && region.texts.is_empty())
+                {
+                    continue;
+                }
+                let cx = layer.rect.x + rx + rw * 0.5;
+                let cy = layer.rect.y + ry + rh * 0.5;
+                let hx = rw * 0.5;
+                let hy = rh * 0.5;
+                let hz = 4000.0;
+                // HUD shapes and cached cells live in +Y down screen space (`hud_view_proj`).
+                let clip_down = ClipBox {
+                    world_to_unit: Mat4::from_scale(Vec3::new(1.0 / hx, 1.0 / hy, 1.0 / hz))
+                        * Mat4::from_translation(Vec3::new(-cx, -cy, 0.0)),
+                };
+                let hud_clip =
+                    DrawUniform::new(hud_vp, model, Some(&clip_down), 1.0, i as f32, target_srgb);
+                let d_clip = plan.push_draw(AtlasPass::sampled_by(hud_atlas, hud_clip));
+                if !region.rects.is_empty() {
+                    let shapes = plan.shapes(d_clip, |out| {
+                        out.extend(
+                            region
+                                .rects
+                                .iter()
+                                .map(|r| ShapeInstance::from_ui(r, 0.0, 0.0, 0.0)),
+                        );
+                    });
+                    plan.hud.extend(shapes);
+                }
+                if !region.texts.is_empty() {
+                    // Unified `glyph_field_derived` HUD text lives in +Y up screen space
+                    // (`hud_view_proj_y_up`, with `world.y = -(layer.rect.y + local_y)`).
+                    let clip_up = ClipBox {
+                        world_to_unit: Mat4::from_scale(Vec3::new(1.0 / hx, 1.0 / hy, 1.0 / hz))
+                            * Mat4::from_translation(Vec3::new(-cx, cy, 0.0)),
+                    };
+                    let clip_id = plan.push_clip_box(&clip_up);
+                    let mut hud_group_row = GroupRow::from_trs(
+                        [layer.rect.x, -layer.rect.y, i as f32],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0, 1.0, 1.0],
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                    hud_group_row.set_clip_box_id(clip_id);
+                    let hud_group_id = plan.push_field_group(hud_group_row);
+                    let runs: Vec<UiTextRun<'_>> = region
+                        .texts
+                        .iter()
+                        .map(|t| UiTextRun {
+                            text: &t.text,
+                            x: t.pos[0],
+                            y: t.pos[1],
+                            font_px: t.font_px,
+                            color: t.color,
+                            max_width: t.max_width,
+                            z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
+                        })
+                        .collect();
+                    let text = self.plan_ui_text_runs(
+                        &mut plan,
+                        d_clip,
+                        hud_group_id,
+                        hud_group_row,
+                        Some(clip_up.world_to_unit.to_cols_array()),
+                        hud_atlas,
+                        &runs,
+                    );
+                    plan.hud.extend(text.into_iter().flatten());
+                }
+            }
         }
 
         // Cached monochrome draws read `text_gamma` from `draw.color.x`.
