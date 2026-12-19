@@ -302,8 +302,44 @@ fn properties_edit_color_float_enum_bool_save_and_reset_work() {
     cfg = *next;
     assert!((cfg.wm.gap - 10.0).abs() < 1e-3);
 
-    // 4. Behavior tab: enum toggle flips wm.navigation_mode, scroll reveals anim.enabled bool toggle.
+    // 4. Behavior tab: enum toggles flip dock.group_sort & wm.navigation_mode, scroll reveals
+    // anim.enabled bool toggle.
     win.open_tab(SettingsTab::Behavior);
+    let (_, sort_next) = click_hit(
+        &mut win,
+        "settings:prop:next:dock.group_sort",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let SettingsOutcome::ApplyConfig { next, .. } = sort_next else {
+        panic!("expected ApplyConfig on dock.group_sort next");
+    };
+    cfg = *next;
+    assert_eq!(cfg.dock.group_sort, crate::dock::DockGroupSort::Active);
+    let (_, hid_tog) = click_hit(
+        &mut win,
+        "settings:prop:toggle:dock.show_hidden_terminals",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let SettingsOutcome::ApplyConfig { next, .. } = hid_tog else {
+        panic!("expected ApplyConfig on dock.show_hidden_terminals toggle");
+    };
+    cfg = *next;
+    assert!(cfg.dock.show_hidden_terminals);
+
+    let (rect, _) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+    win.handle_scroll(
+        Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5),
+        viewport,
+        -2.0,
+        &cfg,
+        &reg,
+    );
     let (_, nav_next) = click_hit(
         &mut win,
         "settings:prop:next:wm.navigation_mode",
@@ -317,14 +353,23 @@ fn properties_edit_color_float_enum_bool_save_and_reset_work() {
     };
     cfg = *next;
     assert_eq!(cfg.wm.navigation_mode, NavigationMode::RowSlide);
-    let (rect, _) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
-    win.handle_scroll(
-        Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5),
-        viewport,
-        -2.0,
-        &cfg,
-        &reg,
-    );
+    for _ in 0..8 {
+        let (rect, dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        if dl
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "settings:prop:toggle:anim.enabled")
+        {
+            break;
+        }
+        win.handle_scroll(
+            Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5),
+            viewport,
+            -1.0,
+            &cfg,
+            &reg,
+        );
+    }
     let (_, tog) = click_hit(
         &mut win,
         "settings:prop:toggle:anim.enabled",
@@ -660,6 +705,8 @@ fn settings_and_dock_roundtrip_stage_config_keybinds_and_palette_shortcuts() {
             width: 310.0,
             collapsed: true,
             minimap_visible: false,
+            show_hidden_terminals: true,
+            group_sort: crate::dock::DockGroupSort::Active,
         },
         ..StageLiveConfig::default()
     };
@@ -1366,15 +1413,15 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
     assert!(!win.is_recording());
     assert!(!win.is_editing_text());
 
-    // 3. `"dock"` matches only actual dock items (1 keybind + 4 dock properties = 5),
-    // never matching all 38 keybindings or all 16 Behavior properties.
+    // 3. `"dock"` matches only actual dock items (1 keybind + 6 dock properties = 7),
+    // never matching all 38 keybindings or all Behavior properties.
     win.handle_text("dock");
     let m_dock = win.model(&cfg, &reg, None);
     let kb_dock = m_dock.tabs.iter().find(|t| t.id == "keybindings").unwrap();
     let behav_dock = m_dock.tabs.iter().find(|t| t.id == "behavior").unwrap();
     assert_eq!(kb_dock.count, 1);
-    assert_eq!(behav_dock.count, 4);
-    assert_eq!(m_dock.search.match_count, 5);
+    assert_eq!(behav_dock.count, 6);
+    assert_eq!(m_dock.search.match_count, 7);
 
     // Category prefix queries still match their whole category cleanly.
     win.open_tab(SettingsTab::Colors);

@@ -317,6 +317,21 @@ impl StageApp {
                     self.trigger_kill_hidden_terminal(&termd_id);
                 }
                 DockAction::FoldGroup(key) => self.toggle_group_fold(&key),
+                DockAction::ToggleMachine(_) => {
+                    self.mark_state_dirty();
+                    self.screens.mark_redraw_all();
+                }
+                DockAction::SpawnOnHost(host) => {
+                    let mode = self.spawn_mode_for_host(&host);
+                    self.dispatch_host_key_command(
+                        event_loop,
+                        output_id,
+                        HostKeyCommand::OpenSpawnModal {
+                            mode: Some(mode),
+                            host: Some(host),
+                        },
+                    );
+                }
                 DockAction::StopGroup(key) => {
                     let _ = self.trigger_stop_group(&key, ArmedBy::Ui);
                 }
@@ -325,6 +340,8 @@ impl StageApp {
                 | DockAction::SetSide(_)
                 | DockAction::SetWidth(_)
                 | DockAction::ToggleMinimap
+                | DockAction::ToggleHiddenTerminals
+                | DockAction::CycleGroupSort
                 | DockAction::SetTab(_) => {}
                 DockAction::ToggleLiveApp(_)
                 | DockAction::ToggleKeepLiveApp(_)
@@ -382,6 +399,26 @@ impl StageApp {
                     );
                 }
             }
+        }
+    }
+
+    /// Choose the initial Spawn Modal mode when clicking `+` on a Machine section header:
+    /// `Agent` when `host` is the local machine or has usable/configured roster entries; `Shell`
+    /// otherwise.
+    pub(super) fn spawn_mode_for_host(&self, host: &str) -> glyph_ui::SpawnMode {
+        let local_label = self.local_host_name().unwrap_or_else(|| "local".to_owned());
+        let is_local = self.is_this_machine_host(host)
+            || host.eq_ignore_ascii_case(&local_label)
+            || self
+                .fleet
+                .hosts()
+                .iter()
+                .any(|h| h.is_local && h.name.eq_ignore_ascii_case(host));
+        let has_roster = !self.fleet_spawn.roster().entries_for_host(host).is_empty();
+        if is_local || has_roster {
+            glyph_ui::SpawnMode::Agent
+        } else {
+            glyph_ui::SpawnMode::Shell
         }
     }
 
@@ -745,41 +782,44 @@ impl StageApp {
             .collect();
 
         let active_tab = self.dock.active_tab();
-        let (surfaces, hidden_terminals) = if active_tab == DockTab::Workspace {
-            let now = Instant::now();
-            let describe_window = |win: &glyph_wm::Window| {
-                let provider = self.providers.get(&win.surface);
-                let kind = provider_kind_badge(provider, &win.app_id);
-                let badge = local_terminal_badge(&self.fleet, provider, &win.title);
-                (kind, badge)
-            };
-            let surfaces = collect_dock_surfaces(&self.wm, output_id, describe_window);
-            // Terminals are listed, open or not, in their group below, with their windows.
-            let (mut terminal_windows, mut surfaces): (Vec<_>, Vec<_>) = surfaces
-                .into_iter()
-                .partition(|e| matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
-            // `GROUPS` spans all outputs, so include open terminal windows hosted on other outputs
-            // too; otherwise their row on this dock would fall back to the hidden-terminal kill `×`.
-            for &other_out in self.wm.outputs.keys() {
-                if other_out == output_id {
-                    continue;
-                }
-                for entry in collect_dock_surfaces(&self.wm, other_out, describe_window) {
-                    if matches!(entry.kind_badge.as_str(), "TERM" | "RMT") {
-                        terminal_windows.push(entry);
+        let (surfaces, hidden_terminals, hidden_terminal_count) =
+            if active_tab == DockTab::Workspace {
+                let now = Instant::now();
+                let describe_window = |win: &glyph_wm::Window| {
+                    let provider = self.providers.get(&win.surface);
+                    let kind = provider_kind_badge(provider, &win.app_id);
+                    let badge = local_terminal_badge(&self.fleet, provider, &win.title);
+                    (kind, badge)
+                };
+                let surfaces = collect_dock_surfaces(&self.wm, output_id, describe_window);
+                // Terminals are listed, open or not, in their group below, with their windows.
+                let (mut terminal_windows, mut surfaces): (Vec<_>, Vec<_>) = surfaces
+                    .into_iter()
+                    .partition(|e| matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
+                // `GROUPS` spans all outputs, so include open terminal windows hosted on other
+                // outputs too; otherwise their row on this dock would fall back to the
+                // hidden-terminal kill `×`.
+                for &other_out in self.wm.outputs.keys() {
+                    if other_out == output_id {
+                        continue;
+                    }
+                    for entry in collect_dock_surfaces(&self.wm, other_out, describe_window) {
+                        if matches!(entry.kind_badge.as_str(), "TERM" | "RMT") {
+                            terminal_windows.push(entry);
+                        }
                     }
                 }
-            }
-            for entry in &mut surfaces {
-                entry.kill_armed_progress = self
-                    .kill_arm
-                    .window_progress(WindowId(entry.window_id), now);
-            }
-            let hidden_terminals = self.build_hidden_terminal_entries(now, &terminal_windows);
-            (surfaces, hidden_terminals)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+                for entry in &mut surfaces {
+                    entry.kill_armed_progress = self
+                        .kill_arm
+                        .window_progress(WindowId(entry.window_id), now);
+                }
+                let (hidden_terminals, hidden_terminal_count) =
+                    self.build_dock_group_entries(now, &terminal_windows, dock_cfg);
+                (surfaces, hidden_terminals, hidden_terminal_count)
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            };
 
         let live_infos = self.live.list();
         let running_count = live_infos
@@ -843,6 +883,9 @@ impl StageApp {
             surface_scroll: self.dock.surface_scroll(),
             hidden_terminals,
             hidden_scroll: self.dock.hidden_scroll(),
+            show_hidden_terminals: dock_cfg.show_hidden_terminals,
+            hidden_terminal_count,
+            group_sort_label: dock_cfg.group_sort.label().to_owned(),
             moving: self.dock.is_moving(),
             resizing: self.dock.is_resizing(),
             active_tab,

@@ -507,6 +507,7 @@ impl StageApp {
             );
         }
         self.terms.folds = saved.dock_folds;
+        self.dock.set_collapsed_machines(saved.dock_machine_folds);
     }
 
     pub(super) fn build_stage_state(&self) -> StageStateFile {
@@ -545,6 +546,7 @@ impl StageApp {
             .as_ref()
             .map(|ids| ids.iter().cloned().collect());
         state.dock_folds = self.terms.folds.clone();
+        state.dock_machine_folds = self.dock.collapsed_machines().clone();
         state
     }
 
@@ -685,6 +687,7 @@ mod tests {
             width: 300.0,
             collapsed: true,
             minimap_visible: false,
+            ..DockConfig::default()
         }
     }
 
@@ -928,13 +931,23 @@ mod tests {
         );
     }
 
-    /// A group folded in the dock's list is still folded after a restart. A state file from
-    /// before folds were saved starts with the usual ones.
+    /// A group or machine folded in the dock's list is still folded after a restart. A state file
+    /// from before folds were saved starts with the usual ones.
     #[test]
     fn a_groups_fold_survives_a_restart() {
         let dir = private_dir("dock-folds");
-        let header =
-            |app: &StageApp| app.build_hidden_terminal_entries(Instant::now(), &[])[0].clone();
+        let group_header = |app: &StageApp| {
+            app.build_hidden_terminal_entries(Instant::now(), &[])
+                .into_iter()
+                .find(|e| e.group.is_some())
+                .expect("start group header")
+        };
+        let machine_header = |app: &StageApp| {
+            app.build_hidden_terminal_entries(Instant::now(), &[])
+                .into_iter()
+                .find(|e| e.machine.is_some())
+                .expect("local machine header")
+        };
         let restarted = || {
             let mut app = test_app(&dir.0);
             let saved = app.load_persisted_state_for_boot().expect("a saved state");
@@ -943,17 +956,30 @@ mod tests {
         };
         let mut app = test_app(&dir.0);
         app.booted = true;
-        let start = header(&app);
+        let start = group_header(&app);
         assert_eq!(start.group, Some(false), "the start group starts open");
         app.toggle_group_fold(&start.termd_id);
         assert!(app.autosave.is_dirty());
         assert!(app.write_stage_state());
-        assert_eq!(header(&restarted()).group, Some(true));
+        assert_eq!(group_header(&restarted()).group, Some(true));
+
+        let local_machine = machine_header(&app);
+        assert_eq!(local_machine.machine, Some(false));
+        app.dock.toggle_machine_collapsed(&local_machine.termd_id);
+        assert!(app.write_stage_state());
+        assert_eq!(machine_header(&restarted()).machine, Some(true));
 
         let mut older = read_json(&app.state_path);
         let folds = older.as_object_mut().unwrap().remove("dock_folds");
+        let machine_folds = older.as_object_mut().unwrap().remove("dock_machine_folds");
         assert!(folds.is_some(), "the folds are in the state file");
+        assert!(
+            machine_folds.is_some(),
+            "the machine folds are in the state file"
+        );
         std::fs::write(&app.state_path, older.to_string()).unwrap();
-        assert_eq!(header(&restarted()).group, Some(false));
+        let fresh = restarted();
+        assert_eq!(machine_header(&fresh).machine, Some(false));
+        assert_eq!(group_header(&fresh).group, Some(false));
     }
 }

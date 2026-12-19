@@ -7,7 +7,7 @@ use glyph_ui::{Color, SettingsPropertyValue, ThemeTokens};
 use glyph_wm::{Centering, NavigationMode};
 
 use super::SettingsTab::{self, Behavior, Colors, Geometry};
-use crate::dock::{DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
+use crate::dock::{DockGroupSort, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
 use crate::live_config::{resolve_theme_preset, MacosOptionAsAlt, StageLiveConfig as Cfg};
 use crate::StageModKey;
 
@@ -629,6 +629,51 @@ pub static SETTINGS: &[Setting] = &[
         kind: Kind::Bool {
             get: |c| c.dock.minimap_visible,
             set: |c, v| c.dock.minimap_visible = v,
+        },
+    },
+    Setting {
+        key: "dock.show_hidden_terminals",
+        label: "Show Hidden Terminals",
+        description: "Reveal unmounted background terminals in the dock Groups list",
+        tab: Behavior,
+        kind: Kind::Bool {
+            get: |c| c.dock.show_hidden_terminals,
+            set: |c, v| c.dock.show_hidden_terminals = v,
+        },
+    },
+    Setting {
+        key: "dock.group_sort",
+        label: "Dock Group Sort",
+        description: "Order of machines, groups, and terminals in the dock Groups list",
+        tab: Behavior,
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Host",
+                    search: "Host host",
+                },
+                Choice {
+                    label: "Active",
+                    search: "Active active",
+                },
+                Choice {
+                    label: "Name",
+                    search: "Name name",
+                },
+            ],
+            get: |c| match c.dock.group_sort {
+                DockGroupSort::Host => 0,
+                DockGroupSort::Active => 1,
+                DockGroupSort::Name => 2,
+            },
+            set: |c, i| {
+                c.dock.group_sort = [
+                    DockGroupSort::Host,
+                    DockGroupSort::Active,
+                    DockGroupSort::Name,
+                ][i];
+            },
+            reset: None,
         },
     },
     Setting {

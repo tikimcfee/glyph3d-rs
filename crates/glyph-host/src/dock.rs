@@ -1,7 +1,7 @@
 //! Host-side Stage dock sidebar configuration, WM layer synchronization, open-surface enumeration,
 //! and pointer interaction controller (resize-edge drag, left/right move drag, scroll, and clicks).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use glam::Vec2;
 use glyph_port::MouseButton;
@@ -30,6 +30,80 @@ pub const DOCK_MAX_VIEWPORT_FRACTION: f32 = 0.45;
 /// Pointer drag distance (logical px) before a header press becomes a Left <-> Right move drag.
 pub const DOCK_MOVE_DEADZONE_PX: f32 = 6.0;
 
+/// Sorting mode for the Stage dock sidebar's Machine -> Group -> Terminal tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockGroupSort {
+    /// Local machine first, then remote machines A-Z (online before offline); within each
+    /// machine `default` -> `agents` -> A-Z groups; open panes first, then hidden A-Z.
+    #[default]
+    Host,
+    /// Machines and groups containing the focused or active-workspace pane bubble to the top,
+    /// then other open-pane groups, then hidden-only / empty groups.
+    Active,
+    /// Alphabetical A-Z by machine name, group name, and terminal display title.
+    Name,
+}
+
+impl DockGroupSort {
+    /// Cycle to the next sort mode (`Host -> Active -> Name -> Host`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Host => Self::Active,
+            Self::Active => Self::Name,
+            Self::Name => Self::Host,
+        }
+    }
+
+    /// Short display label rendered on the `GROUPS` sort chip.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Host => "Host",
+            Self::Active => "Active",
+            Self::Name => "Name",
+        }
+    }
+
+    /// Canonical lowercase serialization token (`"host"`, `"active"`, `"name"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Active => "active",
+            Self::Name => "name",
+        }
+    }
+
+    /// Parse a case-insensitive sort mode name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "host" => Some(Self::Host),
+            "active" => Some(Self::Active),
+            "name" => Some(Self::Name),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for DockGroupSort {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for DockGroupSort {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid dock.group_sort {raw:?} (expected 'host', 'active', or 'name')"
+            ))
+        })
+    }
+}
+
 /// Live-patchable and persistable configuration for the Stage dock sidebar and minimap toggle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,6 +116,12 @@ pub struct DockConfig {
     pub collapsed: bool,
     /// Whether the Stage minimap overlay is visible.
     pub minimap_visible: bool,
+    /// Whether hidden (unmounted/background) terminal rows are shown in the dock `GROUPS` tree.
+    #[serde(default)]
+    pub show_hidden_terminals: bool,
+    /// Ordering mode for machines, groups, and terminals in the dock `GROUPS` tree.
+    #[serde(default)]
+    pub group_sort: DockGroupSort,
 }
 
 impl Default for DockConfig {
@@ -51,6 +131,8 @@ impl Default for DockConfig {
             width: DOCK_DEFAULT_WIDTH,
             collapsed: false,
             minimap_visible: true,
+            show_hidden_terminals: false,
+            group_sort: DockGroupSort::Host,
         }
     }
 }
@@ -281,6 +363,14 @@ pub enum DockAction {
     KillHidden(String),
     /// Fold or unfold a group in the list.
     FoldGroup(String),
+    /// Fold or unfold a machine section in the list (`dock:machine:<host>`).
+    ToggleMachine(String),
+    /// Open the Spawn Modal pre-targeted to `<host>` (`dock:spawn_host:<host>`).
+    SpawnOnHost(String),
+    /// Toggle visibility of hidden (unmounted/background) terminal rows (`dock:toggle_hidden_terminals`).
+    ToggleHiddenTerminals,
+    /// Cycle the `GROUPS` tree sort mode (`Host -> Active -> Name`, `dock:cycle_group_sort`).
+    CycleGroupSort,
     /// Spawn a new shell terminal inside a local or remote `ns@host` group (`dock:spawn_group:*`).
     SpawnInGroup(String),
     /// Two-step stop of a whole group.
@@ -368,6 +458,7 @@ pub struct DockController {
     surface_scroll: usize,
     hidden_scroll: usize,
     app_scroll: usize,
+    collapsed_machines: BTreeSet<String>,
     drag: DockDragState,
 }
 
@@ -399,6 +490,8 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
         "dock:toggle_fit_all" => return Some(DockAction::ToggleFitAllOverview),
         "dock:toggle_minimap" => return Some(DockAction::ToggleMinimap),
         "dock:toggle_settings" => return Some(DockAction::ToggleSettings),
+        "dock:toggle_hidden_terminals" => return Some(DockAction::ToggleHiddenTerminals),
+        "dock:cycle_group_sort" => return Some(DockAction::CycleGroupSort),
         "dock:spawn_terminal" => return Some(DockAction::SpawnTerminal),
         "dock:spawn_agent" => return Some(DockAction::OpenSpawnModal),
         "dock:spawn_repo" => return Some(DockAction::SpawnRepoScene),
@@ -406,6 +499,12 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
         "dock:tab:workspace" => return Some(DockAction::SetTab(DockTab::Workspace)),
         "dock:tab:apps" => return Some(DockAction::SetTab(DockTab::Apps)),
         _ => {}
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:machine:") {
+        return (!rest.is_empty()).then(|| DockAction::ToggleMachine(rest.to_owned()));
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:spawn_host:") {
+        return (!rest.is_empty()).then(|| DockAction::SpawnOnHost(rest.to_owned()));
     }
     if let Some(rest) = hit_id.strip_prefix("dock:app:toggle:") {
         return (!rest.is_empty()).then(|| DockAction::ToggleLiveApp(rest.to_owned()));
@@ -473,8 +572,49 @@ impl DockController {
             surface_scroll: 0,
             hidden_scroll: 0,
             app_scroll: 0,
+            collapsed_machines: BTreeSet::new(),
             drag: DockDragState::Idle,
         }
+    }
+
+    /// Normalize a host name for case-insensitive collapsed-machine lookup.
+    fn machine_key(host: &str) -> String {
+        host.trim().to_ascii_lowercase()
+    }
+
+    /// Whether the machine section `host` is currently folded in the dock `GROUPS` tree.
+    #[must_use]
+    pub fn is_machine_collapsed(&self, host: &str) -> bool {
+        self.collapsed_machines.contains(&Self::machine_key(host))
+    }
+
+    /// Fold or unfold machine section `host`, returning the new folded state.
+    pub fn toggle_machine_collapsed(&mut self, host: &str) -> bool {
+        let key = Self::machine_key(host);
+        if key.is_empty() {
+            return false;
+        }
+        if self.collapsed_machines.remove(&key) {
+            false
+        } else {
+            self.collapsed_machines.insert(key);
+            true
+        }
+    }
+
+    /// Persisted set of folded machine keys (lowercased host names).
+    #[must_use]
+    pub fn collapsed_machines(&self) -> &BTreeSet<String> {
+        &self.collapsed_machines
+    }
+
+    /// Restore folded machine keys from session state.
+    pub fn set_collapsed_machines(&mut self, hosts: BTreeSet<String>) {
+        self.collapsed_machines = hosts
+            .into_iter()
+            .map(|h| Self::machine_key(&h))
+            .filter(|k| !k.is_empty())
+            .collect();
     }
 
     #[must_use]
@@ -785,6 +925,19 @@ impl DockController {
                     config_mutated = true;
                     config_committed = true;
                 }
+                DockAction::ToggleHiddenTerminals => {
+                    self.config.show_hidden_terminals = !self.config.show_hidden_terminals;
+                    config_mutated = true;
+                    config_committed = true;
+                }
+                DockAction::CycleGroupSort => {
+                    self.config.group_sort = self.config.group_sort.next();
+                    config_mutated = true;
+                    config_committed = true;
+                }
+                DockAction::ToggleMachine(host) => {
+                    self.toggle_machine_collapsed(host);
+                }
                 DockAction::SetTab(tab) => {
                     self.active_tab = *tab;
                 }
@@ -1086,6 +1239,7 @@ mod tests {
             width: 300.0,
             collapsed: false,
             minimap_visible: true,
+            ..DockConfig::default()
         };
         assert!(sync_output_dock_and_minimap_layers(
             &mut wm, dock_id, minimap_id, &cfg
@@ -1265,6 +1419,10 @@ mod tests {
         let model = DockSidebarModel {
             workspaces: vec![(1, "main".into(), true, false)],
             minimap_visible: true,
+            fleet_enabled: true,
+            show_hidden_terminals: false,
+            hidden_terminal_count: 2,
+            group_sort_label: "Host".into(),
             surfaces: vec![DockSurfaceEntry {
                 window_id: 42,
                 workspace_id: 1,
@@ -1274,6 +1432,15 @@ mod tests {
                 kind_badge: "TERM".into(),
                 focused: true,
                 ..DockSurfaceEntry::default()
+            }],
+            hidden_terminals: vec![glyph_ui::DockHiddenTerminalEntry {
+                termd_id: "workstation".into(),
+                title: "workstation".into(),
+                subtitle: "local".into(),
+                open: true,
+                machine: Some(false),
+                is_local: true,
+                ..glyph_ui::DockHiddenTerminalEntry::default()
             }],
             ..DockSidebarModel::default()
         };
@@ -1295,10 +1462,33 @@ mod tests {
             res
         };
 
-        let r = click_id(&mut ctrl, "dock:toggle_minimap");
+        assert_eq!(
+            parse_dock_hit_action("dock:toggle_minimap"),
+            Some(DockAction::ToggleMinimap)
+        );
+        let r = click_id(&mut ctrl, "dock:toggle_hidden_terminals");
         assert!(r.config_mutated && r.config_committed);
-        assert_eq!(r.actions, vec![DockAction::ToggleMinimap]);
-        assert!(!ctrl.config().minimap_visible);
+        assert_eq!(r.actions, vec![DockAction::ToggleHiddenTerminals]);
+        assert!(ctrl.config().show_hidden_terminals);
+
+        let r = click_id(&mut ctrl, "dock:cycle_group_sort");
+        assert!(r.config_mutated && r.config_committed);
+        assert_eq!(r.actions, vec![DockAction::CycleGroupSort]);
+        assert_eq!(ctrl.config().group_sort, DockGroupSort::Active);
+
+        let r = click_id(&mut ctrl, "dock:machine:workstation");
+        assert!(!r.config_mutated && !r.config_committed);
+        assert_eq!(
+            r.actions,
+            vec![DockAction::ToggleMachine("workstation".into())]
+        );
+        assert!(ctrl.is_machine_collapsed("WORKSTATION"));
+
+        let r = click_id(&mut ctrl, "dock:spawn_host:workstation");
+        assert_eq!(
+            r.actions,
+            vec![DockAction::SpawnOnHost("workstation".into())]
+        );
 
         let r = click_id(&mut ctrl, "dock:toggle_settings");
         assert!(!r.config_mutated && !r.config_committed);

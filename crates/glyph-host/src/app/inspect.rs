@@ -192,11 +192,15 @@ impl StageApp {
         // list only those with a window), each saying whether it has a window.
         let mut groups: Vec<serde_json::Value> = Vec::new();
         for row in self.build_hidden_terminal_entries(now, &[]) {
+            if row.machine.is_some() {
+                continue;
+            }
             if row.group.is_some() {
                 groups.push(serde_json::json!({
                     "group": row.termd_id,
                     "state": row.subtitle,
                     "folded": row.group,
+                    "hidden_count": row.hidden_count,
                     "stop_armed_progress": row.kill_armed_progress,
                     "terminals": [],
                 }));

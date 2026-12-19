@@ -70,7 +70,9 @@ fn full_file() -> Value {
             "side": "right",
             "width": 300.0,
             "collapsed": true,
-            "minimap_visible": false
+            "minimap_visible": false,
+            "show_hidden_terminals": true,
+            "group_sort": "active"
         },
         "terminal": {
             "macos_option_as_alt": "left",
@@ -152,6 +154,8 @@ fn full_expected() -> StageLiveConfig {
     d.width = 300.0;
     d.collapsed = true;
     d.minimap_visible = false;
+    d.show_hidden_terminals = true;
+    d.group_sort = crate::dock::DockGroupSort::Active;
     c.terminal.macos_option_as_alt = MacosOptionAsAlt::Left;
     c.terminal.selection_clear_on_typing = false;
     c.terminal.copy_on_select = !TerminalConfig::default().copy_on_select;

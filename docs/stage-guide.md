@@ -365,6 +365,8 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `dock.width` | Dock Sidebar Width | `240px` | `180..=480px` | Expanded width of the Stage dock sidebar in logical pixels |
 | Behavior & Dock | `dock.collapsed` | Collapse Dock Sidebar | `false` | `true` / `false` | Collapse the dock sidebar to its compact edge pull-tab |
 | Behavior & Dock | `dock.minimap_visible` | Show Workspace Minimap | `true` | `true` / `false` | Show or hide the Stage workspace minimap overlay |
+| Behavior & Dock | `dock.show_hidden_terminals` | Show Hidden Terminals | `false` | `true` / `false` | Reveal unmounted background terminals in the dock Groups list |
+| Behavior & Dock | `dock.group_sort` | Dock Group Sort | `Host` | `Host` / `Active` / `Name` | Order of machines, groups, and terminals in the dock Groups list |
 | Behavior & Dock | `wm.navigation_mode` | Navigation Mode | `Camera Pan` | `Camera Pan` / `Row Slide` | Pan camera across fixed columns, or slide each row |
 | Behavior & Dock | `wm.centering` | Strip Centering Mode | `On Overflow` | `Never` / `On Overflow` / `Always` | When the horizontal strip scrolls to center focus |
 | Behavior & Dock | `anim.enabled` | Smooth Animations | `true` | `true` / `false` | Enable smooth easing for moves, fades, and camera motion |

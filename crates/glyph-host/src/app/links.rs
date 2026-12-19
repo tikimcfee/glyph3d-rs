@@ -115,14 +115,14 @@ impl StageApp {
             .filter(|dir| !dir.is_empty())
     }
 
-    fn local_host_name(&self) -> Option<String> {
+    pub(super) fn local_host_name(&self) -> Option<String> {
         self.fleet
             .local_host()
             .filter(|h| !h.trim().is_empty())
             .or_else(|| local_machine_hostname().map(str::to_owned))
     }
 
-    fn is_this_machine_host(&self, host: &str) -> bool {
+    pub(super) fn is_this_machine_host(&self, host: &str) -> bool {
         if let Some(fleet_host) = self.fleet.local_host() {
             if is_same_host(host, &fleet_host) {
                 return true;

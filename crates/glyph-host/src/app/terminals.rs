@@ -120,9 +120,15 @@ impl StageTerminals {
             .cloned()
     }
 
-    fn is_folded(&self, target: &Target) -> bool {
+    fn is_folded(&self, target: &Target, show_hidden_terminals: bool, has_open: bool) -> bool {
         let touched = self.folds.get(&group_key(target)).copied();
-        touched.unwrap_or(*target != self.local)
+        match touched {
+            Some(folded) => folded,
+            // When the global `Hidden` toggle is OFF, untouched non-start groups with no open
+            // panes default to folded (`▸`) as calm hidden-only rows; groups showing open panes
+            // (or any untouched group when `Hidden` is toggled ON) show expanded (`▾`).
+            None => !show_hidden_terminals && !has_open && *target != self.local,
+        }
     }
 
     /// The directory's view as Stage last read it.
@@ -428,8 +434,7 @@ impl StageApp {
             }
         } else {
             let local_name = self
-                .fleet
-                .local_host()
+                .local_host_name()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "local".to_owned());
             hosts.insert(
@@ -1257,61 +1262,518 @@ impl StageApp {
     pub(super) fn refresh_groups(&self) {
         self.terms.dir.refresh();
     }
-    /// The dock's group list: each group's header, then its terminals. A terminal with a window
-    /// among `windows` (open terminal dock entries across outputs) carries that entry.
-    pub(super) fn build_hidden_terminal_entries(
+    /// The dock's Machine -> Group -> Terminal tree, plus the truthful total count of hidden
+    /// (unmounted) terminals across every machine and group (including folded ones).
+    pub(super) fn build_dock_group_entries(
         &self,
         now: Instant,
         windows: &[glyph_ui::DockSurfaceEntry],
-    ) -> Vec<DockHiddenTerminalEntry> {
+        dock_cfg: &crate::dock::DockConfig,
+    ) -> (Vec<DockHiddenTerminalEntry>, usize) {
+        use crate::dock::DockGroupSort;
+
+        struct TerminalItem {
+            id: String,
+            entry: DockHiddenTerminalEntry,
+            focused: bool,
+            on_active_workspace: bool,
+            workspace_rank: usize,
+            title_lower: String,
+        }
+
+        struct GroupItem {
+            target: Target,
+            key: String,
+            short_name: String,
+            state: GroupState,
+            is_folded: bool,
+            open_count: usize,
+            tucked_hidden: usize,
+            has_focused: bool,
+            has_active_ws: bool,
+            has_open: bool,
+            min_workspace_rank: usize,
+            terminals: Vec<TerminalItem>,
+        }
+
+        struct MachineItem {
+            host_name: String,
+            is_local: bool,
+            online: bool,
+            has_focused: bool,
+            has_active_ws: bool,
+            has_open: bool,
+            min_workspace_rank: usize,
+            groups: Vec<GroupItem>,
+        }
+
+        fn group_priority(short_name: &str) -> u8 {
+            if short_name.eq_ignore_ascii_case("default") {
+                0
+            } else if short_name.eq_ignore_ascii_case("agents") {
+                1
+            } else {
+                2
+            }
+        }
+
+        fn short_group_name(target: &Target) -> String {
+            match target {
+                Target::Namespace(ns)
+                | Target::NamespaceIn { ns, .. }
+                | Target::BusStream { ns, .. } => ns.clone(),
+                Target::Socket(_) => group_key(target),
+            }
+        }
+
+        let show_hidden = dock_cfg.show_hidden_terminals;
+        let sort = dock_cfg.group_sort;
+
         let mut open: HashMap<(Target, String), SurfaceId> = HashMap::new();
         for (&sid, p) in &self.providers {
             if let HostProvider::Terminal(t) = p {
                 open.insert((t.target().clone(), t.id().to_owned()), sid);
             }
         }
-        let folded: HashSet<Target> = self
-            .terms
-            .snapshot
-            .namespaces
-            .keys()
-            .chain(std::iter::once(&self.terms.local))
-            .chain(open.keys().map(|(t, _)| t))
-            .filter(|t| self.terms.is_folded(t))
-            .cloned()
+        let window_lookup: HashMap<u64, (usize, &glyph_ui::DockSurfaceEntry)> = windows
+            .iter()
+            .enumerate()
+            .map(|(idx, w)| (w.window_id, (idx, w)))
             .collect();
-        let open_keys: HashSet<(Target, String)> = open.keys().cloned().collect();
-        let rows = group_rows(&self.terms.snapshot, &self.terms.local, &open_keys, &folded);
+        let fleet_hosts = self.fleet.hosts();
+        let local_host_name = fleet_hosts
+            .iter()
+            .find(|h| h.is_local)
+            .map(|h| h.name.clone())
+            .or_else(|| self.local_host_name())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "local".to_owned());
+        let local_key = local_host_name.to_ascii_lowercase();
+
+        let mut machines: HashMap<String, MachineItem> = HashMap::new();
+        machines.insert(
+            local_key.clone(),
+            MachineItem {
+                host_name: local_host_name.clone(),
+                is_local: true,
+                online: true,
+                has_focused: false,
+                has_active_ws: false,
+                has_open: false,
+                min_workspace_rank: usize::MAX,
+                groups: Vec::new(),
+            },
+        );
+        // Seed every online remote fleet host so hosts with 0 terminals yet still appear as a
+        // Machine section with a 1-click `+` spawn button.
+        for host in &fleet_hosts {
+            if host.is_local || !host.up {
+                continue;
+            }
+            let key = host.name.trim().to_ascii_lowercase();
+            if key.is_empty() || key == local_key {
+                continue;
+            }
+            machines.entry(key).or_insert_with(|| MachineItem {
+                host_name: host.name.clone(),
+                is_local: false,
+                online: true,
+                has_focused: false,
+                has_active_ws: false,
+                has_open: false,
+                min_workspace_rank: usize::MAX,
+                groups: Vec::new(),
+            });
+        }
+
         let home = std::env::var("HOME").ok();
-        let mut entries = group_entries(&rows, &self.fleet, &self.kill_arm, now, home.as_deref());
-        for (row, entry) in rows.iter().zip(&mut entries) {
-            let GroupRow::Terminal {
-                target, id, info, ..
-            } = row
-            else {
-                continue;
-            };
-            let Some(&sid) = open.get(&(target.clone(), id.clone())) else {
-                continue;
-            };
-            entry.new = self.terms.unseen.contains(&sid);
-            let win = self.wm.surface_window.get(&sid);
-            entry.window = windows
-                .iter()
-                .find(|w| win.is_some_and(|win| win.0 == w.window_id))
-                .cloned();
-            // Not listed (yet): the window knows its title.
-            if let Some(w) = entry.window.as_ref().filter(|_| info.is_none()) {
-                entry.title.clone_from(&w.title);
+        let open_keys: HashSet<(Target, String)> = open.keys().cloned().collect();
+        // Enumerate every active group and every terminal (unfolded) via `terminal_plan::group_rows`
+        // so group inclusion and hidden counts stay single-source-of-truth.
+        let raw_rows = group_rows(
+            &self.terms.snapshot,
+            &self.terms.local,
+            &open_keys,
+            &HashSet::new(),
+        );
+
+        struct RawTerm {
+            id: String,
+            info: Option<termd_client::TermInfo>,
+            open: bool,
+        }
+        struct RawGroup {
+            target: Target,
+            state: GroupState,
+            terms: Vec<RawTerm>,
+        }
+
+        let mut raw_groups: Vec<RawGroup> = Vec::new();
+        for row in raw_rows {
+            match row {
+                GroupRow::Group { target, state, .. } => {
+                    raw_groups.push(RawGroup {
+                        target,
+                        state,
+                        terms: Vec::new(),
+                    });
+                }
+                GroupRow::Terminal { id, info, open, .. } => {
+                    if let Some(group) = raw_groups.last_mut() {
+                        group.terms.push(RawTerm { id, info, open });
+                    }
+                }
             }
         }
-        entries
+
+        let mut total_hidden_terminals = 0usize;
+
+        for RawGroup {
+            target,
+            state,
+            terms: listed_terms,
+        } in raw_groups
+        {
+            let key = group_key(&target);
+            let short_name = short_group_name(&target);
+            let is_local_target = !matches!(target, Target::BusStream { .. });
+
+            let mut terminal_items = Vec::with_capacity(listed_terms.len());
+            let mut open_count = 0usize;
+            let mut hidden_count = 0usize;
+
+            for RawTerm {
+                id,
+                info,
+                open: is_open,
+            } in listed_terms
+            {
+                let sid_opt = open.get(&(target.clone(), id.clone())).copied();
+                if is_open {
+                    open_count += 1;
+                } else {
+                    hidden_count += 1;
+                }
+                let win_match = sid_opt
+                    .and_then(|sid| self.wm.surface_window.get(&sid))
+                    .and_then(|wid| window_lookup.get(&wid.0).copied());
+                let (workspace_rank, window) = match win_match {
+                    Some((rank, w)) => (rank, Some(w.clone())),
+                    None => (usize::MAX, None),
+                };
+                let focused = window.as_ref().is_some_and(|w| w.focused);
+                let on_active_workspace = window.as_ref().is_some_and(|w| w.on_active_workspace);
+
+                let mut title = info
+                    .as_ref()
+                    .and_then(|i| {
+                        let lbl = i.label.trim();
+                        if !lbl.is_empty() {
+                            Some(lbl)
+                        } else {
+                            let t = i.title.trim();
+                            (!t.is_empty()).then_some(t)
+                        }
+                    })
+                    .map_or_else(|| id.clone(), str::to_owned);
+                if let Some(w) = window.as_ref().filter(|_| info.is_none()) {
+                    title.clone_from(&w.title);
+                }
+
+                let status_badge = is_local_target
+                    .then(|| self.fleet.badge_for_terminal(Some(&id), &title))
+                    .flatten();
+                let subtitle = info
+                    .as_ref()
+                    .map(|i| shorten_cwd_for_dock(&i.cwd, home.as_deref()))
+                    .unwrap_or_default();
+                let entry = DockHiddenTerminalEntry {
+                    termd_id: format!("{key}/{id}"),
+                    title: title.clone(),
+                    subtitle,
+                    open: is_open,
+                    new: sid_opt.is_some_and(|sid| self.terms.unseen.contains(&sid)),
+                    indented: true,
+                    status_badge,
+                    kill_armed_progress: self.kill_arm.terminal_progress(&target, &id, now),
+                    window,
+                    ..DockHiddenTerminalEntry::default()
+                };
+                terminal_items.push(TerminalItem {
+                    id,
+                    entry,
+                    focused,
+                    on_active_workspace,
+                    workspace_rank,
+                    title_lower: title.to_ascii_lowercase(),
+                });
+            }
+
+            let is_folded = self.terms.is_folded(&target, show_hidden, open_count > 0);
+            total_hidden_terminals += hidden_count;
+            let tucked_hidden = if !show_hidden || is_folded {
+                hidden_count
+            } else {
+                0
+            };
+
+            match sort {
+                DockGroupSort::Host => {
+                    terminal_items.sort_by(|a, b| {
+                        (!a.entry.open)
+                            .cmp(&(!b.entry.open))
+                            .then_with(|| (!a.on_active_workspace).cmp(&(!b.on_active_workspace)))
+                            .then_with(|| a.workspace_rank.cmp(&b.workspace_rank))
+                            .then_with(|| a.title_lower.cmp(&b.title_lower))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                }
+                DockGroupSort::Active => {
+                    terminal_items.sort_by(|a, b| {
+                        (!a.focused)
+                            .cmp(&(!b.focused))
+                            .then_with(|| (!a.on_active_workspace).cmp(&(!b.on_active_workspace)))
+                            .then_with(|| (!a.entry.open).cmp(&(!b.entry.open)))
+                            .then_with(|| a.workspace_rank.cmp(&b.workspace_rank))
+                            .then_with(|| a.title_lower.cmp(&b.title_lower))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                }
+                DockGroupSort::Name => {
+                    terminal_items.sort_by(|a, b| {
+                        a.title_lower
+                            .cmp(&b.title_lower)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                }
+            }
+
+            let has_focused = terminal_items.iter().any(|t| t.focused);
+            let has_active_ws = terminal_items.iter().any(|t| t.on_active_workspace);
+            let has_open = open_count > 0;
+            let min_workspace_rank = terminal_items
+                .iter()
+                .map(|t| t.workspace_rank)
+                .min()
+                .unwrap_or(usize::MAX);
+
+            let machine_key = match &target {
+                Target::BusStream { host, .. } => {
+                    let matched = fleet_hosts
+                        .iter()
+                        .find(|h| !h.is_local && h.name.eq_ignore_ascii_case(host));
+                    let display_host = matched.map_or_else(|| host.clone(), |h| h.name.clone());
+                    let online =
+                        matched.map_or_else(|| !matches!(state, GroupState::Down(_)), |h| h.up);
+                    let mkey = display_host.to_ascii_lowercase();
+                    let entry = machines.entry(mkey.clone()).or_insert_with(|| MachineItem {
+                        host_name: display_host,
+                        is_local: false,
+                        online,
+                        has_focused: false,
+                        has_active_ws: false,
+                        has_open: false,
+                        min_workspace_rank: usize::MAX,
+                        groups: Vec::new(),
+                    });
+                    if online {
+                        entry.online = true;
+                    }
+                    mkey
+                }
+                _ => local_key.clone(),
+            };
+
+            let group_item = GroupItem {
+                target,
+                key,
+                short_name,
+                state,
+                is_folded,
+                open_count,
+                tucked_hidden,
+                has_focused,
+                has_active_ws,
+                has_open,
+                min_workspace_rank,
+                terminals: terminal_items,
+            };
+            if let Some(machine) = machines.get_mut(&machine_key) {
+                machine.groups.push(group_item);
+            }
+        }
+
+        let mut machine_list: Vec<MachineItem> = machines.into_values().collect();
+        for machine in &mut machine_list {
+            match sort {
+                DockGroupSort::Host => {
+                    machine.groups.sort_by(|a, b| {
+                        group_priority(&a.short_name)
+                            .cmp(&group_priority(&b.short_name))
+                            .then_with(|| {
+                                a.short_name
+                                    .to_ascii_lowercase()
+                                    .cmp(&b.short_name.to_ascii_lowercase())
+                            })
+                            .then_with(|| a.key.cmp(&b.key))
+                    });
+                }
+                DockGroupSort::Active => {
+                    machine.groups.sort_by(|a, b| {
+                        (!a.has_focused)
+                            .cmp(&(!b.has_focused))
+                            .then_with(|| (!a.has_active_ws).cmp(&(!b.has_active_ws)))
+                            .then_with(|| (!a.has_open).cmp(&(!b.has_open)))
+                            .then_with(|| a.min_workspace_rank.cmp(&b.min_workspace_rank))
+                            .then_with(|| {
+                                group_priority(&a.short_name).cmp(&group_priority(&b.short_name))
+                            })
+                            .then_with(|| {
+                                a.short_name
+                                    .to_ascii_lowercase()
+                                    .cmp(&b.short_name.to_ascii_lowercase())
+                            })
+                            .then_with(|| a.key.cmp(&b.key))
+                    });
+                }
+                DockGroupSort::Name => {
+                    machine.groups.sort_by(|a, b| {
+                        a.short_name
+                            .to_ascii_lowercase()
+                            .cmp(&b.short_name.to_ascii_lowercase())
+                            .then_with(|| a.key.cmp(&b.key))
+                    });
+                }
+            }
+            machine.has_focused = machine.groups.iter().any(|g| g.has_focused);
+            machine.has_active_ws = machine.groups.iter().any(|g| g.has_active_ws);
+            machine.has_open = machine.groups.iter().any(|g| g.has_open);
+            machine.min_workspace_rank = machine
+                .groups
+                .iter()
+                .map(|g| g.min_workspace_rank)
+                .min()
+                .unwrap_or(usize::MAX);
+        }
+
+        match sort {
+            DockGroupSort::Host => {
+                machine_list.sort_by(|a, b| {
+                    (!a.is_local)
+                        .cmp(&(!b.is_local))
+                        .then_with(|| (!a.online).cmp(&(!b.online)))
+                        .then_with(|| {
+                            a.host_name
+                                .to_ascii_lowercase()
+                                .cmp(&b.host_name.to_ascii_lowercase())
+                        })
+                        .then_with(|| a.host_name.cmp(&b.host_name))
+                });
+            }
+            DockGroupSort::Active => {
+                machine_list.sort_by(|a, b| {
+                    (!a.has_focused)
+                        .cmp(&(!b.has_focused))
+                        .then_with(|| (!a.has_active_ws).cmp(&(!b.has_active_ws)))
+                        .then_with(|| (!a.has_open).cmp(&(!b.has_open)))
+                        .then_with(|| a.min_workspace_rank.cmp(&b.min_workspace_rank))
+                        .then_with(|| (!a.is_local).cmp(&(!b.is_local)))
+                        .then_with(|| (!a.online).cmp(&(!b.online)))
+                        .then_with(|| {
+                            a.host_name
+                                .to_ascii_lowercase()
+                                .cmp(&b.host_name.to_ascii_lowercase())
+                        })
+                });
+            }
+            DockGroupSort::Name => {
+                machine_list.sort_by(|a, b| {
+                    a.host_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.host_name.to_ascii_lowercase())
+                        .then_with(|| a.host_name.cmp(&b.host_name))
+                });
+            }
+        }
+
+        let mut entries = Vec::new();
+        for machine in machine_list {
+            let folded = self.dock.is_machine_collapsed(&machine.host_name);
+            entries.push(DockHiddenTerminalEntry {
+                termd_id: machine.host_name.clone(),
+                title: machine.host_name.clone(),
+                subtitle: if machine.is_local {
+                    "local".to_owned()
+                } else if !machine.online {
+                    "offline".to_owned()
+                } else {
+                    String::new()
+                },
+                open: machine.online,
+                machine: Some(folded),
+                is_local: machine.is_local,
+                ..DockHiddenTerminalEntry::default()
+            });
+            if folded {
+                continue;
+            }
+            for group in machine.groups {
+                let subtitle = match (&group.state, &group.target) {
+                    (GroupState::Live(count), _) => {
+                        if group.tucked_hidden > 0 && group.open_count == 0 {
+                            format!("{} hidden", group.tucked_hidden)
+                        } else if group.tucked_hidden > 0 {
+                            format!("{}", group.open_count)
+                        } else {
+                            format!("{count}")
+                        }
+                    }
+                    (GroupState::Connecting, _) => "connecting".to_owned(),
+                    (GroupState::Down(_), Target::BusStream { .. }) => "not reachable".to_owned(),
+                    (GroupState::Down(_), _) => "not running".to_owned(),
+                };
+                entries.push(DockHiddenTerminalEntry {
+                    termd_id: group.key,
+                    title: group.short_name,
+                    subtitle,
+                    open: matches!(group.state, GroupState::Live(_)),
+                    group: Some(group.is_folded),
+                    hidden_count: group.tucked_hidden,
+                    indented: true,
+                    kill_armed_progress: self.kill_arm.group_progress(&group.target, now),
+                    ..DockHiddenTerminalEntry::default()
+                });
+                for term in group.terminals {
+                    if term.entry.open || (show_hidden && !group.is_folded) {
+                        entries.push(term.entry);
+                    }
+                }
+            }
+        }
+
+        (entries, total_hidden_terminals)
+    }
+
+    /// The dock's group list using the live `DockConfig`.
+    pub(super) fn build_hidden_terminal_entries(
+        &self,
+        now: Instant,
+        windows: &[glyph_ui::DockSurfaceEntry],
+    ) -> Vec<DockHiddenTerminalEntry> {
+        self.build_dock_group_entries(now, windows, self.dock.config())
+            .0
     }
 
     /// Folds or unfolds a group in the dock list.
     pub(super) fn toggle_group_fold(&mut self, key: &str) {
         if let Some(target) = self.terms.group_target(key) {
-            let folded = self.terms.is_folded(&target);
+            let has_open = self
+                .providers
+                .values()
+                .any(|p| matches!(p, HostProvider::Terminal(t) if t.target() == &target));
+            let folded =
+                self.terms
+                    .is_folded(&target, self.dock.config().show_hidden_terminals, has_open);
             self.terms.folds.insert(key.to_owned(), !folded);
             self.mark_state_dirty();
             self.screens.mark_redraw_all();
@@ -1702,6 +2164,7 @@ pub(super) fn shorten_cwd_for_dock(cwd: &str, home: Option<&str>) -> String {
     }
 }
 
+#[cfg(test)]
 pub(super) fn group_entries(
     rows: &[GroupRow],
     fleet: &FleetBridge,
@@ -2508,5 +2971,410 @@ mod tests {
         assert!(!is_remote_host_known_offline(&hosts, "online-host"));
         assert!(!is_remote_host_known_offline(&hosts, "local-box"));
         assert!(!is_remote_host_known_offline(&hosts, "unknown-host"));
+    }
+
+    fn test_term_info(id: &str, title: &str, cwd: &str) -> termd_client::TermInfo {
+        termd_client::TermInfo {
+            id: id.to_owned(),
+            handle: 0,
+            pid: 123,
+            argv: vec!["sh".to_owned()],
+            cwd: cwd.to_owned(),
+            cols: 80,
+            rows: 24,
+            title: title.to_owned(),
+            label: String::new(),
+            alt: false,
+            seq: 0,
+            created_at: 0,
+            subscribers: Default::default(),
+            owner: None,
+        }
+    }
+
+    #[test]
+    fn dock_groups_machine_tree_hidden_filter_and_truthful_badge_count() {
+        let dir = private_dir("dock-machine-hidden");
+        let mut app = test_app(&dir.0);
+        let sock = dir.0.join("bus.sock");
+        app.fleet = FleetBridge::with_fixed_hosts(
+            Some("workstation".to_owned()),
+            vec![
+                FleetHostInfo {
+                    name: "workstation".to_owned(),
+                    is_local: true,
+                    up: true,
+                    termd_namespaces: vec!["default".into(), "agents".into(), "rmux-bus".into()],
+                },
+                FleetHostInfo {
+                    name: "Laptop-M2".to_owned(),
+                    is_local: false,
+                    up: true,
+                    termd_namespaces: vec!["default".into()],
+                },
+                FleetHostInfo {
+                    name: "idle-box".to_owned(),
+                    is_local: false,
+                    up: true,
+                    termd_namespaces: vec![],
+                },
+                FleetHostInfo {
+                    name: "offline-phone".to_owned(),
+                    is_local: false,
+                    up: false,
+                    termd_namespaces: vec![],
+                },
+            ],
+            vec![],
+        );
+
+        let local_default = Target::NamespaceIn {
+            dir: dir.0.clone(),
+            ns: "default".into(),
+        };
+        app.terms.local = local_default.clone();
+        let local_agents = Target::NamespaceIn {
+            dir: dir.0.clone(),
+            ns: "agents".into(),
+        };
+        let local_bus = Target::NamespaceIn {
+            dir: dir.0.clone(),
+            ns: "rmux-bus".into(),
+        };
+        let remote_default = Target::bus_stream(&sock, "laptop-m2", "default");
+
+        let _ = app
+            .open_terminal_window(
+                local_default.clone(),
+                "t-open".into(),
+                Some("shell".into()),
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("open local terminal");
+
+        app.terms.set_snapshot_for_test(Snapshot {
+            version: 1,
+            namespaces: [
+                (
+                    local_default,
+                    NsState::Live(vec![
+                        test_term_info("t-open", "shell", "/srv/app"),
+                        test_term_info("t-hid", "bg-worker", "/srv/app"),
+                    ]),
+                ),
+                (local_agents, NsState::Live(vec![])),
+                (
+                    local_bus,
+                    NsState::Live(vec![test_term_info("bus-1", "bus", "/srv/bus")]),
+                ),
+                (
+                    remote_default,
+                    NsState::Live(vec![test_term_info("r-hid", "remote-bg", "/srv/work")]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        });
+
+        let out = app.wm.seat.active_output.expect("active output");
+        let windows =
+            crate::dock::collect_dock_surfaces(&app.wm, out, |_| ("TERM".to_owned(), None));
+
+        // 1. Default (`show_hidden_terminals == false`): every group header stays visible, hidden
+        // child rows are omitted, online host with 0 terminals (`idle-box`) renders a machine row,
+        // offline empty host (`offline-phone`) is omitted, and `hidden_count` totals all 3 hidden.
+        let mut cfg = crate::dock::DockConfig::default();
+        let (rows, total_hidden) = app.build_dock_group_entries(Instant::now(), &windows, &cfg);
+        assert_eq!(total_hidden, 3);
+
+        let machines: Vec<(&str, bool, bool)> = rows
+            .iter()
+            .filter(|r| r.machine.is_some())
+            .map(|r| (r.termd_id.as_str(), r.is_local, r.open))
+            .collect();
+        assert_eq!(
+            machines,
+            vec![
+                ("workstation", true, true),
+                ("idle-box", false, true),
+                ("Laptop-M2", false, true),
+            ],
+            "local first, then online remote machines A-Z including 0-terminal online host"
+        );
+
+        let bus_hdr = rows
+            .iter()
+            .find(|r| r.termd_id == "rmux-bus")
+            .expect("rmux-bus header stays visible");
+        assert_eq!(bus_hdr.group, Some(true));
+        assert_eq!(bus_hdr.hidden_count, 1);
+        assert_eq!(bus_hdr.subtitle, "1 hidden");
+        assert!(bus_hdr.indented);
+
+        // Remote group header uses crisp short title `"default"`, canonical key `"default@laptop-m2"`.
+        let remote_hdr = rows
+            .iter()
+            .find(|r| r.termd_id == "default@laptop-m2")
+            .expect("remote group header");
+        assert_eq!(remote_hdr.title, "default");
+        assert_eq!(remote_hdr.hidden_count, 1);
+        assert_eq!(remote_hdr.subtitle, "1 hidden");
+        assert!(remote_hdr.indented);
+
+        // Only open terminal row is emitted when `Hidden` is OFF.
+        let child_ids: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.machine.is_none() && r.group.is_none())
+            .map(|r| r.termd_id.as_str())
+            .collect();
+        assert_eq!(
+            child_ids,
+            vec![format!("{}/t-open", group_key(&app.terms.local))]
+        );
+
+        // 2. Toggle `show_hidden_terminals == true`: untouched groups open up and reveal all 3 hidden rows.
+        cfg.show_hidden_terminals = true;
+        let (rows_shown, total_hidden_shown) =
+            app.build_dock_group_entries(Instant::now(), &windows, &cfg);
+        assert_eq!(total_hidden_shown, 3);
+        let revealed: Vec<&str> = rows_shown
+            .iter()
+            .filter(|r| r.machine.is_none() && r.group.is_none())
+            .map(|r| r.termd_id.as_str())
+            .collect();
+        assert!(
+            revealed.iter().any(|id| id.ends_with("/t-hid")),
+            "{revealed:?}"
+        );
+        assert!(revealed.contains(&"rmux-bus/bus-1"), "{revealed:?}");
+        assert!(
+            revealed.contains(&"default@laptop-m2/r-hid"),
+            "{revealed:?}"
+        );
+
+        // 3. Folding `Laptop-M2` hides its groups/terminals but keeps `total_hidden == 3` truthful.
+        assert!(app.dock.toggle_machine_collapsed("laptop-m2"));
+        let (rows_folded, total_hidden_folded) =
+            app.build_dock_group_entries(Instant::now(), &windows, &cfg);
+        assert_eq!(total_hidden_folded, 3);
+        assert!(rows_folded
+            .iter()
+            .any(|r| r.termd_id == "Laptop-M2" && r.machine == Some(true)));
+        assert!(!rows_folded
+            .iter()
+            .any(|r| r.termd_id == "default@laptop-m2"));
+    }
+
+    #[test]
+    fn dock_groups_three_way_sort_host_active_and_name() {
+        use crate::dock::{DockConfig, DockGroupSort};
+
+        let dir = private_dir("dock-three-way-sort");
+        let mut app = test_app(&dir.0);
+        let sock = dir.0.join("bus.sock");
+        app.fleet = FleetBridge::with_fixed_hosts(
+            Some("zeta-box".to_owned()),
+            vec![
+                FleetHostInfo {
+                    name: "zeta-box".to_owned(),
+                    is_local: true,
+                    up: true,
+                    termd_namespaces: vec!["default".into(), "agents".into(), "zz-custom".into()],
+                },
+                FleetHostInfo {
+                    name: "alpha-mac".to_owned(),
+                    is_local: false,
+                    up: true,
+                    termd_namespaces: vec!["default".into(), "work".into()],
+                },
+                FleetHostInfo {
+                    name: "beta-old".to_owned(),
+                    is_local: false,
+                    up: false,
+                    termd_namespaces: vec!["ops".into()],
+                },
+            ],
+            vec![],
+        );
+
+        let local_default = Target::NamespaceIn {
+            dir: dir.0.clone(),
+            ns: "default".into(),
+        };
+        app.terms.local = local_default.clone();
+        let local_agents = Target::NamespaceIn {
+            dir: dir.0.clone(),
+            ns: "agents".into(),
+        };
+        let local_custom = Target::NamespaceIn {
+            dir: dir.0.clone(),
+            ns: "zz-custom".into(),
+        };
+        let alpha_default = Target::bus_stream(&sock, "alpha-mac", "default");
+        let alpha_work = Target::bus_stream(&sock, "alpha-mac", "work");
+        let beta_ops = Target::bus_stream(&sock, "beta-old", "ops");
+
+        // Open unfocused local terminal, then focused remote terminal in `work@alpha-mac`.
+        let _ = app
+            .open_terminal_window(
+                local_default.clone(),
+                "z-local".into(),
+                Some("z-local".into()),
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("open local");
+        let _ = app
+            .open_terminal_window(
+                alpha_work.clone(),
+                "a-open".into(),
+                Some("z-focused".into()),
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("open focused remote");
+
+        app.terms.set_snapshot_for_test(Snapshot {
+            version: 1,
+            namespaces: [
+                (
+                    local_default,
+                    NsState::Live(vec![test_term_info("z-local", "z-local", "/srv")]),
+                ),
+                (local_agents, NsState::Live(vec![])),
+                (local_custom, NsState::Live(vec![])),
+                (alpha_default, NsState::Live(vec![])),
+                (
+                    alpha_work,
+                    NsState::Live(vec![
+                        test_term_info("a-open", "z-focused", "/srv"),
+                        test_term_info("b-hid", "a-hidden", "/srv"),
+                    ]),
+                ),
+                (beta_ops, NsState::Connecting),
+            ]
+            .into_iter()
+            .collect(),
+        });
+
+        let out = app.wm.seat.active_output.expect("active output");
+        let windows = crate::dock::collect_dock_surfaces(&app.wm, out, |w| {
+            let kind = match app.providers.get(&w.surface) {
+                Some(HostProvider::Terminal(t)) if t.is_remote() => "RMT",
+                _ => "TERM",
+            };
+            (kind.to_owned(), None)
+        });
+
+        let machine_order = |sort: DockGroupSort| -> Vec<String> {
+            let cfg = DockConfig {
+                show_hidden_terminals: true,
+                group_sort: sort,
+                ..DockConfig::default()
+            };
+            app.build_dock_group_entries(Instant::now(), &windows, &cfg)
+                .0
+                .into_iter()
+                .filter(|r| r.machine.is_some())
+                .map(|r| r.termd_id)
+                .collect()
+        };
+
+        // 1. Host: local `zeta-box`, then online `alpha-mac`, then offline `beta-old`.
+        assert_eq!(
+            machine_order(DockGroupSort::Host),
+            vec!["zeta-box", "alpha-mac", "beta-old"]
+        );
+
+        // 2. Active: `alpha-mac` (has focused pane) bubbles above local `zeta-box`.
+        assert_eq!(
+            machine_order(DockGroupSort::Active),
+            vec!["alpha-mac", "zeta-box", "beta-old"]
+        );
+        let active_rows = app
+            .build_dock_group_entries(
+                Instant::now(),
+                &windows,
+                &DockConfig {
+                    show_hidden_terminals: true,
+                    group_sort: DockGroupSort::Active,
+                    ..DockConfig::default()
+                },
+            )
+            .0;
+        let alpha_groups: Vec<&str> = active_rows
+            .iter()
+            .skip_while(|r| r.termd_id != "alpha-mac")
+            .skip(1)
+            .take_while(|r| r.machine.is_none())
+            .filter(|r| r.group.is_some())
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(alpha_groups, vec!["work", "default"]);
+
+        // 3. Name: machines A-Z (`alpha-mac`, `beta-old`, `zeta-box`), groups A-Z, terminals A-Z.
+        assert_eq!(
+            machine_order(DockGroupSort::Name),
+            vec!["alpha-mac", "beta-old", "zeta-box"]
+        );
+        let name_rows = app
+            .build_dock_group_entries(
+                Instant::now(),
+                &windows,
+                &DockConfig {
+                    show_hidden_terminals: true,
+                    group_sort: DockGroupSort::Name,
+                    ..DockConfig::default()
+                },
+            )
+            .0;
+        let alpha_work_terms: Vec<&str> = name_rows
+            .iter()
+            .skip_while(|r| r.termd_id != "work@alpha-mac")
+            .skip(1)
+            .take_while(|r| r.machine.is_none() && r.group.is_none())
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(
+            alpha_work_terms,
+            vec!["a-hidden", "z-focused"],
+            "Name sort orders terminals strictly A-Z by display title"
+        );
+    }
+
+    #[test]
+    fn spawn_mode_for_host_picks_agent_for_local_or_rostered_host_and_shell_otherwise() {
+        let dir = private_dir("dock-spawn-host-mode");
+        let mut app = test_app(&dir.0);
+        app.fleet = FleetBridge::with_fixed_hosts(
+            Some("workstation".to_owned()),
+            vec![
+                FleetHostInfo {
+                    name: "workstation".to_owned(),
+                    is_local: true,
+                    up: true,
+                    termd_namespaces: vec!["default".into()],
+                },
+                FleetHostInfo {
+                    name: "shell-only-peer".to_owned(),
+                    is_local: false,
+                    up: true,
+                    termd_namespaces: vec!["default".into()],
+                },
+            ],
+            vec![],
+        );
+        assert_eq!(
+            app.spawn_mode_for_host("workstation"),
+            glyph_ui::SpawnMode::Agent
+        );
+        assert_eq!(
+            app.spawn_mode_for_host("shell-only-peer"),
+            glyph_ui::SpawnMode::Shell
+        );
     }
 }
