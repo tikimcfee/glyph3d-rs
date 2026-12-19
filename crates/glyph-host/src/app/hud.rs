@@ -3,8 +3,13 @@
 use super::output::OutputState;
 use super::render::PreparedWindow;
 use super::*;
+#[cfg(test)]
+use crate::fleet_spawn::InFlightAgentSpawnGuard;
+use crate::fleet_spawn::{
+    build_agent_spawn_cmd, validate_local_cwd as validate_safe_cwd, validate_spawn_agent_args,
+    AgentModelSelection, AgentSpawnRequest, BuiltAgentSpawnCmd,
+};
 use crate::metrics::{NOTICE_ACTION_ERROR_COLOR, NOTICE_ACTION_WARN_COLOR};
-use crate::palette::expand_tilde_path;
 use glyph_live_api::{
     FleetAgentSummary, HookKind, HostSnapshot, LiveEffect, TerminalSummary, Text128, Text64,
     WindowPoseInfo, EVENT_HIT, EVENT_IPC,
@@ -20,32 +25,6 @@ pub(super) const MAX_LIVE_RECONCILE_EFFECTS: usize = 128;
 pub(super) const MAX_SPAWN_TERMINALS_PER_RECONCILE: usize = 4;
 /// Maximum `LiveEffect::SpawnAgent` syscalls processed in one Phase 2 reconcile turn.
 pub(super) const MAX_SPAWN_AGENTS_PER_RECONCILE: usize = 2;
-/// Global cap on concurrent detached `stage-live-spawn-agent` worker threads.
-pub(super) const MAX_IN_FLIGHT_AGENT_SPAWNS: usize = 2;
-
-static IN_FLIGHT_AGENT_SPAWNS: AtomicUsize = AtomicUsize::new(0);
-
-/// RAII concurrency slot for detached `agent spawn` worker threads.
-struct InFlightAgentSpawnGuard;
-
-impl InFlightAgentSpawnGuard {
-    fn try_acquire() -> Option<Self> {
-        IN_FLIGHT_AGENT_SPAWNS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur < MAX_IN_FLIGHT_AGENT_SPAWNS).then_some(cur + 1)
-            })
-            .ok()
-            .map(|_| Self)
-    }
-}
-
-impl Drop for InFlightAgentSpawnGuard {
-    fn drop(&mut self) {
-        let _ = IN_FLIGHT_AGENT_SPAWNS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            Some(cur.saturating_sub(1))
-        });
-    }
-}
 
 /// Outcome of one Phase 2 immediate reconciliation pass (`reconcile_live_effects`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,66 +35,6 @@ pub(super) struct ReconcileSummary {
     pub capped: bool,
     pub need_redraw: bool,
     pub last_reply: Option<String>,
-}
-
-/// Strictly validated arguments for [`LiveEffect::SpawnAgent`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ValidatedSpawnAgent {
-    pub name: String,
-    pub backend: Option<String>,
-    pub model: Option<String>,
-    pub cwd: Option<PathBuf>,
-}
-
-fn validate_agent_name(raw: &str) -> Result<String, String> {
-    let name = raw.trim();
-    if name.is_empty() || name.len() > 48 {
-        return Err(format!(
-            "invalid agent name {raw:?}: length must be 1..=48 bytes"
-        ));
-    }
-    if name.starts_with('-') {
-        return Err(format!(
-            "invalid agent name {raw:?}: must not start with '-'"
-        ));
-    }
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err(format!(
-            "invalid agent name {raw:?}: only [a-z0-9-] allowed"
-        ));
-    }
-    Ok(name.to_owned())
-}
-
-fn validate_agent_backend(raw: &str) -> Result<String, String> {
-    let b = raw.trim();
-    if b.is_empty() || b.len() > 24 || b.starts_with('-') {
-        return Err(format!("invalid agent backend {raw:?}"));
-    }
-    if !b
-        .bytes()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
-    {
-        return Err(format!("invalid agent backend {raw:?}"));
-    }
-    Ok(b.to_owned())
-}
-
-fn validate_agent_model(raw: &str) -> Result<String, String> {
-    let m = raw.trim();
-    if m.is_empty() || m.len() > 64 || m.starts_with('-') {
-        return Err(format!("invalid agent model {raw:?}"));
-    }
-    if !m
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'/' | b'-'))
-    {
-        return Err(format!("invalid agent model {raw:?}"));
-    }
-    Ok(m.to_owned())
 }
 
 fn validate_termd_id(raw: &str) -> Result<String, String> {
@@ -129,83 +48,6 @@ fn validate_termd_id(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(tid.to_owned())
-}
-
-fn validate_safe_cwd(raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
-        return Err(format!("invalid working directory {raw:?}"));
-    }
-    let path = expand_tilde_path(trimmed);
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "working directory {raw:?} must not contain '..' path traversal"
-        ));
-    }
-    if !path.is_dir() {
-        return Err(format!(
-            "working directory '{}' is not an existing directory",
-            path.display()
-        ));
-    }
-    std::fs::canonicalize(&path).map_err(|err| {
-        format!(
-            "failed to canonicalize working directory '{}': {err}",
-            path.display()
-        )
-    })
-}
-
-/// Validate [`LiveEffect::SpawnAgent`] inputs strictly before any process boundary is touched.
-pub(super) fn validate_spawn_agent_args(
-    name: &str,
-    backend: Option<&str>,
-    model: Option<&str>,
-    cwd: Option<&str>,
-) -> Result<ValidatedSpawnAgent, String> {
-    let name = validate_agent_name(name)?;
-    let backend = match backend.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(b) => Some(validate_agent_backend(b)?),
-        None => None,
-    };
-    let model = match model.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(m) => Some(validate_agent_model(m)?),
-        None => None,
-    };
-    let cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(c) => Some(validate_safe_cwd(c)?),
-        None => None,
-    };
-    Ok(ValidatedSpawnAgent {
-        name,
-        backend,
-        model,
-        cwd,
-    })
-}
-
-fn fleet_disabled_by_env() -> bool {
-    let check = |key: &str| {
-        std::env::var(key)
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-    };
-    check("GLYPH_NO_FLEET") || check("GLYPH_STAGE_NO_FLEET")
-}
-
-fn is_executable_agent_binary(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
 }
 
 /// Command palette card size (logical px) and its top offset as a fraction of output height.
@@ -247,6 +89,47 @@ impl StageApp {
                 &self.providers,
                 &agents,
             ));
+        }
+        if self.fleet.is_enabled() {
+            let hosts = self.fleet.hosts();
+            let first_remote = hosts
+                .iter()
+                .find(|h| !h.is_local && h.up)
+                .map(|h| h.name.clone());
+            dynamic.push(PaletteCommand {
+                label: "Spawn Agent…".to_owned(),
+                shortcut: "fleet".to_owned(),
+                command: HostKeyCommand::OpenSpawnModal {
+                    mode: Some(glyph_ui::SpawnMode::Agent),
+                    host: None,
+                },
+            });
+            dynamic.push(PaletteCommand {
+                label: "Spawn Remote Shell…".to_owned(),
+                shortcut: "fleet".to_owned(),
+                command: HostKeyCommand::OpenSpawnModal {
+                    mode: Some(glyph_ui::SpawnMode::Shell),
+                    host: first_remote,
+                },
+            });
+            for h in hosts.iter().filter(|h| !h.is_local && h.up) {
+                dynamic.push(PaletteCommand {
+                    label: format!("Spawn Agent on {}…", h.name),
+                    shortcut: "remote".to_owned(),
+                    command: HostKeyCommand::OpenSpawnModal {
+                        mode: Some(glyph_ui::SpawnMode::Agent),
+                        host: Some(h.name.clone()),
+                    },
+                });
+                dynamic.push(PaletteCommand {
+                    label: format!("Open Shell on {}…", h.name),
+                    shortcut: "remote".to_owned(),
+                    command: HostKeyCommand::OpenSpawnModal {
+                        mode: Some(glyph_ui::SpawnMode::Shell),
+                        host: Some(h.name.clone()),
+                    },
+                });
+            }
         }
         for info in self.launcher.list_running() {
             dynamic.push(running_app_command(&info));
@@ -463,6 +346,23 @@ impl StageApp {
                         event_loop,
                         output_id,
                         HostKeyCommand::SpawnTerminal,
+                    );
+                }
+                DockAction::OpenSpawnModal => {
+                    self.dispatch_host_key_command(
+                        event_loop,
+                        output_id,
+                        HostKeyCommand::OpenSpawnModal {
+                            mode: Some(glyph_ui::SpawnMode::Agent),
+                            host: None,
+                        },
+                    );
+                }
+                DockAction::SpawnInGroup(key) => {
+                    self.dispatch_host_key_command(
+                        event_loop,
+                        output_id,
+                        HostKeyCommand::SpawnInGroup(key),
                     );
                 }
                 DockAction::SpawnRepoScene => {
@@ -727,6 +627,7 @@ impl StageApp {
                 nav_hint: format!("{mod_label}+Arrows / H J L to navigate"),
                 pad: self.wm.pad,
                 opacity: cue_opacity,
+                fleet_enabled: self.fleet.is_enabled(),
             };
             build_empty_viewport_cue(
                 &cue_model,
@@ -948,6 +849,7 @@ impl StageApp {
             live_summary,
             live_apps,
             live_app_scroll: self.dock.app_scroll(),
+            fleet_enabled: self.fleet.is_enabled(),
         }
     }
 
@@ -1086,6 +988,16 @@ impl StageApp {
                 .viewer
                 .build_draw_list(logical_size, &self.live_config.theme);
             built.push((self.viewer_layer, rect, dl));
+        }
+
+        // Native Fleet Spawn Modal (`+Agent` / Command Palette: "Spawn Agent…").
+        if self.spawn_modal.is_open() && active_output == Some(output_id) {
+            let (rect, dl) = self.spawn_modal.build_draw_list(
+                logical_size,
+                &self.live_config.theme,
+                self.fleet_spawn.roster(),
+            );
+            built.push((self.spawn_modal_layer, rect, dl));
         }
 
         // Command palette: topmost modal overlay, centered on the active output.
@@ -1995,104 +1907,79 @@ impl StageApp {
                 return;
             }
         };
-        if !self.fleet.is_enabled() || fleet_disabled_by_env() {
-            let label = format!("fleet off: {}", validated.name);
-            let msg = format!("fleet disabled: skipped spawn '{}'", validated.name);
-            self.record_diagnostic_notice("info", "live", label, msg, NOTICE_ACTION_WARN_COLOR);
-            return;
-        }
-        let agent_bin = fleet_client::find_agent_binary();
-        if !is_executable_agent_binary(&agent_bin) {
-            let msg = format!(
-                "agent binary unavailable: skipped spawn '{}'",
-                validated.name
-            );
-            self.record_diagnostic_notice(
-                "warn",
-                "live",
-                &msg,
-                msg.clone(),
-                NOTICE_ACTION_WARN_COLOR,
-            );
-            return;
-        }
-        let Some(in_flight_guard) = InFlightAgentSpawnGuard::try_acquire() else {
-            let msg = format!(
-                "too many agent spawns in flight (cap {MAX_IN_FLIGHT_AGENT_SPAWNS}): skipped '{}'",
-                validated.name
-            );
-            self.record_diagnostic_notice(
-                "warn",
-                "live",
-                &msg,
-                msg.clone(),
-                NOTICE_ACTION_WARN_COLOR,
-            );
-            return;
-        };
-        let spawn_label = format!("spawning agent '{}'...", validated.name);
-        self.record_diagnostic_notice(
-            "info",
-            "live",
-            &spawn_label,
-            spawn_label.clone(),
-            [0.24, 0.78, 0.96, 1.0],
-        );
-        let wake = self.make_wake_fn();
-        let agent_name_for_err = validated.name.clone();
-        if let Err(err) = std::thread::Builder::new()
-            .name("stage-live-spawn-agent".to_owned())
-            .spawn(move || {
-                let _guard = in_flight_guard;
-                let mut cmd = std::process::Command::new(&agent_bin);
-                cmd.arg("spawn").arg(&validated.name);
-                if let Some(b) = &validated.backend {
-                    cmd.arg("--backend").arg(b);
+        let built = match validated.backend {
+            Some(ref b) => match build_agent_spawn_cmd(&AgentSpawnRequest {
+                name: validated.name.clone(),
+                host: self.fleet.local_host(),
+                is_local: true,
+                selection: AgentModelSelection::Explicit {
+                    backend: b.clone(),
+                    model: validated.model.clone(),
+                    effort: None,
+                },
+                cwd: validated.cwd.as_ref().map(|p| p.display().to_string()),
+                trust_workspace: false,
+            }) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    self.record_diagnostic_notice(
+                        "warn",
+                        "live",
+                        format!("spawn_agent rejected: {err}"),
+                        err,
+                        NOTICE_ACTION_WARN_COLOR,
+                    );
+                    return;
                 }
+            },
+            None => {
+                let mut argv = vec!["spawn".to_owned(), validated.name.clone()];
                 if let Some(m) = &validated.model {
-                    cmd.arg("--model").arg(m);
+                    argv.push("--model".to_owned());
+                    argv.push(m.clone());
                 }
                 if let Some(dir) = &validated.cwd {
-                    cmd.current_dir(dir);
+                    argv.push("--cwd".to_owned());
+                    argv.push(dir.display().to_string());
                 }
-                cmd.stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                match cmd.spawn() {
-                    Ok(mut child) => {
-                        let deadline = Instant::now() + Duration::from_secs(30);
-                        loop {
-                            match child.try_wait() {
-                                Ok(Some(_)) => break,
-                                Ok(None) if Instant::now() < deadline => {
-                                    std::thread::sleep(Duration::from_millis(50));
-                                }
-                                Ok(None) => {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
-                                    log::warn!(
-                                        "glyph-host live: `agent spawn {}` timed out after 30s",
-                                        validated.name
-                                    );
-                                    break;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "glyph-host live: failed to spawn agent '{}': {err}",
-                            validated.name
-                        );
-                    }
+                BuiltAgentSpawnCmd {
+                    name: validated.name.clone(),
+                    argv,
+                    local_cwd: validated.cwd.clone(),
+                    is_local: true,
+                    host_label: self
+                        .fleet
+                        .local_host()
+                        .unwrap_or_else(|| "local".to_owned()),
                 }
-                wake();
-            })
-        {
-            log::warn!(
-                "glyph-host live: failed to launch spawn-agent thread for '{agent_name_for_err}': {err}"
-            );
+            }
+        };
+        let agent_name = built.name.clone();
+        match self.fleet_spawn.launch_agent_spawn(
+            self.fleet.is_enabled(),
+            built,
+            None,
+            None,
+            self.make_wake_fn(),
+        ) {
+            Ok(()) => {
+                let spawn_label = format!("spawning agent '{agent_name}'...");
+                self.record_diagnostic_notice(
+                    "info",
+                    "live",
+                    &spawn_label,
+                    spawn_label.clone(),
+                    [0.24, 0.78, 0.96, 1.0],
+                );
+            }
+            Err(err) => {
+                let label = if err.contains("fleet disabled") {
+                    format!("fleet off: {agent_name}")
+                } else {
+                    err.clone()
+                };
+                self.record_diagnostic_notice("warn", "live", label, err, NOTICE_ACTION_WARN_COLOR);
+            }
         }
     }
 

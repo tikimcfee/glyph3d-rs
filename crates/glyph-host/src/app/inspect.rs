@@ -339,6 +339,15 @@ impl StageApp {
                 "rect": [vrect.x, vrect.y, vrect.width, vrect.height],
             }));
         }
+        if self.spawn_modal.is_open() && active_out == Some(out.id) {
+            hud_layers.push(serde_json::json!({
+                "layer_id": self.spawn_modal_layer.0,
+                "kind": "spawn_modal",
+                "mode": self.spawn_modal.mode().as_str(),
+                "host": self.spawn_modal.selected_host_name().unwrap_or(""),
+                "rect": [0.0, 0.0, out.logical_size.0, out.logical_size.1],
+            }));
+        }
         hud_layers
     }
 

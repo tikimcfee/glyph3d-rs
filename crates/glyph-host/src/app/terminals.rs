@@ -2,7 +2,12 @@
 //! and the hidden-terminal list.
 
 use super::*;
+use crate::fleet_spawn::{
+    discover_local_repo_chips, suggest_unique_agent_name, BuiltAgentSpawnCmd, FleetSpawnEvent,
+};
+use crate::metrics::NOTICE_ACTION_WARN_COLOR;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
+use crate::spawn_modal::{ShellSpawnSubmit, SpawnModalOutcome};
 use crate::terminal_plan::{
     arm_holds, group_rows, groups_let_go, note_known_local, note_live, plan, route_done,
     settle_asked, skip_asked, BootPending, GroupRow, GroupState, Step, WindowView,
@@ -48,6 +53,12 @@ pub(super) struct StageTerminals {
     /// Shared `termd` labels waiting for an in-flight spawn to finish attaching before calling
     /// `set_label` (eliminates any race between `Spawn` and `SetLabel` job threads).
     pub(super) pending_spawn_labels: HashMap<SurfaceId, String>,
+    /// Waiting panes whose `agent spawn` worker is currently running off-thread: kept out of
+    /// `terminal_plan::plan`'s `Step::Drop` until the worker finishes and hands off to `attach`.
+    pub(super) pending_agent_spawns: HashSet<SurfaceId>,
+    /// Waiting panes whose `agent spawn` failed before creating a terminal: kept visible with the
+    /// error message until the user explicitly closes the pane.
+    pub(super) failed_agent_spawns: HashSet<SurfaceId>,
     /// The snapshot version each waiting window last asked to attach at.
     tried: HashMap<SurfaceId, u64>,
     /// The boot decision, until the local namespace first answers.
@@ -84,6 +95,8 @@ impl StageTerminals {
             kills: HashMap::new(),
             labels: HashMap::new(),
             pending_spawn_labels: HashMap::new(),
+            pending_agent_spawns: HashSet::new(),
+            failed_agent_spawns: HashSet::new(),
             tried: HashMap::new(),
             boot: None,
             known_local: None,
@@ -155,6 +168,18 @@ impl StageApp {
         command: Option<Vec<String>>,
         title: Option<String>,
     ) -> Result<(WindowId, SurfaceId), String> {
+        self.spawn_remote_tty_window_with_cwd(dest, command, None, title)
+    }
+
+    /// Like [`Self::spawn_remote_tty_window`], with an optional remote `cwd` (`~`, `~/...`, or
+    /// `/...` on the remote host) and clear offline-host / missing-socket diagnostics.
+    pub(super) fn spawn_remote_tty_window_with_cwd(
+        &mut self,
+        dest: &str,
+        command: Option<Vec<String>>,
+        cwd: Option<String>,
+        title: Option<String>,
+    ) -> Result<(WindowId, SurfaceId), String> {
         let dest = parse_remote_tty_target(dest)?;
         if dest.term_id.is_some() && command.as_ref().is_some_and(|c| !c.is_empty()) {
             return Err(format!(
@@ -163,22 +188,39 @@ impl StageApp {
             ));
         }
         let sock = resolve_bus_stream_socket(self.fleet.stream_socket()).ok_or_else(|| {
-            "remote tty: no local bus stream.sock found (is `agent bus run` up? \
+            let err = "remote tty: no local bus stream.sock found (is `agent bus run` up? \
              GLYPH_BUS_STREAM_SOCK names one)"
-                .to_owned()
+                .to_owned();
+            self.record_diagnostic_error("terminal", TERM_ERR, &err);
+            err
         })?;
+        let host_known_offline = self
+            .fleet
+            .hosts()
+            .into_iter()
+            .any(|h| !h.is_local && h.name == dest.host && !h.up);
         let target = Target::bus_stream(sock, &dest.host, &dest.ns);
         let (id, spawn) = match &dest.term_id {
             Some(id) => (id.clone(), None),
             None => {
                 let id = self.terms.spawner.next_id();
-                (id.clone(), Some(TerminalSpawner::remote(id, command)))
+                (
+                    id.clone(),
+                    Some(TerminalSpawner::remote_with_cwd(id, command, cwd)),
+                )
             }
         };
         let title = title
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| format!("{}/{}/{id}", dest.host, dest.ns));
-        let why = format!("dialing {}/{}", dest.host, dest.ns);
+            .unwrap_or_else(|| match &dest.term_id {
+                Some(_) => format!("{}/{}/{id}", dest.host, dest.ns),
+                None => format!("{}@{}", dest.ns, dest.host),
+            });
+        let why = if host_known_offline {
+            format!("waiting for offline host {}/{}", dest.host, dest.ns)
+        } else {
+            format!("dialing {}/{}", dest.host, dest.ns)
+        };
         // A new terminal's window knows how to spawn it, so a spawn that fails while the host
         // is away runs again when it returns.
         let opened = match &spawn {
@@ -216,7 +258,405 @@ impl StageApp {
             None => self.terms.dir.attach(&target, &id),
         };
         self.terms.requests.insert(ticket, sid);
+        if host_known_offline {
+            self.record_diagnostic_notice(
+                "warn",
+                "terminal",
+                format!("{} offline", dest.host),
+                format!(
+                    "remote host '{}' is currently offline; pane will connect when reachable",
+                    dest.host
+                ),
+                NOTICE_ACTION_WARN_COLOR,
+            );
+        } else {
+            self.dismiss_transient_notice_on_user_action();
+        }
         Ok((win_id, sid))
+    }
+
+    /// Spawn a new shell terminal directly into the active viewport inside a local or remote
+    /// sidebar group (`group_key` is `<ns>` locally or `<ns>@<host>` remotely).
+    pub(super) fn spawn_in_group(&mut self, key: &str) -> Result<(WindowId, SurfaceId), String> {
+        let trimmed = key.trim();
+        let target = if let Some(found) = self.terms.group_target(trimmed) {
+            found
+        } else if let Some((ns, host)) = trimmed.split_once('@') {
+            return self.spawn_remote_tty_window_with_cwd(
+                &format!("{host}/{ns}"),
+                None,
+                None,
+                None,
+            );
+        } else if !trimmed.is_empty() && !trimmed.contains('/') {
+            Target::namespace(trimmed)
+        } else {
+            let err = format!("unknown terminal group '{trimmed}'");
+            self.record_diagnostic_error("terminal", TERM_ERR, &err);
+            return Err(err);
+        };
+        match target {
+            Target::BusStream { host, ns, .. } => {
+                self.spawn_remote_tty_window_with_cwd(&format!("{host}/{ns}"), None, None, None)
+            }
+            local_target => {
+                let cwd = self.focused_terminal_cwd();
+                self.spawn_terminal_with_placement_in(
+                    None,
+                    None,
+                    cwd,
+                    SplitPlacement::Default,
+                    local_target,
+                )
+            }
+        }
+    }
+
+    /// Open Stage's native Fleet Spawn Modal pre-populated with live fleet hosts, cached roster,
+    /// focused terminal CWD + quick repo chips, and a non-colliding agent name suggestion.
+    pub(super) fn open_spawn_modal(
+        &mut self,
+        mode: glyph_ui::SpawnMode,
+        initial_host: Option<&str>,
+    ) {
+        self.palette.close();
+        self.close_context_menu();
+        self.settings.on_blur();
+        self.guide.on_blur();
+        self.viewer.on_blur();
+        self.dismiss_grabbing_popups_except(None);
+        self.leave_hover();
+        self.fleet.request_refresh();
+        self.fleet_spawn
+            .ensure_roster_loaded(self.fleet.is_enabled(), self.make_wake_fn());
+
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let focused_cwd = self.focused_terminal_cwd();
+        let open_cwds = self.collect_open_local_cwds(focused_cwd.as_deref());
+        let cwd_chips = discover_local_repo_chips(&open_cwds, home_dir.as_deref());
+        let local_default_cwd = focused_cwd
+            .as_deref()
+            .map(|p| crate::fleet_spawn::abbreviate_home_path(Path::new(p), home_dir.as_deref()))
+            .or_else(|| {
+                home_dir
+                    .as_deref()
+                    .filter(|h| h.join("dev").is_dir())
+                    .map(|_| "~/dev".to_owned())
+            })
+            .unwrap_or_else(|| "~".to_owned());
+
+        let stem = focused_cwd.as_deref().and_then(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+        });
+        let mut taken: Vec<String> = self
+            .fleet
+            .live_agents()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        for p in self.providers.values() {
+            if let HostProvider::Terminal(t) = p {
+                taken.push(t.id().to_owned());
+            }
+        }
+        let placeholder = suggest_unique_agent_name(stem, &taken);
+        let hosts = self.collect_spawn_modal_hosts();
+        let local_default_ns = group_key(&self.terms.local);
+
+        self.spawn_modal.open(
+            mode,
+            initial_host,
+            hosts,
+            self.fleet_spawn.roster(),
+            self.fleet_spawn.roster_loading(),
+            self.fleet_spawn.roster_error().map(str::to_owned),
+            local_default_cwd,
+            cwd_chips,
+            local_default_ns,
+            placeholder,
+        );
+        self.sync_macos_option_as_alt();
+        self.screens.mark_redraw_all();
+    }
+
+    fn collect_open_local_cwds(&self, focused_first: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(f) = focused_first {
+            out.push(f.to_owned());
+        }
+        for p in self.providers.values() {
+            if let HostProvider::Terminal(t) = p {
+                if !matches!(t.target(), Target::BusStream { .. }) {
+                    if let Some(pwd) = t.pwd() {
+                        out.push(pwd.to_owned());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_spawn_modal_hosts(&self) -> Vec<crate::fleet_bridge::FleetHostInfo> {
+        let mut hosts = self.fleet.hosts();
+        let local_ns_list: Vec<String> = std::iter::once(&self.terms.local)
+            .chain(self.terms.snapshot().namespaces.keys())
+            .filter_map(|t| match t {
+                Target::Namespace(ns) | Target::NamespaceIn { ns, .. } => Some(ns.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(local) = hosts.iter_mut().find(|h| h.is_local) {
+            for ns in local_ns_list {
+                if !local.termd_namespaces.contains(&ns) {
+                    local.termd_namespaces.push(ns);
+                }
+            }
+        } else {
+            let local_name = self
+                .fleet
+                .local_host()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "local".to_owned());
+            hosts.insert(
+                0,
+                crate::fleet_bridge::FleetHostInfo {
+                    name: local_name,
+                    is_local: true,
+                    up: true,
+                    termd_namespaces: local_ns_list,
+                },
+            );
+        }
+        hosts
+    }
+
+    /// Push fresh live fleet hosts & roster results into the open Spawn Modal.
+    pub(super) fn sync_spawn_modal_live_data(&mut self) {
+        if !self.spawn_modal.is_open() {
+            return;
+        }
+        let hosts = self.collect_spawn_modal_hosts();
+        self.spawn_modal.sync_live_data(
+            hosts,
+            self.fleet_spawn.roster(),
+            self.fleet_spawn.roster_loading(),
+            self.fleet_spawn.roster_error().map(str::to_owned),
+        );
+        self.screens.mark_redraw_all();
+    }
+
+    /// Apply one [`SpawnModalOutcome`] produced by keyboard or pointer interaction.
+    pub(super) fn apply_spawn_modal_outcome(&mut self, outcome: SpawnModalOutcome) {
+        match outcome {
+            SpawnModalOutcome::Ignored => {}
+            SpawnModalOutcome::Redraw => {
+                self.screens.mark_redraw_all();
+            }
+            SpawnModalOutcome::Closed => {
+                self.sync_macos_option_as_alt();
+                self.screens.mark_redraw_all();
+            }
+            SpawnModalOutcome::RefreshRoster => {
+                self.fleet.request_refresh();
+                self.fleet_spawn
+                    .refresh_roster(self.fleet.is_enabled(), self.make_wake_fn());
+                self.sync_spawn_modal_live_data();
+            }
+            SpawnModalOutcome::SubmitAgent(built) => {
+                self.sync_macos_option_as_alt();
+                self.spawn_fleet_agent_into_viewport(built);
+                self.drain_wm_effects();
+                self.screens.mark_redraw_all();
+            }
+            SpawnModalOutcome::SubmitShell(shell) => {
+                self.sync_macos_option_as_alt();
+                self.apply_shell_spawn_submit(shell);
+                self.drain_wm_effects();
+                self.screens.mark_redraw_all();
+            }
+        }
+    }
+
+    fn apply_shell_spawn_submit(&mut self, shell: ShellSpawnSubmit) {
+        let res = if shell.is_local {
+            let target = Target::namespace(&shell.namespace);
+            self.spawn_terminal_with_placement_in(
+                None,
+                shell.command,
+                shell.cwd,
+                SplitPlacement::Default,
+                target,
+            )
+        } else {
+            let dest = format!("{}/{}", shell.host, shell.namespace);
+            self.spawn_remote_tty_window_with_cwd(&dest, shell.command, shell.cwd, None)
+        };
+        if let Err(err) = res {
+            self.record_diagnostic_error("terminal", TERM_ERR, err);
+        }
+    }
+
+    /// Spawn a fleet agent (`agent spawn`) directly into a focused waiting pane in the active
+    /// viewport, seamlessly attaching `agent-<name>` once `g3d-termd` creates it.
+    pub(super) fn spawn_fleet_agent_into_viewport(&mut self, built: BuiltAgentSpawnCmd) {
+        let target = if built.is_local {
+            Target::namespace("agents")
+        } else {
+            let Some(sock) = resolve_bus_stream_socket(self.fleet.stream_socket()) else {
+                self.record_diagnostic_error(
+                    "fleet",
+                    "SPAWN ERR",
+                    "no local bus stream.sock found for remote agent spawn",
+                );
+                return;
+            };
+            Target::bus_stream(sock, &built.host_label, "agents")
+        };
+        let term_id = format!("agent-{}", built.name);
+
+        // Deduplicate if an open pane for `(target, agent-<name>)` already exists.
+        if let Some(existing_sid) = self.terminal_surface(&target, &term_id) {
+            if let Some(&win_id) = self.wm.surface_window.get(&existing_sid) {
+                self.focus_and_raise(win_id);
+            }
+            self.record_diagnostic_notice(
+                "warn",
+                "fleet",
+                format!("{} already open", built.name),
+                format!("agent '{}' already has an open pane", built.name),
+                NOTICE_ACTION_WARN_COLOR,
+            );
+            return;
+        }
+
+        let title = if built.is_local {
+            built.name.clone()
+        } else {
+            format!("{}@{}", built.name, built.host_label)
+        };
+        let why = format!("Spawning {} on {}...", built.name, built.host_label);
+        let Some((_, sid)) = self.open_terminal_window(
+            target.clone(),
+            term_id,
+            Some(title),
+            &why,
+            SplitPlacement::Default,
+            true,
+        ) else {
+            self.record_diagnostic_error(
+                "fleet",
+                "SPAWN ERR",
+                "no active workspace available to host spawned agent",
+            );
+            return;
+        };
+        self.terms.pending_agent_spawns.insert(sid);
+        let label = format!("spawning {}@{}...", built.name, built.host_label);
+        self.record_diagnostic_notice(
+            "info",
+            "fleet",
+            &label,
+            label.clone(),
+            [0.24, 0.78, 0.96, 1.0],
+        );
+
+        if let Err(err) = self.fleet_spawn.launch_agent_spawn(
+            self.fleet.is_enabled(),
+            built,
+            Some(sid),
+            Some(target),
+            self.make_wake_fn(),
+        ) {
+            self.terms.pending_agent_spawns.remove(&sid);
+            self.terms.failed_agent_spawns.insert(sid);
+            if let Some(term) = self.terminal_mut(sid) {
+                term.wait(&format!("Spawn failed: {err}"));
+            }
+            self.record_diagnostic_error("fleet", "SPAWN ERR", err);
+        }
+    }
+
+    /// Drain background roster fetch & `agent spawn` completion events.
+    pub(super) fn drain_fleet_spawn_events(&mut self) -> bool {
+        let events = self.fleet_spawn.drain_events();
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            match ev {
+                FleetSpawnEvent::RosterLoaded(_) => {
+                    self.sync_spawn_modal_live_data();
+                }
+                FleetSpawnEvent::AgentFinished {
+                    surface_id,
+                    target,
+                    term_id,
+                    name,
+                    host_label,
+                    result,
+                    attachable_session,
+                } => {
+                    if let Some(sid) = surface_id {
+                        self.terms.pending_agent_spawns.remove(&sid);
+                    }
+                    match result {
+                        Ok(_summary) => {
+                            if let (Some(sid), Some(target)) = (surface_id, target) {
+                                if self.providers.contains_key(&sid) {
+                                    if let Some(term) = self.terminal_mut(sid) {
+                                        term.wait("attaching");
+                                    }
+                                    let ticket = self.terms.dir.attach(&target, &term_id);
+                                    self.terms.requests.insert(ticket, sid);
+                                }
+                            }
+                            self.terms.dir.refresh();
+                            self.fleet.request_refresh();
+                            self.dismiss_transient_notice_on_user_action();
+                        }
+                        Err(err) if attachable_session => {
+                            if let (Some(sid), Some(target)) = (surface_id, target) {
+                                if self.providers.contains_key(&sid) {
+                                    if let Some(term) = self.terminal_mut(sid) {
+                                        term.wait("attaching (sign-in required)");
+                                    }
+                                    let ticket = self.terms.dir.attach(&target, &term_id);
+                                    self.terms.requests.insert(ticket, sid);
+                                }
+                            }
+                            self.terms.dir.refresh();
+                            self.fleet.request_refresh();
+                            self.record_diagnostic_notice(
+                                "warn",
+                                "fleet",
+                                format!("{name}: sign-in needed"),
+                                format!("spawned {name}@{host_label} (sign-in needed): {err}"),
+                                NOTICE_ACTION_WARN_COLOR,
+                            );
+                        }
+                        Err(err) => {
+                            if let Some(sid) = surface_id {
+                                if self.providers.contains_key(&sid) {
+                                    self.terms.failed_agent_spawns.insert(sid);
+                                    if let Some(term) = self.terminal_mut(sid) {
+                                        term.wait(&format!("Spawn failed: {err}"));
+                                    }
+                                }
+                            }
+                            self.record_diagnostic_error(
+                                "fleet",
+                                "SPAWN ERR",
+                                format!("spawn {name}@{host_label} failed: {err}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Remote groups: `host` serves `groups` (its `termd_namespaces` in the fleet model) while
@@ -668,7 +1108,9 @@ impl StageApp {
                     id: t.id(),
                     live: t.is_live(),
                     waiting_why: t.waiting_why(),
-                    in_flight: in_flight.contains(&sid),
+                    in_flight: in_flight.contains(&sid)
+                        || self.terms.pending_agent_spawns.contains(&sid)
+                        || self.terms.failed_agent_spawns.contains(&sid),
                     tried_at: self.terms.tried.get(&sid).copied(),
                     unborn: t.spawn_options().is_some(),
                     live_since: self.terms.live_since.get(t.target()).copied(),
@@ -717,6 +1159,12 @@ impl StageApp {
         self.terms
             .pending_spawn_labels
             .retain(|sid, _| providers.contains_key(sid));
+        self.terms
+            .pending_agent_spawns
+            .retain(|sid| providers.contains_key(sid));
+        self.terms
+            .failed_agent_spawns
+            .retain(|sid| providers.contains_key(sid));
         let held: HashSet<Target> = providers
             .values()
             .filter_map(|p| match p {

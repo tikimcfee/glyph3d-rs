@@ -369,6 +369,14 @@ pub enum ControlCommand {
         #[serde(default)]
         line: Option<u32>,
     },
+    /// Open or close the native Fleet Spawn Modal (`"agent"` or `"shell"`, optional target `host`).
+    SetSpawnModal {
+        open: bool,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        host: Option<String>,
+    },
     /// A `live` command: guest modules of a Stage that runs as a Relax live session
     /// ([`crate::live`]). A Stage built by rustc answers that it is not live.
     Live {

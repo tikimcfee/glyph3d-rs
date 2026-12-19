@@ -281,8 +281,12 @@ pub enum DockAction {
     KillHidden(String),
     /// Fold or unfold a group in the list.
     FoldGroup(String),
+    /// Spawn a new shell terminal inside a local or remote `ns@host` group (`dock:spawn_group:*`).
+    SpawnInGroup(String),
     /// Two-step stop of a whole group.
     StopGroup(String),
+    /// Open the native Fleet Spawn Modal (`dock:spawn_agent`).
+    OpenSpawnModal,
     ToggleCollapse,
     FlipSide,
     SetSide(DockSide),
@@ -396,6 +400,7 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
         "dock:toggle_minimap" => return Some(DockAction::ToggleMinimap),
         "dock:toggle_settings" => return Some(DockAction::ToggleSettings),
         "dock:spawn_terminal" => return Some(DockAction::SpawnTerminal),
+        "dock:spawn_agent" => return Some(DockAction::OpenSpawnModal),
         "dock:spawn_repo" => return Some(DockAction::SpawnRepoScene),
         "dock:toggle_palette" => return Some(DockAction::TogglePalette),
         "dock:tab:workspace" => return Some(DockAction::SetTab(DockTab::Workspace)),
@@ -427,6 +432,9 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
     }
     if let Some(rest) = hit_id.strip_prefix("dock:group:") {
         return (!rest.is_empty()).then(|| DockAction::FoldGroup(rest.to_owned()));
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:spawn_group:") {
+        return (!rest.is_empty()).then(|| DockAction::SpawnInGroup(rest.to_owned()));
     }
     if let Some(rest) = hit_id.strip_prefix("dock:stop_group:") {
         return (!rest.is_empty()).then(|| DockAction::StopGroup(rest.to_owned()));

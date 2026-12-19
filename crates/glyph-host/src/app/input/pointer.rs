@@ -49,6 +49,7 @@ impl StageApp {
         let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = MotionView {
             palette_open: self.palette.is_open(),
+            spawn_modal_open: self.spawn_modal.is_open(),
             context_menu_open: self.context_menu.is_open(),
             viewer_here: overlay_here,
             viewer_open: self.viewer.is_open(),
@@ -66,6 +67,12 @@ impl StageApp {
         for stage in route_motion(&view) {
             let consumed = match stage {
                 MotionStage::Palette => true,
+                MotionStage::SpawnModal => {
+                    self.leave_hover();
+                    let icon = self.spawn_modal.hover_cursor(pt);
+                    self.set_output_cursor(output_id, icon);
+                    true
+                }
                 MotionStage::ContextMenu => {
                     self.context_menu_motion(output_id, pt);
                     true
@@ -275,8 +282,9 @@ impl StageApp {
         if !over_terminal_link {
             self.clear_hovered_terminal_link();
         }
-        let over_empty_cue_btn =
-            !over_popup && dock_cursor.is_none() && self.empty_viewport_cue_hit(output_id, pt);
+        let over_empty_cue_btn = !over_popup
+            && dock_cursor.is_none()
+            && self.empty_viewport_cue_hit(output_id, pt).is_some();
         let icon = if let Some(icon) = dock_cursor {
             icon
         } else if over_empty_cue_btn || over_terminal_link {
@@ -397,20 +405,24 @@ impl StageApp {
             shift: mods.shift,
             super_key: mods.super_key,
             palette_open: self.palette.is_open(),
+            spawn_modal_open: self.spawn_modal.is_open(),
             viewer_here: self.viewer.is_open() && overlay_here,
             guide_here: self.guide.is_open() && overlay_here,
             settings_here: self.settings.is_open() && overlay_here,
             overlay_captured: self.template_pointer_captured
                 || self.perf_hud_pointer_captured
                 || self.live_pointer_captured
-                || self.empty_cue_pointer_captured,
+                || self.empty_cue_pointer_captured
+                || self.spawn_modal_pointer_captured,
             link_click_captured: self.link_click_captured,
             link_click_candidate: pressed && left && self.link_modifier_held(),
             dock_pointer_active: self.dock.is_pointer_active(),
             over_template: (pressed && self.live_hud_hit(output_id, pt).is_some())
                 || self.template_hit(output_id, pt).is_some(),
             over_perf_hud: self.perf_hud_hit(output_id, pt).is_some(),
-            over_empty_cue_button: pressed && left && self.empty_viewport_cue_hit(output_id, pt),
+            over_empty_cue_button: pressed
+                && left
+                && self.empty_viewport_cue_hit(output_id, pt).is_some(),
             orbiting: self.alt_orbit_drag.is_some(),
             window_dragging: self.drag.is_active(),
             over_popup: self.over_popup(output_id, pt),
@@ -435,18 +447,24 @@ impl StageApp {
         .is_some()
     }
 
-    /// Whether `pt` hits the calm empty-viewport `+ Terminal` button on `output_id`.
-    fn empty_viewport_cue_hit(&self, output_id: OutputId, pt: Vec2) -> bool {
-        let Some((rect, dl)) = self
+    /// Which empty-viewport action button `pt` hits (`+ Terminal` or `+ Agent`), if any.
+    fn empty_viewport_cue_hit(&self, output_id: OutputId, pt: Vec2) -> Option<&'static str> {
+        let (rect, dl) = self
             .outputs
             .get(&output_id)
-            .and_then(|o| o.empty_viewport_cue.as_ref())
-        else {
-            return false;
-        };
-        rect.contains(pt)
-            && dl.hit_test(pt.x - rect.x, pt.y - rect.y)
-                == Some(glyph_ui::EMPTY_VIEWPORT_SPAWN_HIT_ID)
+            .and_then(|o| o.empty_viewport_cue.as_ref())?;
+        if !rect.contains(pt) {
+            return None;
+        }
+        match dl.hit_test(pt.x - rect.x, pt.y - rect.y) {
+            Some(glyph_ui::EMPTY_VIEWPORT_SPAWN_HIT_ID) => {
+                Some(glyph_ui::EMPTY_VIEWPORT_SPAWN_HIT_ID)
+            }
+            Some(glyph_ui::EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID) => {
+                Some(glyph_ui::EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID)
+            }
+            _ => None,
+        }
     }
 
     /// The PerfHud under `pt`: `Some(true)` over its close button, `Some(false)` over the card.
@@ -479,6 +497,22 @@ impl StageApp {
         match stage {
             ButtonStage::Palette => {
                 self.palette_button(event_loop, output_id, pt, left_press, pressed);
+                true
+            }
+            ButtonStage::SpawnModal => {
+                if pressed {
+                    if btn == MouseButton::Left {
+                        self.spawn_modal_pointer_captured = true;
+                    }
+                    self.dismiss_grabbing_popups_except(None);
+                    self.leave_hover();
+                    let outcome =
+                        self.spawn_modal
+                            .handle_mouse_press(pt, btn, self.fleet_spawn.roster());
+                    self.apply_spawn_modal_outcome(outcome);
+                } else if btn == MouseButton::Left {
+                    self.spawn_modal_pointer_captured = false;
+                }
                 true
             }
             ButtonStage::ContextMenu => {
@@ -524,6 +558,7 @@ impl StageApp {
                 self.perf_hud_pointer_captured = false;
                 self.live_pointer_captured = false;
                 self.empty_cue_pointer_captured = false;
+                self.spawn_modal_pointer_captured = false;
                 true
             }
             ButtonStage::TerminalLinkRelease => {
@@ -578,7 +613,14 @@ impl StageApp {
                 self.empty_cue_pointer_captured = true;
                 self.dismiss_grabbing_popups_except(None);
                 self.leave_hover();
-                let _ = self.spawn_terminal(None, None);
+                match self.empty_viewport_cue_hit(output_id, pt) {
+                    Some(glyph_ui::EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID) => {
+                        self.open_spawn_modal(glyph_ui::SpawnMode::Agent, None);
+                    }
+                    _ => {
+                        let _ = self.spawn_terminal(None, None);
+                    }
+                }
                 self.drain_wm_effects();
                 self.screens.mark_redraw_all();
                 true
@@ -932,6 +974,7 @@ impl StageApp {
         let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = WheelView {
             palette_open: self.palette.is_open(),
+            spawn_modal_open: self.spawn_modal.is_open(),
             context_menu_open: self.context_menu.is_open(),
             viewer_here: self.viewer.is_open() && overlay_here,
             guide_here: self.guide.is_open() && overlay_here,

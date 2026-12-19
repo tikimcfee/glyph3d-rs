@@ -64,6 +64,7 @@ use crate::dock::{
 };
 use crate::drag::DragController;
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
+use crate::fleet_spawn::FleetSpawnManager;
 use crate::guide::GuideWindow;
 use crate::input::{HostKeyCommand, HoverOwner, ModifierTracker, PointerRouter, PopupHitRegion};
 use crate::keybinds::{KeybindAction, KeybindRegistry};
@@ -89,6 +90,7 @@ use crate::providers::{
 };
 use crate::screens::{default_camera_for_viewport, ScreenSet};
 use crate::settings::{SettingsOutcome, SettingsWindow};
+use crate::spawn_modal::SpawnModalWindow;
 use crate::state_store::{
     load_stage_state_detailed, match_restored_windows, quarantine_corrupt_state,
     resolve_state_path, save_stage_state, LoadStateError, StageStateFile, StateAutosave,
@@ -113,6 +115,7 @@ pub enum HostUserEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PasteTarget {
     Palette,
+    SpawnModal,
     ViewerSearch,
     GuideSearch,
     SettingsText,
@@ -216,6 +219,10 @@ pub struct StageApp {
     guide_layer: LayerSurfaceId,
     viewer: FileViewerWindow,
     viewer_layer: LayerSurfaceId,
+    spawn_modal: SpawnModalWindow,
+    spawn_modal_layer: LayerSurfaceId,
+    spawn_modal_pointer_captured: bool,
+    fleet_spawn: FleetSpawnManager,
     hovered_link: Option<links::HoveredTerminalLink>,
     hovered_link_gen: u64,
     link_click_captured: bool,
@@ -351,6 +358,10 @@ impl StageApp {
             guide_layer: LayerSurfaceId(u64::MAX - 3),
             viewer: FileViewerWindow::new(),
             viewer_layer: LayerSurfaceId(u64::MAX - 4),
+            spawn_modal: SpawnModalWindow::new(),
+            spawn_modal_layer: LayerSurfaceId(u64::MAX - 6),
+            spawn_modal_pointer_captured: false,
+            fleet_spawn: FleetSpawnManager::new(),
             hovered_link: None,
             hovered_link_gen: 0,
             link_click_captured: false,
@@ -423,6 +434,8 @@ impl StageApp {
     pub(super) fn active_ui_text_target(&self) -> Option<PasteTarget> {
         if self.palette.is_open() {
             Some(PasteTarget::Palette)
+        } else if self.spawn_modal.is_open() {
+            Some(PasteTarget::SpawnModal)
         } else if self.viewer.is_open() && self.viewer.is_search_focused() {
             Some(PasteTarget::ViewerSearch)
         } else if self.guide.is_open() && self.guide.is_search_focused() {

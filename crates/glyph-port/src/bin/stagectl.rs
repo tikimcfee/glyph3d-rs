@@ -2283,6 +2283,16 @@ fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse) -> String
                 "viewer closed".to_owned()
             }
         }
+        ControlCommand::SetSpawnModal { .. } => {
+            if result.get("open").and_then(serde_json::Value::as_bool) == Some(true) {
+                match str_field(result, "mode") {
+                    Some(m) => format!("spawn modal opened ({m})"),
+                    None => "spawn modal opened".to_owned(),
+                }
+            } else {
+                "spawn modal closed".to_owned()
+            }
+        }
         _ => pretty(),
     }
 }

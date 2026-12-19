@@ -312,6 +312,16 @@ fn project_agents(view: &View, local_host: Option<&str>) -> Vec<FleetAgent> {
         .collect()
 }
 
+/// One fleet host known to Stage (the local host first, then linked peers in view order).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetHostInfo {
+    pub name: String,
+    pub is_local: bool,
+    pub up: bool,
+    #[serde(default)]
+    pub termd_namespaces: Vec<String>,
+}
+
 /// The projection Stage reads, rebuilt when the fleet publishes a new snapshot.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Seen {
@@ -321,6 +331,41 @@ struct Seen {
     last_error: Option<String>,
     /// Each reachable peer host and the termd groups it serves.
     host_groups: Vec<(String, Vec<String>)>,
+    /// Full host inventory (local host first, then all linked peer hosts including offline ones).
+    hosts: Vec<FleetHostInfo>,
+}
+
+fn project_hosts(snap: &fleet_client::Snapshot) -> Vec<FleetHostInfo> {
+    let mut out = Vec::new();
+    let local_name = snap
+        .local_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(local) = local_name {
+        let local_view = snap.model.view.hosts.iter().find(|h| h.host == local);
+        out.push(FleetHostInfo {
+            name: local.to_owned(),
+            is_local: true,
+            up: snap.connected || local_view.is_some_and(|h| h.reachable),
+            termd_namespaces: local_view
+                .map(|h| h.termd_namespaces.clone())
+                .unwrap_or_default(),
+        });
+    }
+    for peer in snap.linked_hosts() {
+        let name = peer.host.trim();
+        if name.is_empty() || out.iter().any(|h| h.name == name) {
+            continue;
+        }
+        out.push(FleetHostInfo {
+            name: name.to_owned(),
+            is_local: false,
+            up: peer.reachable,
+            termd_namespaces: peer.groups,
+        });
+    }
+    out
 }
 
 /// What to tell the directory when the fleet's hosts move from `prev` to `next`: every host in
@@ -365,6 +410,7 @@ fn reproject(seen: &Mutex<Arc<Seen>>, snap: &fleet_client::Snapshot) -> bool {
             .filter(|h| h.reachable)
             .map(|h| (h.host, h.groups))
             .collect(),
+        hosts: project_hosts(snap),
     };
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     if **seen == next {
@@ -455,6 +501,44 @@ impl FleetBridge {
         self.fleet.as_deref().map(Fleet::stream_socket)
     }
 
+    /// Live host inventory (local host first, followed by linked peer hosts including offline
+    /// peers) while connected; empty while disconnected.
+    #[must_use]
+    pub fn hosts(&self) -> Vec<FleetHostInfo> {
+        let seen = self.seen();
+        if seen.connected {
+            seen.hosts.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_fixed_hosts(
+        local_host: Option<String>,
+        hosts: Vec<FleetHostInfo>,
+        agents: Vec<FleetAgent>,
+    ) -> Self {
+        let host_groups = hosts
+            .iter()
+            .filter(|h| !h.is_local && h.up)
+            .map(|h| (h.name.clone(), h.termd_namespaces.clone()))
+            .collect();
+        Self {
+            fleet: None,
+            fixed: true,
+            seen: Arc::new(Mutex::new(Arc::new(Seen {
+                agents,
+                local_host,
+                connected: true,
+                host_groups,
+                hosts,
+                ..Seen::default()
+            }))),
+        }
+    }
+
     /// Reachable peer hosts and their termd groups while connected; empty while disconnected.
     #[must_use]
     pub fn host_groups(&self) -> Vec<(String, Vec<String>)> {
@@ -534,6 +618,7 @@ impl FleetBridge {
             "connected": seen.connected,
             "transport": "control.sock",
             "local_host": seen.local_host,
+            "hosts": seen.hosts,
             "count": seen.agents.len(),
             "agents": seen.agents,
             "last_error": seen.last_error,

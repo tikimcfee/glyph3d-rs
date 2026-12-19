@@ -1308,3 +1308,219 @@ fn sidebar_toggle_in_overview_and_3d_freezes_panes_and_minimap_then_reflows_in_2
         "exiting 3D with 300px sidebar must reflow panes cleanly to working_area"
     );
 }
+
+#[test]
+fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
+    use crate::dock::{parse_dock_hit_action, DockAction};
+    use crate::fleet_bridge::{FleetBridge, FleetHostInfo};
+    use crate::fleet_spawn::{
+        build_agent_spawn_cmd, parse_roster_json, AgentModelSelection, AgentSpawnRequest,
+    };
+    use term_session::{NsState, Snapshot, Target, TermInfo};
+
+    let dir = private_dir("fspn-integration");
+    let mut app = test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out);
+    app.live_config.anim.enabled = false;
+
+    // 1. With fleet disabled (`FleetBridge::disabled`), sidebar & empty viewport gate `+Agent` off.
+    let _ = app.step_animations(0.016);
+    let hud_off = app.build_hud_for_output(out, None);
+    let cue_off = hud_off
+        .iter()
+        .find(|(lid, _, _)| *lid == app.empty_viewport_layer)
+        .expect("empty viewport cue present");
+    assert!(!cue_off
+        .2
+        .hit_boxes
+        .iter()
+        .any(|hb| hb.id == glyph_ui::EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID));
+    let dock_off = hud_off
+        .iter()
+        .find(|(lid, _, _)| *lid == app.outputs[&out].hud.dock)
+        .expect("dock layer present");
+    assert!(!dock_off
+        .2
+        .hit_boxes
+        .iter()
+        .any(|hb| hb.id == "dock:spawn_agent"));
+
+    // 2. Enable synthetic fleet with local + remote host + roster -> `+Agent` appears in dock &
+    // empty viewport, and `SetSpawnModal` opens/switches Agent & Shell modes in SurfaceTree.
+    app.fleet = FleetBridge::with_fixed_hosts(
+        Some("workstation".into()),
+        vec![
+            FleetHostInfo {
+                name: "workstation".into(),
+                is_local: true,
+                up: true,
+                termd_namespaces: vec!["default".into(), "agents".into()],
+            },
+            FleetHostInfo {
+                name: "laptop".into(),
+                is_local: false,
+                up: true,
+                termd_namespaces: vec!["agents".into(), "work".into()],
+            },
+        ],
+        Vec::new(),
+    );
+    app.fleet_spawn.set_roster_for_test(
+        parse_roster_json(
+            r#"{"hosts":[{"host":"workstation","entries":[{"key":"claude/opus@high","harness":"claude","model":"opus","effort":"high","speed":"med","cost":"high","enabled":true,"available":true}]}]}"#,
+        )
+        .unwrap(),
+    );
+
+    let hud_on = app.build_hud_for_output(out, None);
+    let cue_on = hud_on
+        .iter()
+        .find(|(lid, _, _)| *lid == app.empty_viewport_layer)
+        .expect("empty viewport cue");
+    assert!(cue_on
+        .2
+        .hit_boxes
+        .iter()
+        .any(|hb| hb.id == glyph_ui::EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID));
+    let dock_on = hud_on
+        .iter()
+        .find(|(lid, _, _)| *lid == app.outputs[&out].hud.dock)
+        .expect("dock layer");
+    assert!(dock_on
+        .2
+        .hit_boxes
+        .iter()
+        .any(|hb| hb.id == "dock:spawn_agent"));
+
+    // Verify dock group `+` hit ID parsing & local group spawn routing.
+    assert_eq!(
+        parse_dock_hit_action("dock:spawn_agent"),
+        Some(DockAction::OpenSpawnModal)
+    );
+    assert_eq!(
+        parse_dock_hit_action("dock:spawn_group:work@laptop"),
+        Some(DockAction::SpawnInGroup("work@laptop".into()))
+    );
+
+    // Open Spawn Modal via ControlCommand::SetSpawnModal (Agent mode, then Shell mode on laptop).
+    let (r_open, _) = send(
+        &mut app,
+        ControlCommand::SetSpawnModal {
+            open: true,
+            mode: Some("agent".into()),
+            host: None,
+        },
+    );
+    assert_eq!(ok(&r_open)["open"], true);
+    assert_eq!(ok(&r_open)["mode"], "agent");
+    assert_eq!(ok(&r_open)["host"], "workstation");
+    assert!(app.spawn_modal.is_open());
+
+    let (r_tree, _) = send(&mut app, ControlCommand::SurfaceTree);
+    let layers = ok(&r_tree)["outputs"][0]["hud_layers"]
+        .as_array()
+        .expect("hud_layers");
+    let modal_layer = layers
+        .iter()
+        .find(|l| l["kind"] == "spawn_modal")
+        .expect("spawn_modal layer in SurfaceTree");
+    assert_eq!(modal_layer["mode"], "agent");
+    assert!(!app.is_wm_hud_hit_layer(app.spawn_modal_layer));
+
+    // Invalid mode rejected cleanly without crashing.
+    let (r_bad, _) = send(
+        &mut app,
+        ControlCommand::SetSpawnModal {
+            open: true,
+            mode: Some("bogus".into()),
+            host: None,
+        },
+    );
+    assert!(!r_bad.ok);
+
+    // Close modal cleanly.
+    let (r_close, _) = send(
+        &mut app,
+        ControlCommand::SetSpawnModal {
+            open: false,
+            mode: None,
+            host: None,
+        },
+    );
+    assert_eq!(ok(&r_close)["open"], false);
+    assert!(!app.spawn_modal.is_open());
+
+    // 3. Waiting-pane persistence & deduplication: when `agents` namespace is ALREADY `Live`
+    // (without `agent-helper-1` yet), opening a waiting pane protected by `pending_agent_spawns`
+    // must NOT be dropped by `terminal_plan::plan()`, and re-requesting the same agent focuses
+    // the existing pane instead of opening a duplicate!
+    let agents_target = Target::namespace("agents");
+    let mut snap = Snapshot {
+        version: 10,
+        ..Snapshot::default()
+    };
+    let other_info: TermInfo = serde_json::from_value(serde_json::json!({
+        "id": "agent-other", "handle": 1, "pid": 2, "argv": [], "cwd": "/tmp", "cols": 80, "rows": 24,
+        "title": "other", "alt": false, "seq": 0, "created_at": 0,
+        "subscribers": { "own": 0, "attach": 0, "watch": 0 }
+    }))
+    .unwrap();
+    snap.namespaces
+        .insert(agents_target.clone(), NsState::Live(vec![other_info]));
+    app.terms.set_snapshot_for_test(snap);
+
+    let (w_wait, sid_wait) = app
+        .open_terminal_window(
+            agents_target.clone(),
+            "agent-helper-1".into(),
+            Some("helper-1".into()),
+            "Spawning helper-1 on workstation...",
+            glyph_wm::SplitPlacement::Default,
+            true,
+        )
+        .expect("open waiting agent pane");
+    app.terms.pending_agent_spawns.insert(sid_wait);
+
+    // Run `terminal_plan::plan` directly against the live `agents` snapshot -> ZERO Step::Drop!
+    let views = vec![crate::terminal_plan::WindowView {
+        surface: sid_wait,
+        target: &agents_target,
+        id: "agent-helper-1",
+        live: false,
+        waiting_why: Some("Spawning helper-1 on workstation..."),
+        in_flight: app.terms.pending_agent_spawns.contains(&sid_wait),
+        tried_at: None,
+        unborn: false,
+        live_since: Some(10),
+    }];
+    let mut boot = None;
+    let steps = crate::terminal_plan::plan(
+        app.terms.snapshot(),
+        &app.terms.local,
+        &views,
+        &mut boot,
+        None,
+    );
+    assert!(
+        !steps.iter().any(
+            |s| matches!(s, crate::terminal_plan::Step::Drop { surface } if *surface == sid_wait)
+        ),
+        "pending agent spawn pane must not be dropped while agents namespace is live: {steps:?}"
+    );
+
+    // Calling `spawn_fleet_agent_into_viewport` for the same agent deduplicates to the open pane!
+    let built = build_agent_spawn_cmd(&AgentSpawnRequest {
+        name: "helper-1".into(),
+        host: Some("workstation".into()),
+        is_local: true,
+        selection: AgentModelSelection::Pick("feature".into()),
+        cwd: None,
+        trust_workspace: true,
+    })
+    .unwrap();
+    let count_before = app.wm.windows.len();
+    app.spawn_fleet_agent_into_viewport(built);
+    assert_eq!(app.wm.windows.len(), count_before);
+    assert_eq!(app.wm.focused_window(), Some(w_wait));
+}

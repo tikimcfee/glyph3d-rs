@@ -24,6 +24,8 @@ pub(super) struct KeyView {
     /// The key's press was taken by Stage, so its release (and repeats) must not leak.
     pub(super) swallowed: bool,
     pub(super) palette_open: bool,
+    /// The native Fleet Spawn Modal is open: modal backdrop & text focus.
+    pub(super) spawn_modal_open: bool,
     /// The palette is open as the terminal rename prompt.
     pub(super) rename_open: bool,
     /// The right-click context menu is open: it is modal.
@@ -102,6 +104,8 @@ pub(super) enum KeyRoute {
     SettingsSearch,
     /// The command palette takes the press; a release goes nowhere.
     Palette,
+    /// The native Fleet Spawn Modal takes the press; a release goes nowhere.
+    SpawnModal,
     /// An auto-repeat of a key whose press Stage took.
     IgnoreSwallowedRepeat,
     /// The focused window gets the key.
@@ -128,6 +132,7 @@ impl KeyRoute {
                 | Self::Guide
                 | Self::SettingsSearch
                 | Self::Palette
+                | Self::SpawnModal
         )
     }
 }
@@ -212,6 +217,9 @@ pub(super) fn route_key_for_os(v: &KeyView, is_macos: bool) -> (KeyRoute, bool) 
             return (KeyRoute::UiTextEdit(chord), dismiss_notice);
         }
     }
+    if v.pressed && v.spawn_modal_open && !v.palette_open {
+        return (KeyRoute::SpawnModal, dismiss_notice);
+    }
     if v.settings_editing_text && !v.palette_open {
         return (KeyRoute::SettingsEdit, false);
     }
@@ -276,6 +284,8 @@ pub(super) struct ButtonView {
     pub(super) shift: bool,
     pub(super) super_key: bool,
     pub(super) palette_open: bool,
+    /// The native Fleet Spawn Modal is open: modal backdrop absorbs all button events.
+    pub(super) spawn_modal_open: bool,
     /// The right-click context menu is open: it is modal.
     pub(super) context_menu_open: bool,
     /// The context menu took this button's press: its release is the menu's too.
@@ -322,6 +332,8 @@ pub(super) struct ButtonView {
 pub(super) enum ButtonStage {
     /// The command palette is modal: it takes every button event.
     Palette,
+    /// The Fleet Spawn Modal is modal: it takes every button event.
+    SpawnModal,
     /// The open context menu is modal: a press runs a row or dismisses it; a release it
     /// captured ends there.
     ContextMenu,
@@ -374,6 +386,9 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
     }
     if v.context_menu_open || (!v.pressed && v.context_release_captured) {
         return vec![S::ContextMenu];
+    }
+    if v.spawn_modal_open {
+        return vec![S::SpawnModal];
     }
     let mut stages = Vec::new();
     if !v.pressed {
@@ -460,6 +475,7 @@ pub(super) fn opens_context_menu(v: &ButtonView) -> bool {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct MotionView {
     pub(super) palette_open: bool,
+    pub(super) spawn_modal_open: bool,
     /// The context menu is open: the move only selects its row under the pointer.
     pub(super) context_menu_open: bool,
     pub(super) viewer_here: bool,
@@ -485,6 +501,8 @@ pub(super) struct MotionView {
 pub(super) enum MotionStage {
     /// The palette is open: the move only updates the pointer position.
     Palette,
+    /// The Fleet Spawn Modal is open: updates hover cursor over modal controls.
+    SpawnModal,
     /// The context menu is open: the move selects the row under the pointer.
     ContextMenu,
     /// File Viewer's own drag or capture.
@@ -516,6 +534,9 @@ pub(super) fn route_motion(v: &MotionView) -> Vec<MotionStage> {
     }
     if v.context_menu_open {
         return vec![S::ContextMenu];
+    }
+    if v.spawn_modal_open {
+        return vec![S::SpawnModal];
     }
     let mut stages = Vec::new();
     if v.viewer_here && v.viewer_captured {
@@ -556,6 +577,7 @@ pub(super) fn route_motion(v: &MotionView) -> Vec<MotionStage> {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct WheelView {
     pub(super) palette_open: bool,
+    pub(super) spawn_modal_open: bool,
     /// The context menu is open: the wheel goes nowhere.
     pub(super) context_menu_open: bool,
     /// File Viewer is open and drawn on this output.
@@ -587,7 +609,7 @@ pub(super) enum WheelStage {
 
 pub(super) fn route_wheel(v: &WheelView) -> Vec<WheelStage> {
     use WheelStage as S;
-    if v.palette_open || v.context_menu_open {
+    if v.palette_open || v.context_menu_open || v.spawn_modal_open {
         return Vec::new();
     }
     let mut stages = Vec::new();

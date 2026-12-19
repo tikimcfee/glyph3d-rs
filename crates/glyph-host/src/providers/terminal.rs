@@ -376,8 +376,23 @@ impl TerminalSpawner {
     /// Options for a terminal on another host: the local env (this display) means nothing there.
     #[must_use]
     pub fn remote(id: String, command: Option<Vec<String>>) -> SpawnOptions {
+        Self::remote_with_cwd(id, command, None)
+    }
+
+    /// Options for a terminal on another host with an optional working directory (`~`, `~/...`,
+    /// or `/...` on that host).
+    #[must_use]
+    pub fn remote_with_cwd(
+        id: String,
+        command: Option<Vec<String>>,
+        cwd: Option<String>,
+    ) -> SpawnOptions {
         let mut opts = SpawnOptions::shell(id, DEFAULT_COLS, DEFAULT_ROWS);
         opts.argv = command.filter(|argv| !argv.is_empty());
+        opts.cwd = cwd.and_then(|dir| {
+            let trimmed = dir.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
         opts
     }
 }

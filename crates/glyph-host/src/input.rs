@@ -61,6 +61,13 @@ pub enum HostKeyCommand {
     KillApp(u32),
     /// Two-step stop of a whole terminal group, by its dock key (`ns`, `ns@host`).
     StopGroup(String),
+    /// Open the native Fleet Spawn Modal (optionally preselecting `mode` and `host`).
+    OpenSpawnModal {
+        mode: Option<glyph_ui::SpawnMode>,
+        host: Option<String>,
+    },
+    /// Spawn a new shell inside a local or remote `ns@host` group key.
+    SpawnInGroup(String),
     /// Toggle the native `glyph-ui` performance & telemetry HUD (`Mod+F1`).
     TogglePerfHud,
     /// Open or close the native floating Stage Settings window (`Mod+,`).

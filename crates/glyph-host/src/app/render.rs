@@ -451,6 +451,7 @@ impl StageApp {
             && layer_id != self.settings_layer
             && layer_id != self.guide_layer
             && layer_id != self.viewer_layer
+            && layer_id != self.spawn_modal_layer
             && !Self::is_live_hud_layer(layer_id)
             && !self.templates.values().any(|(lid, _)| *lid == layer_id)
     }

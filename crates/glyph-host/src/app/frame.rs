@@ -573,6 +573,9 @@ impl StageApp {
         if fleet_dirty && self.palette.is_open() {
             self.hydrate_palette_dynamic();
         }
+        if fleet_dirty && self.spawn_modal.is_open() {
+            self.sync_spawn_modal_live_data();
+        }
         self.flush_completed_gpu_releases();
         if let Some(text) = self
             .clipboard
@@ -644,6 +647,7 @@ impl StageApp {
         let pixels_uploaded = self.upload_provider_pixels();
         let providers_dirty =
             self.poll_providers(dt) || wayland_events || ring_events || wayland_frame_requested;
+        let fleet_spawn_dirty = self.drain_fleet_spawn_events();
         self.drain_wm_effects();
         let terminals_dirty = self.sync_terminals();
 
@@ -697,6 +701,7 @@ impl StageApp {
             || pixels_uploaded
             || any_provider_animating
             || fleet_dirty
+            || fleet_spawn_dirty
             || watchers_dirty
             || terminals_dirty
             || live_phase_dirty

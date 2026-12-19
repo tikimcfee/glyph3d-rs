@@ -141,6 +141,12 @@ impl StageApp {
             HostKeyCommand::StopGroup(key) => {
                 let _ = self.trigger_stop_group(&key, ArmedBy::Ui);
             }
+            HostKeyCommand::OpenSpawnModal { mode, host } => {
+                self.open_spawn_modal(mode.unwrap_or(glyph_ui::SpawnMode::Agent), host.as_deref());
+            }
+            HostKeyCommand::SpawnInGroup(key) => {
+                let _ = self.spawn_in_group(&key);
+            }
             HostKeyCommand::TogglePerfHud => {
                 let mut next = self.debug_overlay;
                 next.toggle_perf_hud();
@@ -230,6 +236,16 @@ impl StageApp {
                         if !clean.is_empty()
                             && self.palette.handle_text(&clean) == PaletteOutcome::Updated
                         {
+                            changed = true;
+                        }
+                    }
+                }
+                PasteTarget::SpawnModal => {
+                    if self.spawn_modal.is_open() {
+                        let clean = sanitize_single_line_paste(&text);
+                        if !clean.is_empty() {
+                            let outcome = self.spawn_modal.insert_text(&clean);
+                            self.apply_spawn_modal_outcome(outcome);
                             changed = true;
                         }
                     }
@@ -324,6 +340,7 @@ impl StageApp {
         let read_target_text = |app: &Self| -> String {
             match target {
                 PasteTarget::Palette => app.palette.query_text().to_owned(),
+                PasteTarget::SpawnModal => app.spawn_modal.active_text().to_owned(),
                 PasteTarget::ViewerSearch => app.viewer.search_query().to_owned(),
                 PasteTarget::GuideSearch => app.guide.search_query().to_owned(),
                 PasteTarget::SettingsText => app.settings.active_text().unwrap_or("").to_owned(),
@@ -335,6 +352,10 @@ impl StageApp {
                 if app.palette.clear_query() == PaletteOutcome::Updated {
                     app.screens.mark_redraw_all();
                 }
+            }
+            PasteTarget::SpawnModal => {
+                let outcome = app.spawn_modal.clear_active_field();
+                app.apply_spawn_modal_outcome(outcome);
             }
             PasteTarget::ViewerSearch => {
                 let outcome = app.viewer.clear_search_query();
@@ -792,6 +813,11 @@ impl StageApp {
             self.apply_palette_outcome(event_loop, output_id, outcome);
             return;
         }
+        if self.spawn_modal.is_open() {
+            let outcome = self.spawn_modal.insert_text(&text);
+            self.apply_spawn_modal_outcome(outcome);
+            return;
+        }
         if self.viewer.is_search_focused() {
             let outcome = self.viewer.handle_text(&text);
             self.apply_viewer_outcome(outcome);
@@ -894,6 +920,7 @@ impl StageApp {
             mods,
             swallowed: code.is_some_and(|c| self.swallowed_keys.contains(&c)),
             palette_open: self.palette.is_open(),
+            spawn_modal_open: self.spawn_modal.is_open(),
             rename_open: self.palette.rename_prompt().is_some(),
             context_menu_open: self.context_menu.is_open(),
             viewer_open: self.viewer.is_open(),
@@ -1004,6 +1031,14 @@ impl StageApp {
                     let input = key_event_to_surface_input(event, mods);
                     let outcome = self.palette.handle_key(&input);
                     self.apply_palette_outcome(event_loop, output_id, outcome);
+                }
+            }
+            KeyRoute::SpawnModal => {
+                if pressed {
+                    let outcome =
+                        self.spawn_modal
+                            .handle_key_event(code, event.text.as_deref(), mods);
+                    self.apply_spawn_modal_outcome(outcome);
                 }
             }
             KeyRoute::Focused => {

@@ -235,6 +235,9 @@ impl StageApp {
             ControlCommand::SetFileViewer { open, path, line } => {
                 (self.set_file_viewer_reply(id, open, path, line), false)
             }
+            ControlCommand::SetSpawnModal { open, mode, host } => {
+                (self.set_spawn_modal_reply(id, open, mode, host), false)
+            }
             ControlCommand::Live { command } => self.live_reply(id, command),
             _ => (
                 ControlResponse::err(id, "unsupported control command"),
@@ -842,6 +845,42 @@ impl StageApp {
             }
             Err(err) => ControlResponse::err(id, err),
         }
+    }
+
+    fn set_spawn_modal_reply(
+        &mut self,
+        id: u64,
+        open: bool,
+        mode: Option<String>,
+        host: Option<String>,
+    ) -> ControlResponse {
+        if !open {
+            self.spawn_modal.close();
+            self.sync_macos_option_as_alt();
+            self.screens.mark_redraw_all();
+            return ControlResponse::ok(id, serde_json::json!({ "open": false }));
+        }
+        let parsed_mode = match mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match glyph_ui::SpawnMode::parse(raw) {
+                Some(m) => m,
+                None => {
+                    return ControlResponse::err(
+                        id,
+                        format!("invalid spawn modal mode {raw:?}: expected 'agent' or 'shell'"),
+                    );
+                }
+            },
+            None => glyph_ui::SpawnMode::Agent,
+        };
+        self.open_spawn_modal(parsed_mode, host.as_deref());
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "open": true,
+                "mode": self.spawn_modal.mode().as_str(),
+                "host": self.spawn_modal.selected_host_name().unwrap_or(""),
+            }),
+        )
     }
 }
 
