@@ -1136,4 +1136,122 @@ mod tests {
             );
         }
     }
+
+    /// Exact 2D Separating Axis Theorem check for two convex screen-space quads (needed in 3D
+    /// Perspective where yaw + pitch tilt vertical edges diagonally, making axis-aligned screen
+    /// boxes overlap even when adjacent slabs have a crisp visual gap).
+    fn quads_overlap_2d(a: [Vec2; 4], b: [Vec2; 4]) -> bool {
+        const EPS: f32 = 0.5;
+        for quad in [a, b] {
+            for i in 0..4 {
+                let edge = quad[(i + 1) % 4] - quad[i];
+                let axis = Vec2::new(-edge.y, edge.x);
+                if axis.length_squared() < 1e-8 {
+                    continue;
+                }
+                let (mut a_min, mut a_max) = (f32::INFINITY, f32::NEG_INFINITY);
+                for p in a {
+                    let d = p.dot(axis);
+                    a_min = a_min.min(d);
+                    a_max = a_max.max(d);
+                }
+                let (mut b_min, mut b_max) = (f32::INFINITY, f32::NEG_INFINITY);
+                for p in b {
+                    let d = p.dot(axis);
+                    b_min = b_min.min(d);
+                    b_max = b_max.max(d);
+                }
+                let tol = EPS * axis.length();
+                if a_max <= b_min + tol || b_max <= a_min + tol {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn move_right_into_empty_viewport_has_zero_screen_overlap_in_overview_fit_all_and_3d() {
+        use glyph_wm::Direction;
+
+        for dock_w in [0.0_f32, 383.0] {
+            let (mut wm, out) = wm_with_dock(dock_w);
+            let w1 = wm
+                .open_window(WindowSpec::new(SurfaceId(1), "a", "term"))
+                .unwrap();
+            wm.dispatch(WmAction::ToggleFullWidth);
+            let w2 = wm
+                .open_window(WindowSpec::new(SurfaceId(2), "b", "term"))
+                .unwrap();
+            let w3 = wm
+                .open_window(WindowSpec::new(SurfaceId(3), "c", "term"))
+                .unwrap();
+            wm.dispatch(WmAction::FocusWindow(w3));
+            // Trigger the Mod+Shift+Right path onto the +1 empty viewport (0, 1).
+            wm.dispatch(WmAction::MoveDir(Direction::Right));
+            wm.snap_views();
+
+            assert_eq!(wm.active_grid_pos(out), Some((0, 1)));
+            // World-space X ranges must be strictly ordered left-to-right with positive gap.
+            let r1 = wm.windows[&w1].pose.translation.x + wm.windows[&w1].bounds.width;
+            let l2 = wm.windows[&w2].pose.translation.x;
+            let r2 = l2 + wm.windows[&w2].bounds.width;
+            let l3 = wm.windows[&w3].pose.translation.x;
+            assert!(
+                r1 + 1.0 < l2 && r2 + 1.0 < l3,
+                "dock={dock_w}: world X must stay disjoint (r1={r1:.1}, l2={l2:.1}, r2={r2:.1}, l3={l3:.1})"
+            );
+
+            let wa = wm.working_area(out);
+            let vp = (1440.0, 900.0);
+            let cfg = ComposeConfig::default();
+            let fov = StageCamera::default().fov_y;
+
+            // Overview (`Mod+O`), Fit-All (`Mod+G`), and 3D Perspective (`Mod+3`) must all
+            // project the three slabs with zero pairwise screen-space quad overlap!
+            let (ov_t, ov_z) = compute_ortho_camera(&wm, out, vp, wa, true, cfg.overview_zoom);
+            let ov_cam = StageCamera {
+                projection: CameraProjection::Ortho,
+                target: ov_t,
+                zoom: ov_z,
+                ..StageCamera::default()
+            };
+            let (fa_t, fa_z) = compute_fit_all_ortho(&wm, out, vp, wa, cfg.fit_all_min_zoom);
+            let fa_cam = StageCamera {
+                projection: CameraProjection::Ortho,
+                target: fa_t,
+                zoom: fa_z,
+                ..StageCamera::default()
+            };
+            let p3_cam = compute_perspective_landing(&wm, out, vp, wa, &cfg, fov);
+
+            for (label, cam) in [("Overview", ov_cam), ("Fit-All", fa_cam), ("3D", p3_cam)] {
+                let vp_mat = cam.view_proj(vp);
+                let quads: Vec<(glyph_wm::WindowId, [Vec2; 4])> = [w1, w2, w3]
+                    .into_iter()
+                    .map(|wid| {
+                        let w = &wm.windows[&wid];
+                        // Clockwise quad corners: TL, TR, BR, BL.
+                        let world = [
+                            w.pose.translation,
+                            w.pose.translation + Vec3::new(w.bounds.width, 0.0, 0.0),
+                            w.pose.translation + Vec3::new(w.bounds.width, -w.bounds.height, 0.0),
+                            w.pose.translation + Vec3::new(0.0, -w.bounds.height, 0.0),
+                        ];
+                        (wid, world.map(|c| ndc_to_px(vp_mat.project_point3(c), vp)))
+                    })
+                    .collect();
+                for i in 0..quads.len() {
+                    for j in (i + 1)..quads.len() {
+                        let (a, qa) = quads[i];
+                        let (b, qb) = quads[j];
+                        assert!(
+                            !quads_overlap_2d(qa, qb),
+                            "dock={dock_w} {label}: projected screen quads for {a:?} ({qa:?}) and {b:?} ({qb:?}) overlap!"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

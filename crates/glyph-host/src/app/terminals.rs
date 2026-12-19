@@ -347,6 +347,7 @@ impl StageApp {
     ) -> Option<(WindowId, SurfaceId)> {
         if let HostProvider::Terminal(term) = &mut provider {
             term.set_config(self.live_config.terminal.clone());
+            term.set_isolated(self.opts.isolated);
         }
         let meta = provider.as_provider().meta().clone();
         let sid = provider.as_provider().surface_id();

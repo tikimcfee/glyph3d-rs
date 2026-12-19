@@ -11,8 +11,8 @@ use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::UiDrawList;
 use glyph_wm::state::{FLOAT_MIN_HEIGHT, FLOAT_MIN_WIDTH};
 use glyph_wm::{
-    CameraProjection, GutterOrientation, HitTarget, NavigationMode, OutputId, Ray3D, Rect2D,
-    SplitGutter, WindowId, WmAction, WmState, WorkspaceId,
+    CameraProjection, GutterOrientation, HitTarget, LayoutInput, NavigationMode, OutputId, Ray3D,
+    Rect2D, SplitGutter, WindowId, WmAction, WmState, WorkspaceId,
 };
 use winit::window::CursorIcon;
 
@@ -406,7 +406,13 @@ fn screen_to_workspace_strip(
     };
 
     if out.overview || wm.projection == CameraProjection::Perspective {
-        let mut best: Option<(f32, WorkspaceId, Vec2)> = None;
+        let layout_input = LayoutInput {
+            working_area: wa,
+            gap: wm.gap,
+            pad: wm.pad,
+            centering: wm.centering,
+        };
+        let mut best: Option<(f32, f32, WorkspaceId, Vec2)> = None;
         for &ws_id in &out.workspaces {
             let Some(ws) = wm.workspaces.get(&ws_id) else {
                 continue;
@@ -414,8 +420,24 @@ fn screen_to_workspace_strip(
             let Some(world_ydown) = ray_on_z_plane(ray, ws.world_origin.z) else {
                 continue;
             };
-            let strip_x = world_ydown.x - ws.world_origin.x + scroll_x_for(ws.view_offset);
+            let world_rel_x = world_ydown.x - ws.world_origin.x;
+            let strip_x = world_rel_x + scroll_x_for(ws.view_offset);
             let strip_y = world_ydown.y + ws.world_origin.y;
+            let content_w = ws.layout.content_width(layout_input);
+            let (x_min, x_max) = match wm.navigation_mode {
+                NavigationMode::CameraPan => (0.0, content_w.max(wa.width)),
+                NavigationMode::RowSlide => (
+                    (-ws.view_offset).min(0.0),
+                    (content_w - ws.view_offset).max(wa.width),
+                ),
+            };
+            let x_dist = if world_rel_x < x_min {
+                x_min - world_rel_x
+            } else if world_rel_x > x_max {
+                world_rel_x - x_max
+            } else {
+                0.0
+            };
             let y_dist = if strip_y < 0.0 {
                 -strip_y
             } else if strip_y > wa.height {
@@ -423,11 +445,15 @@ fn screen_to_workspace_strip(
             } else {
                 0.0
             };
-            if best.is_none_or(|(d, ..)| y_dist < d) {
-                best = Some((y_dist, ws_id, Vec2::new(strip_x, strip_y)));
+            let dist_sq = x_dist * x_dist + y_dist * y_dist;
+            let center_x_dist = (world_rel_x - 0.5 * (x_min + x_max)).abs();
+            if best.is_none_or(|(bd, bc, ..)| {
+                dist_sq < bd - 1e-3 || ((dist_sq - bd).abs() <= 1e-3 && center_x_dist < bc)
+            }) {
+                best = Some((dist_sq, center_x_dist, ws_id, Vec2::new(strip_x, strip_y)));
             }
         }
-        if let Some((_, ws_id, pt)) = best {
+        if let Some((_, _, ws_id, pt)) = best {
             return Some((ws_id, pt));
         }
     }
@@ -2301,6 +2327,99 @@ mod tests {
         assert_eq!(
             drag.hover_cursor(out_id, v_mid, VP, &cam, &wm, &[], &tbs, 26.0),
             DragCursorHint::Default
+        );
+    }
+
+    #[test]
+    fn overview_and_perspective_drag_target_adjacent_grid_column_by_2d_distance() {
+        let (mut wm, out_id, ws0, mut cam, w1, w2) = setup_wm();
+        let grid_row0 = wm.workspace_grid(out_id)[0].clone();
+        assert_eq!(grid_row0.len(), 2, "row 0 has (0,0) + trailing empty (0,1)");
+        let ws_right = grid_row0[1];
+        assert_ne!(ws0, ws_right);
+
+        // Toggle Overview so both (0,0) and trailing empty (0,1) are reachable in 2D.
+        wm.dispatch(WmAction::ToggleOverview);
+        wm.snap_views();
+        let wa = wm.working_area(out_id);
+        let (ov_target, ov_zoom) =
+            crate::camera_framing::compute_ortho_camera(&wm, out_id, VP, wa, true, 0.35);
+        cam.projection = CameraProjection::Ortho;
+        cam.target = ov_target;
+        cam.zoom = ov_zoom;
+
+        let project = |c: &StageCamera, world: glam::Vec3| -> Vec2 {
+            let ndc = c.view_proj(VP).project_point3(world);
+            Vec2::new((ndc.x + 1.0) * 0.5 * VP.0, (1.0 - ndc.y) * 0.5 * VP.1)
+        };
+
+        // Press on w2's titlebar, drag horizontally right into empty viewport (0, 1).
+        let w2_tl = wm.windows[&w2].pose.translation;
+        let press_px = project(&cam, w2_tl + glam::Vec3::new(80.0, -10.0, 0.0));
+        let ws_right_origin = wm.workspaces[&ws_right].world_origin;
+        let drop_world = ws_right_origin + glam::Vec3::new(wa.width * 0.5, -wa.height * 0.5, 0.0);
+        let drop_px = project(&cam, drop_world);
+
+        let mut drag = DragController::new();
+        let tbs = HashMap::new();
+        let ev_p = drag.on_mouse_press(
+            out_id,
+            press_px,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            26.0,
+            MouseButton::Left,
+            Modifiers::default(),
+            StageModKey::Super,
+        );
+        assert!(ev_p.consumed);
+        let ev_m = drag.on_mouse_move(out_id, drop_px, VP, &cam, &wm);
+        assert!(ev_m.consumed);
+
+        // Drag hint must sit cleanly inside (0, 1) (not bleeding left into (0, 0)).
+        let hint = drag
+            .drag_hint_for_output(out_id, &wm)
+            .expect("drag hint on empty (0,1)");
+        assert!(
+            hint.x >= ws_right_origin.x,
+            "drag hint must sit inside (0,1): hint={hint:?} ws_right={ws_right_origin:?}"
+        );
+        let ev_r = drag.on_mouse_release(out_id, drop_px, VP, &cam, &wm, MouseButton::Left);
+        apply(&mut wm, &ev_r);
+        assert_eq!(
+            wm.window_workspace.get(&w2),
+            Some(&ws_right),
+            "dropping in Overview onto (0, 1) must move w2 into (0, 1), not snap back to (0, 0)"
+        );
+        assert_eq!(wm.window_workspace.get(&w1), Some(&ws0));
+
+        // Now verify 3D Perspective drag back from (0, 1) -> (0, 0) and across to new (0, 2).
+        wm.dispatch(WmAction::ToggleOverview);
+        wm.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+        wm.snap_views();
+        let p3_cam = crate::camera_framing::compute_perspective_landing(
+            &wm,
+            out_id,
+            VP,
+            wa,
+            &crate::live_config::ComposeConfig::default(),
+            StageCamera::default().fov_y,
+        );
+        let grid_after = wm.workspace_grid(out_id)[0].clone();
+        let ws_col2 = grid_after[2];
+        let ws_col2_origin = wm.workspaces[&ws_col2].world_origin;
+        let col2_center_px = project(
+            &p3_cam,
+            ws_col2_origin + glam::Vec3::new(wa.width * 0.5, -wa.height * 0.5, 0.0),
+        );
+        let (picked_ws, _) = screen_to_workspace_strip(&wm, out_id, col2_center_px, VP, &p3_cam)
+            .expect("3D pick on (0, 2)");
+        assert_eq!(
+            picked_ws, ws_col2,
+            "3D Perspective 2D scoring must resolve (0, 2) cleanly"
         );
     }
 }

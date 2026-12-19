@@ -59,12 +59,13 @@ programs, or terminal ownership:
   programs (`*.rs`) and `live/state.json` to `<config_dir>/instances/<ns>/live/` (or an explicit
   `--stage-live-dir <DIR>` / `GLYPH_STAGE_LIVE_DIR`). `stagectl inspect` and `stagectl live list`
   surface `isolated`, `config_path`, and `live_dir`.
-- **Terminal & focus ownership isolation:** Terminals outside a Stage's own home namespace
-  (`--stage-ns`) attach safely without stealing durable `Role::Own` from the owning Stage: they
-  request a protocol 1.9 vacant-only transient lease (`if_vacant: true, transient: true`) and
-  release it immediately on blur, restoring pre-lease size and prior owner in 0 ms. Under
-  `--stage-isolated`, resident `SpawnTerminal` syscalls are also restricted to the instance's own
-  home namespace so an isolated Stage never pops windows into another Stage's strip.
+- **Terminal & focus ownership isolation:** Unowned terminals (`Role::Attach`) passively request
+  vacant-only durable ownership (`if_vacant: true, transient: false`) on layout configures so they
+  resize cleanly with the layout and never revert on blur, without stealing terminals actively owned
+  by another client. Under `--stage-isolated`, terminals outside the instance's own home namespace
+  (`--stage-ns`) stay strictly vacant-only even on explicit focus, and resident `SpawnTerminal`
+  syscalls are restricted to the instance's own home namespace so an isolated Stage never steals
+  ownership from or pops windows into another Stage's strip.
 
 The first start compiles Stage from source: about 20 s on a fast workstation (crates already
 downloaded). Later starts take about 6 s.

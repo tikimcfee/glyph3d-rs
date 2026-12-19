@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use glyph_compose::SceneDump;
 use glyph_ui::UiDrawList;
-use glyph_wm::{LayerSurfaceId, OutputId, Rect2D, WmAction};
+use glyph_wm::{LayerSurfaceId, OutputId, Rect2D, WmAction, WorkspaceId};
 use winit::window::CursorIcon;
 
 use super::hud::OutputHudIds;
@@ -32,6 +32,11 @@ pub(super) struct OutputState {
     pub(super) perf_hud: Option<UiDrawList>,
     /// The calm empty-viewport visual cue drawn last frame, when the active viewport is empty.
     pub(super) empty_viewport_cue: Option<(Rect2D, UiDrawList)>,
+    /// Animated fade-in opacity (`0.0..=1.0`) for the active empty-viewport content-boundary cue.
+    pub(super) empty_cue_opacity: f32,
+    /// Workspace currently driving [`Self::empty_cue_opacity`] so entering a new empty viewport
+    /// resets and fades in cleanly from `0.0`.
+    pub(super) empty_cue_workspace: Option<WorkspaceId>,
     /// Template cards drawn last frame.
     pub(super) template_cards: Vec<RenderedTemplate>,
     /// Live guest HUD cards drawn last frame.
@@ -61,6 +66,8 @@ impl OutputState {
             hit_regions: Vec::new(),
             perf_hud: None,
             empty_viewport_cue: None,
+            empty_cue_opacity: 0.0,
+            empty_cue_workspace: None,
             template_cards: Vec::new(),
             live_hud_cards: Vec::new(),
             probe_redraw_pending: false,
@@ -147,6 +154,8 @@ mod tests {
             }],
             perf_hud: Some(draws.clone()),
             empty_viewport_cue: None,
+            empty_cue_opacity: 0.0,
+            empty_cue_workspace: None,
             template_cards: vec![RenderedTemplate {
                 id: "t".into(),
                 layer_id: LayerSurfaceId(9),

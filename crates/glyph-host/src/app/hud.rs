@@ -712,11 +712,21 @@ impl StageApp {
                 .keybinds
                 .wm_mod()
                 .display_label_for(cfg!(target_os = "macos"));
+            let cue_opacity = if !self.live_config.anim.enabled {
+                1.0
+            } else {
+                self.outputs
+                    .get(&output_id)
+                    .filter(|o| o.empty_cue_workspace == Some(out.active_workspace))
+                    .map_or(0.0, |o| o.empty_cue_opacity)
+            };
             let cue_model = EmptyViewportCueModel {
                 grid_row: grid_r + 1,
                 grid_col: grid_c + 1,
                 spawn_shortcut: self.keybinds.display_for(KeybindAction::SpawnTerminal),
                 nav_hint: format!("{mod_label}+Arrows / H J L to navigate"),
+                pad: self.wm.pad,
+                opacity: cue_opacity,
             };
             build_empty_viewport_cue(
                 &cue_model,

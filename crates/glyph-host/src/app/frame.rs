@@ -450,6 +450,68 @@ impl StageApp {
             }
         }
 
+        // Smoothly fade in the empty-viewport content-boundary cue (`0.0 -> 1.0`) whenever an
+        // output lands on an empty viewport outside Overview / Live World; settle cleanly so an
+        // idle Stage stays at 0 Hz.
+        const EMPTY_CUE_FADE_RATE: f32 = 10.0;
+        const EMPTY_CUE_SNAP: f32 = 0.005;
+        let world_active = self.world_field.is_active();
+        let tracked_outputs: Vec<OutputId> = self.outputs.keys().copied().collect();
+        for out_id in tracked_outputs {
+            let active_empty_ws = self.wm.outputs.get(&out_id).and_then(|out| {
+                (!out.overview
+                    && !world_active
+                    && self
+                        .wm
+                        .workspaces
+                        .get(&out.active_workspace)
+                        .is_some_and(glyph_wm::Workspace::is_empty))
+                .then_some(out.active_workspace)
+            });
+            let mut snap_redraw = false;
+            if let Some(out_state) = self.outputs.get_mut(&out_id) {
+                match active_empty_ws {
+                    Some(ws_id) => {
+                        if out_state.empty_cue_workspace != Some(ws_id) {
+                            out_state.empty_cue_workspace = Some(ws_id);
+                            if anim_enabled {
+                                // Start at 0.0 on the entry tick so a stale idle `dt` cannot jump
+                                // the fade halfway; the continuous poll frames ease smoothly up.
+                                out_state.empty_cue_opacity = 0.0;
+                                animating = true;
+                            } else {
+                                out_state.empty_cue_opacity = 1.0;
+                                snap_redraw = true;
+                            }
+                        } else if !anim_enabled {
+                            if (out_state.empty_cue_opacity - 1.0).abs() > f32::EPSILON {
+                                out_state.empty_cue_opacity = 1.0;
+                                snap_redraw = true;
+                            }
+                        } else if out_state.empty_cue_opacity < 1.0 {
+                            let next = out_state.empty_cue_opacity
+                                + (1.0 - out_state.empty_cue_opacity)
+                                    * (1.0 - (-EMPTY_CUE_FADE_RATE * dt).exp());
+                            if 1.0 - next <= EMPTY_CUE_SNAP {
+                                out_state.empty_cue_opacity = 1.0;
+                                snap_redraw = true;
+                            } else {
+                                out_state.empty_cue_opacity = next;
+                                animating = true;
+                            }
+                        }
+                    }
+                    None => {
+                        out_state.empty_cue_workspace = None;
+                        out_state.empty_cue_opacity = 0.0;
+                    }
+                }
+            }
+            if snap_redraw {
+                self.screens.mark_redraw(out_id);
+            }
+        }
+
         animating
     }
 

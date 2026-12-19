@@ -1035,37 +1035,97 @@ fn empty_viewport_cue_shows_on_empty_grid_viewport_and_vanishes_when_populated()
     );
     assert!(app.outputs[&out].empty_viewport_cue.is_none());
 
-    // Step right onto the +1 empty viewport (grid 0, 1 -> displayed 1, 2) -> cue MUST appear!
+    // Step right onto the +1 empty viewport (grid 0, 1 -> displayed 1, 2).
+    // With animations enabled, `step_animations` fades the boundary cue smoothly from 0.0 -> 1.0
+    // and settles back to `false` (0 Hz idle).
     app.wm.dispatch(WmAction::FocusDir(Direction::Right));
     assert!(app.wm.active_viewport_is_empty());
     assert_eq!(app.wm.active_grid_pos(out), Some((0, 1)));
+    app.live_config.anim.enabled = true;
+
+    // Entry tick arms the fade at opacity 0.0 (ignoring any stale idle dt) and requests polling.
+    assert!(app.step_animations(0.1));
+    assert_eq!(app.outputs[&out].empty_cue_opacity, 0.0);
+    let built_entry = app.build_hud_for_output(out, None);
+    let (_, _, entry_dl) = built_entry
+        .first()
+        .expect("empty viewport cue layer present during fade-in");
+    assert!(entry_dl.rects.is_empty() && entry_dl.texts.is_empty());
+    assert!(entry_dl
+        .hit_boxes
+        .iter()
+        .any(|h| h.id == glyph_ui::EMPTY_VIEWPORT_SPAWN_HIT_ID));
+
+    // Mid-fade tick climbs strictly between 0.0 and 1.0.
+    assert!(app.step_animations(0.05));
+    let mid_op = app.outputs[&out].empty_cue_opacity;
+    assert!(
+        mid_op > 0.1 && mid_op < 0.9,
+        "cue opacity should fade smoothly in mid-flight: {mid_op}"
+    );
+
+    // Stepping to completion settles cleanly at 1.0 and stops requesting animation frames.
+    for _ in 0..80 {
+        app.step_animations(0.016);
+    }
+    assert_eq!(app.outputs[&out].empty_cue_opacity, 1.0);
+    assert!(
+        !app.step_animations(0.016),
+        "settled empty-viewport cue must not keep compositor polling"
+    );
+
     let built_empty = app.build_hud_for_output(out, None);
     let (cue_lid, cue_rect, cue_dl) = built_empty
         .first()
         .expect("empty viewport cue pushed at lowest HUD z-order");
     assert_eq!(*cue_lid, app.empty_viewport_layer);
     assert_eq!(*cue_rect, app.wm.working_area(out));
-    assert!(cue_dl.texts.iter().any(|t| t.text == "Empty viewport"));
-    assert!(cue_dl.texts.iter().any(|t| t.text == "VIEWPORT 1, 2"));
+    assert!(
+        !cue_dl
+            .texts
+            .iter()
+            .any(|t| t.text.to_ascii_lowercase().contains("empty viewport")),
+        "empty-viewport cue must not display 'Empty viewport' text"
+    );
+    assert!(cue_dl.texts.iter().any(|t| t.text == "1, 2"));
+    assert!(cue_dl.texts.iter().any(|t| t.text.contains("for terminal")));
+    assert!(cue_dl.texts.iter().any(|t| t.text == "+ Terminal"));
+    let pad = app.wm.pad.round();
+    assert!(
+        cue_dl
+            .rects
+            .iter()
+            .any(|r| (r.rect[1] - pad).abs() < 0.5 && (r.rect[3] - 1.0).abs() < 0.1),
+        "dashed border top edge should align with wm.pad ({pad})"
+    );
     assert!(cue_dl
         .hit_boxes
         .iter()
         .any(|h| h.id == glyph_ui::EMPTY_VIEWPORT_SPAWN_HIT_ID));
     assert!(!app.is_wm_hud_hit_layer(app.empty_viewport_layer));
 
-    // Overview suppresses the empty-viewport cue.
+    // Overview suppresses the empty-viewport cue and resets fade state.
     app.wm.dispatch(WmAction::ToggleOverview);
+    let _ = app.step_animations(0.016);
+    assert_eq!(app.outputs[&out].empty_cue_opacity, 0.0);
     let built_ov = app.build_hud_for_output(out, None);
     assert!(!built_ov
         .iter()
         .any(|(lid, _, _)| *lid == app.empty_viewport_layer));
     app.wm.dispatch(WmAction::ToggleOverview);
 
+    // With animations disabled, cue snaps immediately to 1.0 without polling.
+    app.live_config.anim.enabled = false;
+    assert!(!app.step_animations(0.016));
+    assert_eq!(app.outputs[&out].empty_cue_opacity, 1.0);
+
     // Opening a window on the empty viewport makes the cue vanish immediately.
     let _w2 = app
         .wm
         .open_window(WindowSpec::new(SurfaceId(902), "term-2", "term"))
         .expect("open w2");
+    let _ = app.step_animations(0.016);
+    assert_eq!(app.outputs[&out].empty_cue_opacity, 0.0);
     let built_after = app.build_hud_for_output(out, None);
     assert!(!built_after
         .iter()

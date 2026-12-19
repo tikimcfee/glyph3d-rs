@@ -971,7 +971,7 @@ mod tests {
 
         // 5. Terminal namespace ownership & isolated `SpawnTerminal` isolation:
         //    - Opening a foreign `default/t1` terminal in `live-play` marks `is_home_namespace == false`
-        //      (vacant-only transient lease, never stealing durable `Role::Own`).
+        //      and `is_isolated == true` (vacant-only durable ownership, never stealing `Role::Own`).
         //    - `LiveEffect::SpawnTerminal` targeting foreign `"default"` is refused in isolated mode.
         let (_, foreign_sid) = iso_app
             .open_terminal_window(
@@ -994,17 +994,26 @@ mod tests {
             )
             .expect("open home window");
         match iso_app.providers.get(&foreign_sid) {
-            Some(HostProvider::Terminal(t)) => assert!(
-                !t.is_home_namespace(),
-                "foreign default terminal must NOT be treated as home namespace"
-            ),
+            Some(HostProvider::Terminal(t)) => {
+                assert!(
+                    !t.is_home_namespace(),
+                    "foreign default terminal must NOT be treated as home namespace"
+                );
+                assert!(
+                    t.is_isolated(),
+                    "isolated Stage terminal must record isolated=true"
+                );
+            }
             other => panic!("expected terminal provider, got {:?}", other.is_some()),
         }
         match iso_app.providers.get(&home_sid) {
-            Some(HostProvider::Terminal(t)) => assert!(
-                t.is_home_namespace(),
-                "live-play home terminal must be marked home_namespace"
-            ),
+            Some(HostProvider::Terminal(t)) => {
+                assert!(
+                    t.is_home_namespace(),
+                    "live-play home terminal must be marked home_namespace"
+                );
+                assert!(t.is_isolated());
+            }
             other => panic!("expected terminal provider, got {:?}", other.is_some()),
         }
 

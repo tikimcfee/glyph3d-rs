@@ -519,6 +519,8 @@ enum MockSent {
     Paste(String),
     Mouse(Mouse),
     View(View),
+    Resize(u16, u16),
+    TakeAndResize(u16, u16, TakeOptions),
 }
 
 enum TerminalBackend {
@@ -532,8 +534,10 @@ enum TerminalBackend {
     #[cfg(test)]
     Mock {
         handle: u32,
+        role: Role,
         modes: term_cells::Modes,
         sent: Vec<MockSent>,
+        pending_refusal: bool,
     },
 }
 
@@ -551,9 +555,11 @@ pub struct TerminalProvider {
     cell_size: (f32, f32),
     target: Target,
     /// Whether `target` is this Stage's own locked home namespace (`self.terms.local`).
-    /// Foreign-namespace terminals use vacant-only transient leases and release on blur so
-    /// concurrent Stages never steal durable `Role::Own` or fight over PTY sizes.
     home_namespace: bool,
+    /// Whether this Stage runs with `--stage-isolated` (keeps foreign-namespace terminals strictly
+    /// vacant-only durable even on explicit focus so an isolated Stage never steals ownership from
+    /// the primary Stage).
+    isolated: bool,
     id: String,
     /// How to spawn this terminal, until it has first attached: a window whose spawn could not
     /// run yet (termd down or missing) spawns again when its namespace is live.
@@ -604,23 +610,49 @@ fn shown_title<'a>(label: &'a str, program_title: &'a str) -> &'a str {
     }
 }
 
-/// Protocol 1.9/1.10 `take` policy for an attached (`Role::Attach`) terminal when focused/resized.
+/// What triggered a resize/take attempt on an attached (`Role::Attach`) terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachResizeTrigger {
+    /// Layout change (`Configure`, initial `attach`, or `cell_height` change) — focused or
+    /// unfocused (sidebar toggle, split, divider drag, move).
+    PassiveConfigure,
+    /// Explicit user focus into this terminal window (`Focus { focused: true }`).
+    ExplicitFocus,
+}
+
+/// Durable `take` policy for an attached (`Role::Attach`) terminal — zero transient leases.
 ///
-/// - Home namespace (`home_namespace == true`): takes durable ownership (`TakeOptions::default()`).
-/// - Foreign / remote namespace (`home_namespace == false`): requests a **vacant-only transient
-///   lease** (`if_vacant: true, transient: true, size: Some((cols, rows))`) so concurrent Stages
-///   never steal durable `Role::Own` or fight over PTY sizes.
+/// - [`AttachResizeTrigger::PassiveConfigure`] (focused or unfocused layout changes): requests
+///   vacant-only durable ownership (`if_vacant: true, transient: false, size: Some((cols, rows))`)
+///   so any unowned terminal (including `agents/*` and restored panes) immediately adopts the
+///   layout size and stays owned on blur, while leaving actively owned terminals untouched.
+/// - [`AttachResizeTrigger::ExplicitFocus`]:
+///   - Isolated Stage (`isolated == true`) on a foreign namespace (`home_namespace == false`):
+///     stays strictly vacant-only durable (`if_vacant: true, transient: false`) so an isolated
+///     Stage never steals durable ownership from the primary Stage.
+///   - Home namespace OR primary (`!isolated`) Stage: takes durable ownership
+///     (`TakeOptions::default()`, `if_vacant: false, transient: false`).
 #[must_use]
-pub(crate) fn attach_take_options(home_namespace: bool, cols: u16, rows: u16) -> TakeOptions {
-    if home_namespace {
-        TakeOptions::default()
-    } else {
+pub(crate) fn attach_take_options(
+    home_namespace: bool,
+    isolated: bool,
+    trigger: AttachResizeTrigger,
+    cols: u16,
+    rows: u16,
+) -> TakeOptions {
+    let vacant_only = match trigger {
+        AttachResizeTrigger::PassiveConfigure => true,
+        AttachResizeTrigger::ExplicitFocus => isolated && !home_namespace,
+    };
+    if vacant_only {
         TakeOptions {
             size: Some((cols, rows)),
             if_vacant: true,
-            transient: true,
+            transient: false,
             ..TakeOptions::default()
         }
+    } else {
+        TakeOptions::default()
     }
 }
 
@@ -656,6 +688,7 @@ impl TerminalProvider {
             cell_size,
             target,
             home_namespace: true,
+            isolated: false,
             id,
             unborn: None,
             backend: TerminalBackend::Waiting {
@@ -754,7 +787,12 @@ impl TerminalProvider {
         self.pointer_capture = PointerCapture::None;
         self.last_mouse_cell = None;
         self.clear_selection();
-        self.send_size(self.focused);
+        let trigger = if self.focused {
+            AttachResizeTrigger::ExplicitFocus
+        } else {
+            AttachResizeTrigger::PassiveConfigure
+        };
+        self.send_size(trigger);
     }
 
     /// Detaches (if attached) and waits, keeping the last screen and saying `why`.
@@ -799,7 +837,7 @@ impl TerminalProvider {
             self.meta.constraints = terminal_constraints(self.cell_size);
             if let Some((w, h)) = self.last_configure_size {
                 self.desired_cells = configure_to_cells(w, h, self.cell_size);
-                self.send_size(self.focused);
+                self.send_size(AttachResizeTrigger::PassiveConfigure);
             }
         }
     }
@@ -991,6 +1029,18 @@ impl TerminalProvider {
         self.home_namespace
     }
 
+    /// Mark whether this Stage runs with `--stage-isolated`.
+    pub fn set_isolated(&mut self, isolated: bool) {
+        self.isolated = isolated;
+    }
+
+    /// Whether this terminal runs inside an `--stage-isolated` Stage.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
     /// The terminal's id in its namespace.
     #[must_use]
     pub fn id(&self) -> &str {
@@ -1073,33 +1123,73 @@ impl TerminalProvider {
         )
     }
 
-    /// Sends the window's size to termd, per role and namespace ownership:
-    /// - `Role::Own`: resizes directly.
-    /// - `Role::Attach` when active (`focused` or `resizing`):
-    ///   - Home namespace: takes durable `Role::Own` and resizes.
-    ///   - Foreign / remote namespace: requests a protocol 1.9 **vacant-only transient lease**
-    ///     (`if_vacant: true, transient: true, size: Some((cols, rows))`). If another Stage or
-    ///     client already owns the terminal, `g3d-termd` refuses with `owned` without touching its
-    ///     PTY size or ownership; if vacant, the transient lease is released immediately on blur.
-    /// - `Role::Watch`: never resizes.
-    fn send_size(&mut self, active: bool) {
+    /// Sends the window's size to termd using durable ownership only (zero transient leases):
+    /// - `Role::Watch`: read-only, never resizes.
+    /// - `Role::Own`: always resizes directly on every size change (focused or unfocused).
+    /// - `Role::Attach`:
+    ///   - `PassiveConfigure` (focused or unfocused): attempts vacant-only durable `take`
+    ///     (`if_vacant: true, transient: false, size: Some((cols, rows))`).
+    ///   - `ExplicitFocus`: attempts durable `take` (`TakeOptions::default()`), except isolated
+    ///     foreign-namespace terminals which stay strictly vacant-only durable.
+    fn send_size(&mut self, trigger: AttachResizeTrigger) {
         let (cols, rows) = self.desired_cells;
-        if (cols, rows) == self.last_sent_cells {
-            return;
-        }
-        if let TerminalBackend::Live(session) = &mut self.backend {
-            match session.role() {
+        match &mut self.backend {
+            TerminalBackend::Live(session) => match session.role() {
+                Role::Watch => {}
                 Role::Own => {
+                    if (cols, rows) == self.last_sent_cells {
+                        return;
+                    }
                     session.send_resize(cols, rows);
                     self.last_sent_cells = (cols, rows);
                 }
-                Role::Attach if active => {
-                    let opts = attach_take_options(self.home_namespace, cols, rows);
+                Role::Attach => {
+                    if trigger == AttachResizeTrigger::ExplicitFocus {
+                        self.last_sent_cells = (0, 0);
+                    }
+                    if (cols, rows) == self.last_sent_cells {
+                        return;
+                    }
+                    let opts = attach_take_options(
+                        self.home_namespace,
+                        self.isolated,
+                        trigger,
+                        cols,
+                        rows,
+                    );
                     session.send_take_and_resize_with(cols, rows, opts);
                     self.last_sent_cells = (cols, rows);
                 }
-                Role::Attach | Role::Watch => {}
-            }
+            },
+            TerminalBackend::Waiting { .. } => {}
+            #[cfg(test)]
+            TerminalBackend::Mock { role, sent, .. } => match *role {
+                Role::Watch => {}
+                Role::Own => {
+                    if (cols, rows) == self.last_sent_cells {
+                        return;
+                    }
+                    sent.push(MockSent::Resize(cols, rows));
+                    self.last_sent_cells = (cols, rows);
+                }
+                Role::Attach => {
+                    if trigger == AttachResizeTrigger::ExplicitFocus {
+                        self.last_sent_cells = (0, 0);
+                    }
+                    if (cols, rows) == self.last_sent_cells {
+                        return;
+                    }
+                    let opts = attach_take_options(
+                        self.home_namespace,
+                        self.isolated,
+                        trigger,
+                        cols,
+                        rows,
+                    );
+                    sent.push(MockSent::TakeAndResize(cols, rows, opts));
+                    self.last_sent_cells = (cols, rows);
+                }
+            },
         }
     }
 
@@ -1560,13 +1650,20 @@ impl SurfaceProvider for TerminalProvider {
                         self.pending_clipboard_writes.push(write);
                     }
                 }
+                let mut had_refusal = false;
                 for refusal in session.take_refusals() {
+                    had_refusal = true;
                     log::info!(
-                        "glyph-host: terminal {:?} resize/lease refused ({}): {}",
+                        "glyph-host: terminal {:?} resize/take refused ({}): {}",
                         session.id(),
                         refusal.code,
                         refusal.message
                     );
+                }
+                if had_refusal && session.role() == Role::Attach {
+                    // Never poison `last_sent_cells` after a refused vacant-only attempt: a later
+                    // size change or explicit focus should retry cleanly.
+                    self.last_sent_cells = (0, 0);
                 }
                 for notice in session.take_notices() {
                     log::debug!("glyph-host: terminal {:?} notice: {notice}", session.id());
@@ -1640,7 +1737,15 @@ impl SurfaceProvider for TerminalProvider {
             }
             TerminalBackend::Waiting { .. } => {}
             #[cfg(test)]
-            TerminalBackend::Mock { .. } => {}
+            TerminalBackend::Mock {
+                role,
+                pending_refusal,
+                ..
+            } => {
+                if std::mem::take(pending_refusal) && *role == Role::Attach {
+                    self.last_sent_cells = (0, 0);
+                }
+            }
         }
         // A lost connection shows its kept screen, saying why, on this same tick.
         if let Some(why) = &lost {
@@ -1673,7 +1778,7 @@ impl SurfaceProvider for TerminalProvider {
                 self.pending_ack = Some(configure.serial);
                 self.desired_cells = (cols, rows);
 
-                self.send_size(configure.flags.focused || configure.flags.resizing || self.focused);
+                self.send_size(AttachResizeTrigger::PassiveConfigure);
             }
             CompositorMessage::Visibility { visible, .. } => {
                 if let TerminalBackend::Live(session) = &self.backend {
@@ -1683,20 +1788,9 @@ impl SurfaceProvider for TerminalProvider {
             CompositorMessage::Focus { focused, .. } => {
                 self.focused = focused;
                 if focused {
-                    if let TerminalBackend::Live(session) = &self.backend {
-                        if session.role() == Role::Attach {
-                            // Force one ownership check / resize attempt after regaining focus.
-                            self.last_sent_cells = (0, 0);
-                        }
-                    }
-                    self.send_size(true);
-                } else if let TerminalBackend::Live(session) = &self.backend {
-                    // Release any transient lease on blur so foreign terminals restore their
-                    // prior owner and pre-lease size in 0 ms.
-                    if session.release_transient_lease() {
-                        self.last_sent_cells = (0, 0);
-                    }
+                    self.send_size(AttachResizeTrigger::ExplicitFocus);
                 }
+                // Blur leaves durable ownership and PTY size untouched (no transient lease revert).
             }
             CompositorMessage::Input { event, .. } => {
                 self.handle_input(event);
@@ -2424,8 +2518,10 @@ mod tests {
         term.cached_screen = Arc::new(screen);
         term.backend = TerminalBackend::Mock {
             handle: 7,
+            role: Role::Own,
             modes,
             sent: Vec::new(),
+            pending_refusal: false,
         };
         term.focused = focused;
         term
@@ -3222,22 +3318,167 @@ mod tests {
     }
 
     #[test]
-    fn foreign_namespace_terminals_use_vacant_transient_lease_and_clean_env() {
-        // Home namespace -> durable take (`if_vacant: false, transient: false`).
-        let home = attach_take_options(true, 120, 40);
-        assert!(!home.if_vacant);
-        assert!(!home.transient);
-        assert_eq!(home.size, None);
+    fn simplified_durable_ownership_resizes_unfocused_attach_never_reverts_on_blur_and_isolates_foreign(
+    ) {
+        // 1. Policy matrix: ZERO transient leases anywhere.
+        for home in [true, false] {
+            for isolated in [true, false] {
+                let passive = attach_take_options(
+                    home,
+                    isolated,
+                    AttachResizeTrigger::PassiveConfigure,
+                    106,
+                    54,
+                );
+                assert!(passive.if_vacant, "passive configure must be vacant-only");
+                assert!(!passive.transient, "transient leases are removed");
+                assert_eq!(passive.size, Some((106, 54)));
 
-        // Foreign namespace -> vacant-only transient lease with atomic size so another Stage's
-        // durable `Role::Own` and PTY size are never stolen.
-        let foreign = attach_take_options(false, 88, 26);
-        assert!(foreign.if_vacant);
-        assert!(foreign.transient);
-        assert_eq!(foreign.size, Some((88, 26)));
+                let focus = attach_take_options(
+                    home,
+                    isolated,
+                    AttachResizeTrigger::ExplicitFocus,
+                    106,
+                    54,
+                );
+                assert!(!focus.transient, "transient leases are removed");
+                if isolated && !home {
+                    assert!(
+                        focus.if_vacant && focus.size == Some((106, 54)),
+                        "isolated Stage must never steal foreign terminal ownership even on focus"
+                    );
+                } else {
+                    assert!(
+                        !focus.if_vacant && focus.size.is_none(),
+                        "home or primary Stage takes durable ownership on explicit focus"
+                    );
+                }
+            }
+        }
 
-        // `TerminalSpawner::foreign_local` preserves cwd/argv without leaking this Stage's
-        // `GLYPH_STAGE_SOCKET` or `WAYLAND_DISPLAY` into a foreign namespace.
+        // 2. Unfocused foreign Role::Attach terminal (e.g. agents/* when sidebar closes) attempts
+        //    vacant-only durable take+resize immediately; blur emits ZERO commands (no revert!).
+        let mut term = mock_terminal(&["agent"], term_cells::Modes::default(), false);
+        term.set_home_namespace(false);
+        term.set_isolated(false);
+        if let TerminalBackend::Mock { role, .. } = &mut term.backend {
+            *role = Role::Attach;
+        }
+        term.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(99),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(1),
+                width: 1060.0,
+                height: 1080.0,
+                depth: 0.0,
+                flags: WindowStateFlags::default(),
+            },
+        });
+        assert_eq!(
+            take_mock_sent(&mut term),
+            vec![MockSent::TakeAndResize(
+                106,
+                54,
+                TakeOptions {
+                    size: Some((106, 54)),
+                    if_vacant: true,
+                    transient: false,
+                    ..TakeOptions::default()
+                }
+            )]
+        );
+
+        // Simulated refusal (`owned` by another client): poll resets last_sent_cells so a
+        // subsequent configure at the same size or explicit focus retries cleanly!
+        if let TerminalBackend::Mock {
+            pending_refusal, ..
+        } = &mut term.backend
+        {
+            *pending_refusal = true;
+        }
+        let _ = term.poll(0.016);
+        term.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(99),
+            focused: true,
+        });
+        assert_eq!(
+            take_mock_sent(&mut term),
+            vec![MockSent::TakeAndResize(106, 54, TakeOptions::default())]
+        );
+
+        // Once promoted to durable Role::Own, blur does NOTHING and unfocused sidebar toggle
+        // resizes directly!
+        if let TerminalBackend::Mock { role, .. } = &mut term.backend {
+            *role = Role::Own;
+        }
+        term.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(99),
+            focused: false,
+        });
+        assert!(
+            take_mock_sent(&mut term).is_empty(),
+            "blur must never release ownership or revert PTY size"
+        );
+        term.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(99),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(2),
+                width: 840.0,
+                height: 1080.0,
+                depth: 0.0,
+                flags: WindowStateFlags::default(),
+            },
+        });
+        assert_eq!(take_mock_sent(&mut term), vec![MockSent::Resize(84, 54)]);
+
+        // 3. Role::Watch never resizes on Configure or Focus.
+        if let TerminalBackend::Mock { role, .. } = &mut term.backend {
+            *role = Role::Watch;
+        }
+        term.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(99),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(3),
+                width: 1200.0,
+                height: 1080.0,
+                depth: 0.0,
+                flags: WindowStateFlags::default(),
+            },
+        });
+        term.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(99),
+            focused: true,
+        });
+        assert!(take_mock_sent(&mut term).is_empty());
+
+        // 4. Isolated foreign terminal stays strictly vacant-only durable even on Focus(true).
+        let mut iso_foreign = mock_terminal(&["def"], term_cells::Modes::default(), false);
+        iso_foreign.set_home_namespace(false);
+        iso_foreign.set_isolated(true);
+        if let TerminalBackend::Mock { role, .. } = &mut iso_foreign.backend {
+            *role = Role::Attach;
+        }
+        iso_foreign.desired_cells = (88, 26);
+        iso_foreign.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(99),
+            focused: true,
+        });
+        assert_eq!(
+            take_mock_sent(&mut iso_foreign),
+            vec![MockSent::TakeAndResize(
+                88,
+                26,
+                TakeOptions {
+                    size: Some((88, 26)),
+                    if_vacant: true,
+                    transient: false,
+                    ..TakeOptions::default()
+                }
+            )]
+        );
+
+        // 5. `TerminalSpawner::foreign_local` preserves cwd/argv without leaking this Stage's
+        //    `GLYPH_STAGE_SOCKET` or `WAYLAND_DISPLAY` into a foreign namespace.
         let mut spawner = TerminalSpawner::default();
         spawner.set_env(stage_terminal_env(
             Some("glyph-stage-123"),

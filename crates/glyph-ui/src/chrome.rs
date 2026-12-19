@@ -78,9 +78,17 @@ pub struct PaletteModel {
     pub selected: usize,
 }
 
-/// Data model for the calm empty-viewport visual cue rendered inside `working_area` when the
-/// active growing-grid viewport has zero windows.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_empty_cue_pad() -> f32 {
+    8.0
+}
+
+fn default_empty_cue_opacity() -> f32 {
+    1.0
+}
+
+/// Data model for the calm empty-viewport content-boundary cue rendered inside `working_area`
+/// when the active growing-grid viewport has zero windows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmptyViewportCueModel {
     /// 1-based grid row (`1`, `2`, ...).
@@ -91,6 +99,25 @@ pub struct EmptyViewportCueModel {
     pub spawn_shortcut: String,
     /// Quiet directional navigation hint (e.g. `"Super+Arrows / H J L to navigate"`).
     pub nav_hint: String,
+    /// Outer content inset matching the WM strip padding (`WmState::pad`, in logical px).
+    #[serde(default = "default_empty_cue_pad")]
+    pub pad: f32,
+    /// Smooth fade-in opacity in `0.0..=1.0` (animated by the host; defaults to `1.0`).
+    #[serde(default = "default_empty_cue_opacity")]
+    pub opacity: f32,
+}
+
+impl Default for EmptyViewportCueModel {
+    fn default() -> Self {
+        Self {
+            grid_row: 0,
+            grid_col: 0,
+            spawn_shortcut: String::new(),
+            nav_hint: String::new(),
+            pad: default_empty_cue_pad(),
+            opacity: default_empty_cue_opacity(),
+        }
+    }
 }
 
 /// Canonical hit-box ID for the clickable `+ Terminal` button on the empty-viewport cue.
@@ -1648,10 +1675,67 @@ pub fn build_palette(model: &PaletteModel, size: (f32, f32), theme: &ThemeTokens
     dl
 }
 
-/// Build the calm, borderless `ui-soft` empty-viewport visual cue centered inside `working_area`.
+/// Emit symmetrically spaced 1px dashes along one edge of an empty-viewport boundary frame.
+fn emit_dashed_edge(
+    dl: &mut UiDrawList,
+    start: f32,
+    span: f32,
+    horizontal: bool,
+    fixed_coord: f32,
+    color: [f32; 4],
+    bounds: (f32, f32),
+) {
+    const DASH_LEN: f32 = 8.0;
+    const TARGET_GAP: f32 = 8.0;
+    const MAX_DASHES_PER_EDGE: usize = 220;
+
+    if span < 12.0 {
+        return;
+    }
+    let raw_count = ((span - TARGET_GAP) / (DASH_LEN + TARGET_GAP))
+        .floor()
+        .max(1.0) as usize;
+    let (count, eff_dash) = if raw_count > MAX_DASHES_PER_EDGE {
+        (
+            MAX_DASHES_PER_EDGE,
+            (span / (2.0 * MAX_DASHES_PER_EDGE as f32)).max(DASH_LEN),
+        )
+    } else {
+        (raw_count, DASH_LEN)
+    };
+    let gap = ((span - count as f32 * eff_dash) / (count as f32 + 1.0)).max(2.0);
+    let end = start + span;
+    for i in 0..count {
+        let pos = (start + gap + i as f32 * (eff_dash + gap)).round();
+        let len = eff_dash.min(end - pos);
+        if len < 1.0 {
+            continue;
+        }
+        let raw = if horizontal {
+            [pos, fixed_coord, len, 1.0]
+        } else {
+            [fixed_coord, pos, 1.0, len]
+        };
+        if let Some(rect) = clip_to_bounds(raw, bounds) {
+            dl.rects.push(UiRect {
+                rect,
+                fill: color,
+                border: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                corners: 0,
+                z: 0.05,
+            });
+        }
+    }
+}
+
+/// Build the calm empty-viewport content-boundary cue inside `working_area`.
 ///
-/// Displays a quiet viewport coordinate badge (`1, 2`), soft `"Empty viewport"` title, muted
-/// keyboard hint, and a single clickable `+ Terminal` pill button (`EMPTY_VIEWPORT_SPAWN_HIT_ID`).
+/// Draws a very light `1px` dashed frame right on the actual content boundaries (`pad` inset
+/// matching a full-viewport pane), a quiet top-left grid coordinate whisper (`1, 2`), muted
+/// keyboard hints, and a subtle clickable `+ Terminal` pill (`EMPTY_VIEWPORT_SPAWN_HIT_ID`)
+/// scaled cleanly by `model.opacity` (`0.0..=1.0`) for smooth fade-in.
 #[must_use]
 pub fn build_empty_viewport_cue(
     model: &EmptyViewportCueModel,
@@ -1665,16 +1749,120 @@ pub fn build_empty_viewport_cue(
         return dl;
     }
 
+    let op = if model.opacity.is_finite() {
+        model.opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let visible = op > 0.001;
+
+    let inset = clean_non_neg(model.pad).min(w * 0.25).min(h * 0.25);
+    let x0 = inset.round();
+    let y0 = inset.round();
+    let x1 = (w - inset).round().max(x0 + 2.0).min(w);
+    let y1 = (h - inset).round().max(y0 + 2.0).min(h);
+    let cw = (x1 - x0).max(0.0);
+    let ch = (y1 - y0).max(0.0);
+
+    // Light 1px dashed border tracing exact content boundaries + crisp corner L-ticks.
+    if visible && cw >= 16.0 && ch >= 16.0 {
+        let corner_len = 6.0_f32.min(cw * 0.15).min(ch * 0.15).floor().max(2.0);
+        let corner_color = theme.text_muted.with_alpha(0.36 * op).0;
+        let dash_color = theme.text_muted.with_alpha(0.24 * op).0;
+        let v_leg = (corner_len - 1.0).max(0.0);
+
+        let corner_segments = [
+            // Top-left (non-overlapping corner pixel)
+            [x0, y0, corner_len, 1.0],
+            [x0, y0 + 1.0, 1.0, v_leg],
+            // Top-right
+            [x1 - corner_len, y0, corner_len, 1.0],
+            [x1 - 1.0, y0 + 1.0, 1.0, v_leg],
+            // Bottom-left
+            [x0, y1 - 1.0, corner_len, 1.0],
+            [x0, y1 - corner_len, 1.0, v_leg],
+            // Bottom-right
+            [x1 - corner_len, y1 - 1.0, corner_len, 1.0],
+            [x1 - 1.0, y1 - corner_len, 1.0, v_leg],
+        ];
+        for seg in corner_segments {
+            if seg[2] >= 1.0 && seg[3] >= 1.0 {
+                if let Some(rect) = clip_to_bounds(seg, (w, h)) {
+                    dl.rects.push(UiRect {
+                        rect,
+                        fill: corner_color,
+                        border: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        corners: 0,
+                        z: 0.06,
+                    });
+                }
+            }
+        }
+
+        let h_span = (cw - 2.0 * corner_len).max(0.0);
+        let v_span = (ch - 2.0 * corner_len).max(0.0);
+        emit_dashed_edge(
+            &mut dl,
+            x0 + corner_len,
+            h_span,
+            true,
+            y0,
+            dash_color,
+            (w, h),
+        );
+        emit_dashed_edge(
+            &mut dl,
+            x0 + corner_len,
+            h_span,
+            true,
+            y1 - 1.0,
+            dash_color,
+            (w, h),
+        );
+        emit_dashed_edge(
+            &mut dl,
+            y0 + corner_len,
+            v_span,
+            false,
+            x0,
+            dash_color,
+            (w, h),
+        );
+        emit_dashed_edge(
+            &mut dl,
+            y0 + corner_len,
+            v_span,
+            false,
+            x1 - 1.0,
+            dash_color,
+            (w, h),
+        );
+    }
+
     let base_font = clean_non_neg(theme.font_px).max(10.0);
-    let badge_font = (base_font - 2.0).max(9.0);
-    let title_font = (base_font + 6.0).clamp(16.0, 24.0);
+    let coord_font = (base_font - 2.0).max(9.0);
     let hint_font = (base_font - 1.0).max(10.0);
     let btn_font = base_font.clamp(11.0, 15.0);
 
-    let row = model.grid_row.max(1);
-    let col = model.grid_col.max(1);
-    let badge_text = format!("VIEWPORT {row}, {col}");
-    let title_text = "Empty viewport";
+    // Subtle grid coordinate whisper tucked softly in the top-left inside the dashed frame.
+    if visible && cw >= 160.0 && ch >= 120.0 {
+        let row = model.grid_row.max(1);
+        let col = model.grid_col.max(1);
+        let coord_text = format!("{row}, {col}");
+        let cx = x0 + 14.0;
+        let cy = y0 + 10.0;
+        dl.texts.push(UiText {
+            pos: [cx, cy],
+            text: coord_text,
+            color: theme.text_muted.with_alpha(0.42 * op).0,
+            font_px: coord_font,
+            max_width: Some((cw - 28.0).max(0.0)),
+            z: 0.15,
+        });
+    }
+
     let spawn = model.spawn_shortcut.trim();
     let nav = model.nav_hint.trim();
     let hint_text = match (spawn.is_empty(), nav.is_empty()) {
@@ -1685,10 +1873,7 @@ pub fn build_empty_viewport_cue(
     };
     let btn_text = "+ Terminal";
 
-    let avail_w = (w - 32.0).max(80.0);
-    let badge_w = (approx_text_width(&badge_text, badge_font) + 20.0).min(avail_w);
-    let badge_h = (badge_font + 10.0).min(24.0);
-    let title_h = (title_font + 8.0).min(34.0);
+    let avail_w = (cw - 32.0).max(80.0);
     let hint_h = if hint_text.is_empty() {
         0.0
     } else {
@@ -1696,112 +1881,58 @@ pub fn build_empty_viewport_cue(
     };
     let btn_w = (approx_text_width(btn_text, btn_font) + 34.0).clamp(108.0, avail_w);
     let btn_h = (btn_font + 18.0).clamp(30.0, 38.0);
+    let gap_hint_btn = 14.0;
 
-    let gap_badge_title = 10.0;
-    let gap_title_hint = if hint_text.is_empty() { 0.0 } else { 6.0 };
-    let gap_hint_btn = 18.0;
-    let stack_h =
-        badge_h + gap_badge_title + title_h + gap_title_hint + hint_h + gap_hint_btn + btn_h;
-
-    let show_badge = h >= stack_h + 24.0;
-    let show_hint = !hint_text.is_empty() && h >= (title_h + hint_h + btn_h + 44.0);
-    let used_h = (if show_badge {
-        badge_h + gap_badge_title
+    let show_hint = !hint_text.is_empty() && ch >= (hint_h + gap_hint_btn + btn_h + 24.0);
+    let used_h = if show_hint {
+        hint_h + gap_hint_btn + btn_h
     } else {
-        0.0
-    }) + title_h
-        + (if show_hint {
-            gap_title_hint + hint_h
-        } else {
-            0.0
-        })
-        + gap_hint_btn
-        + btn_h;
-
-    let mut y = ((h - used_h) * 0.5).max(8.0);
-
-    if show_badge {
-        let bx = ((w - badge_w) * 0.5).max(0.0);
-        if let Some(brect) = clip_to_bounds([bx, y, badge_w, badge_h], (w, h)) {
-            dl.rects.push(UiRect {
-                rect: brect,
-                fill: theme.bg_raised.with_alpha(0.42).0,
-                border: [0.0; 4],
-                border_width: 0.0,
-                radius: safe_radius(theme.radius_sm, brect),
-                corners: 0,
-                z: 0.1,
-            });
-            let tw = approx_text_width(&badge_text, badge_font);
-            let tx = brect[0] + ((brect[2] - tw).max(0.0) * 0.5);
-            dl.texts.push(UiText {
-                pos: [tx, text_y_centered(brect, badge_font)],
-                text: badge_text,
-                color: theme.accent.with_alpha(0.82).0,
-                font_px: badge_font,
-                max_width: Some((brect[2] - 8.0).max(0.0)),
-                z: 0.2,
-            });
-        }
-        y += badge_h + gap_badge_title;
-    }
-
-    // Calm centered title (no box border).
-    let title_box = [16.0_f32.min(w * 0.1), y, avail_w, title_h];
-    if let Some(trect) = clip_to_bounds(title_box, (w, h)) {
-        let tw = approx_text_width(title_text, title_font);
-        let tx = trect[0] + ((trect[2] - tw).max(0.0) * 0.5);
-        dl.texts.push(UiText {
-            pos: [tx, text_y_centered(trect, title_font)],
-            text: title_text.to_owned(),
-            color: theme.text_primary.with_alpha(0.88).0,
-            font_px: title_font,
-            max_width: Some(trect[2]),
-            z: 0.2,
-        });
-    }
-    y += title_h;
+        btn_h
+    };
+    let mut y = y0 + ((ch - used_h) * 0.5).max(8.0);
 
     if show_hint {
-        y += gap_title_hint;
-        let hint_box = [16.0_f32.min(w * 0.1), y, avail_w, hint_h];
-        if let Some(hrect) = clip_to_bounds(hint_box, (w, h)) {
-            let tw = approx_text_width(&hint_text, hint_font);
-            let tx = hrect[0] + ((hrect[2] - tw).max(0.0) * 0.5);
-            dl.texts.push(UiText {
-                pos: [tx, text_y_centered(hrect, hint_font)],
-                text: hint_text,
-                color: theme.text_muted.with_alpha(0.84).0,
-                font_px: hint_font,
-                max_width: Some(hrect[2]),
-                z: 0.2,
-            });
+        if visible {
+            let hx = x0 + ((cw - avail_w) * 0.5).max(0.0);
+            if let Some(hrect) = clip_to_bounds([hx, y, avail_w, hint_h], (w, h)) {
+                let tw = approx_text_width(&hint_text, hint_font);
+                let tx = hrect[0] + ((hrect[2] - tw).max(0.0) * 0.5);
+                dl.texts.push(UiText {
+                    pos: [tx, text_y_centered(hrect, hint_font)],
+                    text: hint_text,
+                    color: theme.text_muted.with_alpha(0.76 * op).0,
+                    font_px: hint_font,
+                    max_width: Some(hrect[2]),
+                    z: 0.2,
+                });
+            }
         }
-        y += hint_h;
+        y += hint_h + gap_hint_btn;
     }
 
-    y += gap_hint_btn;
-    let btn_x = ((w - btn_w) * 0.5).max(0.0);
+    let btn_x = x0 + ((cw - btn_w) * 0.5).max(0.0);
     if let Some(btn_rect) = clip_to_bounds([btn_x, y, btn_w, btn_h], (w, h)) {
-        dl.rects.push(UiRect {
-            rect: btn_rect,
-            fill: theme.bg_raised.with_alpha(0.84).0,
-            border: theme.border_subtle.with_alpha(0.70).0,
-            border_width: safe_border(1.0, btn_rect),
-            radius: safe_radius(theme.radius_md, btn_rect),
-            corners: 0,
-            z: 0.15,
-        });
-        let tw = approx_text_width(btn_text, btn_font);
-        let tx = btn_rect[0] + ((btn_rect[2] - tw).max(0.0) * 0.5);
-        dl.texts.push(UiText {
-            pos: [tx, text_y_centered(btn_rect, btn_font)],
-            text: btn_text.to_owned(),
-            color: theme.text_primary.0,
-            font_px: btn_font,
-            max_width: Some((btn_rect[2] - 12.0).max(0.0)),
-            z: 0.25,
-        });
+        if visible {
+            dl.rects.push(UiRect {
+                rect: btn_rect,
+                fill: theme.bg_raised.with_alpha(0.68 * op).0,
+                border: theme.border_subtle.with_alpha(0.62 * op).0,
+                border_width: safe_border(1.0, btn_rect),
+                radius: safe_radius(theme.radius_md, btn_rect),
+                corners: 0,
+                z: 0.15,
+            });
+            let tw = approx_text_width(btn_text, btn_font);
+            let tx = btn_rect[0] + ((btn_rect[2] - tw).max(0.0) * 0.5);
+            dl.texts.push(UiText {
+                pos: [tx, text_y_centered(btn_rect, btn_font)],
+                text: btn_text.to_owned(),
+                color: theme.text_primary.with_alpha(0.90 * op).0,
+                font_px: btn_font,
+                max_width: Some((btn_rect[2] - 12.0).max(0.0)),
+                z: 0.25,
+            });
+        }
         dl.hit_boxes.push(UiHitBox {
             id: EMPTY_VIEWPORT_SPAWN_HIT_ID.to_owned(),
             rect: btn_rect,
@@ -2814,15 +2945,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_viewport_cue_centers_cleanly_and_exposes_spawn_button() {
+    fn empty_viewport_cue_draws_content_boundary_dashes_without_title_and_scales_opacity() {
         let theme = ThemeTokens::dark();
         let model = EmptyViewportCueModel {
             grid_row: 1,
             grid_col: 2,
             spawn_shortcut: "Super+T".into(),
             nav_hint: "Super+Arrows / H J L to navigate".into(),
+            pad: 8.0,
+            opacity: 1.0,
         };
         for &(w, h) in &[
+            (3840.0, 2160.0),
             (1360.0, 1000.0),
             (640.0, 480.0),
             (240.0, 140.0),
@@ -2833,12 +2967,52 @@ mod tests {
             crate::validate_draw_list(&dl).expect("plugin wire validation");
         }
         let dl = build_empty_viewport_cue(&model, (1360.0, 1000.0), &theme);
-        assert!(dl.texts.iter().any(|t| t.text == "Empty viewport"));
-        assert!(dl.texts.iter().any(|t| t.text == "VIEWPORT 1, 2"));
+        // No "Empty viewport" title anywhere.
+        assert!(
+            !dl.texts
+                .iter()
+                .any(|t| t.text.to_ascii_lowercase().contains("empty viewport")),
+            "empty viewport cue must not display 'Empty viewport' text: {:?}",
+            dl.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+        // Quiet top-left coordinate whisper + centered shortcut hint + "+ Terminal" pill.
+        assert!(dl.texts.iter().any(|t| t.text == "1, 2"));
         assert!(dl
             .texts
             .iter()
             .any(|t| t.text.contains("Super+T for terminal")));
+        assert!(dl.texts.iter().any(|t| t.text == "+ Terminal"));
+
+        // 1px dashed boundary frame sits right on [pad, pad, w - 2*pad, h - 2*pad].
+        let top_dashes: Vec<_> = dl
+            .rects
+            .iter()
+            .filter(|r| (r.rect[1] - 8.0).abs() < 0.5 && (r.rect[3] - 1.0).abs() < 0.1)
+            .collect();
+        let bottom_dashes: Vec<_> = dl
+            .rects
+            .iter()
+            .filter(|r| (r.rect[1] - 991.0).abs() < 0.5 && (r.rect[3] - 1.0).abs() < 0.1)
+            .collect();
+        let left_dashes: Vec<_> = dl
+            .rects
+            .iter()
+            .filter(|r| (r.rect[0] - 8.0).abs() < 0.5 && (r.rect[2] - 1.0).abs() < 0.1)
+            .collect();
+        let right_dashes: Vec<_> = dl
+            .rects
+            .iter()
+            .filter(|r| (r.rect[0] - 1351.0).abs() < 0.5 && (r.rect[2] - 1.0).abs() < 0.1)
+            .collect();
+        assert!(
+            top_dashes.len() >= 10
+                && bottom_dashes.len() >= 10
+                && left_dashes.len() >= 10
+                && right_dashes.len() >= 10,
+            "all four content-boundary edges should carry dashed border segments"
+        );
+
+        // Button hit-box stays centered and clickable.
         assert_eq!(dl.hit_boxes.len(), 1);
         let hb = &dl.hit_boxes[0];
         assert_eq!(hb.id, EMPTY_VIEWPORT_SPAWN_HIT_ID);
@@ -2848,5 +3022,38 @@ mod tests {
             "button centered horizontally: {cx}"
         );
         assert_eq!(dl.hit_test(cx, cy), Some(EMPTY_VIEWPORT_SPAWN_HIT_ID));
+
+        // Opacity scaling: 0.0 hides visual primitives while preserving click hit-box; 0.5 halves alpha.
+        let zero_dl = build_empty_viewport_cue(
+            &EmptyViewportCueModel {
+                opacity: 0.0,
+                ..model.clone()
+            },
+            (1360.0, 1000.0),
+            &theme,
+        );
+        assert!(zero_dl.rects.is_empty() && zero_dl.texts.is_empty());
+        assert_eq!(zero_dl.hit_boxes.len(), 1);
+
+        let half_dl = build_empty_viewport_cue(
+            &EmptyViewportCueModel {
+                opacity: 0.5,
+                ..model
+            },
+            (1360.0, 1000.0),
+            &theme,
+        );
+        let full_dash_alpha = top_dashes[0].fill[3];
+        let half_dash_alpha = half_dl
+            .rects
+            .iter()
+            .find(|r| (r.rect[1] - 8.0).abs() < 0.5 && (r.rect[3] - 1.0).abs() < 0.1)
+            .expect("half-opacity top dash")
+            .fill[3];
+        assert!(
+            (half_dash_alpha - full_dash_alpha * 0.5).abs() < 1e-4,
+            "dash alpha should scale linearly with opacity ({half_dash_alpha} vs {})",
+            full_dash_alpha * 0.5
+        );
     }
 }
