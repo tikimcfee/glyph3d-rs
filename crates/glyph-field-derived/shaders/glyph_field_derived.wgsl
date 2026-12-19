@@ -143,10 +143,49 @@ struct VsOut {
     @location(4) emoji_uv: vec2<f32>,
     // x = emoji_layer, y = clip_box_id (0 = none, k -> clip_boxes[k - 1])
     @location(5) @interpolate(flat) emoji_layer_clip: vec2<u32>,
-    // rgb = group sRGB tint, w = perceptual sRGB foreground luminance
-    @location(6) @interpolate(flat) group_rgb_luma: vec4<f32>,
+    // rgb = output-space group tint (for MODE_BITMAP), w = precomputed eff_gamma
+    @location(6) @interpolate(flat) group_rgb_gamma: vec4<f32>,
+    // rgb = output-space background color (0 if bg.a <= 0), a = bg alpha
     @location(7) @interpolate(flat) bg_color: vec4<f32>,
 };
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn linear_channel_to_srgb(c: f32) -> f32 {
+    let v = max(c, 0.0);
+    if v <= 0.0031308 {
+        return v * 12.92;
+    }
+    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_channel_to_linear(c.x),
+        srgb_channel_to_linear(c.y),
+        srgb_channel_to_linear(c.z),
+    );
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_channel_to_srgb(c.x),
+        linear_channel_to_srgb(c.y),
+        linear_channel_to_srgb(c.z),
+    );
+}
+
+fn srgb_to_output(c: vec3<f32>) -> vec3<f32> {
+    if (params.flags & FIELD_FLAG_TARGET_SRGB) != 0u {
+        return srgb_to_linear(c);
+    }
+    return c;
+}
 
 fn derive_yz(row_lane: u32, wrap_segment: u32, item: ItemParamsGpu) -> vec2<f32> {
     var derived_y = 0.0;
@@ -188,6 +227,12 @@ fn rotate_quat(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     return v + 2.0 * cross(q.xyz, qc);
 }
 
+fn empty_vs_out() -> VsOut {
+    var out: VsOut;
+    out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    return out;
+}
+
 fn vs_glyph_core(
     vi: u32,
     inst: DerivedSlot,
@@ -200,37 +245,47 @@ fn vs_glyph_core(
     gbg: vec4<f32>,
     group_valid: bool,
 ) -> VsOut {
-    var corners = array<vec2<f32>, 4>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-    );
-    let c = corners[vi];
-
     let glyph_id = inst.glyph_and_wrap & 0x3FFFFu;
-    let wrap_segment = (inst.glyph_and_wrap >> 18u) & 0xFFFu;
-    let span_cols = ((inst.glyph_and_wrap >> 30u) & 0x3u) + 1u;
-
-    let yz = derive_yz(inst.row, wrap_segment, item);
-    let inst_pos = vec3<f32>(item.origin_x + inst.x, yz.x, yz.y);
-
-    var info = vec4<u32>(0u);
-    if glyph_id != 0u {
-        let gid = i32(glyph_id);
-        info = textureLoad(glyphmap, vec2<i32>(gid % i32(TEX_W), gid / i32(TEX_W)), 0);
+    let color_a_u8 = (inst.color >> 24u) & 0xFFu;
+    if glyph_id == 0u || !group_valid || gcolor.a <= 0.01 || color_a_u8 == 0u {
+        return empty_vs_out();
     }
+
+    let gid = i32(glyph_id);
+    let info = textureLoad(glyphmap, vec2<i32>(gid % i32(TEX_W), gid / i32(TEX_W)), 0);
     let band_start = info.x;
     let curve_count = info.y & 0xFFFFu;
     let mode = (info.y >> 16u) & 0xFFu;
     let advance = bitcast<f32>(info.z);
     let extra = info.w;
 
-    let top_anchored = (item.flags & ITEM_FLAG_TOP_ANCHORED) != 0u;
-    let aspect_emoji = (item.flags & ITEM_FLAG_ASPECT_EMOJI) != 0u;
     let is_outline = mode == MODE_OUTLINE;
     let is_bitmap = mode == MODE_BITMAP;
     let is_sprite = mode == MODE_SPRITE;
+    let total_emoji_slots = atlas_params.cols * atlas_params.rows * atlas_params.layers;
+
+    // Early cull for blank glyphs, empty-outline spaces (when no cell background is active),
+    // empty sprites, and unbacked bitmap cells: skips derive_yz, transforms, and color math.
+    if mode == MODE_BLANK
+        || (is_outline && curve_count == 0u && gbg.a <= 0.0)
+        || (is_sprite && curve_count == 0u)
+        || (is_bitmap && (extra == NO_CELL || extra >= total_emoji_slots))
+    {
+        return empty_vs_out();
+    }
+
+    let wrap_segment = (inst.glyph_and_wrap >> 18u) & 0xFFFu;
+    let span_cols = ((inst.glyph_and_wrap >> 30u) & 0x3u) + 1u;
+
+    let yz = derive_yz(inst.row, wrap_segment, item);
+    let inst_pos = vec3<f32>(item.origin_x + inst.x, yz.x, yz.y);
+
+    if gclip.z > 0.5 && (inst_pos.y > gclip.x || inst_pos.y < gclip.y) {
+        return empty_vs_out();
+    }
+
+    let top_anchored = (item.flags & ITEM_FLAG_TOP_ANCHORED) != 0u;
+    let aspect_emoji = (item.flags & ITEM_FLAG_ASPECT_EMOJI) != 0u;
 
     var x_left = inst_pos.x;
     var y_bottom = select(
@@ -274,6 +329,14 @@ fn vs_glyph_core(
         }
     }
 
+    if quad_w <= 0.0 || quad_h <= 0.0 {
+        return empty_vs_out();
+    }
+
+    let sx = quad_w * gscale.x;
+    let sy = quad_h * gscale.y;
+    let is_ident_quat = all(gquat == vec4<f32>(0.0, 0.0, 0.0, 1.0));
+
     // Tight outline bounding-box quad cropping cuts empty ascender/descender/sidebearing
     // fragment area by ~50-65%. Skipped when bg_color is active (fills whole cell) or
     // when Greeking could engage (Greeking bar spans [0..1] x [0.20..0.75]).
@@ -287,23 +350,49 @@ fn vs_glyph_core(
         let bx1 = f32((extra >> 16u) & 0xFFu) / 255.0;
         let by1 = f32((extra >> 24u) & 0xFFu) / 255.0;
         if bx1 > bx0 && by1 > by0 {
-            let center_local = vec3<f32>(x_left + 0.5 * quad_w, y_bottom + 0.5 * quad_h, inst_pos.z) * gscale.xyz;
-            let center_world = rotate_quat(gquat, center_local) + gpos.xyz;
-            let center_clip = camera.view_proj * vec4<f32>(center_world, 1.0);
             var cell_px = vec2<f32>(16.0, 16.0);
             var can_crop = params.greek_mode == 0u;
-            if camera.viewport.x > 0.0 && camera.viewport.y > 0.0 && abs(center_clip.w) > 1e-4 {
-                let ru = rotate_quat(gquat, vec3<f32>(quad_w, 0.0, 0.0) * gscale.xyz);
-                let rv = rotate_quat(gquat, vec3<f32>(0.0, quad_h, 0.0) * gscale.xyz);
-                let cu = camera.view_proj * vec4<f32>(ru, 0.0);
-                let cv = camera.view_proj * vec4<f32>(rv, 0.0);
-                let inv_w = 1.0 / abs(center_clip.w);
-                cell_px = vec2<f32>(
-                    length(cu.xy * inv_w * camera.viewport * 0.5),
-                    length(cv.xy * inv_w * camera.viewport * 0.5),
+            if camera.viewport.x > 0.0 && camera.viewport.y > 0.0 {
+                let center_local = vec3<f32>(
+                    x_left + 0.5 * quad_w,
+                    y_bottom + 0.5 * quad_h,
+                    inst_pos.z,
+                ) * gscale.xyz;
+                let center_world = select(
+                    rotate_quat(gquat, center_local),
+                    center_local,
+                    is_ident_quat,
+                ) + gpos.xyz;
+                let center_w = abs(
+                    camera.view_proj[0].w * center_world.x
+                    + camera.view_proj[1].w * center_world.y
+                    + camera.view_proj[2].w * center_world.z
+                    + camera.view_proj[3].w,
                 );
-                if params.greek_mode == 0u || cell_px.y > params.greek_onset_px * 1.25 {
-                    can_crop = true;
+                if center_w > 1e-4 {
+                    let inv_w = 1.0 / center_w;
+                    var cv_xy: vec2<f32>;
+                    if is_ident_quat {
+                        cv_xy = camera.view_proj[1].xy * sy;
+                    } else {
+                        let rv = rotate_quat(gquat, vec3<f32>(0.0, sy, 0.0));
+                        cv_xy = (camera.view_proj * vec4<f32>(rv, 0.0)).xy;
+                    }
+                    let vy = cv_xy * inv_w * camera.viewport * 0.5;
+                    let py_sq = dot(vy, vy);
+                    let thresh = params.greek_onset_px * 1.25;
+                    if params.greek_mode == 0u || py_sq > thresh * thresh {
+                        can_crop = true;
+                        var cu_xy: vec2<f32>;
+                        if is_ident_quat {
+                            cu_xy = camera.view_proj[0].xy * sx;
+                        } else {
+                            let ru = rotate_quat(gquat, vec3<f32>(sx, 0.0, 0.0));
+                            cu_xy = (camera.view_proj * vec4<f32>(ru, 0.0)).xy;
+                        }
+                        let vx = cu_xy * inv_w * camera.viewport * 0.5;
+                        cell_px = vec2<f32>(length(vx), sqrt(py_sq));
+                    }
                 }
             }
             if can_crop {
@@ -321,73 +410,75 @@ fn vs_glyph_core(
         }
     }
 
+    var corners = array<vec2<f32>, 4>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let c = corners[vi];
     let uv = vec2<f32>(mix(u0, u1, c.x), mix(v0, v1, c.y));
     let aligned = vec3<f32>(x_left + uv.x * quad_w, y_bottom + uv.y * quad_h, inst_pos.z);
-
-    // World = rotate(quat, aligned * groupScale) + groupOffset (T·R·S).
     let local = aligned * gscale.xyz;
-    let posed = rotate_quat(gquat, local);
-    let world = posed + gpos.xyz;
-    var clip = camera.view_proj * vec4<f32>(world, 1.0);
+    let world = select(rotate_quat(gquat, local), local, is_ident_quat) + gpos.xyz;
+    let clip = camera.view_proj * vec4<f32>(world, 1.0);
 
-    let icolor = vec3<f32>(
-        f32(inst.color & 0xFFu),
-        f32((inst.color >> 8u) & 0xFFu),
-        f32((inst.color >> 16u) & 0xFFu),
-    ) / 255.0;
-    let ialpha = f32((inst.color >> 24u) & 0xFFu) / 255.0;
+    let ialpha = f32(color_a_u8) / 255.0;
     let group_alpha = gcolor.a * ialpha;
-    let base_color = icolor * gcolor.rgb;
-    let blended = base_color + (gcolor.rgb - base_color) * gscale.w;
 
     var emoji_uv = vec2<f32>(0.0);
     var emoji_layer = 0u;
-    var out_mode = mode;
-    let total_emoji_slots = atlas_params.cols * atlas_params.rows * atlas_params.layers;
+    var fg_out = vec3<f32>(0.0);
+    var group_rgb_out = vec3<f32>(0.0);
+    var eff_gamma = 1.0;
+
     if is_bitmap {
-        if extra != NO_CELL && extra < total_emoji_slots {
-            let per_layer = atlas_params.cols * atlas_params.rows;
-            emoji_layer = extra / per_layer;
-            let r = extra % per_layer;
-            let cell_xy = vec2<f32>(
-                f32(r % atlas_params.cols),
-                f32(r / atlas_params.cols),
-            ) * vec2<f32>(atlas_params.cell_size);
-            let inset = vec2<f32>(0.5);
-            let span = vec2<f32>(atlas_params.cell_size) - vec2<f32>(1.0);
-            let t = vec2<f32>(uv.x, 1.0 - uv.y);
-            emoji_uv = (cell_xy + inset + t * span) / max(atlas_params.layer_size, vec2<f32>(1.0));
-        } else {
-            out_mode = MODE_BLANK;
+        let per_layer = atlas_params.cols * atlas_params.rows;
+        emoji_layer = extra / per_layer;
+        let r = extra % per_layer;
+        let cell_xy = vec2<f32>(
+            f32(r % atlas_params.cols),
+            f32(r / atlas_params.cols),
+        ) * vec2<f32>(atlas_params.cell_size);
+        let inset = vec2<f32>(0.5);
+        let span = vec2<f32>(atlas_params.cell_size) - vec2<f32>(1.0);
+        let t = vec2<f32>(uv.x, 1.0 - uv.y);
+        emoji_uv = (cell_xy + inset + t * span) / max(atlas_params.layer_size, vec2<f32>(1.0));
+        group_rgb_out = srgb_to_output(gcolor.rgb);
+    } else {
+        let icolor = vec3<f32>(
+            f32(inst.color & 0xFFu),
+            f32((inst.color >> 8u) & 0xFFu),
+            f32((inst.color >> 16u) & 0xFFu),
+        ) / 255.0;
+        let base_color = icolor * gcolor.rgb;
+        let blended = base_color + (gcolor.rgb - base_color) * gscale.w;
+        fg_out = blended;
+        let text_gamma = select(1.0, params.text_gamma, params.text_gamma > 0.0);
+        if (params.flags & FIELD_FLAG_TARGET_SRGB) != 0u && abs(text_gamma - 1.0) > 1e-4 {
+            let luma = dot(blended, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let polarity = clamp(2.0 * luma - 0.65, -1.0, 1.0);
+            eff_gamma = pow(text_gamma, polarity);
         }
     }
 
-    // Vertex culls → degenerate to outside-NDC.
-    let empty_glyph = glyph_id == 0u
-        || out_mode == MODE_BLANK
-        || (is_outline && curve_count == 0u && gbg.a <= 0.0)
-        || (is_sprite && curve_count == 0u)
-        || quad_w <= 0.0
-        || quad_h <= 0.0;
-    let bad_group = !group_valid || gcolor.a <= 0.01 || ialpha <= 0.0;
-    let y_clipped = gclip.z > 0.5 && (inst_pos.y > gclip.x || inst_pos.y < gclip.y);
-    if empty_glyph || bad_group || y_clipped {
-        clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    var bg_out = vec4<f32>(0.0);
+    if gbg.a > 0.0 {
+        bg_out = vec4<f32>(srgb_to_output(gbg.rgb), gbg.a);
     }
 
     let clip_box_id = u32(max(gclip.w, 0.0) + 0.5);
-    let luma = dot(blended, vec3<f32>(0.2126, 0.7152, 0.0722));
 
     var out: VsOut;
     out.clip = clip;
-    out.color_alpha = vec4<f32>(blended, group_alpha);
+    out.color_alpha = vec4<f32>(fg_out, group_alpha);
     out.glyph_uv = uv;
     out.world = world;
-    out.glyph_meta = vec4<u32>(band_start, curve_count, out_mode, extra);
+    out.glyph_meta = vec4<u32>(band_start, curve_count, mode, extra);
     out.emoji_uv = emoji_uv;
     out.emoji_layer_clip = vec2<u32>(emoji_layer, clip_box_id);
-    out.group_rgb_luma = vec4<f32>(gcolor.rgb, luma);
-    out.bg_color = gbg;
+    out.group_rgb_gamma = vec4<f32>(group_rgb_out, eff_gamma);
+    out.bg_color = bg_out;
     return out;
 }
 
@@ -416,91 +507,47 @@ fn vs_main(
     return vs_glyph_core(vi, inst, item, gpos, gquat, gcolor, gscale, gclip, gbg, group_valid);
 }
 
-fn srgb_channel_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        return c / 12.92;
-    }
-    return pow((c + 0.055) / 1.055, 2.4);
-}
-
-fn linear_channel_to_srgb(c: f32) -> f32 {
-    let v = max(c, 0.0);
-    if v <= 0.0031308 {
-        return v * 12.92;
-    }
-    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
-}
-
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        srgb_channel_to_linear(c.x),
-        srgb_channel_to_linear(c.y),
-        srgb_channel_to_linear(c.z),
-    );
-}
-
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        linear_channel_to_srgb(c.x),
-        linear_channel_to_srgb(c.y),
-        linear_channel_to_srgb(c.z),
-    );
-}
-
-fn srgb_to_output(c: vec3<f32>) -> vec3<f32> {
-    if (params.flags & FIELD_FLAG_TARGET_SRGB) != 0u {
-        return srgb_to_linear(c);
-    }
-    return c;
-}
-
 // Analytic quadratic Bezier coverage along the +X ray for two adjacent sub-boxes
-// `[-sub_w, 0]` (left/bottom) and `[0, +sub_w]` (right/top) around `mid`
-// (Eric Lengyel's axis-weighted Slug formulation, with optional zoom-out `dilate`).
-fn compute_coverage_pair(
-    sub_w: f32,
+// `[-sub_w, 0]` (left/bottom) and `[0, +sub_w]` (right/top) around `mid`, taking
+// hoisted X coefficients `(ax, bx, cx)` and ray-shifted Y coordinates `(p0y, p1y, p2y)`
+// (preserving Lengyel's pre-shift cancellation avoidance).
+fn eval_coverage_pair_y(
     inv_sub_w: f32,
     dilate: f32,
-    p0: vec2<f32>,
-    p1: vec2<f32>,
-    p2: vec2<f32>,
+    ax: f32,
+    bx: f32,
+    cx: f32,
+    p0y: f32,
+    p1y: f32,
+    p2y: f32,
 ) -> vec4<f32> {
-    let all_above = p0.y > 0.0 && p1.y > 0.0 && p2.y > 0.0;
-    let all_below = p0.y < 0.0 && p1.y < 0.0 && p2.y < 0.0;
-    let min_x = -(sub_w * (1.0 + dilate));
-    let all_left = p0.x <= min_x && p1.x <= min_x && p2.x <= min_x;
-    if all_above || all_below || all_left {
-        return vec4<f32>(0.0);
-    }
-
-    let a = p0 - 2.0 * p1 + p2;
-    let b = p0 - p1;
-    let c = p0;
+    let ay = p0y - 2.0 * p1y + p2y;
+    let by = p0y - p1y;
 
     var t0 = -1.0;
     var t1 = -1.0;
     var solvable = true;
 
-    if abs(a.y) >= 1e-5 {
-        let radicand = b.y * b.y - a.y * c.y;
+    if abs(ay) >= 1e-5 {
+        let radicand = by * by - ay * p0y;
         if radicand > 0.0 {
             let s = sqrt(radicand);
-            let q = b.y + select(-s, s, b.y >= 0.0);
-            if b.y >= 0.0 {
-                t0 = c.y / q;
-                t1 = q / a.y;
+            let q = by + select(-s, s, by >= 0.0);
+            if by >= 0.0 {
+                t0 = p0y / q;
+                t1 = q / ay;
             } else {
-                t0 = q / a.y;
-                t1 = c.y / q;
+                t0 = q / ay;
+                t1 = p0y / q;
             }
         } else {
             solvable = false;
         }
     } else {
-        let denom = p0.y - p2.y;
+        let denom = p0y - p2y;
         if abs(denom) >= 1e-6 {
-            let t = p0.y / denom;
-            if p0.y < p2.y {
+            let t = p0y / denom;
+            if p0y < p2y {
                 t0 = -1.0;
                 t1 = t;
             } else {
@@ -518,7 +565,7 @@ fn compute_coverage_pair(
     var wgt_b = 0.0;
     if solvable {
         if t0 >= 0.0 && t0 < 1.0 {
-            let x = (a.x * t0 - 2.0 * b.x) * t0 + c.x;
+            let x = (ax * t0 - 2.0 * bx) * t0 + cx;
             let s = x * inv_sub_w;
             let ua = clamp(s + 1.0 + dilate, 0.0, 1.0);
             let ub = clamp(s + dilate, 0.0, 1.0);
@@ -528,7 +575,7 @@ fn compute_coverage_pair(
             wgt_b = max(wgt_b, 1.0 - abs(2.0 * ub - 1.0));
         }
         if t1 >= 0.0 && t1 < 1.0 {
-            let x = (a.x * t1 - 2.0 * b.x) * t1 + c.x;
+            let x = (ax * t1 - 2.0 * bx) * t1 + cx;
             let s = x * inv_sub_w;
             let ua = clamp(s + 1.0 - dilate, 0.0, 1.0);
             let ub = clamp(s - dilate, 0.0, 1.0);
@@ -539,6 +586,28 @@ fn compute_coverage_pair(
         }
     }
     return vec4<f32>(cov_a, cov_b, wgt_a, wgt_b);
+}
+
+// Single-ray wrapper around `eval_coverage_pair_y` for split-band loops (`hb0 != hb1`, `vb0 != vb1`).
+fn compute_coverage_pair(
+    sub_w: f32,
+    inv_sub_w: f32,
+    dilate: f32,
+    p0: vec2<f32>,
+    p1: vec2<f32>,
+    p2: vec2<f32>,
+) -> vec4<f32> {
+    let all_above = p0.y > 0.0 && p1.y > 0.0 && p2.y > 0.0;
+    let all_below = p0.y < 0.0 && p1.y < 0.0 && p2.y < 0.0;
+    let min_x = -(sub_w * (1.0 + dilate));
+    let all_left = p0.x <= min_x && p1.x <= min_x && p2.x <= min_x;
+    if all_above || all_below || all_left {
+        return vec4<f32>(0.0);
+    }
+
+    let ax = p0.x - 2.0 * p1.x + p2.x;
+    let bx = p0.x - p1.x;
+    return eval_coverage_pair_y(inv_sub_w, dilate, ax, bx, p0.x, p0.y, p1.y, p2.y);
 }
 
 fn combine_axis(xc: f32, yc: f32, xw: f32, yw: f32) -> f32 {
@@ -555,18 +624,6 @@ fn band_entry(hdr: vec4<u32>, band: u32) -> u32 {
         select(hdr.z, hdr.w, band == 3u),
         band >= 2u,
     );
-}
-
-fn apply_text_gamma(cov: f32, luma: f32, gamma: f32) -> f32 {
-    if cov <= 0.0 || cov >= 1.0 || abs(gamma - 1.0) <= 1e-4 {
-        return cov;
-    }
-    // Luminance-aware perceptual gamma (`linear-corrected`): bright foregrounds soften
-    // linear-blending glare (`gamma > 1`); dark foregrounds invert the exponent so dark
-    // strokes keep crisp optical weight.
-    let polarity = clamp(2.0 * luma - 0.65, -1.0, 1.0);
-    let eff_gamma = pow(gamma, polarity);
-    return pow(cov, eff_gamma);
 }
 
 fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
@@ -590,9 +647,9 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
         }
         var rgb: vec3<f32>;
         if (params.flags & FIELD_FLAG_TARGET_SRGB) != 0u {
-            rgb = s.rgb * srgb_to_linear(in.group_rgb_luma.rgb) * alpha;
+            rgb = s.rgb * in.group_rgb_gamma.rgb * alpha;
         } else {
-            rgb = linear_to_srgb(s.rgb) * in.group_rgb_luma.rgb * alpha;
+            rgb = linear_to_srgb(s.rgb) * in.group_rgb_gamma.rgb * alpha;
         }
         return vec4<f32>(rgb, alpha);
     }
@@ -693,6 +750,7 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
                 let h_entry = band_entry(h_hdr, hb0);
                 let h_start = data_base + (h_entry & 0xFFFFu);
                 let h_cnt = min(h_entry >> 16u, MAX_CURVES);
+                let min_x_h = -(sub_w.x * (1.0 + dilate));
                 for (var i = 0u; i < h_cnt; i = i + 1u) {
                     let ci = h_start + i;
                     let t = textureLoad(curves, vec2<i32>(i32(ci % TEX_W), i32(ci / TEX_W)), 0);
@@ -703,30 +761,57 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
                     let q0 = vec2<f32>(f32(t.x & 0xFFFFu), f32(t.x >> 16u)) / 65535.0;
                     let q1 = vec2<f32>(f32(t.y & 0xFFFFu), f32(t.y >> 16u)) / 65535.0;
                     let q2 = vec2<f32>(f32(t.z & 0xFFFFu), f32(t.z >> 16u)) / 65535.0;
-                    let r0 = compute_coverage_pair(
-                        sub_w.x,
-                        inv_sub_w.x,
-                        dilate,
-                        vec2<f32>(q0.x - mid.x, q0.y - y0),
-                        vec2<f32>(q1.x - mid.x, q1.y - y0),
-                        vec2<f32>(q2.x - mid.x, q2.y - y0),
-                    );
-                    xc_bl += r0.x;
-                    xc_br += r0.y;
-                    xw_bl = max(xw_bl, r0.z);
-                    xw_br = max(xw_br, r0.w);
-                    let r1 = compute_coverage_pair(
-                        sub_w.x,
-                        inv_sub_w.x,
-                        dilate,
-                        vec2<f32>(q0.x - mid.x, q0.y - y1),
-                        vec2<f32>(q1.x - mid.x, q1.y - y1),
-                        vec2<f32>(q2.x - mid.x, q2.y - y1),
-                    );
-                    xc_tl += r1.x;
-                    xc_tr += r1.y;
-                    xw_tl = max(xw_tl, r1.z);
-                    xw_tr = max(xw_tr, r1.w);
+                    let p0x = q0.x - mid.x;
+                    let p1x = q1.x - mid.x;
+                    let p2x = q2.x - mid.x;
+                    if p0x <= min_x_h && p1x <= min_x_h && p2x <= min_x_h {
+                        continue;
+                    }
+                    let p0y0 = q0.y - y0;
+                    let p1y0 = q1.y - y0;
+                    let p2y0 = q2.y - y0;
+                    let hit0 = !((p0y0 > 0.0 && p1y0 > 0.0 && p2y0 > 0.0) || (p0y0 < 0.0 && p1y0 < 0.0 && p2y0 < 0.0));
+                    let p0y1 = q0.y - y1;
+                    let p1y1 = q1.y - y1;
+                    let p2y1 = q2.y - y1;
+                    let hit1 = !((p0y1 > 0.0 && p1y1 > 0.0 && p2y1 > 0.0) || (p0y1 < 0.0 && p1y1 < 0.0 && p2y1 < 0.0));
+                    if !hit0 && !hit1 {
+                        continue;
+                    }
+                    let ax = p0x - 2.0 * p1x + p2x;
+                    let bx = p0x - p1x;
+                    if hit0 {
+                        let r0 = eval_coverage_pair_y(
+                            inv_sub_w.x,
+                            dilate,
+                            ax,
+                            bx,
+                            p0x,
+                            p0y0,
+                            p1y0,
+                            p2y0,
+                        );
+                        xc_bl += r0.x;
+                        xc_br += r0.y;
+                        xw_bl = max(xw_bl, r0.z);
+                        xw_br = max(xw_br, r0.w);
+                    }
+                    if hit1 {
+                        let r1 = eval_coverage_pair_y(
+                            inv_sub_w.x,
+                            dilate,
+                            ax,
+                            bx,
+                            p0x,
+                            p0y1,
+                            p1y1,
+                            p2y1,
+                        );
+                        xc_tl += r1.x;
+                        xc_tr += r1.y;
+                        xw_tl = max(xw_tl, r1.z);
+                        xw_tr = max(xw_tr, r1.w);
+                    }
                 }
             } else {
                 let h0_entry = band_entry(h_hdr, hb0);
@@ -799,6 +884,7 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
                 let v_entry = band_entry(v_hdr, vb0);
                 let v_start = data_base + (v_entry & 0xFFFFu);
                 let v_cnt = min(v_entry >> 16u, MAX_CURVES);
+                let min_x_v = -(sub_w.y * (1.0 + dilate));
                 for (var i = 0u; i < v_cnt; i = i + 1u) {
                     let ci = v_start + i;
                     let t = textureLoad(curves, vec2<i32>(i32(ci % TEX_W), i32(ci / TEX_W)), 0);
@@ -809,30 +895,57 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
                     let q0 = vec2<f32>(f32(t.x & 0xFFFFu), f32(t.x >> 16u)) / 65535.0;
                     let q1 = vec2<f32>(f32(t.y & 0xFFFFu), f32(t.y >> 16u)) / 65535.0;
                     let q2 = vec2<f32>(f32(t.z & 0xFFFFu), f32(t.z >> 16u)) / 65535.0;
-                    let r0 = compute_coverage_pair(
-                        sub_w.y,
-                        inv_sub_w.y,
-                        dilate,
-                        vec2<f32>(q0.y - mid.y, x0 - q0.x),
-                        vec2<f32>(q1.y - mid.y, x0 - q1.x),
-                        vec2<f32>(q2.y - mid.y, x0 - q2.x),
-                    );
-                    yc_bl += r0.x;
-                    yc_tl += r0.y;
-                    yw_bl = max(yw_bl, r0.z);
-                    yw_tl = max(yw_tl, r0.w);
-                    let r1 = compute_coverage_pair(
-                        sub_w.y,
-                        inv_sub_w.y,
-                        dilate,
-                        vec2<f32>(q0.y - mid.y, x1 - q0.x),
-                        vec2<f32>(q1.y - mid.y, x1 - q1.x),
-                        vec2<f32>(q2.y - mid.y, x1 - q2.x),
-                    );
-                    yc_br += r1.x;
-                    yc_tr += r1.y;
-                    yw_br = max(yw_br, r1.z);
-                    yw_tr = max(yw_tr, r1.w);
+                    let p0x = q0.y - mid.y;
+                    let p1x = q1.y - mid.y;
+                    let p2x = q2.y - mid.y;
+                    if p0x <= min_x_v && p1x <= min_x_v && p2x <= min_x_v {
+                        continue;
+                    }
+                    let p0y0 = x0 - q0.x;
+                    let p1y0 = x0 - q1.x;
+                    let p2y0 = x0 - q2.x;
+                    let hit0 = !((p0y0 > 0.0 && p1y0 > 0.0 && p2y0 > 0.0) || (p0y0 < 0.0 && p1y0 < 0.0 && p2y0 < 0.0));
+                    let p0y1 = x1 - q0.x;
+                    let p1y1 = x1 - q1.x;
+                    let p2y1 = x1 - q2.x;
+                    let hit1 = !((p0y1 > 0.0 && p1y1 > 0.0 && p2y1 > 0.0) || (p0y1 < 0.0 && p1y1 < 0.0 && p2y1 < 0.0));
+                    if !hit0 && !hit1 {
+                        continue;
+                    }
+                    let ax = p0x - 2.0 * p1x + p2x;
+                    let bx = p0x - p1x;
+                    if hit0 {
+                        let r0 = eval_coverage_pair_y(
+                            inv_sub_w.y,
+                            dilate,
+                            ax,
+                            bx,
+                            p0x,
+                            p0y0,
+                            p1y0,
+                            p2y0,
+                        );
+                        yc_bl += r0.x;
+                        yc_tl += r0.y;
+                        yw_bl = max(yw_bl, r0.z);
+                        yw_tl = max(yw_tl, r0.w);
+                    }
+                    if hit1 {
+                        let r1 = eval_coverage_pair_y(
+                            inv_sub_w.y,
+                            dilate,
+                            ax,
+                            bx,
+                            p0x,
+                            p0y1,
+                            p1y1,
+                            p2y1,
+                        );
+                        yc_br += r1.x;
+                        yc_tr += r1.y;
+                        yw_br = max(yw_br, r1.z);
+                        yw_tr = max(yw_tr, r1.w);
+                    }
                 }
             } else {
                 let v0_entry = band_entry(v_hdr, vb0);
@@ -913,8 +1026,10 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
     }
 
     if (params.flags & FIELD_FLAG_TARGET_SRGB) != 0u {
-        let text_gamma = select(1.0, params.text_gamma, params.text_gamma > 0.0);
-        cov = apply_text_gamma(cov, in.group_rgb_luma.w, text_gamma);
+        let eff_gamma = in.group_rgb_gamma.w;
+        if cov > 0.0 && cov < 1.0 && abs(eff_gamma - 1.0) > 1e-4 {
+            cov = pow(cov, eff_gamma);
+        }
     } else if (params.flags & FIELD_FLAG_BAKE_SQRT) != 0u {
         cov = sqrt(max(cov, 0.0));
     }
@@ -931,7 +1046,7 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
     }
 
     let fg_rgb = srgb_to_output(in.color_alpha.rgb) * fg_alpha;
-    let bg_rgb = srgb_to_output(in.bg_color.rgb) * bg_alpha;
+    let bg_rgb = in.bg_color.rgb * bg_alpha;
 
     let out_alpha = fg_alpha + bg_alpha * (1.0 - fg_alpha);
     let out_rgb = fg_rgb + bg_rgb * (1.0 - fg_alpha);

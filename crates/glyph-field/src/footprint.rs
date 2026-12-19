@@ -9,7 +9,7 @@
 //! [`Footprint::Analytic`] removes the 2×2 quad from the arithmetic. The vertex
 //! stage already knows the glyph quad's projective map `clip(u, v) = C0 + u·Cu + v·Cv`
 //! over the uncropped `[0, 1]²` glyph UV space (even when the quad itself is
-//! cropped to a tight outline bounding box: `C0 = foot_clip - uv.x·Cu - uv.y·Cv`).
+//! cropped to a tight outline bounding box: `C0 = clip - uv.x·Cu - uv.y·Cv`).
 //! It hands the fragment stage those three vectors in pixel units as flat varyings.
 //! The fragment rebuilds its own `clip` from `in.glyph_uv` and inverts the 2×2
 //! Jacobian of pixel position with respect to `(u, v)`, giving both the exact
@@ -48,14 +48,9 @@ pub fn analytic_source(src: &str) -> String {
             to: "    @location(7) @interpolate(flat) bg_color: vec4<f32>,\n    @location(8) @interpolate(flat) foot_p0: vec3<f32>,\n    @location(9) @interpolate(flat) foot_pu: vec3<f32>,\n    @location(10) @interpolate(flat) foot_pv: vec3<f32>,\n};",
         },
         Edit {
-            what: "the corner's clip position, kept before vertex culls overwrite it",
-            from: "    var clip = camera.view_proj * vec4<f32>(world, 1.0);\n",
-            to: "    var clip = camera.view_proj * vec4<f32>(world, 1.0);\n    let foot_clip = clip;\n",
-        },
-        Edit {
             what: "the vertex stage writes the projective map over uncropped glyph UV",
-            from: "    out.bg_color = gbg;\n    return out;\n}",
-            to: "    out.bg_color = gbg;\n    // Analytic footprint (glyph-field footprint.rs): d(world)/du and d(world)/dv are\n    // the uncropped glyph cell's edges through group scale and rotation; C0 is exact\n    // even when VS crops the quad to a tight outline bounding box.\n    let foot_eu = vec3<f32>(quad_w, 0.0, 0.0) * gscale.xyz;\n    let foot_ev = vec3<f32>(0.0, quad_h, 0.0) * gscale.xyz;\n    let foot_qu = cross(gquat.xyz, foot_eu) + foot_eu * gquat.w;\n    let foot_qv = cross(gquat.xyz, foot_ev) + foot_ev * gquat.w;\n    let foot_cu = camera.view_proj * vec4<f32>(foot_eu + 2.0 * cross(gquat.xyz, foot_qu), 0.0);\n    let foot_cv = camera.view_proj * vec4<f32>(foot_ev + 2.0 * cross(gquat.xyz, foot_qv), 0.0);\n    let foot_c0 = foot_clip - uv.x * foot_cu - uv.y * foot_cv;\n    // NDC to pixels: x' = x * w/2, y' = -y * h/2 (offsets drop out of a derivative).\n    let foot_s = vec3<f32>(camera.viewport.x * 0.5, -camera.viewport.y * 0.5, 1.0);\n    out.foot_p0 = foot_c0.xyw * foot_s;\n    out.foot_pu = foot_cu.xyw * foot_s;\n    out.foot_pv = foot_cv.xyw * foot_s;\n    return out;\n}",
+            from: "    out.bg_color = bg_out;\n    return out;\n}",
+            to: "    out.bg_color = bg_out;\n    // Analytic footprint (glyph-field footprint.rs): d(world)/du and d(world)/dv are\n    // the uncropped glyph cell's edges through group scale and rotation; C0 is exact\n    // even when VS crops the quad to a tight outline bounding box.\n    var foot_cu: vec4<f32>;\n    var foot_cv: vec4<f32>;\n    if is_ident_quat {\n        foot_cu = camera.view_proj[0] * sx;\n        foot_cv = camera.view_proj[1] * sy;\n    } else {\n        let foot_ru = rotate_quat(gquat, vec3<f32>(sx, 0.0, 0.0));\n        let foot_rv = rotate_quat(gquat, vec3<f32>(0.0, sy, 0.0));\n        foot_cu = camera.view_proj * vec4<f32>(foot_ru, 0.0);\n        foot_cv = camera.view_proj * vec4<f32>(foot_rv, 0.0);\n    }\n    let foot_c0 = clip - uv.x * foot_cu - uv.y * foot_cv;\n    // NDC to pixels: x' = x * w/2, y' = -y * h/2 (offsets drop out of a derivative).\n    let foot_s = vec3<f32>(camera.viewport.x * 0.5, -camera.viewport.y * 0.5, 1.0);\n    out.foot_p0 = foot_c0.xyw * foot_s;\n    out.foot_pu = foot_cu.xyw * foot_s;\n    out.foot_pv = foot_cv.xyw * foot_s;\n    return out;\n}",
         },
         Edit {
             what: "the isotropic Euclidean coverage footprint",
@@ -134,8 +129,7 @@ mod tests {
     const SRC: &str = concat!(
         "    @location(7) @interpolate(flat) bg_color: vec4<f32>,\n",
         "};\n",
-        "    var clip = camera.view_proj * vec4<f32>(world, 1.0);\n",
-        "    out.bg_color = gbg;\n",
+        "    out.bg_color = bg_out;\n",
         "    return out;\n",
         "}\n",
         "    let dux = dpdx(in.glyph_uv);\n",
@@ -156,8 +150,8 @@ mod tests {
             !out.contains("textureSample(emoji_tex"),
             "implicit-gradient sample is gone"
         );
-        assert!(out.contains("foot_c0 = foot_clip - uv.x * foot_cu - uv.y * foot_cv"));
-        assert!(out.contains("vec3<f32>(0.0, quad_h, 0.0)"));
+        assert!(out.contains("let foot_c0 = clip - uv.x * foot_cu - uv.y * foot_cv;"));
+        assert!(out.contains("camera.view_proj[0] * sx"));
         assert!(out.contains("atlas_params.cell_size"));
         assert!(out.contains("fn foot_jacobian("));
     }
