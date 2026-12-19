@@ -2434,3 +2434,250 @@ fn row_stride_prevents_fullscreen_vertical_overlap_with_top_and_bottom_bars() {
     s.dispatch(WmAction::FocusWindow(a));
     assert_no_visible_window_overlaps(&s, o, "fullscreen + top/bottom bars across rows");
 }
+
+#[test]
+fn overview_and_3d_pin_layout_area_so_sidebar_toggle_and_drag_emit_zero_configures() {
+    let mut s = WmState::new();
+    let (o, _w0) = s.add_output("main", (1920.0, 1022.0), 1.0);
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    assert_eq!(s.outputs[&o].pinned_layout_insets, None);
+    assert_eq!(s.layout_area(o), s.working_area(o));
+    assert_eq!(s.layout_area(o), Rect2D::new(0.0, 0.0, 1920.0, 1022.0));
+
+    let pose_a0 = s.windows[&a].pose;
+    let bounds_a0 = s.windows[&a].bounds;
+    let pose_b0 = s.windows[&b].pose;
+    let bounds_b0 = s.windows[&b].bounds;
+    let anchor0 = s.active_output_anchor(o).unwrap();
+    s.drain_effects();
+
+    // 1. Enter Overview (Mod+O): pins live insets [0, 0, 0, 0] with zero ConfigureWindow.
+    s.dispatch(WmAction::ToggleOverview);
+    assert!(s.outputs[&o].overview);
+    assert_eq!(
+        s.outputs[&o].pinned_layout_insets,
+        Some([0.0, 0.0, 0.0, 0.0])
+    );
+    assert!(configures(&s.drain_effects()).is_empty());
+
+    // Add 383px sidebar while in Overview: WorkingAreaChanged + Damage fire, ZERO ConfigureWindow,
+    // and every window's pose, bounds, and active_output_anchor stay bit-for-bit identical!
+    let sidebar1 = s
+        .add_layer_surface(
+            o,
+            SurfaceId(900),
+            LayerZ::Top,
+            LayerAnchor {
+                top: true,
+                bottom: true,
+                left: true,
+                right: false,
+            },
+            (383.0, 0.0),
+            [0.0; 4],
+            383.0,
+            KeyboardInteractivity::None,
+        )
+        .unwrap();
+    let fx = s.drain_effects();
+    assert!(fx.contains(&WmEffect::WorkingAreaChanged {
+        output: o,
+        working_area: Rect2D::new(383.0, 0.0, 1537.0, 1022.0),
+    }));
+    assert!(fx.contains(&WmEffect::Damage { output: o }));
+    assert!(
+        configures(&fx).is_empty(),
+        "must not reconfigure in Overview"
+    );
+    assert_eq!(s.working_area(o), Rect2D::new(383.0, 0.0, 1537.0, 1022.0));
+    assert_eq!(s.layout_area(o), Rect2D::new(0.0, 0.0, 1920.0, 1022.0));
+    assert_eq!(s.windows[&a].pose, pose_a0);
+    assert_eq!(s.windows[&a].bounds, bounds_a0);
+    assert_eq!(s.windows[&b].pose, pose_b0);
+    assert_eq!(s.windows[&b].bounds, bounds_b0);
+    assert_eq!(s.active_output_anchor(o).unwrap(), anchor0);
+
+    // Simulate dragging sidebar width to 280px (remove + re-add) in Overview: still zero configures!
+    s.dispatch(WmAction::RemoveLayerSurface(sidebar1));
+    let sidebar2 = s
+        .add_layer_surface(
+            o,
+            SurfaceId(901),
+            LayerZ::Top,
+            LayerAnchor {
+                top: true,
+                bottom: true,
+                left: true,
+                right: false,
+            },
+            (280.0, 0.0),
+            [0.0; 4],
+            280.0,
+            KeyboardInteractivity::None,
+        )
+        .unwrap();
+    let fx = s.drain_effects();
+    assert!(fx.contains(&WmEffect::WorkingAreaChanged {
+        output: o,
+        working_area: Rect2D::new(280.0, 0.0, 1640.0, 1022.0),
+    }));
+    assert!(configures(&fx).is_empty());
+    assert_eq!(s.windows[&a].pose, pose_a0);
+    assert_eq!(s.windows[&a].bounds, bounds_a0);
+    assert_eq!(s.windows[&b].pose, pose_b0);
+    assert_eq!(s.windows[&b].bounds, bounds_b0);
+
+    // 2. Switch Overview -> Fit-All -> 3D Perspective -> exit Overview (staying in 3D):
+    // frozen insets stay preserved throughout without returning to 2D!
+    s.dispatch(WmAction::ToggleFitAllOverview);
+    s.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+    s.dispatch(WmAction::ToggleFitAllOverview);
+    assert!(!s.outputs[&o].overview);
+    assert_eq!(s.projection, CameraProjection::Perspective);
+    assert_eq!(
+        s.outputs[&o].pinned_layout_insets,
+        Some([0.0, 0.0, 0.0, 0.0])
+    );
+    assert!(configures(&s.drain_effects()).is_empty());
+
+    // Toggle sidebar hidden then visible again in 3D Perspective: still ZERO configures!
+    s.dispatch(WmAction::SetLayerVisible {
+        id: sidebar2,
+        visible: false,
+    });
+    let fx = s.drain_effects();
+    assert!(fx.contains(&WmEffect::WorkingAreaChanged {
+        output: o,
+        working_area: Rect2D::new(0.0, 0.0, 1920.0, 1022.0),
+    }));
+    assert!(configures(&fx).is_empty());
+    s.dispatch(WmAction::SetLayerVisible {
+        id: sidebar2,
+        visible: true,
+    });
+    let fx = s.drain_effects();
+    assert!(fx.contains(&WmEffect::WorkingAreaChanged {
+        output: o,
+        working_area: Rect2D::new(280.0, 0.0, 1640.0, 1022.0),
+    }));
+    assert!(configures(&fx).is_empty());
+    assert_eq!(s.windows[&a].pose, pose_a0);
+    assert_eq!(s.windows[&a].bounds, bounds_a0);
+    assert_eq!(s.windows[&b].pose, pose_b0);
+    assert_eq!(s.windows[&b].bounds, bounds_b0);
+
+    // 3. Return to normal 2D Ortho with 280px sidebar still open: clears pin and reconciles!
+    s.dispatch(WmAction::SetProjection(CameraProjection::Ortho));
+    let fx = s.drain_effects();
+    assert_eq!(s.outputs[&o].pinned_layout_insets, None);
+    assert_eq!(s.layout_area(o), Rect2D::new(280.0, 0.0, 1640.0, 1022.0));
+    let cfgs = configures(&fx);
+    assert!(cfgs.contains(&a) && cfgs.contains(&b));
+    let expected_half = ((1640.0 - 2.0 * s.pad) + s.gap) * 0.5 - s.gap;
+    close(s.windows[&a].bounds.width, expected_half);
+    close(s.windows[&b].bounds.width, expected_half);
+    close(s.windows[&a].pose.translation.x, 280.0 + s.pad);
+
+    // 4. Reverse case: enter Overview with sidebar OPEN (280px), close sidebar in Overview
+    // (stays pinned at 280px, zero configures), then exit Overview -> immediately expands to 1920!
+    s.dispatch(WmAction::ToggleOverview);
+    assert_eq!(
+        s.outputs[&o].pinned_layout_insets,
+        Some([280.0, 0.0, 0.0, 0.0])
+    );
+    s.drain_effects();
+    s.dispatch(WmAction::SetLayerVisible {
+        id: sidebar2,
+        visible: false,
+    });
+    let fx = s.drain_effects();
+    assert!(configures(&fx).is_empty());
+    assert_eq!(s.layout_area(o), Rect2D::new(280.0, 0.0, 1640.0, 1022.0));
+    s.dispatch(WmAction::ToggleOverview);
+    let fx = s.drain_effects();
+    assert_eq!(s.outputs[&o].pinned_layout_insets, None);
+    assert_eq!(s.layout_area(o), Rect2D::new(0.0, 0.0, 1920.0, 1022.0));
+    let cfgs = configures(&fx);
+    assert!(cfgs.contains(&a) && cfgs.contains(&b));
+    assert_eq!(s.windows[&a].bounds, bounds_a0);
+    assert_eq!(s.windows[&b].bounds, bounds_b0);
+}
+
+#[test]
+fn pinned_layout_area_scales_cleanly_on_resize_output_including_extreme_shrink() {
+    let mut s = WmState::new();
+    let (o, _w0) = s.add_output("main", (1920.0, 1022.0), 1.0);
+    let a = open(&mut s, 10);
+    let sidebar = s
+        .add_layer_surface(
+            o,
+            SurfaceId(900),
+            LayerZ::Top,
+            LayerAnchor {
+                top: true,
+                bottom: true,
+                left: true,
+                right: false,
+            },
+            (383.0, 0.0),
+            [0.0; 4],
+            383.0,
+            KeyboardInteractivity::None,
+        )
+        .unwrap();
+
+    // Enter 3D Perspective (pins left=383), then hide sidebar.
+    s.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+    s.dispatch(WmAction::SetLayerVisible {
+        id: sidebar,
+        visible: false,
+    });
+    assert_eq!(s.working_area(o), Rect2D::new(0.0, 0.0, 1920.0, 1022.0));
+    assert_eq!(s.layout_area(o), Rect2D::new(383.0, 0.0, 1537.0, 1022.0));
+
+    // Host window resizes to 1600x900: layout_area scales cleanly keeping pinned left=383.
+    s.dispatch(WmAction::ResizeOutput {
+        output: o,
+        logical_size: (1600.0, 900.0),
+        scale_factor: 1.0,
+    });
+    assert_eq!(s.working_area(o), Rect2D::new(0.0, 0.0, 1600.0, 900.0));
+    assert_eq!(s.layout_area(o), Rect2D::new(383.0, 0.0, 1217.0, 900.0));
+    close(s.windows[&a].bounds.width, 1217.0 - 2.0 * s.pad);
+
+    // Extreme shrink smaller than pinned inset (300 < 383): stays finite and >= 1.0!
+    s.dispatch(WmAction::ResizeOutput {
+        output: o,
+        logical_size: (300.0, 200.0),
+        scale_factor: 1.0,
+    });
+    let la = s.layout_area(o);
+    assert!(la.width >= 1.0 && la.height >= 1.0 && la.x.is_finite() && la.y.is_finite());
+
+    // Return to normal 2D Ortho: reconciles to live working_area (300x200).
+    s.dispatch(WmAction::SetProjection(CameraProjection::Ortho));
+    assert_eq!(s.outputs[&o].pinned_layout_insets, None);
+    assert_eq!(s.layout_area(o), Rect2D::new(0.0, 0.0, 300.0, 200.0));
+}
+
+#[test]
+fn restore_snapshot_syncs_pinned_layout_insets_for_restored_mode() {
+    let (mut src, _o_src, _w0) = wm();
+    let a = open(&mut src, 10);
+    src.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+    let snap_3d = src.snapshot();
+    src.dispatch(WmAction::SetProjection(CameraProjection::Ortho));
+    let snap_2d = src.snapshot();
+
+    let (mut dst, o_dst, _) = wm();
+    let la = open(&mut dst, 100);
+    let mut remap = BTreeMap::new();
+    remap.insert(a, la);
+
+    assert!(dst.restore_snapshot(&snap_3d, &remap));
+    assert!(dst.outputs[&o_dst].pinned_layout_insets.is_some());
+
+    assert!(dst.restore_snapshot(&snap_2d, &remap));
+    assert_eq!(dst.outputs[&o_dst].pinned_layout_insets, None);
+}

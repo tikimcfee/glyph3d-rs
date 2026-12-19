@@ -368,17 +368,84 @@ impl WmState {
         ))
     }
 
-    /// The working area of `output`: the output less visible layer surfaces' exclusive zones.
+    /// The live unobscured screen working area of `output`: the output less visible layer
+    /// surfaces' exclusive zones.
     #[must_use]
     pub fn working_area(&self, output: OutputId) -> Rect2D {
         self.layers_for_output(output).0
     }
 
-    /// The layout input for workspaces on `output`.
+    /// Compute non-negative exclusive-zone insets `[left, right, top, bottom]` from an output's
+    /// logical size and live working area.
+    fn exclusive_insets(logical_size: (f32, f32), wa: Rect2D) -> [f32; 4] {
+        let (ow, oh) = (logical_size.0.max(0.0), logical_size.1.max(0.0));
+        [
+            wa.x.max(0.0),
+            (ow - wa.right()).max(0.0),
+            wa.y.max(0.0),
+            (oh - wa.bottom()).max(0.0),
+        ]
+    }
+
+    /// The area used to size and lay out tiled workspaces on `output`.
+    ///
+    /// Equals [`Self::working_area`] in normal 2D Ortho (`!overview && Ortho`). While `output` is
+    /// in Overview or 3D Perspective, applies [`Output::pinned_layout_insets`] to
+    /// `output.logical_size` so opening/closing/dragging a sidebar translates the camera without
+    /// resizing tiled panes or PTYs, while OS window resizes (`ResizeOutput`) still scale cleanly.
+    #[must_use]
+    pub fn layout_area(&self, output: OutputId) -> Rect2D {
+        let Some(out) = self.outputs.get(&output) else {
+            return Rect2D::ZERO;
+        };
+        let Some([left, right, top, bottom]) = out.pinned_layout_insets else {
+            return self.working_area(output);
+        };
+        let (ow, oh) = (out.logical_size.0.max(1.0), out.logical_size.1.max(1.0));
+        let x = left.clamp(0.0, (ow - 1.0).max(0.0));
+        let y = top.clamp(0.0, (oh - 1.0).max(0.0));
+        let width = (ow - x - right.max(0.0)).max(1.0);
+        let height = (oh - y - bottom.max(0.0)).max(1.0);
+        Rect2D::new(x, y, width, height)
+    }
+
+    /// Synchronize `output.pinned_layout_insets` with its current `(overview, projection)` mode.
+    ///
+    /// - Entering Overview or 3D Perspective (when `pinned_layout_insets` is `None`): snapshots
+    ///   live exclusive-zone insets so subsequent sidebar toggles/drags do not resize tiled panes.
+    /// - Switching Overview <-> 3D Perspective (already pinned): keeps existing frozen insets.
+    /// - Returning to normal 2D Ortho (`!overview && Ortho`): clears `pinned_layout_insets` and
+    ///   returns `true` if `layout_area` changed relative to live `working_area`.
+    pub(super) fn sync_pinned_layout_insets(&mut self, output: OutputId) -> bool {
+        let Some(out) = self.outputs.get(&output) else {
+            return false;
+        };
+        let should_pin = out.overview || self.projection == CameraProjection::Perspective;
+        if should_pin {
+            if out.pinned_layout_insets.is_none() {
+                let wa = self.working_area(output);
+                let insets = Self::exclusive_insets(out.logical_size, wa);
+                if let Some(out_mut) = self.outputs.get_mut(&output) {
+                    out_mut.pinned_layout_insets = Some(insets);
+                }
+            }
+            false
+        } else {
+            let before = self.layout_area(output);
+            let was_pinned = self
+                .outputs
+                .get_mut(&output)
+                .and_then(|o| o.pinned_layout_insets.take())
+                .is_some();
+            was_pinned && before != self.working_area(output)
+        }
+    }
+
+    /// The layout input for tiled workspaces on `output` (uses [`Self::layout_area`]).
     #[must_use]
     pub fn layout_input(&self, output: OutputId) -> LayoutInput {
         LayoutInput {
-            working_area: self.working_area(output),
+            working_area: self.layout_area(output),
             gap: self.gap,
             pad: self.pad,
             centering: self.centering,
@@ -401,10 +468,10 @@ impl WmState {
     ) -> Option<(WorkspaceId, Vec2)> {
         let out = self.outputs.get(&output)?;
         let ws = self.workspaces.get(&out.active_workspace)?;
-        let wa = self.working_area(output);
+        let la = self.layout_area(output);
         Some((
             ws.id,
-            Vec2::new(screen_px.x - wa.x + ws.view_offset, screen_px.y - wa.y),
+            Vec2::new(screen_px.x - la.x + ws.view_offset, screen_px.y - la.y),
         ))
     }
 
@@ -453,6 +520,7 @@ impl WmState {
         if self.seat.active_output.is_none() {
             self.seat.active_output = Some(out_id);
         }
+        self.sync_pinned_layout_insets(out_id);
         self.relayout_all();
         (out_id, ws_id)
     }
@@ -1303,7 +1371,7 @@ impl WmState {
             return;
         };
         let input = self.layout_input(output);
-        let wa = input.working_area;
+        let wa = self.working_area(output);
         if floating {
             if self
                 .workspaces
@@ -1628,42 +1696,8 @@ impl WmState {
                 height,
             } => self.resize_floating(window, x, y, width, height),
             WmAction::RaiseFloating(window) => self.raise_floating(window),
-            WmAction::ToggleOverview => {
-                let Some(output) = self.seat.active_output else {
-                    return;
-                };
-                if let Some(out) = self.outputs.get_mut(&output) {
-                    if !out.overview || out.overview_fit_all {
-                        out.overview = true;
-                        out.overview_fit_all = false;
-                    } else {
-                        out.overview = false;
-                        out.overview_fit_all = false;
-                    }
-                    let overview = out.overview;
-                    self.effects
-                        .push(WmEffect::OverviewChanged { output, overview });
-                    self.effects.push(WmEffect::Damage { output });
-                }
-            }
-            WmAction::ToggleFitAllOverview => {
-                let Some(output) = self.seat.active_output else {
-                    return;
-                };
-                if let Some(out) = self.outputs.get_mut(&output) {
-                    if !out.overview || !out.overview_fit_all {
-                        out.overview = true;
-                        out.overview_fit_all = true;
-                    } else {
-                        out.overview = false;
-                        out.overview_fit_all = false;
-                    }
-                    let overview = out.overview;
-                    self.effects
-                        .push(WmEffect::OverviewChanged { output, overview });
-                    self.effects.push(WmEffect::Damage { output });
-                }
-            }
+            WmAction::ToggleOverview => self.toggle_overview(false),
+            WmAction::ToggleFitAllOverview => self.toggle_overview(true),
             WmAction::ToggleProjection => {
                 let next = match self.projection {
                     CameraProjection::Ortho => CameraProjection::Perspective,
@@ -1762,14 +1796,50 @@ impl WmState {
         }
     }
 
+    fn toggle_overview(&mut self, fit_all: bool) {
+        let Some(output) = self.seat.active_output else {
+            return;
+        };
+        let Some(out) = self.outputs.get_mut(&output) else {
+            return;
+        };
+        if !out.overview || out.overview_fit_all != fit_all {
+            out.overview = true;
+            out.overview_fit_all = fit_all;
+        } else {
+            out.overview = false;
+            out.overview_fit_all = false;
+        }
+        let overview = out.overview;
+        self.effects
+            .push(WmEffect::OverviewChanged { output, overview });
+        if self.sync_pinned_layout_insets(output) {
+            self.after_output_change(output);
+        } else {
+            self.effects.push(WmEffect::Damage { output });
+        }
+    }
+
     fn set_projection(&mut self, p: CameraProjection) {
         self.projection = p;
+        let out_ids: Vec<OutputId> = self.outputs.keys().copied().collect();
+        let mut reconciled = Vec::new();
+        for out_id in out_ids {
+            if self.sync_pinned_layout_insets(out_id) {
+                reconciled.push(out_id);
+            }
+        }
         if let Some(output) = self.seat.active_output {
             self.effects.push(WmEffect::ProjectionChanged {
                 output,
                 projection: p,
             });
-            self.effects.push(WmEffect::Damage { output });
+            if !reconciled.contains(&output) {
+                self.effects.push(WmEffect::Damage { output });
+            }
+        }
+        for out_id in reconciled {
+            self.after_output_change(out_id);
         }
     }
 
@@ -2212,30 +2282,31 @@ impl WmState {
     }
 
     /// Recompute layout poses, clip boxes, and `Configure` effects (for windows whose size or
-    /// state changed) for all workspaces, announcing changed working areas.
+    /// state changed) for all workspaces, announcing changed live working areas.
     pub fn relayout_all(&mut self) {
         let out_ids: Vec<OutputId> = self.outputs.keys().copied().collect();
         for out_id in out_ids {
-            let input = self.layout_input(out_id);
-            let working_area = input.working_area;
-            if self.working_areas.get(&out_id) != Some(&working_area) {
+            let live_working_area = self.working_area(out_id);
+            if self.working_areas.get(&out_id) != Some(&live_working_area) {
                 let first = !self.working_areas.contains_key(&out_id);
-                self.working_areas.insert(out_id, working_area);
+                self.working_areas.insert(out_id, live_working_area);
                 if !first {
                     self.effects.push(WmEffect::WorkingAreaChanged {
                         output: out_id,
-                        working_area,
+                        working_area: live_working_area,
                     });
                 }
             }
+            let input = self.layout_input(out_id);
+            let layout_area = input.working_area;
             let Some(out) = self.outputs.get(&out_id) else {
                 continue;
             };
             let (ox, oy) = out.position;
             let col_offsets = self.grid_column_offsets(out, input);
-            let row_stride = out.logical_size.1.max(working_area.y + working_area.height)
+            let row_stride = out.logical_size.1.max(layout_area.y + layout_area.height)
                 + self.workspace_y_spacing.max(0.0);
-            let fallback_stride = out.logical_size.0.max(working_area.x + working_area.width)
+            let fallback_stride = out.logical_size.0.max(layout_area.x + layout_area.width)
                 + self.workspace_x_spacing.max(0.0);
             let ws_ids = out.workspaces.clone();
             for ws_id in ws_ids {
@@ -2247,8 +2318,8 @@ impl WmState {
                     let row_y = -(ws.grid_row as f32) * row_stride;
                     let row_z = -(ws.grid_row as f32) * self.workspace_z_spacing;
                     ws.world_origin = Vec3::new(
-                        ox + working_area.x + col_x,
-                        -oy - working_area.y + row_y,
+                        ox + layout_area.x + col_x,
+                        -oy - layout_area.y + row_y,
                         row_z,
                     );
                 }

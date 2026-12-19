@@ -354,6 +354,10 @@ impl<'a> Restore<'a> {
         self.announce();
         self.wm.set_focus(focus);
         for output in self.live_outputs() {
+            if let Some(out) = self.wm.outputs.get_mut(&output) {
+                out.pinned_layout_insets = None;
+            }
+            self.wm.sync_pinned_layout_insets(output);
             self.wm.normalize_workspaces(output);
         }
         let workspaces: Vec<WorkspaceId> = self.wm.workspaces.keys().copied().collect();

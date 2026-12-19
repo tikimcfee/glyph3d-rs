@@ -32,6 +32,11 @@ pub struct Output {
     /// than fixed local overview zoom (`Mod+O`).
     #[serde(default)]
     pub overview_fit_all: bool,
+    /// Exclusive-zone insets `[left, right, top, bottom]` frozen while this output is in Overview
+    /// or 3D Perspective so toggling/dragging sidebars translates the camera without resizing
+    /// tiled content. `None` in normal 2D Ortho (`layout_area == working_area`).
+    #[serde(skip)]
+    pub pinned_layout_insets: Option<[f32; 4]>,
 }
 
 impl Output {
@@ -54,6 +59,7 @@ impl Output {
             workspace_grid: vec![vec![initial_workspace]],
             overview: false,
             overview_fit_all: false,
+            pinned_layout_insets: None,
         }
     }
 }
