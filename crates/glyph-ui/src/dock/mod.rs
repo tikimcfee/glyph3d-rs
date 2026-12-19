@@ -113,6 +113,21 @@ pub struct DockHiddenTerminalEntry {
     /// count or why it is down), not a terminal.
     #[serde(default)]
     pub group: Option<bool>,
+    /// `Some(folded)`: this row is a **Machine section header** (`termd_id` is the host name,
+    /// `title` its display name, `open` means online, `is_local` marks the local host, `subtitle`
+    /// holds an optional `"local"` / `"offline"` tag).
+    #[serde(default)]
+    pub machine: Option<bool>,
+    /// True for the local machine header row (`machine: Some(_)`).
+    #[serde(default)]
+    pub is_local: bool,
+    /// On a group header row (`group: Some(_)`), count of hidden (unmounted) terminals tucked away
+    /// in this group when `show_hidden_terminals` is false.
+    #[serde(default)]
+    pub hidden_count: usize,
+    /// Gentle horizontal indent for group headers and child terminals nested under a Machine header.
+    #[serde(default)]
+    pub indented: bool,
     /// The terminal's window on this output, as `OTHER WINDOWS` would list it: the row shows
     /// its focus, urgency and workspace, and its `×` hides the window (`dock:close:<id>`)
     /// instead of killing the terminal.
@@ -251,9 +266,18 @@ pub struct DockSidebarModel {
     /// First visible row index in `live_apps` (for wheel scrolling).
     #[serde(default)]
     pub live_app_scroll: usize,
-    /// True when fleet agent spawning is available (adds `+Agent` to the launch row).
+    /// True when fleet agent spawning is available (`+ New` opens Spawn Modal instead of `+ Term`).
     #[serde(default)]
     pub fleet_enabled: bool,
+    /// Whether hidden (unmounted/background) terminal rows are currently revealed in `GROUPS`.
+    #[serde(default)]
+    pub show_hidden_terminals: bool,
+    /// Total count of hidden terminals across all groups (shown on the `Hidden N` toggle pill).
+    #[serde(default)]
+    pub hidden_terminal_count: usize,
+    /// Active `GROUPS` sort pill label (`"Host"`, `"Active"`, or `"Name"`; defaults to `"Host"`).
+    #[serde(default)]
+    pub group_sort_label: String,
 }
 
 /// Clamp `scroll` so the open-surfaces list never scrolls past its final page.
@@ -271,12 +295,12 @@ pub fn clamp_surface_scroll(scroll: usize, total: usize, visible: usize) -> usiz
 /// Emits deterministic, non-overlapping SDF rects, Slug text runs, and interactive hit boxes:
 /// - Header drag handle (`dock:drag_move`), side-flip (`dock:flip_side`), collapse (`dock:toggle_collapse`)
 /// - Workspace pills (`ws:<id>`)
-/// - Toolbar controls (`toggle_projection`, `toggle_overview`, `dock:toggle_minimap`,
-///   `dock:toggle_settings`) and quick launch row (`dock:spawn_terminal`, optional
-///   `dock:spawn_agent`, `dock:spawn_repo`, `dock:toggle_palette`)
-/// - Scrollable open-content & group lists (`dock:surface_list`, `dock:win:<id>`,
-///   `dock:close:<id>`, `dock:group:<group>`, `dock:spawn_group:<group>`,
-///   `dock:stop_group:<group>`)
+/// - Utility row (`dock:spawn_agent` when `fleet_enabled` else `dock:spawn_terminal`,
+///   `dock:toggle_palette`, `dock:toggle_settings`)
+/// - Scrollable `OTHER WINDOWS` (auto-hidden when empty) and `GROUPS` lists (`dock:surface_list`,
+///   `dock:win:<id>`, `dock:close:<id>`, `dock:cycle_group_sort`, `dock:toggle_hidden_terminals`,
+///   `dock:machine:<host>`, `dock:spawn_host:<host>`, `dock:group:<group>`,
+///   `dock:spawn_group:<group>`, `dock:stop_group:<group>`)
 /// - Full-height inner resize edge (`dock:resize_edge`)
 #[must_use]
 pub fn build_dock_sidebar(

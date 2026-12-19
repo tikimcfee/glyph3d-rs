@@ -8,9 +8,15 @@ use crate::theme::Color;
 
 const LIST_PAD_Y: f32 = 2.0;
 const ROW_GAP: f32 = 3.0;
+const GROUP_INDENT: f32 = 8.0;
 const CHILD_INDENT: f32 = 8.0;
+const CHILD_INDENT_NESTED: f32 = 14.0;
 const WINDOW_ROW_H: f32 = 28.0;
 const GROUP_ROW_H: f32 = 24.0;
+const GROUPS_HEADER_H: f32 = 20.0;
+
+/// Soft emerald dot for online machine section headers.
+const ONLINE_DOT: Color = Color([0.30, 0.80, 0.56, 0.92]);
 
 /// Border of anything that ends a terminal, and the bars of a row whose kill is armed.
 const HAZARD: Color = Color([0.98, 0.48, 0.14, 1.0]);
@@ -86,20 +92,6 @@ fn rows<T>(list: [f32; 4], row_h: f32, entries: &[T]) -> impl Iterator<Item = ([
     })
 }
 
-/// How many groups there are, or which of them are in view when some aren't.
-fn groups_label(entries: &[DockHiddenTerminalEntry], page: &Page) -> String {
-    let groups =
-        |rows: &[DockHiddenTerminalEntry]| rows.iter().filter(|e| e.group.is_some()).count();
-    let total = groups(entries);
-    let first = groups(&entries[..=page.start]);
-    let last = groups(&entries[..page.end]);
-    if first <= 1 && last == total {
-        total.to_string()
-    } else {
-        format!("{first}-{last}/{total}")
-    }
-}
-
 /// `path` in at most `max_cols` display columns: whole, or its last folders behind a `…`.
 /// `None` when not even the last folder fits.
 fn shorten_path(path: &str, max_cols: usize) -> Option<String> {
@@ -121,9 +113,36 @@ fn armed_progress(progress: f32) -> f32 {
     }
 }
 
+/// True when a group header (`group: Some(_)`) represents a group with hidden terminals tucked
+/// away and zero open panes currently shown under it, so it gets calm dimmed styling.
+fn is_hidden_only_group(
+    entries: &[DockHiddenTerminalEntry],
+    idx: usize,
+    entry: &DockHiddenTerminalEntry,
+) -> bool {
+    if entry.group.is_none() || entry.hidden_count == 0 {
+        return false;
+    }
+    let has_open_child = entries[idx + 1..]
+        .iter()
+        .take_while(|e| e.group.is_none() && e.machine.is_none())
+        .any(|e| e.open);
+    if has_open_child {
+        return false;
+    }
+    let sub = entry.subtitle.trim();
+    sub.is_empty() || sub == format!("{} hidden", entry.hidden_count)
+}
+
 impl Painter<'_> {
     /// Both lists in what is left above the footer.
+    ///
+    /// Auto-hides `OTHER WINDOWS` completely when `model.surfaces` is empty so `GROUPS` reclaims
+    /// the full vertical height.
     pub fn lists(&mut self) -> DockListCapacities {
+        if self.model.surfaces.is_empty() && self.model.hidden_terminals.is_empty() {
+            return DockListCapacities::default();
+        }
         if self.y + 1.0 < self.max_y && self.w >= 16.0 {
             self.divider();
             self.y += 1.0 + SECTION_GAP;
@@ -132,41 +151,57 @@ impl Painter<'_> {
             return DockListCapacities::default();
         }
         let (windows_h, groups_h) = self.list_heights();
+        let has_windows = windows_h.is_some();
         DockListCapacities {
-            open_surfaces: self.window_list(windows_h),
-            hidden_terminals: groups_h.map_or(0, |h| self.group_list(h)),
+            open_surfaces: windows_h.map_or(0, |h| self.window_list(h)),
+            hidden_terminals: groups_h.map_or(0, |h| self.group_list(h, has_windows)),
             live_apps: 0,
         }
     }
 
-    /// Heights of the two list boxes. The groups take what the windows leave when both fit, and
-    /// at most 62% or the spare room when they don't. `None` without groups or room for them.
-    fn list_heights(&self) -> (f32, Option<f32>) {
+    /// Heights of the two list boxes. `OTHER WINDOWS` is omitted when `model.surfaces` is empty;
+    /// when both lists are present, `GROUPS` takes what windows leave when both fit, and at most
+    /// 62% or the spare room when they don't.
+    fn list_heights(&self) -> (Option<f32>, Option<f32>) {
         let model = self.model;
+        let has_windows = !model.surfaces.is_empty();
+        let has_groups = !model.hidden_terminals.is_empty();
         let heading_h = self.caption_h + 4.0;
-        let groups_chrome_h = 13.0 + self.caption_h + 4.0;
+        let groups_heading_h = GROUPS_HEADER_H + 4.0;
+        let groups_chrome_h = 13.0 + groups_heading_h;
         let min_windows = box_height(1, WINDOW_ROW_H);
         let min_groups = box_height(1, GROUP_ROW_H);
         let avail = (self.max_y - self.y).max(0.0);
-        if model.hidden_terminals.is_empty()
-            || avail < heading_h + min_windows + groups_chrome_h + min_groups
-        {
-            return ((avail - heading_h).max(0.0), None);
-        }
 
-        let budget = (avail - heading_h - groups_chrome_h).max(0.0);
-        let windows = box_height(model.surfaces.len().max(1), WINDOW_ROW_H);
-        let groups = box_height(model.hidden_terminals.len(), GROUP_ROW_H);
-        let max_groups = (budget - min_windows).max(min_groups);
-        let spare = budget - windows.max(min_windows);
-        let wanted = if windows + groups <= budget {
-            spare
-        } else {
-            let share = (budget * 0.62).max(min_groups);
-            groups.min(share.max(spare.max(min_groups)))
-        };
-        let groups_h = wanted.clamp(min_groups, max_groups);
-        ((budget - groups_h).max(min_windows), Some(groups_h))
+        match (has_windows, has_groups) {
+            (false, false) => (None, None),
+            (false, true) => {
+                if avail < groups_heading_h {
+                    (None, None)
+                } else {
+                    (None, Some((avail - groups_heading_h).max(0.0)))
+                }
+            }
+            (true, false) => (Some((avail - heading_h).max(0.0)), None),
+            (true, true) => {
+                if avail < heading_h + min_windows + groups_chrome_h + min_groups {
+                    return (Some((avail - heading_h).max(0.0)), None);
+                }
+                let budget = (avail - heading_h - groups_chrome_h).max(0.0);
+                let windows = box_height(model.surfaces.len().max(1), WINDOW_ROW_H);
+                let groups = box_height(model.hidden_terminals.len(), GROUP_ROW_H);
+                let max_groups = (budget - min_windows).max(min_groups);
+                let spare = budget - windows.max(min_windows);
+                let wanted = if windows + groups <= budget {
+                    spare
+                } else {
+                    let share = (budget * 0.62).max(min_groups);
+                    groups.min(share.max(spare.max(min_groups)))
+                };
+                let groups_h = wanted.clamp(min_groups, max_groups);
+                (Some((budget - groups_h).max(min_windows)), Some(groups_h))
+            }
+        }
     }
 
     fn window_list(&mut self, h: f32) -> usize {
@@ -175,11 +210,6 @@ impl Painter<'_> {
         self.heading("OTHER WINDOWS", &page.label());
         self.y += self.caption_h + 4.0;
         if let Some(list) = self.list_region(h, "dock:surface_list") {
-            if page.total == 0 && list[2] > 16.0 && list[3] > self.small_px + 4.0 {
-                let style = self.title_style(self.theme.text_muted.with_alpha(0.75), 0.2);
-                let pos = [list[0] + 4.0, list[1] + 6.0];
-                self.text("No other windows", pos, (list[2] - 8.0).max(0.0), style);
-            }
             let shown = &model.surfaces[page.start..page.end];
             for (rect, entry) in rows(list, WINDOW_ROW_H, shown) {
                 self.window_row(rect, entry);
@@ -189,22 +219,270 @@ impl Painter<'_> {
         page.capacity
     }
 
-    fn group_list(&mut self, h: f32) -> usize {
+    fn group_list(&mut self, h: f32, draw_top_divider: bool) -> usize {
         let model = self.model;
         let total = model.hidden_terminals.len();
         let page = Page::new(model.hidden_scroll, total, h, GROUP_ROW_H);
-        self.y += 6.0;
-        self.divider();
-        self.y += 7.0;
-        self.heading("GROUPS", &groups_label(&model.hidden_terminals, &page));
-        self.y += self.caption_h + 4.0;
+        if draw_top_divider {
+            self.y += 6.0;
+            self.divider();
+            self.y += 7.0;
+        }
+        self.groups_header();
         if let Some(list) = self.list_region(h, "dock:hidden_list") {
             let shown = &model.hidden_terminals[page.start..page.end];
-            for (rect, entry) in rows(list, GROUP_ROW_H, shown) {
-                self.group_row(rect, entry);
+            for (offset, (rect, entry)) in rows(list, GROUP_ROW_H, shown).enumerate() {
+                if entry.machine.is_some() {
+                    self.machine_row(rect, entry);
+                } else {
+                    let idx = page.start + offset;
+                    let hidden_only = is_hidden_only_group(&model.hidden_terminals, idx, entry);
+                    self.group_row(rect, entry, hidden_only);
+                }
             }
         }
         page.capacity
+    }
+
+    /// `GROUPS` heading on the left with compact borderless Sort + Hidden toggle pills on the right.
+    fn groups_header(&mut self) {
+        let t = self.theme;
+        let model = self.model;
+        let row = [self.x, self.y, self.w, GROUPS_HEADER_H];
+        let label = "GROUPS";
+        let label_w = approx_text_width(label, self.caption_px);
+        let min_left = self.x + label_w + 6.0;
+        let right = self.x + self.w;
+        let avail = (right - min_left).max(0.0);
+
+        self.text_in(label, self.x, row, label_w + 2.0, self.caption_style());
+
+        if avail >= 28.0 {
+            let sort_raw = model.group_sort_label.trim();
+            let sort_label = if sort_raw.is_empty() {
+                "Host"
+            } else {
+                sort_raw
+            };
+            let full_hidden = if model.hidden_terminal_count > 0 {
+                format!("Hidden {}", model.hidden_terminal_count)
+            } else {
+                "Hidden".to_owned()
+            };
+            let compact_hidden = if model.hidden_terminal_count > 0 {
+                format!("Hid {}", model.hidden_terminal_count)
+            } else {
+                "Hid".to_owned()
+            };
+
+            let active = model.show_hidden_terminals;
+            let hidden_pad = if active { (8.0, 5.0) } else { (5.0, 5.0) };
+            let hidden_pad_sum = hidden_pad.0 + hidden_pad.1;
+            let full_hidden_w = approx_text_width(&full_hidden, self.caption_px) + hidden_pad_sum;
+            let sort_w_ideal = approx_text_width(sort_label, self.caption_px) + 10.0;
+            let pill_gap = 4.0;
+
+            let (hidden_text, mut hidden_w, mut sort_w) =
+                if full_hidden_w + pill_gap + sort_w_ideal <= avail {
+                    (full_hidden, full_hidden_w, sort_w_ideal)
+                } else {
+                    let compact_w =
+                        approx_text_width(&compact_hidden, self.caption_px) + hidden_pad_sum;
+                    (compact_hidden, compact_w, sort_w_ideal)
+                };
+
+            let combined = hidden_w + pill_gap + sort_w;
+            if combined > avail && avail > pill_gap + 24.0 {
+                let scale = (avail - pill_gap) / (hidden_w + sort_w);
+                hidden_w = (hidden_w * scale).max(20.0);
+                sort_w = (avail - pill_gap - hidden_w).max(16.0);
+            } else {
+                hidden_w = hidden_w.min(avail);
+            }
+
+            let hidden_x = (right - hidden_w).max(min_left);
+            let hidden_look = if active {
+                (
+                    Ink {
+                        fill: t.accent.with_alpha(0.18),
+                        border: Color([0.0; 4]),
+                        text: t.accent.with_alpha(0.98),
+                    },
+                    0.0,
+                )
+            } else {
+                (
+                    Ink {
+                        fill: t.bg_panel.with_alpha(0.55),
+                        border: Color([0.0; 4]),
+                        text: t.text_muted.with_alpha(0.82),
+                    },
+                    0.0,
+                )
+            };
+            if let Some(r) = self.pill(
+                [hidden_x, self.y, hidden_w, GROUPS_HEADER_H],
+                "dock:toggle_hidden_terminals",
+                (&hidden_text, self.caption_px),
+                hidden_pad,
+                hidden_look,
+            ) {
+                if active && r[2] > 10.0 {
+                    self.side_bar(r, (3.0, 4.0), t.accent);
+                }
+            }
+
+            let sort_right = hidden_x - pill_gap;
+            if sort_right - min_left >= 18.0 {
+                let sw = sort_w.min(sort_right - min_left);
+                let sort_x = sort_right - sw;
+                let sort_look = (
+                    Ink {
+                        fill: t.bg_raised.with_alpha(0.50),
+                        border: Color([0.0; 4]),
+                        text: t.text_muted.with_alpha(0.92),
+                    },
+                    0.0,
+                );
+                self.pill(
+                    [sort_x, self.y, sw, GROUPS_HEADER_H],
+                    "dock:cycle_group_sort",
+                    (sort_label, self.caption_px),
+                    (4.0, 4.0),
+                    sort_look,
+                );
+            }
+        }
+
+        self.y += GROUPS_HEADER_H + 4.0;
+    }
+
+    /// Lightweight calm Machine section header (`▾ ● WORKSTATION  local  [+]`).
+    fn machine_row(&mut self, rect: [f32; 4], entry: &DockHiddenTerminalEntry) {
+        let t = self.theme;
+        let folded = entry.machine.unwrap_or(false);
+        let online = entry.open;
+        let fill = if online {
+            t.bg_panel.with_alpha(0.42)
+        } else {
+            t.bg_panel.with_alpha(0.18)
+        };
+        let Some(r) = self.row_box(rect, (fill, Color([0.0; 4]), 0.0), 0.0) else {
+            return;
+        };
+        self.hit(format!("dock:machine:{}", entry.termd_id), r);
+
+        let mut row = Row {
+            rect: r,
+            left: r[0] + 6.0,
+            right: r[0] + r[2] - 4.0,
+            tag_h: (r[3] - 10.0).max(12.0),
+        };
+        self.end_button(
+            &mut row,
+            EndButton {
+                id: format!("dock:spawn_host:{}", entry.termd_id),
+                label: "+",
+                max_px: self.small_px,
+                wide: false,
+                ink: Ink {
+                    fill: t.bg_raised.with_alpha(0.45),
+                    border: Color([0.0; 4]),
+                    text: if online {
+                        t.accent.with_alpha(0.92)
+                    } else {
+                        t.text_muted.with_alpha(0.60)
+                    },
+                },
+                border_width: 0.0,
+            },
+        );
+
+        let w = (row.right - row.left).max(0.0);
+        if w <= 8.0 {
+            return;
+        }
+        let chevron = if folded { "▸" } else { "▾" };
+        let chev_w = approx_text_width("▾ ", self.caption_px);
+        self.text_in(
+            chevron,
+            row.left,
+            row.rect,
+            chev_w,
+            self.tag_style(t.text_muted.with_alpha(0.75)),
+        );
+        row.left += chev_w;
+
+        // Tiny online/offline status dot.
+        let dot_size = 6.0_f32.min(row.rect[3] - 6.0).max(2.0);
+        if row.right - row.left > dot_size + 6.0 {
+            let dot_y = row.rect[1] + (row.rect[3] - dot_size) * 0.5;
+            let dot_color = if online {
+                ONLINE_DOT
+            } else {
+                t.text_muted.with_alpha(0.45)
+            };
+            self.boxed(
+                [row.left, dot_y, dot_size, dot_size],
+                BoxStyle::flat(dot_color, dot_size * 0.5, 0.18),
+            );
+            row.left += dot_size + 5.0;
+        }
+
+        let name_avail = (row.right - row.left).max(0.0);
+        if name_avail <= 4.0 {
+            return;
+        }
+        let raw_name = if entry.title.trim().is_empty() {
+            entry.termd_id.trim()
+        } else {
+            entry.title.trim()
+        };
+        let host_label = raw_name.to_ascii_uppercase();
+        let host_color = if online {
+            t.text_primary.with_alpha(0.92)
+        } else {
+            t.text_muted.with_alpha(0.65)
+        };
+        let host_style = self.tag_style(host_color);
+
+        let tag = if !entry.subtitle.trim().is_empty() {
+            entry.subtitle.trim()
+        } else if !online {
+            "offline"
+        } else if entry.is_local {
+            "local"
+        } else {
+            ""
+        };
+        if !tag.is_empty() {
+            let host_w = approx_text_width(&host_label, self.caption_px);
+            let tag_w = approx_text_width(tag, self.caption_px);
+            let tag_style = self.tag_style(t.text_muted.with_alpha(0.62));
+            if host_w + 6.0 + tag_w <= name_avail {
+                self.text_in(&host_label, row.left, row.rect, host_w + 2.0, host_style);
+                self.text_in(
+                    tag,
+                    row.left + host_w + 6.0,
+                    row.rect,
+                    tag_w + 2.0,
+                    tag_style,
+                );
+                return;
+            } else if name_avail > tag_w + 24.0 {
+                let clip_w = (name_avail - tag_w - 6.0).max(0.0);
+                self.text_in(&host_label, row.left, row.rect, clip_w, host_style);
+                self.text_in(
+                    tag,
+                    row.left + name_avail - tag_w,
+                    row.rect,
+                    tag_w + 2.0,
+                    tag_style,
+                );
+                return;
+            }
+        }
+        self.text_in(&host_label, row.left, row.rect, name_avail, host_style);
     }
 
     /// Open, borderless scroll region on the dock canvas (registers the wheel-scroll hit box).
@@ -364,27 +642,38 @@ impl Painter<'_> {
 
     /// A group's header (a click folds it) or one of its indented terminals (a click opens it,
     /// or focuses its window).
-    fn group_row(&mut self, rect: [f32; 4], entry: &DockHiddenTerminalEntry) {
+    fn group_row(&mut self, rect: [f32; 4], entry: &DockHiddenTerminalEntry, hidden_only: bool) {
         let t = self.theme;
         let armed = armed_progress(entry.kill_armed_progress);
         let header = entry.group.is_some();
         let window = entry.window.as_ref();
-        let row_rect = if header {
-            rect
+        let indent = if header {
+            if entry.indented {
+                GROUP_INDENT.min((rect[2] * 0.12).max(0.0))
+            } else {
+                0.0
+            }
+        } else if entry.indented {
+            CHILD_INDENT_NESTED.min((rect[2] * 0.18).max(0.0))
         } else {
-            let indent = CHILD_INDENT.min((rect[2] * 0.15).max(0.0));
+            CHILD_INDENT.min((rect[2] * 0.15).max(0.0))
+        };
+        let row_rect = if indent > 0.0 {
             [
                 rect[0] + indent,
                 rect[1],
                 (rect[2] - indent).max(0.0),
                 rect[3],
             ]
+        } else {
+            rect
         };
         let no_border = Color([0.0; 4]);
         let look = if armed > 0.0 {
             (Color([0.95, 0.22, 0.12, 0.24]), HAZARD, 1.25)
         } else if header {
-            (t.bg_panel.with_alpha(0.72), no_border, 0.0)
+            let alpha = if hidden_only { 0.36 } else { 0.72 };
+            (t.bg_panel.with_alpha(alpha), no_border, 0.0)
         } else if window.is_some_and(|w| w.urgent) {
             (
                 t.border_urgent.with_alpha(0.18),
@@ -444,7 +733,7 @@ impl Painter<'_> {
         } else if let Some(w) = window {
             self.window_tag(&mut row, w);
         }
-        self.group_title(&row, entry, armed > 0.0);
+        self.group_title(&row, entry, armed > 0.0, hidden_only);
     }
 
     /// Kills a terminal or stops a whole group: the first click arms it, the second does it.
@@ -506,7 +795,13 @@ impl Painter<'_> {
     }
 
     /// One line: group header (`▸ name  count`) or terminal (`title` + shortened path at right).
-    fn group_title(&mut self, row: &Row, entry: &DockHiddenTerminalEntry, armed: bool) {
+    fn group_title(
+        &mut self,
+        row: &Row,
+        entry: &DockHiddenTerminalEntry,
+        armed: bool,
+        hidden_only: bool,
+    ) {
         let mut w = (row.right - row.left).max(0.0);
         if w <= 6.0 {
             return;
@@ -514,8 +809,8 @@ impl Painter<'_> {
         let t = self.theme;
         let subtitle = entry.subtitle.trim();
         if let Some(folded) = entry.group {
-            let chevron = if folded { "▶" } else { "▼" };
-            let chev_w = approx_text_width("▼ ", self.caption_px);
+            let chevron = if folded { "▸" } else { "▾" };
+            let chev_w = approx_text_width("▾ ", self.caption_px);
             let chev_style = self.tag_style(t.text_muted.with_alpha(0.75));
             self.text_in(chevron, row.left, row.rect, chev_w, chev_style);
 
@@ -527,19 +822,24 @@ impl Painter<'_> {
             let name_style = self.title_style(
                 if armed {
                     t.text_primary
+                } else if hidden_only {
+                    t.text_muted.with_alpha(0.84)
                 } else {
                     t.text_primary.with_alpha(0.92)
                 },
                 0.22,
             );
-            if !subtitle.is_empty() {
-                let sub_w = approx_text_width(subtitle, self.caption_px);
+            let fallback_hidden = (subtitle.is_empty() && entry.hidden_count > 0)
+                .then(|| format!("{} hidden", entry.hidden_count));
+            let effective_sub = fallback_hidden.as_deref().unwrap_or(subtitle);
+            if !effective_sub.is_empty() {
+                let sub_w = approx_text_width(effective_sub, self.caption_px);
                 let name_w = approx_text_width(&entry.title, self.small_px);
                 let sub_style = self.tag_style(t.text_muted.with_alpha(0.68));
                 if name_w + 8.0 + sub_w <= name_avail {
                     self.text_in(&entry.title, name_x, row.rect, name_w + 2.0, name_style);
                     self.text_in(
-                        subtitle,
+                        effective_sub,
                         name_x + name_w + 8.0,
                         row.rect,
                         sub_w + 2.0,
@@ -550,7 +850,7 @@ impl Painter<'_> {
                     let clip_w = (name_avail - sub_w - 6.0).max(0.0);
                     self.text_in(&entry.title, name_x, row.rect, clip_w, name_style);
                     self.text_in(
-                        subtitle,
+                        effective_sub,
                         row.left + w - sub_w,
                         row.rect,
                         sub_w + 2.0,

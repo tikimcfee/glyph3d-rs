@@ -246,130 +246,59 @@ impl Painter<'_> {
         };
     }
 
-    /// Camera, panel and launch buttons, a row each.
+    /// One sleek 24px utility row directly under `WORKSPACES`:
+    /// - `fleet_enabled`: `+ New` (`dock:spawn_agent`) · `Cmd` · `Settings`
+    /// - `!fleet_enabled`: `+ Term` (`dock:spawn_terminal`) · `Cmd` · `Settings`
     pub fn controls(&mut self) {
-        if self.y + self.caption_h + CONTROL_H > self.max_y || self.w < 40.0 {
+        if self.y + CONTROL_H > self.max_y || self.w < 40.0 {
             return;
         }
-        self.text("CONTROLS", [self.x, self.y], self.w, self.caption_style());
-        self.y += self.caption_h + 3.0;
-
         let model = self.model;
-        let (caption_px, small_px) = (self.caption_px, self.small_px);
+        let caption_px = self.caption_px;
         let thirds = self.thirds();
+        let narrow = thirds[0].1 < 52.0;
 
-        let compact = thirds[0].1 < 64.0;
-        let (projection, is_3d) = projection_label(&model.projection_label, compact);
-        let (overview, fit_all) = if compact {
-            ("View", "Fit")
-        } else {
-            ("Overview", "Fit All")
+        let primary_look = (
+            Ink {
+                fill: self.theme.accent.with_alpha(0.16),
+                border: Color([0.0; 4]),
+                text: self.theme.accent.with_alpha(0.96),
+            },
+            0.0,
+        );
+        let (primary_id, primary_label) = match (model.fleet_enabled, narrow) {
+            (true, false) => ("dock:spawn_agent", "+ New"),
+            (true, true) => ("dock:spawn_agent", "+New"),
+            (false, false) => ("dock:spawn_terminal", "+ Term"),
+            (false, true) => ("dock:spawn_terminal", "+Term"),
         };
-        let fit = model.fit_all_overview;
-        let camera = [
-            ("toggle_projection", projection, is_3d),
-            ("toggle_overview", overview, model.overview && !fit),
-            ("dock:toggle_fit_all", fit_all, model.overview && fit),
-        ];
-        self.button_row(thirds, camera, CONTROL_H, caption_px, BUTTON_GAP);
+        self.pill(
+            [thirds[0].0, self.y, thirds[0].1, CONTROL_H],
+            primary_id,
+            (primary_label, caption_px),
+            (4.0, 4.0),
+            primary_look,
+        );
 
-        let map = if model.minimap_visible {
-            "Minimap"
-        } else {
-            "Map Off"
-        };
-        let panels = [
-            ("dock:toggle_minimap", map, model.minimap_visible),
-            ("dock:toggle_settings", "Settings", model.settings_open),
-        ];
-        self.button_row(self.halves(), panels, CONTROL_H, small_px, BUTTON_GAP);
+        let quiet_look = self.selectable(false);
+        self.pill(
+            [thirds[1].0, self.y, thirds[1].1, CONTROL_H],
+            "dock:toggle_palette",
+            ("Cmd", caption_px),
+            (4.0, 4.0),
+            quiet_look,
+        );
 
-        if self.y + BAR_H <= self.max_y {
-            let quiet = (
-                Ink {
-                    fill: self.theme.bg_panel.with_alpha(0.75),
-                    border: Color([0.0; 4]),
-                    text: self.theme.text_muted,
-                },
-                0.0,
-            );
-            if model.fleet_enabled {
-                let quarters = self.quarters();
-                let compact_launch = quarters[0].1 < 48.0;
-                let accent_pill = (
-                    Ink {
-                        fill: self.theme.accent.with_alpha(0.14),
-                        border: Color([0.0; 4]),
-                        text: self.theme.accent.with_alpha(0.95),
-                    },
-                    0.0,
-                );
-                let launch = if compact_launch {
-                    [
-                        ("dock:spawn_terminal", "+T", quiet),
-                        ("dock:spawn_agent", "+A", accent_pill),
-                        ("dock:spawn_repo", "+R", quiet),
-                        ("dock:toggle_palette", "Cmd", quiet),
-                    ]
-                } else {
-                    [
-                        ("dock:spawn_terminal", "+Term", quiet),
-                        ("dock:spawn_agent", "+Agent", accent_pill),
-                        ("dock:spawn_repo", "+Repo", quiet),
-                        ("dock:toggle_palette", "Cmd", quiet),
-                    ]
-                };
-                for ((x, w), (id, label, look)) in quarters.into_iter().zip(launch) {
-                    self.pill(
-                        [x, self.y, w, BAR_H],
-                        id,
-                        (label, caption_px),
-                        (4.0, 4.0),
-                        look,
-                    );
-                }
-            } else {
-                let launch = [
-                    ("dock:spawn_terminal", "+Term"),
-                    ("dock:spawn_repo", "+Repo"),
-                    ("dock:toggle_palette", "Cmd"),
-                ];
-                for ((x, w), (id, label)) in thirds.into_iter().zip(launch) {
-                    self.pill(
-                        [x, self.y, w, BAR_H],
-                        id,
-                        (label, caption_px),
-                        (5.0, 5.0),
-                        quiet,
-                    );
-                }
-            }
-            self.y += BAR_H + SECTION_GAP;
-        }
-    }
+        let settings_label = if narrow { "Cfg" } else { "Settings" };
+        self.button(
+            [thirds[2].0, self.y, thirds[2].1, CONTROL_H],
+            "dock:toggle_settings",
+            settings_label,
+            model.settings_open,
+            caption_px,
+        );
 
-    /// A row of `(id, label, active)` buttons in `columns`, when there is room for it.
-    fn button_row<const N: usize>(
-        &mut self,
-        columns: [(f32, f32); N],
-        buttons: [(&str, &str, bool); N],
-        h: f32,
-        px: f32,
-        gap_below: f32,
-    ) {
-        if self.y + h > self.max_y {
-            return;
-        }
-        for ((x, w), (id, label, active)) in columns.into_iter().zip(buttons) {
-            self.button([x, self.y, w, h], id, label, active, px);
-        }
-        self.y += h + gap_below;
-    }
-
-    /// `(x, width)` of two equal columns.
-    fn halves(&self) -> [(f32, f32); 2] {
-        let w = ((self.w - BUTTON_GAP) * 0.5).max(0.0);
-        [(self.x, w), (self.x + w + BUTTON_GAP, w)]
+        self.y += CONTROL_H + SECTION_GAP;
     }
 
     /// `(x, width)` of three equal columns. The last ends exactly at the column's edge.
@@ -379,18 +308,6 @@ impl Painter<'_> {
         [
             (self.x, w),
             (self.x + w + BUTTON_GAP, w),
-            (self.x + last, (self.w - last).max(0.0)),
-        ]
-    }
-
-    /// `(x, width)` of four equal columns. The last ends exactly at the column's edge.
-    fn quarters(&self) -> [(f32, f32); 4] {
-        let w = ((self.w - PILL_GAP * 3.0) / 4.0).max(0.0);
-        let last = (w + PILL_GAP) * 3.0;
-        [
-            (self.x, w),
-            (self.x + w + PILL_GAP, w),
-            (self.x + (w + PILL_GAP) * 2.0, w),
             (self.x + last, (self.w - last).max(0.0)),
         ]
     }
@@ -438,20 +355,4 @@ impl Painter<'_> {
             self.hit("dock:resize_edge", r);
         }
     }
-}
-
-/// The projection button's label, and whether the projection is a 3D one.
-fn projection_label(raw: &str, compact: bool) -> (&str, bool) {
-    let full = match raw.trim() {
-        "" => "Ortho 2D",
-        label => label,
-    };
-    let lower = full.to_ascii_lowercase();
-    let is_3d = lower.contains("3d") || lower.contains("persp");
-    let label = match (compact, is_3d) {
-        (false, _) => full,
-        (true, true) => "3D",
-        (true, false) => "2D",
-    };
-    (label, is_3d)
 }

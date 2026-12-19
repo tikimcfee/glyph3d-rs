@@ -92,14 +92,9 @@ fn dock_sidebar_left_and_right_pass_validation_and_expose_all_hit_boxes() {
             "ws:1",
             "ws:2",
             "ws:3",
-            "toggle_projection",
-            "toggle_overview",
-            "dock:toggle_fit_all",
-            "dock:toggle_minimap",
-            "dock:toggle_settings",
             "dock:spawn_terminal",
-            "dock:spawn_repo",
             "dock:toggle_palette",
+            "dock:toggle_settings",
             "dock:surface_list",
             "dock:win:10",
             "dock:close:10",
@@ -243,23 +238,28 @@ fn dock_side_helpers_round_trip() {
 }
 
 #[test]
-fn dock_sidebar_states_reflect_minimap_off_settings_open_moving_resizing_and_empty_surfaces() {
+fn dock_sidebar_states_reflect_settings_open_moving_resizing_and_auto_hides_empty_surfaces() {
     let theme = ThemeTokens::dark();
     let mut model = sample_model(DockSide::Right);
-    model.minimap_visible = false;
     model.settings_open = true;
     model.moving = true;
     model.resizing = true;
     model.surfaces.clear();
     model.window_count = 0;
 
-    let dl = build_dock_sidebar(&model, (180.0, 720.0), &theme);
+    let dl = build_dock_sidebar(&model, (240.0, 720.0), &theme);
     validate_draw_list(&dl).expect("all visual state toggles valid");
-    assert!(dl.texts.iter().any(|t| t.text == "Map Off"));
     assert!(dl.texts.iter().any(|t| t.text == "Settings"));
     assert!(dl.texts.iter().any(|t| t.text == "MOVE L / R"));
-    assert!(dl.texts.iter().any(|t| t.text == "No other windows"));
+    // Empty `surfaces` auto-hides the `OTHER WINDOWS` section completely.
+    assert!(!dl.texts.iter().any(|t| t.text == "OTHER WINDOWS"));
+    assert!(!dl.texts.iter().any(|t| t.text == "No other windows"));
+    assert!(!dl.hit_boxes.iter().any(|h| h.id == "dock:surface_list"));
     assert!(dl.rects.iter().any(|r| r.fill == theme.accent.0));
+    // Old 3-row CONTROLS buttons are removed from the streamlined workspace tab.
+    assert!(!dl.texts.iter().any(|t| t.text == "CONTROLS"));
+    assert!(!dl.hit_boxes.iter().any(|h| h.id == "toggle_projection"));
+    assert!(!dl.hit_boxes.iter().any(|h| h.id == "dock:toggle_minimap"));
 }
 
 #[test]
@@ -319,6 +319,7 @@ fn dock_hidden_section_and_armed_kill_rows_validate_and_preserve_hit_precedence(
             new: i == 3,
             group: (i == 0).then_some(false),
             window: None,
+            ..DockHiddenTerminalEntry::default()
         })
         .collect();
 
@@ -392,26 +393,97 @@ fn group_rows(name: &str, terminals: usize) -> Vec<DockHiddenTerminalEntry> {
 }
 
 #[test]
-fn the_groups_heading_counts_groups_not_rows() {
-    let count = |rows: Vec<DockHiddenTerminalEntry>, scroll| {
-        let mut model = sample_model(DockSide::Left);
-        model.hidden_terminals = rows;
-        model.hidden_scroll = scroll;
-        let dl = build_dock_sidebar(&model, (240.0, 900.0), &ThemeTokens::dark());
-        let at = dl.texts.iter().position(|t| t.text == "GROUPS").unwrap();
-        dl.texts[at + 1].text.clone()
-    };
-    assert_eq!(count(group_rows("one", 1), 0), "1");
+fn groups_header_renders_sort_and_hidden_toggle_pills_and_auto_hides_empty_other_windows() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.surfaces.clear();
+    model.hidden_terminals = group_rows("default", 3);
+    model.hidden_terminal_count = 4;
+    model.show_hidden_terminals = false;
+    model.group_sort_label = String::new(); // empty defaults to "Host"
+
+    let (dl_off, caps_no_win) = build_dock_sidebar_with_capacities(&model, (240.0, 720.0), &theme);
+    validate_draw_list(&dl_off).expect("groups header (hidden off) valid");
+    assert_eq!(caps_no_win.open_surfaces, 0);
+    assert!(!dl_off.texts.iter().any(|t| t.text == "OTHER WINDOWS"));
+    assert!(!dl_off.hit_boxes.iter().any(|h| h.id == "dock:surface_list"));
+    assert!(dl_off.texts.iter().any(|t| t.text == "GROUPS"));
+    assert!(dl_off.texts.iter().any(|t| t.text == "Host"));
+    assert!(dl_off.texts.iter().any(|t| t.text == "Hidden 4"));
+
+    // Both header pills are clickable and non-overlapping.
+    let sort_hb = dl_off
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:cycle_group_sort")
+        .expect("sort cycle hit box");
+    let hidden_hb = dl_off
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:toggle_hidden_terminals")
+        .expect("hidden toggle hit box");
+    assert!(
+        sort_hb.rect[0] + sort_hb.rect[2] < hidden_hb.rect[0],
+        "sort pill must sit left of hidden toggle pill"
+    );
+    let (sx, sy) = center_of(sort_hb.rect);
+    let (hx, hy) = center_of(hidden_hb.rect);
+    assert_eq!(dl_off.hit_test(sx, sy), Some("dock:cycle_group_sort"));
     assert_eq!(
-        count([group_rows("a", 2), group_rows("b", 0)].concat(), 0),
-        "2"
+        dl_off.hit_test(hx, hy),
+        Some("dock:toggle_hidden_terminals")
     );
 
-    // With more rows than fit, it says which groups are in view.
-    let long = [group_rows("a", 40), group_rows("b", 40), group_rows("c", 1)].concat();
-    assert_eq!(count(long.clone(), 0), "1-1/3");
-    assert_eq!(count(long, 999), "2-3/3");
-    assert_eq!(count(group_rows("one", 40), 5), "1");
+    // Deactivated Hidden pill uses quiet muted fill and no left accent pip.
+    let off_rect = dl_off
+        .rects
+        .iter()
+        .find(|r| r.rect == hidden_hb.rect)
+        .expect("hidden off pill rect");
+    assert_eq!(off_rect.fill[..3], theme.bg_panel.0[..3]);
+
+    // Activated Hidden pill switches to soft accent fill + left accent pip; sort pill shows "Active".
+    model.show_hidden_terminals = true;
+    model.group_sort_label = "Active".into();
+    let dl_on = build_dock_sidebar(&model, (240.0, 720.0), &theme);
+    validate_draw_list(&dl_on).expect("groups header (hidden on) valid");
+    assert!(dl_on.texts.iter().any(|t| t.text == "Active"));
+    let on_hb = dl_on
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:toggle_hidden_terminals")
+        .unwrap();
+    let on_rect = dl_on
+        .rects
+        .iter()
+        .find(|r| r.rect == on_hb.rect)
+        .expect("hidden on pill rect");
+    assert_eq!(on_rect.fill[..3], theme.accent.0[..3]);
+    assert!(
+        dl_on.rects.iter().any(|r| {
+            r.fill == theme.accent.0
+                && (r.rect[2] - 2.0).abs() < 0.05
+                && r.rect[0] >= on_hb.rect[0]
+                && r.rect[0] <= on_hb.rect[0] + on_hb.rect[2]
+                && r.rect[1] >= on_hb.rect[1]
+                && r.rect[1] <= on_hb.rect[1] + on_hb.rect[3]
+        }),
+        "activated Hidden toggle pill must render a crisp left accent pip"
+    );
+
+    // Zero hidden count displays plain "Hidden" without a number.
+    model.hidden_terminal_count = 0;
+    let dl_zero = build_dock_sidebar(&model, (240.0, 720.0), &theme);
+    assert!(dl_zero.texts.iter().any(|t| t.text == "Hidden"));
+
+    // Auto-hiding empty OTHER WINDOWS gives GROUPS more visible row capacity than when windows exist.
+    let mut with_win = sample_model(DockSide::Left);
+    with_win.hidden_terminals = group_rows("default", 3);
+    let (_, caps_with_win) = build_dock_sidebar_with_capacities(&with_win, (240.0, 720.0), &theme);
+    assert!(
+        caps_no_win.hidden_terminals > caps_with_win.hidden_terminals,
+        "auto-hiding empty OTHER WINDOWS should reclaim vertical space for GROUPS"
+    );
 }
 
 #[test]
@@ -758,25 +830,21 @@ fn dock_apps_tab_scroll_slicing_clamps_overshoot_and_reports_capacity() {
 }
 
 #[test]
-fn dock_fleet_enabled_adds_spawn_agent_pill_in_launch_row() {
+fn dock_streamlined_utility_row_adapts_to_fleet_enabled_and_narrow_widths() {
     let theme = ThemeTokens::dark();
     let mut model = sample_model(DockSide::Left);
 
-    // Off by default: launch row keeps the 3-pill layout without `dock:spawn_agent`.
-    let dl_off = build_dock_sidebar(&model, (240.0, 900.0), &theme);
-    validate_draw_list(&dl_off).expect("fleet disabled dock valid");
-    assert!(!dl_off.hit_boxes.iter().any(|h| h.id == "dock:spawn_agent"));
-
-    // Enabled: `+Agent` sits cleanly beside `+Term`, `+Repo`, and `Cmd` at both wide & narrow widths.
-    model.fleet_enabled = true;
-    for (w, expected_label) in [(240.0, "+Agent"), (180.0, "+A")] {
+    // `!fleet_enabled`: `+ Term` (`dock:spawn_terminal`) · `Cmd` · `Settings` (or `+Term`/`Cmd`/`Cfg`).
+    for (w, expected_primary, expected_settings) in
+        [(240.0, "+ Term", "Settings"), (170.0, "+Term", "Cfg")]
+    {
         let dl = build_dock_sidebar(&model, (w, 900.0), &theme);
-        validate_draw_list(&dl).unwrap_or_else(|e| panic!("fleet dock invalid at width {w}: {e}"));
+        validate_draw_list(&dl).unwrap_or_else(|e| panic!("non-fleet dock invalid at {w}: {e}"));
+        assert!(!dl.hit_boxes.iter().any(|h| h.id == "dock:spawn_agent"));
         for id in [
             "dock:spawn_terminal",
-            "dock:spawn_agent",
-            "dock:spawn_repo",
             "dock:toggle_palette",
+            "dock:toggle_settings",
         ] {
             let hb = dl
                 .hit_boxes
@@ -786,11 +854,179 @@ fn dock_fleet_enabled_adds_spawn_agent_pill_in_launch_row() {
             let (cx, cy) = center_of(hb.rect);
             assert_eq!(dl.hit_test(cx, cy), Some(id));
         }
-        assert!(
-            dl.texts.iter().any(|t| t.text == expected_label),
-            "expected label '{expected_label}' at width {w}"
-        );
+        assert!(dl.texts.iter().any(|t| t.text == expected_primary));
+        assert!(dl.texts.iter().any(|t| t.text == "Cmd"));
+        assert!(dl.texts.iter().any(|t| t.text == expected_settings));
     }
+
+    // `fleet_enabled`: `+ New` (`dock:spawn_agent`) · `Cmd` · `Settings` (or `+New`/`Cmd`/`Cfg`).
+    model.fleet_enabled = true;
+    for (w, expected_primary, expected_settings) in
+        [(240.0, "+ New", "Settings"), (170.0, "+New", "Cfg")]
+    {
+        let dl = build_dock_sidebar(&model, (w, 900.0), &theme);
+        validate_draw_list(&dl).unwrap_or_else(|e| panic!("fleet dock invalid at {w}: {e}"));
+        assert!(!dl.hit_boxes.iter().any(|h| h.id == "dock:spawn_terminal"));
+        for id in [
+            "dock:spawn_agent",
+            "dock:toggle_palette",
+            "dock:toggle_settings",
+        ] {
+            let hb = dl
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing '{id}' at width {w}"));
+            let (cx, cy) = center_of(hb.rect);
+            assert_eq!(dl.hit_test(cx, cy), Some(id));
+        }
+        assert!(dl.texts.iter().any(|t| t.text == expected_primary));
+        assert!(dl.texts.iter().any(|t| t.text == "Cmd"));
+        assert!(dl.texts.iter().any(|t| t.text == expected_settings));
+    }
+}
+
+#[test]
+fn dock_machine_headers_indented_groups_and_dimmed_hidden_only_rows_render_cleanly() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.surfaces.clear();
+    model.hidden_terminal_count = 2;
+    model.group_sort_label = "Host".into();
+    model.hidden_terminals = vec![
+        DockHiddenTerminalEntry {
+            termd_id: "workstation".into(),
+            title: "workstation".into(),
+            open: true,
+            machine: Some(false),
+            is_local: true,
+            ..DockHiddenTerminalEntry::default()
+        },
+        DockHiddenTerminalEntry {
+            termd_id: "default".into(),
+            title: "default".into(),
+            subtitle: "1".into(),
+            open: true,
+            group: Some(false),
+            indented: true,
+            ..DockHiddenTerminalEntry::default()
+        },
+        DockHiddenTerminalEntry {
+            termd_id: "default/shell-0".into(),
+            title: "shell-0".into(),
+            open: true,
+            indented: true,
+            ..DockHiddenTerminalEntry::default()
+        },
+        DockHiddenTerminalEntry {
+            termd_id: "rmux-bus".into(),
+            title: "rmux-bus".into(),
+            subtitle: "2 hidden".into(),
+            open: true,
+            group: Some(false),
+            hidden_count: 2,
+            indented: true,
+            ..DockHiddenTerminalEntry::default()
+        },
+        DockHiddenTerminalEntry {
+            termd_id: "peer-off".into(),
+            title: "peer-off".into(),
+            open: false,
+            machine: Some(true),
+            is_local: false,
+            ..DockHiddenTerminalEntry::default()
+        },
+    ];
+
+    for (w, h) in [(240.0, 800.0), (180.0, 600.0), (320.0, 900.0)] {
+        let dl = build_dock_sidebar(&model, (w, h), &theme);
+        validate_draw_list(&dl)
+            .unwrap_or_else(|e| panic!("machine-first dock invalid at {w}x{h}: {e}"));
+    }
+
+    let dl = build_dock_sidebar(&model, (240.0, 800.0), &theme);
+    assert!(dl.texts.iter().any(|t| t.text == "WORKSTATION"));
+    assert!(dl.texts.iter().any(|t| t.text == "local"));
+    assert!(dl.texts.iter().any(|t| t.text == "PEER-OFF"));
+    assert!(dl.texts.iter().any(|t| t.text == "offline"));
+    assert!(dl.texts.iter().any(|t| t.text == "2 hidden"));
+
+    // Machine header fold hit box + `+` spawn-on-host button hit precedence.
+    let m_hb = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:machine:workstation")
+        .expect("machine hit box");
+    let m_spawn = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:spawn_host:workstation")
+        .expect("spawn_host hit box");
+    assert_eq!(
+        dl.hit_test(m_hb.rect[0] + 12.0, m_hb.rect[1] + m_hb.rect[3] * 0.5),
+        Some("dock:machine:workstation")
+    );
+    let (sx, sy) = center_of(m_spawn.rect);
+    assert_eq!(dl.hit_test(sx, sy), Some("dock:spawn_host:workstation"));
+
+    // Indentation hierarchy: Machine < Group < Child terminal.
+    let grp_hb = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:group:default")
+        .expect("indented default group");
+    let child_hb = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:attach:default/shell-0")
+        .expect("indented child terminal");
+    assert!(
+        m_hb.rect[0] < grp_hb.rect[0] && grp_hb.rect[0] < child_hb.rect[0],
+        "expected machine ({}) < group ({}) < child ({})",
+        m_hb.rect[0],
+        grp_hb.rect[0],
+        child_hb.rect[0]
+    );
+
+    // Hidden-only group (`rmux-bus`) gets softer dimmed background than active `default`, while
+    // keeping its `+` (`dock:spawn_group:rmux-bus`) and `stop` (`dock:stop_group:rmux-bus`) live.
+    let bus_hb = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:group:rmux-bus")
+        .expect("rmux-bus header");
+    let active_box = dl.rects.iter().find(|r| r.rect == grp_hb.rect).unwrap();
+    let dimmed_box = dl.rects.iter().find(|r| r.rect == bus_hb.rect).unwrap();
+    assert!(
+        dimmed_box.fill[3] < active_box.fill[3],
+        "hidden-only group fill alpha ({}) should be dimmer than active group ({})",
+        dimmed_box.fill[3],
+        active_box.fill[3]
+    );
+    assert!(dl
+        .hit_boxes
+        .iter()
+        .any(|h| h.id == "dock:spawn_group:rmux-bus"));
+    assert!(dl
+        .hit_boxes
+        .iter()
+        .any(|h| h.id == "dock:stop_group:rmux-bus"));
+
+    // New serde fields default cleanly when deserializing legacy JSON payloads.
+    let legacy_entry: DockHiddenTerminalEntry =
+        serde_json::from_str(r#"{"termd_id":"t1","title":"shell"}"#).expect("legacy entry");
+    assert_eq!(legacy_entry.machine, None);
+    assert!(!legacy_entry.is_local);
+    assert_eq!(legacy_entry.hidden_count, 0);
+    assert!(!legacy_entry.indented);
+
+    let legacy_model: DockSidebarModel = serde_json::from_str(
+        r#"{"side":"left","output_name":"DP-1","workspaces":[],"focused_title":"","projection_label":"","overview":false,"minimap_visible":false,"settings_open":false,"window_count":0,"surfaces":[]}"#,
+    )
+    .expect("legacy dock model");
+    assert!(!legacy_model.show_hidden_terminals);
+    assert_eq!(legacy_model.hidden_terminal_count, 0);
+    assert!(legacy_model.group_sort_label.is_empty());
 }
 
 #[test]
