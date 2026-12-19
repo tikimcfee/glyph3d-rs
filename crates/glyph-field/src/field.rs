@@ -1,20 +1,16 @@
-//! The `GlyphField` trait: everything the scene does to the per-glyph
-//! storage, phrased without its format; and `GlyphFieldGpu`, its draw on a
-//! wgpu device.
-//!
-//! Since 2026-10-31 the two are separate objects. A field is its slots on
-//! the host and the edits to them, with no device type, so a scene holds
-//! one whatever draws it; a wgpu renderer builds a `GlyphFieldGpu` from it
-//! and brings the device copy up to the host before each draw (`sync`),
-//! as a makepad host publishes the same blocks itself.
+//! The [`GlyphField`] trait: everything a scene or terminal host does to the
+//! per-glyph storage, phrased without its slot format; and [`GlyphFieldGpu`],
+//! its draw on a wgpu device.
 
-use std::cell::Ref;
+use std::cell::{Ref, RefMut};
 use std::ops::Range;
 
 use crate::{GlyphFieldMode, GlyphPlacement, HostSlots, ItemParamsGpu};
+#[cfg(feature = "wgpu")]
+use crate::{PipeMode, SyncStats};
 
-/// A built glyph field: per-glyph slot storage in host blocks, and the
-/// verbs that edit single glyphs.
+/// A built glyph field: per-glyph slot storage in host blocks, and the verbs
+/// that edit single glyphs or contiguous ranges.
 ///
 /// Slots are addressed by a global index `0..glyph_count()`. Storage is split
 /// into chunks of `chunk_capacity()` slots (the host blocks; a repo-scale
@@ -26,7 +22,7 @@ pub trait GlyphField {
     /// Which implementation this is.
     fn mode(&self) -> GlyphFieldMode;
 
-    /// Total glyph slots.
+    /// Total live glyph slots.
     fn glyph_count(&self) -> u32;
 
     /// Slots per chunk (uniform; the last chunk may hold fewer).
@@ -55,10 +51,7 @@ pub trait GlyphField {
     /// Resize one glyph's cell.
     fn write_extent(&self, slot: u32, advance: f32, height: f32);
 
-    /// Change the group ID for one glyph. `item` is the glyph's item (file)
-    /// index: a mode whose slot derives its placement from the item table
-    /// (Derived) keeps the item in the same lane as the group and must
-    /// rewrite both.
+    /// Change the group ID for one glyph. `item` is the glyph's item index.
     fn write_group_id(&self, slot: u32, item: u32, group_id: u32);
 
     // ── bulk verbs ─────────────────────────────────────────────────────
@@ -73,59 +66,79 @@ pub trait GlyphField {
 
     // ── what a renderer draws from ─────────────────────────────────────
 
-    /// The slots on the host, in blocks that are this field's chunks, kept
-    /// current by every write above.
+    /// The slots on the host, in blocks that are this field's chunks.
     fn host_slots(&self) -> Ref<'_, HostSlots>;
+
+    /// Mutable borrow of the host blocks (used by GPU sync to mark uploaded
+    /// dirty sub-ranges clean).
+    fn host_slots_mut(&self) -> RefMut<'_, HostSlots>;
 
     /// The item table the mode's shader reads (one row per item; Derived).
     fn item_table(&self) -> &[ItemParamsGpu];
 
-    /// The group overrides table as the shader reads it (Derived; index 0
-    /// unused), and its version, bumped by every write to it.
+    /// Monotonic version of `item_table`, bumped whenever an item row changes.
+    fn item_table_version(&self) -> u64 {
+        0
+    }
+
+    /// The group overrides table as the shader reads it (index 0 unused), and
+    /// its monotonic version.
     fn group_overrides(&self) -> Ref<'_, [u32]>;
     fn group_overrides_version(&self) -> u64;
+
+    /// Number of active prefix entries in `group_overrides` (at least 1 for
+    /// unused index 0; lets GPU sync upload only the active prefix).
+    fn group_overrides_used_len(&self) -> usize {
+        self.group_overrides().len()
+    }
 }
 
-/// A field's draw on a wgpu device: the device copy of its slots and
-/// tables, the pipelines that read them, and the draw recording. Built from
-/// the field it draws by the mode's crate.
+/// A field's draw on a wgpu device: the device copy of its slots and tables,
+/// its `@group(2)` chunk bind groups, and draw recording.
+///
+/// The caller binds `@group(0)` (frame/scene) and `@group(1)` (shared atlas)
+/// once per pass, then invokes [`Self::record_draws`] (desktop) or
+/// [`Self::record_draws_gles`] (GLES 3.1 downlevel).
 #[cfg(feature = "wgpu")]
 pub trait GlyphFieldGpu {
-    /// Bring the device copy up to a field's host state — its blocks, and
-    /// its overrides table at `overrides_version` — re-uploading every block
-    /// and the table whose version moved since the last sync. Call before
-    /// recording any draw of the frame (a frame carries all three).
+    /// Bring the device copy up to `field`'s host state: upload only dirty
+    /// slot sub-ranges, grow/reallocate chunk or item buffers as needed, and
+    /// upload dirty group overrides.
     fn sync(
-        &self,
-        queue: &wgpu::Queue,
-        slots: &HostSlots,
-        overrides: &[u32],
-        overrides_version: u64,
-    );
-
-    /// The main glyph pipeline (the pooled color target, depth-tested and
-    /// depth-writing).
-    fn glyph_pipeline(&self) -> &wgpu::RenderPipeline;
-
-    /// A selection-mask pipeline over the same shader and bind groups: renders
-    /// glyph coverage into `mask_format`, no blend, no depth.
-    fn create_mask_pipeline(
-        &self,
+        &mut self,
         device: &wgpu::Device,
-        mask_format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> wgpu::RenderPipeline;
+        queue: &wgpu::Queue,
+        field: &dyn GlyphField,
+    ) -> SyncStats;
 
-    /// Record draws for `(chunk, chunk-local slot range)` pairs into a pass
-    /// whose pipeline the CALLER has set (the glyph pipeline or a mask
-    /// pipeline from [`GlyphFieldGpu::create_mask_pipeline`]). Sets the field's
-    /// own index/bind state; re-binds a chunk only when it changes, so a
-    /// chunk-major list binds each chunk once.
+    /// The standalone normal glyph pipeline, if this GPU object owns pipelines
+    /// (returns `None` for lightweight Stage fields sharing a central pipeline cache).
+    fn glyph_pipeline(&self) -> Option<&wgpu::RenderPipeline>;
+
+    /// Build a pipeline over this field's shader and layout for `pipe_mode` and
+    /// target formats (`PipeMode::Mask` for selection masks / `R8Unorm` bake).
+    fn create_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: Option<wgpu::TextureFormat>,
+        sample_count: u32,
+        pipe_mode: PipeMode,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Option<wgpu::RenderPipeline>;
+
+    /// Record desktop draws for `(chunk, chunk-local slot range)` pairs.
+    /// Caller has already set pipeline, `@group(0)`, and `@group(1)`.
+    /// Sets index buffer and binds `@group(2)` only when `chunk` changes.
     fn record_draws(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[(u32, Range<u32>)]);
 
-    /// Read back `out.len()` raw 32-bit words of the DEVICE copy starting at
-    /// `slot`'s first byte, in the mode's own format (GLYPH_G_DUMP: what the
-    /// sync actually put there), waiting at most `wait_limit` for the device.
+    /// Record GLES 3.1 downlevel draws (`VertexStepMode::Instance`, slot 0).
+    /// Caller has already set the GLES pipeline, `@group(0)` (with dynamic offset),
+    /// and `@group(1)`.
+    fn record_draws_gles(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[(u32, Range<u32>)]);
+
+    /// Read back `out.len()` raw 32-bit words of the device copy starting at
+    /// `slot`'s first byte, waiting at most `wait_limit`.
     fn read_slot_words(
         &self,
         device: &wgpu::Device,

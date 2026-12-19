@@ -1,16 +1,16 @@
 //! The chunked slot buffers on a wgpu device and per-slot byte addressing,
-//! for any slot record.
+//! for any [`SlotRecord`].
 //!
-//! Hoisted from the two mode crates (C1, 2026-10-09), which carried this
-//! twice with only the slot type renamed. Since 2026-10-31 it is the
-//! device copy of a field's host blocks alone: one buffer per block,
-//! uploaded whole at build and again whenever a block's version moves
-//! ([`SlotStorage::sync`]). The field's writes land in the blocks; nothing
-//! writes these buffers but the sync.
+//! Buffers are allocated with `STORAGE | VERTEX | COPY_DST | COPY_SRC` so the
+//! exact same slot bytes serve both the desktop vertex-SSBO path (`@group(2)`)
+//! and the GLES 3.1 vertex-instance fallback (`VertexStepMode::Instance`).
+//!
+//! [`SlotStorage::sync`] delegates to [`HostSlots::plan_upload`] to write ONLY
+//! the dirty sub-range (`queue.write_buffer(&buf, lo * SLOT_BYTES, slice)`),
+//! dynamically reallocating or appending chunks when [`HostSlots::resize`]
+//! expands capacity.
 
-use std::cell::RefCell;
-
-use crate::{HostSlots, SlotChunk, SlotRecord, UPLOAD_BATCH_BYTES};
+use crate::{BlockUploadPlan, FieldLayouts, HostSlots, SlotChunk, SlotRecord, UPLOAD_BATCH_BYTES};
 
 /// A mode's buffer labels, so captures and validation errors name the mode.
 pub struct UploadLabels {
@@ -18,16 +18,45 @@ pub struct UploadLabels {
     pub buffers: &'static str,
 }
 
-/// COPY_DST for the block uploads; COPY_SRC for the slot-dump verification
-/// readback.
-pub(crate) const SLOT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+/// Desktop slot buffer usage: STORAGE for `@group(2)`, VERTEX for GLES instance-step
+/// parity, COPY_DST for sub-range uploads, COPY_SRC for slot-dump verification readback.
+pub const SLOT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::VERTEX)
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
 
-/// A queued write's staging range, handed to the rayon worker that fills
-/// it. wgpu-types 30 makes `WriteOnly<T>` `Send` for a sized `T` only, so a
-/// range of bytes is not, though it is exclusive access to them as a
-/// `&mut [u8]` is.
+/// GLES 3.1 / WebGL2 downlevel slot buffer usage (`max_storage_buffers_per_shader_stage == 0`):
+/// omits `STORAGE` so strict downlevel adapters never reject slot buffers.
+pub const SLOT_USAGE_GLES: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::COPY_SRC);
+
+/// Accounting returned by [`SlotStorage::sync`] and `GlyphFieldGpu::sync` so
+/// callers and tests can observe exact upload volume and bind-group invalidations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    /// Total slot bytes written via `queue.write_buffer` (sub-range or full).
+    pub slot_bytes_uploaded: u64,
+    /// Item-table bytes written via `queue.write_buffer`.
+    pub item_bytes_uploaded: u64,
+    /// Group-override bytes written via `queue.write_buffer`.
+    pub override_bytes_uploaded: u64,
+    /// Chunk indices whose GPU buffer was created or reallocated (need `@group(2)` rebuild).
+    pub reallocated_chunks: Vec<usize>,
+    /// True if the chunk count changed (chunks appended or truncated).
+    pub chunk_count_changed: bool,
+    /// True if the item-table or override-table buffer was reallocated (all chunks need `@group(2)` rebuild).
+    pub tables_reallocated: bool,
+}
+
+impl SyncStats {
+    /// Total bytes written across slots, item table, and group overrides.
+    pub const fn total_bytes_uploaded(&self) -> u64 {
+        self.slot_bytes_uploaded + self.item_bytes_uploaded + self.override_bytes_uploaded
+    }
+}
+
+/// A queued write's staging range, handed to the rayon worker that fills it.
 struct StagingRange<'a>(wgpu::WriteOnly<'a, [u8]>);
 
 // SAFETY: the range is the only access to its bytes for `'a` (its view is
@@ -36,20 +65,17 @@ struct StagingRange<'a>(wgpu::WriteOnly<'a, [u8]>);
 unsafe impl Send for StagingRange<'_> {}
 
 /// Where a field's slots live on the device: one buffer per host block.
-///
-/// `chunks[k].offset` is slot 0's byte address in `chunks[k].buffer` (0).
-/// (A device slot source, the Instanced emitter's own buffers bound as-is,
-/// was retired 2026-10-31.)
 pub struct SlotStorage<S: SlotRecord> {
     chunks: Vec<SlotChunk>,
     /// Live slots per chunk, mirrored out of `chunks`.
     chunk_counts: Vec<u32>,
-    /// Slots per chunk (the cull/pick slot math keys on it, so the
-    /// renderer's chunking and the producer's must agree).
+    /// Slots per chunk (the cull/pick slot math keys on it).
     chunk_capacity: u32,
     glyph_count: u32,
-    /// Per block, the host version the buffer holds.
-    uploaded: RefCell<Vec<u64>>,
+    /// Per block, the host version the buffer currently holds.
+    uploaded: Vec<u64>,
+    buffer_usage: wgpu::BufferUsages,
+    buffer_label: &'static str,
     _slot: std::marker::PhantomData<S>,
 }
 
@@ -57,29 +83,7 @@ impl<S: SlotRecord> SlotStorage<S> {
     /// The slot stride in bytes.
     pub const SLOT_BYTES: u64 = std::mem::size_of::<S>() as u64;
 
-    /// One buffer per host block, uploaded from it.
-    ///
-    /// In batches of 256 MiB (`UPLOAD_BATCH_BYTES`), at most two in flight
-    /// (2026-10-26): a block is written through a staging buffer wgpu keeps
-    /// until a submission carrying its copy completes, so an unbatched
-    /// upload held a staging copy of every block at once, a second full
-    /// copy of the slots. On an RTX 5090 that copy lands in device memory:
-    /// 8.7 GiB of slots peaked 15.9 GB above idle unbatched and 9.1 GB
-    /// batched, for 0.12 s more of field build.
-    ///
-    /// A batch's buffers and its queued writes' staging are made on this
-    /// thread, then the blocks are copied into the staging in parallel (one
-    /// thread left them serial: 198 ms of a 71.6M-slot tree's build, 274
-    /// blocks). Only the staging ranges and the blocks cross threads, never
-    /// the device (2026-10-27): proving `&wgpu::Device: Send` inside a rayon
-    /// job overflows the trait solver's recursion limit under relax. The
-    /// staging is a queued write's (`write_buffer_with`), not a buffer
-    /// created mapped: wgpu zero-fills the latter's on the creating thread,
-    /// which made this thread's share 0.21 s of drivers/net's 535 blocks
-    /// (field build 0.23 s before, 0.34 s mapped, 0.17 s queued).
-    ///
-    /// Waiting on the batch before is bounded by `wait_limit`
-    /// ([`crate::wait_for`]).
+    /// One buffer per host block, uploaded in bounded batches of `UPLOAD_BATCH_BYTES`.
     pub fn from_host_slots(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -94,6 +98,11 @@ impl<S: SlotRecord> SlotStorage<S> {
             std::mem::size_of::<S>(),
             slots.slot_words()
         );
+        let buffer_usage = if FieldLayouts::supports_storage_buffers(device) {
+            SLOT_USAGE
+        } else {
+            SLOT_USAGE_GLES
+        };
         use rayon::prelude::*;
         let n = slots.blocks().len();
         let block_bytes = slots.block_slots() * slots.slot_words() * 4;
@@ -106,16 +115,12 @@ impl<S: SlotRecord> SlotStorage<S> {
                 .enumerate()
                 .map(|(i, block)| {
                     let k = b * per_batch + i;
-                    let label = if n == 1 {
-                        labels.buffers.to_string()
-                    } else {
-                        format!("{} {k}/{n}", labels.buffers)
-                    };
+                    let label = chunk_label(labels.buffers, k, n);
                     let bytes = std::mem::size_of_val::<[u32]>(block) as wgpu::BufferAddress;
                     device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some(&label),
                         size: bytes,
-                        usage: SLOT_USAGE,
+                        usage: buffer_usage,
                         mapped_at_creation: false,
                     })
                 })
@@ -139,17 +144,16 @@ impl<S: SlotRecord> SlotStorage<S> {
                     range.copy_from_slice(bytemuck::cast_slice(block));
                 },
             );
-            // A view queues its copy into its buffer when it drops.
             drop(views);
             for (i, buffer) in buffers.into_iter().enumerate() {
+                let k = b * per_batch + i;
                 chunks.push(SlotChunk {
                     buffer,
                     offset: 0,
-                    slots: slots.block_len(b * per_batch + i) as u32,
+                    slots: slots.block_len(k) as u32,
+                    cap_slots: slots.block_cap(k) as u32,
                 });
             }
-            // An empty submit carries the batch's staging copies; waiting on
-            // the one before frees that batch's staging buffers.
             let submitted = queue.submit([]);
             if let Some(previous) = in_flight.replace(submitted) {
                 crate::wait_for(
@@ -161,43 +165,137 @@ impl<S: SlotRecord> SlotStorage<S> {
             }
         }
         let chunk_counts = chunks.iter().map(|c| c.slots).collect();
-        let uploaded = RefCell::new(
-            (0..slots.blocks().len())
-                .map(|k| slots.version(k))
-                .collect(),
-        );
+        let uploaded = (0..slots.blocks().len())
+            .map(|k| slots.version(k))
+            .collect();
         Self {
             chunks,
             chunk_counts,
             chunk_capacity: slots.block_slots() as u32,
             glyph_count: slots.len() as u32,
             uploaded,
+            buffer_usage,
+            buffer_label: labels.buffers,
             _slot: std::marker::PhantomData,
         }
     }
 
-    /// Bring the buffers up to `slots`: every block whose version moved
-    /// since its last upload goes up whole (the unit a field edit changes,
-    /// as for the makepad host, whose publications re-upload whole). Same
-    /// blocks, same shape: the field never resizes.
-    pub fn sync(&self, queue: &wgpu::Queue, slots: &HostSlots) {
-        let mut uploaded = self.uploaded.borrow_mut();
-        assert_eq!(
-            uploaded.len(),
-            slots.blocks().len(),
-            "the host blocks are the ones the buffers were built from"
-        );
-        for (k, done) in uploaded.iter_mut().enumerate() {
-            let now = slots.version(k);
-            if *done != now {
-                queue.write_buffer(
-                    &self.chunks[k].buffer,
-                    0,
-                    bytemuck::cast_slice(&slots.blocks()[k]),
-                );
-                *done = now;
-            }
+    /// Bring device buffers up to `slots`: upload only dirty sub-ranges in place,
+    /// reallocate/append chunks on capacity growth, and mark uploaded blocks clean.
+    pub fn sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slots: &mut HostSlots,
+    ) -> SyncStats {
+        let stats = self.sync_readonly(device, queue, slots);
+        for k in 0..slots.blocks().len() {
+            let ver = self.uploaded[k];
+            slots.mark_clean(k, ver);
         }
+        stats
+    }
+
+    /// Same as [`Self::sync`] when the caller only holds `&HostSlots` (leaves
+    /// host dirty ranges un-cleared; prefer [`Self::sync`] for streaming edits).
+    pub fn sync_readonly(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slots: &HostSlots,
+    ) -> SyncStats {
+        let mut stats = SyncStats::default();
+        let block_count = slots.blocks().len();
+        let slot_words = slots.slot_words();
+
+        if block_count < self.chunks.len() {
+            self.chunks.truncate(block_count);
+            self.chunk_counts.truncate(block_count);
+            self.uploaded.truncate(block_count);
+            stats.chunk_count_changed = true;
+        }
+
+        for k in 0..block_count {
+            let now = slots.version(k);
+            let live = slots.block_len(k);
+            let cap = slots.block_cap(k);
+
+            if k >= self.chunks.len() {
+                let bytes = (cap as u64) * Self::SLOT_BYTES;
+                let label = chunk_label(self.buffer_label, k, block_count);
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&label),
+                    size: bytes,
+                    usage: self.buffer_usage,
+                    mapped_at_creation: false,
+                });
+                let live_words = &slots.blocks()[k][..live * slot_words];
+                if !live_words.is_empty() {
+                    let raw: &[u8] = bytemuck::cast_slice(live_words);
+                    queue.write_buffer(&buffer, 0, raw);
+                    stats.slot_bytes_uploaded += raw.len() as u64;
+                }
+                self.chunks.push(SlotChunk {
+                    buffer,
+                    offset: 0,
+                    slots: live as u32,
+                    cap_slots: cap as u32,
+                });
+                self.chunk_counts.push(live as u32);
+                self.uploaded.push(now);
+                stats.reallocated_chunks.push(k);
+                stats.chunk_count_changed = true;
+                continue;
+            }
+
+            let plan = slots.plan_upload(k, self.uploaded[k], self.chunks[k].cap_slots as usize);
+            match plan {
+                BlockUploadPlan::UpToDate => {}
+                BlockUploadPlan::Reallocate {
+                    cap_slots,
+                    live_slots,
+                } => {
+                    let bytes = (cap_slots as u64) * Self::SLOT_BYTES;
+                    let label = chunk_label(self.buffer_label, k, block_count);
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(&label),
+                        size: bytes,
+                        usage: self.buffer_usage,
+                        mapped_at_creation: false,
+                    });
+                    let live_words = &slots.blocks()[k][..live_slots * slot_words];
+                    if !live_words.is_empty() {
+                        let raw: &[u8] = bytemuck::cast_slice(live_words);
+                        queue.write_buffer(&buffer, 0, raw);
+                        stats.slot_bytes_uploaded += raw.len() as u64;
+                    }
+                    self.chunks[k] = SlotChunk {
+                        buffer,
+                        offset: 0,
+                        slots: live_slots as u32,
+                        cap_slots: cap_slots as u32,
+                    };
+                    stats.reallocated_chunks.push(k);
+                }
+                BlockUploadPlan::SubRange { slots: range } => {
+                    let byte_off = (range.start as u64) * Self::SLOT_BYTES;
+                    let word_lo = range.start * slot_words;
+                    let word_hi = range.end * slot_words;
+                    let raw: &[u8] = bytemuck::cast_slice(&slots.blocks()[k][word_lo..word_hi]);
+                    if !raw.is_empty() {
+                        queue.write_buffer(&self.chunks[k].buffer, byte_off, raw);
+                        stats.slot_bytes_uploaded += raw.len() as u64;
+                    }
+                }
+            }
+
+            self.chunks[k].slots = live as u32;
+            self.chunk_counts[k] = live as u32;
+            self.uploaded[k] = now;
+        }
+
+        self.glyph_count = slots.len() as u32;
+        stats
     }
 
     pub fn chunks(&self) -> &[SlotChunk] {
@@ -225,5 +323,13 @@ impl<S: SlotRecord> SlotStorage<S> {
             &chunk.buffer,
             chunk.offset + local * Self::SLOT_BYTES + field_offset,
         )
+    }
+}
+
+fn chunk_label(base: &str, k: usize, n: usize) -> String {
+    if n <= 1 {
+        base.to_string()
+    } else {
+        format!("{base} {k}/{n}")
     }
 }

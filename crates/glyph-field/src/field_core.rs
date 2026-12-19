@@ -1,67 +1,59 @@
-//! What every mode's field is, beyond its slot format and extra bindings: the
-//! glyph and mask pipelines, one bind group per slot chunk, the quad index
-//! buffer every glyph draw expands from, and the slot storage.
-//!
-//! Hoisted from the two mode crates (C1, 2026-10-09), whose `field.rs` and
-//! `pipeline.rs` were the same code with a `"derived "` label prefix, the
-//! Derived mode's two extra bindings, and its own WGSL. The pipeline state
-//! was moved verbatim from `native/src/glyph_scene/pipelines.rs` when the
-//! field split into modes.
+//! Shared GPU pipeline cache ([`FieldPipelines`]) and per-field chunk
+//! management ([`FieldCore`]) over the 3-bind-group contract (`@group(0)`
+//! frame/scene, `@group(1)` shared rebindable atlas, `@group(2)` per-chunk)
+//! plus the GLES 3.1 zero-storage-buffer downlevel path.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::{
-    shared_bind_group_entries, shared_layout_entries, FieldResources, FieldTargets, SlotChunk,
-    SlotRecord, SlotStorage, BINDING_SLOTS,
+    FieldLayouts, FieldTargets, Footprint, PipeMode, SlotRecord, SlotStorage, GROUP_CHUNK,
 };
 
-/// A mode's contribution to the shared pipelines and bind groups.
+/// A mode's shader and layout contribution to [`FieldPipelines`].
 pub struct FieldShape<'a> {
     /// Prefixed to every label (`"derived "` for Derived), so captures and
     /// validation errors name the mode.
     pub label_prefix: &'static str,
-    /// The WGSL module: its label and source. Entry points are `vs_main` and
-    /// `fs_main`.
+    /// Canonical desktop WGSL module (`vs_main` + `fs_main`, 3 bind groups).
     pub shader_label: &'static str,
     pub shader_source: &'static str,
-    /// The WGSL expression for the quad's local height in `vs_main` (the
-    /// factor on `(c.y - 0.5)`), which the analytic footprint needs for the
-    /// quad's v edge: `"1.0"` in Derived, `"inst.height"` in Instanced.
-    pub quad_height: &'static str,
-    /// Layout entries after the shared map (bindings above 7).
-    pub extra_layout: &'a [wgpu::BindGroupLayoutEntry],
-    /// The matching resources, bound identically in every chunk's group.
-    pub extra_entries: &'a [wgpu::BindGroupEntry<'a>],
+    /// Optional GLES 3.1 zero-storage-buffer WGSL module (`vs_main` + `fs_main`,
+    /// 2 bind groups + instance vertex buffer at slot 0).
+    pub gles_shader_source: Option<String>,
+    /// Instance vertex buffer layout for the GLES 3.1 downlevel path.
+    pub gles_vertex_layout: Option<wgpu::VertexBufferLayout<'static>>,
+    /// Extra `@group(2)` layout entries appended after `@binding(0)` (`instances`).
+    pub chunk_extra_layout: &'a [wgpu::BindGroupLayoutEntry],
 }
 
-/// The shared half of a glyph field. A mode wraps one and adds its slot
-/// writes; the `GlyphField` methods that do not depend on the slot layout
-/// delegate here.
-pub struct FieldCore<S: SlotRecord> {
-    pipeline: wgpu::RenderPipeline,
-    /// Kept for building mask pipelines over the same shader and layout.
-    shader: wgpu::ShaderModule,
-    pipeline_layout: wgpu::PipelineLayout,
+/// Shared shader modules, layouts, quad index buffer, and cached render pipelines
+/// keyed by [`FieldTargets`] (`(color_format, depth_format, sample_count, footprint,
+/// pipe_mode, gles_downlevel)`).
+///
+/// One `FieldPipelines` serves an entire compositor or renderer (dozens of
+/// terminals, UI layers, world fields, mask passes, and bake passes) without
+/// compiling duplicate shaders or pipelines.
+pub struct FieldPipelines {
+    layouts: FieldLayouts,
     quad_index_buffer: wgpu::Buffer,
-    /// One bind group per slot-buffer CHUNK. A repo-scale field can exceed
-    /// `max_storage_buffer_binding_size` (tens of millions of glyphs), so the
-    /// slots are split into buffers that each fit the binding limit; draws
-    /// name a chunk. instance_index is chunk-local, which is exactly right —
-    /// each chunk binding starts at its slot 0.
-    bind_groups: Vec<wgpu::BindGroup>,
-    label_prefix: &'static str,
-    storage: SlotStorage<S>,
+    shader_label: &'static str,
+    shader_source: &'static str,
+    gles_shader_source: Option<String>,
+    gles_vertex_layout: Option<wgpu::VertexBufferLayout<'static>>,
+    hw_shader: Option<wgpu::ShaderModule>,
+    analytic_shader: Option<wgpu::ShaderModule>,
+    gles_shader: Option<wgpu::ShaderModule>,
+    pipelines: HashMap<FieldTargets, wgpu::RenderPipeline>,
 }
 
-impl<S: SlotRecord> FieldCore<S> {
-    pub fn new(
-        device: &wgpu::Device,
-        storage: SlotStorage<S>,
-        resources: &FieldResources<'_>,
-        targets: FieldTargets,
-        shape: &FieldShape<'_>,
-    ) -> Self {
+impl FieldPipelines {
+    /// Create a pipeline cache and bind-group layouts for a field mode.
+    /// Shader modules are compiled lazily on first requested variant so desktop
+    /// hosts never pay to compile GLES or Apple-analytic variants they do not use.
+    pub fn new(device: &wgpu::Device, shape: &FieldShape<'_>) -> Self {
         let p = shape.label_prefix;
+        let layouts = FieldLayouts::new(device, p, shape.chunk_extra_layout);
         let quad_index_buffer = wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
@@ -70,19 +62,264 @@ impl<S: SlotRecord> FieldCore<S> {
                 usage: wgpu::BufferUsages::INDEX,
             },
         );
-        let bgl = build_glyph_bgl(device, shape);
-        let bind_groups =
-            build_chunk_bind_groups::<S>(device, &bgl, storage.chunks(), resources, shape);
-        let (shader, pipeline_layout, pipeline) =
-            build_glyph_pipeline(device, &bgl, targets, shape);
         Self {
-            pipeline,
-            shader,
-            pipeline_layout,
+            layouts,
             quad_index_buffer,
-            bind_groups,
-            label_prefix: p,
+            shader_label: shape.shader_label,
+            shader_source: shape.shader_source,
+            gles_shader_source: shape.gles_shader_source.clone(),
+            gles_vertex_layout: shape.gles_vertex_layout.clone(),
+            hw_shader: None,
+            analytic_shader: None,
+            gles_shader: None,
+            pipelines: HashMap::new(),
+        }
+    }
+
+    pub fn layouts(&self) -> &FieldLayouts {
+        &self.layouts
+    }
+
+    pub fn quad_index_buffer(&self) -> &wgpu::Buffer {
+        &self.quad_index_buffer
+    }
+
+    /// Look up an already-cached pipeline for `targets` without mutating.
+    pub fn get_cached(&self, targets: FieldTargets) -> Option<&wgpu::RenderPipeline> {
+        self.pipelines.get(&targets)
+    }
+
+    /// Fetch or lazily build the cached pipeline for `targets`.
+    pub fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        targets: FieldTargets,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> &wgpu::RenderPipeline {
+        if !self.pipelines.contains_key(&targets) {
+            let pipe = self.build_pipeline_uncached(device, targets, cache);
+            self.pipelines.insert(targets, pipe);
+        }
+        &self.pipelines[&targets]
+    }
+
+    /// Build a standalone pipeline without caching (e.g. ad-hoc mask pass).
+    pub fn build_pipeline_uncached(
+        &mut self,
+        device: &wgpu::Device,
+        targets: FieldTargets,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::RenderPipeline {
+        let p = self.layouts.label_prefix();
+        if targets.gles_downlevel {
+            if self.gles_shader.is_none() {
+                let src = self
+                    .gles_shader_source
+                    .as_deref()
+                    .expect("GLES downlevel pipeline requested without gles_shader_source");
+                self.gles_shader =
+                    Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(&format!("{p}gles {}", self.shader_label)),
+                        source: wgpu::ShaderSource::Wgsl(src.into()),
+                    }));
+            }
+            let shader = self.gles_shader.as_ref().expect("gles shader initialized");
+            let vlayout = self
+                .gles_vertex_layout
+                .as_ref()
+                .expect("GLES downlevel pipeline requested without gles_vertex_layout");
+            let vbufs = [Some(vlayout.clone())];
+            return create_render_pipeline(
+                device,
+                &format!("{p}gles {:?} pipeline", targets.pipe_mode),
+                &self.layouts.gles_pipeline_layout,
+                shader,
+                &vbufs,
+                targets,
+                cache,
+            );
+        }
+
+        let shader = match targets.footprint {
+            Footprint::Hardware => {
+                if self.hw_shader.is_none() {
+                    self.hw_shader =
+                        Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some(self.shader_label),
+                            source: wgpu::ShaderSource::Wgsl(self.shader_source.into()),
+                        }));
+                }
+                self.hw_shader.as_ref().expect("hw shader initialized")
+            }
+            Footprint::Analytic => {
+                if self.analytic_shader.is_none() {
+                    let src = crate::analytic_source(self.shader_source);
+                    self.analytic_shader =
+                        Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some(&format!("{p}analytic {}", self.shader_label)),
+                            source: wgpu::ShaderSource::Wgsl(src.into()),
+                        }));
+                }
+                self.analytic_shader
+                    .as_ref()
+                    .expect("analytic shader initialized")
+            }
+        };
+
+        let desktop = self.layouts.desktop.as_ref().expect(
+            "desktop glyph pipeline requested on a GLES 3.1 device without storage buffers",
+        );
+
+        create_render_pipeline(
+            device,
+            &format!("{p}{:?} pipeline", targets.pipe_mode),
+            &desktop.pipeline_layout,
+            shader,
+            &[],
+            targets,
+            cache,
+        )
+    }
+}
+
+fn create_render_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    vertex_buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    targets: FieldTargets,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
+    let blend = match targets.pipe_mode {
+        PipeMode::Normal => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        PipeMode::Overdraw => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        PipeMode::Mask => None,
+    };
+
+    let depth_stencil = match (targets.pipe_mode, targets.depth_format) {
+        (PipeMode::Normal, Some(format)) => Some(wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        (PipeMode::Overdraw, Some(format)) => Some(wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        _ => None,
+    };
+
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: vertex_buffers,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: targets.color_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil,
+        multisample: wgpu::MultisampleState {
+            count: targets.sample_count,
+            ..Default::default()
+        },
+        multiview_mask: None,
+        cache,
+    })
+}
+
+/// Per-field device slot storage and `@group(2)` per-chunk bind groups.
+///
+/// Decoupled from `@group(0)` (frame/scene) and `@group(1)` (shared atlas) so
+/// atlas growth never invalidates a field's bind groups, and decoupled from
+/// [`FieldPipelines`] so many terminals/UI layers share one pipeline cache.
+pub struct FieldCore<S: SlotRecord> {
+    storage: SlotStorage<S>,
+    chunk_bgl: Option<wgpu::BindGroupLayout>,
+    /// One `@group(2)` bind group per chunk (empty on GLES 3.1 when storage
+    /// buffers are unsupported, since GLES binds `storage.chunks()[k].buffer`
+    /// directly as vertex buffer slot 0).
+    chunk_bind_groups: Vec<wgpu::BindGroup>,
+    quad_index_buffer: wgpu::Buffer,
+    label_prefix: &'static str,
+}
+
+impl<S: SlotRecord> FieldCore<S> {
+    /// Build per-chunk `@group(2)` bind groups over `storage` using `layouts`.
+    /// When `layouts` runs on a GLES 3.1 device without vertex storage buffers,
+    /// skips creating `@group(2)` bind groups (GLES binds chunk buffers directly
+    /// as vertex buffers).
+    pub fn new(
+        device: &wgpu::Device,
+        storage: SlotStorage<S>,
+        layouts: &FieldLayouts,
+        extra_entries: &[wgpu::BindGroupEntry<'_>],
+        label_prefix: &'static str,
+    ) -> Self {
+        let chunk_bgl = layouts.desktop.as_ref().map(|d| d.chunk_bgl.clone());
+        let chunk_bind_groups = match &chunk_bgl {
+            Some(bgl) => {
+                build_all_chunk_bind_groups(device, bgl, &storage, extra_entries, label_prefix)
+            }
+            None => Vec::new(),
+        };
+        let quad_index_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("{label_prefix}quad index buffer")),
+                contents: bytemuck::cast_slice(&[0u16, 1, 2, 0, 2, 3]),
+                usage: wgpu::BufferUsages::INDEX,
+            },
+        );
+        Self {
             storage,
+            chunk_bgl,
+            chunk_bind_groups,
+            quad_index_buffer,
+            label_prefix,
         }
     }
 
@@ -90,70 +327,105 @@ impl<S: SlotRecord> FieldCore<S> {
         &self.storage
     }
 
-    pub fn glyph_pipeline(&self) -> &wgpu::RenderPipeline {
-        &self.pipeline
+    pub fn storage_mut(&mut self) -> &mut SlotStorage<S> {
+        &mut self.storage
     }
 
-    /// The selection mask pipeline — the same shader and layout (the
-    /// per-chunk bind groups work unchanged); only the target format
-    /// (MASK_FORMAT — data, not sRGB) and blend (coverage overwrite) differ.
-    /// Shader path only: the copy path (offscreen) never renders selection
-    /// visuals — the scene decides whether to build it.
-    pub fn create_mask_pipeline(
-        &self,
+    /// Rebuild `@group(2)` bind groups for `reallocated_chunks` (or all chunks if
+    /// `rebuild_all` is true, e.g. when `item_table` or `group_overrides` buffer
+    /// was reallocated).
+    pub fn update_chunk_bind_groups(
+        &mut self,
         device: &wgpu::Device,
-        mask_format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&format!("{}selection mask pipeline", self.label_prefix)),
-            layout: Some(&self.pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &self.shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: mask_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None, // the mask is flat 2D coverage
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: None,
-        })
+        extra_entries: &[wgpu::BindGroupEntry<'_>],
+        reallocated_chunks: &[usize],
+        rebuild_all: bool,
+    ) {
+        let Some(chunk_bgl) = &self.chunk_bgl else {
+            return;
+        };
+        let n = self.storage.chunks().len();
+        if rebuild_all {
+            self.chunk_bind_groups = build_all_chunk_bind_groups(
+                device,
+                chunk_bgl,
+                &self.storage,
+                extra_entries,
+                self.label_prefix,
+            );
+            return;
+        }
+        if n < self.chunk_bind_groups.len() {
+            self.chunk_bind_groups.truncate(n);
+        }
+        for &k in reallocated_chunks {
+            if k >= n {
+                continue;
+            }
+            let label = chunk_bg_label(self.label_prefix, k, n);
+            let bg = build_one_chunk_bind_group(
+                device,
+                chunk_bgl,
+                &label,
+                &self.storage.chunks()[k].buffer,
+                extra_entries,
+            );
+            if k < self.chunk_bind_groups.len() {
+                self.chunk_bind_groups[k] = bg;
+            } else {
+                while self.chunk_bind_groups.len() < k {
+                    let j = self.chunk_bind_groups.len();
+                    let jlabel = chunk_bg_label(self.label_prefix, j, n);
+                    let jbg = build_one_chunk_bind_group(
+                        device,
+                        chunk_bgl,
+                        &jlabel,
+                        &self.storage.chunks()[j].buffer,
+                        extra_entries,
+                    );
+                    self.chunk_bind_groups.push(jbg);
+                }
+                self.chunk_bind_groups.push(bg);
+            }
+        }
     }
 
+    /// Record desktop draws: caller has already bound pipeline, `@group(0)`, and `@group(1)`.
     pub fn record_draws(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[(u32, Range<u32>)]) {
         pass.set_index_buffer(self.quad_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
         let mut bound_chunk = u32::MAX;
         for (chunk, slots) in draws {
+            if slots.is_empty() {
+                continue;
+            }
             if *chunk != bound_chunk {
                 bound_chunk = *chunk;
-                pass.set_bind_group(0, &self.bind_groups[*chunk as usize], &[]);
+                pass.set_bind_group(GROUP_CHUNK, &self.chunk_bind_groups[*chunk as usize], &[]);
+            }
+            pass.draw_indexed(0..6, 0, slots.clone());
+        }
+    }
+
+    /// Record GLES 3.1 downlevel draws: caller has already bound the GLES pipeline,
+    /// `@group(0)` (with dynamic offset), and `@group(1)`.
+    pub fn record_draws_gles(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[(u32, Range<u32>)]) {
+        pass.set_index_buffer(self.quad_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+        let mut bound_chunk = u32::MAX;
+        for (chunk, slots) in draws {
+            if slots.is_empty() {
+                continue;
+            }
+            if *chunk != bound_chunk {
+                bound_chunk = *chunk;
+                let buf = &self.storage.chunks()[*chunk as usize].buffer;
+                pass.set_vertex_buffer(0, buf.slice(..));
             }
             pass.draw_indexed(0..6, 0, slots.clone());
         }
     }
 
     /// Copy `out.len()` words starting at `slot` back from the device
-    /// (blocking for at most `wait_limit`; a verification readback, not a
-    /// frame path).
+    /// (verification readback, bounded by `wait_limit`).
     pub fn read_slot_words(
         &self,
         device: &wgpu::Device,
@@ -185,178 +457,49 @@ impl<S: SlotRecord> FieldCore<S> {
     }
 }
 
-/// The bind group layout: the shared map plus binding 1, this mode's slot
-/// storage, then the mode's extra entries.
-fn build_glyph_bgl(device: &wgpu::Device, shape: &FieldShape<'_>) -> wgpu::BindGroupLayout {
-    let [frame_uniform, rest @ ..] = shared_layout_entries();
-    let slot_storage = wgpu::BindGroupLayoutEntry {
-        binding: BINDING_SLOTS,
-        visibility: wgpu::ShaderStages::VERTEX,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    let mut entries = Vec::with_capacity(8 + shape.extra_layout.len());
-    entries.push(frame_uniform);
-    entries.push(slot_storage);
-    entries.extend(rest);
-    entries.extend_from_slice(shape.extra_layout);
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(&format!("{}glyph field bgl", shape.label_prefix)),
+fn build_one_chunk_bind_group(
+    device: &wgpu::Device,
+    chunk_bgl: &wgpu::BindGroupLayout,
+    label: &str,
+    buffer: &wgpu::Buffer,
+    extra_entries: &[wgpu::BindGroupEntry<'_>],
+) -> wgpu::BindGroup {
+    let mut entries = Vec::with_capacity(1 + extra_entries.len());
+    entries.push(wgpu::BindGroupEntry {
+        binding: crate::BINDING_SLOTS,
+        resource: buffer.as_entire_binding(),
+    });
+    entries.extend_from_slice(extra_entries);
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout: chunk_bgl,
         entries: &entries,
     })
 }
 
-/// One bind group per chunk, enumerated so captures can tell them apart
-/// (mirroring the "glyph instances i/N" buffer labels). Each chunk's binding
-/// starts at its own slot 0, ≤ the binding limit by construction: a device
-/// source's pool slices start mid-buffer, staged uploads are offset 0, and
-/// the binding's size is the chunk's live slots (never the pool page's
-/// padding).
-fn build_chunk_bind_groups<S: SlotRecord>(
+fn build_all_chunk_bind_groups<S: SlotRecord>(
     device: &wgpu::Device,
-    bgl: &wgpu::BindGroupLayout,
-    chunks: &[SlotChunk],
-    resources: &FieldResources<'_>,
-    shape: &FieldShape<'_>,
+    chunk_bgl: &wgpu::BindGroupLayout,
+    storage: &SlotStorage<S>,
+    extra_entries: &[wgpu::BindGroupEntry<'_>],
+    label_prefix: &str,
 ) -> Vec<wgpu::BindGroup> {
-    let bind_group_count = chunks.len();
-    chunks
+    let n = storage.chunks().len();
+    storage
+        .chunks()
         .iter()
         .enumerate()
-        .map(|(i, chunk)| {
-            let p = shape.label_prefix;
-            let label = if bind_group_count == 1 {
-                format!("{p}glyph bg")
-            } else {
-                format!("{p}glyph bg {i}/{bind_group_count}")
-            };
-            let [frame_uniform, rest @ ..] = shared_bind_group_entries(resources);
-            let slot_storage = wgpu::BindGroupEntry {
-                binding: BINDING_SLOTS,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &chunk.buffer,
-                    offset: chunk.offset,
-                    size: std::num::NonZeroU64::new(
-                        chunk.slots as u64 * SlotStorage::<S>::SLOT_BYTES,
-                    ),
-                }),
-            };
-            let mut entries = Vec::with_capacity(8 + shape.extra_entries.len());
-            entries.push(frame_uniform);
-            entries.push(slot_storage);
-            entries.extend(rest);
-            entries.extend_from_slice(shape.extra_entries);
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&label),
-                layout: bgl,
-                entries: &entries,
-            })
+        .map(|(k, chunk)| {
+            let label = chunk_bg_label(label_prefix, k, n);
+            build_one_chunk_bind_group(device, chunk_bgl, &label, &chunk.buffer, extra_entries)
         })
         .collect()
 }
 
-/// The Slug analytic-coverage glyph render pipeline.
-fn build_glyph_pipeline(
-    device: &wgpu::Device,
-    bgl: &wgpu::BindGroupLayout,
-    targets: FieldTargets,
-    shape: &FieldShape<'_>,
-) -> (
-    wgpu::ShaderModule,
-    wgpu::PipelineLayout,
-    wgpu::RenderPipeline,
-) {
-    let p = shape.label_prefix;
-    // The hardware footprint compiles the source exactly as written; the
-    // analytic one is derived from it (footprint.rs). The mask pipeline is
-    // built over this same module, so selection and glyphs agree.
-    let source: std::borrow::Cow<'static, str> = match targets.footprint {
-        crate::Footprint::Hardware => shape.shader_source.into(),
-        crate::Footprint::Analytic => {
-            crate::analytic_source(shape.shader_source, shape.quad_height).into()
-        }
-    };
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(shape.shader_label),
-        source: wgpu::ShaderSource::Wgsl(source),
-    });
-
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(&format!("{p}glyph field pl")),
-        bind_group_layouts: &[Some(bgl)],
-        immediate_size: 0,
-    });
-
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(&format!("{p}glyph field pipeline")),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[], // geometry from vertex_index — no vertex buffers
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                // The POOL format (the composite pass targets the driver's
-                // format instead).
-                format: targets.color_format,
-                // Premultiplied-alpha compositing: fragment outputs
-                // rgb·alpha and alpha; ONE / 1−SrcAlpha is the correct
-                // coverage composite (see the shader header's alpha note).
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: targets.depth_format,
-            // Blended coverage pass that WRITES depth. It used to test
-            // only, which made glyph-vs-glyph visibility a fact about
-            // draw order — fine while every glyph sat at z=0, wrong the
-            // moment `--wrap-mode back` put wrapped segments behind the
-            // page plane. The cost of writing: a glyph's ≤1 px coverage
-            // fringe also writes depth, so where a NEARER glyph is drawn
-            // before a farther one, the farther one's ink under that
-            // fringe is rejected rather than blended — a faint halo, at
-            // edges, only where two glyphs at different depths overlap on
-            // screen. The wrong-order alternative was whole glyphs.
-            // GreaterEqual (reverse-Z): coplanar fragments still pass, so a
-            // flat page blends in exactly the order it did before.
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: targets.sample_count, // a loud non-MSAA pin
-            ..Default::default()
-        }, // AA is analytic
-        multiview_mask: None,
-        cache: None,
-    });
-
-    (shader, layout, pipeline)
+fn chunk_bg_label(prefix: &str, k: usize, n: usize) -> String {
+    if n <= 1 {
+        format!("{prefix}glyph chunk bg (g2)")
+    } else {
+        format!("{prefix}glyph chunk bg (g2) {k}/{n}")
+    }
 }
