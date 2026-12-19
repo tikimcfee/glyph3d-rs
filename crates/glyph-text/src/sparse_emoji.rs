@@ -415,6 +415,7 @@ fn decode_cell_mips_and_ink(
 ///   to `>= 2`.
 /// - Multiples of `6` are assumed by `wgpu_hal::gles` to be `Cube` (`6`) or `CubeArray`
 ///   (`> 6 && % 6 == 0`), so bump any multiple of `6` by `+1` (`6 -> 7`, `12 -> 13`, ...).
+#[cfg(any(feature = "wgpu", test))]
 pub(crate) const fn gles_safe_d2_array_layers(layers: u32) -> u32 {
     let clamped = if layers < 2 { 2 } else { layers };
     if clamped.is_multiple_of(6) {

@@ -2026,7 +2026,7 @@ impl StageCompositor {
     /// Render multiple offscreen [`StageBatchPass`] targets in a single `CommandEncoder` +
     /// single `queue.submit()` without calling `device.poll(wait_indefinitely)` between passes.
     ///
-    /// Every pass in the batch uploads into its own disjoint [`FrameBuffers`] slot from a
+    /// Every pass in the batch uploads into its own disjoint `FrameBuffers` slot from a
     /// lazily-allocated double-buffered ring (preventing Freedreno GLES 3.1 TBDR in-flight buffer
     /// stalls/overwrites both within a batch and across back-to-back submits), while sharing one
     /// `SharedGlyphAtlas` sync and one merged `stage_glyph_bake` pass.
