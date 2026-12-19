@@ -247,6 +247,7 @@ impl StageCompositor {
                 screen.cols,
                 screen.rows,
                 item,
+                view.atlas.is_some() && self.glyph_cache.is_some(),
             );
             drop(pipelines);
             self.terminals.insert(window, cache);

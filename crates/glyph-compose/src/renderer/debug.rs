@@ -260,7 +260,7 @@ impl StageCompositor {
                         "terminal_overflow",
                         *draw,
                         None,
-                        self.terminals.get(window).map_or(0, |t| t.field_non_blank),
+                        self.terminals.get(window).map_or(0, |t| t.grid_slots),
                     ),
                     Cmd::Quad { draw, texture } => ("quad", *draw, Some(*texture), 1),
                     Cmd::PopupQuad { draw, texture } => ("popup_quad", *draw, Some(*texture), 1),
@@ -309,24 +309,12 @@ impl StageCompositor {
             .values()
             .map(super::terminal::TermCache::buffer_bytes)
             .sum();
-        let ui_field_bytes: u64 = self
-            .ui_field_gpu
-            .storage()
-            .chunks()
+        let slots_bytes: u64 = self
+            .frame_slots
             .iter()
-            .map(|c| c.buffer.size())
+            .map(super::FrameBuffers::buffer_bytes)
             .sum();
-        let desktop_frame_bytes = self
-            .desktop_frame
-            .as_ref()
-            .map_or(0, |f| f.groups_buf.cap + f.clip_boxes_buf.cap);
-        let gles_frame_bytes = self.gles_frame.as_ref().map_or(0, |f| f.draw_buf.cap);
-        s.frame_buffer_bytes = self.draw_buf.cap
-            + self.shape_buf.cap
-            + ui_field_bytes
-            + desktop_frame_bytes
-            + gles_frame_bytes
-            + self.cached_cell_buf.cap
+        s.frame_buffer_bytes = slots_bytes
             + self
                 .glyph_cache
                 .as_ref()

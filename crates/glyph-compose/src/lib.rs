@@ -223,6 +223,6 @@ pub use frame::{
 };
 #[cfg(feature = "wgpu")]
 pub use renderer::{
-    ComposeStats, GpuMemoryStats, SceneDrawSlot, SceneDump, ShaderReloadReport, StageCompositor,
-    StageTarget, TextureEncoding, OFFSCREEN_FORMAT, STAGE_DEPTH_FORMAT,
+    ComposeStats, GpuMemoryStats, SceneDrawSlot, SceneDump, ShaderReloadReport, StageBatchPass,
+    StageCompositor, StageTarget, TextureEncoding, OFFSCREEN_FORMAT, STAGE_DEPTH_FORMAT,
 };
