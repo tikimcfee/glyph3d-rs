@@ -32,7 +32,8 @@ use crate::families::{FaceSpec, FontSource, FontSpec, Variation};
 use crate::metrics::{FamilyMetrics, FontExtents};
 use crate::sprites::{encode_sprite, is_sprite_codepoint, SpriteMetrics};
 use crate::text_run::{
-    cluster_display_width, grapheme_clusters, is_blank_cluster, is_non_printing_or_zero_width,
+    cluster_display_width, grapheme_clusters, is_blank_cluster, is_bmp_emoji_presentation,
+    is_non_printing_or_zero_width,
 };
 
 /// Vertical gap between a base glyph's ink and a mark placed above or below it, in ems
@@ -249,24 +250,125 @@ pub enum SlotKind<'a> {
     External,
 }
 
+/// Compact, immutable codepoint → glyph-id table extracted once from a font's Unicode `cmap`
+/// subtables so fallback probes and cache misses never re-parse `ttf_parser::Face`.
+#[derive(Clone, Debug)]
+struct CmapRange {
+    start: u32,
+    end: u32,
+    start_gid: u16,
+}
+
+#[derive(Clone, Debug)]
+struct CmapCache {
+    /// Direct LUT for ASCII `0..128` (`0` = unmapped).
+    ascii: [u16; 128],
+    /// Sorted, non-overlapping contiguous `(codepoint, gid)` runs for `cp >= 128`.
+    ranges: Vec<CmapRange>,
+}
+
+impl CmapCache {
+    fn from_face(face: &TtfFace<'_>) -> Self {
+        let mut ascii = [0u16; 128];
+        let mut non_ascii: Vec<(u32, u16)> = Vec::new();
+        if let Some(cmap) = face.tables().cmap {
+            for subtable in cmap.subtables {
+                if !subtable.is_unicode() {
+                    continue;
+                }
+                subtable.codepoints(|cp| {
+                    let Some(ch) = char::from_u32(cp) else {
+                        return;
+                    };
+                    let Some(gid) = face.glyph_index(ch) else {
+                        return;
+                    };
+                    if gid.0 == 0 {
+                        return;
+                    }
+                    if cp < 128 {
+                        ascii[cp as usize] = gid.0;
+                    } else {
+                        non_ascii.push((cp, gid.0));
+                    }
+                });
+            }
+        }
+        non_ascii.sort_unstable();
+        non_ascii.dedup();
+
+        let mut ranges: Vec<CmapRange> = Vec::new();
+        for (cp, gid) in non_ascii {
+            if let Some(last) = ranges.last_mut() {
+                if cp == last.end + 1 {
+                    let delta = cp - last.start;
+                    if delta <= u32::from(u16::MAX)
+                        && last.start_gid.checked_add(delta as u16) == Some(gid)
+                    {
+                        last.end = cp;
+                        continue;
+                    }
+                }
+            }
+            ranges.push(CmapRange {
+                start: cp,
+                end: cp,
+                start_gid: gid,
+            });
+        }
+        Self { ascii, ranges }
+    }
+
+    #[inline]
+    fn get(&self, cp: u32) -> Option<u16> {
+        if cp < 128 {
+            let gid = self.ascii[cp as usize];
+            return (gid != 0).then_some(gid);
+        }
+        let idx = self.ranges.partition_point(|r| r.end < cp);
+        let r = self.ranges.get(idx)?;
+        if cp >= r.start {
+            let gid = r.start_gid + (cp - r.start) as u16;
+            (gid != 0).then_some(gid)
+        } else {
+            None
+        }
+    }
+}
+
 struct LoadedFont {
     name: String,
     bytes: Arc<[u8]>,
     face_index: u32,
-    variations: Vec<Variation>,
+    /// Pre-validated `(Tag, value)` variation coordinates (applied without reallocating `Vec`/`String`).
+    variation_tags: Vec<(Tag, f32)>,
+    /// Cached Unicode `cmap` lookup table (shared via `Arc` across variable instances of one file).
+    cmap: Arc<CmapCache>,
     upem: u16,
     extents: FontExtents,
     /// Index of the font whose bytes this one shares (`None` if it owns its own file).
     instance_of: Option<usize>,
+    #[cfg(test)]
+    parse_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl LoadedFont {
     #[inline]
     fn glyph_id(&self, cp: u32) -> Option<u16> {
-        let ch = char::from_u32(cp)?;
-        let face = TtfFace::parse(&self.bytes, self.face_index).ok()?;
-        let gid = face.glyph_index(ch)?.0;
-        (gid != 0).then_some(gid)
+        self.cmap.get(cp)
+    }
+
+    /// Re-parse `self.bytes` and apply the already-validated variation coordinates with zero heap
+    /// allocations (used only when encoding a new outline glyph or reading family metrics).
+    #[inline]
+    fn parse_face(&self) -> Option<TtfFace<'_>> {
+        #[cfg(test)]
+        self.parse_calls.fetch_add(1, Ordering::Relaxed);
+        let mut face = TtfFace::parse(&self.bytes, self.face_index).ok()?;
+        for &(tag, value) in &self.variation_tags {
+            face.set_variation(tag, value);
+        }
+        Some(face)
     }
 }
 
@@ -360,6 +462,9 @@ pub struct FontAtlas {
     cluster_cache: HashMap<(usize, u8), HashMap<String, Slot>>,
     /// Monotonic token incremented on every atlas construction and routing configuration change.
     routing_epoch: u64,
+    /// Per-slot advance in em units (`advance_fu / em_height`), indexed by [`Slot`].
+    /// Slot 0 (`BLANK_SLOT`) is `0.0`.
+    slot_advances: Vec<f32>,
     /// Per-slot provenance tables.
     slot_sources: HashMap<Slot, (usize, u16)>,
     sprite_sources: HashMap<Slot, (usize, u32)>,
@@ -405,9 +510,10 @@ impl FontAtlas {
                     spec.name.clone(),
                     bytes,
                     spec.face_index,
-                    spec.variations.clone(),
+                    &spec.variations,
                     spec.include_line_gap,
                     spec.line_height_scale,
+                    None,
                     None,
                 )?;
                 fonts.push(FontEntry::eager(loaded, idx));
@@ -481,8 +587,9 @@ impl FontAtlas {
             let line_height_scale = specs[primary].line_height_scale;
             let metrics_cell = OnceLock::new();
             if let Some(Some(font)) = fonts[primary].loaded.get() {
-                let face =
-                    parse_and_vary(&font.name, &font.bytes, font.face_index, &font.variations)?;
+                let face = font
+                    .parse_face()
+                    .expect("already-validated font bytes must re-parse");
                 let m = FamilyMetrics::from_face_scaled(&face, include_gap, line_height_scale);
                 let _ = metrics_cell.set(m);
             }
@@ -538,6 +645,7 @@ impl FontAtlas {
             ascii_cache,
             cluster_cache: HashMap::new(),
             routing_epoch: next_routing_epoch(),
+            slot_advances: vec![0.0],
             slot_sources: HashMap::new(),
             sprite_sources: HashMap::new(),
             bitmap_sources: HashMap::new(),
@@ -607,6 +715,12 @@ impl FontAtlas {
         self.missing_glyph_policy
     }
 
+    /// Whether a colour-emoji source is currently attached.
+    #[inline]
+    pub fn has_emoji_source(&self) -> bool {
+        self.emoji_source.is_some()
+    }
+
     /// Replace or clear the attached colour-emoji bitmap source.
     ///
     /// Clears the per-codepoint/cluster routing caches so subsequent lookups reflect the new
@@ -660,9 +774,10 @@ impl FontAtlas {
                 spec.name.clone(),
                 bytes,
                 spec.face_index,
-                spec.variations.clone(),
+                &spec.variations,
                 spec.include_line_gap,
                 spec.line_height_scale,
+                None,
                 None,
             )?;
             FontEntry::eager(loaded, upright_idx)
@@ -713,7 +828,9 @@ impl FontAtlas {
 
         let metrics_cell = OnceLock::new();
         if let Some(Some(font)) = upright_entry.loaded.get() {
-            let face = parse_and_vary(&font.name, &font.bytes, font.face_index, &font.variations)?;
+            let face = font
+                .parse_face()
+                .expect("already-validated font bytes must re-parse");
             let m = FamilyMetrics::from_face_scaled(
                 &face,
                 spec.include_line_gap,
@@ -775,6 +892,12 @@ impl FontAtlas {
             .map(FamilyId)
     }
 
+    /// Number of registered font families.
+    #[inline]
+    pub fn family_count(&self) -> usize {
+        self.families.len()
+    }
+
     /// The default family handle (`FamilyId(0)`).
     #[inline]
     pub const fn default_family(&self) -> FamilyId {
@@ -810,9 +933,10 @@ impl FontAtlas {
                         spec.name.clone(),
                         bytes,
                         spec.face_index,
-                        spec.variations.clone(),
+                        &spec.variations,
                         spec.include_line_gap,
                         spec.line_height_scale,
+                        None,
                         None,
                     )
                     .ok()
@@ -845,7 +969,8 @@ impl FontAtlas {
             let font = self
                 .ensure_font(fam.primary)
                 .expect("family primary font must load when queried for metrics");
-            let face = parse_and_vary(&font.name, &font.bytes, font.face_index, &font.variations)
+            let face = font
+                .parse_face()
                 .expect("already-validated font bytes must re-parse");
             FamilyMetrics::from_face_scaled(&face, fam.include_line_gap, fam.line_height_scale)
         })
@@ -985,7 +1110,8 @@ impl FontAtlas {
         let slot = if is_sprite_codepoint(codepoint) {
             self.ensure_sprite(fam_idx, codepoint)
         } else {
-            let prefer_color = self.emoji_source.is_some() && codepoint >= 0x1F000;
+            let prefer_color = self.emoji_source.is_some()
+                && (codepoint >= 0x1F000 || is_bmp_emoji_presentation(codepoint));
             let mut resolved = BLANK_SLOT;
             if prefer_color {
                 if let Some(cell) = self.emoji_cell_for_cp(codepoint) {
@@ -1124,7 +1250,9 @@ impl FontAtlas {
         }
 
         let base_cp = base as u32;
-        if is_sprite_codepoint(base_cp) || (!force_text && base_cp >= 0x1F000) {
+        if is_sprite_codepoint(base_cp)
+            || (!force_text && (base_cp >= 0x1F000 || is_bmp_emoji_presentation(base_cp)))
+        {
             return self.glyph(family, face, base);
         }
         let upright_idx = match self.route_upright(fam_idx, base_cp) {
@@ -1160,13 +1288,9 @@ impl FontAtlas {
             return self.glyph(family, face, base);
         };
 
-        let base_face_parsed = parse_and_vary(
-            &base_font.name,
-            &base_font.bytes,
-            base_font.face_index,
-            &base_font.variations,
-        )
-        .expect("already-validated font bytes must re-parse");
+        let base_face_parsed = base_font
+            .parse_face()
+            .expect("already-validated font bytes must re-parse");
         let base_adv = base_face_parsed
             .glyph_hor_advance(GlyphId(base_gid))
             .map(|a| a as i32)
@@ -1227,13 +1351,9 @@ impl FontAtlas {
                 let m_font = self
                     .ensure_font(m_font_idx)
                     .expect("mark font must be loaded");
-                let mf = parse_and_vary(
-                    &m_font.name,
-                    &m_font.bytes,
-                    m_font.face_index,
-                    &m_font.variations,
-                )
-                .expect("already-validated font bytes must re-parse");
+                let mf = m_font
+                    .parse_face()
+                    .expect("already-validated font bytes must re-parse");
                 extract_raw_curves(&mf, GlyphId(m_gid), m_font.extents)
             };
 
@@ -1353,6 +1473,13 @@ impl FontAtlas {
         }
 
         let slot = self.allocate_slot();
+        let base_em = base_extents.em_height();
+        let composite_adv = if base_adv > 0 && base_em > 0.0 {
+            (base_adv as f64 / base_em) as f32
+        } else {
+            0.0
+        };
+        self.set_slot_advance(slot, composite_adv);
         self.buffer
             .write_outline_slot(slot, &packed, GLYPH_MODE_OUTLINE, 0);
         self.composite_by_parts.insert(parts.clone(), slot);
@@ -1400,9 +1527,10 @@ impl FontAtlas {
             os_font.name,
             os_font.bytes,
             os_font.face_index,
-            Vec::new(),
+            &[],
             false,
             line_height_scale,
+            None,
             None,
         )
         .ok()?;
@@ -1444,6 +1572,16 @@ impl FontAtlas {
             return slot;
         }
         let slot = self.allocate_slot();
+        // Bitmap emoji advance is 2× the primary monospace cell advance in em units,
+        // matching `slot_advances` and `TrieSnapshot::bitmap_advance_fu`.
+        let fm = self.family_metrics(self.default_family());
+        let em = fm.extents.em_height();
+        let bitmap_adv = if em > 0.0 {
+            ((2 * fm.advance_fu) as f64 / em) as f32
+        } else {
+            2.0 * fm.aspect
+        };
+        self.set_slot_advance(slot, bitmap_adv);
         // Exact layout of assets/atlas/glyphmap.bin: [curveStart=0, curveCount=0, mode=1, emojiCell].
         self.buffer
             .write_map_entry(slot, [0, 0, GLYPH_MODE_BITMAP, cell]);
@@ -1504,6 +1642,10 @@ impl FontAtlas {
             return BLANK_SLOT;
         };
         let slot = self.allocate_slot();
+        // Sprites are generated in their family's unit cell normalized by `metrics.aspect`,
+        // so `advance_em = metrics.aspect` makes `quad_w = advance * glyph_h` match one cell
+        // in both repos and UiText (terminals snap to `span_cols * cell_w`).
+        self.set_slot_advance(slot, metrics.aspect as f32);
         self.buffer
             .write_outline_slot(slot, &curves, GLYPH_MODE_SPRITE, alpha as u32);
         self.sprite_by_key.insert((fam_idx, codepoint), slot);
@@ -1519,9 +1661,17 @@ impl FontAtlas {
         let font = self
             .ensure_font(font_idx)
             .expect("resolved font index must be loaded");
-        let face = parse_and_vary(&font.name, &font.bytes, font.face_index, &font.variations)
+        let face = font
+            .parse_face()
             .expect("already-validated font bytes must re-parse");
         let encoded = encode_glyph(&face, GlyphId(gid), font.extents);
+        let em = font.extents.em_height();
+        let adv = if encoded.advance_fu > 0 && em > 0.0 {
+            (encoded.advance_fu as f64 / em) as f32
+        } else {
+            0.0
+        };
+        self.set_slot_advance(slot, adv);
         self.buffer
             .write_outline_slot(slot, &encoded.curves, GLYPH_MODE_OUTLINE, 0);
         self.slot_by_glyph.insert((font_idx, gid), slot);
@@ -1535,7 +1685,37 @@ impl FontAtlas {
     pub fn allocate_slot(&mut self) -> Slot {
         let slot = self.next_slot;
         self.next_slot += 1;
+        if self.slot_advances.len() <= slot as usize {
+            self.slot_advances.resize(slot as usize + 1, 0.0);
+        }
         slot
+    }
+
+    /// Record the em-space advance (`advance_fu / em_height`) for `slot`.
+    pub fn set_slot_advance(&mut self, slot: Slot, advance_em: f32) {
+        if slot == BLANK_SLOT {
+            return;
+        }
+        if self.slot_advances.len() <= slot as usize {
+            self.slot_advances.resize(slot as usize + 1, 0.0);
+        }
+        self.slot_advances[slot as usize] = advance_em;
+    }
+
+    /// Em-space horizontal advance (`advance_fu / em_height`) recorded for `slot` (`0.0` for
+    /// [`BLANK_SLOT`] or out-of-range slots).
+    #[inline]
+    pub fn slot_advance_em(&self, slot: Slot) -> f32 {
+        self.slot_advances
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Slice of all per-slot em-space advances indexed by [`Slot`].
+    #[inline]
+    pub fn slot_advances(&self) -> &[f32] {
+        &self.slot_advances
     }
 
     /// Write packed curves and a glyph-map entry `[curve_start, curves.len(), mode, arg]` for a
@@ -1720,9 +1900,10 @@ fn load_face_spec(
             name.to_owned(),
             bytes,
             face_spec.face_index,
-            face_spec.variations.clone(),
+            &face_spec.variations,
             include_line_gap,
             line_height_scale,
+            None,
             None,
         )
     } else if !face_spec.variations.is_empty() {
@@ -1731,10 +1912,11 @@ fn load_face_spec(
             name.to_owned(),
             Arc::clone(&upright.bytes),
             upright.face_index,
-            face_spec.variations.clone(),
+            &face_spec.variations,
             include_line_gap,
             line_height_scale,
             Some(base_idx),
+            Some(Arc::clone(&upright.cmap)),
         )
     } else {
         Err(FontError::EmptyFaceSpec {
@@ -1743,27 +1925,36 @@ fn load_face_spec(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal constructor forwarding parsed font metadata and optional shared cmap"
+)]
 fn build_loaded_font(
     name: String,
     bytes: Arc<[u8]>,
     face_index: u32,
-    variations: Vec<Variation>,
+    variations: &[Variation],
     include_line_gap: bool,
     line_height_scale: f64,
     instance_of: Option<usize>,
+    shared_cmap: Option<Arc<CmapCache>>,
 ) -> Result<LoadedFont, FontError> {
-    let face = parse_and_vary(&name, &bytes, face_index, &variations)?;
+    let (face, variation_tags) = parse_and_vary(&name, &bytes, face_index, variations)?;
     let upem = face.units_per_em();
     let extents =
         FontExtents::from_face(&face, include_line_gap).with_line_height(line_height_scale);
+    let cmap = shared_cmap.unwrap_or_else(|| Arc::new(CmapCache::from_face(&face)));
     Ok(LoadedFont {
         name,
         bytes,
         face_index,
-        variations,
+        variation_tags,
+        cmap,
         upem,
         extents,
         instance_of,
+        #[cfg(test)]
+        parse_calls: std::sync::atomic::AtomicUsize::new(0),
     })
 }
 
@@ -1772,11 +1963,12 @@ fn parse_and_vary<'a>(
     bytes: &'a [u8],
     face_index: u32,
     variations: &[Variation],
-) -> Result<TtfFace<'a>, FontError> {
+) -> Result<(TtfFace<'a>, Vec<(Tag, f32)>), FontError> {
     let mut face = TtfFace::parse(bytes, face_index).map_err(|error| FontError::Parse {
         name: name.to_owned(),
         error,
     })?;
+    let mut validated = Vec::with_capacity(variations.len());
     if !variations.is_empty() {
         let axes: Vec<_> = face.variation_axes().into_iter().collect();
         for var in variations {
@@ -1803,9 +1995,10 @@ fn parse_and_vary<'a>(
                 });
             }
             face.set_variation(tag, var.value);
+            validated.push((tag, var.value));
         }
     }
-    Ok(face)
+    Ok((face, validated))
 }
 
 #[cfg(test)]
@@ -1958,6 +2151,160 @@ mod tests {
         assert_eq!(
             atlas.cluster(family, Face::Regular, "\u{2764}\u{FE0F}"),
             heart_after
+        );
+    }
+
+    #[test]
+    fn loaded_font_cmap_cache_matches_ttf_parser_and_skips_reparse_on_fallback_misses() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root");
+        let specs = crate::default_font_chain(&workspace_root.join("assets/fonts"));
+        let mut atlas = FontAtlas::load(&specs).expect("load default font chain");
+
+        // Exhaustive parity check across the entire BMP (0..=0xFFFF), the emoji/symbol planes
+        // (0x1F000..=0x1FFFF), all mapped cmap codepoints, and out-of-range/surrogate edges:
+        // cached CmapCache must match fresh TtfFace::parse().glyph_index 100%.
+        for font_idx in 0..atlas.font_count() {
+            let Some(loaded) = atlas.ensure_font(font_idx) else {
+                continue;
+            };
+            let raw_face =
+                TtfFace::parse(&loaded.bytes, loaded.face_index).expect("parse raw face");
+            let check = |cp: u32| {
+                let expected = char::from_u32(cp)
+                    .and_then(|ch| raw_face.glyph_index(ch))
+                    .map(|g| g.0)
+                    .filter(|&g| g != 0);
+                assert_eq!(
+                    loaded.glyph_id(cp),
+                    expected,
+                    "cmap mismatch on font '{}' U+{cp:04X}",
+                    loaded.name
+                );
+            };
+            for cp in (0u32..=0xFFFF)
+                .chain(0x1F000..=0x1FFFF)
+                .chain(0xE0000..=0xE0200)
+                .chain([0x10_FFFD, 0x10_FFFF, 0x11_0000, u32::MAX])
+            {
+                check(cp);
+            }
+            // Also verify every single codepoint present in any cmap subtable of this font.
+            if let Some(cmap) = raw_face.tables().cmap {
+                for subtable in cmap.subtables {
+                    if subtable.is_unicode() {
+                        subtable.codepoints(check);
+                    }
+                }
+            }
+        }
+
+        // Snapshot parse_calls across all loaded fonts, then probe hundreds of uncovered
+        // private-use / unassigned codepoints (fallback misses) + repeated glyph_id queries:
+        // parse_calls must stay 100% unchanged (ZERO TtfFace::parse calls on miss probes).
+        let parses_before: Vec<usize> = (0..atlas.font_count())
+            .map(|i| {
+                atlas
+                    .ensure_font(i)
+                    .map_or(0, |f| f.parse_calls.load(Ordering::Relaxed))
+            })
+            .collect();
+
+        let fam = atlas.default_family();
+        // Plane-16 high private/non-character range uncovered by all bundled fonts:
+        for cp in 0x10_FF00u32..0x10_FF80u32 {
+            assert_eq!(atlas.glyph_u32(fam, Face::Regular, cp), BLANK_SLOT);
+        }
+        // Also probe every loaded font's glyph_id directly for hits and misses.
+        for font_idx in 0..atlas.font_count() {
+            if let Some(loaded) = atlas.ensure_font(font_idx) {
+                let _ = loaded.glyph_id('A' as u32);
+                let _ = loaded.glyph_id(0x10_FFFD);
+            }
+        }
+
+        let parses_after: Vec<usize> = (0..atlas.font_count())
+            .map(|i| {
+                atlas
+                    .ensure_font(i)
+                    .map_or(0, |f| f.parse_calls.load(Ordering::Relaxed))
+            })
+            .collect();
+        assert_eq!(
+            parses_before, parses_after,
+            "fallback probes and cmap misses must not re-parse ttf_parser::Face"
+        );
+    }
+
+    #[test]
+    fn slot_advance_em_records_outlines_sprites_bitmaps_and_composites() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root");
+        let specs = crate::default_font_chain(&workspace_root.join("assets/fonts"));
+        let emoji =
+            crate::EmojiSheetIndex::load(&workspace_root.join("assets/atlas/emoji-sheet.bin"))
+                .expect("load emoji-sheet.bin");
+        let mut atlas = FontAtlas::load(&specs)
+            .expect("load default font chain")
+            .with_emoji_source(emoji);
+        let cousine = atlas.family_id("cousine").expect("cousine family");
+        let cm = atlas.family_metrics(cousine);
+        let expected_cousine_adv = (cm.advance_fu as f64 / cm.extents.em_height()) as f32;
+
+        assert_eq!(atlas.slot_advance_em(BLANK_SLOT), 0.0);
+
+        let a_slot = atlas.glyph(cousine, Face::Regular, 'A');
+        assert_eq!(
+            atlas.slot_advance_em(a_slot).to_bits(),
+            expected_cousine_adv.to_bits(),
+            "Cousine 'A' advance_em must match exact advance_fu / em_height"
+        );
+
+        let box_slot = atlas.glyph(cousine, Face::Regular, '─');
+        assert!(atlas.is_sprite_slot(box_slot));
+        assert_eq!(
+            atlas.slot_advance_em(box_slot).to_bits(),
+            cm.aspect.to_bits(),
+            "sprite advance_em must match its family cell aspect"
+        );
+
+        let emoji_slot = atlas.glyph(cousine, Face::Regular, '😀');
+        assert!(atlas.is_bitmap_slot(emoji_slot));
+        let dm = atlas.family_metrics(atlas.default_family());
+        let expected_bitmap_adv = ((2 * dm.advance_fu) as f64 / dm.extents.em_height()) as f32;
+        assert_eq!(
+            atlas.slot_advance_em(emoji_slot).to_bits(),
+            expected_bitmap_adv.to_bits(),
+            "bitmap emoji advance_em must match 2x primary cell advance"
+        );
+
+        let comp_slot = atlas.cluster(cousine, Face::Regular, "x\u{0301}");
+        assert!(atlas.is_composite_slot(comp_slot));
+        assert!(
+            (atlas.slot_advance_em(comp_slot) - expected_cousine_adv).abs() < 1e-6,
+            "composite cluster advance_em must match its base cell advance"
+        );
+
+        // BMP Emoji_Presentation=Yes (⚡, ⌚, ✅, ✨, ⭐) prefer colour bitmap, while explicit
+        // VS15 (U+FE0E) still forces monochrome outline rendering.
+        for ch in ['⚡', '⌚', '✅', '✨', '⭐'] {
+            let s = atlas.glyph(cousine, Face::Regular, ch);
+            assert!(
+                atlas.is_bitmap_slot(s),
+                "BMP Emoji_Presentation '{ch}' (U+{:04X}) must route to bitmap",
+                ch as u32
+            );
+        }
+        let bolt_text = atlas.cluster(cousine, Face::Regular, "\u{26A1}\u{FE0E}");
+        assert!(
+            !atlas.is_bitmap_slot(bolt_text),
+            "VS15 bolt must stay monochrome outline"
         );
     }
 }

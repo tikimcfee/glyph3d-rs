@@ -299,10 +299,12 @@ fn run_cmd_stdout_with_timeout(program: &str, args: &[&str], timeout: Duration) 
             }
         }
     };
-    let buf = reader.join().ok()?;
     if status.is_some_and(|s| s.success()) {
+        let buf = reader.join().ok()?;
         Some(String::from_utf8_lossy(&buf).into_owned())
     } else {
+        // On timeout or error, do not block on `reader.join()`: a grandchild process could
+        // still hold the inherited stdout pipe open after `child.kill()`.
         None
     }
 }

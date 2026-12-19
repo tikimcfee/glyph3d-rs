@@ -1,14 +1,23 @@
-//! 4×4 banded Slug curve encoder and CPU backing buffers for `glyph-compose`.
+//! 4×4 banded Slug curve encoder and CPU backing buffers for the unified `glyph_field_derived`
+//! shader (`SharedGlyphAtlas` / `glyph-engine` / `glyph-compose`).
 //!
 //! Re-encodes un-banded `FontAtlas` quadratic Bezier curves (2 `RGBA32Uint` texels per curve)
 //! into a 1-texel-per-curve (16 B) 4-horizontal / 4-vertical banded layout with tight outward-rounded
-//! `u8` bounding boxes and descending `max_x` / `max_y` sort order for fragment early-out:
+//! `u8` bounding boxes and descending `max_x` / `max_y` sort order for fragment early-out.
 //!
-//! - `glyphmap[slot] = [band_start, curve_count, mode, arg_or_bbox]`
-//!   - For outline glyphs (`mode == GLYPH_MODE_OUTLINE`), word 3 packs `[bx0, by0, bx1, by1]` as
-//!     conservative outward-rounded `u8` bounds (`bx0 * 257 <= min_u16`, `bx1 * 257 >= max_u16`).
-//!   - For cell sprites (`mode == GLYPH_MODE_SPRITE`), word 3 preserves the sprite alpha argument and
-//!     the bands span the full `[0, 1]^2` cell domain.
+//! ## Unified `glyphmap` (`Rgba32Uint` 2D, 1024 wide) Layout
+//! Matches `glyph_field::pack_glyphmap_texel` and `glyph_field_derived.wgsl`:
+//! - `info.x`: `band_start` (texel offset into `curves`, or `0` for bitmap/blank/empty)
+//! - `info.y`: `(curve_count & 0xFFFF) | ((mode & 0xFF) << 16)`
+//! - `info.z`: `advance_em.to_bits()` (exact IEEE-754 `f32` advance in em units — eliminates the
+//!   legacy `glyph_advances` vertex SSBO)
+//! - `info.w`:
+//!   - `GLYPH_MODE_OUTLINE (0)`: conservative outward-rounded 4×`u8` tight bbox
+//!     `[bx0, by0, bx1, by1]` (`bx0 * 257 <= min_u16`, `bx1 * 257 >= max_u16`), or `0` if empty
+//!   - `GLYPH_MODE_BITMAP (1)`: `sparse_emoji_idx` (or `0xFFFF_FFFF` `NO_CELL`)
+//!   - `GLYPH_MODE_SPRITE (3)`: sprite alpha argument (`0..=255`) in the low byte (bands span `[0, 1]^2`)
+//!
+//! ## `curves` (`Rgba32Uint` 2D, 1024 wide) Layout
 //! - `curves[band_start + 0]`: 4 horizontal band headers `(offset_u16 | (count_u16 << 16))`
 //!   relative to `band_start + 2`, sorted descending by `max_x` (purely horizontal curves omitted).
 //! - `curves[band_start + 1]`: 4 vertical band headers `(offset_u16 | (count_u16 << 16))`
@@ -21,7 +30,8 @@ use std::ops::Range;
 use crate::atlas::FontAtlas;
 use crate::buffer::{TextureBacking, TextureDirty};
 use crate::constants::{
-    GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE, TEXTURE_WIDTH, U32S_PER_CURVE, U32S_PER_TEXEL,
+    BLANK_SLOT, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE, TEXTURE_WIDTH,
+    U32S_PER_CURVE, U32S_PER_TEXEL,
 };
 
 /// Maximum curves encoded per glyph, matching the fragment shaders' `MAX_CURVES` safety bound.
@@ -29,6 +39,47 @@ pub const MAX_BANDED_CURVES: u32 = 512;
 
 /// Packed full-cell `[0, 0, 255, 255]` bounding box used for cell sprites and empty outlines.
 pub const FULL_CELL_BBOX_U32: u32 = 0xFFFF_0000;
+
+/// Pack one unified `glyphmap` (`Rgba32Uint`) texel matching `glyph_field::pack_glyphmap_texel`
+/// and `glyph_field_derived.wgsl`.
+#[inline]
+#[must_use]
+pub const fn pack_banded_glyphmap_texel(
+    band_start: u32,
+    curve_count: u32,
+    mode: u32,
+    advance_em: f32,
+    extra: u32,
+) -> [u32; 4] {
+    [
+        band_start,
+        (curve_count & 0xFFFF) | ((mode & 0xFF) << 16),
+        advance_em.to_bits(),
+        extra,
+    ]
+}
+
+/// Extract the 16-bit curve count from a packed unified `glyphmap` texel.
+#[inline]
+#[must_use]
+pub const fn banded_curve_count(entry: [u32; 4]) -> u32 {
+    entry[1] & 0xFFFF
+}
+
+/// Extract the 8-bit glyph mode tag (`0=outline`, `1=bitmap`, `2=blank`, `3=sprite`) from a
+/// packed unified `glyphmap` texel.
+#[inline]
+#[must_use]
+pub const fn banded_mode(entry: [u32; 4]) -> u32 {
+    (entry[1] >> 16) & 0xFF
+}
+
+/// Extract the IEEE-754 `f32` em-space advance from a packed unified `glyphmap` texel.
+#[inline]
+#[must_use]
+pub fn banded_advance_em(entry: [u32; 4]) -> f32 {
+    f32::from_bits(entry[2])
+}
 
 /// Dirty texel spans produced by [`BandedSlugBuffer::sync_slots`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,8 +159,9 @@ impl BandedSlugBuffer {
         self.curve_texels
     }
 
-    /// Read the banded glyphmap entry `[band_start, curve_count, mode, arg_or_bbox]` for `slot`,
-    /// or `[0; 4]` if `slot` is out of bounds.
+    /// Read the unified banded glyphmap entry
+    /// `[band_start, (curve_count & 0xFFFF) | ((mode & 0xFF) << 16), advance_em.to_bits(), extra]`
+    /// for `slot`, or `[0; 4]` if `slot` is out of bounds.
     #[must_use]
     pub fn map_entry(&self, slot: u32) -> [u32; 4] {
         let start = (slot as usize) * (U32S_PER_TEXEL as usize);
@@ -164,9 +216,26 @@ impl BandedSlugBuffer {
             map_grew = true;
         }
 
+        let default_metrics = atlas.family_metrics(atlas.default_family());
+        let default_em = default_metrics.extents.em_height();
+        let default_sprite_adv = default_metrics.aspect;
+        let default_bitmap_adv = if default_em > 0.0 {
+            ((2 * default_metrics.advance_fu) as f64 / default_em) as f32
+        } else {
+            2.0 * default_metrics.aspect
+        };
+
         for slot in slot_range.clone() {
             let entry = atlas.map_entry(slot);
             let [curve_start, curve_count, mode, arg] = entry;
+            let mut advance_em = atlas.slot_advance_em(slot);
+            if advance_em == 0.0 && slot != BLANK_SLOT {
+                if mode == GLYPH_MODE_SPRITE {
+                    advance_em = default_sprite_adv;
+                } else if mode == GLYPH_MODE_BITMAP {
+                    advance_em = default_bitmap_adv;
+                }
+            }
             let mapped = if (mode == GLYPH_MODE_OUTLINE || mode == GLYPH_MODE_SPRITE)
                 && curve_count > 0
             {
@@ -196,18 +265,17 @@ impl BandedSlugBuffer {
                 let dst_word = (base_texel as usize) * (U32S_PER_TEXEL as usize);
                 self.curve_data[dst_word..dst_word + texels.len()].copy_from_slice(&texels);
                 self.curve_texels = end_texel;
-                [
-                    base_texel,
-                    curve_count,
-                    mode,
-                    if mode == GLYPH_MODE_OUTLINE {
-                        bbox_u32
-                    } else {
-                        arg
-                    },
-                ]
+                let capped_count = curve_count.min(MAX_BANDED_CURVES);
+                let extra = if mode == GLYPH_MODE_OUTLINE {
+                    bbox_u32
+                } else {
+                    arg
+                };
+                pack_banded_glyphmap_texel(base_texel, capped_count, mode, advance_em, extra)
+            } else if slot == BLANK_SLOT {
+                [0, 0, 0, 0]
             } else {
-                entry
+                pack_banded_glyphmap_texel(0, 0, mode, advance_em, arg)
             };
             let dst = (slot as usize) * (U32S_PER_TEXEL as usize);
             self.map_data[dst..dst + 4].copy_from_slice(&mapped);
@@ -536,18 +604,68 @@ mod tests {
         assert!(dirty.curves.grew, "tiny 1-row curve buffer must grow");
         assert!(banded.curve_texture().height >= 2);
 
-        // Verify a representative ASCII outline slot got a tight non-zero bbox, and a sprite kept full domain.
+        // Verify a representative ASCII outline slot got unified packing: tight non-zero bbox,
+        // exact advance_em bit round-trip in .z, mode 0 + curve_count in .y.
         let a_slot = atlas.glyph(fam, crate::Face::Regular, 'A');
         let a_entry = banded.map_entry(a_slot);
-        assert_eq!(a_entry[2], GLYPH_MODE_OUTLINE);
-        assert!(a_entry[1] > 0);
+        assert_eq!(banded_mode(a_entry), GLYPH_MODE_OUTLINE);
+        assert!(banded_curve_count(a_entry) > 0);
+        assert_eq!(
+            banded_advance_em(a_entry).to_bits(),
+            atlas.slot_advance_em(a_slot).to_bits()
+        );
+        assert!(banded_advance_em(a_entry) > 0.0);
         assert_ne!(a_entry[3], 0);
         assert_ne!(a_entry[3], FULL_CELL_BBOX_U32);
 
+        // Verify a sprite keeps alpha arg in .w, mode 3 in .y, and family aspect in .z.
         let shade_slot = atlas.glyph(fam, crate::Face::Regular, '░');
         let shade_entry = banded.map_entry(shade_slot);
-        assert_eq!(shade_entry[2], GLYPH_MODE_SPRITE);
-        assert!(shade_entry[1] > 0);
+        assert_eq!(banded_mode(shade_entry), GLYPH_MODE_SPRITE);
+        assert!(banded_curve_count(shade_entry) > 0);
+        assert_eq!(
+            banded_advance_em(shade_entry).to_bits(),
+            atlas.family_metrics(fam).aspect.to_bits()
+        );
         assert_eq!(shade_entry[3], atlas.map_entry(shade_slot)[3]);
+
+        // Blank slot 0 stays [0; 4].
+        assert_eq!(banded.map_entry(BLANK_SLOT), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn banded_buffer_packs_bitmap_emoji_sparse_idx_and_advance_em() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let specs = crate::default_font_chain_lazy(&root.join("assets/fonts"), "cousine");
+        let emoji =
+            crate::EmojiSheetIndex::load(&root.join("assets/atlas/emoji-sheet.bin")).expect("g3es");
+        let mut atlas = FontAtlas::load(&specs)
+            .expect("load font chain")
+            .with_emoji_source(emoji);
+        let fam = atlas.default_family();
+        let fm = atlas.family_metrics(fam);
+
+        let rocket_slot = atlas.glyph(fam, crate::Face::Regular, '🚀');
+        assert!(atlas.is_bitmap_slot(rocket_slot));
+        let expected_cell = atlas.bitmap_cell(rocket_slot).expect("bitmap cell");
+
+        let mut banded = BandedSlugBuffer::new(1, 1);
+        let dirty = banded.sync_slots(&atlas, 0..atlas.slot_count());
+        assert!(dirty.glyphmap.is_dirty());
+
+        let entry = banded.map_entry(rocket_slot);
+        assert_eq!(entry[0], 0, "bitmap band_start must be 0");
+        assert_eq!(banded_curve_count(entry), 0, "bitmap curve_count must be 0");
+        assert_eq!(banded_mode(entry), GLYPH_MODE_BITMAP);
+        let expected_adv = ((2 * fm.advance_fu) as f64 / fm.extents.em_height()) as f32;
+        assert_eq!(
+            banded_advance_em(entry).to_bits(),
+            expected_adv.to_bits(),
+            "bitmap advance_em must round-trip in glyphmap.z"
+        );
+        assert_eq!(
+            entry[3], expected_cell,
+            "bitmap extra must hold emoji cell/sparse idx"
+        );
     }
 }

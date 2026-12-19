@@ -47,7 +47,8 @@ pub use atlas::{
     SlotKind,
 };
 pub use banded::{
-    encode_banded_glyph_texels, BandedDirty, BandedSlugBuffer, FULL_CELL_BBOX_U32,
+    banded_advance_em, banded_curve_count, banded_mode, encode_banded_glyph_texels,
+    pack_banded_glyphmap_texel, BandedDirty, BandedSlugBuffer, FULL_CELL_BBOX_U32,
     MAX_BANDED_CURVES,
 };
 pub use buffer::{
@@ -89,5 +90,5 @@ pub use system::{
 };
 pub use text_run::{
     char_display_width, cluster_display_width, grapheme_clusters, is_blank_cluster,
-    is_non_printing_or_zero_width, text_display_cols, GraphemeClusters,
+    is_bmp_emoji_presentation, is_non_printing_or_zero_width, text_display_cols, GraphemeClusters,
 };

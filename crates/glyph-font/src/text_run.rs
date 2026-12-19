@@ -25,6 +25,31 @@ fn range_contains(table: &[(u32, u32)], cp: u32) -> bool {
         .is_ok()
 }
 
+/// True when `cp` is a BMP (`< 0x10000`) scalar with Unicode `Emoji_Presentation=Yes` (UCD 15.1.0),
+/// such as `⌚`, `⌛`, `⚡`, `⛄`, `✅`, `✨`, `⭐`.
+///
+/// Matches the BMP emoji entries of `WIDE` (`glyph-vt::cell_width`), so bare 2-col emoji
+/// scalars route to colour emoji instead of stretching a 1-col monochrome fallback outline
+/// across two terminal cells (explicit `U+FE0E` VS15 still forces monochrome text).
+#[inline]
+pub fn is_bmp_emoji_presentation(cp: u32) -> bool {
+    (0x231A..=0x2B55).contains(&cp) && range_contains(&BMP_EMOJI_PRESENTATION, cp)
+}
+
+/// Unicode BMP `Emoji_Presentation=Yes` ranges (UCD 15.1.0, sorted inclusive).
+#[rustfmt::skip]
+static BMP_EMOJI_PRESENTATION: [(u32, u32); 33] = [
+    (0x231A, 0x231B), (0x23E9, 0x23EC), (0x23F0, 0x23F0), (0x23F3, 0x23F3),
+    (0x25FD, 0x25FE), (0x2614, 0x2615), (0x2648, 0x2653), (0x267F, 0x267F),
+    (0x2693, 0x2693), (0x26A1, 0x26A1), (0x26AA, 0x26AB), (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5), (0x26CE, 0x26CE), (0x26D4, 0x26D4), (0x26EA, 0x26EA),
+    (0x26F2, 0x26F3), (0x26F5, 0x26F5), (0x26FA, 0x26FA), (0x26FD, 0x26FD),
+    (0x2705, 0x2705), (0x270A, 0x270B), (0x2728, 0x2728), (0x274C, 0x274C),
+    (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797),
+    (0x27B0, 0x27B0), (0x27BF, 0x27BF), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55),
+];
+
 /// Terminal / monospace display column width of a single Unicode scalar: `0`, `1`, or `2`.
 #[inline]
 pub fn char_display_width(cp: u32) -> u8 {
