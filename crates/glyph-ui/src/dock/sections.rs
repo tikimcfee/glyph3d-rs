@@ -284,11 +284,6 @@ impl Painter<'_> {
         ];
         self.button_row(self.halves(), panels, CONTROL_H, small_px, BUTTON_GAP);
 
-        let launch = [
-            ("dock:spawn_terminal", "+Term"),
-            ("dock:spawn_repo", "+Repo"),
-            ("dock:toggle_palette", "Cmd"),
-        ];
         if self.y + BAR_H <= self.max_y {
             let quiet = (
                 Ink {
@@ -298,14 +293,56 @@ impl Painter<'_> {
                 },
                 0.0,
             );
-            for ((x, w), (id, label)) in thirds.into_iter().zip(launch) {
-                self.pill(
-                    [x, self.y, w, BAR_H],
-                    id,
-                    (label, caption_px),
-                    (5.0, 5.0),
-                    quiet,
+            if model.fleet_enabled {
+                let quarters = self.quarters();
+                let compact_launch = quarters[0].1 < 48.0;
+                let accent_pill = (
+                    Ink {
+                        fill: self.theme.accent.with_alpha(0.14),
+                        border: Color([0.0; 4]),
+                        text: self.theme.accent.with_alpha(0.95),
+                    },
+                    0.0,
                 );
+                let launch = if compact_launch {
+                    [
+                        ("dock:spawn_terminal", "+T", quiet),
+                        ("dock:spawn_agent", "+A", accent_pill),
+                        ("dock:spawn_repo", "+R", quiet),
+                        ("dock:toggle_palette", "Cmd", quiet),
+                    ]
+                } else {
+                    [
+                        ("dock:spawn_terminal", "+Term", quiet),
+                        ("dock:spawn_agent", "+Agent", accent_pill),
+                        ("dock:spawn_repo", "+Repo", quiet),
+                        ("dock:toggle_palette", "Cmd", quiet),
+                    ]
+                };
+                for ((x, w), (id, label, look)) in quarters.into_iter().zip(launch) {
+                    self.pill(
+                        [x, self.y, w, BAR_H],
+                        id,
+                        (label, caption_px),
+                        (4.0, 4.0),
+                        look,
+                    );
+                }
+            } else {
+                let launch = [
+                    ("dock:spawn_terminal", "+Term"),
+                    ("dock:spawn_repo", "+Repo"),
+                    ("dock:toggle_palette", "Cmd"),
+                ];
+                for ((x, w), (id, label)) in thirds.into_iter().zip(launch) {
+                    self.pill(
+                        [x, self.y, w, BAR_H],
+                        id,
+                        (label, caption_px),
+                        (5.0, 5.0),
+                        quiet,
+                    );
+                }
             }
             self.y += BAR_H + SECTION_GAP;
         }
@@ -342,6 +379,18 @@ impl Painter<'_> {
         [
             (self.x, w),
             (self.x + w + BUTTON_GAP, w),
+            (self.x + last, (self.w - last).max(0.0)),
+        ]
+    }
+
+    /// `(x, width)` of four equal columns. The last ends exactly at the column's edge.
+    fn quarters(&self) -> [(f32, f32); 4] {
+        let w = ((self.w - PILL_GAP * 3.0) / 4.0).max(0.0);
+        let last = (w + PILL_GAP) * 3.0;
+        [
+            (self.x, w),
+            (self.x + w + PILL_GAP, w),
+            (self.x + (w + PILL_GAP) * 2.0, w),
             (self.x + last, (self.w - last).max(0.0)),
         ]
     }

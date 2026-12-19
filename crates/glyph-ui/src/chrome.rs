@@ -105,6 +105,9 @@ pub struct EmptyViewportCueModel {
     /// Smooth fade-in opacity in `0.0..=1.0` (animated by the host; defaults to `1.0`).
     #[serde(default = "default_empty_cue_opacity")]
     pub opacity: f32,
+    /// True when fleet agent spawning is available (renders a secondary `+ Agent` pill).
+    #[serde(default)]
+    pub fleet_enabled: bool,
 }
 
 impl Default for EmptyViewportCueModel {
@@ -116,12 +119,16 @@ impl Default for EmptyViewportCueModel {
             nav_hint: String::new(),
             pad: default_empty_cue_pad(),
             opacity: default_empty_cue_opacity(),
+            fleet_enabled: false,
         }
     }
 }
 
 /// Canonical hit-box ID for the clickable `+ Terminal` button on the empty-viewport cue.
 pub const EMPTY_VIEWPORT_SPAWN_HIT_ID: &str = "empty_viewport:spawn_terminal";
+
+/// Canonical hit-box ID for the clickable `+ Agent` button on the empty-viewport cue.
+pub const EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID: &str = "empty_viewport:spawn_agent";
 
 /// Data model for the native `glyph-ui` floating performance & live-reload HUD overlay (`Mod+F1`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1872,6 +1879,7 @@ pub fn build_empty_viewport_cue(
         (true, true) => String::new(),
     };
     let btn_text = "+ Terminal";
+    let agent_text = "+ Agent";
 
     let avail_w = (cw - 32.0).max(80.0);
     let hint_h = if hint_text.is_empty() {
@@ -1880,14 +1888,24 @@ pub fn build_empty_viewport_cue(
         (hint_font + 8.0).min(24.0)
     };
     let btn_w = (approx_text_width(btn_text, btn_font) + 34.0).clamp(108.0, avail_w);
+    let agent_w = (approx_text_width(agent_text, btn_font) + 30.0).clamp(92.0, avail_w);
     let btn_h = (btn_font + 18.0).clamp(30.0, 38.0);
+    let btn_gap = 10.0;
     let gap_hint_btn = 14.0;
 
-    let show_hint = !hint_text.is_empty() && ch >= (hint_h + gap_hint_btn + btn_h + 24.0);
-    let used_h = if show_hint {
-        hint_h + gap_hint_btn + btn_h
+    let side_by_side = model.fleet_enabled && btn_w + btn_gap + agent_w <= avail_w;
+    let stacked = model.fleet_enabled && !side_by_side && ch >= btn_h * 2.0 + btn_gap + 24.0;
+    let buttons_h = if stacked {
+        btn_h * 2.0 + btn_gap
     } else {
         btn_h
+    };
+
+    let show_hint = !hint_text.is_empty() && ch >= (hint_h + gap_hint_btn + buttons_h + 24.0);
+    let used_h = if show_hint {
+        hint_h + gap_hint_btn + buttons_h
+    } else {
+        buttons_h
     };
     let mut y = y0 + ((ch - used_h) * 0.5).max(8.0);
 
@@ -1910,33 +1928,127 @@ pub fn build_empty_viewport_cue(
         y += hint_h + gap_hint_btn;
     }
 
-    let btn_x = x0 + ((cw - btn_w) * 0.5).max(0.0);
-    if let Some(btn_rect) = clip_to_bounds([btn_x, y, btn_w, btn_h], (w, h)) {
-        if visible {
-            dl.rects.push(UiRect {
+    let emit_pill = |dl: &mut UiDrawList,
+                     raw_rect: [f32; 4],
+                     id: &str,
+                     label: &str,
+                     fill: [f32; 4],
+                     border: [f32; 4],
+                     text_color: [f32; 4]| {
+        if let Some(btn_rect) = clip_to_bounds(raw_rect, (w, h)) {
+            if visible {
+                dl.rects.push(UiRect {
+                    rect: btn_rect,
+                    fill,
+                    border,
+                    border_width: safe_border(1.0, btn_rect),
+                    radius: safe_radius(theme.radius_md, btn_rect),
+                    corners: 0,
+                    z: 0.15,
+                });
+                let tw = approx_text_width(label, btn_font);
+                let tx = btn_rect[0] + ((btn_rect[2] - tw).max(0.0) * 0.5);
+                dl.texts.push(UiText {
+                    pos: [tx, text_y_centered(btn_rect, btn_font)],
+                    text: label.to_owned(),
+                    color: text_color,
+                    font_px: btn_font,
+                    max_width: Some((btn_rect[2] - 12.0).max(0.0)),
+                    z: 0.25,
+                });
+            }
+            dl.hit_boxes.push(UiHitBox {
+                id: id.to_owned(),
                 rect: btn_rect,
-                fill: theme.bg_raised.with_alpha(0.68 * op).0,
-                border: theme.border_subtle.with_alpha(0.62 * op).0,
-                border_width: safe_border(1.0, btn_rect),
-                radius: safe_radius(theme.radius_md, btn_rect),
-                corners: 0,
-                z: 0.15,
-            });
-            let tw = approx_text_width(btn_text, btn_font);
-            let tx = btn_rect[0] + ((btn_rect[2] - tw).max(0.0) * 0.5);
-            dl.texts.push(UiText {
-                pos: [tx, text_y_centered(btn_rect, btn_font)],
-                text: btn_text.to_owned(),
-                color: theme.text_primary.with_alpha(0.90 * op).0,
-                font_px: btn_font,
-                max_width: Some((btn_rect[2] - 12.0).max(0.0)),
-                z: 0.25,
             });
         }
-        dl.hit_boxes.push(UiHitBox {
-            id: EMPTY_VIEWPORT_SPAWN_HIT_ID.to_owned(),
-            rect: btn_rect,
-        });
+    };
+
+    let term_fill = theme.bg_raised.with_alpha(0.68 * op).0;
+    let term_border = theme.border_subtle.with_alpha(0.62 * op).0;
+    let term_text = theme.text_primary.with_alpha(0.90 * op).0;
+
+    if !model.fleet_enabled {
+        let btn_x = x0 + ((cw - btn_w) * 0.5).max(0.0);
+        emit_pill(
+            &mut dl,
+            [btn_x, y, btn_w, btn_h],
+            EMPTY_VIEWPORT_SPAWN_HIT_ID,
+            btn_text,
+            term_fill,
+            term_border,
+            term_text,
+        );
+    } else {
+        let agent_fill = theme.bg_panel.with_alpha(0.56 * op).0;
+        let agent_border = theme.accent.with_alpha(0.42 * op).0;
+        let agent_text_color = theme.accent.with_alpha(0.88 * op).0;
+
+        if side_by_side {
+            let total_w = btn_w + btn_gap + agent_w;
+            let start_x = x0 + ((cw - total_w) * 0.5).max(0.0);
+            emit_pill(
+                &mut dl,
+                [start_x, y, btn_w, btn_h],
+                EMPTY_VIEWPORT_SPAWN_HIT_ID,
+                btn_text,
+                term_fill,
+                term_border,
+                term_text,
+            );
+            emit_pill(
+                &mut dl,
+                [start_x + btn_w + btn_gap, y, agent_w, btn_h],
+                EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID,
+                agent_text,
+                agent_fill,
+                agent_border,
+                agent_text_color,
+            );
+        } else if stacked {
+            let term_x = x0 + ((cw - btn_w) * 0.5).max(0.0);
+            let agent_x = x0 + ((cw - agent_w) * 0.5).max(0.0);
+            emit_pill(
+                &mut dl,
+                [term_x, y, btn_w, btn_h],
+                EMPTY_VIEWPORT_SPAWN_HIT_ID,
+                btn_text,
+                term_fill,
+                term_border,
+                term_text,
+            );
+            emit_pill(
+                &mut dl,
+                [agent_x, y + btn_h + btn_gap, agent_w, btn_h],
+                EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID,
+                agent_text,
+                agent_fill,
+                agent_border,
+                agent_text_color,
+            );
+        } else {
+            let compact_gap = 6.0;
+            let half_w = ((avail_w - compact_gap) * 0.5).max(36.0);
+            let start_x = x0 + ((cw - (half_w * 2.0 + compact_gap)) * 0.5).max(0.0);
+            emit_pill(
+                &mut dl,
+                [start_x, y, half_w, btn_h],
+                EMPTY_VIEWPORT_SPAWN_HIT_ID,
+                btn_text,
+                term_fill,
+                term_border,
+                term_text,
+            );
+            emit_pill(
+                &mut dl,
+                [start_x + half_w + compact_gap, y, half_w, btn_h],
+                EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID,
+                agent_text,
+                agent_fill,
+                agent_border,
+                agent_text_color,
+            );
+        }
     }
 
     dl
@@ -2954,6 +3066,7 @@ mod tests {
             nav_hint: "Super+Arrows / H J L to navigate".into(),
             pad: 8.0,
             opacity: 1.0,
+            fleet_enabled: false,
         };
         for &(w, h) in &[
             (3840.0, 2160.0),
@@ -3055,5 +3168,68 @@ mod tests {
             "dash alpha should scale linearly with opacity ({half_dash_alpha} vs {})",
             full_dash_alpha * 0.5
         );
+    }
+
+    #[test]
+    fn empty_viewport_cue_renders_secondary_agent_pill_when_fleet_enabled() {
+        let theme = ThemeTokens::dark();
+        let model = EmptyViewportCueModel {
+            grid_row: 1,
+            grid_col: 1,
+            spawn_shortcut: "Super+T".into(),
+            nav_hint: "Super+Arrows to navigate".into(),
+            pad: 8.0,
+            opacity: 1.0,
+            fleet_enabled: true,
+        };
+
+        for (w, h) in [
+            (1920.0, 1080.0),
+            (1280.0, 720.0),
+            (320.0, 240.0),
+            (220.0, 140.0),
+            (160.0, 120.0),
+        ] {
+            let dl = build_empty_viewport_cue(&model, (w, h), &theme);
+            assert_valid_draw_list(&dl);
+            crate::validate_draw_list(&dl)
+                .unwrap_or_else(|e| panic!("fleet empty cue invalid at {w}x{h}: {e}"));
+
+            let term_hb = dl
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == EMPTY_VIEWPORT_SPAWN_HIT_ID)
+                .expect("terminal button hit box");
+            let agent_hb = dl
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID)
+                .expect("agent button hit box");
+            let (tx, ty) = center_of(term_hb.rect);
+            let (ax, ay) = center_of(agent_hb.rect);
+            assert_eq!(dl.hit_test(tx, ty), Some(EMPTY_VIEWPORT_SPAWN_HIT_ID));
+            assert_eq!(dl.hit_test(ax, ay), Some(EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID));
+            // Buttons must never overlap each other.
+            let x_sep = term_hb.rect[0] + term_hb.rect[2] <= agent_hb.rect[0] + 0.01
+                || agent_hb.rect[0] + agent_hb.rect[2] <= term_hb.rect[0] + 0.01;
+            let y_sep = term_hb.rect[1] + term_hb.rect[3] <= agent_hb.rect[1] + 0.01
+                || agent_hb.rect[1] + agent_hb.rect[3] <= term_hb.rect[1] + 0.01;
+            assert!(x_sep || y_sep, "buttons overlap at {w}x{h}");
+        }
+
+        let wide = build_empty_viewport_cue(&model, (1280.0, 720.0), &theme);
+        assert!(wide.texts.iter().any(|t| t.text == "+ Terminal"));
+        assert!(wide.texts.iter().any(|t| t.text == "+ Agent"));
+
+        let zero = build_empty_viewport_cue(
+            &EmptyViewportCueModel {
+                opacity: 0.0,
+                ..model
+            },
+            (1280.0, 720.0),
+            &theme,
+        );
+        assert!(zero.rects.is_empty() && zero.texts.is_empty());
+        assert_eq!(zero.hit_boxes.len(), 2);
     }
 }

@@ -13,6 +13,7 @@ pub mod links;
 pub mod markdown;
 pub mod plugin_wire;
 pub mod settings;
+pub mod spawn_modal;
 pub mod template;
 pub mod theme;
 
@@ -20,7 +21,8 @@ pub use chrome::{
     build_empty_viewport_cue, build_minimap, build_palette, build_perf_hud, build_status_bar,
     build_status_bar_ext, build_title_bar, build_window_frame, palette_height_for_rows,
     EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, PaletteModel,
-    PerfHudModel, StatusBarModel, TitleBarModel, EMPTY_VIEWPORT_SPAWN_HIT_ID,
+    PerfHudModel, StatusBarModel, TitleBarModel, EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID,
+    EMPTY_VIEWPORT_SPAWN_HIT_ID,
 };
 pub use context_menu::{
     build_context_menu, context_menu_rect, context_menu_size, parse_context_menu_hit,
@@ -58,6 +60,10 @@ pub use settings::{
     build_settings, settings_visible_rows, SettingsKeybindRow, SettingsModel, SettingsPaneContent,
     SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel, SettingsSearchItem,
     SettingsSearchModel, SettingsStatusTone, SettingsTabItem, SETTINGS_DEFAULT_SIZE,
+};
+pub use spawn_modal::{
+    build_spawn_modal, SpawnField, SpawnHostChoice, SpawnModalModel, SpawnMode, SpawnModelChoice,
+    DEFAULT_PICK_KINDS,
 };
 pub use template::{
     interpolate_template_str, validate_identifier, validate_template_str, ColorRef, ColorSpec,

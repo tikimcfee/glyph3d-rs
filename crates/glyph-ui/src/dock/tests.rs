@@ -756,3 +756,117 @@ fn dock_apps_tab_scroll_slicing_clamps_overshoot_and_reports_capacity() {
     assert_eq!(app_hits.len(), caps.live_apps);
     assert_eq!(app_hits.last().copied(), Some("dock:app:toggle:app_15"));
 }
+
+#[test]
+fn dock_fleet_enabled_adds_spawn_agent_pill_in_launch_row() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+
+    // Off by default: launch row keeps the 3-pill layout without `dock:spawn_agent`.
+    let dl_off = build_dock_sidebar(&model, (240.0, 900.0), &theme);
+    validate_draw_list(&dl_off).expect("fleet disabled dock valid");
+    assert!(!dl_off.hit_boxes.iter().any(|h| h.id == "dock:spawn_agent"));
+
+    // Enabled: `+Agent` sits cleanly beside `+Term`, `+Repo`, and `Cmd` at both wide & narrow widths.
+    model.fleet_enabled = true;
+    for (w, expected_label) in [(240.0, "+Agent"), (180.0, "+A")] {
+        let dl = build_dock_sidebar(&model, (w, 900.0), &theme);
+        validate_draw_list(&dl).unwrap_or_else(|e| panic!("fleet dock invalid at width {w}: {e}"));
+        for id in [
+            "dock:spawn_terminal",
+            "dock:spawn_agent",
+            "dock:spawn_repo",
+            "dock:toggle_palette",
+        ] {
+            let hb = dl
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing '{id}' at width {w}"));
+            let (cx, cy) = center_of(hb.rect);
+            assert_eq!(dl.hit_test(cx, cy), Some(id));
+        }
+        assert!(
+            dl.texts.iter().any(|t| t.text == expected_label),
+            "expected label '{expected_label}' at width {w}"
+        );
+    }
+}
+
+#[test]
+fn dock_group_headers_emit_spawn_group_plus_pill_for_local_and_remote_groups() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.hidden_terminals = vec![
+        DockHiddenTerminalEntry {
+            termd_id: "default".into(),
+            title: "default".into(),
+            subtitle: "2".into(),
+            open: true,
+            group: Some(false),
+            ..DockHiddenTerminalEntry::default()
+        },
+        DockHiddenTerminalEntry {
+            termd_id: "work@remote-peer".into(),
+            title: "work@remote-peer".into(),
+            subtitle: "1".into(),
+            open: true,
+            group: Some(true),
+            ..DockHiddenTerminalEntry::default()
+        },
+        DockHiddenTerminalEntry {
+            termd_id: "idle@remote-peer".into(),
+            title: "idle@remote-peer".into(),
+            subtitle: "stopped".into(),
+            open: false,
+            group: Some(true),
+            ..DockHiddenTerminalEntry::default()
+        },
+    ];
+
+    let dl = build_dock_sidebar(&model, (240.0, 900.0), &theme);
+    validate_draw_list(&dl).expect("group headers dock valid");
+
+    for group_key in ["default", "work@remote-peer", "idle@remote-peer"] {
+        let spawn_id = format!("dock:spawn_group:{group_key}");
+        let hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == spawn_id)
+            .unwrap_or_else(|| panic!("missing '{spawn_id}'"));
+        let (cx, cy) = center_of(hb.rect);
+        assert_eq!(dl.hit_test(cx, cy), Some(spawn_id.as_str()));
+
+        // Clicking the left side of the header row still folds/toggles the group.
+        let grp_id = format!("dock:group:{group_key}");
+        let grp = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == grp_id)
+            .unwrap_or_else(|| panic!("missing '{grp_id}'"));
+        assert_eq!(
+            dl.hit_test(grp.rect[0] + 12.0, grp.rect[1] + grp.rect[3] * 0.5),
+            Some(grp_id.as_str())
+        );
+    }
+
+    // Running groups expose both `+` and `stop` without overlapping; stopped group exposes only `+`.
+    let plus = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:spawn_group:work@remote-peer")
+        .unwrap();
+    let stop = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:stop_group:work@remote-peer")
+        .unwrap();
+    assert!(
+        plus.rect[0] + plus.rect[2] < stop.rect[0],
+        "`+` pill should sit cleanly to the left of `stop`"
+    );
+    assert!(!dl
+        .hit_boxes
+        .iter()
+        .any(|h| h.id == "dock:stop_group:idle@remote-peer"));
+}

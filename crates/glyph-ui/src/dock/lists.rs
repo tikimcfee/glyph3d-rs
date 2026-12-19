@@ -425,11 +425,15 @@ impl Painter<'_> {
             tag_h: (r[3] - 10.0).max(12.0),
         };
         // An open window's × hides it, as in `OTHER WINDOWS`; a terminal without one is killed,
-        // and a group stopped (one that isn't running has nothing to stop).
+        // and a group stopped (one that isn't running has nothing to stop). Every group header
+        // also carries a subtle `+` pill right beside `stop` to spawn a shell in that group/host.
         match (window, armed > 0.0) {
             (Some(w), false) => self.close_button(&mut row, w),
             (_, armed) if !header || entry.open => self.kill_button(&mut row, entry, armed),
             _ => {}
+        }
+        if header && armed == 0.0 {
+            self.spawn_group_button(&mut row, entry);
         }
         let new = entry.new.then(|| ("new".to_owned(), t.accent.0));
         if let Some((label, color)) = entry.status_badge.as_ref().or(new.as_ref()) {
@@ -478,6 +482,24 @@ impl Painter<'_> {
             wide,
             ink,
             border_width,
+        };
+        self.end_button(row, button);
+    }
+
+    /// Subtle `+` pill on every `GROUPS` header row (local or remote `ns@host`) to spawn a shell.
+    fn spawn_group_button(&mut self, row: &mut Row, entry: &DockHiddenTerminalEntry) {
+        let t = self.theme;
+        let button = EndButton {
+            id: format!("dock:spawn_group:{}", entry.termd_id),
+            label: "+",
+            max_px: self.small_px,
+            wide: false,
+            ink: Ink {
+                fill: t.bg_raised.with_alpha(0.45),
+                border: Color([0.0; 4]),
+                text: t.accent.with_alpha(0.92),
+            },
+            border_width: 0.0,
         };
         self.end_button(row, button);
     }

@@ -251,6 +251,9 @@ pub struct DockSidebarModel {
     /// First visible row index in `live_apps` (for wheel scrolling).
     #[serde(default)]
     pub live_app_scroll: usize,
+    /// True when fleet agent spawning is available (adds `+Agent` to the launch row).
+    #[serde(default)]
+    pub fleet_enabled: bool,
 }
 
 /// Clamp `scroll` so the open-surfaces list never scrolls past its final page.
@@ -269,9 +272,11 @@ pub fn clamp_surface_scroll(scroll: usize, total: usize, visible: usize) -> usiz
 /// - Header drag handle (`dock:drag_move`), side-flip (`dock:flip_side`), collapse (`dock:toggle_collapse`)
 /// - Workspace pills (`ws:<id>`)
 /// - Toolbar controls (`toggle_projection`, `toggle_overview`, `dock:toggle_minimap`,
-///   `dock:toggle_settings`) and quick launch row (`dock:spawn_terminal`, `dock:spawn_repo`,
-///   `dock:toggle_palette`)
-/// - Scrollable open-content list (`dock:surface_list`, `dock:win:<id>`, `dock:close:<id>`)
+///   `dock:toggle_settings`) and quick launch row (`dock:spawn_terminal`, optional
+///   `dock:spawn_agent`, `dock:spawn_repo`, `dock:toggle_palette`)
+/// - Scrollable open-content & group lists (`dock:surface_list`, `dock:win:<id>`,
+///   `dock:close:<id>`, `dock:group:<group>`, `dock:spawn_group:<group>`,
+///   `dock:stop_group:<group>`)
 /// - Full-height inner resize edge (`dock:resize_edge`)
 #[must_use]
 pub fn build_dock_sidebar(
