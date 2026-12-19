@@ -68,6 +68,9 @@ pub struct StageStateFile {
     /// The dock's machine sections the user folded (lowercased host names).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dock_machine_folds: BTreeSet<String>,
+    /// Most-recently-used Command Palette command labels (capped at 4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_palette_commands: Vec<String>,
     /// The local terminal ids Stage last saw listed. At boot a listed id outside this set is new
     /// and opens; one in it without a window was hidden by the user and stays hidden. `None` in
     /// a file from an older Stage: unknown ids stay hidden that once.
@@ -86,6 +89,7 @@ impl StageStateFile {
             bindings,
             dock_folds: BTreeMap::new(),
             dock_machine_folds: BTreeSet::new(),
+            recent_palette_commands: Vec::new(),
             known_terminals: None,
         }
     }

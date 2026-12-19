@@ -74,6 +74,10 @@ fn full_file() -> Value {
             "show_hidden_terminals": true,
             "group_sort": "active"
         },
+        "palette": {
+            "width": 620.0,
+            "height": 640.0
+        },
         "terminal": {
             "macos_option_as_alt": "left",
             "selection_clear_on_typing": false,
@@ -156,6 +160,8 @@ fn full_expected() -> StageLiveConfig {
     d.minimap_visible = false;
     d.show_hidden_terminals = true;
     d.group_sort = crate::dock::DockGroupSort::Active;
+    c.palette.width = 620.0;
+    c.palette.height = 640.0;
     c.terminal.macos_option_as_alt = MacosOptionAsAlt::Left;
     c.terminal.selection_clear_on_typing = false;
     c.terminal.copy_on_select = !TerminalConfig::default().copy_on_select;
@@ -309,7 +315,7 @@ fn unknown_keys_are_skipped_by_a_file_and_rejected_by_a_patch_by_path() {
             "keybinds.no_such_key".to_owned(),
         ),
     ];
-    for section in ["theme", "wm", "anim", "compose", "dock"] {
+    for section in ["theme", "wm", "anim", "compose", "dock", "palette"] {
         docs.push((
             json!({ section: { "no_such_key": 1 } }),
             format!("{section}.no_such_key"),
@@ -419,6 +425,8 @@ const ACCEPTED: &[(&str, f32, f32, bool)] = &[
     ("compose.text_softness", 0.8, 2.0, false),
     ("compose.font_weight", 200.0, 800.0, false),
     ("dock.width", 180.0, 480.0, false),
+    ("palette.width", 320.0, 960.0, false),
+    ("palette.height", 240.0, 900.0, false),
     ("terminal.cell_height", 14.0, 36.0, false),
 ];
 
@@ -475,6 +483,8 @@ fn float_field<'a>(c: &'a mut StageLiveConfig, key: &str) -> &'a mut f32 {
         "compose.text_softness" => &mut c.compose.text_softness,
         "compose.font_weight" => &mut c.compose.font_weight,
         "dock.width" => &mut c.dock.width,
+        "palette.width" => &mut c.palette.width,
+        "palette.height" => &mut c.palette.height,
         "terminal.cell_height" => &mut c.terminal.cell_height,
         other => panic!("no float {other}"),
     }

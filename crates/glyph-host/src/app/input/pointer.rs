@@ -1,9 +1,12 @@
 //! Pointer input: moves, buttons and the wheel, each offered to the receivers `route.rs`
 //! lists, in order, until one takes it.
 
+use std::time::Instant;
+
 use glam::Vec2;
 use glyph_port::MouseButton;
 use glyph_wm::{CameraProjection, OutputId, WmAction};
+use winit::event::MouseScrollDelta;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
@@ -18,7 +21,7 @@ use crate::context_menu::MenuTarget;
 use crate::dock::DockAction;
 use crate::drag::DragCursorHint;
 use crate::input::{apply_alt_orbit_drag, hit_popup_region, wm_chord_held, HoverOwner};
-use crate::palette::{parse_palette_hit, PaletteOutcome};
+use crate::palette::PaletteOutcome;
 use crate::providers::HostProvider;
 use crate::settings::SettingsOutcome;
 
@@ -66,7 +69,10 @@ impl StageApp {
         };
         for stage in route_motion(&view) {
             let consumed = match stage {
-                MotionStage::Palette => true,
+                MotionStage::Palette => {
+                    self.palette_motion(output_id, pt);
+                    true
+                }
                 MotionStage::SpawnModal => {
                     self.leave_hover();
                     let icon = self.spawn_modal.hover_cursor(pt);
@@ -672,17 +678,59 @@ impl StageApp {
                 )
             });
         let outcome = match hit {
-            Some((true, Some(id))) if parse_palette_hit(&id).is_some() => {
-                self.palette.click_hit(&id)
-            }
-            Some((true, _)) | None => PaletteOutcome::Ignored,
-            // A click outside the rendered card dismisses the palette.
+            Some((true, Some(id))) => self.palette.click_hit(&id),
+            Some((true, None)) | None => PaletteOutcome::Ignored,
+            // A click outside the rendered layer dismisses the palette.
             Some((false, _)) => {
                 self.palette.close();
                 PaletteOutcome::Closed
             }
         };
         self.apply_palette_outcome(event_loop, output_id, outcome);
+    }
+
+    fn palette_motion(&mut self, output_id: OutputId, pt: Vec2) {
+        self.leave_hover();
+        let palette_layer = self.palette_layer;
+        let hit_id = output::hit_regions(&self.outputs, output_id)
+            .iter()
+            .find(|r| r.layer_id == palette_layer && r.rect.contains(pt))
+            .and_then(|r| {
+                r.draw_list
+                    .hit_test(pt.x - r.rect.x, pt.y - r.rect.y)
+                    .map(str::to_owned)
+            });
+        let (changed, cursor) = self.palette.on_pointer_move(pt, hit_id.as_deref());
+        self.set_output_cursor(output_id, cursor);
+        if changed {
+            self.screens.mark_redraw(output_id);
+        }
+    }
+
+    fn palette_wheel(&mut self, output_id: OutputId, delta: MouseScrollDelta) -> bool {
+        let scale = self
+            .screens
+            .get(output_id)
+            .map_or(1.0, |s| s.scale_factor.max(0.5));
+        if let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) {
+            self.palette.sync_layout(
+                viewport,
+                (
+                    self.live_config.palette.width,
+                    self.live_config.palette.height,
+                ),
+                &self.live_config.theme,
+            );
+        }
+        let moved = match delta {
+            MouseScrollDelta::PixelDelta(p) => self.palette.on_pixel_scroll(-(p.y as f32 / scale)),
+            MouseScrollDelta::LineDelta(_, y) => self.palette.on_line_scroll(-y, Instant::now()),
+        };
+        if moved {
+            self.screens.mark_redraw(output_id);
+        }
+        // Always consume wheel while palette is open so windows underneath never scroll.
+        true
     }
 
     /// Offer a press to the floating File Viewer modal; `true` when it took it.
@@ -962,10 +1010,13 @@ impl StageApp {
         &mut self,
         output_id: OutputId,
         window_id: WinitWindowId,
-        dx: f32,
-        dy: f32,
+        delta: MouseScrollDelta,
     ) {
         self.clear_hovered_terminal_link();
+        let (dx, dy) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (x, y),
+            MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 24.0, p.y as f32 / 24.0),
+        };
         let pt = self
             .cursor_pos
             .get(&window_id)
@@ -984,6 +1035,7 @@ impl StageApp {
         };
         for stage in route_wheel(&view) {
             let consumed = match stage {
+                WheelStage::Palette => self.palette_wheel(output_id, delta),
                 WheelStage::Viewer => self.viewer_wheel(output_id, pt, dy),
                 WheelStage::Guide => self.guide_wheel(output_id, pt, dy),
                 WheelStage::Settings => self.settings_wheel(output_id, pt, dy),

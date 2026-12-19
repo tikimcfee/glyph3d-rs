@@ -893,11 +893,25 @@ mod tests {
     fn palette_model() -> PaletteModel {
         PaletteModel {
             query: "re".into(),
-            items: vec![
-                ("reload".into(), "Reload".into()),
-                ("reset".into(), "Reset".into()),
+            entries: vec![
+                glyph_ui::PaletteEntry::Item {
+                    index: 0,
+                    label: "reload".into(),
+                    category: "Apps & Stage".into(),
+                    shortcut: "Reload".into(),
+                },
+                glyph_ui::PaletteEntry::Item {
+                    index: 1,
+                    label: "reset".into(),
+                    category: "View & Workspaces".into(),
+                    shortcut: "Reset".into(),
+                },
             ],
             selected: 1,
+            filtered_count: 2,
+            total_count: 2,
+            show_category_tags: true,
+            ..PaletteModel::default()
         }
     }
 

@@ -263,6 +263,8 @@ impl StageApp {
                 });
                 if kind == "dock" {
                     entry["active_tab"] = serde_json::json!(self.dock.active_tab().as_str());
+                } else if kind == "palette" {
+                    entry["scroll_px"] = serde_json::json!(self.palette.scroll_px());
                 }
                 entry
             })

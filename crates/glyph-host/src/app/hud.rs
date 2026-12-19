@@ -50,20 +50,6 @@ fn validate_termd_id(raw: &str) -> Result<String, String> {
     Ok(tid.to_owned())
 }
 
-/// Command palette card size (logical px) and its top offset as a fraction of output height.
-pub(super) const PALETTE_SIZE: (f32, f32) = (560.0, 360.0);
-pub(super) const PALETTE_TOP_FRACTION: f32 = 0.18;
-
-/// Centered rect of the command palette overlay on an output of `viewport` logical size.
-#[must_use]
-pub fn palette_rect(viewport: (f32, f32)) -> Rect2D {
-    let w = PALETTE_SIZE.0.min((viewport.0 - 40.0).max(1.0));
-    let h = PALETTE_SIZE.1.min((viewport.1 - 80.0).max(1.0));
-    let x = ((viewport.0 - w) * 0.5).max(0.0);
-    let y = (viewport.1 * PALETTE_TOP_FRACTION).min((viewport.1 - h).max(0.0));
-    Rect2D::new(x, y, w, h)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OutputHudIds {
     pub(super) dock: LayerSurfaceId,
@@ -169,6 +155,7 @@ impl StageApp {
     ) {
         match outcome {
             PaletteOutcome::Execute(cmd) => {
+                self.mark_state_dirty();
                 self.dismiss_transient_notice_on_user_action();
                 self.dispatch_host_key_command(event_loop, output_id, cmd);
             }
@@ -556,6 +543,21 @@ impl StageApp {
         match prefix {
             Some(p) => self.palette.open_prefilled(p),
             None => self.palette.open(),
+        }
+        let cur_pt = self
+            .screens
+            .get(output_id)
+            .and_then(|s| self.cursor_pos.get(&s.window.id()).copied());
+        self.palette.seed_pointer(cur_pt);
+        if let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) {
+            self.palette.sync_layout(
+                viewport,
+                (
+                    self.live_config.palette.width,
+                    self.live_config.palette.height,
+                ),
+                &self.live_config.theme,
+            );
         }
     }
 
@@ -1043,22 +1045,23 @@ impl StageApp {
             built.push((self.spawn_modal_layer, rect, dl));
         }
 
-        // Command palette: topmost modal overlay, centered on the active output.
+        // Command palette: topmost full-viewport modal overlay (soft scrim + top-anchored card).
         if self.palette.is_open() && active_output == Some(output_id) {
-            let mut rect = palette_rect(logical_size);
-            if self.palette.rename_prompt().is_some() {
-                // The rename prompt is one field and two rows: the card fits them.
-                rect.height = rect.height.min(glyph_ui::palette_height_for_rows(
-                    2,
-                    &self.live_config.theme,
-                ));
-            }
-            let dl = self.ui_plugins.build_palette(
-                &self.palette.model(),
-                (rect.width, rect.height),
-                &self.live_config.theme,
+            let card_size = (
+                self.live_config.palette.width,
+                self.live_config.palette.height,
             );
-            built.push((self.palette_layer, rect, dl));
+            self.palette
+                .sync_layout(logical_size, card_size, &self.live_config.theme);
+            let model = self.palette.model();
+            let dl = self
+                .ui_plugins
+                .build_palette(&model, logical_size, &self.live_config.theme);
+            built.push((
+                self.palette_layer,
+                Rect2D::new(0.0, 0.0, logical_size.0, logical_size.1),
+                dl,
+            ));
         }
 
         // The right-click menu: at the pointer, on the output it was opened on.

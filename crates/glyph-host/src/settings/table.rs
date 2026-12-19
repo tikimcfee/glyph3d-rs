@@ -554,6 +554,38 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, v| c.terminal.cell_height = v,
         },
     },
+    Setting {
+        key: "palette.width",
+        label: "Command Palette Width",
+        description: "Width of the Command Palette card in logical pixels (default 480px)",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(
+                glyph_ui::PALETTE_MIN_WIDTH,
+                glyph_ui::PALETTE_MAX_WIDTH,
+                20.0,
+                "px",
+            ),
+            get: |c| c.palette.width,
+            set: |c, v| c.palette.width = v,
+        },
+    },
+    Setting {
+        key: "palette.height",
+        label: "Command Palette Height",
+        description: "Maximum height of the Command Palette card in logical pixels (default 520px)",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(
+                glyph_ui::PALETTE_MIN_HEIGHT,
+                glyph_ui::PALETTE_MAX_HEIGHT,
+                20.0,
+                "px",
+            ),
+            get: |c| c.palette.height,
+            set: |c, v| c.palette.height = v,
+        },
+    },
     // Behavior & Dock
     Setting {
         key: WM_MOD_KEY,

@@ -535,6 +535,22 @@ impl StageApp {
             }
         }
 
+        if self.palette.is_open() {
+            let scroll_moved = if anim_enabled {
+                self.palette.step_scroll(dt)
+            } else {
+                self.palette.snap_scroll()
+            };
+            if scroll_moved {
+                if let Some(out_id) = self.active_overlay_output() {
+                    self.screens.mark_redraw(out_id);
+                }
+                if anim_enabled {
+                    animating = true;
+                }
+            }
+        }
+
         animating
     }
 

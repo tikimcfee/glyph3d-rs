@@ -508,6 +508,8 @@ impl StageApp {
         }
         self.terms.folds = saved.dock_folds;
         self.dock.set_collapsed_machines(saved.dock_machine_folds);
+        self.palette
+            .set_recent_labels(saved.recent_palette_commands);
     }
 
     pub(super) fn build_stage_state(&self) -> StageStateFile {
@@ -547,6 +549,7 @@ impl StageApp {
             .map(|ids| ids.iter().cloned().collect());
         state.dock_folds = self.terms.folds.clone();
         state.dock_machine_folds = self.dock.collapsed_machines().clone();
+        state.recent_palette_commands = self.palette.recent_labels().to_vec();
         state
     }
 

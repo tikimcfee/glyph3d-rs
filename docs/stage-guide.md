@@ -360,6 +360,8 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Geometry | `compose.text_softness` | Text AA Softness | `1.6x` | `0.8..=2x` | Slug reconstruction filter width scale (1.0 = crisp 1px; default 1.6x) |
 | Geometry | `compose.font_weight` | Text Optical Weight | `520` | `200..=800` | Monaspace Neon variable-font weight axis (200..800; default 520) |
 | Geometry | `terminal.cell_height` | Terminal Line Height | `20px` | `14..=36px` | Vertical cell pitch for terminals in logical pixels (default 20px) |
+| Geometry | `palette.width` | Command Palette Width | `480px` | `320..=960px` | Width of the Command Palette card in logical pixels (default 480px) |
+| Geometry | `palette.height` | Command Palette Height | `520px` | `240..=900px` | Maximum height of the Command Palette card in logical pixels (default 520px) |
 | Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
 | Behavior & Dock | `dock.side` | Dock Sidebar Edge | `Left` | `Left` / `Right` | Screen edge where the Stage dock sidebar attaches |
 | Behavior & Dock | `dock.width` | Dock Sidebar Width | `240px` | `180..=480px` | Expanded width of the Stage dock sidebar in logical pixels |

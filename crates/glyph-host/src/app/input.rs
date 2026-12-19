@@ -11,7 +11,7 @@ use std::time::Instant;
 use glyph_port::{CompositorMessage, SurfaceInput};
 use glyph_wm::{NavigationMode, OutputId, SplitPlacement, SurfaceId, WindowId, WmAction};
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::PhysicalKey;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
@@ -701,11 +701,7 @@ impl StageApp {
                 self.on_mouse_button(event_loop, output_id, window_id, pressed, btn);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x, y),
-                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 24.0, p.y as f32 / 24.0),
-                };
-                self.on_wheel(output_id, window_id, dx, dy);
+                self.on_wheel(output_id, window_id, delta);
             }
             WindowEvent::RedrawRequested => self.render_output(output_id),
             _ => {}

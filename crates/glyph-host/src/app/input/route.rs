@@ -593,6 +593,9 @@ pub(super) struct WheelView {
 /// A receiver offered a wheel event, in precedence order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WheelStage {
+    /// The modal Command Palette consumes every wheel event while open (scrolling its list and
+    /// blocking windows underneath).
+    Palette,
     /// The File Viewer modal scrolls when the pointer is over it.
     Viewer,
     /// The guide window scrolls when the pointer is over it.
@@ -609,7 +612,10 @@ pub(super) enum WheelStage {
 
 pub(super) fn route_wheel(v: &WheelView) -> Vec<WheelStage> {
     use WheelStage as S;
-    if v.palette_open || v.context_menu_open || v.spawn_modal_open {
+    if v.palette_open {
+        return vec![S::Palette];
+    }
+    if v.context_menu_open || v.spawn_modal_open {
         return Vec::new();
     }
     let mut stages = Vec::new();

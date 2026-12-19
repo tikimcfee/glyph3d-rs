@@ -34,6 +34,7 @@ mod palette;
 mod plugin;
 mod providers;
 mod screens;
+mod scroll;
 mod settings;
 mod signals;
 mod spawn_modal;

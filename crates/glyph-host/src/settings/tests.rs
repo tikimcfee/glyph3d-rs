@@ -761,12 +761,14 @@ fn settings_and_dock_roundtrip_stage_config_keybinds_and_palette_shortcuts() {
 
     let mut palette = crate::palette::CommandPalette::new(StageModKey::Super);
     palette.refresh_shortcuts(&reg);
-    let items = palette.model().items;
+    let entries = palette.model().entries;
     let find_shortcut = |title: &str| {
-        items
-            .iter()
-            .find(|(t, _)| t == title)
-            .map(|(_, s)| s.clone())
+        entries.iter().find_map(|e| match e {
+            glyph_ui::PaletteEntry::Item {
+                label, shortcut, ..
+            } if label == title => Some(shortcut.clone()),
+            _ => None,
+        })
     };
     assert_eq!(
         find_shortcut("Open Settings").as_deref(),
@@ -850,12 +852,14 @@ fn primary_modifier_switches_live_persists_and_resets_in_settings() {
     // Palette shortcuts and Keybindings tab reflect Ctrl+Alt immediately.
     let mut palette = crate::palette::CommandPalette::new(StageModKey::Super);
     palette.refresh_shortcuts(&reg);
-    let items = palette.model().items;
+    let entries = palette.model().entries;
     let find_shortcut = |title: &str| {
-        items
-            .iter()
-            .find(|(t, _)| t == title)
-            .map(|(_, s)| s.clone())
+        entries.iter().find_map(|e| match e {
+            glyph_ui::PaletteEntry::Item {
+                label, shortcut, ..
+            } if label == title => Some(shortcut.clone()),
+            _ => None,
+        })
     };
     assert_eq!(find_shortcut("New Terminal").as_deref(), Some("Ctrl+Alt+T"));
     assert_eq!(
@@ -1439,6 +1443,37 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
     // `keybinds.wm_mod` (Primary Modifier) also legitimately matches `"keybind"`.
     assert_eq!(behav_kb.count, 1);
     assert_eq!(m_kb.search.match_count, KeybindAction::ALL.len() + 1);
+
+    // `"palette"` surfaces `palette.width` and `palette.height` in Geometry and adjusts live.
+    win.open_tab(SettingsTab::Colors);
+    win.handle_text("palette");
+    let (_, pal_inc) = click_hit(
+        &mut win,
+        "settings:prop:inc:palette.width",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let SettingsOutcome::ApplyConfig { next, .. } = pal_inc else {
+        panic!("expected ApplyConfig for palette.width inc");
+    };
+    cfg = *next;
+    assert!((cfg.palette.width - 500.0).abs() < 1e-3);
+    let (_, pal_h_dec) = click_hit(
+        &mut win,
+        "settings:prop:dec:palette.height",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let SettingsOutcome::ApplyConfig { next, .. } = pal_h_dec else {
+        panic!("expected ApplyConfig for palette.height dec");
+    };
+    cfg = *next;
+    assert!((cfg.palette.height - 500.0).abs() < 1e-3);
+    win.open_tab(SettingsTab::Colors);
 
     // 4. Clicking any property control (`toggle`, `next`, `inc`, `reset`) inside unified
     // SearchResults cancels active recording; clicking `kb:reset` cancels active text edit;

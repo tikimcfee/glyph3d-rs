@@ -673,13 +673,13 @@ fn wheel_precedence_table() {
     let cases: Vec<(&str, WheelView, Vec<WheelStage>)> = vec![
         ("plain scroll", base, vec![S::Dock, S::Router]),
         (
-            "the palette ignores the wheel",
+            "the palette consumes the wheel exclusively",
             WheelView {
                 palette_open: true,
                 settings_here: true,
                 ..base
             },
-            vec![],
+            vec![S::Palette],
         ),
         (
             "Viewer scrolls before Guide, Settings and Dock",

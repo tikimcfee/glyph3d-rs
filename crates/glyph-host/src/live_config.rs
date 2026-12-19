@@ -147,6 +147,25 @@ impl Default for TerminalConfig {
     }
 }
 
+/// Live-patchable Command Palette card dimensions (`palette.*`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaletteConfig {
+    /// Command Palette card width in logical pixels (`320.0..=960.0`).
+    pub width: f32,
+    /// Command Palette card height in logical pixels (`240.0..=900.0`).
+    pub height: f32,
+}
+
+impl Default for PaletteConfig {
+    fn default() -> Self {
+        Self {
+            width: glyph_ui::PALETTE_DEFAULT_WIDTH,
+            height: glyph_ui::PALETTE_DEFAULT_HEIGHT,
+        }
+    }
+}
+
 /// Complete authoritative live-patchable Stage configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -157,6 +176,7 @@ pub struct StageLiveConfig {
     pub anim: AnimConfig,
     pub compose: ComposeConfig,
     pub dock: DockConfig,
+    pub palette: PaletteConfig,
     pub links: LinksConfig,
     pub terminal: TerminalConfig,
     pub keybinds: KeybindConfig,
@@ -171,6 +191,7 @@ impl Default for StageLiveConfig {
             anim: AnimConfig::default(),
             compose: ComposeConfig::default(),
             dock: DockConfig::default(),
+            palette: PaletteConfig::default(),
             links: LinksConfig::default(),
             terminal: TerminalConfig::default(),
             keybinds: KeybindConfig::default(),
