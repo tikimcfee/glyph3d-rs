@@ -28,8 +28,8 @@ pub use context_menu::{
 pub use dock::{
     build_dock_collapsed_tab, build_dock_sidebar, build_dock_sidebar_with_capacities,
     build_dock_sidebar_with_capacity, clamp_surface_scroll, DockHiddenTerminalEntry,
-    DockListCapacities, DockSide, DockSidebarModel, DockSurfaceEntry, DOCK_COLLAPSED_TAB_SIZE,
-    DOCK_RESIZE_EDGE_PX,
+    DockListCapacities, DockLiveAppEntry, DockLiveSummary, DockSide, DockSidebarModel,
+    DockSurfaceEntry, DockTab, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
 };
 pub use draw::{UiDrawList, UiHitBox, UiRect, UiText};
 pub use guide::{

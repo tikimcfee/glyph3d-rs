@@ -26,6 +26,8 @@ pub mod scene;
 pub mod staging;
 pub mod text_scene;
 
+pub use glyph_scene::world;
+
 #[cfg(test)]
 mod library_witness;
 #[cfg(test)]

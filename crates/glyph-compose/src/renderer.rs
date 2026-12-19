@@ -1245,18 +1245,33 @@ impl StageCompositor {
 
     /// Render one [`ComposeFrame`] into `target`.
     pub fn render(&mut self, gpu: &GpuContext, target: StageTarget<'_>, frame: &ComposeFrame<'_>) {
-        self.render_inner(gpu, target, frame, false);
+        self.render_inner(gpu, target, frame, false, false);
+    }
+
+    /// Render one [`ComposeFrame`] over an already-rendered colour background (e.g. a live
+    /// 3D `glyph-engine` world pass rendered into `target` first). Preserves colour contents
+    /// while still clearing depth for Stage's 3D window and HUD passes.
+    pub fn render_over_background(
+        &mut self,
+        gpu: &GpuContext,
+        target: StageTarget<'_>,
+        frame: &ComposeFrame<'_>,
+    ) {
+        self.render_inner(gpu, target, frame, false, true);
     }
 
     /// Core render implementation. When `preserve_state` is `true` (used by live offscreen
     /// `CaptureOutput`), onscreen `stats`, `last_dump`, `render_index`, and `gpu.profiler` state
     /// are preserved so captures do not skew live diagnostics or close profiler frames.
+    /// When `preserve_background` is `true`, the first pass loads existing colour contents
+    /// instead of clearing to `frame.clear_color`.
     fn render_inner(
         &mut self,
         gpu: &GpuContext,
         target: StageTarget<'_>,
         frame: &ComposeFrame<'_>,
         preserve_state: bool,
+        preserve_background: bool,
     ) {
         let saved_stats = preserve_state.then_some(self.stats);
         let saved_render_index = self.render_index;
@@ -1382,14 +1397,19 @@ impl StageCompositor {
         // Skip empty passes so TBDR GPUs (Adreno/Apple) never pay a redundant GMEM↔DRAM
         // load/store round-trip for a HUD-only or world-only frame; merge the colour clear into
         // `stage_hud` when `plan.world` is empty and `plan.hud` is non-empty.
+        let first_load = if preserve_background && !overdraw {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(clear)
+        };
         let mut passes: Vec<(&str, wgpu::LoadOp<wgpu::Color>, &[Cmd])> = Vec::with_capacity(2);
         if !plan.world.is_empty() || plan.hud.is_empty() {
-            passes.push(("stage_world", wgpu::LoadOp::Clear(clear), &plan.world));
+            passes.push(("stage_world", first_load, &plan.world));
             if !plan.hud.is_empty() {
                 passes.push(("stage_hud", wgpu::LoadOp::Load, &plan.hud));
             }
         } else {
-            passes.push(("stage_hud", wgpu::LoadOp::Clear(clear), &plan.hud));
+            passes.push(("stage_hud", first_load, &plan.hud));
         }
         for (label, load, cmds) in passes {
             let query = profiler.map(|p| p.borrow().begin_pass_query(label, &mut encoder));
@@ -1462,8 +1482,10 @@ impl StageCompositor {
         height: u32,
         frame: &ComposeFrame<'_>,
     ) -> Vec<u8> {
-        self.try_render_to_rgba_inner(gpu, width, height, 1.0, frame, false)
-            .unwrap_or_else(|e| panic!("glyph-compose render_to_rgba failed: {e}"))
+        self.try_render_to_rgba_inner(gpu, width, height, 1.0, frame, false, |_, _, _, _, _, _| {
+            false
+        })
+        .unwrap_or_else(|e| panic!("glyph-compose render_to_rgba failed: {e}"))
     }
 
     /// Fallible offscreen RGBA8 capture at physical `width`×`height` and `scale_factor` for live
@@ -1477,10 +1499,47 @@ impl StageCompositor {
         scale_factor: f32,
         frame: &ComposeFrame<'_>,
     ) -> Result<Vec<u8>, String> {
-        self.try_render_to_rgba_inner(gpu, width, height, scale_factor, frame, true)
+        self.try_render_to_rgba_inner(
+            gpu,
+            width,
+            height,
+            scale_factor,
+            frame,
+            true,
+            |_, _, _, _, _, _| false,
+        )
     }
 
-    fn try_render_to_rgba_inner(
+    /// Like [`Self::try_render_to_rgba_scaled`], but invokes `pre_render` on the newly created
+    /// offscreen colour/depth target before compositing Stage windows and HUD. When `pre_render`
+    /// returns `true`, Stage composites over the pre-rendered background without clearing it.
+    pub fn try_render_to_rgba_scaled_with_bg<F>(
+        &mut self,
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        frame: &ComposeFrame<'_>,
+        pre_render: F,
+    ) -> Result<Vec<u8>, String>
+    where
+        F: FnOnce(
+            &wgpu::Texture,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            wgpu::TextureFormat,
+            u32,
+            u32,
+        ) -> bool,
+    {
+        self.try_render_to_rgba_inner(gpu, width, height, scale_factor, frame, true, pre_render)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal RGBA capture helper threading target dimensions, frame, state mode, and background hook"
+    )]
+    fn try_render_to_rgba_inner<F>(
         &mut self,
         gpu: &GpuContext,
         width: u32,
@@ -1488,7 +1547,18 @@ impl StageCompositor {
         scale_factor: f32,
         frame: &ComposeFrame<'_>,
         preserve_state: bool,
-    ) -> Result<Vec<u8>, String> {
+        pre_render: F,
+    ) -> Result<Vec<u8>, String>
+    where
+        F: FnOnce(
+            &wgpu::Texture,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            wgpu::TextureFormat,
+            u32,
+            u32,
+        ) -> bool,
+    {
         let (width, height) = (width.max(1), height.max(1));
         let limits = gpu.device.limits();
         let max_dim = limits.max_texture_dimension_2d;
@@ -1525,11 +1595,21 @@ impl StageCompositor {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let color_view = color.create_view(&Default::default());
         let depth_view = glyph_gpu::create_depth(device, STAGE_DEPTH_FORMAT, width, height);
+        let preserve_bg = pre_render(
+            &color,
+            &color_view,
+            &depth_view,
+            OFFSCREEN_FORMAT,
+            width,
+            height,
+        );
         self.render_inner(
             gpu,
             StageTarget {
@@ -1542,6 +1622,7 @@ impl StageCompositor {
             },
             frame,
             preserve_state,
+            preserve_bg,
         );
         read_pixels(gpu, &color)
     }

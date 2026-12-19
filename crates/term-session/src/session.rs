@@ -378,6 +378,7 @@ pub(crate) enum AsyncCmd {
         cols: u16,
         rows: u16,
         take_first: bool,
+        take_opts: TakeOptions,
         shared: Arc<SessionShared>,
         wake: Arc<dyn Fn() + Send + Sync>,
     },
@@ -478,6 +479,7 @@ impl AsyncCmdQueue {
                 cols,
                 rows,
                 take_first,
+                take_opts,
                 ..
             } => {
                 for existing in &mut guard.cmds {
@@ -486,13 +488,20 @@ impl AsyncCmdQueue {
                         cols: existing_cols,
                         rows: existing_rows,
                         take_first: existing_take,
+                        take_opts: existing_opts,
                         ..
                     } = existing
                     {
                         if h == handle {
                             *existing_cols = *cols;
                             *existing_rows = *rows;
-                            *existing_take |= *take_first;
+                            if *take_first {
+                                *existing_take = true;
+                                *existing_opts = take_opts.clone();
+                            }
+                            if existing_opts.size.is_some() {
+                                existing_opts.size = Some((*cols, *rows));
+                            }
                             return;
                         }
                     }
@@ -773,6 +782,30 @@ impl TerminalSession {
 
     pub fn role(&self) -> Role {
         self.meta.role
+    }
+
+    /// Whether this session currently holds a protocol 1.9 timerless transient ownership lease
+    /// (`Role::Own` with `transient == true`).
+    #[must_use]
+    pub fn is_transient_owner(&self) -> bool {
+        let slot = self
+            .shared
+            .published
+            .lock()
+            .expect("published mutex poisoned");
+        slot.meta.role == Role::Own && slot.meta.transient_own
+    }
+
+    /// Release an active transient ownership lease (if held and not caller-managed), restoring
+    /// `pre_lease_size` and reinstating `prior_owner` in 0 ms. Leaves durable `Role::Own`
+    /// untouched. Returns `true` when a `release` command was queued.
+    pub fn release_transient_lease(&self) -> bool {
+        if self.is_transient_owner() && !self.shared.caller_lease.load(Ordering::Acquire) {
+            self.send_release(None);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn owner(&self) -> Option<&OwnerInfo> {
@@ -1117,14 +1150,21 @@ impl TerminalSession {
     }
 
     pub fn send_resize(&self, cols: u16, rows: u16) {
-        self.send_resize_inner(cols, rows, false);
+        self.send_resize_inner(cols, rows, false, TakeOptions::default());
     }
 
     pub fn send_take_and_resize(&self, cols: u16, rows: u16) {
-        self.send_resize_inner(cols, rows, true);
+        self.send_take_and_resize_with(cols, rows, TakeOptions::default());
     }
 
-    fn send_resize_inner(&self, cols: u16, rows: u16, take_first: bool) {
+    /// Queue a non-blocking `take` with explicit protocol 1.9/1.10 [`TakeOptions`] (e.g.
+    /// `if_vacant: true, transient: true, size: Some((cols, rows))`) followed by a resize when
+    /// `opts.size` is `None`. Never resizes if `take` is refused or returns a non-`Own` role.
+    pub fn send_take_and_resize_with(&self, cols: u16, rows: u16, opts: TakeOptions) {
+        self.send_resize_inner(cols, rows, true, opts);
+    }
+
+    fn send_resize_inner(&self, cols: u16, rows: u16, take_first: bool, take_opts: TakeOptions) {
         if self.is_awaiting_unsuspend_state()
             && (self.is_live() || self.is_pending_live())
             && self.role() != Role::Watch
@@ -1160,6 +1200,7 @@ impl TerminalSession {
             cols,
             rows,
             take_first,
+            take_opts,
             shared: Arc::clone(&self.shared),
             wake: self.hub.wake_fn(),
         });
@@ -1706,11 +1747,21 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 cols,
                 rows,
                 take_first,
+                take_opts,
                 shared,
                 wake,
             } => {
                 if take_first {
-                    match termd.take_with(handle, &TakeOptions::default()) {
+                    let welcome = termd.welcome();
+                    if (take_opts.if_vacant && !welcome.has_feature("take_if_vacant"))
+                        || (take_opts.transient && !welcome.has_feature("transient_take"))
+                    {
+                        log::debug!(
+                            "terminal {id}: daemon lacks required take feature; skipping resize"
+                        );
+                        continue;
+                    }
+                    match termd.take_with(handle, &take_opts) {
                         Ok(reply) if reply.role != Role::Own => {
                             log::debug!(
                                 "terminal {id}: take returned {:?}; skipping resize",
@@ -1726,7 +1777,13 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                             wake();
                             continue;
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            if take_opts.size == Some((cols, rows)) {
+                                // Atomic take+resize already applied the requested dimensions.
+                                shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
                         Err(e) => {
                             log::debug!("terminal {id}: take before resize was refused: {e}");
                             let notice = format_take_refused(&e);
@@ -2218,6 +2275,16 @@ mod tests {
                 cols: 80 + step,
                 rows: 24 + step,
                 take_first: step == 1,
+                take_opts: if step == 1 {
+                    TakeOptions {
+                        size: Some((80 + step, 24 + step)),
+                        if_vacant: true,
+                        transient: true,
+                        ..TakeOptions::default()
+                    }
+                } else {
+                    TakeOptions::default()
+                },
                 shared: Arc::clone(&s1),
                 wake: Arc::clone(&wake),
             });
@@ -2234,6 +2301,7 @@ mod tests {
             cols: 100,
             rows: 30,
             take_first: false,
+            take_opts: TakeOptions::default(),
             shared: Arc::clone(&s2),
             wake: Arc::clone(&wake),
         });
@@ -2244,16 +2312,28 @@ mod tests {
             popped.push(cmd);
         }
         assert_eq!(popped.len(), 3);
-        assert!(matches!(
-            popped[0],
+        match &popped[0] {
             AsyncCmd::Resize {
                 handle: 1,
                 cols: 94,
                 rows: 38,
                 take_first: true,
+                take_opts,
                 ..
+            } => {
+                assert!(take_opts.if_vacant);
+                assert!(take_opts.transient);
+                assert_eq!(
+                    take_opts.size,
+                    Some((94, 38)),
+                    "coalesced resize must keep atomic take_opts.size in sync"
+                );
             }
-        ));
+            other => panic!(
+                "unexpected popped[0]: {}",
+                matches!(other, AsyncCmd::Resize { .. })
+            ),
+        }
         assert!(matches!(popped[1], AsyncCmd::Repaint { handle: 1, .. }));
         assert!(matches!(
             popped[2],

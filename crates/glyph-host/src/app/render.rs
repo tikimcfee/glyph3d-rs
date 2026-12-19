@@ -9,8 +9,9 @@ use glyph_compose::{
     CellSelection, ComposeFrame, HudLayerDraw, StageTarget, SurfaceOverlay, WindowContent,
     WindowDraw,
 };
+use glyph_live_api::{HookKind, HostSnapshot, PoseOverride};
 use glyph_ui::{TitleBarModel, UiDrawList};
-use glyph_wm::{CameraProjection, OutputId, WindowId, WorkspaceId};
+use glyph_wm::{CameraProjection, ClipBox, OutputId, WindowId, WorkspaceId};
 use term_cells::Screen;
 
 use super::links::rgba_f32_to_u32;
@@ -165,8 +166,8 @@ impl StageApp {
         let path = PathBuf::from(path_str);
         verify_capture_target_path(&path)?;
 
-        let built_huds = self.build_hud_for_output(target_out);
-        let prepared = self.prepare_output_windows(target_out);
+        let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(target_out);
+        let elapsed = self.start_time.elapsed().as_secs_f32();
         let drag_hint = self.drag.drag_hint_for_output(target_out, &self.wm);
         let clear_color = self.live_config.compose.clear_color;
 
@@ -199,12 +200,16 @@ impl StageApp {
                 font_weight: self.live_config.compose.font_weight,
             },
         );
-        let rgba = compositor.try_render_to_rgba_scaled(
+        let world_field = &mut self.world_field;
+        let rgba = compositor.try_render_to_rgba_scaled_with_bg(
             gpu,
             width,
             height,
             scale_factor,
             &compose_frame,
+            |tex, cv, dv, fmt, w, h| {
+                world_active && world_field.render_into(gpu, tex, cv, dv, fmt, w, h, elapsed, true)
+            },
         )?;
         let bytes = write_png_atomic(&path, width, height, rgba)?;
         Ok(serde_json::json!({
@@ -217,7 +222,75 @@ impl StageApp {
         }))
     }
 
-    pub(super) fn prepare_output_windows(&mut self, output_id: OutputId) -> Vec<PreparedWindow> {
+    /// Whether any active/renderable resident program will run in Phase 3 (`arrange`, `world`,
+    /// or `hud`). When `false`, Phase 3 skips building `HostSnapshot` completely (true 0-cost
+    /// suspension) while still executing O(1) automatic teardown paths.
+    pub(super) fn has_live_render_work(&self) -> bool {
+        cfg!(relax)
+            && (self.live.has_active_hook(HookKind::Arrange)
+                || self.live.has_active_hook(HookKind::World)
+                || self.live.has_renderable_hud())
+    }
+
+    /// Phase 3: Ordered Presentation Forward Pass (`arrange` -> `world` -> `hud`) with
+    /// automatic teardown whenever a resident program is disabled, hook-muted, unloaded, or
+    /// faulted. Re-snapshots once before Phase 3 so every render hook observes consistent
+    /// post-effect truth at 0-frame latency.
+    pub(super) fn run_presentation_forward_pass(
+        &mut self,
+        output_id: OutputId,
+    ) -> (
+        Vec<PreparedWindow>,
+        bool,
+        Vec<(glyph_wm::LayerSurfaceId, glyph_wm::Rect2D, UiDrawList)>,
+    ) {
+        let mut prepared = self.prepare_base_windows(output_id);
+        let has_render_live = self.has_live_render_work();
+        let frame_snap = if has_render_live {
+            let arrange_dt = if self.live.has_active_hook(HookKind::Arrange) {
+                let now = Instant::now();
+                self.live_last_arrange
+                    .replace(now)
+                    .map_or(0.0, |prev| prev.elapsed().as_secs_f32().clamp(0.0, 0.1))
+            } else {
+                self.live_last_arrange = None;
+                0.0
+            };
+            Some(self.build_live_snapshot_for_frame(output_id, arrange_dt, &prepared))
+        } else {
+            self.live_last_arrange = None;
+            None
+        };
+
+        // Phase 3a: Arrange (exclusive owner; automatic teardown to WmState poses when inactive).
+        self.apply_live_window_poses(
+            output_id,
+            &mut prepared,
+            frame_snap.as_ref().map(Arc::clone),
+        );
+
+        // Phase 3b: World (exclusive owner; automatic teardown via world_field.clear_active()).
+        let world_active = self.sync_live_world(output_id, frame_snap.as_ref().map(Arc::clone));
+
+        // Phase 3c: Hud (additive in deterministic name order; sees updated world_stats).
+        let hud_snap = match (frame_snap, world_active) {
+            (Some(snap), true) if self.live.has_renderable_hud() => {
+                let mut updated = (*snap).clone();
+                updated.world_stats = self.world_field.stats_snapshot(
+                    u32::try_from(self.live.loaded_count()).unwrap_or(u32::MAX),
+                    self.live.guest_code_revision(),
+                );
+                Some(Arc::new(updated))
+            }
+            (snap, _) => snap,
+        };
+        let built_huds = self.build_hud_for_output(output_id, hud_snap);
+        let _ = self.flush_live_fault_events();
+        self.flush_plugin_runtime_events();
+        (prepared, world_active, built_huds)
+    }
+
+    pub(super) fn prepare_base_windows(&mut self, output_id: OutputId) -> Vec<PreparedWindow> {
         let Some(out) = self.wm.outputs.get(&output_id) else {
             return Vec::new();
         };
@@ -330,8 +403,55 @@ impl StageApp {
                 });
             }
         }
-        self.flush_plugin_runtime_events();
         prepared
+    }
+
+    /// Phase 3a: run the single active `arrange` owner over prepared windows and recompute
+    /// oriented clip boxes. When no active `arrange` owner exists, windows keep their exact
+    /// baseline `WmState` poses (automatic teardown).
+    fn apply_live_window_poses(
+        &mut self,
+        output_id: OutputId,
+        prepared: &mut [PreparedWindow],
+        frame_snapshot: Option<Arc<HostSnapshot>>,
+    ) {
+        if !cfg!(relax) || prepared.is_empty() || !self.live.has_active_hook(HookKind::Arrange) {
+            if self.active_overlay_output() == Some(output_id)
+                || self.wm.windows.is_empty()
+                || !self.live.has_active_hook(HookKind::Arrange)
+            {
+                self.live_pose_wants_tick = false;
+                self.live_last_arrange = None;
+            }
+            return;
+        }
+        let Some(frame_snapshot) = frame_snapshot else {
+            return;
+        };
+        let pass = self.live.run_arrange(frame_snapshot);
+        self.push_deferred_live_effects(pass.deferred_effects);
+        self.live_pose_wants_tick = pass.wants_tick;
+        if self.live_wants_tick() {
+            self.screens.mark_redraw_all();
+        }
+        for (pw, ov) in prepared.iter_mut().zip(pass.overrides) {
+            if let Some(ov) = ov {
+                apply_live_pose_override(pw, ov);
+            }
+        }
+    }
+
+    /// Whether `layer_id` belongs to a host-owned WM HUD layer (dock/minimap/palette) eligible
+    /// for `parse_hud_hit_action`. Excludes modal overlays, `perf_hud_layer`, `UiTemplate`s, and
+    /// sandboxed live guest HUD layers (`LIVE_HUD_LAYER_BASE`) so guest hit IDs like `close:7`
+    /// can never bypass `LiveEffect`'s allowlist.
+    pub(super) fn is_wm_hud_hit_layer(&self, layer_id: glyph_wm::LayerSurfaceId) -> bool {
+        layer_id != self.perf_hud_layer
+            && layer_id != self.settings_layer
+            && layer_id != self.guide_layer
+            && layer_id != self.viewer_layer
+            && !Self::is_live_hud_layer(layer_id)
+            && !self.templates.values().any(|(lid, _)| *lid == layer_id)
     }
 
     pub(super) fn build_window_draws(
@@ -388,24 +508,14 @@ impl StageApp {
             return;
         }
         let hud_t0 = Instant::now();
-        let built_huds = self.build_hud_for_output(output_id);
-        // Exclude `perf_hud_layer` (whose bounds cover the whole output) and live `UiTemplate`
-        // layers from `hud_hit_regions` so clicks on passive cards pass through to windows
-        // underneath; explicit interactive template hit boxes and `close_perf_hud` are handled
-        // in `MouseInput`.
-        let perf_hud_layer = self.perf_hud_layer;
-        let settings_layer = self.settings_layer;
-        let guide_layer = self.guide_layer;
-        let viewer_layer = self.viewer_layer;
+        let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(output_id);
+        let elapsed = self.start_time.elapsed().as_secs_f32();
+        // Exclude modal overlays, `perf_hud_layer`, live `UiTemplate` layers, and sandboxed live
+        // guest HUD cards (`LIVE_HUD_LAYER_BASE`) from WM `hit_regions` so clicks on guest cards
+        // can never reach `parse_hud_hit_action` (e.g. a guest emitting `close:7`).
         let hit_regions: Vec<HudHitRegion> = built_huds
             .iter()
-            .filter(|(layer_id, _, _)| {
-                *layer_id != perf_hud_layer
-                    && *layer_id != settings_layer
-                    && *layer_id != guide_layer
-                    && *layer_id != viewer_layer
-                    && !self.templates.values().any(|(lid, _)| lid == layer_id)
-            })
+            .filter(|(layer_id, _, _)| self.is_wm_hud_hit_layer(*layer_id))
             .map(|(layer_id, rect, dl)| HudHitRegion {
                 layer_id: *layer_id,
                 rect: *rect,
@@ -415,8 +525,6 @@ impl StageApp {
         if let Some(out) = self.outputs.get_mut(&output_id) {
             out.hit_regions = hit_regions;
         }
-
-        let prepared = self.prepare_output_windows(output_id);
         let hud_build_ms = hud_t0.elapsed().as_secs_f64() * 1000.0;
 
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
@@ -489,7 +597,23 @@ impl StageApp {
             glyph_mode: None,
         };
 
-        compositor.render(gpu, target, &compose_frame);
+        let world_drawn = world_active
+            && self.world_field.render_into(
+                gpu,
+                &frame_tex.texture,
+                &color_view,
+                &screen.depth_view,
+                screen.config.format,
+                width,
+                height,
+                elapsed,
+                false,
+            );
+        if world_drawn {
+            compositor.render_over_background(gpu, target, &compose_frame);
+        } else {
+            compositor.render(gpu, target, &compose_frame);
+        }
         let compose_ms = compose_t0.elapsed().as_secs_f64() * 1000.0;
         let dump = compositor.inspect_last_plan();
 
@@ -556,10 +680,94 @@ impl StageApp {
     }
 }
 
+/// Apply a guest [`PoseOverride`] onto a prepared window slab and recompute its oriented
+/// [`ClipBox`] so angled 3D slabs never clip against their pre-override flat bounds.
+fn apply_live_pose_override(pw: &mut PreparedWindow, ov: PoseOverride) {
+    let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    pw.transform.translation = glam::Vec3::new(
+        finite(ov.translation[0], pw.transform.translation.x).clamp(-100_000.0, 100_000.0),
+        finite(ov.translation[1], pw.transform.translation.y).clamp(-100_000.0, 100_000.0),
+        finite(ov.translation[2], pw.transform.translation.z).clamp(-100_000.0, 100_000.0),
+    );
+    let yaw = finite(ov.euler_ypr[0], 0.0);
+    let pitch = finite(ov.euler_ypr[1], 0.0);
+    let roll = finite(ov.euler_ypr[2], 0.0);
+    pw.transform.rotation = glam::Quat::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll);
+    pw.transform.scale = finite(ov.scale, pw.transform.scale).clamp(0.05, 8.0);
+    pw.opacity = finite(ov.opacity, pw.opacity).clamp(0.0, 1.0);
+    pw.clip = Some(ClipBox::from_slab(pw.transform, pw.bounds));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::tests::ScratchDir;
+
+    #[test]
+    fn live_pose_override_updates_transform_opacity_and_oriented_clip_box() {
+        let bounds = glyph_wm::Bounds3D::flat(800.0, 600.0);
+        let initial = glyph_wm::Transform3D::from_translation(glam::Vec3::new(0.0, 600.0, 0.0));
+        let mut pw = PreparedWindow {
+            id: WindowId(7),
+            transform: initial,
+            bounds,
+            clip: Some(ClipBox::from_slab(initial, bounds)),
+            focused: true,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            fullscreen: false,
+            opacity: 1.0,
+            title_bar: UiDrawList::default(),
+            screen: None,
+            selection: None,
+            texture: None,
+            src_rect: None,
+            overlays: Vec::new(),
+            label: "term".to_owned(),
+        };
+
+        let yaw = 0.4_f32;
+        apply_live_pose_override(
+            &mut pw,
+            PoseOverride {
+                translation: [120.0, 580.0, 90.0],
+                euler_ypr: [yaw, 0.05, 0.0],
+                scale: 1.05,
+                opacity: 0.85,
+            },
+        );
+        assert_eq!(
+            pw.transform.translation,
+            glam::Vec3::new(120.0, 580.0, 90.0)
+        );
+        assert!((pw.transform.scale - 1.05).abs() < 1e-6);
+        assert!((pw.opacity - 0.85).abs() < 1e-6);
+        let center_world = pw
+            .transform
+            .transform_point(glam::Vec3::new(400.0, -300.0, 0.0));
+        let clip = pw.clip.expect("recomputed clip box");
+        assert!(
+            clip.contains_world(center_world),
+            "oriented clip box must contain the rotated slab center"
+        );
+        assert!(
+            !clip.contains_world(glam::Vec3::new(5000.0, 5000.0, 0.0)),
+            "oriented clip box must reject far-away points"
+        );
+    }
+
+    #[test]
+    fn live_hud_layers_are_excluded_from_wm_hit_regions() {
+        let dir = ScratchDir::new("live-hit-exclude");
+        let app = crate::app::control::tests::test_app(&dir.0);
+        let live_layer = glyph_wm::LayerSurfaceId(StageApp::LIVE_HUD_LAYER_BASE | 1);
+        let dock_layer = glyph_wm::LayerSurfaceId(1);
+        assert!(
+            !app.is_wm_hud_hit_layer(live_layer),
+            "live guest HUD layers must be excluded from WM hit_regions so guest hit IDs like close:7 cannot reach parse_hud_hit_action"
+        );
+        assert!(app.is_wm_hud_hit_layer(dock_layer));
+    }
 
     #[test]
     fn capture_guards_reject_symlinks_and_permissive_parents() {

@@ -33,6 +33,9 @@ impl StageApp {
             "dmabuf_frames_presented": dmabuf_frames,
             "state_path": self.state_path.display().to_string(),
             "termd_ns": self.opts.termd_ns,
+            "isolated": self.opts.isolated,
+            "config_path": self.config_path.as_ref().map(|p| p.display().to_string()),
+            "live_dir": self.live_store.as_ref().map(|s| s.dir().display().to_string()),
             "providers": ProviderCounts::count(self.providers.values()),
         })
     }
@@ -110,6 +113,12 @@ impl StageApp {
                 .map(RegisteredProbe::status)
                 .collect(),
             log_path: self.diagnostics.log_path().map(str::to_owned),
+            isolated: self.opts.isolated,
+            config_path: self.config_path.as_ref().map(|p| p.display().to_string()),
+            live_dir: self
+                .live_store
+                .as_ref()
+                .map(|s| s.dir().display().to_string()),
             last_error: self.diagnostics.last_error().map(str::to_owned),
             recent_events: self.diagnostics.recent_events(),
         };
@@ -238,14 +247,18 @@ impl StageApp {
                         })
                     })
                     .collect();
-                serde_json::json!({
+                let mut entry = serde_json::json!({
                     "layer_id": hr.layer_id.0,
                     "kind": kind,
                     "rect": [hr.rect.x, hr.rect.y, hr.rect.width, hr.rect.height],
                     "rects": hr.draw_list.rects.len(),
                     "texts": hr.draw_list.texts.len(),
                     "hit_boxes": hit_boxes,
-                })
+                });
+                if kind == "dock" {
+                    entry["active_tab"] = serde_json::json!(self.dock.active_tab().as_str());
+                }
+                entry
             })
             .collect();
         if let Some(perf_dl) = state.and_then(|o| o.perf_hud.as_ref()) {

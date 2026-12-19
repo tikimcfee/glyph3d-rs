@@ -2,6 +2,18 @@
 //! when it still holds what Stage last read from it.
 
 use super::*;
+use crate::live::store::LIVE_DIR_NAME;
+use crate::state_store::sanitize_namespace;
+
+/// Resolved config, optional one-time seed source, and kept live-program directory for one Stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ResolvedStagePaths {
+    pub config_path: Option<PathBuf>,
+    /// Base `stage.json` copied once on first boot when `--stage-isolated` is active and the
+    /// instance's own `stage.json` does not exist yet.
+    pub config_seed_from: Option<PathBuf>,
+    pub live_dir: Option<PathBuf>,
+}
 
 pub(super) fn resolve_default_live_config_path(
     xdg_config_home: Option<&std::ffi::OsStr>,
@@ -25,11 +37,113 @@ pub(super) fn resolve_default_live_config_path(
     None
 }
 
-pub(super) fn default_live_config_path() -> Option<PathBuf> {
-    resolve_default_live_config_path(
+/// Directory `<config_dir>/instances/<safe_ns>` for an isolated Stage instance derived from the
+/// base `<config_dir>/stage.json` path.
+pub(super) fn resolve_isolated_instance_dir(
+    base_config_path: &Path,
+    namespace: &str,
+) -> Option<PathBuf> {
+    let parent = base_config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())?;
+    Some(parent.join("instances").join(sanitize_namespace(namespace)))
+}
+
+/// Pure resolver for `config_path`, one-time isolated seed path, and `live/` directory.
+///
+/// - `isolated == false` (default Stage): uses explicit `--stage-config` or `<config_dir>/stage.json`,
+///   and `--stage-live-dir` or `<config_parent>/live` (100% unchanged).
+/// - `isolated == true` (`--stage-isolated`):
+///   - `config_path`: explicit `--stage-config`, else `<config_dir>/instances/<safe_ns>/stage.json`
+///     (with `config_seed_from = Some(base_stage_json)` so first boot inherits tuned settings once
+///     without sharing writes or file watches).
+///   - `live_dir`: explicit `--stage-live-dir`, else `<config_dir>/instances/<safe_ns>/live`
+///     (falling back to `<config_parent>/live` only if no base config directory exists).
+pub(super) fn resolve_stage_config_and_live_paths(
+    explicit_config: Option<&Path>,
+    explicit_live_dir: Option<&Path>,
+    isolated: bool,
+    namespace: &str,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> ResolvedStagePaths {
+    let base_config = resolve_default_live_config_path(xdg_config_home, home);
+    if !isolated {
+        let config_path = explicit_config.map(Path::to_path_buf).or(base_config);
+        let live_dir = explicit_live_dir.map(Path::to_path_buf).or_else(|| {
+            config_path
+                .as_deref()
+                .and_then(|p| p.parent().filter(|d| !d.as_os_str().is_empty()))
+                .map(|d| d.join(LIVE_DIR_NAME))
+        });
+        return ResolvedStagePaths {
+            config_path,
+            config_seed_from: None,
+            live_dir,
+        };
+    }
+
+    let instance_dir = base_config
+        .as_deref()
+        .and_then(|base| resolve_isolated_instance_dir(base, namespace));
+    let (config_path, config_seed_from) = match explicit_config {
+        Some(explicit) => (Some(explicit.to_path_buf()), None),
+        None => {
+            let iso_cfg = instance_dir.as_ref().map(|d| d.join("stage.json"));
+            let seed = iso_cfg.as_ref().and_then(|_| base_config.clone());
+            (iso_cfg, seed)
+        }
+    };
+    let live_dir = explicit_live_dir
+        .map(Path::to_path_buf)
+        .or_else(|| instance_dir.map(|d| d.join(LIVE_DIR_NAME)))
+        .or_else(|| {
+            config_path
+                .as_deref()
+                .and_then(|p| p.parent().filter(|d| !d.as_os_str().is_empty()))
+                .map(|d| d.join(LIVE_DIR_NAME))
+        });
+    ResolvedStagePaths {
+        config_path,
+        config_seed_from,
+        live_dir,
+    }
+}
+
+pub(super) fn resolve_stage_paths_from_env(opts: &StageOptions) -> ResolvedStagePaths {
+    resolve_stage_config_and_live_paths(
+        opts.config_path.as_deref(),
+        opts.live_dir.as_deref(),
+        opts.isolated,
+        &opts.termd_ns,
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
+}
+
+/// One-time first-boot seed for `--stage-isolated`: if `isolated_path` does not exist yet and
+/// `base_path` exists as a bounded regular file, atomically copies `base_path` into
+/// `isolated_path` (`0o700` parent directory, `0o600` file). Never overwrites an existing file.
+/// Returns `Ok(true)` if seeded, `Ok(false)` if skipped (already exists or base absent).
+pub(super) fn seed_isolated_config_if_missing(
+    base_path: &Path,
+    isolated_path: &Path,
+) -> Result<bool, String> {
+    if base_path == isolated_path || isolated_path.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    let bytes = match read_bounded_regular_file(base_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "reading base stage config {} for isolated seed: {e}",
+                base_path.display()
+            ));
+        }
+    };
+    write_private_config_bytes(isolated_path, &bytes)?;
+    Ok(true)
 }
 
 impl StageApp {
@@ -564,6 +678,357 @@ mod tests {
                 .expect("home");
         assert!(from_home.ends_with("glyph3d/stage.json"));
         assert_eq!(resolve_default_live_config_path(None, None), None);
+    }
+
+    #[test]
+    fn isolated_path_resolution_preserves_default_and_isolates_instances() {
+        let xdg = Some(OsStr::new("/cfg"));
+
+        // 1. Non-isolated default Stage stays 100% unchanged.
+        let def = resolve_stage_config_and_live_paths(None, None, false, "default", xdg, None);
+        assert_eq!(
+            def.config_path,
+            Some(PathBuf::from("/cfg/glyph3d/stage.json"))
+        );
+        assert_eq!(def.config_seed_from, None);
+        assert_eq!(def.live_dir, Some(PathBuf::from("/cfg/glyph3d/live")));
+
+        // 2. Non-isolated with explicit `--stage-live-dir` overrides only `live_dir`.
+        let custom_live = resolve_stage_config_and_live_paths(
+            None,
+            Some(Path::new("/tmp/custom-live")),
+            false,
+            "default",
+            xdg,
+            None,
+        );
+        assert_eq!(
+            custom_live.config_path,
+            Some(PathBuf::from("/cfg/glyph3d/stage.json"))
+        );
+        assert_eq!(
+            custom_live.live_dir,
+            Some(PathBuf::from("/tmp/custom-live"))
+        );
+
+        // 3. `--stage-isolated` places both `stage.json` and `live/` under `instances/<safe_ns>/`,
+        //    remembering base `stage.json` for first-boot one-time seeding.
+        let iso = resolve_stage_config_and_live_paths(None, None, true, "live-play", xdg, None);
+        assert_eq!(
+            iso.config_path,
+            Some(PathBuf::from("/cfg/glyph3d/instances/live-play/stage.json"))
+        );
+        assert_eq!(
+            iso.config_seed_from,
+            Some(PathBuf::from("/cfg/glyph3d/stage.json"))
+        );
+        assert_eq!(
+            iso.live_dir,
+            Some(PathBuf::from("/cfg/glyph3d/instances/live-play/live"))
+        );
+
+        // 4. Traversal-like namespaces are sanitized cleanly.
+        let evil = resolve_stage_config_and_live_paths(None, None, true, "../escape/ns", xdg, None);
+        let iso_cfg = evil.config_path.expect("sanitized isolated config");
+        assert!(
+            iso_cfg.starts_with("/cfg/glyph3d/instances/"),
+            "{}",
+            iso_cfg.display()
+        );
+        assert!(
+            !iso_cfg
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "{}",
+            iso_cfg.display()
+        );
+
+        // 5. `--stage-isolated` + explicit `--stage-config` keeps explicit config (no seed),
+        //    while still isolating `live/` unless `--stage-live-dir` is explicit.
+        let explicit_cfg = resolve_stage_config_and_live_paths(
+            Some(Path::new("/custom/stage.json")),
+            None,
+            true,
+            "play",
+            xdg,
+            None,
+        );
+        assert_eq!(
+            explicit_cfg.config_path,
+            Some(PathBuf::from("/custom/stage.json"))
+        );
+        assert_eq!(explicit_cfg.config_seed_from, None);
+        assert_eq!(
+            explicit_cfg.live_dir,
+            Some(PathBuf::from("/cfg/glyph3d/instances/play/live"))
+        );
+    }
+
+    #[test]
+    fn seed_isolated_config_copies_once_with_private_permissions_and_never_overwrites() {
+        let dir = private_dir("iso-seed");
+        let base_dir = dir.0.join("glyph3d");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let base = base_dir.join("stage.json");
+        let iso = base_dir
+            .join("instances")
+            .join("live-play")
+            .join("stage.json");
+
+        // Missing base -> no-op, does not create isolated file.
+        assert!(!seed_isolated_config_if_missing(&base, &iso).expect("missing base ok"));
+        assert!(!iso.exists());
+
+        // Present base -> copies once atomically (`0600` inside `0700` dir).
+        let base_bytes = br#"{"theme":{"font_px":17.5},"dock":{"collapsed":false}}"#;
+        std::fs::write(&base, base_bytes).unwrap();
+        assert!(seed_isolated_config_if_missing(&base, &iso).expect("seed succeeds"));
+        assert_eq!(std::fs::read(&iso).unwrap(), base_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = std::fs::metadata(&iso).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let parent_mode = std::fs::metadata(iso.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700);
+        }
+
+        // Subsequent edits to base NEVER overwrite existing isolated stage.json on reboot.
+        std::fs::write(&iso, br#"{"dock":{"collapsed":true}}"#).unwrap();
+        std::fs::write(&base, br#"{"theme":{"font_px":22.0}}"#).unwrap();
+        assert!(!seed_isolated_config_if_missing(&base, &iso).expect("skip existing"));
+        assert_eq!(
+            std::fs::read(&iso).unwrap(),
+            br#"{"dock":{"collapsed":true}}"#
+        );
+    }
+
+    /// Two concurrent Stages (`default` + `live-play --stage-isolated`) have ZERO cross-bleed on:
+    /// - `Super+B` dock toggle / `commit_dock_config` / `PatchConfig --persist`
+    /// - `live/` kept resident programs & `live/state.json`
+    /// - foreign-namespace terminal ownership & isolated `SpawnTerminal` target boundary
+    /// - `Inspect`, `ListPorts`, and `live list` metadata.
+    #[test]
+    fn concurrent_default_and_isolated_stage_have_zero_cross_bleed() {
+        let dir = private_dir("two-stage-isolation");
+        let cfg_root = dir.0.join("glyph3d");
+        std::fs::create_dir_all(&cfg_root).unwrap();
+        let base_cfg = cfg_root.join("stage.json");
+        let base_live = cfg_root.join("live");
+        let iso_dir = cfg_root.join("instances").join("live-play");
+        let iso_cfg = iso_dir.join("stage.json");
+        let iso_live = iso_dir.join("live");
+
+        // Pre-tuned base config for `default`.
+        let initial = br#"{"theme":{"font_px":16.5},"dock":{"collapsed":false}}"#;
+        std::fs::write(&base_cfg, initial).unwrap();
+
+        let mk_app =
+            |ns: &str, isolated: bool, cfg: PathBuf, seed: Option<PathBuf>, live: PathBuf| {
+                let (tx, rx) = mpsc::channel::<()>();
+                let tx = Mutex::new(tx);
+                let opts = StageOptions {
+                    termd_ns: ns.to_owned(),
+                    state_path: Some(dir.0.join(format!("state-{ns}.json"))),
+                    config_path: Some(cfg),
+                    isolated,
+                    live_dir: Some(live),
+                    ..StageOptions::default()
+                };
+                let launcher = crate::launcher::AppLauncher::with_dirs(
+                    dir.0.join(format!("apps-{ns}.json")),
+                    Vec::<PathBuf>::new(),
+                );
+                let mut app = StageApp::new(
+                    opts,
+                    Arc::new(move || {
+                        let _ = tx.lock().map(|t| t.send(()));
+                    }),
+                    launcher,
+                );
+                app.isolated_config_seed = seed;
+                app.terms.local = term_session::Target::namespace(ns);
+                app.wm.add_output("out-1", (1440.0, 900.0), 1.0);
+                app.booted = true;
+                (app, rx)
+            };
+
+        let (mut def_app, _def_rx) =
+            mk_app("default", false, base_cfg.clone(), None, base_live.clone());
+        let (mut iso_app, _iso_rx) = mk_app(
+            "live-play",
+            true,
+            iso_cfg.clone(),
+            Some(base_cfg.clone()),
+            iso_live.clone(),
+        );
+
+        // Start both watchers: `live-play` seeds once from `default`'s base config!
+        def_app.start_watchers();
+        iso_app.start_watchers();
+        assert!(iso_cfg.is_file(), "isolated stage.json must be seeded once");
+        assert_eq!(def_app.live_config.theme.font_px, 16.5);
+        assert_eq!(
+            iso_app.live_config.theme.font_px, 16.5,
+            "isolated Stage inherits base tuned font_px on first boot"
+        );
+        assert!(!def_app.dock.config().collapsed);
+        assert!(!iso_app.dock.config().collapsed);
+
+        // 1. Toggle dock (`Super+B`) in `live-play`: writes ONLY to `instances/live-play/stage.json`.
+        iso_app.dock.toggle_collapsed();
+        iso_app.commit_dock_config();
+        assert!(iso_app.dock.config().collapsed);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !def_app.drain_watchers(),
+            "default Stage watcher must NOT fire when isolated live-play toggles dock"
+        );
+        assert!(
+            !def_app.dock.config().collapsed,
+            "default Stage sidebar must stay untouched when live-play presses Super+B"
+        );
+
+        // 2. Patch & persist `wm.gap` + toggle dock in `default`: `live-play` stays untouched!
+        let mut def_next = def_app.live_config.clone();
+        def_next.wm.gap = 18.0;
+        def_next.dock.collapsed = true;
+        def_app
+            .apply_live_config_inner(def_next, true, false)
+            .expect("default save");
+        // Now un-collapse `live-play` and confirm `default`'s edit never leaked into `live-play`.
+        iso_app.dock.toggle_collapsed();
+        iso_app.commit_dock_config();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !iso_app.drain_watchers(),
+            "isolated Stage watcher must NOT fire on default stage.json edits"
+        );
+        assert_eq!(
+            iso_app.live_config.wm.gap,
+            StageLiveConfig::default().wm.gap
+        );
+        assert!(!iso_app.dock.config().collapsed);
+        assert!(def_app.dock.config().collapsed);
+
+        // 3. Kept live resident programs + `live/state.json` are completely separate!
+        let iso_store = iso_app.live_store.as_ref().expect("isolated live store");
+        let def_store = def_app.live_store.as_ref().expect("default live store");
+        assert_eq!(iso_store.dir(), iso_live.as_path());
+        assert_eq!(def_store.dir(), base_live.as_path());
+        iso_store
+            .keep("probe_mod", "pub fn hud() {}")
+            .expect("keep in isolated store");
+        iso_store
+            .set_program_state(
+                "probe_mod",
+                crate::live::store::ProgramStateOverride {
+                    enabled: false,
+                    muted_hooks: vec!["hud".to_owned()],
+                    priority: 5,
+                },
+            )
+            .expect("state in isolated store");
+        assert_eq!(iso_store.names().unwrap(), vec!["probe_mod"]);
+        assert!(
+            def_store.names().unwrap().is_empty(),
+            "default Stage must never see isolated live-play kept programs"
+        );
+        assert!(
+            def_store.load_state().unwrap().programs.is_empty(),
+            "default Stage must never see isolated live/state.json overrides"
+        );
+
+        // 4. Inspect, ListPorts, and `live list` surface `isolated`, `config_path`, and `live_dir`.
+        let def_inspect = def_app.build_inspect_json(false);
+        let iso_inspect = iso_app.build_inspect_json(false);
+        assert_eq!(def_inspect["isolated"], serde_json::json!(false));
+        assert_eq!(iso_inspect["isolated"], serde_json::json!(true));
+        assert_eq!(
+            iso_inspect["config_path"].as_str(),
+            Some(iso_cfg.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            iso_inspect["live_dir"].as_str(),
+            Some(iso_live.to_string_lossy().as_ref())
+        );
+        let (iso_live_resp, _) = iso_app.live_reply(1, glyph_port::LiveCommand::List);
+        let iso_live_json = iso_live_resp.result.expect("live list json");
+        assert_eq!(iso_live_json["isolated"], serde_json::json!(true));
+        assert_eq!(
+            iso_live_json["config_path"].as_str(),
+            Some(iso_cfg.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            iso_live_json["live_dir"].as_str(),
+            Some(iso_live.to_string_lossy().as_ref())
+        );
+        assert_eq!(iso_app.list_ports()["isolated"], serde_json::json!(true));
+
+        // 5. Terminal namespace ownership & isolated `SpawnTerminal` isolation:
+        //    - Opening a foreign `default/t1` terminal in `live-play` marks `is_home_namespace == false`
+        //      (vacant-only transient lease, never stealing durable `Role::Own`).
+        //    - `LiveEffect::SpawnTerminal` targeting foreign `"default"` is refused in isolated mode.
+        let (_, foreign_sid) = iso_app
+            .open_terminal_window(
+                term_session::Target::namespace("default"),
+                "t1".into(),
+                None,
+                "attaching",
+                SplitPlacement::Default,
+                false,
+            )
+            .expect("open foreign window");
+        let (_, home_sid) = iso_app
+            .open_terminal_window(
+                term_session::Target::namespace("live-play"),
+                "t2".into(),
+                None,
+                "attaching",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("open home window");
+        match iso_app.providers.get(&foreign_sid) {
+            Some(HostProvider::Terminal(t)) => assert!(
+                !t.is_home_namespace(),
+                "foreign default terminal must NOT be treated as home namespace"
+            ),
+            other => panic!("expected terminal provider, got {:?}", other.is_some()),
+        }
+        match iso_app.providers.get(&home_sid) {
+            Some(HostProvider::Terminal(t)) => assert!(
+                t.is_home_namespace(),
+                "live-play home terminal must be marked home_namespace"
+            ),
+            other => panic!("expected terminal provider, got {:?}", other.is_some()),
+        }
+
+        // Known foreign group `default` in isolated Stage's snapshot -> `SpawnTerminal` refused!
+        iso_app.terms.set_snapshot_for_test(term_session::Snapshot {
+            version: 1,
+            namespaces: [(
+                term_session::Target::namespace("default"),
+                term_session::NsState::Live(Vec::new()),
+            )]
+            .into_iter()
+            .collect(),
+        });
+        let wins_before = iso_app.wm.windows.len();
+        let _ = iso_app.apply_live_effects(vec![glyph_live_api::LiveEffect::SpawnTerminal {
+            title: Some("Cross-NS Leak".to_owned()),
+            cwd: None,
+            group: Some("default".to_owned()),
+        }]);
+        assert_eq!(
+            iso_app.wm.windows.len(),
+            wins_before,
+            "isolated Stage must refuse spawning a terminal into another Stage's namespace"
+        );
     }
 }
 

@@ -243,6 +243,17 @@ impl StageApp {
     /// (`--stage-config`, else the default) is watched whether or not the file exists yet, so
     /// one a first Save or an edit creates loads like any other.
     pub(super) fn start_watchers(&mut self) {
+        if let (Some(base), Some(isolated_cfg)) = (&self.isolated_config_seed, &self.config_path) {
+            match super::config::seed_isolated_config_if_missing(base, isolated_cfg) {
+                Ok(true) => log::info!(
+                    "glyph-host: seeded isolated stage config {} from {}",
+                    isolated_cfg.display(),
+                    base.display()
+                ),
+                Ok(false) => {}
+                Err(err) => log::warn!("glyph-host: {err}"),
+            }
+        }
         self.watchers = StageWatchers::start(
             self.opts.shader_dir.clone(),
             self.config_path.clone(),
@@ -267,6 +278,8 @@ impl StageApp {
             }
         }
         self.load_initial_ui_plugin();
+        crate::live::tree::start(self.make_wake_fn());
+        self.load_kept_live_guests();
     }
 
     /// Persisted state decides which terminals reopen; detached ones stay under HIDDEN.
@@ -310,7 +323,8 @@ impl StageApp {
                     ns: Some(ns),
                 } = &binding.kind
                 {
-                    let target = if *ns == self.opts.termd_ns {
+                    let is_home = *ns == self.opts.termd_ns;
+                    let target = if is_home {
                         local.clone()
                     } else {
                         let target = Target::namespace(ns.as_str());
@@ -323,7 +337,7 @@ impl StageApp {
                         Some(title.clone()),
                         "connecting to g3d-termd",
                         SplitPlacement::Default,
-                        true,
+                        is_home,
                     );
                 }
             }

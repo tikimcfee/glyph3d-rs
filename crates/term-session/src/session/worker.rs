@@ -1262,6 +1262,7 @@ impl SessionWorker {
                         cols,
                         rows,
                         take_first,
+                        take_opts: TakeOptions::default(),
                         shared: Arc::clone(&self.shared),
                         wake: hub.wake_fn(),
                     });

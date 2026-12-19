@@ -750,6 +750,8 @@ impl StageApp {
         self.close_context_menu();
         self.perf_hud_pointer_captured = false;
         self.template_pointer_captured = false;
+        self.live_pointer_captured = false;
+        self.world_field.clear_input();
         if self.pointer_output == Some(output_id) {
             self.pointer_output = None;
         }
@@ -1004,6 +1006,21 @@ impl StageApp {
                 }
             }
             KeyRoute::Focused => {
+                if self.world_field.is_keyboard_focused() {
+                    if code == Some(winit::keyboard::KeyCode::Escape) && pressed {
+                        self.world_field.set_focused(false);
+                        self.screens.mark_redraw_all();
+                        self.sync_macos_option_as_alt();
+                        return;
+                    }
+                    if let Some(c) = code {
+                        if self.world_field.handle_key(c, pressed) {
+                            self.screens.mark_redraw(output_id);
+                            self.sync_macos_option_as_alt();
+                            return;
+                        }
+                    }
+                }
                 // Remember which window got each press so its repeats never follow focus.
                 match (code, pressed, event.repeat) {
                     (Some(c), true, false) => match self.wm.seat.keyboard_focus {

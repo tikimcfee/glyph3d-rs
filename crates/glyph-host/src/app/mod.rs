@@ -12,6 +12,7 @@ mod hud;
 mod input;
 mod inspect;
 mod links;
+mod live;
 mod output;
 mod plugins;
 mod remote_stream;
@@ -19,6 +20,7 @@ mod render;
 mod templates;
 mod terminals;
 mod wayland;
+mod world;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,7 +36,8 @@ use glyph_port::{
 };
 use glyph_ui::{
     build_dock_collapsed_tab, build_dock_sidebar_with_capacities, DockHiddenTerminalEntry,
-    DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, UiDrawList, UiTemplate,
+    DockLiveAppEntry, DockLiveSummary, DockSidebarModel, DockTab, MinimapModel, MinimapWindow,
+    MinimapWorkspace, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurfaceId, LayerZ, OutputId, Rect2D,
@@ -94,7 +97,7 @@ use crate::state_store::{
 use crate::viewer::FileViewerWindow;
 use crate::{StageModKey, StageOptions};
 
-use self::config::default_live_config_path;
+use self::config::resolve_stage_paths_from_env;
 use self::templates::RegisteredProbe;
 use self::terminals::{collect_local_agent_palette_jumps, local_terminal_badge};
 
@@ -136,6 +139,8 @@ pub struct StageApp {
     autosave: StateAutosave,
     state_path: PathBuf,
     config_path: Option<PathBuf>,
+    /// Optional base `stage.json` used to seed an isolated instance's config once on first boot.
+    isolated_config_seed: Option<PathBuf>,
     live_config: StageLiveConfig,
     config_gen: u64,
     shader_gen: u64,
@@ -148,6 +153,24 @@ pub struct StageApp {
     watchers: StageWatchers,
     ui_plugins: UiPluginHost,
     plugin_watcher: Option<PluginFileWatcher>,
+    /// Guest modules of a live Stage (`app/live.rs`); empty and inert in a rustc build.
+    live: crate::live::runtime::LiveRuntime,
+    /// The kept guests a boot loads: `live/` beside stage.json.
+    live_store: Option<crate::live::store::LiveStore>,
+    /// Whether any live guest `on_tick` hook requested continuous ticks on the last tick.
+    live_tick_wants_tick: bool,
+    /// Whether any live guest HUD card requested continuous animation ticks on the last draw.
+    live_hud_wants_tick: bool,
+    /// Whether any live guest `arrange` hook requested continuous animation ticks on the last draw.
+    live_pose_wants_tick: bool,
+    /// Timestamp of the last live `arrange` invocation, used for real frame-to-frame `dt`.
+    live_last_arrange: Option<Instant>,
+    /// Rare effects emitted during Phase 3 render hooks, reconciled safely on the next tick.
+    deferred_live_effects: Vec<(String, Vec<glyph_live_api::LiveEffect>)>,
+    /// Pointer captured by a left-press on a live guest HUD card until release or blur.
+    live_pointer_captured: bool,
+    /// Direct 3D Glyph Field World host driven by sandboxed live guest `world` hooks.
+    world_field: world::WorldFieldHost,
     templates: BTreeMap<String, (LayerSurfaceId, UiTemplate)>,
     template_pointer_captured: bool,
     probes: BTreeMap<String, RegisteredProbe>,
@@ -238,7 +261,12 @@ impl StageApp {
         let wm_mod_cli_override = opts.wm_mod_explicit.then_some(opts.wm_mod);
         let keybinds = KeybindRegistry::default_for(opts.wm_mod);
         let state_path = resolve_state_path(opts.state_path.as_deref(), &opts.termd_ns);
-        let config_path = opts.config_path.clone().or_else(default_live_config_path);
+        let resolved_paths = resolve_stage_paths_from_env(&opts);
+        let config_path = resolved_paths.config_path;
+        let isolated_config_seed = resolved_paths.config_seed_from;
+        let live_store = resolved_paths
+            .live_dir
+            .map(crate::live::store::LiveStore::new);
         let diagnostics =
             StageDiagnostics::new(opts.log_path.as_ref().map(|p| p.display().to_string()));
         let ui_plugins = UiPluginHost::new(PluginConfig {
@@ -264,6 +292,7 @@ impl StageApp {
             autosave: StateAutosave::new(),
             state_path,
             config_path,
+            isolated_config_seed,
             live_config: StageLiveConfig::default(),
             config_gen: 0,
             shader_gen: 0,
@@ -273,6 +302,15 @@ impl StageApp {
             watchers: StageWatchers::default(),
             ui_plugins,
             plugin_watcher: None,
+            live: crate::live::runtime::LiveRuntime::new(),
+            live_store,
+            live_tick_wants_tick: false,
+            live_hud_wants_tick: false,
+            live_pose_wants_tick: false,
+            live_last_arrange: None,
+            deferred_live_effects: Vec::new(),
+            live_pointer_captured: false,
+            world_field: world::WorldFieldHost::default(),
             templates: BTreeMap::new(),
             template_pointer_captured: false,
             probes: BTreeMap::new(),
@@ -352,6 +390,18 @@ impl StageApp {
         let id = self.next_texture_id;
         self.next_texture_id += 1;
         id
+    }
+
+    /// Whether any loaded live resident program requested continuous per-frame ticks
+    /// or has deferred render-phase effects waiting for Phase 2 reconciliation.
+    #[must_use]
+    pub(super) fn live_wants_tick(&self) -> bool {
+        self.live_tick_wants_tick
+            || self.live_hud_wants_tick
+            || self.live_pose_wants_tick
+            || self.world_field.wants_tick
+            || self.world_field.has_active_input()
+            || !self.deferred_live_effects.is_empty()
     }
 
     fn alloc_layer_id(&mut self) -> LayerSurfaceId {

@@ -7,6 +7,7 @@
 pub mod control;
 pub mod frame_ring;
 pub mod gpu_handle;
+pub mod live;
 pub mod remote;
 pub mod surface;
 
@@ -23,6 +24,11 @@ pub use frame_ring::{
 pub use gpu_handle::{
     drm_format_is_opaque, GpuSurfaceHandle, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888,
     DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+};
+pub use live::{
+    validate_live_hook, validate_live_name, validate_live_path, validate_live_topic, LiveCommand,
+    MAX_LIVE_CALL_BYTES, MAX_LIVE_NAME_BYTES, MAX_LIVE_PATH_BYTES, MAX_LIVE_SOURCE_BYTES,
+    MAX_LIVE_TOPIC_BYTES, VALID_LIVE_HOOKS,
 };
 pub use remote::{FrameEncoding, RemotePacket, MAX_REMOTE_PACKET_BYTES, REMOTE_PROTOCOL_VERSION};
 pub use surface::{

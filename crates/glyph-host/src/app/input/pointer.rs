@@ -39,6 +39,13 @@ impl StageApp {
         self.cursor_pos.insert(window_id, pt);
         self.pointer_output = Some(output_id);
 
+        if self.world_field.is_dragging_look(output_id) {
+            self.world_field.update_look_drag(pt);
+            self.set_output_cursor(output_id, CursorIcon::Grabbing);
+            self.screens.mark_redraw(output_id);
+            return;
+        }
+
         let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = MotionView {
             palette_open: self.palette.is_open(),
@@ -315,6 +322,11 @@ impl StageApp {
         }
         if pressed {
             self.dismiss_transient_notice_on_user_action();
+        } else if self.world_field.end_look_drag(output_id) {
+            self.set_output_cursor(output_id, CursorIcon::Default);
+            self.screens.mark_redraw(output_id);
+            self.sync_macos_option_as_alt();
+            return;
         }
         let pt = self
             .cursor_pos
@@ -386,11 +398,14 @@ impl StageApp {
             viewer_here: self.viewer.is_open() && overlay_here,
             guide_here: self.guide.is_open() && overlay_here,
             settings_here: self.settings.is_open() && overlay_here,
-            overlay_captured: self.template_pointer_captured || self.perf_hud_pointer_captured,
+            overlay_captured: self.template_pointer_captured
+                || self.perf_hud_pointer_captured
+                || self.live_pointer_captured,
             link_click_captured: self.link_click_captured,
             link_click_candidate: pressed && left && self.link_modifier_held(),
             dock_pointer_active: self.dock.is_pointer_active(),
-            over_template: self.template_hit(output_id, pt).is_some(),
+            over_template: (pressed && self.live_hud_hit(output_id, pt).is_some())
+                || self.template_hit(output_id, pt).is_some(),
             over_perf_hud: self.perf_hud_hit(output_id, pt).is_some(),
             orbiting: self.alt_orbit_drag.is_some(),
             window_dragging: self.drag.is_active(),
@@ -489,6 +504,7 @@ impl StageApp {
             ButtonStage::OverlayCaptureRelease => {
                 self.template_pointer_captured = false;
                 self.perf_hud_pointer_captured = false;
+                self.live_pointer_captured = false;
                 true
             }
             ButtonStage::TerminalLinkRelease => {
@@ -514,7 +530,11 @@ impl StageApp {
             ButtonStage::GuidePress => self.guide_press(output_id, pt, btn),
             ButtonStage::SettingsPress => self.settings_press(output_id, pt, btn),
             ButtonStage::Template => {
-                if let Some((tpl_id, hit_id)) = self.template_hit(output_id, pt) {
+                if let Some((mod_name, hit_id)) = self.live_hud_hit(output_id, pt) {
+                    if left_press {
+                        self.press_live_hud(&mod_name, &hit_id);
+                    }
+                } else if let Some((tpl_id, hit_id)) = self.template_hit(output_id, pt) {
                     if left_press {
                         self.press_template(&tpl_id, &hit_id);
                     }
@@ -848,7 +868,17 @@ impl StageApp {
             self.dismiss_grabbing_popups_except(hit_surface);
         }
         if let Some(win_id) = res.focus_window {
+            self.world_field.set_focused(false);
             self.wm.dispatch(WmAction::FocusWindow(win_id));
+        } else if pressed && !res.surface_events.is_empty() {
+            self.world_field.set_focused(false);
+        } else if pressed
+            && self.world_field.is_active()
+            && res.wm_action.is_none()
+            && btn == MouseButton::Left
+        {
+            self.world_field.begin_look_drag(output_id, pt);
+            self.set_output_cursor(output_id, CursorIcon::Grabbing);
         }
         if let Some(action) = res.wm_action {
             self.dispatch_wm_action(action);
@@ -943,19 +973,22 @@ impl StageApp {
 
     fn dock_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {
         let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
-        let ((total_surfaces, max_visible), (total_hidden, max_hidden_visible)) =
-            self.outputs.get(&output_id).map_or(((0, 0), (0, 0)), |o| {
-                (o.dock_surface_bounds, o.dock_hidden_bounds)
-            });
+        let bounds =
+            self.outputs
+                .get(&output_id)
+                .map_or(crate::dock::DockScrollBounds::default(), |o| {
+                    crate::dock::DockScrollBounds {
+                        surfaces: o.dock_surface_bounds,
+                        hidden: o.dock_hidden_bounds,
+                        apps: o.dock_app_bounds,
+                    }
+                });
         let consumed = self.dock.on_mouse_wheel_in_dock(
             pt,
             dock.map(|r| r.rect),
             dock.map(|r| &r.draw_list),
             dy,
-            total_surfaces,
-            max_visible,
-            total_hidden,
-            max_hidden_visible,
+            bounds,
         );
         if consumed {
             self.screens.mark_redraw(output_id);
@@ -1014,6 +1047,9 @@ impl StageApp {
             mods,
         ) {
             self.route_surface_events(vec![ev]);
+            self.screens.mark_redraw(output_id);
+        } else if self.world_field.is_active() {
+            self.world_field.push_scroll(dy);
             self.screens.mark_redraw(output_id);
         }
     }

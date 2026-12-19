@@ -109,6 +109,7 @@ mod render;
 mod setup;
 mod style;
 mod tree_cull;
+pub mod world;
 
 pub struct GlyphScene {
     /// The glyph field: per-glyph slot storage, the pipeline that draws it,
@@ -217,6 +218,14 @@ pub struct GlyphScene {
     /// The library animation's last step (ease ms, move-note ms), handed to
     /// the next frame's costs (`FrameCosts::library`) and cleared there.
     pub(in crate::glyph_scene) library_tick_ms: Cell<(f64, f64)>,
+    /// Optional live-world custom 3D quad meshes emitted directly by a host or guest world.
+    pub(in crate::glyph_scene) custom_quads: Vec<glyph_scene_data::MeshInstance>,
+    /// Optional live-world custom 3D cube meshes emitted directly by a host or guest world.
+    pub(in crate::glyph_scene) custom_cubes: Vec<glyph_scene_data::MeshInstance>,
+    /// Monotonic generation bumped whenever `custom_quads`/`custom_cubes` changes (`0` = unused).
+    pub(in crate::glyph_scene) custom_meshes_gen: u64,
+    /// Optional live-world clear colour override (`None` falls back to config default).
+    pub(in crate::glyph_scene) custom_clear_color: Option<[f64; 4]>,
 }
 
 // ── Stage K (K4): what the live controls change, and what stays const ────

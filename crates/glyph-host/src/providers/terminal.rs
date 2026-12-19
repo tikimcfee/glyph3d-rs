@@ -19,8 +19,8 @@ use glyph_wm::{ConfigureSerial, SizeConstraints, SurfaceId};
 use term_cells::{rgb, Cell, LogicalCellSpan, MouseTracking, Screen};
 use term_session::{
     ClipboardWrite, Key, KeyAction, Mouse, MouseAction, MouseButton as WireMouseButton,
-    OptionAsAlt, PanelConnState, Role, SelectionBounds, SelectionMode, SpawnOptions, Target,
-    TerminalSelection, TerminalSession, View,
+    OptionAsAlt, PanelConnState, Role, SelectionBounds, SelectionMode, SpawnOptions, TakeOptions,
+    Target, TerminalSelection, TerminalSession, View,
 };
 
 use crate::links::{local_machine_hostname, LinkOrigin, ResolvedTerminalLink};
@@ -355,6 +355,24 @@ impl TerminalSpawner {
         opts
     }
 
+    /// Options for a local terminal in a *foreign* (non-home) namespace: passes `command` and
+    /// `cwd`, but omits this Stage's `WAYLAND_DISPLAY` and `GLYPH_STAGE_SOCKET` so another Stage
+    /// adopting that namespace never receives terminals pointing back at this Stage's sockets.
+    #[must_use]
+    pub fn foreign_local(
+        &self,
+        id: String,
+        command: Option<Vec<String>>,
+        cwd: Option<String>,
+    ) -> SpawnOptions {
+        let mut opts = Self::remote(id, command);
+        opts.cwd = cwd.and_then(|dir| {
+            let trimmed = dir.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        opts
+    }
+
     /// Options for a terminal on another host: the local env (this display) means nothing there.
     #[must_use]
     pub fn remote(id: String, command: Option<Vec<String>>) -> SpawnOptions {
@@ -532,6 +550,10 @@ pub struct TerminalProvider {
     program_title: String,
     cell_size: (f32, f32),
     target: Target,
+    /// Whether `target` is this Stage's own locked home namespace (`self.terms.local`).
+    /// Foreign-namespace terminals use vacant-only transient leases and release on blur so
+    /// concurrent Stages never steal durable `Role::Own` or fight over PTY sizes.
+    home_namespace: bool,
     id: String,
     /// How to spawn this terminal, until it has first attached: a window whose spawn could not
     /// run yet (termd down or missing) spawns again when its namespace is live.
@@ -582,6 +604,26 @@ fn shown_title<'a>(label: &'a str, program_title: &'a str) -> &'a str {
     }
 }
 
+/// Protocol 1.9/1.10 `take` policy for an attached (`Role::Attach`) terminal when focused/resized.
+///
+/// - Home namespace (`home_namespace == true`): takes durable ownership (`TakeOptions::default()`).
+/// - Foreign / remote namespace (`home_namespace == false`): requests a **vacant-only transient
+///   lease** (`if_vacant: true, transient: true, size: Some((cols, rows))`) so concurrent Stages
+///   never steal durable `Role::Own` or fight over PTY sizes.
+#[must_use]
+pub(crate) fn attach_take_options(home_namespace: bool, cols: u16, rows: u16) -> TakeOptions {
+    if home_namespace {
+        TakeOptions::default()
+    } else {
+        TakeOptions {
+            size: Some((cols, rows)),
+            if_vacant: true,
+            transient: true,
+            ..TakeOptions::default()
+        }
+    }
+}
+
 impl TerminalProvider {
     /// A window for terminal `id` in `target` that is not attached yet, saying `why`.
     #[must_use]
@@ -613,6 +655,7 @@ impl TerminalProvider {
             program_title: title,
             cell_size,
             target,
+            home_namespace: true,
             id,
             unborn: None,
             backend: TerminalBackend::Waiting {
@@ -935,6 +978,19 @@ impl TerminalProvider {
         &self.target
     }
 
+    /// Mark whether this terminal belongs to this Stage's own locked home namespace (`true`) or
+    /// a foreign/remote namespace (`false`).
+    pub fn set_home_namespace(&mut self, home: bool) {
+        self.home_namespace = home;
+    }
+
+    /// Whether this terminal belongs to this Stage's own home namespace.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn is_home_namespace(&self) -> bool {
+        self.home_namespace
+    }
+
     /// The terminal's id in its namespace.
     #[must_use]
     pub fn id(&self) -> &str {
@@ -1017,9 +1073,15 @@ impl TerminalProvider {
         )
     }
 
-    /// Sends the window's size to termd, per role: an owner resizes; an attacher takes a
-    /// transient lease only when focused or resizing, so passive adoption never steals another
-    /// client's size; a watcher never resizes.
+    /// Sends the window's size to termd, per role and namespace ownership:
+    /// - `Role::Own`: resizes directly.
+    /// - `Role::Attach` when active (`focused` or `resizing`):
+    ///   - Home namespace: takes durable `Role::Own` and resizes.
+    ///   - Foreign / remote namespace: requests a protocol 1.9 **vacant-only transient lease**
+    ///     (`if_vacant: true, transient: true, size: Some((cols, rows))`). If another Stage or
+    ///     client already owns the terminal, `g3d-termd` refuses with `owned` without touching its
+    ///     PTY size or ownership; if vacant, the transient lease is released immediately on blur.
+    /// - `Role::Watch`: never resizes.
     fn send_size(&mut self, active: bool) {
         let (cols, rows) = self.desired_cells;
         if (cols, rows) == self.last_sent_cells {
@@ -1032,7 +1094,8 @@ impl TerminalProvider {
                     self.last_sent_cells = (cols, rows);
                 }
                 Role::Attach if active => {
-                    session.send_take_and_resize(cols, rows);
+                    let opts = attach_take_options(self.home_namespace, cols, rows);
+                    session.send_take_and_resize_with(cols, rows, opts);
                     self.last_sent_cells = (cols, rows);
                 }
                 Role::Attach | Role::Watch => {}
@@ -1620,7 +1683,19 @@ impl SurfaceProvider for TerminalProvider {
             CompositorMessage::Focus { focused, .. } => {
                 self.focused = focused;
                 if focused {
+                    if let TerminalBackend::Live(session) = &self.backend {
+                        if session.role() == Role::Attach {
+                            // Force one ownership check / resize attempt after regaining focus.
+                            self.last_sent_cells = (0, 0);
+                        }
+                    }
                     self.send_size(true);
+                } else if let TerminalBackend::Live(session) = &self.backend {
+                    // Release any transient lease on blur so foreign terminals restore their
+                    // prior owner and pre-lease size in 0 ms.
+                    if session.release_transient_lease() {
+                        self.last_sent_cells = (0, 0);
+                    }
                 }
             }
             CompositorMessage::Input { event, .. } => {
@@ -3144,5 +3219,45 @@ mod tests {
         assert_eq!(term.cell_size(), (10.0, 24.0));
         assert_eq!(term.meta().constraints.step_y, Some(24.0));
         assert_eq!(term.desired_cells, (90, 25));
+    }
+
+    #[test]
+    fn foreign_namespace_terminals_use_vacant_transient_lease_and_clean_env() {
+        // Home namespace -> durable take (`if_vacant: false, transient: false`).
+        let home = attach_take_options(true, 120, 40);
+        assert!(!home.if_vacant);
+        assert!(!home.transient);
+        assert_eq!(home.size, None);
+
+        // Foreign namespace -> vacant-only transient lease with atomic size so another Stage's
+        // durable `Role::Own` and PTY size are never stolen.
+        let foreign = attach_take_options(false, 88, 26);
+        assert!(foreign.if_vacant);
+        assert!(foreign.transient);
+        assert_eq!(foreign.size, Some((88, 26)));
+
+        // `TerminalSpawner::foreign_local` preserves cwd/argv without leaking this Stage's
+        // `GLYPH_STAGE_SOCKET` or `WAYLAND_DISPLAY` into a foreign namespace.
+        let mut spawner = TerminalSpawner::default();
+        spawner.set_env(stage_terminal_env(
+            Some("glyph-stage-123"),
+            Some(std::path::Path::new("/run/user/1000")),
+            Some(std::path::Path::new(
+                "/run/user/1000/control-live-play.sock",
+            )),
+        ));
+        let home_opts = spawner.local("t1".into(), None, Some("/tmp".into()));
+        assert!(home_opts
+            .env
+            .as_ref()
+            .is_some_and(|e| e.contains_key("GLYPH_STAGE_SOCKET")));
+        let foreign_opts =
+            spawner.foreign_local("t2".into(), Some(vec!["sh".into()]), Some("/tmp".into()));
+        assert_eq!(foreign_opts.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(foreign_opts.argv, Some(vec!["sh".to_owned()]));
+        assert!(
+            foreign_opts.env.is_none(),
+            "foreign-namespace spawns must not leak this Stage's socket/Wayland env"
+        );
     }
 }

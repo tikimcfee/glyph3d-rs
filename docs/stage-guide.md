@@ -246,6 +246,8 @@ TinyTab is a lightweight companion terminal-tab and fleet client maintained in i
 | `--stage-state` | `PATH` | — | JSON file that saves and restores workspaces and terminal bindings |
 | `--stage-shader-dir` | `DIR` | — | Directory of live-reloaded Stage WGSL shaders (`GLYPH_STAGE_SHADER_DIR`) |
 | `--stage-config` | `PATH` | — | JSON live-configuration file to watch (`GLYPH_STAGE_CONFIG`) |
+| `--stage-isolated` | — | `false` | Isolate config and kept live programs under `<config_dir>/instances/<ns>/` (seeds `stage.json` once from base config if absent) |
+| `--stage-live-dir` | `DIR` | — | Directory for kept live resident programs and `state.json` (`GLYPH_STAGE_LIVE_DIR`) |
 | `--stage-log` | `PATH` | — | Session log path, or `none` (`GLYPH_STAGE_LOG`) |
 | `--stage-dev-plugins` | — | `false` | Enable dev-only `cdylib` UI hot-reload |
 | `--stage-plugin-dir` | `DIR` | — | Allowlisted directory for dev `cdylib` plugins |
@@ -403,9 +405,11 @@ Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (`
 | `stagectl stop-group <GROUP>` | Stop every terminal in a group (run twice within 3 s) |
 | `stagectl adapter <NAME>` | Query a named host adapter (e.g. fleet) |
 | `stagectl plugin <status \| reload [PATH] \| reset>` | Inspect, reload, or reset dev UI plugins |
+| `stagectl live <load NAME [FILE\|-] [--keep] \| stream NAME \| unload NAME \| enable NAME [--hook HOOK] \| disable NAME [--hook HOOK] \| eval <CODE\|FILE\|-> \| send NAME TOPIC [PAYLOAD] \| keep NAME \| drop NAME \| list \| call NAME [PAYLOAD] \| patch PATH [FILE\|-] [--keep] \| revert PATH>` | Resident Rust programs of a live Stage (load, toggle, eval, IPC) and source patches |
 | `stagectl template <set <FILE\|-> \| remove <ID> \| list>` | Manage declarative Tier-3a HUD overlay cards |
 | `stagectl probe <set <FILE\|-> \| set --id ID --expr EXPR --label LABEL [...] \| remove <ID> \| list>` | Manage live telemetry alert probes |
 | `stagectl settings <open [TAB] \| close>` | Open or close Stage Settings (keybindings\|colors\|geometry\|behavior) |
+| `stagectl dock-tab <workspace\|apps>` | Switch the active Stage dock sidebar tab |
 | `stagectl guide <open [SECTION] \| close>` | Open or close the floating in-app Stage User Guide |
 | `stagectl viewer <open <PATH> [--line N] \| close>` | Open a local Markdown or text file in the floating viewer modal, or close it |
 | `stagectl tour [--step N]` | Run the interactive live HUD walkthrough (steps 1-6) |

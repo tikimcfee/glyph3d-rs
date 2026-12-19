@@ -761,6 +761,7 @@ fn settings_and_dock_roundtrip_stage_config_keybinds_and_palette_shortcuts() {
             hidden_scroll: 0,
             moving: false,
             resizing: false,
+            ..glyph_ui::DockSidebarModel::default()
         };
         let dl = glyph_ui::build_dock_sidebar(&dock_model, (loaded.dock.width, 900.0), &theme);
         validate_draw_list(&dl).expect("dock sidebar draw list valid");

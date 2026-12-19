@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use term_cells::MouseTracking;
 use term_session::{
-    Capture, CaptureFormat, ConnectOptions, DaemonState, HubOptions, Key, KeyAction, SessionHub,
-    SpawnOptions, Target, TerminalSession, View,
+    Capture, CaptureFormat, ConnectOptions, DaemonState, HubOptions, Key, KeyAction, Role,
+    SessionHub, SpawnOptions, TakeOptions, Target, TerminalSession, View,
 };
 use termd_client::Termd;
 
@@ -1506,5 +1506,147 @@ fn key_after_large_paste_stays_in_order() {
     assert_eq!(
         captured, expected,
         "captured bytes did not match paste + trailing key"
+    );
+}
+
+#[test]
+fn foreign_stage_transient_take_never_steals_owner_and_releases_on_blur() {
+    let scratch = ScratchDaemon::new("iso-own");
+    scratch.start();
+
+    let wake_home = Arc::new(WakeSignal::default());
+    let wake_foreign = Arc::new(WakeSignal::default());
+    let hub_home = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions {
+            client_name: "stage-default".into(),
+            ..HubOptions::default()
+        },
+        wake_home.waker(),
+    )
+    .expect("connect home hub");
+    let hub_foreign = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions {
+            client_name: "stage-isolated".into(),
+            ..HubOptions::default()
+        },
+        wake_foreign.waker(),
+    )
+    .expect("connect foreign hub");
+
+    let mut home = hub_home
+        .spawn(&SpawnOptions {
+            id: "iso1".into(),
+            argv: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 60".into()]),
+            cols: 100,
+            rows: 30,
+            env_base: Some(base_env()),
+            ..SpawnOptions::shell("iso1", 100, 30)
+        })
+        .expect("spawn iso1");
+    let mut foreign = hub_foreign
+        .attach_with_role("iso1", Role::Attach, None, 0)
+        .expect("attach iso1 as foreign");
+
+    let mut seen_home = wake_home.current();
+    let mut seen_foreign = wake_foreign.current();
+    assert!(wait_for(
+        &wake_home,
+        &mut seen_home,
+        Duration::from_secs(5),
+        || {
+            home.pump();
+            home.role() == Role::Own && (home.screen().cols, home.screen().rows) == (100, 30)
+        }
+    ));
+    assert!(wait_for(
+        &wake_foreign,
+        &mut seen_foreign,
+        Duration::from_secs(5),
+        || {
+            foreign.pump();
+            foreign.role() == Role::Attach
+                && (foreign.screen().cols, foreign.screen().rows) == (100, 30)
+        }
+    ));
+
+    // 1. Foreign Stage tries to focus/resize with vacant-only transient lease while home owns:
+    //    must be refused without stealing durable `Role::Own` or resizing the 100x30 PTY!
+    let foreign_opts = TakeOptions {
+        size: Some((70, 22)),
+        if_vacant: true,
+        transient: true,
+        ..TakeOptions::default()
+    };
+    foreign.send_take_and_resize_with(70, 22, foreign_opts.clone());
+    assert!(
+        wait_for(
+            &wake_foreign,
+            &mut seen_foreign,
+            Duration::from_secs(5),
+            || {
+                foreign.pump();
+                !foreign.take_notices().is_empty()
+            }
+        ),
+        "foreign take while owned must emit refusal notice"
+    );
+    home.pump();
+    assert_eq!(
+        home.role(),
+        Role::Own,
+        "home Stage must keep durable Role::Own"
+    );
+    assert_eq!(foreign.role(), Role::Attach);
+    assert!(!foreign.is_transient_owner());
+    assert_eq!((home.screen().cols, home.screen().rows), (100, 30));
+    assert_eq!((foreign.screen().cols, foreign.screen().rows), (100, 30));
+
+    // 2. Once home releases durable ownership (vacant terminal), foreign acquires a transient
+    //    lease at 70x22.
+    home.send_release(None);
+    assert!(wait_for(
+        &wake_home,
+        &mut seen_home,
+        Duration::from_secs(5),
+        || {
+            home.pump();
+            home.role() == Role::Attach
+        }
+    ));
+    foreign.send_take_and_resize_with(70, 22, foreign_opts);
+    assert!(
+        wait_for(
+            &wake_foreign,
+            &mut seen_foreign,
+            Duration::from_secs(5),
+            || {
+                foreign.pump();
+                foreign.is_transient_owner()
+                    && (foreign.screen().cols, foreign.screen().rows) == (70, 22)
+            }
+        ),
+        "foreign Stage should acquire transient lease when vacant"
+    );
+
+    // 3. On blur, `release_transient_lease()` demotes foreign back to `Role::Attach` and
+    //    atomically restores the pre-lease 100x30 PTY size!
+    assert!(foreign.release_transient_lease());
+    assert!(wait_for(
+        &wake_foreign,
+        &mut seen_foreign,
+        Duration::from_secs(5),
+        || {
+            foreign.pump();
+            foreign.role() == Role::Attach && !foreign.is_transient_owner()
+        }
+    ));
+    assert!(
+        wait_for(&wake_home, &mut seen_home, Duration::from_secs(5), || {
+            home.pump();
+            (home.screen().cols, home.screen().rows) == (100, 30)
+        }),
+        "releasing transient lease must restore pre-lease PTY size 100x30"
     );
 }

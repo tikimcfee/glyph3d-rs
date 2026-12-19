@@ -300,6 +300,25 @@ impl GroupNodes {
         true
     }
 
+    /// Set group `gid`'s full local transform, per-axis scale, and appearance tint/blend.
+    /// Marks only the changed row dirty for incremental GPU upload on the next frame flush.
+    pub(crate) fn set_transform(
+        &mut self,
+        gid: u32,
+        local: Similarity,
+        post_scale: [f32; 3],
+        appearance: Appearance,
+    ) -> bool {
+        let Some(&h) = self.nodes.get(gid as usize) else {
+            return false;
+        };
+        let t = &mut self.tables.get_mut();
+        let _ = t.set_local(h, local);
+        let _ = t.set_post_scale(h, post_scale);
+        let _ = t.set_appearance(h, appearance);
+        true
+    }
+
     /// Set group `gid`'s own alpha (hide = 0, show = 1).
     pub(crate) fn set_alpha(&mut self, gid: u32, alpha: f32) -> bool {
         let Some(&h) = self.nodes.get(gid as usize) else {

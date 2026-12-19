@@ -6,13 +6,22 @@ use std::time::Instant;
 
 use glyph_compose::SceneDump;
 use glyph_ui::UiDrawList;
-use glyph_wm::{OutputId, WmAction};
+use glyph_wm::{LayerSurfaceId, OutputId, Rect2D, WmAction};
 use winit::window::CursorIcon;
 
 use super::hud::OutputHudIds;
 use super::templates::RenderedTemplate;
 use super::StageApp;
 use crate::input::HudHitRegion;
+
+/// One rendered live guest HUD card cached on an output for pointer hit-testing.
+#[derive(Clone, Debug)]
+pub(super) struct RenderedLiveHudCard {
+    pub(super) name: String,
+    pub(super) layer_id: LayerSurfaceId,
+    pub(super) rect: Rect2D,
+    pub(super) draw_list: UiDrawList,
+}
 
 /// One output's HUD, hit-testing, pacing and camera state.
 pub(super) struct OutputState {
@@ -23,6 +32,8 @@ pub(super) struct OutputState {
     pub(super) perf_hud: Option<UiDrawList>,
     /// Template cards drawn last frame.
     pub(super) template_cards: Vec<RenderedTemplate>,
+    /// Live guest HUD cards drawn last frame.
+    pub(super) live_hud_cards: Vec<RenderedLiveHudCard>,
     /// The next frame here was caused by a probe, so it must not schedule another.
     pub(super) probe_redraw_pending: bool,
     pub(super) scene_dump: Option<SceneDump>,
@@ -34,6 +45,8 @@ pub(super) struct OutputState {
     pub(super) dock_surface_bounds: (usize, usize),
     /// `(total, fit)` hidden terminals in the dock, for wheel scrolling.
     pub(super) dock_hidden_bounds: (usize, usize),
+    /// `(total, fit)` resident live apps in the dock `Apps` tab, for wheel scrolling.
+    pub(super) dock_app_bounds: (usize, usize),
     /// The user turned or zoomed the 3D camera here (`Alt+drag` / `Alt+scroll`), so animation
     /// keeps that angle until `Mod+0` or leaving 3D.
     pub(super) user_orbited_3d: bool,
@@ -46,6 +59,7 @@ impl OutputState {
             hit_regions: Vec::new(),
             perf_hud: None,
             template_cards: Vec::new(),
+            live_hud_cards: Vec::new(),
             probe_redraw_pending: false,
             scene_dump: None,
             last_frame_at: None,
@@ -53,6 +67,7 @@ impl OutputState {
             cursor: None,
             dock_surface_bounds: (0, 0),
             dock_hidden_bounds: (0, 0),
+            dock_app_bounds: (0, 0),
             user_orbited_3d: false,
         }
     }
@@ -134,6 +149,7 @@ mod tests {
                 rect: Rect2D::new(0.0, 0.0, 10.0, 10.0),
                 draw_list: draws,
             }],
+            live_hud_cards: Vec::new(),
             probe_redraw_pending: true,
             scene_dump: None,
             last_frame_at: Some(Instant::now()),
@@ -141,6 +157,7 @@ mod tests {
             cursor: Some(CursorIcon::Grab),
             dock_surface_bounds: (4, 2),
             dock_hidden_bounds: (3, 1),
+            dock_app_bounds: (5, 3),
             user_orbited_3d: true,
         }
     }
@@ -176,14 +193,22 @@ mod tests {
         assert_ne!(next, out);
         app.outputs.insert(next, OutputState::new(hud));
         let fresh = &app.outputs[&next];
-        assert!(fresh.hit_regions.is_empty() && fresh.template_cards.is_empty());
+        assert!(
+            fresh.hit_regions.is_empty()
+                && fresh.template_cards.is_empty()
+                && fresh.live_hud_cards.is_empty()
+        );
         assert!(
             fresh.perf_hud.is_none() && fresh.cursor.is_none() && fresh.last_frame_at.is_none()
         );
         assert!(!fresh.probe_redraw_pending && !fresh.continuous_frame && !fresh.user_orbited_3d);
         assert_eq!(
-            (fresh.dock_surface_bounds, fresh.dock_hidden_bounds),
-            ((0, 0), (0, 0))
+            (
+                fresh.dock_surface_bounds,
+                fresh.dock_hidden_bounds,
+                fresh.dock_app_bounds
+            ),
+            ((0, 0), (0, 0), (0, 0))
         );
     }
 }

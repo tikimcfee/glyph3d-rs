@@ -628,7 +628,7 @@ mod unix_runner {
 
     /// Connect and subscribe to Stage's `WmEvent` stream, returning the reader positioned right
     /// after the `SubscribeEvents` acknowledgement.
-    fn open_event_stream(socket: &Path) -> Result<BufReader<UnixStream>, String> {
+    pub(crate) fn open_event_stream(socket: &Path) -> Result<BufReader<UnixStream>, String> {
         let expected_uid = local_sock::current_euid();
         local_sock::check_socket_parent(socket, expected_uid)
             .map_err(|e| format!("refusing control socket {}: {e}", socket.display()))?;
@@ -799,7 +799,7 @@ mod unix_runner {
 }
 
 #[cfg(unix)]
-pub(crate) use unix_runner::run_tour;
+pub(crate) use unix_runner::{open_event_stream, run_tour};
 
 #[cfg(not(unix))]
 pub(crate) fn run_tour<W1: Write, W2: Write>(

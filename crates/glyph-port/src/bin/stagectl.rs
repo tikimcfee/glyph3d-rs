@@ -4,6 +4,7 @@
 //! [`glyph_port::WmEvent`] frames over a Unix domain socket (`--socket <PATH>` or
 //! `GLYPH_STAGE_SOCKET`) while remaining 100% host- and adapter-agnostic.
 
+mod stagectl_live;
 mod stagectl_tour;
 
 use std::ffi::OsString;
@@ -81,6 +82,8 @@ enum ParsedAction {
     Tour {
         start_step: usize,
     },
+    /// `live ...`: run by `stagectl_live`, which reads the guest's source and may send it in parts.
+    Live(stagectl_live::LiveAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +188,9 @@ fn take_global_option(
 
 fn is_subcommand_value_flag(arg: &str, subcommand: Option<&str>) -> bool {
     if subcommand == Some("attach") && arg == "--group" {
+        return true;
+    }
+    if subcommand == Some("live") && matches!(arg, "--hook" | "--file") {
         return true;
     }
     matches!(
@@ -343,6 +349,7 @@ fn parse_subcommand(
         "attach" => parse_attach_subcommand(args, literal_from),
         "rename" => parse_rename_subcommand(args, literal_from),
         "palette" => parse_palette_subcommand(args, literal_from),
+        "dock-tab" => parse_dock_tab_subcommand(args),
         "guide" => parse_guide_subcommand(args),
         "viewer" => parse_viewer_subcommand(args, literal_from),
         "tour" => parse_tour_subcommand(args, literal_from),
@@ -482,6 +489,7 @@ fn parse_subcommand(
         "template" => parse_registry_subcommand(PayloadKind::Template, args, literal_from),
         "probe" => parse_registry_subcommand(PayloadKind::Probe, args, literal_from),
         "settings" => parse_settings_subcommand(args),
+        "live" => stagectl_live::parse_with_literal(args, literal_from).map(ParsedAction::Live),
         other => Err(format!("unknown command '{other}' (try --help)")),
     }
 }
@@ -1238,6 +1246,22 @@ fn parse_tour_subcommand(args: &[String], literal_from: usize) -> Result<ParsedA
     Ok(ParsedAction::Tour { start_step })
 }
 
+fn parse_dock_tab_subcommand(args: &[String]) -> Result<ParsedAction, String> {
+    let Some((raw, rest)) = args.split_first() else {
+        return Err("usage: stagectl dock-tab <workspace|apps>".to_owned());
+    };
+    reject_extra_args("dock-tab", rest)?;
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "workspace" | "apps" => Ok(ParsedAction::Command(ControlCommand::SetDockTab {
+            tab: normalized,
+        })),
+        _ => Err(format!(
+            "unknown dock tab '{raw}' (expected 'workspace' or 'apps')"
+        )),
+    }
+}
+
 fn parse_settings_subcommand(args: &[String]) -> Result<ParsedAction, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
@@ -1683,6 +1707,9 @@ fn materialize_command(action: ParsedAction) -> Result<ControlCommand, String> {
         ParsedAction::Tour { .. } => {
             Err("internal error: tour should be dispatched directly".to_owned())
         }
+        ParsedAction::Live(_) => {
+            Err("internal error: live should be dispatched directly".to_owned())
+        }
         ParsedAction::Command(ControlCommand::CaptureOutput { output_id, path }) => {
             Ok(ControlCommand::CaptureOutput {
                 output_id,
@@ -1915,6 +1942,15 @@ fn format_inspect_extensions(val: &serde_json::Value, out: &mut String) {
     }
     if !parts.is_empty() {
         out.push_str(&format!("  extensions: {}\n", parts.join("  ")));
+    }
+    if val.get("isolated").and_then(serde_json::Value::as_bool) == Some(true) {
+        out.push_str("  isolated:   yes\n");
+    }
+    if let Some(cfg) = str_field(val, "config_path") {
+        out.push_str(&format!("  config:     {cfg}\n"));
+    }
+    if let Some(live_dir) = str_field(val, "live_dir") {
+        out.push_str(&format!("  live dir:   {live_dir}\n"));
     }
     if let Some(err) = str_field(val, "plugin_error") {
         out.push_str(&format!("  plugin err: {err}\n"));
@@ -2166,6 +2202,10 @@ fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse) -> String
                 "guide closed".to_owned()
             }
         }
+        ControlCommand::SetDockTab { .. } => match str_field(result, "tab") {
+            Some(tab) => format!("dock tab: {tab}"),
+            None => "dock tab updated".to_owned(),
+        },
         ControlCommand::SetFileViewer { .. } => {
             if result.get("open").and_then(serde_json::Value::as_bool) == Some(true) {
                 match (
@@ -2459,6 +2499,11 @@ fn run_cli<W1: Write, W2: Write>(
             action: ParsedAction::Tour { start_step },
             ..
         } => stagectl_tour::run_tour(&socket, start_step, stdout, stderr),
+        CliOutcome::Run {
+            socket,
+            raw_json,
+            action: ParsedAction::Live(action),
+        } => stagectl_live::run(&socket, action, raw_json, stdout, stderr),
         CliOutcome::Run {
             socket,
             raw_json,
@@ -3305,6 +3350,18 @@ mod tests {
             ControlCommand::SetSettingsWindow {
                 open: false,
                 tab: None
+            }
+        );
+        assert_eq!(
+            command(&["dock-tab", "apps"]),
+            ControlCommand::SetDockTab {
+                tab: "apps".to_owned()
+            }
+        );
+        assert_eq!(
+            command(&["dock-tab", "WORKSPACE"]),
+            ControlCommand::SetDockTab {
+                tab: "workspace".to_owned()
             }
         );
         for (kind, file) in [("template", "-"), ("probe", "p.json")] {
@@ -4268,6 +4325,64 @@ mod tests {
                 label: String::new(),
                 window: None,
                 target: Some("dev/t3".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn live_os_verbs_parse_through_top_level_cli_with_global_flags() {
+        let enable = parse_cli(
+            s(&["live", "enable", "arc_stage", "--hook", "arrange", "--json"]),
+            Some(OsString::from("/tmp/s.sock")),
+        )
+        .expect("live enable with --hook and trailing --json");
+        assert_eq!(
+            enable,
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/s.sock"),
+                raw_json: true,
+                action: ParsedAction::Live(stagectl_live::LiveAction::Send(
+                    glyph_port::LiveCommand::Enable {
+                        name: "arc_stage".to_owned(),
+                        hook: Some("arrange".to_owned()),
+                    },
+                )),
+            }
+        );
+
+        let eval_file = parse_cli(
+            s(&["live", "eval", "--file", "snippet.rs", "--json"]),
+            Some(OsString::from("/tmp/s.sock")),
+        )
+        .expect("live eval --file with trailing --json");
+        assert_eq!(
+            eval_file,
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/s.sock"),
+                raw_json: true,
+                action: ParsedAction::Live(stagectl_live::LiveAction::Eval {
+                    input: stagectl_live::EvalInput::File("snippet.rs".to_owned()),
+                }),
+            }
+        );
+
+        let send_literal = parse_cli(
+            s(&["live", "send", "os_procman", "ping", "--", "--help"]),
+            Some(OsString::from("/tmp/s.sock")),
+        )
+        .expect("live send with -- escaped payload");
+        assert_eq!(
+            send_literal,
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/s.sock"),
+                raw_json: false,
+                action: ParsedAction::Live(stagectl_live::LiveAction::Send(
+                    glyph_port::LiveCommand::Send {
+                        name: "os_procman".to_owned(),
+                        topic: "ping".to_owned(),
+                        payload: "--help".to_owned(),
+                    },
+                )),
             }
         );
     }

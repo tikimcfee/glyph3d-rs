@@ -71,6 +71,7 @@ fn sample_model(side: DockSide) -> DockSidebarModel {
         hidden_scroll: 0,
         moving: false,
         resizing: false,
+        ..DockSidebarModel::default()
     }
 }
 
@@ -86,6 +87,8 @@ fn dock_sidebar_left_and_right_pass_validation_and_expose_all_hit_boxes() {
             "dock:drag_move",
             "dock:flip_side",
             "dock:toggle_collapse",
+            "dock:tab:workspace",
+            "dock:tab:apps",
             "ws:1",
             "ws:2",
             "ws:3",
@@ -510,4 +513,246 @@ fn an_open_terminals_cross_hides_its_window_and_a_hidden_ones_kills() {
         .find(|r| r.rect == armed_row.rect)
         .expect("armed row box");
     assert!(armed_box.border_width > 0.0);
+}
+
+#[test]
+fn dock_tab_helpers_round_trip() {
+    assert_eq!(DockTab::default(), DockTab::Workspace);
+    assert_eq!(DockTab::Workspace.as_str(), "workspace");
+    assert_eq!(DockTab::Apps.as_str(), "apps");
+    assert_eq!(DockTab::parse("workspace"), Some(DockTab::Workspace));
+    assert_eq!(DockTab::parse("APPS"), Some(DockTab::Apps));
+    assert_eq!(DockTab::parse("  Apps  "), Some(DockTab::Apps));
+    assert_eq!(DockTab::parse("other"), None);
+}
+
+#[test]
+fn dock_apps_tab_renders_running_paused_faulted_rows_summary_and_hit_boxes() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.notice = None;
+    model.active_tab = DockTab::Apps;
+    model.live_summary = DockLiveSummary {
+        live_runtime: true,
+        running_count: 1,
+        total_count: 3,
+        world_owner: None,
+        arrange_owner: Some("arc_stage".into()),
+        boot_errors: Vec::new(),
+    };
+    model.live_apps = vec![
+        DockLiveAppEntry {
+            name: "arc_stage".into(),
+            enabled: true,
+            faulted: false,
+            kept: true,
+            kept_current: true,
+            hooks: vec!["arrange".into(), "hud".into()],
+            muted_hooks: Vec::new(),
+            world_owner: false,
+            arrange_owner: true,
+            fuel: 20_400,
+            alloc_bytes: 16_384,
+            last_error: None,
+        },
+        DockLiveAppEntry {
+            name: "os_launcher".into(),
+            enabled: false,
+            faulted: false,
+            kept: true,
+            kept_current: false,
+            hooks: vec!["hud".into(), "event".into()],
+            muted_hooks: vec!["hud".into()],
+            world_owner: false,
+            arrange_owner: false,
+            fuel: 1_200,
+            alloc_bytes: 4096,
+            last_error: None,
+        },
+        DockLiveAppEntry {
+            name: "broken_app".into(),
+            enabled: true,
+            faulted: true,
+            kept: false,
+            kept_current: false,
+            hooks: vec!["world".into()],
+            muted_hooks: Vec::new(),
+            world_owner: false,
+            arrange_owner: false,
+            fuel: 500_000,
+            alloc_bytes: 0,
+            last_error: Some("fuel budget exceeded\nat line 12".into()),
+        },
+    ];
+
+    for (w, h) in [
+        (180.0, 600.0),
+        (240.0, 900.0),
+        (360.0, 900.0),
+        (180.0, 180.0),
+    ] {
+        let (dl, _) = build_dock_sidebar_with_capacities(&model, (w, h), &theme);
+        validate_draw_list(&dl).unwrap_or_else(|e| panic!("apps tab failed at ({w}x{h}): {e}"));
+    }
+
+    let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 900.0), &theme);
+    assert_eq!(caps.open_surfaces, 0);
+    assert_eq!(caps.hidden_terminals, 0);
+    assert!(caps.live_apps >= 3);
+
+    // Tab bar shows the live count badge and hides Workspace-only sections.
+    assert!(dl.texts.iter().any(|t| t.text == "Apps 3"));
+    assert!(!dl.hit_boxes.iter().any(|h| h.id == "ws:1"));
+    assert!(!dl.hit_boxes.iter().any(|h| h.id == "dock:surface_list"));
+
+    // Summary strip shows running count and exclusive owners.
+    assert!(dl.texts.iter().any(|t| t.text == "1/3 running"));
+    assert!(dl
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Arrange: arc_stage")));
+
+    // Status labels, fuel, and kept markers appear cleanly.
+    assert!(dl.texts.iter().any(|t| t.text == "RUNNING"));
+    assert!(dl.texts.iter().any(|t| t.text == "PAUSED"));
+    assert!(dl.texts.iter().any(|t| t.text == "FAULTED"));
+    assert!(dl.texts.iter().any(|t| t.text.contains("20k")));
+    assert!(dl.texts.iter().any(|t| t.text.contains("[ARR]")));
+    assert!(dl.texts.iter().any(|t| t.text == "Kept"));
+    assert!(dl.texts.iter().any(|t| t.text == "Kept*"));
+    assert!(dl.texts.iter().any(|t| t.text == "Keep"));
+
+    // Calm borderless aesthetic: neither dock:app_list nor app cards draw outer borders.
+    let list_hb = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:app_list")
+        .expect("dock:app_list hit box");
+    assert!(!dl
+        .rects
+        .iter()
+        .any(|r| r.rect == list_hb.rect && r.border_width > 0.0));
+    for name in ["arc_stage", "os_launcher", "broken_app"] {
+        let toggle_id = format!("dock:app:toggle:{name}");
+        let keep_id = format!("dock:app:keep:{name}");
+        let unload_id = format!("dock:app:unload:{name}");
+
+        let toggle_hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == toggle_id)
+            .unwrap_or_else(|| panic!("missing {toggle_id}"));
+        let row_rect = dl
+            .rects
+            .iter()
+            .find(|r| r.rect == toggle_hb.rect)
+            .expect("app row box");
+        assert_eq!(row_rect.border_width, 0.0, "app row must be borderless");
+
+        // Center of row hits toggle, while inline Keep and Unload buttons win hit precedence.
+        let (tcx, tcy) = center_of(toggle_hb.rect);
+        assert_eq!(dl.hit_test(tcx, tcy), Some(toggle_id.as_str()));
+
+        let keep_hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == keep_id)
+            .unwrap_or_else(|| panic!("missing {keep_id}"));
+        let (kcx, kcy) = center_of(keep_hb.rect);
+        assert_eq!(dl.hit_test(kcx, kcy), Some(keep_id.as_str()));
+
+        let unload_hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == unload_id)
+            .unwrap_or_else(|| panic!("missing {unload_id}"));
+        let (ucx, ucy) = center_of(unload_hb.rect);
+        assert_eq!(dl.hit_test(ucx, ucy), Some(unload_id.as_str()));
+    }
+}
+
+#[test]
+fn dock_apps_tab_empty_static_build_and_boot_errors_validate() {
+    let theme = ThemeTokens::dark();
+
+    // 1. Static rustc build (live_runtime == false).
+    let mut static_model = sample_model(DockSide::Right);
+    static_model.notice = None;
+    static_model.active_tab = DockTab::Apps;
+    static_model.live_summary = DockLiveSummary {
+        live_runtime: false,
+        ..DockLiveSummary::default()
+    };
+    let dl_static = build_dock_sidebar(&static_model, (240.0, 720.0), &theme);
+    validate_draw_list(&dl_static).expect("static apps tab valid");
+    assert!(dl_static
+        .texts
+        .iter()
+        .any(|t| t.text == "Launch via stage-relax.sh for live apps"));
+
+    // 2. Live build with 0 apps loaded + boot errors.
+    let mut live_empty = sample_model(DockSide::Left);
+    live_empty.notice = None;
+    live_empty.active_tab = DockTab::Apps;
+    live_empty.live_summary = DockLiveSummary {
+        live_runtime: true,
+        running_count: 0,
+        total_count: 0,
+        world_owner: None,
+        arrange_owner: None,
+        boot_errors: vec![
+            (
+                "bad_mod".into(),
+                "expected `;` at line 4\nmore context".into(),
+            ),
+            ("old_mod".into(), "missing export".into()),
+        ],
+    };
+    let dl_empty = build_dock_sidebar(&live_empty, (240.0, 720.0), &theme);
+    validate_draw_list(&dl_empty).expect("live empty + boot errors valid");
+    assert!(dl_empty
+        .texts
+        .iter()
+        .any(|t| t.text == "No resident apps loaded"));
+    assert!(dl_empty.texts.iter().any(|t| t.text == "BOOT ERRORS"));
+    assert!(dl_empty
+        .texts
+        .iter()
+        .any(|t| t.text.contains("bad_mod: expected `;` at line 4")));
+}
+
+#[test]
+fn dock_apps_tab_scroll_slicing_clamps_overshoot_and_reports_capacity() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.notice = None;
+    model.active_tab = DockTab::Apps;
+    model.live_apps = (0..16)
+        .map(|i| DockLiveAppEntry {
+            name: format!("app_{i:02}"),
+            enabled: i % 2 == 0,
+            hooks: vec!["hud".into()],
+            fuel: 5_000,
+            ..DockLiveAppEntry::default()
+        })
+        .collect();
+    model.live_summary = DockLiveSummary {
+        live_runtime: true,
+        running_count: 8,
+        total_count: 16,
+        ..DockLiveSummary::default()
+    };
+    model.live_app_scroll = 999;
+
+    let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 480.0), &theme);
+    validate_draw_list(&dl).expect("scrolled apps tab valid");
+    let app_hits: Vec<&str> = dl
+        .hit_boxes
+        .iter()
+        .filter(|h| h.id.starts_with("dock:app:toggle:"))
+        .map(|h| h.id.as_str())
+        .collect();
+    assert!(caps.live_apps > 0 && caps.live_apps < 16);
+    assert_eq!(app_hits.len(), caps.live_apps);
+    assert_eq!(app_hits.last().copied(), Some("dock:app:toggle:app_15"));
 }

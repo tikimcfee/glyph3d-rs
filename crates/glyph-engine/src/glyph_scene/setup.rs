@@ -316,6 +316,10 @@ impl GlyphScene {
             environment: super::environment::Environment::new(),
             item_table,
             library_tick_ms: Cell::new((0.0, 0.0)),
+            custom_quads: Vec::new(),
+            custom_cubes: Vec::new(),
+            custom_meshes_gen: 0,
+            custom_clear_color: None,
         }
     }
 

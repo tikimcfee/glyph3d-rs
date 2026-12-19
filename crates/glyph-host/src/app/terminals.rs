@@ -45,6 +45,9 @@ pub(super) struct StageTerminals {
     kills: HashMap<Ticket, SurfaceId>,
     /// Label changes termd has not answered, by the terminal's dock key.
     pub(super) labels: HashMap<Ticket, String>,
+    /// Shared `termd` labels waiting for an in-flight spawn to finish attaching before calling
+    /// `set_label` (eliminates any race between `Spawn` and `SetLabel` job threads).
+    pub(super) pending_spawn_labels: HashMap<SurfaceId, String>,
     /// The snapshot version each waiting window last asked to attach at.
     tried: HashMap<SurfaceId, u64>,
     /// The boot decision, until the local namespace first answers.
@@ -80,6 +83,7 @@ impl StageTerminals {
             requests: HashMap::new(),
             kills: HashMap::new(),
             labels: HashMap::new(),
+            pending_spawn_labels: HashMap::new(),
             tried: HashMap::new(),
             boot: None,
             known_local: None,
@@ -180,7 +184,7 @@ impl StageApp {
         let opened = match &spawn {
             Some(opts) => {
                 let sid = self.alloc_surface_id();
-                let provider = TerminalProvider::unborn(
+                let mut provider = TerminalProvider::unborn(
                     sid,
                     target.clone(),
                     opts.clone(),
@@ -188,6 +192,7 @@ impl StageApp {
                     &why,
                     DEFAULT_CELL_SIZE,
                 );
+                provider.set_home_namespace(false);
                 self.register_provider_window_split(
                     HostProvider::Terminal(Box::new(provider)),
                     None,
@@ -236,8 +241,11 @@ impl StageApp {
         split: SplitPlacement,
         focus: bool,
     ) -> Option<(WindowId, SurfaceId)> {
+        let is_home = target == self.terms.local;
         let sid = self.alloc_surface_id();
-        let provider = TerminalProvider::waiting(sid, target, id, title, why, DEFAULT_CELL_SIZE);
+        let mut provider =
+            TerminalProvider::waiting(sid, target, id, title, why, DEFAULT_CELL_SIZE);
+        provider.set_home_namespace(is_home);
         self.register_provider_window_split(
             HostProvider::Terminal(Box::new(provider)),
             None,
@@ -405,18 +413,39 @@ impl StageApp {
         cwd: Option<String>,
         split: SplitPlacement,
     ) -> Result<(WindowId, SurfaceId), String> {
-        let id = self.terms.spawner.next_id();
-        let opts = self.terms.spawner.local(id.clone(), command, cwd.clone());
         let local = self.terms.local.clone();
+        self.spawn_terminal_with_placement_in(title, command, cwd, split, local)
+    }
+
+    /// Opens a window for a new terminal in `target` (local Stage group or another local
+    /// `g3d-termd` namespace) and asks the directory to spawn it there.
+    pub(super) fn spawn_terminal_with_placement_in(
+        &mut self,
+        title: Option<String>,
+        command: Option<Vec<String>>,
+        cwd: Option<String>,
+        split: SplitPlacement,
+        target: Target,
+    ) -> Result<(WindowId, SurfaceId), String> {
+        let id = self.terms.spawner.next_id();
+        let is_local = target == self.terms.local;
+        let opts = if is_local {
+            self.terms.spawner.local(id.clone(), command, cwd.clone())
+        } else {
+            self.terms
+                .spawner
+                .foreign_local(id.clone(), command, cwd.clone())
+        };
         let sid = self.alloc_surface_id();
-        let provider = TerminalProvider::unborn(
+        let mut provider = TerminalProvider::unborn(
             sid,
-            local.clone(),
+            target.clone(),
             opts.clone(),
             title,
             "starting",
             DEFAULT_CELL_SIZE,
         );
+        provider.set_home_namespace(is_local);
         let Some((win_id, sid)) = self.register_provider_window_split(
             HostProvider::Terminal(Box::new(provider)),
             None,
@@ -428,10 +457,12 @@ impl StageApp {
             self.record_diagnostic_error("terminal", TERM_ERR, &err);
             return Err(err);
         };
-        let ticket = self.terms.dir.spawn(&local, opts);
+        let ticket = self.terms.dir.spawn(&target, opts);
         self.terms.requests.insert(ticket, sid);
-        // Asked for here: if its window closes before termd lists it, it stays closed.
-        self.terms.asked.insert(id);
+        if is_local {
+            // Asked for here: if its window closes before termd lists it, it stays closed.
+            self.terms.asked.insert(id);
+        }
         tracing::info!(
             target: "glyph_host::terminal",
             window_id = win_id.0,
@@ -579,6 +610,7 @@ impl StageApp {
             }
         }
 
+        let mut attached_to_label: Vec<(Target, String, String)> = Vec::new();
         for done in self.terms.dir.take_done() {
             changed = true;
             let providers = &self.providers;
@@ -591,16 +623,36 @@ impl StageApp {
                 continue;
             };
             match done.result {
-                Ok(session) => term.attach(session),
+                Ok(session) => {
+                    term.attach(session);
+                    if let Some(pending_label) = self.terms.pending_spawn_labels.remove(&sid) {
+                        attached_to_label.push((
+                            term.target().clone(),
+                            term.id().to_owned(),
+                            pending_label,
+                        ));
+                    }
+                }
                 Err(err) => {
                     if term.spawn_options().is_some() {
                         self.terms.asked.remove(term.id());
                     }
+                    self.terms.pending_spawn_labels.remove(&sid);
                     term.wait(&err);
                     self.terms.tried.insert(sid, snapshot.version);
                     tracing::warn!(target: "glyph_host::terminal", error = %err, "terminal request failed");
                     self.record_diagnostic_error("terminal", TERM_ERR, err);
                 }
+            }
+        }
+        for (target, id, pending_label) in attached_to_label {
+            if let Err(err) = self.rename_terminal(&target, &id, &pending_label) {
+                tracing::debug!(
+                    target: "glyph_host::terminal",
+                    %id,
+                    error = %err,
+                    "deferred post-spawn set_label skipped"
+                );
             }
         }
 
@@ -661,6 +713,9 @@ impl StageApp {
         // A window closed before it was ever focused is no longer new.
         let providers = &self.providers;
         self.terms.unseen.retain(|sid| providers.contains_key(sid));
+        self.terms
+            .pending_spawn_labels
+            .retain(|sid, _| providers.contains_key(sid));
         let held: HashSet<Target> = providers
             .values()
             .filter_map(|p| match p {

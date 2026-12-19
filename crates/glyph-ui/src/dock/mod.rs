@@ -4,6 +4,7 @@
 //! launch shortcuts, notice banner, and scrollable open-surface list) and the collapsed edge
 //! pull-tab as pure GPU-ready [`UiDrawList`] primitives.
 
+mod apps;
 mod lists;
 mod painter;
 mod sections;
@@ -119,11 +120,87 @@ pub struct DockHiddenTerminalEntry {
     pub window: Option<DockSurfaceEntry>,
 }
 
+/// Which sidebar tab is active in the expanded Stage dock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockTab {
+    #[default]
+    Workspace,
+    Apps,
+}
+
+impl DockTab {
+    /// Canonical lowercase name (`"workspace"` or `"apps"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Apps => "apps",
+        }
+    }
+
+    /// Parse `"workspace"` or `"apps"` case-insensitively.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "workspace" => Some(Self::Workspace),
+            "apps" => Some(Self::Apps),
+            _ => None,
+        }
+    }
+}
+
+/// One resident live program shown in the dock sidebar's `Apps` tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockLiveAppEntry {
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub faulted: bool,
+    #[serde(default)]
+    pub kept: bool,
+    #[serde(default)]
+    pub kept_current: bool,
+    #[serde(default)]
+    pub hooks: Vec<String>,
+    #[serde(default)]
+    pub muted_hooks: Vec<String>,
+    #[serde(default)]
+    pub world_owner: bool,
+    #[serde(default)]
+    pub arrange_owner: bool,
+    #[serde(default)]
+    pub fuel: u64,
+    #[serde(default)]
+    pub alloc_bytes: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Aggregate runtime summary shown in the dock sidebar's `Apps` tab header.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockLiveSummary {
+    #[serde(default)]
+    pub live_runtime: bool,
+    #[serde(default)]
+    pub running_count: usize,
+    #[serde(default)]
+    pub total_count: usize,
+    #[serde(default)]
+    pub world_owner: Option<String>,
+    #[serde(default)]
+    pub arrange_owner: Option<String>,
+    #[serde(default)]
+    pub boot_errors: Vec<(String, String)>,
+}
+
 /// Visible row capacities reported by [`build_dock_sidebar_with_capacities`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DockListCapacities {
     pub open_surfaces: usize,
     pub hidden_terminals: usize,
+    pub live_apps: usize,
 }
 
 /// Data model for the expanded Stage dock sidebar surface.
@@ -162,6 +239,18 @@ pub struct DockSidebarModel {
     /// True while dragging the inner resize edge.
     #[serde(default)]
     pub resizing: bool,
+    /// Which sidebar tab is active (`Workspace` by default, or `Apps`).
+    #[serde(default)]
+    pub active_tab: DockTab,
+    /// Aggregate live resident-program summary (runtime availability, counts, owners, boot errors).
+    #[serde(default)]
+    pub live_summary: DockLiveSummary,
+    /// Loaded resident live programs displayed when `active_tab == DockTab::Apps`.
+    #[serde(default)]
+    pub live_apps: Vec<DockLiveAppEntry>,
+    /// First visible row index in `live_apps` (for wheel scrolling).
+    #[serde(default)]
+    pub live_app_scroll: usize,
 }
 
 /// Clamp `scroll` so the open-surfaces list never scrolls past its final page.
@@ -219,10 +308,16 @@ pub fn build_dock_sidebar_with_capacities(
         return (dock.dl, DockListCapacities::default());
     }
     dock.header();
+    dock.tab_bar();
     dock.notice();
-    dock.workspaces();
-    dock.controls();
-    let capacities = dock.lists();
+    let capacities = match model.active_tab {
+        DockTab::Workspace => {
+            dock.workspaces();
+            dock.controls();
+            dock.lists()
+        }
+        DockTab::Apps => dock.apps_view(),
+    };
     dock.footer();
     dock.resize_edge();
     (dock.dl, capacities)

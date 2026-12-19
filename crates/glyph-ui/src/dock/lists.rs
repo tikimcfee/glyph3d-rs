@@ -134,6 +134,7 @@ impl Painter<'_> {
         DockListCapacities {
             open_surfaces: self.window_list(windows_h),
             hidden_terminals: groups_h.map_or(0, |h| self.group_list(h)),
+            live_apps: 0,
         }
     }
 

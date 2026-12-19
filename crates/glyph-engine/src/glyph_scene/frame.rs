@@ -218,6 +218,19 @@ impl GlyphScene {
         );
 
         let meshes = self.controller.as_ref().map(|ctrl| ctrl.scene.mesh_draws());
+        let (meshes_generation, quads, cubes) = if self.custom_meshes_gen > 0 {
+            (
+                self.custom_meshes_gen,
+                self.custom_quads.as_slice(),
+                self.custom_cubes.as_slice(),
+            )
+        } else {
+            (
+                meshes.map_or(0, |m| m.revision),
+                meshes.map_or(&[][..], |m| &m.quads),
+                meshes.map_or(&[][..], |m| &m.cubes),
+            )
+        };
         let costs = FrameCosts {
             rows: self.nodes.last_flush().0,
             faces: if face_runs.is_empty() {
@@ -238,7 +251,9 @@ impl GlyphScene {
             view_proj: uniform.view_proj,
             eye: uniform.eye,
             px_scale,
-            clear_color: glyph_config::settings().glyph_scene.clear_color,
+            clear_color: self
+                .custom_clear_color
+                .unwrap_or_else(|| glyph_config::settings().glyph_scene.clear_color),
             env,
             backdrops: phase_draws.backdrops,
             glyph_ranges,
@@ -259,9 +274,9 @@ impl GlyphScene {
             faces_generation: self.library_faces.as_ref().map_or(0, |f| f.generation()),
             faces: self.library_faces.as_ref().map(|f| f.image()),
             face_runs,
-            meshes_generation: meshes.map_or(0, |m| m.revision),
-            quads: meshes.map_or(&[], |m| &m.quads),
-            cubes: meshes.map_or(&[], |m| &m.cubes),
+            meshes_generation,
+            quads,
+            cubes,
             slots: self.field.host_slots(),
             group_overrides: self.field.group_overrides(),
             group_overrides_version: self.field.group_overrides_version(),

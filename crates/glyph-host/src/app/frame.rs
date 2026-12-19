@@ -489,7 +489,45 @@ impl StageApp {
                 .send(glyph_wayland::WaylandCommand::SetSelection { text });
         }
         let clipboard_reads_dirty = self.drain_clipboard_reads();
-        let watchers_dirty = self.drain_watchers();
+        let live_tree = crate::live::tree::tick();
+        for verdict in &live_tree.verdicts {
+            log::info!(
+                "glyph-host: live edit {} ({} fn(s), {:.0} ms): {}",
+                verdict.rung.as_str(),
+                verdict.fns,
+                verdict.work_ms,
+                verdict
+                    .reasons
+                    .first()
+                    .map_or_else(|| verdict.items.join(", "), Clone::clone)
+            );
+            if let Some(srv) = self.control_server.as_ref() {
+                srv.broadcast_event(&glyph_port::WmEvent::LiveTreeEdit {
+                    seq: verdict.seq,
+                    at_ms: verdict.at_ms,
+                    rung: verdict.rung.as_str().to_owned(),
+                    applied: verdict.applied,
+                    files: verdict.files.clone(),
+                    items: verdict.items.clone(),
+                    reasons: verdict.reasons.clone(),
+                    fns: verdict.fns,
+                    work_ms: verdict.work_ms,
+                    total_ms: verdict.total_ms,
+                    verified: verdict.verified,
+                    interim: verdict.interim,
+                });
+            }
+        }
+        if live_tree.redraw {
+            self.screens.mark_redraw_all();
+        }
+        if live_tree.restart_due {
+            // Leave through the normal exit, which saves the layout; `run_stage` restarts.
+            event_loop.exit();
+        }
+        // Guests whose frame calls faulted since the last tick: tell event subscribers.
+        let live_faulted = self.flush_live_fault_events();
+        let watchers_dirty = self.drain_watchers() | live_tree.redraw | live_faulted;
         // Run `drain_control_requests` BEFORE recording this turn's wake so read-only `Inspect`
         // queries on an idle compositor honestly observe `wake_hz == 0.0` rather than counting
         // their own probe wakeup.
@@ -513,6 +551,28 @@ impl StageApp {
         let providers_dirty =
             self.poll_providers(dt) || wayland_events || ring_events || wayland_frame_requested;
         self.drain_wm_effects();
+        let terminals_dirty = self.sync_terminals();
+
+        // Phase 1 & 2: Resident-program `on_tick` + deferred render-phase effects -> immediate
+        // bounded micro-drain reconcile (cap = 3 passes) BEFORE `step_animations` & Phase 3!
+        let mut live_phase_dirty = false;
+        if cfg!(relax) {
+            let mut phase2_batch = std::mem::take(&mut self.deferred_live_effects);
+            if self.live.has_active_hook(glyph_live_api::HookKind::Tick) {
+                let tick_snap = self.build_live_snapshot(None, dt);
+                let (tick_fx, wants_tick) = self.live.run_ticks(tick_snap);
+                self.live_tick_wants_tick = wants_tick;
+                phase2_batch.extend(tick_fx);
+                live_phase_dirty |= self.flush_live_fault_events();
+            } else {
+                self.live_tick_wants_tick = false;
+            }
+            if !phase2_batch.is_empty() {
+                let summary = self.reconcile_live_effects(phase2_batch);
+                live_phase_dirty |= summary.need_redraw;
+            }
+        }
+
         let animating = self.step_animations(dt);
         let offscreen_rendered = self.render_offscreen_providers();
         // Flush immediate outbox commands and any already-completed GPU buffer releases.
@@ -531,8 +591,6 @@ impl StageApp {
             self.terminal_surface(target, id).is_some()
         });
 
-        let terminals_dirty = self.sync_terminals();
-
         let autosave_ran = self.autosave.take_if_due(now);
         if autosave_ran {
             self.save_state_now();
@@ -547,6 +605,7 @@ impl StageApp {
             || fleet_dirty
             || watchers_dirty
             || terminals_dirty
+            || live_phase_dirty
             || kill_expired
             || kill_arm_active;
         if redraw_needed {
@@ -559,7 +618,10 @@ impl StageApp {
             self.metrics.record_wake(now);
         }
 
-        let will_poll = animating || any_provider_animating || kill_window_animating;
+        // A live guest that asked for the next frame keeps the loop ticking; with none asking,
+        // an idle Stage still waits at 0 Hz.
+        let will_poll =
+            animating || any_provider_animating || kill_window_animating || self.live_wants_tick();
         self.prev_control_flow_poll = will_poll;
         let kill_arm_deadline = self
             .kill_arm

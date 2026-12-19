@@ -1,7 +1,7 @@
 //! The dock's fixed sections: header, notice, workspaces, controls, footer and resize edge.
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, BAR_H, SECTION_GAP};
-use super::DockSide;
+use super::{DockSide, DockTab};
 use crate::draw::{approx_text_width, clean_color, clip_to_bounds};
 use crate::theme::Color;
 
@@ -88,6 +88,91 @@ impl Painter<'_> {
             z: 0.2,
         };
         self.text_in(title, r[0] + 6.0, r, title_w, style);
+    }
+
+    /// Calm borderless 2-tab segmented strip (`Workspace` | `Apps`) right below the header.
+    pub fn tab_bar(&mut self) {
+        let h = 24.0;
+        if self.y + h > self.max_y || self.w < 40.0 {
+            return;
+        }
+        let t = self.theme;
+        let Some(track) = self.boxed(
+            [self.x, self.y, self.w, h],
+            BoxStyle::flat(t.bg_panel.with_alpha(0.45), t.radius_sm, 0.08),
+        ) else {
+            return;
+        };
+
+        let pad = 2.0;
+        let gap = 3.0;
+        let inner_w = (track[2] - pad * 2.0 - gap).max(0.0);
+        let seg_w = inner_w * 0.5;
+        let seg_h = (track[3] - pad * 2.0).max(8.0);
+        let seg_y = track[1] + pad;
+        let compact = seg_w < 72.0;
+
+        let ws_label = if compact { "Work" } else { "Workspace" };
+        let apps_label = if self.model.live_summary.total_count > 0 {
+            format!("Apps {}", self.model.live_summary.total_count)
+        } else {
+            "Apps".to_owned()
+        };
+
+        let tabs = [
+            (
+                track[0] + pad,
+                "dock:tab:workspace",
+                ws_label,
+                self.model.active_tab == DockTab::Workspace,
+            ),
+            (
+                track[0] + pad + seg_w + gap,
+                "dock:tab:apps",
+                apps_label.as_str(),
+                self.model.active_tab == DockTab::Apps,
+            ),
+        ];
+
+        for (x, id, label, active) in tabs {
+            let look = if active {
+                (
+                    Ink {
+                        fill: t.bg_selected,
+                        border: Color([0.0; 4]),
+                        text: t.text_primary,
+                    },
+                    0.0,
+                )
+            } else {
+                (
+                    Ink {
+                        fill: Color([0.0; 4]),
+                        border: Color([0.0; 4]),
+                        text: t.text_muted,
+                    },
+                    0.0,
+                )
+            };
+            if let Some(r) = self.pill(
+                [x, seg_y, seg_w, seg_h],
+                id,
+                (label, self.caption_px),
+                (4.0, 4.0),
+                look,
+            ) {
+                if active && r[2] > 12.0 {
+                    let bar_w = (r[2] - 16.0).max(8.0).min(r[2] - 4.0);
+                    let bar_x = r[0] + (r[2] - bar_w) * 0.5;
+                    self.boxed(
+                        [bar_x, r[1] + r[3] - 2.0, bar_w, 2.0],
+                        BoxStyle::flat(t.accent, 1.0, 0.16),
+                    );
+                }
+            }
+        }
+
+        self.y += h + SECTION_GAP;
     }
 
     /// A shader, plugin or config error, or an active probe.

@@ -19,6 +19,7 @@ mod keybinds;
 mod kill_arm;
 mod launcher;
 mod links;
+pub mod live;
 mod live_config;
 mod logging;
 
@@ -142,6 +143,12 @@ pub struct StageOptions {
     pub shader_dir: Option<PathBuf>,
     /// Optional JSON live-configuration file watched via `PathWatcher` (`--stage-config`).
     pub config_path: Option<PathBuf>,
+    /// Isolate config and kept live programs under `<config_dir>/instances/<ns>/`
+    /// (`--stage-isolated`); seeds `stage.json` once from the base config when absent.
+    pub isolated: bool,
+    /// Optional explicit directory for kept live resident programs & `state.json`
+    /// (`--stage-live-dir` / `GLYPH_STAGE_LIVE_DIR`).
+    pub live_dir: Option<PathBuf>,
     /// Active persistent Stage session log file path (`--stage-log` / `GLYPH_STAGE_LOG`), if enabled.
     pub log_path: Option<PathBuf>,
     /// Explicitly opt in to dev-only Tier-2 `cdylib` hot-reload (`--stage-dev-plugins`).
@@ -170,6 +177,8 @@ impl Default for StageOptions {
             state_path: None,
             shader_dir: None,
             config_path: None,
+            isolated: false,
+            live_dir: None,
             log_path: None,
             dev_plugins: false,
             plugin_dir: None,
@@ -188,5 +197,9 @@ pub fn run_stage(opts: StageOptions) -> Result<(), String> {
         opts.repo_dir,
         opts.control_socket
     );
-    app::run_stage_app(opts)
+    app::run_stage_app(opts)?;
+    // A live edit that could not land in place: the event loop has left through its normal
+    // exit (layout saved), so this replaces the process. Returns when no restart is due.
+    live::tree::restart_if_due();
+    Ok(())
 }

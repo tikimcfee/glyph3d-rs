@@ -41,6 +41,12 @@ struct Args {
     /// JSON live-configuration file to watch (`GLYPH_STAGE_CONFIG`)
     #[arg(long, value_name = "PATH")]
     stage_config: Option<PathBuf>,
+    /// Isolate config and kept live programs under `<config_dir>/instances/<ns>/` (seeds `stage.json` once from base config if absent)
+    #[arg(long)]
+    stage_isolated: bool,
+    /// Directory for kept live resident programs and `state.json` (`GLYPH_STAGE_LIVE_DIR`)
+    #[arg(long, value_name = "DIR")]
+    stage_live_dir: Option<PathBuf>,
     /// Session log path, or `none` (`GLYPH_STAGE_LOG`)
     #[arg(long, value_name = "PATH")]
     stage_log: Option<PathBuf>,
@@ -75,6 +81,8 @@ impl Args {
             state_path: self.stage_state,
             shader_dir: path(self.stage_shader_dir, "GLYPH_STAGE_SHADER_DIR"),
             config_path: path(self.stage_config, "GLYPH_STAGE_CONFIG"),
+            isolated: self.stage_isolated,
+            live_dir: path(self.stage_live_dir, "GLYPH_STAGE_LIVE_DIR"),
             log_path: self.stage_log,
             dev_plugins: self.stage_dev_plugins,
             plugin_dir: self.stage_plugin_dir,
@@ -180,6 +188,28 @@ mod tests {
         let o = options(&["--stage-mod", "ctrl-alt"], &[]);
         assert_eq!(o.wm_mod, StageModKey::CtrlAlt);
         assert!(Args::try_parse_from(["glyph3d-stage", "--stage-mod", "hyper"]).is_err());
+    }
+
+    #[test]
+    fn isolated_and_live_dir_flags_respect_env_precedence() {
+        let env = [("GLYPH_STAGE_LIVE_DIR", "/env/live")];
+        let o = options(&[], &env);
+        assert!(!o.isolated);
+        assert_eq!(o.live_dir, Some("/env/live".into()));
+
+        let o = options(
+            &[
+                "--stage-ns",
+                "live-play",
+                "--stage-isolated",
+                "--stage-live-dir",
+                "/flag/live",
+            ],
+            &env,
+        );
+        assert_eq!(o.termd_ns, "live-play");
+        assert!(o.isolated);
+        assert_eq!(o.live_dir, Some("/flag/live".into()));
     }
 
     #[test]

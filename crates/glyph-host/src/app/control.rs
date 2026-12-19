@@ -36,6 +36,8 @@ fn command_mutates(command: &ControlCommand) -> bool {
             | ControlCommand::PluginStatus
             | ControlCommand::ListTemplates
             | ControlCommand::ListProbes
+            // A `live` command says itself whether the guests on screen changed.
+            | ControlCommand::Live { .. }
     )
 }
 
@@ -208,6 +210,7 @@ impl StageApp {
             ControlCommand::SetSettingsWindow { open, tab } => {
                 (self.set_settings_window_reply(id, open, tab), false)
             }
+            ControlCommand::SetDockTab { tab } => (self.set_dock_tab_reply(id, &tab), false),
             ControlCommand::AttachTerminal {
                 group,
                 host,
@@ -232,6 +235,7 @@ impl StageApp {
             ControlCommand::SetFileViewer { open, path, line } => {
                 (self.set_file_viewer_reply(id, open, path, line), false)
             }
+            ControlCommand::Live { command } => self.live_reply(id, command),
             _ => (
                 ControlResponse::err(id, "unsupported control command"),
                 false,
@@ -449,6 +453,25 @@ impl StageApp {
         match name.trim().to_ascii_lowercase().as_str() {
             "fleet" => ControlResponse::ok(id, self.fleet.query_json()),
             other => ControlResponse::err(id, format!("unknown adapter '{other}'")),
+        }
+    }
+
+    fn set_dock_tab_reply(&mut self, id: u64, tab: &str) -> ControlResponse {
+        match glyph_ui::DockTab::parse(tab) {
+            Some(parsed) => {
+                self.dock.set_active_tab(parsed);
+                ControlResponse::ok(
+                    id,
+                    serde_json::json!({
+                        "tab": parsed.as_str(),
+                        "collapsed": self.dock.config().collapsed,
+                    }),
+                )
+            }
+            None => ControlResponse::err(
+                id,
+                format!("unknown dock tab '{tab}' (expected workspace or apps)"),
+            ),
         }
     }
 

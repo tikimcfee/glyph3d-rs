@@ -358,6 +358,12 @@ pub struct InspectTelemetry {
     pub active_probes: Vec<ProbeStatus>,
     /// Active persistent session log file path, if enabled.
     pub log_path: Option<String>,
+    /// Whether this Stage instance runs with `--stage-isolated` config & live-store isolation.
+    pub isolated: bool,
+    /// Active watched `stage.json` path for this instance, if any.
+    pub config_path: Option<String>,
+    /// Active kept resident-program `live/` directory for this instance, if any.
+    pub live_dir: Option<String>,
     /// Most recent action/provider error recorded during this session.
     pub last_error: Option<String>,
     /// Recent structured diagnostic events (bounded to [`DIAGNOSTIC_EVENT_CAPACITY`]).
@@ -418,6 +424,12 @@ pub struct InspectSnapshot {
     pub active_probes: Vec<ProbeStatus>,
     #[serde(default)]
     pub log_path: Option<String>,
+    #[serde(default)]
+    pub isolated: bool,
+    #[serde(default)]
+    pub config_path: Option<String>,
+    #[serde(default)]
+    pub live_dir: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
     #[serde(default)]
@@ -757,6 +769,9 @@ impl StageMetrics {
             template_count: telemetry.template_count,
             active_probes: telemetry.active_probes,
             log_path: telemetry.log_path,
+            isolated: telemetry.isolated,
+            config_path: telemetry.config_path,
+            live_dir: telemetry.live_dir,
             last_error: telemetry.last_error,
             recent_events: telemetry.recent_events,
         }
