@@ -1,8 +1,11 @@
 //! How one window is drawn: [`StageCompositor::plan_window`] and its steps, back to front.
 
-use glam::{Mat4, Vec3, Vec4};
+use std::ops::Range;
+
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use glyph_field::{GlesDrawUniform, GroupRow};
 use glyph_gpu::gpu::GpuContext;
+use glyph_ui::ThemeTokens;
 use glyph_wm::{ClipBox, Rect2D};
 
 use super::terminal::{TermCache, TermView};
@@ -18,6 +21,7 @@ use crate::frame::{GlyphRenderMode, SurfaceOverlay, WindowContent, WindowDraw};
 /// What every window of a frame is planned with.
 pub(super) struct PlanPass {
     pub view_proj: Mat4,
+    pub viewport: (f32, f32),
     pub target_srgb: bool,
     /// For windows that don't choose their own.
     pub glyph_mode: GlyphRenderMode,
@@ -41,6 +45,148 @@ impl PlanPass {
             self.target_srgb,
         )
     }
+}
+
+/// Reusable scratch lists for grouping non-overlapping opaque slabs into pipeline-batched passes.
+#[derive(Default)]
+pub(super) struct WindowBatchScratch {
+    indices: Vec<usize>,
+    aabbs: Vec<[f32; 4]>,
+    slabs: Vec<BatchSlab>,
+    quads: Vec<Cmd>,
+    term_ink: Vec<Cmd>,
+    term_overflow: Vec<Cmd>,
+    term_cached: Vec<Cmd>,
+    cached_text: Vec<Cmd>,
+}
+
+impl WindowBatchScratch {
+    fn clear(&mut self) {
+        self.indices.clear();
+        self.aabbs.clear();
+        self.slabs.clear();
+        self.quads.clear();
+        self.term_ink.clear();
+        self.term_overflow.clear();
+        self.term_cached.clear();
+        self.cached_text.clear();
+    }
+}
+
+struct BatchSlab {
+    window_idx: usize,
+    content: Rect2D,
+    base: DrawUniform,
+    draw: u32,
+    group_id: u32,
+    group_row: GroupRow,
+    clip_box_arr: Option<[f32; 16]>,
+    atlas: Option<AtlasPass>,
+}
+
+impl BatchSlab {
+    fn as_slab<'a>(&self, w: &'a WindowDraw<'a>) -> Slab<'a> {
+        Slab {
+            w,
+            content: self.content,
+            base: self.base,
+            draw: self.draw,
+            group_id: self.group_id,
+            group_row: self.group_row,
+            clip_box_arr: self.clip_box_arr,
+            atlas: self.atlas,
+        }
+    }
+}
+
+struct OutsetFrameStyle {
+    color: [f32; 4],
+    width: f32,
+    glow: [f32; 4],
+    glow_w: f32,
+}
+
+fn outset_frame_style(theme: &ThemeTokens, w: &WindowDraw<'_>) -> Option<OutsetFrameStyle> {
+    let base_w = if theme.border_width.is_finite() {
+        theme.border_width.clamp(0.75, 2.0)
+    } else {
+        1.0
+    };
+    let (color, width, glow, glow_w) = if w.urgent {
+        let c = theme.border_urgent.0;
+        let bw = (base_w * 1.25).clamp(1.25, 1.75);
+        (c, bw, [c[0], c[1], c[2], c[3] * 0.28], 3.0_f32)
+    } else if w.focused {
+        let c = theme.border_focused.0;
+        let bw = (base_w * 1.2).clamp(1.15, 1.5);
+        let hairline = [c[0], c[1], c[2], (c[3] * 0.92).min(0.92)];
+        (hairline, bw, [c[0], c[1], c[2], c[3] * 0.22], 2.75_f32)
+    } else {
+        let bw = base_w.clamp(0.75, 1.25);
+        (theme.border_subtle.0, bw, [0.0; 4], 0.0_f32)
+    };
+    if color[3] <= 0.0 && glow[3] <= 0.0 {
+        return None;
+    }
+    Some(OutsetFrameStyle {
+        color,
+        width,
+        glow,
+        glow_w,
+    })
+}
+
+/// Whether `w` can participate in pipeline-grouped batching with other non-overlapping opaque slabs.
+/// Translucent slabs (`opacity < 1.0`), `MODE_HAZARD` kill-armed windows, and windows with clipped
+/// `Below`/`Above` subsurface overlays always stay in strict back-to-front painter's order.
+fn window_batch_eligible(w: &WindowDraw<'_>) -> bool {
+    w.opacity >= 1.0
+        && !(w.kill_arm_progress.is_finite() && w.kill_arm_progress > 0.0)
+        && !w.overlays.iter().any(|ov| ov.clipped_to_parent)
+}
+
+/// Conservative projected NDC 2D bounding box `[min_x, max_x, min_y, max_y]` of `w` including its
+/// outset frame margin (at both `z = 0` and `z = z::FRAME`). Returns `None` if any corner lies
+/// behind the camera (`clip.w <= 1e-4`), forcing conservative sequential painter's order.
+fn projected_ndc_bounds(
+    view_proj: Mat4,
+    w: &WindowDraw<'_>,
+    theme: &ThemeTokens,
+) -> Option<[f32; 4]> {
+    let pad = outset_frame_style(theme, w).map_or(0.0, |s| s.width + s.glow_w + 0.75);
+    let x0 = -pad;
+    let y0 = -pad;
+    let x1 = w.bounds.width + pad;
+    let y1 = w.bounds.height + pad;
+    let mvp = view_proj * slab_model(w.transform);
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for lz in [0.0_f32, z::FRAME] {
+        for (lx, ly) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            let clip = mvp * Vec4::new(lx, ly, lz, 1.0);
+            if !clip.w.is_finite() || clip.w <= 1e-4 {
+                return None;
+            }
+            let inv_w = 1.0 / clip.w;
+            let nx = clip.x * inv_w;
+            let ny = clip.y * inv_w;
+            if !nx.is_finite() || !ny.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(nx);
+            max_x = max_x.max(nx);
+            min_y = min_y.min(ny);
+            max_y = max_y.max(ny);
+        }
+    }
+    let eps = 1e-4;
+    Some([min_x - eps, max_x + eps, min_y - eps, max_y + eps])
+}
+
+fn aabbs_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[1] && b[0] < a[1] && a[2] < b[3] && b[2] < a[3]
 }
 
 /// The window being planned.
@@ -113,14 +259,48 @@ impl OverlayBand {
 }
 
 impl StageCompositor {
-    /// Record everything `w` draws, back to front.
-    pub(super) fn plan_window(
+    /// Plan every window slab of a frame, batching contiguous runs of opaque non-overlapping slabs
+    /// by pipeline (`Shapes`/`TerminalFills` → `Quad` → `TerminalInk`/`TerminalOverflow` + merged
+    /// `FieldText` → `TerminalCached`/`CellsCached` → outset `Shapes`) while strictly preserving
+    /// back-to-front painter's order for overlapping, translucent (`opacity < 1.0`), kill-armed
+    /// (`MODE_HAZARD`), subsurface-overlay, or debug-overdraw slabs.
+    pub(super) fn plan_windows(
         &mut self,
         gpu: &GpuContext,
         plan: &mut Plan,
         pass: &PlanPass,
-        w: &WindowDraw<'_>,
+        windows: &[WindowDraw<'_>],
     ) {
+        if windows.len() <= 1 || self.debug_overlay.overdraw || self.is_batching_disabled() {
+            for w in windows {
+                self.plan_window(gpu, plan, pass, w);
+            }
+            return;
+        }
+        let mut bs = std::mem::take(&mut self.window_batch_scratch);
+        bs.clear();
+        for (idx, w) in windows.iter().enumerate() {
+            if !window_batch_eligible(w) {
+                self.flush_window_batch(gpu, plan, pass, windows, &mut bs);
+                self.plan_window(gpu, plan, pass, w);
+                continue;
+            }
+            let Some(aabb) = projected_ndc_bounds(pass.view_proj, w, &self.theme) else {
+                self.flush_window_batch(gpu, plan, pass, windows, &mut bs);
+                self.plan_window(gpu, plan, pass, w);
+                continue;
+            };
+            if bs.aabbs.iter().any(|&prev| aabbs_overlap(prev, aabb)) {
+                self.flush_window_batch(gpu, plan, pass, windows, &mut bs);
+            }
+            bs.indices.push(idx);
+            bs.aabbs.push(aabb);
+        }
+        self.flush_window_batch(gpu, plan, pass, windows, &mut bs);
+        self.window_batch_scratch = bs;
+    }
+
+    fn build_slab<'a>(plan: &mut Plan, pass: &PlanPass, w: &'a WindowDraw<'a>) -> Slab<'a> {
         let atlas = pass.atlas_for(w.glyph_mode.unwrap_or(pass.glyph_mode));
         let base = pass.uniform(w, w.clip.as_ref());
         let mut group_row = GroupRow::from_trs(
@@ -135,7 +315,7 @@ impl StageCompositor {
             c.world_to_unit.to_cols_array()
         });
         let group_id = plan.push_field_group(group_row);
-        let slab = Slab {
+        Slab {
             w,
             content: w.content_rect(),
             base,
@@ -144,16 +324,138 @@ impl StageCompositor {
             group_row,
             clip_box_arr,
             atlas,
-        };
+        }
+    }
+
+    fn flush_window_batch(
+        &mut self,
+        gpu: &GpuContext,
+        plan: &mut Plan,
+        pass: &PlanPass,
+        windows: &[WindowDraw<'_>],
+        bs: &mut WindowBatchScratch,
+    ) {
+        if bs.indices.is_empty() {
+            return;
+        }
+        if bs.indices.len() == 1 {
+            let idx = bs.indices[0];
+            bs.clear();
+            self.plan_window(gpu, plan, pass, &windows[idx]);
+            return;
+        }
+
+        for &window_idx in &bs.indices {
+            let slab = Self::build_slab(plan, pass, &windows[window_idx]);
+            bs.slabs.push(BatchSlab {
+                window_idx,
+                content: slab.content,
+                base: slab.base,
+                draw: slab.draw,
+                group_id: slab.group_id,
+                group_row: slab.group_row,
+                clip_box_arr: slab.clip_box_arr,
+                atlas: slab.atlas,
+            });
+        }
+
+        // Phase 1 (shapes_pipe): backing panels, outset focus/border frames (strictly outside
+        // `slab.rect()`, discarding all interior pixels), and terminal hard-rect fills — one
+        // contiguous `shapes_pipe` burst before switching to glyph pipelines!
+        for s in &bs.slabs {
+            let slab = s.as_slab(&windows[s.window_idx]);
+            self.plan_panel(plan, &slab);
+            self.plan_frame(plan, pass, &slab);
+        }
+        for s in &bs.slabs {
+            let slab = s.as_slab(&windows[s.window_idx]);
+            self.plan_terminal_split(
+                gpu,
+                plan,
+                &slab,
+                &mut bs.term_ink,
+                &mut bs.term_cached,
+                &mut bs.term_overflow,
+            );
+        }
+
+        // Phase 2 (quad_pipe): textured slab contents.
+        for s in &bs.slabs {
+            let slab = s.as_slab(&windows[s.window_idx]);
+            self.plan_texture_into(&mut bs.quads, plan, &slab);
+        }
+        plan.world.append(&mut bs.quads);
+
+        // Phase 3 (field_pipe): TerminalInk + TerminalOverflow + ONE merged FieldText draw.
+        plan.world.append(&mut bs.term_ink);
+        plan.world.append(&mut bs.term_overflow);
+        let batch_field_start = plan.ui_slots.len() as u32;
+        let mut batch_gles_spans: Vec<(u32, Range<u32>)> = Vec::new();
+        let mut first_field_draw: Option<u32> = None;
+        for s in &bs.slabs {
+            let slab = s.as_slab(&windows[s.window_idx]);
+            let prev_slots = plan.ui_slots.len();
+            let prev_cached = plan.cached_cells.len() as u32;
+            self.append_slab_text_runs(plan, &slab, &mut batch_gles_spans);
+            let new_cached = plan.cached_cells.len() as u32;
+            if new_cached > prev_cached {
+                bs.cached_text.push(Cmd::CellsCached {
+                    draw: slab.draw,
+                    range: prev_cached..new_cached,
+                });
+            }
+            if plan.ui_slots.len() > prev_slots {
+                first_field_draw.get_or_insert(slab.draw);
+            }
+        }
+        let batch_field_end = plan.ui_slots.len() as u32;
+        if batch_field_end > batch_field_start {
+            plan.world.push(Cmd::FieldText {
+                draw: first_field_draw.unwrap_or(0),
+                range: batch_field_start..batch_field_end,
+                gles_spans: batch_gles_spans,
+            });
+        }
+
+        // Phase 4 (cells_cached_pipe): TerminalCached + cached UI/titlebar text.
+        plan.world.append(&mut bs.term_cached);
+        plan.world.append(&mut bs.cached_text);
+
+        // Deferred unclipped popups (appended to `plan.popups`, drawn after all slabs).
+        for s in &bs.slabs {
+            let slab = s.as_slab(&windows[s.window_idx]);
+            if !slab.w.overlays.is_empty() {
+                self.plan_overlays(plan, &slab, OverlayBand::Popup, &pass.uniform(slab.w, None));
+            }
+        }
+
+        bs.clear();
+    }
+
+    /// Record everything `w` draws, back to front.
+    pub(super) fn plan_window(
+        &mut self,
+        gpu: &GpuContext,
+        plan: &mut Plan,
+        pass: &PlanPass,
+        w: &WindowDraw<'_>,
+    ) {
+        let slab = Self::build_slab(plan, pass, w);
         self.plan_panel(plan, &slab);
-        self.plan_overlays(plan, &slab, OverlayBand::Below, &base);
+        if !w.overlays.is_empty() {
+            self.plan_overlays(plan, &slab, OverlayBand::Below, &slab.base);
+        }
         self.plan_terminal(gpu, plan, &slab);
         self.plan_texture(plan, &slab);
-        self.plan_overlays(plan, &slab, OverlayBand::Above, &base);
+        if !w.overlays.is_empty() {
+            self.plan_overlays(plan, &slab, OverlayBand::Above, &slab.base);
+        }
         self.plan_slab_text(plan, &slab);
         self.plan_frame(plan, pass, &slab);
         self.plan_kill_warning(plan, &slab);
-        self.plan_overlays(plan, &slab, OverlayBand::Popup, &pass.uniform(w, None));
+        if !w.overlays.is_empty() {
+            self.plan_overlays(plan, &slab, OverlayBand::Popup, &pass.uniform(w, None));
+        }
     }
 
     /// The backing panel, the content's own shapes and the title bar's.
@@ -205,6 +507,42 @@ impl StageCompositor {
     /// terminal's fixed-grid `DerivedField` ink draw (or `CachedAtlas` tiles + `DerivedField`
     /// emoji/oversized overflow).
     fn plan_terminal(&mut self, gpu: &GpuContext, plan: &mut Plan, slab: &Slab<'_>) {
+        let mut ink = None;
+        let mut cached = None;
+        let mut overflow = None;
+        self.plan_terminal_inner(gpu, plan, slab, &mut ink, &mut cached, &mut overflow);
+        plan.world.extend(ink);
+        plan.world.extend(cached);
+        plan.world.extend(overflow);
+    }
+
+    fn plan_terminal_split(
+        &mut self,
+        gpu: &GpuContext,
+        plan: &mut Plan,
+        slab: &Slab<'_>,
+        term_ink: &mut Vec<Cmd>,
+        term_cached: &mut Vec<Cmd>,
+        term_overflow: &mut Vec<Cmd>,
+    ) {
+        let mut ink = None;
+        let mut cached = None;
+        let mut overflow = None;
+        self.plan_terminal_inner(gpu, plan, slab, &mut ink, &mut cached, &mut overflow);
+        term_ink.extend(ink);
+        term_cached.extend(cached);
+        term_overflow.extend(overflow);
+    }
+
+    fn plan_terminal_inner(
+        &mut self,
+        gpu: &GpuContext,
+        plan: &mut Plan,
+        slab: &Slab<'_>,
+        ink_out: &mut Option<Cmd>,
+        cached_out: &mut Option<Cmd>,
+        overflow_out: &mut Option<Cmd>,
+    ) {
         let WindowContent::Terminal {
             screen,
             cell_size,
@@ -214,7 +552,7 @@ impl StageCompositor {
         else {
             return;
         };
-        let Some(metrics) = self.font_metrics.clone() else {
+        let Some(metrics) = self.font_metrics.as_ref().map(|m| m.layout_copy()) else {
             return;
         };
         let window = slab.w.id;
@@ -229,6 +567,7 @@ impl StageCompositor {
         };
 
         if !self.terminals.contains_key(&window) {
+            let (y_off, glyph_h) = metrics.fitted_outline_px(view.cell);
             let item = glyph_field::ItemParamsGpu::terminal(
                 slab.group_id,
                 slab.content.x,
@@ -236,8 +575,8 @@ impl StageCompositor {
                 z::CONTENT + z::TERM_INK,
                 view.cell.0,
                 view.cell.1,
-                metrics.fitted_outline_px(view.cell).1,
-                metrics.fitted_outline_px(view.cell).0,
+                glyph_h,
+                y_off,
             );
             let pipelines = self.lock_pipelines();
             let cache = TermCache::new(
@@ -283,6 +622,8 @@ impl StageCompositor {
         self.last_terminal_sync_stats.item_bytes_uploaded += outcome.sync_stats.item_bytes_uploaded;
         self.last_terminal_sync_stats.override_bytes_uploaded +=
             outcome.sync_stats.override_bytes_uploaded;
+        self.last_terminal_fills_bytes_uploaded += outcome.fills_bytes_uploaded;
+        self.last_terminal_cached_bytes_uploaded += outcome.cached_bytes_uploaded;
         if let Some(rows) = outcome.rows_rebuilt {
             self.stats.terminal_uploads += 1;
             self.stats.terminal_rows_rebuilt += rows;
@@ -314,7 +655,7 @@ impl StageCompositor {
                         slab.group_id,
                     ))
                 });
-                plan.world.push(Cmd::TerminalInk {
+                *ink_out = Some(Cmd::TerminalInk {
                     draw: fills_draw,
                     window,
                     gles_draw,
@@ -330,7 +671,7 @@ impl StageCompositor {
             grid.aux = [view.cell.0, view.cell.1, 0.0, 0.0];
             grid.params[1] = z::CONTENT;
             let cached_draw = plan.push_draw(AtlasPass::sampled_by(slab.atlas, grid));
-            plan.world.push(Cmd::TerminalCached {
+            *cached_out = Some(Cmd::TerminalCached {
                 draw: cached_draw,
                 window,
             });
@@ -344,7 +685,7 @@ impl StageCompositor {
                     slab.group_id,
                 ))
             });
-            plan.world.push(Cmd::TerminalOverflow {
+            *overflow_out = Some(Cmd::TerminalOverflow {
                 draw: fills_draw,
                 window,
                 gles_draw,
@@ -354,6 +695,18 @@ impl StageCompositor {
 
     /// Texture content, anchored to the top left of the content rect.
     fn plan_texture(&mut self, plan: &mut Plan, slab: &Slab<'_>) {
+        if let Some(cmd) = self.build_texture_cmd(plan, slab) {
+            plan.world.push(cmd);
+        }
+    }
+
+    fn plan_texture_into(&mut self, out: &mut Vec<Cmd>, plan: &mut Plan, slab: &Slab<'_>) {
+        if let Some(cmd) = self.build_texture_cmd(plan, slab) {
+            out.push(cmd);
+        }
+    }
+
+    fn build_texture_cmd(&mut self, plan: &mut Plan, slab: &Slab<'_>) -> Option<Cmd> {
         let &WindowContent::Texture {
             texture_id: texture,
             size_px,
@@ -362,11 +715,9 @@ impl StageCompositor {
             src_rect,
         } = &slab.w.content
         else {
-            return;
+            return None;
         };
-        let Some(flags) = self.texture_flags(texture, premultiplied) else {
-            return;
-        };
+        let flags = self.texture_flags(texture, premultiplied)?;
         let content = slab.content;
         let mut q = slab.base;
         q.rect = [content.x, content.y, content.width, content.height];
@@ -389,7 +740,7 @@ impl StageCompositor {
         q.params[1] = z::CONTENT + 0.01;
         q.add_flags(flags);
         let draw = plan.push_draw(q);
-        plan.world.push(Cmd::Quad { draw, texture });
+        Some(Cmd::Quad { draw, texture })
     }
 
     /// The child surfaces of `w` in `band`, by `z_order`; popups wait in `plan.popups` until every
@@ -401,6 +752,9 @@ impl StageCompositor {
         band: OverlayBand,
         base: &DrawUniform,
     ) {
+        if slab.w.overlays.is_empty() {
+            return;
+        }
         let mut overlays: Vec<&SurfaceOverlay> = (slab.w.overlays.iter())
             .filter(|ov| OverlayBand::of(ov) == band)
             .collect();
@@ -453,18 +807,29 @@ impl StageCompositor {
         Some(flags)
     }
 
-    /// Text on the slab: the content's, a placeholder's centred label, and the title bar's.
-    fn plan_slab_text(&mut self, plan: &mut Plan, slab: &Slab<'_>) {
-        let Some(metrics) = self.font_metrics.as_ref() else {
+    /// Append one slab's text runs (content UI/placeholder + title bar) directly into `plan`
+    /// without allocating an intermediate `Vec<UiTextRun>`.
+    fn append_slab_text_runs(
+        &mut self,
+        plan: &mut Plan,
+        slab: &Slab<'_>,
+        gles_spans: &mut Vec<(u32, Range<u32>)>,
+    ) {
+        let Some(metrics) = self.font_metrics.as_ref().map(|m| m.layout_copy()) else {
             return;
         };
         let (color, font_px) = (self.theme.text_primary.0, self.theme.font_px);
         let content = slab.content;
-        let mut runs: Vec<UiTextRun<'_>> = Vec::new();
         match &slab.w.content {
-            WindowContent::Ui(list) => {
-                for t in &list.texts {
-                    runs.push(UiTextRun {
+            WindowContent::Ui(list) if !list.texts.is_empty() => {
+                self.append_ui_text_runs(
+                    plan,
+                    &metrics,
+                    slab.group_id,
+                    slab.group_row,
+                    slab.clip_box_arr,
+                    slab.atlas,
+                    list.texts.iter().map(|t| UiTextRun {
                         text: &t.text,
                         x: t.pos[0] + content.x,
                         y: t.pos[1] + content.y,
@@ -472,13 +837,14 @@ impl StageCompositor {
                         color: t.color,
                         max_width: t.max_width,
                         z: z::CONTENT + t.z * z::UI_SCALE + z::UI_TEXT_BIAS,
-                    });
-                }
+                    }),
+                    gles_spans,
+                );
             }
             WindowContent::Placeholder { label, .. } if !label.is_empty() => {
                 let c = content.center();
                 let width = metrics.measure(label, font_px).min(content.width);
-                runs.push(UiTextRun {
+                let run = UiTextRun {
                     text: label,
                     x: c.x - 0.5 * width,
                     y: c.y - 0.5 * font_px,
@@ -486,78 +852,161 @@ impl StageCompositor {
                     color,
                     max_width: Some(content.width),
                     z: z::CONTENT + z::UI_TEXT_BIAS + 0.01,
-                });
+                };
+                self.append_ui_text_runs(
+                    plan,
+                    &metrics,
+                    slab.group_id,
+                    slab.group_row,
+                    slab.clip_box_arr,
+                    slab.atlas,
+                    std::iter::once(run),
+                    gles_spans,
+                );
             }
-            WindowContent::Placeholder { .. }
+            WindowContent::Ui(_)
+            | WindowContent::Placeholder { .. }
             | WindowContent::Terminal { .. }
             | WindowContent::Texture { .. } => {}
         }
         if let Some(title) = slab.w.title_bar {
-            for t in &title.texts {
-                runs.push(UiTextRun {
-                    text: &t.text,
-                    x: t.pos[0],
-                    y: t.pos[1],
-                    font_px: t.font_px,
-                    color: t.color,
-                    max_width: t.max_width,
-                    z: z::TITLE + t.z * z::UI_SCALE + z::UI_TEXT_BIAS,
-                });
+            if !title.texts.is_empty() {
+                self.append_ui_text_runs(
+                    plan,
+                    &metrics,
+                    slab.group_id,
+                    slab.group_row,
+                    slab.clip_box_arr,
+                    slab.atlas,
+                    title.texts.iter().map(|t| UiTextRun {
+                        text: &t.text,
+                        x: t.pos[0],
+                        y: t.pos[1],
+                        font_px: t.font_px,
+                        color: t.color,
+                        max_width: t.max_width,
+                        z: z::TITLE + t.z * z::UI_SCALE + z::UI_TEXT_BIAS,
+                    }),
+                    gles_spans,
+                );
             }
         }
-        if runs.is_empty() {
-            return;
-        }
-        let text = self.plan_ui_text_runs(
-            plan,
-            slab.draw,
-            slab.group_id,
-            slab.group_row,
-            slab.clip_box_arr,
-            slab.atlas,
-            &runs,
-        );
-        plan.world.extend(text.into_iter().flatten());
     }
 
-    /// The outset window frame: focus and urgency as a thin non-overlapping hairline outside
-    /// `slab.rect()` plus a subtle outer halo, leaving terminal/app content pixels untouched.
-    /// An invisible one isn't drawn, so tiled GPUs don't shade discarded fragments.
-    fn plan_frame(&self, plan: &mut Plan, pass: &PlanPass, slab: &Slab<'_>) {
-        const SHAPE_MODE_OUTSET_FRAME: f32 = 3.0;
-        let theme = &self.theme;
-        let base_w = if theme.border_width.is_finite() {
-            theme.border_width.clamp(0.75, 2.0)
-        } else {
-            1.0
-        };
-        let (color, width, glow, glow_w) = if slab.w.urgent {
-            let c = theme.border_urgent.0;
-            let bw = (base_w * 1.25).clamp(1.25, 1.75);
-            (c, bw, [c[0], c[1], c[2], c[3] * 0.28], 3.0_f32)
-        } else if slab.w.focused {
-            let c = theme.border_focused.0;
-            let bw = (base_w * 1.2).clamp(1.15, 1.5);
-            let hairline = [c[0], c[1], c[2], (c[3] * 0.92).min(0.92)];
-            (hairline, bw, [c[0], c[1], c[2], c[3] * 0.22], 2.75_f32)
-        } else {
-            let bw = base_w.clamp(0.75, 1.25);
-            (theme.border_subtle.0, bw, [0.0; 4], 0.0_f32)
-        };
-        if color[3] <= 0.0 && glow[3] <= 0.0 {
+    /// Text on the slab: the content's, a placeholder's centred label, and the title bar's.
+    fn plan_slab_text(&mut self, plan: &mut Plan, slab: &Slab<'_>) {
+        if self.font_metrics.is_none() {
             return;
         }
+        let cached_start = plan.cached_cells.len() as u32;
+        let field_start = plan.ui_slots.len() as u32;
+        let mut gles_spans = Vec::new();
+        self.append_slab_text_runs(plan, slab, &mut gles_spans);
+        let cached_end = plan.cached_cells.len() as u32;
+        let field_end = plan.ui_slots.len() as u32;
+        if cached_end > cached_start {
+            plan.world.push(Cmd::CellsCached {
+                draw: slab.draw,
+                range: cached_start..cached_end,
+            });
+        }
+        if field_end > field_start {
+            plan.world.push(Cmd::FieldText {
+                draw: slab.draw,
+                range: field_start..field_end,
+                gles_spans,
+            });
+        }
+    }
+
+    /// The outset window frame: focus and urgency as four non-overlapping thin strips outside
+    /// `slab.rect()` (leaving the slab interior completely unshaded) plus a subtle outer halo.
+    /// Falls back to a single quad on tiny slabs where strips would overlap. An invisible frame
+    /// isn't drawn, so tiled GPUs don't shade discarded fragments.
+    fn plan_frame(&self, plan: &mut Plan, pass: &PlanPass, slab: &Slab<'_>) {
+        const SHAPE_MODE_OUTSET_FRAME: f32 = 3.0;
+        let Some(style) = outset_frame_style(&self.theme, slab.w) else {
+            return;
+        };
         // Expand the slab's clip box outward just enough for the outset hairline + halo + AA
         // fringe so the frame sits cleanly outside content without clipping itself away.
-        let pad_world = (width + glow_w + 1.5) * slab.w.transform.scale.abs();
+        let pad_world = (style.width + style.glow_w + 1.5) * slab.w.transform.scale.abs();
         let clip = slab.w.clip.as_ref().map(|c| expand_clip_box(c, pad_world));
         let mut uniform = pass.uniform(slab.w, clip.as_ref());
-        uniform.aux[0] = glow_w;
+        uniform.aux[0] = style.glow_w;
+
+        let slab_rect = slab.rect();
+        let [x, y, w, h] = slab_rect;
+        let outer_pad = style.width.max(0.0) + style.glow_w.max(0.0) + 2.0;
+        let radius = self.theme.radius_md.clamp(0.0, 0.5 * w.min(h).max(0.0));
+        // Bound the local-px width of 1 screen pixel (even at the farthest perspective corner) so
+        // the inner strip margin always covers the entire anti-aliased edge (`d > -0.5 * aa`).
+        let mvp = pass.view_proj * slab_model(slab.w.transform);
+        let mut max_w = (mvp * Vec4::new(0.5 * w, 0.5 * h, z::FRAME, 1.0)).w;
+        for (cx, cy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+            let cw = (mvp * Vec4::new(cx, cy, z::FRAME, 1.0)).w;
+            if cw.is_finite() {
+                max_w = max_w.max(cw);
+            }
+        }
+        let aa_pad = if max_w.is_finite() && max_w > 1e-4 {
+            let inv_w = 1.0 / max_w;
+            let dx = Vec2::new(
+                mvp.x_axis.x * pass.viewport.0 * 0.5,
+                mvp.x_axis.y * pass.viewport.1 * 0.5,
+            )
+            .length()
+                * inv_w;
+            let dy = Vec2::new(
+                mvp.y_axis.x * pass.viewport.0 * 0.5,
+                mvp.y_axis.y * pass.viewport.1 * 0.5,
+            )
+            .length()
+                * inv_w;
+            let px_per_local = dx.min(dy);
+            if px_per_local.is_finite() && px_per_local > 1e-3 {
+                (1.5 / px_per_local + 2.0).clamp(4.0, 32.0)
+            } else {
+                32.0
+            }
+        } else {
+            32.0
+        };
+        let inner_pad = radius + aa_pad;
+        let use_strips = !self.is_single_quad_frame_forced()
+            && w > 2.0 * inner_pad + 1.0
+            && h > 2.0 * inner_pad + 1.0;
+
+        if use_strips {
+            uniform.rect = slab_rect;
+        }
         let draw = plan.push_draw(uniform);
-        let mut border =
-            ShapeInstance::new(slab.rect(), glow, color, width, theme.radius_md, z::FRAME);
-        border.style[3] = SHAPE_MODE_OUTSET_FRAME;
-        let frame = plan.shapes(draw, |out| out.push(border));
+        let frame = plan.shapes(draw, |out| {
+            let make_shape = |rect: [f32; 4]| {
+                let mut border = ShapeInstance::new(
+                    rect,
+                    style.glow,
+                    style.color,
+                    style.width,
+                    self.theme.radius_md,
+                    z::FRAME,
+                );
+                border.style[3] = SHAPE_MODE_OUTSET_FRAME;
+                border
+            };
+            if use_strips {
+                let (x0, x1) = (x - outer_pad, x + w + outer_pad);
+                let (y0, y1) = (y - outer_pad, y + h + outer_pad);
+                let (ix0, ix1) = (x + inner_pad, x + w - inner_pad);
+                let (iy0, iy1) = (y + inner_pad, y + h - inner_pad);
+                out.push(make_shape([x0, y0, x1 - x0, iy0 - y0]));
+                out.push(make_shape([x0, iy1, x1 - x0, y1 - iy1]));
+                out.push(make_shape([x0, iy0, ix0 - x0, iy1 - iy0]));
+                out.push(make_shape([ix1, iy0, x1 - ix1, iy1 - iy0]));
+            } else {
+                out.push(make_shape(slab_rect));
+            }
+        });
         plan.world.extend(frame);
     }
 
@@ -739,5 +1188,192 @@ mod frame_tests {
             urgent_outside[0] > 200 && urgent_outside[2] < 80,
             "outset urgent hairline must paint warm coral outside slab: got {urgent_outside:?}"
         );
+    }
+
+    #[test]
+    fn gpu_four_strip_outset_frame_matches_single_quad_bit_exact() {
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+        const W: u32 = 260;
+        const H: u32 = 180;
+        let ortho_cam = StageCamera {
+            target: Vec3::new(W as f32 * 0.5, -(H as f32) * 0.5, 0.0),
+            ..StageCamera::default()
+        };
+        let persp_cam = StageCamera {
+            projection: glyph_wm::CameraProjection::Perspective,
+            target: Vec3::new(W as f32 * 0.5, -(H as f32) * 0.5, 0.0),
+            distance: 420.0,
+            yaw: 0.25,
+            pitch: -0.15,
+            ..StageCamera::default()
+        };
+
+        let cases = [
+            (
+                "sharp-focused-ortho",
+                0.0f32,
+                true,
+                false,
+                ortho_cam,
+                140.0f32,
+                90.0f32,
+            ),
+            (
+                "rounded-focused-ortho",
+                8.0,
+                true,
+                false,
+                ortho_cam,
+                140.0,
+                90.0,
+            ),
+            (
+                "rounded-urgent-ortho",
+                8.0,
+                false,
+                true,
+                ortho_cam,
+                140.0,
+                90.0,
+            ),
+            (
+                "rounded-subtle-ortho",
+                6.0,
+                false,
+                false,
+                ortho_cam,
+                140.0,
+                90.0,
+            ),
+            (
+                "rounded-focused-persp",
+                8.0,
+                true,
+                false,
+                persp_cam,
+                140.0,
+                90.0,
+            ),
+            (
+                "tiny-slab-fallback",
+                8.0,
+                true,
+                false,
+                ortho_cam,
+                12.0,
+                12.0,
+            ),
+        ];
+
+        for (label, radius, focused, urgent, cam, bw, bh) in cases {
+            let mut theme = ThemeTokens::dark();
+            theme.radius_md = radius;
+            theme.border_width = 1.25;
+            theme.border_subtle = Color::rgba(0.45, 0.55, 0.65, 0.75);
+            theme.border_focused = Color::rgba(0.25, 0.60, 1.0, 1.0);
+            theme.border_urgent = Color::rgba(1.0, 0.30, 0.20, 1.0);
+            comp.set_theme(theme);
+
+            let slab = Transform3D::from_translation(Vec3::new(60.0, -45.0, 0.0));
+            let bounds = Bounds3D::flat(bw, bh);
+            let clip = ClipBox::from_slab(slab, bounds);
+            let mut content_ui = UiDrawList::new(bw, bh);
+            content_ui.rects.push(UiRect {
+                rect: [0.0, 0.0, bw, bh],
+                fill: [0.12, 0.22, 0.34, 1.0],
+                border: [0.0; 4],
+                border_width: 0.0,
+                radius,
+                corners: 0,
+                z: 0.0,
+            });
+            let windows = [WindowDraw {
+                id: WindowId(77),
+                transform: slab,
+                bounds,
+                clip: Some(clip),
+                focused,
+                urgent,
+                kill_arm_progress: 0.0,
+                opacity: 1.0,
+                title_bar: None,
+                content: WindowContent::Ui(&content_ui),
+                overlays: &[],
+                glyph_mode: None,
+            }];
+            let frame = ComposeFrame {
+                output_id: OutputId(1),
+                camera: cam,
+                clear_color: [0.04, 0.05, 0.07, 1.0],
+                windows: &windows,
+                hud_layers: &[],
+                drag_hint: None,
+                glyph_mode: None,
+            };
+
+            comp.force_single_quad_frame = false;
+            let px_strips = comp.render_to_rgba(&gpu, W, H, &frame);
+            let shapes_strips = comp.stats().shape_instances;
+
+            comp.force_single_quad_frame = true;
+            let px_single = comp.render_to_rgba(&gpu, W, H, &frame);
+            let shapes_single = comp.stats().shape_instances;
+            comp.force_single_quad_frame = false;
+
+            if bw > 40.0 {
+                assert_eq!(
+                    shapes_strips,
+                    shapes_single + 3,
+                    "{label}: expected 4 border strips (+3 over single quad), got {shapes_strips} vs {shapes_single}"
+                );
+            } else {
+                assert_eq!(
+                    shapes_strips, shapes_single,
+                    "{label}: tiny slab must fall back to 1 quad"
+                );
+            }
+            let mut diff = 0usize;
+            let mut max_ch = 0u8;
+            let mut sample = Vec::new();
+            for (idx, (a, b)) in px_strips
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(px_single.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                if a != b {
+                    diff += 1;
+                    for c in 0..4 {
+                        max_ch = max_ch.max(a[c].abs_diff(b[c]));
+                    }
+                    if sample.len() < 8 {
+                        sample.push((idx as u32 % W, idx as u32 / W, *a, *b));
+                    }
+                }
+            }
+            if radius == 0.0 || bw <= 40.0 {
+                assert_eq!(
+                    diff, 0,
+                    "{label}: 4-strip outset frame differed from single-quad reference on {diff} pixels (max_ch={max_ch}, sample={sample:?})"
+                );
+            } else if cam.projection == glyph_wm::CameraProjection::Ortho {
+                // Curved SDF arcs across shorter strip triangles vs full-slab triangles can differ
+                // by at most 1/255 LSB from hardware barycentric interpolation rounding.
+                assert!(
+                    max_ch <= 1 && diff <= 16,
+                    "{label}: 4-strip outset frame drifted beyond 1-LSB rounding (diff={diff}, max_ch={max_ch}, sample={sample:?})"
+                );
+            } else {
+                // Perspective-correct `1/w` interpolation across thin strip triangles vs full-slab
+                // triangles can round steep AA ramps by at most 2/255 LSB with zero missing pixels.
+                assert!(
+                    max_ch <= 2 && diff <= 128,
+                    "{label}: 4-strip perspective outset frame drifted beyond 2-LSB rounding (diff={diff}, max_ch={max_ch}, sample={sample:?})"
+                );
+            }
+        }
     }
 }

@@ -126,19 +126,25 @@ fn corner_on(mask: u32, bit: u32) -> f32 {
 @vertex
 fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
     let corner = quad_corner(vi);
-    let half = 0.5 * max(inst.rect.zw, vec2<f32>(0.0));
-    let center = inst.rect.xy + half;
     let is_hard = inst.style.w == MODE_HARD_RECT;
     let is_grid = inst.style.w == MODE_GRID;
-    let glow_w = select(0.0, max(draw.aux.x, 0.0), inst.style.w == MODE_OUTSET_FRAME);
-    let base_margin = select(AA_MARGIN, 0.0, is_hard || is_grid);
+    let is_outset = inst.style.w == MODE_OUTSET_FRAME;
+    let use_outset_strip = is_outset && draw.rect.z > 0.0 && draw.rect.w > 0.0;
+
+    let inst_half = 0.5 * max(inst.rect.zw, vec2<f32>(0.0));
+    let inst_center = inst.rect.xy + inst_half;
+    let glow_w = select(0.0, max(draw.aux.x, 0.0), is_outset);
+    let base_margin = select(AA_MARGIN, 0.0, is_hard || is_grid || use_outset_strip);
     let margin = select(
         base_margin,
         max(inst.style.x, 0.0) + glow_w + AA_MARGIN + 1.0,
-        inst.style.w == MODE_OUTSET_FRAME,
+        is_outset && !use_outset_strip,
     );
-    let p = (corner * 2.0 - 1.0) * (half + vec2<f32>(margin));
-    let local = vec4<f32>(center + p, draw.params.y + inst.style.z, 1.0);
+    let local_xy = inst_center + (corner * 2.0 - 1.0) * (inst_half + vec2<f32>(margin));
+    let half = select(inst_half, 0.5 * max(draw.rect.zw, vec2<f32>(0.0)), use_outset_strip);
+    let sdf_center = select(inst_center, draw.rect.xy + half, use_outset_strip);
+    let p = local_xy - sdf_center;
+    let local = vec4<f32>(local_xy, draw.params.y + inst.style.z, 1.0);
     let world = draw.model * local;
 
     let r = clamp(inst.style.y, 0.0, min(half.x, half.y));
@@ -180,11 +186,9 @@ fn sd_round_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
 
 @fragment
 fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
-    // Derivatives first, in uniform control flow.
-    let fw = fwidth(in.p);
-    let diag = (in.p.x + in.p.y) * 0.70710678;
-    let diag_fw = max(fwidth(diag), 1e-4);
-    let aa = max(0.5 * (fw.x + fw.y), 1e-4);
+    // Derivatives first, in uniform control flow (`dpx`/`dpy` also derive `diag_fw` with no 3rd op).
+    let dpx = dpdx(in.p);
+    let dpy = dpdy(in.p);
 
     if (u32(draw.params.z) & FLAG_CLIP) != 0u {
         let u = (draw.clip_box * vec4<f32>(in.world, 1.0)).xyz;
@@ -203,6 +207,8 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         }
         return c;
     }
+
+    let fw = abs(dpx) + abs(dpy);
 
     if in.grid.w == MODE_GRID {
         let lw = in.grid.x;
@@ -225,6 +231,8 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         return c;
     }
 
+    let aa = max(0.5 * (fw.x + fw.y), 1e-4);
+
     if in.grid.w == MODE_HAZARD {
         // +Y is down: p.y < 0 is the top edge.
         var r = in.radii.w;
@@ -241,6 +249,9 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         if outer <= 1.0 / 1024.0 {
             discard;
         }
+
+        let diag = (in.p.x + in.p.y) * 0.70710678;
+        let diag_fw = max((abs(dpx.x + dpx.y) + abs(dpy.x + dpy.y)) * 0.70710678, 1e-4);
 
         let progress = clamp(draw.aux.x, 0.0, 1.0);
         let period = max(draw.aux.y, 4.0);

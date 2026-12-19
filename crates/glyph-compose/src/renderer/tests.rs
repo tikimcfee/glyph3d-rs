@@ -5902,3 +5902,833 @@ fn gpu_hud_clip_region_clips_shapes_cached_text_and_field_text_on_all_edges() {
     }
     comp.set_gles_downlevel(false);
 }
+
+#[test]
+fn gpu_rle_terminal_fills_and_selection_dirty_gate_and_pixel_parity() {
+    use term_cells::{attrs, rgba, Cursor, CursorShape};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    const COLS: u16 = 40;
+    const ROWS: u16 = 6;
+    let cell_size = (10.0f32, 20.0f32);
+    let bw = f32::from(COLS) * cell_size.0;
+    let bh = f32::from(ROWS) * cell_size.1;
+    let (tw, th) = (bw as u32, bh as u32);
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+
+    let mut screen = Screen::new(COLS, ROWS);
+    screen.default_bg = rgb(14, 18, 26);
+    screen.default_fg = rgb(230, 236, 245);
+    let band_a = rgb(36, 64, 110);
+    let band_b = rgb(110, 42, 58);
+    let ul_col = rgb(255, 200, 50);
+
+    for r in 0..ROWS {
+        let row = screen.row_mut(r);
+        for (c, cell) in row.iter_mut().enumerate() {
+            cell.content = b'A' as u32;
+            cell.fg = rgb(230, 236, 245);
+            if c < 14 {
+                cell.bg = band_a;
+            } else if (18..34).contains(&c) {
+                cell.bg = band_b;
+            }
+            if r == 1 && (4..16).contains(&c) {
+                cell.attrs |=
+                    (attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT) | attrs::UNDERLINE_COLOR;
+                cell.ul = ul_col;
+            }
+            if r == 2 && (6..22).contains(&c) {
+                cell.attrs |= attrs::STRIKE;
+            }
+        }
+        // Wide CJK inside selection on row 3.
+        if r == 3 {
+            row[8] = Cell {
+                content: '漢' as u32,
+                width: 2,
+                fg: rgb(230, 236, 245),
+                bg: band_a,
+                ..Cell::BLANK
+            };
+            row[9] = Cell {
+                content: 0,
+                width: 0,
+                bg: 0,
+                ..Cell::BLANK
+            };
+        }
+        screen.touch_row(r);
+    }
+    screen.cursor = Cursor {
+        col: 2,
+        row: 0,
+        visible: true,
+        shape: CursorShape::Block,
+        blink: false,
+    };
+
+    let selection = Some(crate::frame::CellSelection {
+        start_row: 2,
+        start_col: 4,
+        end_row: 4,
+        end_col: 30,
+        block: false,
+        bg: rgba(70, 140, 235, 145),
+        fg: None,
+    });
+    let win_id = WindowId(501);
+    let render = |comp: &mut StageCompositor, s: &Screen| {
+        let win = WindowDraw {
+            id: win_id,
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: s,
+                cell_size,
+                cursor_visible: true,
+                selection,
+            },
+            overlays: &[],
+            glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: CLEAR,
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, tw, th, &frame)
+    };
+
+    let px1 = render(&mut comp, &screen);
+    // RLE must collapse >180 coloured/selected/lined cells down to <= 20 merged hard rects.
+    let fills_count = comp.terminals[&win_id].fills_count;
+    assert!(
+        fills_count <= 20,
+        "expected RLE-merged fills_count <= 20, got {fills_count}"
+    );
+    assert!(comp.last_terminal_fills_upload_bytes() > 0);
+
+    // Verify band_a (row 0 col 5), band_b (row 0 col 25), and translucent selection over band_a
+    // (row 3 col 6) all painted distinct expected colours (checking top edge of each cell, above ink).
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * tw + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let p_band_a = px_at(&px1, 55, 1);
+    let p_band_b = px_at(&px1, 255, 1);
+    let p_sel_wide = px_at(&px1, 85, 3 * 20 + 1);
+    assert!(p_band_a[2] > p_band_a[0] + 40, "band_a blue: {p_band_a:?}");
+    assert!(p_band_b[0] > p_band_b[2] + 30, "band_b red: {p_band_b:?}");
+    assert!(
+        p_sel_wide[2] > p_band_a[2] + 20,
+        "translucent selection over wide cell must brighten blue: {p_sel_wide:?} vs {p_band_a:?}"
+    );
+
+    // Text-only 1-dirty-row edit must upload 0 B to `fills_buf` while updating the glyph!
+    screen.row_mut(0)[6].content = b'Z' as u32;
+    screen.touch_row(0);
+    let px2 = render(&mut comp, &screen);
+    assert_eq!(
+        comp.last_terminal_fills_upload_bytes(),
+        0,
+        "text-only row edit must skip fills_buf upload"
+    );
+    assert_eq!(
+        comp.last_terminal_sync_stats().slot_bytes_uploaded,
+        u64::from(COLS) * 20
+    );
+    assert!(
+        differing_pixels(&px1, &px2) > 5,
+        "text edit must change rendered glyph pixels"
+    );
+
+    // Changing a cell's background colour triggers a `fills_buf` re-upload and updates pixels.
+    screen.row_mut(0)[15].bg = rgb(40, 210, 90);
+    screen.touch_row(0);
+    let px3 = render(&mut comp, &screen);
+    assert!(
+        comp.last_terminal_fills_upload_bytes() > 0,
+        "background change must re-upload fills_buf"
+    );
+    let p_green = px_at(&px3, 155, 1);
+    assert!(p_green[1] > 180 && p_green[0] < 80, "green bg: {p_green:?}");
+}
+
+#[test]
+fn gpu_cached_atlas_subrange_dirty_row_upload_cursor_blink_and_screen_id() {
+    use term_cells::{Cursor, CursorShape};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    const COLS: u16 = 120;
+    const ROWS: u16 = 36;
+    const ROW_BYTES: u64 = (COLS as u64) * 32;
+    const FULL_BYTES: u64 = (COLS as u64) * (ROWS as u64) * 32;
+    let cell_size = (8.0f32, 16.0f32);
+    let bw = f32::from(COLS) * cell_size.0;
+    let bh = f32::from(ROWS) * cell_size.1;
+    let (tw, th) = (bw as u32, bh as u32);
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+
+    let make_screen = |screen_id: u64, tag: &str| {
+        let mut s = Screen::new(COLS, ROWS);
+        s.screen_id = screen_id;
+        s.default_bg = rgb(10, 14, 22);
+        s.default_fg = rgb(230, 236, 245);
+        for r in 0..ROWS {
+            let line = format!("{tag} row-{r:02}: cached atlas sub-range sync test 0123456789");
+            for (c, ch) in line.chars().enumerate() {
+                s.row_mut(r)[c] = Cell {
+                    content: ch as u32,
+                    fg: s.default_fg,
+                    ..Cell::BLANK
+                };
+            }
+            s.touch_row(r);
+        }
+        s.cursor = Cursor {
+            col: 2,
+            row: 5,
+            visible: true,
+            shape: CursorShape::Block,
+            blink: false,
+        };
+        s
+    };
+
+    let win_id = WindowId(502);
+    let render = |comp: &mut StageCompositor, s: &Screen, cursor_vis: bool| {
+        let win = WindowDraw {
+            id: win_id,
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: s,
+                cell_size,
+                cursor_visible: cursor_vis,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: Some(GlyphRenderMode::CachedAtlas),
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: CLEAR,
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, tw, th, &frame)
+    };
+
+    let mut screen = make_screen(100, "S1");
+    // 1. Cold full upload.
+    let _px_cold = render(&mut comp, &screen, true);
+    assert_eq!(comp.last_terminal_cached_upload_bytes(), FULL_BYTES);
+
+    // 2. Idle steady-state frame: 0 B uploaded everywhere.
+    let _px_idle = render(&mut comp, &screen, true);
+    assert_eq!(comp.last_frame_upload_bytes(), 0);
+    assert_eq!(comp.last_terminal_cached_upload_bytes(), 0);
+    assert_eq!(comp.last_terminal_fills_upload_bytes(), 0);
+
+    // 3. 1-dirty-row ASCII edit: exact 1-row sub-range upload (3,840 B <= 4.5 KiB) & 0 fills upload!
+    for (c, ch) in "UPDATED ROW 10 SUBRANGE SYNC!".chars().enumerate() {
+        screen.row_mut(10)[c].content = ch as u32;
+    }
+    screen.touch_row(10);
+    let px_edited = render(&mut comp, &screen, true);
+    assert_eq!(comp.stats().terminal_rows_rebuilt, 1);
+    assert_eq!(
+        comp.last_terminal_cached_upload_bytes(),
+        ROW_BYTES,
+        "1-dirty-row CachedAtlas sync must upload exact 1 row ({ROW_BYTES} B <= 4.5 KiB)"
+    );
+    assert!(comp.last_terminal_cached_upload_bytes() <= 4_500);
+    assert_eq!(comp.last_terminal_fills_upload_bytes(), 0);
+    assert_eq!(comp.last_terminal_sync_stats().slot_bytes_uploaded, 0);
+
+    let mut fresh = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let px_edited_ref = render(&mut fresh, &screen, true);
+    assert_eq!(
+        differing_pixels(&px_edited, &px_edited_ref),
+        0,
+        "sub-range CachedAtlas update must match fresh full upload bit-for-bit"
+    );
+
+    // 4. Erasing row 10 to blank uploads 1 row of zeroed slots and leaves no stale glyphs behind.
+    for cell in screen.row_mut(10) {
+        *cell = Cell::BLANK;
+    }
+    screen.touch_row(10);
+    let px_erased = render(&mut comp, &screen, true);
+    assert_eq!(comp.last_terminal_cached_upload_bytes(), ROW_BYTES);
+    let mut fresh_erased = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let px_erased_ref = render(&mut fresh_erased, &screen, true);
+    assert_eq!(
+        differing_pixels(&px_erased, &px_erased_ref),
+        0,
+        "erased row must clear stale cached glyphs bit-for-bit"
+    );
+
+    // 5. Bar cursor blink uploads 0 B to cached_buf.
+    screen.cursor.shape = CursorShape::Bar;
+    let _ = render(&mut comp, &screen, true);
+    let _ = render(&mut comp, &screen, false);
+    assert_eq!(
+        comp.last_terminal_cached_upload_bytes(),
+        0,
+        "bar cursor blink must not touch cached_buf"
+    );
+
+    // 6. Block cursor blink on a blank cell (row 10, col 5) uploads 0 B to cached_buf.
+    screen.cursor = Cursor {
+        col: 5,
+        row: 10,
+        visible: true,
+        shape: CursorShape::Block,
+        blink: false,
+    };
+    let _ = render(&mut comp, &screen, true);
+    let _ = render(&mut comp, &screen, false);
+    assert_eq!(
+        comp.last_terminal_cached_upload_bytes(),
+        0,
+        "block cursor blink on blank cell must upload 0 B to cached_buf"
+    );
+
+    // 7. Block cursor blink on a text cell (row 5, col 3 = 'r') uploads at most 1 row (3,840 B <= 4.5 KiB).
+    screen.cursor = Cursor {
+        col: 3,
+        row: 5,
+        visible: true,
+        shape: CursorShape::Block,
+        blink: false,
+    };
+    let _ = render(&mut comp, &screen, true);
+    let _ = render(&mut comp, &screen, false);
+    assert_eq!(comp.last_terminal_cached_upload_bytes(), ROW_BYTES);
+
+    // 8. Swapping `screen_id` (`24187f73`) on the same WindowId invalidates and re-uploads full grid.
+    let screen2 = make_screen(200, "S2");
+    let px_swapped = render(&mut comp, &screen2, true);
+    assert_eq!(comp.last_terminal_cached_upload_bytes(), FULL_BYTES);
+    let mut fresh2 = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let px_swapped_ref = render(&mut fresh2, &screen2, true);
+    assert_eq!(
+        differing_pixels(&px_swapped, &px_swapped_ref),
+        0,
+        "screen_id swap must invalidate full cached grid cleanly"
+    );
+}
+
+#[test]
+fn gpu_batched_opaque_and_translucent_overlapping_painter_order_parity() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    comp.register_texture(TEXTURE_ID, green_texture(&gpu));
+    let mut theme = glyph_ui::ThemeTokens::dark();
+    theme.radius_md = 8.0;
+    theme.border_width = 1.25;
+    comp.set_theme(theme);
+
+    let mut term_a = Screen::new(26, 8);
+    term_a.default_bg = rgb(14, 20, 30);
+    term_a.default_fg = rgb(220, 235, 245);
+    for (c, ch) in "Terminal A batched 🔥".chars().enumerate() {
+        term_a.row_mut(0)[c] = Cell {
+            content: ch as u32,
+            fg: term_a.default_fg,
+            bg: if c < 8 { rgb(40, 70, 120) } else { 0 },
+            ..Cell::BLANK
+        };
+    }
+    term_a.touch_row(0);
+
+    let mut term_b = Screen::new(26, 8);
+    term_b.default_bg = rgb(24, 14, 28);
+    term_b.default_fg = rgb(245, 225, 190);
+    for (c, ch) in "Terminal B batched 123".chars().enumerate() {
+        term_b.row_mut(1)[c] = Cell {
+            content: ch as u32,
+            fg: term_b.default_fg,
+            ..Cell::BLANK
+        };
+    }
+    term_b.touch_row(1);
+
+    let make_tb = |w: f32, title: &str| {
+        let mut dl = UiDrawList::new(w, 24.0);
+        dl.rects.push(UiRect {
+            rect: [0.0, 0.0, w, 24.0],
+            fill: [0.16, 0.19, 0.25, 1.0],
+            border: [0.0; 4],
+            border_width: 0.0,
+            radius: 6.0,
+            corners: 12,
+            z: 0.0,
+        });
+        dl.texts.push(UiText {
+            pos: [8.0, 4.0],
+            text: title.to_owned(),
+            color: [0.92, 0.95, 1.0, 1.0],
+            font_px: 14.0,
+            max_width: Some(w - 16.0),
+            z: 0.2,
+        });
+        dl
+    };
+    let tb0 = make_tb(270.0, "term-0 (focused)");
+    let tb1 = make_tb(270.0, "term-1 (urgent)");
+    let tb2 = make_tb(270.0, "ui-panel-2");
+    let tb3 = make_tb(270.0, "ui-panel-3");
+
+    let mut ui_panel = UiDrawList::new(270.0, 120.0);
+    ui_panel.rects.push(UiRect {
+        rect: [10.0, 10.0, 250.0, 100.0],
+        fill: [0.18, 0.28, 0.36, 0.92],
+        border: [0.45, 0.72, 0.95, 1.0],
+        border_width: 1.5,
+        radius: 6.0,
+        corners: 0,
+        z: 0.1,
+    });
+    ui_panel.texts.push(UiText {
+        pos: [22.0, 30.0],
+        text: "Panel text line one".to_owned(),
+        color: [0.95, 0.95, 0.98, 1.0],
+        font_px: 15.0,
+        max_width: Some(220.0),
+        z: 0.3,
+    });
+
+    let mut hud_top = UiDrawList::new(W as f32, 24.0);
+    hud_top.rects.push(UiRect {
+        rect: [0.0, 0.0, W as f32, 24.0],
+        fill: [0.08, 0.10, 0.14, 0.92],
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: 0.0,
+        corners: 0,
+        z: 0.0,
+    });
+    hud_top.texts.push(UiText {
+        pos: [12.0, 4.0],
+        text: "TOP STATUS BAR".to_owned(),
+        color: [0.95, 0.95, 0.95, 1.0],
+        font_px: 14.0,
+        max_width: None,
+        z: 0.2,
+    });
+
+    let mut hud_bot = UiDrawList::new(W as f32, 24.0);
+    hud_bot.rects.push(UiRect {
+        rect: [0.0, 0.0, W as f32, 24.0],
+        fill: [0.10, 0.12, 0.18, 0.92],
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: 0.0,
+        corners: 0,
+        z: 0.0,
+    });
+    hud_bot.texts.push(UiText {
+        pos: [12.0, 4.0],
+        text: "BOTTOM DOCK".to_owned(),
+        color: [0.85, 0.92, 1.0, 1.0],
+        font_px: 14.0,
+        max_width: None,
+        z: 0.2,
+    });
+
+    fn make_win<'a>(
+        id: u64,
+        x: f32,
+        y: f32,
+        focused: bool,
+        urgent: bool,
+        tb: &'a UiDrawList,
+        content: WindowContent<'a>,
+    ) -> WindowDraw<'a> {
+        let transform = Transform3D::from_translation(Vec3::new(x, -y, 0.0));
+        let bounds = Bounds3D::flat(270.0, 160.0);
+        WindowDraw {
+            id: WindowId(id),
+            transform,
+            bounds,
+            clip: Some(ClipBox::from_slab(transform, bounds)),
+            focused,
+            urgent,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: Some(tb),
+            content,
+            overlays: &[],
+            glyph_mode: None,
+        }
+    }
+
+    // Part A: 4 non-overlapping opaque slabs + 2 disjoint HUD layers.
+    let disjoint_wins = [
+        make_win(
+            601,
+            20.0,
+            34.0,
+            true,
+            false,
+            &tb0,
+            WindowContent::Terminal {
+                screen: &term_a,
+                cell_size: (9.0, 16.0),
+                cursor_visible: true,
+                selection: None,
+            },
+        ),
+        make_win(
+            602,
+            340.0,
+            34.0,
+            false,
+            true,
+            &tb1,
+            WindowContent::Terminal {
+                screen: &term_b,
+                cell_size: (9.0, 16.0),
+                cursor_visible: false,
+                selection: None,
+            },
+        ),
+        make_win(
+            603,
+            20.0,
+            210.0,
+            false,
+            false,
+            &tb2,
+            WindowContent::Ui(&ui_panel),
+        ),
+        make_win(
+            604,
+            340.0,
+            210.0,
+            false,
+            false,
+            &tb3,
+            WindowContent::Ui(&ui_panel),
+        ),
+    ];
+    let disjoint_hud = [
+        HudLayerDraw {
+            layer_id: LayerSurfaceId(601),
+            rect: Rect2D::new(0.0, 0.0, W as f32, 24.0),
+            draw_list: &hud_top,
+        },
+        HudLayerDraw {
+            layer_id: LayerSurfaceId(602),
+            rect: Rect2D::new(0.0, (H - 24) as f32, W as f32, 24.0),
+            draw_list: &hud_bot,
+        },
+    ];
+
+    for (mode, gles) in [
+        (GlyphRenderMode::AnalyticSlug, false),
+        (GlyphRenderMode::CachedAtlas, false),
+        (GlyphRenderMode::AnalyticSlug, true),
+        (GlyphRenderMode::CachedAtlas, true),
+    ] {
+        comp.set_gles_downlevel(gles);
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: ortho_camera(),
+            clear_color: CLEAR,
+            windows: &disjoint_wins,
+            hud_layers: &disjoint_hud,
+            drag_hint: None,
+            glyph_mode: Some(mode),
+        };
+        comp.disable_window_batching = false;
+        let px_batched = comp.render_to_rgba(&gpu, W, H, &frame);
+        let dump_batched = comp.inspect_last_plan().expect("batched dump");
+
+        comp.disable_window_batching = true;
+        let px_seq = comp.render_to_rgba(&gpu, W, H, &frame);
+        let dump_seq = comp.inspect_last_plan().expect("sequential dump");
+        comp.disable_window_batching = false;
+
+        assert_eq!(
+            differing_pixels(&px_batched, &px_seq),
+            0,
+            "batched disjoint scene ({mode:?}, gles={gles}) must match sequential order bit-for-bit"
+        );
+        if mode == GlyphRenderMode::AnalyticSlug {
+            let batched_world_cells = dump_batched
+                .draws
+                .iter()
+                .filter(|d| d.pass == "world" && d.kind == "cells")
+                .count();
+            let seq_world_cells = dump_seq
+                .draws
+                .iter()
+                .filter(|d| d.pass == "world" && d.kind == "cells")
+                .count();
+            assert_eq!(
+                batched_world_cells, 1,
+                "4 slabs must merge into 1 FieldText"
+            );
+            assert_eq!(seq_world_cells, 4);
+
+            let batched_hud_cells = dump_batched
+                .draws
+                .iter()
+                .filter(|d| d.pass == "hud" && d.kind == "cells")
+                .count();
+            let seq_hud_cells = dump_seq
+                .draws
+                .iter()
+                .filter(|d| d.pass == "hud" && d.kind == "cells")
+                .count();
+            assert_eq!(
+                batched_hud_cells, 1,
+                "2 disjoint HUD layers must merge into 1 FieldText"
+            );
+            assert_eq!(seq_hud_cells, 2);
+        }
+    }
+    comp.set_gles_downlevel(false);
+
+    // Part B: Overlapping translucent slab + kill-armed hazard window + clipped subsurface overlay
+    // + overlapping translucent HUD modal over top bar must preserve strict painter's order!
+    let overlay_above = [SurfaceOverlay {
+        texture_id: TEXTURE_ID,
+        offset: (20.0, 20.0),
+        size: (80.0, 50.0),
+        size_px: (16, 16),
+        premultiplied: false,
+        src_rect: None,
+        z_order: 1,
+        clipped_to_parent: true,
+    }];
+    let mut win_overlay = make_win(
+        610,
+        30.0,
+        40.0,
+        false,
+        false,
+        &tb0,
+        WindowContent::Terminal {
+            screen: &term_a,
+            cell_size: (9.0, 16.0),
+            cursor_visible: true,
+            selection: None,
+        },
+    );
+    win_overlay.overlays = &overlay_above;
+
+    let mut win_translucent = make_win(
+        611,
+        110.0,
+        80.0,
+        true,
+        false,
+        &tb2,
+        WindowContent::Ui(&ui_panel),
+    );
+    win_translucent.opacity = 0.65;
+
+    let mut win_hazard = make_win(
+        612,
+        240.0,
+        120.0,
+        false,
+        true,
+        &tb1,
+        WindowContent::Terminal {
+            screen: &term_b,
+            cell_size: (9.0, 16.0),
+            cursor_visible: false,
+            selection: None,
+        },
+    );
+    win_hazard.kill_arm_progress = 0.6;
+
+    let mut hud_modal = UiDrawList::new(260.0, 90.0);
+    hud_modal.rects.push(UiRect {
+        rect: [0.0, 0.0, 260.0, 90.0],
+        fill: [0.85, 0.25, 0.25, 0.55],
+        border: [1.0, 0.8, 0.8, 1.0],
+        border_width: 1.0,
+        radius: 6.0,
+        corners: 0,
+        z: 0.0,
+    });
+    hud_modal.texts.push(UiText {
+        pos: [12.0, 10.0],
+        text: "OVERLAPPING MODAL".to_owned(),
+        color: [1.0, 1.0, 1.0, 1.0],
+        font_px: 14.0,
+        max_width: None,
+        z: 0.2,
+    });
+
+    let overlapping_wins = [win_overlay, win_translucent, win_hazard];
+    let overlapping_hud = [
+        HudLayerDraw {
+            layer_id: LayerSurfaceId(610),
+            rect: Rect2D::new(0.0, 0.0, W as f32, 24.0),
+            draw_list: &hud_top,
+        },
+        HudLayerDraw {
+            layer_id: LayerSurfaceId(611),
+            rect: Rect2D::new(20.0, 6.0, 260.0, 90.0),
+            draw_list: &hud_modal,
+        },
+    ];
+    let overlap_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: CLEAR,
+        windows: &overlapping_wins,
+        hud_layers: &overlapping_hud,
+        drag_hint: None,
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+    comp.disable_window_batching = false;
+    let px_overlap_a = comp.render_to_rgba(&gpu, W, H, &overlap_frame);
+    comp.disable_window_batching = true;
+    let px_overlap_b = comp.render_to_rgba(&gpu, W, H, &overlap_frame);
+    comp.disable_window_batching = false;
+    assert_eq!(
+        differing_pixels(&px_overlap_a, &px_overlap_b),
+        0,
+        "overlapping/translucent/hazard/modal scene must preserve exact painter's order"
+    );
+}
+
+#[test]
+fn gpu_idle_frame_zero_upload_bytes_borrowed_dump_and_memory_accounting() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    let screen = terminal_screen();
+    let hud_dl = hud_list();
+    let transform = Transform3D::from_translation(Vec3::new(40.0, -40.0, 0.0));
+    let bounds = Bounds3D::flat(280.0, 180.0);
+    let win = WindowDraw {
+        id: WindowId(701),
+        transform,
+        bounds,
+        clip: Some(ClipBox::from_slab(transform, bounds)),
+        focused: true,
+        urgent: false,
+        kill_arm_progress: 0.0,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Terminal {
+            screen: &screen,
+            cell_size: (10.0, 20.0),
+            cursor_visible: true,
+            selection: None,
+        },
+        overlays: &[],
+        glyph_mode: None,
+    };
+    let hud_layer = HudLayerDraw {
+        layer_id: LayerSurfaceId(701),
+        rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),
+        draw_list: &hud_dl,
+    };
+
+    let windows = [win];
+    let hud_layers = [hud_layer];
+
+    for (mode, gles) in [
+        (GlyphRenderMode::AnalyticSlug, false),
+        (GlyphRenderMode::CachedAtlas, false),
+        (GlyphRenderMode::AnalyticSlug, true),
+    ] {
+        comp.set_gles_downlevel(gles);
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: ortho_camera(),
+            clear_color: CLEAR,
+            windows: &windows,
+            hud_layers: &hud_layers,
+            drag_hint: None,
+            glyph_mode: Some(mode),
+        };
+        let px1 = comp.render_to_rgba(&gpu, W, H, &frame);
+        let px2 = comp.render_to_rgba(&gpu, W, H, &frame);
+        assert_eq!(
+            px1, px2,
+            "{mode:?} gles={gles}: idle frame must match bit-exact"
+        );
+        assert_eq!(
+            comp.last_frame_upload_bytes(),
+            0,
+            "{mode:?} gles={gles}: unchanged idle frame must upload 0 frame bytes"
+        );
+        assert_eq!(
+            comp.last_terminal_fills_upload_bytes(),
+            0,
+            "{mode:?} gles={gles}: idle frame must upload 0 terminal fill bytes"
+        );
+        assert_eq!(
+            comp.last_terminal_cached_upload_bytes(),
+            0,
+            "{mode:?} gles={gles}: idle frame must upload 0 terminal cached bytes"
+        );
+        let sync = comp.last_terminal_sync_stats();
+        assert_eq!(
+            sync.slot_bytes_uploaded + sync.item_bytes_uploaded + sync.override_bytes_uploaded,
+            0,
+            "{mode:?} gles={gles}: idle frame must upload 0 field sync bytes"
+        );
+
+        let dump = comp.inspect_last_plan().expect("scene dump");
+        assert!(!dump.draws.is_empty());
+        for slot in &dump.draws {
+            assert!(
+                matches!(slot.pass, Cow::Borrowed(_)) && matches!(slot.kind, Cow::Borrowed(_)),
+                "SceneDrawSlot must borrow static strings without allocating: {slot:?}"
+            );
+        }
+
+        let mem = comp.gpu_memory_stats();
+        assert_eq!(
+            mem.total_tracked_bytes,
+            mem.owned_texture_bytes
+                + mem.terminal_buffer_bytes
+                + mem.frame_buffer_bytes
+                + mem.atlas_texture_bytes
+        );
+        assert!(mem.frame_buffer_bytes > 0 && mem.terminal_buffer_bytes > 0);
+    }
+    comp.set_gles_downlevel(false);
+}

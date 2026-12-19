@@ -24,6 +24,7 @@
 //! path (`@group(0)` dynamic 256 B `GlesDrawUniform`, `@group(1)` `SharedGlyphAtlas`, vertex slot
 //! 0 `DerivedSlot`) share 100% of the unified glyph shader and atlas.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -49,9 +50,9 @@ use glyph_wm::{CameraProjection, ClipBox, WindowId};
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{
-    floor_grid, floor_model, hud_view_proj, hud_view_proj_y_up, push_text_unified, push_ui_rects,
-    CellInstance, DrawUniform, FieldCameraUniform, ShapeInstance, StageFont, StageFontMetrics,
-    TextRenderConfig, DRAW_UNIFORM_SIZE, FLAG_DEBUG_OVERDRAW,
+    floor_grid, floor_model, hud_view_proj, hud_view_proj_y_up, push_text_unified_with_scratch,
+    push_ui_rects, CellInstance, DrawUniform, FieldCameraUniform, ShapeInstance, StageFont,
+    StageFontMetrics, TextRenderConfig, DRAW_UNIFORM_SIZE, FLAG_DEBUG_OVERDRAW,
 };
 use crate::fonts::{load_stage_font, load_stage_font_with_family_weight_and_emoji};
 use crate::frame::{ComposeFrame, GlyphRenderMode};
@@ -71,7 +72,7 @@ use pipelines::{
     OVERDRAW_CACHED_KEY, OVERDRAW_SET, OVERLAY_KEY,
 };
 use terminal::{CellScratch, TermCache};
-use window::PlanPass;
+use window::{PlanPass, WindowBatchScratch};
 
 /// Reverse-Z depth format shared by all `glyph-compose` output targets.
 pub const STAGE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -217,8 +218,8 @@ pub struct GpuMemoryStats {
 /// One encoded draw slot captured by [`StageCompositor::inspect_last_plan`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SceneDrawSlot {
-    pub pass: String,
-    pub kind: String,
+    pub pass: Cow<'static, str>,
+    pub kind: Cow<'static, str>,
     pub draw_slot: u32,
     pub z: f32,
     pub flags: u32,
@@ -300,6 +301,8 @@ struct DesktopFieldFrame {
     clip_boxes_buf: GrowBuffer,
     world_frame_bg: wgpu::BindGroup,
     hud_frame_bg: wgpu::BindGroup,
+    uploaded_groups: Vec<u8>,
+    uploaded_clip_boxes: Vec<u8>,
 }
 
 /// GLES 3.1 `@group(0)` dynamic-uniform frame bindings (0 storage buffers anywhere).
@@ -307,6 +310,7 @@ struct GlesFieldFrame {
     draw_buf: GrowBuffer,
     world_frame_bg: wgpu::BindGroup,
     hud_frame_bg: wgpu::BindGroup,
+    uploaded_draws: Vec<u8>,
 }
 
 /// Disjoint per-pass GPU upload buffers for one [`StageCompositor`] render pass.
@@ -319,14 +323,24 @@ pub(super) struct FrameBuffers {
     world_camera_buf: wgpu::Buffer,
     hud_camera_buf: wgpu::Buffer,
     field_params_buf: wgpu::Buffer,
+    uploaded_world_cam: Option<[u8; std::mem::size_of::<FieldCameraUniform>()]>,
+    uploaded_hud_cam: Option<[u8; std::mem::size_of::<FieldCameraUniform>()]>,
+    uploaded_field_params: Option<[u8; std::mem::size_of::<FieldParams>()]>,
     desktop_frame: Option<DesktopFieldFrame>,
     gles_frame: Option<GlesFieldFrame>,
     ui_field: DerivedField,
     ui_field_gpu: DerivedFieldGpu,
+    ui_desktop_tables: bool,
+    ui_item_table_cap: usize,
+    uploaded_ui_items: Vec<u8>,
+    uploaded_ui_slots: Vec<u8>,
     draw_buf: GrowBuffer,
     draw_bind_group: wgpu::BindGroup,
+    uploaded_draws: Vec<u8>,
     shape_buf: GrowBuffer,
+    uploaded_shapes: Vec<u8>,
     cached_cell_buf: GrowBuffer,
+    uploaded_cached_cells: Vec<u8>,
 }
 
 impl FrameBuffers {
@@ -403,6 +417,8 @@ impl FrameBuffers {
                 clip_boxes_buf,
                 world_frame_bg,
                 hud_frame_bg,
+                uploaded_groups: Vec::new(),
+                uploaded_clip_boxes: Vec::new(),
             }
         });
         let gles_frame = gles_downlevel.then(|| {
@@ -448,14 +464,24 @@ impl FrameBuffers {
             world_camera_buf,
             hud_camera_buf,
             field_params_buf,
+            uploaded_world_cam: None,
+            uploaded_hud_cam: None,
+            uploaded_field_params: None,
             desktop_frame,
             gles_frame,
             ui_field,
             ui_field_gpu,
+            ui_desktop_tables: supports_desktop,
+            ui_item_table_cap: 1,
+            uploaded_ui_items: Vec::new(),
+            uploaded_ui_slots: Vec::new(),
             draw_buf,
             draw_bind_group,
+            uploaded_draws: Vec::new(),
             shape_buf,
+            uploaded_shapes: Vec::new(),
             cached_cell_buf,
+            uploaded_cached_cells: Vec::new(),
         }
     }
 
@@ -467,18 +493,43 @@ impl FrameBuffers {
             .iter()
             .map(|c| c.buffer.size())
             .sum();
+        let ui_desktop_table_bytes = if self.ui_desktop_tables {
+            let item_bytes =
+                (self.ui_item_table_cap as u64) * (std::mem::size_of::<ItemParamsGpu>() as u64);
+            let override_bytes = (self.ui_field.group_overrides().len() as u64)
+                * (std::mem::size_of::<u32>() as u64);
+            item_bytes + override_bytes
+        } else {
+            0
+        };
         let desktop_frame_bytes = self
             .desktop_frame
             .as_ref()
             .map_or(0, |f| f.groups_buf.cap + f.clip_boxes_buf.cap);
         let gles_frame_bytes = self.gles_frame.as_ref().map_or(0, |f| f.draw_buf.cap);
+        let uniform_bytes = self.world_camera_buf.size()
+            + self.hud_camera_buf.size()
+            + self.field_params_buf.size();
         self.draw_buf.cap
             + self.shape_buf.cap
+            + self.cached_cell_buf.cap
+            + uniform_bytes
             + ui_field_bytes
+            + ui_desktop_table_bytes
             + desktop_frame_bytes
             + gles_frame_bytes
-            + self.cached_cell_buf.cap
     }
+}
+
+/// One world or HUD render-pass descriptor encoded by `StageCompositor::encode_pass`.
+type PassDesc<'a> = (&'a str, bool, wgpu::LoadOp<wgpu::Color>, &'a [Cmd]);
+
+/// Accumulated GPU upload byte counts across sub-batches in [`StageCompositor::render_batch`].
+#[derive(Default)]
+struct BatchUploadTotals {
+    frame_bytes: u64,
+    fills_bytes: u64,
+    cached_bytes: u64,
 }
 
 /// CPU-planned state for one pass inside [`StageCompositor::render_batch`].
@@ -512,6 +563,8 @@ struct GlesBakeFrame {
 struct GlyphBakeSlot {
     bake_field: DerivedField,
     bake_field_gpu: DerivedFieldGpu,
+    desktop_tables: bool,
+    item_table_cap: usize,
     gles_bake: Option<GlesBakeFrame>,
 }
 
@@ -527,6 +580,8 @@ impl GlyphBakeSlot {
         Self {
             bake_field,
             bake_field_gpu,
+            desktop_tables: layouts.has_desktop_layouts(),
+            item_table_cap: 1,
             gles_bake: None,
         }
     }
@@ -539,8 +594,17 @@ impl GlyphBakeSlot {
             .iter()
             .map(|c| c.buffer.size())
             .sum();
+        let desktop_table_bytes = if self.desktop_tables {
+            let item_bytes =
+                (self.item_table_cap as u64) * (std::mem::size_of::<ItemParamsGpu>() as u64);
+            let override_bytes = (self.bake_field.group_overrides().len() as u64)
+                * (std::mem::size_of::<u32>() as u64);
+            item_bytes + override_bytes
+        } else {
+            0
+        };
         let gles_bytes = self.gles_bake.as_ref().map_or(0, |g| g.draw_buf.cap);
-        slot_bytes + gles_bytes
+        slot_bytes + desktop_table_bytes + gles_bytes
     }
 }
 
@@ -575,10 +639,16 @@ impl GlyphCacheGpu {
     }
 
     fn bake_buffer_bytes(&self) -> u64 {
-        self.bake_slots
+        let slots: u64 = self
+            .bake_slots
             .iter()
             .map(GlyphBakeSlot::buffer_bytes)
-            .sum()
+            .sum();
+        let desktop_bake = self
+            .desktop_bake
+            .as_ref()
+            .map_or(0, |d| d._groups_buf.size() + d._clip_boxes_buf.size());
+        slots + self.bake_camera_buf.size() + self.bake_params_buf.size() + desktop_bake
     }
 }
 
@@ -750,6 +820,21 @@ impl Default for Plan {
 }
 
 impl Plan {
+    pub fn clear(&mut self) {
+        self.draws.clear();
+        self.shapes.clear();
+        self.cached_cells.clear();
+        self.field_groups.clear();
+        self.field_groups.push(GroupRow::default());
+        self.field_clip_boxes.clear();
+        self.ui_items.clear();
+        self.ui_slots.clear();
+        self.gles_draws.clear();
+        self.world.clear();
+        self.popups.clear();
+        self.hud.clear();
+    }
+
     pub fn push_draw(&mut self, d: DrawUniform) -> u32 {
         self.draws.push(d);
         (self.draws.len() - 1) as u32
@@ -922,15 +1007,26 @@ pub struct StageCompositor {
     frame_slot_cursor: usize,
     terminals: HashMap<WindowId, TermCache>,
     scratch: CellScratch,
+    window_batch_scratch: WindowBatchScratch,
+    plan_pool: Vec<Plan>,
+    draw_staging: Vec<u8>,
+    gles_staging: Vec<u8>,
     render_index: u64,
     stats: ComposeStats,
     last_terminal_sync_stats: SyncStats,
+    last_frame_bytes_uploaded: u64,
+    last_terminal_fills_bytes_uploaded: u64,
+    last_terminal_cached_bytes_uploaded: u64,
     /// Latest resolved GPU pass timings (ms) by profiler label.
     last_gpu_passes: BTreeMap<String, f64>,
     /// The last render's plan summary (its slot `Vec` reused frame to frame).
     last_dump: Option<SceneDump>,
     /// The device's DMA-BUF import table, queried on the first GPU import.
     gpu_import_caps: Option<Option<glyph_gpu::DmabufCapabilities>>,
+    #[cfg(test)]
+    disable_window_batching: bool,
+    #[cfg(test)]
+    force_single_quad_frame: bool,
 }
 
 impl StageCompositor {
@@ -1156,12 +1252,23 @@ impl StageCompositor {
             frame_slot_cursor: 0,
             terminals: HashMap::new(),
             scratch: CellScratch::default(),
+            window_batch_scratch: WindowBatchScratch::default(),
+            plan_pool: Vec::new(),
+            draw_staging: Vec::new(),
+            gles_staging: Vec::new(),
             render_index: 0,
             stats: ComposeStats::default(),
             last_terminal_sync_stats: SyncStats::default(),
+            last_frame_bytes_uploaded: 0,
+            last_terminal_fills_bytes_uploaded: 0,
+            last_terminal_cached_bytes_uploaded: 0,
             last_gpu_passes: BTreeMap::new(),
             last_dump: None,
             gpu_import_caps: None,
+            #[cfg(test)]
+            disable_window_batching: false,
+            #[cfg(test)]
+            force_single_quad_frame: false,
         };
         me.ensure_pipelines(device, target_format);
         me.ensure_field_pipeline(
@@ -1223,6 +1330,28 @@ impl StageCompositor {
         self.last_terminal_sync_stats.clone()
     }
 
+    /// Exact bytes uploaded via `queue.write_buffer` into per-frame compositor buffers (`draws`,
+    /// `shapes`, `cached_cells`, cameras, `FieldParams`, `groups`, `clip_boxes`, `ui_field`)
+    /// during the last render (`0` on unchanged idle frames).
+    #[must_use]
+    pub const fn last_frame_upload_bytes(&self) -> u64 {
+        self.last_frame_bytes_uploaded
+    }
+
+    /// Exact bytes uploaded to terminal `fills_buf` vertex buffers during the last render (`0`
+    /// when no terminal's cell fills, lines, panel, or cursor changed).
+    #[must_use]
+    pub const fn last_terminal_fills_upload_bytes(&self) -> u64 {
+        self.last_terminal_fills_bytes_uploaded
+    }
+
+    /// Exact bytes uploaded to terminal `cached_buf` vertex buffers during the last render (sub-
+    /// range row sync in `CachedAtlas`, `0` on unchanged frames and in `AnalyticSlug`).
+    #[must_use]
+    pub const fn last_terminal_cached_upload_bytes(&self) -> u64 {
+        self.last_terminal_cached_bytes_uploaded
+    }
+
     /// Whether a font loaded (without one, text and terminal ink are skipped).
     #[must_use]
     pub fn has_font(&self) -> bool {
@@ -1233,6 +1362,28 @@ impl StageCompositor {
     #[must_use]
     pub fn active_family(&self) -> Option<FamilyId> {
         self.font_metrics.as_ref().map(|m| m.family)
+    }
+
+    pub(super) const fn is_batching_disabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.disable_window_batching
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    pub(super) const fn is_single_quad_frame_forced(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.force_single_quad_frame
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     /// The compositor's active font metrics, for measuring text the same way it is drawn.
@@ -2023,6 +2174,29 @@ impl StageCompositor {
         self.render_inner(gpu, target, frame, false, true);
     }
 
+    fn take_plan(&mut self) -> Plan {
+        match self.plan_pool.pop() {
+            Some(mut plan) => {
+                plan.clear();
+                plan
+            }
+            None => Plan::default(),
+        }
+    }
+
+    fn return_plan(&mut self, mut plan: Plan) {
+        if self.plan_pool.len() < MAX_BATCH_SUB_PASSES + 2 {
+            plan.clear();
+            self.plan_pool.push(plan);
+        }
+    }
+
+    fn return_prepared_plans(&mut self, prepared: Vec<PreparedBatchPass>) {
+        for item in prepared {
+            self.return_plan(item.plan);
+        }
+    }
+
     /// Render multiple offscreen [`StageBatchPass`] targets in a single `CommandEncoder` +
     /// single `queue.submit()` without calling `device.poll(wait_indefinitely)` between passes.
     ///
@@ -2041,6 +2215,7 @@ impl StageCompositor {
         self.render_index += 1;
         let mut batch_stats = ComposeStats::default();
         let mut batch_sync = SyncStats::default();
+        let mut batch_upload = BatchUploadTotals::default();
 
         let mut start = 0usize;
         let mut seen_terms: Vec<WindowId> = Vec::new();
@@ -2064,12 +2239,21 @@ impl StageCompositor {
                 }
                 end += 1;
             }
-            self.render_sub_batch(gpu, &passes[start..end], &mut batch_stats, &mut batch_sync);
+            self.render_sub_batch(
+                gpu,
+                &passes[start..end],
+                &mut batch_stats,
+                &mut batch_sync,
+                &mut batch_upload,
+            );
             start = end;
         }
 
         self.stats = batch_stats;
         self.last_terminal_sync_stats = batch_sync;
+        self.last_frame_bytes_uploaded = batch_upload.frame_bytes;
+        self.last_terminal_fills_bytes_uploaded = batch_upload.fills_bytes;
+        self.last_terminal_cached_bytes_uploaded = batch_upload.cached_bytes;
         let now = self.render_index;
         self.terminals
             .retain(|_, t| now.saturating_sub(t.last_used) <= TERMINAL_CACHE_IDLE_RENDERS);
@@ -2146,13 +2330,15 @@ impl StageCompositor {
         sub: &[StageBatchPass<'_>],
         field_targets: &[FieldTargets],
         force_analytic: bool,
-    ) -> (Vec<PreparedBatchPass>, ComposeStats, SyncStats) {
+    ) -> (Vec<PreparedBatchPass>, ComposeStats, SyncStats, u64, u64) {
         let overlay = self.debug_overlay;
         let overdraw = overlay.overdraw;
         let outlines = overlay.wireframe_bounds || overlay.hit_boxes || overlay.clip_boxes;
         let mut prepared = Vec::with_capacity(sub.len());
         let mut slice_stats = ComposeStats::default();
         let mut slice_sync = SyncStats::default();
+        let mut slice_fills_bytes = 0u64;
+        let mut slice_cached_bytes = 0u64;
 
         for (pass, &ft) in sub.iter().zip(field_targets) {
             let target_srgb = pass.target.color_format.is_srgb();
@@ -2189,6 +2375,8 @@ impl StageCompositor {
             slice_sync.item_bytes_uploaded += self.last_terminal_sync_stats.item_bytes_uploaded;
             slice_sync.override_bytes_uploaded +=
                 self.last_terminal_sync_stats.override_bytes_uploaded;
+            slice_fills_bytes += self.last_terminal_fills_bytes_uploaded;
+            slice_cached_bytes += self.last_terminal_cached_bytes_uploaded;
             let clear = if overdraw {
                 wgpu::Color::BLACK
             } else {
@@ -2207,7 +2395,13 @@ impl StageCompositor {
             });
         }
 
-        (prepared, slice_stats, slice_sync)
+        (
+            prepared,
+            slice_stats,
+            slice_sync,
+            slice_fills_bytes,
+            slice_cached_bytes,
+        )
     }
 
     fn render_sub_batch(
@@ -2216,6 +2410,7 @@ impl StageCompositor {
         sub: &[StageBatchPass<'_>],
         batch_stats: &mut ComposeStats,
         batch_sync: &mut SyncStats,
+        batch_upload: &mut BatchUploadTotals,
     ) {
         let field_targets: Vec<FieldTargets> = sub
             .iter()
@@ -2223,17 +2418,19 @@ impl StageCompositor {
             .collect();
 
         let epoch0 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-        let (mut prepared, mut slice_stats, mut slice_sync) =
+        let (mut prepared, mut slice_stats, mut slice_sync, mut slice_fills, mut slice_cached) =
             self.plan_batch_slice(gpu, sub, &field_targets, false);
         let epoch1 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
         if epoch1 != epoch0 {
+            self.return_prepared_plans(prepared);
             if let Some(cache) = self.glyph_cache.as_mut() {
                 cache.atlas.clear();
             }
             let epoch2 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-            let (p2, s2, sync2) = self.plan_batch_slice(gpu, sub, &field_targets, false);
+            let (p2, s2, sync2, f2, c2) = self.plan_batch_slice(gpu, sub, &field_targets, false);
             let epoch3 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
             if epoch3 != epoch2 {
+                self.return_prepared_plans(p2);
                 if let Some(cache) = self.glyph_cache.as_mut() {
                     cache.atlas.clear();
                 }
@@ -2241,21 +2438,31 @@ impl StageCompositor {
                     // Combined batch exceeded full coverage-atlas capacity: flush each pass
                     // individually so every pass renders cleanly without dropping glyphs.
                     for i in 0..sub.len() {
-                        self.render_sub_batch(gpu, &sub[i..=i], batch_stats, batch_sync);
+                        self.render_sub_batch(
+                            gpu,
+                            &sub[i..=i],
+                            batch_stats,
+                            batch_sync,
+                            batch_upload,
+                        );
                     }
                     return;
                 }
                 log::warn!(
                     "glyph-compose: batch pass exceeded glyph coverage atlas capacity; falling back to AnalyticSlug for this pass"
                 );
-                let (p3, s3, sync3) = self.plan_batch_slice(gpu, sub, &field_targets, true);
+                let (p3, s3, sync3, f3, c3) = self.plan_batch_slice(gpu, sub, &field_targets, true);
                 prepared = p3;
                 slice_stats = s3;
                 slice_sync = sync3;
+                slice_fills = f3;
+                slice_cached = c3;
             } else {
                 prepared = p2;
                 slice_stats = s2;
                 slice_sync = sync2;
+                slice_fills = f2;
+                slice_cached = c2;
             }
         }
 
@@ -2263,6 +2470,8 @@ impl StageCompositor {
         batch_sync.slot_bytes_uploaded += slice_sync.slot_bytes_uploaded;
         batch_sync.item_bytes_uploaded += slice_sync.item_bytes_uploaded;
         batch_sync.override_bytes_uploaded += slice_sync.override_bytes_uploaded;
+        batch_upload.fills_bytes += slice_fills;
+        batch_upload.cached_bytes += slice_cached;
 
         let added_texels = self.sync_glyphs(gpu);
         batch_stats.glyph_texels_uploaded = batch_stats
@@ -2280,7 +2489,7 @@ impl StageCompositor {
         let overdraw = self.debug_overlay.overdraw;
         for (i, item) in prepared.iter().enumerate() {
             let slot_idx = (base_slot + i) % ring_len;
-            self.upload_slot(
+            batch_upload.frame_bytes += self.upload_slot(
                 gpu,
                 slot_idx,
                 &item.plan,
@@ -2357,17 +2566,21 @@ impl StageCompositor {
             } else {
                 wgpu::LoadOp::Clear(item.clear)
             };
-            let mut render_passes: Vec<(&str, bool, wgpu::LoadOp<wgpu::Color>, &[Cmd])> =
-                Vec::with_capacity(2);
-            if !item.plan.world.is_empty() || item.plan.hud.is_empty() {
-                render_passes.push(("stage_world", false, first_load, &item.plan.world));
-                if !item.plan.hud.is_empty() {
-                    render_passes.push(("stage_hud", true, wgpu::LoadOp::Load, &item.plan.hud));
-                }
-            } else {
-                render_passes.push(("stage_hud", true, first_load, &item.plan.hud));
-            }
-            for (label, is_hud, load, cmds) in render_passes {
+            let render_passes: [Option<PassDesc<'_>>; 2] =
+                if !item.plan.world.is_empty() || item.plan.hud.is_empty() {
+                    [
+                        Some(("stage_world", false, first_load, &item.plan.world)),
+                        (!item.plan.hud.is_empty()).then_some((
+                            "stage_hud",
+                            true,
+                            wgpu::LoadOp::Load,
+                            &item.plan.hud,
+                        )),
+                    ]
+                } else {
+                    [Some(("stage_hud", true, first_load, &item.plan.hud)), None]
+                };
+            for (label, is_hud, load, cmds) in render_passes.into_iter().flatten() {
                 let query = profiler.map(|p| p.borrow().begin_pass_query(label, &mut encoder));
                 self.encode_pass(
                     &mut encoder,
@@ -2392,6 +2605,7 @@ impl StageCompositor {
             p.borrow_mut().resolve_queries(&mut encoder);
         }
         gpu.queue.submit(std::iter::once(encoder.finish()));
+        self.return_prepared_plans(prepared);
         if profiler.is_some() {
             self.collect_gpu_timings(gpu);
         }
@@ -2412,12 +2626,20 @@ impl StageCompositor {
     ) {
         let saved_stats = preserve_state.then_some(self.stats);
         let saved_sync = preserve_state.then(|| self.last_terminal_sync_stats.clone());
+        let saved_uploads = preserve_state.then_some((
+            self.last_frame_bytes_uploaded,
+            self.last_terminal_fills_bytes_uploaded,
+            self.last_terminal_cached_bytes_uploaded,
+        ));
         let saved_render_index = self.render_index;
         if !preserve_state {
             self.render_index += 1;
         }
         self.stats = ComposeStats::default();
         self.last_terminal_sync_stats = SyncStats::default();
+        self.last_frame_bytes_uploaded = 0;
+        self.last_terminal_fills_bytes_uploaded = 0;
+        self.last_terminal_cached_bytes_uploaded = 0;
         let overlay = self.debug_overlay;
         let overdraw = overlay.overdraw;
         let outlines = overlay.wireframe_bounds || overlay.hit_boxes || overlay.clip_boxes;
@@ -2436,6 +2658,7 @@ impl StageCompositor {
             let p1 = self.plan(gpu, frame, viewport, scale, target_srgb, false);
             let epoch1 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
             if epoch1 != epoch0 {
+                self.return_plan(p1);
                 // Coverage atlas wrapped mid-frame: reset to empty and replan once so every window
                 // and HUD layer references the same epoch.
                 if let Some(cache) = self.glyph_cache.as_mut() {
@@ -2445,6 +2668,7 @@ impl StageCompositor {
                 let p2 = self.plan(gpu, frame, viewport, scale, target_srgb, false);
                 let epoch3 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
                 if epoch3 != epoch2 {
+                    self.return_plan(p2);
                     // Single frame exceeded full coverage-atlas capacity: drop partial bakes and
                     // render this frame via analytic Slug so no glyph is ever lost or clipped.
                     if let Some(cache) = self.glyph_cache.as_mut() {
@@ -2476,7 +2700,7 @@ impl StageCompositor {
         if !preserve_state {
             self.frame_slot_cursor = (slot_idx + 1) % self.frame_slots.len();
         }
-        self.upload_slot(
+        self.last_frame_bytes_uploaded = self.upload_slot(
             gpu,
             slot_idx,
             &plan,
@@ -2549,17 +2773,20 @@ impl StageCompositor {
         } else {
             wgpu::LoadOp::Clear(clear)
         };
-        let mut passes: Vec<(&str, bool, wgpu::LoadOp<wgpu::Color>, &[Cmd])> =
-            Vec::with_capacity(2);
-        if !plan.world.is_empty() || plan.hud.is_empty() {
-            passes.push(("stage_world", false, first_load, &plan.world));
-            if !plan.hud.is_empty() {
-                passes.push(("stage_hud", true, wgpu::LoadOp::Load, &plan.hud));
-            }
+        let passes: [Option<PassDesc<'_>>; 2] = if !plan.world.is_empty() || plan.hud.is_empty() {
+            [
+                Some(("stage_world", false, first_load, &plan.world)),
+                (!plan.hud.is_empty()).then_some((
+                    "stage_hud",
+                    true,
+                    wgpu::LoadOp::Load,
+                    &plan.hud,
+                )),
+            ]
         } else {
-            passes.push(("stage_hud", true, first_load, &plan.hud));
-        }
-        for (label, is_hud, load, cmds) in passes {
+            [Some(("stage_hud", true, first_load, &plan.hud)), None]
+        };
+        for (label, is_hud, load, cmds) in passes.into_iter().flatten() {
             let query = profiler.map(|p| p.borrow().begin_pass_query(label, &mut encoder));
             self.encode_pass(
                 &mut encoder,
@@ -2582,6 +2809,7 @@ impl StageCompositor {
             p.borrow_mut().resolve_queries(&mut encoder);
         }
         gpu.queue.submit(std::iter::once(encoder.finish()));
+        self.return_plan(plan);
         if profiler.is_some() {
             self.collect_gpu_timings(gpu);
         }
@@ -2590,6 +2818,11 @@ impl StageCompositor {
             self.stats = prev;
             if let Some(prev_sync) = saved_sync {
                 self.last_terminal_sync_stats = prev_sync;
+            }
+            if let Some((f, tf, tc)) = saved_uploads {
+                self.last_frame_bytes_uploaded = f;
+                self.last_terminal_fills_bytes_uploaded = tf;
+                self.last_terminal_cached_bytes_uploaded = tc;
             }
             self.render_index = saved_render_index;
         } else {
@@ -2794,11 +3027,14 @@ impl StageCompositor {
     ) -> Plan {
         self.stats = ComposeStats::default();
         self.last_terminal_sync_stats = SyncStats::default();
-        let mut plan = Plan::default();
+        self.last_terminal_fills_bytes_uploaded = 0;
+        self.last_terminal_cached_bytes_uploaded = 0;
+        let mut plan = self.take_plan();
         let view_proj = frame.camera.view_proj(viewport);
         let atlas = self.glyph_cache.as_ref().filter(|_| !force_analytic);
         let pass = PlanPass {
             view_proj,
+            viewport,
             target_srgb,
             glyph_mode: frame.glyph_mode.unwrap_or(self.glyph_mode),
             atlas: atlas.map(|c| AtlasPass {
@@ -2841,9 +3077,7 @@ impl StageCompositor {
             }
         }
 
-        for w in frame.windows {
-            self.plan_window(gpu, &mut plan, &pass, w);
-        }
+        self.plan_windows(gpu, &mut plan, &pass, frame.windows);
         // Unclipped popups draw AFTER all window slabs (with depth-write disabled) so
         // translucent popup shadows/corners blend over neighboring windows without depth holes.
         plan.world.append(&mut plan.popups);
@@ -2875,46 +3109,194 @@ impl StageCompositor {
             }
         }
 
+        self.plan_hud_layers(&mut plan, frame.hud_layers, viewport, target_srgb, &pass);
+
+        // Cached monochrome draws read `text_gamma` from `draw.color.x`.
+        let text_params = [self.text_config.gamma, self.text_config.softness, 0.0, 0.0];
+        for cmd in plan.world.iter().chain(plan.hud.iter()) {
+            if let Cmd::CellsCached { draw, .. } | Cmd::TerminalCached { draw, .. } = *cmd {
+                if let Some(d) = plan.draws.get_mut(draw as usize) {
+                    d.color = text_params;
+                }
+            }
+        }
+
+        self.stats.draws = plan.draws.len() as u32;
+        self.stats.shape_instances = plan.shapes.len() as u32;
+        self.stats.cell_instances = (plan.ui_slots.len() + plan.cached_cells.len()) as u32;
+        plan
+    }
+
+    fn plan_hud_layers(
+        &mut self,
+        plan: &mut Plan,
+        hud_layers: &[crate::frame::HudLayerDraw<'_>],
+        viewport: (f32, f32),
+        target_srgb: bool,
+        pass: &PlanPass,
+    ) {
+        if hud_layers.is_empty() {
+            return;
+        }
         let hud_vp = hud_view_proj(viewport);
         let hud_atlas = pass.atlas_for(pass.glyph_mode);
-        for (i, layer) in frame.hud_layers.iter().enumerate() {
+
+        // When multiple clip-free HUD layers occupy strictly disjoint screen regions (e.g. top
+        // status bar + bottom dock), group all HUD shapes first and merge all HUD `FieldText` into
+        // one draw call while preserving strict painter's order whenever any two layers overlap or
+        // use clip-rect scroll regions.
+        let can_batch_hud = !self.debug_overlay.overdraw
+            && !self.is_batching_disabled()
+            && hud_layers.len() >= 2
+            && hud_layers.len() <= 8
+            && {
+                let metrics = self.font_metrics.as_ref();
+                let mut bounds = [[0.0_f32; 4]; 8];
+                let mut ok = true;
+                for (i, layer) in hud_layers.iter().enumerate() {
+                    let Some(b) = hud_layer_bounds(layer, metrics) else {
+                        ok = false;
+                        break;
+                    };
+                    if bounds[..i].iter().any(|prev| {
+                        prev[0] < b[1] && b[0] < prev[1] && prev[2] < b[3] && b[2] < prev[3]
+                    }) {
+                        ok = false;
+                        break;
+                    }
+                    bounds[i] = b;
+                }
+                ok
+            };
+
+        if can_batch_hud {
+            let mut layer_draws = [0u32; 8];
+            for (i, layer) in hud_layers.iter().enumerate() {
+                let model = Mat4::from_translation(Vec3::new(layer.rect.x, layer.rect.y, 0.0));
+                let hud = DrawUniform::new(hud_vp, model, None, 1.0, i as f32, target_srgb);
+                let d = plan.push_draw(AtlasPass::sampled_by(hud_atlas, hud));
+                layer_draws[i] = d;
+                let shapes =
+                    plan.shapes(d, |out| push_ui_rects(layer.draw_list, 0.0, 0.0, 0.0, out));
+                plan.hud.extend(shapes);
+            }
+            if let Some(metrics) = self.font_metrics.as_ref().map(|m| m.layout_copy()) {
+                let batch_field_start = plan.ui_slots.len() as u32;
+                let mut batch_gles_spans = Vec::new();
+                let mut first_field_draw: Option<u32> = None;
+                let mut cached_cmds: [Option<Cmd>; 8] = std::array::from_fn(|_| None);
+                for (i, layer) in hud_layers.iter().enumerate() {
+                    let list = layer.draw_list;
+                    if list.texts.is_empty() {
+                        continue;
+                    }
+                    let hud_group_row = GroupRow::from_trs(
+                        [layer.rect.x, -layer.rect.y, i as f32],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0, 1.0, 1.0],
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                    let hud_group_id = plan.push_field_group(hud_group_row);
+                    let prev_slots = plan.ui_slots.len();
+                    let prev_cached = plan.cached_cells.len() as u32;
+                    self.append_ui_text_runs(
+                        plan,
+                        &metrics,
+                        hud_group_id,
+                        hud_group_row,
+                        None,
+                        hud_atlas,
+                        list.texts.iter().map(|t| UiTextRun {
+                            text: &t.text,
+                            x: t.pos[0],
+                            y: t.pos[1],
+                            font_px: t.font_px,
+                            color: t.color,
+                            max_width: t.max_width,
+                            z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
+                        }),
+                        &mut batch_gles_spans,
+                    );
+                    let new_cached = plan.cached_cells.len() as u32;
+                    if new_cached > prev_cached {
+                        cached_cmds[i] = Some(Cmd::CellsCached {
+                            draw: layer_draws[i],
+                            range: prev_cached..new_cached,
+                        });
+                    }
+                    if plan.ui_slots.len() > prev_slots {
+                        first_field_draw.get_or_insert(layer_draws[i]);
+                    }
+                }
+                let batch_field_end = plan.ui_slots.len() as u32;
+                if batch_field_end > batch_field_start {
+                    plan.hud.push(Cmd::FieldText {
+                        draw: first_field_draw.unwrap_or(0),
+                        range: batch_field_start..batch_field_end,
+                        gles_spans: batch_gles_spans,
+                    });
+                }
+                for cmd in cached_cmds.into_iter().flatten() {
+                    plan.hud.push(cmd);
+                }
+            }
+            return;
+        }
+
+        let metrics_copy = self.font_metrics.as_ref().map(|m| m.layout_copy());
+        for (i, layer) in hud_layers.iter().enumerate() {
             let list = layer.draw_list;
             let model = Mat4::from_translation(Vec3::new(layer.rect.x, layer.rect.y, 0.0));
             let hud = DrawUniform::new(hud_vp, model, None, 1.0, i as f32, target_srgb);
             let d = plan.push_draw(AtlasPass::sampled_by(hud_atlas, hud));
             let shapes = plan.shapes(d, |out| push_ui_rects(list, 0.0, 0.0, 0.0, out));
             plan.hud.extend(shapes);
-            if !list.texts.is_empty() {
-                let hud_group_row = GroupRow::from_trs(
-                    [layer.rect.x, -layer.rect.y, i as f32],
-                    [0.0, 0.0, 0.0, 1.0],
-                    [1.0, 1.0, 1.0],
-                    [1.0, 1.0, 1.0, 1.0],
-                );
-                let hud_group_id = plan.push_field_group(hud_group_row);
-                let runs: Vec<UiTextRun<'_>> = list
-                    .texts
-                    .iter()
-                    .map(|t| UiTextRun {
-                        text: &t.text,
-                        x: t.pos[0],
-                        y: t.pos[1],
-                        font_px: t.font_px,
-                        color: t.color,
-                        max_width: t.max_width,
-                        z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
-                    })
-                    .collect();
-                let text = self.plan_ui_text_runs(
-                    &mut plan,
-                    d,
-                    hud_group_id,
-                    hud_group_row,
-                    None,
-                    hud_atlas,
-                    &runs,
-                );
-                plan.hud.extend(text.into_iter().flatten());
+            if let Some(metrics) = metrics_copy.as_ref() {
+                if !list.texts.is_empty() {
+                    let hud_group_row = GroupRow::from_trs(
+                        [layer.rect.x, -layer.rect.y, i as f32],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0, 1.0, 1.0],
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                    let hud_group_id = plan.push_field_group(hud_group_row);
+                    let cached_start = plan.cached_cells.len() as u32;
+                    let field_start = plan.ui_slots.len() as u32;
+                    let mut gles_spans = Vec::new();
+                    self.append_ui_text_runs(
+                        plan,
+                        metrics,
+                        hud_group_id,
+                        hud_group_row,
+                        None,
+                        hud_atlas,
+                        list.texts.iter().map(|t| UiTextRun {
+                            text: &t.text,
+                            x: t.pos[0],
+                            y: t.pos[1],
+                            font_px: t.font_px,
+                            color: t.color,
+                            max_width: t.max_width,
+                            z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
+                        }),
+                        &mut gles_spans,
+                    );
+                    let cached_end = plan.cached_cells.len() as u32;
+                    let field_end = plan.ui_slots.len() as u32;
+                    if cached_end > cached_start {
+                        plan.hud.push(Cmd::CellsCached {
+                            draw: d,
+                            range: cached_start..cached_end,
+                        });
+                    }
+                    if field_end > field_start {
+                        plan.hud.push(Cmd::FieldText {
+                            draw: d,
+                            range: field_start..field_end,
+                            gles_spans,
+                        });
+                    }
+                }
             }
             for region in &list.clips {
                 let [rx, ry, rw, rh] = region.rect;
@@ -2952,145 +3334,126 @@ impl StageCompositor {
                     });
                     plan.hud.extend(shapes);
                 }
-                if !region.texts.is_empty() {
-                    // Unified `glyph_field_derived` HUD text lives in +Y up screen space
-                    // (`hud_view_proj_y_up`, with `world.y = -(layer.rect.y + local_y)`).
-                    let clip_up = ClipBox {
-                        world_to_unit: Mat4::from_scale(Vec3::new(1.0 / hx, 1.0 / hy, 1.0 / hz))
-                            * Mat4::from_translation(Vec3::new(-cx, cy, 0.0)),
-                    };
-                    let clip_id = plan.push_clip_box(&clip_up);
-                    let mut hud_group_row = GroupRow::from_trs(
-                        [layer.rect.x, -layer.rect.y, i as f32],
-                        [0.0, 0.0, 0.0, 1.0],
-                        [1.0, 1.0, 1.0],
-                        [1.0, 1.0, 1.0, 1.0],
-                    );
-                    hud_group_row.set_clip_box_id(clip_id);
-                    let hud_group_id = plan.push_field_group(hud_group_row);
-                    let runs: Vec<UiTextRun<'_>> = region
-                        .texts
-                        .iter()
-                        .map(|t| UiTextRun {
-                            text: &t.text,
-                            x: t.pos[0],
-                            y: t.pos[1],
-                            font_px: t.font_px,
-                            color: t.color,
-                            max_width: t.max_width,
-                            z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
-                        })
-                        .collect();
-                    let text = self.plan_ui_text_runs(
-                        &mut plan,
-                        d_clip,
-                        hud_group_id,
-                        hud_group_row,
-                        Some(clip_up.world_to_unit.to_cols_array()),
-                        hud_atlas,
-                        &runs,
-                    );
-                    plan.hud.extend(text.into_iter().flatten());
+                if let Some(metrics) = metrics_copy.as_ref() {
+                    if !region.texts.is_empty() {
+                        // Unified `glyph_field_derived` HUD text lives in +Y up screen space
+                        // (`hud_view_proj_y_up`, with `world.y = -(layer.rect.y + local_y)`).
+                        let clip_up = ClipBox {
+                            world_to_unit: Mat4::from_scale(Vec3::new(
+                                1.0 / hx,
+                                1.0 / hy,
+                                1.0 / hz,
+                            )) * Mat4::from_translation(Vec3::new(-cx, cy, 0.0)),
+                        };
+                        let clip_id = plan.push_clip_box(&clip_up);
+                        let mut hud_group_row = GroupRow::from_trs(
+                            [layer.rect.x, -layer.rect.y, i as f32],
+                            [0.0, 0.0, 0.0, 1.0],
+                            [1.0, 1.0, 1.0],
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
+                        hud_group_row.set_clip_box_id(clip_id);
+                        let hud_group_id = plan.push_field_group(hud_group_row);
+                        let cached_start = plan.cached_cells.len() as u32;
+                        let field_start = plan.ui_slots.len() as u32;
+                        let mut gles_spans = Vec::new();
+                        self.append_ui_text_runs(
+                            plan,
+                            metrics,
+                            hud_group_id,
+                            hud_group_row,
+                            Some(clip_up.world_to_unit.to_cols_array()),
+                            hud_atlas,
+                            region.texts.iter().map(|t| UiTextRun {
+                                text: &t.text,
+                                x: t.pos[0],
+                                y: t.pos[1],
+                                font_px: t.font_px,
+                                color: t.color,
+                                max_width: t.max_width,
+                                z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
+                            }),
+                            &mut gles_spans,
+                        );
+                        let cached_end = plan.cached_cells.len() as u32;
+                        let field_end = plan.ui_slots.len() as u32;
+                        if cached_end > cached_start {
+                            plan.hud.push(Cmd::CellsCached {
+                                draw: d_clip,
+                                range: cached_start..cached_end,
+                            });
+                        }
+                        if field_end > field_start {
+                            plan.hud.push(Cmd::FieldText {
+                                draw: d_clip,
+                                range: field_start..field_end,
+                                gles_spans,
+                            });
+                        }
+                    }
                 }
             }
         }
-
-        // Cached monochrome draws read `text_gamma` from `draw.color.x`.
-        let text_params = [self.text_config.gamma, self.text_config.softness, 0.0, 0.0];
-        for cmd in plan.world.iter().chain(plan.hud.iter()) {
-            if let Cmd::CellsCached { draw, .. } | Cmd::TerminalCached { draw, .. } = *cmd {
-                if let Some(d) = plan.draws.get_mut(draw as usize) {
-                    d.color = text_params;
-                }
-            }
-        }
-
-        self.stats.draws = plan.draws.len() as u32;
-        self.stats.shape_instances = plan.shapes.len() as u32;
-        self.stats.cell_instances = (plan.ui_slots.len() + plan.cached_cells.len()) as u32;
-        plan
     }
 
-    /// Resolve `runs` into unified `DerivedField` slots (`Cmd::FieldText`) and, when `atlas_pass`
-    /// is `Some`, cached monochrome tiles (`Cmd::CellsCached`) while routing `MODE_BITMAP` colour
-    /// emojis and oversized glyphs straight to `Cmd::FieldText`.
+    /// Resolve `runs` directly into `plan.ui_slots` / `plan.cached_cells` reusing
+    /// `self.scratch.text_glyphs` (zero per-run `Vec` allocations and zero `Arc` clones).
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal text planner threading draw slot, group row, clip box, and cache pass"
+        reason = "internal text planner threading metrics, group row, clip box, cache pass, and GLES spans"
     )]
-    pub(super) fn plan_ui_text_runs(
+    pub(super) fn append_ui_text_runs<'a>(
         &mut self,
         plan: &mut Plan,
-        draw: u32,
+        metrics: &StageFontMetrics,
         group_id: u32,
         group_row: GroupRow,
         clip_box: Option<[f32; 16]>,
         atlas_pass: Option<AtlasPass>,
-        runs: &[UiTextRun<'_>],
-    ) -> [Option<Cmd>; 2] {
-        let Some(metrics) = self.font_metrics.clone() else {
-            return [None, None];
+        runs: impl IntoIterator<Item = UiTextRun<'a>>,
+        gles_spans: &mut Vec<(u32, Range<u32>)>,
+    ) {
+        let mut shared = lock_or_recover(&self.shared_atlas);
+        let font_atlas = shared.font_atlas_mut();
+        let mut cache_atlas = match (atlas_pass, self.glyph_cache.as_mut()) {
+            (Some(pass), Some(cache)) => Some((pass.scale, &mut cache.atlas)),
+            _ => None,
         };
-        if runs.is_empty() {
-            return [None, None];
-        }
-        let cached_start = plan.cached_cells.len() as u32;
-        let field_start = plan.ui_slots.len() as u32;
-        let mut gles_spans = Vec::new();
-        {
-            let mut shared = lock_or_recover(&self.shared_atlas);
-            let font_atlas = shared.font_atlas_mut();
-            let mut cache_atlas = match (atlas_pass, self.glyph_cache.as_mut()) {
-                (Some(pass), Some(cache)) => Some((pass.scale, &mut cache.atlas)),
-                _ => None,
-            };
-            for run in runs {
-                if run.font_px <= 0.0 || run.text.is_empty() {
-                    continue;
-                }
-                let adv = metrics.advance(run.font_px);
-                let mut item = ItemParamsGpu::ui_text(group_id, run.x, -run.y, run.z, run.font_px);
-                item.cell_w = adv;
-                let item_idx = plan.push_ui_item(item);
-                let run_slot_start = plan.ui_slots.len() as u32;
-                let cached_arg = cache_atlas
-                    .as_mut()
-                    .map(|(scale, ca)| (&mut **ca, *scale, &mut plan.cached_cells));
-                let _ = push_text_unified(
-                    font_atlas,
-                    &metrics,
-                    run.text,
-                    run.x,
-                    run.y,
-                    run.font_px,
-                    run.color,
-                    run.max_width,
-                    run.z,
-                    item_idx,
-                    &mut plan.ui_slots,
-                    cached_arg,
-                );
-                let run_slot_end = plan.ui_slots.len() as u32;
-                if self.gles_downlevel && run_slot_end > run_slot_start {
-                    let gles_idx = plan
-                        .push_gles_draw(GlesDrawUniform::new(group_row, item, clip_box, group_id));
-                    gles_spans.push((gles_idx, run_slot_start..run_slot_end));
-                }
+        let glyphs_scratch = &mut self.scratch.text_glyphs;
+        for run in runs {
+            if run.font_px <= 0.0 || run.text.is_empty() {
+                continue;
+            }
+            let adv = metrics.advance(run.font_px);
+            let mut item = ItemParamsGpu::ui_text(group_id, run.x, -run.y, run.z, run.font_px);
+            item.cell_w = adv;
+            let item_idx = plan.push_ui_item(item);
+            let run_slot_start = plan.ui_slots.len() as u32;
+            let cached_arg = cache_atlas
+                .as_mut()
+                .map(|(scale, ca)| (&mut **ca, *scale, &mut plan.cached_cells));
+            let _ = push_text_unified_with_scratch(
+                font_atlas,
+                metrics,
+                run.text,
+                run.x,
+                run.y,
+                run.font_px,
+                run.color,
+                run.max_width,
+                run.z,
+                item_idx,
+                &mut plan.ui_slots,
+                cached_arg,
+                glyphs_scratch,
+            );
+            let run_slot_end = plan.ui_slots.len() as u32;
+            if self.gles_downlevel && run_slot_end > run_slot_start {
+                let gles_idx =
+                    plan.push_gles_draw(GlesDrawUniform::new(group_row, item, clip_box, group_id));
+                gles_spans.push((gles_idx, run_slot_start..run_slot_end));
             }
         }
-        let cached_end = plan.cached_cells.len() as u32;
-        let field_end = plan.ui_slots.len() as u32;
-        [
-            (cached_end > cached_start).then_some(Cmd::CellsCached {
-                draw,
-                range: cached_start..cached_end,
-            }),
-            (field_end > field_start).then_some(Cmd::FieldText {
-                draw,
-                range: field_start..field_end,
-                gles_spans,
-            }),
-        ]
     }
 
     // ── GPU sync and encoding ───────────────────────────────────────────────
@@ -3129,7 +3492,7 @@ impl StageCompositor {
         scale: f32,
         target_srgb: bool,
         overdraw: bool,
-    ) {
+    ) -> u64 {
         let device = &gpu.device;
         let queue = &gpu.queue;
         let draw_stride = self.draw_stride as usize;
@@ -3139,21 +3502,45 @@ impl StageCompositor {
         let text_softness = self.text_config.softness;
         let draw_bgl = &self.draw_bgl;
         let shared_pipelines = &self.shared_pipelines;
+        let draw_staging = &mut self.draw_staging;
+        let gles_staging = &mut self.gles_staging;
         let slot = &mut self.frame_slots[slot_idx];
+        let mut uploaded_bytes = 0u64;
 
-        let mut bytes = vec![0u8; plan.draws.len().max(1) * draw_stride];
+        let draw_bytes_len = plan.draws.len().max(1) * draw_stride;
+        draw_staging.clear();
+        draw_staging.resize(draw_bytes_len, 0);
         for (i, d) in plan.draws.iter().enumerate() {
-            bytes[i * draw_stride..i * draw_stride + DRAW_UNIFORM_SIZE as usize]
+            draw_staging[i * draw_stride..i * draw_stride + DRAW_UNIFORM_SIZE as usize]
                 .copy_from_slice(bytemuck::bytes_of(d));
         }
-        if slot.draw_buf.write(device, queue, &bytes) {
+        if sync_grow_buf(
+            &mut slot.draw_buf,
+            &mut slot.uploaded_draws,
+            device,
+            queue,
+            draw_staging,
+            &mut uploaded_bytes,
+        ) {
             slot.draw_bind_group = draw_bind_group(device, draw_bgl, &slot.draw_buf.buf);
         }
-        slot.shape_buf
-            .write(device, queue, bytemuck::cast_slice(&plan.shapes));
+        let _ = sync_grow_buf(
+            &mut slot.shape_buf,
+            &mut slot.uploaded_shapes,
+            device,
+            queue,
+            bytemuck::cast_slice(&plan.shapes),
+            &mut uploaded_bytes,
+        );
         if !plan.cached_cells.is_empty() {
-            slot.cached_cell_buf
-                .write(device, queue, bytemuck::cast_slice(&plan.cached_cells));
+            let _ = sync_grow_buf(
+                &mut slot.cached_cell_buf,
+                &mut slot.uploaded_cached_cells,
+                device,
+                queue,
+                bytemuck::cast_slice(&plan.cached_cells),
+                &mut uploaded_bytes,
+            );
         }
 
         // Unified `DerivedField` per-pass cameras & params.
@@ -3174,9 +3561,27 @@ impl StageCompositor {
         if overdraw {
             field_params.flags |= FIELD_FLAG_DEBUG_OVERDRAW;
         }
-        queue.write_buffer(&slot.world_camera_buf, 0, bytemuck::bytes_of(&world_cam));
-        queue.write_buffer(&slot.hud_camera_buf, 0, bytemuck::bytes_of(&hud_cam));
-        queue.write_buffer(&slot.field_params_buf, 0, bytemuck::bytes_of(&field_params));
+        sync_fixed_uniform(
+            &slot.world_camera_buf,
+            &mut slot.uploaded_world_cam,
+            queue,
+            bytemuck::bytes_of(&world_cam),
+            &mut uploaded_bytes,
+        );
+        sync_fixed_uniform(
+            &slot.hud_camera_buf,
+            &mut slot.uploaded_hud_cam,
+            queue,
+            bytemuck::bytes_of(&hud_cam),
+            &mut uploaded_bytes,
+        );
+        sync_fixed_uniform(
+            &slot.field_params_buf,
+            &mut slot.uploaded_field_params,
+            queue,
+            bytemuck::bytes_of(&field_params),
+            &mut uploaded_bytes,
+        );
 
         if gles_downlevel {
             if slot.gles_frame.is_none() {
@@ -3194,13 +3599,22 @@ impl StageCompositor {
                 slot.gles_frame = Some(gf);
             }
             let gstride = gles_draw_stride as usize;
-            let mut gbytes = vec![0u8; plan.gles_draws.len().max(1) * gstride];
+            let gbytes_len = plan.gles_draws.len().max(1) * gstride;
+            gles_staging.clear();
+            gles_staging.resize(gbytes_len, 0);
             for (i, u) in plan.gles_draws.iter().enumerate() {
-                gbytes[i * gstride..i * gstride + std::mem::size_of::<GlesDrawUniform>()]
+                gles_staging[i * gstride..i * gstride + std::mem::size_of::<GlesDrawUniform>()]
                     .copy_from_slice(bytemuck::bytes_of(u));
             }
             if let Some(gf) = slot.gles_frame.as_mut() {
-                if gf.draw_buf.write(device, queue, &gbytes) {
+                if sync_grow_buf(
+                    &mut gf.draw_buf,
+                    &mut gf.uploaded_draws,
+                    device,
+                    queue,
+                    gles_staging,
+                    &mut uploaded_bytes,
+                ) {
                     let pipelines = lock_or_recover(shared_pipelines);
                     let layouts = pipelines.layouts();
                     gf.world_frame_bg = layouts.create_gles_frame_bind_group(
@@ -3224,18 +3638,28 @@ impl StageCompositor {
                 }
             }
         } else if let Some(df) = slot.desktop_frame.as_mut() {
-            let grew_groups =
-                df.groups_buf
-                    .write(device, queue, bytemuck::cast_slice(&plan.field_groups));
+            let grew_groups = sync_grow_buf(
+                &mut df.groups_buf,
+                &mut df.uploaded_groups,
+                device,
+                queue,
+                bytemuck::cast_slice(&plan.field_groups),
+                &mut uploaded_bytes,
+            );
             let identity_clip = [Mat4::IDENTITY.to_cols_array()];
             let clip_slice: &[[f32; 16]] = if plan.field_clip_boxes.is_empty() {
                 &identity_clip
             } else {
                 &plan.field_clip_boxes
             };
-            let grew_clips =
-                df.clip_boxes_buf
-                    .write(device, queue, bytemuck::cast_slice(clip_slice));
+            let grew_clips = sync_grow_buf(
+                &mut df.clip_boxes_buf,
+                &mut df.uploaded_clip_boxes,
+                device,
+                queue,
+                bytemuck::cast_slice(clip_slice),
+                &mut uploaded_bytes,
+            );
             if grew_groups || grew_clips {
                 let pipelines = lock_or_recover(shared_pipelines);
                 let layouts = pipelines.layouts();
@@ -3263,11 +3687,33 @@ impl StageCompositor {
         }
 
         if !plan.ui_slots.is_empty() {
-            slot.ui_field.set_items(&plan.ui_items);
-            slot.ui_field.resize(plan.ui_slots.len());
-            slot.ui_field.write_slots_slice(0, &plan.ui_slots);
-            let _ = slot.ui_field_gpu.sync_field(device, queue, &slot.ui_field);
+            let items_bytes: &[u8] = bytemuck::cast_slice(&plan.ui_items);
+            let slots_bytes: &[u8] = bytemuck::cast_slice(&plan.ui_slots);
+            let items_changed = slot.uploaded_ui_items.as_slice() != items_bytes;
+            let slots_changed = slot.uploaded_ui_slots.as_slice() != slots_bytes;
+            if items_changed {
+                slot.ui_field.set_items(&plan.ui_items);
+                if plan.ui_items.len() > slot.ui_item_table_cap {
+                    slot.ui_item_table_cap = plan.ui_items.len().next_power_of_two();
+                }
+                slot.uploaded_ui_items.clear();
+                slot.uploaded_ui_items.extend_from_slice(items_bytes);
+            }
+            if slots_changed {
+                slot.ui_field.resize(plan.ui_slots.len());
+                slot.ui_field.write_slots_slice(0, &plan.ui_slots);
+                slot.uploaded_ui_slots.clear();
+                slot.uploaded_ui_slots.extend_from_slice(slots_bytes);
+            }
+            if items_changed || slots_changed {
+                let sync = slot.ui_field_gpu.sync_field(device, queue, &slot.ui_field);
+                uploaded_bytes += sync.slot_bytes_uploaded
+                    + sync.item_bytes_uploaded
+                    + sync.override_bytes_uploaded;
+            }
         }
+
+        uploaded_bytes
     }
 
     fn encode_glyph_bake_pass(
@@ -3359,6 +3805,9 @@ impl StageCompositor {
                 slot_count = slots.len() as u32;
                 let bake_slot = &mut cache.bake_slots[bake_slot_idx];
                 bake_slot.bake_field.set_items(&items);
+                if items.len() > bake_slot.item_table_cap {
+                    bake_slot.item_table_cap = items.len().next_power_of_two();
+                }
                 bake_slot.bake_field.resize(slots.len());
                 bake_slot.bake_field.write_slots_slice(0, &slots);
                 let _ = bake_slot.bake_field_gpu.sync_field(
@@ -3379,13 +3828,19 @@ impl StageCompositor {
                         ));
                     }
                     let gstride = self.gles_draw_stride as usize;
-                    let mut gbytes = vec![0u8; gles_runs.len().max(1) * gstride];
+                    let gbytes_len = gles_runs.len().max(1) * gstride;
+                    self.gles_staging.clear();
+                    self.gles_staging.resize(gbytes_len, 0);
                     for (i, (u, _)) in gles_runs.iter().enumerate() {
-                        gbytes[i * gstride..i * gstride + std::mem::size_of::<GlesDrawUniform>()]
+                        self.gles_staging
+                            [i * gstride..i * gstride + std::mem::size_of::<GlesDrawUniform>()]
                             .copy_from_slice(bytemuck::bytes_of(u));
                     }
                     if let Some(gb) = bake_slot.gles_bake.as_mut() {
-                        if gb.draw_buf.write(&gpu.device, &gpu.queue, &gbytes) {
+                        if gb
+                            .draw_buf
+                            .write(&gpu.device, &gpu.queue, &self.gles_staging)
+                        {
                             let pipelines = lock_or_recover(&self.shared_pipelines);
                             gb.frame_bg = pipelines.layouts().create_gles_frame_bind_group(
                                 &gpu.device,
@@ -3576,14 +4031,75 @@ impl StageCompositor {
         });
         let offset = |draw: u32| (u64::from(draw) * self.draw_stride) as u32;
         let ui_chunk_cap = slot.ui_field.chunk_capacity().max(1);
-        let mut chunk_draws: Vec<(u32, Range<u32>)> = Vec::with_capacity(4);
+        let mut chunk_draws = ChunkDrawBuf::new();
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ActivePipe {
+            Shapes,
+            Field,
+            CellsCached,
+            Quad,
+            PopupQuad,
+            Overlay,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ActiveG0 {
+            None,
+            Draw(u32),
+            FieldDesktop,
+            FieldGles(u32),
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ActiveG1 {
+            None,
+            Atlas,
+            GlyphCache,
+            Texture(u64),
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ActiveVb0 {
+            None,
+            Shapes,
+            CachedCells,
+            TerminalFills(WindowId),
+            TerminalCached(WindowId),
+        }
+
+        let mut active_pipe: Option<ActivePipe> = None;
+        let mut active_g0 = ActiveG0::None;
+        let mut active_g1 = ActiveG1::None;
+        let mut active_vb0 = ActiveVb0::None;
+
+        macro_rules! bind_pipe {
+            ($kind:expr, $pipe:expr) => {
+                if active_pipe != Some($kind) {
+                    let was_field = active_pipe == Some(ActivePipe::Field);
+                    let now_field = $kind == ActivePipe::Field;
+                    pass.set_pipeline($pipe);
+                    active_pipe = Some($kind);
+                    if was_field != now_field {
+                        active_g0 = ActiveG0::None;
+                        active_g1 = ActiveG1::None;
+                    } else if matches!($kind, ActivePipe::Shapes | ActivePipe::Overlay) {
+                        active_g1 = ActiveG1::None;
+                    }
+                }
+            };
+        }
 
         for cmd in cmds {
             match cmd {
                 Cmd::Shapes { draw, range } => {
-                    pass.set_pipeline(shapes_pipe);
-                    pass.set_bind_group(0, &slot.draw_bind_group, &[offset(*draw)]);
-                    pass.set_vertex_buffer(0, slot.shape_buf.buf.slice(..));
+                    bind_pipe!(ActivePipe::Shapes, shapes_pipe);
+                    let off = offset(*draw);
+                    if active_g0 != ActiveG0::Draw(off) {
+                        pass.set_bind_group(0, &slot.draw_bind_group, &[off]);
+                        active_g0 = ActiveG0::Draw(off);
+                    }
+                    if active_vb0 != ActiveVb0::Shapes {
+                        pass.set_vertex_buffer(0, slot.shape_buf.buf.slice(..));
+                        active_vb0 = ActiveVb0::Shapes;
+                    }
                     pass.draw(0..6, range.clone());
                 }
                 Cmd::FieldText {
@@ -3592,15 +4108,21 @@ impl StageCompositor {
                     if range.is_empty() {
                         continue;
                     }
-                    pass.set_pipeline(field_pipe);
-                    pass.set_bind_group(GROUP_ATLAS, atlas_bg, &[]);
+                    bind_pipe!(ActivePipe::Field, field_pipe);
+                    if active_g1 != ActiveG1::Atlas {
+                        pass.set_bind_group(GROUP_ATLAS, atlas_bg, &[]);
+                        active_g1 = ActiveG1::Atlas;
+                    }
                     if self.gles_downlevel {
                         let Some(gbg) = gles_field_bg else {
                             continue;
                         };
                         for (gles_idx, run_range) in gles_spans {
                             let goff = (*gles_idx) * self.gles_draw_stride;
-                            pass.set_bind_group(GROUP_FRAME, gbg, &[goff]);
+                            if active_g0 != ActiveG0::FieldGles(goff) {
+                                pass.set_bind_group(GROUP_FRAME, gbg, &[goff]);
+                                active_g0 = ActiveG0::FieldGles(goff);
+                            }
                             chunk_draws.clear();
                             for (c, r, _) in split_at_chunks(
                                 run_range.start,
@@ -3609,20 +4131,26 @@ impl StageCompositor {
                             ) {
                                 chunk_draws.push((c, r));
                             }
-                            slot.ui_field_gpu.record_draws_gles(&mut pass, &chunk_draws);
+                            slot.ui_field_gpu
+                                .record_draws_gles(&mut pass, chunk_draws.as_slice());
+                            active_vb0 = ActiveVb0::None;
                         }
                     } else {
                         let Some(dbg) = desktop_field_bg else {
                             continue;
                         };
-                        pass.set_bind_group(GROUP_FRAME, dbg, &[]);
+                        if active_g0 != ActiveG0::FieldDesktop {
+                            pass.set_bind_group(GROUP_FRAME, dbg, &[]);
+                            active_g0 = ActiveG0::FieldDesktop;
+                        }
                         chunk_draws.clear();
                         for (c, r, _) in
                             split_at_chunks(range.start, range.len() as u32, ui_chunk_cap)
                         {
                             chunk_draws.push((c, r));
                         }
-                        slot.ui_field_gpu.record_draws(&mut pass, &chunk_draws);
+                        slot.ui_field_gpu
+                            .record_draws(&mut pass, chunk_draws.as_slice());
                     }
                 }
                 Cmd::CellsCached { draw, range } => {
@@ -3630,10 +4158,20 @@ impl StageCompositor {
                     else {
                         continue;
                     };
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, &slot.draw_bind_group, &[offset(*draw)]);
-                    pass.set_bind_group(1, &cache.sample_bind_group, &[]);
-                    pass.set_vertex_buffer(0, slot.cached_cell_buf.buf.slice(..));
+                    bind_pipe!(ActivePipe::CellsCached, pipe);
+                    let off = offset(*draw);
+                    if active_g0 != ActiveG0::Draw(off) {
+                        pass.set_bind_group(0, &slot.draw_bind_group, &[off]);
+                        active_g0 = ActiveG0::Draw(off);
+                    }
+                    if active_g1 != ActiveG1::GlyphCache {
+                        pass.set_bind_group(1, &cache.sample_bind_group, &[]);
+                        active_g1 = ActiveG1::GlyphCache;
+                    }
+                    if active_vb0 != ActiveVb0::CachedCells {
+                        pass.set_vertex_buffer(0, slot.cached_cell_buf.buf.slice(..));
+                        active_vb0 = ActiveVb0::CachedCells;
+                    }
                     pass.draw(0..6, range.clone());
                 }
                 Cmd::TerminalFills { draw, window } => {
@@ -3643,9 +4181,16 @@ impl StageCompositor {
                     if t.fills_count == 0 {
                         continue;
                     }
-                    pass.set_pipeline(shapes_pipe);
-                    pass.set_bind_group(0, &slot.draw_bind_group, &[offset(*draw)]);
-                    pass.set_vertex_buffer(0, t.fills_buf.buf.slice(..));
+                    bind_pipe!(ActivePipe::Shapes, shapes_pipe);
+                    let off = offset(*draw);
+                    if active_g0 != ActiveG0::Draw(off) {
+                        pass.set_bind_group(0, &slot.draw_bind_group, &[off]);
+                        active_g0 = ActiveG0::Draw(off);
+                    }
+                    if active_vb0 != ActiveVb0::TerminalFills(*window) {
+                        pass.set_vertex_buffer(0, t.fills_buf.buf.slice(..));
+                        active_vb0 = ActiveVb0::TerminalFills(*window);
+                    }
                     pass.draw(0..6, 0..t.fills_count);
                 }
                 Cmd::TerminalInk {
@@ -3657,24 +4202,43 @@ impl StageCompositor {
                     let Some(t) = self.terminals.get(window) else {
                         continue;
                     };
-                    t.draw_ranges(&mut chunk_draws);
+                    if t.grid_slots == 0 {
+                        continue;
+                    }
+                    chunk_draws.clear();
+                    let chunk_cap = t.field.chunk_capacity().max(1);
+                    for (c, r, _) in split_at_chunks(0, t.grid_slots, chunk_cap) {
+                        chunk_draws.push((c, r));
+                    }
                     if chunk_draws.is_empty() {
                         continue;
                     }
-                    pass.set_pipeline(field_pipe);
-                    pass.set_bind_group(GROUP_ATLAS, atlas_bg, &[]);
+                    bind_pipe!(ActivePipe::Field, field_pipe);
+                    if active_g1 != ActiveG1::Atlas {
+                        pass.set_bind_group(GROUP_ATLAS, atlas_bg, &[]);
+                        active_g1 = ActiveG1::Atlas;
+                    }
                     if self.gles_downlevel {
                         let (Some(gbg), Some(gles_idx)) = (gles_field_bg, *gles_draw) else {
                             continue;
                         };
-                        pass.set_bind_group(GROUP_FRAME, gbg, &[gles_idx * self.gles_draw_stride]);
-                        t.field_gpu.record_draws_gles(&mut pass, &chunk_draws);
+                        let goff = gles_idx * self.gles_draw_stride;
+                        if active_g0 != ActiveG0::FieldGles(goff) {
+                            pass.set_bind_group(GROUP_FRAME, gbg, &[goff]);
+                            active_g0 = ActiveG0::FieldGles(goff);
+                        }
+                        t.field_gpu
+                            .record_draws_gles(&mut pass, chunk_draws.as_slice());
+                        active_vb0 = ActiveVb0::None;
                     } else {
                         let Some(dbg) = desktop_field_bg else {
                             continue;
                         };
-                        pass.set_bind_group(GROUP_FRAME, dbg, &[]);
-                        t.field_gpu.record_draws(&mut pass, &chunk_draws);
+                        if active_g0 != ActiveG0::FieldDesktop {
+                            pass.set_bind_group(GROUP_FRAME, dbg, &[]);
+                            active_g0 = ActiveG0::FieldDesktop;
+                        }
+                        t.field_gpu.record_draws(&mut pass, chunk_draws.as_slice());
                     }
                 }
                 Cmd::TerminalCached { draw, window } => {
@@ -3691,10 +4255,20 @@ impl StageCompositor {
                     if t.cached_count == 0 {
                         continue;
                     }
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, &slot.draw_bind_group, &[offset(*draw)]);
-                    pass.set_bind_group(1, &cache.sample_bind_group, &[]);
-                    pass.set_vertex_buffer(0, cbuf.buf.slice(..));
+                    bind_pipe!(ActivePipe::CellsCached, pipe);
+                    let off = offset(*draw);
+                    if active_g0 != ActiveG0::Draw(off) {
+                        pass.set_bind_group(0, &slot.draw_bind_group, &[off]);
+                        active_g0 = ActiveG0::Draw(off);
+                    }
+                    if active_g1 != ActiveG1::GlyphCache {
+                        pass.set_bind_group(1, &cache.sample_bind_group, &[]);
+                        active_g1 = ActiveG1::GlyphCache;
+                    }
+                    if active_vb0 != ActiveVb0::TerminalCached(*window) {
+                        pass.set_vertex_buffer(0, cbuf.buf.slice(..));
+                        active_vb0 = ActiveVb0::TerminalCached(*window);
+                    }
                     pass.draw(0..6, 0..t.cached_count);
                 }
                 Cmd::Quad { draw, texture } => {
@@ -3705,9 +4279,16 @@ impl StageCompositor {
                     else {
                         continue;
                     };
-                    pass.set_pipeline(quad_pipe);
-                    pass.set_bind_group(0, &slot.draw_bind_group, &[offset(*draw)]);
-                    pass.set_bind_group(1, bg, &[]);
+                    bind_pipe!(ActivePipe::Quad, quad_pipe);
+                    let off = offset(*draw);
+                    if active_g0 != ActiveG0::Draw(off) {
+                        pass.set_bind_group(0, &slot.draw_bind_group, &[off]);
+                        active_g0 = ActiveG0::Draw(off);
+                    }
+                    if active_g1 != ActiveG1::Texture(*texture) {
+                        pass.set_bind_group(1, bg, &[]);
+                        active_g1 = ActiveG1::Texture(*texture);
+                    }
                     pass.draw(0..6, 0..1);
                 }
                 Cmd::PopupQuad { draw, texture } => {
@@ -3718,23 +4299,173 @@ impl StageCompositor {
                     else {
                         continue;
                     };
-                    pass.set_pipeline(popup_pipe);
-                    pass.set_bind_group(0, &slot.draw_bind_group, &[offset(*draw)]);
-                    pass.set_bind_group(1, bg, &[]);
+                    bind_pipe!(ActivePipe::PopupQuad, popup_pipe);
+                    let off = offset(*draw);
+                    if active_g0 != ActiveG0::Draw(off) {
+                        pass.set_bind_group(0, &slot.draw_bind_group, &[off]);
+                        active_g0 = ActiveG0::Draw(off);
+                    }
+                    if active_g1 != ActiveG1::Texture(*texture) {
+                        pass.set_bind_group(1, bg, &[]);
+                        active_g1 = ActiveG1::Texture(*texture);
+                    }
                     pass.draw(0..6, 0..1);
                 }
                 Cmd::Overlay { draw, range } => {
                     let Some(p) = overlay_pipe else {
                         continue;
                     };
-                    pass.set_pipeline(p);
-                    pass.set_bind_group(0, &slot.draw_bind_group, &[offset(*draw)]);
-                    pass.set_vertex_buffer(0, slot.shape_buf.buf.slice(..));
+                    bind_pipe!(ActivePipe::Overlay, p);
+                    let off = offset(*draw);
+                    if active_g0 != ActiveG0::Draw(off) {
+                        pass.set_bind_group(0, &slot.draw_bind_group, &[off]);
+                        active_g0 = ActiveG0::Draw(off);
+                    }
+                    if active_vb0 != ActiveVb0::Shapes {
+                        pass.set_vertex_buffer(0, slot.shape_buf.buf.slice(..));
+                        active_vb0 = ActiveVb0::Shapes;
+                    }
                     pass.draw(0..6, range.clone());
                 }
             }
         }
     }
+}
+
+/// Zero-allocation stack buffer for per-chunk draw ranges (`<= 8` chunks = 524,288 slots inline,
+/// spilling to a heap `Vec` only for giant single-field draws).
+struct ChunkDrawBuf {
+    inline: [(u32, Range<u32>); 8],
+    len: usize,
+    overflow: Vec<(u32, Range<u32>)>,
+}
+
+impl ChunkDrawBuf {
+    fn new() -> Self {
+        Self {
+            inline: std::array::from_fn(|_| (0, 0..0)),
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.overflow.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.overflow.is_empty()
+    }
+
+    fn push(&mut self, item: (u32, Range<u32>)) {
+        if self.overflow.is_empty() && self.len < self.inline.len() {
+            self.inline[self.len] = item;
+            self.len += 1;
+        } else {
+            if self.overflow.is_empty() {
+                self.overflow.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.overflow.push(item);
+        }
+    }
+
+    fn as_slice(&self) -> &[(u32, Range<u32>)] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.overflow
+        }
+    }
+}
+
+/// Conservative 2D screen-space bounding box `[min_x, max_x, min_y, max_y]` for a clip-free HUD
+/// layer (returns `None` when the layer contains clipped scroll regions).
+fn hud_layer_bounds(
+    layer: &crate::frame::HudLayerDraw<'_>,
+    metrics: Option<&StageFontMetrics>,
+) -> Option<[f32; 4]> {
+    if !layer.draw_list.clips.is_empty() {
+        return None;
+    }
+    let ox = layer.rect.x;
+    let oy = layer.rect.y;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut any = false;
+    for r in &layer.draw_list.rects {
+        let [x, y, w, h] = r.rect;
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let pad = r.border_width.max(0.0) + 2.0;
+        min_x = min_x.min(ox + x - pad);
+        max_x = max_x.max(ox + x + w + pad);
+        min_y = min_y.min(oy + y - pad);
+        max_y = max_y.max(oy + y + h + pad);
+        any = true;
+    }
+    for t in &layer.draw_list.texts {
+        if t.font_px <= 0.0 || t.text.is_empty() {
+            continue;
+        }
+        let w = metrics.map_or_else(
+            || t.text.len() as f32 * t.font_px,
+            |m| m.measure(&t.text, t.font_px),
+        );
+        let w = t.max_width.map_or(w, |mw| w.min(mw));
+        min_x = min_x.min(ox + t.pos[0] - 2.0);
+        max_x = max_x.max(ox + t.pos[0] + w + 2.0);
+        min_y = min_y.min(oy + t.pos[1] - 2.0);
+        max_y = max_y.max(oy + t.pos[1] + t.font_px + 2.0);
+        any = true;
+    }
+    if !any {
+        return Some([ox, ox, oy, oy]);
+    }
+    Some([min_x, max_x, min_y, max_y])
+}
+
+/// Upload `bytes` into `buf` only when non-empty and different from `uploaded`. Returns whether
+/// `buf` reallocated (`GrowBuffer::write`).
+fn sync_grow_buf(
+    buf: &mut GrowBuffer,
+    uploaded: &mut Vec<u8>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bytes: &[u8],
+    uploaded_bytes: &mut u64,
+) -> bool {
+    if bytes.is_empty() || uploaded.as_slice() == bytes {
+        return false;
+    }
+    let grew = buf.write(device, queue, bytes);
+    uploaded.clear();
+    uploaded.extend_from_slice(bytes);
+    *uploaded_bytes += bytes.len() as u64;
+    grew
+}
+
+fn sync_fixed_uniform<const N: usize>(
+    buf: &wgpu::Buffer,
+    uploaded: &mut Option<[u8; N]>,
+    queue: &wgpu::Queue,
+    bytes: &[u8],
+    uploaded_bytes: &mut u64,
+) {
+    if uploaded
+        .as_ref()
+        .is_some_and(|prev| prev.as_slice() == bytes)
+    {
+        return;
+    }
+    queue.write_buffer(buf, 0, bytes);
+    let mut copy = [0u8; N];
+    copy.copy_from_slice(bytes);
+    *uploaded = Some(copy);
+    *uploaded_bytes += bytes.len() as u64;
 }
 
 fn create_gles_field_frame(
@@ -3773,6 +4504,7 @@ fn create_gles_field_frame(
         draw_buf,
         world_frame_bg,
         hud_frame_bg,
+        uploaded_draws: Vec::new(),
     }
 }
 

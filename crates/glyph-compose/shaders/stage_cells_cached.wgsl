@@ -106,15 +106,22 @@ fn apply_text_gamma(cov: f32, luma: f32, gamma: f32) -> f32 {
 
 @vertex
 fn vs_cell_cached(@builtin(vertex_index) vi: u32, inst: CellIn) -> VsOut {
-    let corner = quad_corner(vi);
     var out: VsOut;
     out.kind = inst.kind;
+    out.atlas_uv = vec2<f32>(0.0);
+    out.world = vec3<f32>(0.0);
+    out.color = vec4<f32>(0.0);
+    out.luma = 0.0;
+    if inst.rect.z <= 0.0 || inst.rect.w <= 0.0 || (inst.color >> 24u) == 0u {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+
+    let corner = quad_corner(vi);
     let rgba = unpack_rgba8(inst.color);
     out.luma = dot(rgba.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     out.color = vec4<f32>(srgb_to_output(rgba.rgb), rgba.a);
-    out.atlas_uv = vec2<f32>(0.0);
 
-    let visible = inst.rect.z > 0.0 && inst.rect.w > 0.0 && out.color.a > 0.0;
     if inst.kind == KIND_GLYPH {
         let ax = f32(inst.slot & 0xFFFFu);
         let ay = f32(inst.slot >> 16u);
@@ -128,9 +135,6 @@ fn vs_cell_cached(@builtin(vertex_index) vi: u32, inst: CellIn) -> VsOut {
     let world = draw.model * local;
     out.world = world.xyz / world.w;
     out.clip_pos = draw.view_proj * world;
-    if !visible {
-        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    }
     return out;
 }
 

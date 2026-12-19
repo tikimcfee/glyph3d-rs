@@ -577,6 +577,19 @@ impl StageFontMetrics {
         self.emoji_source.as_ref()
     }
 
+    /// Lightweight copy of the numeric layout metrics without cloning `Arc<SparseEmojiSource>`.
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub(crate) fn layout_copy(&self) -> Self {
+        Self {
+            family: self.family,
+            aspect: self.aspect,
+            underline: self.underline,
+            strike: self.strike,
+            emoji_source: None,
+        }
+    }
+
     /// Advance of one monospace column at `font_px` line height.
     #[must_use]
     pub fn advance(&self, font_px: f32) -> f32 {
@@ -619,14 +632,15 @@ pub struct TerminalRowBuildStats {
     pub cached_glyphs: u32,
 }
 
-/// Build one terminal row into hard-rect fill shapes (`fills_out`, `lines_out`), fixed-grid
-/// `cols`-long `DerivedSlot`s (`slots_out`, blank cells set to [`DerivedSlot::blank`]), and
-/// (when `cached` is `Some`) cached-atlas monochrome glyphs (`cached_ink_out`).
+/// Build one terminal row into RLE-merged hard-rect fill shapes (`fills_out`, `lines_out`),
+/// fixed-grid `cols`-long `DerivedSlot`s (`slots_out`, blank cells set to [`DerivedSlot::blank`]),
+/// and (when `cached` is `Some`) fixed-grid `cols`-long cached-atlas monochrome glyphs
+/// (`cached_ink_out`, blank cells set to [`CellInstance::zeroed`]).
 ///
 /// In `AnalyticSlug` (`cached = None`), every visible glyph writes into `slots_out[col]`.
 /// In `CachedAtlas` (`cached = Some(...)`), `MODE_BITMAP` colour emojis and oversized glyphs
 /// (> tile cap) write into `slots_out[col]` as analytic overflow while cached monochrome outlines
-/// and sprites write into `cached_ink_out` and leave `slots_out[col] = DerivedSlot::blank()`.
+/// and sprites write into `cached_ink_out[col]` and leave `slots_out[col] = DerivedSlot::blank()`.
 #[expect(
     clippy::too_many_arguments,
     reason = "reusable per-row scratch slices avoid heap allocations on dirty terminal updates"
@@ -651,6 +665,7 @@ pub fn build_terminal_row_unified(
     lines_out.clear();
     if let Some((_, _, ref mut cached_out)) = cached {
         cached_out.clear();
+        cached_out.resize(cols, CellInstance::zeroed());
     }
 
     let (cw, ch) = (cell_size.0.max(0.0), cell_size.1.max(0.0));
@@ -660,6 +675,19 @@ pub fn build_terminal_row_unified(
     } else {
         (0.0, 1.0)
     };
+    let q_cache = cached.as_ref().map(|(_, scale, _)| {
+        let s = *scale;
+        [
+            [
+                quantize_glyph_px(1.0, glyph_h_frac, cw, ch, s),
+                quantize_glyph_px(1.0, 1.0, cw, ch, s),
+            ],
+            [
+                quantize_glyph_px(2.0, glyph_h_frac, cw, ch, s),
+                quantize_glyph_px(2.0, 1.0, cw, ch, s),
+            ],
+        ]
+    });
 
     let default_bg_opaque = screen.default_bg | 0xFF00_0000;
     let cells = screen
@@ -680,82 +708,220 @@ pub fn build_terminal_row_unified(
 
     let y_grid = row as f32;
     let y_px = y_grid * ch;
+    let (ul_top, ul_h) = metrics.underline;
+    let ul_y = y_px + glyph_y_off_px + ul_top * glyph_h_px;
+    let ul_height = ul_h * glyph_h_px;
+    let (st_top, st_h) = metrics.strike;
+    let st_y = y_px + glyph_y_off_px + st_top * glyph_h_px;
+    let st_height = st_h * glyph_h_px;
+
+    let (sel_lo, sel_hi, sel_bg, sel_fg) = match sel_span {
+        Some((lo, hi, bg, fg)) => (lo, hi, bg, fg),
+        None => (0, 0, 0, None),
+    };
+    let has_sel = sel_lo < sel_hi;
+
+    #[inline(never)]
+    fn push_span_rect(
+        out: &mut Vec<ShapeInstance>,
+        start: usize,
+        end: usize,
+        cw: f32,
+        y: f32,
+        h: f32,
+        color: u32,
+        z: f32,
+    ) {
+        let x0 = start as f32 * cw;
+        let x1 = end as f32 * cw;
+        out.push(ShapeInstance::hard_rect(
+            [x0, y, x1 - x0, h],
+            unpack_rgba(color),
+            z,
+        ));
+    }
+
+    let mut fill_start = 0usize;
+    let mut fill_end = 0usize;
+    let mut fill_color = 0u32;
+    let mut ul_start = 0usize;
+    let mut ul_end = 0usize;
+    let mut ul_color = 0u32;
+    let mut st_start = 0usize;
+    let mut st_end = 0usize;
+    let mut st_color = 0u32;
     let mut stats = TerminalRowBuildStats::default();
 
     for (col, cell) in cells.iter().enumerate() {
         let x_grid = col as f32;
         let x_px = x_grid * cw;
         let span_u8 = cell.width.max(1);
-        let span = f32::from(span_u8);
-        let selected = sel_span.is_some_and(|(lo, hi, _, _)| col >= lo && col < hi);
+        let span_usize = usize::from(span_u8);
+        let selected = has_sel && col >= sel_lo && col < sel_hi;
+
         if selected {
             if cell.width != 0 {
-                let (_, _, sel_bg, _) = sel_span.expect("selected implies Some");
-                fills_out.push(ShapeInstance::hard_rect(
-                    [x_px, y_px, span * cw, ch],
-                    unpack_rgba(sel_bg),
+                if fill_end == col && fill_color == sel_bg {
+                    fill_end = col + span_usize;
+                } else {
+                    if fill_end != 0 {
+                        push_span_rect(
+                            fills_out,
+                            fill_start,
+                            fill_end,
+                            cw,
+                            y_px,
+                            ch,
+                            fill_color,
+                            z::TERM_FILL,
+                        );
+                    }
+                    fill_start = col;
+                    fill_end = col + span_usize;
+                    fill_color = sel_bg;
+                }
+            } else if fill_end != 0 && fill_end <= col {
+                push_span_rect(
+                    fills_out,
+                    fill_start,
+                    fill_end,
+                    cw,
+                    y_px,
+                    ch,
+                    fill_color,
                     z::TERM_FILL,
-                ));
+                );
+                fill_end = 0;
             }
         } else if cell.bg >> 24 != 0 && cell.bg != default_bg_opaque {
-            fills_out.push(ShapeInstance::hard_rect(
-                [x_px, y_px, span * cw, ch],
-                unpack_rgba(cell.bg),
+            if !(cell.width == 0 && fill_end > col && fill_color == cell.bg) {
+                if fill_end == col && fill_color == cell.bg {
+                    fill_end = col + span_usize;
+                } else {
+                    if fill_end != 0 {
+                        push_span_rect(
+                            fills_out,
+                            fill_start,
+                            fill_end,
+                            cw,
+                            y_px,
+                            ch,
+                            fill_color,
+                            z::TERM_FILL,
+                        );
+                    }
+                    fill_start = col;
+                    fill_end = col + span_usize;
+                    fill_color = cell.bg;
+                }
+            }
+        } else if fill_end != 0 && !(cell.width == 0 && fill_end > col) {
+            push_span_rect(
+                fills_out,
+                fill_start,
+                fill_end,
+                cw,
+                y_px,
+                ch,
+                fill_color,
                 z::TERM_FILL,
-            ));
+            );
+            fill_end = 0;
         }
+
         if cell.width == 0 {
             continue;
         }
+
         let mut fg = if selected {
-            sel_span
-                .and_then(|(_, _, _, sel_fg)| sel_fg)
-                .unwrap_or(cell.fg)
+            sel_fg.unwrap_or(cell.fg)
         } else {
             cell.fg
         };
-        let custom_sel_fg = selected && sel_span.is_some_and(|(_, _, _, f)| f.is_some());
-        if !custom_sel_fg && cell.attrs & attrs::DIM != 0 {
-            let a = (fg >> 24) / 2;
-            fg = (fg & 0x00FF_FFFF) | (a << 24);
-        }
+        let cell_attrs = cell.attrs;
         if block_cursor_col == Some(col) {
             // Ink under a block cursor reads inverted.
             fg = default_bg_opaque;
+        } else if cell_attrs & attrs::DIM != 0 && !(selected && sel_fg.is_some()) {
+            let a = (fg >> 24) / 2;
+            fg = (fg & 0x00FF_FFFF) | (a << 24);
         }
-        if attrs::underline(cell.attrs) != attrs::UNDERLINE_NONE {
-            let color = if cell.attrs & attrs::UNDERLINE_COLOR != 0 {
-                cell.ul
-            } else {
-                fg
-            };
-            let (top, h) = metrics.underline;
-            lines_out.push(ShapeInstance::hard_rect(
-                [
-                    x_px,
-                    y_px + glyph_y_off_px + top * glyph_h_px,
-                    span * cw,
-                    h * glyph_h_px,
-                ],
-                unpack_rgba(color),
-                z::TERM_LINES,
-            ));
-        }
-        if cell.attrs & attrs::STRIKE != 0 {
-            let (top, h) = metrics.strike;
-            lines_out.push(ShapeInstance::hard_rect(
-                [
-                    x_px,
-                    y_px + glyph_y_off_px + top * glyph_h_px,
-                    span * cw,
-                    h * glyph_h_px,
-                ],
-                unpack_rgba(fg),
-                z::TERM_LINES,
-            ));
-        }
-        if cell.attrs & attrs::CONCEAL != 0 {
-            continue;
+
+        if cell_attrs != 0 || (ul_end | st_end) != 0 {
+            if attrs::underline(cell_attrs) != attrs::UNDERLINE_NONE {
+                let color = if cell_attrs & attrs::UNDERLINE_COLOR != 0 {
+                    cell.ul
+                } else {
+                    fg
+                };
+                if ul_end == col && ul_color == color {
+                    ul_end = col + span_usize;
+                } else {
+                    if ul_end != 0 {
+                        push_span_rect(
+                            lines_out,
+                            ul_start,
+                            ul_end,
+                            cw,
+                            ul_y,
+                            ul_height,
+                            ul_color,
+                            z::TERM_LINES,
+                        );
+                    }
+                    ul_start = col;
+                    ul_end = col + span_usize;
+                    ul_color = color;
+                }
+            } else if ul_end != 0 {
+                push_span_rect(
+                    lines_out,
+                    ul_start,
+                    ul_end,
+                    cw,
+                    ul_y,
+                    ul_height,
+                    ul_color,
+                    z::TERM_LINES,
+                );
+                ul_end = 0;
+            }
+            if cell_attrs & attrs::STRIKE != 0 {
+                if st_end == col && st_color == fg {
+                    st_end = col + span_usize;
+                } else {
+                    if st_end != 0 {
+                        push_span_rect(
+                            lines_out,
+                            st_start,
+                            st_end,
+                            cw,
+                            st_y,
+                            st_height,
+                            st_color,
+                            z::TERM_LINES,
+                        );
+                    }
+                    st_start = col;
+                    st_end = col + span_usize;
+                    st_color = fg;
+                }
+            } else if st_end != 0 {
+                push_span_rect(
+                    lines_out,
+                    st_start,
+                    st_end,
+                    cw,
+                    st_y,
+                    st_height,
+                    st_color,
+                    z::TERM_LINES,
+                );
+                st_end = 0;
+            }
+            if cell_attrs & attrs::CONCEAL != 0 {
+                continue;
+            }
         }
         let resolved = atlas.resolve_cell(metrics.family, screen, cell);
         if resolved.slot == BLANK_SLOT {
@@ -765,26 +931,31 @@ pub fn build_terminal_row_unified(
         if let Some((ref mut cache_atlas, scale, ref mut cached_out)) = cached {
             if !atlas.is_bitmap_slot(resolved.slot) {
                 let w_grid = span_cols as f32;
-                let (rect_y, rect_h) = if atlas.is_sprite_slot(resolved.slot) {
+                let is_sprite = atlas.is_sprite_slot(resolved.slot);
+                let (rect_y, rect_h) = if is_sprite {
                     (y_grid, 1.0)
                 } else {
                     (y_grid + glyph_y_off_frac, glyph_h_frac)
                 };
-                if let Some((width_px, height_px)) =
+                let quantized = if span_cols <= 2 {
+                    q_cache.expect("cached implies q_cache")[(span_cols - 1) as usize]
+                        [usize::from(is_sprite)]
+                } else {
                     quantize_glyph_px(w_grid, rect_h, cw, ch, scale)
-                {
+                };
+                if let Some((width_px, height_px)) = quantized {
                     let key = GlyphCacheKey {
                         slot: resolved.slot,
                         width_px,
                         height_px,
                     };
                     if let Some(entry) = cache_atlas.get_or_insert(key) {
-                        cached_out.push(CellInstance::glyph(
+                        cached_out[col] = CellInstance::glyph(
                             [x_grid, rect_y, w_grid, rect_h],
                             entry.pack_xy(),
                             fg,
                             z::TERM_INK,
-                        ));
+                        );
                         stats.cached_glyphs += 1;
                         continue;
                     }
@@ -793,6 +964,43 @@ pub fn build_terminal_row_unified(
         }
         slots_out[col] = DerivedSlot::cell(x_px, row as u32, resolved.slot, span_cols, fg, 0);
         stats.field_slots += 1;
+    }
+
+    if fill_end != 0 {
+        push_span_rect(
+            fills_out,
+            fill_start,
+            fill_end,
+            cw,
+            y_px,
+            ch,
+            fill_color,
+            z::TERM_FILL,
+        );
+    }
+    if ul_end != 0 {
+        push_span_rect(
+            lines_out,
+            ul_start,
+            ul_end,
+            cw,
+            ul_y,
+            ul_height,
+            ul_color,
+            z::TERM_LINES,
+        );
+    }
+    if st_end != 0 {
+        push_span_rect(
+            lines_out,
+            st_start,
+            st_end,
+            cw,
+            st_y,
+            st_height,
+            st_color,
+            z::TERM_LINES,
+        );
     }
 
     stats
@@ -818,16 +1026,68 @@ pub fn push_text_unified(
     z: f32,
     item_idx: u32,
     slots_out: &mut Vec<DerivedSlot>,
+    cached: Option<(&mut GlyphCacheAtlas, f32, &mut Vec<CellInstance>)>,
+) -> usize {
+    let mut glyphs_scratch = Vec::new();
+    push_text_unified_with_scratch(
+        atlas,
+        metrics,
+        text,
+        x,
+        y,
+        font_px,
+        color,
+        max_width,
+        z,
+        item_idx,
+        slots_out,
+        cached,
+        &mut glyphs_scratch,
+    )
+}
+
+/// Like [`push_text_unified`], reusing a caller-owned `glyphs_scratch` buffer to avoid a heap
+/// allocation per text run.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a text run's full placement, item lane, optional cache partition, and reusable glyph scratch"
+)]
+pub(crate) fn push_text_unified_with_scratch(
+    atlas: &mut FontAtlas,
+    metrics: &StageFontMetrics,
+    text: &str,
+    x: f32,
+    y: f32,
+    font_px: f32,
+    color: [f32; 4],
+    max_width: Option<f32>,
+    z: f32,
+    item_idx: u32,
+    slots_out: &mut Vec<DerivedSlot>,
     mut cached: Option<(&mut GlyphCacheAtlas, f32, &mut Vec<CellInstance>)>,
+    glyphs_scratch: &mut Vec<glyph_font::ResolvedTextGlyph>,
 ) -> usize {
     if font_px <= 0.0 || text.is_empty() {
         return 0;
     }
     let adv = metrics.advance(font_px);
     let packed_color = pack_rgba(color);
-    let glyphs = atlas.resolve_text(metrics.family, glyph_font::Face::Regular, text);
+    let q_cache = cached.as_ref().map(|(_, scale, _)| {
+        let s = *scale;
+        [
+            quantize_glyph_px(adv, font_px, 1.0, 1.0, s),
+            quantize_glyph_px(2.0 * adv, font_px, 1.0, 1.0, s),
+        ]
+    });
+    glyphs_scratch.clear();
+    let _ = atlas.resolve_text_into(
+        metrics.family,
+        glyph_font::Face::Regular,
+        text,
+        glyphs_scratch,
+    );
     let mut n = 0;
-    for g in glyphs {
+    for g in glyphs_scratch.iter() {
         let span_cols = u32::from(g.span_cols.max(1));
         let col_x = g.col_offset as f32 * adv;
         let span_w = span_cols as f32 * adv;
@@ -835,10 +1095,13 @@ pub fn push_text_unified(
             break;
         }
         if let Some((ref mut cache_atlas, scale, ref mut cached_out)) = cached {
-            if !g.is_bitmap && !atlas.is_bitmap_slot(g.slot) {
-                if let Some((width_px, height_px)) =
+            if !g.is_bitmap {
+                let quantized = if span_cols <= 2 {
+                    q_cache.expect("cached implies q_cache")[(span_cols - 1) as usize]
+                } else {
                     quantize_glyph_px(span_w, font_px, 1.0, 1.0, scale)
-                {
+                };
+                if let Some((width_px, height_px)) = quantized {
                     let key = GlyphCacheKey {
                         slot: g.slot,
                         width_px,
@@ -1600,5 +1863,131 @@ mod tests {
         let left_margin = fire.rect[0] - 1.0;
         let right_margin = 3.0 - (fire.rect[0] + fire.rect[2]);
         assert!((left_margin - right_margin).abs() < 1e-4 && left_margin > 0.05);
+    }
+
+    #[test]
+    fn build_terminal_row_unified_rle_merges_fills_selection_and_lines() {
+        let dir = crate::fonts::find_bundled_fonts_dir().expect("bundled fonts");
+        let mut font = crate::fonts::load_stage_font(Some(&dir)).expect("load stage font");
+        let metrics = StageFontMetrics::from_atlas(&font.atlas, font.family, None);
+
+        let mut screen = Screen::new(120, 1);
+        screen.default_bg = term_cells::rgb(12, 16, 22);
+        screen.default_fg = term_cells::rgb(230, 236, 244);
+        let bg_a = term_cells::rgb(40, 60, 90);
+        let bg_b = term_cells::rgb(90, 45, 55);
+        let ul_custom = term_cells::rgb(255, 190, 60);
+        let row = screen.row_mut(0);
+
+        // Band 1: cols 0..30 (includes wide CJK at cols 10..12) in bg_a, with underline on 2..14.
+        for (c, cell) in row.iter_mut().enumerate().take(30) {
+            cell.content = b'A' as u32;
+            cell.fg = term_cells::rgb(230, 236, 244);
+            cell.bg = bg_a;
+            if (2..14).contains(&c) {
+                cell.attrs |= attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT;
+            }
+        }
+        row[10].content = '漢' as u32;
+        row[10].width = 2;
+        row[11] = term_cells::Cell {
+            content: 0,
+            width: 0,
+            bg: 0,
+            ..term_cells::Cell::BLANK
+        };
+
+        // Band 2: cols 40..70 in bg_b with custom underline color on 42..50 and strike on 45..60.
+        for (c, cell) in row.iter_mut().enumerate().take(70).skip(40) {
+            cell.content = b'B' as u32;
+            cell.fg = term_cells::rgb(200, 240, 200);
+            cell.bg = bg_b;
+            if (42..50).contains(&c) {
+                cell.attrs |=
+                    (attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT) | attrs::UNDERLINE_COLOR;
+                cell.ul = ul_custom;
+            }
+            if (45..60).contains(&c) {
+                cell.attrs |= attrs::STRIKE;
+            }
+        }
+
+        // Band 3: cols 90..120 in bg_a again (separate non-adjacent band).
+        for cell in row.iter_mut().skip(90) {
+            cell.content = b'C' as u32;
+            cell.fg = term_cells::rgb(230, 236, 244);
+            cell.bg = bg_a;
+        }
+
+        let cw = 9.0f32;
+        let ch = 18.0f32;
+        let mut fills = Vec::new();
+        let mut lines = Vec::new();
+        let mut slots = Vec::new();
+        let mut cache = GlyphCacheAtlas::new(512, 512);
+        let mut cached = Vec::new();
+
+        let stats = build_terminal_row_unified(
+            &mut font.atlas,
+            &metrics,
+            &screen,
+            0,
+            (cw, ch),
+            None,
+            None,
+            &mut fills,
+            &mut lines,
+            &mut slots,
+            Some((&mut cache, 1.0, &mut cached)),
+        );
+
+        // 90 coloured background cells collapse into exact 3 merged rects (bridging wide spacer!).
+        assert_eq!(fills.len(), 3, "expected 3 merged bg bands, got {fills:?}");
+        assert_eq!(fills[0].rect, [0.0, 0.0, 30.0 * cw, ch]);
+        assert_eq!(fills[1].rect, [40.0 * cw, 0.0, 30.0 * cw, ch]);
+        assert_eq!(fills[2].rect, [90.0 * cw, 0.0, 30.0 * cw, ch]);
+
+        // 2 underline runs (cols 2..14 and cols 42..50) + 1 strike run (cols 45..60) = 3 lines.
+        assert_eq!(lines.len(), 3, "expected 3 merged lines, got {lines:?}");
+        assert_eq!(lines[0].rect[0], 2.0 * cw);
+        assert_eq!(lines[0].rect[2], 12.0 * cw);
+        assert_eq!(lines[1].rect[0], 42.0 * cw);
+        assert_eq!(lines[1].rect[2], 8.0 * cw);
+        assert_eq!(lines[2].rect[0], 45.0 * cw);
+        assert_eq!(lines[2].rect[2], 15.0 * cw);
+
+        // Fixed-grid cached_out has exact `cols` slots with blank cols zeroed.
+        assert_eq!(cached.len(), 120);
+        assert_eq!(stats.cached_glyphs, 89); // 90 cells minus 1 trailing wide spacer
+        assert_eq!(cached[35], CellInstance::zeroed());
+        assert_eq!(cached[11], CellInstance::zeroed());
+        assert!(cached[0].rect[2] > 0.0 && cached[10].rect[2] == 2.0);
+
+        // Full-row translucent selection collapses all 120 cells into 1 single fill rect.
+        let sel = RowSelection {
+            start_col: 0,
+            end_col: 120,
+            bg: term_cells::rgba(70, 130, 220, 140),
+            fg: None,
+        };
+        let _ = build_terminal_row_unified(
+            &mut font.atlas,
+            &metrics,
+            &screen,
+            0,
+            (cw, ch),
+            None,
+            Some(sel),
+            &mut fills,
+            &mut lines,
+            &mut slots,
+            None,
+        );
+        assert_eq!(
+            fills.len(),
+            1,
+            "full-row selection must merge into 1 rect: {fills:?}"
+        );
+        assert_eq!(fills[0].rect, [0.0, 0.0, 120.0 * cw, ch]);
     }
 }

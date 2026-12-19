@@ -13,6 +13,8 @@
 //! Nothing here touches persistent compositor state, so turning every overlay off again
 //! renders byte-identical frames.
 
+use std::borrow::Cow;
+
 use glam::{Mat4, Vec3};
 use glyph_ui::UiDrawList;
 use glyph_wm::ClipBox;
@@ -268,8 +270,8 @@ impl StageCompositor {
                 let uniform = plan.draws.get(draw as usize);
                 let flags = uniform.map_or(0, DrawUniform::flags);
                 dump.draws.push(SceneDrawSlot {
-                    pass: pass.to_owned(),
-                    kind: kind.to_owned(),
+                    pass: Cow::Borrowed(pass),
+                    kind: Cow::Borrowed(kind),
                     draw_slot: draw,
                     z: uniform.map_or(0.0, |u| u.params[1]),
                     flags,

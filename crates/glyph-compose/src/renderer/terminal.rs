@@ -2,10 +2,13 @@
 //! changed, with terminal fills emitted as zero-fringe hard rects (`stage_shapes.wgsl`) and
 //! terminal ink stored in a fixed-grid `rows * cols` `DerivedField` synced by dirty sub-range.
 
+#[cfg(test)]
 use std::ops::Range;
 use std::time::Duration;
 
-use glyph_field::{split_at_chunks, FieldLayouts, GlyphField, ItemParamsGpu, SyncStats};
+#[cfg(test)]
+use glyph_field::split_at_chunks;
+use glyph_field::{FieldLayouts, GlyphField, ItemParamsGpu, SyncStats};
 use glyph_field_derived::{DerivedField, DerivedFieldGpu, DerivedSlot};
 use glyph_font::{FontAtlas, GlyphCacheAtlas};
 use glyph_gpu::gpu::GpuContext;
@@ -95,10 +98,10 @@ impl TermView<'_> {
     }
 
     /// The opaque terminal panel behind every row (`z::TERM_PANEL = 0.0`), in terminal-local px.
-    fn push_panel(&self, out: &mut Vec<ShapeInstance>) {
+    fn panel_shape(&self) -> ShapeInstance {
         let screen = self.screen;
         let (cw, ch) = self.cell;
-        out.push(ShapeInstance::hard_rect(
+        ShapeInstance::hard_rect(
             [
                 0.0,
                 0.0,
@@ -107,16 +110,14 @@ impl TermView<'_> {
             ],
             unpack_rgba(screen.default_bg | 0xFF00_0000),
             z::TERM_PANEL,
-        ));
+        )
     }
 
     /// The cursor hard-rect (`z::TERM_CURSOR = 0.03`), emitted AFTER row cell fills (`z::TERM_FILL`)
     /// and BEFORE style lines / glyph ink (`z::TERM_LINES`, `z::TERM_INK`) so translucent cursors
     /// blend cleanly over per-cell backgrounds under reverse-Z depth writing.
-    fn push_cursor(&self, out: &mut Vec<ShapeInstance>) {
-        let Some((cursor, head_col, span_cols)) = self.resolved_cursor() else {
-            return;
-        };
+    fn cursor_shape(&self) -> Option<ShapeInstance> {
+        let (cursor, head_col, span_cols) = self.resolved_cursor()?;
         let screen = self.screen;
         let (cw, ch) = self.cell;
         let color = if screen.cursor_color >> 24 != 0 {
@@ -131,11 +132,11 @@ impl TermView<'_> {
             CursorShape::Bar => [x, y, 0.12 * cw, ch],
             CursorShape::Underline => [x, y + 0.88 * ch, span * cw, 0.12 * ch],
         };
-        out.push(ShapeInstance::hard_rect(
+        Some(ShapeInstance::hard_rect(
             rect,
             unpack_rgba(color),
             z::TERM_CURSOR,
-        ));
+        ))
     }
 }
 
@@ -209,8 +210,13 @@ struct CachedRow {
     fills: Vec<ShapeInstance>,
     /// Underline and strikethrough rules (`z::TERM_LINES`), drawn after the cursor and before ink.
     lines: Vec<ShapeInstance>,
-    /// Cached monochrome glyph instances (`stage_cells_cached.wgsl`); empty in `AnalyticSlug`.
+    /// Fixed-grid `cols`-long cached monochrome glyph instances (`stage_cells_cached.wgsl`);
+    /// blank cells are [`CellInstance::zeroed`]; empty in `AnalyticSlug`.
     cached_ink: Vec<CellInstance>,
+    /// Number of non-blank cached glyphs in [`Self::cached_ink`].
+    cached_glyphs: u32,
+    /// True when [`Self::cached_ink`] changed since the last `cached_buf` GPU sync.
+    cached_dirty: bool,
     /// Compact non-blank overflow slots (`MODE_BITMAP` colour emoji or oversized analytic glyphs)
     /// for this row in `CachedAtlas` mode; empty in `AnalyticSlug`.
     overflow_ink: Vec<DerivedSlot>,
@@ -225,12 +231,20 @@ pub(super) struct CellScratch {
     /// One terminal row's fixed-grid `cols` slots staged before `DerivedField::write_slots_slice`
     /// (`AnalyticSlug`) or filtered into [`CachedRow::overflow_ink`] (`CachedAtlas`).
     pub row_slots: Vec<DerivedSlot>,
+    /// Staging buffer for one rebuilt row's fills so unchanged fills skip `fills_buf` re-upload.
+    pub row_fills: Vec<ShapeInstance>,
+    /// Staging buffer for one rebuilt row's underline/strike lines.
+    pub row_lines: Vec<ShapeInstance>,
+    /// Staging buffer for one rebuilt row's fixed-grid cached glyphs.
+    pub row_cached: Vec<CellInstance>,
     /// Flattened per-terminal hard-rect fills (`PANEL -> FILL -> CURSOR -> LINES`).
     pub fills: Vec<ShapeInstance>,
-    /// Flattened per-terminal cached monochrome glyph instances (`CachedAtlas` only).
+    /// Flattened per-terminal cached monochrome glyph instances (`CachedAtlas` multi-row upload).
     pub cached: Vec<CellInstance>,
     /// Flattened compact non-blank overflow slots across all rows (`CachedAtlas` only).
     pub overflow: Vec<DerivedSlot>,
+    /// Reusable grapheme-cluster buffer for [`crate::batch::push_text_unified_with_scratch`].
+    pub text_glyphs: Vec<glyph_font::ResolvedTextGlyph>,
 }
 
 /// Outcome of [`TermCache::update`].
@@ -240,12 +254,16 @@ pub(super) struct TermUpdateOutcome {
     pub rows_rebuilt: Option<u32>,
     /// Exact GPU sync stats from `DerivedFieldGpu::sync_field` (sub-range slot bytes & item bytes).
     pub sync_stats: SyncStats,
+    /// Exact bytes uploaded to `fills_buf` during this update (`0` when fills/cursor unchanged).
+    pub fills_bytes_uploaded: u64,
+    /// Exact bytes uploaded to `cached_buf` during this update (`<= 1 row` on single-row edits).
+    pub cached_bytes_uploaded: u64,
 }
 
 /// One window's terminal fills (`stage_shapes.wgsl` `SHAPE_MODE_HARD_RECT`) and unified
 /// `DerivedField` + `DerivedFieldGpu` (fixed-grid `rows * cols` in `AnalyticSlug` for dirty-row
 /// sub-range sync, or compacted sparse non-blank overflow slots in `CachedAtlas`), plus optional
-/// lazy `CachedAtlas` monochrome instance buffer.
+/// lazy fixed-grid `CachedAtlas` monochrome instance buffer synced by dirty row sub-ranges.
 pub(super) struct TermCache {
     /// `None` until the first update.
     shown: Option<Shown>,
@@ -253,10 +271,16 @@ pub(super) struct TermCache {
     /// Per-terminal hard-rect fill buffer (`TERM_PANEL -> TERM_FILL -> TERM_CURSOR -> TERM_LINES`).
     pub fills_buf: GrowBuffer,
     pub fills_count: u32,
+    /// Last uploaded panel/cursor hard rects for dirty-gating `fills_buf` uploads.
+    last_panel_shape: Option<ShapeInstance>,
+    last_cursor_shape: Option<Option<ShapeInstance>>,
+    fills_dirty: bool,
     /// Unified `DerivedField` (`rows * cols` fixed grid in `AnalyticSlug`, or compacted sparse
     /// overflow slots `0..field_non_blank` in `CachedAtlas`).
     pub field: DerivedField,
     pub field_gpu: DerivedFieldGpu,
+    /// Whether `field_gpu` owns desktop `item_table` + `group_overrides` storage buffers.
+    desktop_tables: bool,
     /// Latest `ItemParamsGpu` uploaded for item 0 (read by GLES 3.1 `GlesDrawUniform`).
     pub current_item: ItemParamsGpu,
     /// Total live slots drawn by `field_gpu` (`rows * cols` in `AnalyticSlug`; compact overflow
@@ -271,9 +295,15 @@ pub(super) struct TermCache {
     /// Last compact overflow slot stream uploaded to `self.field` (`CachedAtlas` mode), so pure
     /// ASCII row edits skip rewriting `self.field` and upload 0 slot bytes.
     last_overflow: Vec<DerivedSlot>,
-    /// Lazy cached monochrome glyph buffer (`None` in pure `AnalyticSlug` sessions = 0 VRAM).
+    /// Lazy fixed-grid `rows * cols` cached monochrome glyph buffer (`None` in pure `AnalyticSlug`).
     pub cached_buf: Option<GrowBuffer>,
+    /// Instance count drawn from `cached_buf` (`rows * cols` when `cached_non_blank > 0`, else `0`).
     pub cached_count: u32,
+    /// Exact non-blank cached glyph count across all rows.
+    cached_non_blank: u32,
+    /// True whenever the entire `rows * cols` `cached_buf` needs a full upload (initial sync,
+    /// resize, mode switch, epoch wrap, or recovery after an all-blank frame).
+    cached_grid_dirty_all: bool,
     pub last_used: u64,
 }
 
@@ -310,8 +340,12 @@ impl TermCache {
                 16 * 1024,
             ),
             fills_count: 0,
+            last_panel_shape: None,
+            last_cursor_shape: None,
+            fills_dirty: true,
             field,
             field_gpu,
+            desktop_tables: layouts.has_desktop_layouts(),
             current_item: item,
             grid_slots: if compact_overflow { 0 } else { grid_len as u32 },
             field_non_blank: 0,
@@ -319,11 +353,13 @@ impl TermCache {
             last_overflow: Vec::new(),
             cached_buf: None,
             cached_count: 0,
+            cached_non_blank: 0,
+            cached_grid_dirty_all: true,
             last_used: 0,
         }
     }
 
-    /// Bring fills, `ItemParamsGpu`, and dirty `DerivedSlot` rows up to date with `view`.
+    /// Bring fills, `ItemParamsGpu`, and dirty `DerivedSlot` / `CachedAtlas` rows up to date.
     pub fn update(
         &mut self,
         gpu: &GpuContext,
@@ -349,6 +385,8 @@ impl TermCache {
             return TermUpdateOutcome {
                 rows_rebuilt: None,
                 sync_stats,
+                fills_bytes_uploaded: 0,
+                cached_bytes_uploaded: 0,
             };
         }
 
@@ -357,6 +395,9 @@ impl TermCache {
         self.compact_overflow = compact;
         if mode_switched {
             self.last_overflow.clear();
+        }
+        if all {
+            self.cached_grid_dirty_all = true;
         }
         if !compact {
             let grid_len = usize::from(view.screen.cols) * usize::from(view.screen.rows);
@@ -367,7 +408,8 @@ impl TermCache {
         }
 
         let rebuilt = self.rebuild_rows(view, all, compact, atlas, metrics, cache_atlas, scratch);
-        self.upload_fills_and_cached(gpu, view, mode_switched, scratch);
+        let (fills_bytes_uploaded, cached_bytes_uploaded) =
+            self.upload_fills_and_cached(gpu, view, rebuilt, mode_switched, scratch);
         let sync_stats = self
             .field_gpu
             .sync_field(&gpu.device, &gpu.queue, &self.field);
@@ -376,11 +418,13 @@ impl TermCache {
         TermUpdateOutcome {
             rows_rebuilt: Some(rebuilt),
             sync_stats,
+            fills_bytes_uploaded,
+            cached_bytes_uploaded,
         }
     }
 
     /// Total GPU buffer bytes owned by this terminal cache (`fills_buf` + `DerivedFieldGpu` slot
-    /// chunks + optional lazy `cached_buf`).
+    /// chunks + desktop `item_table`/`group_overrides` + optional lazy `cached_buf`).
     pub fn buffer_bytes(&self) -> u64 {
         let slot_bytes: u64 = self
             .field_gpu
@@ -389,10 +433,23 @@ impl TermCache {
             .iter()
             .map(|c| c.buffer.size())
             .sum();
-        self.fills_buf.cap + slot_bytes + self.cached_buf.as_ref().map_or(0, |b| b.cap)
+        let desktop_table_bytes = if self.desktop_tables {
+            let item_bytes = (self.field.item_table().len().max(1) as u64)
+                * (std::mem::size_of::<ItemParamsGpu>() as u64);
+            let override_bytes =
+                (self.field.group_overrides().len() as u64) * (std::mem::size_of::<u32>() as u64);
+            item_bytes + override_bytes
+        } else {
+            0
+        };
+        self.fills_buf.cap
+            + slot_bytes
+            + desktop_table_bytes
+            + self.cached_buf.as_ref().map_or(0, |b| b.cap)
     }
 
     /// Collect `(chunk, chunk-local range)` slices covering `0..self.grid_slots`.
+    #[cfg(test)]
     pub fn draw_ranges(&self, out: &mut Vec<(u32, Range<u32>)>) {
         out.clear();
         if self.grid_slots == 0 {
@@ -420,7 +477,7 @@ impl TermCache {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "rebuilds dirty rows across fills, lines, cached glyphs, and fixed/compact field slots"
+        reason = "rebuilds dirty rows across fills, lines, fixed-grid cached glyphs, and fixed/compact field slots"
     )]
     fn rebuild_rows(
         &mut self,
@@ -436,9 +493,13 @@ impl TermCache {
             .resolved_cursor()
             .filter(|(c, _, _)| c.shape == CursorShape::Block);
         let cols = usize::from(view.screen.cols);
+        let want_rows = usize::from(view.screen.rows);
+        if self.rows.len() != want_rows {
+            self.rows.resize_with(want_rows, CachedRow::default);
+            self.fills_dirty = true;
+            self.cached_grid_dirty_all = true;
+        }
         let mut rebuilt = 0;
-        self.rows
-            .resize_with(usize::from(view.screen.rows), CachedRow::default);
         let active_selection = view.selection.filter(|s| !s.is_empty());
 
         for (r, row) in self.rows.iter_mut().enumerate() {
@@ -455,10 +516,16 @@ impl TermCache {
             {
                 continue;
             }
+            let direct_cached = self.cached_grid_dirty_all || row.row_gen != row_gen;
             let cached_arg = match (view.atlas, cache_atlas.as_deref_mut()) {
-                (Some(pass), Some(ca)) => Some((ca, pass.scale, &mut row.cached_ink)),
+                (Some(pass), Some(ca)) if direct_cached => {
+                    Some((ca, pass.scale, &mut row.cached_ink))
+                }
+                (Some(pass), Some(ca)) => Some((ca, pass.scale, &mut scratch.row_cached)),
                 _ => {
                     row.cached_ink.clear();
+                    row.cached_glyphs = 0;
+                    row.cached_dirty = false;
                     None
                 }
             };
@@ -470,12 +537,36 @@ impl TermCache {
                 view.cell,
                 block_cursor_col,
                 selected_row,
-                &mut row.fills,
-                &mut row.lines,
+                &mut scratch.row_fills,
+                &mut scratch.row_lines,
                 &mut scratch.row_slots,
                 cached_arg,
             );
+            if bytemuck::cast_slice::<ShapeInstance, u8>(&row.fills)
+                != bytemuck::cast_slice::<ShapeInstance, u8>(&scratch.row_fills)
+            {
+                row.fills.clear();
+                row.fills.extend_from_slice(&scratch.row_fills);
+                self.fills_dirty = true;
+            }
+            if bytemuck::cast_slice::<ShapeInstance, u8>(&row.lines)
+                != bytemuck::cast_slice::<ShapeInstance, u8>(&scratch.row_lines)
+            {
+                row.lines.clear();
+                row.lines.extend_from_slice(&scratch.row_lines);
+                self.fills_dirty = true;
+            }
             if compact_overflow {
+                if direct_cached {
+                    row.cached_dirty = true;
+                } else if bytemuck::cast_slice::<CellInstance, u8>(&row.cached_ink)
+                    != bytemuck::cast_slice::<CellInstance, u8>(&scratch.row_cached)
+                {
+                    row.cached_ink.clear();
+                    row.cached_ink.extend_from_slice(&scratch.row_cached);
+                    row.cached_dirty = true;
+                }
+                row.cached_glyphs = row_stats.cached_glyphs;
                 // `DerivedSlot::cell` is self-positioned by `(x, row)`: compact only the actual
                 // non-blank overflow cells (`MODE_BITMAP` colour emoji / oversized glyphs) instead
                 // of streaming `rows * cols` blank slots through `glyph_field_derived.wgsl`.
@@ -511,67 +602,159 @@ impl TermCache {
         &mut self,
         gpu: &GpuContext,
         view: &TermView<'_>,
+        rebuilt: u32,
         mode_switched: bool,
         scratch: &mut CellScratch,
-    ) {
+    ) -> (u64, u64) {
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let panel_shape = view.panel_shape();
+        let cursor_shape = view.cursor_shape();
+        let panel_changed = self
+            .last_panel_shape
+            .as_ref()
+            .is_none_or(|prev| bytemuck::bytes_of(prev) != bytemuck::bytes_of(&panel_shape));
+        let cursor_changed = match (self.last_cursor_shape.as_ref(), cursor_shape.as_ref()) {
+            (None, _) => true,
+            (Some(None), None) => false,
+            (Some(Some(prev)), Some(cur)) => bytemuck::bytes_of(prev) != bytemuck::bytes_of(cur),
+            _ => true,
+        };
+        let need_fills_upload = self.fills_dirty || panel_changed || cursor_changed;
+
         let CellScratch {
             fills,
             cached,
             overflow,
             ..
         } = scratch;
-        fills.clear();
-        cached.clear();
-        // Strictly back-to-front hard-rect order:
-        // TERM_PANEL (0.0) -> TERM_FILL (0.02) -> TERM_CURSOR (0.03) -> TERM_LINES (0.035).
-        // Terminal ink (`DerivedField` or `CachedAtlas`) draws immediately after at `0.04`.
-        view.push_panel(fills);
-        for row in &self.rows {
-            fills.extend_from_slice(&row.fills);
-        }
-        view.push_cursor(fills);
-        let mut field_non_blank = 0u32;
-        if self.compact_overflow {
-            overflow.clear();
+
+        let mut fills_bytes_uploaded = 0u64;
+        if need_fills_upload {
+            fills.clear();
+            // Strictly back-to-front hard-rect order:
+            // TERM_PANEL (0.0) -> TERM_FILL (0.02) -> TERM_CURSOR (0.03) -> TERM_LINES (0.035).
+            // Terminal ink (`DerivedField` or `CachedAtlas`) draws immediately after at `0.04`.
+            fills.push(panel_shape);
+            for row in &self.rows {
+                fills.extend_from_slice(&row.fills);
+            }
+            if let Some(cursor) = cursor_shape {
+                fills.push(cursor);
+            }
             for row in &self.rows {
                 fills.extend_from_slice(&row.lines);
-                cached.extend_from_slice(&row.cached_ink);
-                overflow.extend_from_slice(&row.overflow_ink);
             }
-            field_non_blank = overflow.len() as u32;
-            self.grid_slots = field_non_blank;
-            if mode_switched || self.last_overflow != *overflow {
-                self.field.resize(overflow.len());
-                if !overflow.is_empty() {
-                    self.field.write_slots_slice(0, overflow);
+            let raw = bytemuck::cast_slice(fills);
+            self.fills_buf.write(device, queue, raw);
+            fills_bytes_uploaded = raw.len() as u64;
+            self.fills_count = fills.len() as u32;
+            self.last_panel_shape = Some(panel_shape);
+            self.last_cursor_shape = Some(cursor_shape);
+            self.fills_dirty = false;
+        }
+
+        let mut cached_bytes_uploaded = 0u64;
+        if self.compact_overflow {
+            if rebuilt > 0 || mode_switched {
+                overflow.clear();
+                let mut cached_non_blank = 0u32;
+                for row in &self.rows {
+                    cached_non_blank += row.cached_glyphs;
+                    overflow.extend_from_slice(&row.overflow_ink);
                 }
-                self.last_overflow.clear();
-                self.last_overflow.extend_from_slice(overflow);
+                self.cached_non_blank = cached_non_blank;
+                let field_non_blank = overflow.len() as u32;
+                self.field_non_blank = field_non_blank;
+                self.grid_slots = field_non_blank;
+                if mode_switched || self.last_overflow != *overflow {
+                    self.field.resize(overflow.len());
+                    if !overflow.is_empty() {
+                        self.field.write_slots_slice(0, overflow);
+                    }
+                    self.last_overflow.clear();
+                    self.last_overflow.extend_from_slice(overflow);
+                }
+            }
+
+            let cols = usize::from(view.screen.cols);
+            let grid_len = self.rows.len() * cols;
+            if self.cached_non_blank == 0 || grid_len == 0 {
+                self.cached_count = 0;
+                self.cached_grid_dirty_all = true;
+                for row in &mut self.rows {
+                    row.cached_dirty = false;
+                }
+            } else {
+                self.cached_count = grid_len as u32;
+                let grid_bytes = (grid_len * std::mem::size_of::<CellInstance>()) as u64;
+                let needs_full = self.cached_grid_dirty_all
+                    || self.cached_buf.as_ref().is_none_or(|b| b.cap < grid_bytes);
+                if needs_full {
+                    cached.clear();
+                    cached.reserve(grid_len);
+                    for row in &mut self.rows {
+                        cached.extend_from_slice(&row.cached_ink);
+                        row.cached_dirty = false;
+                    }
+                    let raw = bytemuck::cast_slice(cached);
+                    let cbuf = self.cached_buf.get_or_insert_with(|| {
+                        GrowBuffer::new(
+                            device,
+                            "glyph-compose terminal cached cells",
+                            wgpu::BufferUsages::VERTEX,
+                            grid_bytes.max(4 * 1024),
+                        )
+                    });
+                    cbuf.write(device, queue, raw);
+                    cached_bytes_uploaded = raw.len() as u64;
+                    self.cached_grid_dirty_all = false;
+                } else if let Some(cbuf) = self.cached_buf.as_ref() {
+                    let row_bytes = cols * std::mem::size_of::<CellInstance>();
+                    let mut r = 0usize;
+                    while r < self.rows.len() {
+                        if !self.rows[r].cached_dirty {
+                            r += 1;
+                            continue;
+                        }
+                        let start = r;
+                        while r < self.rows.len() && self.rows[r].cached_dirty {
+                            self.rows[r].cached_dirty = false;
+                            r += 1;
+                        }
+                        let byte_off = (start * row_bytes) as u64;
+                        if r == start + 1 {
+                            let raw = bytemuck::cast_slice(&self.rows[start].cached_ink);
+                            if !raw.is_empty() {
+                                queue.write_buffer(&cbuf.buf, byte_off, raw);
+                                cached_bytes_uploaded += raw.len() as u64;
+                            }
+                        } else {
+                            cached.clear();
+                            for row in &self.rows[start..r] {
+                                cached.extend_from_slice(&row.cached_ink);
+                            }
+                            let raw = bytemuck::cast_slice(cached);
+                            if !raw.is_empty() {
+                                queue.write_buffer(&cbuf.buf, byte_off, raw);
+                                cached_bytes_uploaded += raw.len() as u64;
+                            }
+                        }
+                    }
+                }
             }
         } else {
-            for row in &self.rows {
-                fills.extend_from_slice(&row.lines);
-                cached.extend_from_slice(&row.cached_ink);
-                field_non_blank += row.field_slots;
+            self.cached_count = 0;
+            self.cached_non_blank = 0;
+            self.cached_grid_dirty_all = true;
+            if rebuilt > 0 || mode_switched {
+                let mut field_non_blank = 0u32;
+                for row in &self.rows {
+                    field_non_blank += row.field_slots;
+                }
+                self.field_non_blank = field_non_blank;
             }
         }
-        let (device, queue) = (&gpu.device, &gpu.queue);
-        self.fills_buf
-            .write(device, queue, bytemuck::cast_slice(fills));
-        self.fills_count = fills.len() as u32;
-        self.field_non_blank = field_non_blank;
-        self.cached_count = cached.len() as u32;
-        if !cached.is_empty() {
-            self.cached_buf
-                .get_or_insert_with(|| {
-                    GrowBuffer::new(
-                        device,
-                        "glyph-compose terminal cached cells",
-                        wgpu::BufferUsages::VERTEX,
-                        4 * 1024,
-                    )
-                })
-                .write(device, queue, bytemuck::cast_slice(cached));
-        }
+
+        (fills_bytes_uploaded, cached_bytes_uploaded)
     }
 }
