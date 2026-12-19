@@ -3512,7 +3512,7 @@ fn gpu_terminal_emoji_clusters_cjk_sprites_and_tofu_render_in_both_modes() {
         );
     }
 
-    // Both modes route colour emojis through `stage_cells.wgsl` + `SparseEmojiTexture`, so
+    // Both modes route colour emojis through `glyph_field_derived.wgsl` + `SparseEmojiTexture`, so
     // emoji cell pixels match tightly between `AnalyticSlug` and `CachedAtlas`.
     let mut emoji_max_diff = 0u8;
     for col_start in [5u32, 8, 11, 16, 19] {
@@ -4585,6 +4585,17 @@ fn gpu_cells_shader_reload_commits_tinted_unified_shader_and_resets_cleanly() {
     let tinted_bgra = render_format(&mut comp, &gpu, SURFACE, &frame);
     assert!(differing_pixels(&tinted_rgba, &base_rgba) > 400);
     assert!(differing_pixels(&tinted_bgra, &base_bgra) > 400);
+
+    // Toggling GLES 3.1 downlevel mode while a `Cells` override is active must lazily re-lower
+    // the override module instead of building a GLES pipeline against the desktop module.
+    comp.set_gles_downlevel(true);
+    let tinted_gles_rgba = render_format(&mut comp, &gpu, OFFSCREEN_FORMAT, &frame);
+    assert_eq!(tinted_gles_rgba, tinted_rgba);
+    comp.set_gles_downlevel(false);
+    assert_eq!(
+        render_format(&mut comp, &gpu, OFFSCREEN_FORMAT, &frame),
+        tinted_rgba
+    );
 
     // Reset returns to sharing `shared_pipelines` and restores byte-identical output.
     let reset = comp

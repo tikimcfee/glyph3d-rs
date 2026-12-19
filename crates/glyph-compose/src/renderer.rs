@@ -304,11 +304,35 @@ impl GlyphCacheGpu {
     }
 }
 
-/// Hot-reloaded override module & pipelines for `StageShaderKind::Cells` (unified
+/// Hot-reloaded override modules & pipelines for `StageShaderKind::Cells` (unified
 /// `glyph_field_derived.wgsl`). `None` during normal execution so Stage shares `shared_pipelines`.
+/// Keeps the canonical un-lowered WGSL source so toggling `gles_downlevel` lazily re-lowers and
+/// builds matching pipelines instead of reusing a mismatched shader module.
 struct CellsOverride {
-    module: wgpu::ShaderModule,
+    src: String,
+    desktop_module: Option<wgpu::ShaderModule>,
+    gles_module: Option<wgpu::ShaderModule>,
     pipelines: HashMap<FieldTargets, wgpu::RenderPipeline>,
+}
+
+fn lower_cells_src(
+    src: &str,
+    gles_downlevel: bool,
+    footprint: Footprint,
+) -> Result<String, String> {
+    if gles_downlevel {
+        std::panic::catch_unwind(|| glyph_field_derived::gles_source(src)).map_err(|_| {
+            "glyph_field_derived.wgsl: shader cannot be lowered to GLES 3.1 (required anchors missing)"
+                .to_owned()
+        })
+    } else if footprint == Footprint::Analytic {
+        Ok(
+            std::panic::catch_unwind(|| glyph_field::analytic_source(src))
+                .unwrap_or_else(|_| src.to_owned()),
+        )
+    } else {
+        Ok(src.to_owned())
+    }
 }
 
 /// The coverage atlas as a plan found it: one that wraps while planning changes its epoch, and the
@@ -1022,7 +1046,9 @@ impl StageCompositor {
 
     /// Toggle the GLES 3.1 zero-storage-buffer downlevel path (forced `true` on adapters whose
     /// `max_storage_buffers_per_shader_stage < 4`; on desktop adapters this lets tests and
-    /// diagnostics exercise the exact GLES 3.1 draw path).
+    /// diagnostics exercise the exact GLES 3.1 draw path). Any active hot-reloaded
+    /// `glyph_field_derived.wgsl` override is re-lowered lazily on the next render for the active
+    /// mode (or reverted cleanly to shared pipelines if the override cannot be lowered).
     pub fn set_gles_downlevel(&mut self, downlevel: bool) {
         let supports_desktop = self.lock_pipelines().layouts().has_desktop_layouts();
         self.gles_downlevel = downlevel || !supports_desktop;
@@ -1351,17 +1377,7 @@ impl StageCompositor {
         src: &str,
         started: Instant,
     ) -> Result<ShaderReloadReport, String> {
-        let effective_src: String = if self.gles_downlevel {
-            std::panic::catch_unwind(|| glyph_field_derived::gles_source(src)).map_err(|_| {
-                "stage_cells.wgsl: shader cannot be lowered to GLES 3.1 (required anchors missing)"
-                    .to_owned()
-            })?
-        } else if self.footprint == Footprint::Analytic {
-            std::panic::catch_unwind(|| glyph_field::analytic_source(src))
-                .unwrap_or_else(|_| src.to_owned())
-        } else {
-            src.to_owned()
-        };
+        let effective_src = lower_cells_src(src, self.gles_downlevel, self.footprint)?;
 
         let formats: Vec<wgpu::TextureFormat> = self.pipelines.keys().copied().collect();
         let mut target_keys: Vec<FieldTargets> = Vec::new();
@@ -1414,8 +1430,15 @@ impl StageCompositor {
             ));
         }
         let compile_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let (desktop_module, gles_module) = if self.gles_downlevel {
+            (None, Some(module))
+        } else {
+            (Some(module), None)
+        };
         self.cells_override = Some(CellsOverride {
-            module,
+            src: src.to_owned(),
+            desktop_module,
+            gles_module,
             pipelines: built,
         });
         if let Some(cache) = self.glyph_cache.as_mut() {
@@ -1702,8 +1725,80 @@ impl StageCompositor {
     }
 
     fn ensure_field_pipeline(&mut self, device: &wgpu::Device, targets: FieldTargets) {
-        if let Some(ov) = self.cells_override.as_mut() {
-            if !ov.pipelines.contains_key(&targets) {
+        if self.cells_override.is_some() {
+            let needs_build = self
+                .cells_override
+                .as_ref()
+                .is_some_and(|ov| !ov.pipelines.contains_key(&targets));
+            if !needs_build {
+                return;
+            }
+            let have_module = self.cells_override.as_ref().is_some_and(|ov| {
+                if targets.gles_downlevel {
+                    ov.gles_module.is_some()
+                } else {
+                    ov.desktop_module.is_some()
+                }
+            });
+            if !have_module {
+                let src = self
+                    .cells_override
+                    .as_ref()
+                    .expect("checked above")
+                    .src
+                    .clone();
+                match lower_cells_src(&src, targets.gles_downlevel, self.footprint) {
+                    Ok(effective_src) => {
+                        let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                        let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
+                        let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some(StageShaderKind::Cells.file_name()),
+                            source: wgpu::ShaderSource::Wgsl(effective_src.into()),
+                        });
+                        let factory = PipelineFactory {
+                            device,
+                            cache: self.pipeline_cache.as_ref(),
+                            shapes_layout: &self.shapes_layout,
+                            quad_layout: &self.quad_layout,
+                        };
+                        let pipe = {
+                            let shared = lock_or_recover(&self.shared_pipelines);
+                            factory.build_derived_override(shared.layouts(), &module, targets)
+                        };
+                        let err_oom = pollster::block_on(scope_oom.pop());
+                        let err_int = pollster::block_on(scope_int.pop());
+                        let err_val = pollster::block_on(scope_val.pop());
+                        if let Some(err) = err_val.or(err_int).or(err_oom) {
+                            log::warn!(
+                                "glyph-compose: hot-reloaded glyph_field_derived.wgsl failed for gles_downlevel={} ({err}); reverting to shared pipelines",
+                                targets.gles_downlevel
+                            );
+                            self.cells_override = None;
+                        } else if let Some(ov) = self.cells_override.as_mut() {
+                            if targets.gles_downlevel {
+                                ov.gles_module = Some(module);
+                            } else {
+                                ov.desktop_module = Some(module);
+                            }
+                            ov.pipelines.insert(targets, pipe);
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "glyph-compose: hot-reloaded shader could not be re-lowered for gles_downlevel={} ({e}); reverting to shared pipelines",
+                            targets.gles_downlevel
+                        );
+                        self.cells_override = None;
+                    }
+                }
+            } else if let Some(ov) = self.cells_override.as_mut() {
+                let module = if targets.gles_downlevel {
+                    ov.gles_module.as_ref().expect("checked above")
+                } else {
+                    ov.desktop_module.as_ref().expect("checked above")
+                };
                 let factory = PipelineFactory {
                     device,
                     cache: self.pipeline_cache.as_ref(),
@@ -1711,10 +1806,10 @@ impl StageCompositor {
                     quad_layout: &self.quad_layout,
                 };
                 let shared = lock_or_recover(&self.shared_pipelines);
-                let pipe = factory.build_derived_override(shared.layouts(), &ov.module, targets);
+                let pipe = factory.build_derived_override(shared.layouts(), module, targets);
                 ov.pipelines.insert(targets, pipe);
+                return;
             }
-            return;
         }
         let mut shared = lock_or_recover(&self.shared_pipelines);
         let _ = shared.pipeline(device, targets, self.pipeline_cache.as_ref());
