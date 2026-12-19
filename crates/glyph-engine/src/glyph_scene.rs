@@ -246,6 +246,11 @@ pub struct GlyphScene {
     pub(in crate::glyph_scene) custom_meshes_gen: u64,
     /// Optional live-world clear colour override (`None` falls back to config default).
     pub(in crate::glyph_scene) custom_clear_color: Option<[f64; 4]>,
+    /// Whether to keep CPU [`HostSlots`](glyph_field::HostSlots) blocks resident
+    /// after initial GPU upload in `GlyphRenderer::new_shared`. Defaults to
+    /// `false` so static/verb-edited GPU scenes drop clean host slot RAM right
+    /// after upload while preserving sparse edits via `ReleasedPatch`.
+    pub(crate) retain_host_blocks: bool,
 }
 
 // ── Stage K (K4): what the live controls change, and what stays const ────

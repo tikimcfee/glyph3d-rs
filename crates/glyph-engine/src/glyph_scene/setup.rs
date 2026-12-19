@@ -400,7 +400,30 @@ impl GlyphScene {
             custom_cubes: Vec::new(),
             custom_meshes_gen: 0,
             custom_clear_color: None,
+            retain_host_blocks: false,
         }
+    }
+
+    /// Opt into retaining CPU [`HostSlots`](glyph_field::HostSlots) blocks after
+    /// initial GPU upload. Defaults to `false` (clean host blocks are freed once
+    /// uploaded to GPU storage in `GlyphRenderer::new_shared`); enable only when
+    /// attaching multiple renderers to the same [`GlyphScene`] or reading CPU host
+    /// blocks post-upload.
+    pub fn set_retain_host_blocks(&mut self, retain: bool) {
+        self.retain_host_blocks = retain;
+    }
+
+    /// Release CPU host memory for every clean glyph-field block already synced
+    /// to the GPU, returning the number of host bytes freed.
+    pub fn release_clean_host_blocks(&self) -> usize {
+        self.field.release_clean_host_blocks()
+    }
+
+    /// Total CPU host memory currently resident in this scene's glyph-field
+    /// blocks (in bytes). Drops to `0` once uploaded and released.
+    #[must_use]
+    pub fn host_slot_resident_bytes(&self) -> usize {
+        self.field.host_slots().resident_bytes()
     }
 
     /// Configure Greeking mode: 0 = disabled, 1 = smooth fade, 2 = pure hard
@@ -511,6 +534,9 @@ mod tests {
             GlyphFieldMode::Derived,
         );
         scene.set_viewport(glyph_gpu::OFFSCREEN_WIDTH, glyph_gpu::OFFSCREEN_HEIGHT);
+        // These tests inspect CoW `Arc<[u32]>` host-block identity and compare
+        // full host blocks against GPU readbacks post-upload.
+        scene.set_retain_host_blocks(true);
         let renderer = GlyphRenderer::new(ctx, wgpu::TextureFormat::Rgba8UnormSrgb, &scene);
 
         let held: Vec<Arc<[u32]>> = scene.field.host_slots().blocks().to_vec();
@@ -689,6 +715,11 @@ mod tests {
             Arc::clone(&pipelines),
             Arc::clone(&shared_atlas),
         );
+        assert_eq!(
+            world_scene.host_slot_resident_bytes(),
+            0,
+            "world scene clean host slot blocks must be released after GPU upload"
+        );
         assert!(Arc::ptr_eq(world_renderer.shared_atlas(), &shared_atlas));
         assert!(Arc::ptr_eq(world_renderer.shared_pipelines(), &pipelines));
         assert_eq!(
@@ -810,14 +841,19 @@ mod tests {
             "shared Bgra8UnormSrgb render must draw visible ink (got {ink_px} non-bg px)"
         );
 
-        // 5. Second renderer sharing the same atlas over g-pick-repo: check VRAM &
-        //    0 B atlas re-upload when rebuilding the renderer (relayout/poll_live).
+        // 5. Second renderer sharing the same atlas over g-pick-repo: check VRAM,
+        //    clean host-slot release, & 0 B atlas re-upload on relayout rebuild.
         let mut repo_renderer = GlyphRenderer::new_shared(
             &ctx,
             wgpu::TextureFormat::Rgba8UnormSrgb,
             &repo_scene,
             Arc::clone(&pipelines),
             Arc::clone(&shared_atlas),
+        );
+        assert_eq!(
+            repo_scene.host_slot_resident_bytes(),
+            0,
+            "repo scene clean host slot blocks must be released after GPU upload"
         );
         let _ = render_to_format(
             &mut repo_renderer,
@@ -834,16 +870,26 @@ mod tests {
             "shared atlas VRAM across world+emoji+CJK+repo must stay < 4 MiB (got {total_vram} B)"
         );
 
+        let rebuilt_scene = build_repo_world_scene_shared(
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+            &dir,
+            RepoLayoutMode::Shelf,
+            GlyphFieldMode::Derived,
+            Some(&home),
+        )
+        .expect("rebuild repo world scene");
         let mut rebuilt_renderer = GlyphRenderer::new_shared(
             &ctx,
             wgpu::TextureFormat::Rgba8UnormSrgb,
-            &repo_scene,
+            &rebuilt_scene,
             Arc::clone(&pipelines),
             Arc::clone(&shared_atlas),
         );
+        assert_eq!(rebuilt_scene.host_slot_resident_bytes(), 0);
         let _ = render_to_format(
             &mut rebuilt_renderer,
-            &repo_scene,
+            &rebuilt_scene,
             wgpu::TextureFormat::Rgba8UnormSrgb,
         );
         let gen_after_rebuild = shared_atlas
@@ -1268,6 +1314,9 @@ mod tests {
         .expect("build_repo_world_scene_shared");
         // Start with EnvironmentMode::Off so we verify zero environment.wgsl compile
         // while off, then turn Ground on and verify lazy compile + 2nd-renderer cache hit.
+        // Retain host blocks because this test intentionally attaches two renderers
+        // (`r1` and `r2`) to the same `GlyphScene` instance.
+        scene.set_retain_host_blocks(true);
         scene.set_environment(EnvironmentMode::Off, None);
 
         let mut r1 = GlyphRenderer::new_shared(
@@ -1371,5 +1420,378 @@ mod tests {
             env_off_px, env_on_px,
             "enabling EnvironmentMode::Ground must visibly render ground/sky"
         );
+    }
+
+    /// Default post-upload clean host-block release frees 100% of CPU `HostSlots`
+    /// RAM (`resident_bytes() == 0`) while keeping every interactive operation
+    /// sound via `ReleasedPatch` GPU sync: picking, selection mask tint,
+    /// `recolor-glyph`, `nudge-glyph`, `set-glyph-background`, `set-glyph-transform`,
+    /// `reset-glyph-group`, `recolor-line`, `apply_highlight_sidecar`, untouched
+    /// block preservation, and `rebuild_for_relayout`.
+    #[test]
+    fn released_host_blocks_free_ram_and_preserve_picks_verbs_style_selection_and_relayout() {
+        use crate::relayout::{rebuild_for_relayout, RelayoutRequest};
+        use crate::{SceneChoice, SceneCullOptions, SceneLoad};
+        use glyph_field_derived::DerivedPipelines;
+        use glyph_layout::repo::{RepoLayoutMode, RepoParams, Strategy};
+
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../native/fixtures/g-pick-repo");
+        let params = RepoParams {
+            field_mode: GlyphFieldMode::Derived,
+            ..Default::default()
+        };
+        let prefetched = repo::walk_only_prefetched(&dir, params);
+        let home = glyph_gpu::budget::SlotHome::of(&ctx);
+        let mut atlas = EngineAtlas::open_default();
+        let emoji = atlas.emoji_source.clone();
+        let load = repo::load_repo_from_prefetched_with_atlas(
+            &dir,
+            prefetched,
+            &params,
+            Strategy::Hyper,
+            Some(&home),
+            glyph_layout::layout::GlyphArena::new(),
+            None,
+            &mut atlas.font_atlas,
+            atlas.family,
+            emoji.as_deref().map(|s| s.index()),
+        );
+        let staged = load.into_staged(Some("alpha.rs"), &[]);
+        let mut scene = GlyphScene::new(
+            atlas,
+            staged,
+            CameraMode::Front { zoom: 1.5 },
+            true,
+            GlyphFieldMode::Derived,
+        );
+        scene.set_viewport(256, 256);
+
+        let before_bytes = scene.host_slot_resident_bytes();
+        let chunk_count = scene.field.chunk_count() as usize;
+        assert!(
+            before_bytes > 0 && chunk_count >= 2,
+            "g-pick-repo must have resident multi-chunk HostSlots before upload (bytes={before_bytes}, chunks={chunk_count})"
+        );
+
+        let mut renderer = GlyphRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb, &scene);
+        assert_eq!(
+            scene.host_slot_resident_bytes(),
+            0,
+            "clean HostSlots must drop to 0 resident bytes right after GPU upload"
+        );
+        assert_eq!(
+            scene.field.host_slots().released_block_count(),
+            chunk_count,
+            "every uploaded block must be marked released"
+        );
+        assert_eq!(
+            scene.release_clean_host_blocks(),
+            0,
+            "repeated release_clean_host_blocks is an idempotent no-op"
+        );
+
+        // Baseline render with 0 resident host bytes.
+        let baseline_px = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+        let bg = [
+            baseline_px[0],
+            baseline_px[1],
+            baseline_px[2],
+            baseline_px[3],
+        ];
+        let ink_px = baseline_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&p| p != bg)
+            .count();
+        assert!(
+            ink_px > 50,
+            "released field must render visible ink ({ink_px} px)"
+        );
+
+        // Read an untouched slot in block 1 so we verify GPU edits never clobber it.
+        let block1_slot = scene.field.chunk_capacity();
+        let mut block1_before = [0u32; 5];
+        renderer.field.read_slot_words(
+            &ctx.device,
+            &ctx.queue,
+            block1_slot,
+            &mut block1_before,
+            glyph_config::settings().gpu.wait_limit(),
+        );
+
+        // 1. Picking after release works without reading HostSlots and drives selection mask.
+        let pick_line = SceneLike::apply_pick(
+            &mut scene,
+            &PickCommand::RowCol {
+                file: "alpha.rs".into(),
+                row: 3,
+                col: 4,
+            },
+        )
+        .expect("pick must resolve after host release");
+        assert!(
+            pick_line.contains("alpha.rs"),
+            "unexpected pick: {pick_line}"
+        );
+        let picked_slot = scene
+            .picked
+            .as_ref()
+            .and_then(|h| h.glyph.as_ref())
+            .and_then(|g| g.slot)
+            .expect("row 3 col 4 ('l' in `let alpha = 1;`) must resolve to a live slot");
+
+        let mut picked_orig = [0u32; 5];
+        renderer.field.read_slot_words(
+            &ctx.device,
+            &ctx.queue,
+            picked_slot,
+            &mut picked_orig,
+            glyph_config::settings().gpu.wait_limit(),
+        );
+        assert_ne!(picked_orig[2], 0, "picked slot must carry a live glyph_id");
+
+        let selected_px = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+        assert_ne!(
+            selected_px, baseline_px,
+            "selection mask pass must work after clean host-block release"
+        );
+
+        // 2. Single-slot color write (`recolor-glyph`) patches only word 3 on GPU.
+        let verb_recolor = glyph_scene_data::parse_verb("recolor-glyph ff0000").unwrap();
+        let _ = SceneLike::apply_verb(&mut scene, &verb_recolor).unwrap();
+        let stats = renderer.field.sync(&ctx.device, &ctx.queue, &*scene.field);
+        assert_eq!(stats.slot_bytes_uploaded, 4, "recolor-glyph must patch 4 B");
+        let mut after_recolor = [0u32; 5];
+        renderer.field.read_slot_words(
+            &ctx.device,
+            &ctx.queue,
+            picked_slot,
+            &mut after_recolor,
+            glyph_config::settings().gpu.wait_limit(),
+        );
+        assert_eq!(after_recolor[0], picked_orig[0], "w0 x preserved");
+        assert_eq!(after_recolor[1], picked_orig[1], "w1 row/col preserved");
+        assert_eq!(after_recolor[2], picked_orig[2], "w2 glyph_id preserved");
+        assert_eq!(after_recolor[3], 0xFF00_00FF, "w3 RGBA8 updated to #ff0000");
+        assert_eq!(after_recolor[4], picked_orig[4], "w4 item/group preserved");
+
+        // 3. Position write (`nudge-glyph`) patches only word 0 (`x`) on GPU.
+        let verb_nudge = glyph_scene_data::parse_verb("nudge-glyph 0.5 0").unwrap();
+        let _ = SceneLike::apply_verb(&mut scene, &verb_nudge).unwrap();
+        let stats = renderer.field.sync(&ctx.device, &ctx.queue, &*scene.field);
+        assert_eq!(stats.slot_bytes_uploaded, 4, "nudge-glyph must patch 4 B");
+        let mut after_nudge = [0u32; 5];
+        renderer.field.read_slot_words(
+            &ctx.device,
+            &ctx.queue,
+            picked_slot,
+            &mut after_nudge,
+            glyph_config::settings().gpu.wait_limit(),
+        );
+        let expected_x = f32::from_bits(picked_orig[0]) + 0.5;
+        assert!(
+            (f32::from_bits(after_nudge[0]) - expected_x).abs() < 1e-5,
+            "w0 x must advance by +0.5"
+        );
+        assert_eq!(after_nudge[1..], after_recolor[1..], "w1..w5 preserved");
+
+        // 4. Group override verbs (`set-glyph-background`, `set-glyph-transform`, `reset-glyph-group`).
+        for verb_str in ["set-glyph-background 336699cc", "set-glyph-transform 1 2 0"] {
+            let v = glyph_scene_data::parse_verb(verb_str).unwrap();
+            let _ = SceneLike::apply_verb(&mut scene, &v).unwrap();
+            let stats = renderer.field.sync(&ctx.device, &ctx.queue, &*scene.field);
+            assert!(stats.slot_bytes_uploaded > 0);
+            assert!(stats.override_bytes_uploaded > 0);
+            let mut words = [0u32; 5];
+            renderer.field.read_slot_words(
+                &ctx.device,
+                &ctx.queue,
+                picked_slot,
+                &mut words,
+                glyph_config::settings().gpu.wait_limit(),
+            );
+            assert_ne!(
+                words[4], picked_orig[4],
+                "{verb_str} must set override lane"
+            );
+            assert_eq!(
+                words[1], picked_orig[1],
+                "w1 preserved across group override"
+            );
+            assert_eq!(
+                words[2], picked_orig[2],
+                "w2 preserved across group override"
+            );
+        }
+        let verb_reset = glyph_scene_data::parse_verb("reset-glyph-group").unwrap();
+        let _ = SceneLike::apply_verb(&mut scene, &verb_reset).unwrap();
+        let _ = renderer.field.sync(&ctx.device, &ctx.queue, &*scene.field);
+        let mut after_reset = [0u32; 5];
+        renderer.field.read_slot_words(
+            &ctx.device,
+            &ctx.queue,
+            picked_slot,
+            &mut after_reset,
+            glyph_config::settings().gpu.wait_limit(),
+        );
+        assert_eq!(
+            after_reset[4], picked_orig[4],
+            "reset-glyph-group must restore item lane"
+        );
+
+        // 5. Bulk `recolor-line` and `apply_highlight_sidecar` (`write_placements`)
+        //    patch color/x/group via `ReleasedPatch` while preserving `w1`/`w2` & nudge override.
+        let verb_line = glyph_scene_data::parse_verb("recolor-line 00ff00").unwrap();
+        let _ = SceneLike::apply_verb(&mut scene, &verb_line).unwrap();
+        let stats = renderer.field.sync(&ctx.device, &ctx.queue, &*scene.field);
+        assert!(stats.slot_bytes_uploaded > 0);
+        let mut after_line = [0u32; 5];
+        renderer.field.read_slot_words(
+            &ctx.device,
+            &ctx.queue,
+            picked_slot,
+            &mut after_line,
+            glyph_config::settings().gpu.wait_limit(),
+        );
+        assert_eq!(after_line[1], picked_orig[1], "recolor-line preserves w1");
+        assert_eq!(after_line[2], picked_orig[2], "recolor-line preserves w2");
+        assert_eq!(
+            after_line[3], 0xFF00_FF00,
+            "recolor-line updates w3 to #00ff00"
+        );
+        assert!(
+            (f32::from_bits(after_line[0]) - expected_x).abs() < 1e-5,
+            "recolor-line preserves earlier nudge-glyph x override"
+        );
+
+        let sidecar = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../native/fixtures/highlight-alpha.tsv");
+        let _ = SceneLike::apply_highlight_sidecar(&scene, &sidecar).unwrap();
+        let _ = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+
+        // Host residency stays 0 B throughout every post-release edit & render,
+        // and untouched block 1 is bit-identical on the GPU.
+        assert_eq!(
+            scene.host_slot_resident_bytes(),
+            0,
+            "host_slot_resident_bytes must remain 0 after post-release verbs, highlight, and render"
+        );
+        let mut block1_after = [0u32; 5];
+        renderer.field.read_slot_words(
+            &ctx.device,
+            &ctx.queue,
+            block1_slot,
+            &mut block1_after,
+            glyph_config::settings().gpu.wait_limit(),
+        );
+        assert_eq!(
+            block1_after, block1_before,
+            "untouched block 1 GPU words must remain bit-identical"
+        );
+
+        // 6. Relayout rebuild creates a fresh scene + renderer and renders cleanly.
+        let pipelines = Arc::new(Mutex::new(DerivedPipelines::new(&ctx.device)));
+        let shared_atlas = {
+            let pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::new(Mutex::new(EngineAtlas::open_default().into_shared(
+                &ctx.device,
+                &ctx.queue,
+                pl.layouts(),
+            )))
+        };
+        let scene_load =
+            SceneLoad::of(&ctx).with_shared(Arc::clone(&pipelines), Arc::clone(&shared_atlas));
+        let mut choice = SceneChoice::Repo {
+            dir: dir.clone(),
+            strategy: Strategy::Hyper,
+            focus: None,
+            wrap_mode: glyph_text::fold::WrapMode::Back,
+            z_wrap_spacing: 0.0,
+            cluster_mode: glyph_text::fold::ClusterMode::Leader,
+            tab_width: glyph_text::fold::TabWidth::new(4).unwrap(),
+            layout_mode: RepoLayoutMode::Shelf,
+            emoji_sheet: glyph_text::default_emoji_sheet(),
+        };
+        let mut cull_opts = SceneCullOptions::default();
+        let (rebuilt_scene, _probe) = rebuild_for_relayout(
+            &scene_load,
+            (256, 256),
+            &mut choice,
+            &mut cull_opts,
+            None,
+            false,
+            RelayoutRequest {
+                z_wrap_spacing: Some(2.0),
+                ..Default::default()
+            },
+        )
+        .expect("relayout request must rebuild scene");
+        let mut rebuilt_renderer = rebuilt_scene.make_renderer_shared(
+            &ctx,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            pipelines,
+            shared_atlas,
+        );
+        let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relayout target"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let color_view = tex.create_view(&Default::default());
+        let depth_view =
+            glyph_gpu::create_depth(&ctx.device, wgpu::TextureFormat::Depth32Float, 1, 1);
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("relayout frame"),
+            });
+        rebuilt_renderer.render(
+            &ctx,
+            &mut enc,
+            &crate::scene::FrameTarget {
+                color_view: &color_view,
+                color_texture: &tex,
+                color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                depth_view: &depth_view,
+                width: 256,
+                height: 256,
+            },
+            &*rebuilt_scene,
+            0.0,
+        );
+        ctx.queue.submit(Some(enc.finish()));
     }
 }

@@ -73,6 +73,12 @@ pub trait GlyphField {
     /// dirty sub-ranges clean).
     fn host_slots_mut(&self) -> RefMut<'_, HostSlots>;
 
+    /// Release CPU host memory for every clean block already synced to the GPU,
+    /// returning the number of host bytes freed.
+    fn release_clean_host_blocks(&self) -> usize {
+        self.host_slots_mut().release_clean_blocks()
+    }
+
     /// The item table the mode's shader reads (one row per item; Derived).
     fn item_table(&self) -> &[ItemParamsGpu];
 

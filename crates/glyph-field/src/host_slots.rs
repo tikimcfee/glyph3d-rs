@@ -126,6 +126,27 @@ fn empty_block() -> Arc<[u32]> {
     Arc::from([])
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_freed_host_pages(freed_bytes: usize) {
+    // glibc's dynamic M_MMAP_THRESHOLD rises up to 32 MiB on 64-bit Linux, so
+    // 5 MiB HostSlots blocks can land in glibc's `brk`/arena heaps and stay
+    // pinned in VmRSS after `drop` unless glibc returns free pages via
+    // `madvise(MADV_DONTNEED)`. Trim once when releasing >= 1 MiB.
+    if freed_bytes >= (1 << 20) {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe GNU libc function that
+        // returns unused pages in glibc's malloc arenas to the OS.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_freed_host_pages(_freed_bytes: usize) {}
+
 fn apply_patch_to_words(
     dst: &mut [u32],
     slot_words: usize,
@@ -327,6 +348,7 @@ impl HostSlots {
                 st.released = true;
             }
         }
+        trim_freed_host_pages(freed);
         freed
     }
 

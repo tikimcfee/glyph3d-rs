@@ -140,6 +140,11 @@ impl GlyphRenderer {
     /// `library_regions.wgsl`) through the per-`DerivedPipelines` `ScenePipelineCache`.
     /// Helper pipelines (`EnvironmentGpu`, `MeshPipeline`, `PipeMode::Mask` + `SelectionFx`,
     /// non-`POOL_FORMAT` composite pipelines) are built lazily on first use.
+    ///
+    /// After uploading the scene's `DerivedField` blocks to GPU storage and marking them
+    /// clean, this constructor releases the clean host CPU slot blocks unless
+    /// [`GlyphScene::set_retain_host_blocks`] was enabled (e.g. when multiple renderers
+    /// attach to the same [`GlyphScene`] or host blocks are read on the CPU post-upload).
     pub fn new_shared(
         ctx: &GpuContext,
         color_format: wgpu::TextureFormat,
@@ -187,7 +192,7 @@ impl GlyphRenderer {
 
         // Lock ordering invariant: ALWAYS lock `pipelines` before `shared_atlas`.
         let footprint = ctx.profile.glyph_footprint();
-        let (normal_pipeline, frame_bg, field, atlas_slots, atlas_bytes) = {
+        let (normal_pipeline, frame_bg, field, freed_host_bytes, atlas_slots, atlas_bytes) = {
             let mut pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
             let normal_targets =
                 FieldTargets::scene(POOL_FORMAT, DEPTH_FORMAT, SCENE_SAMPLE_COUNT, footprint);
@@ -214,6 +219,15 @@ impl GlyphRenderer {
                     wait_limit,
                 )),
             };
+            // Release clean host slot blocks immediately after GPU upload (before
+            // atlas sync / target allocations) so steady-state and peak CPU RSS do
+            // not double-buffer the field in RAM; sparse post-upload edits still
+            // flow directly to GPU buffers via `ReleasedPatch`.
+            let freed_host_bytes = if scene.retain_host_blocks {
+                0
+            } else {
+                scene.release_clean_host_blocks()
+            };
 
             let (atlas_slots, atlas_bytes) = {
                 let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
@@ -221,7 +235,14 @@ impl GlyphRenderer {
                 (atlas.font_atlas().slot_count(), atlas.gpu_bytes())
             };
 
-            (normal_pipeline, frame_bg, field, atlas_slots, atlas_bytes)
+            (
+                normal_pipeline,
+                frame_bg,
+                field,
+                freed_host_bytes,
+                atlas_slots,
+                atlas_bytes,
+            )
         };
 
         log::info!(
@@ -248,11 +269,12 @@ impl GlyphRenderer {
         let composite =
             pipelines::build_composite_state(device, color_format, Arc::clone(&scene_cache));
         log::info!(
-            "renderer: field upload, pipelines and tables {:.3}s ({} chunk(s), {} MiB binding limit, {} group cap)",
+            "renderer: field upload, pipelines and tables {:.3}s ({} chunk(s), {} MiB binding limit, {} group cap, {:.2} MiB host slots released)",
             t0.elapsed().as_secs_f64(),
             scene.field.chunk_count(),
             device.limits().max_storage_buffer_binding_size >> 20,
             group_buf_cap,
+            freed_host_bytes as f64 / (1 << 20) as f64,
         );
 
         Self {
