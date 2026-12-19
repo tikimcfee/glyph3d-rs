@@ -10,6 +10,7 @@ default = []
 clap = ["dep:clap"]
 
 [dependencies]
+glyph-font = { path = "../glyph-font", default-features = false }
 glyph-text = { path = "../glyph-text", default-features = false }
 glyph-config = { path = "../glyph-config", default-features = false }
 glyph-gpu = { path = "../glyph-gpu", default-features = false }

@@ -7,6 +7,7 @@
 //! - Parallel execution across files
 
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::atlas::TrieTable;
@@ -16,6 +17,7 @@ use glyph_field::GlyphFieldMode;
 use glyph_scene_data::layout_types::{
     EmittedSlots, GlyphArena, ItemPlacement, LayoutError, LayoutGlyphs, LayoutItem,
 };
+use glyph_text::{LayoutTrie, MissKey, TrieSnapshot};
 
 mod types;
 pub use types::{ChunkPrepass, ItemPrepass, Pass2DeviceOutput, SendPtr};
@@ -23,8 +25,23 @@ pub use types::{ChunkPrepass, ItemPrepass, Pass2DeviceOutput, SendPtr};
 pub(crate) mod char_resolve;
 pub(crate) mod chunk;
 pub(crate) mod tab_stop;
-use char_resolve::{resolve_byte_char_cluster, ResolveCtx};
+use char_resolve::{
+    resolve_byte_char_cluster, resolve_byte_char_collecting, CollectedMiss, ResolveCtx,
+};
 use tab_stop::TabStops;
+
+/// Counters from the 2-phase Pass-1 miss-collection barrier in
+/// [`HyperLayout::run_with_atlas`] and [`layout_hyper_with_font`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pass1MissStats {
+    /// Unique unresolved Unicode scalars resolved into `FontAtlas` during Pass 1.
+    pub scalar_misses: usize,
+    /// Unique unresolved multi-codepoint emoji sequences resolved into `FontAtlas`.
+    pub sequence_misses: usize,
+    /// Number of chunks whose Pass 1 re-ran because a resolved glyph's advance,
+    /// survivor status, or emoji flag differed from Pass 1's prediction.
+    pub chunks_rerun: usize,
+}
 
 mod emit;
 use emit::{emit_host_blocks, EmitInputs};
@@ -63,7 +80,8 @@ impl HyperLayout {
         }
     }
 
-    pub(crate) fn for_field(home: crate::budget::SlotHome, field_mode: GlyphFieldMode) -> Self {
+    /// Construct a `HyperLayout` configured to emit directly into `field_mode`'s host blocks.
+    pub fn for_field(home: crate::budget::SlotHome, field_mode: GlyphFieldMode) -> Self {
         Self {
             trie: None,
             home: Some(home),
@@ -101,6 +119,43 @@ impl LayoutGlyphs for HyperLayout {
 }
 
 impl HyperLayout {
+    /// Run `HyperLayout` over `items` against a live [`glyph_font::FontAtlas`] and
+    /// [`TrieSnapshot`] using the 2-phase lock-free Rayon Pass-1 miss-collection protocol:
+    ///
+    /// 1. Pass 1 runs lock-free across Rayon chunks over `&TrieSnapshot` (0 misses on pure ASCII
+    ///    and warm characters), collecting any unresolved scalar/sequence misses per chunk.
+    /// 2. If any chunk recorded misses, a brief serial barrier deduplicates and resolves them into
+    ///    `font_atlas` (encoding Slug curves & lazily allocating `SparseEmojiSource` cells),
+    ///    patches `snapshot`, and selectively re-runs Pass 1 **only** for chunks whose resolved
+    ///    advance, survivor status, or emoji flag differed from Pass 1's prediction.
+    /// 3. Pass 2 runs 100% lock-free across Rayon chunks over `&TrieSnapshot`.
+    pub fn run_with_atlas(
+        &mut self,
+        items: &[LayoutItem<'_>],
+        arena: &mut GlyphArena,
+        font_atlas: &mut glyph_font::FontAtlas,
+        snapshot: &mut TrieSnapshot,
+    ) -> Result<(Vec<ItemPlacement>, Pass1MissStats), LayoutError> {
+        for (i, item) in items.iter().enumerate() {
+            item.params.validate(i)?;
+        }
+        self.layout_items_with_atlas_internal(items, arena, font_atlas, snapshot, true)
+    }
+
+    /// Run `HyperLayout` against an already-warm [`LayoutTrie`] (such as `&TrieSnapshot` or
+    /// `&TrieTable`) without mutating a `FontAtlas`.
+    pub fn layout_with_trie<T: LayoutTrie + ?Sized>(
+        &mut self,
+        items: &[LayoutItem<'_>],
+        arena: &mut GlyphArena,
+        trie: &T,
+    ) -> Result<Vec<ItemPlacement>, LayoutError> {
+        for (i, item) in items.iter().enumerate() {
+            item.params.validate(i)?;
+        }
+        self.layout_items_with_trie_internal(items, arena, trie, true)
+    }
+
     fn layout_items_internal(
         &mut self,
         items: &[LayoutItem<'_>],
@@ -115,14 +170,86 @@ impl HyperLayout {
                 arc
             }
         };
+        self.layout_items_with_trie_internal(items, arena, trie.as_ref(), allow_device)
+    }
 
+    fn layout_items_with_atlas_internal(
+        &mut self,
+        items: &[LayoutItem<'_>],
+        arena: &mut GlyphArena,
+        font_atlas: &mut glyph_font::FontAtlas,
+        snapshot: &mut TrieSnapshot,
+        allow_device: bool,
+    ) -> Result<(Vec<ItemPlacement>, Pass1MissStats), LayoutError> {
+        if items.is_empty() {
+            return Ok((Vec::new(), Pass1MissStats::default()));
+        }
+
+        let em_height_fu = snapshot.metrics.em_height_fu;
+        let bitmap_adv = fu_to_world(snapshot.bitmap_advance_fu, em_height_fu);
+
+        let (chunks, item_chunk_ranges) = chunk::slice_items_into_chunks(items);
+        let item_bytes: Vec<&[u8]> = items.iter().map(|it| it.bytes).collect();
+        let file_params: Vec<glyph_scene_data::layout_types::ItemParams> =
+            items.iter().map(|it| it.params).collect();
+
+        let sp_pass1 = tracing::info_span!("hyper.pass1.atlas").entered();
+        let (agg, stats) = pass1_over_chunks_with_atlas(
+            &chunks,
+            &item_chunk_ranges,
+            &item_bytes,
+            &file_params,
+            font_atlas,
+            snapshot,
+            bitmap_adv,
+            em_height_fu,
+        );
+        drop(sp_pass1);
+
+        if allow_device && self.home.is_some() && self.field_mode == GlyphFieldMode::Derived {
+            let over = derived_lane_overflow(&agg.prepasses, &file_params);
+            if !over.is_empty() {
+                for (item, why) in &over {
+                    log::warn!(
+                        "item {item}: {why}; laid out empty, the rest of the load is unaffected"
+                    );
+                }
+                let kept = emptied_past_a_lane(items, &over);
+                // All misses are already patched in `snapshot`; re-run cleanly over the kept items.
+                let placements =
+                    self.layout_items_with_trie_internal(&kept, arena, snapshot, allow_device)?;
+                return Ok((placements, stats));
+            }
+        }
+
+        let placements = self.emit_pass2_from_agg(
+            items,
+            &chunks,
+            &item_chunk_ranges,
+            agg,
+            snapshot,
+            bitmap_adv,
+            em_height_fu,
+            arena,
+            allow_device,
+        )?;
+        Ok((placements, stats))
+    }
+
+    fn layout_items_with_trie_internal<T: LayoutTrie + ?Sized>(
+        &mut self,
+        items: &[LayoutItem<'_>],
+        arena: &mut GlyphArena,
+        trie: &T,
+        allow_device: bool,
+    ) -> Result<Vec<ItemPlacement>, LayoutError> {
         let item_count = items.len();
         if item_count == 0 {
             return Ok(Vec::new());
         }
 
-        let em_height_fu = trie.metrics.em_height_fu;
-        let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
+        let em_height_fu = trie.metrics().em_height_fu;
+        let bitmap_adv = fu_to_world(trie.bitmap_advance_fu(), em_height_fu);
 
         // --- PASS 1 (Parallel): Prepass per chunk to find counts and max_row_extent ---
         let (chunks, item_chunk_ranges, agg) = if let Some(pre) = self.prefetched_data.take() {
@@ -144,7 +271,7 @@ impl HyperLayout {
                 &chunks,
                 &item_chunk_ranges,
                 items,
-                &trie,
+                trie,
                 bitmap_adv,
                 em_height_fu,
             );
@@ -172,9 +299,40 @@ impl HyperLayout {
                 let kept = emptied_past_a_lane(items, &over);
                 // An emptied item has no survivors, so the second Pass 1
                 // finds nothing past a lane and this runs once.
-                return self.layout_items_internal(&kept, arena, allow_device);
+                return self.layout_items_with_trie_internal(&kept, arena, trie, allow_device);
             }
         }
+
+        self.emit_pass2_from_agg(
+            items,
+            &chunks,
+            &item_chunk_ranges,
+            agg,
+            trie,
+            bitmap_adv,
+            em_height_fu,
+            arena,
+            allow_device,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal Pass 2 dispatch sharing precomputed Pass 1 chunks and aggregate"
+    )]
+    fn emit_pass2_from_agg<T: LayoutTrie + ?Sized>(
+        &self,
+        items: &[LayoutItem<'_>],
+        chunks: &[chunk::LayoutChunk<'_>],
+        item_chunk_ranges: &[std::ops::Range<usize>],
+        agg: PrepassAggregate,
+        trie: &T,
+        bitmap_adv: f32,
+        em_height_fu: u32,
+        arena: &mut GlyphArena,
+        allow_device: bool,
+    ) -> Result<Vec<ItemPlacement>, LayoutError> {
+        let item_count = items.len();
         let field_mode = self.field_mode;
 
         let prepasses = agg.prepasses;
@@ -187,7 +345,7 @@ impl HyperLayout {
         let total_survivors = agg.total_survivors;
 
         let mut slot_bases = Vec::with_capacity(item_count);
-        for range in &item_chunk_ranges {
+        for range in item_chunk_ranges {
             slot_bases.push(chunk_slot_bases[range.start]);
         }
 
@@ -226,8 +384,8 @@ impl HyperLayout {
             // entries; their bases are known now, so Pass 2 writes final
             let inputs = EmitInputs {
                 items,
-                chunks: &chunks,
-                item_chunk_ranges: &item_chunk_ranges,
+                chunks,
+                item_chunk_ranges,
                 prepasses: &prepasses,
                 slot_bases: &slot_bases,
                 chunk_slot_bases: &chunk_slot_bases,
@@ -236,7 +394,7 @@ impl HyperLayout {
                 chunk_initial_cols: &chunk_initial_cols,
                 chunk_initial_seg_advs: &chunk_initial_seg_advs,
                 chunk_initial_line_advs: &chunk_initial_line_advs,
-                trie: &trie,
+                trie,
                 bitmap_adv,
                 em_height_fu,
             };
@@ -246,7 +404,7 @@ impl HyperLayout {
             // makepad renderer publishes.
             let block_slots = crate::config::settings().glyph_scene.derived_block_slots as usize;
             let (slots, pass2_out, emoji_tint_pairs) =
-                emit_host_blocks::<DerivedEmit>(&inputs, total_survivors, block_slots);
+                emit_host_blocks::<DerivedEmit, T>(&inputs, total_survivors, block_slots);
 
             let emitted = EmittedSlots {
                 slots,
@@ -265,7 +423,7 @@ impl HyperLayout {
                 items,
                 &prepasses,
                 &slot_bases,
-                &trie,
+                trie,
                 bitmap_adv,
                 em_height_fu,
                 SendPtr(tail_ptr),
@@ -282,6 +440,23 @@ impl HyperLayout {
     }
 }
 
+/// Convenience entry point for 2-phase Pass-1 miss-collecting `HyperLayout` over a live
+/// [`glyph_font::FontAtlas`] and [`TrieSnapshot`].
+pub fn layout_hyper_with_font(
+    items: &[LayoutItem<'_>],
+    arena: &mut GlyphArena,
+    font_atlas: &mut glyph_font::FontAtlas,
+    snapshot: &mut TrieSnapshot,
+    home: Option<crate::budget::SlotHome>,
+    field_mode: GlyphFieldMode,
+) -> Result<(Vec<ItemPlacement>, Pass1MissStats), LayoutError> {
+    let mut engine = match home {
+        Some(h) => HyperLayout::for_field(h, field_mode),
+        None => HyperLayout::new(),
+    };
+    engine.run_with_atlas(items, arena, font_atlas, snapshot)
+}
+
 /// The Derived slot's lanes have fixed widths (`glyph_field_derived::derive`:
 /// `item:20`, `row:24 | x_page:8`), asserted only in debug builds where they
 /// are packed. This is the release-time decision, made once per load from
@@ -294,7 +469,7 @@ pub fn derived_lane_overflow(
     prepasses: &[ItemPrepass],
     params: &[glyph_scene_data::layout_types::ItemParams],
 ) -> Vec<(usize, String)> {
-    use glyph_field_derived::{ITEM_MAX, ROW_MAX, X_PAGE_MAX};
+    use glyph_field_derived::{ITEM_MAX, ROW_MAX, WRAP_MAX, X_PAGE_MAX};
     let mut over = Vec::new();
     for (i, (pre, p)) in prepasses.iter().zip(params).enumerate() {
         if i as u64 > u64::from(ITEM_MAX) {
@@ -320,6 +495,19 @@ pub fn derived_lane_overflow(
                 ),
             ));
             continue;
+        }
+        if p.wrap_width > 0 && pre.max_line_cols > 0 {
+            let max_wrap = (pre.max_line_cols - 1) / p.wrap_width as u32;
+            if max_wrap > WRAP_MAX {
+                over.push((
+                    i,
+                    format!(
+                        "a line of {} leaders reaches wrap segment {max_wrap} at wrap_width {}, but the Derived lane holds at most {WRAP_MAX} (WRAP_MAX)",
+                        pre.max_line_cols, p.wrap_width
+                    ),
+                ));
+                continue;
+            }
         }
         if p.has_page && p.page_cols > 0 {
             let pages = pre.max_line_cols / p.page_cols as u32;
@@ -420,10 +608,10 @@ fn ascii_line_max_x(
 // the M2 measured faster than one walk inlined into a dispatcher,
 // 2026-10-10).
 #[inline(never)]
-pub(crate) fn pass1_prepass_chunk_bytes(
+pub(crate) fn pass1_prepass_chunk_bytes<T: LayoutTrie + ?Sized>(
     bytes: &[u8],
     p: &glyph_scene_data::layout_types::ItemParams,
-    trie: &TrieTable,
+    trie: &T,
     bitmap_adv: f32,
     em_height_fu: u32,
     global_seg_adv_table: &[f32],
@@ -451,7 +639,8 @@ pub(crate) fn pass1_prepass_chunk_bytes(
         cluster,
     };
     let wrap_w = p.wrap_width as i64;
-    let ascii_adv = fu_to_world(1229, em_height_fu);
+    let ascii_adv = fu_to_world(trie.metrics().advance_fu as i32, em_height_fu);
+    let ascii_fast_ok = trie.ascii_fast_path_valid();
     // A continuing chunk's tabs are measured here from the CHUNK's start —
     // placeholders like the rest of its first line's x; the aggregation
     // walks such a chunk again from the true state (`walk_line_state`).
@@ -471,7 +660,7 @@ pub(crate) fn pass1_prepass_chunk_bytes(
         let mut line_adv = 0.0f64;
         let mut seg_adv = 0.0f32;
 
-        let is_pure_ascii = crate::text::is_pure_printable_ascii(bytes);
+        let is_pure_ascii = ascii_fast_ok && crate::text::is_pure_printable_ascii(bytes);
         if is_pure_ascii {
             let l = bytes.len();
             survivor_count = l as u32;
@@ -571,7 +760,7 @@ pub(crate) fn pass1_prepass_chunk_bytes(
         // seed by the aggregation, not here (see the doc above).
         let widest_before_line = max_row_extent;
 
-        let is_pure_ascii = crate::text::is_pure_printable_ascii(line);
+        let is_pure_ascii = ascii_fast_ok && crate::text::is_pure_printable_ascii(line);
         if is_pure_ascii {
             let l = line.len();
             line_survivors = l as u32;
@@ -682,12 +871,274 @@ pub(crate) fn pass1_prepass_chunk_bytes(
     }
 }
 
+/// Lock-free Pass-1 chunk walk that collects unresolved scalar/sequence misses
+/// into a chunk-local `Vec<CollectedMiss>` (zero allocation on pure-ASCII / warm chunks).
+#[inline(never)]
+fn pass1_prepass_chunk_bytes_collecting<T: LayoutTrie + ?Sized>(
+    bytes: &[u8],
+    p: &glyph_scene_data::layout_types::ItemParams,
+    trie: &T,
+    bitmap_adv: f32,
+    em_height_fu: u32,
+    global_seg_adv_table: &[f32],
+    continues_line: bool,
+) -> (ChunkPrepass, Vec<CollectedMiss>) {
+    let fold_unit = if p.wrap_width > 0 {
+        p.wrap_width as i64
+    } else if p.has_page {
+        p.page_cols as i64
+    } else {
+        0
+    };
+
+    let mut survivor_count = 0u32;
+    let mut leader_count = 0u32;
+    let mut max_row_extent = 0.0f64;
+    let mut trailer_until = 0usize;
+    let mut has_cluster = false;
+    let mut has_emoji = false;
+    let mut misses: Vec<CollectedMiss> = Vec::new();
+    let cluster = char_resolve::clusters(p);
+    let rctx = ResolveCtx {
+        trie,
+        bitmap_adv,
+        em_height_fu,
+        cluster,
+    };
+    let wrap_w = p.wrap_width as i64;
+    let ascii_adv = fu_to_world(trie.metrics().advance_fu as i32, em_height_fu);
+    let ascii_fast_ok = trie.ascii_fast_path_valid();
+    let tabs = TabStops::of(p, ascii_adv);
+
+    let fu = fold_unit as usize;
+    let seg_adv_table: &[f32] = if fu > 0 && fu < global_seg_adv_table.len() {
+        &global_seg_adv_table[..=fu]
+    } else {
+        &[]
+    };
+
+    let has_newline = memchr::memchr(b'\n', bytes).is_some();
+
+    if !has_newline {
+        let mut col = 0i64;
+        let mut line_adv = 0.0f64;
+        let mut seg_adv = 0.0f32;
+
+        let is_pure_ascii = ascii_fast_ok && crate::text::is_pure_printable_ascii(bytes);
+        if is_pure_ascii {
+            let l = bytes.len();
+            survivor_count = l as u32;
+            leader_count = l as u32;
+            col = l as i64;
+            line_adv = l as f64 * ascii_adv as f64;
+            if fold_unit > 0 {
+                seg_adv = seg_adv_table[l % fu];
+            }
+            let widest = ascii_line_max_x(l, false, fu, seg_adv_table, ascii_adv);
+            if widest > max_row_extent {
+                max_row_extent = widest;
+            }
+        } else {
+            for i in 0..bytes.len() {
+                let (r, synthetic_emoji) = match resolve_byte_char_collecting(
+                    bytes,
+                    i,
+                    rctx,
+                    &mut trailer_until,
+                    &mut has_cluster,
+                    &mut misses,
+                ) {
+                    Some(pair) => pair,
+                    None => continue,
+                };
+                has_emoji |= synthetic_emoji || trie.is_emoji_glyph(r.glyph_id);
+                leader_count += 1;
+                if r.glyph_id != 0 {
+                    survivor_count += 1;
+                }
+                let x = if fold_unit > 0 {
+                    seg_adv as f64
+                } else {
+                    line_adv
+                };
+                if x > max_row_extent {
+                    max_row_extent = x;
+                }
+                let (advance, line_advance_addend) = tabs.advance(bytes[i], r.advance, line_adv);
+                col += 1;
+                line_adv += line_advance_addend;
+                if fold_unit > 0 {
+                    if col % fold_unit == 0 {
+                        seg_adv = 0.0;
+                    } else {
+                        seg_adv += advance;
+                    }
+                }
+            }
+        }
+        return (
+            ChunkPrepass {
+                survivor_count,
+                leader_count,
+                max_row_extent: if continues_line { 0.0 } else { max_row_extent },
+                has_cluster,
+                has_emoji,
+                completed_rows: 0,
+                has_newline: false,
+                delta_col: col,
+                delta_line_adv: line_adv,
+                delta_seg_adv: seg_adv,
+                first_seg_col: 0,
+                last_seg_col: 0,
+                last_seg_line_adv: 0.0,
+                last_seg_seg_adv: 0.0,
+                max_line_cols: col as u32,
+            },
+            misses,
+        );
+    }
+
+    let mut pos = 0usize;
+    let mut line_index = 0usize;
+    let mut completed_rows = 0u32;
+    let mut first_seg_col = 0i64;
+    let mut last_seg_col = 0i64;
+    let mut last_seg_line_adv = 0.0f64;
+    let mut last_seg_seg_adv = 0.0f32;
+    let mut max_line_cols = 0u32;
+
+    while pos < bytes.len() {
+        let nl_pos = match memchr::memchr(b'\n', &bytes[pos..]) {
+            Some(offset) => pos + offset,
+            None => bytes.len(),
+        };
+        let line = &bytes[pos..nl_pos];
+        let mut line_survivors = 0u32;
+        let mut line_leaders = 0u32;
+        let mut line_col = 0i64;
+        let mut line_adv = 0.0f64;
+        let mut seg_adv = 0.0f32;
+        let widest_before_line = max_row_extent;
+
+        let is_pure_ascii = ascii_fast_ok && crate::text::is_pure_printable_ascii(line);
+        if is_pure_ascii {
+            let l = line.len();
+            line_survivors = l as u32;
+            line_leaders = l as u32;
+            line_col = l as i64;
+            line_adv = l as f64 * ascii_adv as f64;
+            if fold_unit > 0 {
+                seg_adv = seg_adv_table[l % fu];
+            }
+            let widest = ascii_line_max_x(l, nl_pos < bytes.len(), fu, seg_adv_table, ascii_adv);
+            if widest > max_row_extent {
+                max_row_extent = widest;
+            }
+        } else {
+            for i in pos..nl_pos {
+                let (r, synthetic_emoji) = match resolve_byte_char_collecting(
+                    bytes,
+                    i,
+                    rctx,
+                    &mut trailer_until,
+                    &mut has_cluster,
+                    &mut misses,
+                ) {
+                    Some(pair) => pair,
+                    None => continue,
+                };
+                has_emoji |= synthetic_emoji || trie.is_emoji_glyph(r.glyph_id);
+                line_leaders += 1;
+                if r.glyph_id != 0 {
+                    line_survivors += 1;
+                }
+                let x = if fold_unit > 0 {
+                    seg_adv as f64
+                } else {
+                    line_adv
+                };
+                if x > max_row_extent {
+                    max_row_extent = x;
+                }
+                let (advance, line_advance_addend) = tabs.advance(bytes[i], r.advance, line_adv);
+                line_col += 1;
+                line_adv += line_advance_addend;
+                if fold_unit > 0 {
+                    if line_col % fold_unit == 0 {
+                        seg_adv = 0.0;
+                    } else {
+                        seg_adv += advance;
+                    }
+                }
+            }
+            if nl_pos < bytes.len() {
+                let x = if fold_unit > 0 {
+                    seg_adv as f64
+                } else {
+                    line_adv
+                };
+                if x > max_row_extent {
+                    max_row_extent = x;
+                }
+            }
+        }
+
+        survivor_count += line_survivors;
+        if continues_line && line_index == 0 {
+            max_row_extent = widest_before_line;
+        }
+        if line_col as u32 > max_line_cols {
+            max_line_cols = line_col as u32;
+        }
+
+        if nl_pos < bytes.len() {
+            line_leaders += 1;
+            leader_count += line_leaders;
+
+            if line_index == 0 {
+                first_seg_col = line_col;
+            } else {
+                completed_rows += rows_for_line(line_col, wrap_w, p.wrap_mode) as u32;
+            }
+            pos = nl_pos + 1;
+            line_index += 1;
+        } else {
+            leader_count += line_leaders;
+            last_seg_col = line_col;
+            last_seg_line_adv = line_adv;
+            last_seg_seg_adv = seg_adv;
+            break;
+        }
+    }
+
+    (
+        ChunkPrepass {
+            survivor_count,
+            leader_count,
+            max_row_extent,
+            has_cluster,
+            has_emoji,
+            completed_rows,
+            has_newline: true,
+            delta_col: 0,
+            delta_line_adv: 0.0,
+            delta_seg_adv: 0.0,
+            first_seg_col,
+            last_seg_col,
+            last_seg_line_adv,
+            last_seg_seg_adv,
+            max_line_cols,
+        },
+        misses,
+    )
+}
+
 /// Evaluates Pass 1 across all chunks in parallel and aggregates per-item results.
-pub(crate) fn pass1_prepass_chunks(
+pub(crate) fn pass1_prepass_chunks<T: LayoutTrie + ?Sized>(
     chunks: &[chunk::LayoutChunk<'_>],
     item_chunk_ranges: &[std::ops::Range<usize>],
     items: &[LayoutItem<'_>],
-    trie: &TrieTable,
+    trie: &T,
     bitmap_adv: f32,
     em_height_fu: u32,
 ) -> PrepassAggregate {
@@ -711,18 +1162,11 @@ fn chunk_continues_line(item_bytes: &[u8], byte_offset: usize) -> bool {
     byte_offset > 0 && item_bytes[byte_offset - 1] != b'\n'
 }
 
-/// Pass 1 proper, shared by the inline path ([`pass1_prepass_chunks`]) and
-/// the background prefetch ([`prefetch_hyper`]): the per-chunk walk in
-/// parallel, the serial aggregation, then the continued lines measured.
-pub(crate) fn pass1_over_chunks(
-    chunks: &[chunk::LayoutChunk<'_>],
-    item_chunk_ranges: &[std::ops::Range<usize>],
-    item_bytes: &[&[u8]],
+fn build_global_seg_adv_table(
     file_params: &[glyph_scene_data::layout_types::ItemParams],
-    trie: &TrieTable,
-    bitmap_adv: f32,
+    advance_fu: u32,
     em_height_fu: u32,
-) -> PrepassAggregate {
+) -> Vec<f32> {
     let max_fold_unit = file_params
         .iter()
         .map(|p| {
@@ -737,15 +1181,175 @@ pub(crate) fn pass1_over_chunks(
         .max()
         .unwrap_or(0);
 
-    let ascii_adv = fu_to_world(1229, em_height_fu);
-    let mut global_seg_adv_table = Vec::with_capacity(max_fold_unit + 1);
+    let ascii_adv = fu_to_world(advance_fu as i32, em_height_fu);
+    let mut table = Vec::with_capacity(max_fold_unit + 1);
     if max_fold_unit > 0 {
         let mut cur = 0.0f32;
         for _ in 0..=max_fold_unit {
-            global_seg_adv_table.push(cur);
+            table.push(cur);
             cur += ascii_adv;
         }
     }
+    table
+}
+
+/// 2-phase Pass 1 with lock-free Rayon miss collection, serial resolution into
+/// `font_atlas` + `snapshot`, and selective Pass-1 re-run ONLY for chunks whose
+/// resolved advance, survivor status, or emoji flag differed from prediction.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal 2-phase Pass 1 driver matching pass1_over_chunks"
+)]
+fn pass1_over_chunks_with_atlas(
+    chunks: &[chunk::LayoutChunk<'_>],
+    item_chunk_ranges: &[std::ops::Range<usize>],
+    item_bytes: &[&[u8]],
+    file_params: &[glyph_scene_data::layout_types::ItemParams],
+    font_atlas: &mut glyph_font::FontAtlas,
+    snapshot: &mut TrieSnapshot,
+    bitmap_adv: f32,
+    em_height_fu: u32,
+) -> (PrepassAggregate, Pass1MissStats) {
+    let global_seg_adv_table =
+        build_global_seg_adv_table(file_params, snapshot.metrics.advance_fu, em_height_fu);
+
+    let (mut chunk_prepasses, mut chunk_misses): (Vec<ChunkPrepass>, Vec<Vec<CollectedMiss>>) =
+        chunks
+            .par_iter()
+            .map(|chunk| {
+                pass1_prepass_chunk_bytes_collecting(
+                    chunk.bytes,
+                    &file_params[chunk.item_index],
+                    snapshot,
+                    bitmap_adv,
+                    em_height_fu,
+                    &global_seg_adv_table,
+                    chunk_continues_line(item_bytes[chunk.item_index], chunk.byte_offset),
+                )
+            })
+            .unzip();
+
+    let mut stats = Pass1MissStats::default();
+    let mut resolved_scalars: HashMap<u32, (i32, bool, bool)> = HashMap::new();
+    let mut resolved_sequences: HashMap<u32, (i32, bool, bool)> = HashMap::new();
+
+    // Normally runs 0 iterations (warm/ASCII) or 1 iteration (cold misses). Looping guarantees
+    // that even if a failed sequence fell through to newly exposed unresolved scalars or shorter
+    // sequences on a selective re-run, zero unresolved entries can reach Pass 2.
+    let mut active_indices: Vec<usize> = (0..chunks.len()).collect();
+    while active_indices
+        .iter()
+        .any(|&ci| !chunk_misses[ci].is_empty())
+    {
+        for &ci in &active_indices {
+            for m in &chunk_misses[ci] {
+                match m.key {
+                    MissKey::Scalar(cp) => {
+                        resolved_scalars.entry(cp).or_insert_with(|| {
+                            stats.scalar_misses += 1;
+                            let res = snapshot.resolve_and_patch_scalar(font_atlas, cp);
+                            (res.advance_fu, res.glyph_id != 0, res.is_emoji)
+                        });
+                    }
+                    MissKey::Sequence(seq_idx) => {
+                        resolved_sequences.entry(seq_idx).or_insert_with(|| {
+                            stats.sequence_misses += 1;
+                            let res = snapshot.resolve_and_patch_sequence(font_atlas, seq_idx);
+                            (res.advance_fu, res.glyph_id != 0, res.is_emoji)
+                        });
+                    }
+                }
+            }
+        }
+
+        // Identify only the chunks where any miss resolved differently from Pass 1's prediction
+        // (advance, survivor status, or emoji flag).
+        let dirty_chunks: Vec<usize> = active_indices
+            .iter()
+            .copied()
+            .filter(|&ci| {
+                chunk_misses[ci].iter().any(|m| {
+                    let actual = match m.key {
+                        MissKey::Scalar(cp) => resolved_scalars[&cp],
+                        MissKey::Sequence(seq_idx) => resolved_sequences[&seq_idx],
+                    };
+                    actual
+                        != (
+                            m.predicted_advance_fu,
+                            m.predicted_survivor,
+                            m.predicted_emoji,
+                        )
+                })
+            })
+            .collect();
+
+        for &ci in &active_indices {
+            chunk_misses[ci].clear();
+        }
+
+        if dirty_chunks.is_empty() {
+            break;
+        }
+
+        stats.chunks_rerun += dirty_chunks.len();
+        let rerun_results: Vec<(usize, ChunkPrepass, Vec<CollectedMiss>)> = dirty_chunks
+            .par_iter()
+            .map(|&ci| {
+                let chunk = &chunks[ci];
+                let (pre, new_misses) = pass1_prepass_chunk_bytes_collecting(
+                    chunk.bytes,
+                    &file_params[chunk.item_index],
+                    snapshot,
+                    bitmap_adv,
+                    em_height_fu,
+                    &global_seg_adv_table,
+                    chunk_continues_line(item_bytes[chunk.item_index], chunk.byte_offset),
+                );
+                (ci, pre, new_misses)
+            })
+            .collect();
+        for (ci, pre, new_misses) in rerun_results {
+            chunk_prepasses[ci] = pre;
+            chunk_misses[ci] = new_misses;
+        }
+        active_indices = dirty_chunks;
+    }
+
+    let mut agg = aggregate_chunk_prepasses(
+        &chunk_prepasses,
+        item_chunk_ranges,
+        chunks,
+        file_params,
+        snapshot,
+        bitmap_adv,
+        em_height_fu,
+    );
+    measure_continued_lines(
+        &mut agg,
+        chunks,
+        item_bytes,
+        file_params,
+        snapshot,
+        bitmap_adv,
+        em_height_fu,
+    );
+    (agg, stats)
+}
+
+/// Pass 1 proper, shared by the inline path ([`pass1_prepass_chunks`]) and
+/// the background prefetch ([`prefetch_hyper`]): the per-chunk walk in
+/// parallel, the serial aggregation, then the continued lines measured.
+pub(crate) fn pass1_over_chunks<T: LayoutTrie + ?Sized>(
+    chunks: &[chunk::LayoutChunk<'_>],
+    item_chunk_ranges: &[std::ops::Range<usize>],
+    item_bytes: &[&[u8]],
+    file_params: &[glyph_scene_data::layout_types::ItemParams],
+    trie: &T,
+    bitmap_adv: f32,
+    em_height_fu: u32,
+) -> PrepassAggregate {
+    let global_seg_adv_table =
+        build_global_seg_adv_table(file_params, trie.metrics().advance_fu, em_height_fu);
 
     let chunk_prepasses: Vec<ChunkPrepass> = chunks
         .par_iter()
@@ -800,13 +1404,13 @@ pub(crate) fn pass1_over_chunks(
 /// byte at or before it (or the chunk's start). No sequence or trailer span
 /// crosses an ASCII byte (`chunk.rs`), so resolution from there agrees with
 /// the walk of the whole chunk. Typical cost: one fold unit of bytes.
-fn continued_segment_advance(
+fn continued_segment_advance<T: LayoutTrie + ?Sized>(
     bytes: &[u8],
     c0: i64,
     c_end: i64,
     fold_unit: i64,
     seg_in: f32,
-    rctx: ResolveCtx<'_>,
+    rctx: ResolveCtx<'_, T>,
 ) -> f32 {
     if c_end % fold_unit == 0 {
         return 0.0;
@@ -852,11 +1456,11 @@ fn continued_segment_advance(
 /// chunk whose tabs the per-chunk walk measured from its own start
 /// (2026-10-11). The chunk starts at an ASCII byte (`chunk.rs`), so it
 /// resolves as the walk of the whole item does.
-fn walk_line_state(
+fn walk_line_state<T: LayoutTrie + ?Sized>(
     bytes: &[u8],
     state: (i64, f64, f32),
     fold_unit: i64,
-    rctx: ResolveCtx<'_>,
+    rctx: ResolveCtx<'_, T>,
     tabs: TabStops,
 ) -> (i64, f64, f32) {
     let (mut col, mut line_adv, mut seg_adv) = state;
@@ -880,17 +1484,17 @@ fn walk_line_state(
     (col, line_adv, seg_adv)
 }
 
-pub(crate) fn aggregate_chunk_prepasses(
+pub(crate) fn aggregate_chunk_prepasses<T: LayoutTrie + ?Sized>(
     chunk_prepasses: &[ChunkPrepass],
     item_chunk_ranges: &[std::ops::Range<usize>],
     chunks: &[chunk::LayoutChunk<'_>],
     file_params: &[glyph_scene_data::layout_types::ItemParams],
-    trie: &TrieTable,
+    trie: &T,
     bitmap_adv: f32,
     em_height_fu: u32,
 ) -> PrepassAggregate {
     let total_chunks = chunks.len();
-    let cell_advance = fu_to_world(trie.metrics.advance_fu as i32, em_height_fu);
+    let cell_advance = fu_to_world(trie.metrics().advance_fu as i32, em_height_fu);
     let mut prepasses = Vec::with_capacity(file_params.len());
     let mut chunk_slot_bases = Vec::with_capacity(total_chunks);
     let mut chunk_base_rows = Vec::with_capacity(total_chunks);
@@ -1070,12 +1674,12 @@ fn stride_reaches_output(p: &glyph_scene_data::layout_types::ItemParams, row_cou
 /// consumer; elsewhere it stays the widest x of the lines that start inside
 /// a chunk. In parallel over the chunks; nothing runs for a corpus with no
 /// intra-line cut.
-fn measure_continued_lines(
+fn measure_continued_lines<T: LayoutTrie + ?Sized>(
     agg: &mut PrepassAggregate,
     chunks: &[chunk::LayoutChunk<'_>],
     item_bytes: &[&[u8]],
     file_params: &[glyph_scene_data::layout_types::ItemParams],
-    trie: &TrieTable,
+    trie: &T,
     bitmap_adv: f32,
     em_height_fu: u32,
 ) {
@@ -1111,7 +1715,10 @@ fn measure_continued_lines(
                 em_height_fu,
                 cluster,
             };
-            let tabs = TabStops::of(p, fu_to_world(trie.metrics.advance_fu as i32, em_height_fu));
+            let tabs = TabStops::of(
+                p,
+                fu_to_world(trie.metrics().advance_fu as i32, em_height_fu),
+            );
             let mut col = agg.chunk_initial_cols[ci];
             let mut seg = agg.chunk_initial_seg_advs[ci];
             let mut line_adv = agg.chunk_initial_line_advs[ci];
@@ -1160,8 +1767,17 @@ pub fn prefetch_hyper(
     file_params: &[glyph_scene_data::layout_types::ItemParams],
 ) -> PrefetchedHyperData {
     let trie = crate::default_trie();
-    let em_height_fu = trie.metrics.em_height_fu;
-    let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
+    prefetch_hyper_with_trie(files, file_params, trie.as_ref())
+}
+
+/// Computes Pass 1 chunk prepasses against an explicit [`LayoutTrie`] (such as `&TrieSnapshot`).
+pub fn prefetch_hyper_with_trie<T: LayoutTrie + ?Sized>(
+    files: &[glyph_scene_data::layout_types::RepoFile],
+    file_params: &[glyph_scene_data::layout_types::ItemParams],
+    trie: &T,
+) -> PrefetchedHyperData {
+    let em_height_fu = trie.metrics().em_height_fu;
+    let bitmap_adv = fu_to_world(trie.bitmap_advance_fu(), em_height_fu);
 
     let byte_slices: Vec<&[u8]> = files.iter().map(|f| f.bytes.as_slice()).collect();
     let (chunk_defs, item_chunk_ranges) = chunk::slice_byte_buffers_into_chunk_defs(&byte_slices);
@@ -1179,7 +1795,7 @@ pub fn prefetch_hyper(
         &item_chunk_ranges,
         &byte_slices,
         file_params,
-        &trie,
+        trie,
         bitmap_adv,
         em_height_fu,
     );
@@ -1415,7 +2031,8 @@ mod tests {
                 slot_bytes: size,
                 windows_seen: 0,
             };
-            let (out, pairs) = pass2_device::emit_windows::<E>(&inputs, &windows, total, &mut sink);
+            let (out, pairs) =
+                pass2_device::emit_windows::<E, _>(&inputs, &windows, total, &mut sink);
             assert_eq!(sink.windows_seen, windows.len());
             assert!(
                 sink.stream == ref_bytes,
@@ -1497,7 +2114,7 @@ mod tests {
             let ref_words: &[u32] = bytemuck::cast_slice(&reference[..total]);
             assert!(total > 1400, "the corpus must span many blocks of 700");
             for block_slots in [1, 7, 700, total + 3] {
-                let (slots, out, pairs) = emit::emit_host_blocks::<pass2_device::DerivedEmit>(
+                let (slots, out, pairs) = emit::emit_host_blocks::<pass2_device::DerivedEmit, _>(
                     &inputs,
                     total,
                     block_slots,
@@ -1896,11 +2513,12 @@ mod tests {
             };
             assert_eq!(d.x.to_bits(), h.pos[0].to_bits(), "slot {k}: x");
             assert_eq!(
-                d.glyph_and_wrap & 0xFFFF,
-                h.glyph_id & 0xFFFF,
+                d.glyph_id(),
+                h.glyph_id & glyph_field_derived::GLYPH_ID_MAX,
                 "slot {k}: glyph"
             );
-            assert_eq!(d.glyph_and_wrap >> 16, want_wrap, "slot {k}: wrap segment");
+            assert_eq!(d.wrap_segment(), want_wrap, "slot {k}: wrap segment");
+            assert_eq!(d.span_cols(), 1, "slot {k}: span_cols");
             assert_eq!(d.color, h.color, "slot {k}: color");
             assert_eq!(d.group_id(), h.group_id, "slot {k}: group");
             assert_eq!(d.row, h.row, "slot {k}: row");
@@ -2069,38 +2687,46 @@ mod tests {
     /// nothing to place packs no lane and is not named.
     #[test]
     fn derived_lane_overflow_names_every_item_past_a_lane() {
-        use glyph_field_derived::{ITEM_MAX, ROW_MAX, X_PAGE_MAX};
+        use glyph_field_derived::{ITEM_MAX, ROW_MAX, WRAP_MAX, X_PAGE_MAX};
         let plain = ItemParams::default();
         let paged = ItemParams {
             has_page: true,
             page_cols: 10,
             ..ItemParams::default()
         };
+        let wrapped = ItemParams {
+            wrap_width: 10,
+            ..ItemParams::default()
+        };
 
-        // Within: the boundary rows and the boundary column page pass.
+        // Within: the boundary rows, boundary column page, and boundary wrap segment pass.
         let ok = [
             prepass_with(ROW_MAX + 1, 5),
             prepass_with(1, (X_PAGE_MAX + 1) * 10 - 1),
+            prepass_with(1, (WRAP_MAX + 1) * 10),
             prepass_with(0, 0),
         ];
-        assert!(derived_lane_overflow(&ok, &[plain, paged, paged]).is_empty());
+        assert!(derived_lane_overflow(&ok, &[plain, paged, wrapped, paged]).is_empty());
 
-        // Rows and column pages, each named; a plain item has no column
-        // page to exceed, whatever its widest line.
+        // Rows, column pages, and wrap segments each named; a plain item has no column page or
+        // wrap lane to exceed, whatever its widest line.
         let mixed = [
             prepass_with(3, 1),
             prepass_with(ROW_MAX + 2, 1),
             prepass_with(1, (X_PAGE_MAX + 1) * 10),
+            prepass_with(1, (WRAP_MAX + 1) * 10 + 1),
             prepass_with(1, (X_PAGE_MAX + 1) * 10),
         ];
-        let over = derived_lane_overflow(&mixed, &[plain, plain, paged, plain]);
+        let over = derived_lane_overflow(&mixed, &[plain, plain, paged, wrapped, plain]);
         assert_eq!(
             over.iter().map(|o| o.0).collect::<Vec<_>>(),
-            [1, 2],
+            [1, 2, 3],
             "{over:?}"
         );
         assert!(
-            over[0].1.contains("ROW_MAX") && over[1].1.contains("X_PAGE_MAX"),
+            over[0].1.contains("ROW_MAX")
+                && over[1].1.contains("X_PAGE_MAX")
+                && over[2].1.contains("WRAP_MAX"),
             "{over:?}"
         );
 
@@ -2248,5 +2874,462 @@ mod tests {
             }
         }
         assert!(checked >= 20, "checked only {checked} items");
+    }
+
+    fn build_live_atlas_and_emoji(
+        primary_family: &str,
+        with_emoji: bool,
+    ) -> (
+        glyph_font::FontAtlas,
+        glyph_font::FamilyId,
+        Option<Arc<glyph_text::SparseEmojiSource>>,
+    ) {
+        let fonts_dir = glyph_text::repo_assets_dir().join("fonts");
+        let emoji = with_emoji.then(|| {
+            Arc::new(glyph_text::SparseEmojiSource::open_default().expect("open emoji-sheet.bin"))
+        });
+        let mut builder = glyph_font::FontChainBuilder::new()
+            .fonts_dir(&fonts_dir)
+            .primary_family(primary_family)
+            .os_script_fallback(false)
+            .missing_glyph_policy(glyph_font::MissingGlyphPolicy::Blank);
+        if let Some(src) = &emoji {
+            builder = builder.emoji_source(Arc::clone(src) as Arc<dyn glyph_font::EmojiSource>);
+        }
+        let (atlas, fam) = builder.build().expect("build FontAtlas chain");
+        (atlas, fam, emoji)
+    }
+
+    #[test]
+    fn run_with_atlas_ascii_has_zero_misses_and_matches_fold_oracle() {
+        use glyph_scene_data::layout_types::{GlyphArena, LayoutItem, DEFAULT_COLOR_PACKED};
+
+        let (mut atlas, fam, emoji) = build_live_atlas_and_emoji("cousine", true);
+        let mut snapshot = TrieSnapshot::new(
+            &mut atlas,
+            fam,
+            glyph_font::Face::Regular,
+            emoji.as_deref().map(|e| e.index()),
+        );
+        // Multi-chunk pure ASCII (>64 KiB) exercises parallel Rayon Pass 1 + Pass 2.
+        let mut big_ascii = String::with_capacity(80 * 1024);
+        for i in 0..2000 {
+            big_ascii.push_str(&format!("let line_{i:04} = value + 42; // pure ascii\n"));
+        }
+        assert!(big_ascii.len() > chunk::CHUNK_THRESHOLD_BYTES);
+
+        let params = ItemParams {
+            line_height: 1.25,
+            wrap_width: 80,
+            ..ItemParams::default()
+        };
+        let items = [LayoutItem {
+            bytes: big_ascii.as_bytes(),
+            params,
+            group_id: 0,
+            paint: Paint::Flat(DEFAULT_COLOR_PACKED),
+        }];
+
+        // 1. Derived path via HyperLayout::run_with_atlas.
+        let mut derived_arena = GlyphArena::new();
+        let mut derived_engine =
+            HyperLayout::for_field(crate::budget::SlotHome::host(), GlyphFieldMode::Derived);
+        let (derived_placements, stats) = derived_engine
+            .run_with_atlas(&items, &mut derived_arena, &mut atlas, &mut snapshot)
+            .expect("derived run_with_atlas");
+
+        assert_eq!(
+            stats.scalar_misses, 0,
+            "pure ASCII must have 0 scalar misses"
+        );
+        assert_eq!(
+            stats.sequence_misses, 0,
+            "pure ASCII must have 0 sequence misses"
+        );
+        assert_eq!(stats.chunks_rerun, 0, "pure ASCII must re-run 0 chunks");
+        assert_eq!(
+            emoji.as_ref().expect("emoji").allocated_count(),
+            0,
+            "pure ASCII must decode 0 emoji PNGs"
+        );
+
+        let derived_emitted = derived_arena
+            .take_emitted()
+            .expect("Derived mode emits host blocks");
+        assert_eq!(
+            derived_emitted.slots.len(),
+            derived_placements[0].slot_count as usize
+        );
+
+        // 2. Cross-check against fold::run_pipeline and rederive_cached over the same snapshot.
+        let expected =
+            crate::hyper_oracle::reference_item(big_ascii.as_bytes(), &params, &snapshot);
+        let expected_survivors: Vec<_> = expected
+            .records
+            .iter()
+            .filter(|r| r.glyph_id() != 0)
+            .collect();
+        assert_eq!(
+            derived_placements[0].slot_count,
+            expected_survivors.len() as u32
+        );
+        assert_eq!(
+            derived_placements[0].record_count,
+            expected.records.len() as u32
+        );
+        let rederived = crate::repo::rederive_cached(big_ascii.as_bytes(), &params, &snapshot)
+            .expect("rederive_cached");
+        assert_eq!(rederived.len(), expected.records.len());
+        for (idx, (got, want)) in rederived.iter().zip(&expected.records).enumerate() {
+            assert_eq!(got.glyph_id(), want.glyph_id(), "record {idx} glyph_id");
+            assert_eq!(got.x().to_bits(), want.x().to_bits(), "record {idx} x");
+            assert_eq!(got.y().to_bits(), want.y().to_bits(), "record {idx} y");
+            assert_eq!(got.z().to_bits(), want.z().to_bits(), "record {idx} z");
+        }
+    }
+
+    #[test]
+    fn run_with_atlas_cjk_emoji_and_zwj_vs16_selectively_reruns_only_wide_chunks() {
+        use glyph_scene_data::layout_types::{GlyphArena, LayoutItem, DEFAULT_COLOR_PACKED};
+
+        let (mut atlas, fam, emoji) = build_live_atlas_and_emoji("cousine", true);
+        let emoji = emoji.expect("emoji source");
+        let mut snapshot = TrieSnapshot::new(
+            &mut atlas,
+            fam,
+            glyph_font::Face::Regular,
+            Some(emoji.index()),
+        );
+
+        // Item 0: multi-chunk pure ASCII (>70 KiB -> 2 chunks): 0 misses, 0 re-runs.
+        let mut ascii_big = String::with_capacity(80 * 1024);
+        for i in 0..2200 {
+            ascii_big.push_str(&format!("const ITEM_{i:04}: u32 = {i} * 3 + 1;\n"));
+        }
+        assert!(ascii_big.len() > chunk::CHUNK_THRESHOLD_BYTES);
+
+        // Item 1: 1-col Latin non-ASCII: scalar misses resolve with 1-col predicted == actual -> 0 re-run!
+        let latin = "caf\u{00E9} r\u{00E9}sum\u{00E9} na\u{00EF}ve\n";
+
+        // Item 2: wide CJK + single colour emoji (including BMP Emoji_Presentation U+26A1):
+        // scalar misses predicted 1-col non-emoji, resolve 2-col (and emoji) -> ONLY THIS CHUNK re-runs!
+        let cjk_and_emoji = "\u{4E16}\u{754C} \u{1F600}\u{1F680}\u{26A1}\n";
+
+        // Item 3: ZWJ, keycap+VS16, flag+ZWJ, skin-tone, regional flag sequences in Cluster mode:
+        // sequence misses predict 2-col emoji == actual 2-col emoji -> 0 re-run!
+        let sequences = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \
+                         1\u{FE0F}\u{20E3} \
+                         \u{1F3F3}\u{FE0F}\u{200D}\u{1F308} \
+                         \u{1F44D}\u{1F3FD} \
+                         \u{1F1FA}\u{1F1F8}\n";
+
+        let params = ItemParams {
+            line_height: 1.25,
+            wrap_width: 40,
+            cluster_mode: crate::fold::ClusterMode::Cluster,
+            ..ItemParams::default()
+        };
+        let items = [
+            LayoutItem {
+                bytes: ascii_big.as_bytes(),
+                params,
+                group_id: 0,
+                paint: Paint::Flat(DEFAULT_COLOR_PACKED),
+            },
+            LayoutItem {
+                bytes: latin.as_bytes(),
+                params,
+                group_id: 1,
+                paint: Paint::Flat(DEFAULT_COLOR_PACKED),
+            },
+            LayoutItem {
+                bytes: cjk_and_emoji.as_bytes(),
+                params,
+                group_id: 2,
+                paint: Paint::Flat(DEFAULT_COLOR_PACKED),
+            },
+            LayoutItem {
+                bytes: sequences.as_bytes(),
+                params,
+                group_id: 3,
+                paint: Paint::Flat(DEFAULT_COLOR_PACKED),
+            },
+        ];
+
+        // Cold run: Pass-1 collects misses -> serial resolve -> selective re-run of ONLY Item 2!
+        let mut cold_arena = GlyphArena::new();
+        let mut engine =
+            HyperLayout::for_field(crate::budget::SlotHome::host(), GlyphFieldMode::Derived);
+        let (cold_placements, cold_stats) = engine
+            .run_with_atlas(&items, &mut cold_arena, &mut atlas, &mut snapshot)
+            .expect("cold run_with_atlas");
+
+        assert_eq!(
+            cold_stats.scalar_misses, 7,
+            "expected é, ï, 世, 界, 😀, 🚀, ⚡ as 7 unique scalar misses"
+        );
+        assert_eq!(
+            cold_stats.sequence_misses, 5,
+            "expected 5 unique emoji sequences (family, 1️⃣, rainbow flag, thumbs-up+tone, US flag)"
+        );
+        assert_eq!(
+            cold_stats.chunks_rerun, 1,
+            "ONLY Item 2's wide CJK/single-emoji chunk should re-run (not ASCII, 1-col Latin, or accurately predicted sequences)"
+        );
+        // Only the 8 distinct emoji glyphs used (3 single + 5 sequences) decoded on demand!
+        assert_eq!(emoji.allocated_count(), 8);
+
+        // Verify per-slot emoji flag (zero hardcoded slot IDs) covers BMP ⚡ as well as astral & sequences.
+        for cp in [0x1F600u32, 0x1F680, 0x26A1] {
+            let e = snapshot.lookup(cp);
+            assert_ne!(e.glyph_id, 0, "U+{cp:X} must resolve to a non-zero slot");
+            assert!(
+                snapshot.is_emoji_glyph(e.glyph_id),
+                "U+{cp:X} (slot {}) must be flagged as bitmap emoji",
+                e.glyph_id
+            );
+            assert_eq!(e.advance_fu, snapshot.bitmap_advance_fu);
+        }
+        // CJK is 2-col outline (NOT emoji).
+        let cjk_entry = snapshot.lookup(0x4E16);
+        assert_eq!(cjk_entry.advance_fu, snapshot.bitmap_advance_fu);
+        assert!(!snapshot.is_emoji_glyph(cjk_entry.glyph_id));
+
+        let cold_slots = cold_arena.take_emitted().expect("cold Derived slots").slots;
+        let cold_words: Vec<u32> = (0..cold_slots.len() as u32)
+            .flat_map(|k| cold_slots.slot(k).to_vec())
+            .collect();
+
+        // Warm re-run on the same snapshot: 0 misses, 0 re-runs, bit-identical output!
+        let mut warm_arena = GlyphArena::new();
+        let (warm_placements, warm_stats) = engine
+            .run_with_atlas(&items, &mut warm_arena, &mut atlas, &mut snapshot)
+            .expect("warm run_with_atlas");
+        assert_eq!(warm_stats, Pass1MissStats::default());
+        assert_eq!(warm_placements.len(), cold_placements.len());
+        for (i, (a, b)) in cold_placements.iter().zip(&warm_placements).enumerate() {
+            assert!(a.bit_eq(b), "warm placement {i} differed from cold");
+        }
+        let warm_slots = warm_arena.take_emitted().expect("warm Derived slots").slots;
+        let warm_words: Vec<u32> = (0..warm_slots.len() as u32)
+            .flat_map(|k| warm_slots.slot(k).to_vec())
+            .collect();
+        assert_eq!(
+            cold_words, warm_words,
+            "cold and warm DerivedSlot words must be bit-for-bit identical"
+        );
+
+        // Cross-check EVERY item against fold::run_pipeline over the patched snapshot.
+        let mut host_arena = GlyphArena::new();
+        let (host_placements, host_stats) = layout_hyper_with_font(
+            &items,
+            &mut host_arena,
+            &mut atlas,
+            &mut snapshot,
+            None,
+            GlyphFieldMode::Derived,
+        )
+        .expect("host layout_hyper_with_font");
+        assert_eq!(host_stats, Pass1MissStats::default());
+        let host_instances = host_arena.instances();
+        for (i, item) in items.iter().enumerate() {
+            let want = crate::hyper_oracle::reference_item(item.bytes, &item.params, &snapshot);
+            let want_survivors: Vec<_> =
+                want.records.iter().filter(|r| r.glyph_id() != 0).collect();
+            assert_eq!(
+                host_placements[i].slot_count,
+                want_survivors.len() as u32,
+                "item {i} survivor count"
+            );
+            assert_eq!(
+                host_placements[i].record_count,
+                want.records.len() as u32,
+                "item {i} record count"
+            );
+            let got_slice = &host_instances[host_placements[i].slot_base as usize
+                ..(host_placements[i].slot_base + host_placements[i].slot_count) as usize];
+            for (k, (g, w)) in got_slice.iter().zip(&want_survivors).enumerate() {
+                assert_eq!(g.glyph_id, w.glyph_id(), "item {i} slot {k} glyph_id");
+                assert_eq!(g.pos[0].to_bits(), w.x().to_bits(), "item {i} slot {k} x");
+                assert_eq!(g.pos[1].to_bits(), w.y().to_bits(), "item {i} slot {k} y");
+                assert_eq!(g.pos[2].to_bits(), w.z().to_bits(), "item {i} slot {k} z");
+            }
+        }
+
+        // Edge case: snapshot with EmojiSheetIndex paired with an emoji-less FontAtlas.
+        // The sequence miss fails to resolve (BLANK_SLOT), triggers re-run, and the loop
+        // collects and resolves the newly exposed constituent scalars so zero FLAG_UNRESOLVED
+        // survive into Pass 2.
+        let (mut no_emoji_atlas, no_emoji_fam, _) = build_live_atlas_and_emoji("cousine", false);
+        let mut fallback_snap = TrieSnapshot::new(
+            &mut no_emoji_atlas,
+            no_emoji_fam,
+            glyph_font::Face::Regular,
+            Some(emoji.index()),
+        );
+        let seq_item = [LayoutItem {
+            bytes: sequences.as_bytes(),
+            params,
+            group_id: 0,
+            paint: Paint::Flat(DEFAULT_COLOR_PACKED),
+        }];
+        let mut fb_arena = GlyphArena::new();
+        let (fb_placements, fb_stats) = layout_hyper_with_font(
+            &seq_item,
+            &mut fb_arena,
+            &mut no_emoji_atlas,
+            &mut fallback_snap,
+            None,
+            GlyphFieldMode::Derived,
+        )
+        .expect("emoji-less fallback layout");
+        assert!(
+            fb_stats.sequence_misses >= 5 && fb_stats.chunks_rerun >= 1,
+            "unexpected emoji-less fallback stats: {fb_stats:?}"
+        );
+        let mut fb_arena2 = GlyphArena::new();
+        let fb_placements2 = HyperLayout::new()
+            .layout_with_trie(&seq_item, &mut fb_arena2, &fallback_snap)
+            .expect("warm layout_with_trie after fallback");
+        assert!(fb_placements[0].bit_eq(&fb_placements2[0]));
+        assert_eq!(fb_arena.instances().len(), fb_arena2.instances().len());
+    }
+
+    #[test]
+    fn run_with_atlas_monaspace_neon_uses_live_metrics_and_rederive_cached() {
+        use glyph_scene_data::layout_types::{GlyphArena, LayoutItem, DEFAULT_COLOR_PACKED};
+
+        let (mut atlas, fam, emoji) = build_live_atlas_and_emoji("monaspace-neon", true);
+        let mut snapshot = TrieSnapshot::new(
+            &mut atlas,
+            fam,
+            glyph_font::Face::Regular,
+            emoji.as_deref().map(|e| e.index()),
+        );
+        // Prove we are NOT using hardcoded Cousine (1229 / 2320) metrics.
+        assert_ne!(
+            snapshot.metrics.advance_fu, 1229,
+            "monaspace-neon must have distinct live advance_fu from Cousine (1229)"
+        );
+        let live_cell = fu_to_world(
+            snapshot.metrics.advance_fu as i32,
+            snapshot.metrics.em_height_fu,
+        );
+        let cousine_cell = fu_to_world(1229, 2320);
+        assert!(
+            (live_cell - cousine_cell).abs() > 1e-4,
+            "live_cell={live_cell} unexpectedly equals Cousine={cousine_cell}"
+        );
+
+        let text = b"ab\tc\n\xE4\xB8\x96\xF0\x9F\x9A\x80x\n"; // "ab\tc\n世🚀x\n"
+        let params = ItemParams {
+            line_height: 1.25,
+            wrap_width: 16,
+            tab_width: crate::fold::TabWidth::new(4).expect("tab 4"),
+            ..ItemParams::default()
+        };
+        let items = [LayoutItem {
+            bytes: text,
+            params,
+            group_id: 0,
+            paint: Paint::Flat(DEFAULT_COLOR_PACKED),
+        }];
+
+        let mut host_arena = GlyphArena::new();
+        let (placements, stats) = layout_hyper_with_font(
+            &items,
+            &mut host_arena,
+            &mut atlas,
+            &mut snapshot,
+            None,
+            GlyphFieldMode::Derived,
+        )
+        .expect("monaspace-neon layout");
+        assert_eq!(stats.scalar_misses, 2, "世 and 🚀");
+        assert_eq!(stats.chunks_rerun, 1);
+
+        // Verify 'a', 'b', 'c' sit at exact multiples of live_cell (0, 1, 4 after 4-col tab!).
+        let instances = host_arena.instances();
+        assert_eq!(instances[0].pos[0].to_bits(), 0.0f32.to_bits());
+        assert_eq!(instances[1].pos[0].to_bits(), live_cell.to_bits());
+        let expected_c_x = (4.0 * live_cell as f64) as f32;
+        assert_eq!(
+            instances[2].pos[0].to_bits(),
+            expected_c_x.to_bits(),
+            "'c' after 4-col tab must use live monaspace-neon cell width"
+        );
+
+        // Verify '世' (2-col, uncovered without OS CJK fallback -> non-survivor advancing 2 cells)
+        // followed by '🚀' (2-col emoji survivor) + 'x' sit at wide_adv and 2*wide_adv.
+        let wide_adv = fu_to_world(snapshot.bitmap_advance_fu, snapshot.metrics.em_height_fu);
+        assert_eq!(
+            snapshot.lookup('世' as u32).advance_fu,
+            snapshot.bitmap_advance_fu
+        );
+        assert_eq!(
+            instances.len(),
+            5,
+            "a, b, c, 🚀, x (世 is BLANK_SLOT without OS fallback)"
+        );
+        assert_eq!(instances[3].pos[0].to_bits(), wide_adv.to_bits());
+        assert_eq!(
+            instances[4].pos[0].to_bits(),
+            (wide_adv + wide_adv).to_bits()
+        );
+
+        // Verify Derived emission and rederive_cached agree bit-for-bit on live metrics.
+        let mut derived_arena = GlyphArena::new();
+        let mut derived_engine =
+            HyperLayout::for_field(crate::budget::SlotHome::host(), GlyphFieldMode::Derived);
+        let (derived_placements, _) = derived_engine
+            .run_with_atlas(&items, &mut derived_arena, &mut atlas, &mut snapshot)
+            .expect("monaspace-neon derived");
+        assert!(derived_placements[0].bit_eq(&placements[0]));
+
+        let recs = crate::repo::rederive_cached(text, &params, &snapshot).expect("rederive");
+        let want = crate::hyper_oracle::reference_item(text, &params, &snapshot);
+        assert_eq!(recs.len(), want.records.len());
+        for (i, (g, w)) in recs.iter().zip(&want.records).enumerate() {
+            assert_eq!(g.glyph_id(), w.glyph_id(), "rec {i} glyph_id");
+            assert_eq!(g.x().to_bits(), w.x().to_bits(), "rec {i} x");
+            assert_eq!(g.y().to_bits(), w.y().to_bits(), "rec {i} y");
+        }
+
+        // Verify tile_views_with_metrics uses live monaspace-neon metrics instead of Cousine 1229.
+        let make_view = |name: &str, id: u32| crate::repo::FileView {
+            rel_path: name.into(),
+            dir: String::new(),
+            buffer: id,
+            group_id: id,
+            byte_len: text.len(),
+            slot_base: placements[0].slot_base as usize,
+            slot_count: placements[0].slot_count as usize,
+            record_count: placements[0].record_count as usize,
+            ink: placements[0].ink,
+            width: placements[0].ink.max[0] - placements[0].ink.min[0],
+            height: placements[0].ink.max[1] - placements[0].ink.min[1],
+            z_min: placements[0].ink.min[2],
+            z_max: placements[0].ink.max[2],
+            offset: [0.0; 3],
+            item: params,
+        };
+        let pages = [placements[0].page, placements[0].page];
+        let ends = [true, true];
+        let mut views_live = vec![make_view("a.rs", 0), make_view("b.rs", 1)];
+        let mut views_cousine = vec![make_view("a.rs", 0), make_view("b.rs", 1)];
+        let _ = crate::repo::tile_views_with_metrics(
+            &mut views_live,
+            &pages,
+            &ends,
+            params.line_height as f32,
+            snapshot.metrics,
+        );
+        let _ =
+            crate::repo::tile_views(&mut views_cousine, &pages, &ends, params.line_height as f32);
+        assert_ne!(
+            views_live[1].offset[0].to_bits(),
+            views_cousine[1].offset[0].to_bits(),
+            "tile_views_with_metrics must reflect live font cell width"
+        );
     }
 }

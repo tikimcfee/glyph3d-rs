@@ -1996,6 +1996,7 @@ dependencies = [
  "glyph-config",
  "glyph-field",
  "glyph-field-derived",
+ "glyph-font",
  "glyph-gpu",
  "glyph-scene-data",
  "glyph-text",

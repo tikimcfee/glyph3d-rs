@@ -1,13 +1,17 @@
 //! Deterministic record re-derivation and fold compaction.
 
 use crate::layout::{GlyphRecord, InkExtent, ItemParams, PageExtent};
+use glyph_text::LayoutTrie;
 
 /// Deterministic per-file re-layout for picking and folds: re-run the
-/// pure-Rust layout over `bytes` with the EXACT ItemParams the file was staged
-/// with (the atlas trie, as every load uses).
-pub fn rederive_cached(bytes: &[u8], item: &ItemParams) -> std::io::Result<Vec<GlyphRecord>> {
-    let trie = crate::default_trie();
-    let records = crate::layout_hyper::rederive_item_records(bytes, item, &trie);
+/// pure-Rust layout over `bytes` with the EXACT `ItemParams` and live
+/// [`LayoutTrie`] (e.g. `&TrieSnapshot` or `&TrieTable`) the file was staged with.
+pub fn rederive_cached<T: LayoutTrie + ?Sized>(
+    bytes: &[u8],
+    item: &ItemParams,
+    trie: &T,
+) -> std::io::Result<Vec<GlyphRecord>> {
+    let records = crate::layout_hyper::rederive_item_records(bytes, item, trie);
     Ok(records)
 }
 

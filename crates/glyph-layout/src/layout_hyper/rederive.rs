@@ -2,23 +2,28 @@
 
 use super::char_resolve::{resolve_byte_char, ResolveCtx};
 use super::tab_stop::TabStops;
-use crate::atlas::TrieTable;
 use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
 use crate::text::fu_to_world;
 use glyph_scene_data::layout_types::{ByteSpan, GlyphRecord, ItemParams, DEFAULT_COLOR_PACKED};
+use glyph_text::LayoutTrie;
 
 /// Deterministic single-item record generation in pure Rust, bit-identical to the layout pipeline.
-pub fn rederive_item_records(bytes: &[u8], p: &ItemParams, trie: &TrieTable) -> Vec<GlyphRecord> {
-    let em_height_fu = trie.metrics.em_height_fu;
+pub fn rederive_item_records<T: LayoutTrie + ?Sized>(
+    bytes: &[u8],
+    p: &ItemParams,
+    trie: &T,
+) -> Vec<GlyphRecord> {
+    let metrics = trie.metrics();
+    let em_height_fu = metrics.em_height_fu;
     let cluster = super::char_resolve::clusters(p);
-    let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
+    let bitmap_adv = fu_to_world(trie.bitmap_advance_fu(), em_height_fu);
     let rctx = ResolveCtx {
         trie,
         bitmap_adv,
         em_height_fu,
         cluster,
     };
-    let tabs = TabStops::of(p, fu_to_world(trie.metrics.advance_fu as i32, em_height_fu));
+    let tabs = TabStops::of(p, fu_to_world(metrics.advance_fu as i32, em_height_fu));
 
     let fold_unit = if p.wrap_width > 0 {
         p.wrap_width as i64
@@ -161,15 +166,15 @@ pub fn rederive_item_records(bytes: &[u8], p: &ItemParams, trie: &TrieTable) -> 
 /// corresponding to survivor glyph slots (non-blank printable characters).
 /// `cluster_mode` must be the one the file was laid out with: it decides
 /// which leaders survive (a keycap head or a ZWJ family is one slot).
-pub fn resolve_spans_to_slot_colors(
+pub fn resolve_spans_to_slot_colors<T: LayoutTrie + ?Sized>(
     bytes: &[u8],
     spans: &[ByteSpan],
-    trie: &TrieTable,
+    trie: &T,
     cluster_mode: crate::fold::ClusterMode,
 ) -> Vec<u32> {
     let cluster = cluster_mode == crate::fold::ClusterMode::Cluster;
-    let em_height_fu = trie.metrics.em_height_fu;
-    let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
+    let em_height_fu = trie.metrics().em_height_fu;
+    let bitmap_adv = fu_to_world(trie.bitmap_advance_fu(), em_height_fu);
     let rctx = ResolveCtx {
         trie,
         bitmap_adv,

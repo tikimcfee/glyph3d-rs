@@ -4,17 +4,17 @@ use super::char_resolve::{resolve_byte_char, ResolveCtx};
 use super::page::{paged_x, Pager};
 use super::tab_stop::TabStops;
 use super::types::{ItemPrepass, SendPtr};
-use crate::atlas::TrieTable;
 use crate::fold::{rows_for_line, wrap_row_of, wrap_segment_of};
 use crate::scene_data::GlyphInstance;
 use glyph_scene_data::layout_types::{InkExtent, ItemPlacement, LayoutItem, PageExtent, Paint};
+use glyph_text::LayoutTrie;
 use rayon::prelude::*;
 
-pub fn layout_pass2_host(
+pub fn layout_pass2_host<T: LayoutTrie + ?Sized>(
     items: &[LayoutItem<'_>],
     prepasses: &[ItemPrepass],
     slot_bases: &[u32],
-    trie: &TrieTable,
+    trie: &T,
     bitmap_adv: f32,
     em_height_fu: u32,
     dest: SendPtr<GlyphInstance>,
@@ -36,7 +36,7 @@ pub fn layout_pass2_host(
             };
             let tabs = TabStops::of(
                 p,
-                crate::text::fu_to_world(trie.metrics.advance_fu as i32, em_height_fu),
+                crate::text::fu_to_world(trie.metrics().advance_fu as i32, em_height_fu),
             );
             let group_id = item.group_id;
 

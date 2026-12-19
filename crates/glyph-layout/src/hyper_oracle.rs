@@ -255,7 +255,11 @@ pub struct Reference {
 }
 
 /// Run the oracle-backed fold over one item.
-pub fn reference_item(bytes: &[u8], params: &ItemParams, trie: &TrieTable) -> Reference {
+pub fn reference_item<T: glyph_text::text::ResolveGlyph + ?Sized>(
+    bytes: &[u8],
+    params: &ItemParams,
+    trie: &T,
+) -> Reference {
     let it = fold_item_of(params, bytes.len());
     let r = fold::run_pipeline(bytes, trie, &[it]);
     let s = &r.slots;
@@ -443,8 +447,9 @@ fn derived_slot_of(i: &GlyphInstance, p: &ItemParams) -> DerivedSlot {
     DerivedSlot::with_item_and_group(
         i.pos[0],
         glyph_field_derived::pack_row(i.row, x_page),
-        (i.glyph_id & 0xFFFF) as u16,
-        wrap.clamp(0, u16::MAX as i64) as u16,
+        i.glyph_id.min(glyph_field_derived::GLYPH_ID_MAX),
+        wrap.clamp(0, glyph_field_derived::WRAP_MAX as i64) as u32,
+        1,
         i.color,
         i.group_id,
     )
@@ -1184,8 +1189,7 @@ mod tests {
                     "{mode:?} rows {rows} cols {cols} scroll {scroll} wide {wide} wrap {wrap}"
                 );
                 for (k, (r, d)) in reference.iter().zip(derived.iter()).enumerate() {
-                    let [y, z] =
-                        glyph_field_derived::derive_yz(d.row, d.wrap_segment() as u32, &gpu);
+                    let [y, z] = glyph_field_derived::derive_yz(d.row, d.wrap_segment(), &gpu);
                     for (name, got, want) in [("y", y, r.pos[1]), ("z", z, r.pos[2])] {
                         // The shader's f32 fma chain against the emitter's f64:
                         // sub-micro-unit noise either way (a cell is ~0.53 wide);
@@ -1394,18 +1398,19 @@ mod tests {
     /// must start from the line's true cells — the per-chunk walk measures
     /// from its own start, and the aggregation walks a tabbed chunk again.
     ///
-    /// COLUMN PAGES come in two shapes, because the Derived slot's column-page
-    /// lane holds 255 (`glyph_field_derived::X_PAGE_MAX`). At six cells a
-    /// page, the short text turns its pages inside the lane, and the two long
-    /// lines reach tens of thousands of pages: a load lays those out EMPTY
-    /// (`layout_hyper::derived_lane_overflow`), and the device tier holds them
-    /// to that. At 2,048 cells a page, the long line turns its pages inside
-    /// the lane, across its chunk cuts. Until 2026-11-27 there was only the
-    /// six-cell shape, and the device tier emitted the long lines anyway: in
-    /// release both sides clamped the lane through the same `pack_row` and
-    /// agreed, and in a debug build `pack_row`'s assertion failed this test
-    /// ("Derived column page 256 exceeds 255"). The paging and the assertion
-    /// were both right; the instrument skipped the load's rule.
+    /// COLUMN PAGES and WRAP SEGMENTS come in two shapes, because the Derived
+    /// slot's column-page lane holds 255 (`glyph_field_derived::X_PAGE_MAX`)
+    /// and its wrap-segment lane holds 1,023 (`glyph_field_derived::WRAP_MAX`).
+    /// At six cells a page (or wrap 5, 7, 100), the short text fits inside the
+    /// lane, and the two ~135 KiB long lines exceed the lane: a load lays those
+    /// out EMPTY (`layout_hyper::derived_lane_overflow`), and the device tier
+    /// holds them to that. At 2,048 cells a page (and wrap 600), the long lines
+    /// stay inside both lanes across their chunk cuts. Until 2026-11-27 there
+    /// was only the six-cell shape, and the device tier emitted the long lines
+    /// anyway: in release both sides clamped the lane through the same
+    /// `pack_row` and agreed, and in a debug build `pack_row`'s assertion
+    /// failed this test ("Derived column page 256 exceeds 255"). The paging
+    /// and the assertion were both right; the instrument skipped the load's rule.
     #[test]
     fn tab_stops_agree_on_every_tier() {
         use crate::layout_hyper::chunk::{
@@ -1430,11 +1435,12 @@ mod tests {
         let cut_then_ends = format!("{cut}\tthe\tline\tends\nnext\tline\t|\n");
         let texts: [&str; 3] = [small, &cut, &cut_then_ends];
         // (wrap, mode, page_rows, page_cols, pages_wide)
-        let shapes: [(i32, fold::WrapMode, i32, i32, i32); 7] = [
+        let shapes: [(i32, fold::WrapMode, i32, i32, i32); 8] = [
             (0, fold::WrapMode::Back, 0, 0, 1),
             (7, fold::WrapMode::Back, 0, 0, 1),
             (7, fold::WrapMode::Down, 0, 0, 1),
             (100, fold::WrapMode::Back, 0, 0, 1),
+            (600, fold::WrapMode::Back, 0, 0, 1),
             (5, fold::WrapMode::Down, 3, 0, 2),
             (0, fold::WrapMode::Back, 0, 6, 1),
             (0, fold::WrapMode::Back, 0, 2048, 1),
@@ -1516,11 +1522,12 @@ mod tests {
                     d.firsts
                 );
                 assert!(d.seam.is_ok(), "{at}: {:?}", d.seam);
-                // What the device tier compared of the column-page lane, and
-                // what it held to "laid out empty" instead.
+                // What the device tier compared of the column-page and wrap-segment lanes,
+                // and what it held to "laid out empty" instead (X_PAGE_MAX = 255, WRAP_MAX = 1023).
                 let lane = glyph_field_derived::X_PAGE_MAX;
-                match cols {
-                    6 => {
+                let wrap_overflows_long = wrap > 0 && wrap <= 100;
+                match (cols, wrap_overflows_long) {
+                    (6, _) => {
                         assert_eq!(
                             d.device_lane_items, 2,
                             "{at}: both long lines are past the lane at six cells a page"
@@ -1536,13 +1543,22 @@ mod tests {
                             d.device_max_x_page
                         );
                     }
-                    2048 => {
+                    (2048, _) => {
                         assert_eq!(d.device_lane_items, 0, "{at}: every item fits the lane");
                         assert!(
                             (8..=lane).contains(&d.device_max_x_page),
                             "{at}: the long line turned {} page(s)",
                             d.device_max_x_page
                         );
+                    }
+                    (_, true) => {
+                        assert_eq!(
+                            d.device_lane_items,
+                            2,
+                            "{at}: both long lines exceed WRAP_MAX ({}) at wrap {wrap}",
+                            glyph_field_derived::WRAP_MAX
+                        );
+                        assert_eq!(d.device_max_x_page, 0, "{at}");
                     }
                     _ => assert_eq!((d.device_lane_items, d.device_max_x_page), (0, 0), "{at}"),
                 }

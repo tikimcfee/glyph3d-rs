@@ -149,6 +149,18 @@ pub fn tile_views(
     ends_in_newline: &[bool],
     line_height: f32,
 ) -> (Vec<GroupRow>, [f32; 3], [f32; 3]) {
+    let trie = crate::default_trie();
+    tile_views_with_metrics(views, pages, ends_in_newline, line_height, trie.metrics)
+}
+
+/// [`tile_views`] using live primary font metrics instead of the baked `default_trie()`.
+pub fn tile_views_with_metrics(
+    views: &mut [FileView],
+    pages: &[crate::layout::PageExtent],
+    ends_in_newline: &[bool],
+    line_height: f32,
+    metrics: crate::atlas::PrimaryMetrics,
+) -> (Vec<GroupRow>, [f32; 3], [f32; 3]) {
     assert_eq!(views.len(), pages.len(), "one page extent per view");
     let (mut block_width, mut block_height) = (0.0f32, 0.0f32);
     let (mut depth_min, mut depth_max) = (0.0f32, 0.0f32);
@@ -159,9 +171,7 @@ pub fn tile_views(
         depth_min = depth_min.min(page.z_min);
         depth_max = depth_max.max(page.z_max);
     }
-    let trie = crate::default_trie();
-    let gap =
-        4.0 * crate::text::fu_to_world(trie.metrics.advance_fu as i32, trie.metrics.em_height_fu);
+    let gap = 4.0 * crate::text::fu_to_world(metrics.advance_fu as i32, metrics.em_height_fu);
     let copies = views.len().max(1) as u32;
     let grid_columns = (copies as f32).sqrt().ceil() as u32;
     let grid_rows = copies.div_ceil(grid_columns);
@@ -354,7 +364,8 @@ mod tests {
         let mut views: Vec<FileView> = (0..4).map(view).collect();
         let (rows, bounds_min, bounds_max) =
             tile_views(&mut views, &[page; 4], &[true; 4], line_height);
-        let gap = 4.0 * text::fu_to_world(1229, 2320);
+        let m = crate::default_trie().metrics;
+        let gap = 4.0 * text::fu_to_world(m.advance_fu as i32, m.em_height_fu);
         let (block_width, block_height) = (10.0, 1.25 + 2.5 + 1.25);
         let want = [
             [0.0, 0.0, 0.0],

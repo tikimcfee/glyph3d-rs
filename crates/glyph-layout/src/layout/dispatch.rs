@@ -41,6 +41,31 @@ impl LayoutEngine {
         h.set_prefetched(data);
     }
 
+    /// Run `HyperLayout` with 2-phase Pass-1 miss collection against a live
+    /// [`glyph_font::FontAtlas`] and [`glyph_text::TrieSnapshot`].
+    pub fn run_with_atlas(
+        &mut self,
+        items: &[LayoutItem<'_>],
+        arena: &mut GlyphArena,
+        font_atlas: &mut glyph_font::FontAtlas,
+        snapshot: &mut glyph_text::TrieSnapshot,
+    ) -> Result<(Vec<ItemPlacement>, crate::layout_hyper::Pass1MissStats), LayoutError> {
+        let Self::Hyper(h) = self;
+        h.run_with_atlas(items, arena, font_atlas, snapshot)
+    }
+
+    /// Run `HyperLayout` against an already-warm [`glyph_text::LayoutTrie`] (such as
+    /// `&TrieSnapshot` or `&TrieTable`) without mutating a `FontAtlas`.
+    pub fn layout_with_trie<T: glyph_text::LayoutTrie + ?Sized>(
+        &mut self,
+        items: &[LayoutItem<'_>],
+        arena: &mut GlyphArena,
+        trie: &T,
+    ) -> Result<Vec<ItemPlacement>, LayoutError> {
+        let Self::Hyper(h) = self;
+        h.layout_with_trie(items, arena, trie)
+    }
+
     /// Retrieve generic backend execution phases.
     pub fn phases(&self) -> BackendPhases {
         BackendPhases::default()

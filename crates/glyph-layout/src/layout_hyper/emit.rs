@@ -13,12 +13,12 @@ use super::pass2_device::{
     WindowSink,
 };
 use super::types::{ItemPrepass, Pass2DeviceOutput};
-use crate::atlas::TrieTable;
 use glyph_field::HostSlots;
 use glyph_scene_data::layout_types::LayoutItem;
+use glyph_text::LayoutTrie;
 
 /// The per-run inputs every emission shares.
-pub(crate) struct EmitInputs<'a, 'b> {
+pub(crate) struct EmitInputs<'a, 'b, T: LayoutTrie + ?Sized> {
     pub items: &'a [LayoutItem<'b>],
     pub chunks: &'a [super::chunk::LayoutChunk<'b>],
     pub item_chunk_ranges: &'a [std::ops::Range<usize>],
@@ -30,17 +30,17 @@ pub(crate) struct EmitInputs<'a, 'b> {
     pub chunk_initial_cols: &'a [i64],
     pub chunk_initial_seg_advs: &'a [f32],
     pub chunk_initial_line_advs: &'a [f64],
-    pub trie: &'a TrieTable,
+    pub trie: &'a T,
     pub bitmap_adv: f32,
     pub em_height_fu: u32,
 }
 
-impl EmitInputs<'_, '_> {
+impl<T: LayoutTrie + ?Sized> EmitInputs<'_, '_, T> {
     /// Pass 2 into `dest_addr` (any writable memory sized for the total
     /// survivors of `E::Slot` — a mapped GPU buffer, or a host Vec in tests).
     pub(crate) fn run<E: SlotEmit>(&self, dest_addr: usize) -> (Pass2DeviceOutput, Vec<Vec<u32>>) {
         let sp_pass2 = tracing::info_span!("hyper.pass2").entered();
-        let out = layout_pass2_device::<E>(self, dest_addr);
+        let out = layout_pass2_device::<E, T>(self, dest_addr);
         drop(sp_pass2);
         // Timed apart from Pass 2: it READS the slots just written, which is
         // cheap from cached memory and was not from write-combined staging.
@@ -57,8 +57,8 @@ impl EmitInputs<'_, '_> {
 /// window, never two copies of the stream. Bit for bit what
 /// [`EmitInputs::run`] writes contiguously
 /// (`tests::host_blocks_match_the_contiguous_emission`).
-pub(crate) fn emit_host_blocks<E: SlotEmit>(
-    inputs: &EmitInputs<'_, '_>,
+pub(crate) fn emit_host_blocks<E: SlotEmit, T: LayoutTrie + ?Sized>(
+    inputs: &EmitInputs<'_, '_, T>,
     total_survivors: usize,
     block_slots: usize,
 ) -> (HostSlots, Pass2DeviceOutput, Vec<Vec<u32>>) {
@@ -81,7 +81,7 @@ pub(crate) fn emit_host_blocks<E: SlotEmit>(
         scratch: Vec::new(),
     };
     let sp = tracing::info_span!("hyper.pass2.blocks", windows = windows.len()).entered();
-    let (pass2, pairs) = emit_windows::<E>(inputs, &windows, total_survivors, &mut sink);
+    let (pass2, pairs) = emit_windows::<E, T>(inputs, &windows, total_survivors, &mut sink);
     drop(sp);
     drop(sink);
     (slots, pass2, pairs)
