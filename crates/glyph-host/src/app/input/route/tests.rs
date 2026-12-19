@@ -139,6 +139,16 @@ fn key_precedence_table() {
             R::Palette,
         ),
         (
+            "the spawn modal takes presses while open",
+            KeyView { spawn_modal_open: true, ..press(KeyCode::KeyA) },
+            R::SpawnModal,
+        ),
+        (
+            "the spawn modal swallows pre-held releases it never saw pressed",
+            KeyView { spawn_modal_open: true, ..release(KeyCode::KeyA) },
+            R::SpawnModal,
+        ),
+        (
             "a repeat of a swallowed key does not leak",
             KeyView { repeat: true, swallowed: true, ..press(KeyCode::KeyA) },
             R::IgnoreSwallowedRepeat,

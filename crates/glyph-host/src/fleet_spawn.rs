@@ -680,34 +680,68 @@ pub enum FleetSpawnEvent {
     },
 }
 
-/// Wait for a spawned child process with a hard deadline, capturing stdout/stderr.
+/// Drain one child stdio pipe concurrently so large outputs (>16 KiB macOS / >64 KiB Linux pipe
+/// buffers) never deadlock `try_wait`, while capping retained memory cleanly.
+fn spawn_pipe_drainer<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    const MAX_CAPTURED_BYTES: usize = 4 * 1024 * 1024;
+    let mut reader = pipe?;
+    std::thread::Builder::new()
+        .name("stage-fleet-pipe".to_owned())
+        .spawn(move || {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out.len() < MAX_CAPTURED_BYTES {
+                            let take = (MAX_CAPTURED_BYTES - out.len()).min(n);
+                            out.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .ok()
+}
+
+/// Wait for a spawned child process with a hard deadline, draining stdout/stderr concurrently so
+/// large outputs (such as `agent roster list --json`) never block on OS pipe buffers.
 fn wait_child_with_timeout(
     mut child: std::process::Child,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
+    let stdout_rx = spawn_pipe_drainer(child.stdout.take());
+    let stderr_rx = spawn_pipe_drainer(child.stderr.take());
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("failed reading process output: {e}"));
-            }
+            Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("timed out after {}s", timeout.as_secs()));
+                    break Err(format!("timed out after {}s", timeout.as_secs()));
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("process wait failed: {e}"));
+                break Err(format!("process wait failed: {e}"));
             }
         }
-    }
+    };
+    let stdout = stdout_rx.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr_rx.and_then(|h| h.join().ok()).unwrap_or_default();
+    status.map(|status| std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Extract a concise single-line summary from command stdout/stderr.
@@ -1089,5 +1123,25 @@ mod tests {
             .launch_agent_spawn(false, built, None, None, Arc::new(|| {}))
             .expect_err("fleet disabled must refuse spawn");
         assert!(err.contains("fleet disabled"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_child_with_timeout_drains_large_stdout_without_pipe_deadlock() {
+        // Emit 256 KiB of stdout (> 16 KiB macOS pipe buffer and > 64 KiB Linux pipe buffer).
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'A'",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let out = wait_child_with_timeout(child, Duration::from_secs(5))
+            .expect("256 KiB stdout must drain concurrently without timing out");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 256 * 1024);
     }
 }

@@ -217,7 +217,7 @@ pub(super) fn route_key_for_os(v: &KeyView, is_macos: bool) -> (KeyRoute, bool) 
             return (KeyRoute::UiTextEdit(chord), dismiss_notice);
         }
     }
-    if v.pressed && v.spawn_modal_open && !v.palette_open {
+    if v.spawn_modal_open && !v.palette_open {
         return (KeyRoute::SpawnModal, dismiss_notice);
     }
     if v.settings_editing_text && !v.palette_open {
