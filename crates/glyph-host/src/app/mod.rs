@@ -25,7 +25,7 @@ mod world;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glam::Vec2;
@@ -185,6 +185,9 @@ pub struct StageApp {
     env_profile_enabled: bool,
     terms: terminals::StageTerminals,
     providers: HashMap<SurfaceId, HostProvider>,
+    /// Event-driven completion channel for off-UI-thread `+Repo` loads (paired with `self.wake`).
+    repo_load_tx: mpsc::Sender<crate::providers::repo_scene::RepoLoadCompletion>,
+    repo_load_rx: mpsc::Receiver<crate::providers::repo_scene::RepoLoadCompletion>,
     control_server: Option<ControlServer>,
     /// Per-output state; an output's entry goes when it closes.
     outputs: HashMap<OutputId, output::OutputState>,
@@ -288,6 +291,7 @@ impl StageApp {
             initial_plugin: opts.ui_plugin.clone(),
         });
         let terms = terminals::StageTerminals::new(&opts.termd_ns, Arc::clone(&wake));
+        let (repo_load_tx, repo_load_rx) = mpsc::channel();
         Self {
             opts,
             wake,
@@ -333,6 +337,8 @@ impl StageApp {
             env_profile_enabled: false,
             terms,
             providers: HashMap::new(),
+            repo_load_tx,
+            repo_load_rx,
             control_server: None,
             outputs: HashMap::new(),
             perf_hud_layer: LayerSurfaceId(u64::MAX - 1),
@@ -490,6 +496,11 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             self.save_state_now();
         }
         self.shutting_down = true;
+        for provider in self.providers.values_mut() {
+            if let HostProvider::Scene3D(scene3d) = provider {
+                scene3d.cancel_pending_load();
+            }
+        }
         if let Some(gpu) = self.gpu.as_ref() {
             if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
                 let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());

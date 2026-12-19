@@ -8,6 +8,7 @@ use crate::fleet_spawn::{
     BuiltAgentSpawnCmd, FleetSpawnEvent,
 };
 use crate::metrics::NOTICE_ACTION_WARN_COLOR;
+use crate::providers::repo_scene::{validate_stage_repo_path, STAGE_REPO_WALK_LIMITS};
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
 use crate::spawn_modal::{ShellSpawnSubmit, SpawnModalOutcome};
 use crate::terminal_plan::{
@@ -942,33 +943,45 @@ impl StageApp {
         dir: PathBuf,
         title: Option<String>,
     ) -> Result<(WindowId, SurfaceId), String> {
-        let started = Instant::now();
+        self.spawn_repo_scene_inner(
+            None,
+            dir,
+            title,
+            STAGE_REPO_WALK_LIMITS,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn spawn_repo_scene_with_gpu(
+        &mut self,
+        gpu: &GpuContext,
+        dir: PathBuf,
+        title: Option<String>,
+        limits: glyph_engine::RepoWalkLimits,
+        on_stage: Option<crate::providers::repo_scene::RepoLoadStageHook>,
+    ) -> Result<(WindowId, SurfaceId), String> {
+        self.spawn_repo_scene_inner(Some(gpu), dir, title, limits, on_stage)
+    }
+
+    fn spawn_repo_scene_inner(
+        &mut self,
+        gpu_override: Option<&GpuContext>,
+        dir: PathBuf,
+        title: Option<String>,
+        limits: glyph_engine::RepoWalkLimits,
+        #[cfg(test)] on_stage: Option<crate::providers::repo_scene::RepoLoadStageHook>,
+    ) -> Result<(WindowId, SurfaceId), String> {
         tracing::info!(
             target: "glyph_host::repo",
             dir = %dir.display(),
-            "opening 3D repo scene"
+            "opening 3D repo scene (async)"
         );
-        let sid = self.alloc_surface_id();
-        let tex_id = self.alloc_texture_id();
-        let scale_factor = self
-            .wm
-            .seat
-            .active_output
-            .and_then(|o| self.screens.get(o))
-            .map_or(1.0, |s| s.scale_factor);
-        let opened = (|| {
-            let gpu = self
-                .gpu
-                .as_ref()
-                .ok_or_else(|| "GPU context not initialized".to_owned())?;
-            let compositor = self
-                .compositor
-                .as_mut()
-                .ok_or_else(|| "StageCompositor not initialized".to_owned())?;
-            Scene3DProvider::open_repo(gpu, compositor, sid, tex_id, &dir, title, (800, 600))
-        })();
-        let mut provider = match opened {
-            Ok(p) => p,
+        // Synchronous cheap O(1) path-policy guard: rejects non-directories, `/`, and `$HOME`
+        // immediately before allocating a window or spawning any background worker.
+        let canon_dir = match validate_stage_repo_path(&dir) {
+            Ok(canon) => canon,
             Err(err) => {
                 tracing::error!(
                     target: "glyph_host::repo",
@@ -985,35 +998,96 @@ impl StageApp {
                 return Err(err);
             }
         };
+
+        let (home, max_dim, shared_pipelines, shared_atlas) = match (|| -> Result<_, String> {
+            let gpu = gpu_override
+                .or(self.gpu.as_ref())
+                .ok_or_else(|| "GPU context not initialized".to_owned())?;
+            let compositor = self
+                .compositor
+                .as_ref()
+                .ok_or_else(|| "StageCompositor not initialized".to_owned())?;
+            Ok((
+                glyph_gpu::budget::SlotHome::of(gpu),
+                gpu.device.limits().max_texture_dimension_2d,
+                Arc::clone(compositor.shared_pipelines()),
+                Arc::clone(compositor.shared_atlas()),
+            ))
+        })() {
+            Ok(handles) => handles,
+            Err(err) => {
+                tracing::error!(
+                    target: "glyph_host::repo",
+                    dir = %dir.display(),
+                    error = %err,
+                    "failed opening 3D repo scene"
+                );
+                let label = repo_error_notice_label(&err);
+                self.record_diagnostic_error(
+                    "repo",
+                    label,
+                    format!("open 3D repo '{}': {err}", dir.display()),
+                );
+                return Err(err);
+            }
+        };
+
+        let sid = self.alloc_surface_id();
+        let tex_id = self.alloc_texture_id();
+        let scale_factor = self
+            .wm
+            .seat
+            .active_output
+            .and_then(|o| self.screens.get(o))
+            .map_or(1.0, |s| s.scale_factor);
+
+        let mut provider = Scene3DProvider::new_loading(
+            sid,
+            tex_id,
+            dir.clone(),
+            canon_dir.clone(),
+            title,
+            (800, 600),
+            max_dim,
+            shared_pipelines,
+            shared_atlas,
+            limits,
+            self.repo_load_tx.clone(),
+            self.make_wake_fn(),
+        );
+        #[cfg(test)]
+        if let Some(hook) = on_stage {
+            provider.set_test_load_stage_hook(hook);
+        }
         provider.set_scale_factor(scale_factor);
+        let loading_label = glyph_port::SurfaceProvider::meta(&provider).title.clone();
+
         if let Some((win_id, sid)) =
             self.register_provider_window(HostProvider::Scene3D(Box::new(provider)), None)
         {
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if let Some(HostProvider::Scene3D(scene3d)) = self.providers.get(&sid) {
+                scene3d.start_async_load(home);
+            }
             tracing::info!(
                 target: "glyph_host::repo",
-                dir = %dir.display(),
+                dir = %canon_dir.display(),
                 window_id = win_id.0,
                 surface_id = sid.0,
-                elapsed_ms,
-                "opened 3D repo scene"
+                "spawned background 3D repo loader"
             );
-            self.diagnostics.record(
+            self.record_diagnostic_notice(
                 "info",
                 "repo",
+                &loading_label,
                 format!(
-                    "opened 3D repo '{}' in {:.0} ms (window {})",
-                    dir.display(),
-                    elapsed_ms,
+                    "loading 3D repo '{}' (window {})",
+                    canon_dir.display(),
                     win_id.0
                 ),
+                [0.24, 0.78, 0.96, 1.0],
             );
-            self.dismiss_transient_notice_on_user_action();
             Ok((win_id, sid))
         } else {
-            if let Some(comp) = self.compositor.as_mut() {
-                comp.unregister_texture(tex_id);
-            }
             let err = "no active workspace available to host 3D Repo window".to_owned();
             tracing::error!(
                 target: "glyph_host::repo",
@@ -1024,6 +1098,136 @@ impl StageApp {
             self.record_diagnostic_error("repo", "REPO ERR", &err);
             Err(err)
         }
+    }
+
+    /// Drain completed background `+Repo` loads on the UI thread: attaches finished 3D scenes
+    /// smoothly to their windows, closes failed loading windows with exact diagnostics, and
+    /// drops results for windows that were closed mid-load.
+    pub(super) fn drain_pending_repo_loads(&mut self) -> bool {
+        self.drain_pending_repo_loads_inner(None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn drain_pending_repo_loads_with_gpu(&mut self, gpu: &GpuContext) -> bool {
+        self.drain_pending_repo_loads_inner(Some(gpu))
+    }
+
+    fn drain_pending_repo_loads_inner(&mut self, gpu_override: Option<&GpuContext>) -> bool {
+        let mut completions = Vec::new();
+        while let Ok(done) = self.repo_load_rx.try_recv() {
+            completions.push(done);
+        }
+        if completions.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        for done in completions {
+            let is_matching_active = matches!(
+                self.providers.get(&done.surface_id),
+                Some(HostProvider::Scene3D(scene3d)) if scene3d.matches_active_load(done.load_id)
+            );
+            if !is_matching_active {
+                // Window closed mid-load or superseded by an atlas reload; drop staged data cleanly.
+                continue;
+            }
+            match done.result {
+                Ok(payload) => {
+                    let source_files = payload.source_files;
+                    let source_bytes = payload.source_bytes;
+                    let dirs_visited = payload.dirs_visited;
+                    let walk_ms = payload.walk_ms;
+                    let layout_ms = payload.layout_ms;
+                    let stage_ms = payload.stage_ms;
+                    let gpu_t0 = Instant::now();
+                    let finish_res = (|| {
+                        let gpu = gpu_override
+                            .or(self.gpu.as_ref())
+                            .ok_or_else(|| "GPU context not initialized".to_owned())?;
+                        let compositor = self
+                            .compositor
+                            .as_mut()
+                            .ok_or_else(|| "StageCompositor not initialized".to_owned())?;
+                        let Some(HostProvider::Scene3D(scene3d)) =
+                            self.providers.get_mut(&done.surface_id)
+                        else {
+                            return Ok(None);
+                        };
+                        Ok(scene3d.finish_async_load(gpu, compositor, done.load_id, payload))
+                    })();
+                    match finish_res {
+                        Ok(Some(ready_title)) => {
+                            let gpu_ms = gpu_t0.elapsed().as_secs_f64() * 1000.0;
+                            self.set_window_title(done.surface_id, ready_title);
+                            let win_id = self.wm.surface_window.get(&done.surface_id).copied();
+                            tracing::info!(
+                                target: "glyph_host::repo",
+                                dir = %done.repo_dir.display(),
+                                window_id = win_id.map(|w| w.0),
+                                surface_id = done.surface_id.0,
+                                source_files,
+                                source_bytes,
+                                dirs_visited,
+                                walk_ms,
+                                layout_ms,
+                                stage_ms,
+                                gpu_ms,
+                                "opened 3D repo scene"
+                            );
+                            self.diagnostics.record(
+                                "info",
+                                "repo",
+                                format!(
+                                    "opened 3D repo '{}' ({source_files} files, walk {:.0} ms, layout {:.0} ms, gpu {:.0} ms)",
+                                    done.repo_dir.display(),
+                                    walk_ms,
+                                    layout_ms,
+                                    gpu_ms,
+                                ),
+                            );
+                            if self
+                                .diagnostics
+                                .notice()
+                                .is_some_and(|(label, _)| label.starts_with("Loading "))
+                            {
+                                self.diagnostics.clear_notice();
+                            }
+                            any_changed = true;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.fail_pending_repo_load(done.surface_id, &done.repo_dir, err);
+                            any_changed = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.fail_pending_repo_load(done.surface_id, &done.repo_dir, err);
+                    any_changed = true;
+                }
+            }
+        }
+        any_changed
+    }
+
+    fn fail_pending_repo_load(&mut self, sid: SurfaceId, repo_dir: &Path, err: String) {
+        if let Some(HostProvider::Scene3D(scene3d)) = self.providers.get_mut(&sid) {
+            scene3d.cancel_pending_load();
+        }
+        if let Some(&win_id) = self.wm.surface_window.get(&sid) {
+            self.wm.dispatch(WmAction::CloseWindow(win_id));
+        }
+        tracing::error!(
+            target: "glyph_host::repo",
+            dir = %repo_dir.display(),
+            error = %err,
+            "failed opening 3D repo scene"
+        );
+        let label = repo_error_notice_label(&err);
+        self.record_diagnostic_error(
+            "repo",
+            label,
+            format!("open 3D repo '{}': {err}", repo_dir.display()),
+        );
     }
 
     /// Brings terminal windows in line with the directory: finished requests attach or say why,
@@ -3376,5 +3580,344 @@ mod tests {
             app.spawn_mode_for_host("shell-only-peer"),
             glyph_ui::SpawnMode::Shell
         );
+    }
+
+    fn make_sample_repo(parent: &Path, name: &str) -> PathBuf {
+        let repo = parent.join(name);
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        std::fs::write(
+            repo.join("src/main.rs"),
+            "fn main() {\n    println!(\"hello async repo\");\n}\n",
+        )
+        .expect("write main.rs");
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn sum(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .expect("write lib.rs");
+        repo
+    }
+
+    fn test_gpu_app_with_wake(scratch: &Path, gpu: &GpuContext) -> (StageApp, mpsc::Receiver<()>) {
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let wake_tx = Arc::new(Mutex::new(wake_tx));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = wake_tx.lock().unwrap_or_else(|e| e.into_inner()).send(());
+        });
+        let mut app = crate::app::control::tests::test_app_waking(scratch, wake);
+        let compositor = StageCompositor::new(gpu, wgpu::TextureFormat::Bgra8UnormSrgb);
+        app.shared_pipelines = Some(Arc::clone(compositor.shared_pipelines()));
+        app.shared_atlas = Some(Arc::clone(compositor.shared_atlas()));
+        app.compositor = Some(compositor);
+        (app, wake_rx)
+    }
+
+    #[test]
+    fn gpu_async_repo_load_completes_smoothly_and_wakes_event_loop() {
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let dir = private_dir("async-repo-ok");
+        let repo_dir = make_sample_repo(&dir.0, "sample-repo");
+        let (mut app, wake_rx) = test_gpu_app_with_wake(&dir.0, &gpu);
+
+        let after_walk_barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_clone = Arc::clone(&after_walk_barrier);
+        let stage_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |stage| {
+            if stage == "after_walk" {
+                barrier_clone.wait();
+            }
+        });
+
+        let (win_id, sid) = app
+            .spawn_repo_scene_with_gpu(
+                &gpu,
+                repo_dir.clone(),
+                None,
+                STAGE_REPO_WALK_LIMITS,
+                Some(stage_hook),
+            )
+            .expect("async spawn_repo_scene returns immediately");
+
+        // Mid-load state: loading placeholder is visible, zero GPU texture yet, zero polling spin.
+        assert_eq!(
+            app.wm.windows.get(&win_id).expect("window").title,
+            "Loading sample-repo..."
+        );
+        {
+            let Some(HostProvider::Scene3D(scene3d)) = app.providers.get_mut(&sid) else {
+                panic!("expected Scene3D provider");
+            };
+            assert!(scene3d.is_loading());
+            assert_eq!(scene3d.ready_title(), "3D: sample-repo");
+            assert!(!scene3d.is_animating(), "loading window must not poll-spin");
+            assert!(
+                glyph_port::SurfaceProvider::external_texture(scene3d.as_ref()).is_none(),
+                "loading placeholder exposes no GPU texture before completion"
+            );
+            // Mid-load resize configure is accepted and remembered for the first 3D frame.
+            glyph_port::SurfaceProvider::handle_message(
+                scene3d.as_mut(),
+                CompositorMessage::Configure {
+                    surface: sid,
+                    configure: glyph_wm::WindowConfigure {
+                        serial: glyph_wm::ConfigureSerial(7),
+                        width: 640.0,
+                        height: 480.0,
+                        depth: crate::providers::repo_scene::DEFAULT_SCENE_DEPTH,
+                        flags: glyph_wm::WindowStateFlags::default(),
+                    },
+                },
+            );
+            let msgs = glyph_port::SurfaceProvider::poll(scene3d.as_mut(), 0.016);
+            assert!(msgs.iter().any(|m| matches!(
+                m,
+                SurfaceMessage::Commit {
+                    ack_configure: Some(glyph_wm::ConfigureSerial(7)),
+                    ..
+                }
+            )));
+        }
+
+        // State persistence mid-load records the clean ready title, never "Loading ...".
+        let saved = app.build_stage_state();
+        assert!(saved.bindings.iter().any(|b| matches!(
+            &b.kind,
+            WindowBindingKind::Repo3D { title, .. } if title == "3D: sample-repo"
+        )));
+
+        // Release worker after walk and wait deterministically on the event-loop wake channel.
+        after_walk_barrier.wait();
+        wake_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker must fire event-loop wake on completion");
+
+        assert!(
+            app.drain_pending_repo_loads_with_gpu(&gpu),
+            "draining finished async repo load must mutate state"
+        );
+        assert_eq!(
+            app.wm.windows.get(&win_id).expect("window").title,
+            "3D: sample-repo"
+        );
+        assert!(
+            app.diagnostics
+                .notice()
+                .is_none_or(|(label, _)| !label.starts_with("Loading ")),
+            "loading notice must clear once 3D scene attaches"
+        );
+
+        let comp = app.compositor.as_mut().expect("compositor");
+        let Some(HostProvider::Scene3D(scene3d)) = app.providers.get_mut(&sid) else {
+            panic!("expected ready Scene3D provider");
+        };
+        assert!(!scene3d.is_loading());
+        let desc = glyph_port::SurfaceProvider::external_texture(scene3d.as_ref())
+            .expect("ready scene exposes registered offscreen GPU texture");
+        assert_eq!((desc.width, desc.height), (640, 480));
+        assert!(scene3d.render_if_needed(&gpu, comp, 0.0));
+        assert!(Arc::ptr_eq(
+            comp.shared_atlas(),
+            scene3d.shared_atlas().expect("shared atlas")
+        ));
+        assert!(Arc::ptr_eq(
+            comp.shared_pipelines(),
+            scene3d.shared_pipelines().expect("shared pipelines")
+        ));
+    }
+
+    #[test]
+    fn gpu_async_repo_load_propagates_sync_path_and_background_limit_errors() {
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let dir = private_dir("async-repo-err");
+        let repo_dir = make_sample_repo(&dir.0, "bounded-repo");
+        let (mut app, wake_rx) = test_gpu_app_with_wake(&dir.0, &gpu);
+
+        // Missing directory fails synchronously before opening any window.
+        let missing = dir.0.join("does-not-exist");
+        let err = app
+            .spawn_repo_scene_with_gpu(&gpu, missing, None, STAGE_REPO_WALK_LIMITS, None)
+            .expect_err("nonexistent directory must fail synchronously");
+        assert!(err.contains("not a directory"), "{err}");
+        assert!(app.wm.windows.is_empty());
+        assert_eq!(
+            app.diagnostics.notice().map(|(l, _)| l).as_deref(),
+            Some("REPO ERR: bad path")
+        );
+
+        // Over-limit repo (max_files=1 on 2-file repo) fails in the single-pass background walk,
+        // wakes the event loop, closes the loading placeholder, and surfaces "REPO ERR: too large".
+        let (win_id, sid) = app
+            .spawn_repo_scene_with_gpu(
+                &gpu,
+                repo_dir,
+                None,
+                glyph_engine::RepoWalkLimits {
+                    max_files: 1,
+                    max_bytes: 1024 * 1024,
+                    max_dirs: 100,
+                },
+                None,
+            )
+            .expect("path guard passes and spawns background worker");
+        assert!(app.wm.windows.contains_key(&win_id));
+        assert!(app.providers.contains_key(&sid));
+
+        wake_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker must wake event loop on bounded-walk error");
+        assert!(app.drain_pending_repo_loads_with_gpu(&gpu));
+        app.drain_wm_effects();
+        assert!(
+            app.wm.windows.is_empty() && app.providers.is_empty(),
+            "failed loading window must close cleanly"
+        );
+        assert_eq!(
+            app.diagnostics.notice().map(|(l, _)| l).as_deref(),
+            Some("REPO ERR: too large")
+        );
+    }
+
+    #[test]
+    fn gpu_async_repo_load_mid_load_cancellation_drops_cleanly_with_zero_leak() {
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let dir = private_dir("async-repo-cancel");
+        let repo_dir = make_sample_repo(&dir.0, "cancel-repo");
+        let (mut app, wake_rx) = test_gpu_app_with_wake(&dir.0, &gpu);
+
+        // Case A: window closed BEFORE the worker exits its walk barrier.
+        let entered_tx_pair = mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(entered_tx_pair.0));
+        let release_pair = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_pair.1));
+        let exited_pair = mpsc::channel::<()>();
+        let exited_tx = Arc::new(Mutex::new(exited_pair.0));
+
+        let stage_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |stage| {
+            if stage == "before_walk" {
+                let _ = entered_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(Duration::from_secs(30));
+                let _ = exited_tx.lock().unwrap_or_else(|e| e.into_inner()).send(());
+            }
+        });
+
+        let (win_id, sid) = app
+            .spawn_repo_scene_with_gpu(
+                &gpu,
+                repo_dir.clone(),
+                None,
+                STAGE_REPO_WALK_LIMITS,
+                Some(stage_hook),
+            )
+            .expect("spawn loading window");
+        // Wait until worker is confirmed inside before_walk.
+        entered_tx_pair
+            .1
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker entered before_walk");
+
+        // Close window mid-load: sets cancel flag and removes provider immediately.
+        app.wm.dispatch(WmAction::CloseWindow(win_id));
+        app.drain_wm_effects();
+        assert!(!app.wm.windows.contains_key(&win_id));
+        assert!(!app.providers.contains_key(&sid));
+
+        // Unblock worker and wait for it to observe cancel and exit cleanly.
+        release_pair.0.send(()).expect("release worker");
+        exited_pair
+            .1
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker exited before_walk");
+        assert!(
+            !app.drain_pending_repo_loads_with_gpu(&gpu),
+            "cancelled worker must not attach any scene"
+        );
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "worker cancelled before sending must not fire a spurious wake"
+        );
+
+        // Case B: completion already arrived in the channel right before the window closed.
+        let (win_id2, sid2) = app
+            .spawn_repo_scene_with_gpu(&gpu, repo_dir, None, STAGE_REPO_WALK_LIMITS, None)
+            .expect("spawn second loading window");
+        wake_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("second worker completed and sent payload to channel");
+
+        // Close window BEFORE draining the already-buffered completion.
+        app.wm.dispatch(WmAction::CloseWindow(win_id2));
+        app.drain_wm_effects();
+        assert!(!app.providers.contains_key(&sid2));
+
+        // Draining the stale completion drops the staged payload cleanly with zero panic/leak.
+        assert!(!app.drain_pending_repo_loads_with_gpu(&gpu));
+        assert!(app.wm.windows.is_empty());
+        assert!(app.providers.is_empty());
+    }
+
+    #[test]
+    fn gpu_async_repo_load_restarts_cleanly_on_shared_atlas_reload() {
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let dir = private_dir("async-repo-reload");
+        let repo_dir = make_sample_repo(&dir.0, "reload-repo");
+        let (mut app, wake_rx) = test_gpu_app_with_wake(&dir.0, &gpu);
+
+        // Hold ONLY the first load attempt at before_walk; replacement loads proceed immediately.
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let entered_pair = mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(entered_pair.0));
+        let release_pair = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_pair.1));
+        let stage_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |stage| {
+            if stage == "before_walk" && attempt.fetch_add(1, Ordering::AcqRel) == 0 {
+                let _ = entered_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(Duration::from_secs(30));
+            }
+        });
+
+        let (win_id, sid) = app
+            .spawn_repo_scene_with_gpu(
+                &gpu,
+                repo_dir,
+                None,
+                STAGE_REPO_WALK_LIMITS,
+                Some(stage_hook),
+            )
+            .expect("spawn loading window");
+        entered_pair
+            .1
+            .recv_timeout(Duration::from_secs(30))
+            .expect("first worker paused at before_walk");
+
+        // Trigger a live font_weight reload while the window is still loading.
+        app.live_config.compose.font_weight = 700.0;
+        assert!(app.sync_text_render_config_with_gpu(&gpu));
+
+        // Release the superseded first worker; the replacement load completes and wakes Stage.
+        release_pair.0.send(()).expect("release stale worker");
+        wake_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("replacement load must wake event loop");
+
+        assert!(app.drain_pending_repo_loads_with_gpu(&gpu));
+        assert_eq!(
+            app.wm.windows.get(&win_id).expect("window").title,
+            "3D: reload-repo"
+        );
+        let Some(HostProvider::Scene3D(scene3d)) = app.providers.get(&sid) else {
+            panic!("expected ready Scene3D provider");
+        };
+        assert!(!scene3d.is_loading());
     }
 }

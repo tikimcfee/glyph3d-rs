@@ -664,6 +664,7 @@ impl StageApp {
         let providers_dirty =
             self.poll_providers(dt) || wayland_events || ring_events || wayland_frame_requested;
         let fleet_spawn_dirty = self.drain_fleet_spawn_events();
+        let repo_loads_dirty = self.drain_pending_repo_loads();
         self.drain_wm_effects();
         let terminals_dirty = self.sync_terminals();
 
@@ -718,6 +719,7 @@ impl StageApp {
             || any_provider_animating
             || fleet_dirty
             || fleet_spawn_dirty
+            || repo_loads_dirty
             || watchers_dirty
             || terminals_dirty
             || live_phase_dirty

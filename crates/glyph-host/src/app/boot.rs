@@ -532,7 +532,11 @@ impl StageApp {
                 }
                 Some(HostProvider::Scene3D(s)) => WindowBindingKind::Repo3D {
                     path: s.repo_dir().to_path_buf(),
-                    title: win.title.clone(),
+                    title: if s.is_loading() {
+                        s.ready_title().to_owned()
+                    } else {
+                        win.title.clone()
+                    },
                 },
                 _ => WindowBindingKind::Ephemeral {
                     app_id: win.app_id.clone(),
