@@ -22,7 +22,7 @@ use crate::frame::{ComposeFrame, WindowContent};
 
 use super::{
     Cmd, ComposeStats, GlyphCacheGpu, GpuMemoryStats, Plan, SceneDrawSlot, SceneDump,
-    StageCompositor, BYTES_PER_TEXEL,
+    StageCompositor,
 };
 
 const BOUNDS_COLOR: [f32; 4] = [0.15, 0.95, 1.0, 1.0];
@@ -229,30 +229,38 @@ impl StageCompositor {
             for cmd in cmds {
                 let (kind, draw, texture_id, instance_count) = match cmd {
                     Cmd::Shapes { draw, range } => ("shapes", *draw, None, range.len() as u32),
-                    Cmd::Cells { draw, range } => ("cells", *draw, None, range.len() as u32),
+                    Cmd::FieldText { draw, range, .. } => {
+                        ("cells", *draw, None, range.len() as u32)
+                    }
                     Cmd::CellsCached { draw, range } => {
                         ("cells_cached", *draw, None, range.len() as u32)
                     }
                     Cmd::Overlay { draw, range } => {
                         ("debug_overlay", *draw, None, range.len() as u32)
                     }
-                    Cmd::Terminal { draw, window } => (
+                    Cmd::TerminalFills { draw, window } => (
+                        "terminal_fills",
+                        *draw,
+                        None,
+                        self.terminals.get(window).map_or(0, |t| t.fills_count),
+                    ),
+                    Cmd::TerminalInk { draw, window, .. } => (
                         "terminal",
                         *draw,
                         None,
-                        self.terminals.get(window).map_or(0, |t| t.count),
+                        self.terminals.get(window).map_or(0, |t| t.grid_slots),
                     ),
                     Cmd::TerminalCached { draw, window } => (
                         "terminal_cached",
                         *draw,
                         None,
-                        self.terminals.get(window).map_or(0, |t| t.count),
+                        self.terminals.get(window).map_or(0, |t| t.cached_count),
                     ),
-                    Cmd::TerminalOverflow { draw, window } => (
+                    Cmd::TerminalOverflow { draw, window, .. } => (
                         "terminal_overflow",
                         *draw,
                         None,
-                        self.terminals.get(window).map_or(0, |t| t.overflow_count),
+                        self.terminals.get(window).map_or(0, |t| t.field_non_blank),
                     ),
                     Cmd::Quad { draw, texture } => ("quad", *draw, Some(*texture), 1),
                     Cmd::PopupQuad { draw, texture } => ("popup_quad", *draw, Some(*texture), 1),
@@ -299,23 +307,31 @@ impl StageCompositor {
         s.terminal_buffer_bytes = self
             .terminals
             .values()
-            .map(|t| t.buf.cap + t.overflow_buf.as_ref().map_or(0, |b| b.cap))
+            .map(super::terminal::TermCache::buffer_bytes)
             .sum();
+        let ui_field_bytes: u64 = self
+            .ui_field_gpu
+            .storage()
+            .chunks()
+            .iter()
+            .map(|c| c.buffer.size())
+            .sum();
+        let desktop_frame_bytes = self
+            .desktop_frame
+            .as_ref()
+            .map_or(0, |f| f.groups_buf.cap + f.clip_boxes_buf.cap);
+        let gles_frame_bytes = self.gles_frame.as_ref().map_or(0, |f| f.draw_buf.cap);
         s.frame_buffer_bytes = self.draw_buf.cap
             + self.shape_buf.cap
-            + self.cell_buf.cap
+            + ui_field_bytes
+            + desktop_frame_bytes
+            + gles_frame_bytes
             + self.cached_cell_buf.cap
             + self
                 .glyph_cache
                 .as_ref()
-                .map_or(0, |c| c.bake_instances.cap);
-        let texels = |t: &wgpu::Texture| {
-            let e = t.size();
-            u64::from(e.width) * u64::from(e.height) * u64::from(BYTES_PER_TEXEL)
-        };
-        s.atlas_texture_bytes = texels(&self.glyphs.curves)
-            + texels(&self.glyphs.glyphmap)
-            + self.glyphs.emoji.gpu_bytes()
+                .map_or(0, GlyphCacheGpu::bake_buffer_bytes);
+        s.atlas_texture_bytes = self.lock_atlas().gpu_bytes()
             + self
                 .glyph_cache
                 .as_ref()

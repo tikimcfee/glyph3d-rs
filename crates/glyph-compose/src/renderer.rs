@@ -1,54 +1,63 @@
 //! `wgpu` multi-output 3D compositor backend (behind the `wgpu` feature).
 //!
-//! One [`StageCompositor`] owns everything shared across outputs: the `glyph-font` atlas and
-//! its two Slug textures, the three stage shaders, bind group layouts, per-colour-format
-//! pipelines, registered slab textures and per-window terminal instance caches. Each
-//! [`StageCompositor::render`] call draws one [`ComposeFrame`] into one [`StageTarget`]:
+//! One [`StageCompositor`] shares a central `Arc<Mutex<DerivedPipelines>>` and
+//! `Arc<Mutex<SharedGlyphAtlas>>` (with `StageApp`, `WorldFieldHost`, and `Scene3DProvider`),
+//! alongside Stage's own shape/quad/cached-atlas pipelines, registered slab textures, and
+//! per-window terminal caches. Each [`StageCompositor::render`] call draws one [`ComposeFrame`]
+//! into one [`StageTarget`]:
 //!
-//! 1. **World pass** — colour and reverse-Z depth cleared (`0.0`); an optional floor grid in
-//!    perspective; then every window slab in order: backing panel, content (terminal grid,
-//!    textured quad with `expect_px` anchoring, `glyph-ui` list or placeholder card), title
-//!    bar, focus/urgent frame; then the drag hint.
-//! 2. **HUD pass** — colour kept, depth cleared to `0.0` again, `frame.hud_layers` drawn in a
-//!    screen-space orthographic projection (top-left origin, `+Y` down), so HUD chrome always
-//!    sits on top of the world like a game HUD.
+//! 1. **Optional lazy glyph bake pass** (`stage_glyph_bake`, only when `CachedAtlas` is active
+//!    and new tiles missed) — bakes monochrome coverage via unified `DerivedPipelines`
+//!    (`PipeMode::Mask`) + `SharedGlyphAtlas` into the lazily allocated `R8Unorm` cache.
+//! 2. **World pass** (`stage_world`) — colour and reverse-Z depth cleared (`0.0`); optional floor
+//!    grid; then every window slab back-to-front: backing panel, `Below` overlays, terminal fills
+//!    (`stage_shapes.wgsl` `SHAPE_MODE_HARD_RECT = 4.0`) right before terminal ink (`DerivedField`
+//!    or `CachedAtlas` + `DerivedField` emoji/oversized overflow), textured quad, `Above`
+//!    overlays, slab/titlebar `UiText` (`DerivedField`), outset frame, hazard warning; then
+//!    popups and drag hint.
+//! 3. **HUD pass** (`stage_hud`) — colour kept, depth cleared to `0.0` again, `frame.hud_layers`
+//!    drawn in screen-space ortho (`+Y` down for shapes/cached tiles, matching `+Y` up ortho for
+//!    unified `DerivedField` text).
 //!
-//! Every draw carries its own [`DrawUniform`] slot (view-projection, model, oriented clip
-//! box, opacity, flags) in one dynamic-offset uniform buffer.
-//!
-//! Live introspection: [`StageCompositor::reload_shader`] swaps one WGSL shader atomically
-//! across every colour format (naga-checked first, GPU-validated in an error scope, rolled back
-//! whole on any error); [`DebugOverlayFlags`] adds overdraw heat and outline overlays (module
-//! `debug`); with `GpuContext::profiler` set (`GLYPH_PROFILE=1`) both passes are timed as
-//! `stage_world` and `stage_hud` ([`StageCompositor::last_gpu_passes_ms`]).
+//! Both the desktop 3-bind-group path (`@group(0)` frame/groups/clip_boxes, `@group(1)`
+//! `SharedGlyphAtlas`, `@group(2)` per-field/chunk) and the GLES 3.1 zero-storage-buffer downlevel
+//! path (`@group(0)` dynamic 256 B `GlesDrawUniform`, `@group(1)` `SharedGlyphAtlas`, vertex slot
+//! 0 `DerivedSlot`) share 100% of the unified glyph shader and atlas.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec3};
+use glyph_field::{
+    split_at_chunks, FieldFrameResources, FieldLayouts, FieldParams, FieldTargets, Footprint,
+    GlesDrawUniform, GlesFrameResources, GlyphField, GlyphFieldGpu, GroupRow, ItemParamsGpu,
+    PipeMode as FieldPipeMode, SyncStats, FIELD_FLAG_BAKE_SQRT, FIELD_FLAG_DEBUG_OVERDRAW,
+    GROUP_ATLAS, GROUP_FRAME,
+};
+use glyph_field_derived::{DerivedField, DerivedFieldGpu, DerivedPipelines, DerivedSlot};
 use glyph_font::{
-    BandedSlugBuffer, GlyphCacheAtlas, GlyphCacheKey, GlyphCacheSync, TextureBacking, TextureDirty,
-    TEXTURE_WIDTH, U32S_PER_TEXEL,
+    FamilyId, FontAtlas, FontSource, FontSpec, GlyphCacheAtlas, GlyphCacheSync, PendingGlyphBake,
 };
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{DebugOverlayFlags, StageShaderKind};
-use glyph_text::{EmojiAtlasParams, SparseEmojiTexture};
+use glyph_text::SharedGlyphAtlas;
 use glyph_ui::ThemeTokens;
-use glyph_wm::{CameraProjection, WindowId};
+use glyph_wm::{CameraProjection, ClipBox, WindowId};
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{
-    floor_grid, floor_model, hud_view_proj, push_ui_rects, CellInstance, DrawUniform,
-    ShapeInstance, StageFont, TextRenderConfig, DRAW_UNIFORM_SIZE, FLAG_BAKE_SQRT,
-    FLAG_DEBUG_OVERDRAW, KIND_GLYPH,
+    floor_grid, floor_model, hud_view_proj, hud_view_proj_y_up, push_text_unified, push_ui_rects,
+    CellInstance, DrawUniform, FieldCameraUniform, ShapeInstance, StageFont, StageFontMetrics,
+    TextRenderConfig, DRAW_UNIFORM_SIZE, FLAG_DEBUG_OVERDRAW,
 };
-use crate::fonts::{load_stage_font, load_stage_font_with_weight_and_emoji};
+use crate::fonts::{load_stage_font, load_stage_font_with_family_weight_and_emoji};
 use crate::frame::{ComposeFrame, GlyphRenderMode};
 use crate::gpu_import;
 use crate::shaders::{
-    STAGE_CELLS_CACHED_WGSL, STAGE_CELLS_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL,
+    GLYPH_FIELD_DERIVED_WGSL, STAGE_CELLS_CACHED_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL,
 };
 
 mod debug;
@@ -76,8 +85,8 @@ const READBACK_WAIT: Duration = Duration::from_secs(30);
 /// Renders a terminal cache may go undrawn (on every output) before it is dropped.
 const TERMINAL_CACHE_IDLE_RENDERS: u64 = 600;
 
-/// Bytes per RGBA32Uint texel.
-const BYTES_PER_TEXEL: u32 = U32S_PER_TEXEL * 4;
+/// Block capacity for the per-frame `UiText` `DerivedField`.
+const UI_FIELD_BLOCK_SLOTS: usize = 65_536;
 
 /// Output render target views supplied by `glyph-host` (one per OS window/monitor).
 pub struct StageTarget<'a> {
@@ -104,7 +113,7 @@ pub enum TextureEncoding {
 pub struct ComposeStats {
     /// Draw uniform slots used.
     pub draws: u32,
-    /// Shape instances drawn (world + HUD).
+    /// Shape instances drawn (world + HUD chrome/UI rects).
     pub shape_instances: u32,
     /// Per-frame cell/glyph instances (UI text, labels), excluding terminals.
     pub cell_instances: u32,
@@ -171,16 +180,16 @@ pub struct SceneDump {
     pub hud_hit_boxes: usize,
 }
 
-/// A vertex/uniform buffer that grows (doubling) to fit what is written to it.
-struct GrowBuffer {
-    buf: wgpu::Buffer,
-    cap: u64,
+/// A vertex/uniform/storage buffer that grows (doubling) to fit what is written to it.
+pub(super) struct GrowBuffer {
+    pub buf: wgpu::Buffer,
+    pub cap: u64,
     usage: wgpu::BufferUsages,
     label: &'static str,
 }
 
 impl GrowBuffer {
-    fn new(
+    pub fn new(
         device: &wgpu::Device,
         label: &'static str,
         usage: wgpu::BufferUsages,
@@ -203,7 +212,7 @@ impl GrowBuffer {
     }
 
     /// Write `bytes` from offset 0, growing first when needed. Returns whether it grew.
-    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> bool {
+    pub fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> bool {
         let need = bytes.len() as u64;
         let mut grew = false;
         if need > self.cap {
@@ -223,19 +232,50 @@ impl GrowBuffer {
     }
 }
 
+/// Desktop `@group(0)` storage-buffer frame bindings shared by world and HUD `DerivedField` draws.
+struct DesktopFieldFrame {
+    groups_buf: GrowBuffer,
+    clip_boxes_buf: GrowBuffer,
+    world_frame_bg: wgpu::BindGroup,
+    hud_frame_bg: wgpu::BindGroup,
+}
+
+/// GLES 3.1 `@group(0)` dynamic-uniform frame bindings (0 storage buffers anywhere).
+struct GlesFieldFrame {
+    draw_buf: GrowBuffer,
+    world_frame_bg: wgpu::BindGroup,
+    hud_frame_bg: wgpu::BindGroup,
+}
+
+/// Desktop `@group(0)` bindings for the lazy glyph-cache bake pass.
+struct DesktopBakeFrame {
+    _groups_buf: wgpu::Buffer,
+    _clip_boxes_buf: wgpu::Buffer,
+    frame_bg: wgpu::BindGroup,
+}
+
+/// GLES 3.1 `@group(0)` bindings for the lazy glyph-cache bake pass.
+struct GlesBakeFrame {
+    draw_buf: GrowBuffer,
+    frame_bg: wgpu::BindGroup,
+}
+
 /// Shared GPU `R8Unorm` (or `Rgba8Unorm` fallback) coverage atlas backing
-/// [`GlyphRenderMode::CachedAtlas`]. Missed glyphs are baked once via the analytic Slug shader
-/// (`stage_cells.wgsl`) in a depth-free, blend-free pass before world/HUD rendering.
+/// [`GlyphRenderMode::CachedAtlas`]. Missed monochrome outlines & sprites are baked once via the
+/// unified `DerivedPipelines` (`PipeMode::Mask`) + `SharedGlyphAtlas` into this atlas; `MODE_BITMAP`
+/// colour emojis and oversized glyphs bypass it directly to `DerivedField`.
 struct GlyphCacheGpu {
     atlas: GlyphCacheAtlas,
     format: wgpu::TextureFormat,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     sample_bind_group: wgpu::BindGroup,
-    bake_pipeline: wgpu::RenderPipeline,
-    bake_draw_buf: wgpu::Buffer,
-    bake_draw_bind_group: wgpu::BindGroup,
-    bake_instances: GrowBuffer,
+    bake_field: DerivedField,
+    bake_field_gpu: DerivedFieldGpu,
+    bake_camera_buf: wgpu::Buffer,
+    bake_params_buf: wgpu::Buffer,
+    desktop_bake: Option<DesktopBakeFrame>,
+    gles_bake: Option<GlesBakeFrame>,
 }
 
 impl GlyphCacheGpu {
@@ -250,27 +290,57 @@ impl GlyphCacheGpu {
         let bpp = u64::from(self.format.block_copy_size(None).unwrap_or(1));
         u64::from(self.atlas.width()) * u64::from(self.atlas.height()) * bpp
     }
+
+    fn bake_buffer_bytes(&self) -> u64 {
+        let slot_bytes: u64 = self
+            .bake_field_gpu
+            .storage()
+            .chunks()
+            .iter()
+            .map(|c| c.buffer.size())
+            .sum();
+        let gles_bytes = self.gles_bake.as_ref().map_or(0, |g| g.draw_buf.cap);
+        slot_bytes + gles_bytes
+    }
+}
+
+/// Hot-reloaded override module & pipelines for `StageShaderKind::Cells` (unified
+/// `glyph_field_derived.wgsl`). `None` during normal execution so Stage shares `shared_pipelines`.
+struct CellsOverride {
+    module: wgpu::ShaderModule,
+    pipelines: HashMap<FieldTargets, wgpu::RenderPipeline>,
 }
 
 /// The coverage atlas as a plan found it: one that wraps while planning changes its epoch, and the
 /// frame is planned again.
 #[derive(Clone, Copy)]
-struct AtlasPass {
-    epoch: u64,
-    inv_size: [f32; 2],
+pub(super) struct AtlasPass {
+    pub epoch: u64,
+    pub inv_size: [f32; 2],
     /// Physical pixels per logical pixel its tiles are baked for.
-    scale: f32,
+    pub scale: f32,
 }
 
 impl AtlasPass {
     /// `draw`, set up to sample `atlas` when there is one.
-    fn sampled_by(atlas: Option<Self>, mut draw: DrawUniform) -> DrawUniform {
+    pub fn sampled_by(atlas: Option<Self>, mut draw: DrawUniform) -> DrawUniform {
         if let Some(atlas) = atlas {
             [draw.aux[2], draw.aux[3]] = atlas.inv_size;
             draw.params[3] = atlas.scale;
         }
         draw
     }
+}
+
+/// One borrowed `UiText` run handed to [`StageCompositor::plan_ui_text_runs`].
+pub(super) struct UiTextRun<'a> {
+    pub text: &'a str,
+    pub x: f32,
+    pub y: f32,
+    pub font_px: f32,
+    pub color: [f32; 4],
+    pub max_width: Option<f32>,
+    pub z: f32,
 }
 
 struct RegisteredTexture {
@@ -289,42 +359,43 @@ struct OwnedTexture {
     imported: bool,
 }
 
-/// The atlas's two 4×4 banded Slug textures, sparse colour-emoji `D2Array` texture, and their
-/// shared `@group(1)` bind group.
-struct GlyphTextures {
-    banded: BandedSlugBuffer,
-    curves: wgpu::Texture,
-    glyphmap: wgpu::Texture,
-    emoji: SparseEmojiTexture,
-    bind_group: wgpu::BindGroup,
-    synced_slots: u32,
-}
-
 /// One recorded draw in a pass.
-enum Cmd {
+pub(super) enum Cmd {
     Shapes {
         draw: u32,
         range: Range<u32>,
     },
-    Cells {
+    /// Unified `DerivedField` UI/slab/HUD text (`draw` points to owning slab/HUD slot for dumps).
+    FieldText {
         draw: u32,
         range: Range<u32>,
+        /// Per-run `(gles_draw_idx, slot_range)` slices populated only in `gles_downlevel` mode.
+        gles_spans: Vec<(u32, Range<u32>)>,
     },
     CellsCached {
         draw: u32,
         range: Range<u32>,
     },
-    Terminal {
+    /// Per-terminal hard-rect fills (`stage_shapes.wgsl`, `SHAPE_MODE_HARD_RECT = 4.0`).
+    TerminalFills {
         draw: u32,
         window: WindowId,
+    },
+    /// Per-terminal unified `DerivedField` ink draw (`AnalyticSlug`).
+    TerminalInk {
+        draw: u32,
+        window: WindowId,
+        gles_draw: Option<u32>,
     },
     TerminalCached {
         draw: u32,
         window: WindowId,
     },
+    /// Per-terminal unified `DerivedField` overflow draw (`CachedAtlas`: emojis & >128×64 glyphs).
     TerminalOverflow {
         draw: u32,
         window: WindowId,
+        gles_draw: Option<u32>,
     },
     Quad {
         draw: u32,
@@ -344,25 +415,71 @@ enum Cmd {
 }
 
 /// A frame's CPU-side draw list, built before anything is uploaded.
-#[derive(Default)]
-struct Plan {
-    draws: Vec<DrawUniform>,
-    shapes: Vec<ShapeInstance>,
-    cells: Vec<CellInstance>,
-    cached_cells: Vec<CellInstance>,
-    world: Vec<Cmd>,
-    popups: Vec<Cmd>,
-    hud: Vec<Cmd>,
+pub(super) struct Plan {
+    pub draws: Vec<DrawUniform>,
+    pub shapes: Vec<ShapeInstance>,
+    pub cached_cells: Vec<CellInstance>,
+    pub field_groups: Vec<GroupRow>,
+    pub field_clip_boxes: Vec<[f32; 16]>,
+    pub ui_items: Vec<ItemParamsGpu>,
+    pub ui_slots: Vec<DerivedSlot>,
+    pub gles_draws: Vec<GlesDrawUniform>,
+    pub world: Vec<Cmd>,
+    pub popups: Vec<Cmd>,
+    pub hud: Vec<Cmd>,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            draws: Vec::new(),
+            shapes: Vec::new(),
+            cached_cells: Vec::new(),
+            field_groups: vec![GroupRow::default()],
+            field_clip_boxes: Vec::new(),
+            ui_items: Vec::new(),
+            ui_slots: Vec::new(),
+            gles_draws: Vec::new(),
+            world: Vec::new(),
+            popups: Vec::new(),
+            hud: Vec::new(),
+        }
+    }
 }
 
 impl Plan {
-    fn push_draw(&mut self, d: DrawUniform) -> u32 {
+    pub fn push_draw(&mut self, d: DrawUniform) -> u32 {
         self.draws.push(d);
         (self.draws.len() - 1) as u32
     }
 
+    pub fn push_field_group(&mut self, group: GroupRow) -> u32 {
+        let id = self.field_groups.len() as u32;
+        self.field_groups.push(group);
+        id
+    }
+
+    /// Push a `ClipBox` and return its 1-based `clip_box_id` (`k` -> `clip_boxes[k - 1]`).
+    pub fn push_clip_box(&mut self, clip: &ClipBox) -> u32 {
+        self.field_clip_boxes
+            .push(clip.world_to_unit.to_cols_array());
+        self.field_clip_boxes.len() as u32
+    }
+
+    pub fn push_ui_item(&mut self, item: ItemParamsGpu) -> u32 {
+        let idx = self.ui_items.len() as u32;
+        self.ui_items.push(item);
+        idx
+    }
+
+    pub fn push_gles_draw(&mut self, u: GlesDrawUniform) -> u32 {
+        let idx = self.gles_draws.len() as u32;
+        self.gles_draws.push(u);
+        idx
+    }
+
     /// Record a shapes draw of whatever `fill` appends (nothing recorded when it appends nothing).
-    fn shapes(&mut self, draw: u32, fill: impl FnOnce(&mut Vec<ShapeInstance>)) -> Option<Cmd> {
+    pub fn shapes(&mut self, draw: u32, fill: impl FnOnce(&mut Vec<ShapeInstance>)) -> Option<Cmd> {
         let start = self.shapes.len() as u32;
         fill(&mut self.shapes);
         let end = self.shapes.len() as u32;
@@ -373,56 +490,94 @@ impl Plan {
     }
 
     /// Like [`Self::shapes`], recorded as a debug overlay draw.
-    fn overlay(&mut self, draw: u32, fill: impl FnOnce(&mut Vec<ShapeInstance>)) -> Option<Cmd> {
+    pub fn overlay(
+        &mut self,
+        draw: u32,
+        fill: impl FnOnce(&mut Vec<ShapeInstance>),
+    ) -> Option<Cmd> {
         self.shapes(draw, fill).map(|c| match c {
             Cmd::Shapes { draw, range } => Cmd::Overlay { draw, range },
             other => other,
         })
     }
-
-    /// Record `raw` text as atlas tiles, then colour-emoji bitmaps and glyphs too large for a
-    /// tile as analytic cells.
-    fn cached_text(
-        &mut self,
-        draw: u32,
-        raw: &[CellInstance],
-        scale: f32,
-        font_atlas: &glyph_font::FontAtlas,
-        atlas: &mut GlyphCacheAtlas,
-    ) -> [Option<Cmd>; 2] {
-        let tiles = self.cached_cells.len() as u32;
-        let large = self.cells.len() as u32;
-        partition_cached_cells(
-            raw,
-            (1.0, 1.0),
-            scale,
-            font_atlas,
-            atlas,
-            &mut self.cached_cells,
-            &mut self.cells,
-        );
-        let tiles = tiles..self.cached_cells.len() as u32;
-        let large = large..self.cells.len() as u32;
-        [
-            (!tiles.is_empty()).then_some(Cmd::CellsCached { draw, range: tiles }),
-            (!large.is_empty()).then_some(Cmd::Cells { draw, range: large }),
-        ]
-    }
-
-    fn cells(&mut self, draw: u32, fill: impl FnOnce(&mut Vec<CellInstance>)) -> Option<Cmd> {
-        let start = self.cells.len() as u32;
-        fill(&mut self.cells);
-        let end = self.cells.len() as u32;
-        (end > start).then_some(Cmd::Cells {
-            draw,
-            range: start..end,
-        })
-    }
 }
 
-/// Multi-output 3D `wgpu` compositor sharing one [`GpuContext`] across 1..N outputs.
+pub(super) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Build a valid 180-byte minimal OpenType/TrueType font (`head`, `hhea`, `hmtx`, `maxp`, 1 empty
+/// `.notdef` glyph, `upem = 1000`, `ascender = 800`, `descender = -200`, `advance = 600`) so
+/// [`StageCompositor::with_font`]`(..., None)` can initialize a valid [`SharedGlyphAtlas`] with
+/// zero disk I/O even in a fontless environment.
+fn minimal_empty_ttf_bytes() -> Vec<u8> {
+    let mut head = [0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // major=1, minor=0
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+
+    let mut hhea = [0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // major=1, minor=0
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+    hhea[34..36].copy_from_slice(&1u16.to_be_bytes()); // numberOfHMetrics
+
+    let mut hmtx = [0u8; 4];
+    hmtx[0..2].copy_from_slice(&600u16.to_be_bytes()); // advanceWidth
+
+    let mut maxp = [0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes()); // version 0.5
+    maxp[4..6].copy_from_slice(&1u16.to_be_bytes()); // numGlyphs = 1
+
+    let tables: [(&[u8; 4], &[u8]); 4] = [
+        (b"head", &head),
+        (b"hhea", &hhea),
+        (b"hmtx", &hmtx),
+        (b"maxp", &maxp),
+    ];
+    let mut out = Vec::with_capacity(180);
+    // Offset table: sfntVersion=1.0, numTables=4, searchRange=64, entrySelector=2, rangeShift=0.
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&64u16.to_be_bytes());
+    out.extend_from_slice(&2u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+
+    let mut offset = 12u32 + 4 * 16;
+    for (tag, data) in tables {
+        let len = data.len() as u32;
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes()); // checksum (not checked by ttf-parser)
+        out.extend_from_slice(&offset.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+        offset += len.div_ceil(4) * 4;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+/// Build a zero-I/O dummy empty `FontAtlas` used only when `StageCompositor::with_font(..., None)`
+/// is invoked so `shared_atlas()` always returns a valid `Arc<Mutex<SharedGlyphAtlas>>`.
+fn empty_placeholder_font_atlas() -> FontAtlas {
+    let spec = FontSpec::new(
+        "stage-no-font",
+        FontSource::bytes(minimal_empty_ttf_bytes()),
+    );
+    FontAtlas::load_with_initial_rows(&[spec], 1, 1)
+        .expect("minimal embedded SFNT placeholder always parses")
+}
+
+/// Multi-output 3D `wgpu` compositor sharing one [`GpuContext`], one [`DerivedPipelines`] cache,
+/// and one [`SharedGlyphAtlas`] across 1..N outputs and peer 3D hosts.
 pub struct StageCompositor {
     target_format: wgpu::TextureFormat,
+    footprint: Footprint,
+    gles_downlevel: bool,
     textures: HashMap<u64, RegisteredTexture>,
     owned_textures: HashMap<u64, OwnedTexture>,
     theme: ThemeTokens,
@@ -430,23 +585,38 @@ pub struct StageCompositor {
     glyph_mode: GlyphRenderMode,
     text_config: TextRenderConfig,
     debug_overlay: DebugOverlayFlags,
-    font: Option<StageFont>,
+    /// Active family metrics (`None` when constructed with `with_font(..., None)`).
+    font_metrics: Option<StageFontMetrics>,
+    /// Shared unified glyph pipelines (`@group(0)`/`@group(1)`/`@group(2)` + GLES downlevel).
+    shared_pipelines: Arc<Mutex<DerivedPipelines>>,
+    /// Shared unified GPU glyph + sparse colour-emoji atlas (`@group(1)`).
+    shared_atlas: Arc<Mutex<SharedGlyphAtlas>>,
+    /// High-water `font_atlas.slot_count()` recorded for `ComposeStats::glyph_texels_uploaded`.
+    last_synced_slots: u32,
     draw_bgl: wgpu::BindGroupLayout,
-    glyph_bgl: wgpu::BindGroupLayout,
     quad_bgl: wgpu::BindGroupLayout,
     shapes_layout: wgpu::PipelineLayout,
-    cells_layout: wgpu::PipelineLayout,
     quad_layout: wgpu::PipelineLayout,
     shapes_module: wgpu::ShaderModule,
-    cells_module: wgpu::ShaderModule,
     cells_cached_module: wgpu::ShaderModule,
     quad_module: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, Pipelines>,
+    /// Hot-reloaded override for `StageShaderKind::Cells` (`None` uses `shared_pipelines`).
+    cells_override: Option<CellsOverride>,
     /// Persistent Vulkan pipeline cache (`None` without `PIPELINE_CACHE`, e.g. on Metal).
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipeline_cache_path: Option<PathBuf>,
     sampler: wgpu::Sampler,
-    glyphs: GlyphTextures,
+    /// Shared `@group(0)` camera & params uniforms for unified `DerivedField` draws.
+    world_camera_buf: wgpu::Buffer,
+    hud_camera_buf: wgpu::Buffer,
+    field_params_buf: wgpu::Buffer,
+    desktop_frame: Option<DesktopFieldFrame>,
+    gles_frame: Option<GlesFieldFrame>,
+    gles_draw_stride: u32,
+    /// Reusable per-frame `UiText` `DerivedField` + `DerivedFieldGpu` (world + HUD).
+    ui_field: DerivedField,
+    ui_field_gpu: DerivedFieldGpu,
     /// Supported texture format for the lazy `CachedAtlas` (`None` when adapter cannot back it).
     glyph_cache_format: Option<wgpu::TextureFormat>,
     /// Lazily allocated on the first frame requesting [`GlyphRenderMode::CachedAtlas`].
@@ -455,12 +625,12 @@ pub struct StageCompositor {
     draw_buf: GrowBuffer,
     draw_bind_group: wgpu::BindGroup,
     shape_buf: GrowBuffer,
-    cell_buf: GrowBuffer,
     cached_cell_buf: GrowBuffer,
     terminals: HashMap<WindowId, TermCache>,
     scratch: CellScratch,
     render_index: u64,
     stats: ComposeStats,
+    last_terminal_sync_stats: SyncStats,
     /// Latest resolved GPU pass timings (ms) by profiler label.
     last_gpu_passes: BTreeMap<String, f64>,
     /// The last render's plan summary (its slot `Vec` reused frame to frame).
@@ -486,14 +656,70 @@ impl StageCompositor {
         Self::with_font(gpu, target_format, font)
     }
 
-    /// Create a compositor drawing text with `font` (`None`: no text).
+    /// Create a compositor drawing text with `font` (`None`: no text), owning a freshly created
+    /// [`DerivedPipelines`] and [`SharedGlyphAtlas`].
     #[must_use]
     pub fn with_font(
         gpu: &GpuContext,
         target_format: wgpu::TextureFormat,
-        mut font: Option<StageFont>,
+        font: Option<StageFont>,
+    ) -> Self {
+        let shared_pipelines = Arc::new(Mutex::new(DerivedPipelines::new(&gpu.device)));
+        let (atlas, family_opt, emoji_source) = match font {
+            Some(f) => {
+                let (a, fam, emoji) = f.into_parts();
+                (a, Some(fam), emoji)
+            }
+            None => (empty_placeholder_font_atlas(), None, None),
+        };
+        let shared_atlas = {
+            let pipelines = lock_or_recover(&shared_pipelines);
+            Arc::new(Mutex::new(SharedGlyphAtlas::new(
+                &gpu.device,
+                &gpu.queue,
+                pipelines.layouts(),
+                atlas,
+                emoji_source,
+            )))
+        };
+        Self::init_inner(
+            gpu,
+            target_format,
+            shared_pipelines,
+            shared_atlas,
+            family_opt,
+        )
+    }
+
+    /// Create a compositor wired to a host-shared [`DerivedPipelines`] and [`SharedGlyphAtlas`]
+    /// with active primary `family`, so `StageApp` shares ONE atlas and ONE pipeline cache across
+    /// `StageCompositor`, `WorldFieldHost`, and `Scene3DProvider`.
+    #[must_use]
+    pub fn with_shared_atlas(
+        gpu: &GpuContext,
+        target_format: wgpu::TextureFormat,
+        shared_pipelines: Arc<Mutex<DerivedPipelines>>,
+        shared_atlas: Arc<Mutex<SharedGlyphAtlas>>,
+        family: FamilyId,
+    ) -> Self {
+        Self::init_inner(
+            gpu,
+            target_format,
+            shared_pipelines,
+            shared_atlas,
+            Some(family),
+        )
+    }
+
+    fn init_inner(
+        gpu: &GpuContext,
+        target_format: wgpu::TextureFormat,
+        shared_pipelines: Arc<Mutex<DerivedPipelines>>,
+        shared_atlas: Arc<Mutex<SharedGlyphAtlas>>,
+        family_opt: Option<FamilyId>,
     ) -> Self {
         let device = &gpu.device;
+        let footprint = gpu.profile.glyph_footprint();
         let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("glyph-compose draw bgl"),
@@ -507,51 +733,6 @@ impl StageCompositor {
                 },
                 count: None,
             }],
-        });
-        let uint_tex = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: vf,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let glyph_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("glyph-compose glyph bgl"),
-            entries: &[
-                uint_tex(0),
-                uint_tex(1),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: vf,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<EmojiAtlasParams>() as u64,
-                        ),
-                    },
-                    count: None,
-                },
-            ],
         });
         let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("glyph-compose quad bgl"),
@@ -582,10 +763,6 @@ impl StageCompositor {
             })
         };
         let shapes_layout = layout("glyph-compose shapes pl", &[Some(&draw_bgl)]);
-        let cells_layout = layout(
-            "glyph-compose cells pl",
-            &[Some(&draw_bgl), Some(&glyph_bgl)],
-        );
         let quad_layout = layout("glyph-compose quad pl", &[Some(&draw_bgl), Some(&quad_bgl)]);
         let module = |label: &str, src: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -594,7 +771,6 @@ impl StageCompositor {
             })
         };
         let shapes_module = module("stage_shapes.wgsl", STAGE_SHAPES_WGSL);
-        let cells_module = module("stage_cells.wgsl", STAGE_CELLS_WGSL);
         let cells_cached_module = module("stage_cells_cached.wgsl", STAGE_CELLS_CACHED_WGSL);
         let quad_module = module("stage_quad.wgsl", STAGE_QUAD_WGSL);
         let (pipeline_cache, pipeline_cache_path) =
@@ -612,43 +788,117 @@ impl StageCompositor {
             ..Default::default()
         });
 
-        let glyphs = {
-            let banded = BandedSlugBuffer::new(4, 2);
-            let curves = create_uint_texture(
-                gpu,
-                "glyph-compose banded slug curves",
-                Some(banded.curve_texture()),
-            );
-            let glyphmap = create_uint_texture(
-                gpu,
-                "glyph-compose banded slug glyphmap",
-                Some(banded.glyphmap_texture()),
-            );
-            let mut emoji = SparseEmojiTexture::new(device, &gpu.queue);
-            if let Some(src) = font.as_ref().and_then(StageFont::emoji_source) {
-                let _ = emoji.sync(device, &gpu.queue, src);
-            }
-            let bind_group = glyph_bind_group(device, &glyph_bgl, &curves, &glyphmap, &emoji);
-            let mut g = GlyphTextures {
-                banded,
-                curves,
-                glyphmap,
-                emoji,
-                bind_group,
-                synced_slots: 0,
-            };
-            if let Some(f) = font.as_mut() {
-                let _ = f.atlas.take_dirty();
-                let n_slots = f.atlas.slot_count();
-                if n_slots > 0 {
-                    let _ = sync_banded_slots(gpu, &glyph_bgl, &f.atlas, 0..n_slots, &mut g);
-                    g.synced_slots = n_slots;
-                }
-            }
-            g
+        let (font_metrics, last_synced_slots) = {
+            let shared = lock_or_recover(&shared_atlas);
+            let metrics = family_opt.map(|fam| {
+                StageFontMetrics::from_atlas(
+                    shared.font_atlas(),
+                    fam,
+                    shared.emoji_source().cloned(),
+                )
+            });
+            (metrics, shared.font_atlas().slot_count())
         };
 
-        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+        let cam_size = std::mem::size_of::<FieldCameraUniform>() as u64;
+        let world_camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glyph-compose world field camera"),
+            size: cam_size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hud_camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glyph-compose hud field camera"),
+            size: cam_size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let field_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glyph-compose field params"),
+            size: std::mem::size_of::<FieldParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let min_ubo_align = device.limits().min_uniform_buffer_offset_alignment;
+        let gles_draw_stride = GlesDrawUniform::aligned_stride(min_ubo_align);
+        let (gles_downlevel, desktop_frame, gles_frame, ui_field, ui_field_gpu) = {
+            let pipelines = lock_or_recover(&shared_pipelines);
+            let layouts = pipelines.layouts();
+            let supports_desktop = layouts.has_desktop_layouts();
+            let gles_downlevel = !supports_desktop;
+            let desktop_frame = supports_desktop.then(|| {
+                let groups_buf = GrowBuffer::new(
+                    device,
+                    "glyph-compose field groups",
+                    wgpu::BufferUsages::STORAGE,
+                    64 * std::mem::size_of::<GroupRow>() as u64,
+                );
+                let clip_boxes_buf = GrowBuffer::new(
+                    device,
+                    "glyph-compose field clip boxes",
+                    wgpu::BufferUsages::STORAGE,
+                    16 * 64,
+                );
+                let world_frame_bg = layouts.create_frame_bind_group(
+                    device,
+                    "glyph-compose world field bg (g0)",
+                    &FieldFrameResources {
+                        camera: &world_camera_buf,
+                        params: &field_params_buf,
+                        groups: &groups_buf.buf,
+                        clip_boxes: &clip_boxes_buf.buf,
+                    },
+                );
+                let hud_frame_bg = layouts.create_frame_bind_group(
+                    device,
+                    "glyph-compose hud field bg (g0)",
+                    &FieldFrameResources {
+                        camera: &hud_camera_buf,
+                        params: &field_params_buf,
+                        groups: &groups_buf.buf,
+                        clip_boxes: &clip_boxes_buf.buf,
+                    },
+                );
+                DesktopFieldFrame {
+                    groups_buf,
+                    clip_boxes_buf,
+                    world_frame_bg,
+                    hud_frame_bg,
+                }
+            });
+            let gles_frame = gles_downlevel.then(|| {
+                create_gles_field_frame(
+                    device,
+                    layouts,
+                    &world_camera_buf,
+                    &hud_camera_buf,
+                    &field_params_buf,
+                    gles_draw_stride,
+                )
+            });
+            let ui_field = DerivedField::new_empty_with_capacity(
+                4096,
+                UI_FIELD_BLOCK_SLOTS,
+                &[ItemParamsGpu::default()],
+            );
+            let ui_field_gpu = DerivedFieldGpu::new_with_layouts(
+                device,
+                &gpu.queue,
+                &ui_field,
+                layouts,
+                READBACK_WAIT,
+            );
+            (
+                gles_downlevel,
+                desktop_frame,
+                gles_frame,
+                ui_field,
+                ui_field_gpu,
+            )
+        };
+
+        let align = u64::from(min_ubo_align).max(1);
         let draw_stride = DRAW_UNIFORM_SIZE.div_ceil(align) * align;
         let draw_buf = GrowBuffer::new(
             device,
@@ -663,17 +913,11 @@ impl StageCompositor {
             wgpu::BufferUsages::VERTEX,
             64 * 1024,
         );
-        let cell_buf = GrowBuffer::new(
-            device,
-            "glyph-compose cells",
-            wgpu::BufferUsages::VERTEX,
-            64 * 1024,
-        );
         let cached_cell_buf = GrowBuffer::new(
             device,
             "glyph-compose cached cells",
             wgpu::BufferUsages::VERTEX,
-            64 * 1024,
+            256,
         );
         let text_config = TextRenderConfig::default();
         // Probe capability once without allocating the coverage atlas texture or bake pipeline;
@@ -684,6 +928,8 @@ impl StageCompositor {
 
         let mut me = Self {
             target_format,
+            footprint,
+            gles_downlevel,
             textures: HashMap::new(),
             owned_textures: HashMap::new(),
             theme: ThemeTokens::default(),
@@ -691,40 +937,75 @@ impl StageCompositor {
             glyph_mode: GlyphRenderMode::default(),
             text_config,
             debug_overlay: DebugOverlayFlags::default(),
-            font,
+            font_metrics,
+            shared_pipelines,
+            shared_atlas,
+            last_synced_slots,
             draw_bgl,
-            glyph_bgl,
             quad_bgl,
             shapes_layout,
-            cells_layout,
             quad_layout,
             shapes_module,
-            cells_module,
             cells_cached_module,
             quad_module,
             pipelines: HashMap::new(),
+            cells_override: None,
             pipeline_cache,
             pipeline_cache_path,
             sampler,
-            glyphs,
+            world_camera_buf,
+            hud_camera_buf,
+            field_params_buf,
+            desktop_frame,
+            gles_frame,
+            gles_draw_stride,
+            ui_field,
+            ui_field_gpu,
             glyph_cache_format,
             glyph_cache: None,
             draw_stride,
             draw_buf,
             draw_bind_group,
             shape_buf,
-            cell_buf,
             cached_cell_buf,
             terminals: HashMap::new(),
             scratch: CellScratch::default(),
             render_index: 0,
             stats: ComposeStats::default(),
+            last_terminal_sync_stats: SyncStats::default(),
             last_gpu_passes: BTreeMap::new(),
             last_dump: None,
             gpu_import_caps: None,
         };
         me.ensure_pipelines(device, target_format);
+        me.ensure_field_pipeline(
+            device,
+            me.scene_field_targets(target_format, FieldPipeMode::Normal),
+        );
         me
+    }
+
+    /// Acquire the shared [`DerivedPipelines`] mutex (canonical lock order: always before
+    /// [`Self::lock_atlas`] when both are needed).
+    pub(super) fn lock_pipelines(&self) -> MutexGuard<'_, DerivedPipelines> {
+        lock_or_recover(&self.shared_pipelines)
+    }
+
+    /// Acquire the shared [`SharedGlyphAtlas`] mutex.
+    pub(super) fn lock_atlas(&self) -> MutexGuard<'_, SharedGlyphAtlas> {
+        lock_or_recover(&self.shared_atlas)
+    }
+
+    /// The shared GPU glyph + sparse colour-emoji atlas (`@group(1)`).
+    #[must_use]
+    pub fn shared_atlas(&self) -> &Arc<Mutex<SharedGlyphAtlas>> {
+        &self.shared_atlas
+    }
+
+    /// The shared unified glyph-field pipeline cache.
+    #[must_use]
+    pub fn shared_pipelines(&self) -> &Arc<Mutex<DerivedPipelines>> {
+        &self.shared_pipelines
     }
 
     #[must_use]
@@ -732,28 +1013,62 @@ impl StageCompositor {
         self.target_format
     }
 
+    /// Whether the compositor is currently drawing glyphs via the GLES 3.1 zero-storage-buffer
+    /// downlevel path (`vs_main_gles` / dynamic `GlesDrawUniform`).
+    #[must_use]
+    pub const fn is_gles_downlevel(&self) -> bool {
+        self.gles_downlevel
+    }
+
+    /// Toggle the GLES 3.1 zero-storage-buffer downlevel path (forced `true` on adapters whose
+    /// `max_storage_buffers_per_shader_stage < 4`; on desktop adapters this lets tests and
+    /// diagnostics exercise the exact GLES 3.1 draw path).
+    pub fn set_gles_downlevel(&mut self, downlevel: bool) {
+        let supports_desktop = self.lock_pipelines().layouts().has_desktop_layouts();
+        self.gles_downlevel = downlevel || !supports_desktop;
+    }
+
+    /// Exact accumulated GPU sync stats from terminal `DerivedFieldGpu::sync_field` calls during
+    /// the last render (sub-range slot bytes & 80 B item-table bytes).
+    #[must_use]
+    pub fn last_terminal_sync_stats(&self) -> SyncStats {
+        self.last_terminal_sync_stats.clone()
+    }
+
     /// Whether a font loaded (without one, text and terminal ink are skipped).
     #[must_use]
     pub fn has_font(&self) -> bool {
-        self.font.is_some()
+        self.font_metrics.is_some()
     }
 
-    /// The compositor's font, for measuring text the same way it is drawn.
+    /// Active primary [`FamilyId`], when a font is loaded.
     #[must_use]
-    pub fn font(&self) -> Option<&StageFont> {
-        self.font.as_ref()
+    pub fn active_family(&self) -> Option<FamilyId> {
+        self.font_metrics.as_ref().map(|m| m.family)
+    }
+
+    /// The compositor's active font metrics, for measuring text the same way it is drawn.
+    #[must_use]
+    pub fn font(&self) -> Option<&StageFontMetrics> {
+        self.font_metrics.as_ref()
     }
 
     /// Swap the compositor's active primary font family by registered id (e.g.
     /// `"monaspace-neon"`, `"cousine"`, `"monaspace-argon"`), clearing cached terminal instances
     /// and coverage tiles so the next frame renders with the new family's glyphs and metrics.
     pub fn set_font_family(&mut self, name: &str) -> bool {
-        let Some(font) = self.font.as_mut() else {
-            return false;
-        };
-        if !font.set_family_by_name(name) {
+        if self.font_metrics.is_none() {
             return false;
         }
+        let updated = {
+            let shared = self.lock_atlas();
+            let atlas = shared.font_atlas();
+            let Some(id) = atlas.family_id(name) else {
+                return false;
+            };
+            StageFontMetrics::from_atlas(atlas, id, shared.emoji_source().cloned())
+        };
+        self.font_metrics = Some(updated);
         self.terminals.clear();
         if let Some(cache) = self.glyph_cache.as_mut() {
             cache.atlas.clear();
@@ -783,7 +1098,8 @@ impl StageCompositor {
     }
 
     /// Default [`GlyphRenderMode`] used when [`ComposeFrame::glyph_mode`] and
-    /// [`WindowDraw::glyph_mode`](crate::WindowDraw::glyph_mode) are `None` (defaults to [`GlyphRenderMode::AnalyticSlug`]).
+    /// [`WindowDraw::glyph_mode`](crate::WindowDraw::glyph_mode) are `None` (defaults to
+    /// [`GlyphRenderMode::AnalyticSlug`]).
     #[must_use]
     pub const fn glyph_mode(&self) -> GlyphRenderMode {
         self.glyph_mode
@@ -802,9 +1118,10 @@ impl StageCompositor {
 
     /// Update live-tunable text rendering parameters (`gamma`, `softness`, `font_weight`).
     ///
-    /// Cheap no-op when unchanged. Changing `softness` invalidates the cached coverage atlas so
-    /// tiles re-bake at the new filter width; changing `font_weight` reloads Stage's bundled font
-    /// at the new variable `wght` axis and invalidates terminal/atlas caches.
+    /// Cheap no-op when unchanged. Changing `softness` updates the lazy bake uniform and
+    /// invalidates cached tiles so they re-bake at the new filter width; changing `font_weight`
+    /// reloads whichever active variable family is currently selected at the new `wght` axis,
+    /// preserving the active family and [`glyph_text::SparseEmojiSource`] across the reload.
     pub fn set_text_render_config(&mut self, gpu: &GpuContext, cfg: TextRenderConfig) {
         let next = cfg.sanitized();
         let prev = self.text_config;
@@ -818,71 +1135,51 @@ impl StageCompositor {
         if softness_changed {
             self.text_config.softness = next.softness;
             if let Some(cache) = self.glyph_cache.as_mut() {
-                let bake_draw = glyph_bake_draw_uniform(
-                    cache.atlas.width(),
-                    cache.atlas.height(),
-                    next.softness,
-                );
+                let bake_params = glyph_bake_field_params(next.softness);
                 gpu.queue
-                    .write_buffer(&cache.bake_draw_buf, 0, bytemuck::bytes_of(&bake_draw));
+                    .write_buffer(&cache.bake_params_buf, 0, bytemuck::bytes_of(&bake_params));
                 cache.atlas.clear();
             }
         }
         if weight_changed {
             self.text_config.font_weight = next.font_weight;
-            if self.font.is_some() {
-                let existing_emoji = self.font.as_ref().and_then(|f| f.emoji_source().cloned());
-                let prev_family_name = self.font.as_ref().and_then(|f| {
-                    f.atlas
+            if let Some(active_fam) = self.font_metrics.as_ref().map(|m| m.family) {
+                let (existing_emoji, prev_family_name) = {
+                    let shared = self.lock_atlas();
+                    let name = shared
+                        .font_atlas()
                         .family_ids()
                         .into_iter()
-                        .find(|&id| f.atlas.family_id(id) == Some(f.family))
-                        .map(str::to_owned)
-                });
-                match load_stage_font_with_weight_and_emoji(None, next.font_weight, existing_emoji)
-                {
-                    Ok(mut fresh) => {
-                        if let Some(ref name) = prev_family_name {
-                            let _ = fresh.set_family_by_name(name);
-                        }
-                        let _ = fresh.atlas.take_dirty();
-                        let banded = BandedSlugBuffer::new(4, 2);
-                        let curves = create_uint_texture(
-                            gpu,
-                            "glyph-compose banded slug curves",
-                            Some(banded.curve_texture()),
-                        );
-                        let glyphmap = create_uint_texture(
-                            gpu,
-                            "glyph-compose banded slug glyphmap",
-                            Some(banded.glyphmap_texture()),
-                        );
-                        self.glyphs.banded = banded;
-                        self.glyphs.curves = curves;
-                        self.glyphs.glyphmap = glyphmap;
-                        self.glyphs.synced_slots = 0;
-                        if let Some(src) = fresh.emoji_source() {
-                            let _ = self.glyphs.emoji.sync(&gpu.device, &gpu.queue, src);
-                        }
-                        self.glyphs.bind_group = glyph_bind_group(
-                            &gpu.device,
-                            &self.glyph_bgl,
-                            &self.glyphs.curves,
-                            &self.glyphs.glyphmap,
-                            &self.glyphs.emoji,
-                        );
-                        let n_slots = fresh.atlas.slot_count();
-                        if n_slots > 0 {
-                            let _ = sync_banded_slots(
-                                gpu,
-                                &self.glyph_bgl,
-                                &fresh.atlas,
-                                0..n_slots,
-                                &mut self.glyphs,
+                        .find(|&id| shared.font_atlas().family_id(id) == Some(active_fam))
+                        .map(str::to_owned);
+                    (shared.emoji_source().cloned(), name)
+                };
+                match load_stage_font_with_family_weight_and_emoji(
+                    None,
+                    prev_family_name.as_deref(),
+                    next.font_weight,
+                    existing_emoji,
+                ) {
+                    Ok(fresh) => {
+                        let (fresh_atlas, fresh_family, _emoji) = fresh.into_parts();
+                        let (new_metrics, synced_slots) = {
+                            let pipelines = lock_or_recover(&self.shared_pipelines);
+                            let mut shared = lock_or_recover(&self.shared_atlas);
+                            shared.replace_font_atlas(
+                                &gpu.device,
+                                &gpu.queue,
+                                pipelines.layouts(),
+                                fresh_atlas,
                             );
-                            self.glyphs.synced_slots = n_slots;
-                        }
-                        self.font = Some(fresh);
+                            let m = StageFontMetrics::from_atlas(
+                                shared.font_atlas(),
+                                fresh_family,
+                                shared.emoji_source().cloned(),
+                            );
+                            (m, shared.font_atlas().slot_count())
+                        };
+                        self.last_synced_slots = synced_slots;
+                        self.font_metrics = Some(new_metrics);
                         self.terminals.clear();
                         if let Some(cache) = self.glyph_cache.as_mut() {
                             cache.atlas.clear();
@@ -906,29 +1203,30 @@ impl StageCompositor {
         self.glyph_cache_format.is_some()
     }
 
-    /// Whether the lazy [`GlyphRenderMode::CachedAtlas`] GPU texture and bake pipeline have been
+    /// Whether the lazy [`GlyphRenderMode::CachedAtlas`] GPU texture and bake resources have been
     /// allocated yet (stays `false` in pure `AnalyticSlug` sessions).
     #[must_use]
     pub fn glyph_cache_allocated(&self) -> bool {
         self.glyph_cache.is_some()
     }
 
-    /// Lazily allocate the shared `R8Unorm` (or `Rgba8Unorm`) glyph coverage cache and bake
-    /// pipeline on the first frame that requests [`GlyphRenderMode::CachedAtlas`].
+    /// Lazily allocate the shared `R8Unorm` (or `Rgba8Unorm`) glyph coverage cache on the first
+    /// frame that requests [`GlyphRenderMode::CachedAtlas`].
     fn ensure_glyph_cache(&mut self, gpu: &GpuContext) {
         if self.glyph_cache.is_some() || self.glyph_cache_format.is_none() {
             return;
         }
-        let factory = self.pipeline_factory(&gpu.device);
-        self.glyph_cache = create_glyph_cache(
-            gpu,
-            &self.draw_bgl,
-            &self.quad_bgl,
-            &factory,
-            &self.cells_module,
-            &self.sampler,
-            self.text_config.softness,
-        );
+        let cache = {
+            let pipelines = lock_or_recover(&self.shared_pipelines);
+            create_glyph_cache(
+                gpu,
+                &self.quad_bgl,
+                pipelines.layouts(),
+                &self.sampler,
+                self.text_config.softness,
+            )
+        };
+        self.glyph_cache = cache;
     }
 
     /// Update active compositor debug overlays (`OVERDRAW`, `WIREFRAME_BOUNDS`, `CLIP_BOXES`, `HIT_BOXES`).
@@ -945,10 +1243,7 @@ impl StageCompositor {
         self.debug_overlay
     }
 
-    /// Per-subsystem GPU allocation accounting for `ControlCommand::Inspect`: owned (uploaded)
-    /// textures by size and format, imported/registered views by count only (their memory
-    /// belongs to the producer), terminal instance buffers, the per-frame draw/shape/cell
-    /// buffers and the two Slug atlas textures, all by allocated capacity.
+    /// Per-subsystem GPU allocation accounting for `ControlCommand::Inspect`.
     #[must_use]
     pub fn gpu_memory_stats(&self) -> GpuMemoryStats {
         self.compute_memory_stats()
@@ -971,13 +1266,13 @@ impl StageCompositor {
 
     /// Atomically validate and reload one WGSL shader across every active pipeline format.
     ///
-    /// 1. `naga` parses and validates `src`, then checks the stage ABI (entry points, a
-    ///    [`DRAW_UNIFORM_SIZE`] uniform at `@group(0) @binding(0)`, the kind's `@group(1)`
-    ///    resources) without touching the device.
-    /// 2. Inside one validation error scope, the module and every pipeline of that kind (all
-    ///    built variants, normal and debug) are rebuilt for every colour format rendered so far.
+    /// 1. `naga` parses and validates `src`, then checks the stage ABI (`Shapes` / `Quad`
+    ///    `DrawUniform` layout, or `Cells` 3-bind-group `glyph_field_derived.wgsl` layout)
+    ///    without touching the device.
+    /// 2. Inside one validation/internal/OOM error scope, the module and every active pipeline
+    ///    variant of that kind are rebuilt for every colour format rendered so far.
     /// 3. Zero errors: the new module and pipelines replace the old ones together. Any error:
-    ///    every new object is dropped and the live module and pipelines are left untouched.
+    ///    every new object is dropped and live pipelines stay untouched.
     ///
     /// # Errors
     /// The `naga` or `wgpu` validation message; the compositor keeps drawing the previous shader.
@@ -989,8 +1284,11 @@ impl StageCompositor {
     ) -> Result<ShaderReloadReport, String> {
         reload::check_stage_wgsl(kind, src)?;
         let started = Instant::now();
-        // Trap Validation, Internal (backend SPIR-V/MSL compiler errors), and OutOfMemory so a
-        // failing backend compile or allocation never commits a broken pipeline into `self.pipelines`.
+        if kind == StageShaderKind::Cells {
+            return self.reload_cells_shader(device, src, started);
+        }
+        let target_kind = PipeKind::from_stage(kind).expect("handled Cells above");
+
         let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -998,7 +1296,6 @@ impl StageCompositor {
             label: Some(kind.file_name()),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
-        let target_kind = PipeKind::from_stage(kind);
         let factory = self.pipeline_factory(device);
         let mut rebuilt: Vec<(wgpu::TextureFormat, PipeKey, wgpu::RenderPipeline)> = Vec::new();
         for (format, pipes) in &self.pipelines {
@@ -1006,14 +1303,6 @@ impl StageCompositor {
                 rebuilt.push((*format, *key, factory.build(*key, &module, *format)));
             }
         }
-        let rebuilt_bake = if kind == StageShaderKind::Cells {
-            self.glyph_cache
-                .as_ref()
-                .map(|cache| factory.build_glyph_bake(&module, cache.format))
-        } else {
-            None
-        };
-        // Pop all three scopes in LIFO order before inspecting so no scope is ever left unbalanced.
         let err_oom = pollster::block_on(scope_oom.pop());
         let err_int = pollster::block_on(scope_int.pop());
         let err_val = pollster::block_on(scope_val.pop());
@@ -1039,15 +1328,10 @@ impl StageCompositor {
                 pipes.0.insert(key, pipeline);
             }
         }
-        if let (Some(cache), Some(bake_pipe)) = (self.glyph_cache.as_mut(), rebuilt_bake) {
-            cache.bake_pipeline = bake_pipe;
-            // Re-bake cached tiles against the newly reloaded `stage_cells.wgsl` coverage shader.
-            cache.atlas.clear();
-        }
         match kind {
             StageShaderKind::Shapes => self.shapes_module = module,
             StageShaderKind::Quad => self.quad_module = module,
-            StageShaderKind::Cells => self.cells_module = module,
+            StageShaderKind::Cells => unreachable!("handled above"),
         }
         log::info!(
             "glyph-compose: reloaded {} in {compile_ms:.1} ms across {} format(s)",
@@ -1056,6 +1340,95 @@ impl StageCompositor {
         );
         Ok(ShaderReloadReport {
             shader: kind,
+            compile_ms,
+            formats_rebuilt: formats.len(),
+        })
+    }
+
+    fn reload_cells_shader(
+        &mut self,
+        device: &wgpu::Device,
+        src: &str,
+        started: Instant,
+    ) -> Result<ShaderReloadReport, String> {
+        let effective_src: String = if self.gles_downlevel {
+            std::panic::catch_unwind(|| glyph_field_derived::gles_source(src)).map_err(|_| {
+                "stage_cells.wgsl: shader cannot be lowered to GLES 3.1 (required anchors missing)"
+                    .to_owned()
+            })?
+        } else if self.footprint == Footprint::Analytic {
+            std::panic::catch_unwind(|| glyph_field::analytic_source(src))
+                .unwrap_or_else(|_| src.to_owned())
+        } else {
+            src.to_owned()
+        };
+
+        let formats: Vec<wgpu::TextureFormat> = self.pipelines.keys().copied().collect();
+        let mut target_keys: Vec<FieldTargets> = Vec::new();
+        for &format in &formats {
+            target_keys.push(self.scene_field_targets(format, FieldPipeMode::Normal));
+            let overdraw_key = self.scene_field_targets(format, FieldPipeMode::Overdraw);
+            let need_overdraw = self.debug_overlay.overdraw
+                || self
+                    .cells_override
+                    .as_ref()
+                    .is_some_and(|o| o.pipelines.contains_key(&overdraw_key))
+                || self.lock_pipelines().get_cached(overdraw_key).is_some();
+            if need_overdraw {
+                target_keys.push(overdraw_key);
+            }
+        }
+        if let Some(cache) = self.glyph_cache.as_ref() {
+            target_keys.push(self.bake_field_targets(cache.format));
+        }
+
+        let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(StageShaderKind::Cells.file_name()),
+            source: wgpu::ShaderSource::Wgsl(effective_src.into()),
+        });
+        let factory = self.pipeline_factory(device);
+        let built: HashMap<FieldTargets, wgpu::RenderPipeline> = {
+            let shared = self.lock_pipelines();
+            let layouts = shared.layouts();
+            target_keys
+                .into_iter()
+                .map(|t| (t, factory.build_derived_override(layouts, &module, t)))
+                .collect()
+        };
+        let err_oom = pollster::block_on(scope_oom.pop());
+        let err_int = pollster::block_on(scope_int.pop());
+        let err_val = pollster::block_on(scope_val.pop());
+        if let Some(err) = err_val {
+            return Err(format!(
+                "{}: GPU pipeline validation failed: {err}",
+                StageShaderKind::Cells.file_name()
+            ));
+        }
+        if let Some(err) = err_int.or(err_oom) {
+            return Err(format!(
+                "{}: GPU pipeline build failed: {err}",
+                StageShaderKind::Cells.file_name()
+            ));
+        }
+        let compile_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.cells_override = Some(CellsOverride {
+            module,
+            pipelines: built,
+        });
+        if let Some(cache) = self.glyph_cache.as_mut() {
+            // Re-bake cached tiles against the newly reloaded glyph coverage shader.
+            cache.atlas.clear();
+        }
+        log::info!(
+            "glyph-compose: reloaded {} in {compile_ms:.1} ms across {} format(s)",
+            StageShaderKind::Cells.file_name(),
+            formats.len()
+        );
+        Ok(ShaderReloadReport {
+            shader: StageShaderKind::Cells,
             compile_ms,
             formats_rebuilt: formats.len(),
         })
@@ -1070,12 +1443,21 @@ impl StageCompositor {
         device: &wgpu::Device,
         kind: StageShaderKind,
     ) -> Result<ShaderReloadReport, String> {
-        let builtin = match kind {
-            StageShaderKind::Shapes => STAGE_SHAPES_WGSL,
-            StageShaderKind::Quad => STAGE_QUAD_WGSL,
-            StageShaderKind::Cells => STAGE_CELLS_WGSL,
-        };
-        self.reload_shader(device, kind, builtin)
+        match kind {
+            StageShaderKind::Shapes => self.reload_shader(device, kind, STAGE_SHAPES_WGSL),
+            StageShaderKind::Quad => self.reload_shader(device, kind, STAGE_QUAD_WGSL),
+            StageShaderKind::Cells => {
+                let report = self.reload_shader(device, kind, GLYPH_FIELD_DERIVED_WGSL)?;
+                // Return to sharing the central `DerivedPipelines` cache after validating reset.
+                self.cells_override = None;
+                let formats: Vec<wgpu::TextureFormat> = self.pipelines.keys().copied().collect();
+                for format in formats {
+                    let normal = self.scene_field_targets(format, FieldPipeMode::Normal);
+                    self.ensure_field_pipeline(device, normal);
+                }
+                Ok(report)
+            }
+        }
     }
 
     /// Persist the pipeline cache to disk (no-op without `PIPELINE_CACHE`, e.g. on Metal).
@@ -1150,9 +1532,6 @@ impl StageCompositor {
             return false;
         }
         let force_opaque = frame.format == glyph_port::PixelFormat::Xrgb8;
-        // Premultiplied translucent sRGB frames cannot use hardware `*UnormSrgb` decode
-        // because hardware computes `decode(c * a)` instead of `decode(c) * a`. Upload as
-        // linear `*Unorm` and let `stage_quad.wgsl` unpremultiply -> sRGB decode -> re-premultiply.
         let use_shader_premul_srgb = frame.premultiplied && !force_opaque;
         let (format, encoding) = match (frame.format, use_shader_premul_srgb) {
             (glyph_port::PixelFormat::Rgba8, true) => {
@@ -1285,7 +1664,7 @@ impl StageCompositor {
         self.textures.remove(&id);
     }
 
-    /// Drop a closed window's cached GPU state (its terminal instance buffer).
+    /// Drop a closed window's cached GPU state (its terminal fill buffer and `DerivedFieldGpu`).
     pub fn forget_window(&mut self, id: WindowId) {
         self.terminals.remove(&id);
     }
@@ -1295,7 +1674,6 @@ impl StageCompositor {
             device,
             cache: self.pipeline_cache.as_ref(),
             shapes_layout: &self.shapes_layout,
-            cells_layout: &self.cells_layout,
             quad_layout: &self.quad_layout,
         }
     }
@@ -1304,9 +1682,42 @@ impl StageCompositor {
         match kind {
             PipeKind::Shapes => &self.shapes_module,
             PipeKind::Quad => &self.quad_module,
-            PipeKind::Cells => &self.cells_module,
             PipeKind::CellsCached => &self.cells_cached_module,
         }
+    }
+
+    fn scene_field_targets(
+        &self,
+        format: wgpu::TextureFormat,
+        mode: FieldPipeMode,
+    ) -> FieldTargets {
+        FieldTargets::scene(format, STAGE_DEPTH_FORMAT, 1, self.footprint)
+            .with_mode(mode)
+            .with_gles(self.gles_downlevel)
+    }
+
+    fn bake_field_targets(&self, format: wgpu::TextureFormat) -> FieldTargets {
+        FieldTargets::flat(format, 1, self.footprint, FieldPipeMode::Mask)
+            .with_gles(self.gles_downlevel)
+    }
+
+    fn ensure_field_pipeline(&mut self, device: &wgpu::Device, targets: FieldTargets) {
+        if let Some(ov) = self.cells_override.as_mut() {
+            if !ov.pipelines.contains_key(&targets) {
+                let factory = PipelineFactory {
+                    device,
+                    cache: self.pipeline_cache.as_ref(),
+                    shapes_layout: &self.shapes_layout,
+                    quad_layout: &self.quad_layout,
+                };
+                let shared = lock_or_recover(&self.shared_pipelines);
+                let pipe = factory.build_derived_override(shared.layouts(), &ov.module, targets);
+                ov.pipelines.insert(targets, pipe);
+            }
+            return;
+        }
+        let mut shared = lock_or_recover(&self.shared_pipelines);
+        let _ = shared.pipeline(device, targets, self.pipeline_cache.as_ref());
     }
 
     /// Build the normal pipeline set for `format` (first render to it).
@@ -1369,15 +1780,24 @@ impl StageCompositor {
         preserve_background: bool,
     ) {
         let saved_stats = preserve_state.then_some(self.stats);
+        let saved_sync = preserve_state.then(|| self.last_terminal_sync_stats.clone());
         let saved_render_index = self.render_index;
         if !preserve_state {
             self.render_index += 1;
         }
         self.stats = ComposeStats::default();
+        self.last_terminal_sync_stats = SyncStats::default();
         let overlay = self.debug_overlay;
         let overdraw = overlay.overdraw;
         let outlines = overlay.wireframe_bounds || overlay.hit_boxes || overlay.clip_boxes;
         self.ensure_pipelines(&gpu.device, target.color_format);
+        let field_mode = if overdraw {
+            FieldPipeMode::Overdraw
+        } else {
+            FieldPipeMode::Normal
+        };
+        let field_targets = self.scene_field_targets(target.color_format, field_mode);
+        self.ensure_field_pipeline(&gpu.device, field_targets);
         if overdraw {
             self.ensure_keys(&gpu.device, target.color_format, &OVERDRAW_SET);
         }
@@ -1453,7 +1873,16 @@ impl StageCompositor {
             self.stats.shape_instances = plan.shapes.len() as u32;
         }
         self.sync_glyphs(gpu);
-        self.upload(gpu, &plan);
+        self.upload(
+            gpu,
+            &plan,
+            view_proj,
+            viewport,
+            (target.width as f32, target.height as f32),
+            scale,
+            target_srgb,
+            overdraw,
+        );
         self.prepare_textures(&gpu.device, &plan);
         let plan_uses_cache = !plan.cached_cells.is_empty()
             || plan
@@ -1508,7 +1937,7 @@ impl StageCompositor {
                 p.borrow().end_query(&mut encoder, q);
             }
         }
-        // Skip empty passes so TBDR GPUs (Adreno/Apple) never pay a redundant GMEM↔DRAM
+        // Skip empty passes so TBDR GPUs (Adreno/Apple) never pay a redundant GMEM<->DRAM
         // load/store round-trip for a HUD-only or world-only frame; merge the colour clear into
         // `stage_hud` when `plan.world` is empty and `plan.hud` is non-empty.
         let first_load = if preserve_background && !overdraw {
@@ -1516,21 +1945,24 @@ impl StageCompositor {
         } else {
             wgpu::LoadOp::Clear(clear)
         };
-        let mut passes: Vec<(&str, wgpu::LoadOp<wgpu::Color>, &[Cmd])> = Vec::with_capacity(2);
+        let mut passes: Vec<(&str, bool, wgpu::LoadOp<wgpu::Color>, &[Cmd])> =
+            Vec::with_capacity(2);
         if !plan.world.is_empty() || plan.hud.is_empty() {
-            passes.push(("stage_world", first_load, &plan.world));
+            passes.push(("stage_world", false, first_load, &plan.world));
             if !plan.hud.is_empty() {
-                passes.push(("stage_hud", wgpu::LoadOp::Load, &plan.hud));
+                passes.push(("stage_hud", true, wgpu::LoadOp::Load, &plan.hud));
             }
         } else {
-            passes.push(("stage_hud", first_load, &plan.hud));
+            passes.push(("stage_hud", true, first_load, &plan.hud));
         }
-        for (label, load, cmds) in passes {
+        for (label, is_hud, load, cmds) in passes {
             let query = profiler.map(|p| p.borrow().begin_pass_query(label, &mut encoder));
             self.encode_pass(
                 &mut encoder,
                 &target,
+                field_targets,
                 label,
+                is_hud,
                 load,
                 cmds,
                 query
@@ -1551,6 +1983,9 @@ impl StageCompositor {
 
         if let Some(prev) = saved_stats {
             self.stats = prev;
+            if let Some(prev_sync) = saved_sync {
+                self.last_terminal_sync_stats = prev_sync;
+            }
             self.render_index = saved_render_index;
         } else {
             let now = self.render_index;
@@ -1753,6 +2188,7 @@ impl StageCompositor {
         force_analytic: bool,
     ) -> Plan {
         self.stats = ComposeStats::default();
+        self.last_terminal_sync_stats = SyncStats::default();
         let mut plan = Plan::default();
         let view_proj = frame.camera.view_proj(viewport);
         let atlas = self.glyph_cache.as_ref().filter(|_| !force_analytic);
@@ -1843,94 +2279,303 @@ impl StageCompositor {
             let d = plan.push_draw(AtlasPass::sampled_by(hud_atlas, hud));
             let shapes = plan.shapes(d, |out| push_ui_rects(list, 0.0, 0.0, 0.0, out));
             plan.hud.extend(shapes);
-            let text = self.plan_text(&mut plan, d, hud_atlas, |font, out| {
-                font.push_ui_texts(list, 0.0, 0.0, 0.0, out);
-            });
-            plan.hud.extend(text.into_iter().flatten());
+            if !list.texts.is_empty() {
+                let hud_group_row = GroupRow::from_trs(
+                    [layer.rect.x, -layer.rect.y, i as f32],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0, 1.0],
+                );
+                let hud_group_id = plan.push_field_group(hud_group_row);
+                let runs: Vec<UiTextRun<'_>> = list
+                    .texts
+                    .iter()
+                    .map(|t| UiTextRun {
+                        text: &t.text,
+                        x: t.pos[0],
+                        y: t.pos[1],
+                        font_px: t.font_px,
+                        color: t.color,
+                        max_width: t.max_width,
+                        z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
+                    })
+                    .collect();
+                let text = self.plan_ui_text_runs(
+                    &mut plan,
+                    d,
+                    hud_group_id,
+                    hud_group_row,
+                    None,
+                    hud_atlas,
+                    &runs,
+                );
+                plan.hud.extend(text.into_iter().flatten());
+            }
         }
 
+        // Cached monochrome draws read `text_gamma` from `draw.color.x`.
         let text_params = [self.text_config.gamma, self.text_config.softness, 0.0, 0.0];
         for cmd in plan.world.iter().chain(plan.hud.iter()) {
-            match *cmd {
-                Cmd::Cells { draw, .. }
-                | Cmd::CellsCached { draw, .. }
-                | Cmd::Terminal { draw, .. }
-                | Cmd::TerminalCached { draw, .. }
-                | Cmd::TerminalOverflow { draw, .. } => {
-                    if let Some(d) = plan.draws.get_mut(draw as usize) {
-                        d.color = text_params;
-                    }
+            if let Cmd::CellsCached { draw, .. } | Cmd::TerminalCached { draw, .. } = *cmd {
+                if let Some(d) = plan.draws.get_mut(draw as usize) {
+                    d.color = text_params;
                 }
-                _ => {}
             }
         }
 
         self.stats.draws = plan.draws.len() as u32;
         self.stats.shape_instances = plan.shapes.len() as u32;
-        self.stats.cell_instances = (plan.cells.len() + plan.cached_cells.len()) as u32;
+        self.stats.cell_instances = (plan.ui_slots.len() + plan.cached_cells.len()) as u32;
         plan
+    }
+
+    /// Resolve `runs` into unified `DerivedField` slots (`Cmd::FieldText`) and, when `atlas_pass`
+    /// is `Some`, cached monochrome tiles (`Cmd::CellsCached`) while routing `MODE_BITMAP` colour
+    /// emojis and oversized glyphs straight to `Cmd::FieldText`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal text planner threading draw slot, group row, clip box, and cache pass"
+    )]
+    pub(super) fn plan_ui_text_runs(
+        &mut self,
+        plan: &mut Plan,
+        draw: u32,
+        group_id: u32,
+        group_row: GroupRow,
+        clip_box: Option<[f32; 16]>,
+        atlas_pass: Option<AtlasPass>,
+        runs: &[UiTextRun<'_>],
+    ) -> [Option<Cmd>; 2] {
+        let Some(metrics) = self.font_metrics.clone() else {
+            return [None, None];
+        };
+        if runs.is_empty() {
+            return [None, None];
+        }
+        let cached_start = plan.cached_cells.len() as u32;
+        let field_start = plan.ui_slots.len() as u32;
+        let mut gles_spans = Vec::new();
+        {
+            let mut shared = lock_or_recover(&self.shared_atlas);
+            let font_atlas = shared.font_atlas_mut();
+            let mut cache_atlas = match (atlas_pass, self.glyph_cache.as_mut()) {
+                (Some(pass), Some(cache)) => Some((pass.scale, &mut cache.atlas)),
+                _ => None,
+            };
+            for run in runs {
+                if run.font_px <= 0.0 || run.text.is_empty() {
+                    continue;
+                }
+                let adv = metrics.advance(run.font_px);
+                let mut item = ItemParamsGpu::ui_text(group_id, run.x, -run.y, run.z, run.font_px);
+                item.cell_w = adv;
+                let item_idx = plan.push_ui_item(item);
+                let run_slot_start = plan.ui_slots.len() as u32;
+                let cached_arg = cache_atlas
+                    .as_mut()
+                    .map(|(scale, ca)| (&mut **ca, *scale, &mut plan.cached_cells));
+                let _ = push_text_unified(
+                    font_atlas,
+                    &metrics,
+                    run.text,
+                    run.x,
+                    run.y,
+                    run.font_px,
+                    run.color,
+                    run.max_width,
+                    run.z,
+                    item_idx,
+                    &mut plan.ui_slots,
+                    cached_arg,
+                );
+                let run_slot_end = plan.ui_slots.len() as u32;
+                if self.gles_downlevel && run_slot_end > run_slot_start {
+                    let gles_idx = plan
+                        .push_gles_draw(GlesDrawUniform::new(group_row, item, clip_box, group_id));
+                    gles_spans.push((gles_idx, run_slot_start..run_slot_end));
+                }
+            }
+        }
+        let cached_end = plan.cached_cells.len() as u32;
+        let field_end = plan.ui_slots.len() as u32;
+        [
+            (cached_end > cached_start).then_some(Cmd::CellsCached {
+                draw,
+                range: cached_start..cached_end,
+            }),
+            (field_end > field_start).then_some(Cmd::FieldText {
+                draw,
+                range: field_start..field_end,
+                gles_spans,
+            }),
+        ]
     }
 
     // ── GPU sync and encoding ───────────────────────────────────────────────
 
-    /// Encode and upload whatever glyphs the atlas added since the last sync into the
-    /// 4×4 banded Slug textures and sparse colour-emoji `D2Array` texture (regrowing textures and
-    /// rebuilding `@group(1)` when either reallocates).
+    /// Incrementally sync `SharedGlyphAtlas` once per frame (banded Slug curves, glyphmap, and
+    /// sparse colour-emoji cells) and record newly uploaded texels in `stats`.
     fn sync_glyphs(&mut self, gpu: &GpuContext) {
-        let Some(font) = self.font.as_mut() else {
-            return;
+        let (cur_slots, added_curves) = {
+            let pipelines = lock_or_recover(&self.shared_pipelines);
+            let mut shared = lock_or_recover(&self.shared_atlas);
+            let prev_curves = shared.banded().curve_texel_count();
+            let cur_slots = shared.font_atlas().slot_count();
+            let _rebound = shared.sync(&gpu.device, &gpu.queue, pipelines.layouts());
+            let new_curves = shared.banded().curve_texel_count();
+            (cur_slots, new_curves.saturating_sub(prev_curves))
         };
-        let dirty = font.atlas.take_dirty();
-        let n_slots = font.atlas.slot_count();
-        let start = self.glyphs.synced_slots.min(n_slots);
-        let range = if let Some(r) = dirty.glyphmap.texel_range {
-            r.start.min(start)..r.end.max(n_slots)
-        } else if start < n_slots {
-            start..n_slots
-        } else {
-            0..0
-        };
-        let emoji_rebound = font
-            .emoji_source()
-            .is_some_and(|src| self.glyphs.emoji.sync(&gpu.device, &gpu.queue, src));
-        let mut slug_rebound = false;
-        if !range.is_empty() {
-            let (texels, rebound) =
-                sync_banded_slots_raw(gpu, &font.atlas, range, &mut self.glyphs);
-            self.glyphs.synced_slots = n_slots;
-            self.stats.glyph_texels_uploaded = texels;
-            slug_rebound = rebound;
-        }
-        if slug_rebound || emoji_rebound {
-            self.glyphs.bind_group = glyph_bind_group(
-                &gpu.device,
-                &self.glyph_bgl,
-                &self.glyphs.curves,
-                &self.glyphs.glyphmap,
-                &self.glyphs.emoji,
-            );
-        }
+        let added_slots = cur_slots.saturating_sub(self.last_synced_slots);
+        self.last_synced_slots = cur_slots;
+        self.stats.glyph_texels_uploaded = u64::from(added_slots) + u64::from(added_curves);
     }
 
-    fn upload(&mut self, gpu: &GpuContext, plan: &Plan) {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "uploads all per-frame uniform, shape, cached-cell, and unified field buffers"
+    )]
+    fn upload(
+        &mut self,
+        gpu: &GpuContext,
+        plan: &Plan,
+        world_view_proj: Mat4,
+        logical_viewport: (f32, f32),
+        physical_viewport: (f32, f32),
+        scale: f32,
+        target_srgb: bool,
+        overdraw: bool,
+    ) {
+        let device = &gpu.device;
+        let queue = &gpu.queue;
+
         let stride = self.draw_stride as usize;
         let mut bytes = vec![0u8; plan.draws.len().max(1) * stride];
         for (i, d) in plan.draws.iter().enumerate() {
             bytes[i * stride..i * stride + DRAW_UNIFORM_SIZE as usize]
                 .copy_from_slice(bytemuck::bytes_of(d));
         }
-        if self.draw_buf.write(&gpu.device, &gpu.queue, &bytes) {
-            self.draw_bind_group = draw_bind_group(&gpu.device, &self.draw_bgl, &self.draw_buf.buf);
+        if self.draw_buf.write(device, queue, &bytes) {
+            self.draw_bind_group = draw_bind_group(device, &self.draw_bgl, &self.draw_buf.buf);
         }
         self.shape_buf
-            .write(&gpu.device, &gpu.queue, bytemuck::cast_slice(&plan.shapes));
-        self.cell_buf
-            .write(&gpu.device, &gpu.queue, bytemuck::cast_slice(&plan.cells));
-        self.cached_cell_buf.write(
-            &gpu.device,
-            &gpu.queue,
-            bytemuck::cast_slice(&plan.cached_cells),
+            .write(device, queue, bytemuck::cast_slice(&plan.shapes));
+        if !plan.cached_cells.is_empty() {
+            self.cached_cell_buf
+                .write(device, queue, bytemuck::cast_slice(&plan.cached_cells));
+        }
+
+        // Unified `DerivedField` per-pass cameras & params.
+        let world_cam =
+            FieldCameraUniform::new(world_view_proj, Vec3::ZERO, physical_viewport, scale);
+        let hud_cam = FieldCameraUniform::new(
+            hud_view_proj_y_up(logical_viewport),
+            Vec3::ZERO,
+            physical_viewport,
+            scale,
         );
+        let mut field_params = FieldParams::stage(
+            plan.field_groups.len() as u32,
+            target_srgb,
+            self.text_config.gamma,
+            self.text_config.softness,
+        );
+        if overdraw {
+            field_params.flags |= FIELD_FLAG_DEBUG_OVERDRAW;
+        }
+        queue.write_buffer(&self.world_camera_buf, 0, bytemuck::bytes_of(&world_cam));
+        queue.write_buffer(&self.hud_camera_buf, 0, bytemuck::bytes_of(&hud_cam));
+        queue.write_buffer(&self.field_params_buf, 0, bytemuck::bytes_of(&field_params));
+
+        if self.gles_downlevel {
+            if self.gles_frame.is_none() {
+                let gf = {
+                    let pipelines = lock_or_recover(&self.shared_pipelines);
+                    create_gles_field_frame(
+                        device,
+                        pipelines.layouts(),
+                        &self.world_camera_buf,
+                        &self.hud_camera_buf,
+                        &self.field_params_buf,
+                        self.gles_draw_stride,
+                    )
+                };
+                self.gles_frame = Some(gf);
+            }
+            let gstride = self.gles_draw_stride as usize;
+            let mut gbytes = vec![0u8; plan.gles_draws.len().max(1) * gstride];
+            for (i, u) in plan.gles_draws.iter().enumerate() {
+                gbytes[i * gstride..i * gstride + std::mem::size_of::<GlesDrawUniform>()]
+                    .copy_from_slice(bytemuck::bytes_of(u));
+            }
+            if let Some(gf) = self.gles_frame.as_mut() {
+                if gf.draw_buf.write(device, queue, &gbytes) {
+                    let pipelines = lock_or_recover(&self.shared_pipelines);
+                    let layouts = pipelines.layouts();
+                    gf.world_frame_bg = layouts.create_gles_frame_bind_group(
+                        device,
+                        "glyph-compose gles world field bg (g0)",
+                        &GlesFrameResources {
+                            camera: &self.world_camera_buf,
+                            params: &self.field_params_buf,
+                            draw_uniform: &gf.draw_buf.buf,
+                        },
+                    );
+                    gf.hud_frame_bg = layouts.create_gles_frame_bind_group(
+                        device,
+                        "glyph-compose gles hud field bg (g0)",
+                        &GlesFrameResources {
+                            camera: &self.hud_camera_buf,
+                            params: &self.field_params_buf,
+                            draw_uniform: &gf.draw_buf.buf,
+                        },
+                    );
+                }
+            }
+        } else if let Some(df) = self.desktop_frame.as_mut() {
+            let grew_groups =
+                df.groups_buf
+                    .write(device, queue, bytemuck::cast_slice(&plan.field_groups));
+            let identity_clip = [Mat4::IDENTITY.to_cols_array()];
+            let clip_slice: &[[f32; 16]] = if plan.field_clip_boxes.is_empty() {
+                &identity_clip
+            } else {
+                &plan.field_clip_boxes
+            };
+            let grew_clips =
+                df.clip_boxes_buf
+                    .write(device, queue, bytemuck::cast_slice(clip_slice));
+            if grew_groups || grew_clips {
+                let pipelines = lock_or_recover(&self.shared_pipelines);
+                let layouts = pipelines.layouts();
+                df.world_frame_bg = layouts.create_frame_bind_group(
+                    device,
+                    "glyph-compose world field bg (g0)",
+                    &FieldFrameResources {
+                        camera: &self.world_camera_buf,
+                        params: &self.field_params_buf,
+                        groups: &df.groups_buf.buf,
+                        clip_boxes: &df.clip_boxes_buf.buf,
+                    },
+                );
+                df.hud_frame_bg = layouts.create_frame_bind_group(
+                    device,
+                    "glyph-compose hud field bg (g0)",
+                    &FieldFrameResources {
+                        camera: &self.hud_camera_buf,
+                        params: &self.field_params_buf,
+                        groups: &df.groups_buf.buf,
+                        clip_boxes: &df.clip_boxes_buf.buf,
+                    },
+                );
+            }
+        }
+
+        if !plan.ui_slots.is_empty() {
+            self.ui_field.set_items(&plan.ui_items);
+            self.ui_field.resize(plan.ui_slots.len());
+            self.ui_field.write_slots_slice(0, &plan.ui_slots);
+            let _ = self.ui_field_gpu.sync_field(device, queue, &self.ui_field);
+        }
     }
 
     fn encode_glyph_bake_pass(
@@ -1940,31 +2585,128 @@ impl StageCompositor {
         sync: &GlyphCacheSync,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
-        let Some(cache) = self.glyph_cache.as_mut() else {
+        let Some(cache_format) = self.glyph_cache.as_ref().map(|c| c.format) else {
             return;
         };
-        if !sync.bakes.is_empty() {
-            self.scratch.raw.clear();
-            self.scratch.raw.reserve(sync.bakes.len());
-            for bake in &sync.bakes {
-                self.scratch.raw.push(CellInstance::glyph(
-                    [
+        let bake_targets = self.bake_field_targets(cache_format);
+        self.ensure_field_pipeline(&gpu.device, bake_targets);
+
+        let mut gles_runs: Vec<(GlesDrawUniform, Range<u32>)> = Vec::new();
+        let slot_count: u32;
+        {
+            let cache = self.glyph_cache.as_mut().expect("checked");
+            if !sync.bakes.is_empty() {
+                let mut sorted: Vec<&PendingGlyphBake> = sync.bakes.iter().collect();
+                sorted.sort_unstable_by_key(|b| (b.entry.y, b.entry.width_px, b.entry.height_px));
+
+                let mut items: Vec<ItemParamsGpu> = Vec::new();
+                let mut slots: Vec<DerivedSlot> = Vec::with_capacity(sorted.len());
+                let mut cur_key: Option<(u16, u16, u16)> = None;
+                let mut cur_item_idx = 0u32;
+                let mut cur_start = 0u32;
+                let identity_group = GroupRow::default();
+
+                for bake in &sorted {
+                    let key = (bake.entry.y, bake.entry.width_px, bake.entry.height_px);
+                    if cur_key != Some(key) {
+                        if cur_key.is_some() {
+                            let end = slots.len() as u32;
+                            if self.gles_downlevel && end > cur_start {
+                                gles_runs.push((
+                                    GlesDrawUniform::new(
+                                        identity_group,
+                                        items[cur_item_idx as usize],
+                                        None,
+                                        0,
+                                    ),
+                                    cur_start..end,
+                                ));
+                            }
+                        }
+                        cur_key = Some(key);
+                        cur_item_idx = items.len() as u32;
+                        cur_start = slots.len() as u32;
+                        items.push(ItemParamsGpu::terminal(
+                            0,
+                            0.0,
+                            -f32::from(bake.entry.y),
+                            0.0,
+                            f32::from(bake.entry.width_px),
+                            f32::from(bake.entry.height_px),
+                            f32::from(bake.entry.height_px),
+                            0.0,
+                        ));
+                    }
+                    slots.push(DerivedSlot::cell(
                         f32::from(bake.entry.x),
-                        f32::from(bake.entry.y),
-                        f32::from(bake.entry.width_px),
-                        f32::from(bake.entry.height_px),
-                    ],
-                    bake.key.slot,
-                    0xFFFF_FFFF,
-                    0.0,
-                ));
+                        0,
+                        bake.key.slot,
+                        1,
+                        0xFFFF_FFFF,
+                        cur_item_idx,
+                    ));
+                }
+                if cur_key.is_some() {
+                    let end = slots.len() as u32;
+                    if self.gles_downlevel && end > cur_start {
+                        gles_runs.push((
+                            GlesDrawUniform::new(
+                                identity_group,
+                                items[cur_item_idx as usize],
+                                None,
+                                0,
+                            ),
+                            cur_start..end,
+                        ));
+                    }
+                }
+
+                slot_count = slots.len() as u32;
+                cache.bake_field.set_items(&items);
+                cache.bake_field.resize(slots.len());
+                cache.bake_field.write_slots_slice(0, &slots);
+                let _ = cache
+                    .bake_field_gpu
+                    .sync_field(&gpu.device, &gpu.queue, &cache.bake_field);
+
+                if self.gles_downlevel {
+                    if cache.gles_bake.is_none() {
+                        let pipelines = lock_or_recover(&self.shared_pipelines);
+                        cache.gles_bake = Some(create_gles_bake_frame(
+                            &gpu.device,
+                            pipelines.layouts(),
+                            &cache.bake_camera_buf,
+                            &cache.bake_params_buf,
+                            self.gles_draw_stride,
+                        ));
+                    }
+                    let gstride = self.gles_draw_stride as usize;
+                    let mut gbytes = vec![0u8; gles_runs.len().max(1) * gstride];
+                    for (i, (u, _)) in gles_runs.iter().enumerate() {
+                        gbytes[i * gstride..i * gstride + std::mem::size_of::<GlesDrawUniform>()]
+                            .copy_from_slice(bytemuck::bytes_of(u));
+                    }
+                    if let Some(gb) = cache.gles_bake.as_mut() {
+                        if gb.draw_buf.write(&gpu.device, &gpu.queue, &gbytes) {
+                            let pipelines = lock_or_recover(&self.shared_pipelines);
+                            gb.frame_bg = pipelines.layouts().create_gles_frame_bind_group(
+                                &gpu.device,
+                                "glyph-compose gles glyph bake bg (g0)",
+                                &GlesFrameResources {
+                                    camera: &cache.bake_camera_buf,
+                                    params: &cache.bake_params_buf,
+                                    draw_uniform: &gb.draw_buf.buf,
+                                },
+                            );
+                        }
+                    }
+                }
+            } else {
+                slot_count = 0;
             }
-            cache.bake_instances.write(
-                &gpu.device,
-                &gpu.queue,
-                bytemuck::cast_slice(&self.scratch.raw),
-            );
         }
+
+        let cache = self.glyph_cache.as_ref().expect("checked");
         let load = if sync.needs_clear {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
         } else {
@@ -1986,12 +2728,46 @@ impl StageCompositor {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if !sync.bakes.is_empty() {
-            pass.set_pipeline(&cache.bake_pipeline);
-            pass.set_bind_group(0, &cache.bake_draw_bind_group, &[0]);
-            pass.set_bind_group(1, &self.glyphs.bind_group, &[]);
-            pass.set_vertex_buffer(0, cache.bake_instances.buf.slice(..));
-            pass.draw(0..6, 0..sync.bakes.len() as u32);
+        if slot_count > 0 {
+            let shared_pipes = self.lock_pipelines();
+            let shared_atlas = self.lock_atlas();
+            let bake_pipe = self
+                .cells_override
+                .as_ref()
+                .and_then(|o| o.pipelines.get(&bake_targets))
+                .or_else(|| shared_pipes.get_cached(bake_targets))
+                .expect("bake pipeline ensured above");
+            pass.set_pipeline(bake_pipe);
+            pass.set_bind_group(GROUP_ATLAS, shared_atlas.bind_group(), &[]);
+            let chunk_cap = cache.bake_field.chunk_capacity().max(1);
+            let mut chunk_draws: Vec<(u32, Range<u32>)> = Vec::with_capacity(4);
+            if self.gles_downlevel {
+                let gb = cache
+                    .gles_bake
+                    .as_ref()
+                    .expect("gles bake frame initialized above");
+                for (idx, (_, range)) in gles_runs.iter().enumerate() {
+                    let offset = (idx as u32) * self.gles_draw_stride;
+                    pass.set_bind_group(GROUP_FRAME, &gb.frame_bg, &[offset]);
+                    chunk_draws.clear();
+                    for (c, r, _) in split_at_chunks(range.start, range.len() as u32, chunk_cap) {
+                        chunk_draws.push((c, r));
+                    }
+                    cache
+                        .bake_field_gpu
+                        .record_draws_gles(&mut pass, &chunk_draws);
+                }
+            } else {
+                let db = cache
+                    .desktop_bake
+                    .as_ref()
+                    .expect("desktop bake frame initialized");
+                pass.set_bind_group(GROUP_FRAME, &db.frame_bg, &[]);
+                for (c, r, _) in split_at_chunks(0, slot_count, chunk_cap) {
+                    chunk_draws.push((c, r));
+                }
+                cache.bake_field_gpu.record_draws(&mut pass, &chunk_draws);
+            }
         }
     }
 
@@ -2020,11 +2796,17 @@ impl StageCompositor {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "render pass encoder threading target, unified field target key, pass kind, load op, and timestamps"
+    )]
     fn encode_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &StageTarget<'_>,
+        field_targets: FieldTargets,
         label: &str,
+        is_hud: bool,
         color_load: wgpu::LoadOp<wgpu::Color>,
         cmds: &[Cmd],
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
@@ -2036,11 +2818,35 @@ impl StageCompositor {
             (PipeMode::Normal, PipeMode::NoDepthWrite)
         };
         let shapes_pipe = pipes.get(PipeKind::Shapes, mode);
-        let cells_pipe = pipes.get(PipeKind::Cells, mode);
         let cells_cached_pipe = pipes.0.get(&PipeKey::new(PipeKind::CellsCached, mode));
         let quad_pipe = pipes.get(PipeKind::Quad, mode);
         let popup_pipe = pipes.get(PipeKind::Quad, popup_mode);
         let overlay_pipe = pipes.0.get(&OVERLAY_KEY);
+
+        let shared_pipes = self.lock_pipelines();
+        let shared_atlas = self.lock_atlas();
+        let field_pipe = self
+            .cells_override
+            .as_ref()
+            .and_then(|o| o.pipelines.get(&field_targets))
+            .or_else(|| shared_pipes.get_cached(field_targets))
+            .expect("unified glyph field pipeline ensured before encode_pass");
+        let atlas_bg = shared_atlas.bind_group();
+        let desktop_field_bg = self.desktop_frame.as_ref().map(|df| {
+            if is_hud {
+                &df.hud_frame_bg
+            } else {
+                &df.world_frame_bg
+            }
+        });
+        let gles_field_bg = self.gles_frame.as_ref().map(|gf| {
+            if is_hud {
+                &gf.hud_frame_bg
+            } else {
+                &gf.world_frame_bg
+            }
+        });
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2065,6 +2871,9 @@ impl StageCompositor {
             multiview_mask: None,
         });
         let offset = |draw: u32| (u64::from(draw) * self.draw_stride) as u32;
+        let ui_chunk_cap = self.ui_field.chunk_capacity().max(1);
+        let mut chunk_draws: Vec<(u32, Range<u32>)> = Vec::with_capacity(4);
+
         for cmd in cmds {
             match cmd {
                 Cmd::Shapes { draw, range } => {
@@ -2073,12 +2882,44 @@ impl StageCompositor {
                     pass.set_vertex_buffer(0, self.shape_buf.buf.slice(..));
                     pass.draw(0..6, range.clone());
                 }
-                Cmd::Cells { draw, range } => {
-                    pass.set_pipeline(cells_pipe);
-                    pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
-                    pass.set_bind_group(1, &self.glyphs.bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.cell_buf.buf.slice(..));
-                    pass.draw(0..6, range.clone());
+                Cmd::FieldText {
+                    range, gles_spans, ..
+                } => {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    pass.set_pipeline(field_pipe);
+                    pass.set_bind_group(GROUP_ATLAS, atlas_bg, &[]);
+                    if self.gles_downlevel {
+                        let Some(gbg) = gles_field_bg else {
+                            continue;
+                        };
+                        for (gles_idx, run_range) in gles_spans {
+                            let goff = (*gles_idx) * self.gles_draw_stride;
+                            pass.set_bind_group(GROUP_FRAME, gbg, &[goff]);
+                            chunk_draws.clear();
+                            for (c, r, _) in split_at_chunks(
+                                run_range.start,
+                                run_range.len() as u32,
+                                ui_chunk_cap,
+                            ) {
+                                chunk_draws.push((c, r));
+                            }
+                            self.ui_field_gpu.record_draws_gles(&mut pass, &chunk_draws);
+                        }
+                    } else {
+                        let Some(dbg) = desktop_field_bg else {
+                            continue;
+                        };
+                        pass.set_bind_group(GROUP_FRAME, dbg, &[]);
+                        chunk_draws.clear();
+                        for (c, r, _) in
+                            split_at_chunks(range.start, range.len() as u32, ui_chunk_cap)
+                        {
+                            chunk_draws.push((c, r));
+                        }
+                        self.ui_field_gpu.record_draws(&mut pass, &chunk_draws);
+                    }
                 }
                 Cmd::CellsCached { draw, range } => {
                     let (Some(cache), Some(pipe)) = (self.glyph_cache.as_ref(), cells_cached_pipe)
@@ -2091,18 +2932,46 @@ impl StageCompositor {
                     pass.set_vertex_buffer(0, self.cached_cell_buf.buf.slice(..));
                     pass.draw(0..6, range.clone());
                 }
-                Cmd::Terminal { draw, window } => {
+                Cmd::TerminalFills { draw, window } => {
                     let Some(t) = self.terminals.get(window) else {
                         continue;
                     };
-                    if t.count == 0 {
+                    if t.fills_count == 0 {
                         continue;
                     }
-                    pass.set_pipeline(cells_pipe);
+                    pass.set_pipeline(shapes_pipe);
                     pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
-                    pass.set_bind_group(1, &self.glyphs.bind_group, &[]);
-                    pass.set_vertex_buffer(0, t.buf.buf.slice(..));
-                    pass.draw(0..6, 0..t.count);
+                    pass.set_vertex_buffer(0, t.fills_buf.buf.slice(..));
+                    pass.draw(0..6, 0..t.fills_count);
+                }
+                Cmd::TerminalInk {
+                    window, gles_draw, ..
+                }
+                | Cmd::TerminalOverflow {
+                    window, gles_draw, ..
+                } => {
+                    let Some(t) = self.terminals.get(window) else {
+                        continue;
+                    };
+                    t.draw_ranges(&mut chunk_draws);
+                    if chunk_draws.is_empty() {
+                        continue;
+                    }
+                    pass.set_pipeline(field_pipe);
+                    pass.set_bind_group(GROUP_ATLAS, atlas_bg, &[]);
+                    if self.gles_downlevel {
+                        let (Some(gbg), Some(gles_idx)) = (gles_field_bg, *gles_draw) else {
+                            continue;
+                        };
+                        pass.set_bind_group(GROUP_FRAME, gbg, &[gles_idx * self.gles_draw_stride]);
+                        t.field_gpu.record_draws_gles(&mut pass, &chunk_draws);
+                    } else {
+                        let Some(dbg) = desktop_field_bg else {
+                            continue;
+                        };
+                        pass.set_bind_group(GROUP_FRAME, dbg, &[]);
+                        t.field_gpu.record_draws(&mut pass, &chunk_draws);
+                    }
                 }
                 Cmd::TerminalCached { draw, window } => {
                     let (Some(cache), Some(pipe), Some(t)) = (
@@ -2112,30 +2981,17 @@ impl StageCompositor {
                     ) else {
                         continue;
                     };
-                    if t.count == 0 {
+                    let Some(cbuf) = t.cached_buf.as_ref() else {
+                        continue;
+                    };
+                    if t.cached_count == 0 {
                         continue;
                     }
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
                     pass.set_bind_group(1, &cache.sample_bind_group, &[]);
-                    pass.set_vertex_buffer(0, t.buf.buf.slice(..));
-                    pass.draw(0..6, 0..t.count);
-                }
-                Cmd::TerminalOverflow { draw, window } => {
-                    let Some(t) = self.terminals.get(window) else {
-                        continue;
-                    };
-                    let Some(buf) = t.overflow_buf.as_ref() else {
-                        continue;
-                    };
-                    if t.overflow_count == 0 {
-                        continue;
-                    }
-                    pass.set_pipeline(cells_pipe);
-                    pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
-                    pass.set_bind_group(1, &self.glyphs.bind_group, &[]);
-                    pass.set_vertex_buffer(0, buf.buf.slice(..));
-                    pass.draw(0..6, 0..t.overflow_count);
+                    pass.set_vertex_buffer(0, cbuf.buf.slice(..));
+                    pass.draw(0..6, 0..t.cached_count);
                 }
                 Cmd::Quad { draw, texture } => {
                     let Some(bg) = self
@@ -2177,6 +3033,70 @@ impl StageCompositor {
     }
 }
 
+fn create_gles_field_frame(
+    device: &wgpu::Device,
+    layouts: &FieldLayouts,
+    world_camera_buf: &wgpu::Buffer,
+    hud_camera_buf: &wgpu::Buffer,
+    field_params_buf: &wgpu::Buffer,
+    stride: u32,
+) -> GlesFieldFrame {
+    let draw_buf = GrowBuffer::new(
+        device,
+        "glyph-compose gles field draws",
+        wgpu::BufferUsages::UNIFORM,
+        u64::from(stride) * 64,
+    );
+    let world_frame_bg = layouts.create_gles_frame_bind_group(
+        device,
+        "glyph-compose gles world field bg (g0)",
+        &GlesFrameResources {
+            camera: world_camera_buf,
+            params: field_params_buf,
+            draw_uniform: &draw_buf.buf,
+        },
+    );
+    let hud_frame_bg = layouts.create_gles_frame_bind_group(
+        device,
+        "glyph-compose gles hud field bg (g0)",
+        &GlesFrameResources {
+            camera: hud_camera_buf,
+            params: field_params_buf,
+            draw_uniform: &draw_buf.buf,
+        },
+    );
+    GlesFieldFrame {
+        draw_buf,
+        world_frame_bg,
+        hud_frame_bg,
+    }
+}
+
+fn create_gles_bake_frame(
+    device: &wgpu::Device,
+    layouts: &FieldLayouts,
+    bake_camera_buf: &wgpu::Buffer,
+    bake_params_buf: &wgpu::Buffer,
+    stride: u32,
+) -> GlesBakeFrame {
+    let draw_buf = GrowBuffer::new(
+        device,
+        "glyph-compose gles glyph bake draws",
+        wgpu::BufferUsages::UNIFORM,
+        u64::from(stride) * 32,
+    );
+    let frame_bg = layouts.create_gles_frame_bind_group(
+        device,
+        "glyph-compose gles glyph bake bg (g0)",
+        &GlesFrameResources {
+            camera: bake_camera_buf,
+            params: bake_params_buf,
+            draw_uniform: &draw_buf.buf,
+        },
+    );
+    GlesBakeFrame { draw_buf, frame_bg }
+}
+
 fn pick_glyph_cache_format(adapter: &wgpu::Adapter) -> Option<wgpu::TextureFormat> {
     let required_usages =
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -2196,29 +3116,19 @@ fn pick_glyph_cache_format(adapter: &wgpu::Adapter) -> Option<wgpu::TextureForma
     None
 }
 
-fn glyph_bake_draw_uniform(width: u16, height: u16, softness: f32) -> DrawUniform {
-    let mut bake_draw = DrawUniform::new(
-        hud_view_proj((f32::from(width), f32::from(height))),
-        Mat4::IDENTITY,
-        None,
-        1.0,
-        0.0,
-        false,
-    );
-    // `FLAG_TARGET_SRGB` is clear during bake, so raw linear geometric coverage is baked at the
-    // exact active `softness` filter width and sqrt-encoded in `R8Unorm` (`FLAG_BAKE_SQRT`) so
-    // low coverages keep sub-LSB precision when `stage_cells_cached` applies `text_gamma < 1.0`.
-    bake_draw.add_flags(FLAG_BAKE_SQRT);
-    bake_draw.color = [1.0, softness, 0.0, 0.0];
-    bake_draw
+fn glyph_bake_field_params(softness: f32) -> FieldParams {
+    // `FIELD_FLAG_TARGET_SRGB` is clear during bake, so raw linear geometric coverage is baked at
+    // the exact active `softness` filter width and sqrt-encoded in `R8Unorm` (`FIELD_FLAG_BAKE_SQRT`)
+    // so low coverages keep sub-LSB precision when `stage_cells_cached` applies `text_gamma < 1.0`.
+    let mut fp = FieldParams::stage(1, false, 1.0, softness);
+    fp.flags |= FIELD_FLAG_BAKE_SQRT;
+    fp
 }
 
 fn create_glyph_cache(
     gpu: &GpuContext,
-    draw_bgl: &wgpu::BindGroupLayout,
     quad_bgl: &wgpu::BindGroupLayout,
-    factory: &PipelineFactory<'_>,
-    cells_module: &wgpu::ShaderModule,
+    layouts: &FieldLayouts,
     sampler: &wgpu::Sampler,
     text_softness: f32,
 ) -> Option<GlyphCacheGpu> {
@@ -2229,7 +3139,9 @@ fn create_glyph_cache(
         return None;
     }
 
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let device = &gpu.device;
+    let queue = &gpu.queue;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("glyph-compose glyph coverage cache"),
         size: wgpu::Extent3d {
             width: u32::from(dim),
@@ -2244,7 +3156,7 @@ fn create_glyph_cache(
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let sample_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let sample_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("glyph-compose glyph coverage cache bg"),
         layout: quad_bgl,
         entries: &[
@@ -2258,112 +3170,88 @@ fn create_glyph_cache(
             },
         ],
     });
-    let bake_pipeline = factory.build_glyph_bake(cells_module, format);
-    let bake_draw = glyph_bake_draw_uniform(dim, dim, text_softness);
-    let bake_draw_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("glyph-compose glyph cache bake uniform"),
-        size: DRAW_UNIFORM_SIZE,
+
+    let dim_f = f32::from(dim);
+    let bake_cam = FieldCameraUniform::new(
+        hud_view_proj_y_up((dim_f, dim_f)),
+        Vec3::ZERO,
+        (dim_f, dim_f),
+        1.0,
+    );
+    let bake_camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("glyph-compose glyph cache bake camera"),
+        size: std::mem::size_of::<FieldCameraUniform>() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    gpu.queue
-        .write_buffer(&bake_draw_buf, 0, bytemuck::bytes_of(&bake_draw));
-    let bake_draw_bind_group = draw_bind_group(&gpu.device, draw_bgl, &bake_draw_buf);
-    let bake_instances = GrowBuffer::new(
-        &gpu.device,
-        "glyph-compose glyph cache bakes",
-        wgpu::BufferUsages::VERTEX,
-        8 * 1024,
+    queue.write_buffer(&bake_camera_buf, 0, bytemuck::bytes_of(&bake_cam));
+
+    let bake_params = glyph_bake_field_params(text_softness);
+    let bake_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("glyph-compose glyph cache bake params"),
+        size: std::mem::size_of::<FieldParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&bake_params_buf, 0, bytemuck::bytes_of(&bake_params));
+
+    let desktop_bake = layouts.has_desktop_layouts().then(|| {
+        let identity_group = GroupRow::default();
+        let groups_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glyph-compose glyph cache bake groups"),
+            size: std::mem::size_of::<GroupRow>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&groups_buf, 0, bytemuck::bytes_of(&identity_group));
+
+        let identity_clip = Mat4::IDENTITY.to_cols_array();
+        let clip_boxes_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glyph-compose glyph cache bake clip boxes"),
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&clip_boxes_buf, 0, bytemuck::bytes_of(&identity_clip));
+
+        let frame_bg = layouts.create_frame_bind_group(
+            device,
+            "glyph-compose glyph cache bake bg (g0)",
+            &FieldFrameResources {
+                camera: &bake_camera_buf,
+                params: &bake_params_buf,
+                groups: &groups_buf,
+                clip_boxes: &clip_boxes_buf,
+            },
+        );
+        DesktopBakeFrame {
+            _groups_buf: groups_buf,
+            _clip_boxes_buf: clip_boxes_buf,
+            frame_bg,
+        }
+    });
+
+    let bake_field = DerivedField::new_empty_with_capacity(
+        256,
+        UI_FIELD_BLOCK_SLOTS,
+        &[ItemParamsGpu::default()],
     );
+    let bake_field_gpu =
+        DerivedFieldGpu::new_with_layouts(device, queue, &bake_field, layouts, READBACK_WAIT);
+
     Some(GlyphCacheGpu {
         atlas: GlyphCacheAtlas::new(dim, dim),
         format,
         _texture: texture,
         view,
         sample_bind_group,
-        bake_pipeline,
-        bake_draw_buf,
-        bake_draw_bind_group,
-        bake_instances,
+        bake_field,
+        bake_field_gpu,
+        bake_camera_buf,
+        bake_params_buf,
+        desktop_bake,
+        gles_bake: None,
     })
-}
-
-/// Quantize a glyph cell's physical pixel dimensions using round-half-to-even so the CPU atlas
-/// key matches `stage_cells_cached.wgsl`'s `round(abs(inst.rect.zw * draw.aux.xy) * scale)`.
-fn quantize_glyph_px(
-    rect_w: f32,
-    rect_h: f32,
-    aux_x: f32,
-    aux_y: f32,
-    scale: f32,
-) -> Option<(u16, u16)> {
-    if !(rect_w.is_finite()
-        && rect_h.is_finite()
-        && aux_x.is_finite()
-        && aux_y.is_finite()
-        && rect_w > 0.0
-        && rect_h > 0.0
-        && aux_x > 0.0
-        && aux_y > 0.0)
-    {
-        return None;
-    }
-    let s = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let wf = ((rect_w * aux_x).abs() * s).round_ties_even().max(1.0);
-    let hf = ((rect_h * aux_y).abs() * s).round_ties_even().max(1.0);
-    if !wf.is_finite() || !hf.is_finite() || wf > f32::from(u16::MAX) || hf > f32::from(u16::MAX) {
-        return None;
-    }
-    Some((wf as u16, hf as u16))
-}
-
-/// Partition raw `CellInstance`s into cached-atlas draws (packing `(ax | ay << 16)` into `slot`)
-/// and analytic-Slug / colour-emoji overflow draws (`MODE_BITMAP` colour emojis and oversized
-/// monochrome outlines above the cache's tile cap).
-fn partition_cached_cells(
-    raw: &[CellInstance],
-    cell: (f32, f32),
-    scale: f32,
-    font_atlas: &glyph_font::FontAtlas,
-    atlas: &mut GlyphCacheAtlas,
-    cached_out: &mut Vec<CellInstance>,
-    overflow_out: &mut Vec<CellInstance>,
-) {
-    for &inst in raw {
-        if inst.kind != KIND_GLYPH {
-            cached_out.push(inst);
-            continue;
-        }
-        if inst.rect[2] <= 0.0 || inst.rect[3] <= 0.0 {
-            continue;
-        }
-        // Colour emoji bitmaps (`MODE_BITMAP`) bypass the monochrome `R8Unorm` coverage cache and
-        // draw through `stage_cells.wgsl` + `SparseEmojiTexture` in full RGBA colour.
-        if font_atlas.is_bitmap_slot(inst.slot) {
-            overflow_out.push(inst);
-            continue;
-        }
-        if let Some((width_px, height_px)) =
-            quantize_glyph_px(inst.rect[2], inst.rect[3], cell.0, cell.1, scale)
-        {
-            let key = GlyphCacheKey {
-                slot: inst.slot,
-                width_px,
-                height_px,
-            };
-            if let Some(entry) = atlas.get_or_insert(key) {
-                let mut cached = inst;
-                cached.slot = entry.pack_xy();
-                cached_out.push(cached);
-                continue;
-            }
-        }
-        overflow_out.push(inst);
-    }
 }
 
 fn draw_bind_group(
@@ -2383,190 +3271,6 @@ fn draw_bind_group(
             }),
         }],
     })
-}
-
-fn glyph_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    curves: &wgpu::Texture,
-    glyphmap: &wgpu::Texture,
-    emoji: &SparseEmojiTexture,
-) -> wgpu::BindGroup {
-    let cv = curves.create_view(&Default::default());
-    let mv = glyphmap.create_view(&Default::default());
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("glyph-compose glyph bg"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&mv),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&cv),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(emoji.view()),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::Sampler(emoji.sampler()),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: emoji.params_buffer().as_entire_binding(),
-            },
-        ],
-    })
-}
-
-/// Create an RGBA32Uint Slug texture sized to `backing` and upload it whole (a one-row zero
-/// texture when there is no font).
-fn create_uint_texture(
-    gpu: &GpuContext,
-    label: &str,
-    backing: Option<TextureBacking<'_>>,
-) -> wgpu::Texture {
-    let (width, height) = backing
-        .as_ref()
-        .map_or((TEXTURE_WIDTH, 1), |b| (b.width, b.height));
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba32Uint,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    if let Some(b) = backing {
-        write_texels(gpu, &tex, &b, 0, 0, b.width, b.height);
-    }
-    tex
-}
-
-/// Write the `width`×`height` texel block at `(x, y)` of `backing` into `tex`.
-fn write_texels(
-    gpu: &GpuContext,
-    tex: &wgpu::Texture,
-    backing: &TextureBacking<'_>,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) {
-    // Dirty rects are single partial rows or full-width row spans: one contiguous slice.
-    let start = ((y * backing.width + x) * U32S_PER_TEXEL) as usize;
-    let end = start + (width * height * U32S_PER_TEXEL) as usize;
-    gpu.queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d { x, y, z: 0 },
-            aspect: wgpu::TextureAspect::All,
-        },
-        bytemuck::cast_slice(&backing.data[start..end]),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * BYTES_PER_TEXEL),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-}
-
-/// Encode `slot_range` from `atlas` into `glyphs`'s shared 4×4 banded Slug buffers and upload
-/// dirty regions, rebuilding `@group(1)` if either Slug texture grew.
-fn sync_banded_slots(
-    gpu: &GpuContext,
-    glyph_bgl: &wgpu::BindGroupLayout,
-    atlas: &glyph_font::FontAtlas,
-    slot_range: Range<u32>,
-    glyphs: &mut GlyphTextures,
-) -> u64 {
-    let (texels, rebind) = sync_banded_slots_raw(gpu, atlas, slot_range, glyphs);
-    if rebind {
-        glyphs.bind_group = glyph_bind_group(
-            &gpu.device,
-            glyph_bgl,
-            &glyphs.curves,
-            &glyphs.glyphmap,
-            &glyphs.emoji,
-        );
-    }
-    texels
-}
-
-/// Encode `slot_range` from `atlas` into `glyphs`'s shared 4×4 banded Slug buffers and upload
-/// dirty regions. Returns `(texels_uploaded, texture_recreated)`.
-fn sync_banded_slots_raw(
-    gpu: &GpuContext,
-    atlas: &glyph_font::FontAtlas,
-    slot_range: Range<u32>,
-    glyphs: &mut GlyphTextures,
-) -> (u64, bool) {
-    let dirty = glyphs.banded.sync_slots(atlas, slot_range);
-    if !dirty.is_dirty() {
-        return (0, false);
-    }
-    let mut rebind = false;
-    let mut texels = 0u64;
-    if dirty.curves.is_dirty() {
-        texels += sync_texture(
-            gpu,
-            "glyph-compose banded slug curves",
-            &dirty.curves,
-            glyphs.banded.curve_texture(),
-            &mut glyphs.curves,
-            &mut rebind,
-        );
-    }
-    if dirty.glyphmap.is_dirty() {
-        texels += sync_texture(
-            gpu,
-            "glyph-compose banded slug glyphmap",
-            &dirty.glyphmap,
-            glyphs.banded.glyphmap_texture(),
-            &mut glyphs.glyphmap,
-            &mut rebind,
-        );
-    }
-    (texels, rebind)
-}
-
-/// Bring one Slug texture up to date with its atlas backing. Returns texels uploaded.
-fn sync_texture(
-    gpu: &GpuContext,
-    label: &str,
-    dirty: &TextureDirty,
-    backing: TextureBacking<'_>,
-    tex: &mut wgpu::Texture,
-    rebind: &mut bool,
-) -> u64 {
-    let size = tex.size();
-    if dirty.grew || size.width != backing.width || size.height != backing.height {
-        *tex = create_uint_texture(gpu, label, Some(backing));
-        *rebind = true;
-        return u64::from(backing.width) * u64::from(backing.height);
-    }
-    let mut texels = 0;
-    for r in dirty.rects() {
-        debug_assert!(r.height == 1 || (r.x == 0 && r.width == backing.width));
-        write_texels(gpu, tex, &backing, r.x, r.y, r.width, r.height);
-        texels += u64::from(r.width) * u64::from(r.height);
-    }
-    texels
 }
 
 /// Wait for the GPU and read `color` (four bytes a texel) back, rows tightly packed.
@@ -2655,19 +3359,13 @@ fn clear_color(c: [f32; 4], target_srgb: bool) -> wgpu::Color {
     }
 }
 
-/// Unpack a `term_cells::rgba` colour into `[0, 1]` floats.
-fn unpack_rgba(c: u32) -> [f32; 4] {
-    let ch = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
-    [ch(0), ch(8), ch(16), ch(24)]
-}
-
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod unit {
     use super::*;
-    use crate::batch::pack_rgba;
+    use crate::batch::{pack_rgba, quantize_glyph_px, unpack_rgba};
 
     #[test]
     fn unpack_inverts_pack() {
@@ -2688,11 +3386,8 @@ mod unit {
 
     #[test]
     fn quantize_glyph_px_matches_wgsl_round_ties_even() {
-        // Halfway ties round to even (matching WGSL `round`), never half-away-from-zero.
         assert_eq!(quantize_glyph_px(1.0, 1.0, 14.5, 15.5, 1.0), Some((14, 16)));
-        // HiDPI scale factor scales physical pixel size cleanly.
         assert_eq!(quantize_glyph_px(2.0, 1.0, 8.0, 16.0, 2.0), Some((32, 32)));
-        // Sub-pixel clamps to 1x1; non-positive / non-finite returns None.
         assert_eq!(quantize_glyph_px(0.2, 0.2, 1.0, 1.0, 1.0), Some((1, 1)));
         assert_eq!(quantize_glyph_px(0.0, 1.0, 10.0, 20.0, 1.0), None);
         assert_eq!(quantize_glyph_px(1.0, f32::NAN, 10.0, 20.0, 1.0), None);
@@ -2700,7 +3395,6 @@ mod unit {
 
     #[test]
     fn banded_slug_encoder_packs_tight_bbox_and_descending_bands() {
-        // Two diagonal curves spanning [0.1..0.5] and [0.4..0.9] inside the cell.
         let q = |v: f32| (v * 65535.0).round() as u32;
         let raw_curves = vec![
             q(0.1),
@@ -2727,7 +3421,6 @@ mod unit {
         let by1 = ((bbox >> 24) & 0xFF) as f32 / 255.0;
         assert!(bx0 <= 0.11 && by0 <= 0.21 && bx1 >= 0.89 && by1 >= 0.79);
         assert!(words.len() >= 8 && words.len() % 4 == 0);
-        // Check each H-band is sorted by descending max_x (low 16 bits of word 3).
         for b in 0..4 {
             let hdr = words[b];
             let start = (hdr & 0xFFFF) as usize;
@@ -2743,7 +3436,6 @@ mod unit {
                 prev_max_x = max_x;
             }
         }
-        // Check each V-band is sorted by descending max_y (high 16 bits of word 3).
         for b in 0..4 {
             let hdr = words[4 + b];
             let start = (hdr & 0xFFFF) as usize;
@@ -2759,7 +3451,6 @@ mod unit {
                 prev_max_y = max_y;
             }
         }
-        // Sprite domain stays [0, 0, 255, 255].
         let (sprite_bbox, _) = glyph_font::encode_banded_glyph_texels(&raw_curves, 0, 2, true);
         assert_eq!(sprite_bbox, 0xFFFF_0000);
     }
@@ -2958,8 +3649,6 @@ mod unit {
                     }
                 }
             }
-            // Also probe directly beside every H/V band boundary and bbox edge at a fine
-            // footprint so tight band EPS or rounded-up bbox bounds cannot hide between grid taps.
             let fine_fw: V = (0.002, 0.002);
             let bw = (bx1 - bx0).max(1.0 / 255.0);
             let bh = (by1 - by0).max(1.0 / 255.0);

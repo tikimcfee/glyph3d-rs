@@ -2782,9 +2782,14 @@ fn gpu_stage2_reload_cells_shader_invalidates_and_rebakes_glyph_cache() {
     let _ = comp.render_to_rgba(&gpu, 160, 64, &frame);
     assert_eq!(comp.stats().glyph_cache_bakes, 0);
 
-    // Reloading `stage_cells.wgsl` must rebuild the bake pipeline and clear the cached atlas.
-    comp.reload_shader(&gpu.device, StageShaderKind::Cells, STAGE_CELLS_WGSL)
-        .expect("reload built-in cells shader");
+    // Reloading `StageShaderKind::Cells` (unified `glyph_field_derived.wgsl`) must rebuild the
+    // bake pipeline and clear the cached atlas.
+    comp.reload_shader(
+        &gpu.device,
+        StageShaderKind::Cells,
+        GLYPH_FIELD_DERIVED_WGSL,
+    )
+    .expect("reload built-in unified cells shader");
     let _ = comp.render_to_rgba(&gpu, 160, 64, &frame);
     assert!(
         comp.stats().glyph_cache_bakes > 0,
@@ -2878,7 +2883,7 @@ fn gpu_stage2_midframe_atlas_wrap_replans_both_windows_cleanly() {
         let rows = usize::from(atlas.height()) / 26;
         let cap = cols * rows;
         for i in 0..cap.saturating_sub(6) {
-            let _ = atlas.get_or_insert(GlyphCacheKey {
+            let _ = atlas.get_or_insert(glyph_font::GlyphCacheKey {
                 slot: 400_000 + i as u32,
                 width_px: 12,
                 height_px: 24,
@@ -3268,7 +3273,9 @@ fn gpu_terminal_emoji_clusters_cjk_sprites_and_tofu_render_in_both_modes() {
     let gpu = glyph_gpu::gpu::test_device::context();
     let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
     assert!(
-        comp.font().and_then(StageFont::emoji_source).is_some(),
+        comp.font()
+            .and_then(StageFontMetrics::emoji_source)
+            .is_some(),
         "default StageCompositor must wire SparseEmojiSource"
     );
 
@@ -3321,7 +3328,7 @@ fn gpu_terminal_emoji_clusters_cjk_sprites_and_tofu_render_in_both_modes() {
     };
 
     // Row 0: ASCII, CJK, single emojis, VS16 heart, VS15 heart, ?2027h ZWJ family, skin-tone,
-    // box-drawing sprites, and an unassigned printable codepoint (U+FFFD replacement tofu).
+    // box-drawing sprites, BMP Emoji_Presentation=Yes (⚡, ⌚), and unassigned -> U+FFFD tofu.
     put_ch(&mut screen, 0, 0, 'A', 1, 0, 0);
     put_ch(&mut screen, 0, 2, '漢', 2, 0, 0);
     put_ch(&mut screen, 0, 5, '🔥', 2, 0, 0);
@@ -3336,11 +3343,13 @@ fn gpu_terminal_emoji_clusters_cjk_sprites_and_tofu_render_in_both_modes() {
     put_ch(&mut screen, 0, 26, '\u{10FF00}', 1, 0, 0); // Unassigned -> U+FFFD tofu
     screen.touch_row(0);
 
-    // Row 1: aspect-true centred 🚀 over #005f87 fill + DIM 🔥 vs normal 🔥.
+    // Row 1: aspect-true centred 🚀 over #005f87 fill + DIM 🔥 vs normal 🔥 + BMP ⚡ & ⌚.
     let fill_bg = rgb(0x00, 0x5f, 0x87);
     put_ch(&mut screen, 1, 2, '🚀', 2, fill_bg, 0);
     put_ch(&mut screen, 1, 6, '🔥', 2, 0, attrs::DIM);
     put_ch(&mut screen, 1, 10, '🔥', 2, 0, 0);
+    put_ch(&mut screen, 1, 14, '⚡', 2, 0, 0);
+    put_ch(&mut screen, 1, 18, '⌚', 2, 0, 0);
     screen.touch_row(1);
 
     let cell_size = (16.0f32, 28.0f32);
@@ -3463,18 +3472,20 @@ fn gpu_terminal_emoji_clusters_cjk_sprites_and_tofu_render_in_both_modes() {
             "{label} ZWJ family '👨‍👩‍👧': expected >= 100 untinted bitmap px and 0 fg-green px, got fg={fam_fg} untinted={fam_untinted}"
         );
 
-        // Aspect-true vertical centring on 🚀 over #005f87 fill: top & bottom 1px rows inside the
-        // cell stay pure fill #005f87 while the interior draws vivid rocket colour.
-        let rocket_x = 3 * cell_size.0 as u32;
-        for (strip_name, sy) in [
-            ("top", cell_size.1 as u32 + 1),
-            ("bottom", 2 * cell_size.1 as u32 - 2),
+        // Aspect-true horizontal centring on 🚀 over #005f87 fill: for cell_size=(16,28)
+        // (box_w=32, box_h=28, emoji aspect 136/128=1.0625 => quad_w=29.75, 1.125 px side margin),
+        // the leftmost and rightmost 1 px columns inside cols 2..4 stay pure #005f87 while the
+        // interior draws vivid rocket colour (never stretched across the full 32 px).
+        let rocket_mid_y = cell_size.1 as u32 + cell_size.1 as u32 / 2;
+        for (strip_name, sx) in [
+            ("left", 2 * cell_size.0 as u32),
+            ("right", 4 * cell_size.0 as u32 - 1),
         ] {
-            let i = ((sy * tw + rocket_x) * 4) as usize;
+            let i = ((rocket_mid_y * tw + sx) * 4) as usize;
             let p = [buf[i], buf[i + 1], buf[i + 2]];
             assert!(
                 p[0] <= 4 && p[1].abs_diff(0x5f) <= 4 && p[2].abs_diff(0x87) <= 4,
-                "{label} 🚀 {strip_name} breathing strip must stay pure #005f87, got {p:?}"
+                "{label} 🚀 {strip_name} aspect-margin strip must stay pure #005f87, got {p:?}"
             );
         }
         let (_, _, rocket_warm, _, _) = cell_stats(buf, 1, 2, 2);
@@ -3482,6 +3493,15 @@ fn gpu_terminal_emoji_clusters_cjk_sprites_and_tofu_render_in_both_modes() {
             rocket_warm >= 25,
             "{label} 🚀 must draw coloured ink inside centred box (got {rocket_warm})"
         );
+
+        // BMP Emoji_Presentation=Yes (⚡, ⌚) render untinted full-colour bitmaps.
+        for (name, col) in [("lightning '⚡'", 14u32), ("watch '⌚'", 18u32)] {
+            let (fg_px, untinted_px, _, _, _) = cell_stats(buf, 1, col, 2);
+            assert!(
+                untinted_px >= 35 && fg_px == 0,
+                "{label} {name}: expected >= 35 untinted colour pixels and 0 fg-green px, got fg={fg_px} untinted={untinted_px}"
+            );
+        }
 
         // `attrs::DIM` dims emoji alpha without destroying colour chroma.
         let (_, _, dim_warm, _, dim_luma) = cell_stats(buf, 1, 6, 2);
@@ -3882,4 +3902,755 @@ fn gpu_wide_char_cursor_spans_two_cols_and_translucent_cursor_blends_over_cell_b
         p6[0] > 120 && p6[2] > 100,
         "translucent blue cursor over red cell bg must blend both channels (red>120, blue>100), got {p6:?}"
     );
+}
+
+#[test]
+fn gpu_dirty_row_subrange_upload_and_titlebar_origin_shift_zero_slot_bytes() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    const COLS: u16 = 120;
+    const ROWS: u16 = 40;
+    let cell_size = (8.0f32, 16.0f32);
+    let mut screen = Screen::new(COLS, ROWS);
+    screen.default_bg = rgb(12, 16, 22);
+    screen.default_fg = rgb(235, 240, 248);
+    for r in 0..ROWS {
+        for (c, ch) in format!("line-{r:02}: unified DerivedField sub-range sync")
+            .chars()
+            .enumerate()
+        {
+            screen.row_mut(r)[c].content = ch as u32;
+            screen.row_mut(r)[c].fg = screen.default_fg;
+        }
+        screen.touch_row(r);
+    }
+    screen.cursor.visible = false;
+
+    let bw = f32::from(COLS) * cell_size.0;
+    let bh = f32::from(ROWS) * cell_size.1;
+    let title = title_bar();
+    let total_h = bh + title.size.1;
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -total_h * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+
+    let render = |comp: &mut StageCompositor, s: &Screen, with_title: bool| {
+        let win = WindowDraw {
+            id: WindowId(301),
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, if with_title { total_h } else { bh }),
+            clip: None,
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: with_title.then_some(&title),
+            content: WindowContent::Terminal {
+                screen: s,
+                cell_size,
+                cursor_visible: false,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.02, 0.02, 0.03, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        let px = comp.render_to_rgba(&gpu, bw as u32, total_h as u32, &frame);
+        (px, comp.stats(), comp.last_terminal_sync_stats())
+    };
+
+    // 1. Initial upload: all 40 rows (120 * 40 * 20 = 96,000 B).
+    let (_px0, s0, sync0) = render(&mut comp, &screen, false);
+    assert_eq!(s0.terminal_uploads, 1);
+    assert_eq!(s0.terminal_rows_rebuilt, u32::from(ROWS));
+    assert_eq!(
+        sync0.slot_bytes_uploaded,
+        u64::from(COLS) * u64::from(ROWS) * 20
+    );
+
+    // 2. Unchanged frame: 0 slot bytes, 0 item bytes.
+    let (_px1, s1, sync1) = render(&mut comp, &screen, false);
+    assert_eq!(s1.terminal_uploads, 0);
+    assert_eq!(sync1.slot_bytes_uploaded, 0);
+    assert_eq!(sync1.item_bytes_uploaded, 0);
+
+    // 3. Touch ONLY row 17: sub-range sync must upload EXACTLY `cols * 20` = 2,400 B (NOT 96 KiB).
+    for c in 0..8 {
+        screen.row_mut(17)[c].content = 'W' as u32;
+        screen.row_mut(17)[c].fg = rgb(255, 80, 40);
+    }
+    screen.touch_row(17);
+    let (px2, s2, sync2) = render(&mut comp, &screen, false);
+    assert_eq!(s2.terminal_uploads, 1);
+    assert_eq!(s2.terminal_rows_rebuilt, 1);
+    assert_eq!(
+        sync2.slot_bytes_uploaded,
+        u64::from(COLS) * 20,
+        "1 dirty 120-col row must upload exact 2,400 B sub-range: {sync2:?}"
+    );
+    let tw = bw as usize;
+    let mut orange_r17 = 0usize;
+    for y in (17 * 16)..(18 * 16) {
+        for x in 0..(8 * 8) {
+            let i = (y * tw + x) * 4;
+            if px2[i] > 170 && px2[i + 2] < 80 {
+                orange_r17 += 1;
+            }
+        }
+    }
+    assert!(
+        orange_r17 > 40,
+        "dirty row 17 update must render: {orange_r17}"
+    );
+
+    // 4. Titlebar toggle shifts `content.y` by +22 px: uploads ONLY the 80 B ItemParamsGpu,
+    //    ZERO DerivedSlot bytes!
+    let (px_titled, s3, sync3) = render(&mut comp, &screen, true);
+    assert_eq!(s3.terminal_uploads, 0);
+    assert_eq!(s3.terminal_rows_rebuilt, 0);
+    assert_eq!(
+        sync3.slot_bytes_uploaded, 0,
+        "content.xy shift must upload 0 slot bytes: {sync3:?}"
+    );
+    assert_eq!(
+        sync3.item_bytes_uploaded, 80,
+        "content.xy shift must upload only 80 B ItemParamsGpu: {sync3:?}"
+    );
+    // Verify row 17's orange text actually shifted down by `title.size.1` (22 px).
+    let y_off = title.size.1 as usize;
+    let mut shifted_orange = 0usize;
+    for y in (y_off + 17 * 16)..(y_off + 18 * 16) {
+        for x in 0..(8 * 8) {
+            let i = (y * tw + x) * 4;
+            if px_titled[i] > 170 && px_titled[i + 2] < 80 {
+                shifted_orange += 1;
+            }
+        }
+    }
+    assert!(
+        shifted_orange > 40,
+        "shifted terminal ink must appear at +title_h: {shifted_orange}"
+    );
+}
+
+#[test]
+fn gpu_hard_rect_adjacent_translucent_selection_cells_have_zero_seam() {
+    use crate::frame::CellSelection;
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    let cell_size = (16.0f32, 24.0f32);
+    let mut screen = Screen::new(8, 2);
+    screen.default_bg = rgb(10, 14, 22);
+    screen.cursor.visible = false;
+
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let (tw, th) = (bw as u32, bh as u32);
+    let sel = CellSelection {
+        start_row: 0,
+        start_col: 1,
+        end_row: 0,
+        end_col: 6,
+        block: false,
+        bg: term_cells::rgba(80, 140, 255, 128),
+        fg: None,
+    };
+    let win = WindowDraw {
+        id: WindowId(302),
+        transform: Transform3D::from_translation(Vec3::ZERO),
+        bounds: Bounds3D::flat(bw, bh),
+        clip: None,
+        focused: false,
+        urgent: false,
+        kill_arm_progress: 0.0,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Terminal {
+            screen: &screen,
+            cell_size,
+            cursor_visible: false,
+            selection: Some(sel),
+        },
+        overlays: &[],
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: StageCamera {
+            target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+            ..StageCamera::default()
+        },
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        windows: &[win],
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+    let px = comp.render_to_rgba(&gpu, tw, th, &frame);
+    let y = 12usize;
+    let cell_w = 16usize;
+    let ref_x = cell_w + 8;
+    let ref_i = (y * tw as usize + ref_x) * 4;
+    let ref_px = [px[ref_i], px[ref_i + 1], px[ref_i + 2], px[ref_i + 3]];
+    assert!(
+        ref_px[2] > 140 && ref_px[2] < 245,
+        "translucent selection must blend over dark panel: {ref_px:?}"
+    );
+    // Every pixel across adjacent cells cols 1..6 (including cell boundaries x=31,32,47,48,63,64,79,80)
+    // must match ref_px identically — zero double-blend fringe seam and zero gap!
+    for x in cell_w..(6 * cell_w) {
+        let i = (y * tw as usize + x) * 4;
+        let got = [px[i], px[i + 1], px[i + 2], px[i + 3]];
+        assert_eq!(
+            got, ref_px,
+            "SHAPE_MODE_HARD_RECT seam/gap at x={x}: got {got:?}, expected {ref_px:?}"
+        );
+    }
+}
+
+#[test]
+fn gpu_gles_downlevel_zero_storage_buffers_matches_desktop_in_both_modes() {
+    use term_cells::CLUSTER_BASE;
+
+    // 1. Verify lowered GLES 3.1 WGSL has ZERO storage buffers and validates under Capabilities::empty().
+    let gles_wgsl = glyph_field_derived::gles_source(GLYPH_FIELD_DERIVED_WGSL);
+    let module = naga::front::wgsl::parse_str(&gles_wgsl)
+        .unwrap_or_else(|e| panic!("gles parse: {}", e.emit_to_string(&gles_wgsl)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("gles validate: {}", e.emit_to_string(&gles_wgsl)));
+    for (_, var) in module.global_variables.iter() {
+        assert!(
+            !matches!(var.space, naga::AddressSpace::Storage { .. }),
+            "GLES 3.1 shader must declare 0 storage buffers, found {:?}",
+            var.name
+        );
+    }
+
+    // 2. Render identical rich scene (terminal + wide CJK + emojis + ZWJ + box sprites + clip box
+    //    + HUD text) on desktop 3-bind-group AND GLES 3.1 downlevel (AnalyticSlug + CachedAtlas).
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    let mut screen = Screen::new(22, 3);
+    screen.default_bg = rgb(12, 16, 24);
+    let fg = rgb(220, 240, 255);
+    screen.default_fg = fg;
+    screen.cursor.visible = false;
+    for (col, ch) in "GLES3.1".chars().enumerate() {
+        screen.row_mut(0)[col] = Cell {
+            content: ch as u32,
+            fg,
+            ..Cell::BLANK
+        };
+    }
+    screen.row_mut(0)[8] = Cell {
+        content: '漢' as u32,
+        fg,
+        width: 2,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[9] = Cell {
+        content: 0,
+        fg,
+        width: 0,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[11] = Cell {
+        content: '🔥' as u32,
+        fg,
+        width: 2,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[12] = Cell {
+        content: 0,
+        fg,
+        width: 0,
+        ..Cell::BLANK
+    };
+    screen.clusters.push("👨\u{200D}👩\u{200D}👧".to_owned());
+    screen.row_mut(0)[14] = Cell {
+        content: CLUSTER_BASE,
+        fg,
+        width: 2,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[15] = Cell {
+        content: 0,
+        fg,
+        width: 0,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[17] = Cell {
+        content: '⚡' as u32,
+        fg,
+        width: 2,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[18] = Cell {
+        content: 0,
+        fg,
+        width: 0,
+        ..Cell::BLANK
+    };
+    screen.row_mut(1)[0] = Cell {
+        content: '┌' as u32,
+        fg,
+        ..Cell::BLANK
+    };
+    screen.row_mut(1)[1] = Cell {
+        content: '─' as u32,
+        fg,
+        ..Cell::BLANK
+    };
+    screen.row_mut(1)[2] = Cell {
+        content: '┐' as u32,
+        fg,
+        ..Cell::BLANK
+    };
+    screen.touch_row(0);
+    screen.touch_row(1);
+
+    let cell_size = (14.0f32, 26.0f32);
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let (tw, th) = (bw as u32 + 20, bh as u32 + 48);
+    let slab = Transform3D::from_translation(Vec3::new(10.0, -10.0, 0.0));
+    let bounds = Bounds3D::flat(bw, bh);
+    let clip = ClipBox::from_slab(slab, bounds);
+
+    let mut hud = UiDrawList::new(tw as f32, th as f32);
+    hud.texts.push(UiText {
+        pos: [10.0, bh + 16.0],
+        text: "HUD 🚀 OK".to_owned(),
+        color: [0.3, 1.0, 0.5, 1.0],
+        font_px: 20.0,
+        max_width: None,
+        z: 0.2,
+    });
+    let cam = StageCamera {
+        target: Vec3::new(tw as f32 * 0.5, -(th as f32) * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+
+    let render_cfg = |comp: &mut StageCompositor, gles: bool, mode: GlyphRenderMode| {
+        comp.set_gles_downlevel(gles);
+        assert_eq!(comp.is_gles_downlevel(), gles);
+        let win = WindowDraw {
+            id: WindowId(303),
+            transform: slab,
+            bounds,
+            clip: Some(clip),
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: &screen,
+                cell_size,
+                cursor_visible: false,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: Some(mode),
+        };
+        let hud_layer = HudLayerDraw {
+            layer_id: LayerSurfaceId(303),
+            rect: Rect2D::new(0.0, 0.0, tw as f32, th as f32),
+            draw_list: &hud,
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.03, 0.04, 0.06, 1.0],
+            windows: &[win],
+            hud_layers: &[hud_layer],
+            drag_hint: None,
+            glyph_mode: Some(mode),
+        };
+        comp.render_to_rgba(&gpu, tw, th, &frame)
+    };
+
+    let desk_analytic = render_cfg(&mut comp, false, GlyphRenderMode::AnalyticSlug);
+    let gles_analytic = render_cfg(&mut comp, true, GlyphRenderMode::AnalyticSlug);
+    let max_diff_analytic = desk_analytic
+        .iter()
+        .zip(gles_analytic.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff_analytic <= 2,
+        "GLES 3.1 AnalyticSlug must match desktop tightly (max_diff={max_diff_analytic})"
+    );
+
+    // GLES 3.1 CachedAtlas: bake pass + MODE_BITMAP emoji overflow via GLES dynamic uniforms.
+    let gles_cached_1 = render_cfg(&mut comp, true, GlyphRenderMode::CachedAtlas);
+    assert!(comp.glyph_cache_allocated());
+    assert!(comp.stats().glyph_cache_bakes > 5);
+    let gles_cached_2 = render_cfg(&mut comp, true, GlyphRenderMode::CachedAtlas);
+    assert_eq!(comp.stats().glyph_cache_bakes, 0);
+    assert_eq!(gles_cached_1, gles_cached_2);
+    let desk_cached = render_cfg(&mut comp, false, GlyphRenderMode::CachedAtlas);
+    let max_diff_cached = desk_cached
+        .iter()
+        .zip(gles_cached_2.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff_cached <= 2,
+        "GLES 3.1 CachedAtlas + emoji overflow must match desktop tightly (max_diff={max_diff_cached})"
+    );
+
+    // GLES 3.1 Overdraw debug mode renders cleanly without validation errors.
+    comp.set_debug_overlay(DebugOverlayFlags {
+        overdraw: true,
+        ..DebugOverlayFlags::default()
+    });
+    let gles_overdraw = render_cfg(&mut comp, true, GlyphRenderMode::AnalyticSlug);
+    assert!(gles_overdraw.iter().any(|&v| v > 10));
+    comp.set_debug_overlay(DebugOverlayFlags::default());
+    comp.set_gles_downlevel(false);
+}
+
+#[test]
+fn gpu_shared_atlas_constructor_shares_single_atlas_and_stays_under_10_mib() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let pipelines = Arc::new(Mutex::new(DerivedPipelines::new(&gpu.device)));
+    let stage_font = load_stage_font(None).expect("bundled stage font loads");
+    let (atlas, family, emoji) = stage_font.into_parts();
+    let shared_atlas = {
+        let p = pipelines.lock().expect("lock pipelines");
+        Arc::new(Mutex::new(SharedGlyphAtlas::new(
+            &gpu.device,
+            &gpu.queue,
+            p.layouts(),
+            atlas,
+            emoji,
+        )))
+    };
+
+    let mut comp_a = StageCompositor::with_shared_atlas(
+        &gpu,
+        OFFSCREEN_FORMAT,
+        Arc::clone(&pipelines),
+        Arc::clone(&shared_atlas),
+        family,
+    );
+    let comp_b = StageCompositor::with_shared_atlas(
+        &gpu,
+        OFFSCREEN_FORMAT,
+        Arc::clone(&pipelines),
+        Arc::clone(&shared_atlas),
+        family,
+    );
+    assert!(Arc::ptr_eq(comp_a.shared_atlas(), comp_b.shared_atlas()));
+    assert!(Arc::ptr_eq(
+        comp_a.shared_pipelines(),
+        comp_b.shared_pipelines()
+    ));
+    assert!(!comp_a.glyph_cache_allocated());
+    assert!(!comp_b.glyph_cache_allocated());
+
+    let mut hud = UiDrawList::new(320.0, 64.0);
+    hud.texts.push(UiText {
+        pos: [8.0, 12.0],
+        text: "Shared 🔥😀❤️⚡⌚🚀👍🏽 漢字".to_owned(),
+        color: [1.0; 4],
+        font_px: 24.0,
+        max_width: None,
+        z: 0.1,
+    });
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: [0.02, 0.02, 0.03, 1.0],
+        windows: &[],
+        hud_layers: &[HudLayerDraw {
+            layer_id: LayerSurfaceId(304),
+            rect: Rect2D::new(0.0, 0.0, 320.0, 64.0),
+            draw_list: &hud,
+        }],
+        drag_hint: None,
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+    let _ = comp_a.render_to_rgba(&gpu, 320, 64, &frame);
+    assert!(!comp_a.glyph_cache_allocated());
+    let vram = shared_atlas.lock().expect("lock atlas").gpu_bytes();
+    assert!(
+        vram > 0 && vram < 10 * 1024 * 1024,
+        "SharedGlyphAtlas with emojis must stay compact (< 10 MiB), got {vram} B"
+    );
+    eprintln!("measured SharedGlyphAtlas::gpu_bytes() with emojis = {vram} B");
+}
+
+#[test]
+fn gpu_live_font_weight_applies_to_active_non_default_variable_family_and_keeps_emojis() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    assert!(
+        comp.set_font_family("monaspace-argon"),
+        "bundled monaspace-argon must be swappable"
+    );
+
+    let mut screen = Screen::new(20, 2);
+    screen.default_bg = rgb(10, 14, 22);
+    screen.default_fg = rgb(235, 240, 248);
+    for (c, ch) in "HHH MMM NNN".chars().enumerate() {
+        screen.row_mut(0)[c].content = ch as u32;
+        screen.row_mut(0)[c].fg = screen.default_fg;
+    }
+    screen.row_mut(0)[13] = Cell {
+        content: '🔥' as u32,
+        fg: rgb(30, 255, 110),
+        width: 2,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[14] = Cell {
+        content: 0,
+        fg: rgb(30, 255, 110),
+        width: 0,
+        ..Cell::BLANK
+    };
+    screen.touch_row(0);
+    screen.cursor.visible = false;
+
+    let cell_size = (12.0f32, 24.0f32);
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let (tw, th) = (bw as u32, bh as u32);
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+    let render = |comp: &mut StageCompositor| {
+        let win = WindowDraw {
+            id: WindowId(305),
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: &screen,
+                cell_size,
+                cursor_visible: false,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.02, 0.02, 0.03, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, tw, th, &frame)
+    };
+
+    comp.set_text_render_config(
+        &gpu,
+        TextRenderConfig {
+            gamma: 1.0,
+            softness: 1.0,
+            font_weight: 300.0,
+        },
+    );
+    let px_light = render(&mut comp);
+    comp.set_text_render_config(
+        &gpu,
+        TextRenderConfig {
+            gamma: 1.0,
+            softness: 1.0,
+            font_weight: 700.0,
+        },
+    );
+    let px_heavy = render(&mut comp);
+
+    // Active family stayed monaspace-argon after weight reload.
+    {
+        let shared = comp.shared_atlas().lock().expect("lock atlas");
+        assert_eq!(
+            shared.font_atlas().family_id("monaspace-argon"),
+            comp.active_family()
+        );
+    }
+
+    // Strokes in cols 0..11 measurably thickened from wght 300 -> 700.
+    let col_energy = |buf: &[u8]| -> u64 {
+        let mut sum = 0u64;
+        for y in 0..24u32 {
+            for x in 0..(11 * 12) {
+                let i = ((y * tw + x) * 4) as usize;
+                sum += u64::from(buf[i]) + u64::from(buf[i + 1]) + u64::from(buf[i + 2]);
+            }
+        }
+        sum
+    };
+    assert!(
+        col_energy(&px_heavy) > col_energy(&px_light) + 40_000,
+        "monaspace-argon wght 300 -> 700 must visibly thicken strokes ({} vs {})",
+        col_energy(&px_heavy),
+        col_energy(&px_light)
+    );
+
+    // 🔥 emoji in cols 13..15 kept rendering in warm untinted colour after weight reload.
+    let mut fire_warm = 0usize;
+    for y in 0..24u32 {
+        for x in (13 * 12)..(15 * 12) {
+            let i = ((y * tw + x) * 4) as usize;
+            if px_heavy[i] > px_heavy[i + 2].saturating_add(50) && px_heavy[i] > 100 {
+                fire_warm += 1;
+            }
+        }
+    }
+    assert!(
+        fire_warm >= 25,
+        "🔥 emoji must survive active-family weight reload (got {fire_warm} warm px)"
+    );
+}
+
+#[test]
+fn gpu_cells_shader_reload_commits_tinted_unified_shader_and_resets_cleanly() {
+    const SURFACE: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, SURFACE);
+
+    let mut hud = UiDrawList::new(W as f32, H as f32);
+    hud.texts.push(UiText {
+        pos: [16.0, 24.0],
+        text: "HOT RELOAD CELLS".to_owned(),
+        color: [1.0, 0.2, 0.1, 1.0],
+        font_px: 32.0,
+        max_width: None,
+        z: 0.1,
+    });
+    let hud_layers = [HudLayerDraw {
+        layer_id: LayerSurfaceId(306),
+        rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),
+        draw_list: &hud,
+    }];
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: CLEAR,
+        windows: &[],
+        hud_layers: &hud_layers,
+        drag_hint: None,
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+
+    let base_rgba = render_format(&mut comp, &gpu, OFFSCREEN_FORMAT, &frame);
+    let base_bgra = render_format(&mut comp, &gpu, SURFACE, &frame);
+    assert!(comp.cells_override.is_none());
+
+    // Tint the unified `glyph_field_derived.wgsl` foreground output channels (red -> blue).
+    let tinted = GLYPH_FIELD_DERIVED_WGSL.replace(
+        "let fg_rgb = srgb_to_output(in.color_alpha.rgb) * fg_alpha;",
+        "let fg_rgb = srgb_to_output(in.color_alpha.bgr) * fg_alpha;",
+    );
+    assert_ne!(tinted, GLYPH_FIELD_DERIVED_WGSL, "tint edit must land");
+    let report = comp
+        .reload_shader(&gpu.device, StageShaderKind::Cells, &tinted)
+        .expect("tinted unified cells shader reloads");
+    assert_eq!(report.shader, StageShaderKind::Cells);
+    assert_eq!(report.formats_rebuilt, 2);
+    assert!(comp.cells_override.is_some());
+
+    let tinted_rgba = render_format(&mut comp, &gpu, OFFSCREEN_FORMAT, &frame);
+    let tinted_bgra = render_format(&mut comp, &gpu, SURFACE, &frame);
+    assert!(differing_pixels(&tinted_rgba, &base_rgba) > 400);
+    assert!(differing_pixels(&tinted_bgra, &base_bgra) > 400);
+
+    // Reset returns to sharing `shared_pipelines` and restores byte-identical output.
+    let reset = comp
+        .reset_shader(&gpu.device, StageShaderKind::Cells)
+        .expect("reset cells shader");
+    assert_eq!(reset.formats_rebuilt, 2);
+    assert!(comp.cells_override.is_none());
+    assert_eq!(
+        render_format(&mut comp, &gpu, OFFSCREEN_FORMAT, &frame),
+        base_rgba
+    );
+    assert_eq!(render_format(&mut comp, &gpu, SURFACE, &frame), base_bgra);
+}
+
+#[test]
+fn gpu_with_font_none_renders_shapes_cleanly_without_panicking() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::with_font(&gpu, OFFSCREEN_FORMAT, None);
+    assert!(!comp.has_font());
+    assert!(comp.font().is_none());
+    assert!(comp.active_family().is_none());
+    assert!(!comp.set_font_family("monaspace-neon"));
+    assert!(comp.shared_atlas().lock().expect("lock").gpu_bytes() < 256 * 1024);
+
+    let screen = terminal_screen();
+    let hud = hud_list();
+    let sc = scene();
+    let win = WindowDraw {
+        id: WindowId(307),
+        transform: sc.term,
+        bounds: TERM_BOUNDS,
+        clip: Some(ClipBox::from_slab(sc.term, TERM_BOUNDS)),
+        focused: true,
+        urgent: false,
+        kill_arm_progress: 0.0,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Terminal {
+            screen: &screen,
+            cell_size: CELL,
+            cursor_visible: true,
+            selection: None,
+        },
+        overlays: &[],
+        glyph_mode: None,
+    };
+    let hud_layer = HudLayerDraw {
+        layer_id: LayerSurfaceId(307),
+        rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),
+        draw_list: &hud,
+    };
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: CLEAR,
+        windows: &[win],
+        hud_layers: &[hud_layer],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+    let px = comp.render_to_rgba(&gpu, W, H, &frame);
+    let bar = pixel(&px, W - 20, H - 6);
+    assert!(
+        bar[0] > 220 && bar[1] < 40 && bar[2] > 220,
+        "fontless compositor must still render HUD shapes: {bar:?}"
+    );
+    assert_eq!(comp.stats().cell_instances, 0);
+    assert_eq!(comp.stats().terminal_instances, 0);
 }

@@ -1,17 +1,20 @@
 //! CPU-side GPU records and builders for `glyph-compose` (no `wgpu`).
 //!
 //! Everything here is plain data the renderer uploads verbatim: the per-draw uniform
-//! ([`DrawUniform`], one 256-byte slot per draw), instanced SDF shapes ([`ShapeInstance`],
-//! `stage_shapes.wgsl`) and instanced fills/Slug glyphs ([`CellInstance`], `stage_cells.wgsl`),
-//! plus the builders that turn a `glyph-ui` draw list, a text run or a terminal [`Screen`]
-//! into them. Keeping these off the GPU side makes them unit-testable and lets
+//! ([`DrawUniform`], one 256-byte slot per draw), instanced SDF/hard-rect shapes
+//! ([`ShapeInstance`], `stage_shapes.wgsl`), cached-atlas glyph instances ([`CellInstance`],
+//! `stage_cells_cached.wgsl`), and unified `DerivedSlot` + `ItemParamsGpu` builders for
+//! `glyph-field-derived`. Keeping these off the GPU side makes them unit-testable and lets
 //! `--no-default-features` builds share them.
 
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use glyph_font::{text_display_cols, EmojiSource, FamilyId, FontAtlas, BLANK_SLOT};
+use glyph_field_derived::DerivedSlot;
+use glyph_font::{
+    text_display_cols, EmojiSource, FamilyId, FontAtlas, GlyphCacheAtlas, GlyphCacheKey, BLANK_SLOT,
+};
 use glyph_text::SparseEmojiSource;
 use glyph_ui::{UiDrawList, UiRect};
 use glyph_wm::{ClipBox, Transform3D};
@@ -36,7 +39,7 @@ pub const FLAG_SRC_RECT: u32 = 32;
 /// constant heat increment, drawn by the additive debug pipelines (`1 << 6`: bit 5 is
 /// [`FLAG_SRC_RECT`]).
 pub const FLAG_DEBUG_OVERDRAW: u32 = 64;
-/// Shader flag bit (`stage_cells.wgsl` glyph cache bake): encode baked scalar coverage as
+/// Shader flag bit (`glyph_field_derived.wgsl` glyph cache bake): encode baked scalar coverage as
 /// `sqrt(cov)` in `R8Unorm` (decoded via `v * v` in `stage_cells_cached.wgsl`), preserving
 /// sub-1% coverage precision under perceptual `text_gamma < 1.0`.
 pub const FLAG_BAKE_SQRT: u32 = 128;
@@ -45,6 +48,9 @@ pub const FLAG_BAKE_SQRT: u32 = 128;
 pub const SHAPE_MODE_GRID: f32 = 1.0;
 /// `ShapeInstance::style[3]`: draw the rect as a diagonal caution-stripe hazard warning overlay.
 pub const SHAPE_MODE_HAZARD: f32 = 2.0;
+/// `ShapeInstance::style[3]`: draw a zero-fringe hard solid rect (skips `AA_MARGIN` and
+/// `sd_round_box` so adjacent translucent terminal selection cells tile with a 0-px seam).
+pub const SHAPE_MODE_HARD_RECT: f32 = 4.0;
 
 /// Primary diagonal caution-stripe sRGB RGBA colour (high-visibility warning amber-gold).
 pub const HAZARD_STRIPE_AMBER: [f32; 4] = [1.0, 0.74, 0.06, 1.0];
@@ -282,6 +288,19 @@ impl ShapeInstance {
         }
     }
 
+    /// A zero-fringe hard solid rect (`SHAPE_MODE_HARD_RECT`) for terminal panels, per-cell
+    /// backgrounds, cursors, and underline/strikethrough rules.
+    #[must_use]
+    pub const fn hard_rect(rect: [f32; 4], fill: [f32; 4], z: f32) -> Self {
+        Self {
+            rect,
+            fill,
+            border: [0.0; 4],
+            style: [0.0, 0.0, z, SHAPE_MODE_HARD_RECT],
+            corners: 0,
+        }
+    }
+
     /// Convert a `glyph-ui` rect, offset by `(dx, dy)` and lifted by `z_base`.
     #[must_use]
     pub fn from_ui(r: &UiRect, dx: f32, dy: f32, z_base: f32) -> Self {
@@ -296,7 +315,7 @@ impl ShapeInstance {
     }
 }
 
-/// One instanced fill or Slug glyph (`stage_cells.wgsl`).
+/// One instanced fill or cached glyph (`stage_cells_cached.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct CellInstance {
@@ -336,11 +355,50 @@ impl CellInstance {
     }
 }
 
+/// Camera uniform matching `struct Camera` at `@group(0) @binding(0)` of
+/// `glyph_field_derived.wgsl` (exact 96 B = `6 × vec4`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct FieldCameraUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub eye: [f32; 3],
+    pub _pad0: f32,
+    pub viewport: [f32; 2],
+    pub px_scale: f32,
+    pub time: f32,
+}
+
+impl FieldCameraUniform {
+    /// Construct a `Camera` uniform block from `view_proj`, physical `viewport_px`, and `scale`.
+    #[must_use]
+    pub fn new(view_proj: Mat4, eye: Vec3, viewport_px: (f32, f32), px_scale: f32) -> Self {
+        Self {
+            view_proj: view_proj.to_cols_array_2d(),
+            eye: eye.to_array(),
+            _pad0: 0.0,
+            viewport: [viewport_px.0.max(1.0), viewport_px.1.max(1.0)],
+            px_scale: if px_scale.is_finite() && px_scale > 0.0 {
+                px_scale
+            } else {
+                1.0
+            },
+            time: 0.0,
+        }
+    }
+}
+
 /// Pack a `[0, 1]` sRGB RGBA float colour into `term_cells::rgba` layout.
 #[must_use]
 pub fn pack_rgba(c: [f32; 4]) -> u32 {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     term_cells::rgba(q(c[0]), q(c[1]), q(c[2]), q(c[3]))
+}
+
+/// Unpack a `term_cells::rgba` colour into `[0, 1]` sRGB RGBA floats.
+#[must_use]
+pub fn unpack_rgba(c: u32) -> [f32; 4] {
+    let ch = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
+    [ch(0), ch(8), ch(16), ch(24)]
 }
 
 /// Model matrix of a window slab whose surface-local content is top-left origin, `+Y` down:
@@ -359,6 +417,22 @@ pub fn hud_view_proj(viewport: (f32, f32)) -> Mat4 {
     Mat4::from_cols(
         glam::Vec4::new(2.0 / w, 0.0, 0.0, 0.0),
         glam::Vec4::new(0.0, -2.0 / h, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, 1.0 / 8000.0, 0.0),
+        glam::Vec4::new(-1.0, 1.0, 0.5, 1.0),
+    )
+}
+
+/// `+Y up` screen-space HUD orthographic projection for the unified `glyph_field_derived` shader:
+/// `(0, 0)` maps to top-left NDC `(-1, +1)` and `(w, -h)` maps to bottom-right NDC `(+1, -1)`,
+/// matching [`hud_view_proj`]'s reverse-Z depth (`0.5 + z / 8000`) and keeping `glyph_uv.y`
+/// right-side-up without a negative-Y matrix flip.
+#[must_use]
+pub fn hud_view_proj_y_up(viewport: (f32, f32)) -> Mat4 {
+    let w = viewport.0.max(1.0);
+    let h = viewport.1.max(1.0);
+    Mat4::from_cols(
+        glam::Vec4::new(2.0 / w, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 2.0 / h, 0.0, 0.0),
         glam::Vec4::new(0.0, 0.0, 1.0 / 8000.0, 0.0),
         glam::Vec4::new(-1.0, 1.0, 0.5, 1.0),
     )
@@ -431,6 +505,371 @@ fn family_layout_metrics(atlas: &FontAtlas, family: FamilyId) -> (f32, (f32, f32
     (aspect, underline, strike)
 }
 
+/// Quantize a glyph cell's physical pixel dimensions using round-half-to-even so the CPU atlas
+/// key matches `stage_cells_cached.wgsl`'s `round(abs(inst.rect.zw * draw.aux.xy) * scale)`.
+#[must_use]
+pub(crate) fn quantize_glyph_px(
+    rect_w: f32,
+    rect_h: f32,
+    aux_x: f32,
+    aux_y: f32,
+    scale: f32,
+) -> Option<(u16, u16)> {
+    if !(rect_w.is_finite()
+        && rect_h.is_finite()
+        && aux_x.is_finite()
+        && aux_y.is_finite()
+        && rect_w > 0.0
+        && rect_h > 0.0
+        && aux_x > 0.0
+        && aux_y > 0.0)
+    {
+        return None;
+    }
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let wf = ((rect_w * aux_x).abs() * s).round_ties_even().max(1.0);
+    let hf = ((rect_h * aux_y).abs() * s).round_ties_even().max(1.0);
+    if !wf.is_finite() || !hf.is_finite() || wf > f32::from(u16::MAX) || hf > f32::from(u16::MAX) {
+        return None;
+    }
+    Some((wf as u16, hf as u16))
+}
+
+/// Active family metrics and optional sparse emoji handle cached alongside a shared
+/// `SharedGlyphAtlas` so measuring text and computing cell fitting never needs a mutex lock.
+#[derive(Clone)]
+pub struct StageFontMetrics {
+    pub family: FamilyId,
+    /// Cell aspect (advance / line height) of `family`.
+    pub aspect: f32,
+    /// Underline `(top, thickness)` in cell units from the top.
+    pub underline: (f32, f32),
+    /// Strikethrough `(top, thickness)` in cell units from the top.
+    pub strike: (f32, f32),
+    emoji_source: Option<Arc<SparseEmojiSource>>,
+}
+
+impl StageFontMetrics {
+    /// Extract layout metrics for `family` from `atlas`.
+    #[must_use]
+    pub fn from_atlas(
+        atlas: &FontAtlas,
+        family: FamilyId,
+        emoji_source: Option<Arc<SparseEmojiSource>>,
+    ) -> Self {
+        let (aspect, underline, strike) = family_layout_metrics(atlas, family);
+        Self {
+            family,
+            aspect,
+            underline,
+            strike,
+            emoji_source,
+        }
+    }
+
+    /// Shared sparse colour-emoji source wired into the atlas, if any.
+    #[must_use]
+    pub fn emoji_source(&self) -> Option<&Arc<SparseEmojiSource>> {
+        self.emoji_source.as_ref()
+    }
+
+    /// Advance of one monospace column at `font_px` line height.
+    #[must_use]
+    pub fn advance(&self, font_px: f32) -> f32 {
+        font_px * self.aspect
+    }
+
+    /// Width in px of `text` at `font_px` using grapheme-cluster display columns.
+    #[must_use]
+    pub fn measure(&self, text: &str, font_px: f32) -> f32 {
+        text_display_cols(text) as f32 * self.advance(font_px)
+    }
+
+    /// Integer-pixel-snapped vertical inset `(glyph_y_off_px, glyph_h_px)` inside `cell_size` for
+    /// non-sprite outline glyphs so letters preserve their natural aspect without vertical stretch
+    /// while sprites span full `cell_size.1`.
+    #[must_use]
+    pub fn fitted_outline_px(&self, cell_size: (f32, f32)) -> (f32, f32) {
+        let (cw, ch) = cell_size;
+        if cw > 0.5 && ch > 0.5 && self.aspect > 0.0 {
+            let nat_h = (cw / self.aspect).round().clamp(1.0, ch);
+            if nat_h + 0.5 < ch {
+                let y_off_px = ((ch - nat_h) * 0.5).floor();
+                (y_off_px, nat_h)
+            } else {
+                (0.0, ch)
+            }
+        } else {
+            (0.0, ch.max(0.0))
+        }
+    }
+}
+
+/// Result counts returned by [`build_terminal_row_unified`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerminalRowBuildStats {
+    /// Non-blank glyph slots emitted into `slots_out` (all ink in `AnalyticSlug`, or
+    /// `MODE_BITMAP` color emojis + oversized outlines in `CachedAtlas`).
+    pub field_slots: u32,
+    /// Cached monochrome glyph instances appended to `cached_ink_out` (0 in `AnalyticSlug`).
+    pub cached_glyphs: u32,
+}
+
+/// Build one terminal row into hard-rect fill shapes (`fills_out`, `lines_out`), fixed-grid
+/// `cols`-long `DerivedSlot`s (`slots_out`, blank cells set to [`DerivedSlot::blank`]), and
+/// (when `cached` is `Some`) cached-atlas monochrome glyphs (`cached_ink_out`).
+///
+/// In `AnalyticSlug` (`cached = None`), every visible glyph writes into `slots_out[col]`.
+/// In `CachedAtlas` (`cached = Some(...)`), `MODE_BITMAP` colour emojis and oversized glyphs
+/// (> tile cap) write into `slots_out[col]` as analytic overflow while cached monochrome outlines
+/// and sprites write into `cached_ink_out` and leave `slots_out[col] = DerivedSlot::blank()`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reusable per-row scratch slices avoid heap allocations on dirty terminal updates"
+)]
+pub fn build_terminal_row_unified(
+    atlas: &mut FontAtlas,
+    metrics: &StageFontMetrics,
+    screen: &Screen,
+    row: usize,
+    cell_size: (f32, f32),
+    block_cursor_col: Option<usize>,
+    selection: Option<RowSelection>,
+    fills_out: &mut Vec<ShapeInstance>,
+    lines_out: &mut Vec<ShapeInstance>,
+    slots_out: &mut Vec<DerivedSlot>,
+    mut cached: Option<(&mut GlyphCacheAtlas, f32, &mut Vec<CellInstance>)>,
+) -> TerminalRowBuildStats {
+    let cols = usize::from(screen.cols);
+    slots_out.clear();
+    slots_out.resize(cols, DerivedSlot::blank());
+    fills_out.clear();
+    lines_out.clear();
+    if let Some((_, _, ref mut cached_out)) = cached {
+        cached_out.clear();
+    }
+
+    let (cw, ch) = (cell_size.0.max(0.0), cell_size.1.max(0.0));
+    let (glyph_y_off_px, glyph_h_px) = metrics.fitted_outline_px((cw, ch));
+    let (glyph_y_off_frac, glyph_h_frac) = if ch > 0.0 {
+        (glyph_y_off_px / ch, glyph_h_px / ch)
+    } else {
+        (0.0, 1.0)
+    };
+
+    let default_bg_opaque = screen.default_bg | 0xFF00_0000;
+    let cells = screen
+        .cells
+        .get(row * cols..(row + 1) * cols)
+        .unwrap_or(&[]);
+    let sel_span = selection.and_then(|s| {
+        let (lo, hi) = snap_row_span_to_wide(cells, (s.start_col, s.end_col))?;
+        let bg = if (s.bg >> 24) == 0 {
+            s.bg | 0xFF00_0000
+        } else {
+            s.bg
+        };
+        let fg =
+            s.fg.map(|c| if (c >> 24) == 0 { c | 0xFF00_0000 } else { c });
+        Some((usize::from(lo), usize::from(hi), bg, fg))
+    });
+
+    let y_grid = row as f32;
+    let y_px = y_grid * ch;
+    let mut stats = TerminalRowBuildStats::default();
+
+    for (col, cell) in cells.iter().enumerate() {
+        let x_grid = col as f32;
+        let x_px = x_grid * cw;
+        let span_u8 = cell.width.max(1);
+        let span = f32::from(span_u8);
+        let selected = sel_span.is_some_and(|(lo, hi, _, _)| col >= lo && col < hi);
+        if selected {
+            if cell.width != 0 {
+                let (_, _, sel_bg, _) = sel_span.expect("selected implies Some");
+                fills_out.push(ShapeInstance::hard_rect(
+                    [x_px, y_px, span * cw, ch],
+                    unpack_rgba(sel_bg),
+                    z::TERM_FILL,
+                ));
+            }
+        } else if cell.bg >> 24 != 0 && cell.bg != default_bg_opaque {
+            fills_out.push(ShapeInstance::hard_rect(
+                [x_px, y_px, span * cw, ch],
+                unpack_rgba(cell.bg),
+                z::TERM_FILL,
+            ));
+        }
+        if cell.width == 0 {
+            continue;
+        }
+        let mut fg = if selected {
+            sel_span
+                .and_then(|(_, _, _, sel_fg)| sel_fg)
+                .unwrap_or(cell.fg)
+        } else {
+            cell.fg
+        };
+        let custom_sel_fg = selected && sel_span.is_some_and(|(_, _, _, f)| f.is_some());
+        if !custom_sel_fg && cell.attrs & attrs::DIM != 0 {
+            let a = (fg >> 24) / 2;
+            fg = (fg & 0x00FF_FFFF) | (a << 24);
+        }
+        if block_cursor_col == Some(col) {
+            // Ink under a block cursor reads inverted.
+            fg = default_bg_opaque;
+        }
+        if attrs::underline(cell.attrs) != attrs::UNDERLINE_NONE {
+            let color = if cell.attrs & attrs::UNDERLINE_COLOR != 0 {
+                cell.ul
+            } else {
+                fg
+            };
+            let (top, h) = metrics.underline;
+            lines_out.push(ShapeInstance::hard_rect(
+                [
+                    x_px,
+                    y_px + glyph_y_off_px + top * glyph_h_px,
+                    span * cw,
+                    h * glyph_h_px,
+                ],
+                unpack_rgba(color),
+                z::TERM_LINES,
+            ));
+        }
+        if cell.attrs & attrs::STRIKE != 0 {
+            let (top, h) = metrics.strike;
+            lines_out.push(ShapeInstance::hard_rect(
+                [
+                    x_px,
+                    y_px + glyph_y_off_px + top * glyph_h_px,
+                    span * cw,
+                    h * glyph_h_px,
+                ],
+                unpack_rgba(fg),
+                z::TERM_LINES,
+            ));
+        }
+        if cell.attrs & attrs::CONCEAL != 0 {
+            continue;
+        }
+        let resolved = atlas.resolve_cell(metrics.family, screen, cell);
+        if resolved.slot == BLANK_SLOT {
+            continue;
+        }
+        let span_cols = u32::from(resolved.span_cols.max(1));
+        if let Some((ref mut cache_atlas, scale, ref mut cached_out)) = cached {
+            if !atlas.is_bitmap_slot(resolved.slot) {
+                let w_grid = span_cols as f32;
+                let (rect_y, rect_h) = if atlas.is_sprite_slot(resolved.slot) {
+                    (y_grid, 1.0)
+                } else {
+                    (y_grid + glyph_y_off_frac, glyph_h_frac)
+                };
+                if let Some((width_px, height_px)) =
+                    quantize_glyph_px(w_grid, rect_h, cw, ch, scale)
+                {
+                    let key = GlyphCacheKey {
+                        slot: resolved.slot,
+                        width_px,
+                        height_px,
+                    };
+                    if let Some(entry) = cache_atlas.get_or_insert(key) {
+                        cached_out.push(CellInstance::glyph(
+                            [x_grid, rect_y, w_grid, rect_h],
+                            entry.pack_xy(),
+                            fg,
+                            z::TERM_INK,
+                        ));
+                        stats.cached_glyphs += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        slots_out[col] = DerivedSlot::cell(x_px, row as u32, resolved.slot, span_cols, fg, 0);
+        stats.field_slots += 1;
+    }
+
+    stats
+}
+
+/// Resolve one `UiText` run into unified [`DerivedSlot`]s (relative to `ItemParamsGpu`'s
+/// `(origin_x = x, origin_y = -y, cell_w = adv, glyph_h = font_px)`) and, when `cached` is
+/// `Some`, monochrome cached-atlas [`CellInstance`]s while routing `MODE_BITMAP` colour emojis
+/// and oversized glyphs straight into `slots_out`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a text run's full placement, item lane, and optional cache partition outputs"
+)]
+pub fn push_text_unified(
+    atlas: &mut FontAtlas,
+    metrics: &StageFontMetrics,
+    text: &str,
+    x: f32,
+    y: f32,
+    font_px: f32,
+    color: [f32; 4],
+    max_width: Option<f32>,
+    z: f32,
+    item_idx: u32,
+    slots_out: &mut Vec<DerivedSlot>,
+    mut cached: Option<(&mut GlyphCacheAtlas, f32, &mut Vec<CellInstance>)>,
+) -> usize {
+    if font_px <= 0.0 || text.is_empty() {
+        return 0;
+    }
+    let adv = metrics.advance(font_px);
+    let packed_color = pack_rgba(color);
+    let glyphs = atlas.resolve_text(metrics.family, glyph_font::Face::Regular, text);
+    let mut n = 0;
+    for g in glyphs {
+        let span_cols = u32::from(g.span_cols.max(1));
+        let col_x = g.col_offset as f32 * adv;
+        let span_w = span_cols as f32 * adv;
+        if max_width.is_some_and(|m| col_x + span_w > m + 0.01) {
+            break;
+        }
+        if let Some((ref mut cache_atlas, scale, ref mut cached_out)) = cached {
+            if !g.is_bitmap && !atlas.is_bitmap_slot(g.slot) {
+                if let Some((width_px, height_px)) =
+                    quantize_glyph_px(span_w, font_px, 1.0, 1.0, scale)
+                {
+                    let key = GlyphCacheKey {
+                        slot: g.slot,
+                        width_px,
+                        height_px,
+                    };
+                    if let Some(entry) = cache_atlas.get_or_insert(key) {
+                        cached_out.push(CellInstance::glyph(
+                            [x + col_x, y, span_w, font_px],
+                            entry.pack_xy(),
+                            packed_color,
+                            z,
+                        ));
+                        n += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        slots_out.push(DerivedSlot::cell(
+            col_x,
+            0,
+            g.slot,
+            span_cols,
+            packed_color,
+            item_idx,
+        ));
+        n += 1;
+    }
+    n
+}
+
 /// The font a compositor draws text and terminals with: an atlas, its active family, and an
 /// optional shared [`SparseEmojiSource`].
 pub struct StageFont {
@@ -468,6 +907,25 @@ impl StageFont {
             underline,
             strike,
             emoji_source,
+        }
+    }
+
+    /// Consume this [`StageFont`] into `(atlas, active_family, emoji_source)` for wiring into a
+    /// [`glyph_text::SharedGlyphAtlas`].
+    #[must_use]
+    pub fn into_parts(self) -> (FontAtlas, FamilyId, Option<Arc<SparseEmojiSource>>) {
+        (self.atlas, self.family, self.emoji_source)
+    }
+
+    /// Snapshot this font's active family metrics and optional sparse emoji handle.
+    #[must_use]
+    pub fn metrics(&self) -> StageFontMetrics {
+        StageFontMetrics {
+            family: self.family,
+            aspect: self.aspect,
+            underline: self.underline,
+            strike: self.strike,
+            emoji_source: self.emoji_source.clone(),
         }
     }
 
@@ -825,6 +1283,34 @@ mod tests {
         assert_eq!(DRAW_UNIFORM_SIZE, 256);
         assert_eq!(std::mem::size_of::<ShapeInstance>(), 68);
         assert_eq!(std::mem::size_of::<CellInstance>(), 32);
+        assert_eq!(std::mem::size_of::<FieldCameraUniform>(), 96);
+    }
+
+    #[test]
+    fn hud_y_up_projection_matches_hud_view_proj_corners_and_depth() {
+        let vp_down = hud_view_proj((800.0, 600.0));
+        let vp_up = hud_view_proj_y_up((800.0, 600.0));
+        for (x, y, z) in [
+            (0.0_f32, 0.0_f32, 0.0_f32),
+            (800.0, 600.0, 0.0),
+            (123.5, 456.25, 3.5),
+        ] {
+            let a = vp_down.project_point3(Vec3::new(x, y, z));
+            let b = vp_up.project_point3(Vec3::new(x, -y, z));
+            assert!(
+                (a - b).length() < 1e-6,
+                "({x}, {y}, {z}): down={a:?} vs up={b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hard_rect_shape_sets_mode_4_and_zero_border_radius() {
+        let s = ShapeInstance::hard_rect([10.0, 20.0, 30.0, 40.0], [1.0, 0.5, 0.2, 0.9], 0.02);
+        assert_eq!(s.rect, [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(s.fill, [1.0, 0.5, 0.2, 0.9]);
+        assert_eq!(s.style, [0.0, 0.0, 0.02, SHAPE_MODE_HARD_RECT]);
+        assert_eq!(s.corners, 0);
     }
 
     #[test]

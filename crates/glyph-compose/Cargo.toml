@@ -14,6 +14,8 @@ wgpu = [
     "dep:libc",
     "dep:objc2-metal",
     "dep:objc2-io-surface",
+    "glyph-field/wgpu",
+    "glyph-field-derived/wgpu",
     "glyph-gpu/wgpu",
     "glyph-text/wgpu",
 ]
@@ -23,6 +25,8 @@ glyph-wm = { path = "../glyph-wm" }
 glyph-port = { path = "../glyph-port" }
 glyph-ui = { path = "../glyph-ui" }
 glyph-font = { path = "../glyph-font" }
+glyph-field = { path = "../glyph-field", default-features = false }
+glyph-field-derived = { path = "../glyph-field-derived", default-features = false }
 glyph-text = { path = "../glyph-text", default-features = false }
 glyph-gpu = { path = "../glyph-gpu", default-features = false }
 term-cells = { path = "../term-cells" }

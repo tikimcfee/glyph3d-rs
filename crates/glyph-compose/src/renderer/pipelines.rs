@@ -14,6 +14,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use glyph_field::{FieldLayouts, FieldTargets, PipeMode as FieldPipeMode};
+use glyph_field_derived::DERIVED_SLOT_VERTEX_LAYOUT;
 use glyph_port::StageShaderKind;
 
 use crate::batch::{CellInstance, ShapeInstance};
@@ -33,11 +35,11 @@ pub(super) enum PipeMode {
     Overlay,
 }
 
-/// Internal pipeline shader kind (superset of [`StageShaderKind`] adding `CellsCached`).
+/// Internal pipeline shader kind for non-unified `DrawUniform` stage shaders
+/// (`Shapes`, `CellsCached`, `Quad`). Unified analytic/emoji/sprite text uses `DerivedPipelines`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PipeKind {
     Shapes,
-    Cells,
     CellsCached,
     Quad,
 }
@@ -46,17 +48,16 @@ impl PipeKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Shapes => "shapes",
-            Self::Cells => "cells",
             Self::CellsCached => "cells_cached",
             Self::Quad => "quad",
         }
     }
 
-    pub const fn from_stage(kind: StageShaderKind) -> Self {
+    pub const fn from_stage(kind: StageShaderKind) -> Option<Self> {
         match kind {
-            StageShaderKind::Shapes => Self::Shapes,
-            StageShaderKind::Cells => Self::Cells,
-            StageShaderKind::Quad => Self::Quad,
+            StageShaderKind::Shapes => Some(Self::Shapes),
+            StageShaderKind::Quad => Some(Self::Quad),
+            StageShaderKind::Cells => None,
         }
     }
 }
@@ -77,9 +78,8 @@ impl PipeKey {
 /// The normal set every rendered format needs (`CellsCached` is built lazily on first
 /// [`crate::GlyphRenderMode::CachedAtlas`] render so desktop `AnalyticSlug` builds zero cache
 /// pipelines).
-pub(super) const NORMAL_SET: [PipeKey; 4] = [
+pub(super) const NORMAL_SET: [PipeKey; 3] = [
     PipeKey::new(PipeKind::Shapes, PipeMode::Normal),
-    PipeKey::new(PipeKind::Cells, PipeMode::Normal),
     PipeKey::new(PipeKind::Quad, PipeMode::Normal),
     PipeKey::new(PipeKind::Quad, PipeMode::NoDepthWrite),
 ];
@@ -92,9 +92,8 @@ pub(super) const OVERDRAW_CACHED_KEY: PipeKey =
     PipeKey::new(PipeKind::CellsCached, PipeMode::Overdraw);
 
 /// The additive overdraw variants (popups share the quad one; cached-atlas variant is lazy).
-pub(super) const OVERDRAW_SET: [PipeKey; 3] = [
+pub(super) const OVERDRAW_SET: [PipeKey; 2] = [
     PipeKey::new(PipeKind::Shapes, PipeMode::Overdraw),
-    PipeKey::new(PipeKind::Cells, PipeMode::Overdraw),
     PipeKey::new(PipeKind::Quad, PipeMode::Overdraw),
 ];
 
@@ -131,7 +130,6 @@ pub(super) struct PipelineFactory<'a> {
     pub device: &'a wgpu::Device,
     pub cache: Option<&'a wgpu::PipelineCache>,
     pub shapes_layout: &'a wgpu::PipelineLayout,
-    pub cells_layout: &'a wgpu::PipelineLayout,
     pub quad_layout: &'a wgpu::PipelineLayout,
 }
 
@@ -145,7 +143,6 @@ impl PipelineFactory<'_> {
     ) -> wgpu::RenderPipeline {
         let (vs, fs) = match key.kind {
             PipeKind::Shapes => super::reload::entry_points(StageShaderKind::Shapes),
-            PipeKind::Cells => super::reload::entry_points(StageShaderKind::Cells),
             PipeKind::CellsCached => ("vs_cell_cached", "fs_cell_cached"),
             PipeKind::Quad => super::reload::entry_points(StageShaderKind::Quad),
         };
@@ -156,14 +153,6 @@ impl PipelineFactory<'_> {
                     array_stride: std::mem::size_of::<ShapeInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &SHAPE_ATTRS,
-                }),
-            ),
-            PipeKind::Cells => (
-                self.cells_layout,
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<CellInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &CELL_ATTRS,
                 }),
             ),
             PipeKind::CellsCached => (
@@ -249,36 +238,79 @@ impl PipelineFactory<'_> {
             })
     }
 
-    /// Build the depth-free, blend-free pipeline that bakes analytic Slug coverage from
-    /// `stage_cells.wgsl` (`cells_module`) into the `R8Unorm` (or `Rgba8Unorm`) glyph cache atlas.
-    pub fn build_glyph_bake(
+    /// Build a hot-reloaded unified `glyph_field_derived` pipeline for `targets` from a custom
+    /// WGSL module (`StageCompositor::reload_shader(StageShaderKind::Cells, ...)`).
+    pub fn build_derived_override(
         &self,
-        cells_module: &wgpu::ShaderModule,
-        format: wgpu::TextureFormat,
+        layouts: &FieldLayouts,
+        module: &wgpu::ShaderModule,
+        targets: FieldTargets,
     ) -> wgpu::RenderPipeline {
-        let (vs, fs) = super::reload::entry_points(StageShaderKind::Cells);
-        let instance = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<CellInstance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &CELL_ATTRS,
+        let (layout, vertex_buffers): (
+            &wgpu::PipelineLayout,
+            &[Option<wgpu::VertexBufferLayout<'_>>],
+        ) = if targets.gles_downlevel {
+            (
+                &layouts.gles_pipeline_layout,
+                &[Some(DERIVED_SLOT_VERTEX_LAYOUT)],
+            )
+        } else {
+            let desktop = layouts
+                .desktop
+                .as_ref()
+                .expect("desktop glyph pipeline requires storage-buffer layouts");
+            (&desktop.pipeline_layout, &[])
         };
+        let blend = match targets.pipe_mode {
+            FieldPipeMode::Normal => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            FieldPipeMode::Overdraw => {
+                let add = wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                };
+                Some(wgpu::BlendState {
+                    color: add,
+                    alpha: add,
+                })
+            }
+            FieldPipeMode::Mask => None,
+        };
+        let depth_stencil = match (targets.pipe_mode, targets.depth_format) {
+            (FieldPipeMode::Normal, Some(format)) => Some(wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            (FieldPipeMode::Overdraw, Some(format)) => Some(wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            _ => None,
+        };
+        let label = format!("glyph-compose derived override {:?}", targets.pipe_mode);
         self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("glyph-compose glyph cache bake"),
-                layout: Some(self.cells_layout),
+                label: Some(&label),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
-                    module: cells_module,
-                    entry_point: Some(vs),
+                    module,
+                    entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
-                    buffers: &[Some(instance)],
+                    buffers: vertex_buffers,
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: cells_module,
-                    entry_point: Some(fs),
+                    module,
+                    entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
+                        format: targets.color_format,
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -287,8 +319,11 @@ impl PipelineFactory<'_> {
                     cull_mode: None,
                     ..Default::default()
                 },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
+                depth_stencil,
+                multisample: wgpu::MultisampleState {
+                    count: targets.sample_count,
+                    ..Default::default()
+                },
                 multiview_mask: None,
                 cache: self.cache,
             })

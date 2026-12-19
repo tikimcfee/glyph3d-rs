@@ -115,14 +115,30 @@ pub fn load_stage_font_with_weight_and_emoji(
     font_weight: f32,
     emoji_source: Option<Arc<SparseEmojiSource>>,
 ) -> Result<StageFont, FontError> {
+    load_stage_font_with_family_weight_and_emoji(fonts_dir, None, font_weight, emoji_source)
+}
+
+/// Like [`load_stage_font_with_weight_and_emoji`], applying `font_weight` to `primary_family`
+/// (defaulting to [`MONASPACE_NEON_FAMILY`] when `None`) so live weight reloads honour whichever
+/// variable family is currently active while preserving bundled siblings and `emoji_source`.
+///
+/// # Errors
+/// When neither the bundled chain nor any [`SYSTEM_MONOSPACE_FAMILIES`] entry loads.
+pub fn load_stage_font_with_family_weight_and_emoji(
+    fonts_dir: Option<&Path>,
+    primary_family: Option<&str>,
+    font_weight: f32,
+    emoji_source: Option<Arc<SparseEmojiSource>>,
+) -> Result<StageFont, FontError> {
     let regular_wght = clamp_stage_font_weight(font_weight);
+    let family_name = primary_family.unwrap_or(MONASPACE_NEON_FAMILY);
     let bundled = fonts_dir
         .map(Path::to_path_buf)
         .filter(|d| d.join(MARKER).is_file())
         .or_else(find_bundled_fonts_dir);
     let mut builder = FontChainBuilder::new()
         .optional_fonts_dir(bundled.as_deref().or(fonts_dir))
-        .primary_family(MONASPACE_NEON_FAMILY)
+        .primary_family(family_name)
         .weight_override(Some(regular_wght))
         .include_bundled_siblings(true)
         .os_script_fallback(true)
@@ -231,5 +247,41 @@ mod tests {
         assert_ne!(font.family, orig_family);
         assert!(font.set_family_by_name(MONASPACE_NEON_FAMILY));
         assert_eq!(font.family, orig_family);
+    }
+
+    #[test]
+    fn active_variable_family_weight_override_applies_to_non_default_family() {
+        let dir = find_bundled_fonts_dir().expect("repo assets/fonts");
+        let emoji = Arc::new(SparseEmojiSource::open_default().expect("open emoji sheet"));
+        let mut light = load_stage_font_with_family_weight_and_emoji(
+            Some(&dir),
+            Some("monaspace-argon"),
+            300.0,
+            Some(Arc::clone(&emoji)),
+        )
+        .expect("light monaspace-argon loads");
+        let mut heavy = load_stage_font_with_family_weight_and_emoji(
+            Some(&dir),
+            Some("monaspace-argon"),
+            700.0,
+            Some(Arc::clone(&emoji)),
+        )
+        .expect("heavy monaspace-argon loads");
+        assert_eq!(light.atlas.family_id("monaspace-argon"), Some(light.family));
+        assert_eq!(heavy.atlas.family_id("monaspace-argon"), Some(heavy.family));
+        assert!(light.emoji_source().is_some() && heavy.emoji_source().is_some());
+        let s_light = light
+            .atlas
+            .glyph(light.family, glyph_font::Face::Regular, 'H');
+        let s_heavy = heavy
+            .atlas
+            .glyph(heavy.family, glyph_font::Face::Regular, 'H');
+        assert_ne!(s_light, glyph_font::BLANK_SLOT);
+        assert_ne!(s_heavy, glyph_font::BLANK_SLOT);
+        assert_ne!(
+            light.atlas.curve_texture().data,
+            heavy.atlas.curve_texture().data,
+            "monaspace-argon wght=300 and wght=700 must produce distinct outlines"
+        );
     }
 }

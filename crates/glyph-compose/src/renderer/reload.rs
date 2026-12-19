@@ -1,65 +1,136 @@
 //! CPU-side WGSL hot-reload gate: `naga` parse + validation, then the stage ABI contract.
 //!
 //! [`check_stage_wgsl`] runs before anything touches the GPU device, so a typo or a drifted
-//! `Draw` struct is refused with a readable message and the live pipelines are never at risk.
+//! struct is refused with a readable message and the live pipelines are never at risk.
 //! What it holds for every stage shader:
 //!
 //! - the kind's two entry points exist with the right stages (`vs_shape`/`fs_shape`,
-//!   `vs_quad`/`fs_quad`, `vs_cell`/`fs_cell`);
-//! - `@group(0) @binding(0)` is a uniform whose laid-out size is exactly
-//!   [`DRAW_UNIFORM_SIZE`] (the dynamic-offset slot every draw writes);
-//! - `Quad`: `@group(1)` holds a filterable float 2D texture at `0` and a filtering sampler at `1`;
-//!   `Cells`: `@group(1)` holds two `u32` 2D textures at `0`/`1` (`glyphmap`, `curves`), a
-//!   filterable float 2D-array texture at `2` (`emoji_tex`), a filtering sampler at `3`
-//!   (`emoji_samp`), and a 32-byte `EmojiAtlasParams` uniform at `4`;
+//!   `vs_quad`/`fs_quad`, `vs_main`/`fs_main`);
+//! - `Shapes` & `Quad`: `@group(0) @binding(0)` is a uniform whose laid-out size is exactly
+//!   [`DRAW_UNIFORM_SIZE`] (the dynamic-offset slot every draw writes); `Quad` also binds a
+//!   filterable float 2D texture at `(1, 0)` and a filtering sampler at `(1, 1)`;
+//! - `Cells` (the unified 3-bind-group `glyph_field_derived.wgsl`):
+//!   - `@group(0)`: `camera` (96 B uniform), `params` (`FieldParams` 48 B uniform),
+//!     `groups` (read-only storage `array<vec4<f32>>`), `clip_boxes` (read-only storage
+//!     `array<mat4x4<f32>>`);
+//!   - `@group(1)` (`SharedGlyphAtlas`, 0 storage buffers): `glyphmap` (`texture_2d<u32>`),
+//!     `curves` (`texture_2d<u32>`), `emoji_tex` (`texture_2d_array<f32>`),
+//!     `emoji_samp` (filtering sampler), `atlas_params` (`EmojiAtlasParams` 32 B uniform);
+//!   - `@group(2)`: `instances` (read-only storage `array<DerivedSlot>`, 20 B stride),
+//!     `item_table` (read-only storage `array<ItemParamsGpu>`, 80 B stride),
+//!     `group_overrides` (read-only storage `array<u32>`, 4 B stride);
 //! - no other resource binding exists (the bind group layouts are fixed).
 //!
 //! Vertex inputs are left to `wgpu`'s pipeline validation, which the renderer runs inside an
 //! error scope (see `StageCompositor::reload_shader`).
 
+use glyph_field::{FieldParams, ItemParamsGpu};
+use glyph_field_derived::DerivedSlot;
 use glyph_port::StageShaderKind;
 use glyph_text::EmojiAtlasParams;
 
-use crate::batch::DRAW_UNIFORM_SIZE;
+use crate::batch::{FieldCameraUniform, DRAW_UNIFORM_SIZE};
 
-/// Size in bytes of `EmojiAtlasParams` at `@group(1) @binding(4)` of `stage_cells.wgsl`.
+const FIELD_CAMERA_SIZE: u64 = std::mem::size_of::<FieldCameraUniform>() as u64;
+const FIELD_PARAMS_SIZE: u64 = std::mem::size_of::<FieldParams>() as u64;
 const EMOJI_ATLAS_PARAMS_SIZE: u64 = std::mem::size_of::<EmojiAtlasParams>() as u64;
+const DERIVED_SLOT_STRIDE: u32 = std::mem::size_of::<DerivedSlot>() as u32;
+const ITEM_PARAMS_STRIDE: u32 = std::mem::size_of::<ItemParamsGpu>() as u32;
 
 /// The `(vertex, fragment)` entry points each stage shader must export.
 pub(super) const fn entry_points(kind: StageShaderKind) -> (&'static str, &'static str) {
     match kind {
         StageShaderKind::Shapes => ("vs_shape", "fs_shape"),
         StageShaderKind::Quad => ("vs_quad", "fs_quad"),
-        StageShaderKind::Cells => ("vs_cell", "fs_cell"),
+        StageShaderKind::Cells => ("vs_main", "fs_main"),
     }
 }
 
 /// What a resource binding must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Expect {
-    DrawUniform,
-    EmojiAtlasParamsUniform,
+    UniformBytes { label: &'static str, bytes: u64 },
+    StorageReadArray { label: &'static str, stride: u32 },
     FloatTexture2d,
     FloatTexture2dArray,
     UintTexture2d,
     FilteringSampler,
 }
 
+const EXPECT_DRAW_UNIFORM: Expect = Expect::UniformBytes {
+    label: "struct Draw",
+    bytes: DRAW_UNIFORM_SIZE,
+};
+
 fn expected_bindings(kind: StageShaderKind) -> &'static [((u32, u32), Expect)] {
     match kind {
-        StageShaderKind::Shapes => &[((0, 0), Expect::DrawUniform)],
+        StageShaderKind::Shapes => &[((0, 0), EXPECT_DRAW_UNIFORM)],
         StageShaderKind::Quad => &[
-            ((0, 0), Expect::DrawUniform),
+            ((0, 0), EXPECT_DRAW_UNIFORM),
             ((1, 0), Expect::FloatTexture2d),
             ((1, 1), Expect::FilteringSampler),
         ],
         StageShaderKind::Cells => &[
-            ((0, 0), Expect::DrawUniform),
+            (
+                (0, 0),
+                Expect::UniformBytes {
+                    label: "struct Camera",
+                    bytes: FIELD_CAMERA_SIZE,
+                },
+            ),
+            (
+                (0, 1),
+                Expect::UniformBytes {
+                    label: "struct FieldParams",
+                    bytes: FIELD_PARAMS_SIZE,
+                },
+            ),
+            (
+                (0, 2),
+                Expect::StorageReadArray {
+                    label: "groups (vec4<f32>[])",
+                    stride: 16,
+                },
+            ),
+            (
+                (0, 3),
+                Expect::StorageReadArray {
+                    label: "clip_boxes (mat4x4<f32>[])",
+                    stride: 64,
+                },
+            ),
             ((1, 0), Expect::UintTexture2d),
             ((1, 1), Expect::UintTexture2d),
             ((1, 2), Expect::FloatTexture2dArray),
             ((1, 3), Expect::FilteringSampler),
-            ((1, 4), Expect::EmojiAtlasParamsUniform),
+            (
+                (1, 4),
+                Expect::UniformBytes {
+                    label: "struct EmojiAtlasParams",
+                    bytes: EMOJI_ATLAS_PARAMS_SIZE,
+                },
+            ),
+            (
+                (2, 0),
+                Expect::StorageReadArray {
+                    label: "instances (DerivedSlot[])",
+                    stride: DERIVED_SLOT_STRIDE,
+                },
+            ),
+            (
+                (2, 1),
+                Expect::StorageReadArray {
+                    label: "item_table (ItemParamsGpu[])",
+                    stride: ITEM_PARAMS_STRIDE,
+                },
+            ),
+            (
+                (2, 2),
+                Expect::StorageReadArray {
+                    label: "group_overrides (u32[])",
+                    stride: 4,
+                },
+            ),
         ],
     }
 }
@@ -119,32 +190,49 @@ fn check_abi(kind: StageShaderKind, module: &naga::Module) -> Result<(), String>
             ));
         };
         let inner = &module.types[var.ty].inner;
-        let ok = match want {
-            Expect::DrawUniform => {
+        let ok = match *want {
+            Expect::UniformBytes {
+                label: struct_label,
+                bytes,
+            } => {
                 if var.space != naga::AddressSpace::Uniform {
-                    return Err(format!("{label} must be a uniform buffer (struct Draw)"));
+                    return Err(format!("{label} must be a uniform buffer ({struct_label})"));
                 }
                 let size = u64::from(layouter[var.ty].size);
-                if size != DRAW_UNIFORM_SIZE {
+                if size != bytes {
                     return Err(format!(
-                        "{label} uniform is {size} bytes, the draw slot is {DRAW_UNIFORM_SIZE}"
+                        "{label} uniform is {size} bytes, expected {bytes} ({struct_label})"
                     ));
                 }
                 true
             }
-            Expect::EmojiAtlasParamsUniform => {
-                if var.space != naga::AddressSpace::Uniform {
+            Expect::StorageReadArray {
+                label: arr_label,
+                stride: want_stride,
+            } => {
+                if !matches!(
+                    var.space,
+                    naga::AddressSpace::Storage { access } if access == naga::StorageAccess::LOAD
+                ) {
                     return Err(format!(
-                        "{label} must be a uniform buffer (struct EmojiAtlasParams)"
+                        "{label} must be a read-only storage buffer ({arr_label})"
                     ));
                 }
-                let size = u64::from(layouter[var.ty].size);
-                if size != EMOJI_ATLAS_PARAMS_SIZE {
-                    return Err(format!(
-                        "{label} uniform is {size} bytes, expected {EMOJI_ATLAS_PARAMS_SIZE}"
-                    ));
+                match inner {
+                    naga::TypeInner::Array {
+                        size: naga::ArraySize::Dynamic,
+                        stride,
+                        ..
+                    } => {
+                        if *stride != want_stride {
+                            return Err(format!(
+                                "{label} storage array stride is {stride} bytes, expected {want_stride} ({arr_label})"
+                            ));
+                        }
+                        true
+                    }
+                    _ => false,
                 }
-                true
             }
             Expect::FloatTexture2d | Expect::UintTexture2d => {
                 let scalar = if *want == Expect::FloatTexture2d {
@@ -195,13 +283,13 @@ fn check_abi(kind: StageShaderKind, module: &naga::Module) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaders::{STAGE_CELLS_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL};
+    use crate::shaders::{GLYPH_FIELD_DERIVED_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL};
 
     fn builtin(kind: StageShaderKind) -> &'static str {
         match kind {
             StageShaderKind::Shapes => STAGE_SHAPES_WGSL,
             StageShaderKind::Quad => STAGE_QUAD_WGSL,
-            StageShaderKind::Cells => STAGE_CELLS_WGSL,
+            StageShaderKind::Cells => GLYPH_FIELD_DERIVED_WGSL,
         }
     }
 
@@ -216,8 +304,10 @@ mod tests {
     fn a_shader_checked_as_another_kind_is_refused() {
         let err = check_stage_wgsl(StageShaderKind::Quad, STAGE_SHAPES_WGSL).unwrap_err();
         assert!(err.contains("vs_quad"), "{err}");
-        let err = check_stage_wgsl(StageShaderKind::Shapes, STAGE_CELLS_WGSL).unwrap_err();
+        let err = check_stage_wgsl(StageShaderKind::Shapes, GLYPH_FIELD_DERIVED_WGSL).unwrap_err();
         assert!(err.contains("vs_shape"), "{err}");
+        let err = check_stage_wgsl(StageShaderKind::Cells, STAGE_SHAPES_WGSL).unwrap_err();
+        assert!(err.contains("vs_main"), "{err}");
     }
 
     #[test]
@@ -252,57 +342,98 @@ mod tests {
         let err = check_stage_wgsl(StageShaderKind::Shapes, &src).unwrap_err();
         assert!(err.contains("unexpected resource at @group(2)"), "{err}");
 
-        let src =
-            STAGE_CELLS_WGSL.replace("var curves: texture_2d<u32>", "var curves: texture_2d<f32>");
-        // The shader body loads `u32`s from it, so naga itself refuses; either way it never reaches the GPU.
+        let src = GLYPH_FIELD_DERIVED_WGSL
+            .replace("var curves: texture_2d<u32>", "var curves: texture_2d<f32>");
         assert!(check_stage_wgsl(StageShaderKind::Cells, &src).is_err());
     }
 
     #[test]
-    fn cells_abi_checks_emoji_bindings_and_params_size() {
-        // Resizing `EmojiAtlasParams` from 32 B to 24 B (dropping both trailing u32s so the
-        // 8-byte struct alignment rounds to 24 instead of 32) must be refused.
-        let resized = STAGE_CELLS_WGSL
+    fn cells_abi_checks_unified_three_bind_groups_and_struct_sizes() {
+        // Resizing `EmojiAtlasParams` from 32 B to 24 B must be refused.
+        let resized = GLYPH_FIELD_DERIVED_WGSL
             .replace("    layers: u32,\n    mip_levels: u32,\n};", "};")
-            .replace("atlas_params.layers", "1u")
-            .replace("atlas_params.mip_levels", "4u");
-        assert_ne!(resized, STAGE_CELLS_WGSL);
+            .replace("atlas_params.layers", "1u");
+        assert_ne!(resized, GLYPH_FIELD_DERIVED_WGSL);
         let err = check_stage_wgsl(StageShaderKind::Cells, &resized).unwrap_err();
         assert!(err.contains("24 bytes") && err.contains("32"), "{err}");
 
+        // Resizing `DerivedSlot` from 20 B to 24 B must be refused.
+        let wide_slot = GLYPH_FIELD_DERIVED_WGSL.replace(
+            "    item_and_group: u32,\n};",
+            "    item_and_group: u32,\n    extra: u32,\n};",
+        );
+        assert_ne!(wide_slot, GLYPH_FIELD_DERIVED_WGSL);
+        let err = check_stage_wgsl(StageShaderKind::Cells, &wide_slot).unwrap_err();
+        assert!(err.contains("24 bytes") && err.contains("20"), "{err}");
+
+        // Resizing `ItemParamsGpu` from 80 B to 76 B must be refused.
+        let short_item = GLYPH_FIELD_DERIVED_WGSL.replace("    _pad0: u32,\n};", "};");
+        assert_ne!(short_item, GLYPH_FIELD_DERIVED_WGSL);
+        let err = check_stage_wgsl(StageShaderKind::Cells, &short_item).unwrap_err();
+        assert!(err.contains("76 bytes") && err.contains("80"), "{err}");
+
         // Wrong binding type at @group(1) @binding(2) (2D instead of 2D-array) must be refused.
-        let wrong_tex = STAGE_CELLS_WGSL.replace(
+        let wrong_tex = GLYPH_FIELD_DERIVED_WGSL.replace(
             "@group(1) @binding(2) var emoji_tex: texture_2d_array<f32>;",
             "@group(1) @binding(2) var emoji_tex: texture_2d<f32>;",
         );
         assert!(check_stage_wgsl(StageShaderKind::Cells, &wrong_tex).is_err());
 
-        // Dropping @group(1) @binding(2..=4) entirely (pre-emoji 2-binding cells shader) must be refused.
-        let minimal_2_binding = r"
-            struct Draw {
+        // Missing @group(2) bindings must be refused.
+        let missing_g2 = r"
+            struct Camera {
                 view_proj: mat4x4<f32>,
-                model: mat4x4<f32>,
-                clip_box: mat4x4<f32>,
-                rect: vec4<f32>,
-                aux: vec4<f32>,
-                color: vec4<f32>,
-                params: vec4<f32>,
+                eye: vec3<f32>,
+                _pad0: f32,
+                viewport: vec2<f32>,
+                px_scale: f32,
+                time: f32,
             };
-            @group(0) @binding(0) var<uniform> draw: Draw;
+            struct FieldParams {
+                max_groups: u32,
+                greek_mode: u32,
+                flags: u32,
+                _pad0: u32,
+                dilate_px: f32,
+                soften: f32,
+                min_lo: f32,
+                min_hi: f32,
+                greek_onset_px: f32,
+                text_gamma: f32,
+                text_softness: f32,
+                _pad1: u32,
+            };
+            struct EmojiAtlasParams {
+                cell_size: vec2<u32>,
+                cols: u32,
+                rows: u32,
+                layer_size: vec2<f32>,
+                layers: u32,
+                mip_levels: u32,
+            };
+            @group(0) @binding(0) var<uniform> camera: Camera;
+            @group(0) @binding(1) var<uniform> params: FieldParams;
+            @group(0) @binding(2) var<storage, read> groups: array<vec4<f32>>;
+            @group(0) @binding(3) var<storage, read> clip_boxes: array<mat4x4<f32>>;
             @group(1) @binding(0) var glyphmap: texture_2d<u32>;
             @group(1) @binding(1) var curves: texture_2d<u32>;
-            @vertex fn vs_cell(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+            @group(1) @binding(2) var emoji_tex: texture_2d_array<f32>;
+            @group(1) @binding(3) var emoji_samp: sampler;
+            @group(1) @binding(4) var<uniform> atlas_params: EmojiAtlasParams;
+            @vertex fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
                 let m = textureLoad(glyphmap, vec2<i32>(i32(vi), 0), 0);
-                let c = textureLoad(curves, vec2<i32>(i32(m.x), 0), 0);
-                return draw.view_proj * vec4<f32>(f32(c.x), 0.0, 0.0, 1.0);
+                return camera.view_proj * vec4<f32>(groups[0].xyz + f32(m.x) + f32(params.max_groups) + f32(atlas_params.cols), 1.0);
             }
-            @fragment fn fs_cell() -> @location(0) vec4<f32> {
-                return vec4<f32>(1.0);
+            @fragment fn fs_main() -> @location(0) vec4<f32> {
+                let c = textureLoad(curves, vec2<i32>(0, 0), 0);
+                let s = textureSample(emoji_tex, emoji_samp, vec2<f32>(0.5), 0);
+                let u = clip_boxes[0] * vec4<f32>(1.0);
+                return s + vec4<f32>(f32(c.x) * 0.0) + u * 0.0;
             }
         ";
-        let err = check_stage_wgsl(StageShaderKind::Cells, minimal_2_binding).unwrap_err();
+        let err = check_stage_wgsl(StageShaderKind::Cells, missing_g2).unwrap_err();
         assert!(
-            err.contains("missing") && err.contains("@group(1) @binding(2)"),
+            err.contains("missing") && err.contains("@group(2) @binding(0)"),
             "{err}"
         );
     }

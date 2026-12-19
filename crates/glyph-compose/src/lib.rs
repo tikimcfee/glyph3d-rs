@@ -4,7 +4,8 @@
 //! - [`frame`]: [`ComposeFrame`], what one output draws (window slabs, HUD layers, drag hint).
 //! - [`batch`]: plain GPU records and builders (draw uniforms, SDF shapes, Slug cells/text).
 //! - [`fonts`]: font discovery for the shared `glyph-font` atlas.
-//! - [`shaders`]: the four stage shaders, embedded.
+//! - [`shaders`]: the stage shaders (`stage_shapes.wgsl`, `stage_quad.wgsl`,
+//!   `stage_cells_cached.wgsl`), plus the re-exported unified `glyph_field_derived.wgsl`.
 //! - `renderer` (feature `wgpu`): [`StageCompositor`], the GPU backend.
 
 pub mod batch;
@@ -19,14 +20,14 @@ pub mod renderer;
 
 /// The stage shaders, embedded (validated with `naga` in this crate's tests).
 pub mod shaders {
-    /// Instanced 3D SDF rounded/bordered rects (in-world chrome and screen-space HUD).
+    /// Instanced 3D SDF rounded/bordered rects and hard terminal fill rects.
     pub const STAGE_SHAPES_WGSL: &str = include_str!("../shaders/stage_shapes.wgsl");
     /// 3D textured window slab with `expect_px` top-left resize anchoring.
     pub const STAGE_QUAD_WGSL: &str = include_str!("../shaders/stage_quad.wgsl");
-    /// 3D Slug text and terminal cells from `glyph-font`'s atlas.
-    pub const STAGE_CELLS_WGSL: &str = include_str!("../shaders/stage_cells.wgsl");
-    /// Fast 1-sample cached-glyph and fill shader sampling the Slug-baked `R8Unorm` coverage atlas.
+    /// Fast 1-sample cached-glyph shader sampling the Slug-baked `R8Unorm` coverage atlas.
     pub const STAGE_CELLS_CACHED_WGSL: &str = include_str!("../shaders/stage_cells_cached.wgsl");
+    /// Unified 4×4 banded Slug, cell-sprite, and sparse colour-emoji glyph-field shader.
+    pub use glyph_field_derived::GLYPH_FIELD_DERIVED_WGSL;
 
     #[cfg(test)]
     mod tests {
@@ -65,11 +66,11 @@ pub mod shaders {
         }
 
         #[test]
-        fn stage_cells_wgsl_validates() {
-            validate("stage_cells.wgsl", super::STAGE_CELLS_WGSL);
+        fn unified_glyph_field_wgsl_validates() {
+            validate("glyph_field_derived.wgsl", super::GLYPH_FIELD_DERIVED_WGSL);
             assert_eq!(
-                entry_points(super::STAGE_CELLS_WGSL),
-                ["vs_cell", "fs_cell"]
+                entry_points(super::GLYPH_FIELD_DERIVED_WGSL),
+                ["vs_main", "fs_main"]
             );
         }
 
@@ -82,8 +83,8 @@ pub mod shaders {
             );
         }
 
-        /// All four shaders share one `Draw` uniform layout: a drift in one breaks the others'
-        /// dynamic-offset slot silently, so hold the field list equal.
+        /// All three `Draw`-based stage shaders share one `Draw` uniform layout: a drift in one
+        /// breaks the others' dynamic-offset slot silently, so hold the field list equal.
         #[test]
         fn draw_uniform_struct_is_identical_across_shaders() {
             fn fields(src: &str) -> Vec<&str> {
@@ -98,7 +99,6 @@ pub mod shaders {
             let shapes = fields(super::STAGE_SHAPES_WGSL);
             assert_eq!(shapes.len(), 8, "{shapes:?}");
             assert_eq!(shapes, fields(super::STAGE_QUAD_WGSL));
-            assert_eq!(shapes, fields(super::STAGE_CELLS_WGSL));
             assert_eq!(shapes, fields(super::STAGE_CELLS_CACHED_WGSL));
             // Pin Rust-side field offsets to match WGSL struct Draw.
             use crate::batch::DrawUniform;
@@ -109,7 +109,7 @@ pub mod shaders {
             assert_eq!(std::mem::offset_of!(DrawUniform, aux), 208);
             assert_eq!(std::mem::offset_of!(DrawUniform, color), 224);
             assert_eq!(std::mem::offset_of!(DrawUniform, params), 240);
-            // Pin `EmojiAtlasParams` layout to match WGSL `struct EmojiAtlasParams` in stage_cells.wgsl.
+            // Pin `EmojiAtlasParams` layout to match WGSL `struct EmojiAtlasParams`.
             use glyph_text::EmojiAtlasParams;
             assert_eq!(std::mem::size_of::<EmojiAtlasParams>(), 32);
             assert_eq!(std::mem::offset_of!(EmojiAtlasParams, cell_size), 0);
@@ -212,7 +212,7 @@ pub mod shaders {
     }
 }
 
-pub use batch::{CellInstance, DrawUniform, ShapeInstance, StageFont};
+pub use batch::{CellInstance, DrawUniform, ShapeInstance, StageFont, StageFontMetrics};
 pub use camera::{StageCamera, DEFAULT_Z_MAX, DEFAULT_Z_MIN};
 pub use damage::{
     DamageRect, DamageTracker, LayerDamageInput, WindowDamageInput, DEFAULT_MAX_DAMAGE_RECTS,

@@ -1846,6 +1846,8 @@ dependencies = [
  "ash",
  "bytemuck",
  "glam",
+ "glyph-field",
+ "glyph-field-derived",
  "glyph-font",
  "glyph-gpu",
  "glyph-port",

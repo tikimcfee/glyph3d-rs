@@ -24,6 +24,9 @@
 //     strictly outside `rect` (`d > 0` of the slab SDF): a crisp hairline of width `style.x`
 //     in `border`, plus an optional soft quadratic outer halo of width `draw.aux.x` in `fill`.
 //     Interior pixels (`d <= -0.5 * aa`) discard so window content is never overlapped.
+//   - Hard rect mode (`style.w == 4`): zero-fringe solid fill (skips `AA_MARGIN` and
+//     `sd_round_box`) for terminal panels, per-cell/selection backgrounds, cursors, and
+//     underline/strikethrough rules so adjacent translucent cells tile with a 0-px seam.
 
 const FLAG_CLIP: u32 = 1u;
 const FLAG_TARGET_SRGB: u32 = 2u;
@@ -54,7 +57,7 @@ struct ShapeIn {
     @location(0) rect: vec4<f32>,
     @location(1) fill: vec4<f32>,
     @location(2) border: vec4<f32>,
-    // x: border width, y: corner radius, z: local z bias (larger = nearer), w: mode (0 rect, 1 grid, 2 hazard).
+    // x: border width, y: corner radius, z: local z bias (larger = nearer), w: mode (0 rect, 1 grid, 2 hazard, 3 outset frame, 4 hard rect).
     @location(3) style: vec4<f32>,
     // Corner mask: 0 = all four; bits 1 = BL, 2 = BR, 4 = TR, 8 = TL.
     @location(4) corners: u32,
@@ -78,6 +81,7 @@ struct VsOut {
 const MODE_GRID: f32 = 1.0;
 const MODE_HAZARD: f32 = 2.0;
 const MODE_OUTSET_FRAME: f32 = 3.0;
+const MODE_HARD_RECT: f32 = 4.0;
 
 // Fringe (local px) added around every rect so the analytic AA edge is not cut off.
 const AA_MARGIN: f32 = 1.0;
@@ -124,9 +128,12 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
     let corner = quad_corner(vi);
     let half = 0.5 * max(inst.rect.zw, vec2<f32>(0.0));
     let center = inst.rect.xy + half;
+    let is_hard = inst.style.w == MODE_HARD_RECT;
+    let is_grid = inst.style.w == MODE_GRID;
     let glow_w = select(0.0, max(draw.aux.x, 0.0), inst.style.w == MODE_OUTSET_FRAME);
+    let base_margin = select(AA_MARGIN, 0.0, is_hard || is_grid);
     let margin = select(
-        AA_MARGIN,
+        base_margin,
         max(inst.style.x, 0.0) + glow_w + AA_MARGIN + 1.0,
         inst.style.w == MODE_OUTSET_FRAME,
     );
@@ -156,11 +163,11 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
     );
     out.border_width = max(inst.style.x, 0.0);
     out.grid = vec4<f32>(max(inst.style.x, 0.0), max(inst.style.y, 1.0), 0.0, inst.style.w);
-    if inst.style.w == MODE_GRID {
-        // The plane itself carries no AA fringe.
-        out.p = (corner * 2.0 - 1.0) * half;
-        out.clip_pos = draw.view_proj * (draw.model * vec4<f32>(center + out.p, draw.params.y + inst.style.z, 1.0));
+    if is_grid || is_hard {
         out.radii = vec4<f32>(0.0);
+    }
+    if is_hard && (inst.rect.z <= 0.0 || inst.rect.w <= 0.0 || inst.fill.a <= 0.0) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     return out;
 }
@@ -184,6 +191,17 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         if any(abs(u) > vec3<f32>(1.0)) {
             discard;
         }
+    }
+
+    if in.grid.w == MODE_HARD_RECT {
+        let c = in.fill * clamp(draw.params.x, 0.0, 1.0);
+        if c.a <= 1.0 / 1024.0 {
+            discard;
+        }
+        if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
+            return OVERDRAW_HEAT;
+        }
+        return c;
     }
 
     if in.grid.w == MODE_GRID {

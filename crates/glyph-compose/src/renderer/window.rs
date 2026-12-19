@@ -1,14 +1,15 @@
 //! How one window is drawn: [`StageCompositor::plan_window`] and its steps, back to front.
 
 use glam::{Mat4, Vec3, Vec4};
+use glyph_field::{GlesDrawUniform, GroupRow};
 use glyph_gpu::gpu::GpuContext;
 use glyph_wm::{ClipBox, Rect2D};
 
 use super::terminal::{TermCache, TermView};
-use super::{unpack_rgba, AtlasPass, Cmd, Plan, StageCompositor, TextureEncoding};
+use super::{lock_or_recover, AtlasPass, Cmd, Plan, StageCompositor, TextureEncoding, UiTextRun};
 use crate::batch::{
     clamp_src_rect, hazard_draw_uniform, hazard_overlay, push_ui_rects, slab_model,
-    src_rect_coverage, z, CellInstance, DrawUniform, ShapeInstance, StageFont, FLAG_FORCE_OPAQUE,
+    src_rect_coverage, unpack_rgba, z, DrawUniform, ShapeInstance, FLAG_FORCE_OPAQUE,
     FLAG_PREMULTIPLIED, FLAG_TEXTURE_SRGB_VALUES, HAZARD_BAR_HEIGHT_PX, HAZARD_BORDER_PX,
     HAZARD_STRIPE_PERIOD_PX, HAZARD_WASH_ALPHA,
 };
@@ -47,10 +48,14 @@ struct Slab<'a> {
     w: &'a WindowDraw<'a>,
     /// Slab-local rect below the title bar.
     content: Rect2D,
-    /// What each of its draws starts from: transform, clip box and opacity.
+    /// What each of its `DrawUniform` draws starts from: transform, clip box and opacity.
     base: DrawUniform,
-    /// The draw its own shapes and text share.
+    /// The draw its own shapes and cached text share.
     draw: u32,
+    /// Unified `DerivedField` group row, group table ID, and optional clip matrix.
+    group_id: u32,
+    group_row: GroupRow,
+    clip_box_arr: Option<[f32; 16]>,
     atlas: Option<AtlasPass>,
 }
 
@@ -118,11 +123,26 @@ impl StageCompositor {
     ) {
         let atlas = pass.atlas_for(w.glyph_mode.unwrap_or(pass.glyph_mode));
         let base = pass.uniform(w, w.clip.as_ref());
+        let mut group_row = GroupRow::from_trs(
+            w.transform.translation.to_array(),
+            w.transform.rotation.to_array(),
+            [w.transform.scale; 3],
+            [1.0, 1.0, 1.0, w.opacity.clamp(0.0, 1.0)],
+        );
+        let clip_box_arr = w.clip.as_ref().map(|c| {
+            let clip_id = plan.push_clip_box(c);
+            group_row.set_clip_box_id(clip_id);
+            c.world_to_unit.to_cols_array()
+        });
+        let group_id = plan.push_field_group(group_row);
         let slab = Slab {
             w,
             content: w.content_rect(),
             base,
             draw: plan.push_draw(AtlasPass::sampled_by(atlas, base)),
+            group_id,
+            group_row,
+            clip_box_arr,
             atlas,
         };
         self.plan_panel(plan, &slab);
@@ -144,7 +164,8 @@ impl StageCompositor {
             _ => theme.bg_panel.0,
         };
         // A square slab its terminal fills would only paint the same pixels twice.
-        let covered = theme.radius_md <= 0.0 && self.font.is_some() && slab.is_all_terminal();
+        let covered =
+            theme.radius_md <= 0.0 && self.font_metrics.is_some() && slab.is_all_terminal();
         let shapes = plan.shapes(slab.draw, |out| {
             if !covered {
                 out.push(ShapeInstance::new(
@@ -180,7 +201,9 @@ impl StageCompositor {
         plan.world.extend(shapes);
     }
 
-    /// Terminal content: the window's cached cells, brought up to date first.
+    /// Terminal content: hard-rect fills (`stage_shapes.wgsl`) followed immediately by the
+    /// terminal's fixed-grid `DerivedField` ink draw (or `CachedAtlas` tiles + `DerivedField`
+    /// emoji/oversized overflow).
     fn plan_terminal(&mut self, gpu: &GpuContext, plan: &mut Plan, slab: &Slab<'_>) {
         let WindowContent::Terminal {
             screen,
@@ -191,41 +214,140 @@ impl StageCompositor {
         else {
             return;
         };
-        let Some(font) = self.font.as_mut() else {
+        let Some(metrics) = self.font_metrics.clone() else {
             return;
         };
         let window = slab.w.id;
         let view = TermView {
             screen,
             cell: (cell_size.0.max(0.0), cell_size.1.max(0.0)),
+            content_origin: (slab.content.x, slab.content.y),
+            group_id: slab.group_id,
             cursor_visible: *cursor_visible,
             selection: *selection,
             atlas: slab.atlas,
         };
-        let cache = self
-            .terminals
-            .entry(window)
-            .or_insert_with(|| TermCache::new(&gpu.device));
-        cache.last_used = self.render_index;
-        let atlas = self.glyph_cache.as_mut().map(|c| &mut c.atlas);
-        if let Some(rows) = cache.update(gpu, &view, font, atlas, &mut self.scratch) {
+
+        if !self.terminals.contains_key(&window) {
+            let item = glyph_field::ItemParamsGpu::terminal(
+                slab.group_id,
+                slab.content.x,
+                -slab.content.y,
+                z::CONTENT + z::TERM_INK,
+                view.cell.0,
+                view.cell.1,
+                metrics.fitted_outline_px(view.cell).1,
+                metrics.fitted_outline_px(view.cell).0,
+            );
+            let pipelines = self.lock_pipelines();
+            let cache = TermCache::new(
+                &gpu.device,
+                &gpu.queue,
+                pipelines.layouts(),
+                screen.cols,
+                screen.rows,
+                item,
+            );
+            drop(pipelines);
+            self.terminals.insert(window, cache);
+        }
+
+        let (fills_count, grid_slots, field_non_blank, cached_count, current_item, outcome) = {
+            let cache = self
+                .terminals
+                .get_mut(&window)
+                .expect("terminal cache inserted above");
+            cache.last_used = self.render_index;
+            let mut shared = lock_or_recover(&self.shared_atlas);
+            let cache_atlas = self.glyph_cache.as_mut().map(|c| &mut c.atlas);
+            let outcome = cache.update(
+                gpu,
+                &view,
+                shared.font_atlas_mut(),
+                &metrics,
+                cache_atlas,
+                &mut self.scratch,
+            );
+            (
+                cache.fills_count,
+                cache.grid_slots,
+                cache.field_non_blank,
+                cache.cached_count,
+                cache.current_item,
+                outcome,
+            )
+        };
+
+        self.last_terminal_sync_stats.slot_bytes_uploaded += outcome.sync_stats.slot_bytes_uploaded;
+        self.last_terminal_sync_stats.item_bytes_uploaded += outcome.sync_stats.item_bytes_uploaded;
+        self.last_terminal_sync_stats.override_bytes_uploaded +=
+            outcome.sync_stats.override_bytes_uploaded;
+        if let Some(rows) = outcome.rows_rebuilt {
             self.stats.terminal_uploads += 1;
             self.stats.terminal_rows_rebuilt += rows;
         }
-        self.stats.terminal_instances += cache.count + cache.overflow_count;
 
-        let mut grid = slab.base;
-        grid.rect = [slab.content.x, slab.content.y, 0.0, 0.0];
-        grid.aux = [view.cell.0, view.cell.1, 0.0, 0.0];
-        grid.params[1] = z::CONTENT;
-        let draw = plan.push_draw(AtlasPass::sampled_by(slab.atlas, grid));
+        // Terminal fills draw in terminal-content-local pixels (`content.xy` folded into model)
+        // right BEFORE terminal ink, preserving exact reverse-Z depth ordering.
+        let mut fills_u = slab.base;
+        fills_u.model = (slab_model(slab.w.transform)
+            * Mat4::from_translation(Vec3::new(slab.content.x, slab.content.y, 0.0)))
+        .to_cols_array_2d();
+        fills_u.params[1] = z::CONTENT;
+        let fills_draw = plan.push_draw(fills_u);
+        if fills_count > 0 {
+            plan.world.push(Cmd::TerminalFills {
+                draw: fills_draw,
+                window,
+            });
+        }
+
         if slab.atlas.is_none() {
-            plan.world.push(Cmd::Terminal { draw, window });
+            self.stats.terminal_instances += grid_slots;
+            if grid_slots > 0 {
+                let gles_draw = self.gles_downlevel.then(|| {
+                    plan.push_gles_draw(GlesDrawUniform::new(
+                        slab.group_row,
+                        current_item,
+                        slab.clip_box_arr,
+                        slab.group_id,
+                    ))
+                });
+                plan.world.push(Cmd::TerminalInk {
+                    draw: fills_draw,
+                    window,
+                    gles_draw,
+                });
+            }
             return;
         }
-        plan.world.push(Cmd::TerminalCached { draw, window });
-        if cache.overflow_count > 0 {
-            plan.world.push(Cmd::TerminalOverflow { draw, window });
+
+        self.stats.terminal_instances += cached_count + field_non_blank;
+        if cached_count > 0 {
+            let mut grid = slab.base;
+            grid.rect = [slab.content.x, slab.content.y, 0.0, 0.0];
+            grid.aux = [view.cell.0, view.cell.1, 0.0, 0.0];
+            grid.params[1] = z::CONTENT;
+            let cached_draw = plan.push_draw(AtlasPass::sampled_by(slab.atlas, grid));
+            plan.world.push(Cmd::TerminalCached {
+                draw: cached_draw,
+                window,
+            });
+        }
+        if field_non_blank > 0 {
+            let gles_draw = self.gles_downlevel.then(|| {
+                plan.push_gles_draw(GlesDrawUniform::new(
+                    slab.group_row,
+                    current_item,
+                    slab.clip_box_arr,
+                    slab.group_id,
+                ))
+            });
+            plan.world.push(Cmd::TerminalOverflow {
+                draw: fills_draw,
+                window,
+                gles_draw,
+            });
         }
     }
 
@@ -332,55 +454,69 @@ impl StageCompositor {
 
     /// Text on the slab: the content's, a placeholder's centred label, and the title bar's.
     fn plan_slab_text(&mut self, plan: &mut Plan, slab: &Slab<'_>) {
+        let Some(metrics) = self.font_metrics.as_ref() else {
+            return;
+        };
         let (color, font_px) = (self.theme.text_primary.0, self.theme.font_px);
         let content = slab.content;
-        let text = self.plan_text(plan, slab.draw, slab.atlas, |font, out| {
-            match &slab.w.content {
-                WindowContent::Ui(list) => {
-                    font.push_ui_texts(list, content.x, content.y, z::CONTENT, out);
+        let mut runs: Vec<UiTextRun<'_>> = Vec::new();
+        match &slab.w.content {
+            WindowContent::Ui(list) => {
+                for t in &list.texts {
+                    runs.push(UiTextRun {
+                        text: &t.text,
+                        x: t.pos[0] + content.x,
+                        y: t.pos[1] + content.y,
+                        font_px: t.font_px,
+                        color: t.color,
+                        max_width: t.max_width,
+                        z: z::CONTENT + t.z * z::UI_SCALE + z::UI_TEXT_BIAS,
+                    });
                 }
-                WindowContent::Placeholder { label, .. } => {
-                    let c = content.center();
-                    let width = font.measure(label, font_px).min(content.width);
-                    font.push_text(
-                        label,
-                        c.x - 0.5 * width,
-                        c.y - 0.5 * font_px,
-                        font_px,
-                        color,
-                        Some(content.width),
-                        z::CONTENT + z::UI_TEXT_BIAS + 0.01,
-                        out,
-                    );
-                }
-                WindowContent::Terminal { .. } | WindowContent::Texture { .. } => {}
             }
-            if let Some(title) = slab.w.title_bar {
-                font.push_ui_texts(title, 0.0, 0.0, z::TITLE, out);
+            WindowContent::Placeholder { label, .. } if !label.is_empty() => {
+                let c = content.center();
+                let width = metrics.measure(label, font_px).min(content.width);
+                runs.push(UiTextRun {
+                    text: label,
+                    x: c.x - 0.5 * width,
+                    y: c.y - 0.5 * font_px,
+                    font_px,
+                    color,
+                    max_width: Some(content.width),
+                    z: z::CONTENT + z::UI_TEXT_BIAS + 0.01,
+                });
             }
-        });
+            WindowContent::Placeholder { .. }
+            | WindowContent::Terminal { .. }
+            | WindowContent::Texture { .. } => {}
+        }
+        if let Some(title) = slab.w.title_bar {
+            for t in &title.texts {
+                runs.push(UiTextRun {
+                    text: &t.text,
+                    x: t.pos[0],
+                    y: t.pos[1],
+                    font_px: t.font_px,
+                    color: t.color,
+                    max_width: t.max_width,
+                    z: z::TITLE + t.z * z::UI_SCALE + z::UI_TEXT_BIAS,
+                });
+            }
+        }
+        if runs.is_empty() {
+            return;
+        }
+        let text = self.plan_ui_text_runs(
+            plan,
+            slab.draw,
+            slab.group_id,
+            slab.group_row,
+            slab.clip_box_arr,
+            slab.atlas,
+            &runs,
+        );
         plan.world.extend(text.into_iter().flatten());
-    }
-
-    /// Record the text `fill` lays out: atlas tiles when `atlas` is given, then whatever is left
-    /// to draw analytic.
-    pub(super) fn plan_text(
-        &mut self,
-        plan: &mut Plan,
-        draw: u32,
-        atlas: Option<AtlasPass>,
-        fill: impl FnOnce(&mut StageFont, &mut Vec<CellInstance>),
-    ) -> [Option<Cmd>; 2] {
-        let Some(font) = self.font.as_mut() else {
-            return [None, None];
-        };
-        let (Some(pass), Some(cache)) = (atlas, self.glyph_cache.as_mut()) else {
-            return [None, plan.cells(draw, |out| fill(font, out))];
-        };
-        let raw = &mut self.scratch.raw;
-        raw.clear();
-        fill(font, raw);
-        plan.cached_text(draw, raw, pass.scale, &font.atlas, &mut cache.atlas)
     }
 
     /// The outset window frame: focus and urgency as a thin non-overlapping hairline outside
