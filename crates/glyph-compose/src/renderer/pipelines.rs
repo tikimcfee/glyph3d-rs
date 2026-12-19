@@ -74,20 +74,27 @@ impl PipeKey {
     }
 }
 
-/// The normal set every rendered format needs.
-pub(super) const NORMAL_SET: [PipeKey; 5] = [
+/// The normal set every rendered format needs (`CellsCached` is built lazily on first
+/// [`crate::GlyphRenderMode::CachedAtlas`] render so desktop `AnalyticSlug` builds zero cache
+/// pipelines).
+pub(super) const NORMAL_SET: [PipeKey; 4] = [
     PipeKey::new(PipeKind::Shapes, PipeMode::Normal),
     PipeKey::new(PipeKind::Cells, PipeMode::Normal),
-    PipeKey::new(PipeKind::CellsCached, PipeMode::Normal),
     PipeKey::new(PipeKind::Quad, PipeMode::Normal),
     PipeKey::new(PipeKind::Quad, PipeMode::NoDepthWrite),
 ];
 
-/// The additive overdraw variants (popups share the quad one).
-pub(super) const OVERDRAW_SET: [PipeKey; 4] = [
+/// Cached-atlas pipeline key built lazily only when `GlyphRenderMode::CachedAtlas` is requested.
+pub(super) const CACHED_KEY: PipeKey = PipeKey::new(PipeKind::CellsCached, PipeMode::Normal);
+
+/// Cached-atlas overdraw pipeline key built lazily only when both `CachedAtlas` and overdraw run.
+pub(super) const OVERDRAW_CACHED_KEY: PipeKey =
+    PipeKey::new(PipeKind::CellsCached, PipeMode::Overdraw);
+
+/// The additive overdraw variants (popups share the quad one; cached-atlas variant is lazy).
+pub(super) const OVERDRAW_SET: [PipeKey; 3] = [
     PipeKey::new(PipeKind::Shapes, PipeMode::Overdraw),
     PipeKey::new(PipeKind::Cells, PipeMode::Overdraw),
-    PipeKey::new(PipeKind::CellsCached, PipeMode::Overdraw),
     PipeKey::new(PipeKind::Quad, PipeMode::Overdraw),
 ];
 

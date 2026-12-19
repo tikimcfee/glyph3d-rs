@@ -400,7 +400,7 @@ impl DamageTracker {
             let h = hash_ui_text(t);
             whole.write_u64(h);
             let adv = t.font_px * self.font_aspect;
-            let est_w = (t.text.chars().count() as f32) * adv + 6.0;
+            let est_w = (glyph_font::text_display_cols(&t.text) as f32) * adv + 6.0;
             let w = match t.max_width {
                 Some(mw) => est_w.min(mw + 4.0),
                 None => est_w,
@@ -793,5 +793,59 @@ mod tests {
         };
         assert!(rects_near_or_overlapping(a, c, 12));
         assert!(rects_near_or_overlapping(c, a, 12));
+    }
+
+    #[test]
+    fn text_damage_rect_uses_display_columns_for_cjk_and_zwj() {
+        // Without `max_width`, estimated width uses `text_display_cols`:
+        // - "漢漢" = 2 chars but 4 display columns (wider than 2 ASCII chars "AA")
+        // - "👨‍👩‍👧" = 5 scalar chars but 2 display columns (narrower than 5 ASCII chars "AAAAA")
+        let measure_damage_w = |s: &str| -> i32 {
+            let mut dt = DamageTracker::new(400, 80, 0.6).with_align_px(1);
+            let empty = UiDrawList::new(400.0, 80.0);
+            let mut with_text = UiDrawList::new(400.0, 80.0);
+            with_text.texts.push(UiText {
+                pos: [10.0, 10.0],
+                text: s.to_owned(),
+                color: [1.0; 4],
+                font_px: 20.0,
+                max_width: None,
+                z: 1.0,
+            });
+            let rect = Rect2D::new(0.0, 0.0, 400.0, 80.0);
+            let _ = dt.diff_and_commit(
+                &[],
+                &[LayerDamageInput {
+                    id: 1,
+                    rect,
+                    draw_list: &empty,
+                }],
+            );
+            let rects = dt
+                .diff_and_commit(
+                    &[],
+                    &[LayerDamageInput {
+                        id: 1,
+                        rect,
+                        draw_list: &with_text,
+                    }],
+                )
+                .expect("text addition must emit damage");
+            assert_eq!(rects.len(), 1, "{s:?}: {rects:?}");
+            rects[0].w
+        };
+        let w_aa = measure_damage_w("AA");
+        let w_cjk = measure_damage_w("漢漢");
+        let w_zwj = measure_damage_w("👨\u{200D}👩\u{200D}👧");
+        let w_5 = measure_damage_w("AAAAA");
+        assert!(
+            w_cjk > w_aa,
+            "2 wide CJK chars (4 cols) must produce a wider damage box than 2 ASCII chars: {w_cjk} vs {w_aa}"
+        );
+        assert_eq!(
+            w_zwj, w_aa,
+            "single 2-col ZWJ cluster must match 2-col ASCII width, not 5 scalars ({w_5})"
+        );
+        assert!(w_zwj < w_5);
     }
 }

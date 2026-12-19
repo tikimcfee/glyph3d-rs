@@ -7,9 +7,12 @@
 //! into them. Keeping these off the GPU side makes them unit-testable and lets
 //! `--no-default-features` builds share them.
 
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use glyph_font::{FamilyId, FontAtlas, BLANK_SLOT};
+use glyph_font::{text_display_cols, EmojiSource, FamilyId, FontAtlas, BLANK_SLOT};
+use glyph_text::SparseEmojiSource;
 use glyph_ui::{UiDrawList, UiRect};
 use glyph_wm::{ClipBox, Transform3D};
 use term_cells::{attrs, Screen};
@@ -376,7 +379,60 @@ pub fn push_ui_rects(
     );
 }
 
-/// The font a compositor draws text and terminals with: an atlas and its active family.
+/// Default fraction of cell height occupied by a colour-emoji bitmap (matching
+/// `EmojiRasterWorker.js` and commit `70c4cb89`'s ~8% top/bottom breathing room).
+const EMOJI_HEIGHT_FRAC: f32 = 0.84;
+
+/// Fit a bitmap of native aspect ratio `tex_aspect` (`width / height`) centered and aspect-true
+/// inside `[box_x, box_y, box_w, box_h]`, preserving vertical breathing room without overflowing
+/// horizontally or vertically.
+#[must_use]
+fn fit_bitmap_rect_in_box(
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+    tex_aspect: f32,
+) -> [f32; 4] {
+    let aspect = if tex_aspect.is_finite() && tex_aspect > 0.0 {
+        tex_aspect
+    } else {
+        1.0
+    };
+    let max_h = (box_h * EMOJI_HEIGHT_FRAC).max(0.0);
+    let fit_h = max_h.min(box_w / aspect).max(0.0);
+    let fit_w = fit_h * aspect;
+    let dx = 0.5 * (box_w - fit_w);
+    let dy = 0.5 * (box_h - fit_h);
+    [box_x + dx, box_y + dy, fit_w, fit_h]
+}
+
+/// Extract `(aspect, underline, strike)` cell metrics for `family` from `atlas`.
+fn family_layout_metrics(atlas: &FontAtlas, family: FamilyId) -> (f32, (f32, f32), (f32, f32)) {
+    let m = atlas.family_metrics(family);
+    let aspect = if m.aspect.is_finite() && m.aspect > 0.0 {
+        m.aspect
+    } else {
+        0.6
+    };
+    let (underline, strike) = match m.lines {
+        Some(l) => (
+            (
+                (1.0 - l.underline_y - 0.5 * l.thickness).clamp(0.0, 1.0),
+                l.thickness.max(0.04),
+            ),
+            (
+                (1.0 - l.strike_y - 0.5 * l.strike_thickness).clamp(0.0, 1.0),
+                l.strike_thickness.max(0.04),
+            ),
+        ),
+        None => ((0.9, 0.06), (0.55, 0.06)),
+    };
+    (aspect, underline, strike)
+}
+
+/// The font a compositor draws text and terminals with: an atlas, its active family, and an
+/// optional shared [`SparseEmojiSource`].
 pub struct StageFont {
     pub atlas: FontAtlas,
     pub family: FamilyId,
@@ -385,38 +441,80 @@ pub struct StageFont {
     /// Underline `(top, thickness)` and strike `(top, thickness)` in cell units from the top.
     pub underline: (f32, f32),
     pub strike: (f32, f32),
+    emoji_source: Option<Arc<SparseEmojiSource>>,
 }
 
 impl StageFont {
-    /// Wrap a loaded atlas, reading the metrics of `family`.
+    /// Wrap a loaded atlas without an attached sparse emoji source, reading the metrics of
+    /// `family`.
     #[must_use]
     pub fn new(atlas: FontAtlas, family: FamilyId) -> Self {
-        let m = atlas.family_metrics(family);
-        let aspect = if m.aspect.is_finite() && m.aspect > 0.0 {
-            m.aspect
-        } else {
-            0.6
-        };
-        let (underline, strike) = match m.lines {
-            Some(l) => (
-                (
-                    (1.0 - l.underline_y - 0.5 * l.thickness).clamp(0.0, 1.0),
-                    l.thickness.max(0.04),
-                ),
-                (
-                    (1.0 - l.strike_y - 0.5 * l.strike_thickness).clamp(0.0, 1.0),
-                    l.strike_thickness.max(0.04),
-                ),
-            ),
-            None => ((0.9, 0.06), (0.55, 0.06)),
-        };
+        Self::with_emoji_source(atlas, family, None)
+    }
+
+    /// Wrap a loaded atlas alongside its optional shared [`SparseEmojiSource`], reading the
+    /// metrics of `family`.
+    #[must_use]
+    pub fn with_emoji_source(
+        atlas: FontAtlas,
+        family: FamilyId,
+        emoji_source: Option<Arc<SparseEmojiSource>>,
+    ) -> Self {
+        let (aspect, underline, strike) = family_layout_metrics(&atlas, family);
         Self {
             atlas,
             family,
             aspect,
             underline,
             strike,
+            emoji_source,
         }
+    }
+
+    /// Shared sparse colour-emoji source wired into [`Self::atlas`], if any.
+    #[must_use]
+    pub fn emoji_source(&self) -> Option<&Arc<SparseEmojiSource>> {
+        self.emoji_source.as_ref()
+    }
+
+    /// Replace or clear the sparse colour-emoji source wired into [`Self::atlas`].
+    pub fn set_emoji_source(&mut self, source: Option<Arc<SparseEmojiSource>>) {
+        self.atlas.set_emoji_source(
+            source
+                .as_ref()
+                .map(|s| Arc::clone(s) as Arc<dyn EmojiSource>),
+        );
+        self.emoji_source = source;
+    }
+
+    /// Swap the active primary family without rebuilding the atlas, fallbacks, or emoji source,
+    /// refreshing [`Self::aspect`], [`Self::underline`], and [`Self::strike`].
+    pub fn set_family(&mut self, family: FamilyId) {
+        self.family = family;
+        let (aspect, underline, strike) = family_layout_metrics(&self.atlas, family);
+        self.aspect = aspect;
+        self.underline = underline;
+        self.strike = strike;
+    }
+
+    /// Swap the active primary family by registered family id (e.g. `"monaspace-neon"`,
+    /// `"cousine"`, `"monaspace-argon"`). Returns `true` when found and switched.
+    pub fn set_family_by_name(&mut self, name: &str) -> bool {
+        let Some(id) = self.atlas.family_id(name) else {
+            return false;
+        };
+        self.set_family(id);
+        true
+    }
+
+    /// Native width/height aspect ratio of emoji bitmap cells (`1.0` without an emoji source).
+    #[must_use]
+    fn emoji_aspect(&self) -> f32 {
+        self.emoji_source
+            .as_ref()
+            .map(|s| s.cell_dims())
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map_or(1.0, |(w, h)| w as f32 / h as f32)
     }
 
     /// Advance of one monospace column at `font_px` line height.
@@ -425,14 +523,17 @@ impl StageFont {
         font_px * self.aspect
     }
 
-    /// Width in px of `text` at `font_px` (one column per scalar).
+    /// Width in px of `text` at `font_px` using grapheme-cluster display columns (matching
+    /// [`Self::push_text`] and terminal wide/ZWJ/VS16/combining width rules).
     #[must_use]
     pub fn measure(&self, text: &str, font_px: f32) -> f32 {
-        text.chars().count() as f32 * self.advance(font_px)
+        text_display_cols(text) as f32 * self.advance(font_px)
     }
 
-    /// Append Slug glyph instances for a text run with its top-left at `(x, y)` px, in grid
-    /// units of one px. Characters past `max_width` are dropped. Returns the glyph count.
+    /// Append Slug / colour-emoji glyph instances for a text run with its top-left at `(x, y)` px,
+    /// in grid units of one px. Uses grapheme-cluster shaping (`FontAtlas::resolve_text`) so UI
+    /// chrome renders emojis, ZWJ/VS16/skin-tone/flag clusters, combining marks, and wide CJK
+    /// identically to terminals. Clusters past `max_width` are dropped. Returns the glyph count.
     #[expect(
         clippy::too_many_arguments,
         reason = "a text run's full placement: position, size, colour, clip width and layer"
@@ -448,30 +549,29 @@ impl StageFont {
         z: f32,
         out: &mut Vec<CellInstance>,
     ) -> usize {
-        if font_px <= 0.0 {
+        if font_px <= 0.0 || text.is_empty() {
             return 0;
         }
         let adv = self.advance(font_px);
         let color = pack_rgba(color);
-        let mut pen = 0.0;
+        let tex_aspect = self.emoji_aspect();
+        let glyphs = self
+            .atlas
+            .resolve_text(self.family, glyph_font::Face::Regular, text);
         let mut n = 0;
-        for ch in text.chars() {
-            if max_width.is_some_and(|m| pen + adv > m + 0.01) {
+        for g in glyphs {
+            let col_x = g.col_offset as f32 * adv;
+            let span_w = f32::from(g.span_cols.max(1)) * adv;
+            if max_width.is_some_and(|m| col_x + span_w > m + 0.01) {
                 break;
             }
-            if !ch.is_whitespace() && !ch.is_control() {
-                let slot = self.atlas.glyph(self.family, glyph_font::Face::Regular, ch);
-                if slot != BLANK_SLOT {
-                    out.push(CellInstance::glyph(
-                        [x + pen, y, adv, font_px],
-                        slot,
-                        color,
-                        z,
-                    ));
-                    n += 1;
-                }
-            }
-            pen += adv;
+            let rect = if g.is_bitmap {
+                fit_bitmap_rect_in_box(x + col_x, y, span_w, font_px, tex_aspect)
+            } else {
+                [x + col_x, y, span_w, font_px]
+            };
+            out.push(CellInstance::glyph(rect, g.slot, color, z));
+            n += 1;
         }
         n
     }
@@ -621,17 +721,19 @@ impl StageFont {
             let resolved = self.atlas.resolve_cell(self.family, screen, cell);
             if resolved.slot != BLANK_SLOT {
                 let w = f32::from(resolved.span_cols.max(1));
-                let (gy, gh) = if self.atlas.is_sprite_slot(resolved.slot) {
-                    (y, 1.0)
+                let rect = if self.atlas.is_bitmap_slot(resolved.slot) {
+                    let (cw, ch) = cell_size
+                        .filter(|(cw, ch)| *cw > 0.5 && *ch > 0.5)
+                        .unwrap_or((self.aspect, 1.0));
+                    let [fx, fy, fw, fh] =
+                        fit_bitmap_rect_in_box(x * cw, y * ch, w * cw, ch, self.emoji_aspect());
+                    [fx / cw, fy / ch, fw / cw, fh / ch]
+                } else if self.atlas.is_sprite_slot(resolved.slot) {
+                    [x, y, w, 1.0]
                 } else {
-                    (y + glyph_y_off, glyph_h)
+                    [x, y + glyph_y_off, w, glyph_h]
                 };
-                out.push(CellInstance::glyph(
-                    [x, gy, w, gh],
-                    resolved.slot,
-                    fg,
-                    z::TERM_INK,
-                ));
+                out.push(CellInstance::glyph(rect, resolved.slot, fg, z::TERM_INK));
             }
         }
     }
@@ -903,5 +1005,114 @@ mod tests {
         // Box-drawing & block sprites stay full-cell [x, 0, 1, 1] so rows join with zero seams.
         assert_eq!(glyphs[1].rect, [1.0, 0.0, 1.0, 1.0]);
         assert_eq!(glyphs[2].rect, [2.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn push_text_and_measure_support_emoji_zwj_cjk_and_aspect_true_centering() {
+        let dir = crate::fonts::find_bundled_fonts_dir().expect("bundled fonts");
+        let mut font = crate::fonts::load_stage_font(Some(&dir)).expect("load stage font");
+        let emoji = font
+            .emoji_source()
+            .expect("bundled emoji sheet wired")
+            .cell_dims();
+        let emoji_aspect = emoji.0 as f32 / emoji.1 as f32;
+
+        // Pure helper checks: wide box keeps EMOJI_HEIGHT_FRAC height; narrow box clamps to width.
+        let wide = fit_bitmap_rect_in_box(10.0, 20.0, 24.0, 22.0, emoji_aspect);
+        assert!((wide[3] - 22.0 * EMOJI_HEIGHT_FRAC).abs() < 1e-4);
+        assert!((wide[2] / wide[3] - emoji_aspect).abs() < 1e-4);
+        let dx_l = wide[0] - 10.0;
+        let dx_r = (10.0 + 24.0) - (wide[0] + wide[2]);
+        let dy_t = wide[1] - 20.0;
+        let dy_b = (20.0 + 22.0) - (wide[1] + wide[3]);
+        assert!((dx_l - dx_r).abs() < 1e-4 && dx_l > 0.5);
+        assert!((dy_t - dy_b).abs() < 1e-4 && dy_t > 1.0);
+
+        let narrow = fit_bitmap_rect_in_box(0.0, 0.0, 10.0, 22.0, emoji_aspect);
+        assert!((narrow[2] - 10.0).abs() < 1e-4);
+        assert!((narrow[2] / narrow[3] - emoji_aspect).abs() < 1e-4);
+        assert!(narrow[0].abs() < 1e-4 && narrow[1] > 0.0);
+
+        // Cluster-aware measure + push_text: "A"(1) + "🔥"(2) + "漢"(2) + "👨‍👩‍👧"(2) + "👍🏽"(2) = 9 cols.
+        let sample = "A🔥漢👨\u{200D}👩\u{200D}👧👍🏽";
+        let font_px = 20.0;
+        let adv = font.advance(font_px);
+        assert_eq!(glyph_font::text_display_cols(sample), 9);
+        assert!((font.measure(sample, font_px) - 9.0 * adv).abs() < 1e-3);
+
+        let mut out = Vec::new();
+        let n = font.push_text(sample, 10.0, 30.0, font_px, [1.0; 4], None, 0.5, &mut out);
+        assert_eq!(n, 5, "five clusters emit five glyph instances: {out:?}");
+        assert!(!font.atlas.is_bitmap_slot(out[0].slot), "A is outline");
+        assert!(font.atlas.is_bitmap_slot(out[1].slot), "🔥 is bitmap");
+        assert!(!font.atlas.is_bitmap_slot(out[2].slot), "漢 is outline");
+        assert!(font.atlas.is_bitmap_slot(out[3].slot), "👨‍👩‍👧 is bitmap");
+        assert!(font.atlas.is_bitmap_slot(out[4].slot), "👍🏽 is bitmap");
+
+        // Every glyph stays strictly inside its column span and never overlaps the next cluster.
+        for pair in out.windows(2) {
+            let right = pair[0].rect[0] + pair[0].rect[2];
+            assert!(
+                right <= pair[1].rect[0] + 1e-3,
+                "adjacent glyphs overlapped: {:?} vs {:?}",
+                pair[0].rect,
+                pair[1].rect
+            );
+        }
+        // Bitmap glyphs preserve native aspect ratio and vertical breathing room.
+        for idx in [1usize, 3, 4] {
+            let r = out[idx].rect;
+            assert!(
+                (r[2] / r[3] - emoji_aspect).abs() < 1e-4,
+                "bitmap {idx} distorted: {r:?} (want aspect {emoji_aspect})"
+            );
+            assert!(r[1] > 30.0 + 0.5 && r[1] + r[3] < 30.0 + font_px - 0.5);
+        }
+    }
+
+    #[test]
+    fn terminal_row_fitted_centers_emoji_aspect_true() {
+        let dir = crate::fonts::find_bundled_fonts_dir().expect("bundled fonts");
+        let mut font = crate::fonts::load_stage_font(Some(&dir)).expect("load stage font");
+        let emoji = font
+            .emoji_source()
+            .expect("bundled emoji sheet wired")
+            .cell_dims();
+        let emoji_aspect = emoji.0 as f32 / emoji.1 as f32;
+
+        let mut screen = Screen::new(6, 1);
+        screen.row_mut(0)[0].content = 'A' as u32;
+        screen.row_mut(0)[1] = term_cells::Cell {
+            content: '🔥' as u32,
+            width: 2,
+            fg: term_cells::rgb(255, 255, 255),
+            ..term_cells::Cell::BLANK
+        };
+        screen.row_mut(0)[2] = term_cells::Cell {
+            content: 0,
+            width: 0,
+            ..term_cells::Cell::BLANK
+        };
+
+        let cell = (12.0f32, 22.0f32);
+        let mut out = Vec::new();
+        font.build_terminal_row_fitted(&screen, 0, Some(cell), None, None, &mut out);
+        let fire = out
+            .iter()
+            .find(|c| c.kind == KIND_GLYPH && font.atlas.is_bitmap_slot(c.slot))
+            .expect("🔥 bitmap glyph emitted");
+        let px_w = fire.rect[2] * cell.0;
+        let px_h = fire.rect[3] * cell.1;
+        assert!(
+            (px_w / px_h - emoji_aspect).abs() < 1e-4,
+            "pixel aspect {} != {}",
+            px_w / px_h,
+            emoji_aspect
+        );
+        // Symmetric top/bottom margin (~8% each) and centered horizontally across cols 1..3.
+        assert!(fire.rect[1] > 0.05 && fire.rect[1] + fire.rect[3] < 0.95);
+        let left_margin = fire.rect[0] - 1.0;
+        let right_margin = 3.0 - (fire.rect[0] + fire.rect[2]);
+        assert!((left_margin - right_margin).abs() < 1e-4 && left_margin > 0.05);
     }
 }

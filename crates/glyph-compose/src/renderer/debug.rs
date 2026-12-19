@@ -315,6 +315,7 @@ impl StageCompositor {
         };
         s.atlas_texture_bytes = texels(&self.glyphs.curves)
             + texels(&self.glyphs.glyphmap)
+            + self.glyphs.emoji.gpu_bytes()
             + self
                 .glyph_cache
                 .as_ref()

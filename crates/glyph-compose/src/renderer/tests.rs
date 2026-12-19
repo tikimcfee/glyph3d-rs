@@ -2870,6 +2870,7 @@ fn gpu_stage2_midframe_atlas_wrap_replans_both_windows_cleanly() {
     // Fill the atlas to exact capacity minus 6 slots (12x24 + 2px gutter = 14x26 per tile).
     // Window 1 ("WIN_ONE", 6 unique glyphs) packs in `epoch_pre_wrap`, then Window 2 ("WIN_TWO!",
     // +2 unique glyphs) overflows and forces a mid-frame wrap + full replan of both windows.
+    comp.ensure_glyph_cache(&gpu);
     let epoch_pre_wrap = {
         let atlas = &mut comp.glyph_cache.as_mut().expect("glyph cache").atlas;
         atlas.clear();
@@ -3152,5 +3153,733 @@ fn gpu_slug_vertical_stems_have_smooth_midtones_and_live_text_config_takes_effec
     assert!(
         differing_pixels(&px_default, &px_soft_gamma) > 500,
         "live gamma default -> 2.0 must visibly change light-on-dark edge pixels"
+    );
+}
+
+#[test]
+fn gpu_cached_atlas_is_lazy_zero_alloc_in_analytic_mode() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    assert!(
+        comp.supports_glyph_cache(),
+        "test GPU adapter should advertise R8Unorm/Rgba8Unorm cache support"
+    );
+    assert!(
+        !comp.glyph_cache_allocated(),
+        "StageCompositor::new must not eagerly allocate CachedAtlas GPU resources"
+    );
+    assert!(
+        !comp.pipelines[&OFFSCREEN_FORMAT]
+            .0
+            .contains_key(&CACHED_KEY),
+        "AnalyticSlug startup must not compile CellsCached pipeline"
+    );
+
+    let screen = terminal_screen();
+    let hud = hud_list();
+    let win = WindowDraw {
+        id: WindowId(120),
+        transform: Transform3D::from_translation(Vec3::new(10.0, -10.0, 0.0)),
+        bounds: Bounds3D::flat(260.0, 140.0),
+        clip: None,
+        focused: true,
+        urgent: false,
+        kill_arm_progress: 0.0,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Terminal {
+            screen: &screen,
+            cell_size: CELL,
+            cursor_visible: false,
+            selection: None,
+        },
+        overlays: &[],
+        glyph_mode: None,
+    };
+    let hud_layer = HudLayerDraw {
+        layer_id: LayerSurfaceId(1),
+        rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),
+        draw_list: &hud,
+    };
+    let frame_analytic = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: CLEAR,
+        windows: &[win],
+        hud_layers: &[hud_layer],
+        drag_hint: None,
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+
+    // Pure AnalyticSlug rendering (including overdraw debug mode) keeps CachedAtlas unallocated.
+    let _ = comp.render_to_rgba(&gpu, W, H, &frame_analytic);
+    comp.set_debug_overlay(DebugOverlayFlags {
+        overdraw: true,
+        ..DebugOverlayFlags::default()
+    });
+    let _ = comp.render_to_rgba(&gpu, W, H, &frame_analytic);
+    comp.set_debug_overlay(DebugOverlayFlags::default());
+
+    assert!(
+        !comp.glyph_cache_allocated(),
+        "AnalyticSlug renders must leave glyph_cache unallocated"
+    );
+    assert!(
+        !comp.pipelines[&OFFSCREEN_FORMAT]
+            .0
+            .contains_key(&CACHED_KEY)
+            && !comp.pipelines[&OFFSCREEN_FORMAT]
+                .0
+                .contains_key(&OVERDRAW_CACHED_KEY),
+        "AnalyticSlug renders must not build CellsCached pipelines"
+    );
+    let mem_before = comp.gpu_memory_stats();
+
+    // First CachedAtlas request lazily allocates the coverage texture, bake pipeline, and draw pipeline.
+    let frame_cached = ComposeFrame {
+        glyph_mode: Some(GlyphRenderMode::CachedAtlas),
+        ..frame_analytic
+    };
+    let _ = comp.render_to_rgba(&gpu, W, H, &frame_cached);
+    assert!(
+        comp.glyph_cache_allocated(),
+        "CachedAtlas render must lazily allocate glyph_cache"
+    );
+    assert!(
+        comp.pipelines[&OFFSCREEN_FORMAT]
+            .0
+            .contains_key(&CACHED_KEY),
+        "CachedAtlas render must lazily build CellsCached pipeline"
+    );
+    assert!(comp.stats().glyph_cache_bakes > 0);
+    let mem_after = comp.gpu_memory_stats();
+    assert!(
+        mem_after.atlas_texture_bytes >= mem_before.atlas_texture_bytes + 512 * 512,
+        "lazy coverage atlas allocation must appear in atlas_texture_bytes ({} -> {})",
+        mem_before.atlas_texture_bytes,
+        mem_after.atlas_texture_bytes
+    );
+}
+
+#[test]
+fn gpu_terminal_emoji_clusters_cjk_sprites_and_tofu_render_in_both_modes() {
+    use term_cells::{attrs, CLUSTER_BASE};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    assert!(
+        comp.font().and_then(StageFont::emoji_source).is_some(),
+        "default StageCompositor must wire SparseEmojiSource"
+    );
+
+    let mut screen = Screen::new(30, 3);
+    screen.default_bg = rgb(10, 14, 22);
+    // Vivid neon-green foreground so monochrome Slug glyphs (`g > r + 60 && g > b + 60`) are
+    // unmistakably distinct from untinted full-colour emojis (including blue-grey silhouettes).
+    let fg = rgb(30, 255, 110);
+    screen.default_fg = fg;
+    screen.cursor.visible = false;
+
+    let put_ch =
+        |screen: &mut Screen, row: u16, col: usize, ch: char, width: u8, bg: u32, a: u16| {
+            screen.row_mut(row)[col] = Cell {
+                content: ch as u32,
+                fg,
+                bg,
+                attrs: a,
+                width,
+                ..Cell::BLANK
+            };
+            if width == 2 {
+                screen.row_mut(row)[col + 1] = Cell {
+                    content: 0,
+                    fg,
+                    bg,
+                    attrs: a,
+                    width: 0,
+                    ..Cell::BLANK
+                };
+            }
+        };
+    let put_cluster = |screen: &mut Screen, row: u16, col: usize, text: &str, width: u8| {
+        let idx = screen.clusters.len() as u32;
+        screen.clusters.push(text.to_owned());
+        screen.row_mut(row)[col] = Cell {
+            content: CLUSTER_BASE + idx,
+            fg,
+            width,
+            ..Cell::BLANK
+        };
+        if width == 2 {
+            screen.row_mut(row)[col + 1] = Cell {
+                content: 0,
+                fg,
+                width: 0,
+                ..Cell::BLANK
+            };
+        }
+    };
+
+    // Row 0: ASCII, CJK, single emojis, VS16 heart, VS15 heart, ?2027h ZWJ family, skin-tone,
+    // box-drawing sprites, and an unassigned printable codepoint (U+FFFD replacement tofu).
+    put_ch(&mut screen, 0, 0, 'A', 1, 0, 0);
+    put_ch(&mut screen, 0, 2, '漢', 2, 0, 0);
+    put_ch(&mut screen, 0, 5, '🔥', 2, 0, 0);
+    put_ch(&mut screen, 0, 8, '😀', 2, 0, 0);
+    put_cluster(&mut screen, 0, 11, "\u{2764}\u{FE0F}", 2); // ❤️ VS16 colour emoji
+    put_cluster(&mut screen, 0, 14, "\u{2764}\u{FE0E}", 1); // ❤︎ VS15 monochrome text
+    put_cluster(&mut screen, 0, 16, "👨\u{200D}👩\u{200D}👧", 2); // 👨‍👩‍👧 ZWJ family
+    put_cluster(&mut screen, 0, 19, "👍🏽", 2); // 👍🏽 skin-tone modifier
+    put_ch(&mut screen, 0, 22, '┌', 1, 0, 0);
+    put_ch(&mut screen, 0, 23, '─', 1, 0, 0);
+    put_ch(&mut screen, 0, 24, '┐', 1, 0, 0);
+    put_ch(&mut screen, 0, 26, '\u{10FF00}', 1, 0, 0); // Unassigned -> U+FFFD tofu
+    screen.touch_row(0);
+
+    // Row 1: aspect-true centred 🚀 over #005f87 fill + DIM 🔥 vs normal 🔥.
+    let fill_bg = rgb(0x00, 0x5f, 0x87);
+    put_ch(&mut screen, 1, 2, '🚀', 2, fill_bg, 0);
+    put_ch(&mut screen, 1, 6, '🔥', 2, 0, attrs::DIM);
+    put_ch(&mut screen, 1, 10, '🔥', 2, 0, 0);
+    screen.touch_row(1);
+
+    let cell_size = (16.0f32, 28.0f32);
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let (tw, th) = (bw as u32, bh as u32);
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+
+    let render_mode = |comp: &mut StageCompositor, mode: GlyphRenderMode| {
+        let win = WindowDraw {
+            id: WindowId(121),
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: &screen,
+                cell_size,
+                cursor_visible: false,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: Some(mode),
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.04, 0.05, 0.08, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, tw, th, &frame)
+    };
+
+    let px_analytic = render_mode(&mut comp, GlyphRenderMode::AnalyticSlug);
+    assert!(!comp.glyph_cache_allocated());
+    let px_cached = render_mode(&mut comp, GlyphRenderMode::CachedAtlas);
+    assert!(comp.glyph_cache_allocated());
+
+    let cell_stats = |buf: &[u8], row: u32, col_start: u32, col_span: u32| {
+        let x0 = col_start * cell_size.0 as u32;
+        let x1 = (col_start + col_span) * cell_size.0 as u32;
+        let y0 = row * cell_size.1 as u32;
+        let y1 = (row + 1) * cell_size.1 as u32;
+        let mut fg_green_px = 0usize;
+        let mut untinted_red_px = 0usize;
+        let mut warm_px = 0usize;
+        let mut chroma_px = 0usize;
+        let mut luma_sum = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * tw + x) * 4) as usize;
+                let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
+                luma_sum += u64::from(r) + u64::from(g) + u64::from(b);
+                if g > r.saturating_add(50) && g > b.saturating_add(30) && g > 100 {
+                    fg_green_px += 1;
+                }
+                // Impossible for neon-green `fg = (30, 255, 110)` over dark `bg = (10, 14, 22)` at
+                // any AA coverage (`r <= 30`), so `r > 55` proves untinted bitmap artwork.
+                if r > 55 {
+                    untinted_red_px += 1;
+                    let max_c = r.max(g).max(b);
+                    let min_c = r.min(g).min(b);
+                    if max_c - min_c >= 30 {
+                        chroma_px += 1;
+                    }
+                }
+                if r > b.saturating_add(50) && r > 100 {
+                    warm_px += 1;
+                }
+            }
+        }
+        (fg_green_px, untinted_red_px, warm_px, chroma_px, luma_sum)
+    };
+
+    for (label, buf) in [("AnalyticSlug", &px_analytic), ("CachedAtlas", &px_cached)] {
+        // Monochrome green glyphs (ASCII, wide CJK, VS15 heart, box-drawing sprites, U+FFFD tofu).
+        for (name, col, span, min_px) in [
+            ("ASCII 'A'", 0, 1, 15),
+            ("wide CJK '漢'", 2, 2, 20),
+            ("VS15 heart '❤︎'", 14, 1, 10),
+            ("box sprites '┌─┐'", 22, 3, 25),
+            ("U+FFFD tofu", 26, 1, 10),
+        ] {
+            let (fg_px, untinted_px, warm, _, _) = cell_stats(buf, 0, col, span);
+            assert!(
+                fg_px >= min_px && untinted_px == 0 && warm == 0,
+                "{label} {name}: expected >= {min_px} fg-tinted px and 0 untinted px, got fg={fg_px} untinted={untinted_px} warm={warm}"
+            );
+        }
+
+        // Warm-coloured untinted emojis (must have vivid warm RGB even with green terminal `fg`).
+        for (name, col, span) in [
+            ("fire '🔥'", 5, 2),
+            ("grin '😀'", 8, 2),
+            ("VS16 heart '❤️'", 11, 2),
+            ("skin-tone '👍🏽'", 19, 2),
+        ] {
+            let (fg_px, untinted_px, warm, chroma, _) = cell_stats(buf, 0, col, span);
+            assert!(
+                warm >= 40 && untinted_px >= 40 && chroma >= 40 && fg_px == 0,
+                "{label} {name}: expected vivid warm untinted emoji pixels, got fg={fg_px} untinted={untinted_px} warm={warm} chroma={chroma}"
+            );
+        }
+
+        // ZWJ family '👨‍👩‍👧' (Unicode 15.1 Noto Color Emoji grey silhouettes: `r > 55` proves real
+        // untinted bitmap artwork, impossible from neon-green terminal `fg`, and `fg_px == 0`).
+        let (fam_fg, fam_untinted, _, _, _) = cell_stats(buf, 0, 16, 2);
+        assert!(
+            fam_untinted >= 100 && fam_fg == 0,
+            "{label} ZWJ family '👨‍👩‍👧': expected >= 100 untinted bitmap px and 0 fg-green px, got fg={fam_fg} untinted={fam_untinted}"
+        );
+
+        // Aspect-true vertical centring on 🚀 over #005f87 fill: top & bottom 1px rows inside the
+        // cell stay pure fill #005f87 while the interior draws vivid rocket colour.
+        let rocket_x = 3 * cell_size.0 as u32;
+        for (strip_name, sy) in [
+            ("top", cell_size.1 as u32 + 1),
+            ("bottom", 2 * cell_size.1 as u32 - 2),
+        ] {
+            let i = ((sy * tw + rocket_x) * 4) as usize;
+            let p = [buf[i], buf[i + 1], buf[i + 2]];
+            assert!(
+                p[0] <= 4 && p[1].abs_diff(0x5f) <= 4 && p[2].abs_diff(0x87) <= 4,
+                "{label} 🚀 {strip_name} breathing strip must stay pure #005f87, got {p:?}"
+            );
+        }
+        let (_, _, rocket_warm, _, _) = cell_stats(buf, 1, 2, 2);
+        assert!(
+            rocket_warm >= 25,
+            "{label} 🚀 must draw coloured ink inside centred box (got {rocket_warm})"
+        );
+
+        // `attrs::DIM` dims emoji alpha without destroying colour chroma.
+        let (_, _, dim_warm, _, dim_luma) = cell_stats(buf, 1, 6, 2);
+        let (_, _, norm_warm, _, norm_luma) = cell_stats(buf, 1, 10, 2);
+        assert!(
+            dim_warm >= 20 && dim_luma < norm_luma,
+            "{label} DIM 🔥 must remain coloured ({dim_warm}/{norm_warm}) with lower luminance ({dim_luma} < {norm_luma})"
+        );
+    }
+
+    // Both modes route colour emojis through `stage_cells.wgsl` + `SparseEmojiTexture`, so
+    // emoji cell pixels match tightly between `AnalyticSlug` and `CachedAtlas`.
+    let mut emoji_max_diff = 0u8;
+    for col_start in [5u32, 8, 11, 16, 19] {
+        for y in 0..cell_size.1 as u32 {
+            for x in (col_start * cell_size.0 as u32)..((col_start + 2) * cell_size.0 as u32) {
+                let i = ((y * tw + x) * 4) as usize;
+                for c in 0..4 {
+                    emoji_max_diff =
+                        emoji_max_diff.max(px_analytic[i + c].abs_diff(px_cached[i + c]));
+                }
+            }
+        }
+    }
+    assert!(
+        emoji_max_diff <= 2,
+        "AnalyticSlug vs CachedAtlas emoji cells must match closely (max_diff={emoji_max_diff})"
+    );
+
+    // Non-sRGB render target (`Rgba8Unorm`) applies exact IEC `linear_to_srgb3` to `emoji_tex`
+    // samples so opaque emoji interior colours match the sRGB target (not darkened linear RGB).
+    let unorm_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("emoji non-srgb target"),
+        size: wgpu::Extent3d {
+            width: tw,
+            height: th,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let unorm_view = unorm_tex.create_view(&Default::default());
+    let unorm_depth = glyph_gpu::create_depth(&gpu.device, STAGE_DEPTH_FORMAT, tw, th);
+    {
+        let win = WindowDraw {
+            id: WindowId(121),
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: &screen,
+                cell_size,
+                cursor_visible: false,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.04, 0.05, 0.08, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render(
+            &gpu,
+            StageTarget {
+                color_view: &unorm_view,
+                depth_view: &unorm_depth,
+                color_format: wgpu::TextureFormat::Rgba8Unorm,
+                width: tw,
+                height: th,
+                scale_factor: 1.0,
+            },
+            &frame,
+        );
+    }
+    let px_unorm = read_pixels(&gpu, &unorm_tex).expect("read back Rgba8Unorm emoji target");
+    // Compare mean RGB across warm interior pixels of 🔥 (cols 5..7) and 👍🏽 (cols 19..21):
+    // missing `linear_to_srgb3` would darken midtones by ~60+ LSB.
+    for (name, col_start) in [("🔥", 5u32), ("👍🏽", 19u32)] {
+        let mut srgb_sum = [0u64; 3];
+        let mut unorm_sum = [0u64; 3];
+        let mut n = 0u64;
+        for y in 0..cell_size.1 as u32 {
+            for x in (col_start * cell_size.0 as u32)..((col_start + 2) * cell_size.0 as u32) {
+                let i = ((y * tw + x) * 4) as usize;
+                if px_analytic[i] > 140 {
+                    for c in 0..3 {
+                        srgb_sum[c] += u64::from(px_analytic[i + c]);
+                        unorm_sum[c] += u64::from(px_unorm[i + c]);
+                    }
+                    n += 1;
+                }
+            }
+        }
+        assert!(n >= 20, "{name} expected >= 20 bright interior pixels");
+        for c in 0..3 {
+            let mean_srgb = srgb_sum[c] / n;
+            let mean_unorm = unorm_sum[c] / n;
+            assert!(
+                mean_srgb.abs_diff(mean_unorm) <= 12,
+                "{name} ch {c}: non-sRGB target ({mean_unorm}) diverged from sRGB target ({mean_srgb})"
+            );
+        }
+    }
+
+    // Live font-weight reload preserves SparseEmojiSource + SparseEmojiTexture cleanly.
+    comp.set_text_render_config(
+        &gpu,
+        crate::batch::TextRenderConfig {
+            font_weight: 640.0,
+            ..crate::batch::TextRenderConfig::default()
+        },
+    );
+    let px_reloaded = render_mode(&mut comp, GlyphRenderMode::AnalyticSlug);
+    let (_, _, fire_after, _, _) = cell_stats(&px_reloaded, 0, 5, 2);
+    assert!(
+        fire_after >= 40,
+        "colour emojis must keep rendering after live font_weight reload (got {fire_after})"
+    );
+}
+
+#[test]
+fn gpu_ui_text_emoji_zwj_cjk_renders_colored_non_overlapping_in_both_modes() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let font_px = 26.0f32;
+    let adv = comp.font().expect("font loaded").advance(font_px);
+
+    // "A"(0..1) " "(1..2) "🔥"(2..4) " "(4..5) "漢"(5..7) " "(7..8) "👨‍👩‍👧"(8..10) " "(10..11) "👍🏽"(11..13)
+    let text = "A 🔥 漢 👨\u{200D}👩\u{200D}👧 👍🏽";
+    let bw = 360.0f32;
+    let bh = 56.0f32;
+    let (tw, th) = (bw as u32, bh as u32);
+    let origin_x = 12.0f32;
+    let origin_y = 14.0f32;
+
+    let mut ui = UiDrawList::new(bw, bh);
+    ui.rects.push(UiRect {
+        rect: [0.0, 0.0, bw, bh],
+        fill: [0.04, 0.05, 0.08, 1.0],
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: 0.0,
+        corners: 0,
+        z: 0.0,
+    });
+    ui.texts.push(UiText {
+        pos: [origin_x, origin_y],
+        text: text.to_owned(),
+        color: [0.12, 1.0, 0.43, 1.0], // neon green so monochrome vs colour emoji is unmistakable
+        font_px,
+        max_width: None,
+        z: 0.1,
+    });
+
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+    let render_mode = |comp: &mut StageCompositor, mode: GlyphRenderMode| {
+        let win = WindowDraw {
+            id: WindowId(122),
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Ui(&ui),
+            overlays: &[],
+            glyph_mode: Some(mode),
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.04, 0.05, 0.08, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, tw, th, &frame)
+    };
+
+    let px_analytic = render_mode(&mut comp, GlyphRenderMode::AnalyticSlug);
+    let px_cached = render_mode(&mut comp, GlyphRenderMode::CachedAtlas);
+
+    let span_stats = |buf: &[u8], col0: f32, col1: f32| {
+        let x0 = (origin_x + col0 * adv).ceil().clamp(0.0, bw) as u32;
+        let x1 = (origin_x + col1 * adv).floor().clamp(0.0, bw) as u32;
+        let y0 = origin_y.floor() as u32;
+        let y1 = (origin_y + font_px).ceil().min(bh) as u32;
+        let mut fg_green = 0usize;
+        let mut untinted_red = 0usize;
+        let mut chroma = 0usize;
+        let mut bright = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * tw + x) * 4) as usize;
+                let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
+                if r > 40 || g > 40 || b > 50 {
+                    bright += 1;
+                }
+                if g > r.saturating_add(50) && g > b.saturating_add(30) && g > 100 {
+                    fg_green += 1;
+                }
+                if r > 55 {
+                    untinted_red += 1;
+                    let max_c = r.max(g).max(b);
+                    let min_c = r.min(g).min(b);
+                    if max_c - min_c >= 30 {
+                        chroma += 1;
+                    }
+                }
+            }
+        }
+        (fg_green, untinted_red, chroma, bright)
+    };
+
+    for (label, buf) in [("AnalyticSlug", &px_analytic), ("CachedAtlas", &px_cached)] {
+        let (a_fg, a_untinted, _, _) = span_stats(buf, 0.0, 1.0);
+        assert!(
+            a_fg >= 12 && a_untinted == 0,
+            "{label} 'A': fg={a_fg} untinted={a_untinted}"
+        );
+
+        let (cjk_fg, cjk_untinted, _, _) = span_stats(buf, 5.0, 7.0);
+        assert!(
+            cjk_fg >= 20 && cjk_untinted == 0,
+            "{label} '漢': fg={cjk_fg} untinted={cjk_untinted}"
+        );
+
+        for (name, c0, c1, min_chroma) in [
+            ("🔥", 2.0, 4.0, 35),
+            ("👨‍👩‍👧", 8.0, 10.0, 0),
+            ("👍🏽", 11.0, 13.0, 35),
+        ] {
+            let (fg, untinted, chroma, _) = span_stats(buf, c0, c1);
+            assert!(
+                untinted >= 35 && chroma >= min_chroma && fg == 0,
+                "{label} UiText {name}: expected >= 35 untinted px (chroma>={min_chroma}) and 0 fg-green px, got fg={fg} untinted={untinted} chroma={chroma}"
+            );
+        }
+
+        // Interior of space separators stays clear background (non-overlapping cluster layout).
+        for (name, c0, c1) in [
+            ("sp1", 1.25, 1.75),
+            ("sp2", 4.25, 4.75),
+            ("sp3", 7.25, 7.75),
+            ("sp4", 10.25, 10.75),
+        ] {
+            let (_, _, _, bright) = span_stats(buf, c0, c1);
+            assert_eq!(
+                bright, 0,
+                "{label} space separator {name} must stay clear (got {bright} overlapping px)"
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_wide_char_cursor_spans_two_cols_and_translucent_cursor_blends_over_cell_bg() {
+    use term_cells::{rgba, Cursor, CursorShape};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    let cell_size = (16.0f32, 28.0f32);
+    let mut screen = Screen::new(10, 2);
+    screen.default_bg = rgb(10, 14, 22);
+    screen.default_fg = rgb(230, 235, 245);
+    // Wide char at cols 2..4 (head col 2 width=2, tail col 3 width=0).
+    screen.row_mut(0)[2] = Cell {
+        content: '漢' as u32,
+        fg: screen.default_fg,
+        width: 2,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[3] = Cell {
+        content: 0,
+        fg: screen.default_fg,
+        width: 0,
+        ..Cell::BLANK
+    };
+    // Colored cell background at col 6 for translucent cursor blending check.
+    screen.row_mut(0)[6] = Cell {
+        content: 0,
+        fg: screen.default_fg,
+        bg: rgb(220, 30, 30),
+        width: 1,
+        ..Cell::BLANK
+    };
+    screen.touch_row(0);
+
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let (tw, th) = (bw as u32, bh as u32);
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+
+    let render = |comp: &mut StageCompositor, s: &Screen| {
+        let win = WindowDraw {
+            id: WindowId(123),
+            transform: Transform3D::from_translation(Vec3::ZERO),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: true,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: s,
+                cell_size,
+                cursor_visible: true,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.04, 0.05, 0.08, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, tw, th, &frame)
+    };
+
+    // 1. Wide-char block cursor covers BOTH col 2 and col 3 (from head col 2 AND snapped from tail col 3).
+    screen.cursor_color = rgb(40, 220, 80);
+    for cursor_col in [2u16, 3u16] {
+        screen.cursor = Cursor {
+            col: cursor_col,
+            row: 0,
+            visible: true,
+            shape: CursorShape::Block,
+            blink: false,
+        };
+        let px = render(&mut comp, &screen);
+        let sample_corner = |col: u32| {
+            let x = col * cell_size.0 as u32 + 1;
+            let y = 1u32;
+            let i = ((y * tw + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        let c1 = sample_corner(1);
+        let c2 = sample_corner(2);
+        let c3 = sample_corner(3);
+        let c4 = sample_corner(4);
+        assert!(
+            c2[1] > 180 && c3[1] > 180,
+            "cursor at col {cursor_col} on wide cell must fill both col 2 ({c2:?}) and col 3 ({c3:?})"
+        );
+        assert!(
+            c1[1] < 40 && c4[1] < 40,
+            "adjacent cols 1 ({c1:?}) and 4 ({c4:?}) must remain dark"
+        );
+    }
+
+    // 2. Translucent cursor (`z = 0.03`) blends over red cell fill (`z = 0.02`) rather than
+    //    rejecting the cell fill via depth-write order.
+    screen.cursor = Cursor {
+        col: 6,
+        row: 0,
+        visible: true,
+        shape: CursorShape::Block,
+        blink: false,
+    };
+    screen.cursor_color = rgba(0, 80, 255, 128);
+    let px_blend = render(&mut comp, &screen);
+    let x6 = 6 * cell_size.0 as u32 + 8;
+    let y0 = 14u32;
+    let i6 = ((y0 * tw + x6) * 4) as usize;
+    let p6 = [px_blend[i6], px_blend[i6 + 1], px_blend[i6 + 2]];
+    assert!(
+        p6[0] > 120 && p6[2] > 100,
+        "translucent blue cursor over red cell bg must blend both channels (red>120, blue>100), got {p6:?}"
     );
 }

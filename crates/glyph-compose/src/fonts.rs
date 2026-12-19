@@ -1,16 +1,18 @@
 //! Font discovery for `glyph-compose` (no `wgpu`).
 //!
-//! The compositor draws text and terminals from one `glyph-font` [`FontAtlas`]. It prefers the
-//! bundled fonts (`assets/fonts`, or the installed copy next to the binary) and,
-//! when none are found, falls back to a monospace family installed on the system through
-//! `glyph-font`'s own discovery (`resolve_family_spec`).
+//! The compositor draws text and terminals from one `glyph-font` [`glyph_font::FontAtlas`]
+//! built via [`FontChainBuilder`], backed by bundled fonts (`assets/fonts`, or the installed copy
+//! next to the binary), lazy bundled/OS script fallbacks, [`MissingGlyphPolicy::ReplacementChar`],
+//! and [`SparseEmojiSource`] colour emoji.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use glyph_font::{
-    default_font_chain_lazy, resolve_family_spec, FontAtlas, FontError, Variation,
-    MONASPACE_NEON_FAMILY,
+    EmojiSource, FontChainBuilder, FontError, MissingGlyphPolicy,
+    DEFAULT_SYSTEM_MONOSPACE_FAMILIES, MONASPACE_NEON_FAMILY,
 };
+use glyph_text::SparseEmojiSource;
 
 use crate::batch::StageFont;
 
@@ -34,14 +36,6 @@ pub fn clamp_stage_font_weight(weight: f32) -> f32 {
     }
 }
 
-fn set_wght_variation(variations: &mut Vec<Variation>, wght: f32) {
-    if let Some(v) = variations.iter_mut().find(|v| v.tag == *b"wght") {
-        v.value = wght;
-    } else {
-        variations.push(Variation::new(*b"wght", wght));
-    }
-}
-
 /// File whose presence marks a directory as holding the bundled fonts.
 const MARKER: &str = "Cousine-Regular.ttf";
 
@@ -49,15 +43,7 @@ const MARKER: &str = "Cousine-Regular.ttf";
 const MARKER_ASSET: &str = "fonts/Cousine-Regular.ttf";
 
 /// System monospace families tried, in order, when no bundled fonts are found.
-pub const SYSTEM_MONOSPACE_FAMILIES: &[&str] = &[
-    "Monaspace Neon",
-    "DejaVu Sans Mono",
-    "Menlo",
-    "SF Mono",
-    "Liberation Mono",
-    "Noto Sans Mono",
-    "Cousine",
-];
+pub const SYSTEM_MONOSPACE_FAMILIES: &[&str] = DEFAULT_SYSTEM_MONOSPACE_FAMILIES;
 
 /// Candidate bundled font directories resolved via `glyph-text` (installed bundle/prefix
 /// resources when present, plus this repository's `assets/fonts`).
@@ -88,8 +74,8 @@ pub fn find_bundled_fonts_dir() -> Option<PathBuf> {
 }
 
 /// Load the compositor's font: the bundled chain in `fonts_dir` (Monaspace Neon active,
-/// with Stage's default optical weight [`DEFAULT_STAGE_FONT_WEIGHT`]), else a system monospace
-/// family.
+/// with Stage's default optical weight [`DEFAULT_STAGE_FONT_WEIGHT`], lazy OS script fallback,
+/// `U+FFFD` replacement policy, and [`SparseEmojiSource`]), else a system monospace family.
 ///
 /// # Errors
 /// When neither the bundled chain nor any [`SYSTEM_MONOSPACE_FAMILIES`] entry loads.
@@ -107,56 +93,45 @@ pub fn load_stage_font_with_weight(
     fonts_dir: Option<&Path>,
     font_weight: f32,
 ) -> Result<StageFont, FontError> {
+    let emoji_source = match SparseEmojiSource::open_default() {
+        Ok(src) => Some(Arc::new(src)),
+        Err(e) => {
+            log::warn!(
+                "glyph-compose: default emoji sheet unavailable ({e}); continuing without colour emoji"
+            );
+            None
+        }
+    };
+    load_stage_font_with_weight_and_emoji(fonts_dir, font_weight, emoji_source)
+}
+
+/// Like [`load_stage_font_with_weight`], reusing a caller-supplied [`SparseEmojiSource`] (so live
+/// weight reloads keep already-allocated sparse emoji indices and GPU texture layers in sync).
+///
+/// # Errors
+/// When neither the bundled chain nor any [`SYSTEM_MONOSPACE_FAMILIES`] entry loads.
+pub fn load_stage_font_with_weight_and_emoji(
+    fonts_dir: Option<&Path>,
+    font_weight: f32,
+    emoji_source: Option<Arc<SparseEmojiSource>>,
+) -> Result<StageFont, FontError> {
     let regular_wght = clamp_stage_font_weight(font_weight);
-    let bold_wght = (regular_wght + 300.0).min(MAX_STAGE_FONT_WEIGHT);
     let bundled = fonts_dir
         .map(Path::to_path_buf)
         .filter(|d| d.join(MARKER).is_file())
         .or_else(find_bundled_fonts_dir);
-    if let Some(dir) = bundled {
-        let mut specs = default_font_chain_lazy(&dir, MONASPACE_NEON_FAMILY);
-        for spec in &mut specs {
-            if spec.family.as_deref() == Some(MONASPACE_NEON_FAMILY) {
-                set_wght_variation(&mut spec.variations, regular_wght);
-                if let Some(italic) = spec.italic.as_mut() {
-                    set_wght_variation(&mut italic.variations, regular_wght);
-                }
-                if let Some(bold) = spec.bold.as_mut() {
-                    set_wght_variation(&mut bold.variations, bold_wght);
-                }
-                if let Some(bold_italic) = spec.bold_italic.as_mut() {
-                    set_wght_variation(&mut bold_italic.variations, bold_wght);
-                }
-            }
-        }
-        match FontAtlas::load(&specs) {
-            Ok(atlas) => {
-                let family = atlas
-                    .family_id(MONASPACE_NEON_FAMILY)
-                    .unwrap_or_else(|| atlas.default_family());
-                return Ok(StageFont::new(atlas, family));
-            }
-            Err(e) => log::warn!(
-                "glyph-compose: bundled fonts in {} failed to load ({e}); trying system fonts",
-                dir.display()
-            ),
-        }
+    let mut builder = FontChainBuilder::new()
+        .optional_fonts_dir(bundled.as_deref().or(fonts_dir))
+        .primary_family(MONASPACE_NEON_FAMILY)
+        .weight_override(Some(regular_wght))
+        .include_bundled_siblings(true)
+        .os_script_fallback(true)
+        .missing_glyph_policy(MissingGlyphPolicy::ReplacementChar);
+    if let Some(ref src) = emoji_source {
+        builder = builder.emoji_source(Arc::clone(src) as Arc<dyn EmojiSource>);
     }
-    let probe_dir = fonts_dir.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let mut last_err = None;
-    for name in SYSTEM_MONOSPACE_FAMILIES {
-        let loaded = resolve_family_spec(&probe_dir, name)
-            .and_then(|spec| FontAtlas::load(std::slice::from_ref(&spec)));
-        match loaded {
-            Ok(atlas) => {
-                log::info!("glyph-compose: using system font family {name}");
-                let family = atlas.default_family();
-                return Ok(StageFont::new(atlas, family));
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| FontError::FamilyNotFound("monospace".to_owned())))
+    let (atlas, family) = builder.build()?;
+    Ok(StageFont::with_emoji_source(atlas, family, emoji_source))
 }
 
 #[cfg(test)]
@@ -224,5 +199,37 @@ mod tests {
             heavy.atlas.curve_texture().data,
             "variable font wght=300 and wght=700 must yield distinct curve data"
         );
+    }
+
+    #[test]
+    fn stage_font_family_is_cleanly_swappable_and_wires_emoji_source() {
+        let dir = find_bundled_fonts_dir().expect("repo assets/fonts");
+        let mut font = load_stage_font(Some(&dir)).expect("bundled fonts load");
+        let emoji = font
+            .emoji_source()
+            .expect("default emoji sheet wired into StageFont");
+        assert_eq!(
+            emoji.allocated_count(),
+            0,
+            "SparseEmojiSource must decode zero PNGs at boot"
+        );
+        let orig_family = font.family;
+        assert!(
+            font.set_family_by_name("cousine"),
+            "bundled sibling family 'cousine' must be registered and swappable"
+        );
+        assert_ne!(font.family, orig_family);
+        assert_ne!(
+            font.atlas
+                .glyph(font.family, glyph_font::Face::Regular, 'H'),
+            glyph_font::BLANK_SLOT
+        );
+        assert!(
+            !font.set_family_by_name("nonexistent-font-family"),
+            "unknown family swap must return false"
+        );
+        assert_ne!(font.family, orig_family);
+        assert!(font.set_family_by_name(MONASPACE_NEON_FAMILY));
+        assert_eq!(font.family, orig_family);
     }
 }

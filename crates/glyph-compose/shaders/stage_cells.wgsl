@@ -1,11 +1,13 @@
-// stage_cells.wgsl — 3D Slug text and terminal cells for glyph-compose.
+// stage_cells.wgsl — 3D Slug text, colour emoji, and terminal cells for glyph-compose.
 //
 // One instance is either a solid fill (terminal panel, per-cell background, cursor, style
-// lines) or one Slug glyph sampled from `StageCompositor`'s 4x4 banded Slug textures
-// (re-encoded from glyph-font's `FontAtlas` on upload):
+// lines), one Slug glyph/sprite sampled from `StageCompositor`'s 4x4 banded Slug textures
+// (re-encoded from glyph-font's `FontAtlas` on upload), or one colour-emoji bitmap cell
+// sampled from `StageCompositor`'s sparse `Rgba8UnormSrgb` `D2Array` (`emoji_tex`):
 //   - `glyphmap` (RGBA32Uint, 1024 wide): texel `slot` = [band_start, curve_count, mode, extra],
 //                 where `extra` is the packed u8 tight glyph bbox `[bx0, by0, bx1, by1]` for
-//                 outline glyphs (`mode == 0`) or `arg` for sprites (`mode == MODE_SPRITE`).
+//                 outline glyphs (`mode == 0`), the sparse emoji cell index for colour emoji
+//                 (`mode == MODE_BITMAP`), or `arg` for sprites (`mode == MODE_SPRITE`).
 //   - `curves`   (RGBA32Uint, 1024 wide): at `band_start`:
 //                 - texel +0 = 4 H-band headers, texel +1 = 4 V-band headers
 //                   (each u32 = `(offset_from_data_base & 0xFFFF) | (count << 16)`),
@@ -14,6 +16,8 @@
 //                   as u16-in-u32 normalised to the glyph's cell (x over one advance, y from
 //                   descender 0 to ascender 1, Y UP, `assets/atlas/FORMAT.md`), sorted by
 //                   descending `max_x` (H-bands) or `max_y` (V-bands) for early-out.
+//   - `emoji_tex` (`Rgba8UnormSrgb` D2Array) + `emoji_samp` + `atlas_params` (`EmojiAtlasParams`):
+//                 premultiplied-space box-filtered straight-alpha colour-emoji mips.
 // Coverage is evaluated with 2x2 subpixel-stratified, Lengyel axis-weighted Slug evaluation
 // (eliminating the 0.25 -> 0.75 discontinuity on axis-aligned stems while sharing curve loads
 // whenever both sub-rays fall in the same band), followed by luminance-aware perceptual gamma
@@ -32,6 +36,7 @@
 
 const TEX_W: u32 = 1024u;
 const MAX_CURVES: u32 = 512u;
+const NO_CELL: u32 = 0xFFFFFFFFu;
 const FLAG_CLIP: u32 = 1u;
 const FLAG_TARGET_SRGB: u32 = 2u;
 // Debug overdraw (`FLAG_DEBUG_OVERDRAW`): every fragment that would be written returns a constant
@@ -60,9 +65,21 @@ struct Draw {
     params: vec4<f32>,
 };
 
+struct EmojiAtlasParams {
+    cell_size: vec2<u32>,
+    cols: u32,
+    rows: u32,
+    layer_size: vec2<f32>,
+    layers: u32,
+    mip_levels: u32,
+};
+
 @group(0) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(0) var glyphmap: texture_2d<u32>;
 @group(1) @binding(1) var curves: texture_2d<u32>;
+@group(1) @binding(2) var emoji_tex: texture_2d_array<f32>;
+@group(1) @binding(3) var emoji_samp: sampler;
+@group(1) @binding(4) var<uniform> atlas_params: EmojiAtlasParams;
 
 struct CellIn {
     // [x, y, w, h] in grid units (top-left origin, +Y down).
@@ -115,6 +132,22 @@ fn srgb_channel_to_linear(c: f32) -> f32 {
         return c / 12.92;
     }
     return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn linear_channel_to_srgb(l: f32) -> f32 {
+    let x = max(l, 0.0);
+    if x <= 0.0031308 {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn linear_to_srgb3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_channel_to_srgb(c.x),
+        linear_channel_to_srgb(c.y),
+        linear_channel_to_srgb(c.z),
+    );
 }
 
 fn srgb_to_output(c: vec3<f32>) -> vec3<f32> {
@@ -256,23 +289,36 @@ fn vs_cell(@builtin(vertex_index) vi: u32, inst: CellIn) -> VsOut {
     if inst.kind == KIND_GLYPH {
         let m = textureLoad(glyphmap, vec2<i32>(i32(inst.slot % TEX_W), i32(inst.slot / TEX_W)), 0);
         out.glyph_meta = m;
-        // Blank slots, empty outlines and colour-emoji bitmaps (no emoji sheet here) draw nothing.
-        visible = visible && inst.slot != 0u && m.y > 0u && m.z != MODE_BITMAP;
-        // Tight glyph bounding-box quad cropping (outline glyphs: m.z == 0, packed u8 bbox in m.w).
-        // Cuts empty ascender/descender/sidebearing fragment area by ~50-65% while keeping AA fringe.
-        if visible && m.z == 0u {
-            let bx0 = f32(m.w & 0xFFu) / 255.0;
-            let by0 = f32((m.w >> 8u) & 0xFFu) / 255.0;
-            let bx1 = f32((m.w >> 16u) & 0xFFu) / 255.0;
-            let by1 = f32((m.w >> 24u) & 0xFFu) / 255.0;
-            // Keep enough AA fringe for the active reconstruction filter width `text_softness`.
-            let softness = select(1.0, draw.color.y, draw.color.y > 0.0);
-            let cell_px = max(abs(inst.rect.zw * draw.aux.xy), vec2<f32>(1.0));
-            let pad = max(vec2<f32>(0.06), vec2<f32>(0.5 * softness + 0.75) / cell_px);
-            u0 = clamp(bx0 - pad.x, 0.0, 1.0);
-            u1 = clamp(bx1 + pad.x, u0, 1.0);
-            v0 = clamp(by0 - pad.y, 0.0, 1.0);
-            v1 = clamp(by1 + pad.y, v0, 1.0);
+        if m.z == MODE_BITMAP {
+            // Colour-emoji bitmap slot: m.w holds the dense sparse emoji cell index.
+            // Use full uncropped [0..1] UV (aspect-true centering is already baked into inst.rect).
+            let capacity = atlas_params.cols * atlas_params.rows * atlas_params.layers;
+            visible = visible
+                && inst.slot != 0u
+                && m.w != NO_CELL
+                && atlas_params.cols > 0u
+                && atlas_params.rows > 0u
+                && atlas_params.layers > 0u
+                && m.w < capacity;
+        } else {
+            // Blank slots and empty outlines draw nothing.
+            visible = visible && inst.slot != 0u && m.y > 0u;
+            // Tight glyph bounding-box quad cropping (outline glyphs: m.z == 0, packed u8 bbox in m.w).
+            // Cuts empty ascender/descender/sidebearing fragment area by ~50-65% while keeping AA fringe.
+            if visible && m.z == 0u {
+                let bx0 = f32(m.w & 0xFFu) / 255.0;
+                let by0 = f32((m.w >> 8u) & 0xFFu) / 255.0;
+                let bx1 = f32((m.w >> 16u) & 0xFFu) / 255.0;
+                let by1 = f32((m.w >> 24u) & 0xFFu) / 255.0;
+                // Keep enough AA fringe for the active reconstruction filter width `text_softness`.
+                let softness = select(1.0, draw.color.y, draw.color.y > 0.0);
+                let cell_px = max(abs(inst.rect.zw * draw.aux.xy), vec2<f32>(1.0));
+                let pad = max(vec2<f32>(0.06), vec2<f32>(0.5 * softness + 0.75) / cell_px);
+                u0 = clamp(bx0 - pad.x, 0.0, 1.0);
+                u1 = clamp(bx1 + pad.x, u0, 1.0);
+                v0 = clamp(by0 - pad.y, 0.0, 1.0);
+                v1 = clamp(by1 + pad.y, v0, 1.0);
+            }
         }
     }
 
@@ -307,6 +353,55 @@ fn fs_cell(in: VsOut) -> @location(0) vec4<f32> {
         if any(abs(u) > vec3<f32>(1.0)) {
             discard;
         }
+    }
+
+    if in.kind == KIND_GLYPH && in.glyph_meta.z == MODE_BITMAP {
+        let cell_idx = in.glyph_meta.w;
+        let per_layer = atlas_params.cols * atlas_params.rows;
+        if atlas_params.cols == 0u || atlas_params.rows == 0u || cell_idx >= per_layer * atlas_params.layers {
+            discard;
+        }
+        let emoji_layer = cell_idx / per_layer;
+        let rem = cell_idx % per_layer;
+        let cell_col = rem % atlas_params.cols;
+        let cell_row = rem / atlas_params.cols;
+        let cell_f = vec2<f32>(atlas_params.cell_size);
+        let cell_xy = vec2<f32>(f32(cell_col), f32(cell_row)) * cell_f;
+        let local_uv = vec2<f32>(in.glyph_uv.x, 1.0 - in.glyph_uv.y);
+        // Screen-space derivatives in cell texels; scale half-texel inset to the sampled mip level
+        // so bilinear/trilinear filtering never bleeds across neighbouring sparse emoji cells.
+        let grad_x = vec2<f32>(dux.x, -dux.y);
+        let grad_y = vec2<f32>(duy.x, -duy.y);
+        let max_mip_shift = min(max(atlas_params.mip_levels, 1u) - 1u, 3u);
+        let max_mip_scale = f32(1u << max_mip_shift);
+        let mip_scale = clamp(max(length(grad_x * cell_f), length(grad_y * cell_f)), 1.0, max_mip_scale);
+        let inset = vec2<f32>(0.5 * mip_scale);
+        let span = max(cell_f - 2.0 * inset, vec2<f32>(1.0));
+        let emoji_uv = (cell_xy + inset + local_uv * span) / atlas_params.layer_size;
+        let uv_scale = span / atlas_params.layer_size;
+        let s = textureSampleGrad(
+            emoji_tex,
+            emoji_samp,
+            emoji_uv,
+            i32(emoji_layer),
+            grad_x * uv_scale,
+            grad_y * uv_scale,
+        );
+        let a = s.a * in.color.a * clamp(draw.params.x, 0.0, 1.0);
+        if a <= 1.0 / 1024.0 {
+            discard;
+        }
+        if (flags & FLAG_DEBUG_OVERDRAW) != 0u {
+            return OVERDRAW_HEAT;
+        }
+        // `emoji_tex` is `Rgba8UnormSrgb` (straight alpha, hardware sRGB EOTF decoded on sample):
+        // keep linear RGB for sRGB targets; apply exact IEC OETF for non-sRGB targets.
+        // Never tint emoji RGB by terminal foreground colour; premultiply by final alpha `a`.
+        var rgb = s.rgb;
+        if (flags & FLAG_TARGET_SRGB) == 0u {
+            rgb = linear_to_srgb3(rgb);
+        }
+        return vec4<f32>(rgb * a, a);
     }
 
     var cov = 1.0;

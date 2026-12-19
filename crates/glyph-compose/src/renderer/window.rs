@@ -380,7 +380,7 @@ impl StageCompositor {
         let raw = &mut self.scratch.raw;
         raw.clear();
         fill(font, raw);
-        plan.cached_text(draw, raw, pass.scale, &mut cache.atlas)
+        plan.cached_text(draw, raw, pass.scale, &font.atlas, &mut cache.atlas)
     }
 
     /// The outset window frame: focus and urgency as a thin non-overlapping hairline outside

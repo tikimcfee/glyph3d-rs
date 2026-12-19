@@ -34,6 +34,7 @@ use glyph_font::{
 };
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{DebugOverlayFlags, StageShaderKind};
+use glyph_text::{EmojiAtlasParams, SparseEmojiTexture};
 use glyph_ui::ThemeTokens;
 use glyph_wm::{CameraProjection, WindowId};
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ use crate::batch::{
     ShapeInstance, StageFont, TextRenderConfig, DRAW_UNIFORM_SIZE, FLAG_BAKE_SQRT,
     FLAG_DEBUG_OVERDRAW, KIND_GLYPH,
 };
-use crate::fonts::{load_stage_font, load_stage_font_with_weight};
+use crate::fonts::{load_stage_font, load_stage_font_with_weight_and_emoji};
 use crate::frame::{ComposeFrame, GlyphRenderMode};
 use crate::gpu_import;
 use crate::shaders::{
@@ -57,7 +58,8 @@ mod terminal;
 mod window;
 
 use pipelines::{
-    PipeKey, PipeKind, PipeMode, PipelineFactory, Pipelines, NORMAL_SET, OVERDRAW_SET, OVERLAY_KEY,
+    PipeKey, PipeKind, PipeMode, PipelineFactory, Pipelines, CACHED_KEY, NORMAL_SET,
+    OVERDRAW_CACHED_KEY, OVERDRAW_SET, OVERLAY_KEY,
 };
 use terminal::{CellScratch, TermCache};
 use window::PlanPass;
@@ -287,11 +289,13 @@ struct OwnedTexture {
     imported: bool,
 }
 
-/// The atlas's two 4×4 banded Slug textures on the GPU and their bind group.
+/// The atlas's two 4×4 banded Slug textures, sparse colour-emoji `D2Array` texture, and their
+/// shared `@group(1)` bind group.
 struct GlyphTextures {
     banded: BandedSlugBuffer,
     curves: wgpu::Texture,
     glyphmap: wgpu::Texture,
+    emoji: SparseEmojiTexture,
     bind_group: wgpu::BindGroup,
     synced_slots: u32,
 }
@@ -376,12 +380,14 @@ impl Plan {
         })
     }
 
-    /// Record `raw` text as atlas tiles, then the glyphs too large for a tile as analytic cells.
+    /// Record `raw` text as atlas tiles, then colour-emoji bitmaps and glyphs too large for a
+    /// tile as analytic cells.
     fn cached_text(
         &mut self,
         draw: u32,
         raw: &[CellInstance],
         scale: f32,
+        font_atlas: &glyph_font::FontAtlas,
         atlas: &mut GlyphCacheAtlas,
     ) -> [Option<Cmd>; 2] {
         let tiles = self.cached_cells.len() as u32;
@@ -390,6 +396,7 @@ impl Plan {
             raw,
             (1.0, 1.0),
             scale,
+            font_atlas,
             atlas,
             &mut self.cached_cells,
             &mut self.cells,
@@ -440,6 +447,9 @@ pub struct StageCompositor {
     pipeline_cache_path: Option<PathBuf>,
     sampler: wgpu::Sampler,
     glyphs: GlyphTextures,
+    /// Supported texture format for the lazy `CachedAtlas` (`None` when adapter cannot back it).
+    glyph_cache_format: Option<wgpu::TextureFormat>,
+    /// Lazily allocated on the first frame requesting [`GlyphRenderMode::CachedAtlas`].
     glyph_cache: Option<GlyphCacheGpu>,
     draw_stride: u64,
     draw_buf: GrowBuffer,
@@ -510,7 +520,38 @@ impl StageCompositor {
         };
         let glyph_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("glyph-compose glyph bgl"),
-            entries: &[uint_tex(0), uint_tex(1)],
+            entries: &[
+                uint_tex(0),
+                uint_tex(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: vf,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<EmojiAtlasParams>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+            ],
         });
         let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("glyph-compose quad bgl"),
@@ -583,11 +624,16 @@ impl StageCompositor {
                 "glyph-compose banded slug glyphmap",
                 Some(banded.glyphmap_texture()),
             );
-            let bind_group = glyph_bind_group(device, &glyph_bgl, &curves, &glyphmap);
+            let mut emoji = SparseEmojiTexture::new(device, &gpu.queue);
+            if let Some(src) = font.as_ref().and_then(StageFont::emoji_source) {
+                let _ = emoji.sync(device, &gpu.queue, src);
+            }
+            let bind_group = glyph_bind_group(device, &glyph_bgl, &curves, &glyphmap, &emoji);
             let mut g = GlyphTextures {
                 banded,
                 curves,
                 glyphmap,
+                emoji,
                 bind_group,
                 synced_slots: 0,
             };
@@ -630,21 +676,11 @@ impl StageCompositor {
             64 * 1024,
         );
         let text_config = TextRenderConfig::default();
-        let glyph_cache = create_glyph_cache(
-            gpu,
-            &draw_bgl,
-            &quad_bgl,
-            &PipelineFactory {
-                device,
-                cache: pipeline_cache.as_ref(),
-                shapes_layout: &shapes_layout,
-                cells_layout: &cells_layout,
-                quad_layout: &quad_layout,
-            },
-            &cells_module,
-            &sampler,
-            text_config.softness,
-        );
+        // Probe capability once without allocating the coverage atlas texture or bake pipeline;
+        // desktop `AnalyticSlug` sessions pay 0 MiB VRAM / 0 pipelines until a frame requests
+        // `GlyphRenderMode::CachedAtlas` (see `ensure_glyph_cache`).
+        let glyph_cache_format = pick_glyph_cache_format(&gpu.adapter)
+            .filter(|_| device.limits().max_texture_dimension_2d >= 512);
 
         let mut me = Self {
             target_format,
@@ -671,7 +707,8 @@ impl StageCompositor {
             pipeline_cache_path,
             sampler,
             glyphs,
-            glyph_cache,
+            glyph_cache_format,
+            glyph_cache: None,
             draw_stride,
             draw_buf,
             draw_bind_group,
@@ -705,6 +742,23 @@ impl StageCompositor {
     #[must_use]
     pub fn font(&self) -> Option<&StageFont> {
         self.font.as_ref()
+    }
+
+    /// Swap the compositor's active primary font family by registered id (e.g.
+    /// `"monaspace-neon"`, `"cousine"`, `"monaspace-argon"`), clearing cached terminal instances
+    /// and coverage tiles so the next frame renders with the new family's glyphs and metrics.
+    pub fn set_font_family(&mut self, name: &str) -> bool {
+        let Some(font) = self.font.as_mut() else {
+            return false;
+        };
+        if !font.set_family_by_name(name) {
+            return false;
+        }
+        self.terminals.clear();
+        if let Some(cache) = self.glyph_cache.as_mut() {
+            cache.atlas.clear();
+        }
+        true
     }
 
     /// Theme tokens used for window panels, frames, placeholders and the drag hint.
@@ -777,8 +831,20 @@ impl StageCompositor {
         if weight_changed {
             self.text_config.font_weight = next.font_weight;
             if self.font.is_some() {
-                match load_stage_font_with_weight(None, next.font_weight) {
+                let existing_emoji = self.font.as_ref().and_then(|f| f.emoji_source().cloned());
+                let prev_family_name = self.font.as_ref().and_then(|f| {
+                    f.atlas
+                        .family_ids()
+                        .into_iter()
+                        .find(|&id| f.atlas.family_id(id) == Some(f.family))
+                        .map(str::to_owned)
+                });
+                match load_stage_font_with_weight_and_emoji(None, next.font_weight, existing_emoji)
+                {
                     Ok(mut fresh) => {
+                        if let Some(ref name) = prev_family_name {
+                            let _ = fresh.set_family_by_name(name);
+                        }
                         let _ = fresh.atlas.take_dirty();
                         let banded = BandedSlugBuffer::new(4, 2);
                         let curves = create_uint_texture(
@@ -791,15 +857,20 @@ impl StageCompositor {
                             "glyph-compose banded slug glyphmap",
                             Some(banded.glyphmap_texture()),
                         );
-                        let bind_group =
-                            glyph_bind_group(&gpu.device, &self.glyph_bgl, &curves, &glyphmap);
-                        let mut g = GlyphTextures {
-                            banded,
-                            curves,
-                            glyphmap,
-                            bind_group,
-                            synced_slots: 0,
-                        };
+                        self.glyphs.banded = banded;
+                        self.glyphs.curves = curves;
+                        self.glyphs.glyphmap = glyphmap;
+                        self.glyphs.synced_slots = 0;
+                        if let Some(src) = fresh.emoji_source() {
+                            let _ = self.glyphs.emoji.sync(&gpu.device, &gpu.queue, src);
+                        }
+                        self.glyphs.bind_group = glyph_bind_group(
+                            &gpu.device,
+                            &self.glyph_bgl,
+                            &self.glyphs.curves,
+                            &self.glyphs.glyphmap,
+                            &self.glyphs.emoji,
+                        );
                         let n_slots = fresh.atlas.slot_count();
                         if n_slots > 0 {
                             let _ = sync_banded_slots(
@@ -807,11 +878,10 @@ impl StageCompositor {
                                 &self.glyph_bgl,
                                 &fresh.atlas,
                                 0..n_slots,
-                                &mut g,
+                                &mut self.glyphs,
                             );
-                            g.synced_slots = n_slots;
+                            self.glyphs.synced_slots = n_slots;
                         }
-                        self.glyphs = g;
                         self.font = Some(fresh);
                         self.terminals.clear();
                         if let Some(cache) = self.glyph_cache.as_mut() {
@@ -833,7 +903,32 @@ impl StageCompositor {
     /// [`GlyphRenderMode::CachedAtlas`].
     #[must_use]
     pub fn supports_glyph_cache(&self) -> bool {
+        self.glyph_cache_format.is_some()
+    }
+
+    /// Whether the lazy [`GlyphRenderMode::CachedAtlas`] GPU texture and bake pipeline have been
+    /// allocated yet (stays `false` in pure `AnalyticSlug` sessions).
+    #[must_use]
+    pub fn glyph_cache_allocated(&self) -> bool {
         self.glyph_cache.is_some()
+    }
+
+    /// Lazily allocate the shared `R8Unorm` (or `Rgba8Unorm`) glyph coverage cache and bake
+    /// pipeline on the first frame that requests [`GlyphRenderMode::CachedAtlas`].
+    fn ensure_glyph_cache(&mut self, gpu: &GpuContext) {
+        if self.glyph_cache.is_some() || self.glyph_cache_format.is_none() {
+            return;
+        }
+        let factory = self.pipeline_factory(&gpu.device);
+        self.glyph_cache = create_glyph_cache(
+            gpu,
+            &self.draw_bgl,
+            &self.quad_bgl,
+            &factory,
+            &self.cells_module,
+            &self.sampler,
+            self.text_config.softness,
+        );
     }
 
     /// Update active compositor debug overlays (`OVERDRAW`, `WIREFRAME_BOUNDS`, `CLIP_BOXES`, `HIT_BOXES`).
@@ -1288,6 +1383,25 @@ impl StageCompositor {
         }
         if outlines {
             self.ensure_keys(&gpu.device, target.color_format, &[OVERLAY_KEY]);
+        }
+        let frame_default_mode = frame.glyph_mode.unwrap_or(self.glyph_mode);
+        let wants_cache = frame_default_mode == GlyphRenderMode::CachedAtlas
+            || frame.windows.iter().any(|w| {
+                w.glyph_mode.unwrap_or(frame_default_mode) == GlyphRenderMode::CachedAtlas
+            });
+        if wants_cache {
+            self.ensure_glyph_cache(gpu);
+            if self.glyph_cache.is_some() {
+                if overdraw {
+                    self.ensure_keys(
+                        &gpu.device,
+                        target.color_format,
+                        &[CACHED_KEY, OVERDRAW_CACHED_KEY],
+                    );
+                } else {
+                    self.ensure_keys(&gpu.device, target.color_format, &[CACHED_KEY]);
+                }
+            }
         }
         let target_srgb = target.color_format.is_srgb();
         let scale = if target.scale_factor > 0.0 {
@@ -1760,7 +1874,8 @@ impl StageCompositor {
     // ── GPU sync and encoding ───────────────────────────────────────────────
 
     /// Encode and upload whatever glyphs the atlas added since the last sync into the
-    /// 4×4 banded Slug textures (regrowing textures when needed).
+    /// 4×4 banded Slug textures and sparse colour-emoji `D2Array` texture (regrowing textures and
+    /// rebuilding `@group(1)` when either reallocates).
     fn sync_glyphs(&mut self, gpu: &GpuContext) {
         let Some(font) = self.font.as_mut() else {
             return;
@@ -1773,14 +1888,28 @@ impl StageCompositor {
         } else if start < n_slots {
             start..n_slots
         } else {
-            return;
+            0..0
         };
-        if range.is_empty() {
-            return;
+        let emoji_rebound = font
+            .emoji_source()
+            .is_some_and(|src| self.glyphs.emoji.sync(&gpu.device, &gpu.queue, src));
+        let mut slug_rebound = false;
+        if !range.is_empty() {
+            let (texels, rebound) =
+                sync_banded_slots_raw(gpu, &font.atlas, range, &mut self.glyphs);
+            self.glyphs.synced_slots = n_slots;
+            self.stats.glyph_texels_uploaded = texels;
+            slug_rebound = rebound;
         }
-        let texels = sync_banded_slots(gpu, &self.glyph_bgl, &font.atlas, range, &mut self.glyphs);
-        self.glyphs.synced_slots = n_slots;
-        self.stats.glyph_texels_uploaded = texels;
+        if slug_rebound || emoji_rebound {
+            self.glyphs.bind_group = glyph_bind_group(
+                &gpu.device,
+                &self.glyph_bgl,
+                &self.glyphs.curves,
+                &self.glyphs.glyphmap,
+                &self.glyphs.emoji,
+            );
+        }
     }
 
     fn upload(&mut self, gpu: &GpuContext, plan: &Plan) {
@@ -1908,7 +2037,7 @@ impl StageCompositor {
         };
         let shapes_pipe = pipes.get(PipeKind::Shapes, mode);
         let cells_pipe = pipes.get(PipeKind::Cells, mode);
-        let cells_cached_pipe = pipes.get(PipeKind::CellsCached, mode);
+        let cells_cached_pipe = pipes.0.get(&PipeKey::new(PipeKind::CellsCached, mode));
         let quad_pipe = pipes.get(PipeKind::Quad, mode);
         let popup_pipe = pipes.get(PipeKind::Quad, popup_mode);
         let overlay_pipe = pipes.0.get(&OVERLAY_KEY);
@@ -1952,10 +2081,11 @@ impl StageCompositor {
                     pass.draw(0..6, range.clone());
                 }
                 Cmd::CellsCached { draw, range } => {
-                    let Some(cache) = self.glyph_cache.as_ref() else {
+                    let (Some(cache), Some(pipe)) = (self.glyph_cache.as_ref(), cells_cached_pipe)
+                    else {
                         continue;
                     };
-                    pass.set_pipeline(cells_cached_pipe);
+                    pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
                     pass.set_bind_group(1, &cache.sample_bind_group, &[]);
                     pass.set_vertex_buffer(0, self.cached_cell_buf.buf.slice(..));
@@ -1975,15 +2105,17 @@ impl StageCompositor {
                     pass.draw(0..6, 0..t.count);
                 }
                 Cmd::TerminalCached { draw, window } => {
-                    let (Some(cache), Some(t)) =
-                        (self.glyph_cache.as_ref(), self.terminals.get(window))
-                    else {
+                    let (Some(cache), Some(pipe), Some(t)) = (
+                        self.glyph_cache.as_ref(),
+                        cells_cached_pipe,
+                        self.terminals.get(window),
+                    ) else {
                         continue;
                     };
                     if t.count == 0 {
                         continue;
                     }
-                    pass.set_pipeline(cells_cached_pipe);
+                    pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
                     pass.set_bind_group(1, &cache.sample_bind_group, &[]);
                     pass.set_vertex_buffer(0, t.buf.buf.slice(..));
@@ -2190,11 +2322,13 @@ fn quantize_glyph_px(
 }
 
 /// Partition raw `CellInstance`s into cached-atlas draws (packing `(ax | ay << 16)` into `slot`)
-/// and analytic-Slug overflow draws (individual oversized glyphs above the cache's tile cap).
+/// and analytic-Slug / colour-emoji overflow draws (`MODE_BITMAP` colour emojis and oversized
+/// monochrome outlines above the cache's tile cap).
 fn partition_cached_cells(
     raw: &[CellInstance],
     cell: (f32, f32),
     scale: f32,
+    font_atlas: &glyph_font::FontAtlas,
     atlas: &mut GlyphCacheAtlas,
     cached_out: &mut Vec<CellInstance>,
     overflow_out: &mut Vec<CellInstance>,
@@ -2205,6 +2339,12 @@ fn partition_cached_cells(
             continue;
         }
         if inst.rect[2] <= 0.0 || inst.rect[3] <= 0.0 {
+            continue;
+        }
+        // Colour emoji bitmaps (`MODE_BITMAP`) bypass the monochrome `R8Unorm` coverage cache and
+        // draw through `stage_cells.wgsl` + `SparseEmojiTexture` in full RGBA colour.
+        if font_atlas.is_bitmap_slot(inst.slot) {
+            overflow_out.push(inst);
             continue;
         }
         if let Some((width_px, height_px)) =
@@ -2250,6 +2390,7 @@ fn glyph_bind_group(
     layout: &wgpu::BindGroupLayout,
     curves: &wgpu::Texture,
     glyphmap: &wgpu::Texture,
+    emoji: &SparseEmojiTexture,
 ) -> wgpu::BindGroup {
     let cv = curves.create_view(&Default::default());
     let mv = glyphmap.create_view(&Default::default());
@@ -2264,6 +2405,18 @@ fn glyph_bind_group(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::TextureView(&cv),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(emoji.view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(emoji.sampler()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: emoji.params_buffer().as_entire_binding(),
             },
         ],
     })
@@ -2334,7 +2487,7 @@ fn write_texels(
 }
 
 /// Encode `slot_range` from `atlas` into `glyphs`'s shared 4×4 banded Slug buffers and upload
-/// dirty regions.
+/// dirty regions, rebuilding `@group(1)` if either Slug texture grew.
 fn sync_banded_slots(
     gpu: &GpuContext,
     glyph_bgl: &wgpu::BindGroupLayout,
@@ -2342,9 +2495,30 @@ fn sync_banded_slots(
     slot_range: Range<u32>,
     glyphs: &mut GlyphTextures,
 ) -> u64 {
+    let (texels, rebind) = sync_banded_slots_raw(gpu, atlas, slot_range, glyphs);
+    if rebind {
+        glyphs.bind_group = glyph_bind_group(
+            &gpu.device,
+            glyph_bgl,
+            &glyphs.curves,
+            &glyphs.glyphmap,
+            &glyphs.emoji,
+        );
+    }
+    texels
+}
+
+/// Encode `slot_range` from `atlas` into `glyphs`'s shared 4×4 banded Slug buffers and upload
+/// dirty regions. Returns `(texels_uploaded, texture_recreated)`.
+fn sync_banded_slots_raw(
+    gpu: &GpuContext,
+    atlas: &glyph_font::FontAtlas,
+    slot_range: Range<u32>,
+    glyphs: &mut GlyphTextures,
+) -> (u64, bool) {
     let dirty = glyphs.banded.sync_slots(atlas, slot_range);
     if !dirty.is_dirty() {
-        return 0;
+        return (0, false);
     }
     let mut rebind = false;
     let mut texels = 0u64;
@@ -2368,11 +2542,7 @@ fn sync_banded_slots(
             &mut rebind,
         );
     }
-    if rebind {
-        glyphs.bind_group =
-            glyph_bind_group(&gpu.device, glyph_bgl, &glyphs.curves, &glyphs.glyphmap);
-    }
-    texels
+    (texels, rebind)
 }
 
 /// Bring one Slug texture up to date with its atlas backing. Returns texels uploaded.

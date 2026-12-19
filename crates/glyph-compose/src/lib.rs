@@ -109,6 +109,15 @@ pub mod shaders {
             assert_eq!(std::mem::offset_of!(DrawUniform, aux), 208);
             assert_eq!(std::mem::offset_of!(DrawUniform, color), 224);
             assert_eq!(std::mem::offset_of!(DrawUniform, params), 240);
+            // Pin `EmojiAtlasParams` layout to match WGSL `struct EmojiAtlasParams` in stage_cells.wgsl.
+            use glyph_text::EmojiAtlasParams;
+            assert_eq!(std::mem::size_of::<EmojiAtlasParams>(), 32);
+            assert_eq!(std::mem::offset_of!(EmojiAtlasParams, cell_size), 0);
+            assert_eq!(std::mem::offset_of!(EmojiAtlasParams, cols), 8);
+            assert_eq!(std::mem::offset_of!(EmojiAtlasParams, rows), 12);
+            assert_eq!(std::mem::offset_of!(EmojiAtlasParams, layer_size), 16);
+            assert_eq!(std::mem::offset_of!(EmojiAtlasParams, layers), 24);
+            assert_eq!(std::mem::offset_of!(EmojiAtlasParams, mip_levels), 28);
         }
 
         /// `MODE_HAZARD` in `stage_shapes.wgsl` mixes raw sRGB `in.fill`/`in.border` with dynamic
