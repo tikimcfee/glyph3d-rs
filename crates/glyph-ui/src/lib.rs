@@ -17,9 +17,10 @@ pub mod template;
 pub mod theme;
 
 pub use chrome::{
-    build_minimap, build_palette, build_perf_hud, build_status_bar, build_status_bar_ext,
-    build_title_bar, build_window_frame, palette_height_for_rows, MinimapModel, MinimapWindow,
-    MinimapWorkspace, PaletteModel, PerfHudModel, StatusBarModel, TitleBarModel,
+    build_empty_viewport_cue, build_minimap, build_palette, build_perf_hud, build_status_bar,
+    build_status_bar_ext, build_title_bar, build_window_frame, palette_height_for_rows,
+    EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, PaletteModel,
+    PerfHudModel, StatusBarModel, TitleBarModel, EMPTY_VIEWPORT_SPAWN_HIT_ID,
 };
 pub use context_menu::{
     build_context_menu, context_menu_rect, context_menu_size, parse_context_menu_hit,

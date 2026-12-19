@@ -65,13 +65,13 @@ Additional environment variables:
 
 ## Windows, Splits & Apps
 
-### Scrolling Strip & Columns
+### Growing 2D Grid, Columns & Splits
 
-Each workspace (Workspaces `1` through `9`, switched via `Mod+1`..`9` with `Shift+Mod+3` for Workspace 3 since `Mod+3` toggles 3D Perspective) is a horizontal scrolling strip of vertical columns:
+Each output hosts a growing 2D grid of viewports (rows `1`..`9` via `Mod+1`..`9`, with `Shift+Mod+3` for Workspace 3 since `Mod+3` toggles 3D Perspective, plus a trailing `+1` empty viewport to the right of every populated row and below the last populated row). Every viewport fills 100% of its usable area cleanly, automatically reflowing tiled panes when panes open, close, or the dock sidebar resizes:
 
-- **Focus & move**: `Mod+Arrow` moves keyboard focus; `Shift+Mod+Arrow` moves the focused window or column.
-- **Columns & stacking**: `Mod+[` and `Mod+]` consume a neighboring window into the focused column or expel a window out into its own column.
-- **Sizing**: `Mod+R` / `Shift+Mod+R` cycles column width presets; `Mod+F` toggles full viewport width.
+- **Focus & growing-grid navigation**: `Mod+Arrow` (or `Mod+H` / `Mod+J` / `Mod+L`) moves keyboard focus across panes and smoothly steps onto the `+1` empty viewport to the right or below; `Shift+Mod+Arrow` moves the focused window or column across panes and viewports.
+- **Pivot-rotate**: `Mod+[` and `Mod+]` pivot the focused tiled window between side-by-side columns and vertically stacked panes (`[A | B]` ↔ `[A / B]` ↔ `[B | A]`, stepping across adjacent viewports at the outer edge).
+- **Coupled resizing & equalize**: Drag any vertical column seam or horizontal stack seam with the mouse (double-click any divider to equalize), or press `Mod+Ctrl+Arrow` / `Mod+Ctrl+H/J/K/L` (`Mod+=` resets all columns and stacked panes to equal shares). `Mod+R` / `Shift+Mod+R` cycles width presets; `Mod+F` toggles full viewport width.
 - **Presentation**: `Mod+E` switches a stacked column to tabbed mode; `Shift+Mod+F` toggles floating; `Mod+Enter` toggles fullscreen.
 
 ### Terminals, Selection & Splits
@@ -90,7 +90,8 @@ Each workspace (Workspaces `1` through `9`, switched via `Mod+1`..`9` with `Shif
 ### Mouse Interactions
 
 - **Drag title bar**: Reorder a tiled window onto another column/edge, or drag a floating window across the viewport.
-- **Drag border / corner (floating windows)**: Resize floating windows directly by dragging any edge or corner. `Mod+Left-drag` moves a floating window and `Mod+Right-drag` resizes it. Tiled column widths adjust via `Mod+R` / `Shift+Mod+R` / `Mod+F` (or `stagectl wm width|full-width`).
+- **Drag split divider (tiled panes)**: Hover any vertical column seam or horizontal stack seam to get a resize cursor (`ColResize` / `RowResize`), drag to resize both neighboring panes smoothly in lockstep while keeping the viewport filled 100%, or double-click any divider to equalize all splits in the viewport (`Mod+=` / `stagectl wm equalize`).
+- **Drag border / corner (floating windows)**: Resize floating windows directly by dragging any edge or corner. `Mod+Left-drag` moves a floating window and `Mod+Right-drag` resizes it. Tiled splits also adjust via `Mod+Ctrl+Arrow` / `Mod+Ctrl+H/J/K/L`, `Mod+R` / `Shift+Mod+R` / `Mod+F`, or `stagectl wm resize|seam|pivot|equalize|width|full-width`.
 - **Clickable terminal & guide links (`Ctrl+Click` / `Cmd+Click`)**: Hold `Ctrl` or `Cmd`/`Super` over any `OSC 8` hyperlink, URL (`http(s)://`, `mailto:`), or file path (`src/main.rs:42`, `docs/stage.md#L10-L20`, `file://...`) inside a terminal to underline it and preview its target in the dock notice banner. Click to open web URLs in your default browser (or show an actionable loopback notice for remote OAuth callbacks unless `links.remote_oauth_ssh_forward` is enabled in Settings → Behavior & Dock) and open local Markdown/text files in Stage's floating File Viewer modal (or launch it directly via `stagectl viewer open <PATH> [--line N] | close`). Links inside the User Guide and File Viewer are directly clickable, with `< Back` history navigation for relative file links.
 - **Right-click menu**: Right-click a window's title bar, a terminal's body, or a terminal or window row in the dock for its menu: `Copy` (with a selection) and `Paste`, `Rename…`, `Split Right` / `Split Down`, `Open` (a hidden terminal) or `Focus`, `Hide Window` (`Close Window` for apps), and `Kill Terminal`, which takes two clicks within 3 s like `Mod+X`. A program that asked for mouse reports (`vim`, `tmux`, `htop`) keeps right-clicks in its body; hold `Shift` or use the title bar for Stage's menu. The arrows, `Enter` and `Esc` work the open menu; a click outside closes it.
 - **Renaming terminals**: `Rename…` (menu) or `Rename Terminal…` (palette, for the focused terminal) opens a one-line prompt holding the terminal's label: `Enter` sets it, an empty name clears it (the window shows the program's own title again), `Esc` cancels. The label lives in `g3d-termd` (protocol 1.13), so TinyTab, `g3d rename` and every Stage show it at once; `stagectl rename <LABEL> [--window ID | --target GROUP/ID] [--clear]` does the same from scripts.
@@ -262,16 +263,23 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 <!-- BEGIN:stage-keybinds -->
 | Group | Action | Default | Alias | ID | Description |
 |---|---|---|---|---|---|
-| Navigation | Focus Left | `Super+Left` | — | `focus_left` | Move keyboard focus to the neighbor on the left |
-| Navigation | Focus Right | `Super+Right` | — | `focus_right` | Move keyboard focus to the neighbor on the right |
+| Navigation | Focus Left | `Super+Left` | `Super+H` | `focus_left` | Move keyboard focus to the neighbor on the left |
+| Navigation | Focus Right | `Super+Right` | `Super+L` | `focus_right` | Move keyboard focus to the neighbor on the right |
 | Navigation | Focus Up | `Super+Up` | — | `focus_up` | Move keyboard focus to the window or workspace above |
-| Navigation | Focus Down | `Super+Down` | — | `focus_down` | Move keyboard focus to the window or workspace below |
+| Navigation | Focus Down | `Super+Down` | `Super+J` | `focus_down` | Move keyboard focus to the window or workspace below |
 | Window | Move Window Left | `Shift+Super+Left` | — | `move_left` | Move the focused window or column left |
 | Window | Move Window Right | `Shift+Super+Right` | — | `move_right` | Move the focused window or column right |
 | Window | Move Window Up | `Shift+Super+Up` | — | `move_up` | Move the focused window up |
 | Window | Move Window Down | `Shift+Super+Down` | — | `move_down` | Move the focused window down |
-| Window | Consume / Expel Left | `Super+[` | — | `consume_or_expel_left` | Pull neighbor into column or expel window left |
-| Window | Consume / Expel Right | `Super+]` | — | `consume_or_expel_right` | Pull neighbor into column or expel window right |
+| Window | Pivot Window Left | `Super+[` | — | `pivot_left` | Stack focused window into left neighbor or pivot stacked window left |
+| Window | Pivot Window Right | `Super+]` | — | `pivot_right` | Stack focused window into right neighbor or pivot stacked window right |
+| Window | Resize Split Left | `Ctrl+Super+Left` | `Ctrl+Super+H` | `resize_left` | Move the focused column's adjacent vertical split seam left |
+| Window | Resize Split Right | `Ctrl+Super+Right` | `Ctrl+Super+L` | `resize_right` | Move the focused column's adjacent vertical split seam right |
+| Window | Resize Split Up | `Ctrl+Super+Up` | `Ctrl+Super+K` | `resize_up` | Move the focused pane's adjacent horizontal stack seam up |
+| Window | Resize Split Down | `Ctrl+Super+Down` | `Ctrl+Super+J` | `resize_down` | Move the focused pane's adjacent horizontal stack seam down |
+| Window | Equalize Split Sizes | `Super+=` | — | `equalize_splits` | Reset all tiled columns and stacked panes in the viewport to equal shares |
+| Window | Consume / Expel Left | — | — | `consume_or_expel_left` | Pull neighbor into column or expel window left |
+| Window | Consume / Expel Right | — | — | `consume_or_expel_right` | Pull neighbor into column or expel window right |
 | Window | Cycle Column Width (Next) | `Super+R` | — | `cycle_width_forward` | Advance focused column to the next width preset |
 | Window | Cycle Column Width (Prev) | `Shift+Super+R` | — | `cycle_width_backward` | Step focused column to the previous width preset |
 | Window | Toggle Full Width | `Super+F` | — | `toggle_full_width` | Toggle full viewport width on the focused column |
@@ -330,6 +338,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Colors & Theme | `theme.text_muted` | Muted Text | `#94a1b8` | `#RRGGBB` / `#RRGGBBAA` | Secondary foreground color for hints and descriptions |
 | Geometry | `wm.gap` | Column & Pane Gap | `8px` | `0..=100000px` (UI `0..=200px`) | Spacing between neighboring columns and stacked panes |
 | Geometry | `wm.pad` | Workspace Outer Padding | `8px` | `0..=100000px` (UI `0..=200px`) | Outer margin around the workspace tiled strip |
+| Geometry | `wm.workspace_x_spacing` | Workspace X Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Horizontal gap between adjacent growing-grid viewports |
 | Geometry | `wm.workspace_y_spacing` | Workspace Y Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Vertical gap between stacked workspaces in 3D/overview |
 | Geometry | `wm.workspace_z_spacing` | Workspace Z Depth Step | `0u` | `0..=100000u` (UI `0..=2000u`) | Depth offset stepping back each workspace row in 3D |
 | Geometry | `wm.fullscreen_z_lift` | Fullscreen Z Lift | `4u` | `0..=100000u` (UI `0..=500u`) | Forward Z lift applied to presented fullscreen slabs |
@@ -390,7 +399,7 @@ Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (`
 | `stagectl tree` | Output/workspace/window/HUD geometry & terminal group tree |
 | `stagectl scene [--output ID]` | CPU render-plan & draw-slot summary |
 | `stagectl shot <PATH> [--output ID]` | Offscreen GPU PNG capture of one output |
-| `stagectl wm <focus\|move\|close\|overview\|fit-all\|projection\|fullscreen\|float\|tabbed\|width\|height\|full-width\|consume\|expel\|ws\|reset-camera> [args...]` | Drive window focus, layout, workspaces, overview, and 3D camera |
+| `stagectl wm <focus\|move\|close\|overview\|fit-all\|projection\|fullscreen\|float\|tabbed\|width\|height\|full-width\|pivot\|resize\|seam\|equalize\|consume\|expel\|ws\|reset-camera> [args...]` | Drive window focus, splits, resizing, layout, workspaces, overview, and 3D camera |
 | `stagectl dispatch <JSON>` | Send a raw WmAction JSON object directly to the WM |
 | `stagectl spawn <term [--split v\|h] [--cwd DIR] \| repo [PATH] \| app <CMD...> \| remote <HOST> \| stream <ADDR>>` | Open a terminal, 3D repo, Wayland app, remote TTY, or pixel stream |
 | `stagectl attach <ID> [--group GROUP] [--host HOST]` | Focus an open terminal or re-open a hidden terminal from a live group |

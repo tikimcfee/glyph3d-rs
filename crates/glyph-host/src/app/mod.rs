@@ -35,9 +35,9 @@ use glyph_port::{
     CompositorMessage, DebugOverlayFlags, ShaderSource, StageShaderKind, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_dock_collapsed_tab, build_dock_sidebar_with_capacities, DockHiddenTerminalEntry,
-    DockLiveAppEntry, DockLiveSummary, DockSidebarModel, DockTab, MinimapModel, MinimapWindow,
-    MinimapWorkspace, UiDrawList, UiTemplate,
+    build_dock_collapsed_tab, build_dock_sidebar_with_capacities, build_empty_viewport_cue,
+    DockHiddenTerminalEntry, DockLiveAppEntry, DockLiveSummary, DockSidebarModel, DockTab,
+    EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurfaceId, LayerZ, OutputId, Rect2D,
@@ -183,6 +183,8 @@ pub struct StageApp {
     outputs: HashMap<OutputId, output::OutputState>,
     perf_hud_layer: LayerSurfaceId,
     perf_hud_pointer_captured: bool,
+    empty_viewport_layer: LayerSurfaceId,
+    empty_cue_pointer_captured: bool,
     last_tick_phase_ms: f64,
     last_providers_phase_ms: f64,
     prev_control_flow_poll: bool,
@@ -322,6 +324,8 @@ impl StageApp {
             outputs: HashMap::new(),
             perf_hud_layer: LayerSurfaceId(u64::MAX - 1),
             perf_hud_pointer_captured: false,
+            empty_viewport_layer: LayerSurfaceId(u64::MAX - 6),
+            empty_cue_pointer_captured: false,
             last_tick_phase_ms: 0.0,
             last_providers_phase_ms: 0.0,
             prev_control_flow_poll: false,

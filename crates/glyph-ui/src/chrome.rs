@@ -78,6 +78,24 @@ pub struct PaletteModel {
     pub selected: usize,
 }
 
+/// Data model for the calm empty-viewport visual cue rendered inside `working_area` when the
+/// active growing-grid viewport has zero windows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmptyViewportCueModel {
+    /// 1-based grid row (`1`, `2`, ...).
+    pub grid_row: usize,
+    /// 1-based grid column (`1`, `2`, ...).
+    pub grid_col: usize,
+    /// Primary shortcut label for spawning a terminal (e.g. `"Super+T"` or `"Cmd+T"`).
+    pub spawn_shortcut: String,
+    /// Quiet directional navigation hint (e.g. `"Super+Arrows / H J L to navigate"`).
+    pub nav_hint: String,
+}
+
+/// Canonical hit-box ID for the clickable `+ Terminal` button on the empty-viewport cue.
+pub const EMPTY_VIEWPORT_SPAWN_HIT_ID: &str = "empty_viewport:spawn_terminal";
+
 /// Data model for the native `glyph-ui` floating performance & live-reload HUD overlay (`Mod+F1`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1235,10 +1253,11 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
             continue;
         };
 
-        // Subtle strip trough background.
+        // Subtle strip trough background (quieter for empty `+1` trailing viewports).
+        let trough_alpha = if ws.windows.is_empty() { 0.30 } else { 0.55 };
         dl.rects.push(UiRect {
             rect: track_rect,
-            fill: theme.bg_bar.with_alpha(0.55).0,
+            fill: theme.bg_bar.with_alpha(trough_alpha).0,
             border: [0.0, 0.0, 0.0, 0.0],
             border_width: 0.0,
             radius: safe_radius(2.0, track_rect),
@@ -1623,6 +1642,169 @@ pub fn build_palette(model: &PaletteModel, size: (f32, f32), theme: &ThemeTokens
         dl.hit_boxes.push(UiHitBox {
             id: hit_id,
             rect: rrect,
+        });
+    }
+
+    dl
+}
+
+/// Build the calm, borderless `ui-soft` empty-viewport visual cue centered inside `working_area`.
+///
+/// Displays a quiet viewport coordinate badge (`1, 2`), soft `"Empty viewport"` title, muted
+/// keyboard hint, and a single clickable `+ Terminal` pill button (`EMPTY_VIEWPORT_SPAWN_HIT_ID`).
+#[must_use]
+pub fn build_empty_viewport_cue(
+    model: &EmptyViewportCueModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+) -> UiDrawList {
+    let w = clean_non_neg(size.0);
+    let h = clean_non_neg(size.1);
+    let mut dl = UiDrawList::new(w, h);
+    if w < 120.0 || h < 96.0 {
+        return dl;
+    }
+
+    let base_font = clean_non_neg(theme.font_px).max(10.0);
+    let badge_font = (base_font - 2.0).max(9.0);
+    let title_font = (base_font + 6.0).clamp(16.0, 24.0);
+    let hint_font = (base_font - 1.0).max(10.0);
+    let btn_font = base_font.clamp(11.0, 15.0);
+
+    let row = model.grid_row.max(1);
+    let col = model.grid_col.max(1);
+    let badge_text = format!("VIEWPORT {row}, {col}");
+    let title_text = "Empty viewport";
+    let spawn = model.spawn_shortcut.trim();
+    let nav = model.nav_hint.trim();
+    let hint_text = match (spawn.is_empty(), nav.is_empty()) {
+        (false, false) => format!("{spawn} for terminal  ·  {nav}"),
+        (false, true) => format!("{spawn} for terminal"),
+        (true, false) => nav.to_owned(),
+        (true, true) => String::new(),
+    };
+    let btn_text = "+ Terminal";
+
+    let avail_w = (w - 32.0).max(80.0);
+    let badge_w = (approx_text_width(&badge_text, badge_font) + 20.0).min(avail_w);
+    let badge_h = (badge_font + 10.0).min(24.0);
+    let title_h = (title_font + 8.0).min(34.0);
+    let hint_h = if hint_text.is_empty() {
+        0.0
+    } else {
+        (hint_font + 8.0).min(24.0)
+    };
+    let btn_w = (approx_text_width(btn_text, btn_font) + 34.0).clamp(108.0, avail_w);
+    let btn_h = (btn_font + 18.0).clamp(30.0, 38.0);
+
+    let gap_badge_title = 10.0;
+    let gap_title_hint = if hint_text.is_empty() { 0.0 } else { 6.0 };
+    let gap_hint_btn = 18.0;
+    let stack_h =
+        badge_h + gap_badge_title + title_h + gap_title_hint + hint_h + gap_hint_btn + btn_h;
+
+    let show_badge = h >= stack_h + 24.0;
+    let show_hint = !hint_text.is_empty() && h >= (title_h + hint_h + btn_h + 44.0);
+    let used_h = (if show_badge {
+        badge_h + gap_badge_title
+    } else {
+        0.0
+    }) + title_h
+        + (if show_hint {
+            gap_title_hint + hint_h
+        } else {
+            0.0
+        })
+        + gap_hint_btn
+        + btn_h;
+
+    let mut y = ((h - used_h) * 0.5).max(8.0);
+
+    if show_badge {
+        let bx = ((w - badge_w) * 0.5).max(0.0);
+        if let Some(brect) = clip_to_bounds([bx, y, badge_w, badge_h], (w, h)) {
+            dl.rects.push(UiRect {
+                rect: brect,
+                fill: theme.bg_raised.with_alpha(0.42).0,
+                border: [0.0; 4],
+                border_width: 0.0,
+                radius: safe_radius(theme.radius_sm, brect),
+                corners: 0,
+                z: 0.1,
+            });
+            let tw = approx_text_width(&badge_text, badge_font);
+            let tx = brect[0] + ((brect[2] - tw).max(0.0) * 0.5);
+            dl.texts.push(UiText {
+                pos: [tx, text_y_centered(brect, badge_font)],
+                text: badge_text,
+                color: theme.accent.with_alpha(0.82).0,
+                font_px: badge_font,
+                max_width: Some((brect[2] - 8.0).max(0.0)),
+                z: 0.2,
+            });
+        }
+        y += badge_h + gap_badge_title;
+    }
+
+    // Calm centered title (no box border).
+    let title_box = [16.0_f32.min(w * 0.1), y, avail_w, title_h];
+    if let Some(trect) = clip_to_bounds(title_box, (w, h)) {
+        let tw = approx_text_width(title_text, title_font);
+        let tx = trect[0] + ((trect[2] - tw).max(0.0) * 0.5);
+        dl.texts.push(UiText {
+            pos: [tx, text_y_centered(trect, title_font)],
+            text: title_text.to_owned(),
+            color: theme.text_primary.with_alpha(0.88).0,
+            font_px: title_font,
+            max_width: Some(trect[2]),
+            z: 0.2,
+        });
+    }
+    y += title_h;
+
+    if show_hint {
+        y += gap_title_hint;
+        let hint_box = [16.0_f32.min(w * 0.1), y, avail_w, hint_h];
+        if let Some(hrect) = clip_to_bounds(hint_box, (w, h)) {
+            let tw = approx_text_width(&hint_text, hint_font);
+            let tx = hrect[0] + ((hrect[2] - tw).max(0.0) * 0.5);
+            dl.texts.push(UiText {
+                pos: [tx, text_y_centered(hrect, hint_font)],
+                text: hint_text,
+                color: theme.text_muted.with_alpha(0.84).0,
+                font_px: hint_font,
+                max_width: Some(hrect[2]),
+                z: 0.2,
+            });
+        }
+        y += hint_h;
+    }
+
+    y += gap_hint_btn;
+    let btn_x = ((w - btn_w) * 0.5).max(0.0);
+    if let Some(btn_rect) = clip_to_bounds([btn_x, y, btn_w, btn_h], (w, h)) {
+        dl.rects.push(UiRect {
+            rect: btn_rect,
+            fill: theme.bg_raised.with_alpha(0.84).0,
+            border: theme.border_subtle.with_alpha(0.70).0,
+            border_width: safe_border(1.0, btn_rect),
+            radius: safe_radius(theme.radius_md, btn_rect),
+            corners: 0,
+            z: 0.15,
+        });
+        let tw = approx_text_width(btn_text, btn_font);
+        let tx = btn_rect[0] + ((btn_rect[2] - tw).max(0.0) * 0.5);
+        dl.texts.push(UiText {
+            pos: [tx, text_y_centered(btn_rect, btn_font)],
+            text: btn_text.to_owned(),
+            color: theme.text_primary.0,
+            font_px: btn_font,
+            max_width: Some((btn_rect[2] - 12.0).max(0.0)),
+            z: 0.25,
+        });
+        dl.hit_boxes.push(UiHitBox {
+            id: EMPTY_VIEWPORT_SPAWN_HIT_ID.to_owned(),
+            rect: btn_rect,
         });
     }
 
@@ -2629,5 +2811,42 @@ mod tests {
         )
         .expect("no notice field");
         assert_eq!(bar.notice, None);
+    }
+
+    #[test]
+    fn empty_viewport_cue_centers_cleanly_and_exposes_spawn_button() {
+        let theme = ThemeTokens::dark();
+        let model = EmptyViewportCueModel {
+            grid_row: 1,
+            grid_col: 2,
+            spawn_shortcut: "Super+T".into(),
+            nav_hint: "Super+Arrows / H J L to navigate".into(),
+        };
+        for &(w, h) in &[
+            (1360.0, 1000.0),
+            (640.0, 480.0),
+            (240.0, 140.0),
+            (80.0, 60.0),
+        ] {
+            let dl = build_empty_viewport_cue(&model, (w, h), &theme);
+            assert_valid_draw_list(&dl);
+            crate::validate_draw_list(&dl).expect("plugin wire validation");
+        }
+        let dl = build_empty_viewport_cue(&model, (1360.0, 1000.0), &theme);
+        assert!(dl.texts.iter().any(|t| t.text == "Empty viewport"));
+        assert!(dl.texts.iter().any(|t| t.text == "VIEWPORT 1, 2"));
+        assert!(dl
+            .texts
+            .iter()
+            .any(|t| t.text.contains("Super+T for terminal")));
+        assert_eq!(dl.hit_boxes.len(), 1);
+        let hb = &dl.hit_boxes[0];
+        assert_eq!(hb.id, EMPTY_VIEWPORT_SPAWN_HIT_ID);
+        let (cx, cy) = center_of(hb.rect);
+        assert!(
+            (cx - 680.0).abs() < 2.0,
+            "button centered horizontally: {cx}"
+        );
+        assert_eq!(dl.hit_test(cx, cy), Some(EMPTY_VIEWPORT_SPAWN_HIT_ID));
     }
 }

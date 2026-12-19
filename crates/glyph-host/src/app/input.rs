@@ -749,6 +749,7 @@ impl StageApp {
         self.context_capture = None;
         self.close_context_menu();
         self.perf_hud_pointer_captured = false;
+        self.empty_cue_pointer_captured = false;
         self.template_pointer_captured = false;
         self.live_pointer_captured = false;
         self.world_field.clear_input();

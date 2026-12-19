@@ -275,9 +275,11 @@ impl StageApp {
         if !over_terminal_link {
             self.clear_hovered_terminal_link();
         }
+        let over_empty_cue_btn =
+            !over_popup && dock_cursor.is_none() && self.empty_viewport_cue_hit(output_id, pt);
         let icon = if let Some(icon) = dock_cursor {
             icon
-        } else if over_terminal_link {
+        } else if over_empty_cue_btn || over_terminal_link {
             CursorIcon::Pointer
         } else if drag_cursor != DragCursorHint::Default {
             drag_cursor.to_winit_cursor()
@@ -400,13 +402,15 @@ impl StageApp {
             settings_here: self.settings.is_open() && overlay_here,
             overlay_captured: self.template_pointer_captured
                 || self.perf_hud_pointer_captured
-                || self.live_pointer_captured,
+                || self.live_pointer_captured
+                || self.empty_cue_pointer_captured,
             link_click_captured: self.link_click_captured,
             link_click_candidate: pressed && left && self.link_modifier_held(),
             dock_pointer_active: self.dock.is_pointer_active(),
             over_template: (pressed && self.live_hud_hit(output_id, pt).is_some())
                 || self.template_hit(output_id, pt).is_some(),
             over_perf_hud: self.perf_hud_hit(output_id, pt).is_some(),
+            over_empty_cue_button: pressed && left && self.empty_viewport_cue_hit(output_id, pt),
             orbiting: self.alt_orbit_drag.is_some(),
             window_dragging: self.drag.is_active(),
             over_popup: self.over_popup(output_id, pt),
@@ -429,6 +433,20 @@ impl StageApp {
             self.live_config.theme.titlebar_height,
         )
         .is_some()
+    }
+
+    /// Whether `pt` hits the calm empty-viewport `+ Terminal` button on `output_id`.
+    fn empty_viewport_cue_hit(&self, output_id: OutputId, pt: Vec2) -> bool {
+        let Some((rect, dl)) = self
+            .outputs
+            .get(&output_id)
+            .and_then(|o| o.empty_viewport_cue.as_ref())
+        else {
+            return false;
+        };
+        rect.contains(pt)
+            && dl.hit_test(pt.x - rect.x, pt.y - rect.y)
+                == Some(glyph_ui::EMPTY_VIEWPORT_SPAWN_HIT_ID)
     }
 
     /// The PerfHud under `pt`: `Some(true)` over its close button, `Some(false)` over the card.
@@ -505,6 +523,7 @@ impl StageApp {
                 self.template_pointer_captured = false;
                 self.perf_hud_pointer_captured = false;
                 self.live_pointer_captured = false;
+                self.empty_cue_pointer_captured = false;
                 true
             }
             ButtonStage::TerminalLinkRelease => {
@@ -555,6 +574,15 @@ impl StageApp {
                 true
             }
             ButtonStage::DockPress => self.dock_press(event_loop, output_id, pt, btn),
+            ButtonStage::EmptyViewportCue => {
+                self.empty_cue_pointer_captured = true;
+                self.dismiss_grabbing_popups_except(None);
+                self.leave_hover();
+                let _ = self.spawn_terminal(None, None);
+                self.drain_wm_effects();
+                self.screens.mark_redraw_all();
+                true
+            }
             ButtonStage::OrbitStart => {
                 self.alt_orbit_drag = Some((output_id, pt));
                 true

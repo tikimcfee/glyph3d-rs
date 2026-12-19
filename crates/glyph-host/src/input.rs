@@ -1059,11 +1059,19 @@ mod tests {
         );
         assert_eq!(
             match_wm_keybind(KeyCode::BracketLeft, super_only(), StageModKey::Super),
-            Some(HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Left)))
+            Some(HostKeyCommand::Wm(WmAction::PivotWindow {
+                dir: Side::Left
+            }))
         );
         assert_eq!(
             match_wm_keybind(KeyCode::BracketRight, super_only(), StageModKey::Super),
-            Some(HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Right)))
+            Some(HostKeyCommand::Wm(WmAction::PivotWindow {
+                dir: Side::Right
+            }))
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::Equal, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::Wm(WmAction::EqualizeSplits))
         );
         assert_eq!(
             match_wm_keybind(KeyCode::KeyR, super_only(), StageModKey::Super),
@@ -1601,12 +1609,15 @@ mod tests {
         let w1 = wm
             .open_window(WindowSpec::new(SurfaceId(10), "t1", "glyph.terminal"))
             .expect("w1");
+        wm.dispatch(WmAction::ToggleFullWidth);
         let _w2 = wm
             .open_window(WindowSpec::new(SurfaceId(11), "t2", "glyph.terminal"))
             .expect("w2");
+        wm.dispatch(WmAction::ToggleFullWidth);
         let w3 = wm
             .open_window(WindowSpec::new(SurfaceId(12), "t3", "glyph.terminal"))
             .expect("w3");
+        wm.dispatch(WmAction::ToggleFullWidth);
         // Settle WM view_offset via WmState::tick (single scroll owner).
         for _ in 0..120 {
             if !wm.tick(0.05) {
@@ -1678,8 +1689,9 @@ mod tests {
         );
         assert_eq!(press.focus_window, Some(w1));
 
-        // Drag far outside window bounds: motion still routes to captured surface s1 with no PointerLeave.
-        let outside = Vec2::new(viewport.0 - 10.0, viewport.1 - 10.0);
+        // Drag far outside window bounds (into the outer margin past w1): motion still routes to
+        // captured surface s1 with no PointerLeave.
+        let outside = Vec2::new(viewport.0 - 2.0, viewport.1 - 2.0);
         let drag = router.route_motion(out_id, outside, viewport, &cam, &wm, &[], 24.0);
         assert!(matches!(
             drag.surface_events.as_slice(),

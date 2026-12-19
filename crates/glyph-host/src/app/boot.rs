@@ -234,6 +234,7 @@ impl StageApp {
         self.palette_layer = self.alloc_layer_id();
         self.context_menu_layer = self.alloc_layer_id();
         self.perf_hud_layer = self.alloc_layer_id();
+        self.empty_viewport_layer = self.alloc_layer_id();
         self.settings_layer = self.alloc_layer_id();
         self.guide_layer = self.alloc_layer_id();
         self.viewer_layer = self.alloc_layer_id();

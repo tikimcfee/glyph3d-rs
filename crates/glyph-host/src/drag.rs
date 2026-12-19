@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::slice;
+use std::time::{Duration, Instant};
 
 use glam::Vec2;
 use glyph_compose::StageCamera;
@@ -10,8 +11,8 @@ use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::UiDrawList;
 use glyph_wm::state::{FLOAT_MIN_HEIGHT, FLOAT_MIN_WIDTH};
 use glyph_wm::{
-    CameraProjection, HitTarget, NavigationMode, OutputId, Ray3D, Rect2D, WindowId, WmAction,
-    WmState, WorkspaceId,
+    CameraProjection, GutterOrientation, HitTarget, NavigationMode, OutputId, Ray3D, Rect2D,
+    SplitGutter, WindowId, WmAction, WmState, WorkspaceId,
 };
 use winit::window::CursorIcon;
 
@@ -22,6 +23,10 @@ use crate::StageModKey;
 pub const RESIZE_BORDER_PX: f32 = 8.0;
 /// Pointer movement distance (in logical pixels) before a tiled titlebar press becomes a drag.
 pub const DRAG_DEADZONE_PX: f32 = 6.0;
+/// Maximum elapsed interval between two left clicks on a split gutter to trigger `EqualizeSplits`.
+pub const GUTTER_DOUBLE_CLICK_TIMEOUT: Duration = Duration::from_millis(350);
+/// Maximum pointer travel between two clicks on a split gutter to count as a double-click.
+pub const GUTTER_DOUBLE_CLICK_MAX_DIST_PX: f32 = 8.0;
 
 /// Which edge or corner of a floating window is being resized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,6 +108,8 @@ pub enum DragCursorHint {
     Default,
     Grab,
     Grabbing,
+    ColResize,
+    RowResize,
     ResizeEW,
     ResizeNS,
     ResizeNESW,
@@ -117,11 +124,20 @@ impl DragCursorHint {
             Self::Default => CursorIcon::Default,
             Self::Grab => CursorIcon::Grab,
             Self::Grabbing => CursorIcon::Grabbing,
+            Self::ColResize => CursorIcon::ColResize,
+            Self::RowResize => CursorIcon::RowResize,
             Self::ResizeEW => CursorIcon::EwResize,
             Self::ResizeNS => CursorIcon::NsResize,
             Self::ResizeNESW => CursorIcon::NeswResize,
             Self::ResizeNWSE => CursorIcon::NwseResize,
         }
+    }
+}
+
+const fn gutter_cursor(orientation: GutterOrientation) -> DragCursorHint {
+    match orientation {
+        GutterOrientation::Vertical => DragCursorHint::ColResize,
+        GutterOrientation::Horizontal => DragCursorHint::RowResize,
     }
 }
 
@@ -167,12 +183,41 @@ enum DragState {
         start_screen_px: Vec2,
         start_rect: Rect2D,
     },
+    ResizeColumnSeam {
+        output: OutputId,
+        workspace: WorkspaceId,
+        left_col: usize,
+        button: MouseButton,
+        grab_offset_x: f32,
+        start_screen_px: Vec2,
+    },
+    ResizeStackSeam {
+        output: OutputId,
+        workspace: WorkspaceId,
+        col: usize,
+        top_idx: usize,
+        button: MouseButton,
+        grab_offset_y: f32,
+        start_screen_px: Vec2,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GutterClick {
+    output: OutputId,
+    workspace: WorkspaceId,
+    orientation: GutterOrientation,
+    col: usize,
+    row: Option<usize>,
+    at: Instant,
+    screen_px: Vec2,
 }
 
 /// Pure, deterministic mouse drag & resize controller (zero OS window dependency).
 #[derive(Clone, Debug)]
 pub struct DragController {
     state: DragState,
+    last_gutter_click: Option<GutterClick>,
 }
 
 impl Default for DragController {
@@ -308,6 +353,40 @@ fn is_titlebar_button(
         .get(&win_id)
         .and_then(|dl| dl.hit_test(local_pos.x, local_pos.y))
         .is_some_and(|id| id.starts_with("close:") || id.starts_with("tab:"))
+}
+
+fn screen_to_output_local(
+    wm: &WmState,
+    output_id: OutputId,
+    screen_px: Vec2,
+    viewport: (f32, f32),
+    camera: &StageCamera,
+) -> Option<(WorkspaceId, Vec2)> {
+    let out = wm.outputs.get(&output_id)?;
+    let ws_id = out.active_workspace;
+    let ws = wm.workspaces.get(&ws_id)?;
+    let wa = wm.working_area(output_id);
+    let ray = camera.screen_ray(screen_px, viewport);
+    let world_ydown = ray_on_z_plane(ray, ws.world_origin.z)?;
+    let pan_offset = match wm.navigation_mode {
+        NavigationMode::CameraPan => ws.view_offset,
+        NavigationMode::RowSlide => 0.0,
+    };
+    let local_x = wa.x + (world_ydown.x - ws.world_origin.x) - pan_offset;
+    let local_y = wa.y + (world_ydown.y + ws.world_origin.y);
+    Some((ws_id, Vec2::new(local_x, local_y)))
+}
+
+fn hit_split_gutter(
+    wm: &WmState,
+    output_id: OutputId,
+    screen_px: Vec2,
+    viewport: (f32, f32),
+    camera: &StageCamera,
+) -> Option<(WorkspaceId, Vec2, SplitGutter)> {
+    let (ws_id, local_px) = screen_to_output_local(wm, output_id, screen_px, viewport, camera)?;
+    let gutter = wm.hit_test_split_gutter(output_id, local_px)?;
+    Some((ws_id, local_px, gutter))
 }
 
 fn screen_to_workspace_strip(
@@ -458,6 +537,7 @@ impl DragController {
     pub fn new() -> Self {
         Self {
             state: DragState::Idle,
+            last_gutter_click: None,
         }
     }
 
@@ -476,7 +556,21 @@ impl DragController {
             DragState::MoveFloating { window, .. }
             | DragState::ResizeFloating { window, .. }
             | DragState::TileReorder { window, .. } => Some(window),
-            DragState::Idle | DragState::PendingTileDrag { .. } => None,
+            DragState::Idle
+            | DragState::PendingTileDrag { .. }
+            | DragState::ResizeColumnSeam { .. }
+            | DragState::ResizeStackSeam { .. } => None,
+        }
+    }
+
+    /// Active workspace undergoing direct coupled split-divider resize so all adjacent tiled
+    /// panes snap 1:1 with the pointer without animation lag.
+    #[must_use]
+    pub fn direct_snap_workspace(&self) -> Option<WorkspaceId> {
+        match self.state {
+            DragState::ResizeColumnSeam { workspace, .. }
+            | DragState::ResizeStackSeam { workspace, .. } => Some(workspace),
+            _ => None,
         }
     }
 
@@ -502,7 +596,9 @@ impl DragController {
             DragState::PendingTileDrag { button, .. }
             | DragState::TileReorder { button, .. }
             | DragState::MoveFloating { button, .. }
-            | DragState::ResizeFloating { button, .. } => Some(button),
+            | DragState::ResizeFloating { button, .. }
+            | DragState::ResizeColumnSeam { button, .. }
+            | DragState::ResizeStackSeam { button, .. } => Some(button),
         }
     }
 
@@ -514,7 +610,9 @@ impl DragController {
     /// Cancel the active/pending drag if it belongs to `id` (e.g. when `id` closes).
     pub fn clear_window(&mut self, id: WindowId) {
         let matches = match self.state {
-            DragState::Idle => false,
+            DragState::Idle
+            | DragState::ResizeColumnSeam { .. }
+            | DragState::ResizeStackSeam { .. } => false,
             DragState::PendingTileDrag { window, .. }
             | DragState::TileReorder { window, .. }
             | DragState::MoveFloating { window, .. }
@@ -533,6 +631,8 @@ impl DragController {
                 DragCursorHint::Grabbing
             }
             DragState::ResizeFloating { edge, .. } => edge.cursor_hint(),
+            DragState::ResizeColumnSeam { .. } => DragCursorHint::ColResize,
+            DragState::ResizeStackSeam { .. } => DragCursorHint::RowResize,
         }
     }
 
@@ -581,6 +681,9 @@ impl DragController {
             }
             return DragCursorHint::Default;
         }
+        if let Some((_, _, gutter)) = hit_split_gutter(wm, output_id, screen_px, viewport, camera) {
+            return gutter_cursor(gutter.orientation);
+        }
         let ray = camera.screen_ray(screen_px, viewport);
         let hit = wm.hit_test_ray(output_id, ray);
         if let HitTarget::Window(win_id) = hit.target {
@@ -616,6 +719,43 @@ impl DragController {
         mods: Modifiers,
         wm_mod: StageModKey,
     ) -> DragEvent {
+        self.on_mouse_press_at(
+            output_id,
+            screen_px,
+            viewport,
+            camera,
+            wm,
+            hud_layers,
+            title_bars,
+            titlebar_height,
+            button,
+            mods,
+            wm_mod,
+            Instant::now(),
+        )
+    }
+
+    /// Handle a mouse button press at `screen_px` with an explicit timestamp `now` (enabling
+    /// deterministic unit tests of double-click split equalization).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure drag controller takes immutable output/camera/wm/hud inputs for deterministic testing"
+    )]
+    pub fn on_mouse_press_at(
+        &mut self,
+        output_id: OutputId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        camera: &StageCamera,
+        wm: &WmState,
+        hud_layers: &[HudHitRegion],
+        title_bars: &HashMap<WindowId, UiDrawList>,
+        titlebar_height: f32,
+        button: MouseButton,
+        mods: Modifiers,
+        wm_mod: StageModKey,
+        now: Instant,
+    ) -> DragEvent {
         if let Some(drag_btn) = self.active_button() {
             return DragEvent {
                 actions: Vec::new(),
@@ -624,6 +764,7 @@ impl DragController {
             };
         }
         if hits_hud(hud_layers, screen_px) {
+            self.last_gutter_click = None;
             return DragEvent::default();
         }
 
@@ -631,6 +772,7 @@ impl DragController {
 
         // 1. Mod+Left (move) or Mod+Right (resize) anywhere on a floating window.
         if wm_chord_held(mods, wm_mod) {
+            self.last_gutter_click = None;
             if let Some((win_id, local, w, h)) =
                 hit_topmost_floating(wm, output_id, screen_px, viewport, camera)
             {
@@ -683,13 +825,14 @@ impl DragController {
         }
 
         if button != MouseButton::Left {
+            self.last_gutter_click = None;
             return DragEvent::default();
         }
 
         // 2. Left-press on a floating window edge/corner -> ResizeFloating.
-        if let Some((win_id, local, w, h)) =
-            hit_topmost_floating(wm, output_id, screen_px, viewport, camera)
-        {
+        let hit_floating = hit_topmost_floating(wm, output_id, screen_px, viewport, camera);
+        if let Some((win_id, local, w, h)) = hit_floating {
+            self.last_gutter_click = None;
             if let Some(edge) = edge_at_local(local, w, h) {
                 let on_button = local.y > 2.0
                     && local.x < w - 2.0
@@ -720,6 +863,77 @@ impl DragController {
                 }
             }
         }
+
+        // 2.5. Left-press on a tiled split divider gutter (occluded by any floating window):
+        //      double-click -> EqualizeSplits; single drag -> coupled column/stack seam resize.
+        if hit_floating.is_none() {
+            if let Some((workspace, local_px, gutter)) =
+                hit_split_gutter(wm, output_id, screen_px, viewport, camera)
+            {
+                let cursor = gutter_cursor(gutter.orientation);
+                let is_double_click = self.last_gutter_click.is_some_and(|prev| {
+                    prev.output == output_id
+                        && prev.workspace == workspace
+                        && prev.orientation == gutter.orientation
+                        && prev.col == gutter.col
+                        && prev.row == gutter.row
+                        && now.saturating_duration_since(prev.at) <= GUTTER_DOUBLE_CLICK_TIMEOUT
+                        && (screen_px - prev.screen_px).length() <= GUTTER_DOUBLE_CLICK_MAX_DIST_PX
+                });
+                if is_double_click {
+                    self.last_gutter_click = None;
+                    return DragEvent {
+                        actions: vec![WmAction::EqualizeSplits],
+                        consumed: true,
+                        cursor,
+                    };
+                }
+                self.last_gutter_click = Some(GutterClick {
+                    output: output_id,
+                    workspace,
+                    orientation: gutter.orientation,
+                    col: gutter.col,
+                    row: gutter.row,
+                    at: now,
+                    screen_px,
+                });
+                match gutter.orientation {
+                    GutterOrientation::Vertical => {
+                        let mid_x = gutter.rect.x + gutter.rect.width * 0.5;
+                        self.state = DragState::ResizeColumnSeam {
+                            output: output_id,
+                            workspace,
+                            left_col: gutter.col,
+                            button,
+                            grab_offset_x: local_px.x - mid_x,
+                            start_screen_px: screen_px,
+                        };
+                    }
+                    GutterOrientation::Horizontal => {
+                        if let Some(top_idx) = gutter.row {
+                            let mid_y = gutter.rect.y + gutter.rect.height * 0.5;
+                            self.state = DragState::ResizeStackSeam {
+                                output: output_id,
+                                workspace,
+                                col: gutter.col,
+                                top_idx,
+                                button,
+                                grab_offset_y: local_px.y - mid_y,
+                                start_screen_px: screen_px,
+                            };
+                        } else {
+                            return DragEvent::default();
+                        }
+                    }
+                }
+                return DragEvent {
+                    actions: Vec::new(),
+                    consumed: true,
+                    cursor,
+                };
+            }
+        }
+        self.last_gutter_click = None;
 
         // 3. Left-press on a window's titlebar (excluding tab/close buttons):
         //    floating -> MoveFloating; tiled -> PendingTileDrag.
@@ -1040,6 +1254,123 @@ impl DragController {
                     cursor: edge.cursor_hint(),
                 }
             }
+            DragState::ResizeColumnSeam {
+                output,
+                workspace,
+                left_col,
+                grab_offset_x,
+                start_screen_px,
+                ..
+            } => {
+                if (screen_px - start_screen_px).length() >= DRAG_DEADZONE_PX {
+                    self.last_gutter_click = None;
+                }
+                if output != output_id {
+                    return DragEvent {
+                        actions: Vec::new(),
+                        consumed: true,
+                        cursor: DragCursorHint::ColResize,
+                    };
+                }
+                let active_ok = wm
+                    .outputs
+                    .get(&output)
+                    .is_some_and(|o| o.active_workspace == workspace && !o.overview);
+                let Some(gutter) = active_ok
+                    .then(|| {
+                        wm.split_gutters(output).into_iter().find(|g| {
+                            g.orientation == GutterOrientation::Vertical && g.col == left_col
+                        })
+                    })
+                    .flatten()
+                else {
+                    self.state = DragState::Idle;
+                    return DragEvent::default();
+                };
+                let Some((_, local_px)) =
+                    screen_to_output_local(wm, output_id, screen_px, viewport, camera)
+                else {
+                    return DragEvent {
+                        actions: Vec::new(),
+                        consumed: true,
+                        cursor: DragCursorHint::ColResize,
+                    };
+                };
+                let cur_mid_x = gutter.rect.x + gutter.rect.width * 0.5;
+                let delta_px = (local_px.x - grab_offset_x) - cur_mid_x;
+                let actions = if delta_px.is_finite() && delta_px.abs() >= 0.25 {
+                    vec![WmAction::ResizeColumnSeam { left_col, delta_px }]
+                } else {
+                    Vec::new()
+                };
+                DragEvent {
+                    actions,
+                    consumed: true,
+                    cursor: DragCursorHint::ColResize,
+                }
+            }
+            DragState::ResizeStackSeam {
+                output,
+                workspace,
+                col,
+                top_idx,
+                grab_offset_y,
+                start_screen_px,
+                ..
+            } => {
+                if (screen_px - start_screen_px).length() >= DRAG_DEADZONE_PX {
+                    self.last_gutter_click = None;
+                }
+                if output != output_id {
+                    return DragEvent {
+                        actions: Vec::new(),
+                        consumed: true,
+                        cursor: DragCursorHint::RowResize,
+                    };
+                }
+                let active_ok = wm
+                    .outputs
+                    .get(&output)
+                    .is_some_and(|o| o.active_workspace == workspace && !o.overview);
+                let Some(gutter) = active_ok
+                    .then(|| {
+                        wm.split_gutters(output).into_iter().find(|g| {
+                            g.orientation == GutterOrientation::Horizontal
+                                && g.col == col
+                                && g.row == Some(top_idx)
+                        })
+                    })
+                    .flatten()
+                else {
+                    self.state = DragState::Idle;
+                    return DragEvent::default();
+                };
+                let Some((_, local_px)) =
+                    screen_to_output_local(wm, output_id, screen_px, viewport, camera)
+                else {
+                    return DragEvent {
+                        actions: Vec::new(),
+                        consumed: true,
+                        cursor: DragCursorHint::RowResize,
+                    };
+                };
+                let cur_mid_y = gutter.rect.y + gutter.rect.height * 0.5;
+                let delta_px = (local_px.y - grab_offset_y) - cur_mid_y;
+                let actions = if delta_px.is_finite() && delta_px.abs() >= 0.25 {
+                    vec![WmAction::ResizeStackSeam {
+                        col,
+                        top_idx,
+                        delta_px,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                DragEvent {
+                    actions,
+                    consumed: true,
+                    cursor: DragCursorHint::RowResize,
+                }
+            }
         }
     }
 
@@ -1113,6 +1444,12 @@ impl DragController {
                 button: drag_btn, ..
             }
             | DragState::ResizeFloating {
+                button: drag_btn, ..
+            }
+            | DragState::ResizeColumnSeam {
+                button: drag_btn, ..
+            }
+            | DragState::ResizeStackSeam {
                 button: drag_btn, ..
             } => {
                 if button != drag_btn {
@@ -1665,8 +2002,14 @@ mod tests {
 
     #[test]
     fn camera_pan_tiled_and_floating_drag_work_at_far_panned_column() {
-        let (mut wm, out_id, ws_id, mut cam, _, _) = setup_wm();
+        let (mut wm, out_id, ws_id, mut cam, w1, w2) = setup_wm();
         assert_eq!(wm.navigation_mode, NavigationMode::CameraPan);
+        // Expand w1 and w2 to full width so subsequent columns genuinely overflow past x > 2000
+        // under Option A's 100%-viewport-fill tiling model.
+        wm.dispatch(WmAction::FocusWindow(w1));
+        wm.dispatch(WmAction::ToggleFullWidth);
+        wm.dispatch(WmAction::FocusWindow(w2));
+        wm.dispatch(WmAction::ToggleFullWidth);
         let w3 = wm
             .open_window(WindowSpec::new(SurfaceId(12), "w3", "term"))
             .unwrap();
@@ -1758,5 +2101,206 @@ mod tests {
         let f_moved = wm.floating_rect(w5).expect("moved floating rect");
         close(f_moved.x, f_start.x + 45.0);
         close(f_moved.y, f_start.y + 25.0);
+    }
+
+    #[test]
+    fn split_gutter_hover_drag_and_double_click_equalize_work_for_columns_and_stacks() {
+        let (mut wm, out_id, ws_id, cam, w1, w2) = setup_wm();
+        // Split w2 horizontally so we have both a vertical column seam (between w1 and [w2/w3])
+        // and a horizontal stack seam (between w2 and w3).
+        wm.dispatch(WmAction::FocusWindow(w2));
+        let w3 = wm
+            .open_window_split(
+                WindowSpec::new(SurfaceId(12), "w3", "term"),
+                glyph_wm::SplitPlacement::Horizontal,
+            )
+            .unwrap();
+        wm.snap_views();
+
+        let gutters = wm.split_gutters(out_id);
+        let v_gutter = gutters
+            .iter()
+            .find(|g| g.orientation == GutterOrientation::Vertical)
+            .copied()
+            .expect("vertical column seam");
+        let h_gutter = gutters
+            .iter()
+            .find(|g| g.orientation == GutterOrientation::Horizontal)
+            .copied()
+            .expect("horizontal stack seam");
+
+        let v_mid = Vec2::new(
+            v_gutter.rect.x + v_gutter.rect.width * 0.5,
+            v_gutter.rect.y + v_gutter.rect.height * 0.5,
+        );
+        let h_mid = Vec2::new(
+            h_gutter.rect.x + h_gutter.rect.width * 0.5,
+            h_gutter.rect.y + h_gutter.rect.height * 0.5,
+        );
+
+        let mut drag = DragController::new();
+        let tbs = HashMap::new();
+
+        // 1. Hover cursor hints match ColResize / RowResize.
+        assert_eq!(
+            drag.hover_cursor(out_id, v_mid, VP, &cam, &wm, &[], &tbs, 26.0),
+            DragCursorHint::ColResize
+        );
+        assert_eq!(
+            drag.hover_cursor(out_id, h_mid, VP, &cam, &wm, &[], &tbs, 26.0),
+            DragCursorHint::RowResize
+        );
+
+        // 2. Drag vertical seam +180px right: w1 grows by +180, w2/w3 shrink by -180.
+        let w1_before = wm.windows[&w1].bounds.width;
+        let w2_before = wm.windows[&w2].bounds.width;
+        let t0 = Instant::now();
+        let ev_p = drag.on_mouse_press_at(
+            out_id,
+            v_mid,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            26.0,
+            MouseButton::Left,
+            Modifiers::default(),
+            StageModKey::Super,
+            t0,
+        );
+        assert!(ev_p.consumed);
+        assert_eq!(ev_p.cursor, DragCursorHint::ColResize);
+        assert_eq!(drag.direct_snap_workspace(), Some(ws_id));
+
+        let ev_m = drag.on_mouse_move(out_id, v_mid + Vec2::new(180.0, 0.0), VP, &cam, &wm);
+        assert!(ev_m.consumed);
+        assert_eq!(ev_m.cursor, DragCursorHint::ColResize);
+        apply(&mut wm, &ev_m);
+        close(wm.windows[&w1].bounds.width, w1_before + 180.0);
+        close(wm.windows[&w2].bounds.width, w2_before - 180.0);
+        close(wm.windows[&w3].bounds.width, w2_before - 180.0);
+
+        let ev_r = drag.on_mouse_release(
+            out_id,
+            v_mid + Vec2::new(180.0, 0.0),
+            VP,
+            &cam,
+            &wm,
+            MouseButton::Left,
+        );
+        assert!(ev_r.consumed);
+        assert!(!drag.is_active());
+        assert_eq!(drag.direct_snap_workspace(), None);
+
+        // 3. Drag horizontal stack seam +110px down: w2 grows by +110, w3 shrinks by -110.
+        let h_gutter2 = wm
+            .split_gutters(out_id)
+            .into_iter()
+            .find(|g| g.orientation == GutterOrientation::Horizontal)
+            .expect("horizontal seam after col drag");
+        let h_mid2 = Vec2::new(
+            h_gutter2.rect.x + h_gutter2.rect.width * 0.5,
+            h_gutter2.rect.y + h_gutter2.rect.height * 0.5,
+        );
+        let h2_before = wm.windows[&w2].bounds.height;
+        let h3_before = wm.windows[&w3].bounds.height;
+        let t1 = t0 + Duration::from_secs(1);
+        let ev_hp = drag.on_mouse_press_at(
+            out_id,
+            h_mid2,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            26.0,
+            MouseButton::Left,
+            Modifiers::default(),
+            StageModKey::Super,
+            t1,
+        );
+        assert!(ev_hp.consumed && ev_hp.cursor == DragCursorHint::RowResize);
+        let ev_hm = drag.on_mouse_move(out_id, h_mid2 + Vec2::new(0.0, 110.0), VP, &cam, &wm);
+        apply(&mut wm, &ev_hm);
+        close(wm.windows[&w2].bounds.height, h2_before + 110.0);
+        close(wm.windows[&w3].bounds.height, h3_before - 110.0);
+        let _ = drag.on_mouse_release(
+            out_id,
+            h_mid2 + Vec2::new(0.0, 110.0),
+            VP,
+            &cam,
+            &wm,
+            MouseButton::Left,
+        );
+
+        // 4. Double-click on the moved vertical gutter dispatches EqualizeSplits and restores 50/50!
+        let v_gutter2 = wm
+            .split_gutters(out_id)
+            .into_iter()
+            .find(|g| g.orientation == GutterOrientation::Vertical)
+            .expect("moved vertical seam");
+        let v_mid2 = Vec2::new(
+            v_gutter2.rect.x + v_gutter2.rect.width * 0.5,
+            v_gutter2.rect.y + v_gutter2.rect.height * 0.5,
+        );
+        let t2 = t1 + Duration::from_secs(1);
+        let ev_c1 = drag.on_mouse_press_at(
+            out_id,
+            v_mid2,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            26.0,
+            MouseButton::Left,
+            Modifiers::default(),
+            StageModKey::Super,
+            t2,
+        );
+        assert!(ev_c1.consumed && ev_c1.actions.is_empty());
+        let _ = drag.on_mouse_release(out_id, v_mid2, VP, &cam, &wm, MouseButton::Left);
+
+        let ev_c2 = drag.on_mouse_press_at(
+            out_id,
+            v_mid2,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            26.0,
+            MouseButton::Left,
+            Modifiers::default(),
+            StageModKey::Super,
+            t2 + Duration::from_millis(120),
+        );
+        assert!(ev_c2.consumed);
+        assert_eq!(ev_c2.actions, vec![WmAction::EqualizeSplits]);
+        assert!(!drag.is_active());
+        apply(&mut wm, &ev_c2);
+        close(wm.windows[&w1].bounds.width, w1_before);
+        close(wm.windows[&w2].bounds.width, w2_before);
+        close(wm.windows[&w2].bounds.height, h2_before);
+        close(wm.windows[&w3].bounds.height, h3_before);
+
+        // 5. Floating window covering the gutter occludes gutter hover and press.
+        let wf = wm
+            .open_window(WindowSpec::new(SurfaceId(13), "float", "term"))
+            .unwrap();
+        wm.dispatch(WmAction::FocusWindow(wf));
+        wm.dispatch(WmAction::ToggleFloating);
+        wm.dispatch(WmAction::ResizeFloating {
+            window: wf,
+            x: v_mid.x - 120.0,
+            y: v_mid.y - 80.0,
+            width: 240.0,
+            height: 160.0,
+        });
+        assert_eq!(
+            drag.hover_cursor(out_id, v_mid, VP, &cam, &wm, &[], &tbs, 26.0),
+            DragCursorHint::Default
+        );
     }
 }

@@ -814,7 +814,8 @@ mod tests {
         rs_cfg.navigation_mode = NavigationMode::RowSlide;
         wm.apply_config(rs_cfg);
         let mut sid = 1u64;
-        // Build 3 rows x 3 columns (each 50% width so each row overflows and scrolls horizontally).
+        // Build 3 rows x 3 full-width columns so each row overflows and scrolls horizontally
+        // under Option A's 100%-viewport-fill tiling model.
         let mut rows_wins: Vec<Vec<glyph_wm::WindowId>> = Vec::new();
         for row in 0..3 {
             if row > 0 {
@@ -828,6 +829,7 @@ mod tests {
                 let wid = wm
                     .open_window(WindowSpec::new(SurfaceId(sid), format!("w{sid}"), "term"))
                     .unwrap();
+                wm.dispatch(WmAction::ToggleFullWidth);
                 row_vec.push(wid);
                 sid += 1;
             }
@@ -1026,7 +1028,7 @@ mod tests {
         let (mut wm, out) = wm_with_dock(240.0);
         assert_eq!(wm.navigation_mode, NavigationMode::CameraPan);
         let mut sid = 1u64;
-        // 3 rows x 6 columns -> col 5 sits past world x = 3200!
+        // 3 rows x 6 full-width columns -> col 5 sits well past world x = 2400 under Option A!
         let mut grid: Vec<Vec<glyph_wm::WindowId>> = Vec::new();
         for row in 0..3 {
             if row > 0 {
@@ -1040,6 +1042,7 @@ mod tests {
                 let wid = wm
                     .open_window(WindowSpec::new(SurfaceId(sid), format!("w{sid}"), "term"))
                     .unwrap();
+                wm.dispatch(WmAction::ToggleFullWidth);
                 row_wins.push(wid);
                 sid += 1;
             }

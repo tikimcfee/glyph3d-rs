@@ -694,8 +694,36 @@ impl StageApp {
         let Some(out) = self.wm.outputs.get(&output_id) else {
             return Vec::new();
         };
-        let (_working_area, placed_layers) = self.wm.layers_for_output(output_id);
+        let (working_area, placed_layers) = self.wm.layers_for_output(output_id);
         let hud_ids = self.outputs.get(&output_id).map(|o| o.hud);
+        let logical_size = out.logical_size;
+        let active_empty_cue = (!out.overview
+            && !self.world_field.is_active()
+            && working_area.width >= 120.0
+            && working_area.height >= 96.0
+            && self
+                .wm
+                .workspaces
+                .get(&out.active_workspace)
+                .is_some_and(glyph_wm::Workspace::is_empty))
+        .then(|| {
+            let (grid_r, grid_c) = self.wm.active_grid_pos(output_id).unwrap_or((0, 0));
+            let mod_label = self
+                .keybinds
+                .wm_mod()
+                .display_label_for(cfg!(target_os = "macos"));
+            let cue_model = EmptyViewportCueModel {
+                grid_row: grid_r + 1,
+                grid_col: grid_c + 1,
+                spawn_shortcut: self.keybinds.display_for(KeybindAction::SpawnTerminal),
+                nav_hint: format!("{mod_label}+Arrows / H J L to navigate"),
+            };
+            build_empty_viewport_cue(
+                &cue_model,
+                (working_area.width, working_area.height),
+                &self.live_config.theme,
+            )
+        });
 
         let dock_cfg = self.dock.config().clone();
         let dock_model = self.dock_sidebar_model(out, output_id, &dock_cfg);
@@ -704,7 +732,15 @@ impl StageApp {
         let total_apps = dock_model.live_apps.len();
         let minimap_model = self.minimap_model(out);
 
-        let mut built = Vec::with_capacity(placed_layers.len());
+        let mut built = Vec::with_capacity(placed_layers.len() + 1);
+        if let Some(cue_dl) = active_empty_cue {
+            if let Some(out_state) = self.outputs.get_mut(&output_id) {
+                out_state.empty_viewport_cue = Some((working_area, cue_dl.clone()));
+            }
+            built.push((self.empty_viewport_layer, working_area, cue_dl));
+        } else if let Some(out_state) = self.outputs.get_mut(&output_id) {
+            out_state.empty_viewport_cue = None;
+        }
         for placed in placed_layers {
             if !matches!(placed.layer, LayerZ::Top | LayerZ::Overlay) {
                 continue;
@@ -757,7 +793,6 @@ impl StageApp {
             built.push((placed.id, placed.rect, dl));
         }
 
-        let logical_size = out.logical_size;
         self.push_overlays(output_id, logical_size, frame_snapshot, &mut built);
         built
     }
@@ -907,6 +942,7 @@ impl StageApp {
     }
 
     fn minimap_model(&self, out: &glyph_wm::Output) -> MinimapModel {
+        let view_width = self.wm.working_area(out.id).width.max(1.0);
         let workspaces: Vec<MinimapWorkspace> = out
             .workspaces
             .iter()
@@ -937,7 +973,7 @@ impl StageApp {
                     name: ws.name.clone(),
                     active: *ws_id == out.active_workspace,
                     view_offset: ws.view_offset,
-                    view_width: out.logical_size.0,
+                    view_width,
                     windows,
                 })
             })

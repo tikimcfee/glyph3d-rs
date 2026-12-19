@@ -142,6 +142,7 @@ pub(super) fn command_repeats(cmd: &HostKeyCommand) -> bool {
                 | WmAction::MoveDir(_)
                 | WmAction::MoveFloating { .. }
                 | WmAction::ResizeFloating { .. }
+                | WmAction::ResizeFocusedCoupled { .. }
                 | WmAction::CycleWidthPreset { .. }
                 | WmAction::CycleHeightPreset { .. }
         )
@@ -305,6 +306,8 @@ pub(super) struct ButtonView {
     pub(super) over_template: bool,
     /// The PerfHud card (or its close button) is under the pointer.
     pub(super) over_perf_hud: bool,
+    /// The empty-viewport `+ Terminal` button is under the pointer.
+    pub(super) over_empty_cue_button: bool,
     /// An Alt+drag orbit is under way.
     pub(super) orbiting: bool,
     pub(super) window_dragging: bool,
@@ -346,6 +349,8 @@ pub(super) enum ButtonStage {
     PerfHud,
     /// A press on the dock.
     DockPress,
+    /// A left-click on the calm empty-viewport `+ Terminal` button.
+    EmptyViewportCue,
     /// Alt+left press starts an orbit.
     OrbitStart,
     /// The left release that ends an orbit.
@@ -406,6 +411,9 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
     }
     if v.pressed {
         stages.push(S::DockPress);
+    }
+    if v.pressed && v.left && v.over_empty_cue_button && !v.over_popup {
+        stages.push(S::EmptyViewportCue);
     }
     if v.left && v.alt && !v.super_key && !v.shift && v.pressed {
         stages.push(S::OrbitStart);

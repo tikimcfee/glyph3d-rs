@@ -616,3 +616,79 @@ fn split_terminal_and_fit_all_overview_defaults_have_zero_conflicts() {
         .conflicts_for(KeybindAction::ToggleFitAllOverview)
         .is_empty());
 }
+
+#[test]
+fn pivot_coupled_resize_equalize_and_vim_focus_aliases_work_without_conflicts() {
+    let super_only = Modifiers {
+        super_key: true,
+        ..Modifiers::default()
+    };
+    let super_ctrl = Modifiers {
+        super_key: true,
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let reg = KeybindRegistry::default_for(StageModKey::Super);
+    assert_eq!(
+        reg.lookup_command(KeyCode::BracketLeft, super_only),
+        Some(HostKeyCommand::Wm(WmAction::PivotWindow {
+            dir: Side::Left
+        }))
+    );
+    assert_eq!(
+        reg.lookup_command(KeyCode::BracketRight, super_only),
+        Some(HostKeyCommand::Wm(WmAction::PivotWindow {
+            dir: Side::Right,
+        }))
+    );
+    assert_eq!(
+        reg.lookup_command(KeyCode::Equal, super_only),
+        Some(HostKeyCommand::Wm(WmAction::EqualizeSplits))
+    );
+    assert_eq!(
+        reg.lookup_command(KeyCode::KeyH, super_only),
+        Some(HostKeyCommand::Wm(WmAction::FocusDir(Direction::Left)))
+    );
+    assert_eq!(
+        reg.lookup_command(KeyCode::KeyL, super_only),
+        Some(HostKeyCommand::Wm(WmAction::FocusDir(Direction::Right)))
+    );
+    assert_eq!(
+        reg.lookup_command(KeyCode::KeyJ, super_only),
+        Some(HostKeyCommand::Wm(WmAction::FocusDir(Direction::Down)))
+    );
+    for (code, dx, dy) in [
+        (KeyCode::KeyH, -COUPLED_RESIZE_STEP_PX, 0.0),
+        (KeyCode::ArrowLeft, -COUPLED_RESIZE_STEP_PX, 0.0),
+        (KeyCode::KeyL, COUPLED_RESIZE_STEP_PX, 0.0),
+        (KeyCode::ArrowRight, COUPLED_RESIZE_STEP_PX, 0.0),
+        (KeyCode::KeyK, 0.0, -COUPLED_RESIZE_STEP_PX),
+        (KeyCode::ArrowUp, 0.0, -COUPLED_RESIZE_STEP_PX),
+        (KeyCode::KeyJ, 0.0, COUPLED_RESIZE_STEP_PX),
+        (KeyCode::ArrowDown, 0.0, COUPLED_RESIZE_STEP_PX),
+    ] {
+        assert_eq!(
+            reg.lookup_command(code, super_ctrl),
+            Some(HostKeyCommand::Wm(WmAction::ResizeFocusedCoupled {
+                dx_px: dx,
+                dy_px: dy,
+            })),
+            "coupled resize binding failed for {code:?}"
+        );
+    }
+    // Under Ctrl+Alt mode, coupled resize uses Ctrl+Alt+Super+... with zero conflicts.
+    let reg_ca = KeybindRegistry::default_for(StageModKey::CtrlAlt);
+    let ca_super = Modifiers {
+        ctrl: true,
+        alt: true,
+        super_key: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(
+        reg_ca.lookup_command(KeyCode::KeyL, ca_super),
+        Some(HostKeyCommand::Wm(WmAction::ResizeFocusedCoupled {
+            dx_px: COUPLED_RESIZE_STEP_PX,
+            dy_px: 0.0,
+        }))
+    );
+}

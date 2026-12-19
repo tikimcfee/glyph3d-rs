@@ -196,6 +196,20 @@ fn only_moving_and_resizing_repeat_their_command() {
             HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: true }),
             true,
         ),
+        (
+            HostKeyCommand::Wm(WmAction::ResizeFocusedCoupled {
+                dx_px: 48.0,
+                dy_px: 0.0,
+            }),
+            true,
+        ),
+        (
+            HostKeyCommand::Wm(WmAction::PivotWindow {
+                dir: glyph_wm::Side::Left,
+            }),
+            false,
+        ),
+        (HostKeyCommand::Wm(WmAction::EqualizeSplits), false),
         (HostKeyCommand::SpawnTerminal, false),
         (HostKeyCommand::KillFocused, false),
         (HostKeyCommand::TogglePalette, false),

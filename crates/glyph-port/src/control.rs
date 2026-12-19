@@ -583,8 +583,8 @@ pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
     },
     StagectlVerbSpec {
         verb: "wm",
-        syntax: "wm <focus|move|close|overview|fit-all|projection|fullscreen|float|tabbed|width|height|full-width|consume|expel|ws|reset-camera> [args...]",
-        summary: "Drive window focus, layout, workspaces, overview, and 3D camera",
+        syntax: "wm <focus|move|close|overview|fit-all|projection|fullscreen|float|tabbed|width|height|full-width|pivot|resize|seam|equalize|consume|expel|ws|reset-camera> [args...]",
+        summary: "Drive window focus, splits, resizing, layout, workspaces, overview, and 3D camera",
     },
     StagectlVerbSpec {
         verb: "dispatch",
@@ -750,6 +750,46 @@ mod tests {
                 id: 4,
                 command: ControlCommand::Dispatch {
                     action: WmAction::ConsumeOrExpel(Side::Left),
+                },
+            },
+            ControlRequest {
+                id: 401,
+                command: ControlCommand::Dispatch {
+                    action: WmAction::PivotWindow { dir: Side::Right },
+                },
+            },
+            ControlRequest {
+                id: 402,
+                command: ControlCommand::Dispatch {
+                    action: WmAction::ResizeColumnSeam {
+                        left_col: 0,
+                        delta_px: 120.0,
+                    },
+                },
+            },
+            ControlRequest {
+                id: 403,
+                command: ControlCommand::Dispatch {
+                    action: WmAction::ResizeStackSeam {
+                        col: 1,
+                        top_idx: 0,
+                        delta_px: -48.0,
+                    },
+                },
+            },
+            ControlRequest {
+                id: 404,
+                command: ControlCommand::Dispatch {
+                    action: WmAction::ResizeFocusedCoupled {
+                        dx_px: 48.0,
+                        dy_px: -24.0,
+                    },
+                },
+            },
+            ControlRequest {
+                id: 405,
+                command: ControlCommand::Dispatch {
+                    action: WmAction::EqualizeSplits,
                 },
             },
             ControlRequest {

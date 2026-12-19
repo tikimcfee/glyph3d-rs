@@ -447,6 +447,7 @@ impl StageApp {
     /// can never bypass `LiveEffect`'s allowlist.
     pub(super) fn is_wm_hud_hit_layer(&self, layer_id: glyph_wm::LayerSurfaceId) -> bool {
         layer_id != self.perf_hud_layer
+            && layer_id != self.empty_viewport_layer
             && layer_id != self.settings_layer
             && layer_id != self.guide_layer
             && layer_id != self.viewer_layer

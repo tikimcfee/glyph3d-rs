@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use glam::Vec3;
-use glyph_wm::{Bounds3D, ClipBox, Transform3D, Window, WindowId, WmState};
+use glyph_wm::{Bounds3D, ClipBox, Transform3D, Window, WindowId, WmState, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::screens::CAMERA_LERP_RATE;
@@ -131,6 +131,40 @@ impl WindowAnimator {
             );
         }
         self.entries.retain(|_, e| e.last_seen_frame == frame);
+    }
+
+    /// Immediately snap every live window on `workspace` to its authoritative `(pose, bounds,
+    /// opacity)` so multi-pane direct drags (coupled split dividers, live dock width resize)
+    /// track the pointer 1:1 with zero rubber-band lag. Returns `true` if any window moved.
+    pub fn snap_workspace(&mut self, wm: &WmState, workspace: WorkspaceId) -> bool {
+        let frame = self.frame;
+        let mut changed = false;
+        for (&id, win) in &wm.windows {
+            if wm.window_workspace.get(&id) != Some(&workspace) {
+                continue;
+            }
+            let target_clip = target_clip_bounds(win);
+            let next = WindowAnimState {
+                pose: win.pose,
+                bounds: win.bounds,
+                clip_bounds: target_clip,
+                opacity: win.opacity,
+                was_visible: win.visible,
+                last_seen_frame: frame,
+            };
+            if let Some(prev) = self.entries.insert(id, next) {
+                if prev.pose != next.pose
+                    || prev.bounds != next.bounds
+                    || prev.clip_bounds != next.clip_bounds
+                    || (prev.opacity - next.opacity).abs() > 0.0
+                {
+                    changed = true;
+                }
+            } else {
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Remove a single window from the animator.

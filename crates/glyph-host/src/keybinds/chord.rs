@@ -79,6 +79,28 @@ impl KeyChord {
         }
     }
 
+    /// Construct a `Mod+Ctrl` chord (`Ctrl+Super` under `Super`, or `Ctrl+Alt+Super` under
+    /// `CtrlAlt` so it never collides with bare `Ctrl+Alt` chords).
+    #[must_use]
+    pub const fn with_wm_mod_ctrl(code: KeyCode, wm_mod: StageModKey) -> Self {
+        match wm_mod {
+            StageModKey::Super => Self {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                super_key: true,
+                code,
+            },
+            StageModKey::CtrlAlt => Self {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                super_key: true,
+                code,
+            },
+        }
+    }
+
     /// Modifier flags carried by this chord.
     #[must_use]
     pub const fn modifiers(self) -> Modifiers {

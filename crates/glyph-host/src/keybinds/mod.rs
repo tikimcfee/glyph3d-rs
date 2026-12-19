@@ -26,6 +26,9 @@ mod tests;
 pub use chord::{is_modifier_keycode, keycode_display_name, KeyChord};
 pub use recorder::{LiveKeyRecorder, RecorderStep};
 
+/// Step size (logical px) for keyboard-driven coupled split resizing (`Mod+Ctrl+Arrows/HJKL`).
+pub const COUPLED_RESIZE_STEP_PX: f32 = 48.0;
+
 /// Stable bindable Stage action identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +41,13 @@ pub enum KeybindAction {
     MoveRight,
     MoveUp,
     MoveDown,
+    PivotLeft,
+    PivotRight,
+    ResizeLeft,
+    ResizeRight,
+    ResizeUp,
+    ResizeDown,
+    EqualizeSplits,
     ConsumeOrExpelLeft,
     ConsumeOrExpelRight,
     CycleWidthForward,
@@ -78,7 +88,7 @@ pub enum KeybindAction {
 
 impl KeybindAction {
     /// Complete ordered list of every bindable Stage action.
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 51] = [
         Self::FocusLeft,
         Self::FocusRight,
         Self::FocusUp,
@@ -87,6 +97,13 @@ impl KeybindAction {
         Self::MoveRight,
         Self::MoveUp,
         Self::MoveDown,
+        Self::PivotLeft,
+        Self::PivotRight,
+        Self::ResizeLeft,
+        Self::ResizeRight,
+        Self::ResizeUp,
+        Self::ResizeDown,
+        Self::EqualizeSplits,
         Self::ConsumeOrExpelLeft,
         Self::ConsumeOrExpelRight,
         Self::CycleWidthForward,
@@ -137,6 +154,13 @@ impl KeybindAction {
             Self::MoveRight => "move_right",
             Self::MoveUp => "move_up",
             Self::MoveDown => "move_down",
+            Self::PivotLeft => "pivot_left",
+            Self::PivotRight => "pivot_right",
+            Self::ResizeLeft => "resize_left",
+            Self::ResizeRight => "resize_right",
+            Self::ResizeUp => "resize_up",
+            Self::ResizeDown => "resize_down",
+            Self::EqualizeSplits => "equalize_splits",
             Self::ConsumeOrExpelLeft => "consume_or_expel_left",
             Self::ConsumeOrExpelRight => "consume_or_expel_right",
             Self::CycleWidthForward => "cycle_width_forward",
@@ -194,6 +218,13 @@ impl KeybindAction {
             Self::MoveRight => "Move Window Right",
             Self::MoveUp => "Move Window Up",
             Self::MoveDown => "Move Window Down",
+            Self::PivotLeft => "Pivot Window Left",
+            Self::PivotRight => "Pivot Window Right",
+            Self::ResizeLeft => "Resize Split Left",
+            Self::ResizeRight => "Resize Split Right",
+            Self::ResizeUp => "Resize Split Up",
+            Self::ResizeDown => "Resize Split Down",
+            Self::EqualizeSplits => "Equalize Split Sizes",
             Self::ConsumeOrExpelLeft => "Consume / Expel Left",
             Self::ConsumeOrExpelRight => "Consume / Expel Right",
             Self::CycleWidthForward => "Cycle Column Width (Next)",
@@ -245,6 +276,19 @@ impl KeybindAction {
             Self::MoveRight => "Move the focused window or column right",
             Self::MoveUp => "Move the focused window up",
             Self::MoveDown => "Move the focused window down",
+            Self::PivotLeft => {
+                "Stack focused window into left neighbor or pivot stacked window left"
+            }
+            Self::PivotRight => {
+                "Stack focused window into right neighbor or pivot stacked window right"
+            }
+            Self::ResizeLeft => "Move the focused column's adjacent vertical split seam left",
+            Self::ResizeRight => "Move the focused column's adjacent vertical split seam right",
+            Self::ResizeUp => "Move the focused pane's adjacent horizontal stack seam up",
+            Self::ResizeDown => "Move the focused pane's adjacent horizontal stack seam down",
+            Self::EqualizeSplits => {
+                "Reset all tiled columns and stacked panes in the viewport to equal shares"
+            }
             Self::ConsumeOrExpelLeft => "Pull neighbor into column or expel window left",
             Self::ConsumeOrExpelRight => "Pull neighbor into column or expel window right",
             Self::CycleWidthForward => "Advance focused column to the next width preset",
@@ -301,6 +345,13 @@ impl KeybindAction {
             | Self::MoveRight
             | Self::MoveUp
             | Self::MoveDown
+            | Self::PivotLeft
+            | Self::PivotRight
+            | Self::ResizeLeft
+            | Self::ResizeRight
+            | Self::ResizeUp
+            | Self::ResizeDown
+            | Self::EqualizeSplits
             | Self::ConsumeOrExpelLeft
             | Self::ConsumeOrExpelRight
             | Self::CycleWidthForward
@@ -351,6 +402,25 @@ impl KeybindAction {
             Self::MoveRight => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Right)),
             Self::MoveUp => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Up)),
             Self::MoveDown => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Down)),
+            Self::PivotLeft => HostKeyCommand::Wm(WmAction::PivotWindow { dir: Side::Left }),
+            Self::PivotRight => HostKeyCommand::Wm(WmAction::PivotWindow { dir: Side::Right }),
+            Self::ResizeLeft => HostKeyCommand::Wm(WmAction::ResizeFocusedCoupled {
+                dx_px: -COUPLED_RESIZE_STEP_PX,
+                dy_px: 0.0,
+            }),
+            Self::ResizeRight => HostKeyCommand::Wm(WmAction::ResizeFocusedCoupled {
+                dx_px: COUPLED_RESIZE_STEP_PX,
+                dy_px: 0.0,
+            }),
+            Self::ResizeUp => HostKeyCommand::Wm(WmAction::ResizeFocusedCoupled {
+                dx_px: 0.0,
+                dy_px: -COUPLED_RESIZE_STEP_PX,
+            }),
+            Self::ResizeDown => HostKeyCommand::Wm(WmAction::ResizeFocusedCoupled {
+                dx_px: 0.0,
+                dy_px: COUPLED_RESIZE_STEP_PX,
+            }),
+            Self::EqualizeSplits => HostKeyCommand::Wm(WmAction::EqualizeSplits),
             Self::ConsumeOrExpelLeft => HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Left)),
             Self::ConsumeOrExpelRight => HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Right)),
             Self::CycleWidthForward => {
@@ -414,8 +484,20 @@ impl KeybindAction {
             Self::MoveRight => (KeyCode::ArrowRight, true),
             Self::MoveUp => (KeyCode::ArrowUp, true),
             Self::MoveDown => (KeyCode::ArrowDown, true),
-            Self::ConsumeOrExpelLeft => (KeyCode::BracketLeft, false),
-            Self::ConsumeOrExpelRight => (KeyCode::BracketRight, false),
+            Self::PivotLeft => (KeyCode::BracketLeft, false),
+            Self::PivotRight => (KeyCode::BracketRight, false),
+            Self::ResizeLeft => {
+                return Some(KeyChord::with_wm_mod_ctrl(KeyCode::ArrowLeft, wm_mod))
+            }
+            Self::ResizeRight => {
+                return Some(KeyChord::with_wm_mod_ctrl(KeyCode::ArrowRight, wm_mod));
+            }
+            Self::ResizeUp => return Some(KeyChord::with_wm_mod_ctrl(KeyCode::ArrowUp, wm_mod)),
+            Self::ResizeDown => {
+                return Some(KeyChord::with_wm_mod_ctrl(KeyCode::ArrowDown, wm_mod))
+            }
+            Self::EqualizeSplits => (KeyCode::Equal, false),
+            Self::ConsumeOrExpelLeft | Self::ConsumeOrExpelRight => return None,
             Self::CycleWidthForward => (KeyCode::KeyR, false),
             Self::CycleWidthBackward => (KeyCode::KeyR, true),
             Self::ToggleFullWidth => (KeyCode::KeyF, false),
@@ -499,14 +581,20 @@ impl KeybindAction {
     /// Secondary built-in alias chord active while the user has not overridden this action.
     #[must_use]
     pub const fn default_alias(self, wm_mod: StageModKey) -> Option<KeyChord> {
-        let code = match self {
-            Self::ToggleProjection => KeyCode::KeyP,
-            Self::TogglePalette => KeyCode::Space,
-            Self::SpawnTerminal => KeyCode::KeyN,
-            Self::ToggleDock => KeyCode::Backslash,
-            _ => return None,
-        };
-        Some(KeyChord::with_wm_mod(code, wm_mod, false))
+        match self {
+            Self::FocusLeft => Some(KeyChord::with_wm_mod(KeyCode::KeyH, wm_mod, false)),
+            Self::FocusRight => Some(KeyChord::with_wm_mod(KeyCode::KeyL, wm_mod, false)),
+            Self::FocusDown => Some(KeyChord::with_wm_mod(KeyCode::KeyJ, wm_mod, false)),
+            Self::ResizeLeft => Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyH, wm_mod)),
+            Self::ResizeRight => Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyL, wm_mod)),
+            Self::ResizeUp => Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyK, wm_mod)),
+            Self::ResizeDown => Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyJ, wm_mod)),
+            Self::ToggleProjection => Some(KeyChord::with_wm_mod(KeyCode::KeyP, wm_mod, false)),
+            Self::TogglePalette => Some(KeyChord::with_wm_mod(KeyCode::Space, wm_mod, false)),
+            Self::SpawnTerminal => Some(KeyChord::with_wm_mod(KeyCode::KeyN, wm_mod, false)),
+            Self::ToggleDock => Some(KeyChord::with_wm_mod(KeyCode::Backslash, wm_mod, false)),
+            _ => None,
+        }
     }
 }
 

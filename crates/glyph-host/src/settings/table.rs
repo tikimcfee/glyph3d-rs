@@ -314,6 +314,17 @@ pub static SETTINGS: &[Setting] = &[
         },
     },
     Setting {
+        key: "wm.workspace_x_spacing",
+        label: "Workspace X Spacing",
+        description: "Horizontal gap between adjacent growing-grid viewports",
+        tab: Geometry,
+        kind: Kind::Float {
+            range: range(0.0, 2000.0, 10.0, "px").accept(0.0, 1e5),
+            get: |c| c.wm.workspace_x_spacing,
+            set: |c, v| c.wm.workspace_x_spacing = v,
+        },
+    },
+    Setting {
         key: "wm.workspace_y_spacing",
         label: "Workspace Y Spacing",
         description: "Vertical gap between stacked workspaces in 3D/overview",

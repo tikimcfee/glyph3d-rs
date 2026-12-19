@@ -124,6 +124,23 @@ fn parse_u64_arg(flag: &str, raw: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid {flag} value '{raw}' (expected unsigned integer)"))
 }
 
+fn parse_usize_arg(what: &str, raw: &str) -> Result<usize, String> {
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid {what} value '{raw}' (expected non-negative integer)"))
+}
+
+fn parse_f32_arg(what: &str, raw: &str) -> Result<f32, String> {
+    let v = raw
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("invalid {what} value '{raw}' (expected finite number)"))?;
+    if !v.is_finite() {
+        return Err(format!("invalid {what} value '{raw}' (must be finite)"));
+    }
+    Ok(v)
+}
+
 fn parse_on_off(flag: &str, raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "on" | "true" | "1" => Ok(true),
@@ -527,7 +544,7 @@ fn parse_split_dir(raw: &str) -> Result<SplitDir, String> {
 }
 
 fn parse_wm_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
-    const USAGE_LINE: &str = "usage: stagectl wm <focus|move|close|overview|fit-all|projection|fullscreen|float|tabbed|width|height|full-width|consume|expel|ws|reset-camera> [args...]";
+    const USAGE_LINE: &str = "usage: stagectl wm <focus|move|close|overview|fit-all|projection|fullscreen|float|tabbed|width|height|full-width|pivot|resize|seam|equalize|consume|expel|ws|reset-camera> [args...]";
     let Some((sub, rest)) = args.split_first() else {
         return Err(USAGE_LINE.to_owned());
     };
@@ -642,6 +659,52 @@ fn parse_wm_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAct
         "full-width" => {
             reject_extra_args("wm full-width", rest)?;
             WmAction::ToggleFullWidth
+        }
+        "pivot" => {
+            let [side] = rest else {
+                return Err("usage: stagectl wm pivot <left|right>".to_owned());
+            };
+            WmAction::PivotWindow {
+                dir: parse_side("pivot", side)?,
+            }
+        }
+        "resize" => {
+            let [dx_raw, dy_raw] = rest else {
+                return Err("usage: stagectl wm resize <DX_PX> <DY_PX>".to_owned());
+            };
+            WmAction::ResizeFocusedCoupled {
+                dx_px: parse_f32_arg("dx_px", dx_raw)?,
+                dy_px: parse_f32_arg("dy_px", dy_raw)?,
+            }
+        }
+        "seam" => match rest {
+            [kind, col_raw, delta_raw]
+                if matches!(kind.trim().to_ascii_lowercase().as_str(), "col" | "column") =>
+            {
+                WmAction::ResizeColumnSeam {
+                    left_col: parse_usize_arg("left_col", col_raw)?,
+                    delta_px: parse_f32_arg("delta_px", delta_raw)?,
+                }
+            }
+            [kind, col_raw, top_raw, delta_raw]
+                if matches!(kind.trim().to_ascii_lowercase().as_str(), "stack" | "row") =>
+            {
+                WmAction::ResizeStackSeam {
+                    col: parse_usize_arg("col", col_raw)?,
+                    top_idx: parse_usize_arg("top_idx", top_raw)?,
+                    delta_px: parse_f32_arg("delta_px", delta_raw)?,
+                }
+            }
+            _ => {
+                return Err(
+                    "usage: stagectl wm seam <col <LEFT_COL> <DELTA_PX> | stack <COL> <TOP_IDX> <DELTA_PX>>"
+                        .to_owned(),
+                );
+            }
+        },
+        "equalize" => {
+            reject_extra_args("wm equalize", rest)?;
+            WmAction::EqualizeSplits
         }
         "consume" | "expel" | "consume-or-expel" => {
             let [side] = rest else {
@@ -4144,6 +4207,52 @@ mod tests {
                 &["wm", "full-width"],
                 ControlCommand::Dispatch {
                     action: WmAction::ToggleFullWidth,
+                },
+            ),
+            (
+                &["wm", "pivot", "left"],
+                ControlCommand::Dispatch {
+                    action: WmAction::PivotWindow { dir: Side::Left },
+                },
+            ),
+            (
+                &["wm", "pivot", "right"],
+                ControlCommand::Dispatch {
+                    action: WmAction::PivotWindow { dir: Side::Right },
+                },
+            ),
+            (
+                &["wm", "resize", "120", "-48"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ResizeFocusedCoupled {
+                        dx_px: 120.0,
+                        dy_px: -48.0,
+                    },
+                },
+            ),
+            (
+                &["wm", "seam", "col", "0", "160"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ResizeColumnSeam {
+                        left_col: 0,
+                        delta_px: 160.0,
+                    },
+                },
+            ),
+            (
+                &["wm", "seam", "stack", "1", "0", "-64"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ResizeStackSeam {
+                        col: 1,
+                        top_idx: 0,
+                        delta_px: -64.0,
+                    },
+                },
+            ),
+            (
+                &["wm", "equalize"],
+                ControlCommand::Dispatch {
+                    action: WmAction::EqualizeSplits,
                 },
             ),
             (

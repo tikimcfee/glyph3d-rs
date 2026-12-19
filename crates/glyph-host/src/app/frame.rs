@@ -413,10 +413,19 @@ impl StageApp {
             if wm_moved {
                 self.drain_wm_effects();
             }
-            wm_moved
+            let mut step_anim = wm_moved
                 | self
                     .animator
-                    .sync_and_step(&self.wm, dt, self.drag.active_window())
+                    .sync_and_step(&self.wm, dt, self.drag.active_window());
+            if let Some(ws_id) = self.drag.direct_snap_workspace().or_else(|| {
+                self.dock
+                    .is_resizing()
+                    .then(|| self.wm.active_workspace())
+                    .flatten()
+            }) {
+                step_anim |= self.animator.snap_workspace(&self.wm, ws_id);
+            }
+            step_anim
         } else {
             if self.wm.snap_views() {
                 self.drain_wm_effects();

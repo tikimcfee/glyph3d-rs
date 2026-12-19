@@ -1011,3 +1011,132 @@ fn press_template_emits_template_clicked_for_buttons_and_removes_on_close() {
     );
     assert!(!app.templates.contains_key("stage-tour"));
 }
+
+#[test]
+fn empty_viewport_cue_shows_on_empty_grid_viewport_and_vanishes_when_populated() {
+    use glyph_wm::{Direction, SurfaceId, WindowSpec};
+
+    let dir = private_dir("empty-cue");
+    let mut app = test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out);
+
+    // Populate viewport (0, 0) -> cue must NOT appear.
+    let _w1 = app
+        .wm
+        .open_window(WindowSpec::new(SurfaceId(901), "term-1", "term"))
+        .expect("open w1");
+    let built_pop = app.build_hud_for_output(out, None);
+    assert!(
+        !built_pop
+            .iter()
+            .any(|(lid, _, _)| *lid == app.empty_viewport_layer),
+        "populated viewport must not show empty-viewport cue"
+    );
+    assert!(app.outputs[&out].empty_viewport_cue.is_none());
+
+    // Step right onto the +1 empty viewport (grid 0, 1 -> displayed 1, 2) -> cue MUST appear!
+    app.wm.dispatch(WmAction::FocusDir(Direction::Right));
+    assert!(app.wm.active_viewport_is_empty());
+    assert_eq!(app.wm.active_grid_pos(out), Some((0, 1)));
+    let built_empty = app.build_hud_for_output(out, None);
+    let (cue_lid, cue_rect, cue_dl) = built_empty
+        .first()
+        .expect("empty viewport cue pushed at lowest HUD z-order");
+    assert_eq!(*cue_lid, app.empty_viewport_layer);
+    assert_eq!(*cue_rect, app.wm.working_area(out));
+    assert!(cue_dl.texts.iter().any(|t| t.text == "Empty viewport"));
+    assert!(cue_dl.texts.iter().any(|t| t.text == "VIEWPORT 1, 2"));
+    assert!(cue_dl
+        .hit_boxes
+        .iter()
+        .any(|h| h.id == glyph_ui::EMPTY_VIEWPORT_SPAWN_HIT_ID));
+    assert!(!app.is_wm_hud_hit_layer(app.empty_viewport_layer));
+
+    // Overview suppresses the empty-viewport cue.
+    app.wm.dispatch(WmAction::ToggleOverview);
+    let built_ov = app.build_hud_for_output(out, None);
+    assert!(!built_ov
+        .iter()
+        .any(|(lid, _, _)| *lid == app.empty_viewport_layer));
+    app.wm.dispatch(WmAction::ToggleOverview);
+
+    // Opening a window on the empty viewport makes the cue vanish immediately.
+    let _w2 = app
+        .wm
+        .open_window(WindowSpec::new(SurfaceId(902), "term-2", "term"))
+        .expect("open w2");
+    let built_after = app.build_hud_for_output(out, None);
+    assert!(!built_after
+        .iter()
+        .any(|(lid, _, _)| *lid == app.empty_viewport_layer));
+}
+
+#[test]
+fn sidebar_toggle_and_width_resize_immediately_reflow_tiled_panes_and_configure_windows() {
+    use glyph_wm::{SurfaceId, WindowSpec, WmEffect};
+
+    let dir = private_dir("sidebar-reflow");
+    let mut app = test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out);
+
+    let w1 = app
+        .wm
+        .open_window(WindowSpec::new(SurfaceId(911), "term-a", "term"))
+        .expect("open w1");
+    let w2 = app
+        .wm
+        .open_window(WindowSpec::new(SurfaceId(912), "term-b", "term"))
+        .expect("open w2");
+    let _ = app.wm.drain_effects();
+
+    // Expanded sidebar (default 240px on left) -> w1 + w2 fill 100% of remaining working_area.
+    let wa_open = app.wm.working_area(out);
+    assert!(wa_open.x >= 239.0);
+    let span_open =
+        (app.wm.windows[&w2].local_rect.right() - app.wm.windows[&w1].local_rect.x).abs();
+    assert!(
+        (span_open - (wa_open.width - 2.0 * app.wm.pad)).abs() < 2.0,
+        "2 panes must fill 100% beside sidebar: span={span_open} wa={wa_open:?}"
+    );
+    let w1_open = app.wm.windows[&w1].bounds.width;
+
+    // Collapse sidebar (`Super+B`) -> working_area expands to full width & both panes reconfigure.
+    app.dock.toggle_collapsed();
+    app.sync_dock_layers_all();
+    let wa_closed = app.wm.working_area(out);
+    assert!(wa_closed.x.abs() < 0.5 && wa_closed.width > wa_open.width + 200.0);
+    assert!(app.wm.windows[&w1].bounds.width > w1_open + 90.0);
+    let fx_closed = app.wm.drain_effects();
+    let configured_ids: Vec<_> = fx_closed
+        .iter()
+        .filter_map(|e| match e {
+            WmEffect::ConfigureWindow { window, .. } => Some(*window),
+            _ => None,
+        })
+        .collect();
+    assert!(configured_ids.contains(&w1) && configured_ids.contains(&w2));
+
+    // Re-expand sidebar and widen dock to 340px -> working_area shrinks & both panes reflow cleanly.
+    app.dock.toggle_collapsed();
+    let mut cfg = app.dock.config().clone();
+    cfg.width = 340.0;
+    app.dock.set_config(cfg);
+    app.sync_dock_layers_all();
+    let wa_wide = app.wm.working_area(out);
+    assert!((wa_wide.x - 340.0).abs() < 1.0);
+    let span_wide =
+        (app.wm.windows[&w2].local_rect.right() - app.wm.windows[&w1].local_rect.x).abs();
+    assert!(
+        (span_wide - (wa_wide.width - 2.0 * app.wm.pad)).abs() < 2.0,
+        "2 panes must reflow to 100% beside widened sidebar: span={span_wide} wa={wa_wide:?}"
+    );
+    let fx_wide = app.wm.drain_effects();
+    assert!(fx_wide
+        .iter()
+        .any(|e| matches!(e, WmEffect::ConfigureWindow { window, .. } if *window == w1)));
+    assert!(fx_wide
+        .iter()
+        .any(|e| matches!(e, WmEffect::ConfigureWindow { window, .. } if *window == w2)));
+}

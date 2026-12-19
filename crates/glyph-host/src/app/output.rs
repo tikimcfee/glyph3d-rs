@@ -30,6 +30,8 @@ pub(super) struct OutputState {
     pub(super) hit_regions: Vec<HudHitRegion>,
     /// The perf HUD card drawn last frame, when it is shown here.
     pub(super) perf_hud: Option<UiDrawList>,
+    /// The calm empty-viewport visual cue drawn last frame, when the active viewport is empty.
+    pub(super) empty_viewport_cue: Option<(Rect2D, UiDrawList)>,
     /// Template cards drawn last frame.
     pub(super) template_cards: Vec<RenderedTemplate>,
     /// Live guest HUD cards drawn last frame.
@@ -58,6 +60,7 @@ impl OutputState {
             hud,
             hit_regions: Vec::new(),
             perf_hud: None,
+            empty_viewport_cue: None,
             template_cards: Vec::new(),
             live_hud_cards: Vec::new(),
             probe_redraw_pending: false,
@@ -143,6 +146,7 @@ mod tests {
                 draw_list: draws.clone(),
             }],
             perf_hud: Some(draws.clone()),
+            empty_viewport_cue: None,
             template_cards: vec![RenderedTemplate {
                 id: "t".into(),
                 layer_id: LayerSurfaceId(9),

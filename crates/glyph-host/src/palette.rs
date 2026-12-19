@@ -148,6 +148,22 @@ pub fn builtin_commands_with_dmabuf(
             HostKeyCommand::Wm(WmAction::ToggleFloating),
         ),
         cmd(
+            "Pivot Window Left",
+            HostKeyCommand::Wm(WmAction::PivotWindow {
+                dir: glyph_wm::Side::Left,
+            }),
+        ),
+        cmd(
+            "Pivot Window Right",
+            HostKeyCommand::Wm(WmAction::PivotWindow {
+                dir: glyph_wm::Side::Right,
+            }),
+        ),
+        cmd(
+            "Equalize Split Sizes",
+            HostKeyCommand::Wm(WmAction::EqualizeSplits),
+        ),
+        cmd(
             "Cycle Width Preset",
             HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: true }),
         ),
