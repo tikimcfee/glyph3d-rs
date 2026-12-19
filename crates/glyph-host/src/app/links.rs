@@ -46,6 +46,15 @@ pub(super) struct HoveredTerminalLink {
     pub(super) link: ResolvedTerminalLink,
 }
 
+/// Cached hovered-link underlined screen keyed by `(screen_id, screen_gen, hover_gen, config_gen)`.
+pub(super) struct CachedHoveredLinkScreen {
+    screen_id: u64,
+    screen_gen: u64,
+    hover_gen: u64,
+    config_gen: u64,
+    screen: Arc<Screen>,
+}
+
 pub(super) fn rgba_f32_to_u32(rgba: [f32; 4]) -> u32 {
     let ch = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
     term_cells::rgba(ch(rgba[0]), ch(rgba[1]), ch(rgba[2]), ch(rgba[3]))
@@ -174,6 +183,7 @@ impl StageApp {
     pub(super) fn clear_hovered_terminal_link(&mut self) -> bool {
         if self.hovered_link.take().is_some() {
             self.hovered_link_gen = self.hovered_link_gen.wrapping_add(1);
+            self.hovered_link_screen = None;
             self.screens.mark_redraw_all();
             true
         } else {
@@ -208,6 +218,7 @@ impl StageApp {
         if self.hovered_link != next {
             self.hovered_link = next;
             self.hovered_link_gen = self.hovered_link_gen.wrapping_add(1);
+            self.hovered_link_screen = None;
             self.screens.mark_redraw_all();
         }
         active
@@ -263,8 +274,11 @@ impl StageApp {
 
     /// Return `screen` with the active hovered link underlined in the theme accent color when
     /// `(win_id, sid)` matches `self.hovered_link`, or clone the `Arc` cheaply otherwise.
+    /// Caches the underlined `Arc<Screen>` by `(screen_id, generation, hovered_link_gen, config_gen)`
+    /// so frames while hovering a link avoid re-cloning the full terminal cell grid while updating
+    /// immediately on live theme accent reloads.
     pub(super) fn screen_with_hovered_link(
-        &self,
+        &mut self,
         win_id: WindowId,
         sid: SurfaceId,
         screen: &Arc<Screen>,
@@ -275,12 +289,34 @@ impl StageApp {
         if hovered.window_id != win_id || hovered.surface_id != sid {
             return Arc::clone(screen);
         }
-        apply_link_underlines_to_screen(
+        let screen_id = screen.screen_id;
+        let screen_gen = screen.generation;
+        let hover_gen = self.hovered_link_gen;
+        let config_gen = self.config_gen;
+        if let Some(cached) = self.hovered_link_screen.as_ref() {
+            if cached.screen_id == screen_id
+                && cached.screen_gen == screen_gen
+                && cached.hover_gen == hover_gen
+                && cached.config_gen == config_gen
+            {
+                return Arc::clone(&cached.screen);
+            }
+        }
+        let style_tag = hover_gen.max(1) ^ config_gen.wrapping_mul(0x517C_C1B7_2722_0A95);
+        let underlined = apply_link_underlines_to_screen(
             screen,
             &hovered.link,
             self.live_config.theme.accent.0,
-            self.hovered_link_gen,
-        )
+            style_tag,
+        );
+        self.hovered_link_screen = Some(CachedHoveredLinkScreen {
+            screen_id,
+            screen_gen,
+            hover_gen,
+            config_gen,
+            screen: Arc::clone(&underlined),
+        });
+        underlined
     }
 
     /// Handle a `Ctrl`/`Cmd+Left-Click` on a terminal link, bypassing `MouseTracking` TUIs.

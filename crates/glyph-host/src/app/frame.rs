@@ -167,6 +167,7 @@ impl StageApp {
         self.drag.clear_window(window);
         self.animator.forget(window);
         self.window_titlebars.remove(&window);
+        self.titlebar_cache.remove(&window);
         self.mark_state_dirty();
         self.forget_port_surface(surface);
         if let Some(mut provider) = self.providers.remove(&surface) {
@@ -518,10 +519,10 @@ impl StageApp {
                                 snap_redraw = true;
                             }
                         } else if out_state.empty_cue_opacity < 1.0 {
-                            let next = out_state.empty_cue_opacity
-                                + (1.0 - out_state.empty_cue_opacity)
-                                    * (1.0 - (-EMPTY_CUE_FADE_RATE * dt).exp());
-                            if 1.0 - next <= EMPTY_CUE_SNAP {
+                            let prev = out_state.empty_cue_opacity;
+                            let next =
+                                prev + (1.0 - prev) * (1.0 - (-EMPTY_CUE_FADE_RATE * dt).exp());
+                            if (dt > 0.0 && next == prev) || 1.0 - next <= EMPTY_CUE_SNAP {
                                 out_state.empty_cue_opacity = 1.0;
                                 snap_redraw = true;
                             } else {
@@ -682,78 +683,173 @@ impl StageApp {
         self.drain_wm_effects();
         let terminals_dirty = self.sync_terminals();
 
-        // Phase 1 & 2: Resident-program `on_tick` + deferred render-phase effects -> immediate
-        // bounded micro-drain reconcile (cap = 3 passes) BEFORE `step_animations` & Phase 3!
-        let mut live_phase_dirty = false;
-        if cfg!(relax) {
-            let mut phase2_batch = std::mem::take(&mut self.deferred_live_effects);
-            if self.live.has_active_hook(glyph_live_api::HookKind::Tick) {
-                let tick_snap = self.build_live_snapshot(None, dt);
-                let (tick_fx, wants_tick) = self.live.run_ticks(tick_snap);
-                self.live_tick_wants_tick = wants_tick;
-                phase2_batch.extend(tick_fx);
-                live_phase_dirty |= self.flush_live_fault_events();
-            } else {
-                self.live_tick_wants_tick = false;
-            }
-            if !phase2_batch.is_empty() {
-                let summary = self.reconcile_live_effects(phase2_batch);
-                live_phase_dirty |= summary.need_redraw;
-            }
-        }
-
-        let animating = self.step_animations(dt);
-        let offscreen_rendered = self.render_offscreen_providers();
-        // Flush immediate outbox commands and any already-completed GPU buffer releases.
-        self.flush_provider_outboxes();
-        self.flush_completed_gpu_releases();
-        let any_provider_animating = self.providers.values().any(HostProvider::is_animating);
-
-        let providers_ms = providers_t0.elapsed().as_secs_f64() * 1000.0;
-        let tick_ms = (tick_t0.elapsed().as_secs_f64() * 1000.0 - providers_ms).max(0.0);
-        self.last_tick_phase_ms = tick_ms;
-        self.last_providers_phase_ms = providers_ms;
-
-        let kill_expired = self.kill_arm.expire_if_due(now);
-        let kill_arm_active = self.kill_arm.is_active(now);
-        let kill_window_animating = self.kill_arm.is_window_armed(now, |target, id| {
-            self.terminal_surface(target, id).is_some()
-        });
-
-        let autosave_ran = self.autosave.take_if_due(now);
-        if autosave_ran {
-            self.save_state_now();
-        }
-
-        let redraw_needed = providers_dirty
+        let non_anim_dirty = providers_dirty
             || clipboard_reads_dirty
-            || animating
-            || offscreen_rendered
             || pixels_uploaded
-            || any_provider_animating
             || fleet_dirty
             || fleet_spawn_dirty
             || repo_loads_dirty
             || watchers_dirty
             || terminals_dirty
-            || live_phase_dirty
-            || kill_expired
-            || kill_arm_active;
+            || ctrl_mutated
+            || self.screens.any_needs_redraw();
+
+        // When an animation is already paced for a future display-refresh deadline and this
+        // `about_to_wait` is solely the immediate post-`RedrawRequested` tail with no new input
+        // or provider activity, sleep until `next_anim_frame_at` instead of busy-spinning.
+        let defer_paced_anim = self.next_anim_frame_at.is_some_and(|due| now < due)
+            && !non_anim_dirty
+            && self.deferred_live_effects.is_empty();
+
+        let (
+            live_phase_dirty,
+            animating,
+            offscreen_rendered,
+            any_provider_animating,
+            kill_expired,
+            kill_arm_active,
+            kill_window_animating,
+            autosave_ran,
+        ) = if defer_paced_anim {
+            self.flush_provider_outboxes();
+            self.flush_completed_gpu_releases();
+            let kill_expired = self.kill_arm.expire_if_due(now);
+            let kill_arm_active = self.kill_arm.is_active(now);
+            let kill_window_animating = self.kill_arm.is_window_armed(now, |target, id| {
+                self.terminal_surface(target, id).is_some()
+            });
+            let autosave_ran = self.autosave.take_if_due(now);
+            if autosave_ran {
+                self.save_state_now();
+            }
+            (
+                false,
+                self.prev_control_flow_poll,
+                false,
+                false,
+                kill_expired,
+                kill_arm_active,
+                kill_window_animating,
+                autosave_ran,
+            )
+        } else {
+            let frame_interval = self.screens.min_frame_interval();
+            let anim_dt = if self.prev_control_flow_poll {
+                now.duration_since(self.last_anim_tick)
+                    .as_secs_f32()
+                    .clamp(0.0, 0.1)
+            } else {
+                // Waking from idle into a new animation: seed at most one display frame so the
+                // opening ease frame never jumps past a long idle gap.
+                dt.min(frame_interval.as_secs_f32())
+            };
+            self.last_anim_tick = now;
+
+            // Phase 1 & 2: Resident-program `on_tick` + deferred render-phase effects -> immediate
+            // bounded micro-drain reconcile (cap = 3 passes) BEFORE `step_animations` & Phase 3!
+            let mut live_phase_dirty = false;
+            if cfg!(relax) {
+                let mut phase2_batch = std::mem::take(&mut self.deferred_live_effects);
+                if self.live.has_active_hook(glyph_live_api::HookKind::Tick) {
+                    let tick_snap = self.build_live_snapshot(None, anim_dt);
+                    let (tick_fx, wants_tick) = self.live.run_ticks(tick_snap);
+                    self.live_tick_wants_tick = wants_tick;
+                    phase2_batch.extend(tick_fx);
+                    live_phase_dirty |= self.flush_live_fault_events();
+                } else {
+                    self.live_tick_wants_tick = false;
+                }
+                if !phase2_batch.is_empty() {
+                    let summary = self.reconcile_live_effects(phase2_batch);
+                    live_phase_dirty |= summary.need_redraw;
+                }
+            }
+
+            let animating = self.step_animations(anim_dt);
+            let offscreen_rendered = self.render_offscreen_providers();
+            // Flush immediate outbox commands and any already-completed GPU buffer releases.
+            self.flush_provider_outboxes();
+            self.flush_completed_gpu_releases();
+            let any_provider_animating = self.providers.values().any(HostProvider::is_animating);
+
+            let kill_expired = self.kill_arm.expire_if_due(now);
+            let kill_arm_active = self.kill_arm.is_active(now);
+            let kill_window_animating = self.kill_arm.is_window_armed(now, |target, id| {
+                self.terminal_surface(target, id).is_some()
+            });
+
+            let autosave_ran = self.autosave.take_if_due(now);
+            if autosave_ran {
+                self.save_state_now();
+            }
+            (
+                live_phase_dirty,
+                animating,
+                offscreen_rendered,
+                any_provider_animating,
+                kill_expired,
+                kill_arm_active,
+                kill_window_animating,
+                autosave_ran,
+            )
+        };
+
+        let providers_ms = providers_t0.elapsed().as_secs_f64() * 1000.0;
+        let tick_ms = (tick_t0.elapsed().as_secs_f64() * 1000.0 - providers_ms).max(0.0);
+        if !defer_paced_anim {
+            self.last_tick_phase_ms = tick_ms;
+            self.last_providers_phase_ms = providers_ms;
+        }
+
+        let redraw_needed = if defer_paced_anim {
+            kill_expired
+        } else {
+            providers_dirty
+                || clipboard_reads_dirty
+                || animating
+                || offscreen_rendered
+                || pixels_uploaded
+                || any_provider_animating
+                || fleet_dirty
+                || fleet_spawn_dirty
+                || repo_loads_dirty
+                || watchers_dirty
+                || terminals_dirty
+                || live_phase_dirty
+                || self.live_wants_tick()
+                || kill_expired
+                || kill_arm_active
+        };
         if redraw_needed {
             self.screens.mark_redraw_all();
         }
 
         let only_readonly_control =
             ctrl_handled && !ctrl_mutated && !had_window_event && !redraw_needed && !autosave_ran;
-        if !only_readonly_control {
+        if !only_readonly_control && !defer_paced_anim {
             self.metrics.record_wake(now);
         }
 
-        // A live guest that asked for the next frame keeps the loop ticking; with none asking,
-        // an idle Stage still waits at 0 Hz.
-        let will_poll =
+        // Active animations and live guests pace strictly to display refresh via
+        // `ControlFlow::WaitUntil(next_anim_frame_at)` — never uncapped `ControlFlow::Poll` —
+        // and settle cleanly to `ControlFlow::Wait` (0 Hz / 0% CPU) once idle.
+        let will_animate =
             animating || any_provider_animating || kill_window_animating || self.live_wants_tick();
-        self.prev_control_flow_poll = will_poll;
+        self.prev_control_flow_poll = will_animate;
+        let anim_deadline = if will_animate {
+            if defer_paced_anim {
+                self.next_anim_frame_at
+            } else {
+                let frame_interval = self.screens.min_frame_interval();
+                let next_due = next_paced_deadline(self.next_anim_frame_at, now, frame_interval);
+                self.next_anim_frame_at = Some(next_due);
+                Some(next_due)
+            }
+        } else {
+            self.next_anim_frame_at = None;
+            None
+        };
+
         let kill_arm_deadline = self
             .kill_arm
             .next_deadline()
@@ -771,17 +867,98 @@ impl StageApp {
         .into_iter()
         .flatten()
         .min();
-        if will_poll {
-            event_loop.set_control_flow(ControlFlow::Poll);
-        } else if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
-            // Bounded short wakeup while a GPU submission completes so `device.poll(Poll)`
-            // delivers `on_submitted_work_done` -> `BufferDone` even when the UI goes idle.
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(2)));
-        } else if let Some(deadline) = wait_deadline {
-            // Bounded wakeup for debounced autosave or active 3s kill-arm countdown (never idle polling).
-            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+
+        let flow = decide_control_flow(
+            now,
+            anim_deadline,
+            self.in_flight_gpu_callbacks.load(Ordering::Acquire),
+            wait_deadline,
+        );
+        event_loop.set_control_flow(flow);
+    }
+}
+
+/// Compute the next drift-free animation deadline aligned to `frame_interval`.
+pub(crate) fn next_paced_deadline(
+    prev_due: Option<Instant>,
+    now: Instant,
+    frame_interval: Duration,
+) -> Instant {
+    match prev_due {
+        Some(prev) if prev <= now => {
+            let stepped = prev + frame_interval;
+            if stepped > now {
+                stepped
+            } else {
+                now + frame_interval
+            }
         }
+        Some(prev) => prev,
+        None => now + frame_interval,
+    }
+}
+
+/// Choose the event-loop [`ControlFlow`] for the next turn: always bounded `WaitUntil` while
+/// animating, draining GPU callbacks, or awaiting a timer, and `Wait` when idle (never `Poll`).
+pub(crate) fn decide_control_flow(
+    now: Instant,
+    anim_deadline: Option<Instant>,
+    in_flight_gpu_callbacks: usize,
+    wait_deadline: Option<Instant>,
+) -> ControlFlow {
+    let gpu_deadline = (in_flight_gpu_callbacks > 0).then(|| now + Duration::from_millis(2));
+    match [anim_deadline, gpu_deadline, wait_deadline]
+        .into_iter()
+        .flatten()
+        .min()
+    {
+        Some(deadline) => ControlFlow::WaitUntil(deadline),
+        None => ControlFlow::Wait,
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn animation_pacing_uses_wait_until_and_never_enters_poll() {
+        let now = Instant::now();
+        let interval = Duration::from_nanos(8_333_333); // 120 Hz
+        let anim_due = next_paced_deadline(None, now, interval);
+        assert_eq!(anim_due, now + interval);
+
+        let flow = decide_control_flow(now, Some(anim_due), 0, None);
+        assert_eq!(flow, ControlFlow::WaitUntil(anim_due));
+        assert_ne!(flow, ControlFlow::Poll);
+
+        // Earlier wait_deadline or 2ms GPU callback preempts a later animation deadline.
+        let earlier = now + Duration::from_millis(3);
+        assert_eq!(
+            decide_control_flow(now, Some(anim_due), 0, Some(earlier)),
+            ControlFlow::WaitUntil(earlier)
+        );
+        assert_eq!(
+            decide_control_flow(now, Some(anim_due), 1, Some(earlier)),
+            ControlFlow::WaitUntil(now + Duration::from_millis(2))
+        );
+
+        // Once settled, falls straight back to 0 Hz Wait.
+        assert_eq!(decide_control_flow(now, None, 0, None), ControlFlow::Wait);
+    }
+
+    #[test]
+    fn next_paced_deadline_keeps_cadence_without_drifting_backwards() {
+        let t0 = Instant::now();
+        let interval = Duration::from_millis(16);
+        let d1 = next_paced_deadline(None, t0, interval);
+        assert_eq!(d1, t0 + interval);
+        // Waking 1ms after d1 steps from d1 (drift-free).
+        let d2 = next_paced_deadline(Some(d1), d1 + Duration::from_millis(1), interval);
+        assert_eq!(d2, d1 + interval);
+        // If stalled > 1 full interval, resyncs cleanly from `now`.
+        let stalled = d1 + Duration::from_millis(50);
+        let d3 = next_paced_deadline(Some(d1), stalled, interval);
+        assert_eq!(d3, stalled + interval);
     }
 }

@@ -563,10 +563,15 @@ pub struct TerminalSession {
     handle: u32,
     inbox: Arc<SessionInbox>,
     shared: Arc<SessionShared>,
-    front_screen: Screen,
+    /// Ping-ponged `Arc<Screen>` front/back buffers (sharing the same `screen_id`) so callers
+    /// can hold `Arc::clone(session.screen_arc())` while `pump()` updates only dirty rows into
+    /// the unshared back buffer with zero full-grid clones.
+    front_screen: Arc<Screen>,
+    back_screen: Arc<Screen>,
     last_fill_delta: Option<ScreenFillDelta>,
     last_notices: Vec<String>,
     last_take_refusals: Vec<TakeRefusal>,
+    last_clipboard_writes: VecDeque<ClipboardWrite>,
     meta: PublishedMeta,
     display_title: String,
     seen_bells: u64,
@@ -623,7 +628,8 @@ impl TerminalSession {
         }
         let initial_cursor_color = initial_vt.cursor_color();
         let initial_modes = initial_screen.modes;
-        let front_screen = initial_screen.clone();
+        let front_screen = Arc::new(initial_screen.clone());
+        let back_screen = Arc::new(initial_screen.clone());
         let initial_suspended =
             !panel_visible && hub.termd_handle().welcome().has_feature("suspend");
 
@@ -720,9 +726,11 @@ impl TerminalSession {
             inbox,
             shared,
             front_screen,
+            back_screen,
             last_fill_delta: None,
             last_notices: Vec::new(),
             last_take_refusals: Vec::new(),
+            last_clipboard_writes: VecDeque::new(),
             meta: initial_meta,
             seen_bells: 0,
             seen_meta_gen: 0,
@@ -739,6 +747,13 @@ impl TerminalSession {
     }
 
     pub fn screen(&self) -> &Screen {
+        &self.front_screen
+    }
+
+    /// Cheap zero-copy handle to the latest pumped [`Screen`] (`Arc::clone` instead of copying
+    /// the full cell grid on every tick).
+    #[must_use]
+    pub fn screen_arc(&self) -> &Arc<Screen> {
         &self.front_screen
     }
 
@@ -930,17 +945,30 @@ impl TerminalSession {
             .published
             .lock()
             .expect("published mutex poisoned");
-        let screen_changed =
-            sync_screen_into(&guard.screen, &guard.screen.title, &mut self.front_screen);
+        let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
+        let next_modes = if meta_changed {
+            guard.meta.modes
+        } else {
+            self.front_screen.modes
+        };
+        let screen_changed = ping_pong_sync_screen(
+            &guard.screen,
+            next_modes,
+            meta_changed,
+            &mut self.front_screen,
+            &mut self.back_screen,
+        );
         let fill_delta = guard.pending_delta.take();
         let notices = std::mem::take(&mut guard.pending_notices);
         let refusals = std::mem::take(&mut guard.pending_take_refusals);
         let has_clipboard = !guard.pending_clipboard_writes.is_empty();
-        let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
+        if has_clipboard {
+            self.last_clipboard_writes
+                .extend(guard.pending_clipboard_writes.drain(..));
+        }
         if meta_changed {
             self.meta = guard.meta.clone();
             self.seen_meta_gen = guard.meta.meta_gen;
-            self.front_screen.modes = self.meta.modes;
             if self.meta.osc_title.is_empty() {
                 if self.display_title != self.id {
                     self.display_title.clone_from(&self.id);
@@ -993,15 +1021,11 @@ impl TerminalSession {
     }
 
     /// Pop the next queued `OSC 52` clipboard write emitted by this terminal (`Raw` VT
-    /// `VtEvent::ClipboardWrite` or `Cells` `Event::Clipboard`), if any.
+    /// `VtEvent::ClipboardWrite` or `Cells` `Event::Clipboard`), if any. Lock-free on the UI
+    /// thread because [`Self::pump`] drains pending writes under the same lock acquisition.
     #[must_use]
-    pub fn take_clipboard_write(&self) -> Option<ClipboardWrite> {
-        let mut guard = self
-            .shared
-            .published
-            .lock()
-            .expect("published mutex poisoned");
-        guard.pending_clipboard_writes.pop_front()
+    pub fn take_clipboard_write(&mut self) -> Option<ClipboardWrite> {
+        self.last_clipboard_writes.pop_front()
     }
 
     /// Stream text of the displayed screen between two cell boundaries (`Vt::text` rules;
@@ -1542,6 +1566,52 @@ fn feed_vt_slice(
         *vt_errors_since_publish = vt_errors_since_publish.saturating_add(errs);
         shared.vt_errors.fetch_add(errs, Ordering::Relaxed);
     }
+}
+
+fn screen_needs_sync(src: &Screen, effective_title: &str, dst: &Screen) -> bool {
+    dst.cols != src.cols
+        || dst.rows != src.rows
+        || dst.title != effective_title
+        || dst.hyperlinks != src.hyperlinks
+        || dst.link_spans != src.link_spans
+        || dst.cursor_color != src.cursor_color
+        || dst.row_gen != src.row_gen
+        || dst.wrapped != src.wrapped
+        || dst.cursor != src.cursor
+        || dst.modes != src.modes
+        || dst.default_fg != src.default_fg
+        || dst.default_bg != src.default_bg
+        || dst.clusters.len() != src.clusters.len()
+}
+
+/// Sync `published` into the recycled `back` buffer and swap it into `front` while keeping
+/// `front.generation` strictly monotonic on every `screen_changed` (never regressing or colliding
+/// with `prev_front_gen` even after a metadata-only mode flip that left `published.generation`
+/// unchanged).
+fn ping_pong_sync_screen(
+    published: &Screen,
+    next_modes: Modes,
+    meta_changed: bool,
+    front: &mut Arc<Screen>,
+    back: &mut Arc<Screen>,
+) -> bool {
+    let screen_changed = screen_needs_sync(published, &published.title, front);
+    if !screen_changed && front.modes == next_modes {
+        return false;
+    }
+    let prev_front_gen = front.generation;
+    let dst = Arc::make_mut(back);
+    let _ = sync_screen_into(published, &published.title, dst);
+    if meta_changed {
+        dst.modes = next_modes;
+    }
+    if screen_changed {
+        dst.generation = dst.generation.max(prev_front_gen.saturating_add(1));
+    } else {
+        dst.generation = dst.generation.max(prev_front_gen);
+    }
+    std::mem::swap(front, back);
+    screen_changed
 }
 
 fn sync_screen_into(src: &Screen, effective_title: &str, dst: &mut Screen) -> bool {
@@ -2500,6 +2570,90 @@ mod tests {
         );
         assert_eq!(dst.row_gen[1], row_gens_before[1]);
         assert_eq!(dst.row_gen[3], row_gens_before[3]);
+    }
+
+    #[test]
+    fn ping_pong_sync_screen_keeps_generation_monotonic_across_mode_flip_and_touch_row() {
+        let initial = Screen::new(20, 4);
+        let screen_id = initial.screen_id;
+        let mut front = Arc::new(initial.clone());
+        let mut back = Arc::new(initial);
+        let mut published = Screen::new(20, 4);
+        let g0 = published.generation;
+
+        // Initial row write -> gen g0 + 1.
+        published.row_mut(0)[0].content = 'A' as u32;
+        published.touch_row(0);
+        assert!(ping_pong_sync_screen(
+            &published,
+            published.modes,
+            false,
+            &mut front,
+            &mut back
+        ));
+        assert_eq!(front.screen_id, screen_id);
+        assert_eq!(front.generation, g0 + 1);
+
+        // Second row write -> gen g0 + 2 (front=g0+2, back=g0+1).
+        published.row_mut(1)[0].content = 'B' as u32;
+        published.touch_row(1);
+        assert!(ping_pong_sync_screen(
+            &published,
+            published.modes,
+            false,
+            &mut front,
+            &mut back
+        ));
+        assert_eq!(front.screen_id, screen_id);
+        assert_eq!(front.generation, g0 + 2);
+        assert_eq!(back.generation, g0 + 1);
+
+        // Metadata-only mode flip without bumping published.generation (still g0 + 2).
+        published.modes.bracketed_paste = !published.modes.bracketed_paste;
+        assert!(ping_pong_sync_screen(
+            &published,
+            published.modes,
+            true,
+            &mut front,
+            &mut back
+        ));
+        assert_eq!(front.screen_id, screen_id);
+        assert_eq!(front.generation, g0 + 3);
+        assert_eq!(back.generation, g0 + 2);
+        let gen_after_mode_flip = front.generation;
+
+        // Next real PTY row write bumps published.generation to 3 (matching gen_after_mode_flip).
+        // Ping-pong sync MUST advance front.generation strictly past gen_after_mode_flip so
+        // TerminalProvider::poll never drops this PTY frame.
+        published.row_mut(2)[0].content = 'C' as u32;
+        published.touch_row(2);
+        assert_eq!(published.generation, gen_after_mode_flip);
+        assert!(ping_pong_sync_screen(
+            &published,
+            published.modes,
+            false,
+            &mut front,
+            &mut back
+        ));
+        assert_eq!(front.screen_id, screen_id);
+        assert!(
+            front.generation > gen_after_mode_flip,
+            "front.generation ({}) must advance strictly past {} after touch_row",
+            front.generation,
+            gen_after_mode_flip
+        );
+        assert_eq!(front.row(2)[0].content, 'C' as u32);
+
+        // Pure meta-only mode override when published itself didn't change must never regress gen.
+        let gen_before_override = front.generation;
+        let mut alt_modes = published.modes;
+        alt_modes.focus_events = !alt_modes.focus_events;
+        assert!(!ping_pong_sync_screen(
+            &published, alt_modes, true, &mut front, &mut back
+        ));
+        assert_eq!(front.screen_id, screen_id);
+        assert!(front.generation >= gen_before_override);
+        assert_eq!(front.modes.focus_events, alt_modes.focus_events);
     }
 
     fn clear_opens_frame_reference(

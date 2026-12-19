@@ -2,17 +2,77 @@
 //! output, dropped whole when the output closes.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use glyph_compose::SceneDump;
-use glyph_ui::UiDrawList;
-use glyph_wm::{LayerSurfaceId, OutputId, Rect2D, WmAction, WorkspaceId};
+use glyph_ui::{DockSide, DockTab, UiDrawList};
+use glyph_wm::{
+    CameraProjection, LayerSurfaceId, OutputId, Rect2D, WindowId, WmAction, WorkspaceId,
+};
 use winit::window::CursorIcon;
 
 use super::hud::OutputHudIds;
 use super::templates::RenderedTemplate;
 use super::StageApp;
+use crate::dock::DockGroupSort;
 use crate::input::HudHitRegion;
+
+/// Complete equality key for caching one output's Dock sidebar `Arc<UiDrawList>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DockCacheKey {
+    pub(super) rect_bits: [u32; 2],
+    pub(super) collapsed: bool,
+    pub(super) side: DockSide,
+    pub(super) minimap_visible: bool,
+    pub(super) show_hidden_terminals: bool,
+    pub(super) group_sort: DockGroupSort,
+    pub(super) active_tab: DockTab,
+    pub(super) moving: bool,
+    pub(super) resizing: bool,
+    pub(super) surface_scroll: usize,
+    pub(super) hidden_scroll: usize,
+    pub(super) app_scroll: usize,
+    pub(super) settings_open: bool,
+    pub(super) overview: bool,
+    pub(super) fit_all_overview: bool,
+    pub(super) projection: CameraProjection,
+    pub(super) focused_window: Option<WindowId>,
+    pub(super) terms_snapshot_ver: u64,
+    pub(super) fleet_gen: u64,
+    pub(super) fleet_enabled: bool,
+    pub(super) config_gen: u64,
+    pub(super) plugin_gen: u64,
+    pub(super) notice_sig: Option<(String, [u32; 4])>,
+    pub(super) wm_and_dock_sig: u64,
+}
+
+/// Cached Dock sidebar output: shared `Arc<UiDrawList>` plus scroll bounds/capacities.
+#[derive(Clone, Debug)]
+pub(super) struct CachedDockDraw {
+    pub(super) key: DockCacheKey,
+    pub(super) draw_list: Arc<UiDrawList>,
+    pub(super) surface_bounds: (usize, usize),
+    pub(super) hidden_bounds: (usize, usize),
+    pub(super) app_bounds: (usize, usize),
+}
+
+/// Complete equality key for caching one output's Minimap `Arc<UiDrawList>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MinimapCacheKey {
+    pub(super) rect_bits: [u32; 2],
+    pub(super) view_width_bits: u32,
+    pub(super) config_gen: u64,
+    pub(super) plugin_gen: u64,
+    pub(super) wm_sig: u64,
+}
+
+/// Cached Minimap output.
+#[derive(Clone, Debug)]
+pub(super) struct CachedMinimapDraw {
+    pub(super) key: MinimapCacheKey,
+    pub(super) draw_list: Arc<UiDrawList>,
+}
 
 /// One rendered live guest HUD card cached on an output for pointer hit-testing.
 #[derive(Clone, Debug)]
@@ -20,7 +80,7 @@ pub(super) struct RenderedLiveHudCard {
     pub(super) name: String,
     pub(super) layer_id: LayerSurfaceId,
     pub(super) rect: Rect2D,
-    pub(super) draw_list: UiDrawList,
+    pub(super) draw_list: Arc<UiDrawList>,
 }
 
 /// One output's HUD, hit-testing, pacing and camera state.
@@ -29,9 +89,13 @@ pub(super) struct OutputState {
     /// HUD layers drawn last frame, for pointer hit-testing ahead of the 3D scene.
     pub(super) hit_regions: Vec<HudHitRegion>,
     /// The perf HUD card drawn last frame, when it is shown here.
-    pub(super) perf_hud: Option<UiDrawList>,
+    pub(super) perf_hud: Option<Arc<UiDrawList>>,
     /// The calm empty-viewport visual cue drawn last frame, when the active viewport is empty.
-    pub(super) empty_viewport_cue: Option<(Rect2D, UiDrawList)>,
+    pub(super) empty_viewport_cue: Option<(Rect2D, Arc<UiDrawList>)>,
+    /// Cached Dock sidebar draw list when inputs are unchanged across frames.
+    pub(super) cached_dock: Option<CachedDockDraw>,
+    /// Cached Minimap draw list when inputs are unchanged across frames.
+    pub(super) cached_minimap: Option<CachedMinimapDraw>,
     /// Animated fade-in opacity (`0.0..=1.0`) for the active empty-viewport content-boundary cue.
     pub(super) empty_cue_opacity: f32,
     /// Workspace currently driving [`Self::empty_cue_opacity`] so entering a new empty viewport
@@ -66,6 +130,8 @@ impl OutputState {
             hit_regions: Vec::new(),
             perf_hud: None,
             empty_viewport_cue: None,
+            cached_dock: None,
+            cached_minimap: None,
             empty_cue_opacity: 0.0,
             empty_cue_workspace: None,
             template_cards: Vec::new(),
@@ -144,16 +210,18 @@ mod tests {
     use crate::app::control::tests::{private_dir, test_app};
 
     fn dirty(hud: OutputHudIds) -> OutputState {
-        let draws = UiDrawList::new(10.0, 10.0);
+        let draws = Arc::new(UiDrawList::new(10.0, 10.0));
         OutputState {
             hud,
             hit_regions: vec![HudHitRegion {
                 layer_id: hud.dock,
                 rect: Rect2D::new(0.0, 0.0, 10.0, 10.0),
-                draw_list: draws.clone(),
+                draw_list: Arc::clone(&draws),
             }],
-            perf_hud: Some(draws.clone()),
+            perf_hud: Some(Arc::clone(&draws)),
             empty_viewport_cue: None,
+            cached_dock: None,
+            cached_minimap: None,
             empty_cue_opacity: 0.0,
             empty_cue_workspace: None,
             template_cards: vec![RenderedTemplate {

@@ -101,7 +101,7 @@ use crate::{StageModKey, StageOptions};
 
 use self::config::resolve_stage_paths_from_env;
 use self::templates::RegisteredProbe;
-use self::terminals::{collect_local_agent_palette_jumps, local_terminal_badge};
+use self::terminals::collect_local_agent_palette_jumps;
 
 /// User events waking the `winit` event loop from background threads (zero polling).
 #[derive(Debug)]
@@ -207,7 +207,18 @@ pub struct StageApp {
     last_providers_phase_ms: f64,
     prev_control_flow_poll: bool,
     had_window_event: bool,
-    window_titlebars: HashMap<WindowId, UiDrawList>,
+    /// Next paced animation wakeup deadline (capped to display refresh, never uncapped `Poll`).
+    next_anim_frame_at: Option<Instant>,
+    /// Timestamp of the last animation step so paced ticks advance with exact elapsed `dt`.
+    last_anim_tick: Instant,
+    /// Last synced `TextRenderConfig` bits (`[gamma, softness, font_weight]`) to skip redundant
+    /// `shared_atlas` mutex locks when compose text config has not changed.
+    last_text_render_cfg: Option<[u32; 3]>,
+    /// Cached `$HOME` value read once at startup (avoids per-frame `std::env::var("HOME")`).
+    home_dir: Option<String>,
+    window_titlebars: HashMap<WindowId, Arc<UiDrawList>>,
+    /// Per-window cached TitleBar `Arc<UiDrawList>` keyed by exact visual inputs.
+    titlebar_cache: HashMap<WindowId, render::CachedTitleBar>,
     pointer_router: PointerRouter,
     wayland: WaylandManager,
     wayland_cursors: HashMap<glyph_wayland::ClientId, CursorIcon>,
@@ -240,6 +251,8 @@ pub struct StageApp {
     fleet_spawn: FleetSpawnManager,
     hovered_link: Option<links::HoveredTerminalLink>,
     hovered_link_gen: u64,
+    /// Cached link-underlined `Arc<Screen>` keyed by `(screen_id, screen.generation, hovered_link_gen, config_gen)`.
+    hovered_link_screen: Option<links::CachedHoveredLinkScreen>,
     link_click_captured: bool,
     remote_file_fetcher: Option<Box<dyn RemoteFileFetcher>>,
     pending_remote_files: HashMap<u64, links::PendingRemoteFile>,
@@ -358,7 +371,12 @@ impl StageApp {
             last_providers_phase_ms: 0.0,
             prev_control_flow_poll: false,
             had_window_event: false,
+            next_anim_frame_at: None,
+            last_anim_tick: now,
+            last_text_render_cfg: None,
+            home_dir: std::env::var("HOME").ok(),
             window_titlebars: HashMap::new(),
+            titlebar_cache: HashMap::new(),
             pointer_router: PointerRouter::new(),
             wayland: WaylandManager::disabled(),
             wayland_cursors: HashMap::new(),
@@ -385,6 +403,7 @@ impl StageApp {
             fleet_spawn: FleetSpawnManager::new(),
             hovered_link: None,
             hovered_link_gen: 0,
+            hovered_link_screen: None,
             link_click_captured: false,
             remote_file_fetcher: None,
             pending_remote_files: HashMap::new(),

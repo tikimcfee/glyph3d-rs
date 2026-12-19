@@ -379,9 +379,12 @@ fn step_scalar(cur: &mut f32, target: f32, alpha: f32, snap: f32) -> bool {
         *cur = target;
         return true;
     }
-    *cur += diff * alpha;
-    if (target - *cur).abs() <= snap {
+    let prev = *cur;
+    let next = prev + diff * alpha;
+    if (alpha > 0.0 && next == prev) || (target - next).abs() <= snap {
         *cur = target;
+    } else {
+        *cur = next;
     }
     true
 }
@@ -403,9 +406,12 @@ fn step_vec3(cur: &mut Vec3, target: Vec3, alpha: f32, snap: f32) -> bool {
         *cur = target;
         return true;
     }
-    *cur += diff * alpha;
-    if (target - *cur).length() <= snap {
+    let prev = *cur;
+    let next = prev + diff * alpha;
+    if (alpha > 0.0 && next == prev) || (target - next).length() <= snap {
         *cur = target;
+    } else {
+        *cur = next;
     }
     true
 }
@@ -431,9 +437,12 @@ fn step_quat(cur: &mut glam::Quat, target: glam::Quat, alpha: f32, snap_rad: f32
         *cur = target;
         return true;
     }
-    *cur = cur.slerp(aligned_target, alpha).normalize();
-    if cur.angle_between(aligned_target) <= snap_rad {
+    let prev = *cur;
+    let next = prev.slerp(aligned_target, alpha).normalize();
+    if (alpha > 0.0 && next == prev) || next.angle_between(aligned_target) <= snap_rad {
         *cur = target;
+    } else {
+        *cur = next;
     }
     true
 }

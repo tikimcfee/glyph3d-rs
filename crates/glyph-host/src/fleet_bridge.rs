@@ -14,6 +14,7 @@
 use std::ffi::OsStr;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use agent_manager_core::{Slice, View};
@@ -388,11 +389,71 @@ pub struct FleetBridge {
     /// Fixed agents for tests: enabled and read as connected, with no thread.
     fixed: bool,
     seen: Arc<Mutex<Arc<Seen>>>,
+    /// Monotonic version bumped whenever `seen` changes (lock-free cache key for Dock/TitleBars).
+    generation: Arc<AtomicU64>,
+}
+
+/// Immutable point-in-time view of the fleet projection acquired with a single mutex lock so
+/// per-frame Dock and TitleBar builders can resolve all terminal badges and hosts without
+/// repeated lock acquisitions or vector clones.
+#[derive(Clone, Debug)]
+pub struct FleetView(Arc<Seen>);
+
+impl FleetView {
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.0.connected
+    }
+
+    #[must_use]
+    pub fn local_host(&self) -> Option<&str> {
+        self.0.local_host.as_deref()
+    }
+
+    #[must_use]
+    pub fn hosts(&self) -> &[FleetHostInfo] {
+        if self.0.connected {
+            &self.0.hosts
+        } else {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn agents(&self) -> &[FleetAgent] {
+        if self.0.connected {
+            &self.0.agents
+        } else {
+            &[]
+        }
+    }
+
+    #[must_use]
+    pub fn badge_for_terminal(
+        &self,
+        termd_id: Option<&str>,
+        title: &str,
+    ) -> Option<(String, [f32; 4])> {
+        if !self.0.connected {
+            return None;
+        }
+        let agent = match_terminal_to_agent_scoped(
+            &self.0.agents,
+            self.0.local_host.as_deref(),
+            termd_id,
+            title,
+        )?;
+        Some(format_agent_badge(agent, title))
+    }
 }
 
 /// Replaces `seen` with `snap`'s projection; returns whether it differs (only then is there
 /// anything new for Stage to draw).
-fn reproject(seen: &Mutex<Arc<Seen>>, snap: &fleet_client::Snapshot) -> bool {
+fn reproject(
+    seen: &Mutex<Arc<Seen>>,
+    generation: &AtomicU64,
+    snap: &fleet_client::Snapshot,
+) -> bool {
     let next = Seen {
         agents: project_agents(&snap.model.view, snap.local_host.as_deref()),
         local_host: snap.local_host.clone(),
@@ -411,6 +472,7 @@ fn reproject(seen: &Mutex<Arc<Seen>>, snap: &fleet_client::Snapshot) -> bool {
         return false;
     }
     *seen = Arc::new(next);
+    generation.fetch_add(1, Ordering::Release);
     true
 }
 
@@ -430,13 +492,19 @@ impl FleetBridge {
     #[must_use]
     pub fn start_with_socket(socket_path: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let seen: Arc<Mutex<Arc<Seen>>> = Arc::default();
+        let generation: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
         let me: Arc<OnceLock<Weak<Fleet>>> = Arc::default();
-        let (w_seen, w_me, w_wake) = (Arc::clone(&seen), Arc::clone(&me), Arc::clone(&wake));
+        let (w_seen, w_gen, w_me, w_wake) = (
+            Arc::clone(&seen),
+            Arc::clone(&generation),
+            Arc::clone(&me),
+            Arc::clone(&wake),
+        );
         let on_publish = Arc::new(move || {
             let Some(fleet) = w_me.get().and_then(Weak::upgrade) else {
                 return;
             };
-            if reproject(&w_seen, &fleet.snapshot()) || fleet.has_replies() {
+            if reproject(&w_seen, &w_gen, &fleet.snapshot()) || fleet.has_replies() {
                 w_wake();
             }
         });
@@ -445,13 +513,14 @@ impl FleetBridge {
                 let fleet = Arc::new(fleet);
                 let _ = me.set(Arc::downgrade(&fleet));
                 // A publish before `me` was set is read (and woken for) here.
-                if reproject(&seen, &fleet.snapshot()) {
+                if reproject(&seen, &generation, &fleet.snapshot()) {
                     wake();
                 }
                 Self {
                     fleet: Some(fleet),
                     fixed: false,
                     seen,
+                    generation,
                 }
             }
             Err(err) => {
@@ -468,6 +537,7 @@ impl FleetBridge {
             fleet: None,
             fixed: false,
             seen: Arc::default(),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -475,6 +545,18 @@ impl FleetBridge {
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.fleet.is_some() || self.fixed
+    }
+
+    /// Monotonic generation bumped whenever the fleet projection changes (lock-free).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Acquire one immutable snapshot view of the fleet projection (1 lock acquisition).
+    #[must_use]
+    pub fn view(&self) -> FleetView {
+        FleetView(self.seen())
     }
 
     /// Stage's projection as of the last change.
@@ -519,6 +601,7 @@ impl FleetBridge {
             .filter(|h| !h.is_local && h.up)
             .map(|h| (h.name.clone(), h.termd_namespaces.clone()))
             .collect();
+        static NEXT_FIXED_GEN: AtomicU64 = AtomicU64::new(1 << 48);
         Self {
             fleet: None,
             fixed: true,
@@ -530,6 +613,9 @@ impl FleetBridge {
                 hosts,
                 ..Seen::default()
             }))),
+            generation: Arc::new(AtomicU64::new(
+                NEXT_FIXED_GEN.fetch_add(1, Ordering::Relaxed),
+            )),
         }
     }
 
@@ -583,6 +669,7 @@ impl FleetBridge {
 
     /// Resolve a titlebar status pill `(label, sRGB color)` for a local terminal window, if it
     /// matches a known fleet agent on the local host while connected.
+    #[cfg(test)]
     #[must_use]
     pub fn badge_for_terminal(
         &self,
@@ -668,6 +755,7 @@ mod tests {
             agents: Vec<FleetAgent>,
             local_host: Option<String>,
         ) -> Self {
+            static NEXT_STATIC_GEN: AtomicU64 = AtomicU64::new(1 << 49);
             Self {
                 fleet: None,
                 fixed: true,
@@ -677,6 +765,9 @@ mod tests {
                     connected: true,
                     ..Seen::default()
                 }))),
+                generation: Arc::new(AtomicU64::new(
+                    NEXT_STATIC_GEN.fetch_add(1, Ordering::Relaxed),
+                )),
             }
         }
 
@@ -1000,22 +1091,26 @@ mod tests {
     #[test]
     fn only_a_changed_projection_marks_stage_dirty() {
         let seen = Mutex::new(Arc::default());
+        let gen = AtomicU64::new(0);
         let mut snap = fleet_client::Snapshot {
             connected: true,
             local_host: Some("node-1".to_owned()),
             ..fleet_client::Snapshot::default()
         };
         snap.model.view = fake_view(vec![row("builder", "idle")]);
-        assert!(reproject(&seen, &snap), "the first view is news");
+        assert!(reproject(&seen, &gen, &snap), "the first view is news");
+        assert_eq!(gen.load(Ordering::Acquire), 1);
         snap.version += 1;
         snap.model.view.hosts[0].agents[0].session_id = "sess-other".to_owned();
         snap.touched = vec![("node-1".to_owned(), "builder".to_owned())];
         assert!(
-            !reproject(&seen, &snap),
+            !reproject(&seen, &gen, &snap),
             "a change Stage doesn't show leaves fleet_dirty false"
         );
+        assert_eq!(gen.load(Ordering::Acquire), 1);
         snap.model.view.hosts[0].agents[0].status = "waiting".to_owned();
-        assert!(reproject(&seen, &snap));
+        assert!(reproject(&seen, &gen, &snap));
+        assert_eq!(gen.load(Ordering::Acquire), 2);
         assert_eq!(seen.lock().unwrap().agents[0].status, AgentStatus::Waiting);
     }
 
@@ -1024,6 +1119,7 @@ mod tests {
     #[test]
     fn host_groups_are_the_reachable_linked_hosts_groups() {
         let seen = Mutex::new(Arc::default());
+        let gen = AtomicU64::new(0);
         let mut snap = fleet_client::Snapshot {
             connected: true,
             local_host: Some("node-1".to_owned()),
@@ -1039,7 +1135,7 @@ mod tests {
                 ..HostView::default()
             });
         }
-        assert!(reproject(&seen, &snap));
+        assert!(reproject(&seen, &gen, &snap));
         assert_eq!(
             seen.lock().unwrap().host_groups,
             vec![("peer-a".to_owned(), vec!["default".to_owned()])]

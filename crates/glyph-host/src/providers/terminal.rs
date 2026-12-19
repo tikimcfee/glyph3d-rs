@@ -1961,9 +1961,12 @@ impl SurfaceProvider for TerminalProvider {
                             self.selection_dirty = true;
                         }
                     }
-                    if gen != self.last_screen_gen {
-                        self.cached_screen = Arc::new(session.screen().clone());
-                        self.kept_base = Arc::clone(&self.cached_screen);
+                    if gen != self.last_screen_gen
+                        || self.cached_screen.screen_id != session.screen().screen_id
+                    {
+                        let arc = Arc::clone(session.screen_arc());
+                        self.cached_screen = Arc::clone(&arc);
+                        self.kept_base = arc;
                         self.last_screen_gen = gen;
                         fresh = true;
                     }
@@ -3037,6 +3040,17 @@ mod tests {
         assert_eq!(term.copy_and_clear_selection().as_deref(), Some("hello"));
         assert!(!term.has_selection());
         assert!(term.take_selection_dirty());
+        // Passive hover motion (no active drag) must not dirty selection or request a redraw.
+        term.handle_input_at(
+            SurfaceInput::PointerMotion {
+                x: 80.0,
+                y: 25.0,
+                mods: Modifiers::default(),
+            },
+            t1,
+            false,
+        );
+        assert!(!term.take_selection_dirty());
 
         // 3. Multi-click cycle: 1=arm, 2=word, 3=line, 4=cell (clears & arms).
         let t2 = t1 + Duration::from_secs(1);

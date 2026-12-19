@@ -272,6 +272,7 @@ pub(crate) struct CellsState {
     /// `screen.hyperlinks.len()` as this mirror last left it.
     hyperlinks_len: usize,
     row_scratch: Vec<Cell>,
+    rewritten_scratch: Vec<(u16, u16)>,
 }
 
 impl CellsState {
@@ -299,6 +300,7 @@ impl CellsState {
             hyperlink_ids: HashMap::new(),
             hyperlinks_len: 0,
             row_scratch: Vec::new(),
+            rewritten_scratch: Vec::new(),
         }
     }
 
@@ -460,15 +462,19 @@ impl CellsState {
             return None;
         }
         let gen0 = screen.generation;
-        let mut rewritten = vec![(0u16, 0u16); usize::from(self.rows)];
+        let mut rewritten = std::mem::take(&mut self.rewritten_scratch);
+        rewritten.clear();
+        rewritten.resize(usize::from(self.rows), (0u16, 0u16));
         for r in 0..self.rows {
             rewritten[usize::from(r)] = self.resolve_into_screen(r, screen, None);
         }
         if self.store_defaults(screen) && screen.generation == gen0 {
             screen.generation += 1;
         }
+        let rewritten_cols = trimmed_rewritten_vec(&rewritten);
+        self.rewritten_scratch = rewritten;
         (screen.generation != gen0).then(|| ScreenFillDelta {
-            rewritten_cols: trim_rewritten(rewritten),
+            rewritten_cols,
             ..ScreenFillDelta::default()
         })
     }
@@ -556,7 +562,9 @@ impl CellsState {
             self.store_wire_row(row, frame, screen, &mut cluster_map);
             wrapped[usize::from(row.row_y)] = row.is_soft_wrapped();
         }
-        let mut rewritten = vec![(0u16, 0u16); usize::from(rows)];
+        let mut rewritten = std::mem::take(&mut self.rewritten_scratch);
+        rewritten.clear();
+        rewritten.resize(usize::from(rows), (0u16, 0u16));
         for r in 0..rows {
             rewritten[usize::from(r)] =
                 self.resolve_into_screen(r, screen, Some(wrapped[usize::from(r)]));
@@ -589,14 +597,16 @@ impl CellsState {
             self.adopt_hyperlinks(screen);
         }
         self.maybe_compact_clusters(screen, (!resized).then_some(&mut rewritten[..]));
+        let rewritten_cols = if resized {
+            Vec::new()
+        } else {
+            trimmed_rewritten_vec(&rewritten)
+        };
+        self.rewritten_scratch = rewritten;
 
         ScreenFillDelta {
             resized,
-            rewritten_cols: if resized {
-                Vec::new()
-            } else {
-                trim_rewritten(rewritten)
-            },
+            rewritten_cols,
             ..ScreenFillDelta::default()
         }
     }
@@ -606,7 +616,9 @@ impl CellsState {
         let (cols, rows) = (self.cols, self.rows);
         self.adopt_clusters(screen);
         self.adopt_hyperlinks(screen);
-        let mut rewritten = vec![(0u16, 0u16); usize::from(rows)];
+        let mut rewritten = std::mem::take(&mut self.rewritten_scratch);
+        rewritten.clear();
+        rewritten.resize(usize::from(rows), (0u16, 0u16));
         let mut scrolled_top = 0u32;
         let mut within_margins = false;
         if let Some(s) = frame.scroll {
@@ -701,12 +713,14 @@ impl CellsState {
             screen.generation += 1;
         }
         self.maybe_compact_clusters(screen, Some(&mut rewritten[..]));
+        let rewritten_cols = trimmed_rewritten_vec(&rewritten);
+        self.rewritten_scratch = rewritten;
 
         ScreenFillDelta {
             resized: false,
             scrolled_top,
             within_margins,
-            rewritten_cols: trim_rewritten(rewritten),
+            rewritten_cols,
             vt_errors: 0,
             scrollback_repaint: false,
         }
@@ -1003,7 +1017,22 @@ fn union_span(a: (u16, u16), b: (u16, u16)) -> (u16, u16) {
     }
 }
 
+/// Drops trailing untouched rows (`ScreenFillDelta::rewritten_cols` convention) into a minimal
+/// slice copy (returns an empty unallocated `Vec` when no row changed).
+fn trimmed_rewritten_vec(rw: &[(u16, u16)]) -> Vec<(u16, u16)> {
+    let len = rw
+        .iter()
+        .rposition(|&(lo, hi)| lo < hi)
+        .map_or(0, |i| i + 1);
+    if len == 0 {
+        Vec::new()
+    } else {
+        rw[..len].to_vec()
+    }
+}
+
 /// Drops trailing untouched rows (`ScreenFillDelta::rewritten_cols` convention).
+#[cfg(test)]
 fn trim_rewritten(mut rw: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
     let len = rw
         .iter()

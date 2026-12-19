@@ -76,7 +76,7 @@ fn draw_menu(app: &mut StageApp, out: OutputId, label: &str) -> Vec2 {
     app.outputs.get_mut(&out).unwrap().hit_regions = vec![HudHitRegion {
         layer_id: layer,
         rect,
-        draw_list: dl.clone(),
+        draw_list: std::sync::Arc::new(dl.clone()),
     }];
     Vec2::new(
         rect.x + hit.rect[0] + hit.rect[2] * 0.5,

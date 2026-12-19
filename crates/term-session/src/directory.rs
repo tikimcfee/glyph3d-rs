@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 
@@ -88,6 +89,10 @@ struct Shared {
     wake: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
     changed: Condvar,
+    snapshot_version: AtomicU64,
+    has_done: AtomicBool,
+    has_acked: AtomicBool,
+    has_captured: AtomicBool,
 }
 
 #[derive(Default)]
@@ -200,6 +205,10 @@ impl TerminalDirectory {
                 wake,
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
+                snapshot_version: AtomicU64::new(0),
+                has_done: AtomicBool::new(false),
+                has_acked: AtomicBool::new(false),
+                has_captured: AtomicBool::new(false),
             }),
         }
     }
@@ -308,6 +317,20 @@ impl TerminalDirectory {
         Ok(self.request(target, Job::Stop))
     }
 
+    /// The latest snapshot's monotonic version (lock-free fast path for per-tick polling).
+    #[must_use]
+    pub fn snapshot_version(&self) -> u64 {
+        self.shared.snapshot_version.load(Ordering::Acquire)
+    }
+
+    /// Whether any finished `done`, `acked`, or `captured` outcome is queued (lock-free fast path).
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        self.shared.has_done.load(Ordering::Acquire)
+            || self.shared.has_acked.load(Ordering::Acquire)
+            || self.shared.has_captured.load(Ordering::Acquire)
+    }
+
     /// The current view; readers never change it.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         Arc::clone(&self.shared.lock().snapshot)
@@ -413,17 +436,35 @@ impl TerminalDirectory {
 
     /// Drains finished spawns and attaches.
     pub fn take_done(&self) -> Vec<Done> {
-        std::mem::take(&mut self.shared.lock().done)
+        if !self.shared.has_done.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut st = self.shared.lock();
+        let out = std::mem::take(&mut st.done);
+        self.shared.has_done.store(false, Ordering::Release);
+        out
     }
 
     /// Drains finished kills and stops.
     pub fn take_acked(&self) -> Vec<Acked> {
-        std::mem::take(&mut self.shared.lock().acked)
+        if !self.shared.has_acked.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut st = self.shared.lock();
+        let out = std::mem::take(&mut st.acked);
+        self.shared.has_acked.store(false, Ordering::Release);
+        out
     }
 
     /// Drains finished captures.
     pub fn take_captured(&self) -> Vec<Captured> {
-        std::mem::take(&mut self.shared.lock().captured)
+        if !self.shared.has_captured.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut st = self.shared.lock();
+        let out = std::mem::take(&mut st.captured);
+        self.shared.has_captured.store(false, Ordering::Release);
+        out
     }
 
     fn request(&self, target: &Target, job: Job) -> Ticket {
@@ -499,13 +540,14 @@ impl Shared {
     }
 
     /// Records `next` for `key` under the lock; returns whether the snapshot changed.
-    fn publish(st: &mut State, key: &Target, next: NsState) -> bool {
+    fn publish(&self, st: &mut State, key: &Target, next: NsState) -> bool {
         if st.snapshot.namespaces.get(key) == Some(&next) {
             return false;
         }
         let snap = Arc::make_mut(&mut st.snapshot);
         snap.version += 1;
         snap.namespaces.insert(key.clone(), next);
+        self.snapshot_version.store(snap.version, Ordering::Release);
         true
     }
 
@@ -551,6 +593,7 @@ impl Shared {
             let snap = Arc::make_mut(&mut st.snapshot);
             snap.namespaces.remove(k);
             snap.version += 1;
+            self.snapshot_version.store(snap.version, Ordering::Release);
         }
         drop(st);
         for hub in &hubs {
@@ -599,7 +642,7 @@ impl Shared {
             place.hub = Some(hub.clone());
             place.conn += 1;
             place.attempt_done = attempt;
-            Self::publish(&mut st, key, NsState::Live(sorted(terms)))
+            self.publish(&mut st, key, NsState::Live(sorted(terms)))
         };
         self.after_change(changed);
         true
@@ -619,7 +662,7 @@ impl Shared {
             }
             let keep = err.is_not_running()
                 && matches!(st.snapshot.namespaces.get(key), Some(NsState::Down(_)));
-            !keep && Self::publish(&mut st, key, NsState::Down(err.to_string()))
+            !keep && self.publish(&mut st, key, NsState::Down(err.to_string()))
         };
         self.after_change(changed);
         true
@@ -650,7 +693,7 @@ impl Shared {
                 }
                 Edit::Remove(id) => terms.retain(|t| t.id != id),
             }
-            Self::publish(&mut st, key, NsState::Live(terms))
+            self.publish(&mut st, key, NsState::Live(terms))
         };
         self.after_change(changed);
         true
@@ -743,21 +786,30 @@ impl Shared {
                 Some(outcome)
             } else {
                 match outcome {
-                    Outcome::Session(result) => st.done.push(Done {
-                        ticket,
-                        target,
-                        result,
-                    }),
-                    Outcome::Capture(result) => st.captured.push(Captured {
-                        ticket,
-                        target,
-                        result,
-                    }),
-                    Outcome::Ack(result) => st.acked.push(Acked {
-                        ticket,
-                        target,
-                        result,
-                    }),
+                    Outcome::Session(result) => {
+                        st.done.push(Done {
+                            ticket,
+                            target,
+                            result,
+                        });
+                        self.has_done.store(true, Ordering::Release);
+                    }
+                    Outcome::Capture(result) => {
+                        st.captured.push(Captured {
+                            ticket,
+                            target,
+                            result,
+                        });
+                        self.has_captured.store(true, Ordering::Release);
+                    }
+                    Outcome::Ack(result) => {
+                        st.acked.push(Acked {
+                            ticket,
+                            target,
+                            result,
+                        });
+                        self.has_acked.store(true, Ordering::Release);
+                    }
                 }
                 None
             }
@@ -899,7 +951,7 @@ fn watch(shared: &Arc<Shared>, key: &Target, pin: bool) {
                 }
             }
         }
-        Shared::publish(&mut st, key, state)
+        shared.publish(&mut st, key, state)
     };
     shared.after_change(changed);
 }
@@ -1251,6 +1303,10 @@ mod generation_tests {
             wake: Arc::new(|| {}),
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
+            snapshot_version: AtomicU64::new(0),
+            has_done: AtomicBool::new(false),
+            has_acked: AtomicBool::new(false),
+            has_captured: AtomicBool::new(false),
         }
     }
 
@@ -1266,7 +1322,7 @@ mod generation_tests {
                 ..Place::default()
             },
         );
-        Shared::publish(&mut st, key, NsState::Connecting);
+        sh.publish(&mut st, key, NsState::Connecting);
         generation
     }
 

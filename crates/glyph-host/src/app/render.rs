@@ -16,7 +16,7 @@ use term_cells::Screen;
 
 use super::links::rgba_f32_to_u32;
 use super::templates::consume_probe_redraw_gate;
-use super::terminals::local_terminal_badge;
+use super::terminals::local_terminal_badge_with_view;
 use super::StageApp;
 use crate::input::HudHitRegion;
 use crate::live_config::reject_symlink_leaf;
@@ -58,6 +58,30 @@ pub(super) fn write_png_atomic(
     Ok(bytes.len() as u64)
 }
 
+/// One rendered HUD layer ready for composition and hit-region sharing.
+pub(super) type BuiltHudLayer = (glyph_wm::LayerSurfaceId, glyph_wm::Rect2D, Arc<UiDrawList>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TitleBarCacheKey {
+    surface_id: u64,
+    title: String,
+    app_id: String,
+    focused: bool,
+    urgent: bool,
+    width_bits: u32,
+    tabs: Vec<(u64, String, bool)>,
+    fleet_gen: u64,
+    config_gen: u64,
+    plugin_gen: u64,
+}
+
+/// Per-window cached title-bar `Arc<UiDrawList>` keyed by exact visual inputs.
+#[derive(Clone, Debug)]
+pub(super) struct CachedTitleBar {
+    key: TitleBarCacheKey,
+    pub(super) draw_list: Arc<UiDrawList>,
+}
+
 pub(super) struct PreparedWindow {
     pub(super) id: WindowId,
     pub(super) transform: glyph_wm::Transform3D,
@@ -68,7 +92,7 @@ pub(super) struct PreparedWindow {
     pub(super) kill_arm_progress: f32,
     pub(super) fullscreen: bool,
     pub(super) opacity: f32,
-    pub(super) title_bar: UiDrawList,
+    pub(super) title_bar: Arc<UiDrawList>,
     pub(super) screen: Option<(Arc<Screen>, (f32, f32))>,
     pub(super) selection: Option<CellSelection>,
     pub(super) texture: Option<glyph_port::ExternalTextureDesc>,
@@ -115,10 +139,18 @@ impl StageApp {
     /// this frame and reloads open `Scene3DProvider` (`+Repo`) windows against the fresh shared
     /// atlas so no 3D scene retains stale slot indices.
     pub(super) fn sync_text_render_config(&mut self) -> bool {
+        let want_bits = [
+            self.live_config.compose.text_gamma.to_bits(),
+            self.live_config.compose.text_softness.to_bits(),
+            self.live_config.compose.font_weight as u32,
+        ];
+        if self.last_text_render_cfg == Some(want_bits) {
+            return false;
+        }
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return false;
         };
-        Self::sync_text_render_config_inner(
+        let reloaded = Self::sync_text_render_config_inner(
             gpu,
             compositor,
             &self.live_config.compose,
@@ -126,7 +158,9 @@ impl StageApp {
             &mut self.providers,
             &mut self.diagnostics,
             self.start_time.elapsed().as_secs_f32(),
-        )
+        );
+        self.last_text_render_cfg = Some(want_bits);
+        reloaded
     }
 
     #[cfg(test)]
@@ -134,10 +168,18 @@ impl StageApp {
         &mut self,
         gpu: &glyph_gpu::gpu::GpuContext,
     ) -> bool {
+        let want_bits = [
+            self.live_config.compose.text_gamma.to_bits(),
+            self.live_config.compose.text_softness.to_bits(),
+            self.live_config.compose.font_weight as u32,
+        ];
+        if self.last_text_render_cfg == Some(want_bits) {
+            return false;
+        }
         let Some(compositor) = self.compositor.as_mut() else {
             return false;
         };
-        Self::sync_text_render_config_inner(
+        let reloaded = Self::sync_text_render_config_inner(
             gpu,
             compositor,
             &self.live_config.compose,
@@ -145,7 +187,9 @@ impl StageApp {
             &mut self.providers,
             &mut self.diagnostics,
             self.start_time.elapsed().as_secs_f32(),
-        )
+        );
+        self.last_text_render_cfg = Some(want_bits);
+        reloaded
     }
 
     fn sync_text_render_config_inner(
@@ -280,7 +324,7 @@ impl StageApp {
             .map(|(layer_id, rect, dl)| HudLayerDraw {
                 layer_id: *layer_id,
                 rect: *rect,
-                draw_list: dl,
+                draw_list: dl.as_ref(),
             })
             .collect();
         let compose_frame = ComposeFrame {
@@ -334,11 +378,7 @@ impl StageApp {
     pub(super) fn run_presentation_forward_pass(
         &mut self,
         output_id: OutputId,
-    ) -> (
-        Vec<PreparedWindow>,
-        bool,
-        Vec<(glyph_wm::LayerSurfaceId, glyph_wm::Rect2D, UiDrawList)>,
-    ) {
+    ) -> (Vec<PreparedWindow>, bool, Vec<BuiltHudLayer>) {
         let mut prepared = self.prepare_base_windows(output_id);
         let has_render_live = self.has_live_render_work();
         let frame_snap = if has_render_live {
@@ -386,117 +426,192 @@ impl StageApp {
     }
 
     pub(super) fn prepare_base_windows(&mut self, output_id: OutputId) -> Vec<PreparedWindow> {
-        let Some(out) = self.wm.outputs.get(&output_id) else {
-            return Vec::new();
-        };
-        let ws_ids: Vec<WorkspaceId> =
-            if out.overview || self.wm.projection == CameraProjection::Perspective {
-                out.workspaces.clone()
-            } else {
-                vec![out.active_workspace]
+        let mut win_ids = Vec::new();
+        {
+            let Some(out) = self.wm.outputs.get(&output_id) else {
+                return Vec::new();
             };
+            let single = [out.active_workspace];
+            let ws_slice: &[WorkspaceId] =
+                if out.overview || self.wm.projection == CameraProjection::Perspective {
+                    out.workspaces.as_slice()
+                } else {
+                    &single
+                };
+            for &ws_id in ws_slice {
+                if let Some(ws) = self.wm.workspaces.get(&ws_id) {
+                    ws.layout.for_each_window(&mut |wid| win_ids.push(wid));
+                    win_ids.extend_from_slice(&ws.floating);
+                }
+            }
+        }
 
         let now = Instant::now();
-        let mut prepared = Vec::new();
-        for ws_id in ws_ids {
-            let Some(ws) = self.wm.workspaces.get(&ws_id) else {
+        let fleet_gen = self.fleet.generation();
+        let config_gen = self.config_gen;
+        let plugin_gen = self.ui_plugins.plugin_gen();
+        let mut fleet_view: Option<crate::fleet_bridge::FleetView> = None;
+        let mut prepared = Vec::with_capacity(win_ids.len());
+        for win_id in win_ids {
+            let Some(win) = self.wm.windows.get(&win_id) else {
                 continue;
             };
-            for win_id in ws
-                .layout
-                .windows()
-                .into_iter()
-                .chain(ws.floating.iter().copied())
-            {
-                let Some(win) = self.wm.windows.get(&win_id) else {
-                    continue;
-                };
-                if !win.visible {
-                    continue;
-                }
-                let tabs: Vec<(u64, String, bool)> = self
-                    .wm
-                    .tab_siblings(win.id)
+            if !win.visible {
+                continue;
+            }
+            let win_surface = win.surface;
+            let win_focused = win.flags.focused;
+            let win_urgent = win.flags.urgent;
+            let win_fullscreen = win.flags.fullscreen;
+            let anim = self.animator.visual_window(win);
+            let width_bits = anim.bounds.width.to_bits();
+            let tab_ids = self.wm.tab_siblings(win_id);
+
+            let cached_hit = self.titlebar_cache.get(&win_id).and_then(|cached| {
+                let k = &cached.key;
+                let tabs_match = k.tabs.len() == tab_ids.len()
+                    && k.tabs
+                        .iter()
+                        .zip(&tab_ids)
+                        .all(|((ctid, ctitle, cactive), &tid)| {
+                            *ctid == tid.0
+                                && *cactive == (tid == win_id)
+                                && self
+                                    .wm
+                                    .windows
+                                    .get(&tid)
+                                    .is_some_and(|tw| tw.title == *ctitle)
+                        });
+                (k.surface_id == win_surface.0
+                    && k.focused == win_focused
+                    && k.urgent == win_urgent
+                    && k.width_bits == width_bits
+                    && k.fleet_gen == fleet_gen
+                    && k.config_gen == config_gen
+                    && k.plugin_gen == plugin_gen
+                    && k.title == win.title
+                    && k.app_id == win.app_id
+                    && tabs_match)
+                    .then(|| Arc::clone(&cached.draw_list))
+            });
+
+            let title_bar = if let Some(dl) = cached_hit {
+                dl
+            } else {
+                let tabs: Vec<(u64, String, bool)> = tab_ids
                     .into_iter()
                     .filter_map(|tid| {
                         let tw = self.wm.windows.get(&tid)?;
-                        Some((tid.0, tw.title.clone(), tid == win.id))
+                        Some((tid.0, tw.title.clone(), tid == win_id))
                     })
                     .collect();
-                let status_badge =
-                    local_terminal_badge(&self.fleet, self.providers.get(&win.surface), &win.title);
+                let fv = fleet_view.get_or_insert_with(|| self.fleet.view());
+                let status_badge = local_terminal_badge_with_view(
+                    fv,
+                    self.providers.get(&win_surface),
+                    &win.title,
+                );
                 let title_model = TitleBarModel {
-                    window_id: win.id.0,
+                    window_id: win_id.0,
                     title: win.title.clone(),
                     app_id: win.app_id.clone(),
-                    focused: win.flags.focused,
-                    urgent: win.flags.urgent,
-                    tabs,
+                    focused: win_focused,
+                    urgent: win_urgent,
+                    tabs: tabs.clone(),
                     status_badge,
                 };
-                let anim = self.animator.visual_window(win);
-                let title_bar = self.ui_plugins.build_title_bar(
+                let dl = Arc::new(self.ui_plugins.build_title_bar(
                     &title_model,
                     anim.bounds.width,
                     &self.live_config.theme,
+                ));
+                let key = TitleBarCacheKey {
+                    surface_id: win_surface.0,
+                    title: title_model.title,
+                    app_id: title_model.app_id,
+                    focused: win_focused,
+                    urgent: win_urgent,
+                    width_bits,
+                    tabs,
+                    fleet_gen,
+                    config_gen,
+                    plugin_gen,
+                };
+                self.titlebar_cache.insert(
+                    win_id,
+                    CachedTitleBar {
+                        key,
+                        draw_list: Arc::clone(&dl),
+                    },
                 );
-                self.window_titlebars.insert(win.id, title_bar.clone());
-                let (screen, selection, texture, src_rect, overlays) =
-                    match self.providers.get(&win.surface) {
-                        Some(slot) => {
-                            let s = slot.as_provider().cell_screen().zip(slot.cell_size()).map(
-                                |(scr, cell_size)| {
-                                    (
-                                        self.screen_with_hovered_link(win.id, win.surface, &scr),
-                                        cell_size,
-                                    )
-                                },
-                            );
-                            let sel = match slot {
-                                HostProvider::Terminal(term) => {
-                                    term.selection_bounds().map(|b| CellSelection {
-                                        start_row: b.start_row,
-                                        start_col: b.start_col,
-                                        end_row: b.end_row,
-                                        end_col: b.end_col,
-                                        block: b.block,
-                                        bg: rgba_f32_to_u32(self.live_config.theme.bg_selected.0),
-                                        fg: Some(rgba_f32_to_u32(
-                                            self.live_config.theme.text_primary.0,
-                                        )),
-                                    })
-                                }
-                                _ => None,
-                            };
-                            let t = slot.as_provider().external_texture();
-                            let sr = slot.as_provider().texture_src_rect();
-                            let o = slot.overlays();
-                            (s, sel, t, sr, o)
-                        }
-                        None => (None, None, None, None, Vec::new()),
-                    };
-                let kill_arm_progress = self
-                    .kill_arm
-                    .progress(&self.window_kill_target(win.id), now);
-                prepared.push(PreparedWindow {
-                    id: win.id,
-                    transform: anim.transform,
-                    bounds: anim.bounds,
-                    clip: anim.clip,
-                    focused: win.flags.focused,
-                    urgent: win.flags.urgent,
-                    kill_arm_progress,
-                    fullscreen: win.flags.fullscreen,
-                    opacity: anim.opacity,
-                    title_bar,
-                    screen,
-                    selection,
-                    texture,
-                    src_rect,
-                    overlays,
-                    label: win.title.clone(),
-                });
+                dl
+            };
+            if !self
+                .window_titlebars
+                .get(&win_id)
+                .is_some_and(|prev| Arc::ptr_eq(prev, &title_bar))
+            {
+                self.window_titlebars.insert(win_id, Arc::clone(&title_bar));
             }
+            let label = self
+                .wm
+                .windows
+                .get(&win_id)
+                .map_or_else(String::new, |w| w.title.clone());
+            let (raw_screen, selection, texture, src_rect, overlays) = match self
+                .providers
+                .get(&win_surface)
+            {
+                Some(slot) => {
+                    let s = slot.as_provider().cell_screen().zip(slot.cell_size());
+                    let sel = match slot {
+                        HostProvider::Terminal(term) => {
+                            term.selection_bounds().map(|b| CellSelection {
+                                start_row: b.start_row,
+                                start_col: b.start_col,
+                                end_row: b.end_row,
+                                end_col: b.end_col,
+                                block: b.block,
+                                bg: rgba_f32_to_u32(self.live_config.theme.bg_selected.0),
+                                fg: Some(rgba_f32_to_u32(self.live_config.theme.text_primary.0)),
+                            })
+                        }
+                        _ => None,
+                    };
+                    let t = slot.as_provider().external_texture();
+                    let sr = slot.as_provider().texture_src_rect();
+                    let o = slot.overlays();
+                    (s, sel, t, sr, o)
+                }
+                None => (None, None, None, None, Vec::new()),
+            };
+            let screen = raw_screen.map(|(scr, cell_size)| {
+                (
+                    self.screen_with_hovered_link(win_id, win_surface, &scr),
+                    cell_size,
+                )
+            });
+            let kill_arm_progress = self
+                .kill_arm
+                .progress(&self.window_kill_target(win_id), now);
+            prepared.push(PreparedWindow {
+                id: win_id,
+                transform: anim.transform,
+                bounds: anim.bounds,
+                clip: anim.clip,
+                focused: win_focused,
+                urgent: win_urgent,
+                kill_arm_progress,
+                fullscreen: win_fullscreen,
+                opacity: anim.opacity,
+                title_bar,
+                screen,
+                selection,
+                texture,
+                src_rect,
+                overlays,
+                label,
+            });
         }
         prepared
     }
@@ -526,9 +641,6 @@ impl StageApp {
         let pass = self.live.run_arrange(frame_snapshot);
         self.push_deferred_live_effects(pass.deferred_effects);
         self.live_pose_wants_tick = pass.wants_tick;
-        if self.live_wants_tick() {
-            self.screens.mark_redraw_all();
-        }
         for (pw, ov) in prepared.iter_mut().zip(pass.overrides) {
             if let Some(ov) = ov {
                 apply_live_pose_override(pw, ov);
@@ -588,7 +700,7 @@ impl StageApp {
                     urgent: pw.urgent,
                     kill_arm_progress: pw.kill_arm_progress,
                     opacity: pw.opacity,
-                    title_bar: (!pw.fullscreen).then_some(&pw.title_bar),
+                    title_bar: (!pw.fullscreen).then_some(pw.title_bar.as_ref()),
                     content,
                     overlays: &pw.overlays,
                     glyph_mode: None,
@@ -617,7 +729,7 @@ impl StageApp {
             .map(|(layer_id, rect, dl)| HudHitRegion {
                 layer_id: *layer_id,
                 rect: *rect,
-                draw_list: dl.clone(),
+                draw_list: Arc::clone(dl),
             })
             .collect();
         if let Some(out) = self.outputs.get_mut(&output_id) {
@@ -635,7 +747,7 @@ impl StageApp {
             .map(|(layer_id, rect, dl)| HudLayerDraw {
                 layer_id: *layer_id,
                 rect: *rect,
-                draw_list: dl,
+                draw_list: dl.as_ref(),
             })
             .collect();
 
@@ -806,7 +918,7 @@ mod tests {
             kill_arm_progress: 0.0,
             fullscreen: false,
             opacity: 1.0,
-            title_bar: UiDrawList::default(),
+            title_bar: Arc::new(UiDrawList::default()),
             screen: None,
             selection: None,
             texture: None,
@@ -916,5 +1028,54 @@ mod tests {
             verify_capture_target_path(&tmp_shot)
                 .expect("stagectl shot /tmp/<file>.png must succeed");
         }
+    }
+
+    #[test]
+    fn titlebar_cache_reuses_arc_when_unchanged_and_invalidates_on_mutation() {
+        let dir = ScratchDir::new("tb-cache");
+        let mut app = crate::app::control::tests::test_app(&dir.0);
+        let out_id = *app.wm.outputs.keys().next().expect("output");
+        let group = app.terms.local.clone();
+        let (win1, _) = app
+            .open_terminal_window(
+                group,
+                "tb-1".into(),
+                Some("alpha".into()),
+                "waiting",
+                glyph_wm::SplitPlacement::Default,
+                true,
+            )
+            .expect("win1");
+
+        let p1 = app.prepare_base_windows(out_id);
+        let p2 = app.prepare_base_windows(out_id);
+        assert_eq!(p1.len(), 1);
+        assert!(
+            Arc::ptr_eq(&p1[0].title_bar, &p2[0].title_bar),
+            "unchanged window must reuse cached title bar Arc<UiDrawList>"
+        );
+        assert!(
+            Arc::ptr_eq(&p2[0].title_bar, &app.window_titlebars[&win1]),
+            "window_titlebars map must share the same Arc without cloning"
+        );
+
+        // Title change invalidates cache.
+        app.wm.windows.get_mut(&win1).unwrap().title = "beta".to_owned();
+        let p3 = app.prepare_base_windows(out_id);
+        assert!(!Arc::ptr_eq(&p2[0].title_bar, &p3[0].title_bar));
+
+        // Unchanged second pass hits cache again.
+        let p4 = app.prepare_base_windows(out_id);
+        assert!(Arc::ptr_eq(&p3[0].title_bar, &p4[0].title_bar));
+
+        // Focus flip invalidates cache.
+        app.wm.windows.get_mut(&win1).unwrap().flags.focused = false;
+        let p5 = app.prepare_base_windows(out_id);
+        assert!(!Arc::ptr_eq(&p4[0].title_bar, &p5[0].title_bar));
+
+        // Config generation bump invalidates cache.
+        app.config_gen = app.config_gen.saturating_add(1);
+        let p6 = app.prepare_base_windows(out_id);
+        assert!(!Arc::ptr_eq(&p5[0].title_bar, &p6[0].title_bar));
     }
 }

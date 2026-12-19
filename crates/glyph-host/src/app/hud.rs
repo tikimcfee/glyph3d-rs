@@ -1,7 +1,10 @@
 //! Dock, HUD, palette and settings layers, and the notices they show.
 
-use super::output::OutputState;
+use super::output::{
+    CachedDockDraw, CachedMinimapDraw, DockCacheKey, MinimapCacheKey, OutputState,
+};
 use super::render::PreparedWindow;
+use super::terminals::local_terminal_badge_with_view;
 use super::*;
 #[cfg(test)]
 use crate::fleet_spawn::InFlightAgentSpawnGuard;
@@ -629,116 +632,220 @@ impl StageApp {
         &mut self,
         output_id: OutputId,
         frame_snapshot: Option<Arc<HostSnapshot>>,
-    ) -> Vec<(LayerSurfaceId, Rect2D, UiDrawList)> {
-        let Some(out) = self.wm.outputs.get(&output_id) else {
-            return Vec::new();
-        };
-        let (working_area, placed_layers) = self.wm.layers_for_output(output_id);
-        let hud_ids = self.outputs.get(&output_id).map(|o| o.hud);
-        let logical_size = out.logical_size;
-        let active_empty_cue = (!out.overview
-            && !self.world_field.is_active()
-            && working_area.width >= 120.0
-            && working_area.height >= 96.0
-            && self
-                .wm
-                .workspaces
-                .get(&out.active_workspace)
-                .is_some_and(glyph_wm::Workspace::is_empty))
-        .then(|| {
-            let (grid_r, grid_c) = self.wm.active_grid_pos(output_id).unwrap_or((0, 0));
-            let mod_label = self
-                .keybinds
-                .wm_mod()
-                .display_label_for(cfg!(target_os = "macos"));
-            let cue_opacity = if !self.live_config.anim.enabled {
-                1.0
+    ) -> Vec<(LayerSurfaceId, Rect2D, Arc<UiDrawList>)> {
+        let (
+            working_area,
+            placed_stack,
+            placed_len,
+            placed_overflow,
+            logical_size,
+            active_empty_cue,
+        ) = {
+            let Some(out) = self.wm.outputs.get(&output_id) else {
+                return Vec::new();
+            };
+            let (working_area, placed_slice) = self.wm.layers_for_output_cached(output_id);
+            let dummy = glyph_wm::PlacedLayer {
+                id: LayerSurfaceId(0),
+                surface: SurfaceId(0),
+                layer: LayerZ::Top,
+                rect: Rect2D::new(0.0, 0.0, 0.0, 0.0),
+            };
+            let mut placed_stack = [dummy; 8];
+            let (placed_len, placed_overflow) = if placed_slice.len() <= placed_stack.len() {
+                placed_stack[..placed_slice.len()].copy_from_slice(placed_slice);
+                (placed_slice.len(), Vec::new())
             } else {
-                self.outputs
-                    .get(&output_id)
-                    .filter(|o| o.empty_cue_workspace == Some(out.active_workspace))
-                    .map_or(0.0, |o| o.empty_cue_opacity)
+                (0, placed_slice.to_vec())
             };
-            let cue_model = EmptyViewportCueModel {
-                grid_row: grid_r + 1,
-                grid_col: grid_c + 1,
-                spawn_shortcut: self.keybinds.display_for(KeybindAction::SpawnTerminal),
-                nav_hint: format!("{mod_label}+Arrows / H J L to navigate"),
-                pad: self.wm.pad,
-                opacity: cue_opacity,
-                fleet_enabled: self.fleet.is_enabled(),
-            };
-            build_empty_viewport_cue(
-                &cue_model,
-                (working_area.width, working_area.height),
-                &self.live_config.theme,
+            let logical_size = out.logical_size;
+            let active_empty_cue = (!out.overview
+                && !self.world_field.is_active()
+                && working_area.width >= 120.0
+                && working_area.height >= 96.0
+                && self
+                    .wm
+                    .workspaces
+                    .get(&out.active_workspace)
+                    .is_some_and(glyph_wm::Workspace::is_empty))
+            .then(|| {
+                let (grid_r, grid_c) = self.wm.active_grid_pos(output_id).unwrap_or((0, 0));
+                let mod_label = self
+                    .keybinds
+                    .wm_mod()
+                    .display_label_for(cfg!(target_os = "macos"));
+                let cue_opacity = if !self.live_config.anim.enabled {
+                    1.0
+                } else {
+                    self.outputs
+                        .get(&output_id)
+                        .filter(|o| o.empty_cue_workspace == Some(out.active_workspace))
+                        .map_or(0.0, |o| o.empty_cue_opacity)
+                };
+                let cue_model = EmptyViewportCueModel {
+                    grid_row: grid_r + 1,
+                    grid_col: grid_c + 1,
+                    spawn_shortcut: self.keybinds.display_for(KeybindAction::SpawnTerminal),
+                    nav_hint: format!("{mod_label}+Arrows / H J L to navigate"),
+                    pad: self.wm.pad,
+                    opacity: cue_opacity,
+                    fleet_enabled: self.fleet.is_enabled(),
+                };
+                Arc::new(build_empty_viewport_cue(
+                    &cue_model,
+                    (working_area.width, working_area.height),
+                    &self.live_config.theme,
+                ))
+            });
+            (
+                working_area,
+                placed_stack,
+                placed_len,
+                placed_overflow,
+                logical_size,
+                active_empty_cue,
             )
-        });
-
-        let dock_cfg = self.dock.config().clone();
-        let dock_model = self.dock_sidebar_model(out, output_id, &dock_cfg);
-        let total_surfaces = dock_model.surfaces.len();
-        let total_hidden = dock_model.hidden_terminals.len();
-        let total_apps = dock_model.live_apps.len();
-        let minimap_model = self.minimap_model(out);
+        };
+        let placed_layers: &[glyph_wm::PlacedLayer] = if placed_overflow.is_empty() {
+            &placed_stack[..placed_len]
+        } else {
+            &placed_overflow
+        };
+        let hud_ids = self.outputs.get(&output_id).map(|o| o.hud);
 
         let mut built = Vec::with_capacity(placed_layers.len() + 1);
         if let Some(cue_dl) = active_empty_cue {
             if let Some(out_state) = self.outputs.get_mut(&output_id) {
-                out_state.empty_viewport_cue = Some((working_area, cue_dl.clone()));
+                out_state.empty_viewport_cue = Some((working_area, Arc::clone(&cue_dl)));
             }
             built.push((self.empty_viewport_layer, working_area, cue_dl));
         } else if let Some(out_state) = self.outputs.get_mut(&output_id) {
             out_state.empty_viewport_cue = None;
         }
+
+        let now = Instant::now();
+        let dock_cfg = self.dock.config().clone();
+        let dock_cache_allowed = !self.kill_arm.is_active(now)
+            && self.dock.active_tab() != DockTab::Apps
+            && self.live.loaded_count() == 0;
+
         for placed in placed_layers {
             if !matches!(placed.layer, LayerZ::Top | LayerZ::Overlay) {
                 continue;
             }
             let dl = if hud_ids.is_some_and(|ids| ids.dock == placed.id) {
-                if dock_cfg.collapsed {
-                    if let Some(out) = self.outputs.get_mut(&output_id) {
-                        out.dock_surface_bounds = (total_surfaces, 0);
-                        out.dock_hidden_bounds = (total_hidden, 0);
-                        out.dock_app_bounds = (total_apps, 0);
+                let dock_key =
+                    self.wm.outputs.get(&output_id).map(|out| {
+                        self.compute_dock_cache_key(out, output_id, &dock_cfg, placed.rect)
+                    });
+                let cached_hit = dock_cache_allowed.then_some(()).and_then(|()| {
+                    let key = dock_key.as_ref()?;
+                    let cached = self.outputs.get(&output_id)?.cached_dock.as_ref()?;
+                    (cached.key == *key).then(|| {
+                        (
+                            Arc::clone(&cached.draw_list),
+                            cached.surface_bounds,
+                            cached.hidden_bounds,
+                            cached.app_bounds,
+                        )
+                    })
+                });
+                if let Some((cached_dl, surface_bounds, hidden_bounds, app_bounds)) = cached_hit {
+                    if let Some(out_state) = self.outputs.get_mut(&output_id) {
+                        out_state.dock_surface_bounds = surface_bounds;
+                        out_state.dock_hidden_bounds = hidden_bounds;
+                        out_state.dock_app_bounds = app_bounds;
                     }
-                    build_dock_collapsed_tab(
-                        dock_cfg.side,
-                        dock_model.notice.is_some(),
-                        (placed.rect.width, placed.rect.height),
-                        &self.live_config.theme,
-                    )
+                    cached_dl
                 } else {
-                    let (dl, caps) = build_dock_sidebar_with_capacities(
-                        &dock_model,
-                        (placed.rect.width, placed.rect.height),
-                        &self.live_config.theme,
-                    );
-                    if let Some(out) = self.outputs.get_mut(&output_id) {
-                        out.dock_surface_bounds = (total_surfaces, caps.open_surfaces);
-                        out.dock_hidden_bounds = (total_hidden, caps.hidden_terminals);
-                        out.dock_app_bounds = (total_apps, caps.live_apps);
-                    }
-                    match dock_model.active_tab {
-                        DockTab::Workspace => {
-                            self.dock.clamp_scroll(total_surfaces, caps.open_surfaces);
-                            self.dock
-                                .clamp_hidden_scroll(total_hidden, caps.hidden_terminals);
+                    let Some(out) = self.wm.outputs.get(&output_id) else {
+                        continue;
+                    };
+                    let fleet_view = self.fleet.view();
+                    let dock_model =
+                        self.dock_sidebar_model_with_fleet(out, output_id, &dock_cfg, &fleet_view);
+                    let total_surfaces = dock_model.surfaces.len();
+                    let total_hidden = dock_model.hidden_terminals.len();
+                    let total_apps = dock_model.live_apps.len();
+                    let (dl, surface_bounds, hidden_bounds, app_bounds) = if dock_cfg.collapsed {
+                        let dl = Arc::new(build_dock_collapsed_tab(
+                            dock_cfg.side,
+                            dock_model.notice.is_some(),
+                            (placed.rect.width, placed.rect.height),
+                            &self.live_config.theme,
+                        ));
+                        (dl, (total_surfaces, 0), (total_hidden, 0), (total_apps, 0))
+                    } else {
+                        let (dl, caps) = build_dock_sidebar_with_capacities(
+                            &dock_model,
+                            (placed.rect.width, placed.rect.height),
+                            &self.live_config.theme,
+                        );
+                        match dock_model.active_tab {
+                            DockTab::Workspace => {
+                                self.dock.clamp_scroll(total_surfaces, caps.open_surfaces);
+                                self.dock
+                                    .clamp_hidden_scroll(total_hidden, caps.hidden_terminals);
+                            }
+                            DockTab::Apps => {
+                                self.dock.clamp_app_scroll(total_apps, caps.live_apps);
+                            }
                         }
-                        DockTab::Apps => {
-                            self.dock.clamp_app_scroll(total_apps, caps.live_apps);
-                        }
+                        (
+                            Arc::new(dl),
+                            (total_surfaces, caps.open_surfaces),
+                            (total_hidden, caps.hidden_terminals),
+                            (total_apps, caps.live_apps),
+                        )
+                    };
+                    if let Some(out_state) = self.outputs.get_mut(&output_id) {
+                        out_state.dock_surface_bounds = surface_bounds;
+                        out_state.dock_hidden_bounds = hidden_bounds;
+                        out_state.dock_app_bounds = app_bounds;
+                        out_state.cached_dock = if dock_cache_allowed {
+                            dock_key.map(|key| CachedDockDraw {
+                                key,
+                                draw_list: Arc::clone(&dl),
+                                surface_bounds,
+                                hidden_bounds,
+                                app_bounds,
+                            })
+                        } else {
+                            None
+                        };
                     }
                     dl
                 }
             } else if hud_ids.is_some_and(|ids| ids.minimap == placed.id) {
-                self.ui_plugins.build_minimap(
-                    &minimap_model,
-                    (placed.rect.width, placed.rect.height),
-                    &self.live_config.theme,
-                )
+                let Some(out) = self.wm.outputs.get(&output_id) else {
+                    continue;
+                };
+                let minimap_key = self.compute_minimap_cache_key(out, placed.rect);
+                let cached_hit = self
+                    .outputs
+                    .get(&output_id)
+                    .and_then(|o| o.cached_minimap.as_ref())
+                    .filter(|c| c.key == minimap_key)
+                    .map(|c| Arc::clone(&c.draw_list));
+                if let Some(cached_dl) = cached_hit {
+                    cached_dl
+                } else {
+                    let minimap_model = self.minimap_model(out);
+                    let dl = Arc::new(self.ui_plugins.build_minimap(
+                        &minimap_model,
+                        (placed.rect.width, placed.rect.height),
+                        &self.live_config.theme,
+                    ));
+                    if let Some(out_state) = self.outputs.get_mut(&output_id) {
+                        out_state.cached_minimap = Some(CachedMinimapDraw {
+                            key: minimap_key,
+                            draw_list: Arc::clone(&dl),
+                        });
+                    }
+                    dl
+                }
             } else {
-                UiDrawList::new(placed.rect.width, placed.rect.height)
+                Arc::new(UiDrawList::new(placed.rect.width, placed.rect.height))
             };
             built.push((placed.id, placed.rect, dl));
         }
@@ -747,11 +854,192 @@ impl StageApp {
         built
     }
 
+    fn compute_dock_cache_key(
+        &self,
+        out: &glyph_wm::Output,
+        output_id: OutputId,
+        dock_cfg: &crate::dock::DockConfig,
+        rect: Rect2D,
+    ) -> DockCacheKey {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        out.name.hash(&mut h);
+        out.active_workspace.0.hash(&mut h);
+        self.wm.windows.len().hash(&mut h);
+
+        let hash_window = |h: &mut DefaultHasher, wid: WindowId| {
+            wid.0.hash(h);
+            if let Some(w) = self.wm.windows.get(&wid) {
+                w.surface.0.hash(h);
+                w.title.hash(h);
+                w.app_id.hash(h);
+                w.flags.focused.hash(h);
+                w.flags.urgent.hash(h);
+                w.flags.fullscreen.hash(h);
+                w.visible.hash(h);
+                match self.providers.get(&w.surface) {
+                    Some(HostProvider::Terminal(t)) => {
+                        1u8.hash(h);
+                        t.is_remote().hash(h);
+                        t.id().hash(h);
+                        t.target().hash(h);
+                    }
+                    Some(HostProvider::Scene3D(_)) => 2u8.hash(h),
+                    Some(HostProvider::Wayland(_)) => 3u8.hash(h),
+                    Some(HostProvider::ExternalRing(_)) => 4u8.hash(h),
+                    Some(HostProvider::RemoteStream(_)) => 5u8.hash(h),
+                    None => 0u8.hash(h),
+                }
+            }
+        };
+
+        out.workspaces.len().hash(&mut h);
+        for &ws_id in &out.workspaces {
+            ws_id.0.hash(&mut h);
+            if let Some(ws) = self.wm.workspaces.get(&ws_id) {
+                ws.name.hash(&mut h);
+                ws.layout
+                    .for_each_window(&mut |wid| hash_window(&mut h, wid));
+                ws.floating.len().hash(&mut h);
+                for &wid in &ws.floating {
+                    hash_window(&mut h, wid);
+                }
+            }
+        }
+        if self.wm.outputs.len() > 1 {
+            let mut other_xor = 0u64;
+            let mut other_sum = 0u64;
+            for (&other_id, other_out) in &self.wm.outputs {
+                if other_id == output_id {
+                    continue;
+                }
+                let mut oh = DefaultHasher::new();
+                other_id.0.hash(&mut oh);
+                for &ws_id in &other_out.workspaces {
+                    ws_id.0.hash(&mut oh);
+                    if let Some(ws) = self.wm.workspaces.get(&ws_id) {
+                        ws.name.hash(&mut oh);
+                        ws.layout
+                            .for_each_window(&mut |wid| hash_window(&mut oh, wid));
+                        for &wid in &ws.floating {
+                            hash_window(&mut oh, wid);
+                        }
+                    }
+                }
+                let digest = oh.finish();
+                other_xor ^= digest;
+                other_sum = other_sum.wrapping_add(digest);
+            }
+            other_xor.hash(&mut h);
+            other_sum.hash(&mut h);
+        }
+
+        self.dock.collapsed_machines().len().hash(&mut h);
+        for host in self.dock.collapsed_machines() {
+            host.hash(&mut h);
+        }
+        self.terms.hash_dock_state(&mut h);
+        let snap = self.terms.snapshot();
+        (snap as *const term_session::Snapshot as usize).hash(&mut h);
+        snap.namespaces.len().hash(&mut h);
+
+        let notice_sig = self.status_bar_notice().map(|(label, color)| {
+            (
+                label,
+                [
+                    color[0].to_bits(),
+                    color[1].to_bits(),
+                    color[2].to_bits(),
+                    color[3].to_bits(),
+                ],
+            )
+        });
+
+        DockCacheKey {
+            rect_bits: [rect.width.to_bits(), rect.height.to_bits()],
+            collapsed: dock_cfg.collapsed,
+            side: dock_cfg.side,
+            minimap_visible: dock_cfg.minimap_visible,
+            show_hidden_terminals: dock_cfg.show_hidden_terminals,
+            group_sort: dock_cfg.group_sort,
+            active_tab: self.dock.active_tab(),
+            moving: self.dock.is_moving(),
+            resizing: self.dock.is_resizing(),
+            surface_scroll: self.dock.surface_scroll(),
+            hidden_scroll: self.dock.hidden_scroll(),
+            app_scroll: self.dock.app_scroll(),
+            settings_open: self.settings.is_open(),
+            overview: out.overview,
+            fit_all_overview: out.overview && out.overview_fit_all,
+            projection: self.wm.projection,
+            focused_window: self.wm.seat.keyboard_focus,
+            terms_snapshot_ver: snap.version,
+            fleet_gen: self.fleet.generation(),
+            fleet_enabled: self.fleet.is_enabled(),
+            config_gen: self.config_gen,
+            plugin_gen: self.ui_plugins.plugin_gen(),
+            notice_sig,
+            wm_and_dock_sig: h.finish(),
+        }
+    }
+
+    fn compute_minimap_cache_key(&self, out: &glyph_wm::Output, rect: Rect2D) -> MinimapCacheKey {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let view_width = self.wm.layout_area(out.id).width.max(1.0);
+        let mut h = DefaultHasher::new();
+        out.workspaces.len().hash(&mut h);
+        for &ws_id in &out.workspaces {
+            ws_id.0.hash(&mut h);
+            if let Some(ws) = self.wm.workspaces.get(&ws_id) {
+                ws.name.hash(&mut h);
+                (ws_id == out.active_workspace).hash(&mut h);
+                ws.view_offset.to_bits().hash(&mut h);
+                let hash_win = |h: &mut DefaultHasher, wid: WindowId| {
+                    wid.0.hash(h);
+                    if let Some(w) = self.wm.windows.get(&wid) {
+                        w.local_rect.x.to_bits().hash(h);
+                        w.local_rect.y.to_bits().hash(h);
+                        w.local_rect.width.to_bits().hash(h);
+                        w.local_rect.height.to_bits().hash(h);
+                        w.flags.focused.hash(h);
+                        w.flags.urgent.hash(h);
+                    }
+                };
+                ws.layout.for_each_window(&mut |wid| hash_win(&mut h, wid));
+                ws.floating.len().hash(&mut h);
+                for &wid in &ws.floating {
+                    hash_win(&mut h, wid);
+                }
+            }
+        }
+        MinimapCacheKey {
+            rect_bits: [rect.width.to_bits(), rect.height.to_bits()],
+            view_width_bits: view_width.to_bits(),
+            config_gen: self.config_gen,
+            plugin_gen: self.ui_plugins.plugin_gen(),
+            wm_sig: h.finish(),
+        }
+    }
+
+    #[cfg(test)]
     fn dock_sidebar_model(
         &self,
         out: &glyph_wm::Output,
         output_id: OutputId,
         dock_cfg: &crate::dock::DockConfig,
+    ) -> DockSidebarModel {
+        let fleet_view = self.fleet.view();
+        self.dock_sidebar_model_with_fleet(out, output_id, dock_cfg, &fleet_view)
+    }
+
+    fn dock_sidebar_model_with_fleet(
+        &self,
+        out: &glyph_wm::Output,
+        output_id: OutputId,
+        dock_cfg: &crate::dock::DockConfig,
+        fleet: &crate::fleet_bridge::FleetView,
     ) -> DockSidebarModel {
         let focused_title = self
             .wm
@@ -768,12 +1056,18 @@ impl StageApp {
             .iter()
             .filter_map(|ws_id| {
                 let ws = self.wm.workspaces.get(ws_id)?;
-                let urgent = ws
-                    .layout
-                    .windows()
-                    .into_iter()
-                    .chain(ws.floating.iter().copied())
-                    .any(|wid| self.wm.windows.get(&wid).is_some_and(|w| w.flags.urgent));
+                let mut urgent = false;
+                ws.layout.for_each_window(&mut |wid| {
+                    if !urgent && self.wm.windows.get(&wid).is_some_and(|w| w.flags.urgent) {
+                        urgent = true;
+                    }
+                });
+                if !urgent {
+                    urgent = ws
+                        .floating
+                        .iter()
+                        .any(|wid| self.wm.windows.get(wid).is_some_and(|w| w.flags.urgent));
+                }
                 Some((
                     ws.id.0,
                     ws.name.clone(),
@@ -790,7 +1084,7 @@ impl StageApp {
                 let describe_window = |win: &glyph_wm::Window| {
                     let provider = self.providers.get(&win.surface);
                     let kind = provider_kind_badge(provider, &win.app_id);
-                    let badge = local_terminal_badge(&self.fleet, provider, &win.title);
+                    let badge = local_terminal_badge_with_view(fleet, provider, &win.title);
                     (kind, badge)
                 };
                 let surfaces = collect_dock_surfaces(&self.wm, output_id, describe_window);
@@ -816,58 +1110,74 @@ impl StageApp {
                         .kill_arm
                         .window_progress(WindowId(entry.window_id), now);
                 }
-                let (hidden_terminals, hidden_terminal_count) =
-                    self.build_dock_group_entries(now, &terminal_windows, dock_cfg);
+                let (hidden_terminals, hidden_terminal_count) = self
+                    .build_dock_group_entries_with_fleet(now, &terminal_windows, dock_cfg, fleet);
                 (surfaces, hidden_terminals, hidden_terminal_count)
             } else {
                 (Vec::new(), Vec::new(), 0)
             };
 
-        let live_infos = self.live.list();
-        let running_count = live_infos
-            .iter()
-            .filter(|m| m.enabled && !m.faulted)
-            .count();
-        let live_summary = DockLiveSummary {
-            live_runtime: crate::live::runtime::LiveRuntime::is_available(),
-            running_count,
-            total_count: live_infos.len(),
-            world_owner: self.live.owner_of(HookKind::World),
-            arrange_owner: self.live.owner_of(HookKind::Arrange),
-            boot_errors: if active_tab == DockTab::Apps {
-                self.live.boot_errors()
+        let (live_summary, live_apps) =
+            if active_tab == DockTab::Workspace && self.live.loaded_count() == 0 {
+                (
+                    DockLiveSummary {
+                        live_runtime: crate::live::runtime::LiveRuntime::is_available(),
+                        running_count: 0,
+                        total_count: 0,
+                        world_owner: None,
+                        arrange_owner: None,
+                        boot_errors: Vec::new(),
+                    },
+                    Vec::new(),
+                )
             } else {
-                Vec::new()
-            },
-        };
-        let live_apps = if active_tab == DockTab::Apps {
-            let store = self.live_store.as_ref();
-            live_infos
-                .into_iter()
-                .map(|info| {
-                    let kept = store.is_some_and(|s| s.is_kept(&info.name));
-                    let kept_current = kept
-                        && store.and_then(|s| s.read(&info.name).ok()).as_deref()
-                            == self.live.source_of(&info.name);
-                    DockLiveAppEntry {
-                        name: info.name,
-                        enabled: info.enabled,
-                        faulted: info.faulted,
-                        kept,
-                        kept_current,
-                        hooks: info.hooks,
-                        muted_hooks: info.muted_hooks,
-                        world_owner: info.world_owner,
-                        arrange_owner: info.arrange_owner,
-                        fuel: info.last_fuel,
-                        alloc_bytes: info.last_alloc_bytes,
-                        last_error: info.last_error,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                let live_infos = self.live.list();
+                let running_count = live_infos
+                    .iter()
+                    .filter(|m| m.enabled && !m.faulted)
+                    .count();
+                let live_summary = DockLiveSummary {
+                    live_runtime: crate::live::runtime::LiveRuntime::is_available(),
+                    running_count,
+                    total_count: live_infos.len(),
+                    world_owner: self.live.owner_of(HookKind::World),
+                    arrange_owner: self.live.owner_of(HookKind::Arrange),
+                    boot_errors: if active_tab == DockTab::Apps {
+                        self.live.boot_errors()
+                    } else {
+                        Vec::new()
+                    },
+                };
+                let live_apps = if active_tab == DockTab::Apps {
+                    let store = self.live_store.as_ref();
+                    live_infos
+                        .into_iter()
+                        .map(|info| {
+                            let kept = store.is_some_and(|s| s.is_kept(&info.name));
+                            let kept_current = kept
+                                && store.and_then(|s| s.read(&info.name).ok()).as_deref()
+                                    == self.live.source_of(&info.name);
+                            DockLiveAppEntry {
+                                name: info.name,
+                                enabled: info.enabled,
+                                faulted: info.faulted,
+                                kept,
+                                kept_current,
+                                hooks: info.hooks,
+                                muted_hooks: info.muted_hooks,
+                                world_owner: info.world_owner,
+                                arrange_owner: info.arrange_owner,
+                                fuel: info.last_fuel,
+                                alloc_bytes: info.last_alloc_bytes,
+                                last_error: info.last_error,
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (live_summary, live_apps)
+            };
 
         DockSidebarModel {
             side: dock_cfg.side,
@@ -905,14 +1215,10 @@ impl StageApp {
             .iter()
             .filter_map(|ws_id| {
                 let ws = self.wm.workspaces.get(ws_id)?;
-                let windows = ws
-                    .layout
-                    .windows()
-                    .into_iter()
-                    .chain(ws.floating.iter().copied())
-                    .filter_map(|wid| {
-                        let w = self.wm.windows.get(&wid)?;
-                        Some(MinimapWindow {
+                let mut windows = Vec::new();
+                let mut push_win = |wid: WindowId| {
+                    if let Some(w) = self.wm.windows.get(&wid) {
+                        windows.push(MinimapWindow {
                             window_id: wid.0,
                             rect: [
                                 w.local_rect.x,
@@ -922,9 +1228,13 @@ impl StageApp {
                             ],
                             focused: w.flags.focused,
                             urgent: w.flags.urgent,
-                        })
-                    })
-                    .collect();
+                        });
+                    }
+                };
+                ws.layout.for_each_window(&mut push_win);
+                for &wid in &ws.floating {
+                    push_win(wid);
+                }
                 Some(MinimapWorkspace {
                     workspace_id: ws.id.0,
                     name: ws.name.clone(),
@@ -946,7 +1256,7 @@ impl StageApp {
         output_id: OutputId,
         logical_size: (f32, f32),
         frame_snapshot: Option<Arc<HostSnapshot>>,
-        built: &mut Vec<(LayerSurfaceId, Rect2D, UiDrawList)>,
+        built: &mut Vec<(LayerSurfaceId, Rect2D, Arc<UiDrawList>)>,
     ) {
         let active_output = self.active_overlay_output();
 
@@ -955,11 +1265,13 @@ impl StageApp {
             let inputs = self.build_inspect_inputs_readonly();
             let telemetry = self.build_inspect_telemetry();
             let perf_model = self.metrics.build_perf_hud_model(&inputs, &telemetry);
-            let dl =
-                self.ui_plugins
-                    .build_perf_hud(&perf_model, logical_size, &self.live_config.theme);
+            let dl = Arc::new(self.ui_plugins.build_perf_hud(
+                &perf_model,
+                logical_size,
+                &self.live_config.theme,
+            ));
             if let Some(out) = self.outputs.get_mut(&output_id) {
-                out.perf_hud = Some(dl.clone());
+                out.perf_hud = Some(Arc::clone(&dl));
             }
             built.push((
                 self.perf_hud_layer,
@@ -977,7 +1289,7 @@ impl StageApp {
         built.extend(
             cards
                 .iter()
-                .map(|c| (c.layer_id, c.rect, c.draw_list.clone())),
+                .map(|c| (c.layer_id, c.rect, Arc::clone(&c.draw_list))),
         );
         if let Some(out) = self.outputs.get_mut(&output_id) {
             out.template_cards = cards;
@@ -989,7 +1301,7 @@ impl StageApp {
         built.extend(
             live_cards
                 .iter()
-                .map(|c| (c.layer_id, c.rect, c.draw_list.clone())),
+                .map(|c| (c.layer_id, c.rect, Arc::clone(&c.draw_list))),
         );
         if let Some(out) = self.outputs.get_mut(&output_id) {
             out.live_hud_cards = live_cards;
@@ -1004,7 +1316,7 @@ impl StageApp {
                 &self.live_config.theme,
                 self.config_path.as_deref(),
             );
-            built.push((self.settings_layer, rect, dl));
+            built.push((self.settings_layer, rect, Arc::new(dl)));
         }
 
         let font_aspect = self
@@ -1021,7 +1333,7 @@ impl StageApp {
             let (rect, dl) = self
                 .guide
                 .build_draw_list(logical_size, &self.live_config.theme);
-            built.push((self.guide_layer, rect, dl));
+            built.push((self.guide_layer, rect, Arc::new(dl)));
         }
 
         // Native floating File / Markdown Viewer modal (`Ctrl`/`Cmd+Click` or `stagectl viewer`).
@@ -1032,7 +1344,7 @@ impl StageApp {
             let (rect, dl) = self
                 .viewer
                 .build_draw_list(logical_size, &self.live_config.theme);
-            built.push((self.viewer_layer, rect, dl));
+            built.push((self.viewer_layer, rect, Arc::new(dl)));
         }
 
         // Native Fleet Spawn Modal (`+Agent` / Command Palette: "Spawn Agent…").
@@ -1042,7 +1354,7 @@ impl StageApp {
                 &self.live_config.theme,
                 self.fleet_spawn.roster(),
             );
-            built.push((self.spawn_modal_layer, rect, dl));
+            built.push((self.spawn_modal_layer, rect, Arc::new(dl)));
         }
 
         // Command palette: topmost full-viewport modal overlay (soft scrim + top-anchored card).
@@ -1060,13 +1372,13 @@ impl StageApp {
             built.push((
                 self.palette_layer,
                 Rect2D::new(0.0, 0.0, logical_size.0, logical_size.1),
-                dl,
+                Arc::new(dl),
             ));
         }
 
         // The right-click menu: at the pointer, on the output it was opened on.
-        if let Some(layer) = self.context_menu_overlay(output_id, logical_size) {
-            built.push(layer);
+        if let Some((lid, rect, dl)) = self.context_menu_overlay(output_id, logical_size) {
+            built.push((lid, rect, Arc::new(dl)));
         }
     }
 
@@ -1137,40 +1449,40 @@ impl StageApp {
         let Some(out) = self.wm.outputs.get(&output_id) else {
             return Vec::new();
         };
-        let ws_ids: Vec<WorkspaceId> =
+        let single = [out.active_workspace];
+        let ws_slice: &[WorkspaceId] =
             if out.overview || self.wm.projection == CameraProjection::Perspective {
-                out.workspaces.clone()
+                out.workspaces.as_slice()
             } else {
-                vec![out.active_workspace]
+                &single
             };
         let mut windows = Vec::new();
-        for ws_id in ws_ids {
+        let mut push_win = |win_id: WindowId| {
+            let Some(win) = self.wm.windows.get(&win_id) else {
+                return;
+            };
+            if !win.visible {
+                return;
+            }
+            let anim = self.animator.visual_window(win);
+            windows.push(WindowPoseInfo {
+                window_id: win.id.0,
+                translation: anim.transform.translation.to_array(),
+                size: [anim.bounds.width, anim.bounds.height],
+                depth: anim.bounds.depth,
+                focused: win.flags.focused,
+                urgent: win.flags.urgent,
+                title: Text64::from_str_trunc(&win.title),
+                app_id: Text64::from_str_trunc(&win.app_id),
+            });
+        };
+        for &ws_id in ws_slice {
             let Some(ws) = self.wm.workspaces.get(&ws_id) else {
                 continue;
             };
-            for win_id in ws
-                .layout
-                .windows()
-                .into_iter()
-                .chain(ws.floating.iter().copied())
-            {
-                let Some(win) = self.wm.windows.get(&win_id) else {
-                    continue;
-                };
-                if !win.visible {
-                    continue;
-                }
-                let anim = self.animator.visual_window(win);
-                windows.push(WindowPoseInfo {
-                    window_id: win.id.0,
-                    translation: anim.transform.translation.to_array(),
-                    size: [anim.bounds.width, anim.bounds.height],
-                    depth: anim.bounds.depth,
-                    focused: win.flags.focused,
-                    urgent: win.flags.urgent,
-                    title: Text64::from_str_trunc(&win.title),
-                    app_id: Text64::from_str_trunc(&win.app_id),
-                });
+            ws.layout.for_each_window(&mut push_win);
+            for &win_id in &ws.floating {
+                push_win(win_id);
             }
         }
         windows
@@ -1266,23 +1578,16 @@ impl StageApp {
             .map(|g| Text64::from_str_trunc(&g))
             .collect();
 
-        // Host-OS `fleet` capability snapshot.
+        // Host-OS `fleet` capability snapshot (single lock acquisition via FleetView).
         let fleet_enabled = self.fleet.is_enabled();
-        let fleet_connected = fleet_enabled
-            && self
-                .fleet
-                .query_json()
-                .get("connected")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-        let local_host_opt = self.fleet.local_host();
-        let fleet_agents: Vec<FleetAgentSummary> = self
-            .fleet
-            .live_agents()
-            .into_iter()
+        let fleet_view = self.fleet.view();
+        let fleet_connected = fleet_enabled && fleet_view.is_connected();
+        let local_host_opt = fleet_view.local_host();
+        let fleet_agents: Vec<FleetAgentSummary> = fleet_view
+            .agents()
+            .iter()
             .map(|a| {
                 let is_local = local_host_opt
-                    .as_deref()
                     .filter(|h| !h.is_empty())
                     .is_none_or(|lh| a.host.is_empty() || a.host == lh);
                 FleetAgentSummary {
@@ -1315,9 +1620,7 @@ impl StageApp {
             terminals: terminals_out,
             fleet_enabled,
             fleet_connected,
-            fleet_local_host: local_host_opt
-                .as_deref()
-                .map_or(Text64::EMPTY, Text64::from_str_trunc),
+            fleet_local_host: local_host_opt.map_or(Text64::EMPTY, Text64::from_str_trunc),
             fleet_agents,
             world_stats: self.world_field.stats_snapshot(plugin_count, plugin_rev),
             world_input: self.world_field.peek_frame_input(),
@@ -1372,9 +1675,6 @@ impl StageApp {
         let pass = self.live.run_huds(frame_snapshot);
         self.push_deferred_live_effects(pass.deferred_effects);
         self.live_hud_wants_tick = pass.wants_tick;
-        if self.live_wants_tick() {
-            self.screens.mark_redraw_all();
-        }
         pass.cards
             .into_iter()
             .enumerate()
@@ -1390,7 +1690,7 @@ impl StageApp {
                     name: card.name,
                     layer_id: LayerSurfaceId(Self::LIVE_HUD_LAYER_BASE | (idx as u64 + 1)),
                     rect: Rect2D::new(card.origin[0], card.origin[1], w, h),
-                    draw_list: card.draw_list,
+                    draw_list: Arc::new(card.draw_list),
                 })
             })
             .collect()
@@ -2262,7 +2562,7 @@ mod tests {
             name: "arc_stage".to_owned(),
             layer_id: LayerSurfaceId(0x4C49_5645_0000_0001),
             rect: Rect2D::new(100.0, 20.0, 240.0, 100.0),
-            draw_list: dl,
+            draw_list: Arc::new(dl),
         });
         app.outputs.insert(out_id, out_state);
 
@@ -3085,5 +3385,84 @@ pub fn hud(s: &mut State, h: Host<LiveCtx>) {
         assert!(!huds_unloaded
             .iter()
             .any(|(id, _, _)| StageApp::is_live_hud_layer(*id)));
+    }
+
+    #[test]
+    fn dock_and_minimap_caches_reuse_arc_when_unchanged_and_invalidate_on_mutation() {
+        let dir = private_dir("hud-cache");
+        let mut app = test_app(&dir.0);
+        let out_id = *app.wm.outputs.keys().next().expect("output");
+        app.install_output_hud_layers(out_id);
+        let mut cfg = app.dock.config().clone();
+        cfg.minimap_visible = true;
+        app.dock.set_config(cfg);
+        app.sync_dock_layers_all();
+
+        let group = app.terms.local.clone();
+        let (win1, _) = app
+            .open_terminal_window(
+                group,
+                "t-cache".into(),
+                Some("shell-one".into()),
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("win1");
+        let ids = app.outputs[&out_id].hud;
+
+        let find_layer = |built: &[(LayerSurfaceId, Rect2D, Arc<UiDrawList>)],
+                          target: LayerSurfaceId| {
+            built
+                .iter()
+                .find(|(id, _, _)| *id == target)
+                .map(|(_, _, dl)| Arc::clone(dl))
+                .expect("layer present")
+        };
+
+        let b1 = app.build_hud_for_output(out_id, None);
+        let b2 = app.build_hud_for_output(out_id, None);
+        let d1 = find_layer(&b1, ids.dock);
+        let d2 = find_layer(&b2, ids.dock);
+        let m1 = find_layer(&b1, ids.minimap);
+        let m2 = find_layer(&b2, ids.minimap);
+        assert!(
+            Arc::ptr_eq(&d1, &d2),
+            "unchanged Dock build must reuse cached Arc<UiDrawList>"
+        );
+        assert!(
+            Arc::ptr_eq(&m1, &m2),
+            "unchanged Minimap build must reuse cached Arc<UiDrawList>"
+        );
+
+        // Mutating a window title invalidates the Dock cache (not Minimap).
+        app.wm.windows.get_mut(&win1).unwrap().title = "renamed-shell".to_owned();
+        let b3 = app.build_hud_for_output(out_id, None);
+        let d3 = find_layer(&b3, ids.dock);
+        let m3 = find_layer(&b3, ids.minimap);
+        assert!(
+            !Arc::ptr_eq(&d2, &d3),
+            "window title change must invalidate Dock cache"
+        );
+        assert!(
+            Arc::ptr_eq(&m2, &m3),
+            "window title change should not invalidate Minimap cache"
+        );
+        let b4 = app.build_hud_for_output(out_id, None);
+        assert!(
+            Arc::ptr_eq(&d3, &find_layer(&b4, ids.dock)),
+            "subsequent unchanged Dock build must hit cache again"
+        );
+
+        // Toggling projection invalidates Dock cache cleanly.
+        app.wm.dispatch(WmAction::ToggleProjection);
+        let b5 = app.build_hud_for_output(out_id, None);
+        assert!(!Arc::ptr_eq(&d3, &find_layer(&b5, ids.dock)));
+
+        // Shifting active workspace view_offset invalidates Minimap cache.
+        let active_ws = app.wm.outputs[&out_id].active_workspace;
+        app.wm.workspaces.get_mut(&active_ws).unwrap().view_offset += 120.0;
+        let b6 = app.build_hud_for_output(out_id, None);
+        assert!(!Arc::ptr_eq(&m3, &find_layer(&b6, ids.minimap)));
     }
 }

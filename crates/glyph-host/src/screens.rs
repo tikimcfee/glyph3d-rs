@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use glam::Vec3;
 use glyph_compose::{StageCamera, STAGE_DEPTH_FORMAT};
@@ -17,7 +18,13 @@ use crate::live_config::MacosOptionAsAlt;
 
 /// Smooth exponential camera convergence rate (1/seconds).
 pub const CAMERA_LERP_RATE: f32 = 14.0;
-const CAMERA_EPS: f32 = 1e-3;
+/// Snap threshold for pixel/world-unit camera coordinates (`target.{x,y,z}`, `distance`).
+pub const CAMERA_POS_EPS: f32 = 0.25;
+/// Snap threshold for unit-scale camera angles and zoom (`zoom`, `yaw`, `pitch`, `fov_y`).
+pub const CAMERA_ANGLE_EPS: f32 = 1e-3;
+/// Fallback animation frame interval when a display reports no refresh rate (e.g. headless or
+/// virtual compositors): 120 Hz.
+pub const DEFAULT_ANIM_FRAME_INTERVAL: Duration = Duration::from_nanos(8_333_333);
 
 /// Validate a live-configured camera convergence rate (must be finite and strictly positive).
 pub fn validate_camera_lerp_rate(rate: f32) -> Result<(), String> {
@@ -179,11 +186,9 @@ impl ScreenSet {
             self.preferred_format = Some(format);
         }
 
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::Fifo
-        };
+        // Always use hardware-vsynced `Fifo` (guaranteed on every wgpu backend) so animations
+        // never spin uncapped at thousands of FPS on Wayland/Vulkan `Mailbox` surfaces.
+        let present_mode = wgpu::PresentMode::Fifo;
 
         let phys = window.inner_size();
         let width = phys.width.max(1);
@@ -300,6 +305,26 @@ impl ScreenSet {
         }
     }
 
+    /// Whether any output screen currently has a pending redraw request.
+    #[must_use]
+    pub fn any_needs_redraw(&self) -> bool {
+        self.screens.values().any(|s| s.needs_redraw)
+    }
+
+    /// Shortest display refresh interval across open outputs (`MonitorHandle::refresh_rate_millihertz`
+    /// clamped to 30–360 Hz; defaults to [`DEFAULT_ANIM_FRAME_INTERVAL`] = 120 Hz when unavailable).
+    #[must_use]
+    pub fn min_frame_interval(&self) -> Duration {
+        let max_mhz = self
+            .screens
+            .values()
+            .filter_map(|s| s.window.current_monitor())
+            .filter_map(|m| m.refresh_rate_millihertz())
+            .filter(|&mhz| mhz > 0)
+            .max();
+        frame_interval_from_millihertz(max_mhz)
+    }
+
     /// Update the smooth camera convergence rate on every live output (and future outputs).
     pub fn set_camera_lerp_rate(&mut self, rate: f32) -> Result<(), String> {
         validate_camera_lerp_rate(rate)?;
@@ -386,6 +411,19 @@ pub fn snap_camera_to_target(cur: &mut StageCamera, target: &StageCamera) -> boo
     true
 }
 
+/// Convert an optional monitor refresh rate in millihertz into a clamped frame interval
+/// (`30–360 Hz`, defaulting to 120 Hz when unavailable).
+#[must_use]
+pub(crate) fn frame_interval_from_millihertz(mhz: Option<u32>) -> Duration {
+    match mhz.filter(|&v| v > 0) {
+        Some(raw) => {
+            let clamped = u64::from(raw.clamp(30_000, 360_000));
+            Duration::from_nanos(1_000_000_000_000 / clamped)
+        }
+        None => DEFAULT_ANIM_FRAME_INTERVAL,
+    }
+}
+
 /// Exponentially interpolate `cur` toward `target` over `dt_secs` with an explicit convergence
 /// `rate` (1/seconds); returns `true` while moving.
 pub fn smooth_step_camera_with_rate(
@@ -411,7 +449,7 @@ pub fn smooth_step_camera_with_rate(
     };
     let alpha = 1.0 - (-effective_rate * dt).exp();
 
-    let lerp_f32 = |a: &mut f32, b: f32, flag: &mut bool| {
+    let lerp_f32 = |a: &mut f32, b: f32, eps: f32, flag: &mut bool| {
         if !b.is_finite() {
             return;
         }
@@ -421,28 +459,53 @@ pub fn smooth_step_camera_with_rate(
             return;
         }
         let diff = b - *a;
-        if diff.abs() <= CAMERA_EPS {
+        if diff.abs() <= eps {
             if diff != 0.0 {
                 *a = b;
                 *flag = true;
             }
         } else {
-            *a += diff * alpha;
-            if (b - *a).abs() <= CAMERA_EPS {
+            let prev = *a;
+            let next = prev + diff * alpha;
+            // Guard against IEEE-754 f32 ULP stalls where `diff * alpha < 0.5 ULP(prev)` rounds
+            // back to `prev` unchanged and would otherwise latch animations forever.
+            if (dt > 0.0 && next == prev) || (b - next).abs() <= eps {
                 *a = b;
+            } else {
+                *a = next;
             }
             *flag = true;
         }
     };
 
-    lerp_f32(&mut cur.target.x, target.target.x, &mut changed);
-    lerp_f32(&mut cur.target.y, target.target.y, &mut changed);
-    lerp_f32(&mut cur.target.z, target.target.z, &mut changed);
-    lerp_f32(&mut cur.zoom, target.zoom, &mut changed);
-    lerp_f32(&mut cur.yaw, target.yaw, &mut changed);
-    lerp_f32(&mut cur.pitch, target.pitch, &mut changed);
-    lerp_f32(&mut cur.distance, target.distance, &mut changed);
-    lerp_f32(&mut cur.fov_y, target.fov_y, &mut changed);
+    lerp_f32(
+        &mut cur.target.x,
+        target.target.x,
+        CAMERA_POS_EPS,
+        &mut changed,
+    );
+    lerp_f32(
+        &mut cur.target.y,
+        target.target.y,
+        CAMERA_POS_EPS,
+        &mut changed,
+    );
+    lerp_f32(
+        &mut cur.target.z,
+        target.target.z,
+        CAMERA_POS_EPS,
+        &mut changed,
+    );
+    lerp_f32(&mut cur.zoom, target.zoom, CAMERA_ANGLE_EPS, &mut changed);
+    lerp_f32(&mut cur.yaw, target.yaw, CAMERA_ANGLE_EPS, &mut changed);
+    lerp_f32(&mut cur.pitch, target.pitch, CAMERA_ANGLE_EPS, &mut changed);
+    lerp_f32(
+        &mut cur.distance,
+        target.distance,
+        CAMERA_POS_EPS,
+        &mut changed,
+    );
+    lerp_f32(&mut cur.fov_y, target.fov_y, CAMERA_ANGLE_EPS, &mut changed);
     if target.near.is_finite() && cur.near != target.near {
         cur.near = target.near;
         changed = true;
@@ -595,6 +658,113 @@ mod tests {
         assert!(
             (target.target.x - fast.target.x).abs() < (target.target.x - slow.target.x).abs(),
             "higher lerp rate must advance closer to target in one frame"
+        );
+    }
+
+    #[test]
+    fn smooth_step_camera_converges_without_zeno_stall_at_high_fps() {
+        struct Scenario {
+            label: &'static str,
+            vp: (f32, f32),
+            start_x: f32,
+            target_x: f32,
+            target_dist: f32,
+        }
+        let scenarios = [
+            Scenario {
+                label: "1080p",
+                vp: (1920.0, 1080.0),
+                start_x: 800.0,
+                target_x: 960.0,
+                target_dist: 1000.0,
+            },
+            Scenario {
+                label: "1440p",
+                vp: (2560.0, 1440.0),
+                start_x: 1000.0,
+                target_x: 1280.0,
+                target_dist: 1200.0,
+            },
+            Scenario {
+                label: "4K",
+                vp: (3840.0, 2160.0),
+                start_x: 1600.0,
+                target_x: 1920.0,
+                target_dist: 1450.0,
+            },
+            Scenario {
+                label: "3D distance",
+                vp: (2560.0, 1440.0),
+                start_x: 1280.0,
+                target_x: 1280.0,
+                target_dist: 1450.0,
+            },
+            Scenario {
+                label: "WS2 x=3840",
+                vp: (2560.0, 1440.0),
+                start_x: 1280.0,
+                target_x: 3840.0,
+                target_dist: 1450.0,
+            },
+        ];
+        for &dt in &[0.000_295_f32, 1.0 / 240.0] {
+            let max_steps = (2.0 / dt).ceil() as usize;
+            for sc in &scenarios {
+                let label = sc.label;
+                let mut cur = default_camera_for_viewport(sc.vp);
+                cur.target.x = sc.start_x;
+                cur.distance = 900.0;
+                let mut target = cur;
+                target.target.x = sc.target_x;
+                target.distance = sc.target_dist;
+                target.zoom = 0.55;
+                target.yaw = 0.35;
+
+                let mut settled = false;
+                for _ in 0..max_steps {
+                    if !smooth_step_camera_with_rate(&mut cur, &target, dt, CAMERA_LERP_RATE) {
+                        settled = true;
+                        break;
+                    }
+                }
+                assert!(
+                    settled,
+                    "camera Zeno-stalled on {label} at dt={dt}s: cur={cur:?} target={target:?}"
+                );
+                assert_eq!(
+                    cur, target,
+                    "{label} at dt={dt}s must land exactly on target"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frame_interval_from_millihertz_clamps_and_defaults_to_120hz() {
+        assert_eq!(
+            frame_interval_from_millihertz(None),
+            DEFAULT_ANIM_FRAME_INTERVAL
+        );
+        assert_eq!(
+            frame_interval_from_millihertz(Some(0)),
+            DEFAULT_ANIM_FRAME_INTERVAL
+        );
+        assert_eq!(
+            frame_interval_from_millihertz(Some(60_000)),
+            Duration::from_nanos(16_666_666)
+        );
+        assert_eq!(
+            frame_interval_from_millihertz(Some(240_000)),
+            Duration::from_nanos(4_166_666)
+        );
+        // Out-of-range rates clamp to [30 Hz, 360 Hz].
+        assert_eq!(
+            frame_interval_from_millihertz(Some(10_000)),
+            Duration::from_nanos(33_333_333)
+        );
+        assert_eq!(
+            frame_interval_from_millihertz(Some(1_000_000)),
+            Duration::from_nanos(2_777_777)
         );
     }
 }

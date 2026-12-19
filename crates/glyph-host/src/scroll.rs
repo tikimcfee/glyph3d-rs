@@ -256,11 +256,14 @@ impl ScrollState {
             0.0
         };
         let alpha = 1.0 - (-DISCRETE_SCROLL_EASE_RATE * dt).exp();
-        self.offset_px = (self.offset_px + diff * alpha).clamp(0.0, max);
-        if (self.target_px - self.offset_px).abs() <= SCROLL_SNAP_EPSILON_PX {
+        let prev = self.offset_px;
+        let next = (prev + diff * alpha).clamp(0.0, max);
+        if (alpha > 0.0 && next == prev) || (self.target_px - next).abs() <= SCROLL_SNAP_EPSILON_PX
+        {
             self.offset_px = self.target_px;
             false
         } else {
+            self.offset_px = next;
             true
         }
     }

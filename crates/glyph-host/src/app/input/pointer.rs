@@ -250,22 +250,9 @@ impl StageApp {
         let titlebar_height = self.live_config.theme.titlebar_height;
         let popups = self.active_popup_hit_regions(output_id);
         let hud = output::hit_regions(&self.outputs, output_id);
-        let over_popup =
-            hit_popup_region(pt, viewport, &camera, &self.wm, &popups, titlebar_height).is_some();
-        let drag_cursor = if over_popup {
-            DragCursorHint::Default
-        } else {
-            self.drag.hover_cursor(
-                output_id,
-                pt,
-                viewport,
-                &camera,
-                &self.wm,
-                hud,
-                &self.window_titlebars,
-                titlebar_height,
-            )
-        };
+        let over_popup = !popups.is_empty()
+            && hit_popup_region(pt, viewport, &camera, &self.wm, &popups, titlebar_height)
+                .is_some();
         let mods = self.modifiers.modifiers();
         let res = self.pointer_router.route_motion_with_popups(
             output_id,
@@ -278,6 +265,21 @@ impl StageApp {
             titlebar_height,
             mods,
         );
+        let drag_cursor = if over_popup || matches!(res.owner, Some(HoverOwner::HudLayer(_))) {
+            DragCursorHint::Default
+        } else {
+            self.drag.hover_cursor_with_ray_hit(
+                output_id,
+                pt,
+                viewport,
+                &camera,
+                &self.wm,
+                hud,
+                &self.window_titlebars,
+                titlebar_height,
+                res.window_ray_hit,
+            )
+        };
         let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
         let dock_cursor = dock
             .filter(|r| !over_popup && res.owner == Some(HoverOwner::HudLayer(r.layer_id)))
@@ -318,8 +320,10 @@ impl StageApp {
         };
         self.set_output_cursor(output_id, icon);
         if !res.surface_events.is_empty() {
+            // `route_surface_events` drains terminal side effects (including selection drags) and
+            // marks redraw only when visible state actually mutated; passive cursor travel over an
+            // idle terminal triggers zero redundant compositor frames.
             self.route_surface_events(res.surface_events);
-            self.screens.mark_redraw(output_id);
         }
     }
 
@@ -854,7 +858,7 @@ impl StageApp {
             pt,
             dock_viewport,
             dock.map(|r| r.rect),
-            dock.map(|r| &r.draw_list),
+            dock.map(|r| r.draw_list.as_ref()),
             btn,
         );
         if !ev.consumed {
@@ -1109,7 +1113,7 @@ impl StageApp {
         let consumed = self.dock.on_mouse_wheel_in_dock(
             pt,
             dock.map(|r| r.rect),
-            dock.map(|r| &r.draw_list),
+            dock.map(|r| r.draw_list.as_ref()),
             dy,
             bounds,
         );

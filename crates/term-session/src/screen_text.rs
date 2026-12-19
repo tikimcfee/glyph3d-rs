@@ -130,15 +130,32 @@ pub(crate) fn has_visible_text(screen: &Screen) -> bool {
     false
 }
 
-/// Non-whitespace characters on the whole screen (`vt_text_weight`'s measure).
+/// Non-whitespace characters on the whole screen (`vt_text_weight`'s measure), counted directly
+/// over `&screen.cells` with zero heap allocations.
 pub(crate) fn text_weight(screen: &Screen) -> usize {
     if screen.cols == 0 || screen.rows == 0 {
         return 0;
     }
-    text(screen, 0, 0, screen.cols - 1, screen.rows - 1)
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .count()
+    let mut count = 0usize;
+    for cell in &screen.cells {
+        if cell.width == 0 || cell.content == 0 {
+            continue;
+        }
+        if cell.content < term_cells::CLUSTER_BASE {
+            if let Some(ch) = char::from_u32(cell.content) {
+                if !ch.is_whitespace() {
+                    count += 1;
+                }
+            }
+        } else {
+            count += screen
+                .content_str(cell)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count();
+        }
+    }
+    count
 }
 
 pub(crate) fn is_spacer_head(screen: &Screen, y: usize, x: usize) -> bool {

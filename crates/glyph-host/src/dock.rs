@@ -301,12 +301,12 @@ where
         };
         let on_active_workspace = ws_id == out.active_workspace;
 
-        for wid in ws.layout.windows() {
+        ws.layout.for_each_window(&mut |wid| {
             if !seen.insert(wid) {
-                continue;
+                return;
             }
             let Some(win) = wm.windows.get(&wid) else {
-                continue;
+                return;
             };
             let (kind_badge, status_badge) = describe(win);
             entries.push(DockSurfaceEntry {
@@ -323,7 +323,7 @@ where
                 status_badge,
                 kill_armed_progress: 0.0,
             });
-        }
+        });
 
         for &wid in &ws.floating {
             if !seen.insert(wid) {

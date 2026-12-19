@@ -1,6 +1,7 @@
 //! Mouse drag & resize state machine: titlebar drag-to-reorder columns and drag-into-tabs
 //! (with live `ComposeFrame::drag_hint`), plus floating window move and 8-edge resize.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::slice;
 use std::time::{Duration, Instant};
@@ -344,14 +345,14 @@ fn hits_hud(hud_layers: &[HudHitRegion], screen_px: Vec2) -> bool {
     hud_layers.iter().any(|h| h.rect.contains(screen_px))
 }
 
-fn is_titlebar_button(
-    title_bars: &HashMap<WindowId, UiDrawList>,
+fn is_titlebar_button<D: Borrow<UiDrawList>>(
+    title_bars: &HashMap<WindowId, D>,
     win_id: WindowId,
     local_pos: Vec2,
 ) -> bool {
     title_bars
         .get(&win_id)
-        .and_then(|dl| dl.hit_test(local_pos.x, local_pos.y))
+        .and_then(|dl| dl.borrow().hit_test(local_pos.x, local_pos.y))
         .is_some_and(|id| id.starts_with("close:") || id.starts_with("tab:"))
 }
 
@@ -659,12 +660,13 @@ impl DragController {
 
     /// Cursor icon hint for hovering at `screen_px` (reflects active drag state or hovered
     /// floating resize borders / window titlebars).
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "pure drag controller takes immutable output/camera/wm/hud inputs for deterministic testing"
     )]
     #[must_use]
-    pub fn hover_cursor(
+    pub fn hover_cursor<D: Borrow<UiDrawList>>(
         &self,
         output_id: OutputId,
         screen_px: Vec2,
@@ -672,8 +674,69 @@ impl DragController {
         camera: &StageCamera,
         wm: &WmState,
         hud_layers: &[HudHitRegion],
-        title_bars: &HashMap<WindowId, UiDrawList>,
+        title_bars: &HashMap<WindowId, D>,
         titlebar_height: f32,
+    ) -> DragCursorHint {
+        self.hover_cursor_inner(
+            output_id,
+            screen_px,
+            viewport,
+            camera,
+            wm,
+            hud_layers,
+            title_bars,
+            titlebar_height,
+            None,
+        )
+    }
+
+    /// Same as [`Self::hover_cursor`] reusing a precomputed 3D window ray hit from
+    /// `PointerRouter::route_motion_with_popups` so pointer motion casts at most one WM ray.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure hover query takes immutable camera/wm/hud/titlebar state plus precomputed ray hit"
+    )]
+    #[must_use]
+    pub fn hover_cursor_with_ray_hit<D: Borrow<UiDrawList>>(
+        &self,
+        output_id: OutputId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        camera: &StageCamera,
+        wm: &WmState,
+        hud_layers: &[HudHitRegion],
+        title_bars: &HashMap<WindowId, D>,
+        titlebar_height: f32,
+        precomputed_ray_hit: Option<(WindowId, Vec2)>,
+    ) -> DragCursorHint {
+        self.hover_cursor_inner(
+            output_id,
+            screen_px,
+            viewport,
+            camera,
+            wm,
+            hud_layers,
+            title_bars,
+            titlebar_height,
+            Some(precomputed_ray_hit),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared hover cursor implementation supporting optional precomputed WM ray hit"
+    )]
+    fn hover_cursor_inner<D: Borrow<UiDrawList>>(
+        &self,
+        output_id: OutputId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        camera: &StageCamera,
+        wm: &WmState,
+        hud_layers: &[HudHitRegion],
+        title_bars: &HashMap<WindowId, D>,
+        titlebar_height: f32,
+        precomputed_ray_hit: Option<Option<(WindowId, Vec2)>>,
     ) -> DragCursorHint {
         if self.is_active() {
             return self.current_cursor();
@@ -705,14 +768,23 @@ impl DragController {
         if let Some((_, _, gutter)) = hit_split_gutter(wm, output_id, screen_px, viewport, camera) {
             return gutter_cursor(gutter.orientation);
         }
-        let ray = camera.screen_ray(screen_px, viewport);
-        let hit = wm.hit_test_ray(output_id, ray);
-        if let HitTarget::Window(win_id) = hit.target {
+        let window_hit = match precomputed_ray_hit {
+            Some(hit) => hit,
+            None => {
+                let ray = camera.screen_ray(screen_px, viewport);
+                let hit = wm.hit_test_ray(output_id, ray);
+                match hit.target {
+                    HitTarget::Window(win_id) => Some((win_id, hit.local_pos)),
+                    _ => None,
+                }
+            }
+        };
+        if let Some((win_id, local_pos)) = window_hit {
             if let Some(win) = wm.windows.get(&win_id) {
                 if !win.flags.fullscreen
                     && titlebar_height > 0.0
-                    && hit.local_pos.y < titlebar_height
-                    && !is_titlebar_button(title_bars, win_id, hit.local_pos)
+                    && local_pos.y < titlebar_height
+                    && !is_titlebar_button(title_bars, win_id, local_pos)
                 {
                     return DragCursorHint::Grab;
                 }
@@ -726,7 +798,7 @@ impl DragController {
         clippy::too_many_arguments,
         reason = "pure drag controller takes immutable output/camera/wm/hud inputs for deterministic testing"
     )]
-    pub fn on_mouse_press(
+    pub fn on_mouse_press<D: Borrow<UiDrawList>>(
         &mut self,
         output_id: OutputId,
         screen_px: Vec2,
@@ -734,7 +806,7 @@ impl DragController {
         camera: &StageCamera,
         wm: &WmState,
         hud_layers: &[HudHitRegion],
-        title_bars: &HashMap<WindowId, UiDrawList>,
+        title_bars: &HashMap<WindowId, D>,
         titlebar_height: f32,
         button: MouseButton,
         mods: Modifiers,
@@ -762,7 +834,7 @@ impl DragController {
         clippy::too_many_arguments,
         reason = "pure drag controller takes immutable output/camera/wm/hud inputs for deterministic testing"
     )]
-    pub fn on_mouse_press_at(
+    pub fn on_mouse_press_at<D: Borrow<UiDrawList>>(
         &mut self,
         output_id: OutputId,
         screen_px: Vec2,
@@ -770,7 +842,7 @@ impl DragController {
         camera: &StageCamera,
         wm: &WmState,
         hud_layers: &[HudHitRegion],
-        title_bars: &HashMap<WindowId, UiDrawList>,
+        title_bars: &HashMap<WindowId, D>,
         titlebar_height: f32,
         button: MouseButton,
         mods: Modifiers,
@@ -1536,7 +1608,7 @@ mod tests {
     fn tiled_titlebar_deadzone_tile_reorder_drag_hint_and_drop() {
         let (mut wm, out_id, ws_id, cam, w1, w2) = setup_wm();
         let mut drag = DragController::new();
-        let empty_tbs = HashMap::new();
+        let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
 
         // Press on w2's titlebar.
         let p2 = wm.windows[&w2].pose.translation;
@@ -1651,7 +1723,7 @@ mod tests {
             height: 300.0,
         });
         let mut drag = DragController::new();
-        let empty_tbs = HashMap::new();
+        let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
 
         // Titlebar move (well away from 8px edges).
         let start = Vec2::new(500.0, 214.0);
@@ -1727,7 +1799,7 @@ mod tests {
     fn all_eight_floating_resize_edges_anchor_opposite_edge_and_update_hover_cursor() {
         let (mut wm, out_id, _, cam, _, w2) = setup_wm();
         wm.dispatch(WmAction::ToggleFloating);
-        let empty_tbs = HashMap::new();
+        let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
 
         let base = Rect2D::new(400.0, 300.0, 400.0, 300.0);
         let cases: [(ResizeEdge, Vec2, Vec2, DragCursorHint); 8] = [
@@ -1878,7 +1950,7 @@ mod tests {
             height: 300.0,
         });
         let mut drag = DragController::new();
-        let empty_tbs = HashMap::new();
+        let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
         let mods = Modifiers {
             ctrl: true,
             alt: true,
@@ -1934,7 +2006,7 @@ mod tests {
             height: base.height,
         });
         let mut drag = DragController::new();
-        let empty_tbs = HashMap::new();
+        let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
         let north_grab = Vec2::new(base.x + 200.0, base.y + 2.0);
         let ev_p = drag.on_mouse_press(
             out_id,
@@ -2055,7 +2127,7 @@ mod tests {
         let ndc = vp_mat.project_point3(w5_tl + glam::Vec3::new(100.0, -10.0, 0.0));
         let press_px = Vec2::new((ndc.x + 1.0) * 0.5 * VP.0, (1.0 - ndc.y) * 0.5 * VP.1);
         let mut drag = DragController::new();
-        let tbs = HashMap::new();
+        let tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
         let ev_p = drag.on_mouse_press(
             out_id,
             press_px,
@@ -2160,7 +2232,7 @@ mod tests {
         );
 
         let mut drag = DragController::new();
-        let tbs = HashMap::new();
+        let tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
 
         // 1. Hover cursor hints match ColResize / RowResize.
         assert_eq!(
@@ -2356,7 +2428,7 @@ mod tests {
         let drop_px = project(&cam, drop_world);
 
         let mut drag = DragController::new();
-        let tbs = HashMap::new();
+        let tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
         let ev_p = drag.on_mouse_press(
             out_id,
             press_px,

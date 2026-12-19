@@ -155,6 +155,32 @@ impl StageTerminals {
         let (group, id) = key.split_once('/')?;
         Some((self.group_target(group)?, id.to_owned()))
     }
+
+    /// Hash dock-relevant local UI state (`folds` + `unseen`) with zero heap allocations for
+    /// `DockCacheKey` invalidation.
+    pub(super) fn hash_dock_state<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        self.folds.len().hash(state);
+        for (k, v) in &self.folds {
+            k.hash(state);
+            v.hash(state);
+        }
+        // Order-independent mix of `unseen` surface IDs so HashSet iteration order never jitters
+        // the cache key.
+        self.unseen.len().hash(state);
+        let mut xor = 0u64;
+        let mut sum = 0u64;
+        for sid in &self.unseen {
+            let mut z = sid.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            xor ^= z;
+            sum = sum.wrapping_add(z);
+        }
+        xor.hash(state);
+        sum.hash(state);
+    }
 }
 
 /// Persistence key in [`StageStateFile::pane_font_sizes`] for one terminal (`term:<group>/<id>`).
@@ -1244,22 +1270,71 @@ impl StageApp {
     /// Brings terminal windows in line with the directory: finished requests attach or say why,
     /// then [`crate::terminal_plan::plan`]'s steps run. Returns whether anything changed.
     pub(super) fn sync_terminals(&mut self) -> bool {
-        let snapshot = self.terms.dir.snapshot();
-        let moved = snapshot.version != self.terms.snapshot.version;
-        let live =
-            |s: &Snapshot| matches!(s.namespaces.get(&self.terms.local), Some(NsState::Live(_)));
-        if live(&snapshot)
-            && !live(&self.terms.snapshot)
-            && self
-                .diagnostics
-                .notice()
-                .is_some_and(|(label, _)| label == TERM_ERR)
-        {
-            // What failed while the local group was away is retried now; the notice is stale.
-            self.diagnostics.clear_notice();
+        let dir_ver = self.terms.dir.snapshot_version();
+        let moved = dir_ver != self.terms.snapshot.version;
+        let has_pending = self.terms.dir.has_pending();
+        if !moved && !has_pending && self.terms.boot.is_none() {
+            let providers = &self.providers;
+            let held = &self.terms.held;
+            let steady_providers = providers.values().all(|p| match p {
+                HostProvider::Terminal(t) => t.is_live() && held.contains(t.target()),
+                _ => true,
+            });
+            let steady_held = steady_providers
+                && held.iter().all(|target| {
+                    providers
+                        .values()
+                        .any(|p| matches!(p, HostProvider::Terminal(t) if t.target() == target))
+                });
+            let steady_sets = steady_held
+                && self
+                    .terms
+                    .unseen
+                    .iter()
+                    .all(|sid| providers.contains_key(sid))
+                && self
+                    .terms
+                    .pending_spawn_labels
+                    .keys()
+                    .all(|sid| providers.contains_key(sid))
+                && self
+                    .terms
+                    .pending_agent_spawns
+                    .iter()
+                    .all(|sid| providers.contains_key(sid))
+                && self
+                    .terms
+                    .failed_agent_spawns
+                    .iter()
+                    .all(|sid| providers.contains_key(sid));
+            if steady_sets {
+                return false;
+            }
         }
-        note_live(&self.terms.snapshot, &snapshot, &mut self.terms.live_since);
-        self.terms.snapshot = Arc::clone(&snapshot);
+
+        let snapshot = if moved {
+            self.terms.dir.snapshot()
+        } else {
+            Arc::clone(&self.terms.snapshot)
+        };
+        let moved = snapshot.version != self.terms.snapshot.version;
+        if moved {
+            let live = |s: &Snapshot| {
+                matches!(s.namespaces.get(&self.terms.local), Some(NsState::Live(_)))
+            };
+            if live(&snapshot)
+                && !live(&self.terms.snapshot)
+                && self
+                    .diagnostics
+                    .notice()
+                    .is_some_and(|(label, _)| label == TERM_ERR)
+            {
+                // What failed while the local group was away is retried now; the notice is stale.
+                self.diagnostics.clear_notice();
+            }
+            note_live(&self.terms.snapshot, &snapshot, &mut self.terms.live_since);
+            self.terms.snapshot = Arc::clone(&snapshot);
+        }
         let mut changed = moved;
 
         // A refused kill or stop leaves its windows as they were and says why; an accepted one
@@ -1535,6 +1610,19 @@ impl StageApp {
         windows: &[glyph_ui::DockSurfaceEntry],
         dock_cfg: &crate::dock::DockConfig,
     ) -> (Vec<DockHiddenTerminalEntry>, usize) {
+        let fleet_view = self.fleet.view();
+        self.build_dock_group_entries_with_fleet(now, windows, dock_cfg, &fleet_view)
+    }
+
+    /// Same as [`Self::build_dock_group_entries`], reusing a caller-held [`crate::fleet_bridge::FleetView`]
+    /// snapshot so the entire dock build acquires the fleet lock at most once.
+    pub(super) fn build_dock_group_entries_with_fleet(
+        &self,
+        now: Instant,
+        windows: &[glyph_ui::DockSurfaceEntry],
+        dock_cfg: &crate::dock::DockConfig,
+        fleet: &crate::fleet_bridge::FleetView,
+    ) -> (Vec<DockHiddenTerminalEntry>, usize) {
         use crate::dock::DockGroupSort;
 
         struct TerminalItem {
@@ -1605,12 +1693,18 @@ impl StageApp {
             .enumerate()
             .map(|(idx, w)| (w.window_id, (idx, w)))
             .collect();
-        let fleet_hosts = self.fleet.hosts();
+        let fleet_hosts = fleet.hosts();
         let local_host_name = fleet_hosts
             .iter()
             .find(|h| h.is_local)
             .map(|h| h.name.clone())
-            .or_else(|| self.local_host_name())
+            .or_else(|| {
+                fleet
+                    .local_host()
+                    .filter(|h| !h.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| crate::links::local_machine_hostname().map(str::to_owned))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "local".to_owned());
         let local_key = local_host_name.to_ascii_lowercase();
@@ -1631,7 +1725,7 @@ impl StageApp {
         );
         // Seed every online remote fleet host so hosts with 0 terminals yet still appear as a
         // Machine section with a 1-click `+` spawn button.
-        for host in &fleet_hosts {
+        for host in fleet_hosts {
             if host.is_local || !host.up {
                 continue;
             }
@@ -1651,7 +1745,7 @@ impl StageApp {
             });
         }
 
-        let home = std::env::var("HOME").ok();
+        let home = self.home_dir.as_deref();
         let open_keys: HashSet<(Target, String)> = open.keys().cloned().collect();
         // Enumerate every active group and every terminal (unfolded) via `terminal_plan::group_rows`
         // so group inclusion and hidden counts stay single-source-of-truth.
@@ -1746,11 +1840,11 @@ impl StageApp {
                 }
 
                 let status_badge = is_local_target
-                    .then(|| self.fleet.badge_for_terminal(Some(&id), &title))
+                    .then(|| fleet.badge_for_terminal(Some(&id), &title))
                     .flatten();
                 let subtitle = info
                     .as_ref()
-                    .map(|i| shorten_cwd_for_dock(&i.cwd, home.as_deref()))
+                    .map(|i| shorten_cwd_for_dock(&i.cwd, home))
                     .unwrap_or_default();
                 let entry = DockHiddenTerminalEntry {
                     termd_id: format!("{key}/{id}"),
@@ -2326,8 +2420,24 @@ impl StageApp {
 
 /// Resolve a local agent badge for a window provider; remote terminals (`term.is_remote()`)
 /// are never matched against local fleet agents by title.
+#[cfg(test)]
 pub(super) fn local_terminal_badge(
     fleet: &FleetBridge,
+    provider: Option<&HostProvider>,
+    title: &str,
+) -> Option<(String, [f32; 4])> {
+    match provider {
+        Some(HostProvider::Terminal(t)) if !t.is_remote() => {
+            fleet.badge_for_terminal(t.termd_id(), title)
+        }
+        _ => None,
+    }
+}
+
+/// Same as [`local_terminal_badge`], using an already-acquired [`crate::fleet_bridge::FleetView`]
+/// so per-window loops avoid repeated mutex locks.
+pub(super) fn local_terminal_badge_with_view(
+    fleet: &crate::fleet_bridge::FleetView,
     provider: Option<&HostProvider>,
     title: &str,
 ) -> Option<(String, [f32; 4])> {

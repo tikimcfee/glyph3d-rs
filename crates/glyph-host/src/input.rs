@@ -1,8 +1,10 @@
 //! Platform-unified `Super`/`⌘` (or `Ctrl+Alt`) WM keymap, winit key/button conversion, and ray-plane
 //! pointer router with HUD-first hit-testing and guaranteed `PointerLeave` handoff.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use glam::Vec2;
 use glyph_compose::StageCamera;
@@ -409,7 +411,7 @@ pub fn key_event_to_surface_input(ev: &KeyEvent, mods: Modifiers) -> SurfaceInpu
 pub struct HudHitRegion {
     pub layer_id: LayerSurfaceId,
     pub rect: Rect2D,
-    pub draw_list: UiDrawList,
+    pub draw_list: Arc<UiDrawList>,
 }
 
 /// Active unclipped popup overlay region on a window's content plane (may extend past the window
@@ -436,6 +438,9 @@ pub struct PointerMotionResult {
     pub owner: Option<HoverOwner>,
     pub hud_hit_box: Option<String>,
     pub surface_events: Vec<(SurfaceId, SurfaceInput)>,
+    /// Precomputed 3D window ray-hit `(window_id, slab_local_pos)` from the motion hit-test so
+    /// callers (e.g. `DragController::hover_cursor_with_ray_hit`) never cast the same ray twice.
+    pub window_ray_hit: Option<(WindowId, Vec2)>,
 }
 
 /// Result of routing one pointer button event.
@@ -530,11 +535,17 @@ impl PointerRouter {
                         mods,
                     },
                 )],
+                window_ray_hit: None,
             };
         }
 
         let mut surface_events = Vec::new();
-        let (new_owner, hud_hit_box, local_for_surface) = resolve_hit(
+        let ResolvedHit {
+            owner: new_owner,
+            hud_hit_id: hud_hit_box,
+            local_pt: local_for_surface,
+            window_ray_hit,
+        } = resolve_hit_detailed(
             output_id,
             screen_px,
             viewport,
@@ -570,6 +581,7 @@ impl PointerRouter {
             owner: new_owner,
             hud_hit_box,
             surface_events,
+            window_ray_hit,
         }
     }
 
@@ -578,7 +590,7 @@ impl PointerRouter {
         clippy::too_many_arguments,
         reason = "pure pointer router takes immutable output/camera/wm/hud/popup inputs for deterministic testing"
     )]
-    pub fn route_button_with_popups(
+    pub fn route_button_with_popups<D: Borrow<UiDrawList>>(
         &mut self,
         output_id: OutputId,
         screen_px: Vec2,
@@ -587,7 +599,7 @@ impl PointerRouter {
         wm: &WmState,
         hud_layers: &[HudHitRegion],
         popups: &[PopupHitRegion],
-        title_bars: &HashMap<WindowId, UiDrawList>,
+        title_bars: &HashMap<WindowId, D>,
         titlebar_height: f32,
         button: MouseButton,
         pressed: bool,
@@ -681,7 +693,7 @@ impl PointerRouter {
                     if let Some(local) = local_opt {
                         if let Some(hit_id) = title_bars
                             .get(&win_id)
-                            .and_then(|dl| dl.hit_test(local.x, local.y))
+                            .and_then(|dl| dl.borrow().hit_test(local.x, local.y))
                         {
                             wm_action = parse_hud_hit_action(hit_id);
                         }
@@ -847,11 +859,119 @@ pub fn hit_popup_region(
     None
 }
 
+struct ResolvedHit {
+    owner: Option<HoverOwner>,
+    hud_hit_id: Option<String>,
+    local_pt: Option<Vec2>,
+    window_ray_hit: Option<(WindowId, Vec2)>,
+}
+
 /// Resolve screen-space HUD layers first, then unclipped popup overlays (topmost first),
 /// then cast a 3D world ray into [`WmState::hit_test_ray`].
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper mirrors router arguments without extra wrapper allocation"
+)]
+fn resolve_hit_detailed(
+    output_id: OutputId,
+    screen_px: Vec2,
+    viewport: (f32, f32),
+    camera: &StageCamera,
+    wm: &WmState,
+    hud_layers: &[HudHitRegion],
+    popups: &[PopupHitRegion],
+    titlebar_height: f32,
+) -> ResolvedHit {
+    // 1. HUD layers take priority in reverse draw order (topmost first).
+    for hud in hud_layers.iter().rev() {
+        if hud.rect.contains(screen_px) {
+            let lx = screen_px.x - hud.rect.x;
+            let ly = screen_px.y - hud.rect.y;
+            let hit_box = hud.draw_list.hit_test(lx, ly).map(str::to_owned);
+            return ResolvedHit {
+                owner: Some(HoverOwner::HudLayer(hud.layer_id)),
+                hud_hit_id: hit_box,
+                local_pt: Some(Vec2::new(lx, ly)),
+                window_ray_hit: None,
+            };
+        }
+    }
+
+    // 2. Unclipped popup overlays take priority over window slabs (topmost first) so overhanging
+    // dropdowns and context menus stay hoverable and clickable outside their parent slab.
+    if !popups.is_empty() {
+        if let Some((win_id, surface, content_local)) =
+            hit_popup_region(screen_px, viewport, camera, wm, popups, titlebar_height)
+        {
+            return ResolvedHit {
+                owner: Some(HoverOwner::WindowSurface(win_id, surface)),
+                hud_hit_id: None,
+                local_pt: Some(content_local),
+                window_ray_hit: None,
+            };
+        }
+    }
+
+    // 3. Ray-plane intersection against 3D window slabs.
+    let ray = camera.screen_ray(screen_px, viewport);
+    let hit = wm.hit_test_ray(output_id, ray);
+    match hit.target {
+        HitTarget::Window(win_id) => {
+            let Some(win) = wm.windows.get(&win_id) else {
+                return ResolvedHit {
+                    owner: None,
+                    hud_hit_id: None,
+                    local_pt: None,
+                    window_ray_hit: None,
+                };
+            };
+            let th = if win.flags.fullscreen {
+                0.0
+            } else {
+                titlebar_height
+            };
+            let ray_hit = Some((win_id, hit.local_pos));
+            if th > 0.0 && hit.local_pos.y < th {
+                ResolvedHit {
+                    owner: Some(HoverOwner::WindowTitleBar(win_id)),
+                    hud_hit_id: None,
+                    local_pt: Some(hit.local_pos),
+                    window_ray_hit: ray_hit,
+                }
+            } else {
+                let content_local = Vec2::new(hit.local_pos.x, (hit.local_pos.y - th).max(0.0));
+                ResolvedHit {
+                    owner: Some(HoverOwner::WindowSurface(win_id, win.surface)),
+                    hud_hit_id: None,
+                    local_pt: Some(content_local),
+                    window_ray_hit: ray_hit,
+                }
+            }
+        }
+        HitTarget::Layer(layer_id) => ResolvedHit {
+            owner: Some(HoverOwner::HudLayer(layer_id)),
+            hud_hit_id: None,
+            local_pt: Some(hit.local_pos),
+            window_ray_hit: None,
+        },
+        HitTarget::Chrome(win_id, _) => ResolvedHit {
+            owner: Some(HoverOwner::WindowTitleBar(win_id)),
+            hud_hit_id: None,
+            local_pt: Some(hit.local_pos),
+            window_ray_hit: Some((win_id, hit.local_pos)),
+        },
+        HitTarget::Empty => ResolvedHit {
+            owner: None,
+            hud_hit_id: None,
+            local_pt: None,
+            window_ray_hit: None,
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure hit-test helper matching router arguments without extra wrapper allocation"
 )]
 pub(crate) fn resolve_hit(
     output_id: OutputId,
@@ -863,72 +983,17 @@ pub(crate) fn resolve_hit(
     popups: &[PopupHitRegion],
     titlebar_height: f32,
 ) -> (Option<HoverOwner>, Option<String>, Option<Vec2>) {
-    // 1. HUD layers take priority in reverse draw order (topmost first).
-    for hud in hud_layers.iter().rev() {
-        if hud.rect.contains(screen_px) {
-            let lx = screen_px.x - hud.rect.x;
-            let ly = screen_px.y - hud.rect.y;
-            let hit_box = hud.draw_list.hit_test(lx, ly).map(str::to_owned);
-            return (
-                Some(HoverOwner::HudLayer(hud.layer_id)),
-                hit_box,
-                Some(Vec2::new(lx, ly)),
-            );
-        }
-    }
-
-    // 2. Unclipped popup overlays take priority over window slabs (topmost first) so overhanging
-    // dropdowns and context menus stay hoverable and clickable outside their parent slab.
-    if let Some((win_id, surface, content_local)) =
-        hit_popup_region(screen_px, viewport, camera, wm, popups, titlebar_height)
-    {
-        return (
-            Some(HoverOwner::WindowSurface(win_id, surface)),
-            None,
-            Some(content_local),
-        );
-    }
-
-    // 3. Ray-plane intersection against 3D window slabs.
-    let ray = camera.screen_ray(screen_px, viewport);
-    let hit = wm.hit_test_ray(output_id, ray);
-    match hit.target {
-        HitTarget::Window(win_id) => {
-            let Some(win) = wm.windows.get(&win_id) else {
-                return (None, None, None);
-            };
-            let th = if win.flags.fullscreen {
-                0.0
-            } else {
-                titlebar_height
-            };
-            if th > 0.0 && hit.local_pos.y < th {
-                (
-                    Some(HoverOwner::WindowTitleBar(win_id)),
-                    None,
-                    Some(hit.local_pos),
-                )
-            } else {
-                let content_local = Vec2::new(hit.local_pos.x, (hit.local_pos.y - th).max(0.0));
-                (
-                    Some(HoverOwner::WindowSurface(win_id, win.surface)),
-                    None,
-                    Some(content_local),
-                )
-            }
-        }
-        HitTarget::Layer(layer_id) => (
-            Some(HoverOwner::HudLayer(layer_id)),
-            None,
-            Some(hit.local_pos),
-        ),
-        HitTarget::Chrome(win_id, _) => (
-            Some(HoverOwner::WindowTitleBar(win_id)),
-            None,
-            Some(hit.local_pos),
-        ),
-        HitTarget::Empty => (None, None, None),
-    }
+    let hit = resolve_hit_detailed(
+        output_id,
+        screen_px,
+        viewport,
+        camera,
+        wm,
+        hud_layers,
+        popups,
+        titlebar_height,
+    );
+    (hit.owner, hit.hud_hit_id, hit.local_pt)
 }
 
 /// Interpret standard `glyph-ui` HUD hit box ids into [`WmAction`]s.
@@ -1512,7 +1577,7 @@ mod tests {
         let hud = vec![HudHitRegion {
             layer_id: LayerSurfaceId(99),
             rect: Rect2D::new(0.0, 0.0, viewport.0, bar_height),
-            draw_list: bar_dl,
+            draw_list: Arc::new(bar_dl),
         }];
         let cam = default_camera_for_viewport(viewport);
         let mut router = PointerRouter::new();
@@ -1723,7 +1788,7 @@ mod tests {
             .expect("w1");
         let cam = default_camera_for_viewport(viewport);
         let mut router = PointerRouter::new();
-        let empty_tbs = HashMap::new();
+        let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
 
         let p = wm.windows[&w1].pose.translation;
         let b = wm.windows[&w1].bounds;
@@ -1787,7 +1852,7 @@ mod tests {
             .expect("open w2");
         let cam = default_camera_for_viewport(viewport);
         let mut router = PointerRouter::new();
-        let empty_tbs = HashMap::new();
+        let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
         let w1_pose = wm.windows[&w1].pose;
         let w1_bounds = wm.windows[&w1].bounds;
 

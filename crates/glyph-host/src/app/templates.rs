@@ -3,6 +3,7 @@
 //! pointer, evaluating probes, and the probe redraw gate.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use glam::Vec2;
 use glyph_port::{ControlResponse, WmEvent};
@@ -106,7 +107,7 @@ pub(super) struct RenderedTemplate {
     pub(super) id: String,
     pub(super) layer_id: LayerSurfaceId,
     pub(super) rect: Rect2D,
-    pub(super) draw_list: UiDrawList,
+    pub(super) draw_list: Arc<UiDrawList>,
 }
 
 impl StageApp {
@@ -163,7 +164,7 @@ impl StageApp {
                     id: id.clone(),
                     layer_id: *layer_id,
                     rect: Rect2D::new(rect[0], rect[1], rect[2], rect[3]),
-                    draw_list: dl,
+                    draw_list: Arc::new(dl),
                 }),
                 Ok(None) => {}
                 Err(err) => {

@@ -624,9 +624,6 @@ impl StageApp {
         let pass = self.live.run_world(Arc::new(snap));
         self.push_deferred_live_effects(pass.deferred_effects);
         self.world_field.wants_tick = pass.wants_tick;
-        if self.live_wants_tick() {
-            self.screens.mark_redraw_all();
-        }
         let Some(output) = pass.output else {
             self.world_field.clear_active();
             return false;
