@@ -10,7 +10,7 @@
 //! [`EmojiSource`] write `[0, 0, GLYPH_MODE_BITMAP (1), emoji_cell]` — the exact format
 //! `assets/atlas/glyphmap.bin` and `glyph-compose`'s `stage_cells.wgsl` expect.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +29,7 @@ use crate::encode::{
     PackedCurve,
 };
 use crate::families::{FaceSpec, FontSource, FontSpec, Variation};
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::metrics::{FamilyMetrics, FontExtents};
 use crate::sprites::{encode_sprite, is_sprite_codepoint, SpriteMetrics};
 use crate::text_run::{
@@ -39,6 +40,16 @@ use crate::text_run::{
 /// Vertical gap between a base glyph's ink and a mark placed above or below it, in ems
 /// (matches `MARK_GAP = 1 / 16` in `FontChain.js` and HarfBuzz's fallback mark positioning).
 const MARK_GAP_EM: f64 = 1.0 / 16.0;
+
+/// Dense per-slot kind tag stored in [`FontAtlas::slot_modes`] for O(1) bitmap/sprite checks.
+const SLOT_MODE_OTHER: u8 = 0;
+const SLOT_MODE_BITMAP: u8 = 1;
+const SLOT_MODE_SPRITE: u8 = 2;
+
+/// First codepoint of the direct-indexed box-drawing + block-elements sprite LUT (`U+2500..=U+259F`).
+const SPRITE_LUT_BASE: u32 = 0x2500;
+/// Number of codepoints covered by [`FontAtlas::sprite_lut`] (`U+2500..=U+259F`, 160 entries).
+const SPRITE_LUT_LEN: usize = 160;
 
 /// Process-wide monotonic counter for [`FontAtlas::routing_epoch`], advancing on every
 /// atlas load and emoji-source swap so external shaping caches invalidate automatically.
@@ -466,36 +477,41 @@ pub struct FontAtlas {
     os_script_fallback: bool,
     /// Codepoints already probed via OS script fallback (including misses so uncovered chars
     /// never re-spawn a subprocess).
-    os_fallback_probed: HashSet<u32>,
+    os_fallback_probed: FxHashSet<u32>,
     /// `(path, face_index)` keys of fonts already loaded into `self.fonts` to avoid duplicate loads.
     os_fallback_loaded_keys: HashSet<(PathBuf, u32)>,
     /// Policy for genuinely uncovered printable codepoints.
     missing_glyph_policy: MissingGlyphPolicy,
     /// `(font_index, gid) -> Slot` for font-backed outline slots.
-    slot_by_glyph: HashMap<(usize, u16), Slot>,
+    slot_by_glyph: FxHashMap<(usize, u16), Slot>,
     /// `(family_idx, codepoint) -> Slot` for generated cell sprite slots (mode 3).
-    sprite_by_key: HashMap<(usize, u32), Slot>,
+    sprite_by_key: FxHashMap<(usize, u32), Slot>,
     /// `emoji_cell -> Slot` deduplication for colour-emoji bitmap slots (mode 1).
-    bitmap_by_cell: HashMap<u32, Slot>,
+    bitmap_by_cell: FxHashMap<u32, Slot>,
     /// `parts -> Slot` deduplication for composite clusters.
-    composite_by_parts: HashMap<Vec<CompositePart>, Slot>,
+    composite_by_parts: FxHashMap<Vec<CompositePart>, Slot>,
     /// `(family_idx, face_bits, codepoint) -> Slot` fast cache (including `BLANK_SLOT` misses).
-    lookup_cache: HashMap<(usize, u8, u32), Slot>,
+    lookup_cache: FxHashMap<(usize, u8, u32), Slot>,
     /// Direct-indexed ASCII LUT per `(family_idx * 4 + face_idx)` (`u32::MAX` = uncached).
     ascii_cache: Vec<[Slot; 128]>,
-    /// `(family_idx, face_bits) -> (cluster_text -> Slot)` fast cache for multi-codepoint
-    /// clusters; two-level map enables zero-allocation `&str` lookups on cache hits.
-    cluster_cache: HashMap<(usize, u8), HashMap<String, Slot>>,
+    /// Direct-indexed box-drawing & block-elements sprite LUT (`U+2500..=U+259F`) per `family_idx`
+    /// (`u32::MAX` = uncached). Sprites ignore `Face`, so one 160-entry LUT serves all 4 faces.
+    sprite_lut: Vec<[Slot; SPRITE_LUT_LEN]>,
+    /// Flat per-`(family_idx * 4 + face_idx)` cluster cache (`cluster_text -> Slot`); avoids an
+    /// outer hash lookup and enables zero-allocation `&str` lookups on cache hits.
+    cluster_cache: Vec<FxHashMap<String, Slot>>,
     /// Monotonic token incremented on every atlas construction and routing configuration change.
     routing_epoch: u64,
     /// Per-slot advance in em units (`advance_fu / em_height`), indexed by [`Slot`].
     /// Slot 0 (`BLANK_SLOT`) is `0.0`.
     slot_advances: Vec<f32>,
+    /// Dense per-slot kind tag (`SLOT_MODE_OTHER / BITMAP / SPRITE`), indexed by [`Slot`].
+    slot_modes: Vec<u8>,
     /// Per-slot provenance tables.
-    slot_sources: HashMap<Slot, (usize, u16)>,
-    sprite_sources: HashMap<Slot, (usize, u32)>,
-    bitmap_sources: HashMap<Slot, u32>,
-    composite_sources: HashMap<Slot, Vec<CompositePart>>,
+    slot_sources: FxHashMap<Slot, (usize, u16)>,
+    sprite_sources: FxHashMap<Slot, (usize, u32)>,
+    bitmap_sources: FxHashMap<Slot, u32>,
+    composite_sources: FxHashMap<Slot, Vec<CompositePart>>,
 }
 
 impl FontAtlas {
@@ -651,7 +667,10 @@ impl FontAtlas {
             }
         }
 
-        let ascii_cache = vec![[u32::MAX; 128]; families.len().saturating_mul(4)];
+        let face_slots = families.len().saturating_mul(4);
+        let ascii_cache = vec![[u32::MAX; 128]; face_slots];
+        let sprite_lut = vec![[u32::MAX; SPRITE_LUT_LEN]; families.len()];
+        let cluster_cache = (0..face_slots).map(|_| FxHashMap::default()).collect();
         Ok(Self {
             fonts,
             families,
@@ -660,22 +679,24 @@ impl FontAtlas {
             next_slot: 1,
             emoji_source: None,
             os_script_fallback: false,
-            os_fallback_probed: HashSet::new(),
+            os_fallback_probed: FxHashSet::default(),
             os_fallback_loaded_keys,
             missing_glyph_policy: MissingGlyphPolicy::Blank,
-            slot_by_glyph: HashMap::new(),
-            sprite_by_key: HashMap::new(),
-            bitmap_by_cell: HashMap::new(),
-            composite_by_parts: HashMap::new(),
-            lookup_cache: HashMap::new(),
+            slot_by_glyph: FxHashMap::default(),
+            sprite_by_key: FxHashMap::default(),
+            bitmap_by_cell: FxHashMap::default(),
+            composite_by_parts: FxHashMap::default(),
+            lookup_cache: FxHashMap::default(),
             ascii_cache,
-            cluster_cache: HashMap::new(),
+            sprite_lut,
+            cluster_cache,
             routing_epoch: next_routing_epoch(),
             slot_advances: vec![0.0],
-            slot_sources: HashMap::new(),
-            sprite_sources: HashMap::new(),
-            bitmap_sources: HashMap::new(),
-            composite_sources: HashMap::new(),
+            slot_modes: vec![SLOT_MODE_OTHER],
+            slot_sources: FxHashMap::default(),
+            sprite_sources: FxHashMap::default(),
+            bitmap_sources: FxHashMap::default(),
+            composite_sources: FxHashMap::default(),
         })
     }
 
@@ -781,7 +802,12 @@ impl FontAtlas {
         for table in &mut self.ascii_cache {
             table.fill(u32::MAX);
         }
-        self.cluster_cache.clear();
+        for table in &mut self.sprite_lut {
+            table.fill(u32::MAX);
+        }
+        for map in &mut self.cluster_cache {
+            map.clear();
+        }
         self.routing_epoch = next_routing_epoch();
     }
 
@@ -916,7 +942,9 @@ impl FontAtlas {
         });
         for _ in 0..4 {
             self.ascii_cache.push([u32::MAX; 128]);
+            self.cluster_cache.push(FxHashMap::default());
         }
+        self.sprite_lut.push([u32::MAX; SPRITE_LUT_LEN]);
         Ok(family_id)
     }
 
@@ -1097,6 +1125,60 @@ impl FontAtlas {
         if family.0 >= self.families.len() || text.is_empty() {
             return 0;
         }
+        if text.is_ascii() {
+            let table_idx = family.0 * 4 + (face as usize);
+            let bytes = text.as_bytes();
+            out.reserve(bytes.len());
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let table = &self.ascii_cache[table_idx];
+                let modes = &self.slot_modes;
+                let mut miss_byte = None;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if b > 0x20 && b < 0x7F {
+                        let slot = table[usize::from(b)];
+                        if slot == u32::MAX {
+                            miss_byte = Some(b);
+                            break;
+                        }
+                        if slot != BLANK_SLOT {
+                            let mode = modes.get(slot as usize).copied().unwrap_or(SLOT_MODE_OTHER);
+                            out.push(ResolvedTextGlyph {
+                                slot,
+                                col_offset,
+                                span_cols: 1,
+                                is_bitmap: mode == SLOT_MODE_BITMAP,
+                                is_sprite: mode == SLOT_MODE_SPRITE,
+                            });
+                        }
+                        col_offset = col_offset.saturating_add(1);
+                    } else if b == 0x20 {
+                        col_offset = col_offset.saturating_add(1);
+                    }
+                }
+                if let Some(b) = miss_byte {
+                    let slot = self.glyph_u32(family, face, u32::from(b));
+                    if slot != BLANK_SLOT {
+                        let mode = self
+                            .slot_modes
+                            .get(slot as usize)
+                            .copied()
+                            .unwrap_or(SLOT_MODE_OTHER);
+                        out.push(ResolvedTextGlyph {
+                            slot,
+                            col_offset,
+                            span_cols: 1,
+                            is_bitmap: mode == SLOT_MODE_BITMAP,
+                            is_sprite: mode == SLOT_MODE_SPRITE,
+                        });
+                    }
+                    col_offset = col_offset.saturating_add(1);
+                }
+            }
+            return col_offset;
+        }
         for cluster in grapheme_clusters(text) {
             let span_cols = cluster_display_width(cluster);
             if span_cols > 0 && !is_blank_cluster(cluster) {
@@ -1143,6 +1225,13 @@ impl FontAtlas {
                 .saturating_add(usize::from(face_bits));
             if let Some(table) = self.ascii_cache.get(table_idx) {
                 let cached = table[codepoint as usize];
+                if cached != u32::MAX {
+                    return cached;
+                }
+            }
+        } else if (SPRITE_LUT_BASE..SPRITE_LUT_BASE + SPRITE_LUT_LEN as u32).contains(&codepoint) {
+            if let Some(table) = self.sprite_lut.get(fam_idx) {
+                let cached = table[(codepoint - SPRITE_LUT_BASE) as usize];
                 if cached != u32::MAX {
                     return cached;
                 }
@@ -1201,6 +1290,10 @@ impl FontAtlas {
             if let Some(table) = self.ascii_cache.get_mut(table_idx) {
                 table[codepoint as usize] = slot;
             }
+        } else if (SPRITE_LUT_BASE..SPRITE_LUT_BASE + SPRITE_LUT_LEN as u32).contains(&codepoint) {
+            if let Some(table) = self.sprite_lut.get_mut(fam_idx) {
+                table[(codepoint - SPRITE_LUT_BASE) as usize] = slot;
+            }
         }
         slot
     }
@@ -1225,6 +1318,10 @@ impl FontAtlas {
             return BLANK_SLOT;
         }
         // Single-scalar fast path without allocating a String key for cluster_cache.
+        let bytes = text.as_bytes();
+        if bytes.len() == 1 {
+            return self.glyph_u32(family, face, u32::from(bytes[0]));
+        }
         let mut iter = text.chars();
         if let Some(first) = iter.next() {
             if iter.next().is_none() {
@@ -1232,20 +1329,13 @@ impl FontAtlas {
             }
         }
 
-        let face_key = (fam_idx, face as u8);
-        if let Some(&slot) = self
-            .cluster_cache
-            .get(&face_key)
-            .and_then(|map| map.get(text))
-        {
+        let table_idx = fam_idx * 4 + (face as usize);
+        if let Some(&slot) = self.cluster_cache[table_idx].get(text) {
             return slot;
         }
 
         let slot = self.resolve_cluster_uncached(family, face, text);
-        self.cluster_cache
-            .entry(face_key)
-            .or_default()
-            .insert(text.to_owned(), slot);
+        self.cluster_cache[table_idx].insert(text.to_owned(), slot);
         slot
     }
 
@@ -1633,6 +1723,7 @@ impl FontAtlas {
             .write_map_entry(slot, [0, 0, GLYPH_MODE_BITMAP, cell]);
         self.bitmap_by_cell.insert(cell, slot);
         self.bitmap_sources.insert(slot, cell);
+        self.slot_modes[slot as usize] = SLOT_MODE_BITMAP;
         slot
     }
 
@@ -1696,6 +1787,7 @@ impl FontAtlas {
             .write_outline_slot(slot, &curves, GLYPH_MODE_SPRITE, alpha as u32);
         self.sprite_by_key.insert((fam_idx, codepoint), slot);
         self.sprite_sources.insert(slot, (fam_idx, codepoint));
+        self.slot_modes[slot as usize] = SLOT_MODE_SPRITE;
         slot
     }
 
@@ -1733,6 +1825,9 @@ impl FontAtlas {
         self.next_slot += 1;
         if self.slot_advances.len() <= slot as usize {
             self.slot_advances.resize(slot as usize + 1, 0.0);
+        }
+        if self.slot_modes.len() <= slot as usize {
+            self.slot_modes.resize(slot as usize + 1, SLOT_MODE_OTHER);
         }
         slot
     }
@@ -1817,8 +1912,9 @@ impl FontAtlas {
     }
 
     /// Returns true if `slot` is a generated cell sprite (mode 3).
+    #[inline]
     pub fn is_sprite_slot(&self, slot: Slot) -> bool {
-        self.sprite_sources.contains_key(&slot)
+        self.slot_modes.get(slot as usize).copied() == Some(SLOT_MODE_SPRITE)
     }
 
     /// Returns `(family, codepoint)` if `slot` is a generated cell sprite.
@@ -1829,8 +1925,49 @@ impl FontAtlas {
     }
 
     /// Returns true if `slot` is a colour-emoji bitmap slot (mode 1).
+    #[inline]
     pub fn is_bitmap_slot(&self, slot: Slot) -> bool {
-        self.bitmap_sources.contains_key(&slot)
+        self.slot_modes.get(slot as usize).copied() == Some(SLOT_MODE_BITMAP)
+    }
+
+    /// Iterate already-cached non-ASCII scalar resolutions `(codepoint, slot)` for `(family, face)`,
+    /// including direct-indexed box-drawing and block-element sprites (`U+2500..=U+259F`).
+    pub fn cached_scalars_for(
+        &self,
+        family: FamilyId,
+        face: Face,
+    ) -> impl Iterator<Item = (u32, Slot)> + '_ {
+        let fam_idx = family.0;
+        let face_bits = face as u8;
+        let map_iter = self
+            .lookup_cache
+            .iter()
+            .filter_map(move |(&(f, fb, cp), &slot)| {
+                (f == fam_idx
+                    && fb == face_bits
+                    && cp >= 128
+                    && !(SPRITE_LUT_BASE..SPRITE_LUT_BASE + SPRITE_LUT_LEN as u32).contains(&cp))
+                .then_some((cp, slot))
+            });
+        let sprite_iter = self.sprite_lut.get(fam_idx).into_iter().flat_map(|table| {
+            table.iter().enumerate().filter_map(|(offset, &slot)| {
+                (slot != u32::MAX).then_some((SPRITE_LUT_BASE + offset as u32, slot))
+            })
+        });
+        map_iter.chain(sprite_iter)
+    }
+
+    /// Iterate already-cached multi-scalar cluster resolutions `(text, slot)` for `(family, face)`.
+    pub fn cached_clusters_for(
+        &self,
+        family: FamilyId,
+        face: Face,
+    ) -> impl Iterator<Item = (&str, Slot)> + '_ {
+        let table_idx = family.0.saturating_mul(4).saturating_add(face as usize);
+        self.cluster_cache
+            .get(table_idx)
+            .into_iter()
+            .flat_map(|map| map.iter().map(|(k, &v)| (k.as_str(), v)))
     }
 
     /// Returns the emoji-sheet cell index if `slot` is a colour-emoji bitmap slot.
@@ -2118,7 +2255,7 @@ mod tests {
             black_box(slot);
         }
         let cached_count =
-            |a: &FontAtlas| -> usize { a.cluster_cache.values().map(HashMap::len).sum() };
+            |a: &FontAtlas| -> usize { a.cluster_cache.iter().map(FxHashMap::len).sum() };
         assert_eq!(cached_count(&atlas), clusters.len());
 
         let mut batch_ns = Vec::with_capacity(BATCHES);
@@ -2180,7 +2317,10 @@ mod tests {
         assert_ne!(reg_e, BLANK_SLOT);
         assert_eq!(atlas.cluster(family, Face::Regular, "e\u{0301}"), reg_e);
         assert_eq!(atlas.cluster(family, Face::Bold, "e\u{0301}"), bold_e);
-        assert_eq!(atlas.cluster_cache.len(), 2);
+        assert_eq!(
+            atlas.cluster_cache.iter().filter(|m| !m.is_empty()).count(),
+            2
+        );
 
         let emoji =
             crate::EmojiSheetIndex::load(&workspace_root.join("assets/atlas/emoji-sheet.bin"))
@@ -2188,7 +2328,7 @@ mod tests {
         let heart_before = atlas.cluster(family, Face::Regular, "\u{2764}\u{FE0F}");
         atlas.set_emoji_source(Some(Arc::new(emoji)));
         assert_ne!(atlas.routing_epoch(), epoch_initial);
-        assert!(atlas.cluster_cache.is_empty());
+        assert!(atlas.cluster_cache.iter().all(FxHashMap::is_empty));
 
         let heart_after = atlas.cluster(family, Face::Regular, "\u{2764}\u{FE0F}");
         assert_ne!(heart_after, BLANK_SLOT);
@@ -2352,5 +2492,158 @@ mod tests {
             !atlas.is_bitmap_slot(bolt_text),
             "VS15 bolt must stay monochrome outline"
         );
+    }
+
+    #[test]
+    fn slot_modes_match_provenance_maps_across_all_slot_kinds() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root");
+        let specs = crate::default_font_chain(&workspace_root.join("assets/fonts"));
+        let emoji =
+            crate::EmojiSheetIndex::load(&workspace_root.join("assets/atlas/emoji-sheet.bin"))
+                .expect("load emoji-sheet.bin");
+        let mut atlas = FontAtlas::load(&specs)
+            .expect("load default font chain")
+            .with_emoji_source(emoji);
+        let fam = atlas.default_family();
+
+        let outline = atlas.glyph(fam, Face::Regular, 'A');
+        let sprite_box = atlas.glyph(fam, Face::Regular, '╭');
+        let sprite_braille = atlas.glyph(fam, Face::Regular, '⣿');
+        let bitmap = atlas.glyph(fam, Face::Regular, '😀');
+        let composite = atlas.cluster(fam, Face::Regular, "x\u{0301}");
+        let external = atlas.allocate_slot();
+
+        assert!(!atlas.is_bitmap_slot(BLANK_SLOT) && !atlas.is_sprite_slot(BLANK_SLOT));
+        assert!(!atlas.is_bitmap_slot(outline) && !atlas.is_sprite_slot(outline));
+        assert!(!atlas.is_bitmap_slot(sprite_box) && atlas.is_sprite_slot(sprite_box));
+        assert!(!atlas.is_bitmap_slot(sprite_braille) && atlas.is_sprite_slot(sprite_braille));
+        assert!(atlas.is_bitmap_slot(bitmap) && !atlas.is_sprite_slot(bitmap));
+        assert!(!atlas.is_bitmap_slot(composite) && !atlas.is_sprite_slot(composite));
+        assert!(!atlas.is_bitmap_slot(external) && !atlas.is_sprite_slot(external));
+        assert!(!atlas.is_bitmap_slot(u32::MAX) && !atlas.is_sprite_slot(u32::MAX));
+
+        for slot in 0..atlas.slot_count() {
+            assert_eq!(
+                atlas.is_bitmap_slot(slot),
+                atlas.bitmap_sources.contains_key(&slot),
+                "bitmap mode mismatch at slot {slot}"
+            );
+            assert_eq!(
+                atlas.is_sprite_slot(slot),
+                atlas.sprite_sources.contains_key(&slot),
+                "sprite mode mismatch at slot {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_text_into_ascii_fast_path_matches_grapheme_reference() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root");
+        let specs = crate::default_font_chain(&workspace_root.join("assets/fonts"));
+        let mut atlas_fast = FontAtlas::load(&specs).expect("load fast atlas");
+        let mut atlas_ref = FontAtlas::load(&specs).expect("load ref atlas");
+        let fam = atlas_fast.default_family();
+
+        let samples = [
+            "",
+            "   ",
+            "Hello, world! 0123456789 ~!@#$%^&*()-_=+[]{}|;:',.<>/?",
+            "\x00\x01\t\r\n\x1f leading and \r\n trailing \x7f",
+            " \r\n\t ",
+            "a b  c   d",
+        ];
+
+        // Check both cold (first pass) and warm (second pass) parity against grapheme_clusters.
+        for _pass in 0..2 {
+            for face in [Face::Regular, Face::Bold, Face::Italic, Face::BoldItalic] {
+                for &text in &samples {
+                    let mut fast_out = Vec::new();
+                    let fast_cols = atlas_fast.resolve_text_into(fam, face, text, &mut fast_out);
+
+                    let mut ref_out = Vec::new();
+                    let mut ref_cols = 0u32;
+                    for cluster in grapheme_clusters(text) {
+                        let span_cols = cluster_display_width(cluster);
+                        if span_cols > 0 && !is_blank_cluster(cluster) {
+                            let slot = atlas_ref.cluster(fam, face, cluster);
+                            if slot != BLANK_SLOT {
+                                ref_out.push(ResolvedTextGlyph {
+                                    slot,
+                                    col_offset: ref_cols,
+                                    span_cols,
+                                    is_bitmap: atlas_ref.is_bitmap_slot(slot),
+                                    is_sprite: atlas_ref.is_sprite_slot(slot),
+                                });
+                            }
+                        }
+                        ref_cols = ref_cols.saturating_add(u32::from(span_cols));
+                    }
+
+                    assert_eq!(fast_cols, ref_cols, "col mismatch for {text:?} ({face:?})");
+                    assert_eq!(fast_out, ref_out, "glyph mismatch for {text:?} ({face:?})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sprite_lut_and_cached_iterators_match_direct_routing() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root");
+        let specs = crate::default_font_chain(&workspace_root.join("assets/fonts"));
+        let emoji =
+            crate::EmojiSheetIndex::load(&workspace_root.join("assets/atlas/emoji-sheet.bin"))
+                .expect("load emoji-sheet.bin");
+        let mut atlas = FontAtlas::load(&specs)
+            .expect("load default font chain")
+            .with_emoji_source(emoji);
+        let fam = atlas.default_family();
+
+        // Warm all 160 box-drawing + block-element sprites via Regular and check Bold hits LUT.
+        for cp in SPRITE_LUT_BASE..SPRITE_LUT_BASE + SPRITE_LUT_LEN as u32 {
+            let reg = atlas.glyph_u32(fam, Face::Regular, cp);
+            assert_ne!(reg, BLANK_SLOT);
+            assert!(atlas.is_sprite_slot(reg));
+            let bold = atlas.glyph_u32(fam, Face::Bold, cp);
+            assert_eq!(bold, reg, "sprite U+{cp:04X} must be face-independent");
+        }
+        let lambda = atlas.glyph(fam, Face::Regular, 'λ');
+        let rocket = atlas.glyph(fam, Face::Regular, '🚀');
+        let cluster = atlas.cluster(fam, Face::Regular, "x\u{0301}");
+
+        let scalars: FxHashMap<u32, Slot> = atlas.cached_scalars_for(fam, Face::Regular).collect();
+        assert_eq!(scalars.get(&('λ' as u32)), Some(&lambda));
+        assert_eq!(scalars.get(&('🚀' as u32)), Some(&rocket));
+        assert_eq!(
+            scalars.get(&0x2500),
+            Some(&atlas.glyph_u32(fam, Face::Regular, 0x2500))
+        );
+        assert_eq!(
+            scalars.get(&0x259F),
+            Some(&atlas.glyph_u32(fam, Face::Regular, 0x259F))
+        );
+        // Ensure zero duplicate codepoints from cached_scalars_for.
+        let scalar_vec: Vec<_> = atlas.cached_scalars_for(fam, Face::Regular).collect();
+        assert_eq!(scalar_vec.len(), scalars.len());
+
+        let clusters: FxHashMap<&str, Slot> =
+            atlas.cached_clusters_for(fam, Face::Regular).collect();
+        assert_eq!(clusters.get("x\u{0301}"), Some(&cluster));
+
+        // Cache invalidation clears sprite_lut, lookup_cache, and cluster_cache.
+        atlas.invalidate_routing_caches();
+        assert_eq!(atlas.cached_scalars_for(fam, Face::Regular).count(), 0);
+        assert_eq!(atlas.cached_clusters_for(fam, Face::Regular).count(), 0);
     }
 }

@@ -96,6 +96,190 @@ impl BandedDirty {
     }
 }
 
+/// Packed curve coordinates and per-axis bounds used during 4×4 band binning.
+#[derive(Clone, Copy)]
+struct PackedBandCurve {
+    p0x: u32,
+    p0y: u32,
+    p1x: u32,
+    p1y: u32,
+    p2x: u32,
+    p2y: u32,
+    min_x: u32,
+    max_x: u32,
+    min_y: u32,
+    max_y: u32,
+}
+
+/// Reusable per-slot band-binning scratch buffers retained on [`BandedSlugBuffer`] so
+/// [`BandedSlugBuffer::sync_slots`] performs zero per-slot heap allocations in steady state.
+#[derive(Default)]
+struct BandScratch {
+    curves: Vec<PackedBandCurve>,
+    h_bands: [Vec<PackedBandCurve>; 4],
+    v_bands: [Vec<PackedBandCurve>; 4],
+}
+
+impl BandScratch {
+    /// Populate `self.h_bands` and `self.v_bands` from `raw_curves[curve_start..+curve_count]`,
+    /// returning `(bbox_u32, total_texels)` ready to pack into a flat `RGBA32Uint` slice.
+    fn prepare(
+        &mut self,
+        raw_curves: &[u32],
+        curve_start: u32,
+        curve_count: u32,
+        full_cell_domain: bool,
+    ) -> (u32, usize) {
+        self.curves.clear();
+        for band in &mut self.h_bands {
+            band.clear();
+        }
+        for band in &mut self.v_bands {
+            band.clear();
+        }
+
+        let count = curve_count.min(MAX_BANDED_CURVES) as usize;
+        if self.curves.capacity() < count {
+            self.curves.reserve(count - self.curves.len());
+        }
+        let mut glyph_min_x = 65535u32;
+        let mut glyph_min_y = 65535u32;
+        let mut glyph_max_x = 0u32;
+        let mut glyph_max_y = 0u32;
+
+        for i in 0..count {
+            let base = ((curve_start as usize) + i) * (U32S_PER_CURVE as usize);
+            if base + 6 > raw_curves.len() {
+                break;
+            }
+            let p0x = raw_curves[base] & 0xFFFF;
+            let p0y = raw_curves[base + 1] & 0xFFFF;
+            let p1x = raw_curves[base + 2] & 0xFFFF;
+            let p1y = raw_curves[base + 3] & 0xFFFF;
+            let p2x = raw_curves[base + 4] & 0xFFFF;
+            let p2y = raw_curves[base + 5] & 0xFFFF;
+            let min_x = p0x.min(p1x).min(p2x);
+            let max_x = p0x.max(p1x).max(p2x);
+            let min_y = p0y.min(p1y).min(p2y);
+            let max_y = p0y.max(p1y).max(p2y);
+            glyph_min_x = glyph_min_x.min(min_x);
+            glyph_min_y = glyph_min_y.min(min_y);
+            glyph_max_x = glyph_max_x.max(max_x);
+            glyph_max_y = glyph_max_y.max(max_y);
+            self.curves.push(PackedBandCurve {
+                p0x,
+                p0y,
+                p1x,
+                p1y,
+                p2x,
+                p2y,
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+            });
+        }
+
+        let (bx0_u8, by0_u8, bx1_u8, by1_u8) = if full_cell_domain || self.curves.is_empty() {
+            (0u32, 0u32, 255u32, 255u32)
+        } else {
+            // Outward-rounded u8 bbox (`u8 * 257 <= u16` for min, `u8 * 257 >= u16` for max).
+            let x0 = (glyph_min_x / 257).min(255);
+            let y0 = (glyph_min_y / 257).min(255);
+            let x1 = glyph_max_x.div_ceil(257).min(255).max(x0);
+            let y1 = glyph_max_y.div_ceil(257).min(255).max(y0);
+            (x0, y0, x1, y1)
+        };
+        let bbox_u32 = bx0_u8 | (by0_u8 << 8) | (bx1_u8 << 16) | (by1_u8 << 24);
+
+        let bx0 = bx0_u8 as f32 / 255.0;
+        let by0 = by0_u8 as f32 / 255.0;
+        let bx1 = bx1_u8 as f32 / 255.0;
+        let by1 = by1_u8 as f32 / 255.0;
+        let band_width = (bx1 - bx0).max(1.0 / 255.0);
+        let band_height = (by1 - by0).max(1.0 / 255.0);
+        const BAND_EPS: f32 = 2e-4;
+
+        for &curve in &self.curves {
+            // Purely horizontal curves never cross a horizontal ray; purely vertical never cross vertical.
+            if !(curve.p0y == curve.p1y && curve.p1y == curve.p2y) {
+                let cy0 = curve.min_y as f32 / 65535.0;
+                let cy1 = curve.max_y as f32 / 65535.0;
+                for (b, band) in self.h_bands.iter_mut().enumerate() {
+                    let lo = if b == 0 {
+                        f32::NEG_INFINITY
+                    } else {
+                        by0 + (b as f32) * 0.25 * band_height - BAND_EPS
+                    };
+                    let hi = if b == 3 {
+                        f32::INFINITY
+                    } else {
+                        by0 + ((b + 1) as f32) * 0.25 * band_height + BAND_EPS
+                    };
+                    if cy1 >= lo && cy0 <= hi {
+                        band.push(curve);
+                    }
+                }
+            }
+            if !(curve.p0x == curve.p1x && curve.p1x == curve.p2x) {
+                let cx0 = curve.min_x as f32 / 65535.0;
+                let cx1 = curve.max_x as f32 / 65535.0;
+                for (b, band) in self.v_bands.iter_mut().enumerate() {
+                    let lo = if b == 0 {
+                        f32::NEG_INFINITY
+                    } else {
+                        bx0 + (b as f32) * 0.25 * band_width - BAND_EPS
+                    };
+                    let hi = if b == 3 {
+                        f32::INFINITY
+                    } else {
+                        bx0 + ((b + 1) as f32) * 0.25 * band_width + BAND_EPS
+                    };
+                    if cx1 >= lo && cx0 <= hi {
+                        band.push(curve);
+                    }
+                }
+            }
+        }
+
+        for band in &mut self.h_bands {
+            band.sort_unstable_by_key(|a| std::cmp::Reverse(a.max_x));
+        }
+        for band in &mut self.v_bands {
+            band.sort_unstable_by_key(|a| std::cmp::Reverse(a.max_y));
+        }
+
+        let total_entries: usize = self.h_bands.iter().chain(&self.v_bands).map(Vec::len).sum();
+        (bbox_u32, 2 + total_entries)
+    }
+
+    /// Pack the prepared 2 header texels + sorted H/V band entries directly into `dst`
+    /// (must have length `total_texels * U32S_PER_TEXEL`).
+    fn write_into(&self, dst: &mut [u32]) {
+        let mut cursor = 0u32;
+        for (i, band) in self.h_bands.iter().enumerate() {
+            let cnt = band.len() as u32;
+            dst[i] = (cursor & 0xFFFF) | ((cnt & 0xFFFF) << 16);
+            cursor += cnt;
+        }
+        for (i, band) in self.v_bands.iter().enumerate() {
+            let cnt = band.len() as u32;
+            dst[4 + i] = (cursor & 0xFFFF) | ((cnt & 0xFFFF) << 16);
+            cursor += cnt;
+        }
+        let mut w = 8usize;
+        for band in self.h_bands.iter().chain(&self.v_bands) {
+            for c in band {
+                dst[w] = c.p0x | (c.p0y << 16);
+                dst[w + 1] = c.p1x | (c.p1y << 16);
+                dst[w + 2] = c.p2x | (c.p2y << 16);
+                dst[w + 3] = c.max_x | (c.max_y << 16);
+                w += 4;
+            }
+        }
+    }
+}
+
 /// CPU-side backing buffers for the 4×4 banded Slug `curves` and `glyphmap` `RGBA32Uint` textures.
 ///
 /// Renderers such as `glyph-compose` sync newly encoded [`FontAtlas`] slots into this buffer
@@ -108,6 +292,7 @@ pub struct BandedSlugBuffer {
     map_data: Vec<u32>,
     map_rows: u32,
     map_gen: u64,
+    scratch: BandScratch,
 }
 
 impl BandedSlugBuffer {
@@ -128,6 +313,7 @@ impl BandedSlugBuffer {
             map_data: vec![0u32; map_len],
             map_rows,
             map_gen: 0,
+            scratch: BandScratch::default(),
         }
     }
 
@@ -239,13 +425,14 @@ impl BandedSlugBuffer {
             let mapped = if (mode == GLYPH_MODE_OUTLINE || mode == GLYPH_MODE_SPRITE)
                 && curve_count > 0
             {
-                let (bbox_u32, texels) = encode_banded_glyph_texels(
+                let (bbox_u32, n_texels_usize) = self.scratch.prepare(
                     raw_curves,
                     curve_start,
                     curve_count,
                     mode == GLYPH_MODE_SPRITE,
                 );
-                let n_texels = (texels.len() / (U32S_PER_TEXEL as usize)) as u32;
+                let n_texels = n_texels_usize as u32;
+                let n_words = n_texels_usize * (U32S_PER_TEXEL as usize);
                 let base_texel = self.curve_texels;
                 let end_texel = base_texel + n_texels;
                 let cur_curve_cap = TEXTURE_WIDTH * self.curve_rows;
@@ -263,7 +450,8 @@ impl BandedSlugBuffer {
                     curve_grew = true;
                 }
                 let dst_word = (base_texel as usize) * (U32S_PER_TEXEL as usize);
-                self.curve_data[dst_word..dst_word + texels.len()].copy_from_slice(&texels);
+                self.scratch
+                    .write_into(&mut self.curve_data[dst_word..dst_word + n_words]);
                 self.curve_texels = end_texel;
                 let capped_count = curve_count.min(MAX_BANDED_CURVES);
                 let extra = if mode == GLYPH_MODE_OUTLINE {
@@ -307,157 +495,11 @@ pub fn encode_banded_glyph_texels(
     curve_count: u32,
     full_cell_domain: bool,
 ) -> (u32, Vec<u32>) {
-    #[derive(Clone, Copy)]
-    struct PackedBandCurve {
-        p0x: u32,
-        p0y: u32,
-        p1x: u32,
-        p1y: u32,
-        p2x: u32,
-        p2y: u32,
-        min_x: u32,
-        max_x: u32,
-        min_y: u32,
-        max_y: u32,
-    }
-
-    let count = curve_count.min(MAX_BANDED_CURVES) as usize;
-    let mut curves = Vec::with_capacity(count);
-    let mut glyph_min_x = 65535u32;
-    let mut glyph_min_y = 65535u32;
-    let mut glyph_max_x = 0u32;
-    let mut glyph_max_y = 0u32;
-
-    for i in 0..count {
-        let base = ((curve_start as usize) + i) * (U32S_PER_CURVE as usize);
-        if base + 6 > raw_curves.len() {
-            break;
-        }
-        let p0x = raw_curves[base] & 0xFFFF;
-        let p0y = raw_curves[base + 1] & 0xFFFF;
-        let p1x = raw_curves[base + 2] & 0xFFFF;
-        let p1y = raw_curves[base + 3] & 0xFFFF;
-        let p2x = raw_curves[base + 4] & 0xFFFF;
-        let p2y = raw_curves[base + 5] & 0xFFFF;
-        let min_x = p0x.min(p1x).min(p2x);
-        let max_x = p0x.max(p1x).max(p2x);
-        let min_y = p0y.min(p1y).min(p2y);
-        let max_y = p0y.max(p1y).max(p2y);
-        glyph_min_x = glyph_min_x.min(min_x);
-        glyph_min_y = glyph_min_y.min(min_y);
-        glyph_max_x = glyph_max_x.max(max_x);
-        glyph_max_y = glyph_max_y.max(max_y);
-        curves.push(PackedBandCurve {
-            p0x,
-            p0y,
-            p1x,
-            p1y,
-            p2x,
-            p2y,
-            min_x,
-            max_x,
-            min_y,
-            max_y,
-        });
-    }
-
-    let (bx0_u8, by0_u8, bx1_u8, by1_u8) = if full_cell_domain || curves.is_empty() {
-        (0u32, 0u32, 255u32, 255u32)
-    } else {
-        // Outward-rounded u8 bbox (`u8 * 257 <= u16` for min, `u8 * 257 >= u16` for max).
-        let x0 = (glyph_min_x / 257).min(255);
-        let y0 = (glyph_min_y / 257).min(255);
-        let x1 = glyph_max_x.div_ceil(257).min(255).max(x0);
-        let y1 = glyph_max_y.div_ceil(257).min(255).max(y0);
-        (x0, y0, x1, y1)
-    };
-    let bbox_u32 = bx0_u8 | (by0_u8 << 8) | (bx1_u8 << 16) | (by1_u8 << 24);
-
-    let bx0 = bx0_u8 as f32 / 255.0;
-    let by0 = by0_u8 as f32 / 255.0;
-    let bx1 = bx1_u8 as f32 / 255.0;
-    let by1 = by1_u8 as f32 / 255.0;
-    let band_width = (bx1 - bx0).max(1.0 / 255.0);
-    let band_height = (by1 - by0).max(1.0 / 255.0);
-    const BAND_EPS: f32 = 2e-4;
-
-    let mut h_bands: [Vec<PackedBandCurve>; 4] = Default::default();
-    let mut v_bands: [Vec<PackedBandCurve>; 4] = Default::default();
-
-    for &curve in &curves {
-        // Purely horizontal curves never cross a horizontal ray; purely vertical never cross vertical.
-        if !(curve.p0y == curve.p1y && curve.p1y == curve.p2y) {
-            let cy0 = curve.min_y as f32 / 65535.0;
-            let cy1 = curve.max_y as f32 / 65535.0;
-            for (b, band) in h_bands.iter_mut().enumerate() {
-                let lo = if b == 0 {
-                    f32::NEG_INFINITY
-                } else {
-                    by0 + (b as f32) * 0.25 * band_height - BAND_EPS
-                };
-                let hi = if b == 3 {
-                    f32::INFINITY
-                } else {
-                    by0 + ((b + 1) as f32) * 0.25 * band_height + BAND_EPS
-                };
-                if cy1 >= lo && cy0 <= hi {
-                    band.push(curve);
-                }
-            }
-        }
-        if !(curve.p0x == curve.p1x && curve.p1x == curve.p2x) {
-            let cx0 = curve.min_x as f32 / 65535.0;
-            let cx1 = curve.max_x as f32 / 65535.0;
-            for (b, band) in v_bands.iter_mut().enumerate() {
-                let lo = if b == 0 {
-                    f32::NEG_INFINITY
-                } else {
-                    bx0 + (b as f32) * 0.25 * band_width - BAND_EPS
-                };
-                let hi = if b == 3 {
-                    f32::INFINITY
-                } else {
-                    bx0 + ((b + 1) as f32) * 0.25 * band_width + BAND_EPS
-                };
-                if cx1 >= lo && cx0 <= hi {
-                    band.push(curve);
-                }
-            }
-        }
-    }
-
-    for band in &mut h_bands {
-        band.sort_unstable_by_key(|a| std::cmp::Reverse(a.max_x));
-    }
-    for band in &mut v_bands {
-        band.sort_unstable_by_key(|a| std::cmp::Reverse(a.max_y));
-    }
-
-    let total_entries: usize = h_bands.iter().chain(&v_bands).map(Vec::len).sum();
-    let mut out = Vec::with_capacity((2 + total_entries) * (U32S_PER_TEXEL as usize));
-    let mut h_hdr = [0u32; 4];
-    let mut v_hdr = [0u32; 4];
-    let mut cursor = 0u32;
-    for (i, band) in h_bands.iter().enumerate() {
-        let cnt = band.len() as u32;
-        h_hdr[i] = (cursor & 0xFFFF) | ((cnt & 0xFFFF) << 16);
-        cursor += cnt;
-    }
-    for (i, band) in v_bands.iter().enumerate() {
-        let cnt = band.len() as u32;
-        v_hdr[i] = (cursor & 0xFFFF) | ((cnt & 0xFFFF) << 16);
-        cursor += cnt;
-    }
-    out.extend_from_slice(&h_hdr);
-    out.extend_from_slice(&v_hdr);
-    for band in h_bands.iter().chain(&v_bands) {
-        for c in band {
-            out.push(c.p0x | (c.p0y << 16));
-            out.push(c.p1x | (c.p1y << 16));
-            out.push(c.p2x | (c.p2y << 16));
-            out.push(c.max_x | (c.max_y << 16));
-        }
-    }
+    let mut scratch = BandScratch::default();
+    let (bbox_u32, total_texels) =
+        scratch.prepare(raw_curves, curve_start, curve_count, full_cell_domain);
+    let mut out = vec![0u32; total_texels * (U32S_PER_TEXEL as usize)];
+    scratch.write_into(&mut out);
     (bbox_u32, out)
 }
 
@@ -667,5 +709,61 @@ mod tests {
             entry[3], expected_cell,
             "bitmap extra must hold emoji cell/sparse idx"
         );
+    }
+
+    #[test]
+    fn sync_slots_matches_encode_banded_glyph_texels_and_reuses_scratch() {
+        let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let specs = crate::default_font_chain_lazy(&fonts_dir, crate::MONASPACE_NEON_FAMILY);
+        let mut atlas = FontAtlas::load(&specs).expect("load bundled font chain");
+        let fam = atlas.default_family();
+
+        for ch in ('!'..='~').chain("─│┌┐└┘╭╮╰╯█░▒▓".chars()) {
+            let _ = atlas.glyph(fam, crate::Face::Regular, ch);
+        }
+        let n = atlas.slot_count();
+
+        let mut banded = BandedSlugBuffer::new(16, 2);
+        let _ = banded.sync_slots(&atlas, 0..n);
+
+        // Every outline/sprite slot synced directly into curve_data must be bit-exact with
+        // encode_banded_glyph_texels.
+        let raw_curves = atlas.curve_texture().data;
+        let banded_curves = banded.curve_texture().data;
+        for slot in 1..n {
+            let raw = atlas.map_entry(slot);
+            let [curve_start, curve_count, mode, _arg] = raw;
+            if (mode == GLYPH_MODE_OUTLINE || mode == GLYPH_MODE_SPRITE) && curve_count > 0 {
+                let (ref_bbox, ref_words) = encode_banded_glyph_texels(
+                    raw_curves,
+                    curve_start,
+                    curve_count,
+                    mode == GLYPH_MODE_SPRITE,
+                );
+                let entry = banded.map_entry(slot);
+                let start_word = (entry[0] as usize) * (U32S_PER_TEXEL as usize);
+                assert_eq!(
+                    &banded_curves[start_word..start_word + ref_words.len()],
+                    ref_words.as_slice(),
+                    "banded curve words mismatch at slot {slot}"
+                );
+                if mode == GLYPH_MODE_OUTLINE {
+                    assert_eq!(entry[3], ref_bbox, "bbox mismatch at slot {slot}");
+                }
+            }
+        }
+
+        // Steady-state reuse: re-syncing slots does not reallocate BandScratch vectors.
+        let curves_ptr = banded.scratch.curves.as_ptr();
+        let h_ptrs: [usize; 4] =
+            std::array::from_fn(|i| banded.scratch.h_bands[i].as_ptr() as usize);
+        let v_ptrs: [usize; 4] =
+            std::array::from_fn(|i| banded.scratch.v_bands[i].as_ptr() as usize);
+        let _ = banded.sync_slots(&atlas, 1..n);
+        assert_eq!(banded.scratch.curves.as_ptr(), curves_ptr);
+        for i in 0..4 {
+            assert_eq!(banded.scratch.h_bands[i].as_ptr() as usize, h_ptrs[i]);
+            assert_eq!(banded.scratch.v_bands[i].as_ptr() as usize, v_ptrs[i]);
+        }
     }
 }

@@ -34,6 +34,7 @@ pub mod constants;
 pub mod emoji;
 pub mod encode;
 pub mod families;
+pub(crate) mod fast_hash;
 pub mod metrics;
 pub mod raster;
 pub mod sprites;

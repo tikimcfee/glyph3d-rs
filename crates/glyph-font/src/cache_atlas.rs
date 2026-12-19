@@ -6,7 +6,19 @@
 //! [`GlyphCacheAtlas::take_bakes`] each frame and rasterize only the newly missed tiles using the
 //! analytic Slug shader as the single source of truth for coverage.
 
-use std::collections::HashMap;
+use crate::fast_hash::FxHashMap;
+
+/// Maximum `FontAtlas` slot index mirrored in the flat first-tier lookup table (`65,536 × 8 B`
+/// = `512 KiB` upper bound; huge synthetic slot IDs fall through to [`GlyphCacheAtlas::entries`]).
+const FAST_SLOT_CAP: usize = 65_536;
+
+/// Sentinel entry in [`GlyphCacheAtlas::fast_by_slot`] (`width_px == 0` is never accepted).
+const EMPTY_FAST_ENTRY: GlyphCacheEntry = GlyphCacheEntry {
+    x: 0,
+    y: 0,
+    width_px: 0,
+    height_px: 0,
+};
 
 /// Default transparent gutter (in texels) reserved on every side of each cached glyph tile.
 pub const CACHE_GUTTER_PX: u16 = 1;
@@ -90,7 +102,9 @@ pub struct GlyphCacheAtlas {
     needs_clear: bool,
     shelves: Vec<Shelf>,
     next_shelf_y: u16,
-    entries: HashMap<GlyphCacheKey, GlyphCacheEntry>,
+    entries: FxHashMap<GlyphCacheKey, GlyphCacheEntry>,
+    /// Flat MRU first-tier cache indexed by `key.slot` (`EMPTY_FAST_ENTRY` when unpopulated).
+    fast_by_slot: Vec<GlyphCacheEntry>,
     pending_bakes: Vec<PendingGlyphBake>,
 }
 
@@ -127,7 +141,8 @@ impl GlyphCacheAtlas {
             needs_clear: true,
             shelves: Vec::new(),
             next_shelf_y: 0,
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
+            fast_by_slot: Vec::new(),
             pending_bakes: Vec::new(),
         }
     }
@@ -182,8 +197,17 @@ impl GlyphCacheAtlas {
     }
 
     /// Look up `key` without allocating.
+    #[inline]
     #[must_use]
     pub fn get(&self, key: GlyphCacheKey) -> Option<GlyphCacheEntry> {
+        if key.width_px == 0 || key.height_px == 0 {
+            return None;
+        }
+        if let Some(&entry) = self.fast_by_slot.get(key.slot as usize) {
+            if entry.width_px == key.width_px && entry.height_px == key.height_px {
+                return Some(entry);
+            }
+        }
         self.entries.get(&key).copied()
     }
 
@@ -216,11 +240,29 @@ impl GlyphCacheAtlas {
     /// above `max_glyph_w` / `max_glyph_h`); callers fall back to analytic Slug for that glyph.
     /// When the atlas is full, calls [`Self::clear`] (bumping [`Self::epoch`]) and packs `key`
     /// into the freshly cleared atlas.
+    #[inline]
     pub fn get_or_insert(&mut self, key: GlyphCacheKey) -> Option<GlyphCacheEntry> {
+        if key.slot == 0 || key.width_px == 0 || key.height_px == 0 {
+            return None;
+        }
+        let slot_idx = key.slot as usize;
+        if let Some(&entry) = self.fast_by_slot.get(slot_idx) {
+            if entry.width_px == key.width_px && entry.height_px == key.height_px {
+                return Some(entry);
+            }
+        }
+        self.get_or_insert_slow(key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_or_insert_slow(&mut self, key: GlyphCacheKey) -> Option<GlyphCacheEntry> {
         if !self.accepts(key) {
             return None;
         }
+        let slot_idx = key.slot as usize;
         if let Some(&entry) = self.entries.get(&key) {
+            self.record_fast_slot(slot_idx, entry);
             return Some(entry);
         }
         let entry = match self.try_alloc(key.width_px, key.height_px) {
@@ -231,13 +273,25 @@ impl GlyphCacheAtlas {
             }
         };
         self.entries.insert(key, entry);
+        self.record_fast_slot(slot_idx, entry);
         self.pending_bakes.push(PendingGlyphBake { key, entry });
         Some(entry)
+    }
+
+    #[inline]
+    fn record_fast_slot(&mut self, slot_idx: usize, entry: GlyphCacheEntry) {
+        if slot_idx < FAST_SLOT_CAP {
+            if slot_idx >= self.fast_by_slot.len() {
+                self.fast_by_slot.resize(slot_idx + 1, EMPTY_FAST_ENTRY);
+            }
+            self.fast_by_slot[slot_idx] = entry;
+        }
     }
 
     /// Drop every cached glyph entry, bump [`Self::epoch`], and mark the GPU texture to clear.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.fast_by_slot.clear();
         self.shelves.clear();
         self.pending_bakes.clear();
         self.next_shelf_y = 0;
@@ -482,5 +536,59 @@ mod tests {
         );
         assert_eq!(atlas.len(), 1);
         assert!(atlas.get(good).is_some());
+    }
+
+    #[test]
+    fn fast_slot_tier_handles_multi_size_mru_huge_slot_and_clear() {
+        let mut atlas = GlyphCacheAtlas::new(512, 512);
+        let k_small = GlyphCacheKey {
+            slot: 42,
+            width_px: 10,
+            height_px: 20,
+        };
+        let k_large = GlyphCacheKey {
+            slot: 42,
+            width_px: 16,
+            height_px: 32,
+        };
+        let e_small = atlas.get_or_insert(k_small).expect("small fits");
+        let e_large = atlas.get_or_insert(k_large).expect("large fits");
+        assert_ne!(e_small, e_large);
+
+        // Fast slot now holds k_large; looking up k_small hits secondary FxHashMap and promotes MRU.
+        assert_eq!(atlas.get(k_small), Some(e_small));
+        assert_eq!(atlas.get_or_insert(k_small), Some(e_small));
+        assert_eq!(atlas.fast_by_slot[42], e_small);
+        assert_eq!(atlas.get(k_large), Some(e_large));
+        assert_eq!(atlas.get_or_insert(k_large), Some(e_large));
+        assert_eq!(atlas.fast_by_slot[42], e_large);
+
+        // Invalid width_px == 0 never falsely hits EMPTY_FAST_ENTRY.
+        assert_eq!(
+            atlas.get(GlyphCacheKey {
+                slot: 1,
+                width_px: 0,
+                height_px: 0,
+            }),
+            None
+        );
+
+        // Huge slot above FAST_SLOT_CAP bypasses flat table without resizing fast_by_slot.
+        let k_huge = GlyphCacheKey {
+            slot: (FAST_SLOT_CAP as u32) + 999,
+            width_px: 12,
+            height_px: 24,
+        };
+        let e_huge = atlas.get_or_insert(k_huge).expect("huge slot fits");
+        assert!(atlas.fast_by_slot.len() <= FAST_SLOT_CAP);
+        assert_eq!(atlas.get(k_huge), Some(e_huge));
+        assert_eq!(atlas.get_or_insert(k_huge), Some(e_huge));
+
+        // Clear invalidates fast tier immediately.
+        atlas.clear();
+        assert!(atlas.fast_by_slot.is_empty());
+        assert_eq!(atlas.get(k_small), None);
+        assert_eq!(atlas.get(k_large), None);
+        assert_eq!(atlas.get(k_huge), None);
     }
 }
