@@ -274,7 +274,7 @@ pub(crate) struct ChunkPass2Output {
 /// Pass 2 over chunk `chunk_idx` of `inputs`, into `dest_addr`. The chunk's
 /// item, prepass, slot bases and the seed a mid-line chunk inherits (C15)
 /// are read from `inputs` here rather than passed one by one (C3).
-fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
+pub(crate) fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
     inputs: &super::emit::EmitInputs<'_, '_, T>,
     chunk_idx: usize,
     dest_addr: usize,
@@ -403,6 +403,30 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
     let ascii_adv = crate::text::fu_to_world(trie.metrics().advance_fu as i32, em_height_fu);
     let fast_table = trie.fast_byte_table();
     let ascii_fast_ok = trie.ascii_fast_path_valid();
+
+    // Compact 512 B L1-hot glyph-id LUT for pure-ASCII lines (vs 4 KiB `fast_table`) plus a
+    // bit-exact precomputed running-x table when `fold_unit <= 512`, removing per-char serial
+    // floating-point dependency chains while preserving exact f32 addition rounding.
+    const SEG_X_LUT_MAX: usize = 512;
+    let mut ascii_gids = [0u32; 128];
+    let use_seg_x_lut = ascii_fast_ok && fold_unit > 0 && (fold_unit as usize) <= SEG_X_LUT_MAX;
+    let mut seg_base_x = [0.0f32; SEG_X_LUT_MAX];
+    let mut seg_s_adv = [0.0f32; SEG_X_LUT_MAX + 1];
+    if ascii_fast_ok {
+        for (b, slot) in ascii_gids.iter_mut().enumerate().skip(0x20).take(0x5F) {
+            *slot = fast_table[b].glyph_id;
+        }
+        if use_seg_x_lut {
+            let limit = fold_unit as usize;
+            let mut s = 0.0f32;
+            for k in 0..limit {
+                seg_s_adv[k] = s;
+                seg_base_x[k] = (s as f64 + origin_x) as f32;
+                s += ascii_adv;
+            }
+            seg_s_adv[limit] = s;
+        }
+    }
     // A chunk's tabs are measured from its seed, `initial_line_adv`: the
     // aggregation's true line state at the chunk's start (2026-10-11).
     let tabs = TabStops::of(p, ascii_adv);
@@ -470,6 +494,7 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
                 let mut x_page = 0i64;
                 let mut line_adv_f64 = line_adv;
                 let mut seg_adv_f32 = seg_adv;
+                let line_use_seg_lut = use_seg_x_lut && seg_adv_f32 == 0.0;
                 // The last run's advance before its reset: the newline's x
                 // when the line does not end on a fold-unit boundary.
                 let mut last_seg_adv = seg_adv_f32;
@@ -566,10 +591,19 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
                     };
 
                     let ascii_adv_f64 = ascii_adv as f64;
+                    let base_k = if line_use_seg_lut {
+                        seg_offset % seg_limit
+                    } else {
+                        0
+                    };
                     let mut char_idx_in_seg = 0usize;
 
-                    // 8-wide burst loop:
+                    // 8-wide burst loop (`ascii_fast_ok && is_pure_ascii` guarantees every byte
+                    // in `0x20..=0x7E` survives with non-zero glyph_id):
                     while char_idx_in_seg + 8 <= seg_bytes.len() {
+                        if has_blocks && cur_blk_count + 8 > SUBSEG_BLOCK_SIZE {
+                            break;
+                        }
                         let b0 = seg_bytes[char_idx_in_seg];
                         let b1 = seg_bytes[char_idx_in_seg + 1];
                         let b2 = seg_bytes[char_idx_in_seg + 2];
@@ -579,37 +613,40 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
                         let b6 = seg_bytes[char_idx_in_seg + 6];
                         let b7 = seg_bytes[char_idx_in_seg + 7];
 
-                        let g0 = fast_table[b0 as usize].glyph_id;
-                        let g1 = fast_table[b1 as usize].glyph_id;
-                        let g2 = fast_table[b2 as usize].glyph_id;
-                        let g3 = fast_table[b3 as usize].glyph_id;
-                        let g4 = fast_table[b4 as usize].glyph_id;
-                        let g5 = fast_table[b5 as usize].glyph_id;
-                        let g6 = fast_table[b6 as usize].glyph_id;
-                        let g7 = fast_table[b7 as usize].glyph_id;
+                        let g0 = ascii_gids[b0 as usize];
+                        let g1 = ascii_gids[b1 as usize];
+                        let g2 = ascii_gids[b2 as usize];
+                        let g3 = ascii_gids[b3 as usize];
+                        let g4 = ascii_gids[b4 as usize];
+                        let g5 = ascii_gids[b5 as usize];
+                        let g6 = ascii_gids[b6 as usize];
+                        let g7 = ascii_gids[b7 as usize];
+                        debug_assert!(
+                            g0 != 0
+                                && g1 != 0
+                                && g2 != 0
+                                && g3 != 0
+                                && g4 != 0
+                                && g5 != 0
+                                && g6 != 0
+                                && g7 != 0
+                        );
 
-                        if g0 != 0
-                            && g1 != 0
-                            && g2 != 0
-                            && g3 != 0
-                            && g4 != 0
-                            && g5 != 0
-                            && g6 != 0
-                            && g7 != 0
-                            && (!has_blocks || cur_blk_count + 8 <= SUBSEG_BLOCK_SIZE)
-                        {
-                            let char_idx0 = seg_offset + char_idx_in_seg;
+                        let char_idx0 = seg_offset + char_idx_in_seg;
 
-                            let adv0 = line_adv_f64;
-                            let adv1 = adv0 + ascii_adv_f64;
-                            let adv2 = adv1 + ascii_adv_f64;
-                            let adv3 = adv2 + ascii_adv_f64;
-                            let adv4 = adv3 + ascii_adv_f64;
-                            let adv5 = adv4 + ascii_adv_f64;
-                            let adv6 = adv5 + ascii_adv_f64;
-                            let adv7 = adv6 + ascii_adv_f64;
-                            line_adv_f64 = adv7 + ascii_adv_f64;
-
+                        let (x0, x1, x2, x3, x4, x5, x6, x7) = if line_use_seg_lut {
+                            let k = base_k + char_idx_in_seg;
+                            (
+                                seg_base_x[k],
+                                seg_base_x[k + 1],
+                                seg_base_x[k + 2],
+                                seg_base_x[k + 3],
+                                seg_base_x[k + 4],
+                                seg_base_x[k + 5],
+                                seg_base_x[k + 6],
+                                seg_base_x[k + 7],
+                            )
+                        } else if fold_unit > 0 {
                             let s0 = seg_adv_f32;
                             let s1 = s0 + ascii_adv;
                             let s2 = s1 + ascii_adv;
@@ -619,171 +656,168 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
                             let s6 = s5 + ascii_adv;
                             let s7 = s6 + ascii_adv;
                             seg_adv_f32 = s7 + ascii_adv;
-
-                            let (x0, x1, x2, x3, x4, x5, x6, x7) = if fold_unit > 0 {
-                                (
-                                    (s0 as f64 + origin_x) as f32,
-                                    (s1 as f64 + origin_x) as f32,
-                                    (s2 as f64 + origin_x) as f32,
-                                    (s3 as f64 + origin_x) as f32,
-                                    (s4 as f64 + origin_x) as f32,
-                                    (s5 as f64 + origin_x) as f32,
-                                    (s6 as f64 + origin_x) as f32,
-                                    (s7 as f64 + origin_x) as f32,
-                                )
-                            } else {
-                                (
-                                    (adv0 + origin_x) as f32,
-                                    (adv1 + origin_x) as f32,
-                                    (adv2 + origin_x) as f32,
-                                    (adv3 + origin_x) as f32,
-                                    (adv4 + origin_x) as f32,
-                                    (adv5 + origin_x) as f32,
-                                    (adv6 + origin_x) as f32,
-                                    (adv7 + origin_x) as f32,
-                                )
-                            };
-
-                            let (pos_x0, pos_x1, pos_x2, pos_x3, pos_x4, pos_x5, pos_x6, pos_x7) =
-                                if page_active {
-                                    (
-                                        (x0 as f64 + cached_page_x_off) as f32,
-                                        (x1 as f64 + cached_page_x_off) as f32,
-                                        (x2 as f64 + cached_page_x_off) as f32,
-                                        (x3 as f64 + cached_page_x_off) as f32,
-                                        (x4 as f64 + cached_page_x_off) as f32,
-                                        (x5 as f64 + cached_page_x_off) as f32,
-                                        (x6 as f64 + cached_page_x_off) as f32,
-                                        (x7 as f64 + cached_page_x_off) as f32,
-                                    )
-                                } else {
-                                    (x0, x1, x2, x3, x4, x5, x6, x7)
-                                };
-                            last_char_pos_x = pos_x7;
-
-                            if seg_first_survivor_x.is_nan() {
-                                seg_first_survivor_x = pos_x0;
-                            }
-                            seg_last_survivor_right = pos_x7 + ascii_adv;
-
-                            let (c0, c1, c2, c3, c4, c5, c6, c7) = if let Some(c) = flat_color {
-                                (c, c, c, c, c, c, c, c)
-                            } else if per_record_colors.is_some() {
-                                (
-                                    get_color(char_idx0),
-                                    get_color(char_idx0 + 1),
-                                    get_color(char_idx0 + 2),
-                                    get_color(char_idx0 + 3),
-                                    get_color(char_idx0 + 4),
-                                    get_color(char_idx0 + 5),
-                                    get_color(char_idx0 + 6),
-                                    get_color(char_idx0 + 7),
-                                )
-                            } else {
-                                let def = glyph_scene_data::layout_types::DEFAULT_COLOR_PACKED;
-                                (def, def, def, def, def, def, def, def)
-                            };
-
-                            // SAFETY: all eight glyphs survive (the guard above), so
-                            // these are this chunk's next eight slots, inside its
-                            // range; see the note at `out_ptr`.
-                            unsafe {
-                                E::emit_burst8(
-                                    out_ptr.add(survivor_out),
-                                    [
-                                        pos_x0, pos_x1, pos_x2, pos_x3, pos_x4, pos_x5, pos_x6,
-                                        pos_x7,
-                                    ],
-                                    [g0, g1, g2, g3, g4, g5, g6, g7],
-                                    [c0, c1, c2, c3, c4, c5, c6, c7],
-                                    frame,
-                                );
-                            }
-                            survivor_out += 8;
-
-                            if has_blocks {
-                                if pos_x0 < cur_blk_min_x {
-                                    cur_blk_min_x = pos_x0;
-                                }
-                                let burst_max_x = pos_x7 + qw;
-                                if burst_max_x > cur_blk_max_x {
-                                    cur_blk_max_x = burst_max_x;
-                                }
-                                if y_lo < cur_blk_min_y {
-                                    cur_blk_min_y = y_lo;
-                                }
-                                if y_hi > cur_blk_max_y {
-                                    cur_blk_max_y = y_hi;
-                                }
-                                if row_pz < cur_blk_min_z {
-                                    cur_blk_min_z = row_pz;
-                                }
-                                if row_pz > cur_blk_max_z {
-                                    cur_blk_max_z = row_pz;
-                                }
-                                cur_blk_count += 8;
-                                if cur_blk_count == SUBSEG_BLOCK_SIZE {
-                                    if cur_blk_min_x <= cur_blk_max_x
-                                        && cur_blk_min_y <= cur_blk_max_y
-                                    {
-                                        local_blocks.push(BlockCull {
-                                            min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
-                                            max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
-                                            slot_base: chunk_rel_slot
-                                                + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
-                                            slot_count: SUBSEG_BLOCK_SIZE as u32,
-                                        });
-                                    }
-                                    cur_blk_min_x = f32::INFINITY;
-                                    cur_blk_min_y = f32::INFINITY;
-                                    cur_blk_min_z = f32::INFINITY;
-                                    cur_blk_max_x = f32::NEG_INFINITY;
-                                    cur_blk_max_y = f32::NEG_INFINITY;
-                                    cur_blk_max_z = f32::NEG_INFINITY;
-                                    cur_blk_count = 0;
-                                }
-                            }
-
-                            char_idx_in_seg += 8;
-                            continue;
-                        }
-
-                        break;
-                    }
-
-                    // 4-wide burst loop:
-                    while char_idx_in_seg + 4 <= seg_bytes.len() {
-                        let b0 = seg_bytes[char_idx_in_seg];
-                        let b1 = seg_bytes[char_idx_in_seg + 1];
-                        let b2 = seg_bytes[char_idx_in_seg + 2];
-                        let b3 = seg_bytes[char_idx_in_seg + 3];
-
-                        let g0 = fast_table[b0 as usize].glyph_id;
-                        let g1 = fast_table[b1 as usize].glyph_id;
-                        let g2 = fast_table[b2 as usize].glyph_id;
-                        let g3 = fast_table[b3 as usize].glyph_id;
-
-                        if g0 != 0
-                            && g1 != 0
-                            && g2 != 0
-                            && g3 != 0
-                            && (!has_blocks || cur_blk_count + 4 <= SUBSEG_BLOCK_SIZE)
-                        {
-                            let char_idx0 = seg_offset + char_idx_in_seg;
-
+                            (
+                                (s0 as f64 + origin_x) as f32,
+                                (s1 as f64 + origin_x) as f32,
+                                (s2 as f64 + origin_x) as f32,
+                                (s3 as f64 + origin_x) as f32,
+                                (s4 as f64 + origin_x) as f32,
+                                (s5 as f64 + origin_x) as f32,
+                                (s6 as f64 + origin_x) as f32,
+                                (s7 as f64 + origin_x) as f32,
+                            )
+                        } else {
                             let adv0 = line_adv_f64;
                             let adv1 = adv0 + ascii_adv_f64;
                             let adv2 = adv1 + ascii_adv_f64;
                             let adv3 = adv2 + ascii_adv_f64;
-                            line_adv_f64 = adv3 + ascii_adv_f64;
+                            let adv4 = adv3 + ascii_adv_f64;
+                            let adv5 = adv4 + ascii_adv_f64;
+                            let adv6 = adv5 + ascii_adv_f64;
+                            let adv7 = adv6 + ascii_adv_f64;
+                            line_adv_f64 = adv7 + ascii_adv_f64;
+                            (
+                                (adv0 + origin_x) as f32,
+                                (adv1 + origin_x) as f32,
+                                (adv2 + origin_x) as f32,
+                                (adv3 + origin_x) as f32,
+                                (adv4 + origin_x) as f32,
+                                (adv5 + origin_x) as f32,
+                                (adv6 + origin_x) as f32,
+                                (adv7 + origin_x) as f32,
+                            )
+                        };
 
-                            let s0 = seg_adv_f32;
-                            let s1 = s0 + ascii_adv;
-                            let s2 = s1 + ascii_adv;
-                            let s3 = s2 + ascii_adv;
-                            seg_adv_f32 = s3 + ascii_adv;
+                        let (pos_x0, pos_x1, pos_x2, pos_x3, pos_x4, pos_x5, pos_x6, pos_x7) =
+                            if page_active {
+                                (
+                                    (x0 as f64 + cached_page_x_off) as f32,
+                                    (x1 as f64 + cached_page_x_off) as f32,
+                                    (x2 as f64 + cached_page_x_off) as f32,
+                                    (x3 as f64 + cached_page_x_off) as f32,
+                                    (x4 as f64 + cached_page_x_off) as f32,
+                                    (x5 as f64 + cached_page_x_off) as f32,
+                                    (x6 as f64 + cached_page_x_off) as f32,
+                                    (x7 as f64 + cached_page_x_off) as f32,
+                                )
+                            } else {
+                                (x0, x1, x2, x3, x4, x5, x6, x7)
+                            };
+                        last_char_pos_x = pos_x7;
 
-                            let (x0, x1, x2, x3) = if fold_unit > 0 {
+                        if seg_first_survivor_x.is_nan() {
+                            seg_first_survivor_x = pos_x0;
+                        }
+                        seg_last_survivor_right = pos_x7 + ascii_adv;
+
+                        let (c0, c1, c2, c3, c4, c5, c6, c7) = if let Some(c) = flat_color {
+                            (c, c, c, c, c, c, c, c)
+                        } else if per_record_colors.is_some() {
+                            (
+                                get_color(char_idx0),
+                                get_color(char_idx0 + 1),
+                                get_color(char_idx0 + 2),
+                                get_color(char_idx0 + 3),
+                                get_color(char_idx0 + 4),
+                                get_color(char_idx0 + 5),
+                                get_color(char_idx0 + 6),
+                                get_color(char_idx0 + 7),
+                            )
+                        } else {
+                            let def = glyph_scene_data::layout_types::DEFAULT_COLOR_PACKED;
+                            (def, def, def, def, def, def, def, def)
+                        };
+
+                        // SAFETY: all eight glyphs survive (`ascii_fast_ok && is_pure_ascii`),
+                        // so these are this chunk's next eight slots, inside its range.
+                        unsafe {
+                            E::emit_burst8(
+                                out_ptr.add(survivor_out),
+                                [
+                                    pos_x0, pos_x1, pos_x2, pos_x3, pos_x4, pos_x5, pos_x6, pos_x7,
+                                ],
+                                [g0, g1, g2, g3, g4, g5, g6, g7],
+                                [c0, c1, c2, c3, c4, c5, c6, c7],
+                                frame,
+                            );
+                        }
+                        survivor_out += 8;
+
+                        if has_blocks {
+                            if pos_x0 < cur_blk_min_x {
+                                cur_blk_min_x = pos_x0;
+                            }
+                            let burst_max_x = pos_x7 + qw;
+                            if burst_max_x > cur_blk_max_x {
+                                cur_blk_max_x = burst_max_x;
+                            }
+                            if y_lo < cur_blk_min_y {
+                                cur_blk_min_y = y_lo;
+                            }
+                            if y_hi > cur_blk_max_y {
+                                cur_blk_max_y = y_hi;
+                            }
+                            if row_pz < cur_blk_min_z {
+                                cur_blk_min_z = row_pz;
+                            }
+                            if row_pz > cur_blk_max_z {
+                                cur_blk_max_z = row_pz;
+                            }
+                            cur_blk_count += 8;
+                            if cur_blk_count == SUBSEG_BLOCK_SIZE {
+                                if cur_blk_min_x <= cur_blk_max_x && cur_blk_min_y <= cur_blk_max_y
+                                {
+                                    local_blocks.push(BlockCull {
+                                        min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
+                                        max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
+                                        slot_base: chunk_rel_slot
+                                            + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
+                                        slot_count: SUBSEG_BLOCK_SIZE as u32,
+                                    });
+                                }
+                                cur_blk_min_x = f32::INFINITY;
+                                cur_blk_min_y = f32::INFINITY;
+                                cur_blk_min_z = f32::INFINITY;
+                                cur_blk_max_x = f32::NEG_INFINITY;
+                                cur_blk_max_y = f32::NEG_INFINITY;
+                                cur_blk_max_z = f32::NEG_INFINITY;
+                                cur_blk_count = 0;
+                            }
+                        }
+
+                        char_idx_in_seg += 8;
+                    }
+
+                    // 4-wide burst loop:
+                    while char_idx_in_seg + 4 <= seg_bytes.len() {
+                        if !has_blocks || cur_blk_count + 4 <= SUBSEG_BLOCK_SIZE {
+                            let b0 = seg_bytes[char_idx_in_seg];
+                            let b1 = seg_bytes[char_idx_in_seg + 1];
+                            let b2 = seg_bytes[char_idx_in_seg + 2];
+                            let b3 = seg_bytes[char_idx_in_seg + 3];
+
+                            let g0 = ascii_gids[b0 as usize];
+                            let g1 = ascii_gids[b1 as usize];
+                            let g2 = ascii_gids[b2 as usize];
+                            let g3 = ascii_gids[b3 as usize];
+                            debug_assert!(g0 != 0 && g1 != 0 && g2 != 0 && g3 != 0);
+
+                            let char_idx0 = seg_offset + char_idx_in_seg;
+
+                            let (x0, x1, x2, x3) = if line_use_seg_lut {
+                                let k = base_k + char_idx_in_seg;
+                                (
+                                    seg_base_x[k],
+                                    seg_base_x[k + 1],
+                                    seg_base_x[k + 2],
+                                    seg_base_x[k + 3],
+                                )
+                            } else if fold_unit > 0 {
+                                let s0 = seg_adv_f32;
+                                let s1 = s0 + ascii_adv;
+                                let s2 = s1 + ascii_adv;
+                                let s3 = s2 + ascii_adv;
+                                seg_adv_f32 = s3 + ascii_adv;
                                 (
                                     (s0 as f64 + origin_x) as f32,
                                     (s1 as f64 + origin_x) as f32,
@@ -791,6 +825,11 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
                                     (s3 as f64 + origin_x) as f32,
                                 )
                             } else {
+                                let adv0 = line_adv_f64;
+                                let adv1 = adv0 + ascii_adv_f64;
+                                let adv2 = adv1 + ascii_adv_f64;
+                                let adv3 = adv2 + ascii_adv_f64;
+                                line_adv_f64 = adv3 + ascii_adv_f64;
                                 (
                                     (adv0 + origin_x) as f32,
                                     (adv1 + origin_x) as f32,
@@ -834,9 +873,8 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
                                 )
                             };
 
-                            // SAFETY: all four glyphs survive (the guard above), so
-                            // these are this chunk's next four slots, inside its range;
-                            // see the note at `out_ptr`.
+                            // SAFETY: all four glyphs survive (`ascii_fast_ok && is_pure_ascii`),
+                            // so these are this chunk's next four slots, inside its range.
                             unsafe {
                                 E::emit_burst4(
                                     out_ptr.add(survivor_out),
@@ -895,84 +933,84 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
                             continue;
                         }
 
-                        // Fallback single character:
+                        // Fallback single character (crossing a `SUBSEG_BLOCK_SIZE` boundary):
                         let b = seg_bytes[char_idx_in_seg];
                         let char_idx = seg_offset + char_idx_in_seg;
-                        let item_rel_x = if fold_unit > 0 {
-                            seg_adv_f32 as f64
+                        let base_x = if line_use_seg_lut {
+                            seg_base_x[base_k + char_idx_in_seg]
+                        } else if fold_unit > 0 {
+                            let x = (seg_adv_f32 as f64 + origin_x) as f32;
+                            seg_adv_f32 += ascii_adv;
+                            x
                         } else {
-                            line_adv_f64
+                            let x = (line_adv_f64 + origin_x) as f32;
+                            line_adv_f64 += ascii_adv_f64;
+                            x
                         };
-                        let base_x = (item_rel_x + origin_x) as f32;
                         let pos_x = if page_active {
                             (base_x as f64 + cached_page_x_off) as f32
                         } else {
                             base_x
                         };
                         last_char_pos_x = pos_x;
-                        line_adv_f64 += ascii_adv_f64;
-                        seg_adv_f32 += ascii_adv;
 
-                        let g0 = fast_table[b as usize].glyph_id;
-                        if g0 != 0 {
-                            if seg_first_survivor_x.is_nan() {
-                                seg_first_survivor_x = pos_x;
+                        let g0 = ascii_gids[b as usize];
+                        debug_assert!(g0 != 0);
+                        if seg_first_survivor_x.is_nan() {
+                            seg_first_survivor_x = pos_x;
+                        }
+                        seg_last_survivor_right = pos_x + ascii_adv;
+
+                        let color = get_color(char_idx);
+
+                        // SAFETY: every printable ASCII byte survives (`ascii_fast_ok`).
+                        unsafe {
+                            out_ptr
+                                .add(survivor_out)
+                                .write(E::emit_fast(pos_x, g0, color, frame));
+                        }
+                        survivor_out += 1;
+
+                        if has_blocks {
+                            if pos_x < cur_blk_min_x {
+                                cur_blk_min_x = pos_x;
                             }
-                            seg_last_survivor_right = pos_x + ascii_adv;
-
-                            let color = get_color(char_idx);
-
-                            // SAFETY: a survivor (`g0 != 0`), so slot `survivor_out` is
-                            // inside this chunk's range; see the note at `out_ptr`.
-                            unsafe {
-                                out_ptr
-                                    .add(survivor_out)
-                                    .write(E::emit_fast(pos_x, g0, color, frame));
+                            let char_max_x = pos_x + qw;
+                            if char_max_x > cur_blk_max_x {
+                                cur_blk_max_x = char_max_x;
                             }
-                            survivor_out += 1;
+                            if y_lo < cur_blk_min_y {
+                                cur_blk_min_y = y_lo;
+                            }
+                            if y_hi > cur_blk_max_y {
+                                cur_blk_max_y = y_hi;
+                            }
+                            if row_pz < cur_blk_min_z {
+                                cur_blk_min_z = row_pz;
+                            }
+                            if row_pz > cur_blk_max_z {
+                                cur_blk_max_z = row_pz;
+                            }
+                            cur_blk_count += 1;
 
-                            if has_blocks {
-                                if pos_x < cur_blk_min_x {
-                                    cur_blk_min_x = pos_x;
+                            if cur_blk_count == SUBSEG_BLOCK_SIZE {
+                                if cur_blk_min_x <= cur_blk_max_x && cur_blk_min_y <= cur_blk_max_y
+                                {
+                                    local_blocks.push(BlockCull {
+                                        min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
+                                        max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
+                                        slot_base: chunk_rel_slot
+                                            + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
+                                        slot_count: SUBSEG_BLOCK_SIZE as u32,
+                                    });
                                 }
-                                let char_max_x = pos_x + qw;
-                                if char_max_x > cur_blk_max_x {
-                                    cur_blk_max_x = char_max_x;
-                                }
-                                if y_lo < cur_blk_min_y {
-                                    cur_blk_min_y = y_lo;
-                                }
-                                if y_hi > cur_blk_max_y {
-                                    cur_blk_max_y = y_hi;
-                                }
-                                if row_pz < cur_blk_min_z {
-                                    cur_blk_min_z = row_pz;
-                                }
-                                if row_pz > cur_blk_max_z {
-                                    cur_blk_max_z = row_pz;
-                                }
-                                cur_blk_count += 1;
-
-                                if cur_blk_count == SUBSEG_BLOCK_SIZE {
-                                    if cur_blk_min_x <= cur_blk_max_x
-                                        && cur_blk_min_y <= cur_blk_max_y
-                                    {
-                                        local_blocks.push(BlockCull {
-                                            min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
-                                            max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
-                                            slot_base: chunk_rel_slot
-                                                + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
-                                            slot_count: SUBSEG_BLOCK_SIZE as u32,
-                                        });
-                                    }
-                                    cur_blk_min_x = f32::INFINITY;
-                                    cur_blk_min_y = f32::INFINITY;
-                                    cur_blk_min_z = f32::INFINITY;
-                                    cur_blk_max_x = f32::NEG_INFINITY;
-                                    cur_blk_max_y = f32::NEG_INFINITY;
-                                    cur_blk_max_z = f32::NEG_INFINITY;
-                                    cur_blk_count = 0;
-                                }
+                                cur_blk_min_x = f32::INFINITY;
+                                cur_blk_min_y = f32::INFINITY;
+                                cur_blk_min_z = f32::INFINITY;
+                                cur_blk_max_x = f32::NEG_INFINITY;
+                                cur_blk_max_y = f32::NEG_INFINITY;
+                                cur_blk_max_z = f32::NEG_INFINITY;
+                                cur_blk_count = 0;
                             }
                         }
                         char_idx_in_seg += 1;
@@ -982,82 +1020,81 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
                     while char_idx_in_seg < seg_bytes.len() {
                         let b = seg_bytes[char_idx_in_seg];
                         let char_idx = seg_offset + char_idx_in_seg;
-                        let item_rel_x = if fold_unit > 0 {
-                            seg_adv_f32 as f64
+                        let base_x = if line_use_seg_lut {
+                            seg_base_x[base_k + char_idx_in_seg]
+                        } else if fold_unit > 0 {
+                            let x = (seg_adv_f32 as f64 + origin_x) as f32;
+                            seg_adv_f32 += ascii_adv;
+                            x
                         } else {
-                            line_adv_f64
+                            let x = (line_adv_f64 + origin_x) as f32;
+                            line_adv_f64 += ascii_adv_f64;
+                            x
                         };
-                        let base_x = (item_rel_x + origin_x) as f32;
                         let pos_x = if page_active {
                             (base_x as f64 + cached_page_x_off) as f32
                         } else {
                             base_x
                         };
                         last_char_pos_x = pos_x;
-                        line_adv_f64 += ascii_adv as f64;
-                        seg_adv_f32 += ascii_adv;
 
-                        let glyph_id = fast_table[b as usize].glyph_id;
-                        if glyph_id != 0 {
-                            if seg_first_survivor_x.is_nan() {
-                                seg_first_survivor_x = pos_x;
+                        let glyph_id = ascii_gids[b as usize];
+                        debug_assert!(glyph_id != 0);
+                        if seg_first_survivor_x.is_nan() {
+                            seg_first_survivor_x = pos_x;
+                        }
+                        seg_last_survivor_right = pos_x + ascii_adv;
+
+                        let color = get_color(char_idx);
+
+                        // SAFETY: every printable ASCII byte survives (`ascii_fast_ok`).
+                        unsafe {
+                            out_ptr
+                                .add(survivor_out)
+                                .write(E::emit_fast(pos_x, glyph_id, color, frame));
+                        }
+                        survivor_out += 1;
+
+                        if has_blocks {
+                            if pos_x < cur_blk_min_x {
+                                cur_blk_min_x = pos_x;
                             }
-                            seg_last_survivor_right = pos_x + ascii_adv;
-
-                            let color = get_color(char_idx);
-
-                            // SAFETY: a survivor (`glyph_id != 0`), so slot
-                            // `survivor_out` is inside this chunk's range; see the note
-                            // at `out_ptr`.
-                            unsafe {
-                                out_ptr
-                                    .add(survivor_out)
-                                    .write(E::emit_fast(pos_x, glyph_id, color, frame));
+                            let char_max_x = pos_x + qw;
+                            if char_max_x > cur_blk_max_x {
+                                cur_blk_max_x = char_max_x;
                             }
-                            survivor_out += 1;
+                            if y_lo < cur_blk_min_y {
+                                cur_blk_min_y = y_lo;
+                            }
+                            if y_hi > cur_blk_max_y {
+                                cur_blk_max_y = y_hi;
+                            }
+                            if row_pz < cur_blk_min_z {
+                                cur_blk_min_z = row_pz;
+                            }
+                            if row_pz > cur_blk_max_z {
+                                cur_blk_max_z = row_pz;
+                            }
+                            cur_blk_count += 1;
 
-                            if has_blocks {
-                                if pos_x < cur_blk_min_x {
-                                    cur_blk_min_x = pos_x;
+                            if cur_blk_count == SUBSEG_BLOCK_SIZE {
+                                if cur_blk_min_x <= cur_blk_max_x && cur_blk_min_y <= cur_blk_max_y
+                                {
+                                    local_blocks.push(BlockCull {
+                                        min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
+                                        max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
+                                        slot_base: chunk_rel_slot
+                                            + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
+                                        slot_count: SUBSEG_BLOCK_SIZE as u32,
+                                    });
                                 }
-                                let char_max_x = pos_x + qw;
-                                if char_max_x > cur_blk_max_x {
-                                    cur_blk_max_x = char_max_x;
-                                }
-                                if y_lo < cur_blk_min_y {
-                                    cur_blk_min_y = y_lo;
-                                }
-                                if y_hi > cur_blk_max_y {
-                                    cur_blk_max_y = y_hi;
-                                }
-                                if row_pz < cur_blk_min_z {
-                                    cur_blk_min_z = row_pz;
-                                }
-                                if row_pz > cur_blk_max_z {
-                                    cur_blk_max_z = row_pz;
-                                }
-                                cur_blk_count += 1;
-
-                                if cur_blk_count == SUBSEG_BLOCK_SIZE {
-                                    if cur_blk_min_x <= cur_blk_max_x
-                                        && cur_blk_min_y <= cur_blk_max_y
-                                    {
-                                        local_blocks.push(BlockCull {
-                                            min: [cur_blk_min_x, cur_blk_min_y, cur_blk_min_z],
-                                            max: [cur_blk_max_x, cur_blk_max_y, cur_blk_max_z],
-                                            slot_base: chunk_rel_slot
-                                                + (survivor_out - SUBSEG_BLOCK_SIZE) as u32,
-                                            slot_count: SUBSEG_BLOCK_SIZE as u32,
-                                        });
-                                    }
-                                    cur_blk_min_x = f32::INFINITY;
-                                    cur_blk_min_y = f32::INFINITY;
-                                    cur_blk_min_z = f32::INFINITY;
-                                    cur_blk_max_x = f32::NEG_INFINITY;
-                                    cur_blk_max_y = f32::NEG_INFINITY;
-                                    cur_blk_max_z = f32::NEG_INFINITY;
-                                    cur_blk_count = 0;
-                                }
+                                cur_blk_min_x = f32::INFINITY;
+                                cur_blk_min_y = f32::INFINITY;
+                                cur_blk_min_z = f32::INFINITY;
+                                cur_blk_max_x = f32::NEG_INFINITY;
+                                cur_blk_max_y = f32::NEG_INFINITY;
+                                cur_blk_max_z = f32::NEG_INFINITY;
+                                cur_blk_count = 0;
                             }
                         }
                         char_idx_in_seg += 1;
@@ -1100,14 +1137,26 @@ fn layout_pass2_chunk<E: SlotEmit, T: LayoutTrie + ?Sized>(
                     }
 
                     seg_offset += seg_len;
-                    last_seg_adv = seg_adv_f32;
-                    if page_cols_run.is_none() {
-                        wrap_segment += 1;
-                        seg_adv_f32 = 0.0;
-                    } else if seg_offset.is_multiple_of(seg_limit) {
-                        // A column-page cut inside a fold unit carries the
-                        // segment advance on; only the fold unit resets it.
-                        seg_adv_f32 = 0.0;
+                    if line_use_seg_lut {
+                        last_seg_adv = seg_s_adv[base_k + seg_len];
+                        if page_cols_run.is_none() {
+                            wrap_segment += 1;
+                            seg_adv_f32 = 0.0;
+                        } else if seg_offset.is_multiple_of(seg_limit) {
+                            seg_adv_f32 = 0.0;
+                        } else {
+                            seg_adv_f32 = last_seg_adv;
+                        }
+                    } else {
+                        last_seg_adv = seg_adv_f32;
+                        if page_cols_run.is_none() {
+                            wrap_segment += 1;
+                            seg_adv_f32 = 0.0;
+                        } else if seg_offset.is_multiple_of(seg_limit) {
+                            // A column-page cut inside a fold unit carries the
+                            // segment advance on; only the fold unit resets it.
+                            seg_adv_f32 = 0.0;
+                        }
                     }
                 }
 
@@ -1595,6 +1644,7 @@ pub(crate) fn pass2_merge<E: SlotEmit, T: LayoutTrie + ?Sized>(
 }
 
 /// One window of the slot stream (C22): whole chunks, so contiguous slots.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SlotWindow {
     pub chunks: std::ops::Range<usize>,
@@ -1606,6 +1656,7 @@ pub(crate) struct SlotWindow {
 /// a window of its own. Chunk `i` owns slots `chunk_slot_bases[i] ..` the
 /// next chunk's base (Pass 1 lays them out in chunk order), so a window is
 /// a contiguous slot range and its address is known before Pass 2 runs.
+#[cfg(test)]
 pub(crate) fn plan_windows(
     chunk_slot_bases: &[u32],
     total_slots: usize,
@@ -1641,6 +1692,7 @@ pub(crate) fn plan_windows(
 /// `window.slots.len()` slots); `end` is called once the window is fully
 /// written, to hand it on. The GPU sink is a pair of mapped staging
 /// buffers; the unit test's is host memory.
+#[cfg(test)]
 pub(crate) trait WindowSink {
     fn begin(&mut self, k: usize, window: &SlotWindow) -> usize;
     fn end(&mut self, k: usize, window: &SlotWindow);
@@ -1655,6 +1707,7 @@ pub(crate) trait WindowSink {
 /// chunks of items Pass 1 flagged `has_emoji` are emitted into host scratch
 /// first, their pairs taken from cached memory, then copied into the window.
 /// Emoji items are rare; every other chunk writes once, in place.
+#[cfg(test)]
 pub(crate) fn emit_windows<E: SlotEmit, T: LayoutTrie + ?Sized>(
     inputs: &super::emit::EmitInputs<'_, '_, T>,
     windows: &[SlotWindow],

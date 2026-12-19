@@ -1,7 +1,12 @@
 //! Repository filesystem walking and file filtering.
 
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use rayon::prelude::*;
 
 /// Per-file read cap. Doubles as the ordinal-wall guard (2^24 B = 16 MiB).
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -36,6 +41,258 @@ pub const SOURCE_EXTENSIONS: &[&str] = &[
     "bash", "zsh", "fish", "lock", "txt", "sql", "lua", "zig", "ex", "exs", "hs", "ml", "clj",
     "scala", "php", "pl", "r", "jl", "nim", "d", "vue", "svelte",
 ];
+
+/// Stack-only O(1) case-insensitive check matching [`SOURCE_EXTENSIONS`] with zero heap allocation.
+#[inline]
+fn is_source_extension(ext: &str) -> bool {
+    let bytes = ext.as_bytes();
+    let len = bytes.len();
+    if len == 0 || len > 8 {
+        return false;
+    }
+    let mut lower = [0u8; 8];
+    for (dst, &src) in lower[..len].iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    matches!(
+        &lower[..len],
+        b"rs"
+            | b"js"
+            | b"jsx"
+            | b"ts"
+            | b"tsx"
+            | b"mjs"
+            | b"cjs"
+            | b"go"
+            | b"py"
+            | b"mojo"
+            | b"c"
+            | b"h"
+            | b"cpp"
+            | b"hpp"
+            | b"cc"
+            | b"hh"
+            | b"cs"
+            | b"java"
+            | b"kt"
+            | b"swift"
+            | b"rb"
+            | b"md"
+            | b"markdown"
+            | b"json"
+            | b"jsonc"
+            | b"toml"
+            | b"yaml"
+            | b"yml"
+            | b"xml"
+            | b"wgsl"
+            | b"glsl"
+            | b"vert"
+            | b"frag"
+            | b"metal"
+            | b"css"
+            | b"scss"
+            | b"html"
+            | b"htm"
+            | b"sh"
+            | b"bash"
+            | b"zsh"
+            | b"fish"
+            | b"lock"
+            | b"txt"
+            | b"sql"
+            | b"lua"
+            | b"zig"
+            | b"ex"
+            | b"exs"
+            | b"hs"
+            | b"ml"
+            | b"clj"
+            | b"scala"
+            | b"php"
+            | b"pl"
+            | b"r"
+            | b"jl"
+            | b"nim"
+            | b"d"
+            | b"vue"
+            | b"svelte"
+    )
+}
+
+/// Fast jump-table match equivalent to `SKIP_DIRS.contains(&name)`.
+#[inline]
+fn is_skip_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".svn"
+            | ".hg"
+            | "node_modules"
+            | "target"
+            | ".pixi"
+            | "dist"
+            | "build"
+            | "out"
+            | ".next"
+            | ".nuxt"
+            | ".cache"
+            | "coverage"
+            | "__pycache__"
+            | ".idea"
+            | ".vscode"
+            | ".turbo"
+            | ".vercel"
+            | "tmp"
+            | "temp"
+    )
+}
+
+#[inline]
+fn join_rel(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        let mut s = String::with_capacity(prefix.len() + 1 + name.len());
+        s.push_str(prefix);
+        s.push('/');
+        s.push_str(name);
+        s
+    }
+}
+
+struct WalkCtx<'a> {
+    root: &'a Path,
+    limits: Option<RepoWalkLimits>,
+    aborted: AtomicBool,
+    dirs_visited: AtomicUsize,
+    source_files: AtomicUsize,
+    source_bytes: AtomicU64,
+    skipped_large: AtomicUsize,
+    error: Mutex<Option<RepoWalkError>>,
+    batches: Mutex<Vec<Vec<(String, PathBuf)>>>,
+}
+
+impl WalkCtx<'_> {
+    fn set_error(&self, err: RepoWalkError) {
+        self.aborted.store(true, Ordering::Relaxed);
+        let mut guard = self.error.lock().expect("walk error mutex poisoned");
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+    }
+}
+
+fn walk_dir_task<'scope>(
+    scope: &rayon::Scope<'scope>,
+    ctx: &'scope WalkCtx<'scope>,
+    mut dir: PathBuf,
+    mut rel_prefix: String,
+) {
+    let mut local_candidates: Vec<(String, PathBuf)> = Vec::new();
+    loop {
+        if ctx.aborted.load(Ordering::Relaxed) {
+            break;
+        }
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => break,
+        };
+        let dirs_now = ctx.dirs_visited.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(lim) = ctx.limits {
+            if dirs_now > lim.max_dirs {
+                ctx.set_error(RepoWalkError::TooManyDirs {
+                    path: ctx.root.to_path_buf(),
+                    dirs_visited: lim.max_dirs + 1,
+                    max_dirs: lim.max_dirs,
+                });
+                break;
+            }
+        }
+
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        for entry in rd.flatten() {
+            if ctx.aborted.load(Ordering::Relaxed) {
+                break;
+            }
+            let file_name_os = entry.file_name();
+            let Some(name) = file_name_os.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') && name != ".github" {
+                continue;
+            }
+            let ft = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if ft.is_dir() {
+                if is_skip_dir(name) {
+                    continue;
+                }
+                subdirs.push((entry.path(), join_rel(&rel_prefix, name)));
+            } else if ft.is_file() {
+                let Some((_, ext)) = name.rsplit_once('.') else {
+                    continue;
+                };
+                if !is_source_extension(ext) {
+                    continue;
+                }
+                if let Some(lim) = ctx.limits {
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    let len = meta.len();
+                    if len > MAX_FILE_BYTES {
+                        ctx.skipped_large.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let files_now = ctx.source_files.fetch_add(1, Ordering::Relaxed) + 1;
+                    let bytes_now = ctx
+                        .source_bytes
+                        .fetch_add(len, Ordering::Relaxed)
+                        .saturating_add(len);
+                    if files_now > lim.max_files {
+                        ctx.set_error(RepoWalkError::TooManyFiles {
+                            path: ctx.root.to_path_buf(),
+                            source_files: lim.max_files + 1,
+                            max_files: lim.max_files,
+                        });
+                        break;
+                    }
+                    if bytes_now > lim.max_bytes {
+                        ctx.set_error(RepoWalkError::TooManyBytes {
+                            path: ctx.root.to_path_buf(),
+                            source_bytes: bytes_now,
+                            max_bytes: lim.max_bytes,
+                        });
+                        break;
+                    }
+                }
+                local_candidates.push((join_rel(&rel_prefix, name), entry.path()));
+            }
+        }
+
+        if ctx.aborted.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some((next_dir, next_rel)) = subdirs.pop() else {
+            break;
+        };
+        for (sub_dir, sub_rel) in subdirs {
+            scope.spawn(move |s| walk_dir_task(s, ctx, sub_dir, sub_rel));
+        }
+        dir = next_dir;
+        rel_prefix = next_rel;
+    }
+
+    if !local_candidates.is_empty() && !ctx.aborted.load(Ordering::Relaxed) {
+        ctx.batches
+            .lock()
+            .expect("walk batches mutex poisoned")
+            .push(local_candidates);
+    }
+}
 
 use glyph_scene_data::layout_types::RepoFile;
 
@@ -180,92 +437,38 @@ fn walk_repo_inner(
         });
     }
 
-    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
-    let mut dirs_visited = 0usize;
-    let mut source_files = 0usize;
-    let mut source_bytes = 0u64;
-    let mut skipped_large_discovery = 0usize;
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    let ctx = WalkCtx {
+        root,
+        limits,
+        aborted: AtomicBool::new(false),
+        dirs_visited: AtomicUsize::new(0),
+        source_files: AtomicUsize::new(0),
+        source_bytes: AtomicU64::new(0),
+        skipped_large: AtomicUsize::new(0),
+        error: Mutex::new(None),
+        batches: Mutex::new(Vec::new()),
+    };
 
-    while let Some(dir) = stack.pop() {
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        dirs_visited += 1;
-        if let Some(lim) = limits {
-            if dirs_visited > lim.max_dirs {
-                return Err(RepoWalkError::TooManyDirs {
-                    path: root.to_path_buf(),
-                    dirs_visited,
-                    max_dirs: lim.max_dirs,
-                });
-            }
-        }
-        for entry in rd.flatten() {
-            let file_name_os = entry.file_name();
-            let Some(name) = file_name_os.to_str() else {
-                continue;
-            };
-            if name.starts_with('.') && name != ".github" {
-                continue;
-            }
-            let ft = match entry.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            if ft.is_dir() {
-                if SKIP_DIRS.contains(&name) {
-                    continue;
-                }
-                stack.push(entry.path());
-            } else if ft.is_file() {
-                let Some((_, ext)) = name.rsplit_once('.') else {
-                    continue;
-                };
-                let ext_lower = ext.to_ascii_lowercase();
-                if !SOURCE_EXTENSIONS.contains(&ext_lower.as_str()) {
-                    continue;
-                }
-                if let Some(lim) = limits {
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    let len = meta.len();
-                    if len > MAX_FILE_BYTES {
-                        skipped_large_discovery += 1;
-                        continue;
-                    }
-                    source_files += 1;
-                    source_bytes = source_bytes.saturating_add(len);
-                    if source_files > lim.max_files {
-                        return Err(RepoWalkError::TooManyFiles {
-                            path: root.to_path_buf(),
-                            source_files,
-                            max_files: lim.max_files,
-                        });
-                    }
-                    if source_bytes > lim.max_bytes {
-                        return Err(RepoWalkError::TooManyBytes {
-                            path: root.to_path_buf(),
-                            source_bytes,
-                            max_bytes: lim.max_bytes,
-                        });
-                    }
-                }
-                let path = entry.path();
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                candidates.push((rel, path));
-            }
-        }
+    rayon::scope(|s| {
+        walk_dir_task(s, &ctx, root.to_path_buf(), String::new());
+    });
+
+    if let Some(err) = ctx.error.into_inner().expect("walk error mutex poisoned") {
+        return Err(err);
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-    use rayon::prelude::*;
+    let dirs_visited = ctx.dirs_visited.load(Ordering::Relaxed);
+    let skipped_large_discovery = ctx.skipped_large.load(Ordering::Relaxed);
+    let batches = ctx
+        .batches
+        .into_inner()
+        .expect("walk batches mutex poisoned");
+    let total_candidates: usize = batches.iter().map(Vec::len).sum();
+    let mut candidates: Vec<(String, PathBuf)> = Vec::with_capacity(total_candidates);
+    for mut batch in batches {
+        candidates.append(&mut batch);
+    }
+    candidates.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     enum CandidateReadResult {
         File(RepoFile),
@@ -274,23 +477,30 @@ fn walk_repo_inner(
         Error,
     }
 
-    let check_meta_in_read = limits.is_none();
     let read_results: Vec<CandidateReadResult> = candidates
         .into_par_iter()
         .map(|(rel, path)| {
-            if check_meta_in_read {
-                let meta = match std::fs::metadata(&path) {
-                    Ok(m) => m,
-                    Err(_) => return CandidateReadResult::Error,
-                };
-                if meta.len() > MAX_FILE_BYTES {
-                    return CandidateReadResult::SkippedLarge;
+            let Ok(file) = std::fs::File::open(&path) else {
+                return CandidateReadResult::Error;
+            };
+            let hint_len = match file.metadata() {
+                Ok(meta) => {
+                    let len = meta.len();
+                    if len > MAX_FILE_BYTES {
+                        return CandidateReadResult::SkippedLarge;
+                    }
+                    len as usize
                 }
-            }
-            let bytes = match std::fs::read(&path) {
-                Ok(b) => b,
                 Err(_) => return CandidateReadResult::Error,
             };
+            let mut bytes = Vec::with_capacity(hint_len.saturating_add(1));
+            if file
+                .take(MAX_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return CandidateReadResult::Error;
+            }
             if bytes.len() as u64 > MAX_FILE_BYTES {
                 return CandidateReadResult::SkippedLarge;
             }
@@ -474,6 +684,77 @@ mod tests {
         assert_eq!(ok.dirs_visited, 3);
         assert_eq!(ok.files.len(), 3);
         assert_eq!(ok.skipped_non_utf8, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stack_extension_and_skip_dir_matchers_equal_canonical_tables() {
+        for &ext in SOURCE_EXTENSIONS {
+            assert!(is_source_extension(ext), "missed lowercase {ext:?}");
+            assert!(
+                is_source_extension(&ext.to_ascii_uppercase()),
+                "missed uppercase {ext:?}"
+            );
+        }
+        for bad in ["", "png", "bin", "wasm", "markdown2", "rs ", "r\0"] {
+            assert!(!is_source_extension(bad), "unexpected match for {bad:?}");
+        }
+        for &dir in SKIP_DIRS {
+            assert!(is_skip_dir(dir), "missed skip dir {dir:?}");
+        }
+        for keep in ["src", "crates", ".github", "native", "tools", "docs"] {
+            assert!(!is_skip_dir(keep), "unexpectedly skipped {keep:?}");
+        }
+    }
+
+    #[test]
+    fn parallel_walk_is_deterministic_across_branching_dirs_and_mixed_case_exts() {
+        let root = make_temp_dir("parallel_det");
+        for d in [
+            "alpha/sub1",
+            "alpha/sub2",
+            "beta/nested/deep",
+            ".github/workflows",
+            ".hidden",
+            "node_modules/pkg",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("README.MD"), "# Title\n").unwrap();
+        std::fs::write(root.join("alpha/sub1/a.RS"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("alpha/sub2/b.wgsl"), "@vertex fn v() {}\n").unwrap();
+        std::fs::write(root.join("beta/nested/deep/c.Markdown"), "deep\n").unwrap();
+        std::fs::write(root.join(".github/workflows/ci.YML"), "name: ci\n").unwrap();
+        std::fs::write(root.join(".hidden/secret.rs"), "hidden\n").unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "ignored\n").unwrap();
+        std::fs::write(root.join("alpha/logo.png"), [0x89, b'P', b'N', b'G']).unwrap();
+
+        let expected = [
+            ".github/workflows/ci.YML",
+            "README.MD",
+            "alpha/sub1/a.RS",
+            "alpha/sub2/b.wgsl",
+            "beta/nested/deep/c.Markdown",
+        ];
+        for _ in 0..4 {
+            let w = walk_repo(&root);
+            let paths: Vec<&str> = w.files.iter().map(|f| f.rel_path.as_str()).collect();
+            assert_eq!(paths, expected);
+            assert_eq!(w.dirs_visited, 9);
+            let b = walk_repo_with_limits(
+                &root,
+                RepoWalkLimits {
+                    max_files: 100,
+                    max_bytes: 1024 * 1024,
+                    max_dirs: 100,
+                },
+            )
+            .expect("bounded walk succeeds");
+            let b_paths: Vec<&str> = b.files.iter().map(|f| f.rel_path.as_str()).collect();
+            assert_eq!(b_paths, expected);
+            assert_eq!(b.dirs_visited, w.dirs_visited);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

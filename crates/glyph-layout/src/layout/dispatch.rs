@@ -41,6 +41,20 @@ impl LayoutEngine {
         h.set_prefetched(data);
     }
 
+    /// Configure whether Pass 2 builds per-item `(glyph_id, color)` emoji tint pairs
+    /// (`true` by default).
+    pub fn with_emoji_tints(mut self, collect: bool) -> Self {
+        let Self::Hyper(ref mut h) = self;
+        h.set_emoji_tints(collect);
+        self
+    }
+
+    /// Toggle whether Pass 2 builds per-item emoji tint pairs.
+    pub fn set_emoji_tints(&mut self, collect: bool) {
+        let Self::Hyper(h) = self;
+        h.set_emoji_tints(collect);
+    }
+
     /// Run `HyperLayout` with 2-phase Pass-1 miss collection against a live
     /// [`glyph_font::FontAtlas`] and [`glyph_text::TrieSnapshot`].
     pub fn run_with_atlas(

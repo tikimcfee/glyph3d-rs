@@ -44,7 +44,7 @@ pub struct Pass1MissStats {
 }
 
 mod emit;
-use emit::{emit_host_blocks, EmitInputs};
+use emit::{emit_host_blocks_with_opts, EmitInputs};
 
 mod pass2_device;
 use pass2_device::DerivedEmit;
@@ -61,6 +61,10 @@ pub struct HyperLayout {
     home: Option<crate::budget::SlotHome>,
     /// Whose slot format a field load emits.
     field_mode: GlyphFieldMode,
+    /// Whether Pass 2 builds per-item `(glyph_id, color)` emoji tint pairs for
+    /// emoji-bearing items (default `true`; callers that do not need far-LOD
+    /// emoji tinting can disable via [`Self::with_emoji_tints`]).
+    collect_emoji_tints: bool,
     pub(crate) prefetched_data: Option<PrefetchedHyperData>,
 }
 
@@ -76,6 +80,7 @@ impl HyperLayout {
             trie: None,
             home: None,
             field_mode: GlyphFieldMode::default(),
+            collect_emoji_tints: true,
             prefetched_data: None,
         }
     }
@@ -86,6 +91,7 @@ impl HyperLayout {
             trie: None,
             home: Some(home),
             field_mode,
+            collect_emoji_tints: true,
             prefetched_data: None,
         }
     }
@@ -95,8 +101,28 @@ impl HyperLayout {
             trie: Some(trie),
             home: None,
             field_mode: GlyphFieldMode::default(),
+            collect_emoji_tints: true,
             prefetched_data: None,
         }
+    }
+
+    /// Configure whether Pass 2 collects per-item `(glyph_id, color)` emoji tint
+    /// pairs (`true` by default for far-LOD backdrop tinting; `false` skips the
+    /// extra read pass over emoji-bearing items).
+    pub fn with_emoji_tints(mut self, collect: bool) -> Self {
+        self.collect_emoji_tints = collect;
+        self
+    }
+
+    /// Toggle whether Pass 2 collects per-item emoji tint pairs.
+    pub fn set_emoji_tints(&mut self, collect: bool) {
+        self.collect_emoji_tints = collect;
+    }
+
+    /// Whether Pass 2 collects per-item emoji tint pairs.
+    #[inline]
+    pub const fn collects_emoji_tints(&self) -> bool {
+        self.collect_emoji_tints
     }
 
     pub fn set_prefetched(&mut self, data: PrefetchedHyperData) {
@@ -361,13 +387,20 @@ impl HyperLayout {
 
             // What the slots will ask of the machine, refused here if it is
             // more than it has: nothing is allocated yet.
+            let slot_size = std::mem::size_of::<glyph_field_derived::DerivedSlot>() as u64;
+            let total_slot_bytes = (total_survivors as u64).saturating_mul(slot_size);
+            let staging = if home.device_copy {
+                total_slot_bytes.min(2 * glyph_field::UPLOAD_BATCH_BYTES as u64)
+            } else {
+                0
+            };
             let demand = crate::budget::SlotDemand {
                 slots: total_survivors as u64,
-                slot_bytes: std::mem::size_of::<glyph_field_derived::DerivedSlot>() as u64,
+                slot_bytes: slot_size,
                 block_slots: u64::from(crate::config::settings().glyph_scene.derived_block_slots),
                 host_blocks: true,
                 device: home.device_copy,
-                staging: 2 * glyph_field::UPLOAD_BATCH_BYTES as u64,
+                staging,
             };
             match crate::budget::check(&demand, &home.machine) {
                 Ok(line) => println!("slots: {line}"),
@@ -399,12 +432,16 @@ impl HyperLayout {
                 em_height_fu,
             };
 
-            // Derived slots land in host blocks that are the field's chunks
-            // (2026-10-26): the one copy the wgpu field uploads from and a
-            // makepad renderer publishes.
+            // Derived slots land directly in host blocks that are the field's
+            // chunks: the one copy the wgpu field uploads from and a makepad
+            // renderer publishes.
             let block_slots = crate::config::settings().glyph_scene.derived_block_slots as usize;
-            let (slots, pass2_out, emoji_tint_pairs) =
-                emit_host_blocks::<DerivedEmit, T>(&inputs, total_survivors, block_slots);
+            let (slots, pass2_out, emoji_tint_pairs) = emit_host_blocks_with_opts::<DerivedEmit, T>(
+                &inputs,
+                total_survivors,
+                block_slots,
+                self.collect_emoji_tints,
+            );
 
             let emitted = EmittedSlots {
                 slots,
@@ -3381,5 +3418,198 @@ mod tests {
             views_cousine[1].offset[0].to_bits(),
             "tile_views_with_metrics must reflect live font cell width"
         );
+    }
+
+    #[test]
+    fn host_blocks_opt_out_of_emoji_tints_preserves_slots_and_skips_pairs() {
+        with_window_corpus(|items| {
+            let trie = crate::default_trie();
+            let em_height_fu = trie.metrics.em_height_fu;
+            let bitmap_adv = fu_to_world(trie.bitmap_advance_fu, em_height_fu);
+            let (chunks, item_chunk_ranges) = chunk::slice_items_into_chunks(items);
+            let agg = pass1_prepass_chunks(
+                &chunks,
+                &item_chunk_ranges,
+                items,
+                &trie,
+                bitmap_adv,
+                em_height_fu,
+            );
+            let slot_bases: Vec<u32> = item_chunk_ranges
+                .iter()
+                .map(|r| agg.chunk_slot_bases[r.start])
+                .collect();
+            let inputs = EmitInputs {
+                items,
+                chunks: &chunks,
+                item_chunk_ranges: &item_chunk_ranges,
+                prepasses: &agg.prepasses,
+                slot_bases: &slot_bases,
+                chunk_slot_bases: &agg.chunk_slot_bases,
+                chunk_base_rows: &agg.chunk_base_rows,
+                chunk_record_bases: &agg.chunk_record_bases,
+                chunk_initial_cols: &agg.chunk_initial_cols,
+                chunk_initial_seg_advs: &agg.chunk_initial_seg_advs,
+                chunk_initial_line_advs: &agg.chunk_initial_line_advs,
+                trie: &trie,
+                bitmap_adv,
+                em_height_fu,
+            };
+            let total = agg.total_survivors;
+            let (ref_slots, ref_out, ref_pairs) = emit::emit_host_blocks_with_opts::<
+                pass2_device::DerivedEmit,
+                _,
+            >(&inputs, total, 700, true);
+            assert!(
+                ref_pairs.iter().any(|p| !p.is_empty()),
+                "corpus must contain at least one emoji item with tint pairs"
+            );
+
+            let (opt_slots, opt_out, opt_pairs) = emit::emit_host_blocks_with_opts::<
+                pass2_device::DerivedEmit,
+                _,
+            >(&inputs, total, 700, false);
+            let ref_words: Vec<u32> = ref_slots
+                .blocks()
+                .iter()
+                .flat_map(|b| b.iter().copied())
+                .collect();
+            let opt_words: Vec<u32> = opt_slots
+                .blocks()
+                .iter()
+                .flat_map(|b| b.iter().copied())
+                .collect();
+            assert_eq!(opt_words, ref_words);
+            assert_eq!(opt_out.placements, ref_out.placements);
+            assert_eq!(opt_out.file_tints, ref_out.file_tints);
+            assert_eq!(opt_pairs.len(), items.len());
+            assert!(opt_pairs.iter().all(Vec::is_empty));
+
+            // Public HyperLayout::with_emoji_tints(false) routes through emit_host_blocks_with_opts.
+            let mut arena = GlyphArena::new();
+            let mut engine =
+                HyperLayout::for_field(crate::budget::SlotHome::host(), GlyphFieldMode::Derived)
+                    .with_emoji_tints(false);
+            assert!(!engine.collects_emoji_tints());
+            let placements = engine
+                .layout_with_trie(items, &mut arena, &trie)
+                .expect("opt-out layout succeeds");
+            assert_eq!(placements, ref_out.placements);
+            let emitted = arena.take_emitted().expect("emitted slots");
+            assert!(emitted.emoji_tint_pairs.iter().all(Vec::is_empty));
+        });
+    }
+
+    #[test]
+    fn warm_trie_snapshot_incurs_zero_pass1_misses_and_reruns() {
+        let emoji = std::sync::Arc::new(
+            glyph_text::SparseEmojiSource::open_default().expect("open emoji-sheet.bin"),
+        );
+        let fonts_dir = glyph_text::repo_assets_dir().join("fonts");
+        let (mut atlas, family) = glyph_font::FontChainBuilder::new()
+            .fonts_dir(&fonts_dir)
+            .emoji_source(
+                std::sync::Arc::clone(&emoji) as std::sync::Arc<dyn glyph_font::EmojiSource>
+            )
+            .build()
+            .expect("build FontAtlas");
+
+        let text = "fn demo() { let λ = '╭'; /* 😀 🚀 👨‍👩‍👧 🇺🇸 1️⃣ */ }\n".as_bytes();
+        let items = [LayoutItem {
+            bytes: text,
+            params: ItemParams {
+                line_height: 1.25,
+                wrap_width: 80,
+                cluster_mode: crate::fold::ClusterMode::Cluster,
+                ..Default::default()
+            },
+            group_id: 0,
+            paint: Paint::Flat(0xFFFF_FFFF),
+        }];
+
+        // Cold snapshot incurs scalar + sequence misses and chunk reruns.
+        let mut cold_snap = TrieSnapshot::new(
+            &mut atlas,
+            family,
+            glyph_font::Face::Regular,
+            Some(emoji.index()),
+        );
+        let mut cold_arena = GlyphArena::new();
+        let mut engine =
+            HyperLayout::for_field(crate::budget::SlotHome::host(), GlyphFieldMode::Derived);
+        let (cold_pl, cold_stats) = engine
+            .run_with_atlas(&items, &mut cold_arena, &mut atlas, &mut cold_snap)
+            .expect("cold run");
+        assert!(cold_stats.scalar_misses > 0);
+        assert!(cold_stats.sequence_misses > 0);
+
+        // Warm snapshot built from the same FontAtlas must resolve every glyph up front:
+        // 0 misses, 0 chunk reruns, and bit-exact placements + DerivedSlots.
+        let mut warm_snap = TrieSnapshot::new(
+            &mut atlas,
+            family,
+            glyph_font::Face::Regular,
+            Some(emoji.index()),
+        );
+        let mut warm_arena = GlyphArena::new();
+        let (warm_pl, warm_stats) = engine
+            .run_with_atlas(&items, &mut warm_arena, &mut atlas, &mut warm_snap)
+            .expect("warm run");
+        assert_eq!(warm_stats, Pass1MissStats::default());
+        assert_eq!(warm_pl, cold_pl);
+        let cold_words: Vec<u32> = cold_arena
+            .take_emitted()
+            .unwrap()
+            .slots
+            .blocks()
+            .iter()
+            .flat_map(|b| b.iter().copied())
+            .collect();
+        let warm_words: Vec<u32> = warm_arena
+            .take_emitted()
+            .unwrap()
+            .slots
+            .blocks()
+            .iter()
+            .flat_map(|b| b.iter().copied())
+            .collect();
+        assert_eq!(warm_words, cold_words);
+    }
+
+    #[test]
+    fn staging_budget_cap_does_not_over_reserve_512_mib_for_small_scenes() {
+        let machine = crate::budget::Machine {
+            host_available: Some(256 * 1024 * 1024),
+            device_name: "synthetic-small-gpu".into(),
+            device: Some(crate::budget::DeviceMemory {
+                heap_bytes: 256 * 1024 * 1024,
+                budget_bytes: 128 * 1024 * 1024,
+                usage_bytes: 64 * 1024 * 1024, // 64 MiB free (well below 512 MiB!)
+            }),
+            unified: false,
+        };
+        let home = crate::budget::SlotHome {
+            machine,
+            device_copy: true,
+        };
+        let trie = crate::default_trie();
+        let items = [LayoutItem {
+            bytes: b"fn tiny() -> u32 { 42 }\n",
+            params: ItemParams {
+                line_height: 1.25,
+                wrap_width: 80,
+                cluster_mode: crate::fold::ClusterMode::Cluster,
+                ..Default::default()
+            },
+            group_id: 0,
+            paint: Paint::Flat(0xFFFF_FFFF),
+        }];
+        let mut arena = GlyphArena::new();
+        let mut engine = HyperLayout::for_field(home, GlyphFieldMode::Derived);
+        let placements = engine
+            .layout_with_trie(&items, &mut arena, &trie)
+            .expect("small scene must fit under 64 MiB free device budget with capped staging");
+        assert_eq!(placements.len(), 1);
+        assert!(placements[0].slot_count > 0);
     }
 }
