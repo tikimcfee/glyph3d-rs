@@ -410,6 +410,20 @@ fn decode_cell_mips_and_ink(
     Some((mips, cell_ink))
 }
 
+/// Round an array layer count so `wgpu_hal::gles` always allocates a `GL_TEXTURE_2D_ARRAY`:
+/// - `1` is assumed by `wgpu_hal::gles` to have view dimension `D2` (`GL_TEXTURE_2D`), so clamp
+///   to `>= 2`.
+/// - Multiples of `6` are assumed by `wgpu_hal::gles` to be `Cube` (`6`) or `CubeArray`
+///   (`> 6 && % 6 == 0`), so bump any multiple of `6` by `+1` (`6 -> 7`, `12 -> 13`, ...).
+pub(crate) const fn gles_safe_d2_array_layers(layers: u32) -> u32 {
+    let clamped = if layers < 2 { 2 } else { layers };
+    if clamped.is_multiple_of(6) {
+        clamped + 1
+    } else {
+        clamped
+    }
+}
+
 #[cfg(feature = "wgpu")]
 fn create_d2_array_texture(
     device: &wgpu::Device,
@@ -419,12 +433,13 @@ fn create_d2_array_texture(
     layers: u32,
     mip_levels: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
+    let alloc_layers = gles_safe_d2_array_layers(layers);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
             width,
             height,
-            depth_or_array_layers: layers,
+            depth_or_array_layers: alloc_layers,
         },
         mip_level_count: mip_levels,
         sample_count: 1,
@@ -461,14 +476,23 @@ pub struct SparseEmojiTexture {
 
 #[cfg(feature = "wgpu")]
 impl SparseEmojiTexture {
-    /// Allocate the initial `1×1×1` transparent placeholder texture, trilinear clamping sampler,
-    /// and 32-byte [`EmojiAtlasParams`] uniform buffer.
+    /// Allocate the initial `1×1×2` transparent placeholder texture (2 layers so `wgpu_hal::gles`
+    /// always backs it with `GL_TEXTURE_2D_ARRAY`), trilinear clamping sampler, and 32-byte
+    /// [`EmojiAtlasParams`] uniform buffer.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         use wgpu::util::DeviceExt;
 
-        let (texture, view) =
-            create_d2_array_texture(device, "sparse emoji (placeholder)", 1, 1, 1, 1);
-        // Zero-initialize the 1×1×1 placeholder so an accidental sample reads transparent black.
+        let placeholder_layers = gles_safe_d2_array_layers(1);
+        let (texture, view) = create_d2_array_texture(
+            device,
+            "sparse emoji (placeholder)",
+            1,
+            1,
+            placeholder_layers,
+            1,
+        );
+        // Zero-initialize all placeholder layers so an accidental sample reads transparent black.
+        let zeros = vec![0u8; (placeholder_layers as usize) * 4];
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -476,7 +500,7 @@ impl SparseEmojiTexture {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &[0u8, 0, 0, 0],
+            &zeros,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4),
@@ -485,7 +509,7 @@ impl SparseEmojiTexture {
             wgpu::Extent3d {
                 width: 1,
                 height: 1,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: placeholder_layers,
             },
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -684,10 +708,12 @@ impl SparseEmojiTexture {
         self.grid
     }
 
-    /// Allocated GPU texture bytes across all layers and mip levels.
+    /// Allocated GPU texture bytes across all allocated array layers and mip levels.
     #[inline]
     pub fn gpu_bytes(&self) -> u64 {
-        self.grid.gpu_bytes()
+        let logical_layers = u64::from(self.grid.layers.max(1));
+        let alloc_layers = u64::from(self.texture.depth_or_array_layers());
+        self.grid.gpu_bytes() / logical_layers * alloc_layers
     }
 }
 
@@ -884,5 +910,23 @@ mod tests {
         assert_eq!(p.layer_size, [1088.0, 512.0]);
         assert_eq!(p.layers, 1);
         assert_eq!(p.mip_levels, 4);
+    }
+
+    #[test]
+    fn gles_safe_d2_array_layers_avoids_d2_and_cube_heuristics() {
+        assert_eq!(gles_safe_d2_array_layers(0), 2);
+        assert_eq!(gles_safe_d2_array_layers(1), 2);
+        assert_eq!(gles_safe_d2_array_layers(2), 2);
+        assert_eq!(gles_safe_d2_array_layers(3), 3);
+        assert_eq!(gles_safe_d2_array_layers(5), 5);
+        assert_eq!(gles_safe_d2_array_layers(6), 7);
+        assert_eq!(gles_safe_d2_array_layers(7), 7);
+        assert_eq!(gles_safe_d2_array_layers(12), 13);
+        assert_eq!(gles_safe_d2_array_layers(64), 64);
+        for n in 0..=256 {
+            let safe = gles_safe_d2_array_layers(n);
+            assert!(safe >= n.max(2), "n={n} -> {safe}");
+            assert!(!safe.is_multiple_of(6), "n={n} -> {safe}");
+        }
     }
 }

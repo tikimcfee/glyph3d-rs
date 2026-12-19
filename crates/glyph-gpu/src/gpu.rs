@@ -572,6 +572,37 @@ fn backend_candidates(env: Option<wgpu::Backends>, allow_gl_fallback: bool) -> V
     }
 }
 
+/// Build the `wgpu::Limits` requested for `adapter`.
+///
+/// Desktop adapters request full storage-buffer / buffer-size headroom; GLES adapters start from
+/// `supported` so downlevel caps stay valid. Whenever the adapter lacks
+/// [`wgpu::DownlevelFlags::VERTEX_STORAGE`] (e.g. Adreno 509 Freedreno GLES 3.1, where
+/// `GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS == 0` even though fragment/compute SSBOs exist), clamp
+/// `max_storage_buffers_per_shader_stage` to `0` so downstream `FieldLayouts` / `SlotStorage` /
+/// `DerivedFieldGpu` / `StageCompositor` automatically select the zero-storage-buffer GLES 3.1
+/// downlevel path instead of failing `VERTEX_STORAGE` validation on bind-group-layout creation.
+fn requested_device_limits(
+    backend: wgpu::Backend,
+    supported: &wgpu::Limits,
+    downlevel_flags: wgpu::DownlevelFlags,
+) -> wgpu::Limits {
+    let mut limits = if backend == wgpu::Backend::Gl {
+        supported.clone()
+    } else {
+        wgpu::Limits {
+            max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+            max_buffer_size: supported.max_buffer_size,
+            max_storage_buffers_per_shader_stage: supported.max_storage_buffers_per_shader_stage,
+            max_compute_workgroups_per_dimension: supported.max_compute_workgroups_per_dimension,
+            ..Default::default()
+        }
+    };
+    if !downlevel_flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) {
+        limits.max_storage_buffers_per_shader_stage = 0;
+    }
+    limits
+}
+
 /// Create the instance/adapter/device/queue. Requests the adapter's FULL
 /// storage-buffer/buffer-size headroom (repo-scale arenas need it) and, only
 /// under GLYPH_PROFILE=1, TIMESTAMP_QUERY_INSIDE_PASSES. Panics when no adapter
@@ -631,17 +662,14 @@ pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext 
     // blocks sit below WebGPU defaults), request the adapter's exact supported
     // limits so device creation stays downlevel-safe.
     let supported = adapter.limits();
-    let limits = if info.backend == wgpu::Backend::Gl {
-        supported.clone()
-    } else {
-        wgpu::Limits {
-            max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
-            max_buffer_size: supported.max_buffer_size,
-            max_storage_buffers_per_shader_stage: supported.max_storage_buffers_per_shader_stage,
-            max_compute_workgroups_per_dimension: supported.max_compute_workgroups_per_dimension,
-            ..Default::default()
-        }
-    };
+    let downlevel_flags = adapter.get_downlevel_capabilities().flags;
+    let limits = requested_device_limits(info.backend, &supported, downlevel_flags);
+    if !downlevel_flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) {
+        log::info!(
+            "adapter lacks DownlevelFlags::VERTEX_STORAGE (supported storage buffers={}); clamping max_storage_buffers_per_shader_stage=0 for GLES 3.1 downlevel path",
+            supported.max_storage_buffers_per_shader_stage
+        );
+    }
 
     // Stage F: multi_draw_indirect is CORE in wgpu 30 (per-chunk indirect
     // draws for the cull pass need no feature gate). Log the count variant
@@ -1288,5 +1316,35 @@ fn main() {
             backend_candidates(Some(wgpu::Backends::VULKAN), true),
             vec![wgpu::Backends::VULKAN]
         );
+    }
+
+    #[test]
+    fn requested_device_limits_clamps_storage_buffers_without_vertex_storage() {
+        use super::requested_device_limits;
+
+        // Adreno 509 (Freedreno GLES 3.1): fragment/compute SSBOs exist (>= 4),
+        // but `DownlevelFlags::VERTEX_STORAGE` is absent (`GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS == 0`).
+        let mut adreno = wgpu::Limits::downlevel_defaults();
+        adreno.max_storage_buffers_per_shader_stage = 4;
+        let without_vs =
+            wgpu::DownlevelFlags::all().difference(wgpu::DownlevelFlags::VERTEX_STORAGE);
+        let clamped = requested_device_limits(wgpu::Backend::Gl, &adreno, without_vs);
+        assert_eq!(clamped.max_storage_buffers_per_shader_stage, 0);
+
+        // With VERTEX_STORAGE present, GL and Vulkan both preserve supported storage buffer count.
+        let gl_with_vs =
+            requested_device_limits(wgpu::Backend::Gl, &adreno, wgpu::DownlevelFlags::all());
+        assert_eq!(gl_with_vs.max_storage_buffers_per_shader_stage, 4);
+
+        let desktop = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 16,
+            ..Default::default()
+        };
+        let vk_with_vs =
+            requested_device_limits(wgpu::Backend::Vulkan, &desktop, wgpu::DownlevelFlags::all());
+        assert_eq!(vk_with_vs.max_storage_buffers_per_shader_stage, 16);
+
+        let vk_without_vs = requested_device_limits(wgpu::Backend::Vulkan, &desktop, without_vs);
+        assert_eq!(vk_without_vs.max_storage_buffers_per_shader_stage, 0);
     }
 }
