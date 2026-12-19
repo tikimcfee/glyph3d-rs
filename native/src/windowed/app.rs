@@ -495,12 +495,13 @@ impl App<'_> {
             }
             _ => scene.make_renderer(&self.ctx, format),
         };
-        let depth = glyph_gpu::create_depth(
-            &self.ctx.device,
-            renderer.depth_format(),
-            config.width,
-            config.height,
-        );
+        let (depth_w, depth_h) = if renderer.uses_target_depth() {
+            (config.width, config.height)
+        } else {
+            (1, 1)
+        };
+        let depth =
+            glyph_gpu::create_depth(&self.ctx.device, renderer.depth_format(), depth_w, depth_h);
         log::info!(
             "surface: {}x{} {:?} present={:?}",
             config.width,

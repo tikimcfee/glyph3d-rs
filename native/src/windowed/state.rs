@@ -188,8 +188,10 @@ impl WindowState {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&ctx.device, &self.config);
-        self.depth =
-            glyph_gpu::create_depth(&ctx.device, self.renderer.depth_format(), width, height);
+        if self.renderer.uses_target_depth() {
+            self.depth =
+                glyph_gpu::create_depth(&ctx.device, self.renderer.depth_format(), width, height);
+        }
     }
 
     /// Stage F: grab the pointer for mouse-look (confined to the window —

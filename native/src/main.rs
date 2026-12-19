@@ -177,18 +177,16 @@ fn main() {
                 None
             };
 
-            let ctx = pollster::block_on(gpu::init(None));
-            let prefetch = Prefetch::default();
-            *prefetch.walk.lock().unwrap_or_else(|e| e.into_inner()) = prefetched_walk;
-
+            // Overlap host-side font + sparse-emoji atlas warm-up with Vulkan/wgpu init
+            // (`gpu::init` takes ~90 ms; starting both before blocking hides atlas I/O).
             let emoji_sheet_path = match &plan.choice {
                 SceneChoice::Repo { emoji_sheet, .. } => Some(emoji_sheet.clone()),
                 SceneChoice::Text { emoji_sheet, .. } => Some(emoji_sheet.clone()),
                 SceneChoice::AgentSession { emoji_sheet, .. } => Some(emoji_sheet.clone()),
                 _ => None,
             };
-            if let Some(emoji_sheet) = emoji_sheet_path {
-                let atlas_handle = std::thread::spawn(move || {
+            let prefetched_atlas = emoji_sheet_path.map(|emoji_sheet| {
+                std::thread::spawn(move || {
                     let t = std::time::Instant::now();
                     let a = EngineAtlas::open_with_emoji_or_fallback(&emoji_sheet);
                     log::info!(
@@ -196,9 +194,13 @@ fn main() {
                         t.elapsed()
                     );
                     a
-                });
-                *prefetch.atlas.lock().unwrap_or_else(|e| e.into_inner()) = Some(atlas_handle);
-            }
+                })
+            });
+
+            let ctx = pollster::block_on(gpu::init(None));
+            let prefetch = Prefetch::default();
+            *prefetch.walk.lock().unwrap_or_else(|e| e.into_inner()) = prefetched_walk;
+            *prefetch.atlas.lock().unwrap_or_else(|e| e.into_inner()) = prefetched_atlas;
 
             match plan.target {
                 RenderTarget::Offscreen { path, frames, zoom } => {
