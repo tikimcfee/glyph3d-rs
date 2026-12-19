@@ -1594,7 +1594,11 @@ fn sync_screen_into(src: &Screen, effective_title: &str, dst: &mut Screen) -> bo
         dst.link_spans.clone_from(&src.link_spans);
     }
 
-    dst.generation = dst.generation.saturating_add(1).max(src.generation);
+    dst.generation = if src.generation > dst.generation && src.title == effective_title {
+        src.generation
+    } else {
+        dst.generation.saturating_add(1).max(src.generation)
+    };
     dst.cursor = src.cursor;
     dst.modes = src.modes;
     dst.default_fg = src.default_fg;
@@ -2436,6 +2440,66 @@ mod tests {
         assert!(sync_screen_into(&src, "", &mut dst));
         assert!(dst.generation > g0);
         assert_eq!(dst.hyperlink_at(5, 0), Some("https://example.org/osc8"));
+    }
+
+    #[test]
+    fn sync_screen_into_keeps_generation_in_lockstep_across_title_and_mode_updates() {
+        let mut working = Screen::new(20, 4);
+        let mut dst = Screen::new(20, 4);
+        let dst_id = dst.screen_id;
+        assert_ne!(working.screen_id, dst_id);
+
+        // Seed rows 0..4 with distinct contents and sync once.
+        for r in 0..4u16 {
+            working.row_mut(r)[0].content = u32::from(b'A' + r as u8);
+            working.touch_row(r);
+        }
+        assert!(sync_screen_into(&working, "", &mut dst));
+        assert_eq!(
+            dst.screen_id, dst_id,
+            "sync_screen_into must preserve dst.screen_id"
+        );
+        assert_eq!(dst.generation, working.generation);
+        let row_gens_before = dst.row_gen.clone();
+
+        // Repeated title-spinner and mode-only updates bump working.generation in lockstep;
+        // sync_screen_into must NOT advance dst.generation past working.generation or copy rows.
+        for i in 0..5u32 {
+            working.title = format!("spinner-{i}");
+            working.modes.alt_screen = i % 2 == 1;
+            working.generation += 1;
+            assert!(sync_screen_into(&working, &working.title, &mut dst));
+            assert_eq!(dst.screen_id, dst_id);
+            assert_eq!(dst.generation, working.generation);
+            assert_eq!(dst.title, working.title);
+            assert_eq!(dst.modes, working.modes);
+            assert_eq!(dst.row_gen, row_gens_before);
+        }
+
+        // Now touch only row 2: dst.row_gen[2] == dst.generation > prev_dst_gen, and rows
+        // 0, 1, 3 are untouched (not spuriously recopied).
+        let prev_dst_gen = dst.generation;
+        // Put a sentinel directly into dst row 0 to prove untouched rows are not recopied.
+        dst.row_mut(0)[1].content = '!' as u32;
+        working.row_mut(2)[0].content = 'Z' as u32;
+        working.touch_row(2);
+        assert!(sync_screen_into(&working, &working.title, &mut dst));
+        assert_eq!(dst.screen_id, dst_id);
+        assert!(dst.generation > prev_dst_gen);
+        assert_eq!(dst.generation, working.generation);
+        assert_eq!(dst.row_gen[2], dst.generation);
+        assert_eq!(dst.row(2)[0].content, 'Z' as u32);
+        assert_eq!(
+            dst.row_gen[0], row_gens_before[0],
+            "untouched row 0 must keep its prior row_gen"
+        );
+        assert_eq!(
+            dst.row(0)[1].content,
+            '!' as u32,
+            "untouched row 0 must not be recopied"
+        );
+        assert_eq!(dst.row_gen[1], row_gens_before[1]);
+        assert_eq!(dst.row_gen[3], row_gens_before[3]);
     }
 
     fn clear_opens_frame_reference(

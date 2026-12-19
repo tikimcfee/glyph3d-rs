@@ -2749,6 +2749,148 @@ fn gpu_stage2_incremental_row_gen_rebuilds_only_dirty_rows() {
 }
 
 #[test]
+fn gpu_screen_swap_same_window_and_size_with_colliding_row_gen_rebuilds_all_rows() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    assert_eq!(comp.glyph_mode(), GlyphRenderMode::AnalyticSlug);
+
+    let make_screen = |prefix: &str, bg: u32, fg: u32, touch_rows: std::ops::Range<u16>| {
+        let mut s = Screen::new(16, 8);
+        s.default_bg = term_cells::rgb(10, 12, 16);
+        s.default_fg = fg;
+        for r in 0..8u16 {
+            for (c, ch) in format!("{prefix}-{r:02} item").chars().enumerate() {
+                s.row_mut(r)[c].content = ch as u32;
+                s.row_mut(r)[c].fg = fg;
+                s.row_mut(r)[c].bg = bg;
+            }
+        }
+        for r in touch_rows {
+            s.touch_row(r);
+        }
+        s
+    };
+
+    // Screen A: red-backed rows touched across gens 2..=9, cursor at (0, 0).
+    let mut screen_a = make_screen(
+        "OLD",
+        term_cells::rgb(180, 30, 30),
+        term_cells::rgb(245, 220, 220),
+        0..8,
+    );
+    screen_a.cursor = term_cells::Cursor {
+        col: 0,
+        row: 0,
+        visible: true,
+        shape: term_cells::CursorShape::Block,
+        blink: false,
+    };
+
+    // Screen B: brand-new Screen at IDENTICAL (16, 8) with colliding row_gen[0..4] (gens 2..=5),
+    // untouched rows 4..8 at gen 1 (so `.all()` in unnamed_change is false), and moved cursor
+    // (so `shown.header != want.header`). Without `Layout::screen_id`, rows 0..4 would collide
+    // and retain stale Screen A GPU slots!
+    let mut screen_b = make_screen(
+        "NEW",
+        term_cells::rgb(24, 150, 56),
+        term_cells::rgb(230, 250, 235),
+        0..4,
+    );
+    screen_b.cursor = term_cells::Cursor {
+        col: 4,
+        row: 7,
+        visible: true,
+        shape: term_cells::CursorShape::Block,
+        blink: false,
+    };
+    assert_eq!(screen_a.row_gen[0..4], screen_b.row_gen[0..4]);
+    assert_ne!(screen_a.screen_id, screen_b.screen_id);
+
+    let cell_size = (10.0f32, 20.0f32);
+    let bw = f32::from(screen_a.cols) * cell_size.0;
+    let bh = f32::from(screen_a.rows) * cell_size.1;
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+    let render_win = |c: &mut StageCompositor, win_id: WindowId, s: &Screen| {
+        let win = WindowDraw {
+            id: win_id,
+            transform: Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: s,
+                cell_size,
+                cursor_visible: true,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: None,
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        let px = c.render_to_rgba(&gpu, bw as u32, bh as u32, &frame);
+        (px, c.stats())
+    };
+
+    let (_px_a, s_a) = render_win(&mut comp, WindowId(92), &screen_a);
+    assert_eq!(s_a.terminal_rows_rebuilt, 8);
+
+    // Swap to fresh Screen B on the SAME WindowId(92): must rebuild ALL 8 rows and match a
+    // clean WindowId(93) rendering Screen B byte-for-byte (zero stale Screen A rows or slots).
+    let (px_b_swapped, s_b) = render_win(&mut comp, WindowId(92), &screen_b);
+    assert_eq!(
+        s_b.terminal_rows_rebuilt, 8,
+        "fresh Screen on same WindowId must force full rebuild despite colliding row_gen: {s_b:?}"
+    );
+    let (px_b_ref, _) = render_win(&mut comp, WindowId(93), &screen_b);
+    assert_eq!(
+        px_b_swapped, px_b_ref,
+        "swapped Screen B pixels must match a fresh render byte-for-byte with zero stale rows"
+    );
+
+    // Verify DerivedField slots (both host and GPU) match the clean reference verbatim.
+    let swapped_slots = comp.terminals[&WindowId(92)].field.host_slots().blocks()[0].clone();
+    let ref_slots = comp.terminals[&WindowId(93)].field.host_slots().blocks()[0].clone();
+    assert_eq!(
+        &swapped_slots[..],
+        &ref_slots[..],
+        "DerivedField slots must match reference with zero stale Screen A glyphs"
+    );
+
+    // Cloning Screen B preserves screen_id -> incremental 1-row update rebuilds only 1 row.
+    let mut screen_b_clone = screen_b.clone();
+    screen_b_clone.row_mut(2)[0].content = 'Z' as u32;
+    screen_b_clone.touch_row(2);
+    let (_px_inc, s_inc) = render_win(&mut comp, WindowId(92), &screen_b_clone);
+    assert_eq!(
+        s_inc.terminal_rows_rebuilt, 1,
+        "Clone must preserve screen_id so incremental row caching stays intact: {s_inc:?}"
+    );
+
+    // Explicit `reset_id()` forces a full rebuild even when cells/row_gen are unchanged.
+    screen_b_clone.reset_id();
+    let (_px_reset, s_reset) = render_win(&mut comp, WindowId(92), &screen_b_clone);
+    assert_eq!(
+        s_reset.terminal_rows_rebuilt, 8,
+        "reset_id() must force a full row rebuild: {s_reset:?}"
+    );
+}
+
+#[test]
 fn gpu_stage2_reload_cells_shader_invalidates_and_rebakes_glyph_cache() {
     let gpu = glyph_gpu::gpu::test_device::context();
     let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);

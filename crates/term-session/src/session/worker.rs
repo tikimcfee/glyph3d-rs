@@ -1550,8 +1550,26 @@ impl SessionWorker {
             .lock()
             .expect("published mutex poisoned");
         let slot = &mut *slot;
+        let base_modes = if publish_screen {
+            self.working_screen.modes
+        } else {
+            slot.meta.modes
+        };
+        let modes = self.published_modes(base_modes, sync_active, daemon_proto_1_11);
         let mut copied = false;
         if publish_screen {
+            let mut meta_changed = false;
+            if self.working_screen.title != self.osc_title {
+                self.working_screen.title.clone_from(&self.osc_title);
+                meta_changed = true;
+            }
+            if daemon_proto_1_11 && self.working_screen.modes != modes {
+                self.working_screen.modes = modes;
+                meta_changed = true;
+            }
+            if meta_changed {
+                self.working_screen.generation = self.working_screen.generation.saturating_add(1);
+            }
             copied = sync_screen_into(&self.working_screen, &self.osc_title, &mut slot.screen);
             if self.fill_scratch.has_fill {
                 slot.pending_delta.merge(
@@ -1560,14 +1578,7 @@ impl SessionWorker {
                     self.working_screen.rows,
                 );
             }
-        }
-        let base_modes = if publish_screen {
-            slot.screen.modes
-        } else {
-            slot.meta.modes
-        };
-        let modes = self.published_modes(base_modes, sync_active, daemon_proto_1_11);
-        if self.cells_active && !publish_screen {
+        } else if self.cells_active {
             self.working_screen.modes = modes;
         }
         if daemon_proto_1_11 {
@@ -1864,5 +1875,68 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn store_published_keeps_working_and_published_generation_aligned_across_title_and_modes() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+        worker.cells_active = true;
+        let mut front = Screen::new(80, 24);
+        let front_id = front.screen_id;
+        let slot_id = shared.published.lock().unwrap().screen.screen_id;
+
+        // Initial row write + publish.
+        worker.working_screen.row_mut(0)[0].content = 'A' as u32;
+        worker.working_screen.touch_row(0);
+        assert!(worker.store_published(true, None, false, true));
+        {
+            let slot = shared.published.lock().unwrap();
+            assert_eq!(slot.screen.screen_id, slot_id);
+            assert_eq!(slot.screen.generation, worker.working_screen.generation);
+            assert!(sync_screen_into(
+                &slot.screen,
+                &slot.screen.title,
+                &mut front
+            ));
+            assert_eq!(front.screen_id, front_id);
+            assert_eq!(front.generation, worker.working_screen.generation);
+        }
+
+        // Repeated OSC title spinner + sync-output mode toggles must keep all three generations
+        // strictly equal and preserve row_gen on untouched rows.
+        let prev_row0_gen = front.row_gen[0];
+        for i in 0..5u32 {
+            worker.osc_title = format!("spin-{i}");
+            assert!(worker.store_published(true, None, i % 2 == 1, true));
+            let slot = shared.published.lock().unwrap();
+            assert_eq!(slot.screen.generation, worker.working_screen.generation);
+            assert!(sync_screen_into(
+                &slot.screen,
+                &slot.screen.title,
+                &mut front
+            ));
+            assert_eq!(front.generation, worker.working_screen.generation);
+            assert_eq!(front.title, worker.osc_title);
+            assert_eq!(front.modes.synchronized_output, i % 2 == 1);
+            assert_eq!(front.row_gen[0], prev_row0_gen);
+        }
+
+        // Now touch row 3: row_gen[3] == generation > prev_gen across published + front screens.
+        let prev_front_gen = front.generation;
+        worker.working_screen.row_mut(3)[0].content = 'Q' as u32;
+        worker.working_screen.touch_row(3);
+        assert!(worker.store_published(true, None, false, true));
+        let slot = shared.published.lock().unwrap();
+        assert!(sync_screen_into(
+            &slot.screen,
+            &slot.screen.title,
+            &mut front
+        ));
+        assert!(front.generation > prev_front_gen);
+        assert_eq!(front.generation, worker.working_screen.generation);
+        assert_eq!(front.row_gen[3], front.generation);
+        assert_eq!(front.row_gen[0], prev_row0_gen);
+        assert_eq!(front.row(3)[0].content, 'Q' as u32);
     }
 }

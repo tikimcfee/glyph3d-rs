@@ -9,6 +9,14 @@
 //! with inverse, conceal and "bold is bright" already applied. A renderer
 //! never looks at a palette.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SCREEN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_screen_id() -> u64 {
+    NEXT_SCREEN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A cell's attributes, one bit per SGR attribute. The layout is the JS
 /// renderer's `core/cellAttrs.js`, which is also the layout termd's packed
 /// cells are planned to carry, so a word can be copied across unchanged.
@@ -325,8 +333,13 @@ impl LogicalLine {
 /// `row_gen[r]` is the value of `generation` when row `r` last changed, so
 /// a renderer that remembers the generation it last drew uploads only the
 /// rows above it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Screen {
+    /// Process-wide unique identity assigned on creation ([`Screen::new`] /
+    /// [`Screen::default`]), preserved across [`Clone`] (so snapshots and
+    /// hover clones keep incremental row caches warm), and refreshed by
+    /// [`Screen::reset_id`] whenever a screen is replaced out-of-band.
+    pub screen_id: u64,
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<Cell>,
@@ -356,6 +369,29 @@ pub struct Screen {
     pub cursor_color: u32,
 }
 
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            screen_id: next_screen_id(),
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
+            row_gen: Vec::new(),
+            wrapped: Vec::new(),
+            generation: 0,
+            cursor: Cursor::default(),
+            modes: Modes::default(),
+            title: String::new(),
+            clusters: Vec::new(),
+            hyperlinks: Vec::new(),
+            link_spans: Vec::new(),
+            default_fg: 0,
+            default_bg: 0,
+            cursor_color: 0,
+        }
+    }
+}
+
 impl Screen {
     /// A blank screen of `cols` by `rows`.
     pub fn new(cols: u16, rows: u16) -> Screen {
@@ -366,6 +402,12 @@ impl Screen {
         };
         s.resize(cols, rows);
         s
+    }
+
+    /// Assign a fresh process-wide unique [`Screen::screen_id`], invalidating
+    /// any renderer row cache keyed on the previous screen identity.
+    pub fn reset_id(&mut self) {
+        self.screen_id = next_screen_id();
     }
 
     /// Change the size, blanking every cell. Bumps `generation` and marks
@@ -884,5 +926,29 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn screen_id_is_unique_per_instance_preserved_on_clone_and_refreshed_by_reset_id() {
+        let a = Screen::new(80, 24);
+        let b = Screen::new(80, 24);
+        let c = Screen::default();
+        assert_ne!(a.screen_id, 0);
+        assert_ne!(b.screen_id, 0);
+        assert_ne!(c.screen_id, 0);
+        assert_ne!(a.screen_id, b.screen_id);
+        assert_ne!(b.screen_id, c.screen_id);
+        assert_ne!(a.screen_id, c.screen_id);
+
+        let mut cloned = a.clone();
+        assert_eq!(
+            cloned.screen_id, a.screen_id,
+            "Clone must preserve screen_id for incremental row caching"
+        );
+        cloned.reset_id();
+        assert_ne!(cloned.screen_id, 0);
+        assert_ne!(cloned.screen_id, a.screen_id);
+        assert_ne!(cloned.screen_id, b.screen_id);
+        assert_ne!(cloned.screen_id, c.screen_id);
     }
 }

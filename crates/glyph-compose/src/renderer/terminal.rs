@@ -142,6 +142,7 @@ impl TermView<'_> {
 /// What every row was laid out for: any change rebuilds them all.
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
+    screen_id: u64,
     cols: u16,
     rows: u16,
     default_bg: u32,
@@ -175,6 +176,7 @@ impl Shown {
         let screen = view.screen;
         Self {
             layout: Layout {
+                screen_id: screen.screen_id,
                 cols: screen.cols,
                 rows: screen.rows,
                 default_bg: screen.default_bg,

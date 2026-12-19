@@ -2049,6 +2049,7 @@ fn write_screen_line(screen: &mut Screen, row: u16, text: &str, fg: u32) {
 /// `screen` with [`plain_why`] wrapped onto its bottom rows, dimmed, and the cursor hidden.
 fn with_status_line(screen: &Screen, why: &str) -> Screen {
     let mut out = screen.clone();
+    out.reset_id();
     let lines = wrap_words(plain_why(why), usize::from(out.cols));
     let first = out.rows.saturating_sub(lines.len() as u16);
     for (row, line) in (first..out.rows).zip(&lines) {
@@ -2182,6 +2183,27 @@ mod tests {
             "Disconnected: the terminal service stopped. Waiting for it to come back."
         );
         assert!(text[..6].iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn with_status_line_assigns_fresh_distinct_screen_id_each_call() {
+        let base = Screen::new(24, 10);
+        let w1 = with_status_line(&base, "why 1");
+        let w2 = with_status_line(&base, "why 2");
+        assert_ne!(w1.screen_id, 0);
+        assert_ne!(w2.screen_id, 0);
+        assert_ne!(
+            w1.screen_id, base.screen_id,
+            "Waiting overlay must not share screen_id with kept_base"
+        );
+        assert_ne!(
+            w2.screen_id, base.screen_id,
+            "Waiting overlay must not share screen_id with kept_base"
+        );
+        assert_ne!(
+            w1.screen_id, w2.screen_id,
+            "repeated Waiting transitions must get distinct screen_ids"
+        );
     }
 
     #[test]
