@@ -4,7 +4,7 @@
 //! Local window coordinates have origin at the window's top-left corner (`+X` right, `+Y` down)
 //! so 2D content and pointer coordinates map naturally onto 3D slabs.
 
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 /// Axis-aligned 2D rectangle in logical pixels or workspace-local units (top-left origin, +Y down).
@@ -246,12 +246,34 @@ impl ClipBox {
             -bounds.height * 0.5,
             (front_z + back_z) * 0.5,
         );
-        let box_to_world = transform.to_mat4()
-            * Mat4::from_translation(local_center)
-            * Mat4::from_scale(Vec3::new(hx, hy, hz));
-        Self {
-            world_to_unit: box_to_world.inverse(),
-        }
+        let inv_h = Vec3::new(1.0 / hx, 1.0 / hy, 1.0 / hz);
+        let inv_sh = inv_h / transform.scale;
+        let t = transform.translation;
+        // Analytic inverse of `T(t) * R(q) * S(s) * T(local_center) * S(h)`:
+        // `S(1/h) * T(-local_center) * S(1/s) * R(q)^T * T(-t)`.
+        let world_to_unit = if transform.rotation == Quat::IDENTITY {
+            Mat4::from_cols(
+                Vec4::new(inv_sh.x, 0.0, 0.0, 0.0),
+                Vec4::new(0.0, inv_sh.y, 0.0, 0.0),
+                Vec4::new(0.0, 0.0, inv_sh.z, 0.0),
+                Vec4::new(
+                    -t.x * inv_sh.x - local_center.x * inv_h.x,
+                    -t.y * inv_sh.y - local_center.y * inv_h.y,
+                    -t.z * inv_sh.z - local_center.z * inv_h.z,
+                    1.0,
+                ),
+            )
+        } else {
+            let r_inv = Mat3::from_quat(transform.rotation.conjugate());
+            let rt = r_inv * t;
+            Mat4::from_cols(
+                (r_inv.x_axis * inv_sh).extend(0.0),
+                (r_inv.y_axis * inv_sh).extend(0.0),
+                (r_inv.z_axis * inv_sh).extend(0.0),
+                (-rt * inv_sh - local_center * inv_h).extend(1.0),
+            )
+        };
+        Self { world_to_unit }
     }
 
     /// Test whether a world-space point falls inside this oriented clip box.
@@ -318,5 +340,70 @@ impl Ray3D {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_clip_matrix(transform: Transform3D, bounds: Bounds3D) -> Mat4 {
+        const FRONT_Z_PAD: f32 = 16.0;
+        let depth = bounds.depth.max(0.0);
+        let back_z = if depth > 1e-4 {
+            -(depth + 1.0)
+        } else {
+            -FRONT_Z_PAD
+        };
+        let hx = (bounds.width * 0.5).max(1e-4);
+        let hy = (bounds.height * 0.5).max(1e-4);
+        let hz = ((FRONT_Z_PAD - back_z) * 0.5).max(1e-4);
+        let local_center = Vec3::new(
+            bounds.width * 0.5,
+            -bounds.height * 0.5,
+            (FRONT_Z_PAD + back_z) * 0.5,
+        );
+        (transform.to_mat4()
+            * Mat4::from_translation(local_center)
+            * Mat4::from_scale(Vec3::new(hx, hy, hz)))
+        .inverse()
+    }
+
+    #[test]
+    fn clip_box_analytic_inverse_matches_mat4_inverse() {
+        let cases = [
+            (
+                Transform3D::from_translation(Vec3::new(320.0, -180.0, 0.0)),
+                Bounds3D::flat(800.0, 600.0),
+            ),
+            (
+                Transform3D {
+                    translation: Vec3::new(-120.5, 44.25, -80.0),
+                    rotation: Quat::from_euler(glam::EulerRot::YXZ, 0.42, -0.25, 0.13),
+                    scale: 1.75,
+                },
+                Bounds3D::volume(640.0, 480.0, 120.0),
+            ),
+            (
+                Transform3D {
+                    translation: Vec3::new(10.0, 20.0, 30.0),
+                    rotation: Quat::from_rotation_z(-0.9),
+                    scale: -0.5,
+                },
+                Bounds3D::volume(200.0, 150.0, 0.0),
+            ),
+        ];
+        for (transform, bounds) in cases {
+            let analytic = ClipBox::from_slab(transform, bounds)
+                .world_to_unit
+                .to_cols_array();
+            let reference = reference_clip_matrix(transform, bounds).to_cols_array();
+            for (a, b) in analytic.iter().zip(reference.iter()) {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "analytic {analytic:?} differed from reference {reference:?} for {transform:?} {bounds:?}"
+                );
+            }
+        }
     }
 }

@@ -3,7 +3,7 @@
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
 use super::{clamp_surface_scroll, DockListCapacities, DockLiveAppEntry};
-use crate::draw::{approx_text_width, clip_to_bounds};
+use crate::draw::{approx_text_width, clip_to_bounds, join_prefix_str};
 use crate::theme::Color;
 
 /// Height of one resident-app row (name + inline actions on top, status/hooks/fuel below).
@@ -253,7 +253,7 @@ impl Painter<'_> {
         };
         // Row body hit box (pushed first so right-aligned Keep and Unload buttons win hit_test).
         // Clicking the row body OR the visual On/Off pill toggles enabled state cleanly.
-        self.hit(format!("dock:app:toggle:{}", entry.name), r);
+        self.hit(join_prefix_str("dock:app:toggle:", &entry.name), r);
 
         // Slim 2 px left status bar.
         if r[2] > 10.0 {
@@ -281,7 +281,7 @@ impl Painter<'_> {
             };
             self.pill(
                 [x, btn_y, unload_w, btn_h],
-                format!("dock:app:unload:{}", entry.name),
+                join_prefix_str("dock:app:unload:", &entry.name),
                 ("×", self.small_px),
                 (2.0, 2.0),
                 (ink, 0.0),
@@ -327,7 +327,7 @@ impl Painter<'_> {
             };
             self.pill(
                 [x, btn_y, keep_w, btn_h],
-                format!("dock:app:keep:{}", entry.name),
+                join_prefix_str("dock:app:keep:", &entry.name),
                 (keep_label, self.caption_px),
                 (4.0, 4.0),
                 (ink, 0.0),

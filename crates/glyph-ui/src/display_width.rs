@@ -24,14 +24,14 @@ use std::borrow::Cow;
 
 /// Returns the monospace display-column width of `s`.
 ///
-/// Uses an ASCII fast path when all bytes are printable ASCII (`0x20..=0x7E`), and otherwise
-/// sums extended grapheme cluster widths across `s`.
+/// Uses a single-pass printable-ASCII fast path (`0x20..=0x7E`), and otherwise sums extended
+/// grapheme cluster widths across `s`.
 #[must_use]
 pub fn display_width(s: &str) -> usize {
+    if s.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        return s.len();
+    }
     if s.is_ascii() {
-        if s.bytes().all(|b| (0x20..0x7F).contains(&b)) {
-            return s.len();
-        }
         return s.bytes().filter(|&b| (0x20..0x7F).contains(&b)).count();
     }
     grapheme_clusters(s).map(|(_, width)| width).sum()
@@ -46,7 +46,7 @@ pub fn truncate_to_cols(s: &str, max_cols: usize) -> &str {
     if max_cols == 0 || s.is_empty() {
         return "";
     }
-    if s.is_ascii() && s.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+    if s.bytes().all(|b| (0x20..0x7F).contains(&b)) {
         return &s[..s.len().min(max_cols)];
     }
 
@@ -69,17 +69,63 @@ pub fn truncate_to_cols(s: &str, max_cols: usize) -> &str {
 /// Returns `Cow::Borrowed(s)` without allocating when `display_width(s) <= max_cols`.
 #[must_use]
 pub fn truncate_with_ellipsis(s: &str, max_cols: usize) -> Cow<'_, str> {
-    if display_width(s) <= max_cols {
-        return Cow::Borrowed(s);
+    if s.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        if s.len() <= max_cols {
+            return Cow::Borrowed(s);
+        }
+        if max_cols == 0 {
+            return Cow::Borrowed("");
+        }
+        let prefix = &s[..max_cols - 1];
+        let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
+        out.push_str(prefix);
+        out.push('…');
+        return Cow::Owned(out);
     }
-    if max_cols == 0 {
-        return Cow::Borrowed("");
+
+    let base_ptr = s.as_ptr() as usize;
+    let keep_budget = max_cols.saturating_sub(1);
+    let mut used = 0usize;
+    let mut keep_end_byte = 0usize;
+    for (cluster, width) in grapheme_clusters(s) {
+        if used + width > max_cols {
+            if max_cols == 0 {
+                return Cow::Borrowed("");
+            }
+            let prefix = &s[..keep_end_byte];
+            let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
+            out.push_str(prefix);
+            out.push('…');
+            return Cow::Owned(out);
+        }
+        used += width;
+        if used <= keep_budget {
+            keep_end_byte = (cluster.as_ptr() as usize - base_ptr) + cluster.len();
+        }
     }
-    let prefix = truncate_to_cols(s, max_cols - 1);
-    let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
-    out.push_str(prefix);
-    out.push('…');
-    Cow::Owned(out)
+    Cow::Borrowed(s)
+}
+
+/// Common single-column non-combining UI glyphs (`×`, `·`, `…`, `—`, `–`, `▸`, `▾`, `●`, `↑`,
+/// `↓`, `↵`) guaranteed width 1 with no UAX #29 continuation when followed by printable ASCII or
+/// end-of-string.
+#[inline]
+const fn is_fast_narrow_scalar(cp: u32) -> bool {
+    (cp >= 0x20 && cp < 0x7F)
+        || matches!(
+            cp,
+            0x00B7
+                | 0x00D7
+                | 0x2013
+                | 0x2014
+                | 0x2026
+                | 0x2191
+                | 0x2193
+                | 0x21B5
+                | 0x25B8
+                | 0x25BE
+                | 0x25CF
+        )
 }
 
 /// Iterates over the extended grapheme clusters of `s`, yielding `(cluster_slice, col_width)`
@@ -108,9 +154,9 @@ impl<'a> Iterator for GraphemeClusters<'a> {
         let first_cp = first as u32;
         let mut end = first.len_utf8();
 
-        // Fast path: printable ASCII followed by printable ASCII (or end of string) can never
-        // join under UAX #29.
-        if (0x20..0x7F).contains(&first_cp) {
+        // Fast path: printable ASCII or verified narrow UI glyph followed by printable ASCII
+        // (or end of string) can never join under UAX #29.
+        if is_fast_narrow_scalar(first_cp) {
             match self.rest.as_bytes().get(end) {
                 None => {
                     let cluster = &self.rest[..end];
@@ -2080,5 +2126,20 @@ mod tests {
         assert_eq!(truncate_with_ellipsis("漢ab", 3), "漢…");
         assert_eq!(truncate_with_ellipsis("漢ab", 2), "…");
         assert_eq!(truncate_with_ellipsis("👨‍👩‍👧ab", 3), "👨‍👩‍👧…");
+    }
+
+    #[test]
+    fn fast_narrow_ui_glyphs_preserve_uax29_combining_and_vs16_rules() {
+        for glyph in ["×", "·", "…", "—", "–", "▸", "▾", "●", "↑", "↓", "↵"] {
+            assert_eq!(display_width(glyph), 1, "standalone {glyph:?}");
+            let with_ascii = format!("{glyph} abc");
+            assert_eq!(display_width(&with_ascii), 5, "ascii tail {with_ascii:?}");
+            // Combining acute accent must still join its base glyph (total width stays 1).
+            let with_comb = format!("{glyph}\u{0301}");
+            assert_eq!(display_width(&with_comb), 1, "combining {with_comb:?}");
+        }
+        // Non-pictographic arrows stay width 1 even with VS16; pictographic bases widen to 2.
+        assert_eq!(display_width("↑\u{FE0F}"), 1);
+        assert_eq!(display_width("↔\u{FE0F}"), 2);
     }
 }

@@ -3,7 +3,10 @@
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
 use super::{clamp_surface_scroll, DockHiddenTerminalEntry, DockListCapacities, DockSurfaceEntry};
 use crate::display_width::display_width;
-use crate::draw::{approx_text_width, clean_color, clip_to_bounds};
+use crate::draw::{
+    approx_cols_width, approx_text_width, clean_color, clip_to_bounds, decimal_digits,
+    join_prefix_str, join_prefix_u64, join_u64_suffix,
+};
 use crate::theme::Color;
 
 const LIST_PAD_Y: f32 = 2.0;
@@ -93,15 +96,31 @@ fn rows<T>(list: [f32; 4], row_h: f32, entries: &[T]) -> impl Iterator<Item = ([
 }
 
 /// `path` in at most `max_cols` display columns: whole, or its last folders behind a `…`.
+/// Returns `(shortened, display_cols)` so the caller does not re-measure a non-ASCII `"…"` prefix.
 /// `None` when not even the last folder fits.
-fn shorten_path(path: &str, max_cols: usize) -> Option<String> {
-    let fits = |text: &str| !text.is_empty() && display_width(text) <= max_cols;
-    if fits(path) {
-        return Some(path.to_owned());
+fn shorten_path(path: &str, max_cols: usize) -> Option<(String, usize)> {
+    if path.is_empty() || max_cols == 0 {
+        return None;
     }
-    path.match_indices('/')
-        .map(|(at, _)| format!("…{}", &path[at..]))
-        .find(|tail| fits(tail))
+    let full_cols = display_width(path);
+    if full_cols <= max_cols {
+        return Some((path.to_owned(), full_cols));
+    }
+    if max_cols <= 1 {
+        return None;
+    }
+    let tail_budget = max_cols - 1;
+    for (at, _) in path.match_indices('/') {
+        let tail = &path[at..];
+        let tail_cols = display_width(tail);
+        if tail_cols <= tail_budget {
+            let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+            out.push('…');
+            out.push_str(tail);
+            return Some((out, 1 + tail_cols));
+        }
+    }
+    None
 }
 
 /// How much of a kill's confirm time is left, `0.0` when it isn't armed.
@@ -131,7 +150,11 @@ fn is_hidden_only_group(
         return false;
     }
     let sub = entry.subtitle.trim();
-    sub.is_empty() || sub == format!("{} hidden", entry.hidden_count)
+    sub.is_empty()
+        || sub
+            .strip_suffix(" hidden")
+            .and_then(|n| n.parse::<usize>().ok())
+            == Some(entry.hidden_count)
 }
 
 impl Painter<'_> {
@@ -264,32 +287,43 @@ impl Painter<'_> {
             } else {
                 sort_raw
             };
-            let full_hidden = if model.hidden_terminal_count > 0 {
-                format!("Hidden {}", model.hidden_terminal_count)
-            } else {
-                "Hidden".to_owned()
-            };
-            let compact_hidden = if model.hidden_terminal_count > 0 {
-                format!("Hid {}", model.hidden_terminal_count)
-            } else {
-                "Hid".to_owned()
-            };
-
             let active = model.show_hidden_terminals;
             let hidden_pad = if active { (8.0, 5.0) } else { (5.0, 5.0) };
             let hidden_pad_sum = hidden_pad.0 + hidden_pad.1;
-            let full_hidden_w = approx_text_width(&full_hidden, self.caption_px) + hidden_pad_sum;
+            let full_hidden_cols = if model.hidden_terminal_count > 0 {
+                7 + decimal_digits(model.hidden_terminal_count)
+            } else {
+                6
+            };
+            let full_hidden_w =
+                approx_cols_width(full_hidden_cols, self.caption_px) + hidden_pad_sum;
             let sort_w_ideal = approx_text_width(sort_label, self.caption_px) + 10.0;
             let pill_gap = 4.0;
 
-            let (hidden_text, mut hidden_w, mut sort_w) =
-                if full_hidden_w + pill_gap + sort_w_ideal <= avail {
-                    (full_hidden, full_hidden_w, sort_w_ideal)
+            let use_full_hidden = full_hidden_w + pill_gap + sort_w_ideal <= avail;
+            let hidden_owned = if model.hidden_terminal_count > 0 {
+                let prefix = if use_full_hidden { "Hidden " } else { "Hid " };
+                Some(join_prefix_u64(prefix, model.hidden_terminal_count as u64))
+            } else {
+                None
+            };
+            let hidden_text =
+                hidden_owned
+                    .as_deref()
+                    .unwrap_or(if use_full_hidden { "Hidden" } else { "Hid" });
+            let (mut hidden_w, mut sort_w) = if use_full_hidden {
+                (full_hidden_w, sort_w_ideal)
+            } else {
+                let compact_cols = if model.hidden_terminal_count > 0 {
+                    4 + decimal_digits(model.hidden_terminal_count)
                 } else {
-                    let compact_w =
-                        approx_text_width(&compact_hidden, self.caption_px) + hidden_pad_sum;
-                    (compact_hidden, compact_w, sort_w_ideal)
+                    3
                 };
+                (
+                    approx_cols_width(compact_cols, self.caption_px) + hidden_pad_sum,
+                    sort_w_ideal,
+                )
+            };
 
             let combined = hidden_w + pill_gap + sort_w;
             if combined > avail && avail > pill_gap + 24.0 {
@@ -323,7 +357,7 @@ impl Painter<'_> {
             if let Some(r) = self.pill(
                 [hidden_x, self.y, hidden_w, GROUPS_HEADER_H],
                 "dock:toggle_hidden_terminals",
-                (&hidden_text, self.caption_px),
+                (hidden_text, self.caption_px),
                 hidden_pad,
                 hidden_look,
             ) {
@@ -370,7 +404,7 @@ impl Painter<'_> {
         let Some(r) = self.row_box(rect, (fill, Color([0.0; 4]), 0.0), 0.0) else {
             return;
         };
-        self.hit(format!("dock:machine:{}", entry.termd_id), r);
+        self.hit(join_prefix_str("dock:machine:", &entry.termd_id), r);
 
         let mut row = Row {
             rect: r,
@@ -381,7 +415,7 @@ impl Painter<'_> {
         self.end_button(
             &mut row,
             EndButton {
-                id: format!("dock:spawn_host:{}", entry.termd_id),
+                id: join_prefix_str("dock:spawn_host:", &entry.termd_id),
                 label: "+",
                 max_px: self.small_px,
                 wide: false,
@@ -403,7 +437,7 @@ impl Painter<'_> {
             return;
         }
         let chevron = if folded { "▸" } else { "▾" };
-        let chev_w = approx_text_width("▾ ", self.caption_px);
+        let chev_w = approx_cols_width(2, self.caption_px);
         self.text_in(
             chevron,
             row.left,
@@ -514,7 +548,7 @@ impl Painter<'_> {
         let Some(r) = self.row_box(rect, look, armed) else {
             return;
         };
-        self.hit(format!("dock:win:{}", entry.window_id), r);
+        self.hit(join_prefix_u64("dock:win:", entry.window_id), r);
 
         let bar = if armed > 0.0 {
             Some(HAZARD_BAR)
@@ -542,7 +576,7 @@ impl Painter<'_> {
     fn close_button(&mut self, row: &mut Row, entry: &DockSurfaceEntry) {
         let t = self.theme;
         let button = EndButton {
-            id: format!("dock:close:{}", entry.window_id),
+            id: join_prefix_u64("dock:close:", entry.window_id),
             label: "×",
             max_px: self.small_px,
             wide: false,
@@ -577,7 +611,7 @@ impl Painter<'_> {
                 border: Color([0.0; 4]),
                 text: self.theme.text_muted,
             };
-            let label = format!("@{}", entry.workspace_name);
+            let label = join_prefix_str("@", &entry.workspace_name);
             self.tag(row, &label, (20.0, 52.0), 44.0, ink);
         }
     }
@@ -617,17 +651,23 @@ impl Painter<'_> {
         if w <= 6.0 {
             return;
         }
-        let name = if entry.title.trim().is_empty() {
-            format!("Window #{}", entry.window_id)
-        } else {
-            entry.title.clone()
-        };
-        let title = if entry.floating {
-            format!("[F] {name}")
+        let prefix = if entry.floating {
+            "[F] "
         } else if entry.inactive_tab {
-            format!("[T] {name}")
+            "[T] "
         } else {
-            name
+            ""
+        };
+        let title = if entry.title.trim().is_empty() {
+            if prefix.is_empty() {
+                join_prefix_u64("Window #", entry.window_id)
+            } else {
+                format!("{prefix}Window #{}", entry.window_id)
+            }
+        } else if prefix.is_empty() {
+            entry.title.clone()
+        } else {
+            join_prefix_str(prefix, &entry.title)
         };
         let color = if entry.focused || armed {
             self.theme.text_primary
@@ -690,8 +730,12 @@ impl Painter<'_> {
         let Some(r) = self.row_box(row_rect, look, armed) else {
             return;
         };
-        let action = if header { "group" } else { "attach" };
-        self.hit(format!("dock:{action}:{}", entry.termd_id), r);
+        let prefix = if header {
+            "dock:group:"
+        } else {
+            "dock:attach:"
+        };
+        self.hit(join_prefix_str(prefix, &entry.termd_id), r);
 
         if !header && r[2] > 12.0 {
             let color = if armed > 0.0 {
@@ -725,10 +769,14 @@ impl Painter<'_> {
         if header && armed == 0.0 {
             self.spawn_group_button(&mut row, entry);
         }
-        let new = entry.new.then(|| ("new".to_owned(), t.accent.0));
-        if let Some((label, color)) = entry.status_badge.as_ref().or(new.as_ref()) {
+        let badge = entry
+            .status_badge
+            .as_ref()
+            .map(|(l, c)| (l.as_str(), *c))
+            .or_else(|| entry.new.then_some(("new", t.accent.0)));
+        if let Some((label, color)) = badge {
             if !label.trim().is_empty() {
-                self.status_tag(&mut row, label, *color, 52.0, 36.0);
+                self.status_tag(&mut row, label, color, 52.0, 36.0);
             }
         } else if let Some(w) = window {
             self.window_tag(&mut row, w);
@@ -764,9 +812,13 @@ impl Painter<'_> {
             };
             ("×", self.small_px, ink, 0.0)
         };
-        let action = if header { "stop_group" } else { "kill_hidden" };
+        let prefix = if header {
+            "dock:stop_group:"
+        } else {
+            "dock:kill_hidden:"
+        };
         let button = EndButton {
-            id: format!("dock:{action}:{}", entry.termd_id),
+            id: join_prefix_str(prefix, &entry.termd_id),
             label,
             max_px,
             wide,
@@ -780,7 +832,7 @@ impl Painter<'_> {
     fn spawn_group_button(&mut self, row: &mut Row, entry: &DockHiddenTerminalEntry) {
         let t = self.theme;
         let button = EndButton {
-            id: format!("dock:spawn_group:{}", entry.termd_id),
+            id: join_prefix_str("dock:spawn_group:", &entry.termd_id),
             label: "+",
             max_px: self.small_px,
             wide: false,
@@ -830,7 +882,7 @@ impl Painter<'_> {
                 0.22,
             );
             let fallback_hidden = (subtitle.is_empty() && entry.hidden_count > 0)
-                .then(|| format!("{} hidden", entry.hidden_count));
+                .then(|| join_u64_suffix(entry.hidden_count as u64, " hidden"));
             let effective_sub = fallback_hidden.as_deref().unwrap_or(subtitle);
             if !effective_sub.is_empty() {
                 let sub_w = approx_text_width(effective_sub, self.caption_px);
@@ -863,20 +915,25 @@ impl Painter<'_> {
             return;
         }
 
-        let title = if entry.title.trim().is_empty() {
-            entry.termd_id.clone()
+        let raw_title = if entry.title.trim().is_empty() {
+            entry.termd_id.as_str()
         } else {
-            entry.title.clone()
+            entry.title.as_str()
         };
         let title = match entry.window.as_ref() {
-            Some(w) if w.floating => format!("[F] {title}"),
-            Some(w) if w.inactive_tab => format!("[T] {title}"),
-            _ => title,
+            Some(w) if w.floating => join_prefix_str("[F] ", raw_title),
+            Some(w) if w.inactive_tab => join_prefix_str("[T] ", raw_title),
+            _ => raw_title.to_owned(),
         };
         let room = w - approx_text_width(&title, self.small_px) - 10.0;
-        let max_cols = (room / approx_text_width("0", self.caption_px)).max(0.0) as usize;
-        if let Some(path) = shorten_path(subtitle, max_cols) {
-            let path_w = approx_text_width(&path, self.caption_px);
+        let char_w = approx_cols_width(1, self.caption_px);
+        let max_cols = if room > 0.0 && char_w > 0.0 {
+            (room / char_w) as usize
+        } else {
+            0
+        };
+        if let Some((path, cols)) = shorten_path(subtitle, max_cols) {
+            let path_w = approx_cols_width(cols, self.caption_px);
             let style = self.tag_style(t.text_muted.with_alpha(0.68));
             let x = row.left + w - path_w;
             self.text_in(path, x, row.rect, path_w + 2.0, style);
@@ -1011,14 +1068,26 @@ mod tests {
 
     #[test]
     fn shorten_path_counts_display_columns_for_cjk_and_emoji() {
+        let check = |path: &str, max_cols: usize, expected: Option<&str>| {
+            let got = shorten_path(path, max_cols);
+            assert_eq!(got.as_ref().map(|(s, _)| s.as_str()), expected);
+            if let Some((s, cols)) = got {
+                assert_eq!(cols, display_width(&s));
+                assert!(cols <= max_cols);
+            }
+        };
         // "~/漢語/app" has 8 scalars but 10 display columns (2 wide CJK chars).
-        assert_eq!(
-            shorten_path("~/漢語/app", 10).as_deref(),
-            Some("~/漢語/app")
-        );
-        assert_eq!(shorten_path("~/漢語/app", 8).as_deref(), Some("…/app"));
+        check("~/漢語/app", 10, Some("~/漢語/app"));
+        check("~/漢語/app", 8, Some("…/app"));
         // "~/👨‍👩‍👧/a" has 9 scalars but only 6 display columns.
-        assert_eq!(shorten_path("~/👨‍👩‍👧/a", 6).as_deref(), Some("~/👨‍👩‍👧/a"));
-        assert_eq!(shorten_path("~/👨‍👩‍👧/a", 5).as_deref(), Some("…/a"));
+        check("~/👨‍👩‍👧/a", 6, Some("~/👨‍👩‍👧/a"));
+        check("~/👨‍👩‍👧/a", 5, Some("…/a"));
+        check("/home/user/dev/glyph3d-rs/crates/glyph-ui", 0, None);
+        check("/home/user/dev/glyph3d-rs/crates/glyph-ui", 1, None);
+        check(
+            "/home/user/dev/glyph3d-rs/crates/glyph-ui",
+            10,
+            Some("…/glyph-ui"),
+        );
     }
 }

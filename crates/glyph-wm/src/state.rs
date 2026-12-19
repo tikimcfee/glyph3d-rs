@@ -9,6 +9,7 @@
 //! scroll.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::slice;
 
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -121,6 +122,14 @@ impl WindowSpec {
     }
 }
 
+/// Cached per-output arranged layers and resulting live working area, invalidated whenever
+/// layer surfaces or output geometry change.
+struct OutputLayerCache {
+    output_size: (f32, f32),
+    working_area: Rect2D,
+    placed: Vec<PlacedLayer>,
+}
+
 /// Pure-data 3D window manager state machine.
 pub struct WmState {
     next_id: u64,
@@ -147,6 +156,10 @@ pub struct WmState {
     pub seat: Seat,
     /// The working area last announced per output (`WorkingAreaChanged` fires on a change).
     working_areas: BTreeMap<OutputId, Rect2D>,
+    /// Cached arranged layers & live working area per output.
+    layer_cache: BTreeMap<OutputId, OutputLayerCache>,
+    /// Reusable scratch buffer for `place_workspace` so ticks and relayouts do not allocate.
+    place_scratch: Vec<PlacedWindow>,
     effects: Vec<WmEffect>,
 }
 
@@ -193,6 +206,8 @@ impl WmState {
             layers: BTreeMap::new(),
             seat: Seat::default(),
             working_areas: BTreeMap::new(),
+            layer_cache: BTreeMap::new(),
+            place_scratch: Vec::new(),
             effects: Vec::new(),
         }
     }
@@ -284,7 +299,13 @@ impl WmState {
     #[must_use]
     pub fn hit_test_split_gutter(&self, output: OutputId, screen_px: Vec2) -> Option<SplitGutter> {
         let out = self.outputs.get(&output)?;
+        if out.overview {
+            return None;
+        }
         let ws = self.workspaces.get(&out.active_workspace)?;
+        if ws.is_empty() || ws.presented().is_some() {
+            return None;
+        }
         for &fid in &ws.floating {
             if self
                 .windows
@@ -295,9 +316,9 @@ impl WmState {
                 return None;
             }
         }
-        self.split_gutters(output)
-            .into_iter()
-            .find(|g| g.rect.contains(screen_px))
+        let input = self.layout_input(output);
+        ws.layout
+            .hit_test_split_gutter(input, ws.view_offset, screen_px)
     }
 
     /// The workspace holding the keyboard focus, else the active one.
@@ -355,16 +376,16 @@ impl WmState {
     ) -> Option<Rect2D> {
         let ws = self.workspaces.get(&workspace)?;
         let input = self.layout_input(ws.output);
-        let hint = ws.layout.drag_hint_for(window, strip_pt, input)?;
+        let local_rect = ws.layout.drag_hint_rect_for(window, strip_pt, input)?;
         let scroll_x = match self.navigation_mode {
             NavigationMode::CameraPan => 0.0,
             NavigationMode::RowSlide => ws.view_offset,
         };
         Some(Rect2D::new(
-            ws.world_origin.x - scroll_x + hint.local_rect.x,
-            -ws.world_origin.y + hint.local_rect.y,
-            hint.local_rect.width,
-            hint.local_rect.height,
+            ws.world_origin.x - scroll_x + local_rect.x,
+            -ws.world_origin.y + local_rect.y,
+            local_rect.width,
+            local_rect.height,
         ))
     }
 
@@ -372,7 +393,42 @@ impl WmState {
     /// surfaces' exclusive zones.
     #[must_use]
     pub fn working_area(&self, output: OutputId) -> Rect2D {
-        self.layers_for_output(output).0
+        let Some(out) = self.outputs.get(&output) else {
+            return Rect2D::ZERO;
+        };
+        if let Some(cached) = self.layer_cache.get(&output) {
+            if cached.output_size == out.logical_size {
+                return cached.working_area;
+            }
+        }
+        self.compute_working_area_uncached(output, out.logical_size)
+    }
+
+    /// Compute `working_area` directly without heap allocations when `layer_cache` is absent or
+    /// invalidated by an out-of-band output resize.
+    fn compute_working_area_uncached(&self, output: OutputId, output_size: (f32, f32)) -> Rect2D {
+        let (mut left, mut right, mut top, mut bottom) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        for ls in self.layers.values() {
+            if ls.output != output || !ls.visible || ls.exclusive_zone <= 0.0 {
+                continue;
+            }
+            let [mt, mr, mb, ml] = ls.margin;
+            if ls.anchor.top && !ls.anchor.bottom {
+                top += ls.exclusive_zone + mt;
+            } else if ls.anchor.bottom && !ls.anchor.top {
+                bottom += ls.exclusive_zone + mb;
+            } else if ls.anchor.left && !ls.anchor.right {
+                left += ls.exclusive_zone + ml;
+            } else if ls.anchor.right && !ls.anchor.left {
+                right += ls.exclusive_zone + mr;
+            }
+        }
+        Rect2D::new(
+            left,
+            top,
+            (output_size.0 - left - right).max(0.0),
+            (output_size.1 - top - bottom).max(0.0),
+        )
     }
 
     /// Compute non-negative exclusive-zone insets `[left, right, top, bottom]` from an output's
@@ -517,6 +573,7 @@ impl WmState {
         let ws_id = self.new_workspace(out_id, "1".to_owned(), false);
         let output = Output::new(out_id, name, logical_size, scale_factor, ws_id);
         self.outputs.insert(out_id, output);
+        self.rebuild_layer_cache_for(out_id);
         if self.seat.active_output.is_none() {
             self.seat.active_output = Some(out_id);
         }
@@ -532,6 +589,7 @@ impl WmState {
             return false;
         };
         self.working_areas.remove(&output);
+        self.layer_cache.remove(&output);
 
         // Drop all layer surfaces belonging to this output.
         let removed_layers: Vec<LayerSurfaceId> = self
@@ -1604,6 +1662,7 @@ impl WmState {
 
     /// Re-fit all workspaces on `output` after its working area or size changed.
     fn after_output_change(&mut self, output: OutputId) {
+        self.rebuild_layer_cache_for(output);
         let ws_ids = self
             .outputs
             .get(&output)
@@ -2191,7 +2250,10 @@ impl WmState {
             VIEW_SNAP
         };
         let k = 1.0 - (-ease * dt_secs.max(0.0)).exp();
-        let mut moved = Vec::new();
+        const STACK_MOVED: usize = 8;
+        let mut moved_stack = [(WorkspaceId(0), OutputId(0)); STACK_MOVED];
+        let mut moved_len = 0usize;
+        let mut moved_overflow = Vec::new();
         let mut animating = false;
         for ws in self.workspaces.values_mut() {
             let diff = ws.target_view_offset - ws.view_offset;
@@ -2201,19 +2263,111 @@ impl WmState {
             if diff.abs() <= snap {
                 ws.view_offset = ws.target_view_offset;
             } else {
-                ws.view_offset += diff * k;
-                if (ws.target_view_offset - ws.view_offset).abs() <= snap {
+                let prev = ws.view_offset;
+                let next = prev + diff * k;
+                if (dt_secs > 0.0 && next == prev) || (ws.target_view_offset - next).abs() <= snap {
                     ws.view_offset = ws.target_view_offset;
                 } else {
+                    ws.view_offset = next;
                     animating = true;
                 }
             }
-            moved.push((ws.id, ws.output));
+            if moved_len < STACK_MOVED {
+                moved_stack[moved_len] = (ws.id, ws.output);
+                moved_len += 1;
+            } else {
+                moved_overflow.push((ws.id, ws.output));
+            }
         }
-        for (ws, output) in moved {
+        for &(ws, output) in &moved_stack[..moved_len] {
+            self.place_again(ws, output, false);
+        }
+        for (ws, output) in moved_overflow {
             self.place_again(ws, output, false);
         }
         animating
+    }
+
+    /// Arrange `output`'s layer surfaces into `(working_area, placed)` without caching.
+    fn compute_layers_for_output(
+        &self,
+        output: OutputId,
+        output_size: (f32, f32),
+    ) -> (Rect2D, Vec<PlacedLayer>) {
+        const STACK_CAP: usize = 16;
+        let mut stack: [Option<&LayerSurface>; STACK_CAP] = [None; STACK_CAP];
+        let mut count = 0usize;
+        let mut overflow: Vec<&LayerSurface> = Vec::new();
+        for ls in self.layers.values() {
+            if ls.output != output {
+                continue;
+            }
+            if overflow.is_empty() && count < STACK_CAP {
+                stack[count] = Some(ls);
+                count += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.reserve(STACK_CAP + 4);
+                    for s in stack[..count].iter().flatten() {
+                        overflow.push(s);
+                    }
+                }
+                overflow.push(ls);
+            }
+        }
+        if overflow.is_empty() {
+            let mut refs: [&LayerSurface; STACK_CAP] = match stack[0] {
+                Some(first) => [first; STACK_CAP],
+                None => return arrange_layers(output_size, &[]),
+            };
+            for i in 1..count {
+                if let Some(s) = stack[i] {
+                    refs[i] = s;
+                }
+            }
+            let slice = &mut refs[..count];
+            slice.sort_by_key(|ls| (ls.layer, ls.id));
+            arrange_layers(output_size, slice)
+        } else {
+            overflow.sort_by_key(|ls| (ls.layer, ls.id));
+            arrange_layers(output_size, &overflow)
+        }
+    }
+
+    /// Recompute and store cached `(working_area, placed)` for `output`.
+    fn rebuild_layer_cache_for(&mut self, output: OutputId) {
+        let Some(output_size) = self.outputs.get(&output).map(|o| o.logical_size) else {
+            self.layer_cache.remove(&output);
+            return;
+        };
+        let (working_area, placed) = self.compute_layers_for_output(output, output_size);
+        self.layer_cache.insert(
+            output,
+            OutputLayerCache {
+                output_size,
+                working_area,
+                placed,
+            },
+        );
+    }
+
+    /// Borrow the cached `(working_area, &[PlacedLayer])` for `output` with zero allocations.
+    ///
+    /// Returns `(Rect2D::ZERO, &[])` when `output` is unknown or has not been laid out yet.
+    #[must_use]
+    pub fn layers_for_output_cached(&self, output: OutputId) -> (Rect2D, &[PlacedLayer]) {
+        let Some(out) = self.outputs.get(&output) else {
+            return (Rect2D::ZERO, &[]);
+        };
+        if let Some(cached) = self.layer_cache.get(&output) {
+            if cached.output_size == out.logical_size {
+                return (cached.working_area, &cached.placed);
+            }
+        }
+        (
+            self.compute_working_area_uncached(output, out.logical_size),
+            &[],
+        )
     }
 
     /// Compute working area and placed layer surfaces for `output`.
@@ -2222,111 +2376,163 @@ impl WmState {
         let Some(out) = self.outputs.get(&output) else {
             return (Rect2D::ZERO, Vec::new());
         };
-        let mut matching: Vec<&LayerSurface> = self
-            .layers
-            .values()
-            .filter(|ls| ls.output == output)
-            .collect();
-        matching.sort_by_key(|ls| (ls.layer, ls.id));
-        arrange_layers(out.logical_size, &matching)
+        if let Some(cached) = self.layer_cache.get(&output) {
+            if cached.output_size == out.logical_size {
+                return (cached.working_area, cached.placed.clone());
+            }
+        }
+        self.compute_layers_for_output(output, out.logical_size)
     }
 
-    /// Compute cumulative world-X offsets (`col_x[grid_col]`) for `out`'s 2D growing grid so no
-    /// workspace's tiled strip, panned viewport, or fullscreen layer can overlap an adjacent grid
-    /// column (under either `CameraPan` or `RowSlide`, with or without sidebars or overflowed
-    /// strips).
-    fn grid_column_offsets(&self, out: &Output, input: LayoutInput) -> Vec<f32> {
-        let max_cols = out.workspace_grid.iter().map(Vec::len).max().unwrap_or(0);
+    /// Compute cumulative world-X offsets (`col_x[grid_col]`) for `out`'s 2D growing grid into
+    /// caller-provided `offsets` slice so common grids avoid heap allocation.
+    fn fill_grid_column_offsets(&self, out: &Output, input: LayoutInput, offsets: &mut [f32]) {
+        let max_cols = offsets.len();
         if max_cols == 0 {
-            return Vec::new();
+            return;
         }
         let wa = input.working_area;
         let base_cell_w = out.logical_size.0.max(wa.x + wa.width).max(1.0);
-        let mut col_right = vec![base_cell_w; max_cols];
-        let mut col_left_overhang = vec![0.0f32; max_cols];
+        let spacing = self.workspace_x_spacing.max(0.0);
 
-        for row in &out.workspace_grid {
-            for (c, &ws_id) in row.iter().enumerate() {
-                let Some(ws) = self.workspaces.get(&ws_id) else {
-                    continue;
-                };
-                let strip_w = ws.layout.content_width(input).max(0.0);
-                let active_scroll = ws.view_offset.max(ws.target_view_offset).max(0.0);
-                match self.navigation_mode {
-                    NavigationMode::CameraPan => {
-                        let right = (wa.x + strip_w).max(base_cell_w + active_scroll);
-                        col_right[c] = col_right[c].max(right);
-                    }
-                    NavigationMode::RowSlide => {
-                        let right = (wa.x + strip_w).max(base_cell_w);
-                        col_right[c] = col_right[c].max(right);
-                        if c > 0 {
-                            let overhang = (active_scroll - wa.x).max(0.0);
-                            col_left_overhang[c] = col_left_overhang[c].max(overhang);
+        const STACK_COLS: usize = 16;
+        let mut compute = |col_right: &mut [f32], col_left_overhang: &mut [f32]| {
+            for row in &out.workspace_grid {
+                for (c, &ws_id) in row.iter().enumerate() {
+                    let Some(ws) = self.workspaces.get(&ws_id) else {
+                        continue;
+                    };
+                    let strip_w = ws.layout.content_width(input).max(0.0);
+                    let active_scroll = ws.view_offset.max(ws.target_view_offset).max(0.0);
+                    match self.navigation_mode {
+                        NavigationMode::CameraPan => {
+                            let right = (wa.x + strip_w).max(base_cell_w + active_scroll);
+                            col_right[c] = col_right[c].max(right);
+                        }
+                        NavigationMode::RowSlide => {
+                            let right = (wa.x + strip_w).max(base_cell_w);
+                            col_right[c] = col_right[c].max(right);
+                            if c > 0 {
+                                let overhang = (active_scroll - wa.x).max(0.0);
+                                col_left_overhang[c] = col_left_overhang[c].max(overhang);
+                            }
                         }
                     }
                 }
             }
-        }
-
-        let spacing = self.workspace_x_spacing.max(0.0);
-        let mut offsets = Vec::with_capacity(max_cols);
-        let mut x = 0.0f32;
-        for c in 0..max_cols {
-            if c > 0 {
-                x += col_right[c - 1] + spacing + col_left_overhang[c];
+            let mut x = 0.0f32;
+            for c in 0..max_cols {
+                if c > 0 {
+                    x += col_right[c - 1] + spacing + col_left_overhang[c];
+                }
+                offsets[c] = x;
             }
-            offsets.push(x);
+        };
+
+        if max_cols <= STACK_COLS {
+            let mut col_right = [base_cell_w; STACK_COLS];
+            let mut col_left_overhang = [0.0f32; STACK_COLS];
+            compute(
+                &mut col_right[..max_cols],
+                &mut col_left_overhang[..max_cols],
+            );
+        } else {
+            let mut col_right = vec![base_cell_w; max_cols];
+            let mut col_left_overhang = vec![0.0f32; max_cols];
+            compute(&mut col_right, &mut col_left_overhang);
         }
-        offsets
     }
 
     /// Recompute layout poses, clip boxes, and `Configure` effects (for windows whose size or
     /// state changed) for all workspaces, announcing changed live working areas.
     pub fn relayout_all(&mut self) {
-        let out_ids: Vec<OutputId> = self.outputs.keys().copied().collect();
-        for out_id in out_ids {
-            let live_working_area = self.working_area(out_id);
-            if self.working_areas.get(&out_id) != Some(&live_working_area) {
-                let first = !self.working_areas.contains_key(&out_id);
-                self.working_areas.insert(out_id, live_working_area);
-                if !first {
-                    self.effects.push(WmEffect::WorkingAreaChanged {
-                        output: out_id,
-                        working_area: live_working_area,
-                    });
-                }
+        const STACK_OUTS: usize = 4;
+        if self.outputs.len() <= STACK_OUTS {
+            let mut out_buf = [OutputId(0); STACK_OUTS];
+            let mut n = 0usize;
+            for &id in self.outputs.keys() {
+                out_buf[n] = id;
+                n += 1;
             }
-            let input = self.layout_input(out_id);
-            let layout_area = input.working_area;
-            let Some(out) = self.outputs.get(&out_id) else {
-                continue;
-            };
-            let (ox, oy) = out.position;
-            let col_offsets = self.grid_column_offsets(out, input);
-            let row_stride = out.logical_size.1.max(layout_area.y + layout_area.height)
-                + self.workspace_y_spacing.max(0.0);
-            let fallback_stride = out.logical_size.0.max(layout_area.x + layout_area.width)
-                + self.workspace_x_spacing.max(0.0);
-            let ws_ids = out.workspaces.clone();
-            for ws_id in ws_ids {
-                if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                    let col_x = col_offsets
-                        .get(ws.grid_col)
-                        .copied()
-                        .unwrap_or((ws.grid_col as f32) * fallback_stride);
-                    let row_y = -(ws.grid_row as f32) * row_stride;
-                    let row_z = -(ws.grid_row as f32) * self.workspace_z_spacing;
-                    ws.world_origin = Vec3::new(
-                        ox + layout_area.x + col_x,
-                        -oy - layout_area.y + row_y,
-                        row_z,
-                    );
-                }
-                self.place_workspace(ws_id, input, true);
+            for &out_id in &out_buf[..n] {
+                self.relayout_output(out_id);
             }
-            self.effects.push(WmEffect::Damage { output: out_id });
+        } else {
+            let out_ids: Vec<OutputId> = self.outputs.keys().copied().collect();
+            for out_id in out_ids {
+                self.relayout_output(out_id);
+            }
         }
+    }
+
+    fn relayout_output(&mut self, out_id: OutputId) {
+        // Refresh cached layer geometry first so direct `wm.layers` edits followed by
+        // `relayout_all()` always observe up-to-date `working_area` and `placed` rects.
+        self.rebuild_layer_cache_for(out_id);
+        let live_working_area = self.working_area(out_id);
+        if self.working_areas.get(&out_id) != Some(&live_working_area) {
+            let first = !self.working_areas.contains_key(&out_id);
+            self.working_areas.insert(out_id, live_working_area);
+            if !first {
+                self.effects.push(WmEffect::WorkingAreaChanged {
+                    output: out_id,
+                    working_area: live_working_area,
+                });
+            }
+        }
+        let input = self.layout_input(out_id);
+        let layout_area = input.working_area;
+        let Some(out) = self.outputs.get(&out_id) else {
+            return;
+        };
+        let (ox, oy) = out.position;
+        let max_cols = out.workspace_grid.iter().map(Vec::len).max().unwrap_or(0);
+        let row_stride = out.logical_size.1.max(layout_area.y + layout_area.height)
+            + self.workspace_y_spacing.max(0.0);
+        let fallback_stride = out.logical_size.0.max(layout_area.x + layout_area.width)
+            + self.workspace_x_spacing.max(0.0);
+
+        const STACK_COLS: usize = 16;
+        let mut stack_offsets = [0.0f32; STACK_COLS];
+        let mut heap_offsets = Vec::new();
+        let col_offsets: &[f32] = if max_cols <= STACK_COLS {
+            self.fill_grid_column_offsets(out, input, &mut stack_offsets[..max_cols]);
+            &stack_offsets[..max_cols]
+        } else {
+            heap_offsets.resize(max_cols, 0.0);
+            self.fill_grid_column_offsets(out, input, &mut heap_offsets);
+            &heap_offsets
+        };
+
+        const STACK_WS: usize = 16;
+        let mut ws_stack = [WorkspaceId(0); STACK_WS];
+        let ws_heap: Vec<WorkspaceId>;
+        let ws_len = out.workspaces.len();
+        let ws_ids: &[WorkspaceId] = if ws_len <= STACK_WS {
+            ws_stack[..ws_len].copy_from_slice(&out.workspaces);
+            &ws_stack[..ws_len]
+        } else {
+            ws_heap = out.workspaces.clone();
+            &ws_heap
+        };
+
+        for &ws_id in ws_ids {
+            if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                let col_x = col_offsets
+                    .get(ws.grid_col)
+                    .copied()
+                    .unwrap_or((ws.grid_col as f32) * fallback_stride);
+                let row_y = -(ws.grid_row as f32) * row_stride;
+                let row_z = -(ws.grid_row as f32) * self.workspace_z_spacing;
+                ws.world_origin = Vec3::new(
+                    ox + layout_area.x + col_x,
+                    -oy - layout_area.y + row_y,
+                    row_z,
+                );
+            }
+            self.place_workspace(ws_id, input, true);
+        }
+        self.effects.push(WmEffect::Damage { output: out_id });
     }
 
     /// Place `ws`'s windows again after a scroll or a floating change, and have `output` redrawn.
@@ -2344,76 +2550,83 @@ impl WmState {
     /// Place `ws_id`'s windows: the strip scrolled by its view offset, its floating layer, and a
     /// presented fullscreen window; send configures for changed sizes or states when `configure`.
     fn place_workspace(&mut self, ws_id: WorkspaceId, input: LayoutInput, configure: bool) {
-        let Some(ws) = self.workspaces.get(&ws_id) else {
-            return;
-        };
-        let Some(out_size) = self.outputs.get(&ws.output).map(|o| o.logical_size) else {
-            return;
-        };
-        let depths: BTreeMap<WindowId, f32> = self
-            .windows
-            .iter()
-            .map(|(&id, w)| (id, w.bounds.depth))
-            .collect();
-        let depth_of = |id: WindowId| depths.get(&id).copied().unwrap_or(0.0);
-        let (scrolled, viewport_x_offset) = match self.navigation_mode {
-            NavigationMode::CameraPan => (ws.world_origin, ws.view_offset),
-            NavigationMode::RowSlide => {
-                (ws.world_origin - Vec3::new(ws.view_offset, 0.0, 0.0), 0.0)
-            }
-        };
-        let mut placed = ws.layout.layout(input, scrolled, &depth_of);
-        let anchor = self.output_anchor(ws, input);
-        let presented = ws.presented();
-        if let Some(fs) = presented {
-            if let Some(p) = placed.iter_mut().find(|p| p.id == fs) {
-                let local_rect = Rect2D::new(0.0, 0.0, out_size.0, out_size.1);
-                p.local_rect = local_rect;
-                p.pose = Transform3D::from_translation(
-                    anchor + Vec3::new(viewport_x_offset, 0.0, self.fullscreen_z_lift),
-                );
-                p.bounds = Bounds3D::volume(out_size.0, out_size.1, depth_of(fs));
-                p.clip = ClipBox::from_slab(p.pose, p.bounds);
-                p.shown = true;
-            }
-        }
-        for (i, &id) in ws.floating.iter().enumerate() {
-            let Some(rect) = self.windows.get(&id).and_then(|w| w.floating_rect) else {
-                continue;
+        let mut placed = std::mem::take(&mut self.place_scratch);
+        placed.clear();
+
+        let (presented, tiled_count) = {
+            let Some(ws) = self.workspaces.get(&ws_id) else {
+                self.place_scratch = placed;
+                return;
             };
-            let pose = Transform3D::from_translation(
-                anchor
-                    + Vec3::new(
-                        rect.x + viewport_x_offset,
-                        -rect.y,
-                        self.floating_z_lift + i as f32 * self.floating_z_step,
-                    ),
-            );
-            let bounds = Bounds3D::volume(rect.width, rect.height, depth_of(id));
-            placed.push(PlacedWindow {
-                id,
-                local_rect: rect,
-                pose,
-                bounds,
-                clip: ClipBox::from_slab(pose, bounds),
-                shown: true,
-                tab_info: None,
-            });
-        }
+            let Some(out_size) = self.outputs.get(&ws.output).map(|o| o.logical_size) else {
+                self.place_scratch = placed;
+                return;
+            };
+            let windows = &self.windows;
+            let depth_of = |id: WindowId| windows.get(&id).map_or(0.0, |w| w.bounds.depth);
+            let (scrolled, viewport_x_offset) = match self.navigation_mode {
+                NavigationMode::CameraPan => (ws.world_origin, ws.view_offset),
+                NavigationMode::RowSlide => {
+                    (ws.world_origin - Vec3::new(ws.view_offset, 0.0, 0.0), 0.0)
+                }
+            };
+            ws.layout
+                .layout_into(input, scrolled, &depth_of, &mut placed);
+            let tiled_count = placed.len();
+            let anchor = self.output_anchor(ws, input);
+            let presented = ws.presented();
+            if let Some(fs) = presented {
+                if let Some(p) = placed.iter_mut().find(|p| p.id == fs) {
+                    let local_rect = Rect2D::new(0.0, 0.0, out_size.0, out_size.1);
+                    p.local_rect = local_rect;
+                    p.pose = Transform3D::from_translation(
+                        anchor + Vec3::new(viewport_x_offset, 0.0, self.fullscreen_z_lift),
+                    );
+                    p.bounds = Bounds3D::volume(out_size.0, out_size.1, depth_of(fs));
+                    p.clip = ClipBox::from_slab(p.pose, p.bounds);
+                    p.shown = true;
+                }
+            }
+            for (i, &id) in ws.floating.iter().enumerate() {
+                let Some(rect) = windows.get(&id).and_then(|w| w.floating_rect) else {
+                    continue;
+                };
+                let pose = Transform3D::from_translation(
+                    anchor
+                        + Vec3::new(
+                            rect.x + viewport_x_offset,
+                            -rect.y,
+                            self.floating_z_lift + i as f32 * self.floating_z_step,
+                        ),
+                );
+                let bounds = Bounds3D::volume(rect.width, rect.height, depth_of(id));
+                placed.push(PlacedWindow {
+                    id,
+                    local_rect: rect,
+                    pose,
+                    bounds,
+                    clip: ClipBox::from_slab(pose, bounds),
+                    shown: true,
+                    tab_info: None,
+                });
+            }
+            (presented, tiled_count)
+        };
+
         let focus = self.seat.keyboard_focus;
-        let floating_set: BTreeSet<WindowId> = ws.floating.iter().copied().collect();
-        let maximized_set: BTreeSet<WindowId> = placed
-            .iter()
-            .filter(|p| {
-                presented != Some(p.id)
-                    && !floating_set.contains(&p.id)
-                    && ws.layout.is_window_full_width(p.id)
-            })
-            .map(|p| p.id)
-            .collect();
-        for p in placed {
-            let is_floating = floating_set.contains(&p.id);
+        for (idx, p) in placed.iter().copied().enumerate() {
+            let is_floating = idx >= tiled_count
+                || self
+                    .workspaces
+                    .get(&ws_id)
+                    .is_some_and(|ws| ws.floating.contains(&p.id));
             let is_fullscreen = presented == Some(p.id);
+            let is_maximized = !is_fullscreen
+                && !is_floating
+                && self
+                    .workspaces
+                    .get(&ws_id)
+                    .is_some_and(|ws| ws.layout.is_window_full_width(p.id));
             let serial_needed = {
                 let Some(win) = self.windows.get_mut(&p.id) else {
                     continue;
@@ -2447,12 +2660,16 @@ impl WmState {
                     p.bounds.height.min(ch),
                     p.bounds.depth,
                 );
-                win.clip = Some(ClipBox::from_slab(win.pose, clip_bounds));
+                win.clip = Some(if clip_bounds == p.bounds {
+                    p.clip
+                } else {
+                    ClipBox::from_slab(win.pose, clip_bounds)
+                });
                 win.visible = p.shown;
                 win.local_rect = p.local_rect;
                 win.flags.focused = focus == Some(p.id);
                 win.flags.fullscreen = is_fullscreen;
-                win.flags.maximized = maximized_set.contains(&p.id);
+                win.flags.maximized = is_maximized;
                 configure
                     && win.configured.is_none_or(|c| {
                         c.width != cw
@@ -2482,17 +2699,18 @@ impl WmState {
                 });
             }
         }
+        self.place_scratch = placed;
     }
 
     // --- hit testing ---
 
     /// The workspaces a pointer can reach on `out`: all of them in overview or perspective, else
-    /// the active one.
-    fn reachable_workspaces(&self, out: &Output) -> Vec<WorkspaceId> {
+    /// the active one (zero allocations).
+    fn reachable_workspaces<'a>(&self, out: &'a Output) -> &'a [WorkspaceId] {
         if out.overview || self.projection == CameraProjection::Perspective {
-            out.workspaces.clone()
+            &out.workspaces
         } else {
-            vec![out.active_workspace]
+            slice::from_ref(&out.active_workspace)
         }
     }
 
@@ -2505,47 +2723,49 @@ impl WmState {
             return PointerHit::empty();
         };
         let mut tiers: [Option<PointerHit>; 3] = [None, None, None];
-        for ws_id in self.reachable_workspaces(out) {
+        let windows = &self.windows;
+        let mut test_window = |id: WindowId, tier: HitTier| {
+            let Some(win) = windows.get(&id).filter(|w| w.visible) else {
+                return;
+            };
+            // Intersect against the slot-clipped extents so hit-testing agrees with `win.clip`.
+            let hit_bounds = if win.local_rect.width > 0.0 && win.local_rect.height > 0.0 {
+                Bounds3D::volume(
+                    win.bounds.width.min(win.local_rect.width),
+                    win.bounds.height.min(win.local_rect.height),
+                    win.bounds.depth,
+                )
+            } else {
+                win.bounds
+            };
+            let Some((distance, local_pos)) = ray.intersect_slab_front(win.pose, hit_bounds) else {
+                return;
+            };
+            let slot = &mut tiers[tier as usize];
+            if slot.is_none_or(|b| distance < b.distance) {
+                *slot = Some(PointerHit {
+                    target: HitTarget::Window(id),
+                    local_pos,
+                    distance,
+                });
+            }
+        };
+        for &ws_id in self.reachable_workspaces(out) {
             let Some(ws) = self.workspaces.get(&ws_id) else {
                 continue;
             };
             let presented = ws.presented();
-            let candidates = ws.floating.iter().map(|&id| (id, HitTier::Floating)).chain(
-                ws.layout.windows().into_iter().map(|id| {
-                    if presented == Some(id) {
-                        (id, HitTier::Fullscreen)
-                    } else {
-                        (id, HitTier::Tiled)
-                    }
-                }),
-            );
-            for (id, tier) in candidates {
-                let Some(win) = self.windows.get(&id).filter(|w| w.visible) else {
-                    continue;
-                };
-                // Intersect against the slot-clipped extents so hit-testing agrees with `win.clip`.
-                let hit_bounds = if win.local_rect.width > 0.0 && win.local_rect.height > 0.0 {
-                    Bounds3D::volume(
-                        win.bounds.width.min(win.local_rect.width),
-                        win.bounds.height.min(win.local_rect.height),
-                        win.bounds.depth,
-                    )
-                } else {
-                    win.bounds
-                };
-                let Some((distance, local_pos)) = ray.intersect_slab_front(win.pose, hit_bounds)
-                else {
-                    continue;
-                };
-                let slot = &mut tiers[tier as usize];
-                if slot.is_none_or(|b| distance < b.distance) {
-                    *slot = Some(PointerHit {
-                        target: HitTarget::Window(id),
-                        local_pos,
-                        distance,
-                    });
-                }
+            for &id in &ws.floating {
+                test_window(id, HitTier::Floating);
             }
+            ws.layout.for_each_window(&mut |id| {
+                let tier = if presented == Some(id) {
+                    HitTier::Fullscreen
+                } else {
+                    HitTier::Tiled
+                };
+                test_window(id, tier);
+            });
         }
         tiers
             .into_iter()

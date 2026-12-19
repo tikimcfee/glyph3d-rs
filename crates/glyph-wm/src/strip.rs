@@ -259,13 +259,207 @@ fn work_of(view: f32, pad: f32) -> f32 {
 }
 
 /// A column's width against a working width `work`.
-fn column_width(col: &Column, work: f32, gap: f32) -> f32 {
-    if col.full_width {
+fn column_width_raw(full_width: bool, width: ColumnWidth, work: f32, gap: f32) -> f32 {
+    if full_width {
         return work;
     }
-    match col.width {
+    match width {
         ColumnWidth::Proportion(p) => share(work, gap, p),
         ColumnWidth::Fixed(w) => w.max(MIN_SIZE),
+    }
+}
+
+/// A column's width against a working width `work`.
+fn column_width(col: &Column, work: f32, gap: f32) -> f32 {
+    column_width_raw(col.full_width, col.width, work, gap)
+}
+
+#[inline]
+fn pane_auto_weight(pane: &Pane) -> f32 {
+    match pane.height {
+        PaneHeight::Auto(w) if w > 0.0 => w,
+        _ => 1.0,
+    }
+}
+
+/// Zero-allocation stacked-pane height distribution for one column (optional skipped pane for
+/// non-cloning drag previews).
+#[derive(Clone, Copy)]
+struct PaneHeightLayout {
+    work: f32,
+    rest: f32,
+    total_weight: f32,
+    fixed: Option<(usize, f32)>,
+    uniform_work: bool,
+}
+
+impl PaneHeightLayout {
+    fn for_column(col: &Column, work: f32, gap: f32, presets: &[f32]) -> Self {
+        Self::for_panes(
+            &col.panes,
+            None,
+            col.display == Display::Tabbed,
+            work,
+            gap,
+            presets,
+        )
+    }
+
+    fn for_panes(
+        panes: &[Pane],
+        skip: Option<usize>,
+        tabbed: bool,
+        work: f32,
+        gap: f32,
+        presets: &[f32],
+    ) -> Self {
+        let n = panes.len().saturating_sub(usize::from(skip.is_some()));
+        if n <= 1 || tabbed {
+            return Self {
+                work,
+                rest: 0.0,
+                total_weight: 1.0,
+                fixed: None,
+                uniform_work: true,
+            };
+        }
+        let avail = (work - gap * (n - 1) as f32).max(MIN_SIZE * n as f32);
+        let mut fixed = None;
+        for (i, pane) in panes.iter().enumerate() {
+            if skip == Some(i) {
+                continue;
+            }
+            let set = match pane.height {
+                PaneHeight::Fixed(h) => Some(h),
+                PaneHeight::Preset(k) => presets.get(k).map(|p| share(work, gap, *p)),
+                PaneHeight::Auto(_) => None,
+            };
+            if let Some(h) = set {
+                let room = avail - MIN_SIZE * (n - 1) as f32;
+                fixed = Some((i, h.clamp(MIN_SIZE, room.max(MIN_SIZE))));
+                break;
+            }
+        }
+        let taken = fixed.map_or(0.0, |(_, h)| h);
+        let mut total_weight = 0.0_f32;
+        for (i, pane) in panes.iter().enumerate() {
+            if skip == Some(i) || fixed.is_some_and(|(fi, _)| fi == i) {
+                continue;
+            }
+            total_weight += pane_auto_weight(pane);
+        }
+        let rest = (avail - taken).max(0.0);
+        Self {
+            work,
+            rest,
+            total_weight,
+            fixed,
+            uniform_work: false,
+        }
+    }
+
+    #[inline]
+    fn height_at(self, orig_idx: usize, pane: &Pane) -> f32 {
+        if self.uniform_work {
+            return self.work;
+        }
+        if let Some((fi, h)) = self.fixed {
+            if fi == orig_idx {
+                return h;
+            }
+        }
+        (self.rest * pane_auto_weight(pane) / self.total_weight.max(1e-6)).max(MIN_SIZE)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreviewCol {
+    orig_idx: usize,
+    width: ColumnWidth,
+    full_width: bool,
+    split_group: Option<ColumnSplitGroup>,
+}
+
+/// Apply the exact column-width effects of [`StripLayout::remove`] after removing a single-pane
+/// column (`rebalance_split_group_after_removal` + `reflow_proportions_to_fill`) in place on a
+/// lightweight `Copy` preview slice without cloning `StripLayout` or any `Column::panes`.
+fn preview_after_remove_col(cols: &mut [PreviewCol], removed_group: Option<ColumnSplitGroup>) {
+    if cols.is_empty() {
+        return;
+    }
+    if let Some(rg) = removed_group {
+        let gid = rg.group_id;
+        let mut count = 0usize;
+        let mut only_idx = 0usize;
+        let mut any_split_born = false;
+        for (i, col) in cols.iter().enumerate() {
+            if let Some(g) = col.split_group.filter(|g| g.group_id == gid) {
+                count += 1;
+                only_idx = i;
+                any_split_born |= g.split_born;
+            }
+        }
+        if count == 1 {
+            let col = &mut cols[only_idx];
+            let restore = col
+                .split_group
+                .and_then(|g| g.pre_split.or(g.fallback_single))
+                .or(rg.pre_split)
+                .or(rg.fallback_single);
+            if let Some(saved) = restore {
+                col.width = saved.width;
+                col.full_width = saved.full_width;
+            }
+            col.split_group = None;
+        } else if count > 1 {
+            if !any_split_born {
+                for col in cols.iter_mut() {
+                    if col.split_group.is_some_and(|g| g.group_id == gid) {
+                        if let Some(saved) = col.split_group.and_then(|g| g.pre_split) {
+                            col.width = saved.width;
+                            col.full_width = saved.full_width;
+                        }
+                        col.split_group = None;
+                    }
+                }
+            } else {
+                let width = ColumnWidth::Proportion(1.0 / count as f32);
+                for col in cols.iter_mut() {
+                    if col.split_group.is_some_and(|g| g.group_id == gid) {
+                        col.full_width = false;
+                        col.width = width;
+                    }
+                }
+            }
+        }
+    }
+
+    if cols.len() == 1 {
+        cols[0].width = ColumnWidth::Proportion(1.0);
+        cols[0].full_width = false;
+        cols[0].split_group = None;
+        return;
+    }
+    let all_proportional = cols
+        .iter()
+        .all(|c| !c.full_width && matches!(c.width, ColumnWidth::Proportion(_)));
+    if !all_proportional {
+        return;
+    }
+    let sum: f32 = cols
+        .iter()
+        .map(|c| match c.width {
+            ColumnWidth::Proportion(p) => p,
+            ColumnWidth::Fixed(_) => 0.0,
+        })
+        .sum();
+    if sum > 1e-4 && sum < 1.0 - 1e-4 {
+        for col in cols.iter_mut() {
+            if let ColumnWidth::Proportion(p) = col.width {
+                col.width = ColumnWidth::Proportion(p / sum);
+                col.split_group = None;
+            }
+        }
     }
 }
 
@@ -274,40 +468,11 @@ fn column_width(col: &Column, work: f32, gap: f32) -> f32 {
 /// weight. A second fixed or preset pane counts as `Auto(1.0)`. A lone pane takes the whole
 /// column, and a tabbed column gives every tab the whole column.
 fn pane_heights(col: &Column, work: f32, gap: f32, presets: &[f32]) -> Vec<f32> {
-    let n = col.panes.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    if n == 1 || col.display == Display::Tabbed {
-        return vec![work; n];
-    }
-    let avail = (work - gap * (n - 1) as f32).max(MIN_SIZE * n as f32);
-    let mut fixed_at = None;
-    let mut sizes: Vec<Option<f32>> = Vec::with_capacity(n);
-    for (i, pane) in col.panes.iter().enumerate() {
-        let set = match pane.height {
-            PaneHeight::Fixed(h) => Some(h),
-            PaneHeight::Preset(k) => presets.get(k).map(|p| share(work, gap, *p)),
-            PaneHeight::Auto(_) => None,
-        };
-        match set {
-            Some(h) if fixed_at.is_none() => {
-                fixed_at = Some(i);
-                let room = avail - MIN_SIZE * (n - 1) as f32;
-                sizes.push(Some(h.clamp(MIN_SIZE, room.max(MIN_SIZE))));
-            }
-            _ => sizes.push(None),
-        }
-    }
-    let taken: f32 = sizes.iter().flatten().sum();
-    let weight = |i: usize| match col.panes[i].height {
-        PaneHeight::Auto(w) if w > 0.0 => w,
-        _ => 1.0,
-    };
-    let total: f32 = (0..n).filter(|i| sizes[*i].is_none()).map(weight).sum();
-    let rest = (avail - taken).max(0.0);
-    (0..n)
-        .map(|i| sizes[i].unwrap_or_else(|| (rest * weight(i) / total.max(1e-6)).max(MIN_SIZE)))
+    let layout = PaneHeightLayout::for_column(col, work, gap, presets);
+    col.panes
+        .iter()
+        .enumerate()
+        .map(|(i, pane)| layout.height_at(i, pane))
         .collect()
 }
 
@@ -1495,9 +1660,11 @@ impl StripLayout {
             if vis_x1 <= vis_x0 {
                 continue;
             }
-            let heights = pane_heights(col, work_h, gap, &self.height_presets);
+            let heights = PaneHeightLayout::for_column(col, work_h, gap, &self.height_presets);
             let mut y = pad;
-            for (p, &h) in heights.iter().enumerate().take(heights.len() - 1) {
+            let last_seam = col.panes.len() - 1;
+            for (p, pane) in col.panes.iter().enumerate().take(last_seam) {
+                let h = heights.height_at(p, pane);
                 let mid_y = wa.y + y + h + gap * 0.5;
                 out.push(SplitGutter {
                     orientation: GutterOrientation::Horizontal,
@@ -1510,6 +1677,84 @@ impl StripLayout {
         }
 
         out
+    }
+
+    /// Zero-allocation streaming hit-test for `screen_px` against visible split dividers,
+    /// matching [`Self::split_gutters`] precedence (vertical seams win T-junctions).
+    #[must_use]
+    pub fn hit_test_split_gutter(
+        &self,
+        input: LayoutInput,
+        view_offset: f32,
+        screen_px: Vec2,
+    ) -> Option<SplitGutter> {
+        let wa = input.working_area;
+        if wa.width <= 0.0 || wa.height <= 0.0 || self.columns.is_empty() {
+            return None;
+        }
+        let gap = input.gap;
+        let pad = input.pad;
+        let work_w = work_of(wa.width, pad);
+        let work_h = work_of(wa.height, pad);
+        let band = gap.max(SPLIT_GUTTER_MIN_BAND_PX);
+        let half_band = band * 0.5;
+
+        // Pass 1: vertical seams between adjacent columns (checked first so vertical wins ties).
+        if self.columns.len() > 1 && screen_px.y >= wa.y + pad && screen_px.y <= wa.y + pad + work_h
+        {
+            let mut x = pad;
+            for (i, col) in self.columns.iter().enumerate().take(self.columns.len() - 1) {
+                let w = column_width(col, work_w, gap);
+                let mid_x = wa.x + (x + w + gap * 0.5) - view_offset;
+                if mid_x + half_band >= wa.x && mid_x - half_band <= wa.right() {
+                    let rect = Rect2D::new(mid_x - half_band, wa.y + pad, band, work_h);
+                    if rect.contains(screen_px) {
+                        return Some(SplitGutter {
+                            orientation: GutterOrientation::Vertical,
+                            col: i,
+                            row: None,
+                            rect,
+                        });
+                    }
+                }
+                x += w + gap;
+            }
+        }
+
+        // Pass 2: horizontal seams inside the column containing `screen_px.x`.
+        let mut x = pad;
+        for (c, col) in self.columns.iter().enumerate() {
+            let w = column_width(col, work_w, gap);
+            let col_x0 = wa.x + x - view_offset;
+            x += w + gap;
+            if col.display == Display::Tabbed || col.panes.len() < 2 {
+                continue;
+            }
+            let vis_x0 = col_x0.max(wa.x);
+            let vis_x1 = (col_x0 + w).min(wa.right());
+            if vis_x1 <= vis_x0 || screen_px.x < vis_x0 || screen_px.x > vis_x1 {
+                continue;
+            }
+            let heights = PaneHeightLayout::for_column(col, work_h, gap, &self.height_presets);
+            let mut y = pad;
+            let last_seam = col.panes.len() - 1;
+            for (p, pane) in col.panes.iter().enumerate().take(last_seam) {
+                let h = heights.height_at(p, pane);
+                let mid_y = wa.y + y + h + gap * 0.5;
+                let rect = Rect2D::new(vis_x0, mid_y - half_band, vis_x1 - vis_x0, band);
+                if rect.contains(screen_px) {
+                    return Some(SplitGutter {
+                        orientation: GutterOrientation::Horizontal,
+                        col: c,
+                        row: Some(p),
+                        rect,
+                    });
+                }
+                y += h + gap;
+            }
+        }
+
+        None
     }
 
     /// Step the active pane's height through [`Self::height_presets`], as [`Self::cycle_width`]
@@ -1578,9 +1823,13 @@ impl StripLayout {
     /// rect (they take no room).
     #[must_use]
     pub fn place(&self, view: (f32, f32), gap: f32, pad: f32) -> Vec<PlacedPane> {
+        let work_w = work_of(view.0, pad);
         let work_h = work_of(view.1, pad);
-        let mut out = Vec::new();
-        for (col, (x, w)) in self.columns.iter().zip(self.column_spans(view.0, gap, pad)) {
+        let pane_count: usize = self.columns.iter().map(|c| c.panes.len()).sum();
+        let mut out = Vec::with_capacity(pane_count);
+        let mut x = pad;
+        for col in &self.columns {
+            let w = column_width(col, work_w, gap);
             if col.display == Display::Tabbed {
                 let rect = Rect2D::new(x, pad, w, work_h);
                 let tabs = Some((col.active, col.panes.len()));
@@ -1592,22 +1841,21 @@ impl StripLayout {
                         tab_info: tabs,
                     });
                 }
-                continue;
+            } else {
+                let heights = PaneHeightLayout::for_column(col, work_h, gap, &self.height_presets);
+                let mut y = pad;
+                for (i, pane) in col.panes.iter().enumerate() {
+                    let h = heights.height_at(i, pane);
+                    out.push(PlacedPane {
+                        id: pane.id,
+                        rect: Rect2D::new(x, y, w, h),
+                        shown: true,
+                        tab_info: None,
+                    });
+                    y += h + gap;
+                }
             }
-            let mut y = pad;
-            for (pane, h) in
-                col.panes
-                    .iter()
-                    .zip(pane_heights(col, work_h, gap, &self.height_presets))
-            {
-                out.push(PlacedPane {
-                    id: pane.id,
-                    rect: Rect2D::new(x, y, w, h),
-                    shown: true,
-                    tab_info: None,
-                });
-                y += h + gap;
-            }
+            x += w + gap;
         }
         out
     }
@@ -1615,9 +1863,18 @@ impl StripLayout {
     /// The strip's whole width: every column, the gaps between, and `pad` at each end.
     #[must_use]
     pub fn strip_width(&self, view_w: f32, gap: f32, pad: f32) -> f32 {
-        self.column_spans(view_w, gap, pad)
-            .last()
-            .map_or(2.0 * pad, |(x, w)| x + w + pad)
+        if self.columns.is_empty() {
+            return 2.0 * pad;
+        }
+        let work = work_of(view_w, pad);
+        let mut x = pad;
+        let mut last_end = pad;
+        for col in &self.columns {
+            let w = column_width(col, work, gap);
+            last_end = x + w;
+            x += w + gap;
+        }
+        last_end + pad
     }
 
     /// Where the view's left edge goes (strip x) to show the active column by `centering`, from
@@ -1638,11 +1895,27 @@ impl StripLayout {
         centering: Centering,
         now: f32,
     ) -> f32 {
-        let spans = self.column_spans(view_w, gap, pad);
-        let Some(&(x, w)) = spans.get(self.active) else {
+        if self.active >= self.columns.len() {
             return 0.0;
-        };
-        let strip_w = spans.last().map_or(2.0 * pad, |&(lx, lw)| lx + lw + pad);
+        }
+        let work = work_of(view_w, pad);
+        let mut x_cur = pad;
+        let mut active_span = (0.0_f32, 0.0_f32);
+        let mut came_from_span = None;
+        let mut last_end = pad;
+        for (i, col) in self.columns.iter().enumerate() {
+            let w = column_width(col, work, gap);
+            if i == self.active {
+                active_span = (x_cur, w);
+            }
+            if self.came_from == Some(i) && i != self.active {
+                came_from_span = Some((x_cur, w));
+            }
+            last_end = x_cur + w;
+            x_cur += w + gap;
+        }
+        let (x, w) = active_span;
+        let strip_w = last_end + pad;
         let max_offset = (strip_w - view_w).max(0.0);
         if w + 2.0 * pad >= view_w {
             return (x - pad).clamp(0.0, max_offset);
@@ -1665,15 +1938,11 @@ impl StripLayout {
             Centering::Never => fit(),
             Centering::Always => centre,
             Centering::OnOverflow => {
-                let both_fit = self
-                    .came_from
-                    .filter(|&c| c != self.active)
-                    .and_then(|c| spans.get(c))
-                    .is_none_or(|&(cx, cw)| {
-                        let left = cx.min(x);
-                        let right = (cx + cw).max(x + w);
-                        right - left + 2.0 * margin <= view_w + VIEW_FIT_EPS
-                    });
+                let both_fit = came_from_span.is_none_or(|(cx, cw)| {
+                    let left = cx.min(x);
+                    let right = (cx + cw).max(x + w);
+                    right - left + 2.0 * margin <= view_w + VIEW_FIT_EPS
+                });
                 if both_fit {
                     fit()
                 } else {
@@ -1790,6 +2059,215 @@ impl StripLayout {
                 }
             }
         }
+    }
+
+    /// Non-cloning computation of `(InsertPosition, Rect2D)` as if `dragged` were already removed
+    /// from `self`, matching `let mut p = self.clone(); p.remove(dragged);` bit-for-bit.
+    fn preview_drag_hint_parts(
+        &self,
+        dragged: Option<WindowId>,
+        point: Vec2,
+        view: (f32, f32),
+        gap: f32,
+        pad: f32,
+    ) -> (InsertPosition, Rect2D) {
+        let dragged_pos = dragged.and_then(|id| self.find(id));
+        let (remove_col, skip_pane) = match dragged_pos {
+            Some((c, _)) if self.columns[c].panes.len() <= 1 => (Some(c), None),
+            Some((c, p)) => (None, Some((c, p))),
+            None => (None, None),
+        };
+        let n_preview = self.columns.len() - usize::from(remove_col.is_some());
+        if n_preview == 0 {
+            return (
+                InsertPosition::NewColumn(0),
+                Rect2D::new(pad, pad, work_of(view.0, pad), work_of(view.1, pad)),
+            );
+        }
+
+        const STACK_CAP: usize = 16;
+        let fill_cols = |buf: &mut [PreviewCol]| {
+            let mut dst = 0usize;
+            for (i, col) in self.columns.iter().enumerate() {
+                if remove_col == Some(i) {
+                    continue;
+                }
+                buf[dst] = PreviewCol {
+                    orig_idx: i,
+                    width: col.width,
+                    full_width: col.full_width,
+                    split_group: col.split_group,
+                };
+                dst += 1;
+            }
+            if let Some(rc) = remove_col {
+                preview_after_remove_col(buf, self.columns[rc].split_group);
+            }
+        };
+
+        if n_preview <= STACK_CAP {
+            let mut stack = [PreviewCol {
+                orig_idx: 0,
+                width: DEFAULT_WIDTH,
+                full_width: false,
+                split_group: None,
+            }; STACK_CAP];
+            let slice = &mut stack[..n_preview];
+            fill_cols(slice);
+            self.eval_drag_hint_on_cols(slice, skip_pane, point, view, gap, pad)
+        } else {
+            let mut heap = vec![
+                PreviewCol {
+                    orig_idx: 0,
+                    width: DEFAULT_WIDTH,
+                    full_width: false,
+                    split_group: None,
+                };
+                n_preview
+            ];
+            fill_cols(&mut heap);
+            self.eval_drag_hint_on_cols(&heap, skip_pane, point, view, gap, pad)
+        }
+    }
+
+    fn eval_drag_hint_on_cols(
+        &self,
+        cols: &[PreviewCol],
+        skip_pane: Option<(usize, usize)>,
+        point: Vec2,
+        view: (f32, f32),
+        gap: f32,
+        pad: f32,
+    ) -> (InsertPosition, Rect2D) {
+        let work_w = work_of(view.0, pad);
+        let work_h = work_of(view.1, pad);
+        let half = gap / 2.0;
+        let (px, py) = (point.x + half, point.y + half);
+
+        let mut x = pad;
+        let mut col_i = 0usize;
+        let mut col_d = f32::INFINITY;
+        let mut col_boundary_x = pad - half;
+        let mut inside: Option<(usize, f32, f32)> = None;
+        let mut last_x = pad;
+        let mut last_w = 0.0_f32;
+
+        for (i, col) in cols.iter().enumerate() {
+            let w = column_width_raw(col.full_width, col.width, work_w, gap);
+            let d = (px - x).abs();
+            if d < col_d {
+                col_d = d;
+                col_i = i;
+                col_boundary_x = x - half;
+            }
+            if inside.is_none() && px >= x + half && px <= x + w + half {
+                inside = Some((i, x, w));
+            }
+            last_x = x;
+            last_w = w;
+            x += w + gap;
+        }
+        // Final boundary one gap past the last column's right edge.
+        let end_b = last_x + last_w + gap;
+        let end_d = (px - end_b).abs();
+        if end_d < col_d {
+            col_d = end_d;
+            col_i = cols.len();
+            col_boundary_x = last_x + last_w + half;
+        }
+
+        let new_col_rect = |boundary: f32| {
+            Rect2D::new(
+                boundary - HINT_COLUMN_WIDTH / 2.0,
+                pad,
+                HINT_COLUMN_WIDTH,
+                work_h,
+            )
+        };
+
+        let Some((c, cx, cw)) = inside else {
+            return (
+                InsertPosition::NewColumn(col_i),
+                new_col_rect(col_boundary_x),
+            );
+        };
+
+        let orig_idx = cols[c].orig_idx;
+        let orig_col = &self.columns[orig_idx];
+        let skip_p = skip_pane
+            .filter(|&(sc, _)| sc == orig_idx)
+            .map(|(_, sp)| sp);
+        let rem_panes = orig_col
+            .panes
+            .len()
+            .saturating_sub(usize::from(skip_p.is_some()));
+
+        // Walk pane boundaries without allocating `Vec<f32>`.
+        let mut pane_i = 0usize;
+        let mut pane_d = (py - pad).abs();
+        let mut pane_boundary_y = pad;
+        let rows_len = if orig_col.display == Display::Tabbed {
+            let b1 = pad + work_h + gap;
+            let d1 = (py - b1).abs();
+            if d1 < pane_d {
+                pane_d = d1;
+                pane_i = 1;
+                pane_boundary_y = b1;
+            }
+            2
+        } else {
+            let heights = PaneHeightLayout::for_panes(
+                &orig_col.panes,
+                skip_p,
+                false,
+                work_h,
+                gap,
+                &self.height_presets,
+            );
+            let mut y = pad;
+            let mut row_idx = 0usize;
+            for (pi, pane) in orig_col.panes.iter().enumerate() {
+                if skip_p == Some(pi) {
+                    continue;
+                }
+                y += heights.height_at(pi, pane) + gap;
+                row_idx += 1;
+                let d = (py - y).abs();
+                if d < pane_d {
+                    pane_d = d;
+                    pane_i = row_idx;
+                    pane_boundary_y = y;
+                }
+            }
+            row_idx + 1
+        };
+
+        if col_d <= pane_d {
+            return (
+                InsertPosition::NewColumn(col_i),
+                new_col_rect(col_boundary_x),
+            );
+        }
+
+        let pane = if orig_col.display == Display::Tabbed && pane_i > 0 {
+            rem_panes
+        } else {
+            pane_i
+        };
+        let top = pad;
+        let bottom = pad + work_h;
+        let rect = if pane == 0 {
+            Rect2D::new(cx, top, cw, HINT_EDGE_HEIGHT.min(work_h))
+        } else if pane + 1 >= rows_len {
+            let h = HINT_EDGE_HEIGHT.min(work_h);
+            Rect2D::new(cx, bottom - h, cw, h)
+        } else {
+            let boundary = pane_boundary_y - half;
+            let y0 = (boundary - HINT_BETWEEN_HEIGHT / 2.0).max(top);
+            let y1 = (boundary + HINT_BETWEEN_HEIGHT / 2.0).min(bottom);
+            Rect2D::new(cx, y0, cw, (y1 - y0).max(0.0))
+        };
+        (InsertPosition::InColumn { column: c, pane }, rect)
     }
 }
 
@@ -2000,6 +2478,15 @@ impl LayoutEngine for StripLayout {
         Self::split_gutters(self, input, view_offset)
     }
 
+    fn hit_test_split_gutter(
+        &self,
+        input: LayoutInput,
+        view_offset: f32,
+        screen_px: Vec2,
+    ) -> Option<SplitGutter> {
+        Self::hit_test_split_gutter(self, input, view_offset, screen_px)
+    }
+
     fn cycle_width_preset(&mut self, forward: bool, input: LayoutInput) -> bool {
         self.cycle_width(forward, input.working_area.width, input.gap, input.pad)
     }
@@ -2067,16 +2554,56 @@ impl LayoutEngine for StripLayout {
         workspace_origin: Vec3,
         depth_of: &dyn Fn(WindowId) -> f32,
     ) -> Vec<PlacedWindow> {
-        let view = (input.working_area.width, input.working_area.height);
-        self.place(view, input.gap, input.pad)
-            .into_iter()
-            .map(
-                |PlacedPane {
-                     id,
-                     rect: local_rect,
-                     shown,
-                     tab_info,
-                 }| {
+        let pane_count: usize = self.columns.iter().map(|c| c.panes.len()).sum();
+        let mut out = Vec::with_capacity(pane_count);
+        self.layout_into(input, workspace_origin, depth_of, &mut out);
+        out
+    }
+
+    fn layout_into(
+        &self,
+        input: LayoutInput,
+        workspace_origin: Vec3,
+        depth_of: &dyn Fn(WindowId) -> f32,
+        out: &mut Vec<PlacedWindow>,
+    ) {
+        let work_w = work_of(input.working_area.width, input.pad);
+        let work_h = work_of(input.working_area.height, input.pad);
+        let gap = input.gap;
+        let pad = input.pad;
+        let mut x = pad;
+        for col in &self.columns {
+            let w = column_width(col, work_w, gap);
+            if col.display == Display::Tabbed {
+                let local_rect = Rect2D::new(x, pad, w, work_h);
+                let tabs = Some((col.active, col.panes.len()));
+                let pose = Transform3D::from_translation(Vec3::new(
+                    workspace_origin.x + local_rect.x,
+                    workspace_origin.y - local_rect.y,
+                    workspace_origin.z,
+                ));
+                for (i, pane) in col.panes.iter().enumerate() {
+                    let bounds = Bounds3D::volume(
+                        local_rect.width,
+                        local_rect.height,
+                        depth_of(pane.id).max(0.0),
+                    );
+                    out.push(PlacedWindow {
+                        id: pane.id,
+                        local_rect,
+                        pose,
+                        bounds,
+                        clip: ClipBox::from_slab(pose, bounds),
+                        shown: i == col.active,
+                        tab_info: tabs,
+                    });
+                }
+            } else {
+                let heights = PaneHeightLayout::for_column(col, work_h, gap, &self.height_presets);
+                let mut y = pad;
+                for (i, pane) in col.panes.iter().enumerate() {
+                    let h = heights.height_at(i, pane);
+                    let local_rect = Rect2D::new(x, y, w, h);
                     let pose = Transform3D::from_translation(Vec3::new(
                         workspace_origin.x + local_rect.x,
                         workspace_origin.y - local_rect.y,
@@ -2085,20 +2612,22 @@ impl LayoutEngine for StripLayout {
                     let bounds = Bounds3D::volume(
                         local_rect.width,
                         local_rect.height,
-                        depth_of(id).max(0.0),
+                        depth_of(pane.id).max(0.0),
                     );
-                    PlacedWindow {
-                        id,
+                    out.push(PlacedWindow {
+                        id: pane.id,
                         local_rect,
                         pose,
                         bounds,
                         clip: ClipBox::from_slab(pose, bounds),
-                        shown,
-                        tab_info,
-                    }
-                },
-            )
-            .collect()
+                        shown: true,
+                        tab_info: None,
+                    });
+                    y += h + gap;
+                }
+            }
+            x += w + gap;
+        }
     }
 
     fn view_target(&self, input: LayoutInput, current_offset: f32) -> f32 {
@@ -2117,15 +2646,13 @@ impl LayoutEngine for StripLayout {
 
     fn drag_hint(&self, local_pt: Vec2, input: LayoutInput) -> Option<LayoutHint> {
         let view = (input.working_area.width, input.working_area.height);
-        let at = self.insert_position(local_pt, view, input.gap, input.pad);
+        let (at, local_rect) =
+            self.preview_drag_hint_parts(None, local_pt, view, input.gap, input.pad);
         let label = match at {
             InsertPosition::NewColumn(i) => format!("new column {i}"),
             InsertPosition::InColumn { column, pane } => format!("column {column}, pane {pane}"),
         };
-        Some(LayoutHint {
-            local_rect: self.hint_rect(at, view, input.gap, input.pad),
-            label,
-        })
+        Some(LayoutHint { local_rect, label })
     }
 
     fn drag_hint_for(
@@ -2134,9 +2661,27 @@ impl LayoutEngine for StripLayout {
         local_pt: Vec2,
         input: LayoutInput,
     ) -> Option<LayoutHint> {
-        let mut preview = self.clone();
-        preview.remove(dragged);
-        preview.drag_hint(local_pt, input)
+        let view = (input.working_area.width, input.working_area.height);
+        let (at, local_rect) =
+            self.preview_drag_hint_parts(Some(dragged), local_pt, view, input.gap, input.pad);
+        let label = match at {
+            InsertPosition::NewColumn(i) => format!("new column {i}"),
+            InsertPosition::InColumn { column, pane } => format!("column {column}, pane {pane}"),
+        };
+        Some(LayoutHint { local_rect, label })
+    }
+
+    fn drag_hint_rect_for(
+        &self,
+        dragged: WindowId,
+        local_pt: Vec2,
+        input: LayoutInput,
+    ) -> Option<Rect2D> {
+        let view = (input.working_area.width, input.working_area.height);
+        Some(
+            self.preview_drag_hint_parts(Some(dragged), local_pt, view, input.gap, input.pad)
+                .1,
+        )
     }
 
     fn tab_siblings(&self, id: WindowId) -> Vec<WindowId> {
@@ -2193,10 +2738,26 @@ impl LayoutEngine for StripLayout {
     }
 
     fn windows(&self) -> Vec<WindowId> {
-        self.columns
-            .iter()
-            .flat_map(|c| c.panes.iter().map(|p| p.id))
-            .collect()
+        let pane_count: usize = self.columns.iter().map(|c| c.panes.len()).sum();
+        let mut out = Vec::with_capacity(pane_count);
+        for c in &self.columns {
+            for p in &c.panes {
+                out.push(p.id);
+            }
+        }
+        out
+    }
+
+    fn for_each_window(&self, f: &mut dyn FnMut(WindowId)) {
+        for c in &self.columns {
+            for p in &c.panes {
+                f(p.id);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.columns.is_empty()
     }
 
     fn isolate_window(&mut self, id: WindowId) -> bool {

@@ -1227,3 +1227,83 @@ fn un_maximizing_after_peer_removal_reflows_remaining_columns_to_100_percent() {
     close(rect_of(&s, 2).width, 485.0);
     close(s.strip_width(VIEW.0, GAP, PAD), VIEW.0);
 }
+
+#[test]
+fn streaming_hit_test_split_gutter_matches_split_gutters_vec() {
+    let inp = input(Centering::OnOverflow);
+    let mut s = StripLayout::new();
+    s.insert_split_window(w(1), None, SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(3), Some(w(2)), SplitPlacement::Horizontal, inp, 0.0, true);
+    s.insert_split_window(w(4), Some(w(3)), SplitPlacement::Horizontal, inp, 0.0, true);
+    s.insert_split_window(w(5), Some(w(2)), SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(6), Some(w(5)), SplitPlacement::Horizontal, inp, 0.0, true);
+    s.focus(w(5));
+    s.toggle_tabbed();
+
+    for offset in [0.0_f32, 64.0, 240.0] {
+        let all = s.split_gutters(inp, offset);
+        // Probe every gutter center + T-junctions + dense grid points.
+        for g in &all {
+            let pt = Vec2::new(
+                g.rect.x + g.rect.width * 0.5,
+                g.rect.y + g.rect.height * 0.5,
+            );
+            let expected = all.iter().find(|cand| cand.rect.contains(pt)).copied();
+            assert_eq!(s.hit_test_split_gutter(inp, offset, pt), expected);
+        }
+        for ix in 0..=20 {
+            for iy in 0..=12 {
+                let pt = Vec2::new(ix as f32 * 50.0, iy as f32 * 50.0);
+                let expected = all.iter().find(|cand| cand.rect.contains(pt)).copied();
+                assert_eq!(
+                    s.hit_test_split_gutter(inp, offset, pt),
+                    expected,
+                    "mismatch at offset={offset} pt={pt:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_cloning_drag_hint_for_matches_clone_and_remove_across_topologies() {
+    let inp = input(Centering::OnOverflow);
+    let mut s = StripLayout::new();
+    s.insert_split_window(w(1), None, SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(3), Some(w(2)), SplitPlacement::Horizontal, inp, 0.0, true);
+    s.insert_split_window(w(4), Some(w(2)), SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(5), Some(w(4)), SplitPlacement::Horizontal, inp, 0.0, true);
+    s.focus(w(4));
+    s.toggle_tabbed();
+
+    // Check for_each_window matches windows().
+    let mut visited = Vec::new();
+    s.for_each_window(&mut |id| visited.push(id));
+    assert_eq!(visited, s.windows());
+
+    // Compare against clone + remove across every window (split-group column, stacked pane,
+    // tabbed pane, and non-member window) and a grid of cursor points.
+    for dragged in [w(1), w(2), w(3), w(4), w(5), w(99)] {
+        let mut reference = s.clone();
+        reference.remove(dragged);
+        for ix in 0..=12 {
+            for iy in 0..=8 {
+                let pt = Vec2::new(ix as f32 * 90.0 - 20.0, iy as f32 * 80.0 - 10.0);
+                let expected = reference.drag_hint(pt, inp).unwrap();
+                let got_hint = s.drag_hint_for(dragged, pt, inp).unwrap();
+                let got_rect = s.drag_hint_rect_for(dragged, pt, inp).unwrap();
+                assert_eq!(
+                    got_hint.label, expected.label,
+                    "label mismatch for dragged={dragged:?} pt={pt:?}"
+                );
+                close(got_hint.local_rect.x, expected.local_rect.x);
+                close(got_hint.local_rect.y, expected.local_rect.y);
+                close(got_hint.local_rect.width, expected.local_rect.width);
+                close(got_hint.local_rect.height, expected.local_rect.height);
+                assert_eq!(got_rect, got_hint.local_rect);
+            }
+        }
+    }
+}

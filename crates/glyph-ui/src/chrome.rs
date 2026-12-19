@@ -5,11 +5,13 @@
 //! geometry and emits pure GPU-ready [`UiDrawList`] primitives (SDF rects, Slug text runs, and
 //! interactive [`UiHitBox`] regions).
 
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_color, clean_finite, clip_to_bounds, safe_border, safe_radius,
-    text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
+    approx_text_width, clean_color, clean_finite, clip_to_bounds, join_prefix_u64, safe_border,
+    safe_radius, text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::{
     clean_non_neg, find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, Walk,
@@ -471,13 +473,12 @@ enum PerfRow {
 pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
     let bw = clean_non_neg(bounds.0);
     let bh = clean_non_neg(bounds.1);
-    let mut dl = UiDrawList::new(bw, bh);
     let margin = 12.0_f32;
     let top = margin;
     let card_w = PERF_HUD_WIDTH.min(bw - 2.0 * margin);
     let avail_h = bh - top - margin;
     if card_w < 48.0 || avail_h < 24.0 {
-        return dl;
+        return UiDrawList::new(bw, bh);
     }
 
     let font_px = (clean_non_neg(theme.font_px).max(8.0) - 1.0).max(8.0);
@@ -486,26 +487,31 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
     let row_h = font_px + 6.0;
     let row_gap = 2.0_f32;
 
-    let mut rows: Vec<PerfRow> = vec![
-        PerfRow::Line {
-            text: format!(
-                "FPS {:.1}  jank20: {}  wake: {:.0}/s",
-                finite_non_neg(model.fps),
-                model.jank20,
-                finite_non_neg(model.wake_hz)
-            ),
-            muted: false,
-        },
-        PerfRow::Line {
-            text: format!(
-                "p50 {:.2}  p95 {:.2}  max {:.2} ms",
-                finite_non_neg(model.frame_p50_ms),
-                finite_non_neg(model.frame_p95_ms),
-                finite_non_neg(model.frame_max_ms)
-            ),
-            muted: false,
-        },
-    ];
+    let est_rows = 5
+        + usize::from(!model.phase_ms.is_empty())
+        + model.phase_ms.len()
+        + usize::from(!model.gpu_passes_ms.is_empty())
+        + model.gpu_passes_ms.len()
+        + model.notices.len();
+    let mut rows: Vec<PerfRow> = Vec::with_capacity(est_rows);
+    rows.push(PerfRow::Line {
+        text: format!(
+            "FPS {:.1}  jank20: {}  wake: {:.0}/s",
+            finite_non_neg(model.fps),
+            model.jank20,
+            finite_non_neg(model.wake_hz)
+        ),
+        muted: false,
+    });
+    rows.push(PerfRow::Line {
+        text: format!(
+            "p50 {:.2}  p95 {:.2}  max {:.2} ms",
+            finite_non_neg(model.frame_p50_ms),
+            finite_non_neg(model.frame_p95_ms),
+            finite_non_neg(model.frame_max_ms)
+        ),
+        muted: false,
+    });
     let bar_rows = |rows: &mut Vec<PerfRow>, entries: &[(String, f64)], gpu: bool| {
         let total: f64 = entries.iter().map(|(_, v)| finite_non_neg(*v)).sum();
         for (label, v) in entries {
@@ -531,15 +537,21 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
         rows.push(PerfRow::Caption("GPU passes (ms)".to_owned()));
         bar_rows(&mut rows, &model.gpu_passes_ms, true);
     }
-    let mut mem = format!("RSS {:.0} MiB", finite_non_neg(model.rss_mib));
+    let mut mem = String::with_capacity(36);
+    let _ = write!(mem, "RSS {:.0} MiB", finite_non_neg(model.rss_mib));
     if let Some(used) = model.vram_used_mib {
         match model.vram_budget_mib {
-            Some(budget) => mem.push_str(&format!(
-                "  VRAM {:.0}/{:.0} MiB",
-                finite_non_neg(used),
-                finite_non_neg(budget)
-            )),
-            None => mem.push_str(&format!("  VRAM {:.0} MiB", finite_non_neg(used))),
+            Some(budget) => {
+                let _ = write!(
+                    mem,
+                    "  VRAM {:.0}/{:.0} MiB",
+                    finite_non_neg(used),
+                    finite_non_neg(budget)
+                );
+            }
+            None => {
+                let _ = write!(mem, "  VRAM {:.0} MiB", finite_non_neg(used));
+            }
         }
     }
     rows.push(PerfRow::Line {
@@ -576,74 +588,31 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
     let card_h = (fixed_h + rows.len() as f32 * (row_h + row_gap)).min(avail_h);
     let origin = (bw - margin - card_w, top);
 
-    let label_w = (card_w * 0.38).max(0.0);
-    let value_w = approx_text_width("000.00", small_px) + 4.0;
-    let close_w = (approx_text_width("[x]", font_px) + 10.0).min(card_w * 0.25);
-    let mut children = vec![LayoutNode::new("perf:header")
-        .with_flow(Flow::Row)
-        .with_align(Align::Center)
-        .with_gap(6.0)
-        .with_walk(Walk {
-            width: Size::Fill { weight: 1.0 },
-            height: Size::Fixed(header_h),
-            ..Walk::default()
-        })
-        .with_children(vec![
-            LayoutNode::new("perf:title").with_walk(Walk::fill()),
-            LayoutNode::new("close_perf_hud").with_walk(Walk {
-                width: Size::Fixed(close_w),
-                height: Size::Fill { weight: 1.0 },
-                ..Walk::default()
-            }),
-        ])];
-    for (i, row) in rows.iter().enumerate() {
-        let node = LayoutNode::new(format!("perf:row:{i}")).with_walk(Walk {
-            width: Size::Fill { weight: 1.0 },
-            height: Size::Fixed(row_h),
-            ..Walk::default()
-        });
-        let node = if let PerfRow::Bar { .. } = row {
-            node.with_flow(Flow::Row)
-                .with_align(Align::Center)
-                .with_gap(6.0)
-                .with_children(vec![
-                    LayoutNode::new(format!("perf:row:{i}:label")).with_walk(Walk {
-                        width: Size::Fixed(label_w),
-                        height: Size::Fill { weight: 1.0 },
-                        ..Walk::default()
-                    }),
-                    LayoutNode::new(format!("perf:row:{i}:bar")).with_walk(Walk {
-                        width: Size::Fill { weight: 1.0 },
-                        height: Size::Fixed((row_h * 0.45).max(2.0)),
-                        ..Walk::default()
-                    }),
-                    LayoutNode::new(format!("perf:row:{i}:value")).with_walk(Walk {
-                        width: Size::Fixed(value_w),
-                        height: Size::Fill { weight: 1.0 },
-                        ..Walk::default()
-                    }),
-                ])
-        } else {
-            node
-        };
-        children.push(node);
-    }
-    let root = LayoutNode::new("perf:card")
-        .with_flow(Flow::Column)
-        .with_align(Align::Stretch)
-        .with_padding(Edges::all(pad))
-        .with_gap(row_gap)
-        .with_walk(Walk::fixed(card_w, card_h))
-        .with_children(children);
-    let solved = solve_layout(&root, (card_w, card_h));
-    // Solved rects are card-local: move them to the card's place, then clip to the card.
     let Some(card) = clip_to_bounds([origin.0, origin.1, card_w, card_h], (bw, bh)) else {
-        return dl;
+        return UiDrawList::new(bw, bh);
     };
-    let place = |id: &str| {
-        find_rect(&solved, id)
-            .map(|r| [r[0] + origin.0, r[1] + origin.1, r[2], r[3]])
-            .and_then(|r| clip_to_rect(r, card))
+
+    let bar_count = rows
+        .iter()
+        .filter(|r| matches!(r, PerfRow::Bar { .. }))
+        .count();
+    let notice_count = rows
+        .iter()
+        .filter(|r| matches!(r, PerfRow::Notice { .. }))
+        .count();
+    let mut dl = UiDrawList::with_capacity(
+        bw,
+        bh,
+        2 + bar_count * 2 + notice_count,
+        2 + rows.len() + bar_count,
+        1,
+    );
+
+    let place = |local: [f32; 4]| {
+        clip_to_rect(
+            [local[0] + origin.0, local[1] + origin.1, local[2], local[3]],
+            card,
+        )
     };
 
     dl.rects.push(UiRect {
@@ -667,7 +636,15 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
             });
         }
     };
-    if let Some(r) = place("perf:title") {
+
+    let inner_w = (card_w - pad * 2.0).max(0.0);
+    let label_w = (card_w * 0.38).max(0.0);
+    let value_w = approx_text_width("000.00", small_px) + 4.0;
+    let close_w = (approx_text_width("[x]", font_px) + 10.0).min(card_w * 0.25);
+
+    // Header row: `[title (Fill) | gap 6.0 | close (Fixed(close_w))]` inside `[pad, pad, inner_w, header_h]`.
+    let title_w = (inner_w - 6.0 - close_w).max(0.0);
+    if let Some(r) = place([pad, pad, title_w, header_h]) {
         text(
             &mut dl,
             r,
@@ -677,7 +654,7 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
             0.2,
         );
     }
-    if let Some(r) = place("close_perf_hud") {
+    if let Some(r) = place([pad + title_w + 6.0, pad, close_w, header_h]) {
         dl.rects.push(UiRect {
             rect: r,
             fill: theme.bg_raised.0,
@@ -700,11 +677,19 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
             rect: r,
         });
     }
-    for (i, row) in rows.into_iter().enumerate() {
-        let id = format!("perf:row:{i}");
+
+    let bar_h = (row_h * 0.45).max(2.0);
+    let bar_y_off = (row_h - bar_h).max(0.0) * 0.5;
+    let bar_w = (inner_w - 12.0 - label_w - value_w).max(0.0);
+    let bar_x = pad + label_w + 6.0;
+    let value_x = bar_x + bar_w + 6.0;
+
+    let mut cursor_y = pad + header_h + row_gap;
+    for row in rows {
+        let row_local = [pad, cursor_y, inner_w, row_h];
         match row {
             PerfRow::Line { text: s, muted } => {
-                if let Some(r) = place(&id) {
+                if let Some(r) = place(row_local) {
                     let c = if muted {
                         theme.text_muted.0
                     } else {
@@ -714,7 +699,7 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
                 }
             }
             PerfRow::Caption(s) => {
-                if let Some(r) = place(&id) {
+                if let Some(r) = place(row_local) {
                     text(&mut dl, r, s, theme.text_muted.0, small_px, 0.2);
                 }
             }
@@ -724,10 +709,10 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
                 fraction,
                 gpu,
             } => {
-                if let Some(r) = place(&format!("{id}:label")) {
+                if let Some(r) = place([pad, cursor_y, label_w, row_h]) {
                     text(&mut dl, r, label, theme.text_primary.0, small_px, 0.2);
                 }
-                if let Some(track) = place(&format!("{id}:bar")) {
+                if let Some(track) = place([bar_x, cursor_y + bar_y_off, bar_w, bar_h]) {
                     dl.rects.push(UiRect {
                         rect: track,
                         fill: theme.bg_raised.0,
@@ -756,14 +741,14 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
                         });
                     }
                 }
-                if let Some(r) = place(&format!("{id}:value")) {
+                if let Some(r) = place([value_x, cursor_y, value_w, row_h]) {
                     text(&mut dl, r, value, theme.text_muted.0, small_px, 0.2);
                 }
             }
             PerfRow::Notice { text: s, color } => {
-                if let Some(row) = place(&id) {
-                    let pill_w = (approx_text_width(&s, small_px) + 12.0).min(row[2]);
-                    let r = [row[0], row[1], pill_w, row[3]];
+                if let Some(row_r) = place(row_local) {
+                    let pill_w = (approx_text_width(&s, small_px) + 12.0).min(row_r[2]);
+                    let r = [row_r[0], row_r[1], pill_w, row_r[3]];
                     let color = color.map(|c| {
                         if c.is_finite() {
                             c.clamp(0.0, 1.0)
@@ -784,6 +769,7 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
                 }
             }
         }
+        cursor_y += row_h + row_gap;
     }
     dl
 }
@@ -794,9 +780,8 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
 pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -> UiDrawList {
     let w = clean_non_neg(width);
     let h = clean_non_neg(theme.titlebar_height);
-    let mut dl = UiDrawList::new(w, h);
     let Some(bar_rect) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
-        return dl;
+        return UiDrawList::new(w, h);
     };
 
     let font_px = clean_non_neg(theme.font_px).max(8.0);
@@ -805,6 +790,26 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
     let pad_x = 10.0_f32.min(w * 0.25);
     let pad_y = 3.0_f32.min(h * 0.25);
     let gap = 6.0_f32.min(w * 0.1);
+
+    let close_sz = (h - pad_y * 2.0)
+        .clamp(0.0, 20.0)
+        .min((w - pad_x * 2.0).max(0.0));
+    let show_app_badge = !model.app_id.is_empty() && w >= 80.0;
+    let status_badge = model
+        .status_badge
+        .as_ref()
+        .filter(|(label, _)| !label.is_empty() && w >= 120.0);
+    let has_tabs = model.tabs.len() > 1;
+    let has_close = close_sz > 0.0;
+
+    let extra_tabs = if has_tabs { model.tabs.len() } else { 0 };
+    let mut dl = UiDrawList::with_capacity(
+        w,
+        h,
+        4 + extra_tabs + usize::from(show_app_badge) + usize::from(status_badge.is_some()),
+        2 + extra_tabs + usize::from(show_app_badge) + usize::from(status_badge.is_some()),
+        1 + extra_tabs + usize::from(has_close),
+    );
 
     // Tonal surface elevation distinguishes focused/urgent titlebars without duplicating the
     // slab's outer focus frame as a second full-box border.
@@ -880,98 +885,48 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
     // Base drag handle hit box covers the full titlebar; tab chips and close button are pushed
     // afterwards so reverse-order hit_test gives them priority over dragging.
     dl.hit_boxes.push(UiHitBox {
-        id: format!("titlebar:{}", model.window_id),
+        id: join_prefix_u64("titlebar:", model.window_id),
         rect: bar_rect,
     });
 
-    let close_sz = (h - pad_y * 2.0)
-        .clamp(0.0, 20.0)
-        .min((w - pad_x * 2.0).max(0.0));
-    let show_app_badge = !model.app_id.is_empty() && w >= 80.0;
-    let status_badge = model
-        .status_badge
-        .as_ref()
-        .filter(|(label, _)| !label.is_empty() && w >= 120.0);
-    let has_tabs = model.tabs.len() > 1;
+    // Direct 1D horizontal row layout matching `Flow::Row`, `Align::Center`, `Edges::xy(pad_x, pad_y)`.
+    let inner_x = pad_x;
+    let inner_y = pad_y;
+    let inner_w = (w - pad_x * 2.0).max(0.0);
+    let inner_h = (h - pad_y * 2.0).max(0.0);
 
-    let mut row_children = Vec::new();
-    if show_app_badge {
-        let badge_w = (approx_text_width(&model.app_id, badge_font_px) + 12.0)
-            .clamp(24.0, (w * 0.28).max(24.0));
-        row_children.push(LayoutNode::new("titlebar:app_id").with_walk(Walk {
-            width: Size::Fixed(badge_w),
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        }));
-    }
-
-    if has_tabs {
-        let tab_children: Vec<LayoutNode> = model
-            .tabs
-            .iter()
-            .map(|(tab_id, _, _)| {
-                LayoutNode::new(format!("tab:{tab_id}")).with_walk(Walk {
-                    width: Size::Fill { weight: 1.0 },
-                    height: Size::Fill { weight: 1.0 },
-                    max_width: Some(180.0),
-                    ..Walk::default()
-                })
-            })
-            .collect();
-        row_children.push(
-            LayoutNode::new("titlebar:tabs")
-                .with_flow(Flow::Row)
-                .with_align(Align::Center)
-                .with_gap(4.0_f32.min(w * 0.05))
-                .with_walk(Walk {
-                    width: Size::Fill { weight: 1.0 },
-                    height: Size::Fill { weight: 1.0 },
-                    ..Walk::default()
-                })
-                .with_children(tab_children),
-        );
+    let (app_est_w, app_badge_w) = if show_app_badge {
+        let est = approx_text_width(&model.app_id, badge_font_px);
+        (est, (est + 12.0).clamp(24.0, (w * 0.28).max(24.0)))
     } else {
-        row_children.push(LayoutNode::new("titlebar:title").with_walk(Walk {
-            width: Size::Fill { weight: 1.0 },
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        }));
-    }
+        (0.0, 0.0)
+    };
+    let (status_est_w, status_badge_w) = if let Some((badge_label, _)) = status_badge {
+        let est = approx_text_width(badge_label, badge_font_px);
+        (est, (est + 12.0).clamp(24.0, (w * 0.25).max(24.0)))
+    } else {
+        (0.0, 0.0)
+    };
 
-    if let Some((badge_label, _)) = status_badge {
-        let badge_w = (approx_text_width(badge_label, badge_font_px) + 12.0)
-            .clamp(24.0, (w * 0.25).max(24.0));
-        row_children.push(LayoutNode::new("titlebar:status_badge").with_walk(Walk {
-            width: Size::Fixed(badge_w),
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        }));
-    }
+    let child_count = 1
+        + usize::from(show_app_badge)
+        + usize::from(status_badge.is_some())
+        + usize::from(has_close);
+    let total_gaps = if child_count > 1 {
+        gap * (child_count - 1) as f32
+    } else {
+        0.0
+    };
+    let used_w = total_gaps + app_badge_w + status_badge_w + if has_close { close_sz } else { 0.0 };
+    let center_w = (inner_w - used_w).max(0.0);
 
-    let close_id = format!("close:{}", model.window_id);
-    if close_sz > 0.0 {
-        row_children.push(LayoutNode::new(close_id.clone()).with_walk(Walk {
-            width: Size::Fixed(close_sz),
-            height: Size::Fixed(close_sz),
-            ..Walk::default()
-        }));
-    }
-
-    let root = LayoutNode::new("titlebar:root")
-        .with_flow(Flow::Row)
-        .with_align(Align::Center)
-        .with_padding(Edges::xy(pad_x, pad_y))
-        .with_gap(gap)
-        .with_walk(Walk::fixed(w, h))
-        .with_children(row_children);
-
-    let solved = solve_layout(&root, (w, h));
+    let mut cursor_x = inner_x;
 
     // Compact borderless app_id pill badge.
     if show_app_badge {
-        if let Some(rect) =
-            find_rect(&solved, "titlebar:app_id").and_then(|r| clip_to_bounds(r, (w, h)))
-        {
+        let raw_rect = [cursor_x, inner_y, app_badge_w, inner_h];
+        cursor_x += app_badge_w + gap;
+        if let Some(rect) = clip_to_bounds(raw_rect, (w, h)) {
             dl.rects.push(UiRect {
                 rect,
                 fill: if model.focused {
@@ -986,8 +941,7 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
                 z: 0.1,
             });
             if rect[2] > 6.0 {
-                let est_w = approx_text_width(&model.app_id, badge_font_px);
-                let tx = rect[0] + ((rect[2] - est_w).max(0.0) * 0.5).min(6.0);
+                let tx = rect[0] + ((rect[2] - app_est_w).max(0.0) * 0.5).min(6.0);
                 dl.texts.push(UiText {
                     pos: [tx, text_y_centered(rect, badge_font_px)],
                     text: model.app_id.clone(),
@@ -1004,11 +958,19 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
         }
     }
 
+    let center_x = cursor_x;
+    cursor_x += center_w + gap;
+
     if has_tabs {
+        let tab_gap = 4.0_f32.min(w * 0.05);
+        let tab_count = model.tabs.len();
+        let tab_total_gaps = tab_gap * (tab_count - 1) as f32;
+        let tab_w = ((center_w - tab_total_gaps).max(0.0) / tab_count as f32).min(180.0);
+        let mut tx = center_x;
         for (tab_id, tab_label, tab_active) in &model.tabs {
-            let hit_id = format!("tab:{tab_id}");
-            if let Some(rect) = find_rect(&solved, &hit_id).and_then(|r| clip_to_bounds(r, (w, h)))
-            {
+            let raw_tab = [tx, inner_y, tab_w, inner_h];
+            tx += tab_w + tab_gap;
+            if let Some(rect) = clip_to_bounds(raw_tab, (w, h)) {
                 let (tab_fill, tab_border, tab_bw, tab_text) = if *tab_active {
                     let (b, bw) = if model.urgent {
                         (theme.border_urgent.0, 1.0)
@@ -1043,13 +1005,14 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
                         z: 0.2,
                     });
                 }
-                dl.hit_boxes.push(UiHitBox { id: hit_id, rect });
+                dl.hit_boxes.push(UiHitBox {
+                    id: join_prefix_u64("tab:", *tab_id),
+                    rect,
+                });
             }
         }
     } else if !model.title.is_empty() {
-        if let Some(rect) =
-            find_rect(&solved, "titlebar:title").and_then(|r| clip_to_bounds(r, (w, h)))
-        {
+        if let Some(rect) = clip_to_bounds([center_x, inner_y, center_w, inner_h], (w, h)) {
             if rect[2] > 4.0 {
                 dl.texts.push(UiText {
                     pos: [rect[0] + 2.0, text_y_centered(rect, font_px)],
@@ -1069,9 +1032,9 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
 
     // Optional borderless low-contrast status pill badge right before the close button.
     if let Some((badge_label, badge_color)) = status_badge {
-        if let Some(rect) =
-            find_rect(&solved, "titlebar:status_badge").and_then(|r| clip_to_bounds(r, (w, h)))
-        {
+        let raw_rect = [cursor_x, inner_y, status_badge_w, inner_h];
+        cursor_x += status_badge_w + gap;
+        if let Some(rect) = clip_to_bounds(raw_rect, (w, h)) {
             let r = clean_finite(badge_color[0]).clamp(0.0, 1.0);
             let g = clean_finite(badge_color[1]).clamp(0.0, 1.0);
             let b = clean_finite(badge_color[2]).clamp(0.0, 1.0);
@@ -1085,8 +1048,7 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
                 z: 0.1,
             });
             if rect[2] > 6.0 {
-                let est_w = approx_text_width(badge_label, badge_font_px);
-                let pad = ((rect[2] - est_w) * 0.5).max(4.0).min(rect[2] * 0.5);
+                let pad = ((rect[2] - status_est_w) * 0.5).max(4.0).min(rect[2] * 0.5);
                 dl.texts.push(UiText {
                     pos: [rect[0] + pad, text_y_centered(rect, badge_font_px)],
                     text: badge_label.clone(),
@@ -1100,49 +1062,55 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
     }
 
     // Quiet borderless close button (urgent retains a warm coral outline).
-    if let Some(rect) = find_rect(&solved, &close_id).and_then(|r| clip_to_bounds(r, (w, h))) {
-        dl.rects.push(UiRect {
-            rect,
-            fill: if model.urgent {
-                theme.border_urgent.with_alpha(0.22).0
-            } else if model.focused {
-                theme.bg_panel.with_alpha(0.55).0
-            } else {
-                theme.bg_panel.with_alpha(0.32).0
-            },
-            border: if model.urgent {
-                theme.border_urgent.with_alpha(0.80).0
-            } else {
-                [0.0; 4]
-            },
-            border_width: if model.urgent {
-                safe_border(1.0, rect)
-            } else {
-                0.0
-            },
-            radius: safe_radius(theme.radius_sm, rect),
-            corners: 0,
-            z: 0.15,
-        });
-        if rect[2] >= 6.0 && rect[3] >= 6.0 {
-            let glyph_px = (rect[3] * 0.72).min(font_px).max(6.0);
-            let gx = rect[0] + ((rect[2] - glyph_px * 0.6).max(0.0) * 0.5);
-            dl.texts.push(UiText {
-                pos: [gx, text_y_centered(rect, glyph_px)],
-                text: "×".to_owned(),
-                color: if model.urgent {
-                    theme.border_urgent.0
+    if has_close {
+        let close_y = inner_y + (inner_h - close_sz).max(0.0) * 0.5;
+        if let Some(rect) = clip_to_bounds([cursor_x, close_y, close_sz, close_sz], (w, h)) {
+            dl.rects.push(UiRect {
+                rect,
+                fill: if model.urgent {
+                    theme.border_urgent.with_alpha(0.22).0
                 } else if model.focused {
-                    theme.text_primary.with_alpha(0.82).0
+                    theme.bg_panel.with_alpha(0.55).0
                 } else {
-                    theme.text_muted.with_alpha(0.70).0
+                    theme.bg_panel.with_alpha(0.32).0
                 },
-                font_px: glyph_px,
-                max_width: Some(rect[2]),
-                z: 0.25,
+                border: if model.urgent {
+                    theme.border_urgent.with_alpha(0.80).0
+                } else {
+                    [0.0; 4]
+                },
+                border_width: if model.urgent {
+                    safe_border(1.0, rect)
+                } else {
+                    0.0
+                },
+                radius: safe_radius(theme.radius_sm, rect),
+                corners: 0,
+                z: 0.15,
+            });
+            if rect[2] >= 6.0 && rect[3] >= 6.0 {
+                let glyph_px = (rect[3] * 0.72).min(font_px).max(6.0);
+                let gx = rect[0] + ((rect[2] - glyph_px * 0.6).max(0.0) * 0.5);
+                dl.texts.push(UiText {
+                    pos: [gx, text_y_centered(rect, glyph_px)],
+                    text: "×".to_owned(),
+                    color: if model.urgent {
+                        theme.border_urgent.0
+                    } else if model.focused {
+                        theme.text_primary.with_alpha(0.82).0
+                    } else {
+                        theme.text_muted.with_alpha(0.70).0
+                    },
+                    font_px: glyph_px,
+                    max_width: Some(rect[2]),
+                    z: 0.25,
+                });
+            }
+            dl.hit_boxes.push(UiHitBox {
+                id: join_prefix_u64("close:", model.window_id),
+                rect,
             });
         }
-        dl.hit_boxes.push(UiHitBox { id: close_id, rect });
     }
 
     dl
@@ -1154,10 +1122,34 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
 pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
     let w = clean_non_neg(size.0);
     let h = clean_non_neg(size.1);
-    let mut dl = UiDrawList::new(w, h);
     let Some(panel_rect) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
-        return dl;
+        return UiDrawList::new(w, h);
     };
+
+    if model.workspaces.is_empty() {
+        let mut dl = UiDrawList::with_capacity(w, h, 1, 0, 0);
+        dl.rects.push(UiRect {
+            rect: panel_rect,
+            fill: theme.bg_panel.0,
+            border: theme.border_subtle.0,
+            border_width: safe_border(1.0, panel_rect),
+            radius: safe_radius(theme.radius_md, panel_rect),
+            corners: 0,
+            z: 0.0,
+        });
+        return dl;
+    }
+
+    let ws_count = model.workspaces.len();
+    let total_wins: usize = model.workspaces.iter().map(|ws| ws.windows.len()).sum();
+    let show_labels = w >= 140.0;
+    let mut dl = UiDrawList::with_capacity(
+        w,
+        h,
+        1 + ws_count * 3 + total_wins,
+        if show_labels { ws_count } else { 0 },
+        ws_count + total_wins,
+    );
 
     dl.rects.push(UiRect {
         rect: panel_rect,
@@ -1169,67 +1161,30 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
         z: 0.0,
     });
 
-    if model.workspaces.is_empty() {
-        return dl;
-    }
-
     let pad = clean_non_neg(theme.spacing).min(w * 0.25).min(h * 0.25);
     let gap = 6.0_f32.min(h * 0.1);
     let row_pad = 4.0_f32.min(w * 0.1).min(h * 0.1);
-    let show_labels = w >= 140.0;
+    let row_gap = 6.0_f32.min(w * 0.05);
     let label_w = (w * 0.22).clamp(32.0, 56.0);
     let label_font_px = (clean_non_neg(theme.font_px) - 2.0).max(8.0);
 
-    let ws_nodes: Vec<LayoutNode> = model
-        .workspaces
-        .iter()
-        .map(|ws| {
-            let mut row_children = Vec::new();
-            if show_labels {
-                row_children.push(
-                    LayoutNode::new(format!("minimap:label:{}", ws.workspace_id)).with_walk(Walk {
-                        width: Size::Fixed(label_w),
-                        height: Size::Fill { weight: 1.0 },
-                        ..Walk::default()
-                    }),
-                );
-            }
-            row_children.push(
-                LayoutNode::new(format!("minimap:track:{}", ws.workspace_id)).with_walk(Walk {
-                    width: Size::Fill { weight: 1.0 },
-                    height: Size::Fill { weight: 1.0 },
-                    ..Walk::default()
-                }),
-            );
-            LayoutNode::new(format!("minimap:ws:{}", ws.workspace_id))
-                .with_flow(Flow::Row)
-                .with_align(Align::Stretch)
-                .with_padding(Edges::all(row_pad))
-                .with_gap(6.0_f32.min(w * 0.05))
-                .with_walk(Walk {
-                    width: Size::Fill { weight: 1.0 },
-                    height: Size::Fill { weight: 1.0 },
-                    max_height: Some(64.0),
-                    ..Walk::default()
-                })
-                .with_children(row_children)
-        })
-        .collect();
+    // Direct 1D vertical column layout matching `Flow::Column`, `Align::Stretch`, `Edges::all(pad)`.
+    let inner_x = pad;
+    let inner_y = pad;
+    let inner_w = (w - pad * 2.0).max(0.0);
+    let inner_h = (h - pad * 2.0).max(0.0);
+    let total_gaps = if ws_count > 1 {
+        gap * (ws_count - 1) as f32
+    } else {
+        0.0
+    };
+    let row_h = ((inner_h - total_gaps).max(0.0) / ws_count as f32).min(64.0);
 
-    let root = LayoutNode::new("minimap:root")
-        .with_flow(Flow::Column)
-        .with_align(Align::Stretch)
-        .with_padding(Edges::all(pad))
-        .with_gap(gap)
-        .with_walk(Walk::fixed(w, h))
-        .with_children(ws_nodes);
-
-    let solved = solve_layout(&root, (w, h));
-
+    let mut cursor_y = inner_y;
     for ws in &model.workspaces {
-        let ws_hit_id = format!("minimap:ws:{}", ws.workspace_id);
-        let Some(row_rect) = find_rect(&solved, &ws_hit_id).and_then(|r| clip_to_bounds(r, (w, h)))
-        else {
+        let raw_row = [inner_x, cursor_y, inner_w, row_h];
+        cursor_y += row_h + gap;
+        let Some(row_rect) = clip_to_bounds(raw_row, (w, h)) else {
             continue;
         };
 
@@ -1247,36 +1202,42 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
             z: 0.1,
         });
         dl.hit_boxes.push(UiHitBox {
-            id: ws_hit_id,
+            id: join_prefix_u64("minimap:ws:", ws.workspace_id),
             rect: row_rect,
         });
 
-        if show_labels && !ws.name.is_empty() {
-            let label_id = format!("minimap:label:{}", ws.workspace_id);
-            if let Some(lrect) =
-                find_rect(&solved, &label_id).and_then(|r| clip_to_bounds(r, (w, h)))
-            {
-                if lrect[2] > 6.0 {
-                    dl.texts.push(UiText {
-                        pos: [lrect[0] + 2.0, text_y_centered(lrect, label_font_px)],
-                        text: ws.name.clone(),
-                        color: if ws.active {
-                            theme.text_primary.0
-                        } else {
-                            theme.text_muted.0
-                        },
-                        font_px: label_font_px,
-                        max_width: Some((lrect[2] - 4.0).max(0.0)),
-                        z: 0.2,
-                    });
+        let rx = raw_row[0] + row_pad;
+        let ry = raw_row[1] + row_pad;
+        let rw = (raw_row[2] - row_pad * 2.0).max(0.0);
+        let rh = (raw_row[3] - row_pad * 2.0).max(0.0);
+
+        let raw_track = if show_labels {
+            if !ws.name.is_empty() {
+                if let Some(lrect) = clip_to_bounds([rx, ry, label_w, rh], (w, h)) {
+                    if lrect[2] > 6.0 {
+                        dl.texts.push(UiText {
+                            pos: [lrect[0] + 2.0, text_y_centered(lrect, label_font_px)],
+                            text: ws.name.clone(),
+                            color: if ws.active {
+                                theme.text_primary.0
+                            } else {
+                                theme.text_muted.0
+                            },
+                            font_px: label_font_px,
+                            max_width: Some((lrect[2] - 4.0).max(0.0)),
+                            z: 0.2,
+                        });
+                    }
                 }
             }
-        }
+            let track_w = (rw - row_gap - label_w).max(0.0);
+            [rx + label_w + row_gap, ry, track_w, rh]
+        } else {
+            [rx, ry, rw, rh]
+        };
 
-        let track_id = format!("minimap:track:{}", ws.workspace_id);
-        let Some(track_rect) = find_rect(&solved, &track_id)
-            .and_then(|r| clip_to_rect(r, row_rect))
-            .and_then(|r| clip_to_bounds(r, (w, h)))
+        let Some(track_rect) =
+            clip_to_rect(raw_track, row_rect).and_then(|r| clip_to_bounds(r, (w, h)))
         else {
             continue;
         };
@@ -1365,7 +1326,7 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
                     z: 0.15,
                 });
                 dl.hit_boxes.push(UiHitBox {
-                    id: format!("minimap:win:{}", win.window_id),
+                    id: join_prefix_u64("minimap:win:", win.window_id),
                     rect: mrect,
                 });
             }
@@ -1400,6 +1361,20 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
     dl
 }
 
+const DASH_LEN: f32 = 8.0;
+const DASH_TARGET_GAP: f32 = 8.0;
+const MAX_DASHES_PER_EDGE: usize = 220;
+
+fn dashed_edge_count(span: f32) -> usize {
+    if span < 12.0 {
+        return 0;
+    }
+    let raw_count = ((span - DASH_TARGET_GAP) / (DASH_LEN + DASH_TARGET_GAP))
+        .floor()
+        .max(1.0) as usize;
+    raw_count.min(MAX_DASHES_PER_EDGE)
+}
+
 /// Emit symmetrically spaced 1px dashes along one edge of an empty-viewport boundary frame.
 fn emit_dashed_edge(
     dl: &mut UiDrawList,
@@ -1410,14 +1385,10 @@ fn emit_dashed_edge(
     color: [f32; 4],
     bounds: (f32, f32),
 ) {
-    const DASH_LEN: f32 = 8.0;
-    const TARGET_GAP: f32 = 8.0;
-    const MAX_DASHES_PER_EDGE: usize = 220;
-
     if span < 12.0 {
         return;
     }
-    let raw_count = ((span - TARGET_GAP) / (DASH_LEN + TARGET_GAP))
+    let raw_count = ((span - DASH_TARGET_GAP) / (DASH_LEN + DASH_TARGET_GAP))
         .floor()
         .max(1.0) as usize;
     let (count, eff_dash) = if raw_count > MAX_DASHES_PER_EDGE {
@@ -1492,6 +1463,12 @@ pub fn build_empty_viewport_cue(
     // Light 1px dashed border tracing exact content boundaries + crisp corner L-ticks.
     if visible && cw >= 16.0 && ch >= 16.0 {
         let corner_len = 6.0_f32.min(cw * 0.15).min(ch * 0.15).floor().max(2.0);
+        let h_span = (cw - 2.0 * corner_len).max(0.0);
+        let v_span = (ch - 2.0 * corner_len).max(0.0);
+        dl.rects
+            .reserve(8 + 2 * dashed_edge_count(h_span) + 2 * dashed_edge_count(v_span) + 2);
+        dl.texts.reserve(4);
+        dl.hit_boxes.reserve(2);
         let corner_color = theme.text_muted.with_alpha(0.36 * op).0;
         let dash_color = theme.text_muted.with_alpha(0.24 * op).0;
         let v_leg = (corner_len - 1.0).max(0.0);
@@ -1526,8 +1503,6 @@ pub fn build_empty_viewport_cue(
             }
         }
 
-        let h_span = (cw - 2.0 * corner_len).max(0.0);
-        let v_span = (ch - 2.0 * corner_len).max(0.0);
         emit_dashed_edge(
             &mut dl,
             x0 + corner_len,

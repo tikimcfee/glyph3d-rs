@@ -2,7 +2,10 @@
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, BAR_H, SECTION_GAP};
 use super::{DockSide, DockTab};
-use crate::draw::{approx_text_width, clean_color, clip_to_bounds};
+use crate::draw::{
+    approx_text_width, clean_color, clip_to_bounds, join_prefix_str, join_prefix_u64,
+    join_u64_suffix,
+};
 use crate::theme::Color;
 
 const BUTTON_GAP: f32 = 5.0;
@@ -78,7 +81,10 @@ impl Painter<'_> {
         let (title, color) = if self.model.moving {
             ("MOVE L / R".to_owned(), self.theme.accent)
         } else if !output.is_empty() && title_w >= 90.0 {
-            (format!(":: STAGE {output}"), self.theme.text_primary)
+            (
+                join_prefix_str(":: STAGE ", output),
+                self.theme.text_primary,
+            )
         } else {
             (":: STAGE".to_owned(), self.theme.text_primary)
         };
@@ -113,11 +119,9 @@ impl Painter<'_> {
         let compact = seg_w < 72.0;
 
         let ws_label = if compact { "Work" } else { "Workspace" };
-        let apps_label = if self.model.live_summary.total_count > 0 {
-            format!("Apps {}", self.model.live_summary.total_count)
-        } else {
-            "Apps".to_owned()
-        };
+        let apps_label_owned = (self.model.live_summary.total_count > 0)
+            .then(|| join_prefix_u64("Apps ", self.model.live_summary.total_count as u64));
+        let apps_label = apps_label_owned.as_deref().unwrap_or("Apps");
 
         let tabs = [
             (
@@ -129,7 +133,7 @@ impl Painter<'_> {
             (
                 track[0] + pad + seg_w + gap,
                 "dock:tab:apps",
-                apps_label.as_str(),
+                apps_label,
                 self.model.active_tab == DockTab::Apps,
             ),
         ];
@@ -206,7 +210,8 @@ impl Painter<'_> {
         if self.y + self.caption_h > self.max_y || self.w < 24.0 {
             return;
         }
-        self.heading("WORKSPACES", &format!("{} win", self.model.window_count));
+        let win_meta = join_u64_suffix(self.model.window_count as u64, " win");
+        self.heading("WORKSPACES", &win_meta);
         self.y += self.caption_h + 3.0;
 
         let mut x = self.x;
@@ -235,7 +240,7 @@ impl Painter<'_> {
             };
             let rect = [x, self.y, w, BAR_H];
             let label = (name.as_str(), self.small_px);
-            self.pill(rect, format!("ws:{id}"), label, (4.0, 4.0), look);
+            self.pill(rect, join_prefix_u64("ws:", *id), label, (4.0, 4.0), look);
             x += w + PILL_GAP;
             row_started = true;
         }
@@ -323,12 +328,13 @@ impl Painter<'_> {
             0.08,
         );
         let focused = self.model.focused_title.trim();
-        let text = if focused.is_empty() {
-            format!("{} open", self.model.window_count)
+        let text_style = self.caption_style();
+        if focused.is_empty() {
+            let text = join_u64_suffix(self.model.window_count as u64, " open");
+            self.bar(y, style, text, text_style);
         } else {
-            focused.to_owned()
-        };
-        self.bar(y, style, &text, self.caption_style());
+            self.bar(y, style, focused, text_style);
+        }
     }
 
     /// The line and the drag target on the edge that faces the windows. Painted last, so it

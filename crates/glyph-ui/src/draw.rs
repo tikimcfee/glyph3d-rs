@@ -79,6 +79,25 @@ impl UiDrawList {
         }
     }
 
+    /// Construct a draw list with pre-reserved backing capacities to avoid per-frame geometric
+    /// `Vec` reallocations in hot chrome and dock builders.
+    #[must_use]
+    pub fn with_capacity(
+        width: f32,
+        height: f32,
+        rects: usize,
+        texts: usize,
+        hit_boxes: usize,
+    ) -> Self {
+        Self {
+            size: (width, height),
+            rects: Vec::with_capacity(rects),
+            texts: Vec::with_capacity(texts),
+            hit_boxes: Vec::with_capacity(hit_boxes),
+            clips: Vec::new(),
+        }
+    }
+
     /// Return the topmost hit box id containing surface-local `(x, y)`.
     #[must_use]
     pub fn hit_test(&self, x: f32, y: f32) -> Option<&str> {
@@ -127,10 +146,74 @@ pub(crate) fn intersect_rects(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
 /// Average glyph advance as a fraction of the font size, for text width estimates.
 const TEXT_ADVANCE: f32 = 0.6;
 
+/// Estimated width of `cols` display columns at `font_px`.
+#[inline]
+pub(crate) fn approx_cols_width(cols: usize, font_px: f32) -> f32 {
+    cols as f32 * clean_non_neg(font_px) * TEXT_ADVANCE
+}
+
 /// Estimated width of `text` at `font_px`, measured in Unicode display columns.
 #[inline]
 pub(crate) fn approx_text_width(text: &str, font_px: f32) -> f32 {
-    display_width(text) as f32 * clean_non_neg(font_px) * TEXT_ADVANCE
+    approx_cols_width(display_width(text), font_px)
+}
+
+/// Format an unsigned integer into a stack ASCII decimal buffer and return the valid slice.
+#[inline]
+fn fmt_u64_buf(mut value: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[i..]` contains only ASCII decimal digits (`b'0'..=b'9'`).
+    std::str::from_utf8(&buf[i..]).expect("ASCII decimal digits are valid UTF-8")
+}
+
+/// Exact decimal digit count of `n` (`>= 1`).
+#[inline]
+pub(crate) fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// Concatenate `prefix` and `suffix` with a single exact-capacity allocation (zero reallocs).
+#[inline]
+pub(crate) fn join_prefix_str(prefix: &str, suffix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(suffix);
+    out
+}
+
+/// Concatenate `prefix` and decimal `value` with a single exact-capacity allocation (zero reallocs).
+#[inline]
+pub(crate) fn join_prefix_u64(prefix: &str, value: u64) -> String {
+    let mut buf = [0u8; 20];
+    let digits = fmt_u64_buf(value, &mut buf);
+    let mut out = String::with_capacity(prefix.len() + digits.len());
+    out.push_str(prefix);
+    out.push_str(digits);
+    out
+}
+
+/// Concatenate decimal `value` and `suffix` with a single exact-capacity allocation (zero reallocs).
+#[inline]
+pub(crate) fn join_u64_suffix(value: u64, suffix: &str) -> String {
+    let mut buf = [0u8; 20];
+    let digits = fmt_u64_buf(value, &mut buf);
+    let mut out = String::with_capacity(digits.len() + suffix.len());
+    out.push_str(digits);
+    out.push_str(suffix);
+    out
 }
 
 /// `v`, or `0.0` when it is not finite.

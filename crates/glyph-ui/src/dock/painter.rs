@@ -1,7 +1,7 @@
 //! What the dock's sections are painted with: the draw list, the theme, the content column and
 //! a cursor that moves down it.
 
-use super::{DockSide, DockSidebarModel, DOCK_RESIZE_EDGE_PX};
+use super::{DockSide, DockSidebarModel, DockTab, DOCK_RESIZE_EDGE_PX};
 use crate::draw::{
     approx_text_width, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList,
     UiHitBox, UiRect, UiText,
@@ -91,8 +91,28 @@ impl<'a> Painter<'a> {
         let footer_room = if has_footer { BAR_H + 6.0 } else { 0.0 };
         let font_px = clean_non_neg(theme.font_px).clamp(9.0, 24.0);
         let caption_px = (font_px - 2.5).max(8.0);
+        let (rects_cap, texts_cap, hits_cap) = match model.active_tab {
+            DockTab::Workspace => {
+                let visible_rows = ((h / 24.0) as usize).min(
+                    model
+                        .surfaces
+                        .len()
+                        .saturating_add(model.hidden_terminals.len()),
+                );
+                let ws_n = model.workspaces.len();
+                (
+                    (20 + ws_n + visible_rows * 3).min(256),
+                    (20 + ws_n + visible_rows * 4).min(256),
+                    (14 + ws_n + visible_rows * 3).min(192),
+                )
+            }
+            DockTab::Apps => {
+                let n = model.live_apps.len().min((h / 48.0) as usize + 1);
+                (16 + n * 5, 16 + n * 5, 10 + n * 3)
+            }
+        };
         Self {
-            dl: UiDrawList::new(w, h),
+            dl: UiDrawList::with_capacity(w, h, rects_cap, texts_cap, hits_cap),
             model,
             theme,
             bounds: (w, h),
@@ -191,7 +211,7 @@ impl<'a> Painter<'a> {
     }
 
     /// One line of text in a box across the column.
-    pub fn bar(&mut self, y: f32, style: BoxStyle, text: &str, text_style: TextStyle) {
+    pub fn bar(&mut self, y: f32, style: BoxStyle, text: impl Into<String>, text_style: TextStyle) {
         let Some(r) = self.boxed([self.x, y, self.w, BAR_H], style) else {
             return;
         };

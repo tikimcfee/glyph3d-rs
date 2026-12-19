@@ -258,6 +258,18 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     fn split_gutters(&self, _input: LayoutInput, _view_offset: f32) -> Vec<SplitGutter> {
         Vec::new()
     }
+    /// Streaming hit-test for `screen_px` against visible split dividers without allocating a
+    /// `Vec<SplitGutter>` on layouts that support it.
+    fn hit_test_split_gutter(
+        &self,
+        input: LayoutInput,
+        view_offset: f32,
+        screen_px: Vec2,
+    ) -> Option<SplitGutter> {
+        self.split_gutters(input, view_offset)
+            .into_iter()
+            .find(|g| g.rect.contains(screen_px))
+    }
     fn cycle_width_preset(&mut self, forward: bool, input: LayoutInput) -> bool;
     fn cycle_height_preset(&mut self, forward: bool, input: LayoutInput) -> bool;
     fn toggle_full_width(&mut self) -> bool;
@@ -276,6 +288,17 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
         workspace_origin: Vec3,
         depth_of: &dyn Fn(WindowId) -> f32,
     ) -> Vec<PlacedWindow>;
+    /// Append laid-out windows into caller-supplied `out`, allowing `WmState` to reuse scratch
+    /// capacity across ticks and relayouts.
+    fn layout_into(
+        &self,
+        input: LayoutInput,
+        workspace_origin: Vec3,
+        depth_of: &dyn Fn(WindowId) -> f32,
+        out: &mut Vec<PlacedWindow>,
+    ) {
+        out.extend(self.layout(input, workspace_origin, depth_of));
+    }
     fn view_target(&self, input: LayoutInput, current_offset: f32) -> f32;
     /// Total horizontal span of all tiled windows in workspace-local strip coordinates (including
     /// outer `pad` at both ends), used by `WmState` to place adjacent 2D grid columns without
@@ -299,12 +322,29 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     ) -> Option<LayoutHint> {
         self.drag_hint(local_pt, input)
     }
+    /// Compute only the workspace-local drop hint rectangle for `dragged` at `local_pt`, avoiding
+    /// layout cloning and unused label allocations on pointer-drag hot paths.
+    fn drag_hint_rect_for(
+        &self,
+        dragged: WindowId,
+        local_pt: Vec2,
+        input: LayoutInput,
+    ) -> Option<Rect2D> {
+        self.drag_hint_for(dragged, local_pt, input)
+            .map(|h| h.local_rect)
+    }
     fn drop_window(&mut self, id: WindowId, local_pt: Vec2, input: LayoutInput) -> bool;
     /// If `id` belongs to a tabbed group with 2+ panes, return all sibling window IDs in tab order.
     fn tab_siblings(&self, _id: WindowId) -> Vec<WindowId> {
         Vec::new()
     }
     fn windows(&self) -> Vec<WindowId>;
+    /// Visit every tiled window in layout order without heap-allocating a `Vec<WindowId>`.
+    fn for_each_window(&self, f: &mut dyn FnMut(WindowId)) {
+        for id in self.windows() {
+            f(id);
+        }
+    }
     fn is_empty(&self) -> bool {
         self.windows().is_empty()
     }

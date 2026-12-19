@@ -13,8 +13,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered,
-    UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText,
+    approx_text_width, clean_color, clip_to_bounds, join_prefix_u64, safe_border, safe_radius,
+    text_y_centered, UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
@@ -224,22 +224,20 @@ fn layout_entries(entries: &[PaletteEntry], typo: PaletteTypography) -> (Vec<Ent
     (spans, content_height)
 }
 
-/// Compute exact shared layout metrics for the Command Palette card and scrollable viewport.
-#[must_use]
-pub fn palette_list_metrics(
+struct PaletteCardGeometry {
+    card_rect: [f32; 4],
+    viewport_rect: [f32; 4],
+    content_height: f32,
+    max_scroll_px: f32,
+}
+
+fn palette_card_geometry(
     model: &PaletteModel,
-    size: (f32, f32),
-    theme: &ThemeTokens,
-) -> PaletteListMetrics {
-    let w = clean_non_neg(size.0);
-    let h = clean_non_neg(size.1);
-    if w <= 0.0 || h <= 0.0 {
-        return PaletteListMetrics::default();
-    }
-
-    let typo = PaletteTypography::from_theme(theme);
-    let (spans, content_height) = layout_entries(&model.entries, typo);
-
+    w: f32,
+    h: f32,
+    content_height: f32,
+    typo: PaletteTypography,
+) -> PaletteCardGeometry {
     let margin_x = 16.0_f32.min(w * 0.05);
     let margin_y = 16.0_f32.min(h * 0.05);
     let avail_w = (w - margin_x * 2.0).max(0.0);
@@ -284,19 +282,57 @@ pub fn palette_list_metrics(
     let viewport_rect = [vp_x, vp_y, vp_w, vp_h];
     let max_scroll_px = (content_height - vp_h).max(0.0);
 
-    let item_spans = spans
-        .into_iter()
-        .filter_map(|s| match model.entries.get(s.entry_idx) {
-            Some(PaletteEntry::Item { index, .. }) => Some((*index, s.y0, s.y1)),
-            _ => None,
-        })
-        .collect();
-
-    PaletteListMetrics {
+    PaletteCardGeometry {
         card_rect: [card_x, card_y, card_w, card_h],
         viewport_rect,
         content_height,
         max_scroll_px,
+    }
+}
+
+/// Compute exact shared layout metrics for the Command Palette card and scrollable viewport.
+#[must_use]
+pub fn palette_list_metrics(
+    model: &PaletteModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+) -> PaletteListMetrics {
+    let w = clean_non_neg(size.0);
+    let h = clean_non_neg(size.1);
+    if w <= 0.0 || h <= 0.0 {
+        return PaletteListMetrics::default();
+    }
+
+    let typo = PaletteTypography::from_theme(theme);
+    let mut item_spans = Vec::with_capacity(model.entries.len());
+    let content_height = if model.entries.is_empty() {
+        0.0
+    } else {
+        let mut y = LIST_PAD_Y;
+        for (i, entry) in model.entries.iter().enumerate() {
+            match entry {
+                PaletteEntry::Header(_) => {
+                    if i > 0 {
+                        y += HEADER_TOP_GAP;
+                    }
+                    y += typo.header_row_h + ROW_GAP;
+                }
+                PaletteEntry::Item { index, .. } => {
+                    let y1 = y + typo.item_row_h;
+                    item_spans.push((*index, y, y1));
+                    y = y1 + ROW_GAP;
+                }
+            }
+        }
+        (y - ROW_GAP + LIST_PAD_Y).max(0.0)
+    };
+    let geom = palette_card_geometry(model, w, h, content_height, typo);
+
+    PaletteListMetrics {
+        card_rect: geom.card_rect,
+        viewport_rect: geom.viewport_rect,
+        content_height: geom.content_height,
+        max_scroll_px: geom.max_scroll_px,
         item_spans,
     }
 }
@@ -324,14 +360,17 @@ pub fn palette_height_for_rows(rows: usize, theme: &ThemeTokens) -> f32 {
 pub fn build_palette(model: &PaletteModel, size: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
     let w = clean_non_neg(size.0);
     let h = clean_non_neg(size.1);
-    let mut dl = UiDrawList::new(w, h);
     if w <= 0.0 || h <= 0.0 {
-        return dl;
+        return UiDrawList::new(w, h);
     }
 
     let bounds = (w, h);
     let typo = PaletteTypography::from_theme(theme);
-    let metrics = palette_list_metrics(model, bounds, theme);
+    let (spans, content_height) = layout_entries(&model.entries, typo);
+    let geom = palette_card_geometry(model, w, h, content_height, typo);
+    let est_visible = ((geom.viewport_rect[3] / (typo.item_row_h + ROW_GAP)) as usize + 3)
+        .min(model.entries.len());
+    let mut dl = UiDrawList::with_capacity(w, h, 6, 4, 4 + est_visible);
 
     // 1. Full-viewport soft scrim (first hit box so outside clicks dismiss cleanly).
     if let Some(bg) = clip_to_bounds([0.0, 0.0, w, h], bounds) {
@@ -351,7 +390,7 @@ pub fn build_palette(model: &PaletteModel, size: (f32, f32), theme: &ThemeTokens
     }
 
     // 2. Top-anchored opaque `ui-soft` card (second hit box shields dead-space clicks inside card).
-    let Some(card) = clip_to_bounds(metrics.card_rect, bounds) else {
+    let Some(card) = clip_to_bounds(geom.card_rect, bounds) else {
         return dl;
     };
     dl.rects.push(UiRect {
@@ -394,12 +433,12 @@ pub fn build_palette(model: &PaletteModel, size: (f32, f32), theme: &ThemeTokens
     }
 
     // 4. Hardware-clipped scrollable viewport (`UiClipRegion`).
-    if let Some(vp) = clip_to_bounds(metrics.viewport_rect, bounds) {
+    if let Some(vp) = clip_to_bounds(geom.viewport_rect, bounds) {
         dl.hit_boxes.push(UiHitBox {
             id: "palette:scroll_area".to_owned(),
             rect: vp,
         });
-        render_scroll_list(&mut dl, model, &metrics, vp, typo, theme, bounds);
+        render_scroll_list(&mut dl, model, &geom, &spans, vp, typo, theme, bounds);
     }
 
     // 5. Slim footer divider & keyboard hints.
@@ -525,14 +564,20 @@ fn render_query_row(
             });
         }
 
-        // Focused caret measured in Unicode display columns via `approx_text_width`.
-        let char_count = model.query.chars().count();
-        let caret_chars = model.query_cursor.unwrap_or(char_count).min(char_count);
-        let prefix_w = if caret_chars == 0 {
-            0.0
-        } else {
-            let prefix: String = model.query.chars().take(caret_chars).collect();
-            approx_text_width(&prefix, typo.query_px)
+        // Focused caret measured in Unicode display columns via `approx_text_width` (zero alloc).
+        let prefix_w = match model.query_cursor {
+            Some(0) => 0.0,
+            Some(caret_chars) => {
+                let prefix = model
+                    .query
+                    .char_indices()
+                    .nth(caret_chars)
+                    .map_or(model.query.as_str(), |(byte_idx, _)| {
+                        &model.query[..byte_idx]
+                    });
+                approx_text_width(prefix, typo.query_px)
+            }
+            None => approx_text_width(&model.query, typo.query_px),
         };
         let caret_x = (text_x + prefix_w).min((right_x - 2.0).max(text_x));
         let caret_h = (typo.query_px + 4.0).min((qrect[3] - 8.0).max(8.0));
@@ -551,28 +596,39 @@ fn render_query_row(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries precomputed palette geometry and spans to avoid duplicate layout passes"
+)]
 fn render_scroll_list(
     dl: &mut UiDrawList,
     model: &PaletteModel,
-    metrics: &PaletteListMetrics,
+    geom: &PaletteCardGeometry,
+    spans: &[EntrySpan],
     vp: [f32; 4],
     typo: PaletteTypography,
     theme: &ThemeTokens,
     bounds: (f32, f32),
 ) {
     let scroll = if model.scroll_px.is_finite() {
-        model.scroll_px.clamp(0.0, metrics.max_scroll_px)
+        model.scroll_px.clamp(0.0, geom.max_scroll_px)
     } else {
         0.0
     };
-    let has_scrollbar = metrics.max_scroll_px > 0.5 && vp[2] > SCROLLBAR_GUTTER + 24.0;
+    let has_scrollbar = geom.max_scroll_px > 0.5 && vp[2] > SCROLLBAR_GUTTER + 24.0;
     let row_w = (vp[2] - if has_scrollbar { SCROLLBAR_GUTTER } else { 0.0 }).max(0.0);
 
-    let (spans, _) = layout_entries(&model.entries, typo);
+    let first_visible = spans.partition_point(|s| s.y1 <= scroll - 2.0);
+    let max_y_local = scroll + vp[3] + 2.0;
+    let end_visible =
+        first_visible + spans[first_visible..].partition_point(|s| s.y0 < max_y_local);
+    let visible_slice = &spans[first_visible..end_visible];
+    let vis_n = visible_slice.len();
+    let per_row_badges = 1 + usize::from(model.show_category_tags);
     let mut clip = UiClipRegion {
         rect: vp,
-        rects: Vec::new(),
-        texts: Vec::new(),
+        rects: Vec::with_capacity(3 + vis_n * per_row_badges),
+        texts: Vec::with_capacity(vis_n * (1 + per_row_badges) + 1),
     };
 
     if model.entries.is_empty() && !model.rename_mode && vp[2] > 40.0 && vp[3] >= typo.font_px {
@@ -590,10 +646,9 @@ fn render_scroll_list(
         });
     }
 
-    for span in spans {
+    for &span in visible_slice {
         let sy0 = vp[1] + span.y0 - scroll;
         let sy1 = vp[1] + span.y1 - scroll;
-        // Cull entries strictly outside the clip viewport to keep GPU instance counts lean.
         if sy1 <= vp[1] - 2.0 || sy0 >= vp[1] + vp[3] + 2.0 {
             continue;
         }
@@ -669,8 +724,8 @@ fn render_scroll_list(
                 // Right-aligned shortcut keycap badge.
                 let shortcut_trim = shortcut.trim();
                 if !shortcut_trim.is_empty() && right_x - left_x > 64.0 {
-                    let badge_w = (approx_text_width(shortcut_trim, typo.tiny_px) + 12.0)
-                        .min((row_w * 0.34).max(24.0));
+                    let shortcut_text_w = approx_text_width(shortcut_trim, typo.tiny_px);
+                    let badge_w = (shortcut_text_w + 12.0).min((row_w * 0.34).max(24.0));
                     if right_x - badge_w > left_x + 36.0 {
                         let bx = right_x - badge_w;
                         let brect = [bx, badge_y, badge_w, badge_h];
@@ -683,8 +738,7 @@ fn render_scroll_list(
                             corners: 0,
                             z: 0.18,
                         });
-                        let tw = approx_text_width(shortcut_trim, typo.tiny_px)
-                            .min((badge_w - 8.0).max(0.0));
+                        let tw = shortcut_text_w.min((badge_w - 8.0).max(0.0));
                         let tx = bx + ((badge_w - tw) * 0.5).max(4.0);
                         let key_color = if is_selected {
                             theme.text_primary.with_alpha(0.88)
@@ -706,8 +760,8 @@ fn render_scroll_list(
                 // Quiet category pill during flat search (`show_category_tags == true`).
                 let cat_trim = category.trim();
                 if model.show_category_tags && !cat_trim.is_empty() && right_x - left_x > 72.0 {
-                    let cat_w = (approx_text_width(cat_trim, typo.tiny_px) + 12.0)
-                        .min((row_w * 0.32).max(24.0));
+                    let cat_text_w = approx_text_width(cat_trim, typo.tiny_px);
+                    let cat_w = (cat_text_w + 12.0).min((row_w * 0.32).max(24.0));
                     if right_x - cat_w > left_x + 48.0 {
                         let cx = right_x - cat_w;
                         let crect = [cx, badge_y, cat_w, badge_h];
@@ -720,8 +774,7 @@ fn render_scroll_list(
                             corners: 0,
                             z: 0.18,
                         });
-                        let tw =
-                            approx_text_width(cat_trim, typo.tiny_px).min((cat_w - 8.0).max(0.0));
+                        let tw = cat_text_w.min((cat_w - 8.0).max(0.0));
                         let tx = cx + ((cat_w - tw) * 0.5).max(4.0);
                         clip.texts.push(UiText {
                             pos: [tx, text_y_centered(crect, typo.tiny_px)],
@@ -757,7 +810,7 @@ fn render_scroll_list(
 
                 // Strictly clip the hit box to `vp` so partially scrolled items never steal clicks
                 // outside the scroll viewport.
-                dl.push_clipped_hit_box(format!("palette:{index}"), row_rect, vp);
+                dl.push_clipped_hit_box(join_prefix_u64("palette:", *index as u64), row_rect, vp);
             }
         }
     }
@@ -767,11 +820,11 @@ fn render_scroll_list(
     }
 
     // Slim 4px rounded scrollbar thumb when content overflows `vp`.
-    if has_scrollbar && metrics.content_height > 0.0 {
+    if has_scrollbar && geom.content_height > 0.0 {
         let track_h = (vp[3] - 8.0).max(8.0);
         let thumb_h =
-            (track_h * (vp[3] / metrics.content_height)).clamp(20.0_f32.min(track_h), track_h);
-        let frac = (scroll / metrics.max_scroll_px).clamp(0.0, 1.0);
+            (track_h * (vp[3] / geom.content_height)).clamp(20.0_f32.min(track_h), track_h);
+        let frac = (scroll / geom.max_scroll_px).clamp(0.0, 1.0);
         let thumb_x = vp[0] + vp[2] - SCROLLBAR_W - 2.0;
         let thumb_y = vp[1] + 4.0 + (track_h - thumb_h) * frac;
         if let Some(thumb) = clip_to_bounds([thumb_x, thumb_y, SCROLLBAR_W, thumb_h], bounds) {

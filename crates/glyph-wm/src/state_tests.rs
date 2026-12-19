@@ -2752,3 +2752,62 @@ fn tiled_terminal_keeps_allocated_slot_frame_on_zoomed_constraints_while_floatin
     close(s.windows[&b].bounds.width % 20.0, 0.0);
     close(s.windows[&b].bounds.height % 20.0, 0.0);
 }
+
+#[test]
+fn layer_cache_tracks_layer_mutations_resize_and_direct_relayout() {
+    let mut s = WmState::new();
+    let (o, _) = s.add_output("DP-1", (1600.0, 1000.0), 1.0);
+    assert_eq!(s.working_area(o), Rect2D::new(0.0, 0.0, 1600.0, 1000.0));
+    assert_eq!(s.layers_for_output_cached(o).1.len(), 0);
+
+    let dock = s
+        .add_layer_surface(
+            o,
+            SurfaceId(100),
+            LayerZ::Top,
+            LayerAnchor::LEFT_RAIL,
+            (240.0, 0.0),
+            [0.0; 4],
+            240.0,
+            KeyboardInteractivity::None,
+        )
+        .unwrap();
+    assert_eq!(s.working_area(o), Rect2D::new(240.0, 0.0, 1360.0, 1000.0));
+    let (wa_cached, placed_cached) = s.layers_for_output_cached(o);
+    let (wa_owned, placed_owned) = s.layers_for_output(o);
+    assert_eq!(wa_cached, wa_owned);
+    assert_eq!(placed_cached, placed_owned.as_slice());
+
+    // Direct `wm.layers` mutation followed by `relayout_all()` refreshes cache cleanly.
+    s.layers.get_mut(&dock).unwrap().exclusive_zone = 320.0;
+    s.layers.get_mut(&dock).unwrap().size = (320.0, 0.0);
+    s.relayout_all();
+    assert_eq!(s.working_area(o), Rect2D::new(320.0, 0.0, 1280.0, 1000.0));
+    assert_eq!(s.layers_for_output_cached(o).1[0].rect.width, 320.0);
+
+    // Hide layer via action -> full working area restored.
+    s.dispatch(WmAction::SetLayerVisible {
+        id: dock,
+        visible: false,
+    });
+    assert_eq!(s.working_area(o), Rect2D::new(0.0, 0.0, 1600.0, 1000.0));
+    assert!(s.layers_for_output_cached(o).1.is_empty());
+
+    // Re-show + output resize updates cache.
+    s.dispatch(WmAction::SetLayerVisible {
+        id: dock,
+        visible: true,
+    });
+    s.dispatch(WmAction::ResizeOutput {
+        output: o,
+        logical_size: (1920.0, 1080.0),
+        scale_factor: 1.0,
+    });
+    assert_eq!(s.working_area(o), Rect2D::new(320.0, 0.0, 1600.0, 1080.0));
+    assert_eq!(s.layers_for_output_cached(o).1[0].rect.height, 1080.0);
+
+    // Remove layer -> cache returns to empty.
+    assert!(s.remove_layer_surface(dock));
+    assert_eq!(s.working_area(o), Rect2D::new(0.0, 0.0, 1920.0, 1080.0));
+    assert!(s.layers_for_output_cached(o).1.is_empty());
+}
