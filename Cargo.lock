@@ -2068,6 +2068,7 @@ dependencies = [
  "clap",
  "glyph-field",
  "glyph-field-derived",
+ "glyph-font",
  "image",
  "log",
  "memmap2",

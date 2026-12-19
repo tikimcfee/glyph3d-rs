@@ -11,9 +11,16 @@ pub mod atlas;
 pub mod float_tables;
 pub mod fold;
 pub mod glyph_trie;
+pub mod sparse_emoji;
 pub mod text;
 
 pub use atlas::default_trie;
+#[cfg(feature = "wgpu")]
+pub use sparse_emoji::SparseEmojiTexture;
+pub use sparse_emoji::{
+    EmojiAtlasParams, EmojiMipLevel, PendingEmojiCell, SparseEmojiGrid, SparseEmojiSource,
+    SPARSE_EMOJI_COLS, SPARSE_EMOJI_INIT_ROWS, SPARSE_EMOJI_MAX_ROWS,
+};
 
 /// Compile-time repository `assets/` root (`<crate>/../../assets`).
 pub fn repo_assets_dir() -> PathBuf {

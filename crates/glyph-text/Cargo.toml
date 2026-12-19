@@ -14,6 +14,7 @@ clap = ["dep:clap"]
 
 [dependencies]
 glyph-field = { path = "../glyph-field", default-features = false }
+glyph-font = { path = "../glyph-font", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 image = "0.25"
 log = "0.4"

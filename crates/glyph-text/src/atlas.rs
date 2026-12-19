@@ -596,8 +596,6 @@ impl AtlasGpu {
 
 // ── the colour-emoji sheet (G3ES) ─────────────────────────────────────────
 
-const SHEET_HEADER_WORDS: usize = 40;
-const SHEET_CELL_STRIDE: usize = 6;
 /// Row pitch alignment wgpu requires of `write_texture`, in BYTES; the sheet
 /// generator pads `layer_w` so every mip level's pitch is a multiple of it.
 const UPLOAD_PITCH_ALIGN: u32 = 256;
@@ -620,6 +618,38 @@ pub fn mip_levels_for(cell_w: u32, cell_h: u32) -> u32 {
     k
 }
 
+/// Tabulated `pow(2.2)` sRGB-byte → linear LUT matching `glyph_field_derived.wgsl`.
+fn cell_ink_srgb_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|b| (b as f32 / 255.0).powf(2.2)))
+}
+
+/// Compute a decoded cell's alpha-weighted mean linear RGB and mean alpha (`[r, g, b, a]`)
+/// for far-LOD backdrop tinting — shared between [`EmojiSheet::decode_layers`] and
+/// [`crate::sparse_emoji::SparseEmojiSource`].
+pub(crate) fn compute_cell_ink(rgba: &[u8], w: u32, h: u32) -> [f32; 4] {
+    let lut = cell_ink_srgb_lut();
+    let mut acc = [0.0f64; 4];
+    for px in rgba.as_chunks::<4>().0 {
+        let a = px[3] as f64 / 255.0;
+        acc[0] += lut[px[0] as usize] as f64 * a;
+        acc[1] += lut[px[1] as usize] as f64 * a;
+        acc[2] += lut[px[2] as usize] as f64 * a;
+        acc[3] += a;
+    }
+    let n = (w as usize * h as usize) as f64;
+    if acc[3] > 0.0 && n > 0.0 {
+        [
+            (acc[0] / acc[3]) as f32,
+            (acc[1] / acc[3]) as f32,
+            (acc[2] / acc[3]) as f32,
+            (acc[3] / n) as f32,
+        ]
+    } else {
+        [0.0; 4]
+    }
+}
+
 /// One cell of the sheet: where it sits and where its PNG is.
 #[derive(Clone, Copy, Debug)]
 pub struct EmojiCell {
@@ -632,8 +662,8 @@ pub struct EmojiCell {
 }
 
 /// The parsed sheet: geometry, the cell and codepoint tables, and the PNG
-/// blob the cells point into. Sequence and name tables are skipped over
-/// (read by nothing yet; their counts are checked so the file's shape is).
+/// blob the cells point into. Delegates binary `G3ES` parsing to
+/// [`glyph_font::EmojiSheetIndex`] so there is only one canonical parser.
 pub struct EmojiSheet {
     pub cell_w: u32,
     pub cell_h: u32,
@@ -661,114 +691,50 @@ impl EmojiSheet {
         Self::parse(&bytes, &path.display().to_string())
     }
 
-    /// Parse and assert the invariants the upload relies on. Fail-loud: a
+    /// Parse and assert the invariants the eager full-sheet upload relies on. Fail-loud: a
     /// sheet that does not hold them is the wrong file, not a degraded one.
     pub fn parse(bytes: &[u8], what: &str) -> Self {
-        assert!(
-            bytes.len() >= SHEET_HEADER_WORDS * 4,
-            "{what}: shorter than a G3ES header"
-        );
-        let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
-        assert_eq!(&bytes[0..4], b"G3ES", "{what}: bad magic");
-        assert_eq!(word(1), 1, "{what}: unknown G3ES version");
-        assert_eq!(
-            word(2) as usize,
-            SHEET_HEADER_WORDS * 4,
-            "{what}: unexpected header size"
-        );
-        let (cell_w, cell_h, n) = (word(3), word(4), word(5) as usize);
-        let (cols, rows_per_layer, layers, layer_w, layer_h) =
-            (word(6), word(7), word(8), word(9), word(10));
-        let (ppem, bearing_y, advance_px) = (word(11), word(15) as i32, word(16));
-        let (n_cp, n_seq, seq_max) = (word(21) as usize, word(22), word(23) as usize);
-        let (png_start, png_len) = (word(24) as usize, word(25) as usize);
-        assert!(
-            cell_w > 0 && cell_h > 0 && layers > 0,
-            "{what}: degenerate geometry"
-        );
-        assert!(
-            cols * cell_w <= layer_w && rows_per_layer * cell_h == layer_h,
-            "{what}: layer geometry"
-        );
+        let index =
+            glyph_font::EmojiSheetIndex::parse(bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let layer_w = index.layer_w();
         assert!(
             (layer_w * 4).is_multiple_of(UPLOAD_PITCH_ALIGN),
             "{what}: layer width {layer_w} px gives a row pitch that is not {UPLOAD_PITCH_ALIGN}-byte aligned; \
              the generator pads it — this sheet was not made by gen_emoji_sheet.py"
         );
-        assert!(
-            (cols * rows_per_layer * layers) as usize >= n,
-            "{what}: layers cannot hold every cell"
-        );
-        assert_eq!(
-            png_start + png_len,
-            bytes.len(),
-            "{what}: PNG blob does not end the file"
-        );
-        let mut font_sha256 = [0u32; 8];
-        for (i, w) in font_sha256.iter_mut().enumerate() {
-            *w = word(32 + i);
+        let mut cells = Vec::with_capacity(index.cells().len());
+        for (i, entry) in index.cells().iter().enumerate() {
+            let png = index
+                .cell_png_slice(bytes, i as u32)
+                .unwrap_or_else(|| panic!("{what}: cell {i} PNG range outside the blob"));
+            let magic = &png[..8.min(png.len())];
+            assert_eq!(magic, b"\x89PNG\r\n\x1a\n", "{what}: cell {i} is not a PNG");
+            cells.push(EmojiCell {
+                glyph_id: entry.glyph_id,
+                layer: entry.layer,
+                x: entry.x,
+                y: entry.y,
+                png_offset: entry.png_offset,
+                png_len: entry.png_len,
+            });
         }
-
-        let mut at = SHEET_HEADER_WORDS;
-        let mut cells = Vec::with_capacity(n);
-        let mut last = None;
-        for i in 0..n {
-            let c = EmojiCell {
-                glyph_id: word(at),
-                layer: word(at + 1),
-                x: word(at + 2),
-                y: word(at + 3),
-                png_offset: word(at + 4),
-                png_len: word(at + 5),
-            };
-            at += SHEET_CELL_STRIDE;
-            assert!(
-                last.is_none_or(|g| c.glyph_id > g),
-                "{what}: cell {i} glyph ids not ascending"
-            );
-            last = Some(c.glyph_id);
-            assert!(
-                c.layer < layers && c.x + cell_w <= layer_w && c.y + cell_h <= layer_h,
-                "{what}: cell {i} outside its layer"
-            );
-            assert!(
-                (c.png_offset + c.png_len) as usize <= png_len,
-                "{what}: cell {i} PNG range outside the blob"
-            );
-            let p = &bytes[png_start + c.png_offset as usize..][..8.min(c.png_len as usize)];
-            assert_eq!(p, b"\x89PNG\r\n\x1a\n", "{what}: cell {i} is not a PNG");
-            cells.push(c);
-        }
-        let mut codepoints = Vec::with_capacity(n_cp);
-        for _ in 0..n_cp {
-            codepoints.push((word(at), word(at + 1)));
-            at += 2;
-        }
-        assert!(
-            codepoints.windows(2).all(|w| w[0].0 < w[1].0),
-            "{what}: codepoints not ascending"
-        );
-        // Skip the sequence table and the name table; assert they fit.
-        at += n_seq as usize * (2 + seq_max);
-        at += n + 1; // name offsets + blob length
-        assert!(at * 4 <= png_start, "{what}: tables overrun the PNG blob");
 
         Self {
-            cell_w,
-            cell_h,
-            cols,
-            rows_per_layer,
-            layers,
+            cell_w: index.cell_w(),
+            cell_h: index.cell_h(),
+            cols: index.cols(),
+            rows_per_layer: index.rows(),
+            layers: index.layers(),
             layer_w,
-            layer_h,
-            ppem,
-            bearing_y,
-            advance_px,
+            layer_h: index.layer_h(),
+            ppem: index.ppem(),
+            bearing_y: index.bearing_y(),
+            advance_px: index.advance_px(),
             cells,
-            codepoints,
-            sequence_count: n_seq,
-            font_sha256,
-            png: bytes[png_start..].to_vec(),
+            codepoints: index.cmap_entries().to_vec(),
+            sequence_count: index.raw_sequence_count(),
+            font_sha256: index.font_sha256(),
+            png: bytes[index.png_data_offset()..].to_vec(),
         }
     }
 
@@ -783,8 +749,6 @@ impl EmojiSheet {
     /// alpha-weighted mean of its pixels in LINEAR rgb and its mean alpha —
     /// what the cell looks like from far away, for the backdrop tint.
     pub fn decode_layers(&self) -> (Vec<Vec<u8>>, Vec<[f32; 4]>) {
-        // sRGB byte → linear, the shader's pow(2.2) decode, tabulated once.
-        let lut: Vec<f32> = (0..256).map(|b| (b as f32 / 255.0).powf(2.2)).collect();
         let (lw, lh, cw, ch) = (
             self.layer_w as usize,
             self.layer_h as usize,
@@ -838,29 +802,12 @@ impl EmojiSheet {
                             "emoji cell {ci}: size"
                         );
                         let x0 = cell.x as usize * 4;
-                        let mut acc = [0f64; 4];
-                        for (r, row) in img.as_raw().chunks_exact(cw * 4).enumerate() {
+                        let raw = img.as_raw();
+                        for (r, row) in raw.chunks_exact(cw * 4).enumerate() {
                             band[r * lw * 4 + x0..r * lw * 4 + x0 + cw * 4].copy_from_slice(row);
-                            for px in row.as_chunks::<4>().0 {
-                                let a = px[3] as f64 / 255.0;
-                                acc[0] += lut[px[0] as usize] as f64 * a;
-                                acc[1] += lut[px[1] as usize] as f64 * a;
-                                acc[2] += lut[px[2] as usize] as f64 * a;
-                                acc[3] += a;
-                            }
                         }
-                        let n = (cw * ch) as f64;
-                        let mean = if acc[3] > 0.0 {
-                            [
-                                (acc[0] / acc[3]) as f32,
-                                (acc[1] / acc[3]) as f32,
-                                (acc[2] / acc[3]) as f32,
-                                (acc[3] / n) as f32,
-                            ]
-                        } else {
-                            [0.0; 4]
-                        };
-                        *ink[ci].lock().expect("ink mutex") = mean;
+                        *ink[ci].lock().expect("ink mutex") =
+                            compute_cell_ink(raw, self.cell_w, self.cell_h);
                     }
                 });
             }
@@ -871,6 +818,45 @@ impl EmojiSheet {
                 .map(|m| m.into_inner().expect("ink mutex"))
                 .collect(),
         )
+    }
+}
+
+/// Downsample one row pair of straight-alpha RGBA8 pixels in premultiplied space.
+#[inline]
+fn box_down_straight_row(row0: &[u8], row1: &[u8], out_row: &mut [u8], ow: usize) {
+    for x in 0..ow {
+        let x8 = x * 8;
+        let a00 = row0[x8 + 3] as u32;
+        let a01 = row0[x8 + 7] as u32;
+        let a10 = row1[x8 + 3] as u32;
+        let a11 = row1[x8 + 7] as u32;
+
+        let pm0 = row0[x8] as u32 * a00
+            + row0[x8 + 4] as u32 * a01
+            + row1[x8] as u32 * a10
+            + row1[x8 + 4] as u32 * a11;
+
+        let pm1 = row0[x8 + 1] as u32 * a00
+            + row0[x8 + 5] as u32 * a01
+            + row1[x8 + 1] as u32 * a10
+            + row1[x8 + 5] as u32 * a11;
+
+        let pm2 = row0[x8 + 2] as u32 * a00
+            + row0[x8 + 6] as u32 * a01
+            + row1[x8 + 2] as u32 * a10
+            + row1[x8 + 6] as u32 * a11;
+
+        let pm3 = a00 + a01 + a10 + a11;
+
+        let a = (pm3 + 2) / 4;
+        let o = x * 4;
+        out_row[o + 3] = a as u8;
+        if a > 0 {
+            let half = pm3 / 2;
+            out_row[o] = ((pm0 + half) / pm3).min(255) as u8;
+            out_row[o + 1] = ((pm1 + half) / pm3).min(255) as u8;
+            out_row[o + 2] = ((pm2 + half) / pm3).min(255) as u8;
+        }
     }
 }
 
@@ -892,49 +878,31 @@ pub fn box_down_straight(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     let mut out = vec![0u8; ow * oh * 4];
     let row_bytes = ow * 4;
     let src_stride = w * 4;
-    out.par_chunks_exact_mut(row_bytes)
-        .enumerate()
-        .for_each(|(y, out_row)| {
+    if w * h >= 65_536 {
+        out.par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, out_row)| {
+                let y0 = (2 * y) * src_stride;
+                let y1 = y0 + src_stride;
+                box_down_straight_row(
+                    &src[y0..y0 + src_stride],
+                    &src[y1..y1 + src_stride],
+                    out_row,
+                    ow,
+                );
+            });
+    } else {
+        for (y, out_row) in out.chunks_exact_mut(row_bytes).enumerate() {
             let y0 = (2 * y) * src_stride;
             let y1 = y0 + src_stride;
-            let row0 = &src[y0..y0 + src_stride];
-            let row1 = &src[y1..y1 + src_stride];
-
-            for x in 0..ow {
-                let x8 = x * 8;
-                let a00 = row0[x8 + 3] as u32;
-                let a01 = row0[x8 + 7] as u32;
-                let a10 = row1[x8 + 3] as u32;
-                let a11 = row1[x8 + 7] as u32;
-
-                let pm0 = row0[x8] as u32 * a00
-                    + row0[x8 + 4] as u32 * a01
-                    + row1[x8] as u32 * a10
-                    + row1[x8 + 4] as u32 * a11;
-
-                let pm1 = row0[x8 + 1] as u32 * a00
-                    + row0[x8 + 5] as u32 * a01
-                    + row1[x8 + 1] as u32 * a10
-                    + row1[x8 + 5] as u32 * a11;
-
-                let pm2 = row0[x8 + 2] as u32 * a00
-                    + row0[x8 + 6] as u32 * a01
-                    + row1[x8 + 2] as u32 * a10
-                    + row1[x8 + 6] as u32 * a11;
-
-                let pm3 = a00 + a01 + a10 + a11;
-
-                let a = (pm3 + 2) / 4;
-                let o = x * 4;
-                out_row[o + 3] = a as u8;
-                if a > 0 {
-                    let half = pm3 / 2;
-                    out_row[o] = ((pm0 + half) / pm3).min(255) as u8;
-                    out_row[o + 1] = ((pm1 + half) / pm3).min(255) as u8;
-                    out_row[o + 2] = ((pm2 + half) / pm3).min(255) as u8;
-                }
-            }
-        });
+            box_down_straight_row(
+                &src[y0..y0 + src_stride],
+                &src[y1..y1 + src_stride],
+                out_row,
+                ow,
+            );
+        }
+    }
     out
 }
 
@@ -1627,6 +1595,8 @@ mod emoji_sheet_tests {
         [0, 0, 255, 0],
         [255, 255, 255, 255],
     ];
+
+    const SHEET_HEADER_WORDS: usize = 40;
 
     /// A G3ES blob with `n` copies of the 2×2 PNG as cells, laid 32 per row
     /// (32 × 2 px = 64 px, the pitch alignment), one layer.
