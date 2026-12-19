@@ -8,9 +8,46 @@
 
 use crate::glyph_scene::target::{CompositeState, SelectionFx, POOL_FORMAT};
 use std::cell::Cell;
+use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
-/// Stage L (L3): the composite machinery (persistent half).
+/// Build one fullscreen composite pipeline targeting `color_format`.
+pub(super) fn build_composite_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    color_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("composite pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[], // fullscreen triangle from vertex_index
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                // Exact-overwrite passthrough — NOT a blend.
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Stage L (L3): the composite machinery (persistent half), caching composite
+/// pipelines per target `wgpu::TextureFormat`.
 pub(super) fn build_composite_state(
     device: &wgpu::Device,
     color_format: wgpu::TextureFormat,
@@ -46,33 +83,13 @@ pub(super) fn build_composite_state(
         bind_group_layouts: &[Some(&bgl)],
         immediate_size: 0,
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("composite pipeline"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[], // fullscreen triangle from vertex_index
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                // The DRIVER's format (e.g. Bgra8UnormSrgb windowed).
-                format: color_format,
-                // Exact-overwrite passthrough — NOT a blend.
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    });
+    let mut pipelines = HashMap::new();
+    if color_format != POOL_FORMAT {
+        pipelines.insert(
+            color_format,
+            build_composite_pipeline(device, &shader, &layout, color_format),
+        );
+    }
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("composite sampler"),
         mag_filter: wgpu::FilterMode::Linear,
@@ -167,7 +184,9 @@ pub(super) fn build_composite_state(
     });
 
     CompositeState {
-        pipeline,
+        shader,
+        pipeline_layout: layout,
+        pipelines,
         bind_group_layout: bgl,
         sampler,
         target: None,

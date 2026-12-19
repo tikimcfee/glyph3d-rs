@@ -23,6 +23,7 @@ agent-scene = { path = "../agent-scene" }
 glyph-config = { path = "../glyph-config", default-features = false }
 glyph-field = { path = "../glyph-field", default-features = false }
 glyph-field-derived = { path = "../glyph-field-derived", default-features = false }
+glyph-font = { path = "../glyph-font", default-features = false }
 glyph-gpu = { path = "../glyph-gpu", default-features = false }
 glyph-layout = { path = "../glyph-layout" }
 glyph-library = { path = "../glyph-library" }

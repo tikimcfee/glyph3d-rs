@@ -91,7 +91,7 @@ impl GlyphScene {
             px_scale,
             time: t,
             flags: 0,
-            _pad1: 0,
+            _pad1: [0; 3],
         };
         let env = self.environment.is_on().then(|| {
             let env_cam = EnvCamera {
@@ -170,7 +170,7 @@ impl GlyphScene {
                     .collect(),
             }
         };
-        let glyph_ranges = ChunkRanges::from_pairs(&phase_draws.glyph_ranges, chunk_count);
+        let glyph_ranges = ChunkRanges::from_vec(phase_draws.glyph_ranges, chunk_count);
 
         // The library's regions: the cull's refits re-pad their boxes, and
         // the regions whose box changed or whose directory resolved are
@@ -204,7 +204,7 @@ impl GlyphScene {
                     .filter(|(chunk, _, _)| *chunk < self.field.chunk_count())
                     .map(|(chunk, local, _)| (chunk, local))
                     .collect();
-                    ChunkRanges::from_pairs(&pairs, self.field.chunk_count())
+                    ChunkRanges::from_vec(pairs, self.field.chunk_count())
                 }
             },
             tint: glyph_config::settings().glyph_scene.selection_tint,
@@ -277,11 +277,8 @@ impl GlyphScene {
             meshes_generation,
             quads,
             cubes,
-            slots: self.field.host_slots(),
-            group_overrides: self.field.group_overrides(),
-            group_overrides_version: self.field.group_overrides_version(),
-            item_table: &self.item_table,
-            atlas: &self.atlas,
+            field: &*self.field,
+            trie: &self.trie,
             costs,
             uniform,
         }

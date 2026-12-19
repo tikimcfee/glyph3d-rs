@@ -9,17 +9,15 @@
 //! Built as a host that draws its own frames builds (`SceneLoad::host()`: no
 //! device), so these run without a GPU.
 
-use std::sync::Arc;
-
 use glyph_engine::repo::load_texts;
-use glyph_engine::{build_text_scene, CameraMode, PlacedText, SceneCullOptions, SceneLoad};
+use glyph_engine::{
+    build_text_scene, CameraMode, EngineAtlas, PlacedText, SceneCullOptions, SceneLoad,
+};
 use glyph_layout::repo::RepoParams;
 use glyph_scene_data::PickCommand;
 
-fn atlas() -> Arc<glyph_text::atlas::Atlas> {
-    Arc::new(glyph_text::atlas::Atlas::load(
-        &glyph_text::default_emoji_sheet(),
-    ))
+fn atlas() -> EngineAtlas {
+    EngineAtlas::open_default()
 }
 
 #[test]

@@ -77,5 +77,10 @@ fn every_glyph_shader_covers_the_largest_outline() {
             cap >= largest,
             "{rel}: MAX_CURVES {cap} cuts off the atlas's largest outline ({largest} curves)"
         );
+        assert!(
+            cap >= glyph_font::MAX_BANDED_CURVES,
+            "{rel}: MAX_CURVES {cap} is below glyph_font::MAX_BANDED_CURVES ({})",
+            glyph_font::MAX_BANDED_CURVES
+        );
     }
 }

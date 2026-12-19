@@ -30,12 +30,10 @@ use glyph3d_native::launcher;
 #[cfg(feature = "windowed")]
 use glyph3d_native::windowed;
 #[cfg(feature = "wgpu")]
-use glyph_engine::{offscreen, Prefetch, SceneChoice};
+use glyph_engine::{offscreen, EngineAtlas, Prefetch, SceneChoice};
 #[cfg(feature = "wgpu")]
 use glyph_gpu::gpu;
 use glyph_layout::{fixture, hyper_oracle};
-#[cfg(feature = "wgpu")]
-use glyph_text::atlas;
 
 /// The log filter when neither `GLYPH_TRACE` nor `RUST_LOG` is set: this binary's info
 /// lines, wgpu's (hardware initialization diagnostics across machines) and naga's
@@ -154,7 +152,6 @@ fn main() {
         CliCommand::Render(plan) => {
             let prefetched_walk = if let SceneChoice::Repo {
                 dir,
-                strategy,
                 wrap_mode,
                 z_wrap_spacing,
                 cluster_mode,
@@ -164,9 +161,6 @@ fn main() {
             } = &plan.choice
             {
                 let dir = dir.clone();
-                let strategy = *strategy;
-                // The SAME recipe the scene's load builds (lib.rs): the
-                // prefetched Pass 1 is that load's Pass 1.
                 let params = glyph_layout::repo::RepoParams {
                     wrap_mode: *wrap_mode,
                     z_wrap_spacing: *z_wrap_spacing,
@@ -177,7 +171,7 @@ fn main() {
                     ..Default::default()
                 };
                 Some(std::thread::spawn(move || {
-                    glyph_layout::repo::prefetch_repo(&dir, params, strategy)
+                    glyph_engine::repo::walk_only_prefetched(&dir, params)
                 }))
             } else {
                 None
@@ -196,8 +190,11 @@ fn main() {
             if let Some(emoji_sheet) = emoji_sheet_path {
                 let atlas_handle = std::thread::spawn(move || {
                     let t = std::time::Instant::now();
-                    let a = atlas::Atlas::load(&emoji_sheet);
-                    log::info!("prefetched atlas loaded in {:?}", t.elapsed());
+                    let a = EngineAtlas::open_with_emoji_or_fallback(&emoji_sheet);
+                    log::info!(
+                        "prefetched FontAtlas + sparse emoji loaded in {:?}",
+                        t.elapsed()
+                    );
                     a
                 });
                 *prefetch.atlas.lock().unwrap_or_else(|e| e.into_inner()) = Some(atlas_handle);

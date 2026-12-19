@@ -1,22 +1,95 @@
 use std::cell::Cell;
 use std::sync::Arc;
+#[cfg(feature = "wgpu")]
+use std::sync::Mutex;
 
 use glam::Vec3;
 
+#[cfg(feature = "wgpu")]
+use super::SceneAtlasOwner;
 use super::{camera::fit_distance, CameraMode, CullState, FlyCamera, GlyphScene};
+use crate::atlas::EngineAtlas;
 use crate::text_scene::StagedText;
-use glyph_field::{GlyphField, GlyphFieldMode, SlotSource};
+use glyph_field::{FieldParams, GlyphField, GlyphFieldMode, SlotSource, FIELD_FLAG_TARGET_SRGB};
 use glyph_field_derived::DerivedField;
 use glyph_layout::layout::EmittedSlots;
-use glyph_scene_data::{seg_tint, GlyphInstance, GroupRow, Params, SegCull};
-use glyph_text::atlas::Atlas;
+use glyph_scene_data::{seg_tint, GlyphInstance, GroupRow, SegCull};
+use glyph_text::TrieSnapshot;
 
 impl GlyphScene {
-    /// The scene over `staged`, with no device type (2026-10-31): a
-    /// renderer is built from it afterwards (`GlyphRenderer::new` for wgpu;
-    /// the makepad host draws its frames itself). It keeps `atlas` for that.
+    /// Standalone host constructor (wgpu-free): takes ownership of `atlas`
+    /// (`EngineAtlas`), which [`crate::glyph_scene::GlyphRenderer::new`] lazily
+    /// promotes into a shared `Arc<Mutex<SharedGlyphAtlas>>` on first render.
     pub fn new(
-        atlas: Arc<Atlas>,
+        mut atlas: EngineAtlas,
+        staged: StagedText,
+        camera_mode: CameraMode,
+        cull_enabled: bool,
+        field_mode: GlyphFieldMode,
+    ) -> Self {
+        let trie = staged
+            .trie
+            .clone()
+            .unwrap_or_else(|| Arc::new(atlas.new_trie_snapshot()));
+        let cover_slot_ink = staged.segments.is_empty().then(|| atlas.slot_ink_table());
+        #[cfg(feature = "wgpu")]
+        let atlas_owner = Mutex::new(SceneAtlasOwner::Host(Some(Box::new(atlas))));
+        #[cfg(not(feature = "wgpu"))]
+        let _host_atlas = Some(atlas);
+        Self::build_inner(
+            trie,
+            #[cfg(feature = "wgpu")]
+            atlas_owner,
+            #[cfg(not(feature = "wgpu"))]
+            _host_atlas,
+            cover_slot_ink.as_deref(),
+            staged,
+            camera_mode,
+            cull_enabled,
+            field_mode,
+        )
+    }
+
+    /// Shared-host constructor (`StageApp`, `WorldFieldHost`, `Scene3DProvider`,
+    /// windowed `relayout`/`poll_live`): attaches directly to an existing
+    /// `Arc<Mutex<DerivedPipelines>>` and `Arc<Mutex<SharedGlyphAtlas>>` with zero
+    /// duplicate `FontAtlas` or GPU atlas upload.
+    #[cfg(feature = "wgpu")]
+    pub fn new_shared(
+        pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
+        shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+        trie: Arc<TrieSnapshot>,
+        staged: StagedText,
+        camera_mode: CameraMode,
+        cull_enabled: bool,
+        field_mode: GlyphFieldMode,
+    ) -> Self {
+        let cover_slot_ink = staged.segments.is_empty().then(|| {
+            shared_atlas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .slot_ink_table()
+        });
+        let atlas_owner = Mutex::new(SceneAtlasOwner::Shared {
+            pipelines,
+            atlas: shared_atlas,
+        });
+        Self::build_inner(
+            trie,
+            atlas_owner,
+            cover_slot_ink.as_deref(),
+            staged,
+            camera_mode,
+            cull_enabled,
+            field_mode,
+        )
+    }
+
+    fn build_inner(
+        trie: Arc<TrieSnapshot>,
+        #[cfg(feature = "wgpu")] atlas_owner: Mutex<SceneAtlasOwner>,
+        #[cfg(not(feature = "wgpu"))] _host_atlas: Option<EngineAtlas>,
+        cover_slot_ink: Option<&[Option<[f32; 4]>]>,
         mut staged: StagedText,
         camera_mode: CameraMode,
         cull_enabled: bool,
@@ -83,23 +156,20 @@ impl GlyphScene {
                 Some(super::faces::LibraryFaces::new(&spec, &slots))
             });
 
-        let sheet = &atlas.emoji.sheet;
-        let params = Params {
+        let params = FieldParams {
             max_groups: max_groups as u32,
             greek_mode: 2,
-            _pad1: 0,
-            _pad2: 0,
+            flags: FIELD_FLAG_TARGET_SRGB,
+            _pad0: 0,
             // GLYPH_LOD_DEFAULTS (GlyphField.js)
             dilate_px: 0.75,
             soften: 0.45,
             min_lo: 0.06,
             min_hi: 0.20,
-            emoji_cell: [sheet.cell_w, sheet.cell_h],
-            emoji_cols: sheet.cols,
-            emoji_rows: sheet.rows_per_layer,
-            emoji_layer: [sheet.layer_w as f32, sheet.layer_h as f32],
             greek_onset_px: glyph_config::settings().lod.text_detail_px,
-            _pad3: 0,
+            text_gamma: 1.0,
+            text_softness: 1.0,
+            _pad1: 0,
         };
         // The item table is the registry's (one row per view, its group lane
         // the view's group row), and so is the map a host record's group
@@ -183,7 +253,8 @@ impl GlyphScene {
                     arena.instances(),
                     staged.bounds_max[0] - staged.bounds_min[0],
                     staged.bounds_max[1] - staged.bounds_min[1],
-                    &atlas.slot_ink,
+                    cover_slot_ink.unwrap_or(&[]),
+                    trie.metrics,
                 ),
                 blocks: Vec::new(),
             });
@@ -280,7 +351,11 @@ impl GlyphScene {
         );
 
         Self {
-            atlas,
+            trie,
+            #[cfg(feature = "wgpu")]
+            atlas_owner,
+            #[cfg(not(feature = "wgpu"))]
+            _host_atlas,
             field,
             center,
             half_w,
@@ -309,12 +384,12 @@ impl GlyphScene {
             ui_probe: None,
             params: Cell::new(params),
             params_generation: Cell::new(0),
+            group_row_dedup: None,
             library_faces,
             library_regions,
             picked_region: None,
             scene_min_y: staged.bounds_min[1],
             environment: super::environment::Environment::new(),
-            item_table,
             library_tick_ms: Cell::new((0.0, 0.0)),
             custom_quads: Vec::new(),
             custom_cubes: Vec::new(),
@@ -324,7 +399,7 @@ impl GlyphScene {
     }
 
     /// Configure Greeking mode: 0 = disabled, 1 = smooth fade, 2 = pure hard
-    /// bypass. Like every Params setter it changes the host's Params only;
+    /// bypass. Like every FieldParams setter it changes the host's copy only;
     /// the next frame carries it (`FrameData::params`).
     pub fn set_greek_mode(&self, mode: u32) {
         let mut p = self.params.get();
@@ -334,8 +409,8 @@ impl GlyphScene {
         }
     }
 
-    /// The Params uniform's host copy, and a new generation for the frame.
-    fn set_params(&self, p: Params) {
+    /// The FieldParams uniform's host copy, and a new generation for the frame.
+    fn set_params(&self, p: FieldParams) {
         self.params.set(p);
         self.params_generation.set(self.params_generation.get() + 1);
     }
@@ -382,11 +457,12 @@ impl GlyphScene {
 mod tests {
     use std::sync::Arc;
 
+    use crate::atlas::EngineAtlas;
     use crate::glyph_scene::{CameraMode, GlyphRenderer, GlyphScene};
     use crate::repo;
     use crate::scene::SceneLike;
     use glyph_field::GlyphFieldMode;
-    use glyph_layout::repo::{prefetch_repo, RepoParams, Strategy};
+    use glyph_layout::repo::{RepoParams, Strategy};
     use glyph_scene_data::PickCommand;
 
     /// g-pick-repo loaded as a Derived scene with its wgpu renderer on
@@ -403,9 +479,11 @@ mod tests {
             field_mode: GlyphFieldMode::Derived,
             ..Default::default()
         };
-        let prefetched = prefetch_repo(&dir, params, Strategy::Hyper);
+        let prefetched = repo::walk_only_prefetched(&dir, params);
         let home = glyph_gpu::budget::SlotHome::of(ctx);
-        let load = repo::load_repo_from_prefetched(
+        let mut atlas = EngineAtlas::open_default();
+        let emoji = atlas.emoji_source.clone();
+        let load = repo::load_repo_from_prefetched_with_atlas(
             &dir,
             prefetched,
             &params,
@@ -413,11 +491,14 @@ mod tests {
             Some(&home),
             glyph_layout::layout::GlyphArena::new(),
             None,
+            &mut atlas.font_atlas,
+            atlas.family,
+            emoji.as_deref().map(|s| s.index()),
         );
-        let atlas = glyph_text::atlas::Atlas::load(&glyph_text::default_emoji_sheet());
-        let staged = load.into_staged(None, &atlas.slot_ink);
+        let slot_ink = atlas.slot_ink_table();
+        let staged = load.into_staged(None, &slot_ink);
         let mut scene = GlyphScene::new(
-            Arc::new(atlas),
+            atlas,
             staged,
             CameraMode::Front { zoom: 1.0 },
             true,
@@ -467,8 +548,8 @@ mod tests {
     #[test]
     fn derived_host_blocks_follow_every_slot_write() {
         let ctx = glyph_gpu::gpu::test_device::context();
-        let (scene, renderer, _held) = edited_derived_scene(&ctx);
-        let device_copy = |k: usize| {
+        let (scene, mut renderer, _held) = edited_derived_scene(&ctx);
+        let device_copy = |renderer: &GlyphRenderer, k: usize| {
             let host = scene.field.host_slots();
             let mut gpu = vec![0u32; host.blocks()[k].len()];
             renderer.field.read_slot_words(
@@ -482,23 +563,25 @@ mod tests {
         };
         let blocks = scene.field.host_slots().blocks().len();
         let stale: Vec<usize> = (0..blocks)
-            .filter(|&k| device_copy(k)[..] != scene.field.host_slots().blocks()[k][..])
+            .filter(|&k| device_copy(&renderer, k)[..] != scene.field.host_slots().blocks()[k][..])
             .collect();
         assert_eq!(
             stale,
             [0],
             "before the sync only the edited block (alpha.rs's, block 0) differs on the device"
         );
-        let field = &scene.field;
-        renderer.field.sync(
-            &ctx.queue,
-            &field.host_slots(),
-            &field.group_overrides(),
-            field.group_overrides_version(),
+        let stats = renderer.field.sync(&ctx.device, &ctx.queue, &*scene.field);
+        let full_block_bytes =
+            (scene.field.host_slots().block_slots() * scene.field.slot_bytes() as usize) as u64;
+        assert!(
+            stats.slot_bytes_uploaded > 0 && stats.slot_bytes_uploaded < full_block_bytes / 100,
+            "sub-range sync must upload only alpha.rs's dirty slice, got {} B vs {} B full block",
+            stats.slot_bytes_uploaded,
+            full_block_bytes
         );
         for k in 0..blocks {
             assert!(
-                device_copy(k)[..] == scene.field.host_slots().blocks()[k][..],
+                device_copy(&renderer, k)[..] == scene.field.host_slots().blocks()[k][..],
                 "block {k}: the host block and its buffer differ after the sync"
             );
         }
@@ -527,5 +610,245 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Wave 2 shared-host contract: ONE `Arc<Mutex<DerivedPipelines>>` + ONE
+    /// `Arc<Mutex<SharedGlyphAtlas>>` serves multiple scenes (world blocks with
+    /// ASCII + emoji + ZWJ + CJK + sprites, plus a full repo) and multiple target
+    /// formats (`Rgba8UnormSrgb`, `Bgra8UnormSrgb`, `Rgba8Unorm`) through ONE
+    /// `GlyphRenderer` with per-format composite pipeline caching, < 4 MiB total
+    /// atlas VRAM, real rendered ink pixels, and 0 B atlas re-upload on rebuild.
+    #[test]
+    fn shared_renderer_reuses_atlas_caches_formats_and_stays_under_vram_budget() {
+        use std::sync::Mutex;
+
+        use crate::glyph_scene::world::{
+            build_repo_world_scene_shared, build_world_blocks_scene_shared, WorldBlockSpec,
+        };
+        use crate::scene::{FrameTarget, SceneRenderer};
+        use glyph_field_derived::DerivedPipelines;
+        use glyph_layout::repo::RepoLayoutMode;
+
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let pipelines = Arc::new(Mutex::new(DerivedPipelines::new(&ctx.device)));
+        let shared_atlas = {
+            let engine_atlas = EngineAtlas::open_default();
+            let pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::new(Mutex::new(engine_atlas.into_shared(
+                &ctx.device,
+                &ctx.queue,
+                pl.layouts(),
+            )))
+        };
+
+        let boot_bytes = shared_atlas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu_bytes();
+        assert!(
+            boot_bytes < 256 * 1024,
+            "boot SharedGlyphAtlas must stay under 256 KiB (got {boot_bytes} B)"
+        );
+
+        let world_scene = build_world_blocks_scene_shared(
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+            &[WorldBlockSpec {
+                name: "mixed.txt".into(),
+                text: "Hello World!\nEmoji: 🔥 👨‍👩‍👧 ❤️ 👍🏽\nCJK: 漢字テスト\nBox: ┌──┐\n│ok│\n└──┘\n"
+                    .into(),
+                pos: [-4.0, 2.0, -12.0],
+                scale: [1.2, 1.2, 1.2],
+                color: [1.0, 1.0, 1.0, 1.0],
+                blend: 1.0,
+                ..Default::default()
+            }],
+            GlyphFieldMode::Derived,
+        );
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../native/fixtures/g-pick-repo");
+        let home = glyph_gpu::budget::SlotHome::of(&ctx);
+        let repo_scene = build_repo_world_scene_shared(
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+            &dir,
+            RepoLayoutMode::Shelf,
+            GlyphFieldMode::Derived,
+            Some(&home),
+        )
+        .expect("build_repo_world_scene_shared");
+
+        let mut world_renderer = GlyphRenderer::new_shared(
+            &ctx,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &world_scene,
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+        );
+        assert!(Arc::ptr_eq(world_renderer.shared_atlas(), &shared_atlas));
+        assert!(Arc::ptr_eq(world_renderer.shared_pipelines(), &pipelines));
+        assert_eq!(
+            world_renderer.composite_pipeline_count(),
+            0,
+            "POOL_FORMAT uses copy composite without building a shader pipeline"
+        );
+
+        let w = 256u32;
+        let h = 256u32;
+        let depth_view =
+            glyph_gpu::create_depth(&ctx.device, wgpu::TextureFormat::Depth32Float, w, h);
+
+        let render_to_format =
+            |renderer: &mut GlyphRenderer, scene: &GlyphScene, fmt: wgpu::TextureFormat| {
+                let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("shared test target"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: fmt,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&Default::default());
+                let mut enc = ctx.device.create_command_encoder(&Default::default());
+                let target = FrameTarget {
+                    color_view: &view,
+                    color_texture: &tex,
+                    color_format: fmt,
+                    depth_view: &depth_view,
+                    width: w,
+                    height: h,
+                };
+                renderer.render(&ctx, &mut enc, &target, scene, 0.0);
+                ctx.queue.submit(Some(enc.finish()));
+                tex
+            };
+
+        // 1. Pool format (copy path): composite cache stays 0.
+        let _ = render_to_format(
+            &mut world_renderer,
+            &world_scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        assert_eq!(world_renderer.composite_pipeline_count(), 0);
+
+        // 2. Onscreen swapchain format (Bgra8UnormSrgb): caches 1 composite pipeline.
+        let bgra_tex = render_to_format(
+            &mut world_renderer,
+            &world_scene,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        );
+        assert_eq!(world_renderer.composite_pipeline_count(), 1);
+
+        // 3. Re-render Bgra8UnormSrgb: cache hit, count stays 1.
+        let _ = render_to_format(
+            &mut world_renderer,
+            &world_scene,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        );
+        assert_eq!(world_renderer.composite_pipeline_count(), 1);
+
+        // 4. Third format (Rgba8Unorm): caches 2nd composite pipeline.
+        let _ = render_to_format(
+            &mut world_renderer,
+            &world_scene,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        assert_eq!(world_renderer.composite_pipeline_count(), 2);
+
+        // Verify the Bgra8UnormSrgb composite target drew real non-background ink.
+        let bytes_per_row = w * 4;
+        let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shared test readback"),
+            size: u64::from(bytes_per_row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            bgra_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue.submit(Some(enc.finish()));
+        let slice = readback.slice(..);
+        glyph_field::map_read(
+            &ctx.device,
+            &slice,
+            glyph_config::settings().gpu.wait_limit(),
+            "shared test readback",
+        );
+        let px = slice.get_mapped_range().expect("readback range mapped");
+        let bg = [px[0], px[1], px[2], px[3]];
+        let ink_px = px.as_chunks::<4>().0.iter().filter(|&&p| p != bg).count();
+        drop(px);
+        readback.unmap();
+        assert!(
+            ink_px > 50,
+            "shared Bgra8UnormSrgb render must draw visible ink (got {ink_px} non-bg px)"
+        );
+
+        // 5. Second renderer sharing the same atlas over g-pick-repo: check VRAM &
+        //    0 B atlas re-upload when rebuilding the renderer (relayout/poll_live).
+        let mut repo_renderer = GlyphRenderer::new_shared(
+            &ctx,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &repo_scene,
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+        );
+        let _ = render_to_format(
+            &mut repo_renderer,
+            &repo_scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+
+        let (gen_after_both, total_vram) = {
+            let a = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+            (a.generation(), a.gpu_bytes())
+        };
+        assert!(
+            total_vram < 4 * 1024 * 1024,
+            "shared atlas VRAM across world+emoji+CJK+repo must stay < 4 MiB (got {total_vram} B)"
+        );
+
+        let mut rebuilt_renderer = GlyphRenderer::new_shared(
+            &ctx,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &repo_scene,
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+        );
+        let _ = render_to_format(
+            &mut rebuilt_renderer,
+            &repo_scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let gen_after_rebuild = shared_atlas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation();
+        assert_eq!(
+            gen_after_rebuild, gen_after_both,
+            "rebuilding a GlyphRenderer over shared atlas must perform 0 atlas re-uploads"
+        );
     }
 }

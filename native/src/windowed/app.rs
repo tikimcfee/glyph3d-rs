@@ -3,7 +3,7 @@
 //! from `windowed.rs` in the 2026-09 code-shape refactor — a pure move;
 //! `pub(super)` stands in for the same-module privacy these items had.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
@@ -106,8 +106,50 @@ fn route_key(egui_consumed: bool, pressed: bool, chord: bool, code: KeyCode) -> 
     }
 }
 
+/// Ensure `WindowState` has persistent shared `DerivedPipelines` + `SharedGlyphAtlas`
+/// created once and reused across every `relayout` and `poll_live` rebuild (zero
+/// atlas re-upload and zero shader recompilation).
+fn ensure_shared_resources(
+    ctx: &GpuContext,
+    emoji_sheet: Option<&std::path::Path>,
+    override_atlas: Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
+    pipelines_slot: &mut Option<Arc<Mutex<glyph_field_derived::DerivedPipelines>>>,
+    atlas_slot: &mut Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
+) -> (
+    Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
+    Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+) {
+    let pipelines = pipelines_slot
+        .get_or_insert_with(|| {
+            Arc::new(Mutex::new(glyph_field_derived::DerivedPipelines::new(
+                &ctx.device,
+            )))
+        })
+        .clone();
+    if let Some(ext) = override_atlas {
+        *atlas_slot = Some(Arc::clone(&ext));
+        return (pipelines, ext);
+    }
+    let shared_atlas = atlas_slot
+        .get_or_insert_with(|| {
+            let engine_atlas = match emoji_sheet {
+                Some(path) => glyph_engine::EngineAtlas::open_with_emoji_or_fallback(path),
+                None => glyph_engine::EngineAtlas::open_default(),
+            };
+            let pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::new(Mutex::new(engine_atlas.into_shared(
+                &ctx.device,
+                &ctx.queue,
+                pl.layouts(),
+            )))
+        })
+        .clone();
+    (pipelines, shared_atlas)
+}
+
 /// The relayout arm: the engine rebuilds the scene for the request
-/// ([`rebuild_for_relayout`]) and the window swaps in what it built.
+/// ([`rebuild_for_relayout`]) reusing `state`'s persistent `SharedGlyphAtlas`
+/// and `DerivedPipelines` (zero atlas re-upload or shader recompilation).
 /// A free function, not an App method: the caller already holds
 /// `state: &mut WindowState` borrowed from `self.state`, so `&mut self`
 /// would double-borrow.
@@ -122,17 +164,26 @@ fn relayout(
 ) {
     let viewport = (state.config.width, state.config.height);
     let live = state.ui_probe.as_ref();
-    if let Some((scene, probe)) = rebuild_for_relayout(
-        &SceneLoad::of(ctx),
-        viewport,
-        choice,
-        cull_opts,
-        live,
-        ui,
-        req,
-    ) {
-        // A new scene, a new draw of it.
-        state.renderer = scene.make_renderer(ctx, state.config.format);
+    let emoji_sheet = match choice {
+        SceneChoice::Repo { emoji_sheet, .. }
+        | SceneChoice::Text { emoji_sheet, .. }
+        | SceneChoice::AgentSession { emoji_sheet, .. } => Some(emoji_sheet.as_path()),
+        SceneChoice::Demo => None,
+    };
+    let (pipelines, shared_atlas) = ensure_shared_resources(
+        ctx,
+        emoji_sheet,
+        None,
+        &mut state.shared_pipelines,
+        &mut state.shared_atlas,
+    );
+    let load = SceneLoad::of(ctx).with_shared(Arc::clone(&pipelines), Arc::clone(&shared_atlas));
+    if let Some((scene, probe)) =
+        rebuild_for_relayout(&load, viewport, choice, cull_opts, live, ui, req)
+    {
+        // Reuse persistent SharedGlyphAtlas + DerivedPipelines across relayouts!
+        state.renderer =
+            scene.make_renderer_shared(ctx, state.config.format, pipelines, shared_atlas);
         state.scene = scene;
         state.ui_probe = probe;
     }
@@ -361,9 +412,51 @@ impl App<'_> {
 
         // Stage F: windowed glyph scenes get the fly camera (the Stage A demo
         // scene keeps its internal orbit; it ignores camera_mode).
-        // Stage K (K3): with the UI on, install the debug-UI probe on the
-        // concrete GlyphScene BEFORE type erasure (see build_scene_probed).
-        let scene_load = SceneLoad::of(&self.ctx).with_prefetch(self.prefetch.clone());
+        // Allocate ONE persistent `DerivedPipelines` + `SharedGlyphAtlas` at window
+        // startup and reuse it across all subsequent `relayout` / `poll_live` rebuilds!
+        let (shared_pipelines, shared_atlas) = if !matches!(self.choice, SceneChoice::Demo) {
+            let pipelines = Arc::new(Mutex::new(glyph_field_derived::DerivedPipelines::new(
+                &self.ctx.device,
+            )));
+            let live_atlas = self.live.as_ref().and_then(|l| l.shared_atlas.clone());
+            let shared_atlas = match live_atlas {
+                Some(a) => a,
+                None => {
+                    let prefetched_atlas = self
+                        .prefetch
+                        .atlas
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .map(|h| h.join().expect("prefetched atlas thread panicked"));
+                    let engine_atlas = match prefetched_atlas {
+                        Some(a) => a,
+                        None => match &self.choice {
+                            SceneChoice::Repo { emoji_sheet, .. }
+                            | SceneChoice::Text { emoji_sheet, .. }
+                            | SceneChoice::AgentSession { emoji_sheet, .. } => {
+                                glyph_engine::EngineAtlas::open_with_emoji_or_fallback(emoji_sheet)
+                            }
+                            SceneChoice::Demo => glyph_engine::EngineAtlas::open_default(),
+                        },
+                    };
+                    let pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                    Arc::new(Mutex::new(engine_atlas.into_shared(
+                        &self.ctx.device,
+                        &self.ctx.queue,
+                        pl.layouts(),
+                    )))
+                }
+            };
+            (Some(pipelines), Some(shared_atlas))
+        } else {
+            (None, None)
+        };
+
+        let mut scene_load = SceneLoad::of(&self.ctx).with_prefetch(self.prefetch.clone());
+        if let (Some(pl), Some(at)) = (&shared_pipelines, &shared_atlas) {
+            scene_load = scene_load.with_shared(Arc::clone(pl), Arc::clone(at));
+        }
         #[cfg(feature = "egui-ui")]
         let (mut scene, ui_probe) = if self.ui {
             glyph_engine::build_scene_probed(
@@ -396,7 +489,12 @@ impl App<'_> {
         if let Some(built) = ui_probe.as_ref().and_then(|p| p.borrow().field_mode) {
             self.cull_opts.field_mode = built;
         }
-        let renderer = scene.make_renderer(&self.ctx, format);
+        let renderer = match (&shared_pipelines, &shared_atlas) {
+            (Some(pl), Some(at)) => {
+                scene.make_renderer_shared(&self.ctx, format, Arc::clone(pl), Arc::clone(at))
+            }
+            _ => scene.make_renderer(&self.ctx, format),
+        };
         let depth = glyph_gpu::create_depth(
             &self.ctx.device,
             renderer.depth_format(),
@@ -436,6 +534,8 @@ impl App<'_> {
 
         self.state = Some(WindowState {
             renderer,
+            shared_pipelines,
+            shared_atlas,
             window,
             surface,
             config,
@@ -909,29 +1009,47 @@ fn poll_live(
         })
         .collect();
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    let load = glyph_engine::repo::load_items(
-        glyph_layout::repo::WalkResult::from_files(files),
-        std::time::Duration::ZERO,
-        std::path::Path::new("."),
-        &src.params,
-        glyph_layout::repo::Strategy::Hyper,
-        if folds.is_empty() { None } else { Some(&folds) },
+    let (pipelines, shared_atlas) = ensure_shared_resources(
+        ctx,
+        Some(&src.emoji_sheet),
+        src.shared_atlas.clone(),
+        &mut state.shared_pipelines,
+        &mut state.shared_atlas,
     );
-    let t_fold = t_all.elapsed();
     let t = Instant::now();
-    let atlas = &src.atlas;
-    let t_atlas = t.elapsed();
-    let t = Instant::now();
-    let mut staged = load.into_staged(None, &atlas.slot_ink);
+    let (mut staged, trie, t_fold, t_stage) = {
+        let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+        let family = glyph_engine::repo_family_id(atlas.font_atlas());
+        let emoji = atlas.emoji_source().cloned();
+        let load = glyph_engine::repo::load_items_with_atlas(
+            glyph_layout::repo::WalkResult::from_files(files),
+            std::time::Duration::ZERO,
+            std::path::Path::new("."),
+            &src.params,
+            glyph_layout::repo::Strategy::Hyper,
+            if folds.is_empty() { None } else { Some(&folds) },
+            atlas.font_atlas_mut(),
+            family,
+            emoji.as_deref().map(|s| s.index()),
+        );
+        let t_fold = t_all.elapsed();
+        let t_st = Instant::now();
+        let trie = Arc::clone(&load.trie);
+        let slot_ink = atlas.slot_ink_table();
+        let staged = load.into_staged(None, &slot_ink);
+        (staged, trie, t_fold, t_st.elapsed())
+    };
+    let t_atlas = t.elapsed().saturating_sub(t_fold);
     if let Some(pick) = &mut staged.pick {
         pick.content = Some(src.content.clone());
         pick.folds = folds.clone();
     }
-    let t_stage = t.elapsed();
     let t = Instant::now();
     let (mut scene, probe) = if ui {
-        glyph_engine::build_scene_from_staged_probed(
-            src.atlas.clone(),
+        glyph_engine::build_scene_from_staged_shared_probed(
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+            trie,
             staged,
             CameraMode::Fly,
             cull,
@@ -939,8 +1057,10 @@ fn poll_live(
         )
     } else {
         (
-            glyph_engine::build_scene_from_staged_mode(
-                src.atlas.clone(),
+            glyph_engine::build_scene_from_staged_shared(
+                Arc::clone(&pipelines),
+                Arc::clone(&shared_atlas),
+                trie,
                 staged,
                 CameraMode::Fly,
                 cull,
@@ -972,7 +1092,7 @@ fn poll_live(
         t_restyle,
         arrived.len(),
     );
-    state.renderer = scene.make_renderer(ctx, state.config.format);
+    state.renderer = scene.make_renderer_shared(ctx, state.config.format, pipelines, shared_atlas);
     state.scene = scene;
     #[cfg(feature = "egui-ui")]
     {

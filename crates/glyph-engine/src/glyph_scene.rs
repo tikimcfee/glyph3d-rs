@@ -79,8 +79,8 @@ use cull::CullState;
 mod pick;
 use pick::PickCacheEntry;
 
-use glyph_field::{GlyphField, GlyphFieldMode};
-use glyph_scene_data::{FrameData, GroupRow, Params, PickCommand, PickContext, PickHit, Verb};
+use glyph_field::{FieldParams, GlyphField, GlyphFieldMode};
+use glyph_scene_data::{FrameData, GroupRow, PickCommand, PickContext, PickHit, Verb};
 
 mod selection;
 #[cfg(feature = "wgpu")]
@@ -111,6 +111,22 @@ mod style;
 mod tree_cull;
 pub mod world;
 
+/// GPU/host atlas ownership inside [`GlyphScene`].
+///
+/// Standalone scenes start as `Host(Some(EngineAtlas))` (zero GPU dependency until
+/// rendered) and lazily promote into `Shared` on the first [`GlyphRenderer::new`] call
+/// so repeated renderer creation never re-uploads. Shared hosts (`StageApp`,
+/// `WorldFieldHost`, `Scene3DProvider`, windowed `relayout`/`poll_live`) start directly
+/// in `Shared`.
+#[cfg(feature = "wgpu")]
+pub(crate) enum SceneAtlasOwner {
+    Host(Option<Box<crate::atlas::EngineAtlas>>),
+    Shared {
+        pipelines: std::sync::Arc<std::sync::Mutex<glyph_field_derived::DerivedPipelines>>,
+        atlas: std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>>,
+    },
+}
+
 pub struct GlyphScene {
     /// The glyph field: per-glyph slot storage, the pipeline that draws it,
     /// and the single-glyph verbs — behind the mode-neutral contract, so the
@@ -119,10 +135,16 @@ pub struct GlyphScene {
     /// chunked (a repo-scale field exceeds one storage binding); the cull and
     /// pick slot math key on `field.chunk_capacity()`.
     pub(crate) field: Box<dyn GlyphField>,
-    /// The atlas the scene was staged against, on the host: what a renderer
-    /// uploads when it is built (`GlyphRenderer::new`; the makepad host's
-    /// static tables).
-    pub(crate) atlas: std::sync::Arc<glyph_text::atlas::Atlas>,
+    /// Lock-free live trie & primary font metrics snapshot captured during staging
+    /// (used for picking, styling, and `FrameData` without locking `FontAtlas`).
+    pub(crate) trie: std::sync::Arc<glyph_text::TrieSnapshot>,
+    /// Atlas & pipeline owner for wgpu rendering (promotes lazily from host
+    /// `EngineAtlas` or borrows a host-provided `SharedGlyphAtlas` + `DerivedPipelines`).
+    #[cfg(feature = "wgpu")]
+    pub(crate) atlas_owner: std::sync::Mutex<SceneAtlasOwner>,
+    /// Keeps the host-side `EngineAtlas` alive in `--no-default-features` builds.
+    #[cfg(not(feature = "wgpu"))]
+    pub(crate) _host_atlas: Option<crate::atlas::EngineAtlas>,
     pub(crate) center: Vec3,
     pub(crate) half_w: f32,
     pub(crate) half_h: f32,
@@ -191,9 +213,12 @@ pub struct GlyphScene {
     pub(crate) tint_step: Vec<u32>,
     /// Stage K: windowed debug-UI probe (None offscreen / under --no-ui).
     pub(crate) ui_probe: Option<UiProbe>,
-    pub(in crate::glyph_scene) params: Cell<Params>,
-    /// Bumped by every Params setter (`FrameData::params_generation`).
+    pub(in crate::glyph_scene) params: Cell<FieldParams>,
+    /// Bumped by every FieldParams setter (`FrameData::params_generation`).
     pub(in crate::glyph_scene) params_generation: Cell<u64>,
+    /// Lazily seeded O(1) dedup table (`96 B GroupRow bytes -> group_row index`)
+    /// for `allocate_group_row`, replacing the O(groups) linear byte scan.
+    pub(crate) group_row_dedup: Option<std::collections::HashMap<[u8; 96], u32>>,
     /// A library load's page faces, built on the host from the sheets'
     /// resolved worlds and uploaded where they changed (`faces.rs`); None
     /// in every other scene.
@@ -210,11 +235,6 @@ pub struct GlyphScene {
     pub(in crate::glyph_scene) scene_min_y: f32,
     /// The ground/sky pass; off unless asked for (records nothing when off).
     pub(in crate::glyph_scene) environment: environment::Environment,
-    /// The item table, one row per view (`Views::item_table`), as the
-    /// Derived field's shader reads it: kept for a host renderer that
-    /// uploads it itself (`FrameData::item_table`). Fixed for the scene's
-    /// life; a relayout builds a new scene.
-    pub(in crate::glyph_scene) item_table: Vec<glyph_field::ItemParamsGpu>,
     /// The library animation's last step (ease ms, move-note ms), handed to
     /// the next frame's costs (`FrameCosts::library`) and cleared there.
     pub(in crate::glyph_scene) library_tick_ms: Cell<(f64, f64)>,
@@ -357,6 +377,39 @@ impl GlyphScene {
         self.group_trs(gid).is_some_and(|(_, _, _, a)| a <= 0.01)
     }
 
+    /// The lock-free `TrieSnapshot` (primary font metrics + resolved glyph slots)
+    /// this scene was staged against.
+    #[inline]
+    pub fn trie(&self) -> &std::sync::Arc<glyph_text::TrieSnapshot> {
+        &self.trie
+    }
+
+    /// Borrow the shared GPU atlas if this scene was constructed against (or promoted to)
+    /// a `SharedGlyphAtlas`.
+    #[cfg(feature = "wgpu")]
+    pub fn shared_atlas(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>>> {
+        let guard = self.atlas_owner.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            SceneAtlasOwner::Shared { atlas, .. } => Some(std::sync::Arc::clone(atlas)),
+            SceneAtlasOwner::Host(_) => None,
+        }
+    }
+
+    /// Borrow the shared `DerivedPipelines` cache if this scene was constructed against
+    /// (or promoted to) shared GPU resources.
+    #[cfg(feature = "wgpu")]
+    pub fn shared_pipelines(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<glyph_field_derived::DerivedPipelines>>> {
+        let guard = self.atlas_owner.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            SceneAtlasOwner::Shared { pipelines, .. } => Some(std::sync::Arc::clone(pipelines)),
+            SceneAtlasOwner::Host(_) => None,
+        }
+    }
+
     /// The group row of the currently selected file or glyph's view, if any
     /// selection is active.
     pub fn selected_group_id(&self) -> Option<u32> {
@@ -477,6 +530,23 @@ impl SceneLike for GlyphScene {
         color_format: wgpu::TextureFormat,
     ) -> Box<dyn crate::scene::SceneRenderer> {
         Box::new(GlyphRenderer::new(ctx, color_format, self))
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn make_renderer_shared(
+        &self,
+        ctx: &GpuContext,
+        color_format: wgpu::TextureFormat,
+        pipelines: std::sync::Arc<std::sync::Mutex<glyph_field_derived::DerivedPipelines>>,
+        shared_atlas: std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>>,
+    ) -> Box<dyn crate::scene::SceneRenderer> {
+        Box::new(GlyphRenderer::new_shared(
+            ctx,
+            color_format,
+            self,
+            pipelines,
+            shared_atlas,
+        ))
     }
 }
 

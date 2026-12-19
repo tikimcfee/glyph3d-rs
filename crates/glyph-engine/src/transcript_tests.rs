@@ -176,7 +176,8 @@ fn every_corpus_session_stages() {
         let session = read(case);
         let engine = RevisionEngine::for_session(&session);
         let beats = session.linearize_events(Some(&engine)).len();
-        let staged = crate::staging::stage_agent_session(None, &[], session, engine);
+        let staged =
+            crate::staging::stage_agent_session(None, glyph_font::FamilyId(0), session, engine);
         let ctrl = staged.controller.expect("a carrel controller");
         let carrel = ctrl
             .scene
@@ -203,7 +204,8 @@ fn two_turn_session() -> AgentSession {
 fn test_stage_agent_session_creates_controller_and_navigates() {
     let session = two_turn_session();
     let rev_engine = RevisionEngine::for_session(&session);
-    let staged = crate::staging::stage_agent_session(None, &[], session, rev_engine);
+    let staged =
+        crate::staging::stage_agent_session(None, glyph_font::FamilyId(0), session, rev_engine);
     let mut ctrl = staged.controller.expect("a controller");
     assert!(ctrl.active_carrel.is_some());
 
@@ -250,7 +252,8 @@ fn test_stage_agent_session_formats_and_populates_text() {
         );
     let session = s.session();
     let rev_engine = RevisionEngine::for_session(&session);
-    let staged = crate::staging::stage_agent_session(None, &[], session, rev_engine);
+    let staged =
+        crate::staging::stage_agent_session(None, glyph_font::FamilyId(0), session, rev_engine);
     // Groups allocated for: identity(0) + Turn0(1) + Turn1(2) + Rev0(3) + Rev1(4)
     assert!(staged.groups.len() >= 5);
 }
@@ -279,9 +282,10 @@ fn derived_positions_match_the_staged_ones() {
     let session = s.session();
     let rev_engine = RevisionEngine::for_session(&session);
 
+    let mut atlas = crate::atlas::EngineAtlas::open_default();
     let staged = crate::staging::stage_agent_session(
-        Some(glyph_text::atlas::default_trie_ref()),
-        &[],
+        Some(&mut atlas.font_atlas),
+        atlas.family,
         session,
         rev_engine,
     );
@@ -318,8 +322,7 @@ fn derived_positions_match_the_staged_ones() {
             slot.assume_init()
         };
         let item = glyph_field_derived::item_of(slot.item_and_group) as usize;
-        let [y, z] =
-            glyph_field_derived::derive_yz(slot.row, slot.wrap_segment() as u32, &items[item]);
+        let [y, z] = glyph_field_derived::derive_yz(slot.row, slot.wrap_segment(), &items[item]);
         assert_eq!(
             slot.x.to_bits(),
             inst.pos[0].to_bits(),
@@ -355,4 +358,77 @@ fn derived_positions_match_the_staged_ones() {
         2,
         "one off-origin group per stack label: {off_origin_groups:?}"
     );
+}
+
+/// Agent cards routed through `FontAtlas::resolve_text` handle ZWJ emoji, VS16/VS15,
+/// skin tones, double-width CJK, and box-drawing sprites cleanly with sparse on-demand
+/// emoji decoding.
+#[test]
+fn staging_resolves_zwj_vs16_cjk_and_sprites_via_font_atlas() {
+    use crate::atlas::EngineAtlas;
+    use glyph_font::{Face, GLYPH_MODE_SPRITE};
+
+    let mut atlas = EngineAtlas::open_default();
+    let sample = "A \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{2764}\u{FE0F} \u{2764}\u{FE0E} \u{1F44D}\u{1F3FD} \u{6F22}\u{5B57} \u{2500}\u{2502} B";
+    let mut s = Stream::new("unicode_card_sess", "/work");
+    s.prompt("p0", 1, sample);
+    let session = s.session();
+    let rev_engine = RevisionEngine::for_session(&session);
+    let staged = crate::staging::stage_agent_session(
+        Some(&mut atlas.font_atlas),
+        atlas.family,
+        session,
+        rev_engine,
+    );
+    assert!(
+        !staged.instances.is_empty(),
+        "unicode agent card must stage glyph instances"
+    );
+
+    // Inspect exact FontAtlas resolution of the same run (the exact path `layout_colored_lines` runs).
+    let mut resolved = Vec::new();
+    atlas
+        .font_atlas
+        .resolve_text_into(atlas.family, Face::Regular, sample, &mut resolved);
+
+    // Exact 10 visible glyphs: A, 👨‍👩‍👧, ❤️, ❤︎, 👍🏽, 漢, 字, ─, │, B.
+    // (Without ZWJ/VS16/skin-tone cluster collapse this would emit 15+ separate scalars.)
+    assert_eq!(
+        resolved.len(),
+        10,
+        "expected 10 collapsed glyphs (ZWJ/VS16/skin-tone each 1 glyph), got {resolved:?}"
+    );
+    // ZWJ family 👨‍👩‍👧 at col 2: 1 glyph spanning 2 cells.
+    assert_eq!(resolved[1].col_offset, 2);
+    assert_eq!(resolved[1].span_cols, 2, "ZWJ emoji occupies 2 cells");
+    // VS16 ❤️ vs VS15 ❤︎: VS15 forces monochrome text (not bitmap).
+    assert_eq!(resolved[2].span_cols, 2, "VS16 emoji occupies 2 cells");
+    assert!(
+        !resolved[3].is_bitmap,
+        "VS15 U+2764 U+FE0E must not pick color bitmap"
+    );
+    // Skin-tone 👍🏽: 1 glyph spanning 2 cells.
+    assert_eq!(resolved[4].span_cols, 2, "skin-tone emoji occupies 2 cells");
+    // CJK 漢字: 2 cells each.
+    assert_eq!(resolved[5].span_cols, 2, "CJK 漢 occupies 2 cells");
+    assert_eq!(resolved[6].span_cols, 2, "CJK 字 occupies 2 cells");
+    // Box-drawing ─ and │: geometric sprite slots.
+    assert!(resolved[7].is_sprite, "U+2500 must resolve as sprite");
+    assert!(resolved[8].is_sprite, "U+2502 must resolve as sprite");
+    assert_eq!(
+        atlas.font_atlas.map_entry(resolved[7].slot)[2],
+        GLYPH_MODE_SPRITE,
+        "box-drawing U+2500 must resolve to GLYPH_MODE_SPRITE"
+    );
+
+    // When the sparse emoji sheet is available, ZWJ/VS16/skin-tone decoded only the
+    // referenced emojis (never the full 3,985-emoji sheet).
+    if let Some(src) = atlas.emoji_source.as_ref() {
+        assert!(resolved[1].is_bitmap, "ZWJ family should use color bitmap");
+        assert!(
+            src.allocated_count() > 0 && src.allocated_count() < 32,
+            "sparse emoji source should decode only referenced emojis, got {}",
+            src.allocated_count()
+        );
+    }
 }

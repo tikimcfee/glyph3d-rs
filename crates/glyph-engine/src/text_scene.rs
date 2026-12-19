@@ -34,4 +34,7 @@ pub struct StagedText {
     /// one's buffer and bytes, recipe, group row, segment, slots and local
     /// extent. The item table is written from it (`Views::item_table`).
     pub views: glyph_scene_data::views::Views,
+    /// The lock-free `TrieSnapshot` produced while staging this scene (`None`
+    /// only in headless agent-staging tests built without a `FontAtlas`).
+    pub trie: Option<std::sync::Arc<glyph_text::TrieSnapshot>>,
 }

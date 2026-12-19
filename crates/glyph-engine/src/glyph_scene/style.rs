@@ -138,18 +138,17 @@ impl GlyphScene {
                 return FileStyle::VersionMismatch;
             }
         }
-        // The layout re-run (repo::rederive_cached): stateless —
-        // `layout_hyper::rederive_item_records` over the process-wide trie
-        // (`default_trie()`, parsed once and shared). Nothing per-scene is
-        // cached, and nothing needs to be: the live loop rebuilds a scene per
-        // edit, so any setup cost here would be paid per file per apply.
-        let records = match glyph_layout::repo::rederive_cached(&bytes, &info.item) {
-            Ok(records) => records,
-            Err(_) => {
-                log::warn!("seam/style: engine re-run failed on {}", info.rel_path);
-                return FileStyle::Failed;
-            }
-        };
+        // The layout re-run (repo::rederive_cached): stateless over this scene's
+        // live lock-free `TrieSnapshot` (`self.trie`), matching the exact slots
+        // and metrics the scene was staged with.
+        let records =
+            match glyph_layout::repo::rederive_cached(&bytes, &info.item, self.trie.as_ref()) {
+                Ok(records) => records,
+                Err(_) => {
+                    log::warn!("seam/style: engine re-run failed on {}", info.rel_path);
+                    return FileStyle::Failed;
+                }
+            };
         let (leaders, _, _, _) =
             glyph_text::text::fold_leaders(&bytes, info.item.wrap_width, info.item.wrap_mode);
         if leaders.len() != records.len() {

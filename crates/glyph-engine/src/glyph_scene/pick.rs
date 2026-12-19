@@ -56,7 +56,9 @@ impl GlyphScene {
                 }
             }
         };
-        let Ok(records) = glyph_layout::repo::rederive_cached(&bytes, &info.item) else {
+        let Ok(records) =
+            glyph_layout::repo::rederive_cached(&bytes, &info.item, self.trie.as_ref())
+        else {
             log::warn!("pick: failed to re-run {}", info.rel_path);
             return false;
         };
@@ -627,16 +629,39 @@ impl GlyphScene {
         })
     }
 
-    /// Find an existing matching group row or allocate a new one (up to max_groups).
+    /// Find an existing matching group row or allocate a new one (up to max_groups)
+    /// in amortized O(1) via a lazily seeded 96 B byte-keyed dedup map with live-row
+    /// verification (stale entries from later group edits are evicted cleanly).
     pub(super) fn allocate_group_row(&mut self, row: crate::glyph_scene::GroupRow) -> Option<u32> {
         let max_groups = self.params.get().max_groups;
-        if let Some(i) = self
-            .nodes
-            .rows()
-            .iter()
-            .position(|r| bytemuck::bytes_of(r) == bytemuck::bytes_of(&row))
+        let key: [u8; 96] = *bytemuck::cast_ref(&row);
+        if self.group_row_dedup.is_none() {
+            let rows = self.nodes.rows();
+            let mut map = std::collections::HashMap::with_capacity(rows.len());
+            for (i, r) in rows.iter().enumerate() {
+                let k: [u8; 96] = *bytemuck::cast_ref(r);
+                map.entry(k).or_insert(i as u32);
+            }
+            self.group_row_dedup = Some(map);
+        }
+        if let Some(&idx) = self
+            .group_row_dedup
+            .as_ref()
+            .expect("just initialized")
+            .get(&key)
         {
-            return Some(i as u32);
+            if self
+                .nodes
+                .row(idx)
+                .is_some_and(|live| bytemuck::bytes_of(&live) == key)
+            {
+                return Some(idx);
+            }
+            // The cached row was modified in place after indexing; evict stale key.
+            self.group_row_dedup
+                .as_mut()
+                .expect("just initialized")
+                .remove(&key);
         }
         if (self.nodes.len() as u32) < max_groups {
             let group_row = self.nodes.len() as u32;
@@ -644,6 +669,10 @@ impl GlyphScene {
             // uploads the whole row at the next flush (clip and background
             // are the row's, not the tree's). No view enters here.
             self.nodes.push_row(&row);
+            self.group_row_dedup
+                .as_mut()
+                .expect("just initialized")
+                .insert(key, group_row);
             return Some(group_row);
         }
         None
@@ -1144,5 +1173,68 @@ mod pick_3d_tests {
         let t = ray_aabb(ro, rd, min, max);
         assert!(t.is_some(), "ray along -Z must pierce 3D depth AABB");
         assert!((t.unwrap() - 30.0).abs() < 1e-6);
+    }
+
+    /// `allocate_group_row` deduplicates identical 96 B `GroupRow`s in amortized O(1)
+    /// and evicts stale map entries when an allocated row is mutated in place.
+    #[test]
+    fn allocate_group_row_dedups_in_o1_and_evicts_mutated_rows() {
+        use crate::atlas::EngineAtlas;
+        use crate::glyph_scene::world::{build_world_blocks_scene, WorldBlockSpec};
+        use glyph_field::GlyphFieldMode;
+
+        let mut scene = build_world_blocks_scene(
+            EngineAtlas::open_default(),
+            &[WorldBlockSpec {
+                name: "a.rs".into(),
+                text: "fn main() {}\n".into(),
+                ..Default::default()
+            }],
+            GlyphFieldMode::Derived,
+        );
+        let base_len = scene.nodes.len();
+        let rows: Vec<GroupRow> = (1..=5u32)
+            .map(|k| {
+                let mut r = GroupRow::identity([k as f32 * 3.5, 0.0, 0.0]);
+                r.cols[2][0] = k as f32 * 0.15;
+                r
+            })
+            .collect();
+
+        let mut expected = [0u32; 5];
+        for (i, r) in rows.iter().enumerate() {
+            expected[i] = scene.allocate_group_row(*r).expect("alloc group row");
+        }
+        assert_eq!(scene.nodes.len(), base_len + 5);
+
+        // 10,000 repeated requests across the 5 distinct rows allocate 0 new rows.
+        for iter in 0..10_000usize {
+            let k = iter % 5;
+            assert_eq!(
+                scene.allocate_group_row(rows[k]),
+                Some(expected[k]),
+                "iter {iter} must reuse cached group row"
+            );
+        }
+        assert_eq!(scene.nodes.len(), base_len + 5);
+
+        // Mutate expected[2] in place and flush it into the group table (as verbs and
+        // frame prepares do); re-requesting the original rows[2] must evict the stale
+        // map entry and allocate a fresh row instead of returning the mutated one.
+        assert!(scene.nodes.set_tint(expected[2], [0.95, 0.05, 0.05]));
+        let _ = scene.nodes.prepare();
+        let fresh = scene
+            .allocate_group_row(rows[2])
+            .expect("evict stale row and allocate fresh");
+        assert_ne!(
+            fresh, expected[2],
+            "mutated row must not be returned for the old key"
+        );
+        assert_eq!(scene.nodes.len(), base_len + 6);
+        assert_eq!(
+            bytemuck::bytes_of(&scene.nodes.row(fresh).expect("fresh row exists")),
+            bytemuck::bytes_of(&rows[2]),
+            "fresh row holds the exact requested bytes"
+        );
     }
 }

@@ -84,6 +84,22 @@ impl GlyphRenderer {
             height,
         } = *target;
         self.fit_target(width, height);
+        if color_format != POOL_FORMAT {
+            self.composite.ensure_pipeline(&self.device, color_format);
+        }
+        // Sync dirty slot sub-ranges, growable item_table, and active group_overrides
+        // directly from `frame.field` before encoding passes.
+        self.field.sync(&ctx.device, &ctx.queue, frame.field);
+        // Sync shared @group(1) atlas (O(1) no-op when clean) and clone the live
+        // BindGroup handle so locks are released before pass encoding.
+        // Lock ordering invariant: `pipelines` first, then `shared_atlas`.
+        let atlas_bg = {
+            let pl = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            let mut atlas = self.shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = atlas.sync(&ctx.device, &ctx.queue, pl.layouts());
+            atlas.bind_group().clone()
+        };
+
         let scene = &*self;
         // The tables first: the group rows the resolve changed go up before any
         // pass reads a row (the glyph pass);
@@ -107,14 +123,6 @@ impl GlyphRenderer {
         if let (Some(regions), Some(gpu)) = (&frame.regions, &scene.regions) {
             gpu.upload(&ctx.queue, regions, frame.picked_region, &frame.region_runs);
         }
-        // The field's device copy up to its host blocks and overrides (the
-        // blocks an edit touched since the last frame; nothing when none).
-        scene.field.sync(
-            &ctx.queue,
-            &frame.slots,
-            &frame.group_overrides,
-            frame.group_overrides_version,
-        );
         if ctx.profiler.is_some() {
             let c = &frame.costs;
             if !frame.group_runs.is_empty() {
@@ -196,7 +204,6 @@ impl GlyphRenderer {
                 frame.cubes,
             );
         }
-        let glyph_ranges = frame.glyph_ranges.pairs();
 
         // Stage H: pass-level GPU timer (TIMESTAMP_QUERY; pass-boundary writes,
         // so it works on Metal). Nested in-pass scopes below additionally need
@@ -312,18 +319,19 @@ impl GlyphRenderer {
                     }
                 }
                 Phase::Glyphs => {
-                    // Glyph stream: one range draw per entry. The list is
-                    // chunk-major with arena-ascending ranges within a chunk,
-                    // so within-pixel blend order matches the pre-L2 loops
-                    // exactly; the chunk bind group is re-set only on change
-                    // (legacy: one full range per chunk, so every chunk sets
-                    // its bind group exactly once, as before).
+                    // Glyph stream: zero-allocation slice borrow from `ChunkRanges::pairs()`,
+                    // binding unified @group(0) frame, @group(1) SharedGlyphAtlas, and
+                    // @group(2) per-chunk buffers inside `record_draws`.
                     let q = ctx
                         .profiler
                         .as_ref()
                         .map(|p| p.borrow().begin_query("glyph stream", &mut pass));
-                    pass.set_pipeline(scene.field.glyph_pipeline());
-                    scene.field.record_draws(&mut pass, &glyph_ranges);
+                    pass.set_pipeline(&scene.normal_pipeline);
+                    pass.set_bind_group(glyph_field::GROUP_FRAME, &scene.frame_bg, &[]);
+                    pass.set_bind_group(glyph_field::GROUP_ATLAS, &atlas_bg, &[]);
+                    scene
+                        .field
+                        .record_draws(&mut pass, frame.glyph_ranges.pairs());
                     if let (Some(p), Some(q)) = (&ctx.profiler, q) {
                         p.borrow().end_query(&mut pass, q);
                     }
@@ -381,7 +389,9 @@ impl GlyphRenderer {
                     ..Default::default()
                 });
                 pass.set_pipeline(&fx.mask_pipeline);
-                scene.field.record_draws(&mut pass, &sel.ranges.pairs());
+                pass.set_bind_group(glyph_field::GROUP_FRAME, &scene.frame_bg, &[]);
+                pass.set_bind_group(glyph_field::GROUP_ATLAS, &atlas_bg, &[]);
+                scene.field.record_draws(&mut pass, sel.ranges.pairs());
             }
             if let (Some(p), Some(q)) = (&ctx.profiler, mask_query) {
                 p.borrow().end_query(encoder, q);
@@ -476,7 +486,11 @@ impl GlyphRenderer {
                     depth_stencil_attachment: None,
                     ..Default::default()
                 });
-                pass.set_pipeline(&comp.pipeline);
+                let comp_pipeline = comp
+                    .pipelines
+                    .get(&color_format)
+                    .expect("composite pipeline cached for color_format above");
+                pass.set_pipeline(comp_pipeline);
                 pass.set_bind_group(0, &vt.bind_groups[final_slot], &[]);
                 pass.draw(0..3, 0..1);
             }

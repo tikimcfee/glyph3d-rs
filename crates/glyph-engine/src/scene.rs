@@ -176,6 +176,21 @@ pub trait SceneLike {
         ctx: &GpuContext,
         color_format: wgpu::TextureFormat,
     ) -> Box<dyn SceneRenderer>;
+
+    #[cfg(feature = "wgpu")]
+    /// Build a renderer sharing an existing `DerivedPipelines` cache and
+    /// `SharedGlyphAtlas` (zero per-renderer atlas upload or shader recompile).
+    /// Non-glyph scenes (e.g. `DemoScene`) default to [`Self::make_renderer`].
+    fn make_renderer_shared(
+        &self,
+        ctx: &GpuContext,
+        color_format: wgpu::TextureFormat,
+        pipelines: std::sync::Arc<std::sync::Mutex<glyph_field_derived::DerivedPipelines>>,
+        shared_atlas: std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>>,
+    ) -> Box<dyn SceneRenderer> {
+        let _ = (pipelines, shared_atlas);
+        self.make_renderer(ctx, color_format)
+    }
 }
 
 #[cfg(feature = "wgpu")]

@@ -20,16 +20,20 @@
 //!   (`schema/glyph-identity.json` states the rule).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::atlas::EngineAtlas;
 use crate::text_scene::StagedText;
-use glyph_layout::layout::{GlyphArena, ItemParams, LayoutGlyphs, LayoutItem, Paint};
+use glyph_font::{EmojiSheetIndex, Face, FamilyId, FontAtlas};
+use glyph_layout::layout::{GlyphArena, ItemParams, LayoutItem, Paint};
 use glyph_scene_data::{GlyphInstance, GroupRow};
+use glyph_text::TrieSnapshot;
 
 use glyph_layout::repo::{
     build_file_blocks, compact_folds, extension_tint, file_item_params, line_of_byte,
-    line_starts_of, place_views, rederive_cached, tile_views, walk_repo, FileView, LoadStats,
-    PrefetchedRepo, RepoParams, Strategy, WalkResult, MAX_FILE_BYTES,
+    line_starts_of, place_views, rederive_cached, tile_views_with_metrics, walk_repo, FileView,
+    LoadStats, PrefetchedRepo, RepoParams, Strategy, WalkResult, MAX_FILE_BYTES,
 };
 use glyph_scene_data::layout_types::RepoFile;
 
@@ -50,6 +54,26 @@ pub struct RepoLoad {
     pub root: PathBuf,
     /// Hierarchical layout controller and spatial scene graph.
     pub controller: Option<crate::layout_stack::LayoutController>,
+    /// Lock-free `TrieSnapshot` populated during layout (carries live primary
+    /// metrics and every resolved scalar/sequence for picking & re-derivation).
+    pub trie: Arc<TrieSnapshot>,
+}
+
+/// Walk `dir` and compute per-file `ItemParams` without running the legacy
+/// baked `TrieTable` Pass 1 (used by background walk prefetch threads before
+/// `HyperLayout::run_with_atlas` executes its 2-phase live Pass 1).
+pub fn walk_only_prefetched(dir: &Path, params: RepoParams) -> PrefetchedRepo {
+    let walk = walk_repo(dir);
+    let file_params: Vec<ItemParams> = walk
+        .files
+        .iter()
+        .map(|f| file_item_params(&params, f.bytes.len(), f.newline_count))
+        .collect();
+    PrefetchedRepo {
+        walk,
+        file_params,
+        hyper_data: None,
+    }
 }
 
 /// Whole-repo load: walk → paint → the layout seam → grid layout.
@@ -57,7 +81,9 @@ pub struct RepoLoad {
 /// `strategy` selects how `HyperLayout` runs (`Hyper` alone gets the
 /// background prefetch).
 pub fn load_repo(root: &Path, params: &RepoParams, strategy: Strategy) -> RepoLoad {
-    load_repo_from_walk(
+    let mut atlas = EngineAtlas::open_default();
+    let emoji = atlas.emoji_source.clone();
+    load_repo_from_walk_with_atlas(
         root,
         walk_repo(root),
         params,
@@ -65,6 +91,9 @@ pub fn load_repo(root: &Path, params: &RepoParams, strategy: Strategy) -> RepoLo
         None,
         GlyphArena::new(),
         None,
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
     )
 }
 
@@ -75,23 +104,58 @@ pub fn load_repo(root: &Path, params: &RepoParams, strategy: Strategy) -> RepoLo
 /// differs.
 pub fn load_items(
     walk: WalkResult,
-    _walk_dur: Duration,
+    walk_dur: Duration,
     root: &Path,
     params: &RepoParams,
     strategy: Strategy,
     folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
 ) -> RepoLoad {
-    load_repo_from_walk(root, walk, params, strategy, None, GlyphArena::new(), folds)
+    let mut atlas = EngineAtlas::open_default();
+    let emoji = atlas.emoji_source.clone();
+    load_items_with_atlas(
+        walk,
+        walk_dur,
+        root,
+        params,
+        strategy,
+        folds,
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
+    )
 }
 
-/// `load_repo` with the walk and the arena already in hand: the caller walks
-/// first so it can size the arena to the byte count (the render path's
-/// device-mapped arena exists because of this split — leaders ≤ bytes, so
-/// `walk.total_bytes` is the slot bound the direct path commits against).
-/// `home` is where a field's slots will live when the load is for a scene
-/// (HyperLayout emits them straight into the field's host blocks, checked
-/// against it); `None` is the scan-only door (`--repo-scan-only`), where
-/// layout fills a host arena of neutral records.
+/// [`load_items`] resolving glyphs into a caller-owned live [`FontAtlas`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "caller-owned walk, params, folds, and live FontAtlas/family/emoji index"
+)]
+pub fn load_items_with_atlas(
+    walk: WalkResult,
+    _walk_dur: Duration,
+    root: &Path,
+    params: &RepoParams,
+    strategy: Strategy,
+    folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
+    font_atlas: &mut FontAtlas,
+    family: FamilyId,
+    emoji_index: Option<&EmojiSheetIndex>,
+) -> RepoLoad {
+    load_repo_from_walk_with_atlas(
+        root,
+        walk,
+        params,
+        strategy,
+        None,
+        GlyphArena::new(),
+        folds,
+        font_atlas,
+        family,
+        emoji_index,
+    )
+}
+
+/// `load_repo` with the walk and the arena already in hand.
 pub fn load_repo_from_walk(
     root: &Path,
     walk: WalkResult,
@@ -100,6 +164,39 @@ pub fn load_repo_from_walk(
     home: Option<&glyph_gpu::budget::SlotHome>,
     arena: GlyphArena,
     folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
+) -> RepoLoad {
+    let mut atlas = EngineAtlas::open_default();
+    let emoji = atlas.emoji_source.clone();
+    load_repo_from_walk_with_atlas(
+        root,
+        walk,
+        params,
+        strategy,
+        home,
+        arena,
+        folds,
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
+    )
+}
+
+/// [`load_repo_from_walk`] resolving glyphs into a caller-owned live [`FontAtlas`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "walk, layout params, optional SlotHome, arena, folds, and live FontAtlas inputs"
+)]
+pub fn load_repo_from_walk_with_atlas(
+    root: &Path,
+    walk: WalkResult,
+    params: &RepoParams,
+    strategy: Strategy,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+    arena: GlyphArena,
+    folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
+    font_atlas: &mut FontAtlas,
+    family: FamilyId,
+    emoji_index: Option<&EmojiSheetIndex>,
 ) -> RepoLoad {
     let file_params: Vec<ItemParams> = walk
         .files
@@ -113,7 +210,18 @@ pub fn load_repo_from_walk(
         hyper_data: None,
     };
 
-    load_repo_from_prefetched(root, prefetched, params, strategy, home, arena, folds)
+    load_repo_from_prefetched_with_atlas(
+        root,
+        prefetched,
+        params,
+        strategy,
+        home,
+        arena,
+        folds,
+        font_atlas,
+        family,
+        emoji_index,
+    )
 }
 
 /// Fallible counterpart to [`load_repo_from_prefetched`]: propagates memory-budget
@@ -128,11 +236,56 @@ pub fn try_load_repo_from_prefetched(
     arena: GlyphArena,
     folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
 ) -> Result<RepoLoad, String> {
+    let mut atlas = EngineAtlas::open(None)?;
+    let emoji = atlas.emoji_source.clone();
+    try_load_repo_from_prefetched_with_atlas(
+        root,
+        prefetched,
+        params,
+        strategy,
+        home,
+        arena,
+        folds,
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
+    )
+}
+
+/// [`try_load_repo_from_prefetched`] resolving glyphs into a caller-owned live [`FontAtlas`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "prefetched walk, params, SlotHome, arena, folds, and live FontAtlas inputs"
+)]
+pub fn try_load_repo_from_prefetched_with_atlas(
+    root: &Path,
+    prefetched: PrefetchedRepo,
+    params: &RepoParams,
+    strategy: Strategy,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+    arena: GlyphArena,
+    folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
+    font_atlas: &mut FontAtlas,
+    family: FamilyId,
+    emoji_index: Option<&EmojiSheetIndex>,
+) -> Result<RepoLoad, String> {
     let plan = ViewPlan {
         buffer_of_view: (0..prefetched.walk.files.len() as u32).collect(),
         placement: Placement::Controller,
     };
-    try_load_views(root, prefetched, plan, params, strategy, home, arena, folds)
+    try_load_views_with_atlas(
+        root,
+        prefetched,
+        plan,
+        params,
+        strategy,
+        home,
+        arena,
+        folds,
+        font_atlas,
+        family,
+        emoji_index,
+    )
 }
 
 pub fn load_repo_from_prefetched(
@@ -148,17 +301,38 @@ pub fn load_repo_from_prefetched(
         .unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// `--render-file FILE [--copies N]` as a repo load of that one file
-/// (2026-10-11; step 2 of the Instanced retirement): one buffer, `copies`
-/// views over it, laid out, painted and fielded by the same HyperLayout,
-/// colourisers and fields as `--load-repo` — so the glyph verbs and picks work on it. The views are tiled
-/// (`tile_views`) rather than shelved, each its own group row so the
-/// copies sit side by side. It paints flat like every load (the syntax
-/// heuristic it painted until then was retired the same day).
-///
-/// The bytes are refused where a walk would skip them: not UTF-8 (the
-/// decode assumes well-formed leads) or past [`MAX_FILE_BYTES`] (the
-/// per-item ordinal guard).
+/// [`load_repo_from_prefetched`] resolving glyphs into a caller-owned live [`FontAtlas`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "prefetched walk, params, SlotHome, arena, folds, and live FontAtlas inputs"
+)]
+pub fn load_repo_from_prefetched_with_atlas(
+    root: &Path,
+    prefetched: PrefetchedRepo,
+    params: &RepoParams,
+    strategy: Strategy,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+    arena: GlyphArena,
+    folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
+    font_atlas: &mut FontAtlas,
+    family: FamilyId,
+    emoji_index: Option<&EmojiSheetIndex>,
+) -> RepoLoad {
+    try_load_repo_from_prefetched_with_atlas(
+        root,
+        prefetched,
+        params,
+        strategy,
+        home,
+        arena,
+        folds,
+        font_atlas,
+        family,
+        emoji_index,
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
 /// Fallible counterpart to [`load_file`]: returns `Err` on unreadable, non-UTF-8,
 /// oversized, or budget-refused files instead of panicking.
 pub fn try_load_file(
@@ -166,6 +340,29 @@ pub fn try_load_file(
     copies: u32,
     params: &RepoParams,
     home: Option<&glyph_gpu::budget::SlotHome>,
+) -> Result<RepoLoad, String> {
+    let mut atlas = EngineAtlas::open(None)?;
+    let emoji = atlas.emoji_source.clone();
+    try_load_file_with_atlas(
+        path,
+        copies,
+        params,
+        home,
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
+    )
+}
+
+/// [`try_load_file`] resolving glyphs into a caller-owned live [`FontAtlas`].
+pub fn try_load_file_with_atlas(
+    path: &Path,
+    copies: u32,
+    params: &RepoParams,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+    font_atlas: &mut FontAtlas,
+    family: FamilyId,
+    emoji_index: Option<&EmojiSheetIndex>,
 ) -> Result<RepoLoad, String> {
     let started = Instant::now();
     let bytes = std::fs::read(path)
@@ -205,7 +402,7 @@ pub fn try_load_file(
         buffer_of_view: vec![0; copies.max(1) as usize],
         placement: Placement::Tiled,
     };
-    try_load_views(
+    try_load_views_with_atlas(
         root,
         PrefetchedRepo {
             walk,
@@ -218,6 +415,9 @@ pub fn try_load_file(
         home,
         GlyphArena::new(),
         None,
+        font_atlas,
+        family,
+        emoji_index,
     )
 }
 
@@ -230,21 +430,50 @@ pub fn load_file(
     try_load_file(path, copies, params, home).unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// [`load_file`] resolving glyphs into a caller-owned live [`FontAtlas`].
+pub fn load_file_with_atlas(
+    path: &Path,
+    copies: u32,
+    params: &RepoParams,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+    font_atlas: &mut FontAtlas,
+    family: FamilyId,
+    emoji_index: Option<&EmojiSheetIndex>,
+) -> RepoLoad {
+    try_load_file_with_atlas(path, copies, params, home, font_atlas, family, emoji_index)
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
 /// Texts held in memory, laid out as a repo load with one view each, every
-/// view at the world offset its caller gives (2026-10-31): the host-built
-/// scenes, the definition engine's passage and its cards first, whose
-/// layout is the caller's, not a shelf's. `rel_path` names each view (a
-/// pick reports it); the root is `.`, and a pick reads the bytes from the
-/// staged pick context's `content`, which `crate::build_text_scene` fills,
-/// never from disk.
-///
-/// Refused, by name, where a walk would skip a text: not UTF-8, or past
-/// [`MAX_FILE_BYTES`]. Paths must be unique: a pick finds a view by it.
+/// view at the world offset its caller gives (2026-10-31).
 pub fn load_texts(
     texts: Vec<(String, Vec<u8>)>,
     offsets: Vec<[f32; 3]>,
     params: &RepoParams,
     home: Option<&glyph_gpu::budget::SlotHome>,
+) -> Result<RepoLoad, String> {
+    let mut atlas = EngineAtlas::open(None)?;
+    let emoji = atlas.emoji_source.clone();
+    load_texts_with_atlas(
+        texts,
+        offsets,
+        params,
+        home,
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
+    )
+}
+
+/// [`load_texts`] resolving glyphs into a caller-owned live [`FontAtlas`].
+pub fn load_texts_with_atlas(
+    texts: Vec<(String, Vec<u8>)>,
+    offsets: Vec<[f32; 3]>,
+    params: &RepoParams,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+    font_atlas: &mut FontAtlas,
+    family: FamilyId,
+    emoji_index: Option<&EmojiSheetIndex>,
 ) -> Result<RepoLoad, String> {
     let started = Instant::now();
     if texts.len() != offsets.len() {
@@ -287,7 +516,7 @@ pub fn load_texts(
         buffer_of_view: (0..walk.files.len() as u32).collect(),
         placement: Placement::Given(offsets),
     };
-    try_load_views(
+    try_load_views_with_atlas(
         Path::new("."),
         PrefetchedRepo {
             walk,
@@ -300,6 +529,9 @@ pub fn load_texts(
         home,
         GlyphArena::new(),
         None,
+        font_atlas,
+        family,
+        emoji_index,
     )
 }
 
@@ -324,12 +556,12 @@ enum Placement {
     Given(Vec<[f32; 3]>),
 }
 
-/// The fallible loader proper, over a [`ViewPlan`].
+/// The fallible loader proper, over a [`ViewPlan`] and live [`FontAtlas`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "the loader behind the repo-load entry points: the walk, the plan and each input its callers choose (device, arena, folds), passed apart"
+    reason = "the loader behind the repo-load entry points: the walk, the plan, device/arena/folds, and live FontAtlas inputs"
 )]
-fn try_load_views(
+fn try_load_views_with_atlas(
     root: &Path,
     prefetched: PrefetchedRepo,
     plan: ViewPlan,
@@ -338,11 +570,14 @@ fn try_load_views(
     home: Option<&glyph_gpu::budget::SlotHome>,
     mut arena: GlyphArena,
     folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
+    font_atlas: &mut FontAtlas,
+    family: FamilyId,
+    emoji_index: Option<&EmojiSheetIndex>,
 ) -> Result<RepoLoad, String> {
     let PrefetchedRepo {
         walk,
         file_params,
-        hyper_data,
+        hyper_data: _,
     } = prefetched;
     let view_count = plan.buffer_of_view.len();
 
@@ -361,11 +596,6 @@ fn try_load_views(
     // the seam's style runs), never guessed at load.
     let paint_mode = Paint::Flat(glyph_layout::layout::DEFAULT_COLOR_PACKED);
 
-    // Each view's group row: its own index, unless the permutation witness
-    // asks otherwise (`group_rows_of_views`). The layout writes it into each
-    // record's group lane; the view registry carries it from here on.
-    // One layout item per VIEW: copies of one buffer are laid out once each
-    // (every stored slot names its item, so views cannot share slots).
     let group_rows = group_rows_of_views(view_count);
     let items: Vec<LayoutItem<'_>> = plan
         .buffer_of_view
@@ -379,38 +609,30 @@ fn try_load_views(
         })
         .collect();
 
-    // Every strategy runs HyperLayout; with a GPU it emits straight into
-    // the field's own slot format.
+    // Every strategy runs HyperLayout against the live FontAtlas + TrieSnapshot;
+    // with a GPU home it emits straight into DerivedField host blocks.
     let mut backend = match home {
         Some(home) => {
             glyph_layout::layout::LayoutEngine::hyper_for_field(home.clone(), params.field_mode)
         }
-        // Without a device: host records, whatever the mode.
         None => glyph_layout::layout::LayoutEngine::hyper(),
     };
-    if let Some(hd) = hyper_data {
-        // The prefetch ran Pass 1 over the walked FILES; it stands for the
-        // items only when each file is one view.
-        if !(plan
-            .buffer_of_view
-            .iter()
-            .enumerate()
-            .all(|(view, &buffer)| buffer as usize == view)
-            && view_count == walk.files.len())
-        {
-            return Err(
-                "a Pass 1 prefetch over the files serves one view per file only".to_owned(),
-            );
-        }
-        backend.set_hyper_prefetched(hd);
-    }
+    let mut snapshot = TrieSnapshot::new(font_atlas, family, Face::Regular, emoji_index);
     let t = Instant::now();
     let sp_backend = tracing::info_span!("repo.backend").entered();
-    let mut placements = backend
-        .layout_items(&items, &mut arena)
+    let (mut placements, miss_stats) = backend
+        .run_with_atlas(&items, &mut arena, font_atlas, &mut snapshot)
         .map_err(|e| e.to_string())?;
     drop(sp_backend);
     let backend_dur = t.elapsed();
+    if miss_stats.scalar_misses > 0 || miss_stats.sequence_misses > 0 {
+        log::debug!(
+            "hyper pass1 misses: {} scalar, {} sequence ({} chunks rerun)",
+            miss_stats.scalar_misses,
+            miss_stats.sequence_misses,
+            miss_stats.chunks_rerun,
+        );
+    }
 
     let t_fold_phase = Instant::now();
     // ── P2a: fold compaction ────────────────────────────────────────────
@@ -468,7 +690,7 @@ fn try_load_views(
                 }
                 Some(fold_lines) => {
                     let item = &file_params[buffer];
-                    let records = rederive_cached(&f.bytes, item)
+                    let records = rederive_cached(&f.bytes, item, &snapshot)
                         .map_err(|e| format!("fold: re-derive failed for {}: {e}", f.rel_path))?;
                     let (leaders, _, _, _) =
                         glyph_text::text::fold_leaders(&f.bytes, item.wrap_width, item.wrap_mode);
@@ -596,11 +818,12 @@ fn try_load_views(
         Placement::Tiled => {
             let pages: Vec<glyph_layout::layout::PageExtent> =
                 placements.iter().map(|p| p.page).collect();
-            let (rows, bounds_min, bounds_max) = tile_views(
+            let (rows, bounds_min, bounds_max) = tile_views_with_metrics(
                 &mut file_views,
                 &pages,
                 &ends_in_newline,
                 params.line_height as f32,
+                snapshot.metrics,
             );
             (None, rows, bounds_min, bounds_max)
         }
@@ -639,6 +862,7 @@ fn try_load_views(
         painted_flat: matches!(paint_mode, Paint::Flat(_)),
         root: root.to_path_buf(),
         controller,
+        trie: Arc::new(snapshot),
     })
 }
 
@@ -688,13 +912,13 @@ impl RepoLoad {
                 .get(v.group_id as usize)
                 .map_or([1.0; 3], |g| [g.cols[3][0], g.cols[3][1], g.cols[3][2]])
         };
+        let metrics = self.trie.metrics;
+        let cell_area = f64::from(glyph_scene_data::glyph_cell_area(metrics));
         let seg_of = |view: usize, v: &FileView| {
             let s = scale_of(v);
             let tint = if is_flat {
                 let area = (v.width as f64 * v.height as f64).max(1e-3);
-                let ink_frac = (v.slot_count as f64 * glyph_scene_data::GLYPH_CELL_AREA as f64
-                    / area)
-                    .min(1.0);
+                let ink_frac = (v.slot_count as f64 * cell_area / area).min(1.0);
                 let e = (ink_frac * glyph_config::settings().lod.backdrop_gain as f64).min(1.0);
                 let rgb = extension_tint(&v.rel_path);
                 [rgb[0], rgb[1], rgb[2], e as f32]
@@ -705,7 +929,7 @@ impl RepoLoad {
                         let accum = glyph_scene_data::SegTintAccum::from_parts(
                             acc.sum, acc.cells, slot_ink,
                         );
-                        accum.finish(v.slot_count, v.width, v.height)
+                        accum.finish(v.slot_count, v.width, v.height, metrics)
                     }
                     _ => {
                         // The file's slot range folded in arena order: chunk slices
@@ -735,7 +959,7 @@ impl RepoLoad {
                                 base += chunk.len();
                             }
                         }
-                        tint.finish(v.slot_count, v.width, v.height)
+                        tint.finish(v.slot_count, v.width, v.height, metrics)
                     }
                 }
             };
@@ -888,6 +1112,7 @@ impl RepoLoad {
             }),
             controller: self.controller,
             views,
+            trie: Some(self.trie),
         }
     }
 

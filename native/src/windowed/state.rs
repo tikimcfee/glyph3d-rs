@@ -4,7 +4,7 @@
 //! move; `pub(super)` stands in for the same-module privacy these items had
 //! (the app handler constructs and drives every field).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use winit::window::{CursorGrabMode, Window};
@@ -31,8 +31,14 @@ pub(super) struct WindowState {
     pub(super) config: wgpu::SurfaceConfiguration,
     pub(super) depth: wgpu::TextureView,
     pub(super) scene: Box<dyn SceneLike>,
-    /// The scene's draw: built with each scene (`SceneLike::make_renderer`).
+    /// The scene's draw: built with each scene (`SceneLike::make_renderer_shared`).
     pub(super) renderer: Box<dyn glyph_engine::scene::SceneRenderer>,
+    /// Persistent shared Derived pipeline cache reused across `relayout` & `poll_live`
+    /// (zero shader recompilation on live edits or layout switches).
+    pub(super) shared_pipelines: Option<Arc<Mutex<glyph_field_derived::DerivedPipelines>>>,
+    /// Persistent shared `@group(1)` GPU glyph + sparse emoji atlas reused across
+    /// `relayout` & `poll_live` (zero atlas re-upload on live edits or layout switches).
+    pub(super) shared_atlas: Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
     pub(super) start: Instant,
     /// Stage F/G: mouse-look is active only while the pointer is grabbed
     /// (right button held, or backquote toggle).

@@ -7,6 +7,7 @@
 //! `ViewTarget::new` directly).
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 // ── Stage L (L3): pooled view target + composite (the ViewBuilder borrow) ──
 //
@@ -35,11 +36,15 @@ pub(super) const POOL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Un
 /// multisample states and ViewTarget::new's assert).
 pub(super) const SCENE_SAMPLE_COUNT: u32 = 1;
 
-/// The persistent half of the composite: pipeline (targets the DRIVER's
-/// color format), bind group layout, sampler. `target` is sized by
-/// set_viewport; `parity` selects which pool texture the frame draws into.
+/// The persistent half of the composite: shader + layout + cached pipelines
+/// keyed per target `wgpu::TextureFormat` (so one `GlyphRenderer` serves both
+/// onscreen swapchain formats and offscreen capture formats), bind group layout,
+/// sampler. `target` is sized by `fit_target`; `parity` selects which pool
+/// texture the frame draws into.
 pub(super) struct CompositeState {
-    pub(super) pipeline: wgpu::RenderPipeline,
+    pub(super) shader: wgpu::ShaderModule,
+    pub(super) pipeline_layout: wgpu::PipelineLayout,
+    pub(super) pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     pub(super) bind_group_layout: wgpu::BindGroupLayout,
     pub(super) sampler: wgpu::Sampler,
     pub(super) target: Option<ViewTarget>,
@@ -51,6 +56,24 @@ pub(super) struct CompositeState {
     /// was stale by 2026-10-10, when a pixel test measured the tint in
     /// offscreen PNGs. The goldens run no pick, so they are untouched.
     pub(super) selection_fx: Option<SelectionFx>,
+}
+
+impl CompositeState {
+    /// Ensure a composite render pipeline targeting `color_format` is cached.
+    pub(super) fn ensure_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+    ) {
+        self.pipelines.entry(color_format).or_insert_with(|| {
+            super::pipelines::build_composite_pipeline(
+                device,
+                &self.shader,
+                &self.pipeline_layout,
+                color_format,
+            )
+        });
+    }
 }
 
 /// The per-size half: the ping-pong pair of pool textures (re_renderer's

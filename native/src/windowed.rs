@@ -86,7 +86,9 @@ pub struct LiveSource {
     pub content: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
     pub params: glyph_layout::repo::RepoParams,
     pub emoji_sheet: std::path::PathBuf,
-    pub atlas: std::sync::Arc<glyph_text::atlas::Atlas>,
+    /// Optional pre-existing shared GPU glyph atlas to reuse across live edits
+    /// (when `None`, `WindowState` reuses its persistent `SharedGlyphAtlas`).
+    pub shared_atlas: Option<std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>>>,
     pub last_style: std::collections::HashMap<String, glyph_scene_data::seam::SurfaceUpdate>,
     pub backlog: Vec<glyph_scene_data::seam::SurfaceUpdate>,
     pub step: Option<std::sync::mpsc::Sender<LiveStep>>,

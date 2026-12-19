@@ -8,10 +8,10 @@ use agent_scene::agent_transcript::events::ToolStatus;
 use agent_scene::agent_transcript::{AgentSession, TranscriptEvent, TranscriptEventKind};
 use agent_scene::revision::{FileRevision, RevisionEngine};
 use agent_scene::spatial_scene::GlyphGroupBinding;
+use glyph_font::{text_display_cols, Face, FamilyId, FontAtlas};
 use glyph_layout::layout::GlyphArena;
 use glyph_layout::repo::{RepoLayoutMode, RepoParams};
 use glyph_scene_data::{GlyphInstance, GroupRow};
-use glyph_text::atlas::TrieTable;
 use glyph_text::text::{pack_rgba8, CELL_HEIGHT_WORLD, LINE_HEIGHT_FACTOR};
 
 /// The transcript text palette: `[agent_text]` in config/defaults.toml.
@@ -145,14 +145,23 @@ struct StagedBlock {
     byte_len: u32,
 }
 
-/// Lay out colored text lines into glyph instances, and record the block
-/// (`block_item`, its group row) for its view.
+/// World-space monospace cell advance for `family` inside `font_atlas`.
+fn family_cell_width(font_atlas: &FontAtlas, family: FamilyId) -> f32 {
+    let fm = font_atlas.family_metrics(family);
+    let em_height = fm.extents.em_height().max(1.0) as f32;
+    (fm.advance_fu.max(1) as f32 / em_height) * CELL_HEIGHT_WORLD
+}
+
+/// Lay out colored text lines into glyph instances via [`FontAtlas::resolve_text_into`]
+/// (gaining full grapheme-cluster ZWJ/VS16/emoji/CJK/box-drawing support on agent cards),
+/// and record the block (`block_item`, its group row) for its view.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the text, its placement box and the three outputs it appends to, passed apart; not yet bundled"
+    reason = "the text, its placement box, live FontAtlas/family, and the three outputs it appends to"
 )]
 fn layout_colored_lines(
-    trie: &TrieTable,
+    font_atlas: &mut FontAtlas,
+    family: FamilyId,
     lines: &[(String, [u8; 3])],
     start_pos: [f32; 3],
     max_cols: usize,
@@ -162,8 +171,7 @@ fn layout_colored_lines(
     blocks: &mut Vec<StagedBlock>,
     codepoints_decoded: &mut usize,
 ) {
-    let fu_per_world = trie.metrics.em_height_fu as f32 / CELL_HEIGHT_WORLD;
-    let cell_w = trie.metrics.advance_fu as f32 / fu_per_world;
+    let cell_w = family_cell_width(font_atlas, family);
     let line_h = CELL_HEIGHT_WORLD * LINE_HEIGHT_FACTOR;
     // The block's buffer: its lines as staged, a newline after each.
     let byte_len = lines
@@ -177,34 +185,44 @@ fn layout_colored_lines(
         byte_len,
     });
 
+    let mut resolved = Vec::new();
     for (row, (line, color)) in lines.iter().take(max_lines).enumerate() {
-        let mut col = 0;
-        for ch in line.chars().take(max_cols) {
-            *codepoints_decoded += 1;
-            if ch == '\t' {
-                col = (col + 4) & !3;
-                continue;
+        *codepoints_decoded += line.chars().count();
+        let packed = pack_rgba8(*color, 255);
+        let mut base_col = 0u32;
+        for (seg_idx, seg) in line.split('\t').enumerate() {
+            if seg_idx > 0 {
+                base_col = (base_col + 4) & !3;
             }
-            let entry = trie.lookup(ch as u32);
-            if (entry.flags & glyph_text::atlas::FLAG_MISSING) == 0 {
+            if base_col as usize >= max_cols {
+                break;
+            }
+            resolved.clear();
+            let seg_cols = font_atlas.resolve_text_into(family, Face::Regular, seg, &mut resolved);
+            for g in &resolved {
+                let col = base_col + g.col_offset;
+                if col as usize >= max_cols {
+                    break;
+                }
+                let advance = cell_w * f32::from(g.span_cols.max(1));
                 instances.push(GlyphInstance {
                     pos: [
                         start_pos[0] + col as f32 * cell_w,
                         start_pos[1] - row as f32 * line_h,
                         start_pos[2],
                     ],
-                    glyph_id: entry.glyph_id,
+                    glyph_id: g.slot,
                     row: row as u32,
-                    col: col as u32,
-                    color: pack_rgba8(*color, 255),
+                    col,
+                    color: packed,
                     group_id,
-                    advance: cell_w,
+                    advance,
                     height: CELL_HEIGHT_WORLD,
                     flags: 0,
                     _pad: 0,
                 });
             }
-            col += 1;
+            base_col = base_col.saturating_add(seg_cols);
         }
     }
 }
@@ -903,8 +921,8 @@ fn format_revision_card_body(rev: &FileRevision) -> Vec<(String, [u8; 3])> {
 
 /// Stage an Agent Session and its Workdesk into a visual 3D scene with custom layout options.
 pub fn stage_agent_session_with_options(
-    trie: Option<&TrieTable>,
-    _slot_ink: &[Option<[f32; 4]>],
+    mut font_atlas: Option<&mut FontAtlas>,
+    family: FamilyId,
     session: AgentSession,
     revision_engine: RevisionEngine,
     layout_options: agent_scene::spatial_scene::CarrelLayoutOptions,
@@ -947,11 +965,9 @@ pub fn stage_agent_session_with_options(
     let mut blocks: Vec<StagedBlock> = Vec::new();
     let mut codepoints_decoded = 0;
 
-    let fu_per_world = trie
-        .map(|a| a.metrics.em_height_fu as f32 / CELL_HEIGHT_WORLD)
-        .unwrap_or(1000.0);
-    let cell_w = trie
-        .map(|a| a.metrics.advance_fu as f32 / fu_per_world)
+    let cell_w = font_atlas
+        .as_deref()
+        .map(|a| family_cell_width(a, family))
         .unwrap_or(0.60);
     let line_h = CELL_HEIGHT_WORLD * LINE_HEIGHT_FACTOR;
 
@@ -1043,7 +1059,11 @@ pub fn stage_agent_session_with_options(
             };
 
         let unscaled_h = (left_body.len() as f32 * line_h).max(1.0);
-        let max_cols = left_body.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
+        let max_cols = left_body
+            .iter()
+            .map(|(l, _)| text_display_cols(l) as usize)
+            .max()
+            .unwrap_or(1);
         let unscaled_w = (max_cols as f32 * cell_w).max(1.0);
         let s_y = 31.5 / unscaled_h;
         let s_x = 51.0 / unscaled_w;
@@ -1076,9 +1096,10 @@ pub fn stage_agent_session_with_options(
         ));
 
         let base_lh = raw_instances.len() as u32;
-        if let Some(trie) = trie {
+        if let Some(atlas) = font_atlas.as_deref_mut() {
             layout_colored_lines(
-                trie,
+                atlas,
+                family,
                 &left_hdr,
                 [0.0, 0.0, 0.0],
                 80,
@@ -1092,9 +1113,10 @@ pub fn stage_agent_session_with_options(
         record_group(left_hdr_gid, &raw_instances, base_lh, &mut group_info);
 
         let base_lb = raw_instances.len() as u32;
-        if let Some(trie) = trie {
+        if let Some(atlas) = font_atlas.as_deref_mut() {
             layout_colored_lines(
-                trie,
+                atlas,
+                family,
                 &left_body,
                 [0.0, 0.0, 0.0],
                 usize::MAX,
@@ -1109,7 +1131,11 @@ pub fn stage_agent_session_with_options(
 
         // Right Page
         let unscaled_h = (right_body.len() as f32 * line_h).max(1.0);
-        let max_cols = right_body.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
+        let max_cols = right_body
+            .iter()
+            .map(|(l, _)| text_display_cols(l) as usize)
+            .max()
+            .unwrap_or(1);
         let unscaled_w = (max_cols as f32 * cell_w).max(1.0);
         let s_y = 31.5 / unscaled_h;
         let s_x = 51.0 / unscaled_w;
@@ -1142,9 +1168,10 @@ pub fn stage_agent_session_with_options(
         ));
 
         let base_rh = raw_instances.len() as u32;
-        if let Some(trie) = trie {
+        if let Some(atlas) = font_atlas.as_deref_mut() {
             layout_colored_lines(
-                trie,
+                atlas,
+                family,
                 &right_hdr,
                 [0.0, 0.0, 0.0],
                 80,
@@ -1158,9 +1185,10 @@ pub fn stage_agent_session_with_options(
         record_group(right_hdr_gid, &raw_instances, base_rh, &mut group_info);
 
         let base_rb = raw_instances.len() as u32;
-        if let Some(trie) = trie {
+        if let Some(atlas) = font_atlas.as_deref_mut() {
             layout_colored_lines(
-                trie,
+                atlas,
+                family,
                 &right_body,
                 [0.0, 0.0, 0.0],
                 usize::MAX,
@@ -1191,7 +1219,11 @@ pub fn stage_agent_session_with_options(
                 let body_lines = format_revision_card_body(rev);
 
                 let unscaled_h = (body_lines.len() as f32 * line_h).max(1.0);
-                let max_cols = body_lines.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
+                let max_cols = body_lines
+                    .iter()
+                    .map(|(l, _)| text_display_cols(l) as usize)
+                    .max()
+                    .unwrap_or(1);
                 let unscaled_w = (max_cols as f32 * cell_w).max(1.0);
 
                 let s_y = 32.5 / unscaled_h;
@@ -1225,9 +1257,10 @@ pub fn stage_agent_session_with_options(
                 ));
 
                 let base_h = raw_instances.len() as u32;
-                if let Some(trie) = trie {
+                if let Some(atlas) = font_atlas.as_deref_mut() {
                     layout_colored_lines(
-                        trie,
+                        atlas,
+                        family,
                         &header_lines,
                         [0.0, 0.0, 0.0],
                         80,
@@ -1241,9 +1274,10 @@ pub fn stage_agent_session_with_options(
                 record_group(header_gid, &raw_instances, base_h, &mut group_info);
 
                 let base_b = raw_instances.len() as u32;
-                if let Some(trie) = trie {
+                if let Some(atlas) = font_atlas.as_deref_mut() {
                     layout_colored_lines(
-                        trie,
+                        atlas,
+                        family,
                         &body_lines,
                         [0.0, 0.0, 0.0],
                         usize::MAX,
@@ -1261,7 +1295,7 @@ pub fn stage_agent_session_with_options(
 
     // 3. Workdesk Stack Title Labels (stacks queried from ECS above; one
     // group and item per label, ids reserved before the cards)
-    if let Some(trie) = trie {
+    if let Some(atlas) = font_atlas {
         for (i, (stack, trans)) in stacks.into_iter().enumerate() {
             let rev_count = revision_engine
                 .history(&stack.file_path)
@@ -1272,7 +1306,8 @@ pub fn stage_agent_session_with_options(
             let label_gid = label_gid_base + i as u32;
             let base_label = raw_instances.len() as u32;
             layout_colored_lines(
-                trie,
+                atlas,
+                family,
                 &[(label, pal().emphasis)],
                 [trans.x + 1.0, trans.y + 2.0, trans.z + 0.2],
                 55,
@@ -1402,19 +1437,20 @@ pub fn stage_agent_session_with_options(
         pick: None,
         controller: Some(controller),
         views,
+        trie: None,
     }
 }
 
 /// Stage an Agent Session and its Workdesk into a visual 3D scene with default options.
 pub fn stage_agent_session(
-    trie: Option<&TrieTable>,
-    slot_ink: &[Option<[f32; 4]>],
+    font_atlas: Option<&mut FontAtlas>,
+    family: FamilyId,
     session: AgentSession,
     revision_engine: RevisionEngine,
 ) -> StagedText {
     stage_agent_session_with_options(
-        trie,
-        slot_ink,
+        font_atlas,
+        family,
         session,
         revision_engine,
         agent_scene::spatial_scene::CarrelLayoutOptions::default(),

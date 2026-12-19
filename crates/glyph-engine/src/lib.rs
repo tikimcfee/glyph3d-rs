@@ -6,6 +6,8 @@
 //! foundation crates and `agent-scene`, and below the CLI, the launch config and the windows.
 
 use std::path::PathBuf;
+#[cfg(feature = "wgpu")]
+use std::sync::{Arc, Mutex};
 
 use agent_scene::{agent_transcript, spatial_scene};
 use glyph_config as config;
@@ -13,8 +15,9 @@ use glyph_gpu::budget;
 #[cfg(feature = "wgpu")]
 use glyph_gpu::gpu::GpuContext;
 use glyph_layout::layout;
-use glyph_text::{atlas, fold};
+use glyph_text::fold;
 
+pub mod atlas;
 pub mod glyph_scene;
 pub mod layout_stack;
 #[cfg(feature = "wgpu")]
@@ -26,6 +29,7 @@ pub mod scene;
 pub mod staging;
 pub mod text_scene;
 
+pub use atlas::{repo_family_id, EngineAtlas};
 pub use glyph_scene::world;
 
 #[cfg(test)]
@@ -121,34 +125,46 @@ impl Default for SceneCullOptions {
 }
 
 /// Loads a driver starts before it builds its scene (the repo walk and the
-/// atlas, on their own threads), which the build joins instead of doing
-/// them again. Default: none started.
+/// host `EngineAtlas`, on their own threads), which the build joins instead of
+/// doing them again. Default: none started.
 #[derive(Clone, Default)]
 pub struct Prefetch {
     pub walk: std::sync::Arc<
         std::sync::Mutex<Option<std::thread::JoinHandle<glyph_layout::repo::PrefetchedRepo>>>,
     >,
-    pub atlas: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<atlas::Atlas>>>>,
+    pub atlas: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<EngineAtlas>>>>,
 }
 
 /// What building a scene takes beyond its choice (2026-10-31: in place of
 /// the GPU context and colour format it took; a scene holds no device
 /// type, and its renderer is built from it afterwards).
+///
+/// Hosts that already own a shared `DerivedPipelines` + `SharedGlyphAtlas`
+/// (`StageApp`, `Scene3DProvider`, windowed `relayout`/`poll_live`) attach them
+/// via [`Self::with_shared`] so layout writes directly into the shared `FontAtlas`
+/// with zero duplicate GPU atlas upload.
 #[derive(Clone)]
 pub struct SceneLoad {
     /// Where the scene's glyph slots will live.
     pub home: budget::SlotHome,
     pub prefetch: Prefetch,
+    #[cfg(feature = "wgpu")]
+    pub shared_pipelines: Option<Arc<Mutex<glyph_field_derived::DerivedPipelines>>>,
+    #[cfg(feature = "wgpu")]
+    pub shared_atlas: Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
 }
 
 impl SceneLoad {
     #[cfg(feature = "wgpu")]
     /// A wgpu driver's: its adapter's memory and a device copy of the slots.
-    /// Attach background-prefetched loads with [`Self::with_prefetch`].
+    /// Attach background-prefetched loads with [`Self::with_prefetch`] or
+    /// existing shared GPU resources with [`Self::with_shared`].
     pub fn of(ctx: &GpuContext) -> Self {
         Self {
             home: budget::SlotHome::of(ctx),
             prefetch: Prefetch::default(),
+            shared_pipelines: None,
+            shared_atlas: None,
         }
     }
 
@@ -158,12 +174,30 @@ impl SceneLoad {
         Self {
             home: budget::SlotHome::host(),
             prefetch: Prefetch::default(),
+            #[cfg(feature = "wgpu")]
+            shared_pipelines: None,
+            #[cfg(feature = "wgpu")]
+            shared_atlas: None,
         }
     }
 
     /// Attach loads started before the scene is built.
     pub fn with_prefetch(mut self, prefetch: Prefetch) -> Self {
         self.prefetch = prefetch;
+        self
+    }
+
+    /// Attach an existing shared `DerivedPipelines` cache and `SharedGlyphAtlas`
+    /// so layout populates the shared `FontAtlas` in place with zero duplicate
+    /// GPU atlas upload.
+    #[cfg(feature = "wgpu")]
+    pub fn with_shared(
+        mut self,
+        pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
+        atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    ) -> Self {
+        self.shared_pipelines = Some(pipelines);
+        self.shared_atlas = Some(atlas);
         self
     }
 }
@@ -208,14 +242,9 @@ pub fn try_build_scene_with_options(
     try_build_scene_impl(load, choice, camera_mode, cull_opts, false).map(|(scene, _)| scene)
 }
 
-/// Build a GlyphScene from ALREADY-STAGED content — the P1-live entry for
-/// callers that OWN their content (the seam's envelope path: bytes through
-/// `repo::load_items` + `into_staged`, `PickContext::content` injected by
-/// the caller). No probe: this is the offscreen/linked-embedder shape.
-/// Builds the default field (Derived since 2026-10-11);
-/// [`build_scene_from_staged_mode`] takes the mode.
+/// Build a GlyphScene from ALREADY-STAGED content using a standalone [`EngineAtlas`].
 pub fn build_scene_from_staged(
-    atlas: std::sync::Arc<atlas::Atlas>,
+    atlas: EngineAtlas,
     staged: text_scene::StagedText,
     camera_mode: CameraMode,
     cull: bool,
@@ -229,12 +258,9 @@ pub fn build_scene_from_staged(
     )
 }
 
-/// [`build_scene_from_staged`] with the field mode threaded through: the
-/// live loop's rebuilds keep the mode the run was launched with (until
-/// 2026-10-10 they hardcoded Instanced, so a `--field-mode derived` live
-/// session silently rebuilt as Instanced on the first edit).
+/// [`build_scene_from_staged`] with the field mode threaded through.
 pub fn build_scene_from_staged_mode(
-    atlas: std::sync::Arc<atlas::Atlas>,
+    atlas: EngineAtlas,
     staged: text_scene::StagedText,
     camera_mode: CameraMode,
     cull: bool,
@@ -249,18 +275,62 @@ pub fn build_scene_from_staged_mode(
     ))
 }
 
-/// The PROBED twin of [`build_scene_from_staged_mode`] — installs the Debug
-/// panel's read-back channel before type erasure, so a live rebuilt scene
-/// keeps its panel (the windowed live loop's shape: rebuild + restyle while
-/// the viewer watches).
+/// The PROBED twin of [`build_scene_from_staged_mode`].
 pub fn build_scene_from_staged_probed(
-    atlas: std::sync::Arc<atlas::Atlas>,
+    atlas: EngineAtlas,
     staged: text_scene::StagedText,
     camera_mode: CameraMode,
     cull: bool,
     field_mode: glyph_field::GlyphFieldMode,
 ) -> (Box<dyn SceneLike>, Option<glyph_scene::UiProbe>) {
     let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
+    let probe = scene.init_ui_probe();
+    (Box::new(scene), Some(probe))
+}
+
+/// Build a [`GlyphScene`] from already-staged content sharing an existing
+/// `DerivedPipelines` cache and `SharedGlyphAtlas` (zero atlas re-upload).
+#[cfg(feature = "wgpu")]
+pub fn build_scene_from_staged_shared(
+    pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
+    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    trie: Arc<glyph_text::TrieSnapshot>,
+    staged: text_scene::StagedText,
+    camera_mode: CameraMode,
+    cull: bool,
+    field_mode: glyph_field::GlyphFieldMode,
+) -> Box<dyn SceneLike> {
+    Box::new(GlyphScene::new_shared(
+        pipelines,
+        shared_atlas,
+        trie,
+        staged,
+        camera_mode,
+        cull,
+        field_mode,
+    ))
+}
+
+/// Probed twin of [`build_scene_from_staged_shared`] for windowed live rebuilds.
+#[cfg(feature = "wgpu")]
+pub fn build_scene_from_staged_shared_probed(
+    pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
+    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    trie: Arc<glyph_text::TrieSnapshot>,
+    staged: text_scene::StagedText,
+    camera_mode: CameraMode,
+    cull: bool,
+    field_mode: glyph_field::GlyphFieldMode,
+) -> (Box<dyn SceneLike>, Option<glyph_scene::UiProbe>) {
+    let mut scene = GlyphScene::new_shared(
+        pipelines,
+        shared_atlas,
+        trie,
+        staged,
+        camera_mode,
+        cull,
+        field_mode,
+    );
     let probe = scene.init_ui_probe();
     (Box::new(scene), Some(probe))
 }
@@ -320,7 +390,7 @@ pub struct PlacedText {
 /// again (the texts are small: the definition engine's passage and cards).
 pub fn build_text_scene(
     load: &SceneLoad,
-    atlas: std::sync::Arc<atlas::Atlas>,
+    mut atlas: EngineAtlas,
     texts: Vec<PlacedText>,
     params: &glyph_layout::repo::RepoParams,
     camera_mode: CameraMode,
@@ -337,8 +407,18 @@ pub fn build_text_scene(
         field_mode: cull_opts.field_mode,
         ..*params
     };
-    let loaded = repo::load_texts(texts, offsets, &params, Some(&load.home))?;
-    let mut staged = loaded.into_staged(None, &atlas.slot_ink);
+    let emoji = atlas.emoji_source.clone();
+    let loaded = repo::load_texts_with_atlas(
+        texts,
+        offsets,
+        &params,
+        Some(&load.home),
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
+    )?;
+    let slot_ink = atlas.slot_ink_table();
+    let mut staged = loaded.into_staged(None, &slot_ink);
     if let Some(pick) = &mut staged.pick {
         pick.content = Some(content);
     }
@@ -374,8 +454,6 @@ fn build_scene_impl(
             wrap_mode,
             z_wrap_spacing,
         } => {
-            // A one-file repo load (2026-10-11): HyperLayout, flat paint and
-            // whichever field was asked for.
             let params = glyph_layout::repo::RepoParams {
                 wrap_mode: *wrap_mode,
                 z_wrap_spacing: *z_wrap_spacing,
@@ -384,27 +462,78 @@ fn build_scene_impl(
                 field_mode,
                 ..Default::default()
             };
+            #[cfg(feature = "wgpu")]
+            if let (Some(pipelines), Some(shared_atlas)) =
+                (&load.shared_pipelines, &load.shared_atlas)
+            {
+                let (staged, trie) = {
+                    let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+                    let family = repo_family_id(atlas.font_atlas());
+                    let emoji = atlas.emoji_source().cloned();
+                    let loaded = repo::load_file_with_atlas(
+                        file,
+                        *copies,
+                        &params,
+                        Some(&load.home),
+                        atlas.font_atlas_mut(),
+                        family,
+                        emoji.as_deref().map(|s| s.index()),
+                    );
+                    log::info!(
+                        "loaded {}: {} views over one buffer, {} records → {} glyph instances ({} blank/missing dropped)",
+                        file.display(),
+                        loaded.files.len(),
+                        loaded.stats.records,
+                        loaded.stats.instances,
+                        loaded.stats.blanks,
+                    );
+                    let trie = Arc::clone(&loaded.trie);
+                    let slot_ink = atlas.slot_ink_table();
+                    (loaded.into_staged(None, &slot_ink), trie)
+                };
+                let mut scene = GlyphScene::new_shared(
+                    Arc::clone(pipelines),
+                    Arc::clone(shared_atlas),
+                    trie,
+                    staged,
+                    camera_mode,
+                    cull,
+                    field_mode,
+                );
+                scene.set_probe_cluster_mode(matches!(cluster_mode, fold::ClusterMode::Cluster));
+                return glyph(scene);
+            }
+
             let prefetched_atlas_handle = load
                 .prefetch
                 .atlas
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            let atlas = std::sync::Arc::new(match prefetched_atlas_handle {
+            let mut atlas = match prefetched_atlas_handle {
                 Some(handle) => handle.join().expect("prefetched atlas thread panicked"),
-                None => atlas::Atlas::load(emoji_sheet),
-            });
-            let home = &load.home;
-            let load = repo::load_file(file, *copies, &params, Some(home));
+                None => EngineAtlas::open_with_emoji_or_fallback(emoji_sheet),
+            };
+            let emoji = atlas.emoji_source.clone();
+            let loaded = repo::load_file_with_atlas(
+                file,
+                *copies,
+                &params,
+                Some(&load.home),
+                &mut atlas.font_atlas,
+                atlas.family,
+                emoji.as_deref().map(|s| s.index()),
+            );
             log::info!(
                 "loaded {}: {} views over one buffer, {} records → {} glyph instances ({} blank/missing dropped)",
                 file.display(),
-                load.files.len(),
-                load.stats.records,
-                load.stats.instances,
-                load.stats.blanks,
+                loaded.files.len(),
+                loaded.stats.records,
+                loaded.stats.instances,
+                loaded.stats.blanks,
             );
-            let staged = load.into_staged(None, &atlas.slot_ink);
+            let slot_ink = atlas.slot_ink_table();
+            let staged = loaded.into_staged(None, &slot_ink);
             let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
             scene.set_probe_cluster_mode(matches!(cluster_mode, fold::ClusterMode::Cluster));
             glyph(scene)
@@ -420,9 +549,6 @@ fn build_scene_impl(
             let loaded = match cached_opt {
                 Some(loaded) => loaded,
                 None => {
-                    // Fail loud: a session that can't be read (no `agent`, an
-                    // unknown session, a stream off the contract) is the
-                    // finding, never an empty carrel.
                     let loaded = agent_transcript::load_session(agent, session)
                         .unwrap_or_else(|e| panic!("agent session {session:?}: {e}"));
                     if let Ok(mut g) = cached_session.write() {
@@ -433,10 +559,45 @@ fn build_scene_impl(
             };
             let (session, rev_engine) = (*loaded).clone();
 
-            let atlas = std::sync::Arc::new(atlas::Atlas::load(emoji_sheet));
+            #[cfg(feature = "wgpu")]
+            if let (Some(pipelines), Some(shared_atlas)) =
+                (&load.shared_pipelines, &load.shared_atlas)
+            {
+                let (staged, trie) = {
+                    let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+                    let family = repo_family_id(atlas.font_atlas());
+                    let emoji = atlas.emoji_source().cloned();
+                    let staged = staging::stage_agent_session_with_options(
+                        Some(atlas.font_atlas_mut()),
+                        family,
+                        session,
+                        rev_engine,
+                        *layout_options,
+                    );
+                    let trie = Arc::new(glyph_text::TrieSnapshot::new(
+                        atlas.font_atlas_mut(),
+                        family,
+                        glyph_font::Face::Regular,
+                        emoji.as_deref().map(|s| s.index()),
+                    ));
+                    (staged, trie)
+                };
+                let scene = GlyphScene::new_shared(
+                    Arc::clone(pipelines),
+                    Arc::clone(shared_atlas),
+                    trie,
+                    staged,
+                    camera_mode,
+                    cull,
+                    field_mode,
+                );
+                return glyph(scene);
+            }
+
+            let mut atlas = EngineAtlas::open_with_emoji_or_fallback(emoji_sheet);
             let staged = staging::stage_agent_session_with_options(
-                Some(&atlas.trie),
-                &atlas.slot_ink,
+                Some(&mut atlas.font_atlas),
+                atlas.family,
                 session,
                 rev_engine,
                 *layout_options,
@@ -465,75 +626,118 @@ fn build_scene_impl(
                 ..Default::default()
             };
             let t_visual_start = std::time::Instant::now();
-            let prefetched_atlas_handle = load
-                .prefetch
-                .atlas
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
             let prefetched_walk_handle = load
                 .prefetch
                 .walk
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            let home = &load.home;
-            let (load, atlas, atlas_wall) = std::thread::scope(|s| {
-                let atlas_handle = s.spawn(move || {
-                    let t = std::time::Instant::now();
-                    let a = if let Some(h) = prefetched_atlas_handle {
-                        let res = h.join().expect("prefetched atlas thread panicked");
-                        log::info!("joined prefetched atlas in {:?}", t.elapsed());
-                        res
-                    } else {
-                        atlas::Atlas::load(emoji_sheet)
-                    };
-                    (a, t.elapsed())
-                });
-                let prefetched = if let Some(h) = prefetched_walk_handle {
-                    let t_wait = std::time::Instant::now();
-                    let res = h.join().unwrap_or_else(|_| {
-                        glyph_layout::repo::prefetch_repo(dir, params, *strategy)
-                    });
-                    log::info!("joined prefetched repo in {:?}", t_wait.elapsed());
-                    res
-                } else {
-                    glyph_layout::repo::prefetch_repo(dir, params, *strategy)
+            let prefetched = if let Some(h) = prefetched_walk_handle {
+                let t_wait = std::time::Instant::now();
+                let res = h
+                    .join()
+                    .unwrap_or_else(|_| repo::walk_only_prefetched(dir, params));
+                log::info!("joined prefetched repo in {:?}", t_wait.elapsed());
+                res
+            } else {
+                repo::walk_only_prefetched(dir, params)
+            };
+
+            #[cfg(feature = "wgpu")]
+            if let (Some(pipelines), Some(shared_atlas)) =
+                (&load.shared_pipelines, &load.shared_atlas)
+            {
+                let t_staged_all = std::time::Instant::now();
+                let (staged, trie) = {
+                    let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+                    let family = repo_family_id(atlas.font_atlas());
+                    let emoji = atlas.emoji_source().cloned();
+                    let loaded = repo::load_repo_from_prefetched_with_atlas(
+                        dir,
+                        prefetched,
+                        &params,
+                        *strategy,
+                        Some(&load.home),
+                        layout::GlyphArena::new(),
+                        None,
+                        atlas.font_atlas_mut(),
+                        family,
+                        emoji.as_deref().map(|s| s.index()),
+                    );
+                    loaded.print_stats();
+                    let trie = Arc::clone(&loaded.trie);
+                    let slot_ink = atlas.slot_ink_table();
+                    (loaded.into_staged(focus.as_deref(), &slot_ink), trie)
                 };
-                let arena = layout::GlyphArena::new();
-                let load = repo::load_repo_from_prefetched(
-                    dir,
-                    prefetched,
-                    &params,
-                    *strategy,
-                    Some(home),
-                    arena,
-                    None,
+                let staged_dur = t_staged_all.elapsed();
+                let t_scene = std::time::Instant::now();
+                let mut scene = GlyphScene::new_shared(
+                    Arc::clone(pipelines),
+                    Arc::clone(shared_atlas),
+                    trie,
+                    staged,
+                    camera_mode,
+                    cull,
+                    field_mode,
                 );
-                let (a, dur) = atlas_handle.join().expect("atlas load thread panicked");
-                (load, a, dur)
-            });
-            load.print_stats();
+                scene.set_probe_layout_mode(*layout_mode);
+                scene.set_probe_strategy(*strategy);
+                let scene_dur = t_scene.elapsed();
+                let visual_total = t_visual_start.elapsed();
+                println!(
+                    "visual: shared atlas | layout+staged {:.3}s | scene {:.3}s | total visual init {:.3}s",
+                    staged_dur.as_secs_f64(),
+                    scene_dur.as_secs_f64(),
+                    visual_total.as_secs_f64(),
+                );
+                return glyph(scene);
+            }
+
+            let prefetched_atlas_handle = load
+                .prefetch
+                .atlas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let t_atlas = std::time::Instant::now();
+            let mut atlas = if let Some(h) = prefetched_atlas_handle {
+                let res = h.join().expect("prefetched atlas thread panicked");
+                log::info!("joined prefetched atlas in {:?}", t_atlas.elapsed());
+                res
+            } else {
+                EngineAtlas::open_with_emoji_or_fallback(emoji_sheet)
+            };
+            let atlas_wall = t_atlas.elapsed();
+
+            let emoji = atlas.emoji_source.clone();
+            let loaded = repo::load_repo_from_prefetched_with_atlas(
+                dir,
+                prefetched,
+                &params,
+                *strategy,
+                Some(&load.home),
+                layout::GlyphArena::new(),
+                None,
+                &mut atlas.font_atlas,
+                atlas.family,
+                emoji.as_deref().map(|s| s.index()),
+            );
+            loaded.print_stats();
 
             let t_staged = std::time::Instant::now();
-            let staged = load.into_staged(focus.as_deref(), &atlas.slot_ink);
+            let slot_ink = atlas.slot_ink_table();
+            let staged = loaded.into_staged(focus.as_deref(), &slot_ink);
             let staged_dur = t_staged.elapsed();
 
             let t_scene = std::time::Instant::now();
-            let mut scene = GlyphScene::new(
-                std::sync::Arc::new(atlas),
-                staged,
-                camera_mode,
-                cull,
-                field_mode,
-            );
+            let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
             scene.set_probe_layout_mode(*layout_mode);
             scene.set_probe_strategy(*strategy);
             let scene_dur = t_scene.elapsed();
             let visual_total = t_visual_start.elapsed();
 
             println!(
-                "visual: atlas {:.3}s (concurrent) | staged {:.3}s | scene {:.3}s | total visual init {:.3}s",
+                "visual: atlas {:.3}s | staged {:.3}s | scene {:.3}s | total visual init {:.3}s",
                 atlas_wall.as_secs_f64(),
                 staged_dur.as_secs_f64(),
                 scene_dur.as_secs_f64(),
@@ -544,40 +748,6 @@ fn build_scene_impl(
     }
 }
 
-fn verify_atlas_assets(
-    atlas_dir: &std::path::Path,
-    emoji_sheet: &std::path::Path,
-) -> Result<(), String> {
-    for name in ["curves.bin", "glyphmap.bin", "glyphs.bin", "codepoints.bin"] {
-        let path = atlas_dir.join(name);
-        let meta = std::fs::metadata(&path).map_err(|e| {
-            format!(
-                "missing or unreadable baked atlas asset {}: {e}",
-                path.display()
-            )
-        })?;
-        if !meta.is_file() {
-            return Err(format!(
-                "baked atlas asset is not a regular file: {}",
-                path.display()
-            ));
-        }
-    }
-    let emoji_meta = std::fs::metadata(emoji_sheet).map_err(|e| {
-        format!(
-            "missing or unreadable emoji sheet {}: {e}",
-            emoji_sheet.display()
-        )
-    })?;
-    if !emoji_meta.is_file() {
-        return Err(format!(
-            "emoji sheet is not a regular file: {}",
-            emoji_sheet.display()
-        ));
-    }
-    Ok(())
-}
-
 fn panic_payload_to_string(context: &str, payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         format!("{context} failed: {s}")
@@ -586,17 +756,6 @@ fn panic_payload_to_string(context: &str, payload: Box<dyn std::any::Any + Send>
     } else {
         format!("{context} failed with non-string panic")
     }
-}
-
-fn try_load_atlas_from(
-    atlas_dir: &std::path::Path,
-    emoji_sheet: &std::path::Path,
-) -> Result<atlas::Atlas, String> {
-    verify_atlas_assets(atlas_dir, emoji_sheet)?;
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        atlas::Atlas::load_from(atlas_dir, emoji_sheet)
-    }))
-    .map_err(|payload| panic_payload_to_string("atlas load", payload))
 }
 
 fn try_build_scene_impl(
@@ -628,19 +787,70 @@ fn try_build_scene_impl(
                 field_mode,
                 ..Default::default()
             };
+            #[cfg(feature = "wgpu")]
+            if let (Some(pipelines), Some(shared_atlas)) =
+                (&load.shared_pipelines, &load.shared_atlas)
+            {
+                let (staged, trie) = {
+                    let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+                    let family = repo_family_id(atlas.font_atlas());
+                    let emoji = atlas.emoji_source().cloned();
+                    let loaded = repo::try_load_file_with_atlas(
+                        file,
+                        *copies,
+                        &params,
+                        Some(&load.home),
+                        atlas.font_atlas_mut(),
+                        family,
+                        emoji.as_deref().map(|s| s.index()),
+                    )?;
+                    log::info!(
+                        "loaded {}: {} views over one buffer, {} records → {} glyph instances ({} blank/missing dropped)",
+                        file.display(),
+                        loaded.files.len(),
+                        loaded.stats.records,
+                        loaded.stats.instances,
+                        loaded.stats.blanks,
+                    );
+                    let trie = Arc::clone(&loaded.trie);
+                    let slot_ink = atlas.slot_ink_table();
+                    (loaded.into_staged(None, &slot_ink), trie)
+                };
+                let mut scene = GlyphScene::new_shared(
+                    Arc::clone(pipelines),
+                    Arc::clone(shared_atlas),
+                    trie,
+                    staged,
+                    camera_mode,
+                    cull,
+                    field_mode,
+                );
+                scene.set_probe_cluster_mode(matches!(cluster_mode, fold::ClusterMode::Cluster));
+                return Ok(glyph(scene));
+            }
+
             let prefetched_atlas_handle = load
                 .prefetch
                 .atlas
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            let atlas = std::sync::Arc::new(match prefetched_atlas_handle {
+            let mut atlas = match prefetched_atlas_handle {
                 Some(handle) => handle
                     .join()
                     .map_err(|p| panic_payload_to_string("prefetched atlas", p))?,
-                None => try_load_atlas_from(&glyph_text::atlas_dir(), emoji_sheet)?,
-            });
-            let loaded = repo::try_load_file(file, *copies, &params, Some(&load.home))?;
+                None => EngineAtlas::open(Some(emoji_sheet))?,
+            };
+            let emoji = atlas.emoji_source.clone();
+            let loaded = repo::try_load_file_with_atlas(
+                file,
+                *copies,
+                &params,
+                Some(&load.home),
+                &mut atlas.font_atlas,
+                atlas.family,
+                emoji.as_deref().map(|s| s.index()),
+            )?;
             log::info!(
                 "loaded {}: {} views over one buffer, {} records → {} glyph instances ({} blank/missing dropped)",
                 file.display(),
@@ -649,7 +859,8 @@ fn try_build_scene_impl(
                 loaded.stats.instances,
                 loaded.stats.blanks,
             );
-            let staged = loaded.into_staged(None, &atlas.slot_ink);
+            let slot_ink = atlas.slot_ink_table();
+            let staged = loaded.into_staged(None, &slot_ink);
             let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
             scene.set_probe_cluster_mode(matches!(cluster_mode, fold::ClusterMode::Cluster));
             Ok(glyph(scene))
@@ -674,11 +885,46 @@ fn try_build_scene_impl(
                 }
             };
             let (session, rev_engine) = (*loaded).clone();
-            let atlas =
-                std::sync::Arc::new(try_load_atlas_from(&glyph_text::atlas_dir(), emoji_sheet)?);
+
+            #[cfg(feature = "wgpu")]
+            if let (Some(pipelines), Some(shared_atlas)) =
+                (&load.shared_pipelines, &load.shared_atlas)
+            {
+                let (staged, trie) = {
+                    let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+                    let family = repo_family_id(atlas.font_atlas());
+                    let emoji = atlas.emoji_source().cloned();
+                    let staged = staging::stage_agent_session_with_options(
+                        Some(atlas.font_atlas_mut()),
+                        family,
+                        session,
+                        rev_engine,
+                        *layout_options,
+                    );
+                    let trie = Arc::new(glyph_text::TrieSnapshot::new(
+                        atlas.font_atlas_mut(),
+                        family,
+                        glyph_font::Face::Regular,
+                        emoji.as_deref().map(|s| s.index()),
+                    ));
+                    (staged, trie)
+                };
+                let scene = GlyphScene::new_shared(
+                    Arc::clone(pipelines),
+                    Arc::clone(shared_atlas),
+                    trie,
+                    staged,
+                    camera_mode,
+                    cull,
+                    field_mode,
+                );
+                return Ok(glyph(scene));
+            }
+
+            let mut atlas = EngineAtlas::open(Some(emoji_sheet))?;
             let staged = staging::stage_agent_session_with_options(
-                Some(&atlas.trie),
-                &atlas.slot_ink,
+                Some(&mut atlas.font_atlas),
+                atlas.family,
                 session,
                 rev_engine,
                 *layout_options,
@@ -703,16 +949,6 @@ fn try_build_scene_impl(
                     dir.display()
                 ));
             }
-            let atlas_dir = glyph_text::atlas_dir();
-            let prefetched_atlas_handle = load
-                .prefetch
-                .atlas
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if prefetched_atlas_handle.is_none() {
-                verify_atlas_assets(&atlas_dir, emoji_sheet)?;
-            }
             let params = glyph_layout::repo::RepoParams {
                 wrap_mode: *wrap_mode,
                 z_wrap_spacing: *z_wrap_spacing,
@@ -729,66 +965,107 @@ fn try_build_scene_impl(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            let home = &load.home;
-            let (loaded, atlas, atlas_wall) = std::thread::scope(|s| {
-                let atlas_dir_ref = &atlas_dir;
-                let atlas_handle = s.spawn(
-                    move || -> Result<(atlas::Atlas, std::time::Duration), String> {
-                        let t = std::time::Instant::now();
-                        let a = if let Some(h) = prefetched_atlas_handle {
-                            let res = h
-                                .join()
-                                .map_err(|p| panic_payload_to_string("prefetched atlas", p))?;
-                            log::info!("joined prefetched atlas in {:?}", t.elapsed());
-                            res
-                        } else {
-                            try_load_atlas_from(atlas_dir_ref, emoji_sheet)?
-                        };
-                        Ok((a, t.elapsed()))
-                    },
-                );
-                let prefetched = if let Some(h) = prefetched_walk_handle {
-                    let t_wait = std::time::Instant::now();
-                    let res = h.join().unwrap_or_else(|_| {
-                        glyph_layout::repo::prefetch_repo(dir, params, *strategy)
-                    });
-                    log::info!("joined prefetched repo in {:?}", t_wait.elapsed());
-                    res
-                } else {
-                    glyph_layout::repo::prefetch_repo(dir, params, *strategy)
-                };
-                let arena = layout::GlyphArena::new();
-                let load_res = repo::try_load_repo_from_prefetched(
-                    dir,
-                    prefetched,
-                    &params,
-                    *strategy,
-                    Some(home),
-                    arena,
-                    None,
-                );
-                let atlas_res = atlas_handle
+            let prefetched = if let Some(h) = prefetched_walk_handle {
+                let t_wait = std::time::Instant::now();
+                let res = h
                     .join()
-                    .map_err(|p| panic_payload_to_string("atlas load thread", p))?;
-                match (load_res, atlas_res) {
-                    (Ok(loaded), Ok((a, dur))) => Ok((loaded, a, dur)),
-                    (Err(e), _) => Err(e),
-                    (_, Err(e)) => Err(e),
-                }
-            })?;
+                    .unwrap_or_else(|_| repo::walk_only_prefetched(dir, params));
+                log::info!("joined prefetched repo in {:?}", t_wait.elapsed());
+                res
+            } else {
+                repo::walk_only_prefetched(dir, params)
+            };
+
+            #[cfg(feature = "wgpu")]
+            if let (Some(pipelines), Some(shared_atlas)) =
+                (&load.shared_pipelines, &load.shared_atlas)
+            {
+                let t_staged_all = std::time::Instant::now();
+                let (staged, trie) = {
+                    let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+                    let family = repo_family_id(atlas.font_atlas());
+                    let emoji = atlas.emoji_source().cloned();
+                    let loaded = repo::try_load_repo_from_prefetched_with_atlas(
+                        dir,
+                        prefetched,
+                        &params,
+                        *strategy,
+                        Some(&load.home),
+                        layout::GlyphArena::new(),
+                        None,
+                        atlas.font_atlas_mut(),
+                        family,
+                        emoji.as_deref().map(|s| s.index()),
+                    )?;
+                    let trie = Arc::clone(&loaded.trie);
+                    let slot_ink = atlas.slot_ink_table();
+                    (loaded.into_staged(focus.as_deref(), &slot_ink), trie)
+                };
+                let staged_dur = t_staged_all.elapsed();
+                let t_scene = std::time::Instant::now();
+                let mut scene = GlyphScene::new_shared(
+                    Arc::clone(pipelines),
+                    Arc::clone(shared_atlas),
+                    trie,
+                    staged,
+                    camera_mode,
+                    cull,
+                    field_mode,
+                );
+                scene.set_probe_layout_mode(*layout_mode);
+                scene.set_probe_strategy(*strategy);
+                let scene_dur = t_scene.elapsed();
+                let visual_total = t_visual_start.elapsed();
+                tracing::info!(
+                    target: "glyph_engine::repo",
+                    dir = %dir.display(),
+                    staged_ms = staged_dur.as_secs_f64() * 1000.0,
+                    scene_ms = scene_dur.as_secs_f64() * 1000.0,
+                    total_ms = visual_total.as_secs_f64() * 1000.0,
+                    "built 3D repo scene (shared atlas)"
+                );
+                return Ok(glyph(scene));
+            }
+
+            let prefetched_atlas_handle = load
+                .prefetch
+                .atlas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let t_atlas = std::time::Instant::now();
+            let mut atlas = if let Some(h) = prefetched_atlas_handle {
+                let res = h
+                    .join()
+                    .map_err(|p| panic_payload_to_string("prefetched atlas", p))?;
+                log::info!("joined prefetched atlas in {:?}", t_atlas.elapsed());
+                res
+            } else {
+                EngineAtlas::open(Some(emoji_sheet))?
+            };
+            let atlas_wall = t_atlas.elapsed();
+
+            let emoji = atlas.emoji_source.clone();
+            let loaded = repo::try_load_repo_from_prefetched_with_atlas(
+                dir,
+                prefetched,
+                &params,
+                *strategy,
+                Some(&load.home),
+                layout::GlyphArena::new(),
+                None,
+                &mut atlas.font_atlas,
+                atlas.family,
+                emoji.as_deref().map(|s| s.index()),
+            )?;
 
             let t_staged = std::time::Instant::now();
-            let staged = loaded.into_staged(focus.as_deref(), &atlas.slot_ink);
+            let slot_ink = atlas.slot_ink_table();
+            let staged = loaded.into_staged(focus.as_deref(), &slot_ink);
             let staged_dur = t_staged.elapsed();
 
             let t_scene = std::time::Instant::now();
-            let mut scene = GlyphScene::new(
-                std::sync::Arc::new(atlas),
-                staged,
-                camera_mode,
-                cull,
-                field_mode,
-            );
+            let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
             scene.set_probe_layout_mode(*layout_mode);
             scene.set_probe_strategy(*strategy);
             let scene_dur = t_scene.elapsed();

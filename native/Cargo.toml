@@ -15,6 +15,7 @@ path = "src/lib.rs"
 # Latest stable wgpu (v30.x). Let cargo resolve within the major line.
 wgpu = { version = "30", optional = true }
 # Foundation text metrics, fold, codepoint trie, Slug/emoji atlas, and float tables.
+glyph-font = { path = "../crates/glyph-font", default-features = false }
 glyph-text = { path = "../crates/glyph-text", default-features = false, features = ["clap"] }
 # Settings schema, defaults.toml, library enums, and runtime override hook.
 glyph-config = { path = "../crates/glyph-config", default-features = false, features = ["clap"] }

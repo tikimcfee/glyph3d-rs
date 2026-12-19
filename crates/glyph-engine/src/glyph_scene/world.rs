@@ -6,23 +6,31 @@
 //! camera poses, and environment settings every frame with incremental GPU uploads.
 
 use std::path::Path;
-use std::sync::Arc;
+#[cfg(feature = "wgpu")]
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use glam::{Affine3A, Quat, Vec3};
 pub use glyph_config::EnvironmentMode;
 pub use glyph_field::GlyphFieldMode;
 use glyph_layout::layout::GlyphArena;
-use glyph_layout::repo::{prefetch_repo, RepoLayoutMode, RepoParams, Strategy, WalkResult};
+use glyph_layout::repo::{RepoLayoutMode, RepoParams, Strategy, WalkResult};
 use glyph_scene_data::layout_types::RepoFile;
 pub use glyph_scene_data::MeshInstance;
 use glyph_scene_graph::{Appearance, Similarity};
-use glyph_text::atlas::Atlas;
 
-/// Load the shared Slug + emoji glyph atlas once for live world rendering.
+#[cfg(feature = "wgpu")]
+use crate::atlas::repo_family_id;
+use crate::atlas::EngineAtlas;
+
+/// Load a host-side Slug + lazy sparse-emoji glyph atlas for standalone live world rendering.
+///
+/// Hosts that already own a shared `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` (such as Stage's
+/// `StageCompositor`) should prefer [`build_world_blocks_scene_shared`] and
+/// [`build_repo_world_scene_shared`] to avoid allocating a second atlas.
 #[must_use]
-pub fn load_default_world_atlas() -> Arc<Atlas> {
-    Arc::new(Atlas::load(&glyph_text::default_emoji_sheet()))
+pub fn load_default_world_atlas() -> EngineAtlas {
+    EngineAtlas::open_default()
 }
 
 /// Construct a premultiplied-alpha [`MeshInstance`] from position, Euler YXZ rotation,
@@ -49,7 +57,9 @@ pub fn world_mesh_instance(
 }
 
 use super::{CameraMode, GlyphScene};
-use crate::repo::{load_items, try_load_repo_from_prefetched};
+use crate::repo::{
+    load_items_with_atlas, try_load_repo_from_prefetched_with_atlas, walk_only_prefetched,
+};
 
 /// One procedural 3D Slug text block staged into a live world [`GlyphScene`].
 #[derive(Clone, Debug, PartialEq)]
@@ -77,22 +87,7 @@ impl Default for WorldBlockSpec {
     }
 }
 
-/// Build a live 3D [`GlyphScene`] directly from caller-owned procedural text blocks.
-///
-/// Each block becomes a first-class group node (`gid = 0..blocks.len()`) sharing one
-/// `DerivedField` GPU glyph arena. Static frustum culling is disabled for procedural worlds
-/// so dynamically rotating or flying text blocks never clip against stale initial bounds.
-pub fn build_world_blocks_scene(
-    atlas: Arc<Atlas>,
-    blocks: &[WorldBlockSpec],
-    field_mode: GlyphFieldMode,
-) -> GlyphScene {
-    let params = RepoParams {
-        field_mode,
-        layout_mode: RepoLayoutMode::Shelf,
-        ..Default::default()
-    };
-
+fn build_world_block_files(blocks: &[WorldBlockSpec]) -> (Vec<RepoFile>, bool) {
     let empty = blocks.is_empty();
     let files: Vec<RepoFile> = if empty {
         vec![RepoFile::in_memory("empty.txt", b" ".to_vec())]
@@ -115,20 +110,15 @@ pub fn build_world_blocks_scene(
             })
             .collect()
     };
+    (files, empty)
+}
 
-    let walk = WalkResult::from_files(files);
-    let load = load_items(
-        walk,
-        Duration::ZERO,
-        Path::new("."),
-        &params,
-        Strategy::Hyper,
-        None,
-    );
-    let group_ids: Vec<u32> = load.files.iter().map(|f| f.group_id).collect();
-    let staged = load.into_staged(None, &atlas.slot_ink);
-
-    let mut scene = GlyphScene::new(atlas, staged, CameraMode::Fly, false, field_mode);
+fn finish_world_blocks_scene(
+    mut scene: GlyphScene,
+    blocks: &[WorldBlockSpec],
+    group_ids: &[u32],
+    empty: bool,
+) -> GlyphScene {
     // Give procedural worlds a generous camera range so far horizon/monuments never clip,
     // and disable greeking so 3D code gallery walls stay razor-sharp at any viewing distance.
     scene.fit = scene.fit.max(300.0);
@@ -148,10 +138,101 @@ pub fn build_world_blocks_scene(
     scene
 }
 
-/// Build a live 3D [`GlyphScene`] directly from a real repository directory on disk so it
-/// renders natively into Stage's 3D world space without a container window.
+/// Build a live 3D [`GlyphScene`] directly from caller-owned procedural text blocks
+/// using a standalone host [`EngineAtlas`].
+///
+/// Each block becomes a first-class group node (`gid = 0..blocks.len()`) sharing one
+/// `DerivedField` GPU glyph arena. Static frustum culling is disabled for procedural worlds
+/// so dynamically rotating or flying text blocks never clip against stale initial bounds.
+pub fn build_world_blocks_scene(
+    mut atlas: EngineAtlas,
+    blocks: &[WorldBlockSpec],
+    field_mode: GlyphFieldMode,
+) -> GlyphScene {
+    let params = RepoParams {
+        field_mode,
+        layout_mode: RepoLayoutMode::Shelf,
+        ..Default::default()
+    };
+
+    let (files, empty) = build_world_block_files(blocks);
+    let walk = WalkResult::from_files(files);
+    let emoji = atlas.emoji_source.clone();
+    let load = load_items_with_atlas(
+        walk,
+        Duration::ZERO,
+        Path::new("."),
+        &params,
+        Strategy::Hyper,
+        None,
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
+    );
+    let group_ids: Vec<u32> = load.files.iter().map(|f| f.group_id).collect();
+    let slot_ink = atlas.slot_ink_table();
+    let staged = load.into_staged(None, &slot_ink);
+
+    let scene = GlyphScene::new(atlas, staged, CameraMode::Fly, false, field_mode);
+    finish_world_blocks_scene(scene, blocks, &group_ids, empty)
+}
+
+/// Build a live 3D [`GlyphScene`] from procedural text blocks directly into a shared
+/// `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` + `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
+/// (Stage's `WorldFieldHost` zero-duplicate-atlas path).
+#[cfg(feature = "wgpu")]
+pub fn build_world_blocks_scene_shared(
+    pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
+    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    blocks: &[WorldBlockSpec],
+    field_mode: GlyphFieldMode,
+) -> GlyphScene {
+    let params = RepoParams {
+        field_mode,
+        layout_mode: RepoLayoutMode::Shelf,
+        ..Default::default()
+    };
+
+    let (files, empty) = build_world_block_files(blocks);
+    let walk = WalkResult::from_files(files);
+    let (staged, group_ids, trie) = {
+        let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+        let family = repo_family_id(atlas.font_atlas());
+        let emoji = atlas.emoji_source().cloned();
+        let load = load_items_with_atlas(
+            walk,
+            Duration::ZERO,
+            Path::new("."),
+            &params,
+            Strategy::Hyper,
+            None,
+            atlas.font_atlas_mut(),
+            family,
+            emoji.as_deref().map(|s| s.index()),
+        );
+        let group_ids: Vec<u32> = load.files.iter().map(|f| f.group_id).collect();
+        let trie = Arc::clone(&load.trie);
+        let slot_ink = atlas.slot_ink_table();
+        let staged = load.into_staged(None, &slot_ink);
+        (staged, group_ids, trie)
+    };
+
+    let scene = GlyphScene::new_shared(
+        pipelines,
+        shared_atlas,
+        trie,
+        staged,
+        CameraMode::Fly,
+        false,
+        field_mode,
+    );
+    finish_world_blocks_scene(scene, blocks, &group_ids, empty)
+}
+
+/// Build a live 3D [`GlyphScene`] directly from a real repository directory on disk
+/// using a standalone host [`EngineAtlas`].
 pub fn build_repo_world_scene(
-    atlas: Arc<Atlas>,
+    mut atlas: EngineAtlas,
     dir: &Path,
     layout_mode: RepoLayoutMode,
     field_mode: GlyphFieldMode,
@@ -162,8 +243,9 @@ pub fn build_repo_world_scene(
         layout_mode,
         ..Default::default()
     };
-    let prefetched = prefetch_repo(dir, params, Strategy::Hyper);
-    let load = try_load_repo_from_prefetched(
+    let prefetched = walk_only_prefetched(dir, params);
+    let emoji = atlas.emoji_source.clone();
+    let load = try_load_repo_from_prefetched_with_atlas(
         dir,
         prefetched,
         &params,
@@ -171,9 +253,65 @@ pub fn build_repo_world_scene(
         home,
         GlyphArena::new(),
         None,
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
     )?;
-    let staged = load.into_staged(None, &atlas.slot_ink);
+    let slot_ink = atlas.slot_ink_table();
+    let staged = load.into_staged(None, &slot_ink);
     let mut scene = GlyphScene::new(atlas, staged, CameraMode::Fly, true, field_mode);
+    scene.set_environment(EnvironmentMode::Ground, None);
+    Ok(scene)
+}
+
+/// Build a live 3D repository [`GlyphScene`] directly into a shared
+/// `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` + `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
+/// (Stage's `WorldFieldHost` zero-duplicate-atlas path).
+#[cfg(feature = "wgpu")]
+pub fn build_repo_world_scene_shared(
+    pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
+    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    dir: &Path,
+    layout_mode: RepoLayoutMode,
+    field_mode: GlyphFieldMode,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+) -> Result<GlyphScene, String> {
+    let params = RepoParams {
+        field_mode,
+        layout_mode,
+        ..Default::default()
+    };
+    let prefetched = walk_only_prefetched(dir, params);
+    let (staged, trie) = {
+        let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+        let family = repo_family_id(atlas.font_atlas());
+        let emoji = atlas.emoji_source().cloned();
+        let load = try_load_repo_from_prefetched_with_atlas(
+            dir,
+            prefetched,
+            &params,
+            Strategy::Hyper,
+            home,
+            GlyphArena::new(),
+            None,
+            atlas.font_atlas_mut(),
+            family,
+            emoji.as_deref().map(|s| s.index()),
+        )?;
+        let trie = Arc::clone(&load.trie);
+        let slot_ink = atlas.slot_ink_table();
+        let staged = load.into_staged(None, &slot_ink);
+        (staged, trie)
+    };
+    let mut scene = GlyphScene::new_shared(
+        pipelines,
+        shared_atlas,
+        trie,
+        staged,
+        CameraMode::Fly,
+        true,
+        field_mode,
+    );
     scene.set_environment(EnvironmentMode::Ground, None);
     Ok(scene)
 }
