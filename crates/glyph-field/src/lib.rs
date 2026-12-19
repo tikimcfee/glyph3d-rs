@@ -28,7 +28,7 @@ pub use field::{split_at_chunks, GlyphField};
 #[cfg(feature = "wgpu")]
 pub use field_core::{FieldCore, FieldPipelines, FieldShape};
 pub use footprint::{analytic_source, Footprint};
-pub use host_slots::{BlockUploadPlan, HostSlots};
+pub use host_slots::{BlockUploadPlan, HostSlots, ReleasedPatch};
 pub use mode::{GlyphFieldMode, ParseGlyphFieldModeError};
 pub use records::{
     pack_bbox_u8, pack_glyphmap_texel, EmojiAtlasParams, FieldParams, GlesDrawUniform,

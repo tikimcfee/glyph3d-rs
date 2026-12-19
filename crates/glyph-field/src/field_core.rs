@@ -36,10 +36,10 @@ pub struct FieldShape<'a> {
 /// compiling duplicate shaders or pipelines.
 pub struct FieldPipelines {
     layouts: FieldLayouts,
-    quad_index_buffer: wgpu::Buffer,
     shader_label: &'static str,
     shader_source: &'static str,
     gles_shader_source: Option<String>,
+    gles_shader_fn: Option<fn(&'static str) -> String>,
     gles_vertex_layout: Option<wgpu::VertexBufferLayout<'static>>,
     hw_shader: Option<wgpu::ShaderModule>,
     analytic_shader: Option<wgpu::ShaderModule>,
@@ -54,20 +54,12 @@ impl FieldPipelines {
     pub fn new(device: &wgpu::Device, shape: &FieldShape<'_>) -> Self {
         let p = shape.label_prefix;
         let layouts = FieldLayouts::new(device, p, shape.chunk_extra_layout);
-        let quad_index_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some(&format!("{p}quad index buffer")),
-                contents: bytemuck::cast_slice(&[0u16, 1, 2, 0, 2, 3]),
-                usage: wgpu::BufferUsages::INDEX,
-            },
-        );
         Self {
             layouts,
-            quad_index_buffer,
             shader_label: shape.shader_label,
             shader_source: shape.shader_source,
             gles_shader_source: shape.gles_shader_source.clone(),
+            gles_shader_fn: None,
             gles_vertex_layout: shape.gles_vertex_layout.clone(),
             hw_shader: None,
             analytic_shader: None,
@@ -76,12 +68,26 @@ impl FieldPipelines {
         }
     }
 
+    /// Supply a lazy WGSL transformer for the GLES 3.1 downlevel variant so
+    /// desktop hosts avoid eager WGSL string rewriting when GLES pipelines are
+    /// never requested.
+    pub fn with_gles_shader_fn(mut self, f: fn(&'static str) -> String) -> Self {
+        self.gles_shader_fn = Some(f);
+        self
+    }
+
+    /// True if the GLES 3.1 WGSL source string has been materialized (either
+    /// eagerly via `FieldShape::gles_shader_source` or lazily on first GLES build).
+    pub fn has_materialized_gles_source(&self) -> bool {
+        self.gles_shader_source.is_some()
+    }
+
     pub fn layouts(&self) -> &FieldLayouts {
         &self.layouts
     }
 
     pub fn quad_index_buffer(&self) -> &wgpu::Buffer {
-        &self.quad_index_buffer
+        self.layouts.quad_index_buffer()
     }
 
     /// Look up an already-cached pipeline for `targets` without mutating.
@@ -113,6 +119,11 @@ impl FieldPipelines {
         let p = self.layouts.label_prefix();
         if targets.gles_downlevel {
             if self.gles_shader.is_none() {
+                if self.gles_shader_source.is_none() {
+                    if let Some(build) = self.gles_shader_fn {
+                        self.gles_shader_source = Some(build(self.shader_source));
+                    }
+                }
                 let src = self
                     .gles_shader_source
                     .as_deref()
@@ -306,14 +317,7 @@ impl<S: SlotRecord> FieldCore<S> {
             }
             None => Vec::new(),
         };
-        let quad_index_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some(&format!("{label_prefix}quad index buffer")),
-                contents: bytemuck::cast_slice(&[0u16, 1, 2, 0, 2, 3]),
-                usage: wgpu::BufferUsages::INDEX,
-            },
-        );
+        let quad_index_buffer = layouts.quad_index_buffer().clone();
         Self {
             storage,
             chunk_bgl,
@@ -321,6 +325,11 @@ impl<S: SlotRecord> FieldCore<S> {
             quad_index_buffer,
             label_prefix,
         }
+    }
+
+    /// The shared quad index buffer bound during draw recording.
+    pub fn quad_index_buffer(&self) -> &wgpu::Buffer {
+        &self.quad_index_buffer
     }
 
     pub fn storage(&self) -> &SlotStorage<S> {

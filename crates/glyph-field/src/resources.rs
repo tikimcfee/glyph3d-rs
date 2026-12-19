@@ -30,6 +30,8 @@
 
 use std::num::NonZeroU64;
 
+use wgpu::util::DeviceExt;
+
 use crate::{EmojiAtlasParams, FieldParams, GlesDrawUniform};
 
 /// Bind group index for frame/scene resources (`camera`, `params`, `groups`, `clip_boxes`).
@@ -334,6 +336,8 @@ pub struct FieldLayouts {
     pub atlas_bgl: wgpu::BindGroupLayout,
     pub gles_frame_bgl: wgpu::BindGroupLayout,
     pub gles_pipeline_layout: wgpu::PipelineLayout,
+    quad_index_buffer: wgpu::Buffer,
+    dummy_u32_storage: Option<wgpu::Buffer>,
     label_prefix: &'static str,
 }
 
@@ -345,7 +349,8 @@ impl FieldLayouts {
     }
 
     /// Build the shared `@group(1)` atlas layout, GLES 3.1 downlevel layouts, and
-    /// (when supported by `device`) the desktop 3-bind-group layouts.
+    /// (when supported by `device`) the desktop 3-bind-group layouts, plus the
+    /// shared quad index buffer and desktop dummy `u32` storage buffer.
     /// `chunk_extra_entries` are appended after `@group(2) @binding(0)` (`instances`).
     pub fn new(
         device: &wgpu::Device,
@@ -357,7 +362,7 @@ impl FieldLayouts {
             entries: &atlas_layout_entries(),
         });
 
-        let desktop = if Self::supports_storage_buffers(device) {
+        let (desktop, dummy_u32_storage) = if Self::supports_storage_buffers(device) {
             let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(&format!("{label_prefix}field frame bgl (g0)")),
                 entries: &frame_layout_entries(),
@@ -374,13 +379,21 @@ impl FieldLayouts {
                 bind_group_layouts: &[Some(&frame_bgl), Some(&atlas_bgl), Some(&chunk_bgl)],
                 immediate_size: 0,
             });
-            Some(DesktopLayouts {
-                frame_bgl,
-                chunk_bgl,
-                pipeline_layout,
-            })
+            let dummy = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("{label_prefix}dummy u32 storage")),
+                contents: bytemuck::cast_slice(&[0u32]),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            (
+                Some(DesktopLayouts {
+                    frame_bgl,
+                    chunk_bgl,
+                    pipeline_layout,
+                }),
+                Some(dummy),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let gles_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -392,12 +405,19 @@ impl FieldLayouts {
             bind_group_layouts: &[Some(&gles_frame_bgl), Some(&atlas_bgl)],
             immediate_size: 0,
         });
+        let quad_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label_prefix}quad index buffer")),
+            contents: bytemuck::cast_slice(&[0u16, 1, 2, 0, 2, 3]),
+            usage: wgpu::BufferUsages::INDEX,
+        });
 
         Self {
             desktop,
             atlas_bgl,
             gles_frame_bgl,
             gles_pipeline_layout,
+            quad_index_buffer,
+            dummy_u32_storage,
             label_prefix,
         }
     }
@@ -405,6 +425,19 @@ impl FieldLayouts {
     /// True if desktop storage-buffer layouts were created for this device.
     pub fn has_desktop_layouts(&self) -> bool {
         self.desktop.is_some()
+    }
+
+    /// Shared 12 B `[0, 1, 2, 0, 2, 3]` `Uint16` quad index buffer reused by
+    /// [`crate::FieldPipelines`] and every [`crate::FieldCore`] created with these layouts.
+    pub fn quad_index_buffer(&self) -> &wgpu::Buffer {
+        &self.quad_index_buffer
+    }
+
+    /// Shared 4 B `[0u32]` read-only storage buffer for optional per-field tables
+    /// (such as `group_overrides` before any override is written). `None` on GLES 3.1
+    /// adapters without storage-buffer support.
+    pub fn dummy_u32_storage(&self) -> Option<&wgpu::Buffer> {
+        self.dummy_u32_storage.as_ref()
     }
 
     /// Create a desktop `@group(0)` frame/scene bind group.

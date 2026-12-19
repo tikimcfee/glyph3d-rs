@@ -57,13 +57,19 @@ impl DerivedPipelines {
             label_prefix: "derived ",
             shader_label: "glyph_field_derived.wgsl",
             shader_source: crate::GLYPH_FIELD_DERIVED_WGSL,
-            gles_shader_source: Some(crate::gles::gles_source(crate::GLYPH_FIELD_DERIVED_WGSL)),
+            gles_shader_source: None,
             gles_vertex_layout: Some(DERIVED_SLOT_VERTEX_LAYOUT),
             chunk_extra_layout: &CHUNK_EXTRA_LAYOUT,
         };
         Self {
-            inner: FieldPipelines::new(device, &shape),
+            inner: FieldPipelines::new(device, &shape)
+                .with_gles_shader_fn(crate::gles::gles_source),
         }
+    }
+
+    /// True if the GLES 3.1 WGSL source string has been materialized lazily.
+    pub fn has_materialized_gles_source(&self) -> bool {
+        self.inner.has_materialized_gles_source()
     }
 
     pub fn layouts(&self) -> &FieldLayouts {

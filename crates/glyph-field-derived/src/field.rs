@@ -109,7 +109,7 @@ impl DerivedField {
             item_groups: item_table.iter().map(|p| p.group).collect(),
             item_table: item_table.to_vec(),
             item_table_version: 0,
-            group_overrides: RefCell::new(vec![0; OVERRIDE_MAX as usize + 1]),
+            group_overrides: RefCell::new(vec![0u32]),
             override_by_group: RefCell::new(HashMap::new()),
             overrides_version: Cell::new(0),
             next_override: Cell::new(1),
@@ -185,6 +185,18 @@ impl DerivedField {
         self.next_override.get() - 1
     }
 
+    /// Release CPU host backing for every clean block already synced to the GPU,
+    /// returning the number of host bytes freed.
+    ///
+    /// Preserves `glyph_count()`, `chunk_glyph_counts()`, and per-block
+    /// capacities. Subsequent sparse edits (`write_color`, `write_colors`,
+    /// `write_position`, `write_group_id`, `write_slots_slice`, `clear_slots_range`)
+    /// queue word-level patches applied directly to the GPU chunk buffers on the
+    /// next sync without clobbering untouched words.
+    pub fn release_clean_host_blocks(&mut self) -> usize {
+        self.slots.get_mut().release_clean_blocks()
+    }
+
     /// Zero-allocation write of whole `u32` words at `word_offset` inside `slot`.
     #[inline]
     fn write_words(&self, slot: u32, word_offset: usize, words: &[u32]) {
@@ -245,7 +257,11 @@ impl GlyphField for DerivedField {
                 }
                 self.next_override.set(idx + 1);
                 self.override_by_group.borrow_mut().insert(group_id, idx);
-                self.group_overrides.borrow_mut()[idx as usize] = group_id;
+                let mut overrides = self.group_overrides.borrow_mut();
+                if overrides.len() <= idx as usize {
+                    overrides.resize(idx as usize + 1, 0);
+                }
+                overrides[idx as usize] = group_id;
                 self.overrides_version.set(self.overrides_version.get() + 1);
                 idx
             };
@@ -443,5 +459,59 @@ mod tests {
         field.resize(5);
         assert_eq!(field.glyph_count(), 5);
         assert_eq!(field.chunk_glyph_counts(), &[4, 1]);
+    }
+
+    #[test]
+    fn group_overrides_starts_minimal_and_grows_lazily() {
+        let field = DerivedField::new_empty_with_capacity(8, 64, &[ItemParamsGpu::default()]);
+        assert_eq!(
+            field.group_overrides().len(),
+            1,
+            "fresh field holds only the 4 B unused index-0 sentinel"
+        );
+        assert_eq!(field.group_overrides_used_len(), 1);
+        assert_eq!(field.active_override_count(), 0);
+
+        field.write_group_id(0, 0, 77);
+        assert_eq!(field.group_overrides().len(), 2);
+        assert_eq!(field.group_overrides()[1], 77);
+        assert_eq!(field.group_overrides_used_len(), 2);
+        assert_eq!(field.active_override_count(), 1);
+    }
+
+    #[test]
+    fn release_clean_host_blocks_frees_host_ram_and_accepts_sparse_edits() {
+        let mut field = DerivedField::new_empty(4, &[ItemParamsGpu::default()]);
+        field.resize(6);
+        field.write_slot(0, DerivedSlot::new(1.5, 2, 65, 0, 0xFF11_2233, 0));
+
+        // Before mark_clean, nothing is released.
+        assert_eq!(field.release_clean_host_blocks(), 0);
+
+        // Mark both blocks clean (as DerivedFieldGpu does after GPU upload).
+        let (v0, v1) = {
+            let mut slots = field.host_slots_mut();
+            let v0 = slots.version(0);
+            let v1 = slots.version(1);
+            slots.mark_clean(0, v0);
+            slots.mark_clean(1, v1);
+            (v0, v1)
+        };
+        let freed = field.release_clean_host_blocks();
+        assert_eq!(freed, (4 + 2) * 20);
+        assert_eq!(field.glyph_count(), 6);
+        assert_eq!(field.chunk_glyph_counts(), &[4, 2]);
+        assert_eq!(field.host_slots().resident_bytes(), 0);
+
+        // Sparse post-release color write queues a ReleasedPatch cleanly.
+        field.write_color(0, 0xFFAA_BBCC);
+        assert_eq!(
+            field.host_slots().plan_upload(0, v0, 4),
+            BlockUploadPlan::ReleasedPatches
+        );
+        assert_eq!(
+            field.host_slots().plan_upload(1, v1, 2),
+            BlockUploadPlan::UpToDate
+        );
     }
 }

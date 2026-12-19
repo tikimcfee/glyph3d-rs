@@ -10,7 +10,10 @@
 //! dynamically reallocating or appending chunks when [`HostSlots::resize`]
 //! expands capacity.
 
-use crate::{BlockUploadPlan, FieldLayouts, HostSlots, SlotChunk, SlotRecord, UPLOAD_BATCH_BYTES};
+use crate::{
+    BlockUploadPlan, FieldLayouts, HostSlots, ReleasedPatch, SlotChunk, SlotRecord,
+    UPLOAD_BATCH_BYTES,
+};
 
 /// A mode's buffer labels, so captures and validation errors name the mode.
 pub struct UploadLabels {
@@ -98,6 +101,12 @@ impl<S: SlotRecord> SlotStorage<S> {
             std::mem::size_of::<S>(),
             slots.slot_words()
         );
+        for k in 0..slots.blocks().len() {
+            assert!(
+                !slots.is_block_released(k),
+                "cannot construct SlotStorage from released host block {k}; upload before release_clean_blocks or rehydrate_block first"
+            );
+        }
         let buffer_usage = if FieldLayouts::supports_storage_buffers(device) {
             SLOT_USAGE
         } else {
@@ -263,11 +272,37 @@ impl<S: SlotRecord> SlotStorage<S> {
                         usage: self.buffer_usage,
                         mapped_at_creation: false,
                     });
-                    let live_words = &slots.blocks()[k][..live_slots * slot_words];
-                    if !live_words.is_empty() {
-                        let raw: &[u8] = bytemuck::cast_slice(live_words);
-                        queue.write_buffer(&buffer, 0, raw);
-                        stats.slot_bytes_uploaded += raw.len() as u64;
+                    if slots.is_block_released(k) {
+                        let copy_slots = (self.chunks[k].slots as usize).min(live_slots);
+                        let copy_bytes = (copy_slots as u64) * Self::SLOT_BYTES;
+                        if copy_bytes > 0 {
+                            let mut encoder =
+                                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                    label: Some("released slot block grow copy"),
+                                });
+                            encoder.copy_buffer_to_buffer(
+                                &self.chunks[k].buffer,
+                                self.chunks[k].offset,
+                                &buffer,
+                                0,
+                                copy_bytes,
+                            );
+                            queue.submit([encoder.finish()]);
+                        }
+                        stats.slot_bytes_uploaded += apply_released_patches(
+                            queue,
+                            &buffer,
+                            slot_words,
+                            live_slots,
+                            slots.released_patches(k),
+                        );
+                    } else {
+                        let live_words = &slots.blocks()[k][..live_slots * slot_words];
+                        if !live_words.is_empty() {
+                            let raw: &[u8] = bytemuck::cast_slice(live_words);
+                            queue.write_buffer(&buffer, 0, raw);
+                            stats.slot_bytes_uploaded += raw.len() as u64;
+                        }
                     }
                     self.chunks[k] = SlotChunk {
                         buffer,
@@ -286,6 +321,15 @@ impl<S: SlotRecord> SlotStorage<S> {
                         queue.write_buffer(&self.chunks[k].buffer, byte_off, raw);
                         stats.slot_bytes_uploaded += raw.len() as u64;
                     }
+                }
+                BlockUploadPlan::ReleasedPatches => {
+                    stats.slot_bytes_uploaded += apply_released_patches(
+                        queue,
+                        &self.chunks[k].buffer,
+                        slot_words,
+                        live,
+                        slots.released_patches(k),
+                    );
                 }
             }
 
@@ -324,6 +368,60 @@ impl<S: SlotRecord> SlotStorage<S> {
             chunk.offset + local * Self::SLOT_BYTES + field_offset,
         )
     }
+}
+
+fn apply_released_patches(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    slot_words: usize,
+    live_slots: usize,
+    patches: &[ReleasedPatch],
+) -> u64 {
+    const ZERO_CHUNK: [u8; 4096] = [0u8; 4096];
+    let live_words = live_slots * slot_words;
+    let mut uploaded = 0u64;
+    for patch in patches {
+        match patch {
+            ReleasedPatch::WordRun { start_word, words } => {
+                let end_word = start_word.saturating_add(words.len()).min(live_words);
+                if *start_word < end_word {
+                    let raw: &[u8] = bytemuck::cast_slice(&words[..end_word - *start_word]);
+                    queue.write_buffer(buffer, (*start_word as u64) * 4, raw);
+                    uploaded += raw.len() as u64;
+                }
+            }
+            ReleasedPatch::FieldSlice {
+                first_slot,
+                word,
+                values,
+            } => {
+                let end_slot = first_slot.saturating_add(values.len()).min(live_slots);
+                if *first_slot < end_slot {
+                    for (i, val) in values[..end_slot - *first_slot].iter().enumerate() {
+                        let byte_off = (((*first_slot + i) * slot_words + *word) as u64) * 4;
+                        queue.write_buffer(buffer, byte_off, bytemuck::bytes_of(val));
+                        uploaded += 4;
+                    }
+                }
+            }
+            ReleasedPatch::ClearSlots { slots } => {
+                let lo = slots.start.min(live_slots);
+                let hi = slots.end.min(live_slots);
+                if lo < hi {
+                    let mut byte_off = ((lo * slot_words) as u64) * 4;
+                    let mut remaining = (hi - lo) * slot_words * 4;
+                    while remaining > 0 {
+                        let chunk = remaining.min(ZERO_CHUNK.len());
+                        queue.write_buffer(buffer, byte_off, &ZERO_CHUNK[..chunk]);
+                        byte_off += chunk as u64;
+                        remaining -= chunk;
+                        uploaded += chunk as u64;
+                    }
+                }
+            }
+        }
+    }
+    uploaded
 }
 
 fn chunk_label(base: &str, k: usize, n: usize) -> String {
