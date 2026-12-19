@@ -51,6 +51,12 @@ pub struct AgentInfo {
     pub live: bool,
     /// When the agent reached its status: the id of the prompt it shows while waiting.
     pub status_at: String,
+    /// Backing `g3d-termd` session on `host` (empty when unknown / detached).
+    pub session: String,
+    /// Backing `g3d-termd` namespace owning `session` (empty when unknown).
+    pub namespace: String,
+    /// Number of messages currently held by the bus for this agent.
+    pub held: i64,
     pub pinned: bool,
 }
 
@@ -369,6 +375,9 @@ pub fn project_agents_with(
                         tool: a.tool.clone(),
                         live: a.live,
                         status_at: a.status_at.clone(),
+                        session: a.session.clone(),
+                        namespace: a.namespace.clone(),
+                        held: a.held,
                         pinned: pins.iter().any(|p| p == &target),
                     }
                 })
@@ -489,10 +498,13 @@ mod tests {
 
     #[test]
     fn projects_and_sorts_live_agents_with_pins_and_host_rank() {
-        let mk = |name: &str, live: bool, status: &str| AgentRow {
+        let mk = |name: &str, live: bool, status: &str, ns: &str, sess: &str, held: i64| AgentRow {
             name: name.to_owned(),
             live,
             status: status.to_owned(),
+            namespace: ns.to_owned(),
+            session: sess.to_owned(),
+            held,
             ..AgentRow::default()
         };
         let view = View {
@@ -501,19 +513,22 @@ mod tests {
                 HostView {
                     host: "node-a".to_owned(),
                     reachable: true,
-                    agents: vec![mk("zeta", true, "idle"), mk("dead", false, "ended")],
+                    agents: vec![
+                        mk("zeta", true, "idle", "agents", "zeta-sess", 0),
+                        mk("dead", false, "ended", "agents", "dead-sess", 0),
+                    ],
                     ..HostView::default()
                 },
                 HostView {
                     host: "node-b".to_owned(),
                     reachable: false,
-                    agents: vec![mk("alpha", true, "processing")],
+                    agents: vec![mk("alpha", true, "processing", "agents", "alpha-sess", 2)],
                     ..HostView::default()
                 },
                 HostView {
                     host: "node-c".to_owned(),
                     reachable: false,
-                    agents: vec![mk("offline-peer", true, "idle")],
+                    agents: vec![mk("offline-peer", true, "idle", "agents", "off-sess", 1)],
                     ..HostView::default()
                 },
             ],
@@ -529,10 +544,16 @@ mod tests {
         assert_eq!(projected[0].target(), "zeta@node-a");
         assert!(projected[0].pinned);
         assert_eq!(projected[0].status_tag(), "IDLE");
+        assert_eq!(projected[0].namespace, "agents");
+        assert_eq!(projected[0].session, "zeta-sess");
+        assert_eq!(projected[0].held, 0);
         assert_eq!(projected[0].short_label_for(Some("node-a")), "zeta");
         assert_eq!(projected[0].short_label_for(Some("node-b")), "zeta@node-a");
         assert_eq!(projected[1].target(), "alpha@node-b");
         assert_eq!(projected[1].status_tag(), "WORK");
+        assert_eq!(projected[1].namespace, "agents");
+        assert_eq!(projected[1].session, "alpha-sess");
+        assert_eq!(projected[1].held, 2);
     }
 
     #[test]

@@ -19,8 +19,9 @@ pub use control::{
     ControlSink, CONTROL_SOCKET_FILE,
 };
 pub use fleet::{
-    decode_read_file_reply, Fleet, LinkedHost, ReadFileOutcome, Reply, Snapshot, Wake,
-    DEFAULT_TRANSCRIPT_MAX_BYTES, MAX_QUEUED_EVENTS, MAX_RPC_IN_FLIGHT,
+    decode_read_file_reply, decode_send_reply, Fleet, LinkedHost, ReadFileOutcome, Reply,
+    SendOutcome, Snapshot, Wake, DEFAULT_TRANSCRIPT_MAX_BYTES, MAX_QUEUED_EVENTS,
+    MAX_RPC_IN_FLIGHT, OP_SEND,
 };
 pub use manager::{
     AgentCardRow, AgentCounts, AgentFilter, ManagerAction, ManagerConfirm, ManagerRow,

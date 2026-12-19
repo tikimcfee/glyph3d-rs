@@ -37,6 +37,9 @@ use crate::transcript::RespondKind;
 /// Default byte cap for [`Fleet::request_transcript`] tail fetches (`192 KiB`).
 pub const DEFAULT_TRANSCRIPT_MAX_BYTES: usize = 192 * 1024;
 
+/// Wire RPC op name for delivering a message to an agent via `agent-busd`.
+pub const OP_SEND: &str = "send";
+
 /// Most `rpc`s in flight on the connection at once (the bus refuses the 17th concurrent one on a
 /// connection).
 pub const MAX_RPC_IN_FLIGHT: usize = 12;
@@ -641,6 +644,60 @@ impl std::fmt::Debug for Fleet {
     }
 }
 
+/// Decoded outcome of one `OP_SEND` [`Reply`] from [`Fleet::send_message`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SendOutcome {
+    /// Wire status string (e.g. `"typed"`, `"idle"`, `"held"`, `"processing"`).
+    pub status: String,
+    /// Optional detail returned by the bus.
+    pub detail: String,
+    /// True when the bus held the message instead of typing it immediately.
+    pub held: bool,
+    /// Number of messages currently held for this agent when `held` is true.
+    pub held_count: i64,
+    /// Condition until which the message is held (e.g. `"idle"`, `"turn_end"`).
+    pub held_until: String,
+    /// Number of characters/bytes typed immediately into the agent's terminal.
+    pub typed: i64,
+}
+
+/// Decodes a [`Reply`] returned for [`Fleet::send_message`] (`OP_SEND`).
+pub fn decode_send_reply(reply: &Reply) -> Result<SendOutcome, String> {
+    let raw = match &reply.result {
+        Ok(raw) if !raw.is_empty() => raw,
+        Ok(_) => return Err("empty send reply".to_owned()),
+        Err(err) => return Err(err.clone()),
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("bad send reply: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("bad send reply: expected JSON object".to_owned());
+    };
+    let str_field = |k: &str| {
+        obj.get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Ok(SendOutcome {
+        status: str_field("status"),
+        detail: str_field("detail"),
+        held: obj
+            .get("held")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        held_count: obj
+            .get("held_count")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+        held_until: str_field("held_until"),
+        typed: obj
+            .get("typed")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+    })
+}
+
 /// Decoded outcome of one `OP_READ_FILE` [`Reply`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadFileOutcome {
@@ -840,6 +897,21 @@ impl Fleet {
         let req = ManageTrackRequest { keys, all: false };
         let payload = serde_json::to_value(req).expect("ManageTrackRequest serializes");
         self.rpc("", OP_MANAGE_TRACK, payload)
+    }
+
+    /// Sends a human-originated message (`from: "user"`) to `agent` on `host` (`OP_SEND`).
+    ///
+    /// When `now` is `false`, the bus holds the message while the agent is busy and delivers it
+    /// once the current step/turn ends; when `now` is `true`, the bus types it immediately.
+    /// Replies decode via [`decode_send_reply`].
+    pub fn send_message(&self, host: &str, agent: &str, message: &str, now: bool) -> u64 {
+        let payload = serde_json::json!({
+            "agent": agent,
+            "message": message,
+            "from": "user",
+            "now": now,
+        });
+        self.rpc(host, OP_SEND, payload)
     }
 
     /// Reads one bounded regular file on `host` (`OP_READ_FILE`, empty `host` = local bus).

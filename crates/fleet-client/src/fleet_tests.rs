@@ -870,3 +870,113 @@ fn read_file_rpc_and_decode_round_trip() {
     .unwrap_err();
     assert_eq!(err, "not a regular file");
 }
+
+#[test]
+fn send_message_rpc_and_decode_sent_vs_held_outcomes() {
+    let bus = FakeBus::start("node-1");
+    bus.set_view(fake_view(vec![row("builder", "processing")]));
+    bus.set_reply(
+        OP_SEND,
+        Ok(serde_json::json!({
+            "status": "held",
+            "detail": "held while processing",
+            "held": true,
+            "held_count": 2,
+            "held_until": "turn_end",
+            "typed": 0
+        })),
+    );
+    bus.set_reply(
+        OP_SEND,
+        Ok(serde_json::json!({
+            "status": "typed",
+            "detail": null,
+            "held": false,
+            "typed": 11
+        })),
+    );
+    let wakes = Arc::new(Wakes::default());
+    let fleet = Fleet::start(
+        bus.control_path(),
+        "test",
+        wakes.callback(),
+        &[Slice::Agents],
+    )
+    .expect("start");
+    wakes.wait_for("connected", || fleet.snapshot().connected);
+
+    let t_hold = fleet.send_message("node-2", "builder", "check build", false);
+    let replies = wait_reply(&wakes, &fleet, t_hold);
+    let held_reply = replies.iter().find(|r| r.ticket == t_hold).expect("reply");
+    let held_outcome = decode_send_reply(held_reply).expect("decode held");
+    assert_eq!(
+        held_outcome,
+        SendOutcome {
+            status: "held".into(),
+            detail: "held while processing".into(),
+            held: true,
+            held_count: 2,
+            held_until: "turn_end".into(),
+            typed: 0,
+        }
+    );
+
+    let t_now = fleet.send_message("node-2", "builder", "urgent stop", true);
+    let replies = wait_reply(&wakes, &fleet, t_now);
+    let now_reply = replies.iter().find(|r| r.ticket == t_now).expect("reply");
+    let now_outcome = decode_send_reply(now_reply).expect("decode sent");
+    assert_eq!(
+        now_outcome,
+        SendOutcome {
+            status: "typed".into(),
+            detail: String::new(),
+            held: false,
+            held_count: 0,
+            held_until: String::new(),
+            typed: 11,
+        }
+    );
+
+    let reqs = bus.requests_of(OP_SEND);
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].target, "node-2");
+    assert_eq!(
+        reqs[0].payload,
+        serde_json::json!({
+            "agent": "builder",
+            "message": "check build",
+            "from": "user",
+            "now": false,
+        })
+    );
+    assert_eq!(reqs[1].target, "node-2");
+    assert_eq!(
+        reqs[1].payload,
+        serde_json::json!({
+            "agent": "builder",
+            "message": "urgent stop",
+            "from": "user",
+            "now": true,
+        })
+    );
+
+    // Error, empty, and malformed replies surface explicit errors.
+    assert_eq!(
+        decode_send_reply(&Reply {
+            ticket: 10,
+            result: Err("agent not found".into()),
+        })
+        .unwrap_err(),
+        "agent not found"
+    );
+    assert!(decode_send_reply(&Reply {
+        ticket: 11,
+        result: Ok(String::new()),
+    })
+    .is_err());
+    assert!(decode_send_reply(&Reply {
+        ticket: 12,
+        result: Ok("[]".into()),
+    })
+    .is_err());
+}
