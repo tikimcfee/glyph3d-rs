@@ -5,6 +5,8 @@
 
 use super::*;
 
+type GridRowBuckets = BTreeMap<(usize, usize), Vec<(usize, usize, WorkspaceId)>>;
+
 /// One restore under way: the snapshot, how its ids map to live ones, and what is done so far.
 pub(super) struct Restore<'a> {
     wm: &'a mut WmState,
@@ -21,6 +23,13 @@ pub(super) struct Restore<'a> {
     rebuilt: BTreeMap<WorkspaceId, WorkspaceId>,
     /// Live windows that already have their place.
     claimed: BTreeSet<WindowId>,
+    /// Per-live-output 2D grid buckets keyed by `(saved_output_rank, row_key)` holding
+    /// `(col_key, seq, live_workspace_id)` entries.
+    grid_buckets: BTreeMap<OutputId, GridRowBuckets>,
+    /// Per-`(live_output, saved_output_rank)` counter for legacy snapshots lacking `grid_row`.
+    next_legacy_row: BTreeMap<(OutputId, usize), usize>,
+    /// Monotonic sequence counter for deterministic tie-breaking on duplicate `(grid_row, grid_col)`.
+    seq: usize,
     /// The projection and outputs before the restore, to announce what it changed.
     before: (CameraProjection, BTreeMap<OutputId, Output>),
 }
@@ -73,6 +82,9 @@ impl<'a> Restore<'a> {
             primary,
             rebuilt: BTreeMap::new(),
             claimed: BTreeSet::new(),
+            grid_buckets: BTreeMap::new(),
+            next_legacy_row: BTreeMap::new(),
+            seq: 0,
         })
     }
 
@@ -105,6 +117,7 @@ impl<'a> Restore<'a> {
         self.wm.window_workspace.clear();
         for out in self.wm.outputs.values_mut() {
             out.workspaces.clear();
+            out.workspace_grid.clear();
         }
         for win in self.wm.windows.values_mut() {
             win.flags.floating = false;
@@ -114,6 +127,21 @@ impl<'a> Restore<'a> {
             self.rebuild_workspace(saved);
         }
         for output in self.live_outputs() {
+            if let Some(buckets) = self.grid_buckets.remove(&output) {
+                let mut grid = Vec::with_capacity(buckets.len());
+                let mut flat = Vec::new();
+                for mut row_entries in buckets.into_values() {
+                    row_entries.sort_by_key(|&(col, seq, _)| (col, seq));
+                    let row: Vec<WorkspaceId> =
+                        row_entries.into_iter().map(|(_, _, id)| id).collect();
+                    flat.extend_from_slice(&row);
+                    grid.push(row);
+                }
+                if let Some(out) = self.wm.outputs.get_mut(&output) {
+                    out.workspace_grid = grid;
+                    out.workspaces = flat;
+                }
+            }
             self.rebuild_active(output);
         }
         self.house_the_rest();
@@ -155,12 +183,37 @@ impl<'a> Restore<'a> {
         for live in strip.windows() {
             self.wm.window_workspace.insert(live, id);
         }
-        let Some(out) = self.wm.outputs.get_mut(&output) else {
+        if !self.wm.outputs.contains_key(&output) {
             return;
+        }
+        let saved_out_rank = self
+            .snap
+            .outputs
+            .iter()
+            .position(|o| o.id == saved.output)
+            .unwrap_or(usize::MAX);
+        let (row_key, col_key) = if saved.grid_row.is_some() || saved.grid_col.is_some() {
+            (saved.grid_row.unwrap_or(0), saved.grid_col.unwrap_or(0))
+        } else {
+            let next = self
+                .next_legacy_row
+                .entry((output, saved_out_rank))
+                .or_insert(0);
+            let r = *next;
+            *next = next.saturating_add(1);
+            (r, 0)
         };
-        out.workspaces.push(id);
+        let seq = self.seq;
+        self.seq = self.seq.saturating_add(1);
+        self.grid_buckets
+            .entry(output)
+            .or_default()
+            .entry((saved_out_rank, row_key))
+            .or_default()
+            .push((col_key, seq, id));
+
         let name = if saved.name.is_empty() {
-            out.workspaces.len().to_string()
+            (row_key + 1).to_string()
         } else {
             saved.name.clone()
         };
@@ -253,7 +306,10 @@ impl<'a> Restore<'a> {
         let Some(out) = self.wm.outputs.get_mut(&output) else {
             return;
         };
-        out.workspaces.extend(fresh);
+        if let Some(id) = fresh {
+            out.workspaces.push(id);
+            out.workspace_grid.push(vec![id]);
+        }
         out.active_workspace = wanted
             .filter(|ws| out.workspaces.contains(ws))
             .unwrap_or(out.workspaces[0]);
@@ -266,6 +322,7 @@ impl<'a> Restore<'a> {
     /// Put every live window the snapshot did not place on the primary output's active strip.
     fn house_the_rest(&mut self) {
         let home = self.wm.outputs[&self.primary].active_workspace;
+        let input = self.wm.layout_input(self.primary);
         let Some(ws) = self.wm.workspaces.get_mut(&home) else {
             return;
         };
@@ -273,7 +330,15 @@ impl<'a> Restore<'a> {
             if self.claimed.insert(id) {
                 let near = ws.layout.active_window();
                 let activate = ws.layout.is_empty();
-                ws.layout.insert_window(id, near, activate);
+                let vo = ws.target_view_offset;
+                ws.layout.insert_split_window(
+                    id,
+                    near,
+                    SplitPlacement::Default,
+                    input,
+                    vo,
+                    activate,
+                );
                 self.wm.window_workspace.insert(id, home);
             }
         }

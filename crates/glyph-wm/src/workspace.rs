@@ -13,6 +13,10 @@ pub struct Workspace {
     pub id: WorkspaceId,
     pub name: String,
     pub output: OutputId,
+    /// 0-based vertical row index in its output's 2D growing grid.
+    pub grid_row: usize,
+    /// 0-based horizontal column index within `grid_row` in its output's 2D growing grid.
+    pub grid_col: usize,
     /// 3D world anchor of this workspace's top-left origin.
     pub world_origin: Vec3,
     /// Pluggable tiling layout engine (default: [`crate::strip::StripLayout`]).
@@ -42,6 +46,8 @@ impl std::fmt::Debug for Workspace {
             .field("id", &self.id)
             .field("name", &self.name)
             .field("output", &self.output)
+            .field("grid_row", &self.grid_row)
+            .field("grid_col", &self.grid_col)
             .field("world_origin", &self.world_origin)
             .field("layout_mode", &self.layout.mode())
             .field("named", &self.named)
@@ -66,6 +72,8 @@ impl Workspace {
             id,
             name: name.into(),
             output,
+            grid_row: 0,
+            grid_col: 0,
             world_origin,
             layout,
             named: false,

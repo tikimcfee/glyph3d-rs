@@ -20,8 +20,8 @@ use crate::layer::{
     arrange_layers, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerZ, PlacedLayer,
 };
 use crate::layout::{
-    Centering, Direction, FocusResult, LayoutEngine, LayoutInput, NavigationMode, PlacedWindow,
-    SplitPlacement,
+    Centering, Direction, FocusResult, LayoutEngine, LayoutInput, NavigationMode, PivotOutcome,
+    PlacedWindow, Side, SplitGutter, SplitPlacement,
 };
 use crate::output::Output;
 use crate::seat::{HitTarget, PointerHit, Seat};
@@ -66,6 +66,7 @@ pub struct WmConfig {
     pub centering: Centering,
     pub navigation_mode: NavigationMode,
     pub workspace_z_spacing: f32,
+    pub workspace_x_spacing: f32,
     pub workspace_y_spacing: f32,
     pub fullscreen_z_lift: f32,
     pub floating_z_lift: f32,
@@ -82,6 +83,7 @@ impl Default for WmConfig {
             centering: Centering::OnOverflow,
             navigation_mode: NavigationMode::CameraPan,
             workspace_z_spacing: 0.0,
+            workspace_x_spacing: 120.0,
             workspace_y_spacing: 120.0,
             fullscreen_z_lift: FULLSCREEN_Z_LIFT,
             floating_z_lift: FLOATING_Z_LIFT,
@@ -129,6 +131,7 @@ pub struct WmState {
     pub centering: Centering,
     pub navigation_mode: NavigationMode,
     pub workspace_z_spacing: f32,
+    pub workspace_x_spacing: f32,
     pub workspace_y_spacing: f32,
     pub fullscreen_z_lift: f32,
     pub floating_z_lift: f32,
@@ -175,6 +178,7 @@ impl WmState {
             centering: cfg.centering,
             navigation_mode: cfg.navigation_mode,
             workspace_z_spacing: cfg.workspace_z_spacing,
+            workspace_x_spacing: cfg.workspace_x_spacing,
             workspace_y_spacing: cfg.workspace_y_spacing,
             fullscreen_z_lift: cfg.fullscreen_z_lift,
             floating_z_lift: cfg.floating_z_lift,
@@ -220,6 +224,80 @@ impl WmState {
             .active_output
             .and_then(|o| self.outputs.get(&o))
             .map(|o| o.active_workspace)
+    }
+
+    /// Whether the active output's active viewport has zero tiled and zero floating windows
+    /// (for example when stepping onto a row's `+1` trailing empty viewport or the bottom `+1`
+    /// empty row).
+    #[must_use]
+    pub fn active_viewport_is_empty(&self) -> bool {
+        self.active_workspace()
+            .and_then(|ws| self.workspaces.get(&ws))
+            .is_some_and(Workspace::is_empty)
+    }
+
+    /// 0-based `(grid_row, grid_col)` position of `output`'s active viewport in its 2D growing
+    /// grid.
+    #[must_use]
+    pub fn active_grid_pos(&self, output: OutputId) -> Option<(usize, usize)> {
+        let out = self.outputs.get(&output)?;
+        self.grid_pos(out.active_workspace)
+    }
+
+    /// 0-based `(grid_row, grid_col)` position of `workspace` in its output's 2D growing grid.
+    #[must_use]
+    pub fn grid_pos(&self, workspace: WorkspaceId) -> Option<(usize, usize)> {
+        let ws = self.workspaces.get(&workspace)?;
+        Some((ws.grid_row, ws.grid_col))
+    }
+
+    /// 2D growing grid of viewports (`grid[row][col]`) hosted on `output`.
+    #[must_use]
+    pub fn workspace_grid(&self, output: OutputId) -> &[Vec<WorkspaceId>] {
+        self.outputs
+            .get(&output)
+            .map_or(&[], |o| o.workspace_grid.as_slice())
+    }
+
+    /// Deterministic output-local hit/hover rectangles for every draggable split divider on
+    /// `output`'s active viewport (empty while in overview, fullscreen, or on an empty viewport).
+    #[must_use]
+    pub fn split_gutters(&self, output: OutputId) -> Vec<SplitGutter> {
+        let Some(out) = self.outputs.get(&output) else {
+            return Vec::new();
+        };
+        if out.overview {
+            return Vec::new();
+        }
+        let Some(ws) = self.workspaces.get(&out.active_workspace) else {
+            return Vec::new();
+        };
+        if ws.is_empty() || ws.presented().is_some() {
+            return Vec::new();
+        }
+        let input = self.layout_input(output);
+        ws.layout.split_gutters(input, ws.view_offset)
+    }
+
+    /// Hit-test `screen_px` (output-local logical pixels) against `output`'s visible split
+    /// gutters. Returns `None` if a floating window covers `screen_px` or no gutter matches.
+    #[must_use]
+    pub fn hit_test_split_gutter(&self, output: OutputId, screen_px: Vec2) -> Option<SplitGutter> {
+        let out = self.outputs.get(&output)?;
+        let ws = self.workspaces.get(&out.active_workspace)?;
+        for &fid in &ws.floating {
+            if self
+                .windows
+                .get(&fid)
+                .and_then(|w| w.floating_rect)
+                .is_some_and(|r| r.contains(screen_px))
+            {
+                return None;
+            }
+        }
+        self.split_gutters(output)
+            .into_iter()
+            .find(|g| g.rect.contains(screen_px))
     }
 
     /// The workspace holding the keyboard focus, else the active one.
@@ -408,19 +486,35 @@ impl WmState {
 
         let target_out = self.outputs.keys().next().copied();
         if let Some(target_id) = target_out {
-            // Migrate non-empty workspaces before target_out's trailing empty workspace.
-            for ws_id in removed_out.workspaces {
-                let is_empty = self.workspaces.get(&ws_id).is_none_or(|ws| ws.is_empty());
-                if is_empty {
-                    self.workspaces.remove(&ws_id);
-                    continue;
+            // Migrate non-empty rows before target_out's trailing empty row, preserving 2D grid rows.
+            let removed_rows: Vec<Vec<WorkspaceId>> = if removed_out.workspace_grid.is_empty() {
+                removed_out
+                    .workspaces
+                    .iter()
+                    .copied()
+                    .map(|id| vec![id])
+                    .collect()
+            } else {
+                removed_out.workspace_grid
+            };
+            for row in removed_rows {
+                let mut migrated_row = Vec::new();
+                for ws_id in row {
+                    let is_empty = self.workspaces.get(&ws_id).is_none_or(|ws| ws.is_empty());
+                    if is_empty {
+                        self.workspaces.remove(&ws_id);
+                        continue;
+                    }
+                    if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                        ws.output = target_id;
+                    }
+                    migrated_row.push(ws_id);
                 }
-                if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                    ws.output = target_id;
-                }
-                if let Some(target) = self.outputs.get_mut(&target_id) {
-                    let pos = target.workspaces.len().saturating_sub(1);
-                    target.workspaces.insert(pos, ws_id);
+                if !migrated_row.is_empty() {
+                    if let Some(target) = self.outputs.get_mut(&target_id) {
+                        let pos = target.workspace_grid.len().saturating_sub(1);
+                        target.workspace_grid.insert(pos, migrated_row);
+                    }
                 }
             }
             if self.seat.active_output == Some(output) {
@@ -482,72 +576,186 @@ impl WmState {
         id
     }
 
-    /// A new workspace on `output`, named `name` (empty: unnamed), placed before the trailing
-    /// empty workspace. It is not switched to.
+    /// A new workspace row on `output`, named `name` (empty: unnamed), placed before the trailing
+    /// empty row. It is not switched to.
     pub fn create_workspace(&mut self, output: OutputId, name: &str) -> Option<WorkspaceId> {
-        let list = self.outputs.get(&output)?.workspaces.clone();
+        let grid_len = self.outputs.get(&output)?.workspace_grid.len();
+        let last_is_trailing_empty = self
+            .outputs
+            .get(&output)?
+            .workspace_grid
+            .last()
+            .is_some_and(|row| {
+                row.len() == 1
+                    && self
+                        .workspaces
+                        .get(&row[0])
+                        .is_some_and(|w| w.is_empty() && !w.named)
+            });
         let id = self.new_workspace(output, name.to_owned(), !name.is_empty());
-        let at = match list.last() {
-            Some(last)
-                if self
-                    .workspaces
-                    .get(last)
-                    .is_some_and(|w| w.is_empty() && !w.named) =>
-            {
-                list.len() - 1
-            }
-            _ => list.len(),
+        let at = if last_is_trailing_empty {
+            grid_len.saturating_sub(1)
+        } else {
+            grid_len
         };
         if let Some(out) = self.outputs.get_mut(&output) {
-            out.workspaces.insert(at, id);
+            out.workspace_grid.insert(at, vec![id]);
         }
-        self.number_workspaces(output);
+        self.sync_output_grid_metadata(output);
         Some(id)
     }
 
-    /// Unnamed workspaces are labelled by their position on `output`, so no two share a number.
-    fn number_workspaces(&mut self, output: OutputId) {
-        let Some(out) = self.outputs.get(&output) else {
+    /// Stamp `(grid_row, grid_col)` on every workspace of `output`, rebuild its flattened
+    /// row-major `workspaces` list, and label unnamed viewports (`"1"`, `"1.2"`, `"2"`, ...).
+    fn sync_output_grid_metadata(&mut self, output: OutputId) {
+        let Some(grid) = self.outputs.get(&output).map(|o| o.workspace_grid.clone()) else {
             return;
         };
-        for (i, id) in out.workspaces.iter().enumerate() {
-            if let Some(ws) = self.workspaces.get_mut(id).filter(|ws| !ws.named) {
-                ws.name = (i + 1).to_string();
+        let mut flat = Vec::new();
+        for (r, row) in grid.iter().enumerate() {
+            for (c, &id) in row.iter().enumerate() {
+                if let Some(ws) = self.workspaces.get_mut(&id) {
+                    ws.grid_row = r;
+                    ws.grid_col = c;
+                    if !ws.named {
+                        ws.name = if c == 0 {
+                            (r + 1).to_string()
+                        } else {
+                            format!("{}.{}", r + 1, c + 1)
+                        };
+                    }
+                }
+                flat.push(id);
+            }
+        }
+        if let Some(out) = self.outputs.get_mut(&output) {
+            out.workspaces = flat;
+            if !out.workspaces.contains(&out.active_workspace) {
+                if let Some(&first) = out.workspaces.first() {
+                    out.active_workspace = first;
+                }
             }
         }
     }
 
-    /// Keep `output`'s workspaces dynamic: unnamed, empty, inactive workspaces that are not last
-    /// go, and an empty unnamed workspace is kept at the end.
+    /// Keep `output`'s 2D growing grid dynamic:
+    /// - Within each row, inactive unnamed empty intermediate viewports collapse cleanly.
+    /// - Every row containing at least one window keeps a trailing `+1` empty unnamed viewport
+    ///   to its right (reusing an existing trailing empty ID to stay idempotent).
+    /// - Vertically, inactive unnamed empty rows collapse unless they are the trailing row, and
+    ///   the output always ends with a single-cell empty unnamed row below (`+1` below).
     fn normalize_workspaces(&mut self, output: OutputId) {
         let Some(out) = self.outputs.get(&output) else {
             return;
         };
         let active = out.active_workspace;
-        let list = out.workspaces.clone();
-        let last = list.len().saturating_sub(1);
-        let mut keep = Vec::with_capacity(list.len() + 1);
-        for (i, id) in list.iter().copied().enumerate() {
-            let Some(ws) = self.workspaces.get(&id) else {
-                continue;
-            };
-            if i == last || id == active || ws.named || !ws.is_empty() {
-                keep.push(id);
+        let grid: Vec<Vec<WorkspaceId>> =
+            if out.workspace_grid.is_empty() && !out.workspaces.is_empty() {
+                out.workspaces.iter().copied().map(|id| vec![id]).collect()
             } else {
+                out.workspace_grid.clone()
+            };
+
+        let mut kept_grid: Vec<Vec<WorkspaceId>> = Vec::with_capacity(grid.len() + 1);
+        for row in grid {
+            let mut kept_row: Vec<WorkspaceId> = Vec::with_capacity(row.len() + 1);
+            let mut reusable_trailing: Option<WorkspaceId> = None;
+            let mut dropped: Vec<WorkspaceId> = Vec::new();
+            for id in row {
+                let Some(ws) = self.workspaces.get(&id) else {
+                    continue;
+                };
+                if id == active || ws.named || !ws.is_empty() {
+                    kept_row.push(id);
+                } else if let Some(prev) = reusable_trailing.replace(id) {
+                    dropped.push(prev);
+                }
+            }
+
+            let row_has_windows = kept_row
+                .iter()
+                .any(|id| self.workspaces.get(id).is_some_and(|ws| !ws.is_empty()));
+            let row_has_named = kept_row
+                .iter()
+                .any(|id| self.workspaces.get(id).is_some_and(|ws| ws.named));
+            let row_has_active = kept_row.contains(&active);
+
+            if row_has_windows {
+                // Non-empty row: guarantee a trailing +1 empty unnamed viewport to the right
+                // (unless the rightmost kept cell is already an empty unnamed viewport, e.g. the
+                // active one after stepping onto or emptying the rightmost slot).
+                let ends_with_empty_unnamed = kept_row
+                    .last()
+                    .and_then(|id| self.workspaces.get(id))
+                    .is_some_and(|ws| ws.is_empty() && !ws.named);
+                if !ends_with_empty_unnamed {
+                    let trailing = reusable_trailing
+                        .take()
+                        .unwrap_or_else(|| self.new_workspace(output, String::new(), false));
+                    kept_row.push(trailing);
+                }
+                if let Some(unused) = reusable_trailing.take() {
+                    dropped.push(unused);
+                }
+                kept_grid.push(kept_row);
+            } else if row_has_named || row_has_active {
+                // Empty row that survives because it holds a named or active viewport: keep it
+                // as a clean single-row entry without an adjacent duplicate empty viewport.
+                if let Some(unused) = reusable_trailing.take() {
+                    dropped.push(unused);
+                }
+                kept_grid.push(kept_row);
+            } else if let Some(candidate) = reusable_trailing.take() {
+                // Inactive unnamed empty row: pass one cell to the vertical pass so the bottom
+                // trailing empty row keeps its WorkspaceId across relayouts.
+                kept_grid.push(vec![candidate]);
+            }
+
+            for id in dropped {
                 self.workspaces.remove(&id);
             }
         }
-        let needs_trailing = keep
-            .last()
-            .and_then(|id| self.workspaces.get(id))
-            .is_none_or(|ws| ws.named || !ws.is_empty());
-        if needs_trailing {
-            keep.push(self.new_workspace(output, String::new(), false));
+
+        // Vertical pass: drop inactive empty unnamed rows that are not needed as the bottom row,
+        // and guarantee the output ends with a single-cell empty unnamed row.
+        let mut final_grid: Vec<Vec<WorkspaceId>> = Vec::with_capacity(kept_grid.len() + 1);
+        let mut reusable_bottom: Option<WorkspaceId> = None;
+        for row in kept_grid {
+            let is_empty_inactive_row = row.len() == 1
+                && row[0] != active
+                && self
+                    .workspaces
+                    .get(&row[0])
+                    .is_some_and(|ws| ws.is_empty() && !ws.named);
+            if is_empty_inactive_row {
+                if let Some(prev) = reusable_bottom.replace(row[0]) {
+                    self.workspaces.remove(&prev);
+                }
+            } else {
+                final_grid.push(row);
+            }
         }
+
+        let ends_with_empty_unnamed_row = final_grid.last().is_some_and(|row| {
+            row.len() == 1
+                && self
+                    .workspaces
+                    .get(&row[0])
+                    .is_some_and(|ws| ws.is_empty() && !ws.named)
+        });
+        if !ends_with_empty_unnamed_row {
+            let bottom = reusable_bottom
+                .take()
+                .unwrap_or_else(|| self.new_workspace(output, String::new(), false));
+            final_grid.push(vec![bottom]);
+        } else if let Some(unused) = reusable_bottom.take() {
+            self.workspaces.remove(&unused);
+        }
+
         if let Some(out) = self.outputs.get_mut(&output) {
-            out.workspaces = keep;
+            out.workspace_grid = final_grid;
         }
-        self.number_workspaces(output);
+        self.sync_output_grid_metadata(output);
     }
 
     /// Make `ws` its output's active workspace and the seat's output, focusing what it last
@@ -593,16 +801,74 @@ impl WmState {
         true
     }
 
-    /// The workspace above (`up`) or below `ws` on its output.
-    fn neighbour_workspace(&self, ws: WorkspaceId, up: bool) -> Option<WorkspaceId> {
-        let out = self.outputs.get(&self.workspaces.get(&ws)?.output)?;
-        let i = out.workspaces.iter().position(|&w| w == ws)?;
-        if up {
-            i.checked_sub(1)
-                .and_then(|j| out.workspaces.get(j))
-                .copied()
-        } else {
-            out.workspaces.get(i + 1).copied()
+    /// The neighbouring viewport of `ws` in `dir` on its output's 2D growing grid.
+    fn neighbour_workspace_dir(&self, ws: WorkspaceId, dir: Direction) -> Option<WorkspaceId> {
+        let w = self.workspaces.get(&ws)?;
+        let out = self.outputs.get(&w.output)?;
+        let (r, c) = out
+            .workspace_grid
+            .iter()
+            .enumerate()
+            .find_map(|(ri, row)| row.iter().position(|&id| id == ws).map(|ci| (ri, ci)))?;
+        match dir {
+            Direction::Left => c
+                .checked_sub(1)
+                .and_then(|nc| out.workspace_grid[r].get(nc))
+                .copied(),
+            Direction::Right => out.workspace_grid[r].get(c + 1).copied(),
+            Direction::Up => r.checked_sub(1).and_then(|nr| {
+                let row = &out.workspace_grid[nr];
+                row.get(c.min(row.len().saturating_sub(1))).copied()
+            }),
+            Direction::Down => out
+                .workspace_grid
+                .get(r + 1)
+                .and_then(|row| row.get(c.min(row.len().saturating_sub(1))).copied()),
+        }
+    }
+
+    /// True when moving `id` from `from` into `to` along `dir` would merely vacate the sole
+    /// window of an unnamed viewport into the trailing unnamed empty viewport, causing `from` to
+    /// collapse right back into the same position (preventing no-op workspace ID churn).
+    fn is_sole_window_move_to_trailing_empty(
+        &self,
+        id: WindowId,
+        from: WorkspaceId,
+        to: WorkspaceId,
+        dir: Direction,
+    ) -> bool {
+        let Some(from_ws) = self.workspaces.get(&from) else {
+            return false;
+        };
+        let Some(to_ws) = self.workspaces.get(&to) else {
+            return false;
+        };
+        if !to_ws.is_empty() || to_ws.named || from_ws.named {
+            return false;
+        }
+        let from_only_has_id =
+            from_ws.floating.is_empty() && from_ws.layout.windows().as_slice() == [id];
+        if !from_only_has_id {
+            return false;
+        }
+        match dir {
+            Direction::Right => true,
+            Direction::Down => {
+                // Only a churn no-op if `from` is the sole populated/named cell in its entire row.
+                let Some(out) = self.outputs.get(&from_ws.output) else {
+                    return false;
+                };
+                out.workspace_grid.get(from_ws.grid_row).is_some_and(|row| {
+                    row.iter().all(|&cell| {
+                        cell == from
+                            || self
+                                .workspaces
+                                .get(&cell)
+                                .is_some_and(|w| w.is_empty() && !w.named)
+                    })
+                })
+            }
+            Direction::Left | Direction::Up => false,
         }
     }
 
@@ -794,8 +1060,14 @@ impl WmState {
         {
             self.exit_fullscreen(ws_id);
         }
+        let input = self.output_of(ws_id).map(|o| self.layout_input(o));
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-            ws.layout.remove_window(id);
+            let removed = ws.layout.remove_window(id);
+            if removed {
+                if let Some(inp) = input {
+                    ws.layout.reflow_to_fill(inp);
+                }
+            }
             ws.floating.retain(|&w| w != id);
         }
         if let Some(win) = self.windows.get_mut(&id) {
@@ -803,18 +1075,44 @@ impl WmState {
         }
     }
 
-    /// Move window `id` into workspace `to`'s strip (beside its active window, and active there).
-    fn move_window_to_workspace(&mut self, id: WindowId, to: WorkspaceId) -> bool {
+    /// Move window `id` into workspace `to`'s viewport (at `edge` when moving horizontally
+    /// across viewports, or beside its active window for vertical moves), subdividing cleanly to
+    /// fill 100% of usable width.
+    fn move_window_to_workspace_edge(
+        &mut self,
+        id: WindowId,
+        to: WorkspaceId,
+        edge: Option<Side>,
+    ) -> bool {
         let Some(from) = self.workspace_of(id) else {
             return false;
         };
         if from == to || !self.workspaces.contains_key(&to) {
             return false;
         }
+        let Some(to_out) = self.output_of(to) else {
+            return false;
+        };
+        let to_input = self.layout_input(to_out);
         self.detach_from_workspace(id, from);
         if let Some(ws) = self.workspaces.get_mut(&to) {
-            let near = ws.layout.active_window();
-            ws.layout.insert_window(id, near, true);
+            let view_offset = ws.target_view_offset;
+            match edge {
+                Some(side) => ws
+                    .layout
+                    .insert_at_edge(id, side, to_input, view_offset, true),
+                None => {
+                    let near = ws.layout.active_window();
+                    ws.layout.insert_split_window(
+                        id,
+                        near,
+                        SplitPlacement::Default,
+                        to_input,
+                        view_offset,
+                        true,
+                    );
+                }
+            }
         }
         self.window_workspace.insert(id, to);
         self.update_view_target(from);
@@ -978,7 +1276,8 @@ impl WmState {
         let Some(output) = self.output_of(ws_id) else {
             return;
         };
-        let wa = self.working_area(output);
+        let input = self.layout_input(output);
+        let wa = input.working_area;
         if floating {
             if self
                 .workspaces
@@ -993,7 +1292,9 @@ impl WmState {
             if ws.floating.contains(&id) {
                 return;
             }
-            ws.layout.remove_window(id);
+            if ws.layout.remove_window(id) {
+                ws.layout.reflow_to_fill(input);
+            }
             ws.floating.push(id);
             if let Some(win) = self.windows.get_mut(&id) {
                 win.flags.floating = true;
@@ -1013,7 +1314,9 @@ impl WmState {
             }
             ws.floating.retain(|&w| w != id);
             let near = ws.layout.active_window();
-            ws.layout.insert_window(id, near, true);
+            let vo = ws.target_view_offset;
+            ws.layout
+                .insert_split_window(id, near, SplitPlacement::Default, input, vo, true);
             if let Some(win) = self.windows.get_mut(&id) {
                 win.flags.floating = false;
             }
@@ -1205,12 +1508,18 @@ impl WmState {
         self.after_output_change(output);
     }
 
-    /// Re-fit `output`'s active workspace view after its working area may have changed.
+    /// Re-fit all workspaces on `output` after its working area or size changed.
     fn after_output_change(&mut self, output: OutputId) {
-        match self.outputs.get(&output).map(|o| o.active_workspace) {
-            Some(ws) => self.after_change(ws, true),
-            None => self.relayout_all(),
+        let ws_ids = self
+            .outputs
+            .get(&output)
+            .map(|o| o.workspaces.clone())
+            .unwrap_or_default();
+        for ws in ws_ids {
+            self.update_view_target(ws);
         }
+        self.normalize_workspaces(output);
+        self.relayout_all();
     }
 
     // --- dispatch ---
@@ -1239,6 +1548,27 @@ impl WmState {
             WmAction::MoveDir(dir) => self.move_dir(dir),
             WmAction::ConsumeOrExpel(side) => {
                 self.with_focused_layout(|ws, _| ws.layout.consume_or_expel(side));
+            }
+            WmAction::PivotWindow { dir } => self.pivot_window(dir),
+            WmAction::ResizeColumnSeam { left_col, delta_px } => {
+                self.with_active_layout_unpresented(|ws, input| {
+                    ws.layout.resize_column_seam(left_col, delta_px, input)
+                });
+            }
+            WmAction::ResizeStackSeam {
+                col,
+                top_idx,
+                delta_px,
+            } => {
+                self.with_active_layout_unpresented(|ws, input| {
+                    ws.layout.resize_stack_seam(col, top_idx, delta_px, input)
+                });
+            }
+            WmAction::ResizeFocusedCoupled { dx_px, dy_px } => {
+                self.resize_focused_coupled(dx_px, dy_px);
+            }
+            WmAction::EqualizeSplits => {
+                self.with_active_layout_unpresented(|ws, input| ws.layout.equalize_splits(input));
             }
             WmAction::CycleWidthPreset { forward } => {
                 self.with_focused_layout(|ws, input| ws.layout.cycle_width_preset(forward, input));
@@ -1324,7 +1654,7 @@ impl WmState {
                     .seat
                     .active_output
                     .and_then(|o| self.outputs.get(&o))
-                    .and_then(|o| o.workspaces.get(i))
+                    .and_then(|o| o.workspace_grid.get(i).and_then(|row| row.first()))
                     .copied();
                 if let Some(ws) = target {
                     self.switch_workspace(ws);
@@ -1442,11 +1772,120 @@ impl WmState {
         }
     }
 
+    /// Run `edit` on the active workspace's layout when no fullscreen window covers it
+    /// (preserving current keyboard focus).
+    fn with_active_layout_unpresented(
+        &mut self,
+        edit: impl FnOnce(&mut Workspace, LayoutInput) -> bool,
+    ) {
+        let Some(ws_id) = self.active_workspace() else {
+            return;
+        };
+        let Some(output) = self.output_of(ws_id) else {
+            return;
+        };
+        let input = self.layout_input(output);
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+            return;
+        };
+        if ws.presented().is_some() {
+            return;
+        }
+        if edit(ws, input) {
+            self.after_change(ws_id, true);
+        }
+    }
+
+    fn resize_focused_coupled(&mut self, dx_px: f32, dy_px: f32) {
+        let Some(id) = self.seat.keyboard_focus else {
+            return;
+        };
+        if self.is_floating_window(id) {
+            return;
+        }
+        let Some(ws_id) = self.workspace_of(id) else {
+            return;
+        };
+        let Some(output) = self.output_of(ws_id) else {
+            return;
+        };
+        let input = self.layout_input(output);
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+            return;
+        };
+        if ws.presented().is_some() {
+            return;
+        }
+        ws.layout.focus_window(id);
+        if ws.layout.resize_focused_coupled(dx_px, dy_px, input) {
+            self.after_change(ws_id, true);
+        }
+    }
+
+    fn pivot_window(&mut self, dir: Side) {
+        let Some(id) = self.seat.keyboard_focus else {
+            return;
+        };
+        if self.is_floating_window(id) {
+            return;
+        }
+        let Some(ws_id) = self.workspace_of(id) else {
+            return;
+        };
+        let Some(output) = self.output_of(ws_id) else {
+            return;
+        };
+        if self
+            .workspaces
+            .get(&ws_id)
+            .is_some_and(|ws| ws.fullscreen_window == Some(id))
+        {
+            self.exit_fullscreen(ws_id);
+        }
+        let input = self.layout_input(output);
+        let outcome = {
+            let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+                return;
+            };
+            ws.layout.focus_window(id);
+            ws.layout.pivot_window(dir, input)
+        };
+        match outcome {
+            PivotOutcome::Pivoted => {
+                self.set_focus(Some(id));
+                self.after_change(ws_id, true);
+            }
+            PivotOutcome::AtEdge(side) => {
+                let grid_dir = match side {
+                    Side::Left => Direction::Left,
+                    Side::Right => Direction::Right,
+                };
+                let Some(to) = self.neighbour_workspace_dir(ws_id, grid_dir) else {
+                    return;
+                };
+                if self.is_sole_window_move_to_trailing_empty(id, ws_id, to, grid_dir) {
+                    return;
+                }
+                let entry_edge = match side {
+                    Side::Left => Side::Right,
+                    Side::Right => Side::Left,
+                };
+                if self.move_window_to_workspace_edge(id, to, Some(entry_edge)) {
+                    self.switch_workspace(to);
+                    self.set_focus(Some(id));
+                    self.after_change(to, true);
+                }
+            }
+            PivotOutcome::NoOp => {}
+        }
+    }
+
     fn focus_dir(&mut self, dir: Direction) {
         let Some(ws_id) = self.focus_workspace() else {
             return;
         };
-        // From a floating window, any direction returns to the strip's active window.
+        // From a floating window, any direction returns to the strip's active window when one
+        // exists on this workspace; otherwise fall through to 2D grid navigation.
         if let Some(f) = self
             .seat
             .keyboard_focus
@@ -1470,14 +1909,22 @@ impl WmState {
                 self.set_focus(Some(id));
                 self.after_change(ws_id, true);
             }
-            FocusResult::AtEdge(Direction::Up | Direction::Down) | FocusResult::Empty
-                if matches!(dir, Direction::Up | Direction::Down) =>
-            {
-                if let Some(to) = self.neighbour_workspace(ws_id, dir == Direction::Up) {
+            FocusResult::AtEdge(_) | FocusResult::Empty => {
+                if let Some(to) = self.neighbour_workspace_dir(ws_id, dir) {
+                    if let Some(to_ws) = self.workspaces.get_mut(&to) {
+                        match dir {
+                            Direction::Right => {
+                                to_ws.layout.focus_first();
+                            }
+                            Direction::Left => {
+                                to_ws.layout.focus_last();
+                            }
+                            Direction::Up | Direction::Down => {}
+                        }
+                    }
                     self.switch_workspace(to);
                 }
             }
-            FocusResult::AtEdge(_) | FocusResult::Empty => {}
         }
     }
 
@@ -1512,13 +1959,19 @@ impl WmState {
             self.after_change(ws_id, true);
             return;
         }
-        if matches!(dir, Direction::Up | Direction::Down) {
-            if let Some(to) = self.neighbour_workspace(ws_id, dir == Direction::Up) {
-                if self.move_window_to_workspace(id, to) {
-                    self.switch_workspace(to);
-                    self.set_focus(Some(id));
-                    self.after_change(to, true);
-                }
+        if let Some(to) = self.neighbour_workspace_dir(ws_id, dir) {
+            if self.is_sole_window_move_to_trailing_empty(id, ws_id, to, dir) {
+                return;
+            }
+            let entry_edge = match dir {
+                Direction::Left => Some(Side::Right),
+                Direction::Right => Some(Side::Left),
+                Direction::Up | Direction::Down => None,
+            };
+            if self.move_window_to_workspace_edge(id, to, entry_edge) {
+                self.switch_workspace(to);
+                self.set_focus(Some(id));
+                self.after_change(to, true);
             }
         }
     }
@@ -1588,6 +2041,7 @@ impl WmState {
             centering: self.centering,
             navigation_mode: self.navigation_mode,
             workspace_z_spacing: self.workspace_z_spacing,
+            workspace_x_spacing: self.workspace_x_spacing,
             workspace_y_spacing: self.workspace_y_spacing,
             fullscreen_z_lift: self.fullscreen_z_lift,
             floating_z_lift: self.floating_z_lift,
@@ -1604,6 +2058,7 @@ impl WmState {
         self.centering = cfg.centering;
         self.navigation_mode = cfg.navigation_mode;
         self.workspace_z_spacing = cfg.workspace_z_spacing;
+        self.workspace_x_spacing = cfg.workspace_x_spacing;
         self.workspace_y_spacing = cfg.workspace_y_spacing;
         self.fullscreen_z_lift = cfg.fullscreen_z_lift;
         self.floating_z_lift = cfg.floating_z_lift;
@@ -1714,13 +2169,19 @@ impl WmState {
                 continue;
             };
             let (ox, oy) = out.position;
+            let col_stride = out.logical_size.0.max(working_area.width) + self.workspace_x_spacing;
+            let row_stride = working_area.height + self.workspace_y_spacing;
             let ws_ids = out.workspaces.clone();
-            for (row_idx, ws_id) in ws_ids.into_iter().enumerate() {
-                let row_y = -(row_idx as f32) * (working_area.height + self.workspace_y_spacing);
-                let row_z = -(row_idx as f32) * self.workspace_z_spacing;
+            for ws_id in ws_ids {
                 if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                    ws.world_origin =
-                        Vec3::new(ox + working_area.x, -oy - working_area.y + row_y, row_z);
+                    let col_x = (ws.grid_col as f32) * col_stride;
+                    let row_y = -(ws.grid_row as f32) * row_stride;
+                    let row_z = -(ws.grid_row as f32) * self.workspace_z_spacing;
+                    ws.world_origin = Vec3::new(
+                        ox + working_area.x + col_x,
+                        -oy - working_area.y + row_y,
+                        row_z,
+                    );
                 }
                 self.place_workspace(ws_id, input, true);
             }
@@ -2003,6 +2464,8 @@ impl WmState {
                 floating: ws.floating.clone(),
                 tags: ws.tags.clone(),
                 named: ws.named,
+                grid_row: Some(ws.grid_row),
+                grid_col: Some(ws.grid_col),
                 layout_state: ws.layout.save_state(),
             })
             .collect();

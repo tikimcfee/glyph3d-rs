@@ -23,8 +23,8 @@ pub use geom::{Bounds3D, ClipBox, Ray3D, Rect2D, Transform3D};
 pub use ids::{ConfigureSerial, LayerSurfaceId, OutputId, SurfaceId, WindowId, WorkspaceId};
 pub use layer::{KeyboardInteractivity, LayerAnchor, LayerSurface, LayerZ, PlacedLayer};
 pub use layout::{
-    Centering, Direction, FocusResult, LayoutEngine, LayoutHint, LayoutInput, LayoutMode,
-    NavigationMode, PlacedWindow, Side, SplitPlacement,
+    Centering, Direction, FocusResult, GutterOrientation, LayoutEngine, LayoutHint, LayoutInput,
+    LayoutMode, NavigationMode, PivotOutcome, PlacedWindow, Side, SplitGutter, SplitPlacement,
 };
 pub use output::Output;
 pub use seat::{ChromePart, HitTarget, PointerHit, Seat, FAR_POINTER};
@@ -34,7 +34,7 @@ pub use store::{
 };
 pub use strip::{
     Column, ColumnSplitGroup, ColumnWidth, Display, InsertPosition, Pane, PaneHeight, PlacedPane,
-    SavedColumnWidth, StripLayout,
+    SavedColumnWidth, StripLayout, MIN_SPLIT_COL_PX, MIN_STACK_ROW_PX, SPLIT_GUTTER_MIN_BAND_PX,
 };
 pub use surface::{SizeConstraints, Window, WindowConfigure, WindowStateFlags};
 pub use workspace::Workspace;

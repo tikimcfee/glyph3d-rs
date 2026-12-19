@@ -5,7 +5,7 @@ use glam::Quat;
 
 use super::*;
 use crate::layer::{KeyboardInteractivity, LayerAnchor, LayerZ};
-use crate::layout::{LayoutEngine, Side};
+use crate::layout::{GutterOrientation, LayoutEngine, Side};
 
 const OUT: (f32, f32) = (1000.0, 600.0);
 
@@ -72,6 +72,8 @@ fn opening_windows_focuses_them_and_configures_each_once() {
         current: Some(a),
     }));
     assert_eq!(configures(&fx), vec![a]);
+    // First lone window fills 100% of usable width (980), then opening b divides 50/50 (485).
+    close(s.windows[&a].bounds.width, 980.0);
     let b = open(&mut s, 11);
     assert_eq!(s.focused_window(), Some(b));
     assert!(s.windows[&b].flags.focused && !s.windows[&a].flags.focused);
@@ -82,24 +84,32 @@ fn opening_windows_focuses_them_and_configures_each_once() {
     s.drain_effects();
     s.relayout_all();
     assert!(configures(&s.drain_effects()).is_empty());
-    // The first workspace is in use, so an empty one trails it.
-    let list = workspaces(&s, o);
-    assert_eq!(list.len(), 2);
-    assert_eq!(list[0], w1);
-    assert!(s.workspaces[&list[1]].is_empty());
+    // The first row is in use, so a +1 empty viewport trails right AND a +1 empty row trails below.
+    let grid = s.workspace_grid(o);
+    assert_eq!(grid.len(), 2);
+    assert_eq!(grid[0].len(), 2);
+    assert_eq!(grid[0][0], w1);
+    assert!(s.workspaces[&grid[0][1]].is_empty());
+    assert_eq!(grid[1].len(), 1);
+    assert!(s.workspaces[&grid[1][0]].is_empty());
 }
 
 #[test]
 fn a_window_opened_on_an_inactive_workspace_does_not_take_the_focus() {
     let (mut s, o, _) = wm();
     let a = open(&mut s, 10);
-    let below = workspaces(&s, o)[1];
+    let below = s.workspace_grid(o)[1][0];
     let mut spec = WindowSpec::new(SurfaceId(11), "b", "test");
     spec.workspace = Some(below);
     let b = s.open_window(spec).unwrap();
     assert_eq!(s.focused_window(), Some(a));
     assert_eq!(ws_of(&s, b), below);
-    assert_eq!(workspaces(&s, o).len(), 3, "a new trailing empty");
+    assert_eq!(s.workspace_grid(o).len(), 3, "a new trailing empty row");
+    assert_eq!(
+        s.workspace_grid(o)[1].len(),
+        2,
+        "row 1 gets a +1 empty right"
+    );
 }
 
 #[test]
@@ -130,7 +140,7 @@ fn unnamed_workspaces_are_numbered_by_position() {
             .collect()
     };
     assert!(!workspaces(&s, o).contains(&w1));
-    assert_eq!(names(&s), ["1", "2", "3"]);
+    assert_eq!(names(&s), ["1", "1.2", "2", "2.2", "3"]);
 }
 
 #[test]
@@ -143,13 +153,20 @@ fn empty_unnamed_workspaces_vanish_once_left_and_named_ones_stay() {
     });
     let notes = s.active_workspace().unwrap();
     assert!(s.workspaces[&notes].named);
-    let list = workspaces(&s, o);
-    assert_eq!(list.len(), 3);
-    assert_eq!(list[1], notes, "before the trailing empty");
-    // Unnamed: switch to the trailing empty one and away again; it stays last.
+    assert_eq!(s.workspace_grid(o).len(), 3);
+    assert_eq!(
+        s.workspace_grid(o)[1][0],
+        notes,
+        "before the trailing empty row"
+    );
+    // Unnamed: switch to the trailing empty row and away again; it stays last.
     s.dispatch(WmAction::SwitchWorkspaceIndex(2));
     s.dispatch(WmAction::SwitchWorkspace(w1));
-    assert_eq!(workspaces(&s, o).len(), 3, "named notes kept, one trailing");
+    assert_eq!(
+        s.workspace_grid(o).len(),
+        3,
+        "named notes kept, one trailing row"
+    );
     // Close the only window of the first workspace, then leave it: it goes.
     s.dispatch(WmAction::CloseFocused);
     s.dispatch(WmAction::SwitchWorkspace(notes));
@@ -167,19 +184,27 @@ fn focus_moves_across_columns_and_the_view_eases_after_it() {
     let (mut s, o, w1) = wm();
     let a = open(&mut s, 10);
     let _b = open(&mut s, 11);
-    let c = open(&mut s, 12);
-    // c's column (1000..1485) needs the view at 1485 + 10 - 1000.
-    close(s.workspaces[&w1].target_view_offset, 495.0);
+    let _c = open(&mut s, 12);
+    let _d = open(&mut s, 13);
+    let _e = open(&mut s, 14);
+    // 6th column overflows past MIN_SPLIT_COL_PX (180), pushing target_view_offset > 0!
+    let f = open(&mut s, 15);
+    let target = s.workspaces[&w1].target_view_offset;
+    assert!(
+        target > 100.0,
+        "expected overflow view_offset, got {target}"
+    );
     assert!(s.tick(1.0 / 60.0), "still easing");
     settle(&mut s);
-    close(s.workspaces[&w1].view_offset, 495.0);
-    // In default `CameraPan`, tiled window `c` stays at its fixed world X (`1000.0`).
-    close(s.windows[&c].pose.translation.x, 1000.0);
-    // Switching to `RowSlide` slides `c` left by `view_offset` (`1000.0 - 495.0`).
+    close(s.workspaces[&w1].view_offset, target);
+    // In default `CameraPan`, tiled window `f` stays at its fixed world X (`f.local_rect.x`).
+    let f_local_x = s.windows[&f].local_rect.x;
+    close(s.windows[&f].pose.translation.x, f_local_x);
+    // Switching to `RowSlide` slides `f` left by `view_offset`.
     let mut rs_cfg = s.config();
     rs_cfg.navigation_mode = NavigationMode::RowSlide;
     s.apply_config(rs_cfg);
-    close(s.windows[&c].pose.translation.x, 1000.0 - 495.0);
+    close(s.windows[&f].pose.translation.x, f_local_x - target);
     let mut cp_cfg = s.config();
     cp_cfg.navigation_mode = NavigationMode::CameraPan;
     s.apply_config(cp_cfg);
@@ -187,14 +212,25 @@ fn focus_moves_across_columns_and_the_view_eases_after_it() {
     s.dispatch(WmAction::FocusFirst);
     assert_eq!(s.focused_window(), Some(a));
     close(s.workspaces[&w1].target_view_offset, 0.0);
+    for _ in 0..5 {
+        s.dispatch(WmAction::FocusDir(Direction::Right));
+    }
+    assert_eq!(s.focused_window(), Some(f));
+    // Stepping right past the last column enters the row's +1 empty viewport.
     s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(s.focused_window(), None);
+    assert!(s.active_viewport_is_empty());
+    assert_eq!(s.active_grid_pos(o), Some((0, 1)));
+    // Another Right stops cleanly at the outer edge.
     s.dispatch(WmAction::FocusDir(Direction::Right));
-    assert_eq!(s.focused_window(), Some(c));
-    s.dispatch(WmAction::FocusDir(Direction::Right));
-    assert_eq!(s.focused_window(), Some(c), "stops at the end");
+    assert_eq!(s.active_grid_pos(o), Some((0, 1)));
     let fx = s.drain_effects();
     assert!(fx.contains(&WmEffect::Damage { output: o }));
-    // Easing re-places windows without configuring them.
+    // Return left onto f and check easing re-places without configuring.
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.focused_window(), Some(f));
+    s.dispatch(WmAction::FocusFirst);
+    s.drain_effects();
     s.tick(1.0 / 60.0);
     assert!(configures(&s.drain_effects()).is_empty());
 }
@@ -248,15 +284,15 @@ fn move_down_past_the_column_carries_the_window_to_the_workspace_below() {
     let b = open(&mut s, 11);
     s.dispatch(WmAction::MoveDir(Direction::Down));
     let w2 = ws_of(&s, b);
-    assert_eq!(workspaces(&s, o)[1], w2);
+    assert_eq!(s.workspace_grid(o)[1][0], w2);
     assert_eq!(s.active_workspace(), Some(w2));
     assert_eq!(s.focused_window(), Some(b));
     assert_eq!(s.workspaces[&w1].layout.windows(), vec![a]);
-    assert_eq!(workspaces(&s, o).len(), 3, "a new trailing empty");
+    assert_eq!(s.workspace_grid(o).len(), 3, "a new trailing empty row");
     // Up brings it back; the emptied workspace is no longer last-and-active, so it goes.
     s.dispatch(WmAction::MoveDir(Direction::Up));
     assert_eq!(ws_of(&s, b), w1);
-    assert_eq!(workspaces(&s, o).len(), 2);
+    assert_eq!(s.workspace_grid(o).len(), 2);
     assert!(!s.workspaces.contains_key(&w2));
 }
 
@@ -539,8 +575,15 @@ fn screen_picks_try_top_layers_then_windows_then_background_layers() {
     assert_eq!(hit.target, HitTarget::Window(a));
     close(hit.local_pos.x, 90.0);
     close(hit.local_pos.y, 290.0);
-    // Where no window is, the wallpaper.
-    let p = Vec2::new(800.0, 300.0);
+    // Lone window fills 100% of working width (10..990): (800, 300) hits `a`, while the outer
+    // pad margin (5, 300) where no window lies hits the wallpaper.
+    let p_win = Vec2::new(800.0, 300.0);
+    assert_eq!(
+        s.hit_test_screen(o, p_win, ortho_ray(p_win.x, p_win.y))
+            .target,
+        HitTarget::Window(a)
+    );
+    let p = Vec2::new(5.0, 300.0);
     let hit = s.hit_test_screen(o, p, ortho_ray(p.x, p.y));
     assert_eq!(hit.target, HitTarget::Layer(wallpaper));
     s.dispatch(WmAction::SetLayerVisible {
@@ -642,7 +685,8 @@ fn resizing_the_output_reconfigures_the_strip() {
         logical_size: (2000.0, 1000.0),
         scale_factor: 2.0,
     });
-    close(s.windows[&a].bounds.width, 985.0);
+    // Lone window fills 100% of the resized 2000px working width (2000 - 2*10 = 1980).
+    close(s.windows[&a].bounds.width, 1980.0);
     let fx = s.drain_effects();
     assert_eq!(configures(&fx), vec![a]);
     assert!(fx
@@ -685,8 +729,8 @@ fn dropping_a_window_places_it_by_the_strip_rule_on_any_workspace() {
     assert_eq!(s.workspaces[&w1].layout.windows(), vec![c, a, b]);
     assert_eq!(s.focused_window(), Some(c));
     close(s.windows[&c].local_rect.x, s.windows[&a].local_rect.x);
-    // Drop b onto the trailing empty workspace: it moves there and that becomes active.
-    let below = workspaces(&s, o)[1];
+    // Drop b onto the trailing empty row below: it moves there and that becomes active.
+    let below = s.workspace_grid(o)[1][0];
     s.dispatch(WmAction::DropWindow {
         window: b,
         workspace: below,
@@ -696,7 +740,7 @@ fn dropping_a_window_places_it_by_the_strip_rule_on_any_workspace() {
     assert_eq!(ws_of(&s, b), below);
     assert_eq!(s.active_workspace(), Some(below));
     assert_eq!(s.focused_window(), Some(b));
-    assert_eq!(workspaces(&s, o).len(), 3);
+    assert_eq!(s.workspace_grid(o).len(), 3);
     // Screen to strip coordinates follow the view offset.
     let (ws, pt) = s.screen_to_strip(o, Vec2::new(100.0, 50.0)).unwrap();
     assert_eq!(ws, below);
@@ -1069,6 +1113,10 @@ fn drag_hint_world_matches_window_pose_across_bar_scroll_and_rows() {
     let a = open(&mut s, 10);
     let b = open(&mut s, 11);
     let c = open(&mut s, 12);
+    // Toggle full width on `a` so the strip overflows 1000px and focusing `c` scrolls view_offset > 0.
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::ToggleFullWidth);
+    s.dispatch(WmAction::FocusWindow(c));
     // Scroll strip so view_offset != 0.
     settle(&mut s);
     let view_offset = s.workspaces[&w1].view_offset;
@@ -1213,14 +1261,16 @@ fn restore_snapshot_reconstructs_workspaces_tabs_widths_floating_and_handles_mis
     assert_eq!(dst.focused_window(), Some(lb));
 
     // Active workspace preserved tags, refit view_offset cleanly onto active col 0,
-    // tabbed column of [la, lb], and width preset.
+    // tabbed column of [la, lb], and subdivided cleanly to 50/50 when `extra` joined the viewport!
     let active_ws = dst.active_workspace().unwrap();
     assert_eq!(dst.workspaces[&active_ws].tags["role"], "code");
     close(dst.workspaces[&active_ws].view_offset, 0.0);
     close(dst.workspaces[&active_ws].target_view_offset, 0.0);
     assert_eq!(dst.tab_siblings(lb), vec![la, lb]);
-    close(dst.windows[&lb].bounds.width, expected_tab_width);
+    close(dst.windows[&lb].bounds.width, 485.0);
+    close(dst.windows[&extra].bounds.width, 485.0);
     assert!(dst.windows[&lb].visible && !dst.windows[&la].visible);
+    let _ = expected_tab_width;
 
     // Floating window restored with its saved floating_rect.
     assert!(dst.is_floating_window(lflt));
@@ -1399,6 +1449,10 @@ fn snap_views_and_force_reconfigure_all_update_every_window() {
     let a = open(&mut s, 10);
     let b = open(&mut s, 11);
     let c = open(&mut s, 12);
+    // Make col 0 full width so focusing `c` sets target_view_offset != view_offset.
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::ToggleFullWidth);
+    s.dispatch(WmAction::FocusWindow(c));
     // Focus c on the right so target_view_offset != view_offset.
     assert_ne!(
         s.workspaces[&w1].view_offset,
@@ -1497,6 +1551,12 @@ fn camera_pan_keeps_all_tiled_world_x_invariant_while_floating_and_fullscreen_fo
     let d = open(&mut s, 13);
     let e = open(&mut s, 14);
     let f = open(&mut s, 15);
+    // Make cols 0..3 full width so the 6-column strip spans > 3000px and focusing col 5 pans > 1500px.
+    for wid in [a, b, c] {
+        s.dispatch(WmAction::FocusWindow(wid));
+        s.dispatch(WmAction::ToggleFullWidth);
+    }
+    s.dispatch(WmAction::FocusWindow(f));
     settle(&mut s);
 
     // Record true fixed world X of all 6 tiled columns while focused on col 5 (view_offset > 1500).
@@ -1552,4 +1612,494 @@ fn camera_pan_keeps_all_tiled_world_x_invariant_while_floating_and_fullscreen_fo
         s.windows[&e].pose.translation.x,
         anchor.x + s.workspaces[&ws].view_offset,
     );
+}
+
+// --- Viewport interactivity: Option A, 2D growing grid, pivot-rotate, coupled resizing ---
+
+#[test]
+fn option_a_mod_return_and_mod_d_parity_and_sidebar_resize_reflow() {
+    let (mut s, o, _w1) = wm(); // 1000 x 600, gap=10, pad=10 -> work_w = 980
+    let a = open(&mut s, 10);
+    close(s.windows[&a].bounds.width, 980.0);
+
+    // Normal spawn (Default) divides 50/50 -> 485 each.
+    let b = open(&mut s, 11);
+    close(s.windows[&a].bounds.width, 485.0);
+    close(s.windows[&b].bounds.width, 485.0);
+
+    // Vertical split (Mod+D) divides 33.3/33.3/33.3 -> exact 100% fill.
+    let c = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(12), "c", "term"),
+            SplitPlacement::Vertical,
+        )
+        .expect("vertical split");
+    let third = (980.0 + 10.0) / 3.0 - 10.0;
+    close(s.windows[&a].bounds.width, third);
+    close(s.windows[&b].bounds.width, third);
+    close(s.windows[&c].bounds.width, third);
+
+    // Close `c` -> remaining `[a, b]` reflow to 50/50.
+    s.dispatch(WmAction::CloseWindow(c));
+    close(s.windows[&a].bounds.width, 485.0);
+    close(s.windows[&b].bounds.width, 485.0);
+
+    // User resizes seam to asymmetric ratio (~68/32).
+    s.dispatch(WmAction::ResizeColumnSeam {
+        left_col: 0,
+        delta_px: 175.0,
+    });
+    let wa0 = s.windows[&a].bounds.width;
+    let wb0 = s.windows[&b].bounds.width;
+    close(wa0 + 10.0 + wb0, 980.0);
+    let ratio_before = (wa0 + 10.0) / (wb0 + 10.0);
+
+    // Expand a 260px left sidebar: usable_area shrinks to (260, 0, 740, 600), work_w = 720.
+    // Both columns reflow cleanly to 100% of 720 while preserving exact user ratio!
+    s.drain_effects();
+    let sidebar = s
+        .add_layer_surface(
+            o,
+            SurfaceId(900),
+            LayerZ::Top,
+            LayerAnchor {
+                top: true,
+                bottom: true,
+                left: true,
+                right: false,
+            },
+            (260.0, 0.0),
+            [0.0; 4],
+            260.0,
+            KeyboardInteractivity::None,
+        )
+        .expect("sidebar");
+    let fx = s.drain_effects();
+    assert!(configures(&fx).contains(&a) && configures(&fx).contains(&b));
+    let wa1 = s.windows[&a].bounds.width;
+    let wb1 = s.windows[&b].bounds.width;
+    close(wa1 + 10.0 + wb1, 720.0);
+    close((wa1 + 10.0) / (wb1 + 10.0), ratio_before);
+    // Zero overlap behind sidebar: `a` starts at 260 + pad (270), `b` ends at 1000 - pad (990).
+    close(s.windows[&a].pose.translation.x, 270.0);
+    close(s.windows[&b].pose.translation.x + wb1, 990.0);
+
+    // Hide sidebar -> expands cleanly back to 980 with identical ratio!
+    s.dispatch(WmAction::SetLayerVisible {
+        id: sidebar,
+        visible: false,
+    });
+    close(s.windows[&a].bounds.width, wa0);
+    close(s.windows[&b].bounds.width, wb0);
+
+    // Close `b` -> sole survivor `a` expands cleanly to 100% (980px)!
+    s.dispatch(WmAction::CloseWindow(b));
+    close(s.windows[&a].bounds.width, 980.0);
+}
+
+#[test]
+fn growing_grid_2d_plus_one_empty_viewports_navigation_spawn_and_collapse() {
+    let (mut s, o, w0) = wm();
+    assert!(s.active_viewport_is_empty());
+    assert_eq!(s.active_grid_pos(o), Some((0, 0)));
+    assert_eq!(s.workspace_grid(o).len(), 1);
+    assert_eq!(s.workspace_grid(o)[0], vec![w0]);
+
+    // Add a 260px left sidebar to also verify 2D grid col stride stays completely clear of sidebar.
+    s.add_layer_surface(
+        o,
+        SurfaceId(900),
+        LayerZ::Top,
+        LayerAnchor {
+            top: true,
+            bottom: true,
+            left: true,
+            right: false,
+        },
+        (260.0, 0.0),
+        [0.0; 4],
+        260.0,
+        KeyboardInteractivity::None,
+    );
+
+    // Spawn a1, a2 on (0, 0) -> opens (0, 1) +1 empty right AND (1, 0) +1 empty below.
+    let a1 = open(&mut s, 10);
+    let a2 = open(&mut s, 11);
+    assert!(!s.active_viewport_is_empty());
+    assert_eq!(s.workspace_grid(o).len(), 2);
+    assert_eq!(s.workspace_grid(o)[0].len(), 2);
+    assert_eq!(s.workspace_grid(o)[1].len(), 1);
+    let right_empty = s.workspace_grid(o)[0][1];
+    assert!(s.workspaces[&right_empty].is_empty());
+
+    // Moving right past rightmost column `a2` steps onto (0, 1) +1 empty viewport!
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(s.active_workspace(), Some(right_empty));
+    assert_eq!(s.focused_window(), None);
+    assert!(s.active_viewport_is_empty());
+    assert_eq!(s.active_grid_pos(o), Some((0, 1)));
+    // Camera anchor for (0, 1) clears (0, 0)'s right edge + workspace_x_spacing even with sidebar.
+    let anchor1 = s.active_output_anchor(o).unwrap();
+    assert!(
+        anchor1.x >= OUT.0 + s.workspace_x_spacing - 1e-3,
+        "anchor1={anchor1:?} should clear output width + x_spacing"
+    );
+    // Moving right again is a clean no-op (never accumulates duplicate empty viewports).
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(s.active_workspace(), Some(right_empty));
+    assert_eq!(s.workspace_grid(o)[0].len(), 2);
+
+    // Moving left returns smoothly onto `a2` (rightmost column of (0, 0)), then `a1`.
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.active_workspace(), Some(w0));
+    assert_eq!(s.focused_window(), Some(a2));
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.focused_window(), Some(a1));
+
+    // Step right across a2 -> (0, 1) and spawn b1, b2: fills 100% -> 50/50 and opens (0, 2) +1!
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    let b1 = open(&mut s, 20);
+    assert!(!s.active_viewport_is_empty());
+    close(s.windows[&b1].bounds.width, 720.0); // 100% of 1000 - 260 - 2*10
+    assert_eq!(s.workspace_grid(o)[0].len(), 3, "opened (0, 2) +1 empty");
+
+    // Step right onto (0, 2) and spawn c1 -> row 0 is now [w0, right_empty(b1), w2(c1), w3(+1)].
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(s.active_grid_pos(o), Some((0, 2)));
+    let w2 = s.active_workspace().unwrap();
+    let c1 = open(&mut s, 30);
+    assert_eq!(s.workspace_grid(o)[0].len(), 4);
+
+    // Continuous left traversal walks c1 -> b1 -> a2 -> a1 cleanly across all 3 viewports!
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.focused_window(), Some(b1));
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.focused_window(), Some(a2));
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.focused_window(), Some(a1));
+
+    // Closing the sole window `b1` on inactive intermediate viewport collapses it immediately!
+    s.dispatch(WmAction::CloseWindow(b1));
+    assert_eq!(s.workspace_grid(o)[0].len(), 3);
+    assert_eq!(s.workspace_grid(o)[0][0], w0);
+    assert_eq!(s.workspace_grid(o)[0][1], w2);
+    assert_eq!(s.grid_pos(w2), Some((0, 1)));
+    assert!(!s.workspaces.contains_key(&right_empty));
+
+    // Closing active viewport `w2`'s sole window `c1` and leaving collapses `w2` cleanly too!
+    s.dispatch(WmAction::FocusWindow(c1));
+    s.dispatch(WmAction::CloseFocused);
+    assert!(s.active_viewport_is_empty());
+    // Because w2 was the last populated viewport in row 0, no duplicate +1 trails it.
+    assert_eq!(s.workspace_grid(o)[0], vec![w0, w2]);
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.active_workspace(), Some(w0));
+    assert_eq!(s.workspace_grid(o)[0].len(), 2);
+}
+
+#[test]
+fn pivot_window_action_full_cycle_cross_viewport_and_no_churn() {
+    let (mut s, o, w0) = wm(); // 1000 x 600, gap=10, pad=10 -> work_w = 980
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    assert_eq!(s.focused_window(), Some(b));
+
+    // Mod+[: [A | B] -> [A / B] (100% width, B below A)
+    s.dispatch(WmAction::PivotWindow { dir: Side::Left });
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![a, b]);
+    close(s.windows[&a].bounds.width, 980.0);
+    close(s.windows[&b].bounds.width, 980.0);
+    assert!(s.windows[&b].local_rect.y > s.windows[&a].local_rect.y);
+
+    // Mod+[: [A / B] -> [B | A] (50/50, B on left)
+    s.dispatch(WmAction::PivotWindow { dir: Side::Left });
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![b, a]);
+    close(s.windows[&b].bounds.width, 485.0);
+    close(s.windows[&a].bounds.width, 485.0);
+    assert!(s.windows[&b].local_rect.x < s.windows[&a].local_rect.x);
+
+    // Mod+[: alone in col 0 with no viewport left -> clean no-op!
+    s.dispatch(WmAction::PivotWindow { dir: Side::Left });
+    assert_eq!(s.active_workspace(), Some(w0));
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![b, a]);
+
+    // Mod+]: [B | A] -> [B / A] (100% width, B on top!)
+    s.dispatch(WmAction::PivotWindow { dir: Side::Right });
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![b, a]);
+    close(s.windows[&b].bounds.width, 980.0);
+    assert!(s.windows[&b].local_rect.y < s.windows[&a].local_rect.y);
+
+    // Mod+]: [B / A] -> [A | B] (50/50, B on right)
+    s.dispatch(WmAction::PivotWindow { dir: Side::Right });
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![a, b]);
+    close(s.windows[&a].bounds.width, 485.0);
+    close(s.windows[&b].bounds.width, 485.0);
+
+    // Mod+]: alone in rightmost col -> moves B into +1 empty viewport (0, 1) at 100%,
+    // expands A in (0, 0) to 100%, and opens (0, 2) +1 empty!
+    s.dispatch(WmAction::PivotWindow { dir: Side::Right });
+    let w1 = s.active_workspace().unwrap();
+    assert_ne!(w1, w0);
+    assert_eq!(s.active_grid_pos(o), Some((0, 1)));
+    assert_eq!(ws_of(&s, b), w1);
+    assert_eq!(s.focused_window(), Some(b));
+    close(s.windows[&b].bounds.width, 980.0);
+    close(s.windows[&a].bounds.width, 980.0);
+    assert_eq!(s.workspace_grid(o)[0].len(), 3);
+
+    // Mod+] again while B is sole window of unnamed w1 facing trailing +1 -> clean no-op (no churn)!
+    s.dispatch(WmAction::PivotWindow { dir: Side::Right });
+    assert_eq!(s.active_workspace(), Some(w1));
+    assert_eq!(s.workspace_grid(o)[0].len(), 3);
+
+    // Mod+[ from w1 moves B back into (0, 0) at its right edge ([A | B], 50/50) and collapses w1!
+    s.dispatch(WmAction::PivotWindow { dir: Side::Left });
+    assert_eq!(s.active_workspace(), Some(w0));
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![a, b]);
+    close(s.windows[&a].bounds.width, 485.0);
+    close(s.windows[&b].bounds.width, 485.0);
+    assert_eq!(s.workspace_grid(o)[0].len(), 2);
+}
+
+#[test]
+fn coupled_seam_actions_hit_testing_floating_occlusion_and_equalize() {
+    let (mut s, o, _w0) = wm(); // 1000 x 600, gap=10, pad=10
+    s.add_layer_surface(
+        o,
+        SurfaceId(900),
+        LayerZ::Top,
+        LayerAnchor {
+            top: true,
+            bottom: true,
+            left: true,
+            right: false,
+        },
+        (200.0, 0.0),
+        [0.0; 4],
+        200.0,
+        KeyboardInteractivity::None,
+    );
+    // working_area = (200, 0, 800, 600) -> work_w = 780, work_h = 580
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(12), "c", "term"),
+            SplitPlacement::Horizontal,
+        )
+        .expect("horizontal split");
+
+    let gutters = s.split_gutters(o);
+    assert_eq!(gutters.len(), 2);
+    // Vertical seam centered at x = 200 + 800 / 2 = 600.0.
+    let v = s
+        .hit_test_split_gutter(o, Vec2::new(600.0, 300.0))
+        .expect("hit vertical seam");
+    assert_eq!(v.orientation, GutterOrientation::Vertical);
+    assert_eq!(v.col, 0);
+    assert_eq!(v.row, None);
+    // Horizontal seam inside col 1 centered at y = 300.0, x in [605..990].
+    let h = s
+        .hit_test_split_gutter(o, Vec2::new(800.0, 300.0))
+        .expect("hit horizontal seam");
+    assert_eq!(h.orientation, GutterOrientation::Horizontal);
+    assert_eq!(h.col, 1);
+    assert_eq!(h.row, Some(0));
+    // Point inside pane `a` misses all gutters.
+    assert_eq!(s.hit_test_split_gutter(o, Vec2::new(350.0, 300.0)), None);
+
+    // Drag vertical seam +100px and horizontal seam +60px -> coupled sizes + ConfigureWindow.
+    s.drain_effects();
+    s.dispatch(WmAction::ResizeColumnSeam {
+        left_col: 0,
+        delta_px: 100.0,
+    });
+    s.dispatch(WmAction::ResizeStackSeam {
+        col: 1,
+        top_idx: 0,
+        delta_px: 60.0,
+    });
+    let fx = s.drain_effects();
+    assert!(configures(&fx).contains(&a));
+    assert!(configures(&fx).contains(&b));
+    assert!(configures(&fx).contains(&c));
+    close(s.windows[&a].bounds.width, 385.0 + 100.0);
+    close(s.windows[&b].bounds.width, 385.0 - 100.0);
+    close(s.windows[&b].bounds.height, 285.0 + 60.0);
+    close(s.windows[&c].bounds.height, 285.0 - 60.0);
+
+    // Overview and fullscreen suppress all gutters cleanly.
+    s.dispatch(WmAction::ToggleOverview);
+    assert!(s.split_gutters(o).is_empty());
+    s.dispatch(WmAction::ToggleOverview);
+    assert_eq!(s.split_gutters(o).len(), 2);
+
+    // Floating window sitting over the vertical seam occludes hit_test_split_gutter!
+    let flt = open(&mut s, 13);
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: flt,
+        x: 650.0,
+        y: 200.0,
+        width: 200.0,
+        height: 200.0,
+    });
+    // Vertical seam is now at x = 700.0, which sits right inside floating window [650..850]!
+    assert_eq!(s.hit_test_split_gutter(o, Vec2::new(700.0, 300.0)), None);
+    // Above floating window (y = 50.0), the seam is still hittable.
+    assert!(s.hit_test_split_gutter(o, Vec2::new(700.0, 50.0)).is_some());
+    s.dispatch(WmAction::CloseWindow(flt));
+
+    // EqualizeSplits restores exact 50/50 columns & stack heights!
+    s.dispatch(WmAction::EqualizeSplits);
+    close(s.windows[&a].bounds.width, 385.0);
+    close(s.windows[&b].bounds.width, 385.0);
+    close(s.windows[&b].bounds.height, 285.0);
+    close(s.windows[&c].bounds.height, 285.0);
+
+    // Keyboard ResizeFocusedCoupled adjusts the focused window's adjacent seams cleanly.
+    s.dispatch(WmAction::FocusWindow(c));
+    s.dispatch(WmAction::ResizeFocusedCoupled {
+        dx_px: -50.0,
+        dy_px: -40.0,
+    });
+    close(s.windows[&a].bounds.width, 335.0);
+    close(s.windows[&b].bounds.width, 435.0);
+    close(s.windows[&b].bounds.height, 245.0);
+    close(s.windows[&c].bounds.height, 325.0);
+}
+
+#[test]
+fn legacy_v1_json_without_grid_coords_restores_and_2d_grid_roundtrips() {
+    // 1. Build a 2D growing grid: Row 0 = [(0,0): a, (0,1): b, +1], Row 1 = [(1,0): c, +1], Row 2 = [+1].
+    let (mut src, o_src, _) = wm();
+    let a = open(&mut src, 10);
+    src.dispatch(WmAction::FocusDir(Direction::Right));
+    let b = open(&mut src, 11);
+    src.dispatch(WmAction::SwitchWorkspaceIndex(1));
+    let c = open(&mut src, 12);
+    assert_eq!(src.grid_pos(ws_of(&src, a)), Some((0, 0)));
+    assert_eq!(src.grid_pos(ws_of(&src, b)), Some((0, 1)));
+    assert_eq!(src.grid_pos(ws_of(&src, c)), Some((1, 0)));
+    let _ = o_src;
+
+    let json_2d = src.save_json().expect("save 2d json");
+    let snap_2d = WmSnapshot::from_json(&json_2d).expect("parse 2d json");
+
+    // Restore 2D grid snapshot -> exact (row, col) coordinates preserved!
+    let (mut dst, o_dst, _) = wm();
+    let la = open(&mut dst, 100);
+    let lb = open(&mut dst, 101);
+    let lc = open(&mut dst, 102);
+    let mut remap = BTreeMap::new();
+    remap.insert(a, la);
+    remap.insert(b, lb);
+    remap.insert(c, lc);
+    assert!(dst.restore_snapshot(&snap_2d, &remap));
+    assert_eq!(dst.grid_pos(ws_of(&dst, la)), Some((0, 0)));
+    assert_eq!(dst.grid_pos(ws_of(&dst, lb)), Some((0, 1)));
+    assert_eq!(dst.grid_pos(ws_of(&dst, lc)), Some((1, 0)));
+    assert_eq!(dst.workspace_grid(o_dst).len(), 3);
+    assert_eq!(dst.workspace_grid(o_dst)[0].len(), 3); // [la, lb, +1]
+    assert_eq!(dst.workspace_grid(o_dst)[1].len(), 2); // [lc, +1]
+    assert_eq!(dst.workspace_grid(o_dst)[2].len(), 1); // [+1]
+
+    // 2. Strip grid_row/grid_col from JSON to simulate a pre-grid legacy state-*.json file!
+    let mut legacy_val: serde_json::Value = serde_json::from_str(&json_2d).unwrap();
+    for ws in legacy_val["workspaces"].as_array_mut().unwrap() {
+        let obj = ws.as_object_mut().unwrap();
+        obj.remove("grid_row");
+        obj.remove("grid_col");
+    }
+    let legacy_snap = WmSnapshot::from_json(&legacy_val.to_string()).expect("parse legacy v1 json");
+    assert!(legacy_snap
+        .workspaces
+        .iter()
+        .all(|w| w.grid_row.is_none() && w.grid_col.is_none()));
+
+    let (mut dst_legacy, o_leg, _) = wm();
+    let ma = open(&mut dst_legacy, 200);
+    let mb = open(&mut dst_legacy, 201);
+    let mc = open(&mut dst_legacy, 202);
+    let mut remap2 = BTreeMap::new();
+    remap2.insert(a, ma);
+    remap2.insert(b, mb);
+    remap2.insert(c, mc);
+    assert!(dst_legacy.restore_snapshot(&legacy_snap, &remap2));
+    // Legacy vertical workspaces restore cleanly as stacked rows (0,0), (1,0), (2,0) + trailing (3,0)!
+    assert_eq!(dst_legacy.grid_pos(ws_of(&dst_legacy, ma)), Some((0, 0)));
+    assert_eq!(dst_legacy.grid_pos(ws_of(&dst_legacy, mb)), Some((1, 0)));
+    assert_eq!(dst_legacy.grid_pos(ws_of(&dst_legacy, mc)), Some((2, 0)));
+    assert_eq!(dst_legacy.workspace_grid(o_leg).len(), 4);
+}
+
+#[test]
+fn move_dir_horizontal_across_viewports_and_vertical_grid_col_preservation() {
+    let (mut s, o, w0) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+
+    // MoveDir(Right) at right edge carries `b` into (0, 1) at 100%, expanding `a` to 100%.
+    s.dispatch(WmAction::MoveDir(Direction::Right));
+    let w01 = ws_of(&s, b);
+    assert_ne!(w01, w0);
+    assert_eq!(s.grid_pos(w01), Some((0, 1)));
+    close(s.windows[&a].bounds.width, 980.0);
+    close(s.windows[&b].bounds.width, 980.0);
+
+    // Move down from (0, 1) onto row 1 (which only has col 0 -> clamps to (1, 0)) and open `c` on (1, 0),
+    // then step right to (1, 1) and open `d` so both row 0 and row 1 have >=2 columns!
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(s.active_grid_pos(o), Some((1, 0)));
+    let c = open(&mut s, 12);
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(s.active_grid_pos(o), Some((1, 1)));
+    let d = open(&mut s, 13);
+
+    // FocusDir(Up) from (1, 1) lands directly on (0, 1) (preserving column 1)!
+    s.dispatch(WmAction::FocusDir(Direction::Up));
+    assert_eq!(s.active_grid_pos(o), Some((0, 1)));
+    assert_eq!(s.focused_window(), Some(b));
+
+    // FocusDir(Down) from (0, 1) returns directly to (1, 1)!
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(s.active_grid_pos(o), Some((1, 1)));
+    assert_eq!(s.focused_window(), Some(d));
+
+    // FocusDir(Down) from (1, 1) to row 2 (single trailing empty cell) clamps cleanly to (2, 0).
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(s.active_grid_pos(o), Some((2, 0)));
+    assert!(s.active_viewport_is_empty());
+
+    // MoveDir(Left) brings `b` from (0, 1) back into (0, 0) at its right edge ([a | b], 50/50).
+    s.dispatch(WmAction::FocusWindow(b));
+    s.dispatch(WmAction::MoveDir(Direction::Left));
+    assert_eq!(ws_of(&s, b), w0);
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![a, b]);
+    close(s.windows[&a].bounds.width, 485.0);
+    close(s.windows[&b].bounds.width, 485.0);
+
+    // NaN / out-of-bounds seam resizes are safe no-ops.
+    s.dispatch(WmAction::ResizeColumnSeam {
+        left_col: 99,
+        delta_px: 50.0,
+    });
+    s.dispatch(WmAction::ResizeColumnSeam {
+        left_col: 0,
+        delta_px: f32::NAN,
+    });
+    s.dispatch(WmAction::ResizeStackSeam {
+        col: 99,
+        top_idx: 0,
+        delta_px: 20.0,
+    });
+    s.dispatch(WmAction::ResizeStackSeam {
+        col: 0,
+        top_idx: 0,
+        delta_px: f32::INFINITY,
+    });
+    close(s.windows[&a].bounds.width, 485.0);
+    close(s.windows[&b].bounds.width, 485.0);
+    let _ = c;
 }

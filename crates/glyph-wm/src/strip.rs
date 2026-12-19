@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::geom::{Bounds3D, ClipBox, Rect2D, Transform3D};
 use crate::ids::WindowId;
 use crate::layout::{
-    Centering, Direction, FocusResult, LayoutEngine, LayoutHint, LayoutInput, LayoutMode,
-    PlacedWindow, Side, SplitPlacement,
+    Centering, Direction, FocusResult, GutterOrientation, LayoutEngine, LayoutHint, LayoutInput,
+    LayoutMode, PivotOutcome, PlacedWindow, Side, SplitGutter, SplitPlacement,
 };
 
 /// A column's width.
@@ -190,8 +190,15 @@ pub const HINT_BETWEEN_HEIGHT: f32 = 300.0;
 /// The smallest a column or pane is laid out, in logical units.
 const MIN_SIZE: f32 = 1.0;
 
-/// Minimum logical column width allowed when subdividing visible columns on `Mod+D` vertical split.
-const MIN_SPLIT_COL_PX: f32 = 180.0;
+/// Minimum logical column width allowed when subdividing visible columns or dragging vertical
+/// column seams.
+pub const MIN_SPLIT_COL_PX: f32 = 180.0;
+
+/// Minimum logical pane height allowed when dragging horizontal seams between stacked panes.
+pub const MIN_STACK_ROW_PX: f32 = 96.0;
+
+/// Minimum logical hit/hover band thickness (centered on each divider gap) for [`SplitGutter`]s.
+pub const SPLIT_GUTTER_MIN_BAND_PX: f32 = 10.0;
 
 /// Sub-pixel tolerance when checking whether columns fit inside the viewport so repeating
 /// fractions (`1/3`, `1/6`) never trigger spurious viewport drift.
@@ -362,6 +369,245 @@ impl StripLayout {
         id
     }
 
+    fn match_width_preset(&self, prop: f32) -> Option<usize> {
+        self.width_presets
+            .iter()
+            .position(|p| (*p - prop).abs() < 1e-3)
+    }
+
+    /// Clear split-group provenance from every column participating in `gid` so a subsequent
+    /// peer removal will reflow proportionally instead of overwriting manual/pivoted widths.
+    fn dissolve_split_group(&mut self, gid: u64) {
+        for col in &mut self.columns {
+            if col.split_group.is_some_and(|g| g.group_id == gid) {
+                col.split_group = None;
+            }
+        }
+    }
+
+    /// Dissolve the split group (if any) that column `col_idx` belongs to.
+    fn dissolve_column_split_group(&mut self, col_idx: usize) {
+        if let Some(gid) = self
+            .columns
+            .get(col_idx)
+            .and_then(|c| c.split_group.map(|g| g.group_id))
+        {
+            self.dissolve_split_group(gid);
+        }
+    }
+
+    /// Reflow under-filled viewport columns proportionally so remaining columns fill 100% of the
+    /// viewport width without leaving orphaned empty space (a sole survivor expands to 100%;
+    /// multiple proportion columns whose sum is `< 1.0` rescale proportionally preserving ratios).
+    fn reflow_proportions_to_fill(&mut self) {
+        if self.columns.is_empty() {
+            return;
+        }
+        if self.columns.len() == 1 {
+            let preset = self.match_width_preset(1.0);
+            let col = &mut self.columns[0];
+            col.width = ColumnWidth::Proportion(1.0);
+            col.full_width = false;
+            col.preset = preset;
+            col.split_group = None;
+            return;
+        }
+        let all_proportional = self
+            .columns
+            .iter()
+            .all(|c| !c.full_width && matches!(c.width, ColumnWidth::Proportion(_)));
+        if !all_proportional {
+            return;
+        }
+        let sum: f32 = self
+            .columns
+            .iter()
+            .map(|c| match c.width {
+                ColumnWidth::Proportion(p) => p,
+                ColumnWidth::Fixed(_) => 0.0,
+            })
+            .sum();
+        if sum > 1e-4 && sum < 1.0 - 1e-4 {
+            for i in 0..self.columns.len() {
+                if let ColumnWidth::Proportion(p) = self.columns[i].width {
+                    let next = p / sum;
+                    let preset = self.match_width_preset(next);
+                    let col = &mut self.columns[i];
+                    col.width = ColumnWidth::Proportion(next);
+                    col.preset = preset;
+                    col.split_group = None;
+                }
+            }
+        }
+    }
+
+    /// Reflow under-filled columns to 100% of `input.working_area.width` (including normalizing
+    /// any overflowed `Fixed` column once closing peers brings total width below `work`).
+    pub fn reflow_to_fill(&mut self, input: LayoutInput) {
+        self.reflow_proportions_to_fill();
+        if self.columns.len() < 2 {
+            return;
+        }
+        if self.columns.iter().any(|c| c.full_width) {
+            return;
+        }
+        let work = work_of(input.working_area.width, input.pad);
+        let gap = input.gap;
+        let widths: Vec<f32> = self
+            .columns
+            .iter()
+            .map(|c| column_width(c, work, gap))
+            .collect();
+        let total_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32;
+        if total_w > MIN_SIZE && total_w < work - VIEW_FIT_EPS {
+            let denom = total_w + gap;
+            for (i, w) in widths.into_iter().enumerate() {
+                let next = (w + gap) / denom;
+                let preset = self.match_width_preset(next);
+                let col = &mut self.columns[i];
+                col.width = ColumnWidth::Proportion(next);
+                col.full_width = false;
+                col.preset = preset;
+                col.split_group = None;
+            }
+        }
+    }
+
+    /// Unified Option A column insertion: inserts `id` as a new column into the current viewport
+    /// and subdivides visible viewport columns equally (`1 -> 100%`, `2 -> 50/50`, `3 -> 33.3%`,
+    /// ...) while respecting [`MIN_SPLIT_COL_PX`] before overflowing.
+    fn insert_column_into_viewport(
+        &mut self,
+        id: WindowId,
+        anchor_col: Option<usize>,
+        insert_at: Option<usize>,
+        input: LayoutInput,
+        current_view_offset: f32,
+        activate: bool,
+    ) {
+        if self.find(id).is_some() {
+            if activate {
+                self.focus(id);
+            }
+            return;
+        }
+        if self.columns.is_empty() {
+            let idx = self.add_column(id, ColumnWidth::Proportion(1.0), Some(0), activate);
+            self.columns[idx].preset = self.match_width_preset(1.0);
+            return;
+        }
+        let c = anchor_col
+            .unwrap_or(self.active)
+            .min(self.columns.len() - 1);
+        let target_insert = insert_at.unwrap_or(c + 1).min(self.columns.len());
+        let view_w = input.working_area.width;
+        let work = work_of(view_w, input.pad);
+        let spans = self.column_spans(view_w, input.gap, input.pad);
+        let view_left = current_view_offset;
+        let view_right = current_view_offset + view_w;
+
+        // Subdivide the contiguous visible viewport columns (always including `c`) equally
+        // inside `work` so normal spawns and vertical splits alike divide 100% of usable width
+        // (`1 -> 100%`, `2 -> 50/50`, `3 -> 33.3%`, ...) without scrolling off-screen.
+        let mut vis_start = c;
+        while vis_start > 0 {
+            let (x, w) = spans[vis_start - 1];
+            let cx = x + w * 0.5;
+            if cx >= view_left - VIEW_FIT_EPS && cx <= view_right + VIEW_FIT_EPS {
+                vis_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut vis_end = c;
+        while vis_end + 1 < spans.len() {
+            let (x, w) = spans[vis_end + 1];
+            let cx = x + w * 0.5;
+            if cx >= view_left - VIEW_FIT_EPS && cx <= view_right + VIEW_FIT_EPS {
+                vis_end += 1;
+            } else {
+                break;
+            }
+        }
+        let clamped_insert = target_insert.clamp(vis_start, vis_end + 1);
+        let next_count = (vis_end - vis_start + 1) + 1;
+        let prop = 1.0 / next_count as f32;
+        let each_px = share(work, input.gap, prop);
+        if each_px >= MIN_SPLIT_COL_PX {
+            let existing_gid = self.columns[vis_start]
+                .split_group
+                .map(|g| g.group_id)
+                .filter(|&gid| {
+                    self.columns[vis_start..=vis_end]
+                        .iter()
+                        .all(|col| col.split_group.is_some_and(|g| g.group_id == gid))
+                });
+            let (group_id, fallback_single) = if let Some(gid) = existing_gid {
+                let fb = self.columns[vis_start]
+                    .split_group
+                    .and_then(|g| g.fallback_single);
+                (gid, fb)
+            } else {
+                let gid = self.alloc_split_group_id();
+                let fb = (vis_start == vis_end).then(|| self.columns[vis_start].saved_width());
+                (gid, fb)
+            };
+            let matched_preset = self.match_width_preset(prop);
+            let width = ColumnWidth::Proportion(prop);
+            let saved_members: Vec<ColumnSplitGroup> = self.columns[vis_start..=vis_end]
+                .iter()
+                .map(|col| match col.split_group {
+                    Some(g) if g.group_id == group_id => g,
+                    Some(g) => ColumnSplitGroup {
+                        group_id,
+                        split_born: g.split_born,
+                        pre_split: g.pre_split.or_else(|| Some(col.saved_width())),
+                        fallback_single,
+                    },
+                    None => ColumnSplitGroup {
+                        group_id,
+                        split_born: false,
+                        pre_split: Some(col.saved_width()),
+                        fallback_single,
+                    },
+                })
+                .collect();
+            let inserted = self.add_column(id, width, Some(clamped_insert), activate);
+            let mut member_idx = 0usize;
+            for (col_idx, col) in self
+                .columns
+                .iter_mut()
+                .enumerate()
+                .take(vis_end + 2)
+                .skip(vis_start)
+            {
+                col.full_width = false;
+                col.width = width;
+                col.preset = matched_preset;
+                if col_idx == inserted {
+                    col.split_group = Some(ColumnSplitGroup {
+                        group_id,
+                        split_born: true,
+                        pre_split: None,
+                        fallback_single,
+                    });
+                } else {
+                    col.split_group = Some(saved_members[member_idx]);
+                    member_idx += 1;
+                }
+            }
+        } else {
+            // Overflowing past MIN_SPLIT_COL_PX: dissolve the visible split group so closing any
+            // peer later reflows the overflowed column smoothly back into 100% of the viewport.
+            self.dissolve_column_split_group(c);
+            let floor_w = ColumnWidth::Fixed(MIN_SPLIT_COL_PX.min(work));
+            let inserted = self.add_column(id, floor_w, Some(target_insert), activate);
+            if let Some(col) = self.columns.get_mut(inserted) {
+                col.preset = None;
+            }
+        }
+    }
+
     /// Rebalance or restore remaining members of `removed_group` after one column in that split
     /// group was closed.
     fn rebalance_split_group_after_removal(&mut self, removed_group: ColumnSplitGroup) {
@@ -530,6 +776,9 @@ impl StripLayout {
             if p < col.active || col.active >= col.panes.len() {
                 col.active = col.active.saturating_sub(1);
             }
+            if col.panes.len() == 1 {
+                col.panes[0].height = PaneHeight::Auto(1.0);
+            }
             return true;
         }
         let removed_col = self.columns.remove(c);
@@ -558,6 +807,9 @@ impl StripLayout {
         } else {
             (Vec::new(), None)
         };
+        // Option A reflow: closing any column expands remaining under-filled columns
+        // proportionally to 100% of usable width (1 survivor -> 100%, zero orphaned halves).
+        self.reflow_proportions_to_fill();
         let prev = self.prev_on_removal.take();
         self.came_from = None;
         if self.columns.is_empty() {
@@ -602,9 +854,24 @@ impl StripLayout {
                 Side::Right if c + 1 < self.columns.len() => c + 1,
                 _ => return false,
             };
+            self.dissolve_column_split_group(c);
+            self.dissolve_column_split_group(target);
+            let removed_w = self.columns[c].width;
+            let removed_fw = self.columns[c].full_width;
             let mut pane = self.columns.remove(c).panes.remove(0);
             pane.height = PaneHeight::Auto(1.0);
             let target = if target > c { target - 1 } else { target };
+            let into_w = self.columns[target].width;
+            let into_fw = self.columns[target].full_width;
+            if let (false, false, ColumnWidth::Proportion(pc), ColumnWidth::Proportion(pt)) =
+                (removed_fw, into_fw, removed_w, into_w)
+            {
+                let combined = (pc + pt).min(1.0);
+                let preset = self.match_width_preset(combined);
+                let into = &mut self.columns[target];
+                into.width = ColumnWidth::Proportion(combined);
+                into.preset = preset;
+            }
             let into = &mut self.columns[target];
             into.split_group = None;
             into.panes.push(pane);
@@ -612,25 +879,168 @@ impl StripLayout {
             self.active = target;
             self.prev_on_removal = None;
             self.came_from = None;
+            self.reflow_proportions_to_fill();
             return true;
         }
-        let width = col.width;
-        let p = col.active;
+        self.dissolve_column_split_group(c);
+        let col_full = self.columns[c].full_width;
+        let col_w = self.columns[c].width;
+        let split_prop = match (col_full, col_w) {
+            (true, _) => Some(0.5),
+            (false, ColumnWidth::Proportion(p)) if p > 0.6 => Some(p * 0.5),
+            _ => None,
+        };
+        let new_width = split_prop.map(ColumnWidth::Proportion).unwrap_or(col_w);
+        let new_preset = split_prop.and_then(|p| self.match_width_preset(p));
+        let p = self.columns[c].active;
         let col = &mut self.columns[c];
         col.split_group = None;
+        if let Some(sp) = split_prop {
+            col.width = ColumnWidth::Proportion(sp);
+            col.full_width = false;
+            col.preset = new_preset;
+        }
         let pane = col.panes.remove(p);
         if col.active >= col.panes.len() {
             col.active = col.panes.len() - 1;
+        }
+        if col.panes.len() == 1 {
+            col.panes[0].height = PaneHeight::Auto(1.0);
         }
         let at = match side {
             Side::Left => c,
             Side::Right => c + 1,
         };
-        self.columns.insert(at, Column::of(pane.id, width));
+        let mut added = Column::of(pane.id, new_width);
+        added.preset = new_preset;
+        self.columns.insert(at, added);
         self.active = at;
         self.prev_on_removal = None;
         self.came_from = None;
         true
+    }
+
+    /// Pivot-rotate the active tiled window on `side` (`Mod+[` / `Mod+]`).
+    ///
+    /// - Alone in column `c` with a neighbor on `side`: stacks vertically into that neighbor
+    ///   (`Side::Left`: appended below `[A | W] -> [A / W]`; `Side::Right`: inserted on top
+    ///   `[W | B] -> [W / B]`), combining widths to fill 100%.
+    /// - Stacked in a multi-pane column `c`: pivots out to a new column immediately on `side`
+    ///   (`[A / W] -> [W | A]` on `Left`; `[W / B] -> [B | W]` on `Right`), dividing width cleanly.
+    /// - Alone at the outer edge on `side`: returns [`PivotOutcome::AtEdge`] so [`crate::WmState`]
+    ///   can move the window into the adjacent grid viewport.
+    pub fn pivot_window(&mut self, side: Side, input: LayoutInput) -> PivotOutcome {
+        let c = self.active;
+        let Some(col) = self.columns.get(c) else {
+            return PivotOutcome::NoOp;
+        };
+        if col.panes.len() == 1 {
+            let target = match side {
+                Side::Left if c > 0 => c - 1,
+                Side::Right if c + 1 < self.columns.len() => c + 1,
+                _ => return PivotOutcome::AtEdge(side),
+            };
+            self.dissolve_column_split_group(c);
+            self.dissolve_column_split_group(target);
+            let w_c = self.columns[c].width;
+            let fw_c = self.columns[c].full_width;
+            let w_t = self.columns[target].width;
+            let fw_t = self.columns[target].full_width;
+            let mut pane = self.columns.remove(c).panes.remove(0);
+            pane.height = PaneHeight::Auto(1.0);
+            let target = if target > c { target - 1 } else { target };
+            let into = &mut self.columns[target];
+            into.split_group = None;
+            into.display = Display::Normal;
+            if into.panes.len() == 1 {
+                into.panes[0].height = PaneHeight::Auto(1.0);
+            }
+            match side {
+                Side::Left => {
+                    into.panes.push(pane);
+                    into.active = into.panes.len() - 1;
+                }
+                Side::Right => {
+                    into.panes.insert(0, pane);
+                    into.active = 0;
+                }
+            }
+            if let (false, false, ColumnWidth::Proportion(pc), ColumnWidth::Proportion(pt)) =
+                (fw_c, fw_t, w_c, w_t)
+            {
+                let combined = (pc + pt).min(1.0);
+                let preset = self.match_width_preset(combined);
+                let into = &mut self.columns[target];
+                into.width = ColumnWidth::Proportion(combined);
+                into.preset = preset;
+            }
+            self.active = target;
+            self.prev_on_removal = None;
+            self.came_from = None;
+            self.reflow_to_fill(input);
+            return PivotOutcome::Pivoted;
+        }
+
+        // Stacked in multi-window column `c`: expel active pane to a new column on `side`.
+        self.dissolve_column_split_group(c);
+        let work = work_of(input.working_area.width, input.pad);
+        let cur_prop = if self.columns[c].full_width {
+            1.0
+        } else {
+            match self.columns[c].width {
+                ColumnWidth::Proportion(pr) => pr,
+                ColumnWidth::Fixed(px) => (px + input.gap) / (work + input.gap),
+            }
+        };
+        let p = self.columns[c].active;
+        let pane = self.columns[c].panes.remove(p);
+        if self.columns[c].active >= self.columns[c].panes.len() {
+            self.columns[c].active = self.columns[c].panes.len() - 1;
+        }
+        if self.columns[c].panes.len() == 1 {
+            self.columns[c].panes[0].height = PaneHeight::Auto(1.0);
+            self.columns[c].display = Display::Normal;
+        }
+        let at = match side {
+            Side::Left => c,
+            Side::Right => c + 1,
+        };
+        let half_prop = cur_prop * 0.5;
+        if share(work, input.gap, half_prop) >= MIN_SPLIT_COL_PX {
+            let preset = self.match_width_preset(half_prop);
+            let half_w = ColumnWidth::Proportion(half_prop);
+            let rem = &mut self.columns[c];
+            rem.width = half_w;
+            rem.full_width = false;
+            rem.preset = preset;
+            rem.split_group = None;
+            let mut added = Column::of(pane.id, half_w);
+            added.preset = preset;
+            self.columns.insert(at, added);
+        } else {
+            let next_count = self.columns.len() + 1;
+            let eq_prop = 1.0 / next_count as f32;
+            if share(work, input.gap, eq_prop) >= MIN_SPLIT_COL_PX {
+                let preset = self.match_width_preset(eq_prop);
+                let eq_w = ColumnWidth::Proportion(eq_prop);
+                let mut added = Column::of(pane.id, eq_w);
+                added.preset = preset;
+                self.columns.insert(at, added);
+                for col in &mut self.columns {
+                    col.width = eq_w;
+                    col.full_width = false;
+                    col.preset = preset;
+                    col.split_group = None;
+                }
+            } else {
+                let floor_w = ColumnWidth::Fixed(MIN_SPLIT_COL_PX.min(work));
+                self.columns.insert(at, Column::of(pane.id, floor_w));
+            }
+        }
+        self.active = at;
+        self.prev_on_removal = None;
+        self.came_from = None;
+        PivotOutcome::Pivoted
     }
 
     /// The right neighbour's first pane joins the end of the active column (the neighbour goes
@@ -699,17 +1109,36 @@ impl StripLayout {
         let Some((c, p)) = self.find(id) else {
             return false;
         };
-        let col = &mut self.columns[c];
-        if col.panes.len() < 2 || col.display == Display::Tabbed {
+        if self.columns[c].panes.len() < 2 || self.columns[c].display == Display::Tabbed {
             return false;
         }
+        self.dissolve_column_split_group(c);
+        let col_full = self.columns[c].full_width;
+        let col_w = self.columns[c].width;
+        let split_prop = match (col_full, col_w) {
+            (true, _) => Some(0.5),
+            (false, ColumnWidth::Proportion(pr)) if pr > 0.6 => Some(pr * 0.5),
+            _ => None,
+        };
+        let new_width = split_prop.map(ColumnWidth::Proportion).unwrap_or(col_w);
+        let new_preset = split_prop.and_then(|pr| self.match_width_preset(pr));
+        let col = &mut self.columns[c];
         col.split_group = None;
+        if let Some(sp) = split_prop {
+            col.width = ColumnWidth::Proportion(sp);
+            col.full_width = false;
+            col.preset = new_preset;
+        }
         let pane = col.panes.remove(p);
         if p < col.active || col.active >= col.panes.len() {
             col.active = col.active.saturating_sub(1);
         }
-        let width = col.width;
-        self.columns.insert(c + 1, Column::of(pane.id, width));
+        if col.panes.len() == 1 {
+            col.panes[0].height = PaneHeight::Auto(1.0);
+        }
+        let mut added = Column::of(pane.id, new_width);
+        added.preset = new_preset;
+        self.columns.insert(c + 1, added);
         if self.active > c {
             self.active += 1;
         }
@@ -725,8 +1154,8 @@ impl StripLayout {
             Side::Right if c + 1 < self.columns.len() => c + 1,
             _ => return false,
         };
-        self.columns[c].split_group = None;
-        self.columns[to].split_group = None;
+        self.dissolve_column_split_group(c);
+        self.dissolve_column_split_group(to);
         self.columns.swap(c, to);
         self.active = to;
         self.prev_on_removal = None;
@@ -849,6 +1278,7 @@ impl StripLayout {
             share(work, gap, presets[i])
         });
         let p = presets[next];
+        self.dissolve_column_split_group(self.active);
         let col = &mut self.columns[self.active];
         col.width = ColumnWidth::Proportion(p);
         col.preset = Some(next);
@@ -860,12 +1290,219 @@ impl StripLayout {
     /// The active column's width; clears its preset and full width.
     #[cfg(test)]
     pub(crate) fn set_width(&mut self, width: ColumnWidth) {
+        self.dissolve_column_split_group(self.active);
         if let Some(col) = self.columns.get_mut(self.active) {
             col.width = width;
             col.preset = None;
             col.full_width = false;
             col.split_group = None;
         }
+    }
+
+    /// Coupled horizontal drag of the seam between columns `left_col` and `left_col + 1`: grows
+    /// `left_col` by `+delta_px` and shrinks `left_col + 1` by `-delta_px`, clamped so neither
+    /// drops below [`MIN_SPLIT_COL_PX`] while preserving the pair's total proportion (total width
+    /// locked to 100% of usable width, reflowing cleanly when `working_area` changes).
+    pub fn resize_column_seam(
+        &mut self,
+        left_col: usize,
+        delta_px: f32,
+        input: LayoutInput,
+    ) -> bool {
+        if !delta_px.is_finite() || delta_px.abs() < 1e-6 || left_col + 1 >= self.columns.len() {
+            return false;
+        }
+        let right_col = left_col + 1;
+        let work = work_of(input.working_area.width, input.pad);
+        let gap = input.gap;
+        let w_l = column_width(&self.columns[left_col], work, gap);
+        let w_r = column_width(&self.columns[right_col], work, gap);
+        let pair_w = w_l + w_r;
+        let min_w = MIN_SPLIT_COL_PX.min(pair_w * 0.5).max(MIN_SIZE);
+        let new_l = (w_l + delta_px).clamp(min_w, (pair_w - min_w).max(min_w));
+        let new_r = pair_w - new_l;
+        if (new_l - w_l).abs() < 1e-4 {
+            return false;
+        }
+        self.dissolve_column_split_group(left_col);
+        self.dissolve_column_split_group(right_col);
+        let denom = (work + gap).max(MIN_SIZE);
+        let p_l = (new_l + gap) / denom;
+        let p_r = (new_r + gap) / denom;
+        let preset_l = self.match_width_preset(p_l);
+        let preset_r = self.match_width_preset(p_r);
+        let left = &mut self.columns[left_col];
+        left.width = ColumnWidth::Proportion(p_l);
+        left.full_width = false;
+        left.preset = preset_l;
+        left.split_group = None;
+        let right = &mut self.columns[right_col];
+        right.width = ColumnWidth::Proportion(p_r);
+        right.full_width = false;
+        right.preset = preset_r;
+        right.split_group = None;
+        true
+    }
+
+    /// Coupled vertical drag of the seam between stacked panes `top_idx` and `top_idx + 1` in
+    /// column `col`: grows `top_idx` by `+delta_px` and shrinks `top_idx + 1` by `-delta_px`,
+    /// clamped by [`MIN_STACK_ROW_PX`] while locking total stack height to 100%.
+    pub fn resize_stack_seam(
+        &mut self,
+        col_idx: usize,
+        top_idx: usize,
+        delta_px: f32,
+        input: LayoutInput,
+    ) -> bool {
+        if !delta_px.is_finite() || delta_px.abs() < 1e-6 {
+            return false;
+        }
+        let Some(col) = self.columns.get(col_idx) else {
+            return false;
+        };
+        if col.display == Display::Tabbed || top_idx + 1 >= col.panes.len() {
+            return false;
+        }
+        let work_h = work_of(input.working_area.height, input.pad);
+        let gap = input.gap;
+        let mut heights = pane_heights(col, work_h, gap, &self.height_presets);
+        let h_top = heights[top_idx];
+        let h_bot = heights[top_idx + 1];
+        let pair_h = h_top + h_bot;
+        let min_h = MIN_STACK_ROW_PX.min(pair_h * 0.5).max(MIN_SIZE);
+        let new_top = (h_top + delta_px).clamp(min_h, (pair_h - min_h).max(min_h));
+        let new_bot = pair_h - new_top;
+        if (new_top - h_top).abs() < 1e-4 {
+            return false;
+        }
+        heights[top_idx] = new_top;
+        heights[top_idx + 1] = new_bot;
+        let total: f32 = heights.iter().sum::<f32>().max(MIN_SIZE);
+        let col = &mut self.columns[col_idx];
+        for (pane, h) in col.panes.iter_mut().zip(heights) {
+            pane.height = PaneHeight::Auto((h / total).max(1e-4));
+        }
+        true
+    }
+
+    /// Coupled keyboard resize of the active column's adjacent vertical seam (`dx_px`) and/or
+    /// active pane's adjacent horizontal stack seam (`dy_px`).
+    pub fn resize_focused_coupled(&mut self, dx_px: f32, dy_px: f32, input: LayoutInput) -> bool {
+        if self.columns.is_empty() {
+            return false;
+        }
+        let c = self.active;
+        let mut changed = false;
+        if dx_px.is_finite() && dx_px.abs() >= 1e-6 && self.columns.len() >= 2 {
+            let left_col = if c + 1 < self.columns.len() { c } else { c - 1 };
+            changed |= self.resize_column_seam(left_col, dx_px, input);
+        }
+        if dy_px.is_finite() && dy_px.abs() >= 1e-6 {
+            let seam = self.columns.get(c).and_then(|col| {
+                if col.display == Display::Tabbed || col.panes.len() < 2 {
+                    None
+                } else if col.active + 1 < col.panes.len() {
+                    Some(col.active)
+                } else {
+                    Some(col.active - 1)
+                }
+            });
+            if let Some(top_idx) = seam {
+                changed |= self.resize_stack_seam(c, top_idx, dy_px, input);
+            }
+        }
+        changed
+    }
+
+    /// Reset all column widths and stacked pane heights in the viewport to equal shares.
+    pub fn equalize_splits(&mut self, input: LayoutInput) -> bool {
+        let k = self.columns.len();
+        if k == 0 {
+            return false;
+        }
+        let work = work_of(input.working_area.width, input.pad);
+        let prop = 1.0 / k as f32;
+        let (target_w, target_preset) =
+            if k == 1 || share(work, input.gap, prop) >= MIN_SPLIT_COL_PX {
+                (ColumnWidth::Proportion(prop), self.match_width_preset(prop))
+            } else {
+                (ColumnWidth::Fixed(MIN_SPLIT_COL_PX.min(work)), None)
+            };
+        let mut changed = false;
+        for col in &mut self.columns {
+            if col.width != target_w || col.full_width || col.preset != target_preset {
+                changed = true;
+            }
+            col.width = target_w;
+            col.full_width = false;
+            col.preset = target_preset;
+            col.split_group = None;
+            for pane in &mut col.panes {
+                if pane.height != PaneHeight::Auto(1.0) {
+                    changed = true;
+                    pane.height = PaneHeight::Auto(1.0);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Deterministic hit/hover rectangles (in output-local logical pixels) for every visible
+    /// vertical column seam and horizontal stacked-pane seam.
+    #[must_use]
+    pub fn split_gutters(&self, input: LayoutInput, view_offset: f32) -> Vec<SplitGutter> {
+        let wa = input.working_area;
+        if wa.width <= 0.0 || wa.height <= 0.0 || self.columns.is_empty() {
+            return Vec::new();
+        }
+        let gap = input.gap;
+        let pad = input.pad;
+        let work_h = work_of(wa.height, pad);
+        let band = gap.max(SPLIT_GUTTER_MIN_BAND_PX);
+        let half_band = band * 0.5;
+        let spans = self.column_spans(wa.width, gap, pad);
+        let mut out = Vec::new();
+
+        // Vertical seams between adjacent columns (emitted first so vertical seams win T-junctions).
+        for (i, &(x, w)) in spans.iter().enumerate().take(spans.len().saturating_sub(1)) {
+            let mid_x = wa.x + (x + w + gap * 0.5) - view_offset;
+            if mid_x + half_band < wa.x || mid_x - half_band > wa.right() {
+                continue;
+            }
+            out.push(SplitGutter {
+                orientation: GutterOrientation::Vertical,
+                col: i,
+                row: None,
+                rect: Rect2D::new(mid_x - half_band, wa.y + pad, band, work_h),
+            });
+        }
+
+        // Horizontal seams between stacked panes inside non-tabbed multi-pane columns.
+        for (c, (col, &(x, w))) in self.columns.iter().zip(&spans).enumerate() {
+            if col.display == Display::Tabbed || col.panes.len() < 2 {
+                continue;
+            }
+            let col_x0 = wa.x + x - view_offset;
+            let vis_x0 = col_x0.max(wa.x);
+            let vis_x1 = (col_x0 + w).min(wa.right());
+            if vis_x1 <= vis_x0 {
+                continue;
+            }
+            let heights = pane_heights(col, work_h, gap, &self.height_presets);
+            let mut y = pad;
+            for (p, &h) in heights.iter().enumerate().take(heights.len() - 1) {
+                let mid_y = wa.y + y + h + gap * 0.5;
+                out.push(SplitGutter {
+                    orientation: GutterOrientation::Horizontal,
+                    col: c,
+                    row: Some(p),
+                    rect: Rect2D::new(vis_x0, mid_y - half_band, vis_x1 - vis_x0, band),
+                });
+                y += h + gap;
+            }
+        }
+
+        out
     }
 
     /// Step the active pane's height through [`Self::height_presets`], as [`Self::cycle_width`]
@@ -1152,8 +1789,13 @@ impl LayoutEngine for StripLayout {
             }
             return;
         }
+        let width = if self.columns.is_empty() {
+            ColumnWidth::Proportion(1.0)
+        } else {
+            self.default_width
+        };
         let at = near.and_then(|n| self.find(n)).map(|(c, _)| c + 1);
-        self.add_column(id, self.default_width, at, activate);
+        self.add_column(id, width, at, activate);
     }
 
     fn insert_split_window(
@@ -1172,126 +1814,20 @@ impl LayoutEngine for StripLayout {
             return;
         }
         match split {
-            SplitPlacement::Default => {
-                self.insert_window(id, near, activate);
-            }
-            SplitPlacement::Vertical => {
+            SplitPlacement::Default | SplitPlacement::Vertical => {
                 let target_col = near
                     .and_then(|n| self.find(n))
                     .map(|(c, _)| c)
                     .or_else(|| (!self.columns.is_empty()).then_some(self.active));
-                let Some(c) = target_col else {
-                    self.add_column(id, self.default_width, None, activate);
-                    return;
-                };
-                let view_w = input.working_area.width;
-                let work = work_of(view_w, input.pad);
-                let spans = self.column_spans(view_w, input.gap, input.pad);
-                let view_left = current_view_offset;
-                let view_right = current_view_offset + view_w;
-
-                // Subdivide the contiguous visible viewport columns (always including `c`) equally
-                // inside `work` so repeated `Mod+D` presses split 1 -> 2 -> 3 -> 4 side-by-side
-                // inside the same viewport with zero off-screen jump.
-                let mut vis_start = c;
-                while vis_start > 0 {
-                    let (x, w) = spans[vis_start - 1];
-                    let cx = x + w * 0.5;
-                    if cx >= view_left - VIEW_FIT_EPS && cx <= view_right + VIEW_FIT_EPS {
-                        vis_start -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                let mut vis_end = c;
-                while vis_end + 1 < spans.len() {
-                    let (x, w) = spans[vis_end + 1];
-                    let cx = x + w * 0.5;
-                    if cx >= view_left - VIEW_FIT_EPS && cx <= view_right + VIEW_FIT_EPS {
-                        vis_end += 1;
-                    } else {
-                        break;
-                    }
-                }
-
-                let next_count = (vis_end - vis_start + 1) + 1;
-                let prop = 1.0 / next_count as f32;
-                let each_px = share(work, input.gap, prop);
-                if each_px >= MIN_SPLIT_COL_PX {
-                    let existing_gid = self.columns[vis_start]
-                        .split_group
-                        .map(|g| g.group_id)
-                        .filter(|&gid| {
-                            self.columns[vis_start..=vis_end]
-                                .iter()
-                                .all(|col| col.split_group.is_some_and(|g| g.group_id == gid))
-                        });
-                    let (group_id, fallback_single) = if let Some(gid) = existing_gid {
-                        let fb = self.columns[vis_start]
-                            .split_group
-                            .and_then(|g| g.fallback_single);
-                        (gid, fb)
-                    } else {
-                        let gid = self.alloc_split_group_id();
-                        let fb =
-                            (vis_start == vis_end).then(|| self.columns[vis_start].saved_width());
-                        (gid, fb)
-                    };
-                    let matched_preset = self
-                        .width_presets
-                        .iter()
-                        .position(|p| (*p - prop).abs() < 1e-3);
-                    let width = ColumnWidth::Proportion(prop);
-                    // Preserve each pre-existing column's earliest saved width before narrowing.
-                    let saved_members: Vec<ColumnSplitGroup> = self.columns[vis_start..=vis_end]
-                        .iter()
-                        .map(|col| match col.split_group {
-                            Some(g) if g.group_id == group_id => g,
-                            Some(g) => ColumnSplitGroup {
-                                group_id,
-                                split_born: g.split_born,
-                                pre_split: g.pre_split.or_else(|| Some(col.saved_width())),
-                                fallback_single,
-                            },
-                            None => ColumnSplitGroup {
-                                group_id,
-                                split_born: false,
-                                pre_split: Some(col.saved_width()),
-                                fallback_single,
-                            },
-                        })
-                        .collect();
-                    let inserted = self.add_column(id, width, Some(c + 1), activate);
-                    let mut member_idx = 0usize;
-                    for (col_idx, col) in self
-                        .columns
-                        .iter_mut()
-                        .enumerate()
-                        .take(vis_end + 2)
-                        .skip(vis_start)
-                    {
-                        col.full_width = false;
-                        col.width = width;
-                        col.preset = matched_preset;
-                        if col_idx == inserted {
-                            col.split_group = Some(ColumnSplitGroup {
-                                group_id,
-                                split_born: true,
-                                pre_split: None,
-                                fallback_single,
-                            });
-                        } else {
-                            col.split_group = Some(saved_members[member_idx]);
-                            member_idx += 1;
-                        }
-                    }
-                } else {
-                    let floor_w = ColumnWidth::Fixed(MIN_SPLIT_COL_PX.min(work));
-                    let inserted = self.add_column(id, floor_w, Some(c + 1), activate);
-                    if let Some(col) = self.columns.get_mut(inserted) {
-                        col.preset = None;
-                    }
-                }
+                let insert_at = target_col.map(|c| c + 1);
+                self.insert_column_into_viewport(
+                    id,
+                    target_col,
+                    insert_at,
+                    input,
+                    current_view_offset,
+                    activate,
+                );
             }
             SplitPlacement::Horizontal => {
                 let target = near.and_then(|n| self.find(n)).or_else(|| {
@@ -1300,7 +1836,8 @@ impl LayoutEngine for StripLayout {
                         .map(|col| (self.active, col.active))
                 });
                 let Some((c, p)) = target else {
-                    self.add_column(id, self.default_width, None, activate);
+                    let idx = self.add_column(id, ColumnWidth::Proportion(1.0), Some(0), activate);
+                    self.columns[idx].preset = self.match_width_preset(1.0);
                     return;
                 };
                 if self.columns[c].display == Display::Tabbed {
@@ -1323,8 +1860,45 @@ impl LayoutEngine for StripLayout {
         }
     }
 
+    fn insert_at_edge(
+        &mut self,
+        id: WindowId,
+        edge: Side,
+        input: LayoutInput,
+        current_view_offset: f32,
+        activate: bool,
+    ) {
+        if self.columns.is_empty() {
+            self.insert_column_into_viewport(
+                id,
+                None,
+                Some(0),
+                input,
+                current_view_offset,
+                activate,
+            );
+            return;
+        }
+        let (anchor, at) = match edge {
+            Side::Left => (0, 0),
+            Side::Right => (self.columns.len() - 1, self.columns.len()),
+        };
+        self.insert_column_into_viewport(
+            id,
+            Some(anchor),
+            Some(at),
+            input,
+            current_view_offset,
+            activate,
+        );
+    }
+
     fn remove_window(&mut self, id: WindowId) -> bool {
         self.remove(id)
+    }
+
+    fn reflow_to_fill(&mut self, input: LayoutInput) {
+        StripLayout::reflow_to_fill(self, input);
     }
 
     fn focus_window(&mut self, id: WindowId) -> bool {
@@ -1380,6 +1954,36 @@ impl LayoutEngine for StripLayout {
         Self::consume_or_expel(self, side)
     }
 
+    fn pivot_window(&mut self, side: Side, input: LayoutInput) -> PivotOutcome {
+        Self::pivot_window(self, side, input)
+    }
+
+    fn resize_column_seam(&mut self, left_col: usize, delta_px: f32, input: LayoutInput) -> bool {
+        Self::resize_column_seam(self, left_col, delta_px, input)
+    }
+
+    fn resize_stack_seam(
+        &mut self,
+        col: usize,
+        top_idx: usize,
+        delta_px: f32,
+        input: LayoutInput,
+    ) -> bool {
+        Self::resize_stack_seam(self, col, top_idx, delta_px, input)
+    }
+
+    fn resize_focused_coupled(&mut self, dx_px: f32, dy_px: f32, input: LayoutInput) -> bool {
+        Self::resize_focused_coupled(self, dx_px, dy_px, input)
+    }
+
+    fn equalize_splits(&mut self, input: LayoutInput) -> bool {
+        Self::equalize_splits(self, input)
+    }
+
+    fn split_gutters(&self, input: LayoutInput, view_offset: f32) -> Vec<SplitGutter> {
+        Self::split_gutters(self, input, view_offset)
+    }
+
     fn cycle_width_preset(&mut self, forward: bool, input: LayoutInput) -> bool {
         self.cycle_width(forward, input.working_area.width, input.gap, input.pad)
     }
@@ -1389,9 +1993,11 @@ impl LayoutEngine for StripLayout {
     }
 
     fn toggle_full_width(&mut self) -> bool {
-        let Some(col) = self.columns.get_mut(self.active) else {
+        if self.active >= self.columns.len() {
             return false;
-        };
+        }
+        self.dissolve_column_split_group(self.active);
+        let col = &mut self.columns[self.active];
         col.full_width = !col.full_width;
         col.split_group = None;
         true
@@ -1405,16 +2011,18 @@ impl LayoutEngine for StripLayout {
     }
 
     fn set_window_full_width(&mut self, id: WindowId, full: bool) -> bool {
-        let Some(col) = self
+        let Some(idx) = self
             .columns
-            .iter_mut()
-            .find(|c| c.panes.iter().any(|w| w.id == id))
+            .iter()
+            .position(|c| c.panes.iter().any(|w| w.id == id))
         else {
             return false;
         };
-        if col.full_width == full {
+        if self.columns[idx].full_width == full {
             return false;
         }
+        self.dissolve_column_split_group(idx);
+        let col = &mut self.columns[idx];
         col.full_width = full;
         col.split_group = None;
         true
@@ -1521,7 +2129,20 @@ impl LayoutEngine for StripLayout {
         self.remove(id);
         let view = (input.working_area.width, input.working_area.height);
         let at = self.insert_position(local_pt, view, input.gap, input.pad);
-        self.insert_at(id, at);
+        match at {
+            InsertPosition::NewColumn(i) => {
+                let anchor = if self.columns.is_empty() {
+                    None
+                } else {
+                    Some(i.min(self.columns.len() - 1))
+                };
+                self.insert_column_into_viewport(id, anchor, Some(i), input, 0.0, true);
+            }
+            InsertPosition::InColumn { column, pane } => {
+                self.add_pane(column, Some(pane), id, true);
+                self.reflow_to_fill(input);
+            }
+        }
         true
     }
 

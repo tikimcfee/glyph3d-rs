@@ -42,6 +42,12 @@ pub struct WorkspaceSnapshot {
     /// Whether the user named it (named workspaces survive empty).
     #[serde(default)]
     pub named: bool,
+    /// 0-based vertical row index in its output's 2D growing grid (absent in legacy v1 snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_row: Option<usize>,
+    /// 0-based horizontal column index in its output's 2D growing grid (absent in legacy v1 snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_col: Option<usize>,
     /// The layout engine's own structure ([`crate::layout::LayoutEngine::save_state`]): for a
     /// strip, its columns, widths, heights, tabs and presets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +175,8 @@ mod tests {
                 floating: vec![],
                 tags,
                 named: true,
+                grid_row: Some(0),
+                grid_col: Some(0),
                 layout_state: Some(serde_json::json!({"columns": []})),
             }],
             windows: vec![WindowSnapshot {
@@ -217,9 +225,13 @@ mod tests {
         let mut v = serde_json::to_value(sample()).unwrap();
         let ws = v["workspaces"][0].as_object_mut().unwrap();
         ws.remove("named");
+        ws.remove("grid_row");
+        ws.remove("grid_col");
         ws.remove("layout_state");
         let back = WmSnapshot::from_json(&v.to_string()).unwrap();
         assert!(!back.workspaces[0].named);
+        assert!(back.workspaces[0].grid_row.is_none());
+        assert!(back.workspaces[0].grid_col.is_none());
         assert!(back.workspaces[0].layout_state.is_none());
     }
 }

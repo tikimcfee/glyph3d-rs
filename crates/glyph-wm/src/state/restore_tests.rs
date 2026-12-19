@@ -59,7 +59,36 @@ fn assert_consistent(s: &WmState, case: &str) {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), out.workspaces.len(), "{case}: listed twice");
-        let last = &s.workspaces[out.workspaces.last().expect("a workspace")];
+        // 2D growing grid invariants:
+        assert!(!out.workspace_grid.is_empty(), "{case}: non-empty grid");
+        let mut flattened = Vec::new();
+        for (r, row) in out.workspace_grid.iter().enumerate() {
+            assert!(!row.is_empty(), "{case}: row {r} non-empty");
+            let mut row_has_windows = false;
+            for (c, &ws_id) in row.iter().enumerate() {
+                let ws = &s.workspaces[&ws_id];
+                assert_eq!(ws.grid_row, r, "{case}: ws {ws_id:?} grid_row");
+                assert_eq!(ws.grid_col, c, "{case}: ws {ws_id:?} grid_col");
+                if !ws.is_empty() {
+                    row_has_windows = true;
+                }
+                flattened.push(ws_id);
+            }
+            if row_has_windows {
+                let right_tail = &s.workspaces[row.last().expect("row tail")];
+                assert!(
+                    right_tail.is_empty() && !right_tail.named,
+                    "{case}: non-empty row {r} keeps a trailing +1 empty unnamed viewport"
+                );
+            }
+        }
+        assert_eq!(
+            flattened, out.workspaces,
+            "{case}: workspace_grid flattens to workspaces"
+        );
+        let last_row = out.workspace_grid.last().expect("bottom row");
+        assert_eq!(last_row.len(), 1, "{case}: trailing empty row has 1 cell");
+        let last = &s.workspaces[&last_row[0]];
         assert!(
             last.is_empty() && !last.named,
             "{case}: a trailing empty one"
@@ -226,6 +255,24 @@ const DAMAGE: &[Damage] = &[
                 for c in state["columns"].as_array_mut().into_iter().flatten() {
                     c["active"] = serde_json::json!(96);
                     c["preset"] = serde_json::json!(95);
+                }
+            }
+        }
+    }),
+    ("corrupt and duplicate grid coords", |s| {
+        for (i, ws) in s.workspaces.iter_mut().enumerate() {
+            match i % 3 {
+                0 => {
+                    ws.grid_row = Some(usize::MAX);
+                    ws.grid_col = Some(usize::MAX);
+                }
+                1 => {
+                    ws.grid_row = Some(0);
+                    ws.grid_col = Some(0);
+                }
+                _ => {
+                    ws.grid_row = None;
+                    ws.grid_col = Some(7);
                 }
             }
         }

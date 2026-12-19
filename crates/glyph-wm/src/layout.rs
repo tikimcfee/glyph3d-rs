@@ -79,6 +79,49 @@ pub enum FocusResult {
     Empty,
 }
 
+/// Result of a pivot-rotate operation ([`crate::actions::WmAction::PivotWindow`]) inside one
+/// workspace layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PivotOutcome {
+    /// Window pivoted cleanly within the workspace (stacked into a neighbor column or expelled
+    /// into a new adjacent column).
+    Pivoted,
+    /// Window is already alone at the outer edge of the viewport on `Side`: the WM should move
+    /// it into the adjacent grid viewport on that side when one exists.
+    AtEdge(Side),
+    /// No tiled window was available to pivot.
+    NoOp,
+}
+
+/// Orientation of a draggable split divider gutter between adjacent tiled panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GutterOrientation {
+    /// Vertical divider line between side-by-side columns `col` and `col + 1` (`row == None`).
+    /// Dragged horizontally (`ColResize` cursor / [`crate::actions::WmAction::ResizeColumnSeam`]).
+    Vertical,
+    /// Horizontal divider line between stacked panes `row` and `row + 1` inside column `col`
+    /// (`row == Some(top_idx)`). Dragged vertically (`RowResize` cursor /
+    /// [`crate::actions::WmAction::ResizeStackSeam`]).
+    Horizontal,
+}
+
+/// Deterministic hit/hover band for one draggable split divider in output-local logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SplitGutter {
+    /// Whether this gutter is a vertical column seam or a horizontal stacked-pane seam.
+    pub orientation: GutterOrientation,
+    /// Left column index for [`GutterOrientation::Vertical`], or containing column index for
+    /// [`GutterOrientation::Horizontal`].
+    pub col: usize,
+    /// Top pane index inside `col` for [`GutterOrientation::Horizontal`]; `None` for
+    /// [`GutterOrientation::Vertical`].
+    pub row: Option<usize>,
+    /// Output-local logical pixel rectangle (same frame as `working_area` and
+    /// [`crate::layer::PlacedLayer::rect`]), centered on the divider midpoint.
+    pub rect: Rect2D,
+}
+
 /// Inputs passed to [`LayoutEngine::layout`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayoutInput {
@@ -150,6 +193,9 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
         self.insert_window(id, near, activate);
     }
     fn remove_window(&mut self, id: WindowId) -> bool;
+    /// Reflow under-filled viewport columns proportionally to 100% of `input.working_area.width`
+    /// (called after removing a window from this workspace).
+    fn reflow_to_fill(&mut self, _input: LayoutInput) {}
     fn focus_window(&mut self, id: WindowId) -> bool;
     fn active_window(&self) -> Option<WindowId>;
     fn focus_dir(&mut self, dir: Direction) -> FocusResult;
@@ -157,6 +203,61 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     fn focus_last(&mut self) -> Option<WindowId>;
     fn move_dir(&mut self, dir: Direction) -> bool;
     fn consume_or_expel(&mut self, side: Side) -> bool;
+    /// Pivot-rotate the active tiled window on `side` within this workspace, or report
+    /// [`PivotOutcome::AtEdge`] when it is alone at the outer edge.
+    fn pivot_window(&mut self, _side: Side, _input: LayoutInput) -> PivotOutcome {
+        PivotOutcome::NoOp
+    }
+    /// Insert `id` at the left (`Side::Left`) or right (`Side::Right`) edge of the viewport
+    /// (used when a window moves across adjacent viewports in the 2D grid).
+    fn insert_at_edge(
+        &mut self,
+        id: WindowId,
+        _edge: Side,
+        input: LayoutInput,
+        current_view_offset: f32,
+        activate: bool,
+    ) {
+        self.insert_split_window(
+            id,
+            None,
+            SplitPlacement::Default,
+            input,
+            current_view_offset,
+            activate,
+        );
+    }
+    /// Coupled horizontal drag of the seam between columns `left_col` and `left_col + 1`.
+    fn resize_column_seam(
+        &mut self,
+        _left_col: usize,
+        _delta_px: f32,
+        _input: LayoutInput,
+    ) -> bool {
+        false
+    }
+    /// Coupled vertical drag of the seam between stacked panes `top_idx` and `top_idx + 1` in `col`.
+    fn resize_stack_seam(
+        &mut self,
+        _col: usize,
+        _top_idx: usize,
+        _delta_px: f32,
+        _input: LayoutInput,
+    ) -> bool {
+        false
+    }
+    /// Coupled keyboard resize of the active tiled window's adjacent seam(s).
+    fn resize_focused_coupled(&mut self, _dx_px: f32, _dy_px: f32, _input: LayoutInput) -> bool {
+        false
+    }
+    /// Equalize all column widths and stacked pane heights inside the viewport.
+    fn equalize_splits(&mut self, _input: LayoutInput) -> bool {
+        false
+    }
+    /// Deterministic output-local hit/hover rectangles for every visible split divider.
+    fn split_gutters(&self, _input: LayoutInput, _view_offset: f32) -> Vec<SplitGutter> {
+        Vec::new()
+    }
     fn cycle_width_preset(&mut self, forward: bool, input: LayoutInput) -> bool;
     fn cycle_height_preset(&mut self, forward: bool, input: LayoutInput) -> bool;
     fn toggle_full_width(&mut self) -> bool;

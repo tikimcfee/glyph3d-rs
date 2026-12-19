@@ -913,8 +913,8 @@ fn closing_split_columns_reverts_widths_and_keeps_offscreen_right_column_offscre
     close(s3.view_target(inp, 0.0), 0.0);
     assert!(rect_of(&s3, 3).x >= VIEW.0 - 1e-3);
 
-    // Case 4: Explicit manual resize breaks split-group membership so closing a peer never
-    // overwrites the user's manual width!
+    // Case 4: Under Option A, closing the last peer in a viewport expands the sole survivor
+    // cleanly to 100% of usable width (zero orphaned empty space).
     let mut s4 = strip(1); // [A=1]
     s4.toggle_full_width();
     s4.insert_split_window(w(2), Some(w(1)), SplitPlacement::Vertical, inp, 0.0, true);
@@ -922,6 +922,252 @@ fn closing_split_columns_reverts_widths_and_keeps_offscreen_right_column_offscre
     s4.set_width(ColumnWidth::Fixed(320.0));
     assert_eq!(s4.columns[0].split_group, None);
     assert!(s4.remove(w(2)));
-    assert_eq!(s4.columns[0].width, ColumnWidth::Fixed(320.0));
+    assert_eq!(s4.columns[0].width, ColumnWidth::Proportion(1.0));
     assert!(!s4.columns[0].full_width);
+}
+
+#[test]
+fn option_a_default_and_vertical_spawn_divide_100_percent_and_reflow_on_close() {
+    let inp = input(Centering::OnOverflow); // VIEW=(1000,600), GAP=10, PAD=10 -> work=980
+    let mut s = StripLayout::new();
+
+    // 1st spawn (Default): 100% of usable width.
+    s.insert_split_window(w(1), None, SplitPlacement::Default, inp, 0.0, true);
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(1.0));
+    close(rect_of(&s, 1).width, 980.0);
+
+    // 2nd spawn (Default): 50/50 filling 100%.
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Default, inp, 0.0, true);
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(0.5));
+    assert_eq!(s.columns[1].width, ColumnWidth::Proportion(0.5));
+    close(rect_of(&s, 1).width + GAP + rect_of(&s, 2).width, 980.0);
+
+    // 3rd spawn (Vertical): identical 33.3/33.3/33.3 filling 100%.
+    s.insert_split_window(w(3), Some(w(2)), SplitPlacement::Vertical, inp, 0.0, true);
+    for col in &s.columns {
+        assert_eq!(col.width, ColumnWidth::Proportion(1.0 / 3.0));
+    }
+    close(rect_of(&s, 3).right(), VIEW.0 - PAD);
+
+    // 4th & 5th spawns: 25% -> 20% (188px >= MIN_SPLIT_COL_PX 180).
+    s.insert_split_window(w(4), Some(w(3)), SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(5), Some(w(4)), SplitPlacement::Default, inp, 0.0, true);
+    assert_eq!(s.columns.len(), 5);
+    assert_eq!(s.columns[4].width, ColumnWidth::Proportion(0.2));
+
+    // 6th spawn overflows cleanly at Fixed(MIN_SPLIT_COL_PX) without crushing existing columns.
+    s.insert_split_window(w(6), Some(w(5)), SplitPlacement::Default, inp, 0.0, true);
+    assert_eq!(s.columns.len(), 6);
+    assert_eq!(s.columns[5].width, ColumnWidth::Fixed(MIN_SPLIT_COL_PX));
+
+    // Close one of the 0.2 columns and run reflow_to_fill: all 5 remaining columns fill 100%.
+    assert!(s.remove(w(3)));
+    s.reflow_to_fill(inp);
+    let total_w: f32 = s
+        .column_spans(VIEW.0, GAP, PAD)
+        .iter()
+        .map(|(_, w)| *w)
+        .sum::<f32>()
+        + GAP * (s.columns.len() - 1) as f32;
+    close(total_w, 980.0);
+
+    // Closing down to 1 survivor expands it cleanly to 100% (980px).
+    for id in [1, 2, 4, 5] {
+        assert!(s.remove(w(id)));
+        s.reflow_to_fill(inp);
+    }
+    assert_eq!(s.columns.len(), 1);
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(1.0));
+    close(rect_of(&s, 6).width, 980.0);
+}
+
+#[test]
+fn reflow_on_close_preserves_user_resized_ratios() {
+    let inp = input(Centering::OnOverflow);
+    let mut s = StripLayout::new();
+    s.insert_split_window(w(1), None, SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(3), Some(w(2)), SplitPlacement::Default, inp, 0.0, true);
+
+    // Drag seams so proportions are asymmetric (e.g. col 0 grows, col 2 shrinks).
+    assert!(s.resize_column_seam(0, 120.0, inp));
+    assert!(s.resize_column_seam(1, 80.0, inp));
+    let (ColumnWidth::Proportion(p0), ColumnWidth::Proportion(p2)) =
+        (s.columns[0].width, s.columns[2].width)
+    else {
+        panic!("expected proportion widths");
+    };
+    let expected_ratio = p0 / p2;
+
+    // Close middle column w(2): survivors [w(1), w(3)] fill 100% AND preserve exact p0 / p2 ratio!
+    assert!(s.remove(w(2)));
+    let (ColumnWidth::Proportion(q0), ColumnWidth::Proportion(q2)) =
+        (s.columns[0].width, s.columns[1].width)
+    else {
+        panic!("expected proportion widths");
+    };
+    close(q0 + q2, 1.0);
+    close(q0 / q2, expected_ratio);
+    close(rect_of(&s, 1).width + GAP + rect_of(&s, 3).width, 980.0);
+
+    // Close w(3): sole survivor w(1) expands cleanly to 100%.
+    assert!(s.remove(w(3)));
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(1.0));
+    close(rect_of(&s, 1).width, 980.0);
+}
+
+#[test]
+fn pivot_window_full_rotate_cycle_left_and_right() {
+    let inp = input(Centering::OnOverflow);
+    let mut s = StripLayout::new();
+    s.insert_split_window(w(1), None, SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Default, inp, 0.0, true);
+    assert_eq!(ids(&s), vec![vec![1], vec![2]]);
+    assert_eq!(active(&s), Some(2));
+
+    // Left 1: [1 | 2] (focused 2) -> [1 / 2] at 100% width.
+    assert_eq!(s.pivot_window(Side::Left, inp), PivotOutcome::Pivoted);
+    assert_eq!(ids(&s), vec![vec![1, 2]]);
+    assert_eq!(active(&s), Some(2));
+    close(rect_of(&s, 1).width, 980.0);
+    close(rect_of(&s, 2).width, 980.0);
+
+    // Left 2: [1 / 2] (focused 2) -> [2 | 1] at 50/50.
+    assert_eq!(s.pivot_window(Side::Left, inp), PivotOutcome::Pivoted);
+    assert_eq!(ids(&s), vec![vec![2], vec![1]]);
+    assert_eq!(active(&s), Some(2));
+    close(rect_of(&s, 2).width, 485.0);
+    close(rect_of(&s, 1).width, 485.0);
+
+    // Left 3: alone in col 0 -> AtEdge(Left).
+    assert_eq!(
+        s.pivot_window(Side::Left, inp),
+        PivotOutcome::AtEdge(Side::Left)
+    );
+
+    // Right 1: [2 | 1] (focused 2) -> [2 / 1] at 100% width with 2 on top!
+    assert_eq!(s.pivot_window(Side::Right, inp), PivotOutcome::Pivoted);
+    assert_eq!(ids(&s), vec![vec![2, 1]]);
+    assert_eq!(active(&s), Some(2));
+    close(rect_of(&s, 2).width, 980.0);
+    assert!(rect_of(&s, 2).y < rect_of(&s, 1).y);
+
+    // Right 2: [2 / 1] (focused 2) -> [1 | 2] at 50/50.
+    assert_eq!(s.pivot_window(Side::Right, inp), PivotOutcome::Pivoted);
+    assert_eq!(ids(&s), vec![vec![1], vec![2]]);
+    assert_eq!(active(&s), Some(2));
+    close(rect_of(&s, 1).width, 485.0);
+    close(rect_of(&s, 2).width, 485.0);
+
+    // Right 3: alone in rightmost col -> AtEdge(Right).
+    assert_eq!(
+        s.pivot_window(Side::Right, inp),
+        PivotOutcome::AtEdge(Side::Right)
+    );
+}
+
+#[test]
+fn coupled_column_and_stack_seam_resize_clamp_and_equalize() {
+    let inp = input(Centering::OnOverflow); // work_w=980, work_h=580, gap=10
+    let mut s = StripLayout::new();
+    s.insert_split_window(w(1), None, SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(3), Some(w(2)), SplitPlacement::Horizontal, inp, 0.0, true);
+
+    // Drag vertical column seam +150px: col 0 grows by +150, col 1 shrinks by -150, total locked at 980.
+    let w0_before = rect_of(&s, 1).width;
+    let w1_before = rect_of(&s, 2).width;
+    assert!(s.resize_column_seam(0, 150.0, inp));
+    close(rect_of(&s, 1).width, w0_before + 150.0);
+    close(rect_of(&s, 2).width, w1_before - 150.0);
+    close(rect_of(&s, 1).width + GAP + rect_of(&s, 2).width, 980.0);
+
+    // Over-drag right clamps col 1 at MIN_SPLIT_COL_PX (180), keeping total 980.
+    assert!(s.resize_column_seam(0, 2000.0, inp));
+    close(rect_of(&s, 2).width, MIN_SPLIT_COL_PX);
+    close(rect_of(&s, 1).width, 980.0 - GAP - MIN_SPLIT_COL_PX);
+    assert!(!s.resize_column_seam(0, 50.0, inp), "already clamped");
+
+    // Drag horizontal stack seam inside col 1: +80px grows top w(2), shrinks bottom w(3).
+    let h_top = rect_of(&s, 2).height;
+    let h_bot = rect_of(&s, 3).height;
+    assert!(s.resize_stack_seam(1, 0, 80.0, inp));
+    close(rect_of(&s, 2).height, h_top + 80.0);
+    close(rect_of(&s, 3).height, h_bot - 80.0);
+    close(rect_of(&s, 2).height + GAP + rect_of(&s, 3).height, 580.0);
+
+    // Over-drag down clamps bottom pane at MIN_STACK_ROW_PX (96).
+    assert!(s.resize_stack_seam(1, 0, 2000.0, inp));
+    close(rect_of(&s, 3).height, MIN_STACK_ROW_PX);
+    close(rect_of(&s, 2).height, 580.0 - GAP - MIN_STACK_ROW_PX);
+
+    // Equalize resets both column widths AND stacked pane heights to 50/50.
+    assert!(s.equalize_splits(inp));
+    close(rect_of(&s, 1).width, 485.0);
+    close(rect_of(&s, 2).width, 485.0);
+    close(rect_of(&s, 2).height, 285.0);
+    close(rect_of(&s, 3).height, 285.0);
+    assert!(!s.equalize_splits(inp), "already equalized");
+}
+
+#[test]
+fn resize_focused_coupled_and_split_gutters_geometry() {
+    let sidebar_inp = LayoutInput {
+        working_area: Rect2D::new(260.0, 24.0, 1020.0, 776.0),
+        gap: 8.0,
+        pad: 8.0,
+        centering: Centering::OnOverflow,
+    };
+    let mut s = StripLayout::new();
+    s.insert_split_window(w(1), None, SplitPlacement::Default, sidebar_inp, 0.0, true);
+    s.insert_split_window(
+        w(2),
+        Some(w(1)),
+        SplitPlacement::Default,
+        sidebar_inp,
+        0.0,
+        true,
+    );
+    s.insert_split_window(
+        w(3),
+        Some(w(2)),
+        SplitPlacement::Horizontal,
+        sidebar_inp,
+        0.0,
+        true,
+    );
+
+    // Expect 1 vertical gutter between col 0 & 1 and 1 horizontal gutter in col 1.
+    let gutters = s.split_gutters(sidebar_inp, 0.0);
+    assert_eq!(gutters.len(), 2);
+    let vg = gutters[0];
+    assert_eq!(vg.orientation, GutterOrientation::Vertical);
+    assert_eq!(vg.col, 0);
+    assert_eq!(vg.row, None);
+    // Midpoint of working_area X: 260 + 1020 / 2 = 770.0; band = max(8, 10) = 10.
+    close(vg.rect.center().x, 770.0);
+    close(vg.rect.width, SPLIT_GUTTER_MIN_BAND_PX);
+    close(vg.rect.y, 24.0 + 8.0);
+    close(vg.rect.height, 776.0 - 16.0);
+
+    let hg = gutters[1];
+    assert_eq!(hg.orientation, GutterOrientation::Horizontal);
+    assert_eq!(hg.col, 1);
+    assert_eq!(hg.row, Some(0));
+    close(hg.rect.center().y, 24.0 + 776.0 / 2.0);
+    close(hg.rect.height, SPLIT_GUTTER_MIN_BAND_PX);
+    assert!(hg.rect.x > 770.0);
+
+    // Focused on w(3) (right col, bottom pane): dx=-40 moves seam left (growing right col),
+    // dy=-30 moves horizontal seam up (growing bottom pane).
+    assert!(s.resize_focused_coupled(-40.0, -30.0, sidebar_inp));
+    let gutters_after = s.split_gutters(sidebar_inp, 0.0);
+    close(gutters_after[0].rect.center().x, 770.0 - 40.0);
+    close(gutters_after[1].rect.center().y, 24.0 + 776.0 / 2.0 - 30.0);
+
+    // Tabbing col 1 suppresses its horizontal stack gutter.
+    assert!(s.toggle_tabbed());
+    let tabbed_gutters = s.split_gutters(sidebar_inp, 0.0);
+    assert_eq!(tabbed_gutters.len(), 1);
+    assert_eq!(tabbed_gutters[0].orientation, GutterOrientation::Vertical);
 }

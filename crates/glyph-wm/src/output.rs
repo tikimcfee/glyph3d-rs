@@ -17,8 +17,15 @@ pub struct Output {
     pub position: (f32, f32),
     /// Currently active workspace on this output.
     pub active_workspace: WorkspaceId,
-    /// Ordered list of workspaces hosted by this output.
+    /// Ordered list of workspaces hosted by this output (row-major flattened view of
+    /// [`Self::workspace_grid`]).
     pub workspaces: Vec<WorkspaceId>,
+    /// 2D growing grid of viewports (`workspace_grid[row][col]`).
+    ///
+    /// Every non-empty row keeps a trailing `+1` empty unnamed viewport to the right, and the
+    /// output keeps a trailing `+1` empty unnamed row below.
+    #[serde(default)]
+    pub workspace_grid: Vec<Vec<WorkspaceId>>,
     /// Whether this output is currently in zoomed-out overview mode.
     pub overview: bool,
     /// Whether an active overview should use dynamic Fit-All / Fit-Most framing (`Mod+G`) rather
@@ -44,6 +51,7 @@ impl Output {
             position: (0.0, 0.0),
             active_workspace: initial_workspace,
             workspaces: vec![initial_workspace],
+            workspace_grid: vec![vec![initial_workspace]],
             overview: false,
             overview_fit_all: false,
         }

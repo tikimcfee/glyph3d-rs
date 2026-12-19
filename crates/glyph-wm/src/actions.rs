@@ -25,6 +25,36 @@ pub enum WmAction {
     FocusLast,
     MoveDir(Direction),
     ConsumeOrExpel(Side),
+    /// Pivot-rotate the focused tiled window left or right:
+    /// - Alone in a column with a neighbor on `dir`: stacks vertically into that neighbor column.
+    /// - Stacked in a multi-pane column: pivots out to a new column immediately on `dir`.
+    /// - Alone at the outer edge of the viewport: moves into the adjacent grid viewport on `dir`
+    ///   (or cleanly no-ops at the outer boundary).
+    PivotWindow {
+        dir: Side,
+    },
+    /// Coupled horizontal drag of the vertical seam between columns `left_col` and `left_col + 1`
+    /// on the active viewport: grows `left_col` by `+delta_px` and shrinks `left_col + 1` by
+    /// `-delta_px` (clamped by `MIN_SPLIT_COL_PX`, keeping total width locked to 100%).
+    ResizeColumnSeam {
+        left_col: usize,
+        delta_px: f32,
+    },
+    /// Coupled vertical drag of the horizontal seam between stacked panes `top_idx` and
+    /// `top_idx + 1` inside column `col` on the active viewport: grows `top_idx` by `+delta_px`
+    /// and shrinks `top_idx + 1` by `-delta_px` (clamped by `MIN_STACK_ROW_PX`, total height 100%).
+    ResizeStackSeam {
+        col: usize,
+        top_idx: usize,
+        delta_px: f32,
+    },
+    /// Coupled keyboard resize of the focused tiled window's adjacent column/stack seam(s).
+    ResizeFocusedCoupled {
+        dx_px: f32,
+        dy_px: f32,
+    },
+    /// Reset all column widths and stacked pane heights in the active viewport to equal shares.
+    EqualizeSplits,
     CycleWidthPreset {
         forward: bool,
     },
