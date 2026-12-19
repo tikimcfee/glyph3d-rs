@@ -336,7 +336,22 @@ impl TerminalSpawner {
         format!("stage-{}-{}", std::process::id(), self.next_idx)
     }
 
+    fn normalize_local_cwd(cwd: Option<String>) -> Option<String> {
+        cwd.and_then(|dir| {
+            let trimmed = dir.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let expanded = crate::palette::expand_tilde_path(trimmed);
+            expanded
+                .is_absolute()
+                .then(|| expanded.to_string_lossy().into_owned())
+        })
+    }
+
     /// Options for a local terminal: `command` (or the login shell) in `cwd`, with the env.
+    /// Leading `~` / `~/...` is expanded locally so `g3d-termd` always receives an absolute path
+    /// (or `None` for the daemon's default `$HOME`).
     #[must_use]
     pub fn local(
         &self,
@@ -345,10 +360,7 @@ impl TerminalSpawner {
         cwd: Option<String>,
     ) -> SpawnOptions {
         let mut opts = Self::remote(id, command);
-        opts.cwd = cwd.and_then(|dir| {
-            let trimmed = dir.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
+        opts.cwd = Self::normalize_local_cwd(cwd);
         if !self.env.is_empty() {
             opts.env = Some(self.env.clone());
         }
@@ -366,10 +378,7 @@ impl TerminalSpawner {
         cwd: Option<String>,
     ) -> SpawnOptions {
         let mut opts = Self::remote(id, command);
-        opts.cwd = cwd.and_then(|dir| {
-            let trimmed = dir.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
+        opts.cwd = Self::normalize_local_cwd(cwd);
         opts
     }
 
@@ -379,8 +388,9 @@ impl TerminalSpawner {
         Self::remote_with_cwd(id, command, None)
     }
 
-    /// Options for a terminal on another host with an optional working directory (`~`, `~/...`,
-    /// or `/...` on that host).
+    /// Options for a terminal on another host with an optional absolute working directory (`/...`
+    /// on that host). `None`, empty strings, and `"~"` omit `cwd` (`None`) so the remote
+    /// `g3d-termd` opens in that host's `$HOME` instead of rejecting a literal tilde.
     #[must_use]
     pub fn remote_with_cwd(
         id: String,
@@ -391,7 +401,7 @@ impl TerminalSpawner {
         opts.argv = command.filter(|argv| !argv.is_empty());
         opts.cwd = cwd.and_then(|dir| {
             let trimmed = dir.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            (!trimmed.is_empty() && trimmed != "~").then(|| trimmed.to_owned())
         });
         opts
     }
@@ -2288,6 +2298,57 @@ mod tests {
         );
         assert_eq!(env.get("DISPLAY"), Some(&None));
         assert!(TerminalSpawner::remote(a, None).env.is_none());
+    }
+
+    #[test]
+    fn remote_with_cwd_omits_blank_and_tilde_and_keeps_absolute_path() {
+        assert_eq!(
+            TerminalSpawner::remote_with_cwd("r1".into(), None, None).cwd,
+            None
+        );
+        assert_eq!(
+            TerminalSpawner::remote_with_cwd("r2".into(), None, Some(String::new())).cwd,
+            None
+        );
+        assert_eq!(
+            TerminalSpawner::remote_with_cwd("r3".into(), None, Some("   ".into())).cwd,
+            None
+        );
+        assert_eq!(
+            TerminalSpawner::remote_with_cwd("r4".into(), None, Some("~".into())).cwd,
+            None
+        );
+        assert_eq!(
+            TerminalSpawner::remote_with_cwd("r5".into(), None, Some(" ~ ".into())).cwd,
+            None
+        );
+        assert_eq!(
+            TerminalSpawner::remote_with_cwd("r6".into(), None, Some(" /srv/work ".into()))
+                .cwd
+                .as_deref(),
+            Some("/srv/work")
+        );
+    }
+
+    #[test]
+    fn local_spawner_expands_tilde_to_absolute_path_never_literal_tilde() {
+        let spawner = TerminalSpawner::default();
+        let home_opts = spawner.local("l1".into(), None, Some("~".into()));
+        assert_ne!(home_opts.cwd.as_deref(), Some("~"));
+        if let Some(ref p) = home_opts.cwd {
+            assert!(
+                std::path::Path::new(p).is_absolute(),
+                "expected absolute expanded path, got {p:?}"
+            );
+        }
+        let sub_opts = spawner.foreign_local("l2".into(), None, Some("~/work".into()));
+        assert_ne!(sub_opts.cwd.as_deref(), Some("~/work"));
+        if let Some(ref p) = sub_opts.cwd {
+            assert!(
+                std::path::Path::new(p).is_absolute() && p.ends_with("/work"),
+                "expected absolute expanded ~/work path, got {p:?}"
+            );
+        }
     }
 
     /// A shorter reason replaces a longer one whole: no rows of the old one stay behind.

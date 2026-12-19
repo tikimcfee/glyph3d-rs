@@ -240,8 +240,12 @@ impl SpawnModalWindow {
         if !self.cwd_user_edited {
             self.cwd = if is_local {
                 self.local_default_cwd.clone()
-            } else {
+            } else if self.mode == SpawnMode::Agent {
                 "~".to_owned()
+            } else {
+                // Remote `g3d-termd` shells treat empty (`None`) as the remote user's `$HOME` and
+                // reject a literal `"~"`.
+                String::new()
             };
             self.cwd_cursor = self.cwd.chars().count();
         }
@@ -256,6 +260,16 @@ impl SpawnModalWindow {
                     .unwrap_or_else(|| "default".to_owned())
             };
             self.namespace_cursor = self.namespace.chars().count();
+        }
+    }
+
+    fn cwd_chips_for_current(&self) -> Vec<String> {
+        if self.selected_host_is_local() {
+            self.local_cwd_chips.clone()
+        } else if self.mode == SpawnMode::Agent {
+            vec!["~".to_owned()]
+        } else {
+            Vec::new()
         }
     }
 
@@ -364,11 +378,7 @@ impl SpawnModalWindow {
             .collect();
         let models: Vec<SpawnModelChoice> =
             self.entries.iter().map(RosterEntry::to_ui_choice).collect();
-        let cwd_chips = if self.selected_host_is_local() {
-            self.local_cwd_chips.clone()
-        } else {
-            vec!["~".to_owned()]
-        };
+        let cwd_chips = self.cwd_chips_for_current();
         SpawnModalModel {
             mode: self.mode,
             focused_field: self.focused_field,
@@ -639,6 +649,7 @@ impl SpawnModalWindow {
                     self.mode = SpawnMode::Agent;
                     self.focused_field = SpawnField::Name;
                     self.error = None;
+                    self.apply_host_defaults();
                 }
                 return SpawnModalOutcome::Redraw;
             }
@@ -647,6 +658,7 @@ impl SpawnModalWindow {
                     self.mode = SpawnMode::Shell;
                     self.focused_field = SpawnField::Namespace;
                     self.error = None;
+                    self.apply_host_defaults();
                 }
                 return SpawnModalOutcome::Redraw;
             }
@@ -734,11 +746,7 @@ impl SpawnModalWindow {
         }
         if let Some(rest) = hit_id.strip_prefix("spawn:cwd_chip:") {
             if let Ok(idx) = rest.parse::<usize>() {
-                let chips = if self.selected_host_is_local() {
-                    self.local_cwd_chips.clone()
-                } else {
-                    vec!["~".to_owned()]
-                };
+                let chips = self.cwd_chips_for_current();
                 if let Some(chip) = chips.get(idx) {
                     self.cwd = chip.clone();
                     self.cwd_cursor = self.cwd.chars().count();
@@ -851,19 +859,21 @@ impl SpawnModalWindow {
                 };
                 let cwd = {
                     let t = self.cwd.trim();
-                    if t.is_empty() {
-                        None
-                    } else if host_info.is_local {
-                        match crate::fleet_spawn::validate_local_cwd(t) {
-                            Ok(p) => Some(p.display().to_string()),
-                            Err(err) => {
-                                self.error = Some(err);
-                                return SpawnModalOutcome::Redraw;
+                    if host_info.is_local {
+                        if t.is_empty() {
+                            None
+                        } else {
+                            match crate::fleet_spawn::validate_local_cwd(t) {
+                                Ok(p) => Some(p.display().to_string()),
+                                Err(err) => {
+                                    self.error = Some(err);
+                                    return SpawnModalOutcome::Redraw;
+                                }
                             }
                         }
                     } else {
-                        match crate::fleet_spawn::validate_remote_cwd(t) {
-                            Ok(r) => Some(r),
+                        match crate::fleet_spawn::validate_remote_shell_cwd(t) {
+                            Ok(opt) => opt,
                             Err(err) => {
                                 self.error = Some(err);
                                 return SpawnModalOutcome::Redraw;
@@ -1136,9 +1146,11 @@ mod tests {
             "agent-1".into(),
         );
         // Remote host `laptop` serves ["agents", "work"] -> smart default picks non-agents `"work"`.
+        // Remote Shell mode leaves `cwd` blank (remote `$HOME`) with no `"~"` chip.
         let m = modal.model(&roster);
         assert_eq!(m.namespace, "work");
-        assert_eq!(m.cwd, "~");
+        assert_eq!(m.cwd, "");
+        assert!(m.cwd_chips.is_empty());
 
         // Tab -> Cwd -> Command, type a quoted command, submit!
         modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
@@ -1151,7 +1163,7 @@ mod tests {
         assert_eq!(shell.host, "laptop");
         assert!(!shell.is_local);
         assert_eq!(shell.namespace, "work");
-        assert_eq!(shell.cwd.as_deref(), Some("~"));
+        assert_eq!(shell.cwd, None);
         assert_eq!(
             shell.command,
             Some(vec![
@@ -1160,5 +1172,141 @@ mod tests {
                 "echo hi".to_owned()
             ])
         );
+    }
+
+    #[test]
+    fn remote_shell_cwd_handles_tilde_absolute_and_rejects_unexpandable_paths() {
+        let roster = sample_roster();
+        let mut modal = SpawnModalWindow::new();
+
+        // 1. Switching remote Agent <-> Shell updates unedited cwd (`"~"` <-> `""`) & chips.
+        modal.open(
+            SpawnMode::Agent,
+            Some("laptop"),
+            sample_hosts(),
+            &roster,
+            false,
+            None,
+            "/tmp".into(),
+            vec!["/tmp".into()],
+            "default".into(),
+            "agent-1".into(),
+        );
+        let m_agent = modal.model(&roster);
+        assert_eq!(m_agent.cwd, "~");
+        assert_eq!(m_agent.cwd_chips, vec!["~"]);
+
+        modal.apply_hit_id("spawn:mode:shell", &roster);
+        let m_shell = modal.model(&roster);
+        assert_eq!(m_shell.cwd, "");
+        assert!(m_shell.cwd_chips.is_empty());
+
+        modal.apply_hit_id("spawn:mode:agent", &roster);
+        assert_eq!(modal.model(&roster).cwd, "~");
+        assert_eq!(modal.model(&roster).cwd_chips, vec!["~"]);
+
+        // 2. Typing bare `"~"` in remote Shell mode normalizes to `cwd: None` (remote `$HOME`).
+        modal.apply_hit_id("spawn:mode:shell", &roster);
+        modal.apply_hit_id("spawn:field:cwd", &roster);
+        modal.insert_text("~");
+        let SpawnModalOutcome::SubmitShell(shell_tilde) =
+            modal.apply_hit_id("spawn:submit", &roster)
+        else {
+            panic!("expected SubmitShell for bare ~");
+        };
+        assert_eq!(shell_tilde.cwd, None);
+
+        // 3. Typing an absolute remote `/srv/work` submits `Some("/srv/work")`.
+        modal.open(
+            SpawnMode::Shell,
+            Some("laptop"),
+            sample_hosts(),
+            &roster,
+            false,
+            None,
+            "/tmp".into(),
+            vec![],
+            "default".into(),
+            "agent-2".into(),
+        );
+        modal.apply_hit_id("spawn:field:cwd", &roster);
+        modal.insert_text("/srv/work");
+        let SpawnModalOutcome::SubmitShell(shell_abs) = modal.apply_hit_id("spawn:submit", &roster)
+        else {
+            panic!("expected SubmitShell for /srv/work");
+        };
+        assert_eq!(shell_abs.cwd.as_deref(), Some("/srv/work"));
+
+        // 4. Typing `"~/sub"`, `"~other"`, or relative path stays open with an inline error.
+        for bad in ["~/sub", "~other", "rel/dir", "/srv/../etc"] {
+            modal.open(
+                SpawnMode::Shell,
+                Some("laptop"),
+                sample_hosts(),
+                &roster,
+                false,
+                None,
+                "/tmp".into(),
+                vec![],
+                "default".into(),
+                "agent-3".into(),
+            );
+            modal.apply_hit_id("spawn:field:cwd", &roster);
+            modal.insert_text(bad);
+            let out = modal.apply_hit_id("spawn:submit", &roster);
+            assert_eq!(
+                out,
+                SpawnModalOutcome::Redraw,
+                "remote shell must reject {bad:?} inline"
+            );
+            assert!(modal.is_open(), "modal must stay open on rejected {bad:?}");
+            let err = modal
+                .model(&roster)
+                .error
+                .expect("inline error must be set");
+            if bad != "/srv/../etc" {
+                assert!(
+                    err.contains("Remote shell cwd must be empty (home) or an absolute /path"),
+                    "unexpected error for {bad:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_shell_mode_expands_tilde_cwd_to_absolute_path() {
+        let Some(home) = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+        else {
+            return;
+        };
+        let roster = sample_roster();
+        let mut modal = SpawnModalWindow::new();
+        modal.open(
+            SpawnMode::Shell,
+            Some("workstation"),
+            sample_hosts(),
+            &roster,
+            false,
+            None,
+            "~".into(),
+            vec!["~".into()],
+            "default".into(),
+            "agent-1".into(),
+        );
+        let SpawnModalOutcome::SubmitShell(shell) = modal.apply_hit_id("spawn:submit", &roster)
+        else {
+            panic!("expected SubmitShell for local ~");
+        };
+        let expected = std::fs::canonicalize(&home).unwrap_or(home);
+        let got = shell.cwd.expect("local ~ must resolve to an absolute path");
+        assert_ne!(got, "~");
+        assert!(
+            std::path::Path::new(&got).is_absolute(),
+            "expected absolute local shell cwd, got {got:?}"
+        );
+        assert_eq!(std::path::Path::new(&got), expected.as_path());
     }
 }

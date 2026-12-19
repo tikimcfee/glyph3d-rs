@@ -2,8 +2,10 @@
 //! and the hidden-terminal list.
 
 use super::*;
+use crate::fleet_bridge::FleetHostInfo;
 use crate::fleet_spawn::{
-    discover_local_repo_chips, suggest_unique_agent_name, BuiltAgentSpawnCmd, FleetSpawnEvent,
+    discover_local_repo_chips, suggest_unique_agent_name, validate_remote_shell_cwd,
+    BuiltAgentSpawnCmd, FleetSpawnEvent,
 };
 use crate::metrics::NOTICE_ACTION_WARN_COLOR;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
@@ -158,6 +160,15 @@ pub(super) fn group_key(target: &Target) -> String {
     }
 }
 
+/// True when `dest_host` matches a known non-local fleet host whose status is offline.
+/// Comparison is ASCII case-insensitive because `parse_remote_tty_target` lowercases host names
+/// while `FleetBridge` preserves each host's advertised casing.
+fn is_remote_host_known_offline(hosts: &[FleetHostInfo], dest_host: &str) -> bool {
+    hosts
+        .iter()
+        .any(|h| !h.is_local && h.name.eq_ignore_ascii_case(dest_host) && !h.up)
+}
+
 impl StageApp {
     /// `dest` is `<host>`, `<host>/<ns>` or `<host>/<ns>/<terminal_id>`, reached through the
     /// local bus's `stream.sock`. The window opens at once and waits until the terminal is
@@ -171,8 +182,9 @@ impl StageApp {
         self.spawn_remote_tty_window_with_cwd(dest, command, None, title)
     }
 
-    /// Like [`Self::spawn_remote_tty_window`], with an optional remote `cwd` (`~`, `~/...`, or
-    /// `/...` on the remote host) and clear offline-host / missing-socket diagnostics.
+    /// Like [`Self::spawn_remote_tty_window`], with an optional remote `cwd` (empty / `"~"` for
+    /// remote `$HOME`, or an absolute `/...` path on that host) and clear offline-host /
+    /// missing-socket diagnostics.
     pub(super) fn spawn_remote_tty_window_with_cwd(
         &mut self,
         dest: &str,
@@ -187,6 +199,10 @@ impl StageApp {
                 dest.label()
             ));
         }
+        let cwd = match cwd {
+            Some(raw) => validate_remote_shell_cwd(&raw)?,
+            None => None,
+        };
         let sock = resolve_bus_stream_socket(self.fleet.stream_socket()).ok_or_else(|| {
             let err = "remote tty: no local bus stream.sock found (is `agent bus run` up? \
              GLYPH_BUS_STREAM_SOCK names one)"
@@ -194,11 +210,7 @@ impl StageApp {
             self.record_diagnostic_error("terminal", TERM_ERR, &err);
             err
         })?;
-        let host_known_offline = self
-            .fleet
-            .hosts()
-            .into_iter()
-            .any(|h| !h.is_local && h.name == dest.host && !h.up);
+        let host_known_offline = is_remote_host_known_offline(&self.fleet.hosts(), &dest.host);
         let target = Target::bus_stream(sock, &dest.host, &dest.ns);
         let (id, spawn) = match &dest.term_id {
             Some(id) => (id.clone(), None),
@@ -2465,5 +2477,36 @@ mod tests {
             Some(&missing),
         );
         assert_eq!(got, None);
+    }
+
+    #[test]
+    fn remote_host_offline_check_is_case_insensitive() {
+        let hosts = vec![
+            FleetHostInfo {
+                name: "Local-Box".to_owned(),
+                is_local: true,
+                up: false,
+                termd_namespaces: vec!["default".to_owned()],
+            },
+            FleetHostInfo {
+                name: "Peer-Host".to_owned(),
+                is_local: false,
+                up: false,
+                termd_namespaces: vec!["default".to_owned()],
+            },
+            FleetHostInfo {
+                name: "Online-Host".to_owned(),
+                is_local: false,
+                up: true,
+                termd_namespaces: vec!["default".to_owned()],
+            },
+        ];
+        // Lowercased dest host from `parse_remote_tty_target` matches mixed-case fleet entry.
+        assert!(is_remote_host_known_offline(&hosts, "peer-host"));
+        assert!(is_remote_host_known_offline(&hosts, "PEER-HOST"));
+        // Online remote host and local host are never reported as offline remotes.
+        assert!(!is_remote_host_known_offline(&hosts, "online-host"));
+        assert!(!is_remote_host_known_offline(&hosts, "local-box"));
+        assert!(!is_remote_host_known_offline(&hosts, "unknown-host"));
     }
 }

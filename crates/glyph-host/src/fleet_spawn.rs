@@ -215,7 +215,8 @@ pub fn validate_local_cwd(raw: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// Validate a remote working directory (`~`, `~/...`, or `/...`; rejects `~user` and control chars).
+/// Validate a remote working directory for `agent spawn --cwd` (`~`, `~/...`, or `/...`; rejects
+/// `~user` and control chars).
 pub fn validate_remote_cwd(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
@@ -232,6 +233,31 @@ pub fn validate_remote_cwd(raw: &str) -> Result<String, String> {
         Err("remote directory cannot use '~user'; use '~', '~/...', or '/...'".to_owned())
     } else {
         Err("remote directory must be '~', '~/...', or an absolute '/...' path".to_owned())
+    }
+}
+
+/// Validate a remote working directory for `g3d-termd` shell spawns.
+///
+/// Unlike `agent spawn`, `g3d-termd` requires either `None` (which opens in the remote user's
+/// `$HOME`) or an actual absolute `/...` path — it does not expand `~` or `~/...`.
+/// Empty strings and bare `"~"` normalize to `Ok(None)`.
+pub fn validate_remote_shell_cwd(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return Ok(None);
+    }
+    if trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+        return Err(format!("invalid remote directory {raw:?}"));
+    }
+    if trimmed.starts_with('/') {
+        if trimmed.split('/').any(|seg| seg == "..") {
+            return Err(format!(
+                "remote directory {raw:?} must not contain '..' path traversal"
+            ));
+        }
+        Ok(Some(trimmed.to_owned()))
+    } else {
+        Err("Remote shell cwd must be empty (home) or an absolute /path".to_owned())
     }
 }
 
@@ -1086,6 +1112,30 @@ mod tests {
         assert!(validate_remote_cwd("~/../etc").is_err());
         assert_eq!(validate_remote_cwd("~").unwrap(), "~");
         assert_eq!(validate_remote_cwd("/srv/app").unwrap(), "/srv/app");
+
+        // Remote shell (`g3d-termd`) treats blank / `"~"` as remote `$HOME` (`None`), accepts
+        // absolute `/...` paths, and rejects `~/...`, `~user`, relative paths, and `..` traversal.
+        assert_eq!(validate_remote_shell_cwd("").unwrap(), None);
+        assert_eq!(validate_remote_shell_cwd("   ").unwrap(), None);
+        assert_eq!(validate_remote_shell_cwd("~").unwrap(), None);
+        assert_eq!(validate_remote_shell_cwd(" ~ ").unwrap(), None);
+        assert_eq!(
+            validate_remote_shell_cwd("/srv/work").unwrap().as_deref(),
+            Some("/srv/work")
+        );
+        assert_eq!(
+            validate_remote_shell_cwd(" /opt/dev ").unwrap().as_deref(),
+            Some("/opt/dev")
+        );
+        let tilde_sub_err = validate_remote_shell_cwd("~/projects").unwrap_err();
+        assert!(
+            tilde_sub_err.contains("Remote shell cwd must be empty (home) or an absolute /path"),
+            "unexpected error: {tilde_sub_err}"
+        );
+        assert!(validate_remote_shell_cwd("~other/repo").is_err());
+        assert!(validate_remote_shell_cwd("relative/dir").is_err());
+        assert!(validate_remote_shell_cwd("/srv/../etc").is_err());
+        assert!(validate_remote_shell_cwd("/srv/\0bad").is_err());
     }
 
     #[test]
