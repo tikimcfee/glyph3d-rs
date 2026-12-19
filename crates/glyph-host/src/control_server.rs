@@ -795,6 +795,7 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::SetGuideWindow { .. }
         | ControlCommand::SetFileViewer { .. }
         | ControlCommand::SetSpawnModal { .. }
+        | ControlCommand::ZoomContent { .. }
         | ControlCommand::Live { .. }
         | ControlCommand::SubscribeEvents => None,
     }

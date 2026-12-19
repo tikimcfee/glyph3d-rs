@@ -330,6 +330,9 @@ impl StageApp {
                 "layer_id": self.guide_layer.0,
                 "kind": "guide",
                 "section": self.guide.active_section_id().unwrap_or(""),
+                "font_px": self.guide.effective_font_px(self.live_config.theme.font_px),
+                "text_scale": self.live_config.viewer.text_scale,
+                "font_px_override": self.guide.font_px_override(),
                 "rect": [grect.x, grect.y, grect.width, grect.height],
             }));
         }
@@ -342,6 +345,9 @@ impl StageApp {
                 "mode": self.viewer.active_mode_str().unwrap_or(""),
                 "line": self.viewer.focus_line(),
                 "can_go_back": self.viewer.can_go_back(),
+                "font_px": self.viewer.effective_font_px(self.live_config.theme.font_px),
+                "text_scale": self.live_config.viewer.text_scale,
+                "font_px_override": self.viewer.font_px_override(),
                 "rect": [vrect.x, vrect.y, vrect.width, vrect.height],
             }));
         }
@@ -383,10 +389,14 @@ impl StageApp {
         let terminal = match provider {
             Some(HostProvider::Terminal(t)) => {
                 let scr = provider.and_then(|p| p.as_provider().cell_screen());
+                let (cw, ch) = t.cell_size();
                 Some(serde_json::json!({
                     "termd_id": t.termd_id(),
                     "cols": scr.as_ref().map_or(0, |s| s.cols),
                     "rows": scr.as_ref().map_or(0, |s| s.rows),
+                    "cell_size": [cw, ch],
+                    "font_px": t.effective_font_px(),
+                    "font_px_override": t.font_size_override(),
                     "generation": scr.as_ref().map_or(0, |s| s.generation),
                     "waiting": t.waiting_why(),
                 }))

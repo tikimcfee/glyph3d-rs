@@ -20,8 +20,9 @@ use std::io::BufRead;
 #[cfg(unix)]
 use glyph_port::control::{MAX_CONTROL_LINE_BYTES, MAX_CONTROL_RESPONSE_BYTES};
 use glyph_port::{
-    decode_response, default_control_socket, encode_line, ControlCommand, ControlRequest,
-    ControlResponse, DebugOverlayPatch, ShaderSource, SplitDir, StageShaderKind, STAGECTL_VERBS,
+    decode_response, default_control_socket, encode_line, ContentZoomOp, ContentZoomTarget,
+    ControlCommand, ControlRequest, ControlResponse, DebugOverlayPatch, ShaderSource, SplitDir,
+    StageShaderKind, STAGECTL_VERBS,
 };
 use glyph_wm::{CameraProjection, Direction, OutputId, Side, WindowId, WmAction, WorkspaceId};
 
@@ -369,6 +370,7 @@ fn parse_subcommand(
         "dock-tab" => parse_dock_tab_subcommand(args),
         "guide" => parse_guide_subcommand(args),
         "viewer" => parse_viewer_subcommand(args, literal_from),
+        "zoom" => parse_zoom_subcommand(args, literal_from),
         "tour" => parse_tour_subcommand(args, literal_from),
         "frames" => {
             let mut reset = false;
@@ -1269,6 +1271,123 @@ fn parse_viewer_subcommand(args: &[String], literal_from: usize) -> Result<Parse
             "unknown viewer subcommand '{other}' (expected 'open' or 'close')"
         )),
     }
+}
+
+const ZOOM_USAGE: &str =
+    "usage: stagectl zoom <in|out|reset|get|set <PX>> [--window ID | --target GROUP/ID | --viewer | --guide]";
+
+fn parse_zoom_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
+    let mut op: Option<ContentZoomOp> = None;
+    let mut target: Option<ContentZoomTarget> = None;
+    let mut i = 0;
+
+    let set_target =
+        |slot: &mut Option<ContentZoomTarget>, next: ContentZoomTarget| -> Result<(), String> {
+            if slot.is_some() {
+                return Err(format!(
+                    "specify at most one of --window, --target, --viewer, or --guide ({ZOOM_USAGE})"
+                ));
+            }
+            *slot = Some(next);
+            Ok(())
+        };
+
+    while i < args.len() {
+        let arg = &args[i];
+        let is_lit = i >= literal_from;
+        if !is_lit && arg == "--viewer" {
+            set_target(&mut target, ContentZoomTarget::Viewer)?;
+            i += 1;
+        } else if !is_lit && arg == "--guide" {
+            set_target(&mut target, ContentZoomTarget::Guide)?;
+            i += 1;
+        } else if !is_lit && arg == "--window" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("--window requires a window ID ({ZOOM_USAGE})"))?;
+            let id = WindowId(parse_u64_arg("--window", val)?);
+            set_target(&mut target, ContentZoomTarget::Window { window: id })?;
+            i += 2;
+        } else if !is_lit && split_flag_value(arg, "--window").is_some() {
+            let val = split_flag_value(arg, "--window").unwrap_or("");
+            let id = WindowId(parse_u64_arg("--window", val)?);
+            set_target(&mut target, ContentZoomTarget::Window { window: id })?;
+            i += 1;
+        } else if !is_lit && arg == "--target" {
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| format!("--target requires GROUP/ID ({ZOOM_USAGE})"))?;
+            set_target(
+                &mut target,
+                ContentZoomTarget::Terminal {
+                    target: val.clone(),
+                },
+            )?;
+            i += 2;
+        } else if !is_lit && split_flag_value(arg, "--target").is_some() {
+            let val = split_flag_value(arg, "--target").unwrap_or("").trim();
+            if val.is_empty() {
+                return Err(format!("--target requires GROUP/ID ({ZOOM_USAGE})"));
+            }
+            set_target(
+                &mut target,
+                ContentZoomTarget::Terminal {
+                    target: val.to_owned(),
+                },
+            )?;
+            i += 1;
+        } else if !is_lit && arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}' for 'zoom' ({ZOOM_USAGE})"));
+        } else if op.is_none() {
+            match arg.as_str() {
+                "in" => {
+                    op = Some(ContentZoomOp::In);
+                    i += 1;
+                }
+                "out" => {
+                    op = Some(ContentZoomOp::Out);
+                    i += 1;
+                }
+                "reset" => {
+                    op = Some(ContentZoomOp::Reset);
+                    i += 1;
+                }
+                "get" => {
+                    op = Some(ContentZoomOp::Get);
+                    i += 1;
+                }
+                "set" => {
+                    let raw = args
+                        .get(i + 1)
+                        .ok_or_else(|| format!("zoom set requires <PX> ({ZOOM_USAGE})"))?;
+                    let px = parse_f32_arg("zoom size", raw)?;
+                    if px <= 0.0 {
+                        return Err(format!(
+                            "invalid zoom size '{raw}' (must be > 0; {ZOOM_USAGE})"
+                        ));
+                    }
+                    op = Some(ContentZoomOp::Set { px });
+                    i += 2;
+                }
+                other => {
+                    return Err(format!(
+                        "unknown zoom action '{other}' (expected in|out|reset|get|set; {ZOOM_USAGE})"
+                    ));
+                }
+            }
+        } else {
+            return Err(format!(
+                "unexpected extra argument '{arg}' for 'zoom' ({ZOOM_USAGE})"
+            ));
+        }
+    }
+
+    let op = op.ok_or_else(|| ZOOM_USAGE.to_owned())?;
+    Ok(ParsedAction::Command(ControlCommand::ZoomContent {
+        op,
+        target: target.unwrap_or(ContentZoomTarget::Focused),
+    }))
 }
 
 fn parse_tour_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
@@ -2291,6 +2410,34 @@ fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse) -> String
                 }
             } else {
                 "spawn modal closed".to_owned()
+            }
+        }
+        ControlCommand::ZoomContent { .. } => {
+            let target = str_field(result, "target").unwrap_or_else(|| "content".to_owned());
+            let px = result
+                .get("font_px")
+                .and_then(serde_json::Value::as_f64)
+                .map(|v| v.round() as i64);
+            let default_px = result
+                .get("default_font_px")
+                .and_then(serde_json::Value::as_f64)
+                .map(|v| v.round() as i64);
+            let has_override = result.get("override_font_px").is_some_and(|v| !v.is_null());
+            let cols = result.get("cols").and_then(serde_json::Value::as_u64);
+            let rows = result.get("rows").and_then(serde_json::Value::as_u64);
+            match (px, cols, rows) {
+                (Some(p), Some(c), Some(r)) if has_override => {
+                    format!("{target}: {p}px ({c}×{r})")
+                }
+                (Some(p), Some(c), Some(r)) => {
+                    format!("{target}: default {p}px ({c}×{r})")
+                }
+                (Some(p), _, _) if has_override => match default_px {
+                    Some(d) => format!("{target}: {p}px (default {d}px)"),
+                    None => format!("{target}: {p}px"),
+                },
+                (Some(p), _, _) => format!("{target}: default {p}px"),
+                _ => pretty(),
             }
         }
         _ => pretty(),
@@ -4680,5 +4827,91 @@ mod tests {
                 id: stagectl_tour::TOUR_TEMPLATE_ID.to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn zoom_subcommand_parses_all_ops_targets_and_rejects_conflicts() {
+        let cmd = |args: &[&str]| match parse_cli(s(args), Some(OsString::from("/tmp/s.sock"))) {
+            Ok(CliOutcome::Run {
+                action: ParsedAction::Command(c),
+                ..
+            }) => c,
+            other => panic!("{args:?} -> {other:?}"),
+        };
+
+        assert_eq!(
+            cmd(&["zoom", "in"]),
+            ControlCommand::ZoomContent {
+                op: ContentZoomOp::In,
+                target: ContentZoomTarget::Focused,
+            }
+        );
+        assert_eq!(
+            cmd(&["zoom", "out", "--window", "4"]),
+            ControlCommand::ZoomContent {
+                op: ContentZoomOp::Out,
+                target: ContentZoomTarget::Window {
+                    window: WindowId(4),
+                },
+            }
+        );
+        assert_eq!(
+            cmd(&["zoom", "set", "24", "--target=default/t1"]),
+            ControlCommand::ZoomContent {
+                op: ContentZoomOp::Set { px: 24.0 },
+                target: ContentZoomTarget::Terminal {
+                    target: "default/t1".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            cmd(&["zoom", "--viewer", "get"]),
+            ControlCommand::ZoomContent {
+                op: ContentZoomOp::Get,
+                target: ContentZoomTarget::Viewer,
+            }
+        );
+        assert_eq!(
+            cmd(&["zoom", "reset", "--guide"]),
+            ControlCommand::ZoomContent {
+                op: ContentZoomOp::Reset,
+                target: ContentZoomTarget::Guide,
+            }
+        );
+        // Global `--json` after `--window 7` stays parsed as a global flag.
+        assert_eq!(
+            parse_cli(
+                s(&["zoom", "get", "--window", "7", "--json"]),
+                Some(OsString::from("/tmp/s.sock")),
+            )
+            .expect("zoom get --window 7 --json"),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/s.sock"),
+                raw_json: true,
+                action: ParsedAction::Command(ControlCommand::ZoomContent {
+                    op: ContentZoomOp::Get,
+                    target: ContentZoomTarget::Window {
+                        window: WindowId(7),
+                    },
+                }),
+            }
+        );
+
+        // Conflicting targets, missing/invalid px, and missing action are rejected.
+        for bad in [
+            &["zoom"][..],
+            &["zoom", "set"][..],
+            &["zoom", "set", "0"][..],
+            &["zoom", "set", "-4"][..],
+            &["zoom", "set", "nan"][..],
+            &["zoom", "in", "--viewer", "--guide"][..],
+            &["zoom", "in", "--window", "1", "--target", "default/t1"][..],
+            &["zoom", "bogus"][..],
+        ] {
+            assert!(
+                parse_cli(s(bad), Some(OsString::from("/tmp/s.sock"))).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

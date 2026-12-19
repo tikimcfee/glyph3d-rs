@@ -12,10 +12,10 @@ pub mod remote;
 pub mod surface;
 
 pub use control::{
-    decode_request, decode_response, encode_line, render_stagectl_verbs_markdown, ControlCommand,
-    ControlRequest, ControlResponse, DebugOverlayFlags, DebugOverlayPatch, ShaderSource, SplitDir,
-    StageDiagnosticEvent, StageShaderKind, StagectlVerbSpec, WmEvent, CONTROL_VERSION,
-    STAGECTL_VERBS,
+    decode_request, decode_response, encode_line, render_stagectl_verbs_markdown, ContentZoomOp,
+    ContentZoomTarget, ControlCommand, ControlRequest, ControlResponse, DebugOverlayFlags,
+    DebugOverlayPatch, ShaderSource, SplitDir, StageDiagnosticEvent, StageShaderKind,
+    StagectlVerbSpec, WmEvent, CONTROL_VERSION, STAGECTL_VERBS,
 };
 pub use frame_ring::{
     default_control_socket, ExternalSurfaceEvent, RingSlotState, SurfacePortRequest,

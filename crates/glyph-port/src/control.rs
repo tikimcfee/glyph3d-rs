@@ -183,6 +183,39 @@ pub enum SplitDir {
     Horizontal,
 }
 
+/// Operation for [`ControlCommand::ZoomContent`] (`stagectl zoom`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ContentZoomOp {
+    /// Query the target pane's current font size and scale.
+    Get,
+    /// Step the target pane's font size up by one increment.
+    In,
+    /// Step the target pane's font size down by one increment.
+    Out,
+    /// Clear the target pane's per-pane override back to the Settings default.
+    Reset,
+    /// Set the target pane's per-pane font size override to `px` logical pixels.
+    Set { px: f32 },
+}
+
+/// Target selector for [`ControlCommand::ZoomContent`] (`stagectl zoom`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContentZoomTarget {
+    /// Top-most active zoomable pane (File Viewer -> Guide -> focused WM window).
+    #[default]
+    Focused,
+    /// Explicit WM window ID (`--window ID`).
+    Window { window: WindowId },
+    /// Explicit terminal `<group>/<id>` (or `<id>` in Stage's active group; `--target GROUP/ID`).
+    Terminal { target: String },
+    /// The floating File / Markdown Viewer modal (`--viewer`).
+    Viewer,
+    /// The floating Stage User Guide window (`--guide`).
+    Guide,
+}
+
 /// Request sent by an external client (CLI, script, test harness) over the ControlPort socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlRequest {
@@ -376,6 +409,12 @@ pub enum ControlCommand {
         mode: Option<String>,
         #[serde(default)]
         host: Option<String>,
+    },
+    /// Query or adjust per-pane live content font-size zoom (`stagectl zoom`).
+    ZoomContent {
+        op: ContentZoomOp,
+        #[serde(default)]
+        target: ContentZoomTarget,
     },
     /// A `live` command: guest modules of a Stage that runs as a Relax live session
     /// ([`crate::live`]). A Stage built by rustc answers that it is not live.
@@ -698,6 +737,11 @@ pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
         verb: "viewer",
         syntax: "viewer <open <PATH> [--line N] | close>",
         summary: "Open a local Markdown or text file in the floating viewer modal, or close it",
+    },
+    StagectlVerbSpec {
+        verb: "zoom",
+        syntax: "zoom <in|out|reset|get|set <PX>> [--window ID | --target GROUP/ID | --viewer | --guide]",
+        summary: "Query or adjust per-pane content font size (terminal, viewer, or guide)",
     },
     StagectlVerbSpec {
         verb: "tour",
@@ -1127,6 +1171,45 @@ mod tests {
                 id: 47,
                 command: ControlCommand::SetDockTab {
                     tab: "workspace".to_owned(),
+                },
+            },
+            ControlRequest {
+                id: 48,
+                command: ControlCommand::ZoomContent {
+                    op: ContentZoomOp::In,
+                    target: ContentZoomTarget::Focused,
+                },
+            },
+            ControlRequest {
+                id: 49,
+                command: ControlCommand::ZoomContent {
+                    op: ContentZoomOp::Set { px: 24.0 },
+                    target: ContentZoomTarget::Window {
+                        window: WindowId(3),
+                    },
+                },
+            },
+            ControlRequest {
+                id: 50,
+                command: ControlCommand::ZoomContent {
+                    op: ContentZoomOp::Get,
+                    target: ContentZoomTarget::Terminal {
+                        target: "default/t1".to_owned(),
+                    },
+                },
+            },
+            ControlRequest {
+                id: 51,
+                command: ControlCommand::ZoomContent {
+                    op: ContentZoomOp::Reset,
+                    target: ContentZoomTarget::Viewer,
+                },
+            },
+            ControlRequest {
+                id: 52,
+                command: ControlCommand::ZoomContent {
+                    op: ContentZoomOp::Out,
+                    target: ContentZoomTarget::Guide,
                 },
             },
         ];

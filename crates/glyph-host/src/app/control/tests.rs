@@ -1524,3 +1524,160 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
     assert_eq!(app.wm.windows.len(), count_before);
     assert_eq!(app.wm.focused_window(), Some(w_wait));
 }
+
+#[test]
+fn stagectl_zoom_and_surface_tree_expose_terminal_viewer_and_guide_font_sizes() {
+    use crate::app::terminals::group_key;
+    use glyph_port::{ContentZoomOp, ContentZoomTarget};
+    use glyph_ui::links::{LinkOrigin, LoadedViewerFile};
+    use glyph_ui::DocumentMode;
+
+    let dir = private_dir("zoom-ctrl");
+    let mut app = test_app(&dir.0);
+    app.booted = true;
+    let (_out, _ws) = app.wm.add_output("out-1", (1280.0, 800.0), 1.0);
+    app.drain_wm_effects();
+
+    let local = app.terms.local.clone();
+    let (win_a, _sid_a) = app
+        .open_terminal_window(
+            local.clone(),
+            "t-ctrl".into(),
+            Some("zsh".into()),
+            "ready",
+            glyph_wm::SplitPlacement::Default,
+            true,
+        )
+        .expect("open terminal");
+    app.wm.dispatch(glyph_wm::WmAction::FocusWindow(win_a));
+    app.drain_wm_effects();
+
+    // 1. Read-only `zoom get` must NOT mark control turn as mutating!
+    let (resp, mutated) = app.handle_control_request(&ControlRequest {
+        id: 1,
+        command: ControlCommand::ZoomContent {
+            op: ContentZoomOp::Get,
+            target: ContentZoomTarget::Focused,
+        },
+    });
+    assert!(resp.ok, "get failed: {resp:?}");
+    assert!(!mutated, "read-only zoom get must not mutate");
+    let res = resp.result.unwrap();
+    assert_eq!(res["kind"], "terminal");
+    assert_eq!(res["window_id"], win_a.0);
+    assert_eq!(res["font_px"], 20.0);
+    assert_eq!(res["default_font_px"], 20.0);
+    assert!(res["override_font_px"].is_null());
+    assert_eq!(res["cell_size"], serde_json::json!([9.0, 20.0]));
+
+    // 2. `zoom set 26 --window <id>` mutates, updates cell_size, and persists in pane_font_sizes.
+    let (resp, mutated) = app.handle_control_request(&ControlRequest {
+        id: 2,
+        command: ControlCommand::ZoomContent {
+            op: ContentZoomOp::Set { px: 26.0 },
+            target: ContentZoomTarget::Window { window: win_a },
+        },
+    });
+    assert!(resp.ok && mutated);
+    let res = resp.result.unwrap();
+    assert_eq!(res["font_px"], 26.0);
+    assert_eq!(res["override_font_px"], 26.0);
+
+    // 3. `zoom in --target <group>/<id>` steps up to 28px.
+    let (resp, mutated) = app.handle_control_request(&ControlRequest {
+        id: 3,
+        command: ControlCommand::ZoomContent {
+            op: ContentZoomOp::In,
+            target: ContentZoomTarget::Terminal {
+                target: format!("{}/t-ctrl", group_key(&local)),
+            },
+        },
+    });
+    assert!(resp.ok && mutated);
+    assert_eq!(resp.result.unwrap()["font_px"], 28.0);
+
+    // 4. `zoom set 22 --viewer` and `zoom set 18 --guide` work and surface in `stagectl tree`.
+    app.viewer.open_loaded(
+        LoadedViewerFile {
+            path: std::path::PathBuf::from("/tmp/doc.md"),
+            title: "doc.md".into(),
+            subtitle: "/tmp/doc.md".into(),
+            mode: DocumentMode::Markdown,
+            text: "# Doc\n\nBody.\n".into(),
+        },
+        LinkOrigin::Local,
+        None,
+        false,
+    );
+    app.guide.open();
+    let (v_resp, _) = app.handle_control_request(&ControlRequest {
+        id: 4,
+        command: ControlCommand::ZoomContent {
+            op: ContentZoomOp::Set { px: 22.0 },
+            target: ContentZoomTarget::Viewer,
+        },
+    });
+    assert!(v_resp.ok);
+    assert_eq!(v_resp.result.unwrap()["font_px"], 22.0);
+    let (g_resp, _) = app.handle_control_request(&ControlRequest {
+        id: 5,
+        command: ControlCommand::ZoomContent {
+            op: ContentZoomOp::Set { px: 18.0 },
+            target: ContentZoomTarget::Guide,
+        },
+    });
+    assert!(g_resp.ok);
+    assert_eq!(g_resp.result.unwrap()["font_px"], 18.0);
+
+    let (tree_resp, tree_mutated) = app.handle_control_request(&ControlRequest {
+        id: 6,
+        command: ControlCommand::SurfaceTree,
+    });
+    assert!(tree_resp.ok && !tree_mutated);
+    let tree = tree_resp.result.unwrap();
+    let out0 = &tree["outputs"][0];
+    let term_win = out0["workspaces"][0]["windows"][0]["terminal"].clone();
+    assert_eq!(term_win["font_px"], 28.0);
+    assert_eq!(term_win["font_px_override"], 28.0);
+    assert_eq!(term_win["cell_size"][1], 28.0);
+
+    let huds = out0["hud_layers"].as_array().expect("hud_layers array");
+    let viewer_hud = huds
+        .iter()
+        .find(|h| h["kind"] == "viewer")
+        .expect("viewer hud entry");
+    assert_eq!(viewer_hud["font_px"], 22.0);
+    assert_eq!(viewer_hud["font_px_override"], 22.0);
+    assert_eq!(viewer_hud["text_scale"], 1.0);
+
+    let guide_hud = huds
+        .iter()
+        .find(|h| h["kind"] == "guide")
+        .expect("guide hud entry");
+    assert_eq!(guide_hud["font_px"], 18.0);
+    assert_eq!(guide_hud["font_px_override"], 18.0);
+    assert_eq!(guide_hud["text_scale"], 1.0);
+
+    // 5. Invalid non-positive / NaN px rejected cleanly.
+    let (bad_resp, _) = app.handle_control_request(&ControlRequest {
+        id: 7,
+        command: ControlCommand::ZoomContent {
+            op: ContentZoomOp::Set { px: -5.0 },
+            target: ContentZoomTarget::Viewer,
+        },
+    });
+    assert!(!bad_resp.ok);
+
+    // 6. Reset clears override back to default cleanly.
+    let (reset_resp, _) = app.handle_control_request(&ControlRequest {
+        id: 8,
+        command: ControlCommand::ZoomContent {
+            op: ContentZoomOp::Reset,
+            target: ContentZoomTarget::Window { window: win_a },
+        },
+    });
+    assert!(reset_resp.ok);
+    let reset_val = reset_resp.result.unwrap();
+    assert_eq!(reset_val["font_px"], 20.0);
+    assert!(reset_val["override_font_px"].is_null());
+}

@@ -71,7 +71,8 @@ Each output hosts a growing 2D grid of viewports (rows `1`..`9` via `Mod+1`..`9`
 
 - **Focus & growing-grid navigation**: `Mod+Arrow` (or `Mod+H` / `Mod+J` / `Mod+L`) moves keyboard focus across panes and smoothly steps onto the `+1` empty viewport to the right or below; `Shift+Mod+Arrow` moves the focused window or column across panes and viewports.
 - **Pivot-rotate**: `Mod+[` and `Mod+]` pivot the focused tiled window between side-by-side columns and vertically stacked panes (`[A | B]` ↔ `[A / B]` ↔ `[B | A]`, stepping across adjacent viewports at the outer edge).
-- **Coupled resizing & equalize**: Drag any vertical column seam or horizontal stack seam with the mouse (double-click any divider to equalize), or press `Mod+Ctrl+Arrow` / `Mod+Ctrl+H/J/K/L` (`Mod+=` resets all columns and stacked panes to equal shares). `Mod+R` / `Shift+Mod+R` cycles width presets; `Mod+F` toggles full viewport width.
+- **Coupled resizing & equalize**: Drag any vertical column seam or horizontal stack seam with the mouse (double-click any divider to equalize), or press `Mod+Ctrl+Arrow` / `Mod+Ctrl+H/J/K/L` (`Ctrl+Mod+=` resets all columns and stacked panes to equal shares). `Mod+R` / `Shift+Mod+R` cycles width presets; `Mod+F` toggles full viewport width.
+- **Live content zoom**: Press `Mod+=` (or `Shift+Mod+=` / `Mod+Numpad+`) to zoom in, `Mod+-` (or `Shift+Mod+-` / `Mod+Numpad-`) to zoom out, and `Mod+0` (or `Mod+Numpad0`) to reset the focused pane back to its Settings default (`terminal.cell_height` for terminals, `viewer.text_scale` for the File Viewer & User Guide). Zoom sizes are saved per pane across Hide/Reattach and restarts, keep tiled terminal frames fixed while reflowing `cols × rows`, never affect background panes while a modal or search input is open, and pass straight through to focused nested Wayland apps. Scriptable via `stagectl zoom <in|out|reset|get|set <PX>>`.
 - **Presentation**: `Mod+E` switches a stacked column to tabbed mode; `Shift+Mod+F` toggles floating; `Mod+Enter` toggles fullscreen.
 
 ### Terminals, Selection & Splits
@@ -90,7 +91,7 @@ Each output hosts a growing 2D grid of viewports (rows `1`..`9` via `Mod+1`..`9`
 ### Mouse Interactions
 
 - **Drag title bar**: Reorder a tiled window onto another column/edge, or drag a floating window across the viewport.
-- **Drag split divider (tiled panes)**: Hover any vertical column seam or horizontal stack seam to get a resize cursor (`ColResize` / `RowResize`), drag to resize both neighboring panes smoothly in lockstep while keeping the viewport filled 100%, or double-click any divider to equalize all splits in the viewport (`Mod+=` / `stagectl wm equalize`).
+- **Drag split divider (tiled panes)**: Hover any vertical column seam or horizontal stack seam to get a resize cursor (`ColResize` / `RowResize`), drag to resize both neighboring panes smoothly in lockstep while keeping the viewport filled 100%, or double-click any divider to equalize all splits in the viewport (`Ctrl+Mod+=` / `stagectl wm equalize`).
 - **Drag border / corner (floating windows)**: Resize floating windows directly by dragging any edge or corner. `Mod+Left-drag` moves a floating window and `Mod+Right-drag` resizes it. Tiled splits also adjust via `Mod+Ctrl+Arrow` / `Mod+Ctrl+H/J/K/L`, `Mod+R` / `Shift+Mod+R` / `Mod+F`, or `stagectl wm resize|seam|pivot|equalize|width|full-width`.
 - **Clickable terminal & guide links (`Ctrl+Click` / `Cmd+Click`)**: Hold `Ctrl` or `Cmd`/`Super` over any `OSC 8` hyperlink, URL (`http(s)://`, `mailto:`), or file path (`src/main.rs:42`, `docs/stage.md#L10-L20`, `file://...`) inside a terminal to underline it and preview its target in the dock notice banner. Click to open web URLs in your default browser (or show an actionable loopback notice for remote OAuth callbacks unless `links.remote_oauth_ssh_forward` is enabled in Settings → Behavior & Dock) and open local Markdown/text files in Stage's floating File Viewer modal (or launch it directly via `stagectl viewer open <PATH> [--line N] | close`). Links inside the User Guide and File Viewer are directly clickable, with `< Back` history navigation for relative file links.
 - **Right-click menu**: Right-click a window's title bar, a terminal's body, or a terminal or window row in the dock for its menu: `Copy` (with a selection) and `Paste`, `Rename…`, `Split Right` / `Split Down`, `Open` (a hidden terminal) or `Focus`, `Hide Window` (`Close Window` for apps), and `Kill Terminal`, which takes two clicks within 3 s like `Mod+X`. A program that asked for mouse reports (`vim`, `tmux`, `htop`) keeps right-clicks in its body; hold `Shift` or use the title bar for Stage's menu. The arrows, `Enter` and `Esc` work the open menu; a click outside closes it.
@@ -112,7 +113,7 @@ Each output hosts a growing 2D grid of viewports (rows `1`..`9` via `Mod+1`..`9`
 - **Orbit & zoom in 3D**:
   - `Alt+Left-drag` orbits camera yaw and pitch around the strip (automatically switching into 3D perspective when dragged from ortho).
   - `Alt+Wheel` zooms perspective camera distance smoothly.
-  - `Mod+0` resets camera orbit, pan, and zoom back to the default framing.
+  - `Shift+Mod+0` resets camera orbit, pan, and zoom back to the default framing.
 - **Overview modes**:
   - `Mod+O` toggles workspace overview for the active workspace.
   - `Mod+G` toggles Fit-All overview, pulling the camera back to frame all open windows across workspaces.
@@ -277,7 +278,7 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 | Window | Resize Split Right | `Ctrl+Super+Right` | `Ctrl+Super+L` | `resize_right` | Move the focused column's adjacent vertical split seam right |
 | Window | Resize Split Up | `Ctrl+Super+Up` | `Ctrl+Super+K` | `resize_up` | Move the focused pane's adjacent horizontal stack seam up |
 | Window | Resize Split Down | `Ctrl+Super+Down` | `Ctrl+Super+J` | `resize_down` | Move the focused pane's adjacent horizontal stack seam down |
-| Window | Equalize Split Sizes | `Super+=` | — | `equalize_splits` | Reset all tiled columns and stacked panes in the viewport to equal shares |
+| Window | Equalize Split Sizes | `Ctrl+Super+=` | — | `equalize_splits` | Reset all tiled columns and stacked panes in the viewport to equal shares |
 | Window | Consume / Expel Left | — | — | `consume_or_expel_left` | Pull neighbor into column or expel window left |
 | Window | Consume / Expel Right | — | — | `consume_or_expel_right` | Pull neighbor into column or expel window right |
 | Window | Cycle Column Width (Next) | `Super+R` | — | `cycle_width_forward` | Advance focused column to the next width preset |
@@ -298,7 +299,10 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 | Stage | Toggle 3D Perspective | `Super+3` | `Super+P` | `toggle_projection` | Toggle between Ortho 2D and 3D Perspective Stage |
 | Stage | Toggle Overview | `Super+O` | — | `toggle_overview` | Toggle zoomed-out workspace overview mode |
 | Stage | Fit-All Overview | `Super+G` | — | `toggle_fit_all_overview` | Pull camera back to fit all (or most) open windows across workspaces |
-| Stage | Reset Camera | `Super+0` | — | `reset_camera` | Reset 3D camera orbit, pan, and zoom to defaults |
+| Stage | Reset Camera | `Shift+Super+0` | — | `reset_camera` | Reset 3D camera orbit, pan, and zoom to defaults |
+| Stage | Zoom In Content | `Super+=` | `Shift+Super+=`, `Super+NumpadAdd` | `content_zoom_in` | Increase font size of the focused terminal, file viewer, or guide |
+| Stage | Zoom Out Content | `Super+-` | `Shift+Super+-`, `Super+NumpadSubtract` | `content_zoom_out` | Decrease font size of the focused terminal, file viewer, or guide |
+| Stage | Reset Content Zoom | `Super+0` | `Super+Numpad0` | `content_zoom_reset` | Reset focused terminal, file viewer, or guide font size to default |
 | Stage | Open Second Output | `Shift+Super+O` | — | `add_output_window` | Open an additional Stage OS output window |
 | Stage | New Terminal | `Super+T` | `Super+N` | `spawn_terminal` | Spawn a new live terminal window |
 | Stage | Split Terminal Right (Vertical) | `Super+D` | — | `split_terminal_vertical` | Open a new terminal side-by-side right of the focused pane (inherits CWD) |
@@ -359,7 +363,8 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Geometry | `compose.text_gamma` | Text Perceptual Gamma | `0.75` | `0.5..=2.5` | Luminance-aware coverage gamma (1.0 = pure linear; default 0.75) |
 | Geometry | `compose.text_softness` | Text AA Softness | `1.6x` | `0.8..=2x` | Slug reconstruction filter width scale (1.0 = crisp 1px; default 1.6x) |
 | Geometry | `compose.font_weight` | Text Optical Weight | `520` | `200..=800` | Monaspace Neon variable-font weight axis (200..800; default 520) |
-| Geometry | `terminal.cell_height` | Terminal Line Height | `20px` | `14..=36px` | Vertical cell pitch for terminals in logical pixels (default 20px) |
+| Geometry | `terminal.cell_height` | Terminal Font Size | `20px` | `12..=48px` | Default terminal cell height in logical pixels (aspect-locked width; default 20px) |
+| Geometry | `viewer.text_scale` | Viewer Text Scale | `1x` | `0.6..=3x` | Default content text scale multiplier for File Viewer and Guide (default 1x) |
 | Geometry | `palette.width` | Command Palette Width | `480px` | `320..=960px` | Width of the Command Palette card in logical pixels (default 480px) |
 | Geometry | `palette.height` | Command Palette Height | `520px` | `240..=900px` | Maximum height of the Command Palette card in logical pixels (default 520px) |
 | Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
@@ -425,6 +430,7 @@ Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (`
 | `stagectl dock-tab <workspace\|apps>` | Switch the active Stage dock sidebar tab |
 | `stagectl guide <open [SECTION] \| close>` | Open or close the floating in-app Stage User Guide |
 | `stagectl viewer <open <PATH> [--line N] \| close>` | Open a local Markdown or text file in the floating viewer modal, or close it |
+| `stagectl zoom <in\|out\|reset\|get\|set <PX>> [--window ID \| --target GROUP/ID \| --viewer \| --guide]` | Query or adjust per-pane content font size (terminal, viewer, or guide) |
 | `stagectl tour [--step N]` | Run the interactive live HUD walkthrough (steps 1-6) |
 | `stagectl watch` | Stream WmEvent NDJSON lines until EOF |
 <!-- END:stagectl-verbs -->

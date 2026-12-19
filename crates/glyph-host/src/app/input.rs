@@ -37,13 +37,6 @@ const ZOOM_NOTICE_COLOR: [f32; 4] = [0.24, 0.78, 0.96, 1.0];
 const ZOOM_NOTICE_MAX_CHARS: usize = 28;
 
 /// Content zoom operation shared by keyboard bindings, Command Palette, and `ControlPort`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Get/Set variants consumed by ControlPort zoom handler in the next commit"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ZoomAction {
     Get,
@@ -63,13 +56,6 @@ pub(super) enum ZoomTargetKind {
 }
 
 impl ZoomTargetKind {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by ControlPort zoom reply serialization in the next commit"
-        )
-    )]
     #[must_use]
     pub(super) const fn as_str(self) -> &'static str {
         match self {
@@ -82,13 +68,6 @@ impl ZoomTargetKind {
 }
 
 /// Structured result of querying or mutating a content pane's font size.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "fields consumed by ControlPort zoom reply serialization in the next commit"
-    )
-)]
 #[derive(Clone, Debug)]
 pub(super) struct ZoomResult {
     pub(super) kind: ZoomTargetKind,

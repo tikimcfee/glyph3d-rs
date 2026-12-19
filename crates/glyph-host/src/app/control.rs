@@ -5,13 +5,14 @@
 use std::path::PathBuf;
 
 use glyph_port::{
-    ControlCommand, ControlRequest, ControlResponse, DebugOverlayFlags, DebugOverlayPatch,
-    ShaderSource, SplitDir, StageShaderKind,
+    ContentZoomOp, ContentZoomTarget, ControlCommand, ControlRequest, ControlResponse,
+    DebugOverlayFlags, DebugOverlayPatch, ShaderSource, SplitDir, StageShaderKind,
 };
 use glyph_wm::{OutputId, SplitPlacement, SurfaceId, WindowId};
 use serde::Serialize;
 
-use super::terminals::group_key;
+use super::input::{ZoomAction, ZoomResult, ZoomTargetKind};
+use super::terminals::{group_key, term_zoom_key};
 use super::StageApp;
 use crate::control_server::handle_wm_control;
 use crate::kill_arm::ArmedBy;
@@ -36,6 +37,10 @@ fn command_mutates(command: &ControlCommand) -> bool {
             | ControlCommand::PluginStatus
             | ControlCommand::ListTemplates
             | ControlCommand::ListProbes
+            | ControlCommand::ZoomContent {
+                op: ContentZoomOp::Get,
+                ..
+            }
             // A `live` command says itself whether the guests on screen changed.
             | ControlCommand::Live { .. }
     )
@@ -237,6 +242,9 @@ impl StageApp {
             }
             ControlCommand::SetSpawnModal { open, mode, host } => {
                 (self.set_spawn_modal_reply(id, open, mode, host), false)
+            }
+            ControlCommand::ZoomContent { op, target } => {
+                (self.zoom_content_reply(id, op, target), false)
             }
             ControlCommand::Live { command } => self.live_reply(id, command),
             _ => (
@@ -881,6 +889,211 @@ impl StageApp {
                 "host": self.spawn_modal.selected_host_name().unwrap_or(""),
             }),
         )
+    }
+
+    fn zoom_content_reply(
+        &mut self,
+        req_id: u64,
+        op: ContentZoomOp,
+        target: ContentZoomTarget,
+    ) -> ControlResponse {
+        let action = match op {
+            ContentZoomOp::Get => ZoomAction::Get,
+            ContentZoomOp::In => ZoomAction::In { repeat: false },
+            ContentZoomOp::Out => ZoomAction::Out { repeat: false },
+            ContentZoomOp::Reset => ZoomAction::Reset,
+            ContentZoomOp::Set { px } => {
+                if !px.is_finite() || px <= 0.0 {
+                    return ControlResponse::err(
+                        req_id,
+                        format!("invalid zoom size {px}: expected a finite positive number"),
+                    );
+                }
+                ZoomAction::Set(px)
+            }
+        };
+        let emit_notice = !matches!(action, ZoomAction::Get);
+
+        let result: Result<ZoomResult, String> = match target {
+            ContentZoomTarget::Viewer => Ok(self.apply_content_zoom_to_viewer(action, emit_notice)),
+            ContentZoomTarget::Guide => Ok(self.apply_content_zoom_to_guide(action, emit_notice)),
+            ContentZoomTarget::Window { window } => match self.wm.windows.get(&window) {
+                Some(win) => {
+                    let sid = win.surface;
+                    self.apply_content_zoom_to_surface(window, sid, action, emit_notice)
+                        .ok_or_else(|| {
+                            format!("window {} does not support Stage content zoom", window.0)
+                        })
+                }
+                None => Err(format!("no window {}", window.0)),
+            },
+            ContentZoomTarget::Terminal { target: raw_key } => {
+                let key = raw_key.trim();
+                if key.is_empty() {
+                    Err("terminal target must not be empty (expected <group>/<id>)".to_owned())
+                } else {
+                    let resolved = match key.split_once('/') {
+                        Some(_) => self.terms.terminal_key(key),
+                        None => Some((self.terms.local.clone(), key.to_owned())),
+                    };
+                    match resolved {
+                        Some((group, tid)) => {
+                            if let Some(sid) = self.terminal_surface(&group, &tid) {
+                                if let Some(&win_id) = self.wm.surface_window.get(&sid) {
+                                    self.apply_content_zoom_to_surface(
+                                        win_id,
+                                        sid,
+                                        action,
+                                        emit_notice,
+                                    )
+                                    .ok_or_else(|| {
+                                        format!("terminal '{key}' does not support content zoom")
+                                    })
+                                } else {
+                                    Err(format!("terminal '{key}' has no open window"))
+                                }
+                            } else if self.terms.terminals_of(&group).iter().any(|t| t.id == tid) {
+                                Ok(
+                                    self.apply_content_zoom_to_hidden_terminal(
+                                        &group, &tid, action,
+                                    ),
+                                )
+                            } else {
+                                Err(format!(
+                                    "no terminal {key:?} (expected <group>/<id> or live local id)"
+                                ))
+                            }
+                        }
+                        None => Err(format!("no terminal {key:?} (expected <group>/<id>)")),
+                    }
+                }
+            }
+            ContentZoomTarget::Focused => {
+                if self.zoom_blocked_by_chrome() {
+                    Err(
+                        "content zoom blocked while a Stage modal is open (pass --window, --target, --viewer, or --guide)"
+                            .to_owned(),
+                    )
+                } else if self.viewer.is_open() {
+                    Ok(self.apply_content_zoom_to_viewer(action, emit_notice))
+                } else if self.guide.is_open() {
+                    Ok(self.apply_content_zoom_to_guide(action, emit_notice))
+                } else if self.active_output_in_overview() {
+                    Err(
+                        "content zoom disabled in Overview (pass --window, --target, --viewer, or --guide)"
+                            .to_owned(),
+                    )
+                } else if let Some(win_id) = self.wm.seat.keyboard_focus {
+                    match self.wm.windows.get(&win_id).map(|w| w.surface) {
+                        Some(sid) => self
+                            .apply_content_zoom_to_surface(win_id, sid, action, emit_notice)
+                            .ok_or_else(|| {
+                                format!(
+                                    "focused window {} does not support Stage content zoom (pass --window, --target, --viewer, or --guide)",
+                                    win_id.0
+                                )
+                            }),
+                        None => Err("no focused window".to_owned()),
+                    }
+                } else {
+                    Err(
+                        "no zoomable focused pane (pass --window, --target, --viewer, or --guide)"
+                            .to_owned(),
+                    )
+                }
+            }
+        };
+
+        match result {
+            Ok(res) => ControlResponse::ok(
+                req_id,
+                serde_json::json!({
+                    "kind": res.kind.as_str(),
+                    "target": res.target,
+                    "window_id": res.window_id.map(|w| w.0),
+                    "font_px": res.font_px,
+                    "default_font_px": res.default_font_px,
+                    "override_font_px": res.override_font_px,
+                    "scale": res.scale,
+                    "cell_size": res.cell_size.map(|(w, h)| [w, h]),
+                    "cols": res.cols,
+                    "rows": res.rows,
+                    "changed": res.changed,
+                }),
+            ),
+            Err(err) => ControlResponse::err(req_id, err),
+        }
+    }
+
+    fn apply_content_zoom_to_hidden_terminal(
+        &mut self,
+        group: &term_session::Target,
+        tid: &str,
+        action: ZoomAction,
+    ) -> ZoomResult {
+        use crate::providers::terminal::{
+            derive_terminal_cell_size, MAX_TERMINAL_CELL_HEIGHT, MIN_TERMINAL_CELL_HEIGHT,
+            TERMINAL_ZOOM_STEP_PX,
+        };
+        let key = term_zoom_key(group, tid);
+        let default_font_px = self
+            .live_config
+            .terminal
+            .cell_height
+            .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
+            .round();
+        let current = self
+            .pane_font_sizes
+            .get(&key)
+            .copied()
+            .unwrap_or(default_font_px);
+        let next_override = match action {
+            ZoomAction::Get => self.pane_font_sizes.get(&key).copied(),
+            ZoomAction::In { .. } => Some(
+                (current + TERMINAL_ZOOM_STEP_PX)
+                    .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
+                    .round(),
+            ),
+            ZoomAction::Out { .. } => Some(
+                (current - TERMINAL_ZOOM_STEP_PX)
+                    .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
+                    .round(),
+            ),
+            ZoomAction::Reset => None,
+            ZoomAction::Set(px) => Some(
+                px.clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
+                    .round(),
+            ),
+        };
+        let map_changed = if matches!(action, ZoomAction::Get) {
+            false
+        } else {
+            match next_override {
+                Some(ov) => self
+                    .pane_font_sizes
+                    .insert(key.clone(), ov)
+                    .is_none_or(|prev| (prev - ov).abs() > 1e-3),
+                None => self.pane_font_sizes.remove(&key).is_some(),
+            }
+        };
+        if map_changed {
+            self.mark_state_dirty();
+        }
+        let font_px = next_override.unwrap_or(default_font_px);
+        let cell_size = derive_terminal_cell_size(font_px, self.compositor_font_aspect());
+        ZoomResult {
+            kind: ZoomTargetKind::Terminal,
+            target: key,
+            window_id: None,
+            font_px,
+            default_font_px,
+            override_font_px: next_override,
+            scale: font_px / default_font_px.max(1.0),
+            cell_size: Some(cell_size),
+            cols: None,
+            rows: None,
+            changed: map_changed,
+        }
     }
 }
 
