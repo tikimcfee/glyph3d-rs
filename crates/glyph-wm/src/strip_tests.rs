@@ -1171,3 +1171,59 @@ fn resize_focused_coupled_and_split_gutters_geometry() {
     assert_eq!(tabbed_gutters.len(), 1);
     assert_eq!(tabbed_gutters[0].orientation, GutterOrientation::Vertical);
 }
+
+#[test]
+fn view_x_target_clamps_stale_overhang_when_strip_shrinks_and_on_overflow_never_overshoots() {
+    let inp_fit = input(Centering::Never);
+    let inp_ovf = input(Centering::OnOverflow);
+
+    // 2 half-width cols fit 100% of VIEW (1000px): even if `now` was stale at 495.0 from before
+    // a 3rd column moved/closed, view_x_target clamps strictly to 0.0!
+    let mut s = strip(2);
+    s.focus(w(2));
+    close(s.view_target(inp_fit, 495.0), 0.0);
+    close(s.view_target(inp_ovf, 495.0), 0.0);
+
+    // 3 half-width cols (strip_width = 1495 + 10 = 1505, max_offset = 505):
+    // focusing col 2 under OnOverflow must never scroll past max_offset (505) into next viewport!
+    let mut wide = strip(3);
+    wide.columns[1].width = ColumnWidth::Proportion(2.0 / 3.0);
+    wide.focus(w(2));
+    wide.focus(w(3));
+    let max_off = (wide.strip_width(VIEW.0, GAP, PAD) - VIEW.0).max(0.0);
+    let target = wide.view_target(inp_ovf, 0.0);
+    assert!(
+        target >= 0.0 && target <= max_off + 1e-3,
+        "OnOverflow target {target} overshot [0, {max_off}]"
+    );
+    // Stale `now` above max_off also clamps cleanly to max_off.
+    close(wide.view_target(inp_fit, max_off + 400.0), max_off);
+}
+
+#[test]
+fn empty_strip_hint_rect_fills_content_bounds_without_left_bleed() {
+    let empty = StripLayout::new();
+    let r = empty.hint_rect(InsertPosition::NewColumn(0), VIEW, GAP, PAD);
+    close(r.x, PAD);
+    close(r.y, PAD);
+    close(r.width, VIEW.0 - 2.0 * PAD);
+    close(r.height, VIEW.1 - 2.0 * PAD);
+}
+
+#[test]
+fn un_maximizing_after_peer_removal_reflows_remaining_columns_to_100_percent() {
+    let inp = input(Centering::OnOverflow);
+    let mut s = StripLayout::new();
+    s.insert_split_window(w(1), None, SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(3), Some(w(2)), SplitPlacement::Default, inp, 0.0, true);
+
+    s.focus(w(2));
+    assert!(s.toggle_full_width());
+    assert!(s.remove(w(3)));
+    // Exiting full-width on w(2) reflows remaining [w(1), w(2)] from [1/3, 1/3] to [0.5, 0.5]!
+    assert!(s.toggle_full_width());
+    close(rect_of(&s, 1).width, 485.0);
+    close(rect_of(&s, 2).width, 485.0);
+    close(s.strip_width(VIEW.0, GAP, PAD), VIEW.0);
+}

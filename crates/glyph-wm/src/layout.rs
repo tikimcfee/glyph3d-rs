@@ -277,6 +277,17 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
         depth_of: &dyn Fn(WindowId) -> f32,
     ) -> Vec<PlacedWindow>;
     fn view_target(&self, input: LayoutInput, current_offset: f32) -> f32;
+    /// Total horizontal span of all tiled windows in workspace-local strip coordinates (including
+    /// outer `pad` at both ends), used by `WmState` to place adjacent 2D grid columns without
+    /// overlap even when a workspace overflows `working_area.width`.
+    fn content_width(&self, input: LayoutInput) -> f32 {
+        input.working_area.width
+    }
+    /// Maximum non-negative horizontal scroll offset keeping the strip's right edge within
+    /// `working_area.width`.
+    fn max_view_offset(&self, input: LayoutInput) -> f32 {
+        (self.content_width(input) - input.working_area.width).max(0.0)
+    }
     fn drag_hint(&self, local_pt: Vec2, input: LayoutInput) -> Option<LayoutHint>;
     /// Compute the drag drop hint as if `dragged` were already removed from the layout,
     /// matching [`LayoutEngine::drop_window`] exactly.

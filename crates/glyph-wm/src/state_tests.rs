@@ -2103,3 +2103,334 @@ fn move_dir_horizontal_across_viewports_and_vertical_grid_col_preservation() {
     close(s.windows[&b].bounds.width, 485.0);
     let _ = c;
 }
+
+/// Verify that NO two visible non-floating windows on `output` overlap anywhere in 2D world XY
+/// (both within the same workspace and across adjacent 2D grid columns/rows), and that every
+/// grid column `c + 1` clears grid column `c`'s rightmost window by at least `workspace_x_spacing`.
+fn assert_no_visible_window_overlaps(s: &WmState, output: OutputId, label: &str) {
+    struct WorldBox {
+        id: WindowId,
+        ws: WorkspaceId,
+        row: usize,
+        col: usize,
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+    }
+    let out = &s.outputs[&output];
+    let mut boxes: Vec<WorldBox> = Vec::new();
+    for &ws_id in &out.workspaces {
+        let ws = &s.workspaces[&ws_id];
+        for wid in ws.layout.windows() {
+            let win = &s.windows[&wid];
+            if !win.visible {
+                continue;
+            }
+            let x0 = win.pose.translation.x;
+            let y_top = win.pose.translation.y;
+            let x1 = x0 + win.bounds.width;
+            let y_bot = y_top - win.bounds.height;
+            assert!(
+                [x0, x1, y_top, y_bot].iter().all(|v| v.is_finite()),
+                "{label}: non-finite world AABB for {wid:?}"
+            );
+            boxes.push(WorldBox {
+                id: wid,
+                ws: ws_id,
+                row: ws.grid_row,
+                col: ws.grid_col,
+                x0,
+                x1,
+                y0: y_bot,
+                y1: y_top,
+            });
+        }
+    }
+    const EPS: f32 = 1e-2;
+    for i in 0..boxes.len() {
+        for j in (i + 1)..boxes.len() {
+            let a = &boxes[i];
+            let b = &boxes[j];
+            let overlap_x = a.x0 < b.x1 - EPS && b.x0 < a.x1 - EPS;
+            let overlap_y = a.y0 < b.y1 - EPS && b.y0 < a.y1 - EPS;
+            assert!(
+                !(overlap_x && overlap_y),
+                "{label}: visible windows {:?} (ws {:?} @ ({},{}) x=[{:.1}..{:.1}] y=[{:.1}..{:.1}]) \
+                 and {:?} (ws {:?} @ ({},{}) x=[{:.1}..{:.1}] y=[{:.1}..{:.1}]) OVERLAP!",
+                a.id, a.ws, a.row, a.col, a.x0, a.x1, a.y0, a.y1,
+                b.id, b.ws, b.row, b.col, b.x0, b.x1, b.y0, b.y1,
+            );
+            if a.row == b.row && b.col == a.col + 1 {
+                assert!(
+                    b.x0 >= a.x1 + s.workspace_x_spacing - EPS,
+                    "{label}: col {} window {:?} (x0={:.1}) too close to col {} window {:?} (x1={:.1}, spacing={})",
+                    b.col, b.id, b.x0, a.col, a.id, a.x1, s.workspace_x_spacing
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mod_shift_right_and_pivot_zero_overlap_matrix_sidebar_open_and_closed() {
+    for nav_mode in [NavigationMode::CameraPan, NavigationMode::RowSlide] {
+        for dock_w in [0.0f32, 383.0f32] {
+            let tag = format!("nav={nav_mode:?} dock={dock_w}");
+            let mut s = WmState::new();
+            s.navigation_mode = nav_mode;
+            let (o, w0) = s.add_output("main", (1920.0, 1022.0), 1.0);
+            let dock_layer = (dock_w > 0.0).then(|| {
+                s.add_layer_surface(
+                    o,
+                    SurfaceId(900),
+                    LayerZ::Top,
+                    LayerAnchor {
+                        top: true,
+                        bottom: true,
+                        left: true,
+                        right: false,
+                    },
+                    (dock_w, 0.0),
+                    [0.0; 4],
+                    dock_w,
+                    KeyboardInteractivity::None,
+                )
+                .unwrap()
+            });
+
+            // 1. Two panes [a | b] -> Mod+Shift+Right moves b into (0, 1) at 100%, zero overlap.
+            let a = open(&mut s, 10);
+            let b = open(&mut s, 11);
+            s.dispatch(WmAction::MoveDir(Direction::Right));
+            assert_eq!(s.active_grid_pos(o), Some((0, 1)), "{tag}");
+            assert_no_visible_window_overlaps(&s, o, &format!("{tag} 2-pane move right"));
+
+            // 2. Move b back left, add c, toggle full-width on a (making (0, 0) overflow > 1920!),
+            // then Mod+Shift+Right moves c into (0, 1) -> ZERO OVERLAP despite overflowed (0, 0)!
+            s.dispatch(WmAction::MoveDir(Direction::Left));
+            let c = open(&mut s, 12);
+            s.dispatch(WmAction::FocusWindow(a));
+            s.dispatch(WmAction::ToggleFullWidth);
+            s.dispatch(WmAction::FocusWindow(c));
+            settle(&mut s);
+            assert_no_visible_window_overlaps(&s, o, &format!("{tag} full-width pre-move"));
+            s.dispatch(WmAction::MoveDir(Direction::Right));
+            assert_eq!(s.active_grid_pos(o), Some((0, 1)), "{tag}");
+            assert_no_visible_window_overlaps(
+                &s,
+                o,
+                &format!("{tag} full-width overflow move right"),
+            );
+
+            // Un-maximizing a on (0, 0) reflows [a, b] back to 50/50 and keeps zero overlap.
+            s.dispatch(WmAction::FocusWindow(a));
+            s.dispatch(WmAction::ToggleFullWidth);
+            assert_no_visible_window_overlaps(&s, o, &format!("{tag} un-maximize reflow"));
+
+            // 3. Stacked panes [a | (b / d)] -> Mod+Shift+Right on d moves only d to (0, 1).
+            s.dispatch(WmAction::FocusWindow(b));
+            let d = s
+                .open_window_split(
+                    WindowSpec::new(SurfaceId(13), "d", "term"),
+                    SplitPlacement::Horizontal,
+                )
+                .unwrap();
+            s.dispatch(WmAction::MoveDir(Direction::Right));
+            assert_eq!(s.grid_pos(ws_of(&s, d)), Some((0, 1)), "{tag}");
+            assert_eq!(ws_of(&s, b), w0, "{tag}");
+            assert_no_visible_window_overlaps(&s, o, &format!("{tag} stacked pane move right"));
+
+            // 4. Custom coupled resize + PivotWindow(Right) across viewport -> zero overlap.
+            s.dispatch(WmAction::FocusWindow(b));
+            s.dispatch(WmAction::ResizeColumnSeam {
+                left_col: 0,
+                delta_px: 200.0,
+            });
+            s.dispatch(WmAction::PivotWindow { dir: Side::Right });
+            assert_eq!(s.grid_pos(ws_of(&s, b)), Some((0, 1)), "{tag}");
+            assert_no_visible_window_overlaps(&s, o, &format!("{tag} custom-resize pivot right"));
+
+            // 5. CycleWidthPreset overflow + 7-column MIN_SPLIT_COL_PX overflow -> Mod+Shift+Right.
+            s.dispatch(WmAction::FocusWindow(a));
+            let mut extra = Vec::new();
+            for n in 20..26 {
+                extra.push(open(&mut s, n));
+            }
+            s.dispatch(WmAction::CycleWidthPreset { forward: true });
+            s.dispatch(WmAction::FocusLast);
+            settle(&mut s);
+            s.dispatch(WmAction::MoveDir(Direction::Right));
+            assert_no_visible_window_overlaps(&s, o, &format!("{tag} 7-col overflow move right"));
+
+            // 6. Toggle sidebar open <-> closed across populated 2D grid: zero stale origin/overlap!
+            if let Some(layer_id) = dock_layer {
+                s.dispatch(WmAction::SetLayerVisible {
+                    id: layer_id,
+                    visible: false,
+                });
+                assert_no_visible_window_overlaps(&s, o, &format!("{tag} sidebar closed"));
+                s.dispatch(WmAction::SetLayerVisible {
+                    id: layer_id,
+                    visible: true,
+                });
+                assert_no_visible_window_overlaps(&s, o, &format!("{tag} sidebar reopened"));
+            }
+            let _ = (c, extra);
+        }
+    }
+}
+
+#[test]
+fn restored_legacy_wide_strip_move_right_has_zero_overlap_and_clamps_view_offset() {
+    // Simulate a real upgraded Stage session whose legacy state-*.json restored 4 half-width
+    // columns (200% = 3840px wide on a 1920x1022 output, no grid_row/grid_col fields).
+    let mut legacy_strip = StripLayout::new();
+    for i in 1..=4 {
+        legacy_strip.add_column(
+            WindowId(i),
+            crate::ColumnWidth::Proportion(0.5),
+            Some(legacy_strip.columns.len()),
+            true,
+        );
+    }
+    let snap = WmSnapshot {
+        version: STORE_VERSION,
+        projection: CameraProjection::Ortho,
+        focused_window: Some(WindowId(4)),
+        outputs: vec![OutputSnapshot {
+            id: OutputId(1),
+            name: "main".to_owned(),
+            logical_size: (1920.0, 1022.0),
+            scale_factor: 1.0,
+            active_workspace: WorkspaceId(2),
+            workspaces: vec![WorkspaceId(2)],
+            overview: false,
+            working_area: Rect2D::new(0.0, 0.0, 1920.0, 1022.0),
+        }],
+        workspaces: vec![WorkspaceSnapshot {
+            id: WorkspaceId(2),
+            name: "1".to_owned(),
+            output: OutputId(1),
+            layout_mode: crate::LayoutMode::Strip,
+            view_offset: 1920.0,
+            fullscreen_window: None,
+            windows: vec![WindowId(1), WindowId(2), WindowId(3), WindowId(4)],
+            floating: vec![],
+            tags: BTreeMap::new(),
+            named: false,
+            grid_row: None,
+            grid_col: None,
+            layout_state: legacy_strip.save_state(),
+        }],
+        windows: vec![],
+    };
+
+    let mut s = WmState::new();
+    let (o, _) = s.add_output("main", (1920.0, 1022.0), 1.0);
+    let mut remap = BTreeMap::new();
+    let mut live = Vec::new();
+    for i in 1..=4 {
+        let w = open(&mut s, 100 + i);
+        remap.insert(WindowId(i), w);
+        live.push(w);
+    }
+    assert!(s.restore_snapshot(&snap, &remap));
+    let w0 = s.active_workspace().unwrap();
+    assert_no_visible_window_overlaps(&s, o, "legacy 4x50% restored");
+
+    // Mod+Shift+Right on col 3 (live[3]): full-sizes in (0, 1) while (0, 0) still holds 3x50%
+    // (2880px wide!). Must NOT overlap col 2 (live[2]) and must clamp (0, 0)'s view_offset!
+    s.dispatch(WmAction::FocusWindow(live[3]));
+    settle(&mut s);
+    s.dispatch(WmAction::MoveDir(Direction::Right));
+    let w1 = ws_of(&s, live[3]);
+    assert_ne!(w1, w0);
+    assert_eq!(s.grid_pos(w1), Some((0, 1)));
+    close(s.windows[&live[3]].bounds.width, 1920.0 - 2.0 * s.pad);
+    assert_no_visible_window_overlaps(&s, o, "legacy 3x50% left + full-sized right");
+
+    let max_w0_after_1 = s.workspaces[&w0].layout.max_view_offset(s.layout_input(o));
+    assert!(
+        s.workspaces[&w0].view_offset <= max_w0_after_1 + 1e-2
+            && s.workspaces[&w0].target_view_offset <= max_w0_after_1 + 1e-2,
+        "stale view_offset on (0,0): vo={} target={} max={}",
+        s.workspaces[&w0].view_offset,
+        s.workspaces[&w0].target_view_offset,
+        max_w0_after_1
+    );
+
+    // Move live[2] right too: (0, 0) drops to 2x50% (fits 100% of 1920px), so its view_offset
+    // MUST snap/clamp cleanly to 0.0 (zero stale overhang!).
+    s.dispatch(WmAction::FocusWindow(live[2]));
+    settle(&mut s);
+    s.dispatch(WmAction::MoveDir(Direction::Right));
+    close(s.workspaces[&w0].view_offset, 0.0);
+    close(s.workspaces[&w0].target_view_offset, 0.0);
+    assert_no_visible_window_overlaps(&s, o, "legacy 2x50% left + 2x50% right");
+
+    // Stepping back left onto (0, 0) focuses rightmost col live[1] and updates view target cleanly.
+    s.dispatch(WmAction::FocusFirst);
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.active_workspace(), Some(w0));
+    assert_eq!(s.focused_window(), Some(live[1]));
+    close(s.workspaces[&w0].target_view_offset, 0.0);
+}
+
+#[test]
+fn drag_hint_world_on_empty_grid_viewport_stays_strictly_inside_target_viewport() {
+    let (mut s, o, w0) = wm();
+    let _a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let right_empty = s.workspace_grid(o)[0][1];
+    let hint = s
+        .drag_hint_world(b, right_empty, Vec2::new(100.0, 100.0))
+        .expect("empty viewport drag hint");
+    let wa = s.working_area(o);
+    let right_origin = s.workspaces[&right_empty].world_origin;
+    let left_max_x = s.windows[&b].pose.translation.x + s.windows[&b].bounds.width;
+    assert!(
+        hint.x >= right_origin.x + s.pad - 1e-3 && hint.x > left_max_x + s.workspace_x_spacing - 1.0,
+        "empty viewport hint {hint:?} bled left into {w0:?} (right_origin={right_origin:?}, left_max_x={left_max_x})"
+    );
+    close(hint.width, wa.width - 2.0 * s.pad);
+    close(hint.height, wa.height - 2.0 * s.pad);
+}
+
+#[test]
+fn row_stride_prevents_fullscreen_vertical_overlap_with_top_and_bottom_bars() {
+    let (mut s, o, _w0) = wm();
+    // Large top + bottom bars (160px > workspace_y_spacing=120) so fullscreen window (600px tall)
+    // would overlap row 1 if row_stride only used working_area.height (440px).
+    s.add_layer_surface(
+        o,
+        SurfaceId(900),
+        LayerZ::Top,
+        LayerAnchor::TOP_BAR,
+        (0.0, 80.0),
+        [0.0; 4],
+        80.0,
+        KeyboardInteractivity::None,
+    );
+    s.add_layer_surface(
+        o,
+        SurfaceId(901),
+        LayerZ::Top,
+        LayerAnchor {
+            top: false,
+            bottom: true,
+            left: true,
+            right: true,
+        },
+        (0.0, 80.0),
+        [0.0; 4],
+        80.0,
+        KeyboardInteractivity::None,
+    );
+    let a = open(&mut s, 10);
+    s.dispatch(WmAction::ToggleFullscreen);
+    s.dispatch(WmAction::SwitchWorkspaceIndex(1));
+    let _b = open(&mut s, 11);
+    s.dispatch(WmAction::FocusWindow(a));
+    assert_no_visible_window_overlaps(&s, o, "fullscreen + top/bottom bars across rows");
+}

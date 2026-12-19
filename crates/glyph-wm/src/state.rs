@@ -602,6 +602,7 @@ impl WmState {
             out.workspace_grid.insert(at, vec![id]);
         }
         self.sync_output_grid_metadata(output);
+        self.relayout_all();
         Some(id)
     }
 
@@ -778,6 +779,7 @@ impl WmState {
                 workspace: ws,
             });
         }
+        self.update_view_target(ws);
         self.normalize_workspaces(output);
         self.relayout_all();
         true
@@ -1116,6 +1118,30 @@ impl WmState {
         }
         self.window_workspace.insert(id, to);
         self.update_view_target(from);
+        self.update_view_target(to);
+        true
+    }
+
+    /// Move `id` from `from` into the adjacent 2D grid viewport in `dir`, guarding against
+    /// sole-window trailing-empty churn, switching focus/active viewport to the destination, and
+    /// normalizing/relayouting cleanly in a single pass.
+    fn move_window_across_grid(&mut self, id: WindowId, from: WorkspaceId, dir: Direction) -> bool {
+        let Some(to) = self.neighbour_workspace_dir(from, dir) else {
+            return false;
+        };
+        if self.is_sole_window_move_to_trailing_empty(id, from, to, dir) {
+            return false;
+        }
+        let entry_edge = match dir {
+            Direction::Left => Some(Side::Right),
+            Direction::Right => Some(Side::Left),
+            Direction::Up | Direction::Down => None,
+        };
+        if !self.move_window_to_workspace_edge(id, to, entry_edge) {
+            return false;
+        }
+        self.switch_workspace(to);
+        self.set_focus(Some(id));
         true
     }
 
@@ -1860,21 +1886,7 @@ impl WmState {
                     Side::Left => Direction::Left,
                     Side::Right => Direction::Right,
                 };
-                let Some(to) = self.neighbour_workspace_dir(ws_id, grid_dir) else {
-                    return;
-                };
-                if self.is_sole_window_move_to_trailing_empty(id, ws_id, to, grid_dir) {
-                    return;
-                }
-                let entry_edge = match side {
-                    Side::Left => Side::Right,
-                    Side::Right => Side::Left,
-                };
-                if self.move_window_to_workspace_edge(id, to, Some(entry_edge)) {
-                    self.switch_workspace(to);
-                    self.set_focus(Some(id));
-                    self.after_change(to, true);
-                }
+                self.move_window_across_grid(id, ws_id, grid_dir);
             }
             PivotOutcome::NoOp => {}
         }
@@ -1959,21 +1971,7 @@ impl WmState {
             self.after_change(ws_id, true);
             return;
         }
-        if let Some(to) = self.neighbour_workspace_dir(ws_id, dir) {
-            if self.is_sole_window_move_to_trailing_empty(id, ws_id, to, dir) {
-                return;
-            }
-            let entry_edge = match dir {
-                Direction::Left => Some(Side::Right),
-                Direction::Right => Some(Side::Left),
-                Direction::Up | Direction::Down => None,
-            };
-            if self.move_window_to_workspace_edge(id, to, entry_edge) {
-                self.switch_workspace(to);
-                self.set_focus(Some(id));
-                self.after_change(to, true);
-            }
-        }
+        self.move_window_across_grid(id, ws_id, dir);
     }
 
     fn drop_window(&mut self, id: WindowId, to: WorkspaceId, pt: Vec2) {
@@ -2021,14 +2019,25 @@ impl WmState {
         self.relayout_all();
     }
 
-    /// Point `ws`'s target view offset at its active column by the centering rule.
+    /// Point `ws`'s target view offset at its active column by the centering rule, immediately
+    /// zeroing offsets on empty workspaces and clamping stale overhanging `view_offset` values
+    /// when a strip shrinks or `working_area` widens.
     fn update_view_target(&mut self, ws_id: WorkspaceId) {
         let Some(output) = self.output_of(ws_id) else {
             return;
         };
         let input = self.layout_input(output);
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            if ws.layout.is_empty() {
+                ws.target_view_offset = 0.0;
+                ws.view_offset = 0.0;
+                return;
+            }
             ws.target_view_offset = ws.layout.view_target(input, ws.target_view_offset);
+            if self.centering != Centering::Always {
+                let max_offset = ws.layout.max_view_offset(input);
+                ws.view_offset = ws.view_offset.clamp(0.0, max_offset);
+            }
         }
     }
 
@@ -2065,6 +2074,10 @@ impl WmState {
         self.floating_z_step = cfg.floating_z_step;
         self.view_ease_rate = cfg.view_ease_rate;
         self.view_snap = cfg.view_snap;
+        let ws_ids: Vec<WorkspaceId> = self.workspaces.keys().copied().collect();
+        for ws_id in ws_ids {
+            self.update_view_target(ws_id);
+        }
         self.relayout_all();
     }
 
@@ -2148,6 +2161,56 @@ impl WmState {
         arrange_layers(out.logical_size, &matching)
     }
 
+    /// Compute cumulative world-X offsets (`col_x[grid_col]`) for `out`'s 2D growing grid so no
+    /// workspace's tiled strip, panned viewport, or fullscreen layer can overlap an adjacent grid
+    /// column (under either `CameraPan` or `RowSlide`, with or without sidebars or overflowed
+    /// strips).
+    fn grid_column_offsets(&self, out: &Output, input: LayoutInput) -> Vec<f32> {
+        let max_cols = out.workspace_grid.iter().map(Vec::len).max().unwrap_or(0);
+        if max_cols == 0 {
+            return Vec::new();
+        }
+        let wa = input.working_area;
+        let base_cell_w = out.logical_size.0.max(wa.x + wa.width).max(1.0);
+        let mut col_right = vec![base_cell_w; max_cols];
+        let mut col_left_overhang = vec![0.0f32; max_cols];
+
+        for row in &out.workspace_grid {
+            for (c, &ws_id) in row.iter().enumerate() {
+                let Some(ws) = self.workspaces.get(&ws_id) else {
+                    continue;
+                };
+                let strip_w = ws.layout.content_width(input).max(0.0);
+                let active_scroll = ws.view_offset.max(ws.target_view_offset).max(0.0);
+                match self.navigation_mode {
+                    NavigationMode::CameraPan => {
+                        let right = (wa.x + strip_w).max(base_cell_w + active_scroll);
+                        col_right[c] = col_right[c].max(right);
+                    }
+                    NavigationMode::RowSlide => {
+                        let right = (wa.x + strip_w).max(base_cell_w);
+                        col_right[c] = col_right[c].max(right);
+                        if c > 0 {
+                            let overhang = (active_scroll - wa.x).max(0.0);
+                            col_left_overhang[c] = col_left_overhang[c].max(overhang);
+                        }
+                    }
+                }
+            }
+        }
+
+        let spacing = self.workspace_x_spacing.max(0.0);
+        let mut offsets = Vec::with_capacity(max_cols);
+        let mut x = 0.0f32;
+        for c in 0..max_cols {
+            if c > 0 {
+                x += col_right[c - 1] + spacing + col_left_overhang[c];
+            }
+            offsets.push(x);
+        }
+        offsets
+    }
+
     /// Recompute layout poses, clip boxes, and `Configure` effects (for windows whose size or
     /// state changed) for all workspaces, announcing changed working areas.
     pub fn relayout_all(&mut self) {
@@ -2169,12 +2232,18 @@ impl WmState {
                 continue;
             };
             let (ox, oy) = out.position;
-            let col_stride = out.logical_size.0.max(working_area.width) + self.workspace_x_spacing;
-            let row_stride = working_area.height + self.workspace_y_spacing;
+            let col_offsets = self.grid_column_offsets(out, input);
+            let row_stride = out.logical_size.1.max(working_area.y + working_area.height)
+                + self.workspace_y_spacing.max(0.0);
+            let fallback_stride = out.logical_size.0.max(working_area.x + working_area.width)
+                + self.workspace_x_spacing.max(0.0);
             let ws_ids = out.workspaces.clone();
             for ws_id in ws_ids {
                 if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                    let col_x = (ws.grid_col as f32) * col_stride;
+                    let col_x = col_offsets
+                        .get(ws.grid_col)
+                        .copied()
+                        .unwrap_or((ws.grid_col as f32) * fallback_stride);
                     let row_y = -(ws.grid_row as f32) * row_stride;
                     let row_z = -(ws.grid_row as f32) * self.workspace_z_spacing;
                     ws.world_origin = Vec3::new(

@@ -375,6 +375,19 @@ impl StripLayout {
             .position(|p| (*p - prop).abs() < 1e-3)
     }
 
+    /// When expelling a pane from wide column `col_idx` (full-width or proportion `> 0.6`),
+    /// compute the halved proportion and matching preset shared between the remaining and expelled
+    /// columns so expelling from a full viewport splits cleanly to 50/50 instead of overflowing.
+    fn split_expelled_column_width(&self, col_idx: usize) -> Option<(f32, Option<usize>)> {
+        let col = self.columns.get(col_idx)?;
+        let prop = match (col.full_width, col.width) {
+            (true, _) => Some(0.5),
+            (false, ColumnWidth::Proportion(p)) if p > 0.6 => Some(p * 0.5),
+            _ => None,
+        }?;
+        Some((prop, self.match_width_preset(prop)))
+    }
+
     /// Clear split-group provenance from every column participating in `gid` so a subsequent
     /// peer removal will reflow proportionally instead of overwriting manual/pivoted widths.
     fn dissolve_split_group(&mut self, gid: u64) {
@@ -883,19 +896,16 @@ impl StripLayout {
             return true;
         }
         self.dissolve_column_split_group(c);
-        let col_full = self.columns[c].full_width;
         let col_w = self.columns[c].width;
-        let split_prop = match (col_full, col_w) {
-            (true, _) => Some(0.5),
-            (false, ColumnWidth::Proportion(p)) if p > 0.6 => Some(p * 0.5),
-            _ => None,
-        };
-        let new_width = split_prop.map(ColumnWidth::Proportion).unwrap_or(col_w);
-        let new_preset = split_prop.and_then(|p| self.match_width_preset(p));
+        let split = self.split_expelled_column_width(c);
+        let new_width = split
+            .map(|(p, _)| ColumnWidth::Proportion(p))
+            .unwrap_or(col_w);
+        let new_preset = split.and_then(|(_, preset)| preset);
         let p = self.columns[c].active;
         let col = &mut self.columns[c];
         col.split_group = None;
-        if let Some(sp) = split_prop {
+        if let Some((sp, _)) = split {
             col.width = ColumnWidth::Proportion(sp);
             col.full_width = false;
             col.preset = new_preset;
@@ -1113,18 +1123,15 @@ impl StripLayout {
             return false;
         }
         self.dissolve_column_split_group(c);
-        let col_full = self.columns[c].full_width;
         let col_w = self.columns[c].width;
-        let split_prop = match (col_full, col_w) {
-            (true, _) => Some(0.5),
-            (false, ColumnWidth::Proportion(pr)) if pr > 0.6 => Some(pr * 0.5),
-            _ => None,
-        };
-        let new_width = split_prop.map(ColumnWidth::Proportion).unwrap_or(col_w);
-        let new_preset = split_prop.and_then(|pr| self.match_width_preset(pr));
+        let split = self.split_expelled_column_width(c);
+        let new_width = split
+            .map(|(p, _)| ColumnWidth::Proportion(p))
+            .unwrap_or(col_w);
+        let new_preset = split.and_then(|(_, preset)| preset);
         let col = &mut self.columns[c];
         col.split_group = None;
-        if let Some(sp) = split_prop {
+        if let Some((sp, _)) = split {
             col.width = ColumnWidth::Proportion(sp);
             col.full_width = false;
             col.preset = new_preset;
@@ -1606,8 +1613,8 @@ impl StripLayout {
     }
 
     /// The strip's whole width: every column, the gaps between, and `pad` at each end.
-    #[cfg(test)]
-    pub(crate) fn strip_width(&self, view_w: f32, gap: f32, pad: f32) -> f32 {
+    #[must_use]
+    pub fn strip_width(&self, view_w: f32, gap: f32, pad: f32) -> f32 {
         self.column_spans(view_w, gap, pad)
             .last()
             .map_or(2.0 * pad, |(x, w)| x + w + pad)
@@ -1617,10 +1624,11 @@ impl StripLayout {
     /// the view's left edge `now`.
     ///
     /// Fit: a column as wide as the view (with `pad`) or wider is left-aligned; a narrower one
-    /// already in view (`min(pad, slack / 2)` clear of the edges) leaves the view where it is,
+    /// already in view (`min(pad, slack / 2)` clear of the edges) leaves the view where it is
+    /// (clamped within `[0, max_offset]` so closing or moving columns never leaves stale overhang),
     /// else the nearer edge is brought into view. Centring puts the column in the middle.
     /// [`Centering::OnOverflow`] fits when the column focus came from ([`Self::came_from`]) and
-    /// the active one both fit in the view, else centres.
+    /// the active one both fit in the view, else centres clamped within `[0, max_offset]`.
     #[must_use]
     pub fn view_x_target(
         &self,
@@ -1634,18 +1642,23 @@ impl StripLayout {
         let Some(&(x, w)) = spans.get(self.active) else {
             return 0.0;
         };
+        let strip_w = spans.last().map_or(2.0 * pad, |&(lx, lw)| lx + lw + pad);
+        let max_offset = (strip_w - view_w).max(0.0);
         if w + 2.0 * pad >= view_w {
-            return x - pad;
+            return (x - pad).clamp(0.0, max_offset);
         }
         let margin = pad.min((view_w - w) / 2.0);
         let centre = x + w / 2.0 - view_w / 2.0;
+        let clamped_now = now.clamp(0.0, max_offset);
         let fit = || {
-            if x - margin >= now - VIEW_FIT_EPS && x + w + margin <= now + view_w + VIEW_FIT_EPS {
-                now
-            } else if x < now {
-                x - margin
+            if x - margin >= clamped_now - VIEW_FIT_EPS
+                && x + w + margin <= clamped_now + view_w + VIEW_FIT_EPS
+            {
+                clamped_now
+            } else if x < clamped_now {
+                (x - margin).clamp(0.0, max_offset)
             } else {
-                x + w + margin - view_w
+                (x + w + margin - view_w).clamp(0.0, max_offset)
             }
         };
         match centering {
@@ -1664,7 +1677,7 @@ impl StripLayout {
                 if both_fit {
                     fit()
                 } else {
-                    centre
+                    centre.clamp(0.0, max_offset)
                 }
             }
         }
@@ -1743,6 +1756,9 @@ impl StripLayout {
         let spans = self.column_spans(view.0, gap, pad);
         match at {
             InsertPosition::NewColumn(i) => {
+                if spans.is_empty() {
+                    return Rect2D::new(pad, pad, work_of(view.0, pad), work_h);
+                }
                 let boundary = match spans.get(i) {
                     Some(&(x, _)) => x - gap / 2.0,
                     None => spans.last().map_or(pad, |&(x, w)| x + w + gap / 2.0),
@@ -2000,6 +2016,9 @@ impl LayoutEngine for StripLayout {
         let col = &mut self.columns[self.active];
         col.full_width = !col.full_width;
         col.split_group = None;
+        if !col.full_width {
+            self.reflow_proportions_to_fill();
+        }
         true
     }
 
@@ -2025,6 +2044,9 @@ impl LayoutEngine for StripLayout {
         let col = &mut self.columns[idx];
         col.full_width = full;
         col.split_group = None;
+        if !full {
+            self.reflow_proportions_to_fill();
+        }
         true
     }
 
@@ -2089,6 +2111,10 @@ impl LayoutEngine for StripLayout {
         )
     }
 
+    fn content_width(&self, input: LayoutInput) -> f32 {
+        self.strip_width(input.working_area.width, input.gap, input.pad)
+    }
+
     fn drag_hint(&self, local_pt: Vec2, input: LayoutInput) -> Option<LayoutHint> {
         let view = (input.working_area.width, input.working_area.height);
         let at = self.insert_position(local_pt, view, input.gap, input.pad);
@@ -2136,7 +2162,27 @@ impl LayoutEngine for StripLayout {
                 } else {
                     Some(i.min(self.columns.len() - 1))
                 };
-                self.insert_column_into_viewport(id, anchor, Some(i), input, 0.0, true);
+                let drop_view_offset = anchor
+                    .and_then(|c| {
+                        self.column_spans(view.0, input.gap, input.pad)
+                            .get(c)
+                            .copied()
+                    })
+                    .map_or(0.0, |(x, w)| {
+                        if x + w + input.pad <= view.0 + VIEW_FIT_EPS {
+                            0.0
+                        } else {
+                            (x - input.pad).max(0.0)
+                        }
+                    });
+                self.insert_column_into_viewport(
+                    id,
+                    anchor,
+                    Some(i),
+                    input,
+                    drop_view_offset,
+                    true,
+                );
             }
             InsertPosition::InColumn { column, pane } => {
                 self.add_pane(column, Some(pane), id, true);
