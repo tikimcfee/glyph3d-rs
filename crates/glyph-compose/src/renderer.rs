@@ -3228,6 +3228,9 @@ impl StageCompositor {
                         first_field_draw.get_or_insert(layer_draws[i]);
                     }
                 }
+                for cmd in cached_cmds.into_iter().flatten() {
+                    plan.hud.push(cmd);
+                }
                 let batch_field_end = plan.ui_slots.len() as u32;
                 if batch_field_end > batch_field_start {
                     plan.hud.push(Cmd::FieldText {
@@ -3235,9 +3238,6 @@ impl StageCompositor {
                         range: batch_field_start..batch_field_end,
                         gles_spans: batch_gles_spans,
                     });
-                }
-                for cmd in cached_cmds.into_iter().flatten() {
-                    plan.hud.push(cmd);
                 }
             }
             return;

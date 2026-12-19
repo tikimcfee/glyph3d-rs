@@ -6632,6 +6632,369 @@ fn gpu_batched_opaque_and_translucent_overlapping_painter_order_parity() {
 }
 
 #[test]
+fn gpu_batched_outset_frame_full_bleed_texture_and_terminal_parity() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    comp.register_texture(TEXTURE_ID, green_texture(&gpu));
+    let mut theme = glyph_ui::ThemeTokens::dark();
+    theme.radius_md = 8.0;
+    theme.border_width = 1.5;
+    theme.border_focused = glyph_ui::Color::rgba(0.25, 0.60, 1.0, 1.0);
+    theme.border_urgent = glyph_ui::Color::rgba(1.0, 0.30, 0.20, 1.0);
+    theme.border_subtle = glyph_ui::Color::rgba(0.55, 0.65, 0.75, 0.85);
+    comp.set_theme(theme);
+
+    // Full-bleed terminal matching slab size (24*10 = 240, 10*15 = 150) with bright boundary fills.
+    let mut term = Screen::new(24, 10);
+    term.default_bg = rgb(220, 60, 180);
+    term.default_fg = rgb(250, 250, 250);
+    for r in 0..10 {
+        for c in 0..24 {
+            let is_edge = r == 0 || r == 9 || c == 0 || c == 23;
+            term.row_mut(r)[c] = Cell {
+                content: if is_edge { b'#' as u32 } else { b'.' as u32 },
+                fg: if is_edge {
+                    rgb(255, 240, 120)
+                } else {
+                    term.default_fg
+                },
+                bg: if is_edge { rgb(30, 210, 140) } else { 0 },
+                ..Cell::BLANK
+            };
+        }
+        term.touch_row(r);
+    }
+
+    let mut tb = UiDrawList::new(240.0, 22.0);
+    tb.rects.push(UiRect {
+        rect: [0.0, 0.0, 240.0, 22.0],
+        fill: [0.22, 0.30, 0.42, 1.0],
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: 8.0,
+        corners: 12,
+        z: 0.0,
+    });
+    tb.texts.push(UiText {
+        pos: [6.0, 3.0],
+        text: "Texture slab".to_owned(),
+        color: [0.96, 0.98, 1.0, 1.0],
+        font_px: 14.0,
+        max_width: Some(220.0),
+        z: 0.2,
+    });
+
+    fn make_slab<'a>(
+        id: u64,
+        x: f32,
+        y: f32,
+        focused: bool,
+        urgent: bool,
+        title_bar: Option<&'a UiDrawList>,
+        content: WindowContent<'a>,
+    ) -> WindowDraw<'a> {
+        let transform = Transform3D::from_translation(Vec3::new(x, -y, 0.0));
+        let bounds = Bounds3D::flat(240.0, 150.0);
+        WindowDraw {
+            id: WindowId(id),
+            transform,
+            bounds,
+            clip: Some(ClipBox::from_slab(transform, bounds)),
+            focused,
+            urgent,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar,
+            content,
+            overlays: &[],
+            glyph_mode: None,
+        }
+    }
+
+    let wins = [
+        // Slab 1: full-bleed WindowContent::Texture (no title bar) with focused outset frame.
+        make_slab(
+            751,
+            30.0,
+            30.0,
+            true,
+            false,
+            None,
+            WindowContent::Texture {
+                texture_id: TEXTURE_ID,
+                size_px: (64, 64),
+                expect_px: (64, 64),
+                premultiplied: false,
+                src_rect: None,
+            },
+        ),
+        // Slab 2: full-bleed Terminal (no title bar) with urgent outset frame.
+        make_slab(
+            752,
+            330.0,
+            30.0,
+            false,
+            true,
+            None,
+            WindowContent::Terminal {
+                screen: &term,
+                cell_size: (10.0, 15.0),
+                cursor_visible: true,
+                selection: None,
+            },
+        ),
+        // Slab 3: title-barred full-bleed Texture with subtle outset frame.
+        make_slab(
+            753,
+            180.0,
+            220.0,
+            false,
+            false,
+            Some(&tb),
+            WindowContent::Texture {
+                texture_id: TEXTURE_ID,
+                size_px: (64, 64),
+                expect_px: (64, 64),
+                premultiplied: false,
+                src_rect: None,
+            },
+        ),
+    ];
+
+    let cameras = [
+        (
+            "fractional-pan-zoom",
+            StageCamera {
+                target: Vec3::new(320.37, -200.63, 0.0),
+                zoom: 0.93,
+                ..StageCamera::default()
+            },
+        ),
+        (
+            "zoomed-out-ortho",
+            StageCamera {
+                target: Vec3::new(320.25, -200.25, 0.0),
+                zoom: 0.55,
+                ..StageCamera::default()
+            },
+        ),
+        ("perspective", perspective_camera()),
+    ];
+
+    for (cam_label, camera) in cameras {
+        for (mode, gles) in [
+            (GlyphRenderMode::AnalyticSlug, false),
+            (GlyphRenderMode::CachedAtlas, false),
+            (GlyphRenderMode::AnalyticSlug, true),
+            (GlyphRenderMode::CachedAtlas, true),
+        ] {
+            comp.set_gles_downlevel(gles);
+            let frame = ComposeFrame {
+                output_id: OutputId(1),
+                camera,
+                clear_color: CLEAR,
+                windows: &wins,
+                hud_layers: &[],
+                drag_hint: None,
+                glyph_mode: Some(mode),
+            };
+            comp.disable_window_batching = false;
+            let px_batched = comp.render_to_rgba(&gpu, W, H, &frame);
+            let dump_batched = comp.inspect_last_plan().expect("batched dump");
+
+            comp.disable_window_batching = true;
+            let px_seq = comp.render_to_rgba(&gpu, W, H, &frame);
+            comp.disable_window_batching = false;
+
+            let diff = differing_pixels(&px_batched, &px_seq);
+            assert_eq!(
+                diff, 0,
+                "{cam_label} ({mode:?}, gles={gles}): batched outset-frame full-bleed scene must match sequential bit-exact ({diff} differing pixels)"
+            );
+
+            // Confirm batching actually ran and outset frames land after slab content (Phase 5).
+            let world_kinds: Vec<&str> = dump_batched
+                .draws
+                .iter()
+                .filter(|d| d.pass == "world")
+                .map(|d| d.kind.as_ref())
+                .collect();
+            let last_quad = world_kinds
+                .iter()
+                .rposition(|&k| k == "quad")
+                .expect("batched scene must include textured slabs");
+            let last_shapes = world_kinds
+                .iter()
+                .rposition(|&k| k == "shapes")
+                .expect("batched scene must include outset frame shapes");
+            assert!(
+                last_shapes > last_quad,
+                "{cam_label} ({mode:?}, gles={gles}): outset frame shapes must emit after quad/text phases: {world_kinds:?}"
+            );
+        }
+    }
+    comp.set_gles_downlevel(false);
+}
+
+#[test]
+fn gpu_batched_cached_before_field_blend_order_parity() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let mut theme = glyph_ui::ThemeTokens::dark();
+    theme.radius_md = 4.0;
+    comp.set_theme(theme);
+
+    // Overlapping cached ASCII glyph ("WW") and analytic bitmap emoji ("🔥") at the exact same
+    // position and Z so reversing `CellsCached` vs `FieldText` changes blended pixels!
+    let make_overlap_ui = |w: f32, h: f32| {
+        let mut dl = UiDrawList::new(w, h);
+        dl.rects.push(UiRect {
+            rect: [0.0, 0.0, w, h],
+            fill: [0.12, 0.14, 0.20, 1.0],
+            border: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            corners: 0,
+            z: 0.0,
+        });
+        dl.texts.push(UiText {
+            pos: [12.0, 8.0],
+            text: "WW".to_owned(),
+            color: [1.0, 0.15, 0.15, 0.65],
+            font_px: 20.0,
+            max_width: None,
+            z: 0.2,
+        });
+        dl.texts.push(UiText {
+            pos: [12.0, 8.0],
+            text: "🔥".to_owned(),
+            color: [1.0, 1.0, 1.0, 0.70],
+            font_px: 20.0,
+            max_width: None,
+            z: 0.2,
+        });
+        dl
+    };
+
+    let ui_a = make_overlap_ui(220.0, 100.0);
+    let ui_b = make_overlap_ui(220.0, 100.0);
+    let hud_top = make_overlap_ui(W as f32, 36.0);
+    let hud_bot = make_overlap_ui(W as f32, 36.0);
+
+    // Also include a terminal slab with cached ASCII + overflow emoji (`🔥`) so both
+    // `TerminalCached` -> `TerminalOverflow` and `CellsCached` -> `FieldText` are verified.
+    let mut term = Screen::new(18, 4);
+    term.default_bg = rgb(16, 20, 28);
+    term.default_fg = rgb(230, 235, 245);
+    for (c, ch) in "Cached + 🔥".chars().enumerate() {
+        term.row_mut(0)[c] = Cell {
+            content: ch as u32,
+            fg: term.default_fg,
+            ..Cell::BLANK
+        };
+    }
+    term.touch_row(0);
+
+    fn make_win<'a>(id: u64, x: f32, y: f32, content: WindowContent<'a>) -> WindowDraw<'a> {
+        let transform = Transform3D::from_translation(Vec3::new(x, -y, 0.0));
+        let bounds = Bounds3D::flat(220.0, 100.0);
+        WindowDraw {
+            id: WindowId(id),
+            transform,
+            bounds,
+            clip: Some(ClipBox::from_slab(transform, bounds)),
+            focused: false,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content,
+            overlays: &[],
+            glyph_mode: None,
+        }
+    }
+
+    let wins = [
+        make_win(761, 30.0, 60.0, WindowContent::Ui(&ui_a)),
+        make_win(762, 340.0, 60.0, WindowContent::Ui(&ui_b)),
+        make_win(
+            763,
+            30.0,
+            210.0,
+            WindowContent::Terminal {
+                screen: &term,
+                cell_size: (9.0, 16.0),
+                cursor_visible: false,
+                selection: None,
+            },
+        ),
+    ];
+    let huds = [
+        HudLayerDraw {
+            layer_id: LayerSurfaceId(761),
+            rect: Rect2D::new(0.0, 0.0, W as f32, 36.0),
+            draw_list: &hud_top,
+        },
+        HudLayerDraw {
+            layer_id: LayerSurfaceId(762),
+            rect: Rect2D::new(0.0, (H - 36) as f32, W as f32, 36.0),
+            draw_list: &hud_bot,
+        },
+    ];
+
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: CLEAR,
+        windows: &wins,
+        hud_layers: &huds,
+        drag_hint: None,
+        glyph_mode: Some(GlyphRenderMode::CachedAtlas),
+    };
+
+    comp.disable_window_batching = false;
+    let px_batched = comp.render_to_rgba(&gpu, W, H, &frame);
+    let dump_batched = comp.inspect_last_plan().expect("batched dump");
+
+    comp.disable_window_batching = true;
+    let px_seq = comp.render_to_rgba(&gpu, W, H, &frame);
+    comp.disable_window_batching = false;
+
+    let diff = differing_pixels(&px_batched, &px_seq);
+    assert_eq!(
+        diff, 0,
+        "batched CellsCached -> FieldText blend order must match sequential bit-exact ({diff} differing pixels)"
+    );
+
+    for pass_name in ["world", "hud"] {
+        let kinds: Vec<&str> = dump_batched
+            .draws
+            .iter()
+            .filter(|d| d.pass == pass_name)
+            .map(|d| d.kind.as_ref())
+            .collect();
+        let last_cached = kinds
+            .iter()
+            .rposition(|&k| k == "cells_cached" || k == "terminal_cached")
+            .unwrap_or_else(|| panic!("{pass_name} pass must emit cells_cached: {kinds:?}"));
+        let first_field = kinds
+            .iter()
+            .position(|&k| k == "cells" || k == "terminal_overflow")
+            .unwrap_or_else(|| panic!("{pass_name} pass must emit field cells: {kinds:?}"));
+        assert!(
+            last_cached < first_field,
+            "{pass_name} pass must emit all cached text before field text: {kinds:?}"
+        );
+        if pass_name == "world" {
+            assert!(
+                kinds.contains(&"terminal_cached") && kinds.contains(&"terminal_overflow"),
+                "world pass must exercise terminal_cached + terminal_overflow ordering: {kinds:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn gpu_idle_frame_zero_upload_bytes_borrowed_dump_and_memory_accounting() {
     let gpu = glyph_gpu::gpu::test_device::context();
     let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);

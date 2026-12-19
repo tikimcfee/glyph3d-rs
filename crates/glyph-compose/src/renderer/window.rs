@@ -153,7 +153,8 @@ fn projected_ndc_bounds(
     w: &WindowDraw<'_>,
     theme: &ThemeTokens,
 ) -> Option<[f32; 4]> {
-    let pad = outset_frame_style(theme, w).map_or(0.0, |s| s.width + s.glow_w + 0.75);
+    let pad =
+        outset_frame_style(theme, w).map_or(0.0, |s| s.width.max(0.0) + s.glow_w.max(0.0) + 2.0);
     let x0 = -pad;
     let y0 = -pad;
     let x1 = w.bounds.width + pad;
@@ -260,10 +261,10 @@ impl OverlayBand {
 
 impl StageCompositor {
     /// Plan every window slab of a frame, batching contiguous runs of opaque non-overlapping slabs
-    /// by pipeline (`Shapes`/`TerminalFills` → `Quad` → `TerminalInk`/`TerminalOverflow` + merged
-    /// `FieldText` → `TerminalCached`/`CellsCached` → outset `Shapes`) while strictly preserving
-    /// back-to-front painter's order for overlapping, translucent (`opacity < 1.0`), kill-armed
-    /// (`MODE_HAZARD`), subsurface-overlay, or debug-overdraw slabs.
+    /// by pipeline (`Shapes`/`TerminalFills` → `Quad` → `TerminalCached`/`CellsCached` →
+    /// `TerminalInk`/`TerminalOverflow` + merged `FieldText` → outset `Shapes`) while strictly
+    /// preserving back-to-front painter's order for overlapping, translucent (`opacity < 1.0`),
+    /// kill-armed (`MODE_HAZARD`), subsurface-overlay, or debug-overdraw slabs.
     pub(super) fn plan_windows(
         &mut self,
         gpu: &GpuContext,
@@ -359,13 +360,11 @@ impl StageCompositor {
             });
         }
 
-        // Phase 1 (shapes_pipe): backing panels, outset focus/border frames (strictly outside
-        // `slab.rect()`, discarding all interior pixels), and terminal hard-rect fills — one
-        // contiguous `shapes_pipe` burst before switching to glyph pipelines!
+        // Phase 1 (shapes_pipe): backing panels and terminal hard-rect fills — one contiguous
+        // `shapes_pipe` burst before switching to quad/glyph pipelines.
         for s in &bs.slabs {
             let slab = s.as_slab(&windows[s.window_idx]);
             self.plan_panel(plan, &slab);
-            self.plan_frame(plan, pass, &slab);
         }
         for s in &bs.slabs {
             let slab = s.as_slab(&windows[s.window_idx]);
@@ -386,9 +385,8 @@ impl StageCompositor {
         }
         plan.world.append(&mut bs.quads);
 
-        // Phase 3 (field_pipe): TerminalInk + TerminalOverflow + ONE merged FieldText draw.
-        plan.world.append(&mut bs.term_ink);
-        plan.world.append(&mut bs.term_overflow);
+        // Collect slab UI/titlebar text runs so cached-atlas tiles emit in Phase 3 before
+        // `FieldText` in Phase 4, matching sequential `plan_window` blend order identically.
         let batch_field_start = plan.ui_slots.len() as u32;
         let mut batch_gles_spans: Vec<(u32, Range<u32>)> = Vec::new();
         let mut first_field_draw: Option<u32> = None;
@@ -409,6 +407,14 @@ impl StageCompositor {
             }
         }
         let batch_field_end = plan.ui_slots.len() as u32;
+
+        // Phase 3 (cells_cached_pipe): TerminalCached + cached UI/titlebar text.
+        plan.world.append(&mut bs.term_cached);
+        plan.world.append(&mut bs.cached_text);
+
+        // Phase 4 (field_pipe): TerminalInk + TerminalOverflow + ONE merged FieldText draw.
+        plan.world.append(&mut bs.term_ink);
+        plan.world.append(&mut bs.term_overflow);
         if batch_field_end > batch_field_start {
             plan.world.push(Cmd::FieldText {
                 draw: first_field_draw.unwrap_or(0),
@@ -417,9 +423,14 @@ impl StageCompositor {
             });
         }
 
-        // Phase 4 (cells_cached_pipe): TerminalCached + cached UI/titlebar text.
-        plan.world.append(&mut bs.term_cached);
-        plan.world.append(&mut bs.cached_text);
+        // Phase 5 (shapes_pipe): outset focus/border frames (`z::FRAME = 0.9`, depth-writing)
+        // drawn in one contiguous `shapes_pipe` burst after slab interiors so their half-pixel
+        // interior AA band (`-0.5 * aa < d <= 0.0`) blends over content instead of depth-rejecting
+        // lower-Z interior fragments.
+        for s in &bs.slabs {
+            let slab = s.as_slab(&windows[s.window_idx]);
+            self.plan_frame(plan, pass, &slab);
+        }
 
         // Deferred unclipped popups (appended to `plan.popups`, drawn after all slabs).
         for s in &bs.slabs {
@@ -1088,6 +1099,56 @@ mod frame_tests {
             bounds,
         );
         assert!(!expand_clip_box(&zero, 4.0).contains_world(Vec3::ZERO));
+    }
+
+    #[test]
+    fn projected_ndc_bounds_pads_by_full_outset_outer_pad() {
+        let mut theme = ThemeTokens::dark();
+        theme.border_width = 1.25;
+        theme.border_focused = Color::rgba(0.25, 0.60, 1.0, 1.0);
+        let ui = UiDrawList::new(100.0, 80.0);
+        let make = |id: u64, x: f32| WindowDraw {
+            id: WindowId(id),
+            transform: Transform3D::from_translation(Vec3::new(x, -40.0, 0.0)),
+            bounds: Bounds3D::flat(100.0, 80.0),
+            clip: None,
+            focused: true,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Ui(&ui),
+            overlays: &[],
+            glyph_mode: None,
+        };
+        let w1 = make(1, 20.0);
+        let style = outset_frame_style(&theme, &w1).expect("focused frame style");
+        let outer_pad = style.width.max(0.0) + style.glow_w.max(0.0) + 2.0;
+        // Gap between `w1` (x=20..120) and `w2` is `2 * (outer_pad - 0.5)`: their `+ 2.0`
+        // outer_pad halos overlap by 1.0 local px, whereas the old `+ 0.75` pad would miss it!
+        let gap = 2.0 * (outer_pad - 0.5);
+        let w2 = make(2, 120.0 + gap);
+
+        let cam = StageCamera {
+            target: Vec3::new(200.0, -80.0, 0.0),
+            zoom: 0.4,
+            ..StageCamera::default()
+        };
+        let vp = cam.view_proj((400.0, 200.0));
+        let b1 = projected_ndc_bounds(vp, &w1, &theme).expect("w1 bounds");
+        let b2 = projected_ndc_bounds(vp, &w2, &theme).expect("w2 bounds");
+        assert!(
+            aabbs_overlap(b1, b2),
+            "projected_ndc_bounds must pad by full outer_pad ({outer_pad}) so close halos overlap under zoom-out: b1={b1:?}, b2={b2:?}"
+        );
+
+        // With gap strictly exceeding `2 * outer_pad + 1.0`, the two bounds remain disjoint.
+        let w3 = make(3, 120.0 + 2.0 * outer_pad + 1.0);
+        let b3 = projected_ndc_bounds(vp, &w3, &theme).expect("w3 bounds");
+        assert!(
+            !aabbs_overlap(b1, b3),
+            "slabs separated beyond 2 * outer_pad must stay disjoint: b1={b1:?}, b3={b3:?}"
+        );
     }
 
     #[test]
