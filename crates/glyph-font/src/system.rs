@@ -24,16 +24,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ttf_parser::{name_id, Face as TtfFace, PlatformId, Tag};
 
-use crate::atlas::FontError;
+use crate::atlas::{CmapCache, FontError};
 use crate::families::{
     bundled_family_spec, fallback_font_chain, FaceSpec, FontSource, FontSpec, Variation,
 };
+use crate::text_run::is_non_printing_or_zero_width;
 
 #[derive(Clone, Debug)]
 struct ScannedFace {
@@ -253,19 +255,41 @@ pub struct OsFallbackFont {
     pub path: PathBuf,
     pub face_index: u32,
     pub bytes: Arc<[u8]>,
+    pub(crate) cmap: Option<Arc<CmapCache>>,
 }
 
-/// Timeout applied to fontconfig (`fc-match` / `fc-list`) child processes.
+/// Returns `true` for codepoints that OS script fallback fonts never usefully cover
+/// (controls, non-printing/zero-width ignorables, surrogates, Private Use Areas,
+/// Unicode non-characters, and tag/variation-selector ranges).
+#[inline]
+pub(crate) fn is_os_fallback_ineligible(codepoint: u32) -> bool {
+    is_non_printing_or_zero_width(codepoint)
+        || matches!(
+            codepoint,
+            0x0000..=0x0020
+                | 0x007F..=0x00A0
+                | 0xD800..=0xDFFF
+                | 0xE000..=0xF8FF
+                | 0xFDD0..=0xFDEF
+                | 0xFE00..=0xFE0F
+                | 0xE0000..=0xE01EF
+                | 0xF0000..=0x10_FFFF
+        )
+        || (codepoint & 0xFFFE) == 0xFFFE
+        || codepoint > 0x10_FFFF
+}
+
+/// Timeout applied to fontconfig (`fc-list`) child processes.
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
-const FC_COMMAND_TIMEOUT: Duration = Duration::from_millis(1500);
+const FC_COMMAND_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// Run a child command with a wall-clock timeout while draining stdout on a helper thread so
-/// large outputs never deadlock on a full pipe.
+/// large outputs never deadlock on a full pipe and fast exits incur zero polling sleep.
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 fn run_cmd_stdout_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    use std::time::Instant;
+    use std::sync::mpsc;
 
     let mut child = Command::new(program)
         .args(args)
@@ -275,12 +299,25 @@ fn run_cmd_stdout_with_timeout(program: &str, args: &[&str], timeout: Duration) 
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
-        buf
+        let _ = tx.send(buf);
     });
-    let deadline = Instant::now() + timeout;
+
+    let Ok(buf) = rx.recv_timeout(timeout) else {
+        // Timed out or reader failed: kill and reap the child without joining the reader
+        // thread (a grandchild process could still hold the inherited stdout pipe open).
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    // Wait for process exit with bounded sub-millisecond backoff so a child that closed
+    // stdout early cannot hang indefinitely.
+    let mut backoff = Duration::from_micros(100);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -290,7 +327,8 @@ fn run_cmd_stdout_with_timeout(program: &str, args: &[&str], timeout: Duration) 
                     let _ = child.wait();
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(2));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -300,11 +338,8 @@ fn run_cmd_stdout_with_timeout(program: &str, args: &[&str], timeout: Duration) 
         }
     };
     if status.is_some_and(|s| s.success()) {
-        let buf = reader.join().ok()?;
         Some(String::from_utf8_lossy(&buf).into_owned())
     } else {
-        // On timeout or error, do not block on `reader.join()`: a grandchild process could
-        // still hold the inherited stdout pipe open after `child.kill()`.
         None
     }
 }
@@ -338,110 +373,325 @@ fn extract_face_display_name(face: &TtfFace<'_>, path: &Path) -> String {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "android")))]
-fn try_load_os_fallback_face(path: &Path, face_index: u32, ch: char) -> Option<OsFallbackFont> {
-    if !is_font_extension(path) {
-        return None;
-    }
-    let bytes: Arc<[u8]> = Arc::from(std::fs::read(path).ok()?);
-    let face = TtfFace::parse(&bytes, face_index).ok()?;
-    // Skip bitmap-only fonts (e.g. NotoColorEmoji.ttf, Apple Color Emoji.ttc).
-    if face.units_per_em() == 0 {
-        return None;
-    }
-    if !face.glyph_index(ch).is_some_and(|g| g.0 != 0) {
-        return None;
-    }
-    let name = extract_face_display_name(&face, path);
-    Some(OsFallbackFont {
-        name,
-        path: path.to_path_buf(),
-        face_index,
-        bytes,
-    })
+/// Cached outline face extracted once from a candidate system font file.
+struct CachedFallbackFace {
+    face_index: u32,
+    name: String,
+    cmap: Arc<CmapCache>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "android"))]
-fn try_load_best_collection_face(
-    path: &Path,
-    ch: char,
-    already_loaded: &HashSet<(PathBuf, u32)>,
-) -> Option<OsFallbackFont> {
-    if !is_font_extension(path) || !path.is_file() {
-        return None;
-    }
-    let bytes: Arc<[u8]> = Arc::from(std::fs::read(path).ok()?);
-    let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
-    let mut best: Option<(u32, u32, String)> = None; // (rank, face_index, name)
-    for face_index in 0..count {
-        if already_loaded.contains(&(path.to_path_buf(), face_index)) {
-            continue;
-        }
-        let Ok(face) = TtfFace::parse(&bytes, face_index) else {
-            continue;
-        };
-        if face.units_per_em() == 0 {
-            continue;
-        }
-        if !face.glyph_index(ch).is_some_and(|g| g.0 != 0) {
-            continue;
-        }
-        let italic_penalty = u32::from(face.is_italic() || face.is_oblique()) * 1000;
-        let weight_dist = (i32::from(face.weight().to_number()) - 400).unsigned_abs();
-        let rank = italic_penalty + weight_dist;
-        if best
-            .as_ref()
-            .is_none_or(|&(best_rank, _, _)| rank < best_rank)
-        {
-            best = Some((rank, face_index, extract_face_display_name(&face, path)));
-        }
-    }
-    best.map(|(_, face_index, name)| OsFallbackFont {
-        name,
-        path: path.to_path_buf(),
-        face_index,
-        bytes,
-    })
-}
-
-/// Probe the host OS once for an outline font covering `codepoint`, skipping bitmap-only fonts
-/// (`units_per_em() == 0`) and any `(path, face_index)` already present in `already_loaded`.
+/// Per-path cached coverage index for a candidate system font file.
 ///
-/// Called only on cache misses for printable codepoints when OS script fallback is enabled
-/// (0 ms and 0 subprocesses at startup).
-pub fn find_os_fallback_font_for_codepoint(
-    codepoint: u32,
-    already_loaded: &HashSet<(PathBuf, u32)>,
-) -> Option<OsFallbackFont> {
-    let ch = char::from_u32(codepoint)?;
+/// Retains only lightweight `CmapCache` tables (~10–80 KiB per unique cmap) plus a
+/// `Weak<[u8]>` handle to the raw font bytes: unused ~20–64 MiB system `.ttc` files are
+/// dropped immediately after their single process-lifetime scan, while files actively
+/// held by any `FontAtlas` upgrade with zero disk I/O.
+struct CachedFallbackFile {
+    bytes: Option<Weak<[u8]>>,
+    /// Outline faces (`units_per_em > 0`) sorted ascending by `(rank, face_index)` with
+    /// byte-identical `cmap` tables deduplicated (retaining the closest-to-Regular upright face).
+    faces: Vec<CachedFallbackFace>,
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        const MACOS_SCRIPT_FONTS: &[&str] = &[
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-            "/System/Library/Fonts/STHeiti Light.ttc",
-            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-            "/System/Library/Fonts/Apple Symbols.ttf",
-            "/System/Library/Fonts/Supplemental/Songti.ttc",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            "/System/Library/Fonts/GeezaPro.ttc",
-            "/System/Library/Fonts/Kohinoor.ttc",
-            "/System/Library/Fonts/Thonburi.ttc",
-            "/System/Library/Fonts/NotoSansArmenian.ttc",
-            "/System/Library/Fonts/NotoSansKannada.ttc",
-        ];
-        for path_str in MACOS_SCRIPT_FONTS {
-            let path = Path::new(path_str);
-            if let Some(found) = try_load_best_collection_face(path, ch, already_loaded) {
-                return Some(found);
+/// Process-wide lazy file/cmap cache for OS fallback candidate fonts.
+///
+/// Ensures every candidate font file is read and parsed from disk at most once per process
+/// across arbitrarily many uncovered codepoint misses (preventing O(N_misses × file_bytes)
+/// disk I/O storms on repositories with rare or unassigned Unicode).
+struct CollectionFallbackCache {
+    files: HashMap<PathBuf, Option<CachedFallbackFile>>,
+    disk_reads: AtomicUsize,
+}
+
+impl CollectionFallbackCache {
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+            disk_reads: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn disk_reads(&self) -> usize {
+        self.disk_reads.load(Ordering::Relaxed)
+    }
+
+    fn read_file_bytes(disk_reads: &AtomicUsize, path: &Path) -> Option<Arc<[u8]>> {
+        disk_reads.fetch_add(1, Ordering::Relaxed);
+        std::fs::read(path).ok().map(Arc::from)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android", test))]
+    fn parse_collection_faces(path: &Path, bytes: &[u8]) -> Vec<CachedFallbackFace> {
+        let count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
+        let cmap_tag = Tag::from_bytes(b"cmap");
+        let mut candidates: Vec<(u32, u32, String)> = Vec::new();
+        for face_index in 0..count {
+            let Ok(face) = TtfFace::parse(bytes, face_index) else {
+                continue;
+            };
+            if face.units_per_em() == 0 {
+                continue;
+            }
+            let italic_penalty = u32::from(face.is_italic() || face.is_oblique()) * 1000;
+            let weight_dist = (i32::from(face.weight().to_number()) - 400).unsigned_abs();
+            let rank = italic_penalty + weight_dist;
+            candidates.push((rank, face_index, extract_face_display_name(&face, path)));
+        }
+        candidates.sort_by_key(|&(rank, face_index, _)| (rank, face_index));
+
+        // Deduplicate faces inside a `.ttc` that share identical raw `cmap` table slices
+        // (common across weights of one family): since candidates are sorted closest-to-Regular
+        // first, keeping the first face per unique cmap preserves 100% of codepoint coverage
+        // while avoiding redundant cmap builds on 9–18 weight system collections.
+        let mut seen_cmap_slices: Vec<&[u8]> = Vec::new();
+        let mut faces = Vec::new();
+        for (_, face_index, name) in candidates {
+            let Ok(face) = TtfFace::parse(bytes, face_index) else {
+                continue;
+            };
+            let raw_cmap = face.raw_face().table(cmap_tag);
+            if let Some(raw) = raw_cmap {
+                if seen_cmap_slices.iter().any(|&prev| {
+                    prev.as_ptr() == raw.as_ptr() && prev.len() == raw.len() || prev == raw
+                }) {
+                    continue;
+                }
+                seen_cmap_slices.push(raw);
+            }
+            let cmap = Arc::new(CmapCache::from_face(&face));
+            faces.push(CachedFallbackFace {
+                face_index,
+                name,
+                cmap,
+            });
+        }
+        faces
+    }
+
+    /// Scan `paths` in priority order for the best outline face covering `codepoint` that is
+    /// not in `already_loaded`, reading each uncached file at most once per process.
+    #[cfg(any(target_os = "macos", target_os = "android", test))]
+    fn find_in_paths(
+        &mut self,
+        paths: &[PathBuf],
+        codepoint: u32,
+        already_loaded: &HashSet<(PathBuf, u32)>,
+    ) -> Option<OsFallbackFont> {
+        if is_os_fallback_ineligible(codepoint) || char::from_u32(codepoint).is_none() {
+            return None;
+        }
+        for path in paths {
+            if let Some(cached_opt) = self.files.get_mut(path) {
+                let Some(entry) = cached_opt.as_mut() else {
+                    continue;
+                };
+                if let Some(matched) = entry.faces.iter().find(|f| {
+                    !already_loaded.contains(&(path.clone(), f.face_index))
+                        && f.cmap.get(codepoint).is_some()
+                }) {
+                    let bytes = match entry.bytes.as_ref().and_then(Weak::upgrade) {
+                        Some(b) => b,
+                        None => {
+                            let Some(b) = Self::read_file_bytes(&self.disk_reads, path) else {
+                                continue;
+                            };
+                            entry.bytes = Some(Arc::downgrade(&b));
+                            b
+                        }
+                    };
+                    return Some(OsFallbackFont {
+                        name: matched.name.clone(),
+                        path: path.clone(),
+                        face_index: matched.face_index,
+                        bytes,
+                        cmap: Some(Arc::clone(&matched.cmap)),
+                    });
+                }
+                continue;
+            }
+
+            // First time this process visits `path`.
+            if !is_font_extension(path) {
+                self.files.insert(path.clone(), None);
+                continue;
+            }
+            // Skip single-face standalone files already loaded into the caller's FontAtlas
+            // without reading them from disk.
+            let ext_is_single = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"));
+            if ext_is_single && already_loaded.contains(&(path.clone(), 0)) {
+                continue;
+            }
+            let Some(bytes) = Self::read_file_bytes(&self.disk_reads, path) else {
+                self.files.insert(path.clone(), None);
+                continue;
+            };
+            let faces = Self::parse_collection_faces(path, &bytes);
+            if faces.is_empty() {
+                self.files.insert(path.clone(), None);
+                continue;
+            }
+            let matched = faces
+                .iter()
+                .find(|f| {
+                    !already_loaded.contains(&(path.clone(), f.face_index))
+                        && f.cmap.get(codepoint).is_some()
+                })
+                .map(|f| (f.face_index, f.name.clone(), Arc::clone(&f.cmap)));
+            let weak = matched.as_ref().map(|_| Arc::downgrade(&bytes));
+            self.files.insert(
+                path.clone(),
+                Some(CachedFallbackFile { bytes: weak, faces }),
+            );
+            if let Some((face_index, name, cmap)) = matched {
+                return Some(OsFallbackFont {
+                    name,
+                    path: path.clone(),
+                    face_index,
+                    bytes,
+                    cmap: Some(cmap),
+                });
             }
         }
         None
     }
 
-    #[cfg(target_os = "android")]
-    {
+    /// Load a specific `(path, face_index)` known to be a candidate (e.g. from Linux
+    /// fontconfig's coverage index), sharing cached bytes and `CmapCache` across lookups
+    /// and across distinct faces within the same `.ttc`/`.otc` collection.
+    #[cfg(any(not(any(target_os = "macos", target_os = "android")), test))]
+    fn load_specific_face(
+        &mut self,
+        path: &Path,
+        face_index: u32,
+        codepoint: u32,
+    ) -> Option<OsFallbackFont> {
+        if !is_font_extension(path) {
+            return None;
+        }
+        if let Some(cached_opt) = self.files.get_mut(path) {
+            let entry = cached_opt.as_mut()?;
+            if let Some(matched) = entry.faces.iter().find(|f| f.face_index == face_index) {
+                matched.cmap.get(codepoint)?;
+                let bytes = match entry.bytes.as_ref().and_then(Weak::upgrade) {
+                    Some(b) => b,
+                    None => {
+                        let b = Self::read_file_bytes(&self.disk_reads, path)?;
+                        entry.bytes = Some(Arc::downgrade(&b));
+                        b
+                    }
+                };
+                return Some(OsFallbackFont {
+                    name: matched.name.clone(),
+                    path: path.to_path_buf(),
+                    face_index,
+                    bytes,
+                    cmap: Some(Arc::clone(&matched.cmap)),
+                });
+            }
+            // Another face index inside an already-cached collection: reuse live bytes if held.
+            let bytes = match entry.bytes.as_ref().and_then(Weak::upgrade) {
+                Some(b) => b,
+                None => Self::read_file_bytes(&self.disk_reads, path)?,
+            };
+            let face = TtfFace::parse(&bytes, face_index).ok()?;
+            if face.units_per_em() == 0 {
+                return None;
+            }
+            let cmap = Arc::new(CmapCache::from_face(&face));
+            let name = extract_face_display_name(&face, path);
+            let covers = cmap.get(codepoint).is_some();
+            if covers {
+                entry.bytes = Some(Arc::downgrade(&bytes));
+            }
+            entry.faces.push(CachedFallbackFace {
+                face_index,
+                name: name.clone(),
+                cmap: Arc::clone(&cmap),
+            });
+            return covers.then(|| OsFallbackFont {
+                name,
+                path: path.to_path_buf(),
+                face_index,
+                bytes,
+                cmap: Some(cmap),
+            });
+        }
+
+        let Some(bytes) = Self::read_file_bytes(&self.disk_reads, path) else {
+            self.files.insert(path.to_path_buf(), None);
+            return None;
+        };
+        let Ok(face) = TtfFace::parse(&bytes, face_index) else {
+            return None;
+        };
+        if face.units_per_em() == 0 {
+            return None;
+        }
+        let cmap = Arc::new(CmapCache::from_face(&face));
+        let name = extract_face_display_name(&face, path);
+        let covers = cmap.get(codepoint).is_some();
+        let entry = CachedFallbackFile {
+            bytes: covers.then(|| Arc::downgrade(&bytes)),
+            faces: vec![CachedFallbackFace {
+                face_index,
+                name: name.clone(),
+                cmap: Arc::clone(&cmap),
+            }],
+        };
+        self.files.insert(path.to_path_buf(), Some(entry));
+        covers.then(|| OsFallbackFont {
+            name,
+            path: path.to_path_buf(),
+            face_index,
+            bytes,
+            cmap: Some(cmap),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_FALLBACK_CACHE: OnceLock<Mutex<CollectionFallbackCache>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+static MACOS_CANDIDATE_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn macos_candidate_paths() -> &'static [PathBuf] {
+    MACOS_CANDIDATE_PATHS.get_or_init(|| {
+        const MACOS_SCRIPT_FONTS: &[&str] = &[
+            "/System/Library/Fonts/PingFangUI.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/Apple Symbols.ttf",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/GeezaPro.ttc",
+            "/System/Library/Fonts/Kohinoor.ttc",
+            "/System/Library/Fonts/ThonburiUI.ttc",
+            "/System/Library/Fonts/Thonburi.ttc",
+            "/System/Library/Fonts/NotoSansArmenian.ttc",
+            "/System/Library/Fonts/NotoSansKannada.ttc",
+        ];
+        MACOS_SCRIPT_FONTS.iter().map(PathBuf::from).collect()
+    })
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_FALLBACK_CACHE: OnceLock<Mutex<CollectionFallbackCache>> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+static ANDROID_CANDIDATE_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn android_candidate_paths() -> &'static [PathBuf] {
+    ANDROID_CANDIDATE_PATHS.get_or_init(|| {
         const ANDROID_PRIORITY_FONTS: &[&str] = &[
             "/system/fonts/NotoSansCJK-Regular.ttc",
             "/system/fonts/NotoSerifCJK-Regular.ttc",
@@ -449,45 +699,106 @@ pub fn find_os_fallback_font_for_codepoint(
             "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
             "/system/fonts/DroidSansFallback.ttf",
         ];
-        let mut checked_paths = HashSet::new();
-        for path_str in ANDROID_PRIORITY_FONTS {
-            let path = PathBuf::from(path_str);
-            checked_paths.insert(path.clone());
-            if let Some(found) = try_load_best_collection_face(&path, ch, already_loaded) {
-                return Some(found);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for p in ANDROID_PRIORITY_FONTS {
+            let pb = PathBuf::from(p);
+            if seen.insert(pb.clone()) {
+                out.push(pb);
             }
         }
         let mut more = Vec::new();
         collect_font_files(Path::new("/system/fonts"), &mut more);
-        for path in more {
-            if !checked_paths.insert(path.clone()) {
-                continue;
-            }
-            if let Some(found) = try_load_best_collection_face(&path, ch, already_loaded) {
-                return Some(found);
+        for pb in more {
+            if seen.insert(pb.clone()) {
+                out.push(pb);
             }
         }
-        None
+        out
+    })
+}
+
+/// Process-wide Linux fontconfig outline coverage index built lazily via ONE `fc-list` call
+/// on the first eligible OS fallback miss (0 ms / 0 subprocesses at startup, 0 `fc-match`
+/// spawns per uncovered codepoint).
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+struct LinuxFcEntry {
+    path: PathBuf,
+    face_index: u32,
+    min_cp: u32,
+    max_cp: u32,
+    ranges: Vec<(u32, u32)>,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+struct LinuxFcFallbackIndex {
+    /// 1 bit per Unicode scalar (`0x11_0000 / 64 = 17,408` words = ~139 KiB) for O(1) instant
+    /// rejection of uncovered codepoints with zero disk I/O and zero subprocesses.
+    union_bits: Vec<u64>,
+    entries: Vec<LinuxFcEntry>,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+impl LinuxFcFallbackIndex {
+    const UNION_WORDS: usize = 0x11_0000 / 64;
+
+    fn parse_weight_dist(s: &str) -> u32 {
+        let trimmed = s.trim();
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            let mut nums = inner
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f32>().ok());
+            if let (Some(lo), Some(hi)) = (nums.next(), nums.next()) {
+                if (lo..=hi).contains(&80.0) {
+                    return 0;
+                }
+                return (80.0 - lo).abs().min((80.0 - hi).abs()).round() as u32;
+            }
+        }
+        trimmed
+            .parse::<f32>()
+            .map_or(80, |w| (w - 80.0).abs().round() as u32)
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "android")))]
-    {
-        // Ask fontconfig for outline-capable candidates matching `:charset=<hex>` in priority order.
-        // We check the first few non-bitmap candidates with `ttf-parser` because fontconfig still
-        // returns its default font on uncovered codepoints (exit 0), and may rank bitmap fonts
-        // (e.g. `NotoColorEmoji.ttf`) ahead of outline fallbacks.
-        let pattern = format!(":charset={codepoint:x}:scalable=true:outline=true");
-        let stdout = run_cmd_stdout_with_timeout(
-            "fc-match",
-            &["-s", "-f", "%{file}\t%{index}\t%{outline}\n", &pattern],
-            FC_COMMAND_TIMEOUT,
-        )?;
-        let mut seen = HashSet::new();
-        let mut inspected = 0usize;
+    fn parse_slant_penalty(s: &str) -> u32 {
+        let trimmed = s.trim();
+        let val = if let Some(inner) = trimmed.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            inner
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.parse::<f32>().ok())
+                .unwrap_or(0.0)
+        } else {
+            trimmed.parse::<f32>().unwrap_or(0.0)
+        };
+        if val > 0.5 {
+            1000
+        } else {
+            0
+        }
+    }
+
+    fn style_penalty(path: &Path) -> u32 {
+        let lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower.contains("serif") || lower.contains("italic") || lower.contains("oblique") {
+            50
+        } else if lower.contains("sans") || lower.contains("mono") || lower.contains("cjk") {
+            0
+        } else {
+            20
+        }
+    }
+
+    fn parse_fc_list_output(stdout: &str) -> Self {
+        let mut union_bits = vec![0u64; Self::UNION_WORDS];
+        let mut ranked: Vec<(u32, LinuxFcEntry)> = Vec::new();
+        let mut seen_keys: HashSet<(PathBuf, u32)> = HashSet::new();
+
         for line in stdout.lines() {
-            if inspected >= 12 {
-                break;
-            }
             let mut parts = line.split('\t');
             let Some(file) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
@@ -496,25 +807,253 @@ pub fn find_os_fallback_font_for_codepoint(
                 .next()
                 .and_then(|s| s.trim().parse::<u32>().ok())
                 .unwrap_or(0);
-            let outline = parts.next().map(str::trim).unwrap_or("");
-            if outline.eq_ignore_ascii_case("false") {
-                continue;
-            }
+            let weight_str = parts.next().unwrap_or("");
+            let slant_str = parts.next().unwrap_or("");
+            let charset_str = parts.next().unwrap_or("");
+
             let path = PathBuf::from(file);
             if !is_font_extension(&path) {
                 continue;
             }
-            let key = (path.clone(), face_index);
-            if already_loaded.contains(&key) || !seen.insert(key) {
+            if !seen_keys.insert((path.clone(), face_index)) {
                 continue;
             }
-            inspected += 1;
-            if let Some(found) = try_load_os_fallback_face(&path, face_index, ch) {
+
+            let mut ranges: Vec<(u32, u32)> = Vec::new();
+            for tok in charset_str.split_ascii_whitespace() {
+                let (lo, hi) = if let Some((a, b)) = tok.split_once('-') {
+                    let (Ok(lo), Ok(hi)) = (u32::from_str_radix(a, 16), u32::from_str_radix(b, 16))
+                    else {
+                        continue;
+                    };
+                    (lo, hi.min(0x10_FFFF))
+                } else {
+                    let Ok(cp) = u32::from_str_radix(tok, 16) else {
+                        continue;
+                    };
+                    (cp, cp)
+                };
+                if lo > 0x10_FFFF || lo > hi {
+                    continue;
+                }
+                ranges.push((lo, hi));
+                for cp in lo..=hi {
+                    union_bits[(cp >> 6) as usize] |= 1u64 << (cp & 63);
+                }
+            }
+            if ranges.is_empty() {
+                continue;
+            }
+            ranges.sort_unstable_by_key(|&(lo, _)| lo);
+            let min_cp = ranges[0].0;
+            let max_cp = ranges.last().map_or(0, |&(_, hi)| hi);
+            let rank = Self::parse_slant_penalty(slant_str)
+                + Self::parse_weight_dist(weight_str)
+                + Self::style_penalty(&path);
+            ranked.push((
+                rank,
+                LinuxFcEntry {
+                    path,
+                    face_index,
+                    min_cp,
+                    max_cp,
+                    ranges,
+                },
+            ));
+        }
+
+        ranked.sort_by(|(ra, a), (rb, b)| {
+            ra.cmp(rb)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.face_index.cmp(&b.face_index))
+        });
+
+        Self {
+            union_bits,
+            entries: ranked.into_iter().map(|(_, e)| e).collect(),
+        }
+    }
+
+    #[inline]
+    fn may_cover(&self, codepoint: u32) -> bool {
+        if codepoint > 0x10_FFFF {
+            return false;
+        }
+        (self.union_bits[(codepoint >> 6) as usize] & (1u64 << (codepoint & 63))) != 0
+    }
+
+    fn candidates_for<'a>(
+        &'a self,
+        codepoint: u32,
+        already_loaded: &'a HashSet<(PathBuf, u32)>,
+    ) -> impl Iterator<Item = (&'a Path, u32)> + 'a {
+        self.entries.iter().filter_map(move |e| {
+            if codepoint < e.min_cp || codepoint > e.max_cp {
+                return None;
+            }
+            let idx = e.ranges.partition_point(|&(_, hi)| hi < codepoint);
+            let &(lo, _) = e.ranges.get(idx)?;
+            if codepoint < lo {
+                return None;
+            }
+            if already_loaded.contains(&(e.path.clone(), e.face_index)) {
+                return None;
+            }
+            Some((e.path.as_path(), e.face_index))
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+static LINUX_FC_INDEX: OnceLock<LinuxFcFallbackIndex> = OnceLock::new();
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+static LINUX_FILE_CACHE: OnceLock<Mutex<CollectionFallbackCache>> = OnceLock::new();
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+fn linux_fc_index() -> &'static LinuxFcFallbackIndex {
+    LINUX_FC_INDEX.get_or_init(|| {
+        match run_cmd_stdout_with_timeout(
+            "fc-list",
+            &[
+                ":scalable=true:outline=true",
+                "-f",
+                "%{file}\t%{index}\t%{weight}\t%{slant}\t%{charset}\n",
+            ],
+            FC_COMMAND_TIMEOUT,
+        ) {
+            Some(stdout) => LinuxFcFallbackIndex::parse_fc_list_output(&stdout),
+            None => LinuxFcFallbackIndex {
+                union_bits: vec![0u64; LinuxFcFallbackIndex::UNION_WORDS],
+                entries: Vec::new(),
+            },
+        }
+    })
+}
+
+/// Probe the host OS once for an outline font covering `codepoint`, skipping bitmap-only fonts
+/// (`units_per_em() == 0`), ineligible non-script codepoints (PUA/non-characters/controls), and
+/// any `(path, face_index)` already present in `already_loaded`.
+///
+/// Backed by a process-wide lazy cache on every platform:
+/// - **0 ms, 0 disk reads, and 0 subprocesses at startup**;
+/// - **macOS / Android:** each candidate system font file is read and indexed into a lightweight
+///   `CmapCache` at most once per process; subsequent misses resolve in memory with 0 disk I/O;
+/// - **Linux:** a single lazy `fc-list` outline coverage index with a ~139 KiB union bitset
+///   answers uncovered codepoints in nanoseconds with 0 `fc-match` subprocesses.
+pub fn find_os_fallback_font_for_codepoint(
+    codepoint: u32,
+    already_loaded: &HashSet<(PathBuf, u32)>,
+) -> Option<OsFallbackFont> {
+    if is_os_fallback_ineligible(codepoint) || char::from_u32(codepoint).is_none() {
+        return None;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let cache = MACOS_FALLBACK_CACHE.get_or_init(|| Mutex::new(CollectionFallbackCache::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.find_in_paths(macos_candidate_paths(), codepoint, already_loaded)
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let cache =
+            ANDROID_FALLBACK_CACHE.get_or_init(|| Mutex::new(CollectionFallbackCache::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.find_in_paths(android_candidate_paths(), codepoint, already_loaded)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    {
+        let index = linux_fc_index();
+        if !index.may_cover(codepoint) {
+            return None;
+        }
+        // Only invoke `fc-match` when the cached `fc-list` index confirms at least one
+        // not-yet-loaded outline font covers `codepoint`: uncovered codepoints return in ~2 ns
+        // with zero subprocesses, while genuine new scripts preserve Fontconfig's exact native
+        // font preference order.
+        index.candidates_for(codepoint, already_loaded).next()?;
+        let cache = LINUX_FILE_CACHE.get_or_init(|| Mutex::new(CollectionFallbackCache::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+
+        let pattern = format!(":charset={codepoint:x}:scalable=true:outline=true");
+        if let Some(stdout) = run_cmd_stdout_with_timeout(
+            "fc-match",
+            &["-s", "-f", "%{file}\t%{index}\t%{outline}\n", &pattern],
+            FC_COMMAND_TIMEOUT,
+        ) {
+            let mut seen = HashSet::new();
+            let mut inspected = 0usize;
+            for line in stdout.lines() {
+                if inspected >= 12 {
+                    break;
+                }
+                let mut parts = line.split('\t');
+                let Some(file) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let face_index = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let outline = parts.next().map(str::trim).unwrap_or("");
+                if outline.eq_ignore_ascii_case("false") {
+                    continue;
+                }
+                let path = PathBuf::from(file);
+                if !is_font_extension(&path) {
+                    continue;
+                }
+                let key = (path.clone(), face_index);
+                if already_loaded.contains(&key) || !seen.insert(key) {
+                    continue;
+                }
+                inspected += 1;
+                if let Some(found) = guard.load_specific_face(&path, face_index, codepoint) {
+                    return Some(found);
+                }
+            }
+        }
+
+        for (path, face_index) in index.candidates_for(codepoint, already_loaded) {
+            if let Some(found) = guard.load_specific_face(path, face_index, codepoint) {
                 return Some(found);
             }
         }
         None
     }
+}
+
+/// Batch counterpart to [`find_os_fallback_font_for_codepoint`]: resolves a deduplicated set
+/// of OS fallback fonts covering as many eligible codepoints in `codepoints` as possible,
+/// skipping any `(path, face_index)` already in `already_loaded` or already added earlier in
+/// this batch.
+pub fn find_os_fallback_fonts_for_codepoints(
+    codepoints: &[u32],
+    already_loaded: &HashSet<(PathBuf, u32)>,
+) -> Vec<OsFallbackFont> {
+    let mut loaded_keys = already_loaded.clone();
+    let mut discovered: Vec<OsFallbackFont> = Vec::new();
+    let mut seen_cps: HashSet<u32> = HashSet::new();
+
+    for &cp in codepoints {
+        if !seen_cps.insert(cp) || is_os_fallback_ineligible(cp) {
+            continue;
+        }
+        if discovered
+            .iter()
+            .any(|f| f.cmap.as_ref().is_some_and(|c| c.get(cp).is_some()))
+        {
+            continue;
+        }
+        if let Some(font) = find_os_fallback_font_for_codepoint(cp, &loaded_keys) {
+            loaded_keys.insert((font.path.clone(), font.face_index));
+            discovered.push(font);
+        }
+    }
+    discovered
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
@@ -835,5 +1374,136 @@ mod tests {
         let cl = lazy.glyph(cous_l, Face::Bold, 'g');
         assert_eq!(eager.slot_curves(ce), lazy.slot_curves(cl));
         assert!(lazy.loaded_font_count() >= 7);
+    }
+
+    #[test]
+    fn collection_fallback_cache_reads_each_candidate_at_most_once_across_500_uncovered_codepoints()
+    {
+        let dir = assets_fonts_dir();
+        let cousine = dir.join("Cousine-Regular.ttf");
+        let dejavu = dir.join("DejaVuSans.ttf");
+        let meslo = dir.join("MesloLGS-NF-Mono.ttf");
+        let missing = dir.join("NonexistentFallback.ttc");
+        let paths = vec![cousine.clone(), dejavu.clone(), meslo.clone(), missing];
+
+        // Mark Cousine already loaded: standalone single-face `.ttf` must be skipped without disk I/O.
+        let mut already_loaded = HashSet::new();
+        already_loaded.insert((cousine, 0));
+
+        let mut cache = CollectionFallbackCache::new();
+
+        // Probe 600+ uncovered codepoints across rare astral blocks, PUA, and non-characters.
+        let mut probed = 0usize;
+        for cp in (0x1FA80u32..0x1FC00u32)
+            .chain(0x10340..0x10390)
+            .chain(0xE000..0xE050)
+            .chain(0x10_FF00..0x10_FF80)
+        {
+            assert!(
+                cache.find_in_paths(&paths, cp, &already_loaded).is_none(),
+                "expected miss for U+{cp:04X}"
+            );
+            probed += 1;
+        }
+        assert!(probed > 500);
+
+        // Only DejaVuSans, MesloLGS, and the single ENOENT attempt may touch disk: at most 3
+        // reads total across 600+ probes, and ZERO reads of already-loaded Cousine-Regular.ttf.
+        assert_eq!(
+            cache.disk_reads(),
+            3,
+            "each uncached candidate file must be read at most once across 600+ misses"
+        );
+
+        // Now probe a covered codepoint from DejaVuSans (e.g. 'Ж' U+0416 or '∑' U+2211):
+        // triggers 1 read to hand live bytes (since unused miss bytes were dropped via Weak).
+        let hit1 = cache
+            .find_in_paths(&paths, '∑' as u32, &already_loaded)
+            .expect("DejaVuSans covers U+2211");
+        assert_eq!(hit1.path, dejavu);
+        assert!(hit1.cmap.is_some());
+        assert_eq!(cache.disk_reads(), 4);
+
+        // While `hit1.bytes` stays alive (as in a live FontAtlas), a second lookup against the
+        // same file upgrades the `Weak<[u8]>` with ZERO additional disk reads.
+        let hit2 = cache
+            .find_in_paths(&paths, '∫' as u32, &already_loaded)
+            .expect("DejaVuSans covers U+222B");
+        assert!(Arc::ptr_eq(&hit1.bytes, &hit2.bytes));
+        assert_eq!(cache.disk_reads(), 4);
+    }
+
+    #[test]
+    fn os_fallback_ineligible_skips_pua_nonchars_and_controls_while_allowing_scripts() {
+        for cp in [
+            0x0000, 0x001F, 0x0020, 0x007F, 0x00A0, 0x200D, 0xD800, 0xE000, 0xF8FF, 0xFDD0, 0xFDEF,
+            0xFE0F, 0xFFFE, 0xFFFF, 0x1FFFE, 0xE0020, 0xE0100, 0xF0000, 0x10_FFFD, 0x10_FFFF,
+        ] {
+            assert!(
+                is_os_fallback_ineligible(cp),
+                "U+{cp:04X} should be ineligible for OS fallback probing"
+            );
+        }
+        for cp in [
+            'A' as u32,
+            '漢' as u32,
+            '한' as u32,
+            'क' as u32,
+            'ع' as u32,
+            '∑' as u32,
+            0x1D400, // Mathematical Bold Capital A
+            0x1FA8B, // Eligible astral symbol (handled by fast cache/bitset)
+        ] {
+            assert!(
+                !is_os_fallback_ineligible(cp),
+                "U+{cp:04X} must remain eligible for OS fallback probing"
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    #[test]
+    fn linux_fc_index_parses_variable_weights_ranges_and_rejects_uncovered_in_bitset() {
+        let sample = "\
+/usr/share/fonts/test/TestSerif-Regular.ttf\t0\t80\t0\t4e00-4e50 6f22\n\
+/usr/share/fonts/test/TestSans-Bold.ttf\t0\t200\t0\t4e00-9fff\n\
+/usr/share/fonts/test/TestSans-Italic.ttf\t0\t[0 210]\t100\t4e00-9fff\n\
+/usr/share/fonts/test/TestSans-VF.ttf\t1\t[0 210]\t0\t4e00-9fff 20000-20010\n\
+/usr/share/fonts/test/NotAFont.pfb\t0\t80\t0\t4e00-9fff\n";
+        let idx = LinuxFcFallbackIndex::parse_fc_list_output(sample);
+        assert!(idx.may_cover(0x4E2D));
+        assert!(idx.may_cover(0x20005));
+        assert!(!idx.may_cover(0x1FA8B));
+        assert!(!idx.may_cover(0x3000));
+
+        let empty = HashSet::new();
+        let cands: Vec<_> = idx.candidates_for(0x4E2D, &empty).collect();
+        // Variable upright sans covering Regular (80 in [0 210]) ranks ahead of Serif, Bold, Italic.
+        assert_eq!(
+            cands[0],
+            (Path::new("/usr/share/fonts/test/TestSans-VF.ttf"), 1)
+        );
+        assert_eq!(
+            cands[1],
+            (Path::new("/usr/share/fonts/test/TestSerif-Regular.ttf"), 0)
+        );
+        assert_eq!(
+            cands[2],
+            (Path::new("/usr/share/fonts/test/TestSans-Bold.ttf"), 0)
+        );
+        assert_eq!(
+            cands[3],
+            (Path::new("/usr/share/fonts/test/TestSans-Italic.ttf"), 0)
+        );
+        assert_eq!(cands.len(), 4, "non-TTF/OTF .pfb entry must be ignored");
+
+        // Skipping already_loaded excludes the top face cleanly.
+        let mut loaded = HashSet::new();
+        loaded.insert((PathBuf::from("/usr/share/fonts/test/TestSans-VF.ttf"), 1));
+        let next: Vec<_> = idx.candidates_for(0x4E2D, &loaded).collect();
+        assert_eq!(
+            next[0],
+            (Path::new("/usr/share/fonts/test/TestSerif-Regular.ttf"), 0)
+        );
     }
 }

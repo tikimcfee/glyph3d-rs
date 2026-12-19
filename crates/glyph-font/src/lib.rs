@@ -85,8 +85,9 @@ pub use sprites::{
     SPRITE_VERSION,
 };
 pub use system::{
-    find_os_fallback_font_for_codepoint, normalize_family_key, resolve_family_chain,
-    resolve_family_spec, system_font_dirs, OsFallbackFont,
+    find_os_fallback_font_for_codepoint, find_os_fallback_fonts_for_codepoints,
+    normalize_family_key, resolve_family_chain, resolve_family_spec, system_font_dirs,
+    OsFallbackFont,
 };
 pub use text_run::{
     char_display_width, cluster_display_width, grapheme_clusters, is_blank_cluster,

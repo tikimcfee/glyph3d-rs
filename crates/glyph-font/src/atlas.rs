@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
 #[cfg(feature = "term-cells")]
 use term_cells::{attrs, Cell, Screen, CLUSTER_BASE};
-use ttf_parser::{Face as TtfFace, GlyphId, Rect, Tag};
+use ttf_parser::{cmap::Format as CmapFormat, Face as TtfFace, GlyphId, PlatformId, Rect, Tag};
 
 use crate::buffer::{DirtyUpdate, SlugBuffer, TextureBacking};
 use crate::constants::{BLANK_SLOT, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE};
@@ -259,8 +259,39 @@ struct CmapRange {
     start_gid: u16,
 }
 
+/// Select the single highest-priority Unicode `cmap` subtable of `face`
+/// (preferring Format 12/13 full-repertoire over Format 4 BMP, and Windows over Unicode)
+/// so large multi-platform fonts (especially CJK `.ttc` collections) are scanned once rather
+/// than iterating duplicate Platform 0 + Platform 3 subtables.
+fn best_unicode_cmap_subtable<'a>(face: &TtfFace<'a>) -> Option<ttf_parser::cmap::Subtable<'a>> {
+    let cmap = face.tables().cmap?;
+    cmap.subtables
+        .into_iter()
+        .filter(|st| {
+            st.is_unicode()
+                && !matches!(
+                    st.format,
+                    CmapFormat::UnicodeVariationSequences(_) | CmapFormat::MixedCoverage
+                )
+        })
+        .max_by_key(|st| {
+            let format_rank: u8 = match st.format {
+                CmapFormat::SegmentedCoverage(_) => 4,
+                CmapFormat::ManyToOneRangeMappings(_) => 3,
+                CmapFormat::SegmentMappingToDeltaValues(_) => 2,
+                _ => 1,
+            };
+            let platform_rank: u8 = match st.platform_id {
+                PlatformId::Windows => 2,
+                PlatformId::Unicode => 1,
+                _ => 0,
+            };
+            (format_rank, platform_rank)
+        })
+}
+
 #[derive(Clone, Debug)]
-struct CmapCache {
+pub(crate) struct CmapCache {
     /// Direct LUT for ASCII `0..128` (`0` = unmapped).
     ascii: [u16; 128],
     /// Sorted, non-overlapping contiguous `(codepoint, gid)` runs for `cp >= 128`.
@@ -268,31 +299,26 @@ struct CmapCache {
 }
 
 impl CmapCache {
-    fn from_face(face: &TtfFace<'_>) -> Self {
+    pub(crate) fn from_face(face: &TtfFace<'_>) -> Self {
         let mut ascii = [0u16; 128];
         let mut non_ascii: Vec<(u32, u16)> = Vec::new();
-        if let Some(cmap) = face.tables().cmap {
-            for subtable in cmap.subtables {
-                if !subtable.is_unicode() {
-                    continue;
+        if let Some(subtable) = best_unicode_cmap_subtable(face) {
+            subtable.codepoints(|cp| {
+                if char::from_u32(cp).is_none() {
+                    return;
                 }
-                subtable.codepoints(|cp| {
-                    let Some(ch) = char::from_u32(cp) else {
-                        return;
-                    };
-                    let Some(gid) = face.glyph_index(ch) else {
-                        return;
-                    };
-                    if gid.0 == 0 {
-                        return;
-                    }
-                    if cp < 128 {
-                        ascii[cp as usize] = gid.0;
-                    } else {
-                        non_ascii.push((cp, gid.0));
-                    }
-                });
-            }
+                let Some(gid) = subtable.glyph_index(cp) else {
+                    return;
+                };
+                if gid.0 == 0 {
+                    return;
+                }
+                if cp < 128 {
+                    ascii[cp as usize] = gid.0;
+                } else {
+                    non_ascii.push((cp, gid.0));
+                }
+            });
         }
         non_ascii.sort_unstable();
         non_ascii.dedup();
@@ -320,7 +346,7 @@ impl CmapCache {
     }
 
     #[inline]
-    fn get(&self, cp: u32) -> Option<u16> {
+    pub(crate) fn get(&self, cp: u32) -> Option<u16> {
         if cp < 128 {
             let gid = self.ascii[cp as usize];
             return (gid != 0).then_some(gid);
@@ -1531,7 +1557,7 @@ impl FontAtlas {
             false,
             line_height_scale,
             None,
-            None,
+            os_font.cmap,
         )
         .ok()?;
         self.os_fallback_loaded_keys

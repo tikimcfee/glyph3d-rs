@@ -696,4 +696,32 @@ fn lazy_os_script_fallback_discovers_cjk_once_and_caches_misses() {
     assert_eq!((mixed[2].col_offset, mixed[2].span_cols), (3, 1));
     assert_eq!(mixed[1].slot, han);
     assert_eq!(text_display_cols("A漢B"), 4);
+
+    // Probing 500+ uncovered astral / PUA / non-character codepoints stays fast (cached
+    // in-memory index, zero per-codepoint subprocess storm) and resolves cleanly to tofu.
+    for cp in (0x1FA80u32..0x1FC00u32).chain(0x10_FE00..0x10_FF00) {
+        let slot = atlas.glyph_u32(neon, Face::Regular, cp);
+        assert_ne!(slot, BLANK_SLOT, "U+{cp:04X} should fall back to U+FFFD");
+    }
+
+    // Batch discovery returns deduplicated OS fallback fonts covering CJK while ignoring
+    // ineligible / uncovered codepoints.
+    let batch_cps: Vec<u32> = std::iter::once('漢' as u32)
+        .chain(std::iter::once('字' as u32))
+        .chain(0x1FA80u32..0x1FB00u32)
+        .chain(0x10_FF00..0x10_FF40)
+        .collect();
+    let empty_loaded = std::collections::HashSet::new();
+    let found = glyph_font::find_os_fallback_fonts_for_codepoints(&batch_cps, &empty_loaded);
+    assert!(
+        !found.is_empty(),
+        "batch OS fallback must discover at least one CJK font"
+    );
+    let unique_keys: std::collections::HashSet<_> =
+        found.iter().map(|f| (&f.path, f.face_index)).collect();
+    assert_eq!(
+        unique_keys.len(),
+        found.len(),
+        "batch OS fallback must not return duplicate (path, face_index) entries"
+    );
 }
