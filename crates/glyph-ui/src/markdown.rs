@@ -1174,28 +1174,76 @@ fn wrap_literal_line_with_links(
     out
 }
 
-fn char_budgets(content_width_px: f32, font_px: f32) -> (usize, usize) {
-    let clamped = clean_non_neg(font_px).clamp(9.0, 18.0);
-    let small_px = (clamped - 1.5).clamp(8.5, 15.0);
-    let tiny_px = (clamped - 2.5).clamp(8.0, 14.0);
-    let body_chars = ((content_width_px - 8.0).max(60.0) / (small_px * 0.6))
+/// Minimum supported logical font size (px) for Guide / File Viewer document content.
+pub const CONTENT_MIN_FONT_PX: f32 = 8.0;
+/// Maximum supported logical font size (px) for Guide / File Viewer document content.
+pub const CONTENT_MAX_FONT_PX: f32 = 48.0;
+
+/// Compute `(heading_px, body_px, code_px)` for Guide / File Viewer document content at `font_px`.
+///
+/// Matches the historical `13.0 -> (13.0, 11.5, 10.5)` defaults verbatim while scaling smoothly
+/// across [`CONTENT_MIN_FONT_PX`]..=[`CONTENT_MAX_FONT_PX`].
+#[must_use]
+pub fn content_font_sizes(font_px: f32) -> (f32, f32, f32) {
+    let base = clean_non_neg(font_px).clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX);
+    let small = (base - 1.5).clamp(7.5, CONTENT_MAX_FONT_PX - 1.5);
+    let tiny = (base - 2.5).clamp(7.0, CONTENT_MAX_FONT_PX - 2.5);
+    (base, small, tiny)
+}
+
+/// Compute the scaled source-code line-number gutter width (px) for `font_px` (`46px` at `13px`).
+#[must_use]
+pub fn content_source_gutter_width(font_px: f32) -> f32 {
+    let base = clean_non_neg(font_px).clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX);
+    (46.0 * (base / 13.0)).round().max(36.0)
+}
+
+fn sanitize_aspect(char_aspect: f32) -> f32 {
+    if char_aspect.is_finite() && char_aspect > 0.1 && char_aspect <= 2.0 {
+        char_aspect
+    } else {
+        0.6
+    }
+}
+
+fn char_budgets_with_aspect(
+    content_width_px: f32,
+    font_px: f32,
+    char_aspect: f32,
+) -> (usize, usize) {
+    let (_, small_px, tiny_px) = content_font_sizes(font_px);
+    let aspect = sanitize_aspect(char_aspect);
+    let body_chars = ((content_width_px - 8.0).max(60.0) / (small_px * aspect))
         .floor()
-        .max(16.0) as usize;
-    let code_chars = ((content_width_px - 22.0).max(60.0) / (tiny_px * 0.6))
+        .max(12.0) as usize;
+    let code_chars = ((content_width_px - 22.0).max(60.0) / (tiny_px * aspect))
         .floor()
-        .max(16.0) as usize;
+        .max(12.0) as usize;
     (body_chars, code_chars)
 }
 
 /// Lay out one [`GuideSection`] into wrapped [`GuideDisplayLine`]s for `content_width_px` and
-/// `font_px`, preserving clickable inline links and autolinks.
+/// `font_px` using the default `0.6` monospace aspect ratio, preserving clickable inline links and
+/// autolinks.
 #[must_use]
 pub fn layout_guide_section(
     section: &GuideSection,
     content_width_px: f32,
     font_px: f32,
 ) -> Vec<GuideDisplayLine> {
-    let (body_chars, code_chars) = char_budgets(content_width_px, font_px);
+    layout_guide_section_with_aspect(section, content_width_px, font_px, 0.6)
+}
+
+/// Lay out one [`GuideSection`] into wrapped [`GuideDisplayLine`]s for `content_width_px`,
+/// `font_px`, and live `char_aspect`, preserving clickable inline links and autolinks.
+#[must_use]
+pub fn layout_guide_section_with_aspect(
+    section: &GuideSection,
+    content_width_px: f32,
+    font_px: f32,
+    char_aspect: f32,
+) -> Vec<GuideDisplayLine> {
+    let (body_chars, code_chars) = char_budgets_with_aspect(content_width_px, font_px, char_aspect);
     let mut out: Vec<GuideDisplayLine> = Vec::new();
     for (idx, block) in section.blocks.iter().enumerate() {
         if idx > 0 && !matches!(out.last().map(|l| &l.kind), Some(GuideLineKind::Blank)) {
@@ -1220,7 +1268,7 @@ pub fn layout_markdown_snippet(
     font_px: f32,
 ) -> Vec<GuideDisplayLine> {
     let sections = parse_guide_markdown(markdown);
-    let (body_chars, code_chars) = char_budgets(content_width_px, font_px);
+    let (body_chars, code_chars) = char_budgets_with_aspect(content_width_px, font_px, 0.6);
     let mut out: Vec<GuideDisplayLine> = Vec::new();
     let multi = sections.len() > 1;
     for (s_idx, sec) in sections.iter().enumerate() {
@@ -1249,12 +1297,25 @@ pub fn layout_markdown_snippet(
 /// lines (`1`-based `source_line`) with UTF-8 wrapping and clickable autolinks.
 #[must_use]
 pub fn layout_plain_text(text: &str, content_width_px: f32, font_px: f32) -> Vec<GuideDisplayLine> {
-    let clamped = clean_non_neg(font_px).clamp(9.0, 18.0);
-    let tiny_px = (clamped - 2.5).clamp(8.0, 14.0);
-    // Reserve 54 px for the line-number gutter + separator.
-    let code_chars = ((content_width_px - 60.0).max(48.0) / (tiny_px * 0.6))
+    layout_plain_text_with_aspect(text, content_width_px, font_px, 0.6)
+}
+
+/// Lay out a plain-text / source-code file into numbered [`GuideLineKind::SourceLine`] visual
+/// lines (`1`-based `source_line`) using `font_px` and live `char_aspect`.
+#[must_use]
+pub fn layout_plain_text_with_aspect(
+    text: &str,
+    content_width_px: f32,
+    font_px: f32,
+    char_aspect: f32,
+) -> Vec<GuideDisplayLine> {
+    let (_, _, tiny_px) = content_font_sizes(font_px);
+    let aspect = sanitize_aspect(char_aspect);
+    // Reserve scaled gutter width + 14 px separator/padding (`60 px` at default `13 px`).
+    let gutter_reserve = content_source_gutter_width(font_px) + 14.0;
+    let code_chars = ((content_width_px - gutter_reserve).max(48.0) / (tiny_px * aspect))
         .floor()
-        .max(12.0) as usize;
+        .max(10.0) as usize;
     let mut out = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
         let line_no = (idx + 1).min(u32::MAX as usize) as u32;

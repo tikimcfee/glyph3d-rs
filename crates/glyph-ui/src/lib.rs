@@ -40,13 +40,15 @@ pub use dock::{
 };
 pub use draw::{UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText};
 pub use guide::{
-    build_guide, clean_inline_markdown, guide_content_width_px, guide_content_width_px_for,
-    guide_link_at, guide_rendered_links, guide_visible_lines, layout_document,
-    layout_guide_section, layout_markdown_snippet, layout_plain_text, parse_guide_link_hit,
-    parse_guide_markdown, parse_inline_spans, slugify_heading, wrap_chars, wrap_text_with_links,
-    DocumentMode, GuideBlock, GuideDisplayLine, GuideLineKind, GuideModel, GuideSection,
-    GuideTabItem, InlineSpan, InlineStyle, RenderedGuideLink, WrappedLinkSpan, DEFAULT_CHAR_ASPECT,
-    GUIDE_DEFAULT_SIZE,
+    build_guide, clean_inline_markdown, content_font_sizes, content_source_gutter_width,
+    guide_content_width_px, guide_content_width_px_for, guide_line_height, guide_link_at,
+    guide_rendered_links, guide_source_gutter_width, guide_visible_lines, guide_visible_lines_for,
+    layout_document, layout_guide_section, layout_guide_section_with_aspect,
+    layout_markdown_snippet, layout_plain_text, layout_plain_text_with_aspect,
+    parse_guide_link_hit, parse_guide_markdown, parse_inline_spans, slugify_heading, wrap_chars,
+    wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine, GuideLineKind, GuideModel,
+    GuideSection, GuideTabItem, InlineSpan, InlineStyle, RenderedGuideLink, WrappedLinkSpan,
+    CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX, DEFAULT_CHAR_ASPECT, GUIDE_DEFAULT_SIZE,
 };
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
 pub use links::{

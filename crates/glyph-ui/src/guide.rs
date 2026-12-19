@@ -16,10 +16,12 @@ use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
 
 pub use crate::markdown::{
-    clean_inline_markdown, layout_document, layout_guide_section, layout_markdown_snippet,
-    layout_plain_text, parse_guide_markdown, parse_inline_spans, slugify_heading, wrap_chars,
-    wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine, GuideLineKind, GuideSection,
-    InlineSpan, InlineStyle, WrappedLinkSpan,
+    clean_inline_markdown, content_font_sizes, content_source_gutter_width, layout_document,
+    layout_guide_section, layout_guide_section_with_aspect, layout_markdown_snippet,
+    layout_plain_text, layout_plain_text_with_aspect, parse_guide_markdown, parse_inline_spans,
+    slugify_heading, wrap_chars, wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine,
+    GuideLineKind, GuideSection, InlineSpan, InlineStyle, WrappedLinkSpan, CONTENT_MAX_FONT_PX,
+    CONTENT_MIN_FONT_PX,
 };
 
 /// Default logical window size `(width, height)` for the floating Stage User Guide / File Viewer.
@@ -27,6 +29,9 @@ pub const GUIDE_DEFAULT_SIZE: (f32, f32) = (860.0, 620.0);
 /// Default monospace cell aspect ratio (`advance / font_px`) used when a host does not pass live
 /// font metrics into [`GuideModel::char_aspect`].
 pub const DEFAULT_CHAR_ASPECT: f32 = 0.6;
+/// Baseline UI font size (px) corresponding to the historical `20 px` line pitch and `46 px`
+/// source-line gutter.
+const BASE_GUIDE_FONT_PX: f32 = 13.0;
 
 fn default_char_aspect() -> f32 {
     DEFAULT_CHAR_ASPECT
@@ -38,10 +43,22 @@ const CONTENT_PAD: f32 = 12.0;
 const CONTENT_GAP: f32 = 7.0;
 const SEARCH_BAR_H: f32 = 30.0;
 const SECTION_HEADER_H: f32 = 26.0;
-const LINE_H: f32 = 20.0;
 const SCROLLBAR_W: f32 = 5.0;
 const SCROLLBAR_GAP: f32 = 8.0;
-const SOURCE_GUTTER_W: f32 = 46.0;
+
+/// Compute the scaled visual row height (px) for Guide / File Viewer content at `content_font_px`
+/// (`20.0 px` exact parity at `13.0 px`).
+#[must_use]
+pub fn guide_line_height(content_font_px: f32) -> f32 {
+    let px = clean_non_neg(content_font_px).clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX);
+    (px * (20.0 / BASE_GUIDE_FONT_PX)).round().max(12.0)
+}
+
+/// Compute the scaled source-line gutter width (px) for `content_font_px` (`46.0 px` at `13.0 px`).
+#[must_use]
+pub fn guide_source_gutter_width(content_font_px: f32) -> f32 {
+    content_source_gutter_width(content_font_px)
+}
 
 /// One left-pane navigation tab in [`GuideModel`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +92,10 @@ pub struct GuideModel {
     /// Defaults to [`DEFAULT_CHAR_ASPECT`] (`0.6`).
     #[serde(default = "default_char_aspect")]
     pub char_aspect: f32,
+    /// Optional content font size override (logical px, clamped to `8..=48`). When `None`,
+    /// document content inherits `theme.font_px`.
+    #[serde(default)]
+    pub content_font_px: Option<f32>,
     pub tabs: Vec<GuideTabItem>,
     pub active_title: String,
     pub active_index: usize,
@@ -95,6 +116,7 @@ impl Default for GuideModel {
             can_go_back: false,
             focus_line: None,
             char_aspect: DEFAULT_CHAR_ASPECT,
+            content_font_px: None,
             tabs: Vec::new(),
             active_title: String::new(),
             active_index: 0,
@@ -124,6 +146,17 @@ impl GuideModel {
         } else {
             DEFAULT_CHAR_ASPECT
         }
+    }
+
+    /// Effective clamped document content font size in logical pixels (`8..=48`), falling back to
+    /// `fallback_px` when [`Self::content_font_px`] is `None` or non-finite.
+    #[must_use]
+    pub fn effective_content_font_px(&self, fallback_px: f32) -> f32 {
+        let raw = self
+            .content_font_px
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(fallback_px);
+        clean_non_neg(raw).clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX)
     }
 }
 
@@ -160,9 +193,17 @@ pub fn guide_content_width_px(size: (f32, f32)) -> f32 {
     guide_content_width_px_for(size, true)
 }
 
-/// Compute how many wrapped visual lines fit inside the content viewport for a given `size`.
+/// Compute how many wrapped visual lines fit inside the content viewport for `size` at the
+/// default `13 px` content font size.
 #[must_use]
 pub fn guide_visible_lines(size: (f32, f32)) -> usize {
+    guide_visible_lines_for(size, BASE_GUIDE_FONT_PX)
+}
+
+/// Compute how many wrapped visual lines fit inside the content viewport for `size` at
+/// `content_font_px`.
+#[must_use]
+pub fn guide_visible_lines_for(size: (f32, f32), content_font_px: f32) -> usize {
     let h = clean_non_neg(size.1);
     let header_h = HEADER_H.min(h * 0.2);
     let footer_h = FOOTER_H.min(h * 0.2);
@@ -170,12 +211,17 @@ pub fn guide_visible_lines(size: (f32, f32)) -> usize {
     let view_h =
         (body_h - CONTENT_PAD * 2.0 - SEARCH_BAR_H - CONTENT_GAP - SECTION_HEADER_H - CONTENT_GAP)
             .max(0.0);
-    (view_h / LINE_H).floor() as usize
+    (view_h / guide_line_height(content_font_px)).floor() as usize
 }
 
-/// Compute the visible `[start, end)` line slice rendered by [`build_guide`] for `model` and `size`.
-fn visible_line_range(model: &GuideModel, size: (f32, f32)) -> (usize, usize) {
-    let visible = guide_visible_lines(size).max(1);
+/// Compute the visible `[start, end)` line slice rendered by [`build_guide`] for `model` and `size`
+/// at `content_font_px`.
+fn visible_line_range_for(
+    model: &GuideModel,
+    size: (f32, f32),
+    content_font_px: f32,
+) -> (usize, usize) {
+    let visible = guide_visible_lines_for(size, content_font_px).max(1);
     let total = model.lines.len();
     let start = model.scroll_offset.min(total.saturating_sub(visible));
     let end = (start + visible).min(total);
@@ -196,13 +242,22 @@ fn line_kind_supports_links(kind: &GuideLineKind) -> bool {
 }
 
 /// Exact `[start, end)` line slice that [`build_guide`] actually renders for `model` at `size`
-/// (returns `(0, 0)` when the window is too small to draw any line rows).
-fn rendered_line_range(model: &GuideModel, size: (f32, f32)) -> (usize, usize) {
+/// and `content_font_px` (returns `(0, 0)` when the window is too small to draw any line rows).
+fn rendered_line_range_for(
+    model: &GuideModel,
+    size: (f32, f32),
+    content_font_px: f32,
+) -> (usize, usize) {
     let (w, h) = (clean_non_neg(size.0), clean_non_neg(size.1));
-    if w < 120.0 || h < 120.0 || guide_visible_lines((w, h)) == 0 {
+    if w < 120.0 || h < 120.0 || guide_visible_lines_for((w, h), content_font_px) == 0 {
         return (0, 0);
     }
-    visible_line_range(model, (w, h))
+    visible_line_range_for(model, (w, h), content_font_px)
+}
+
+fn rendered_line_range(model: &GuideModel, size: (f32, f32)) -> (usize, usize) {
+    let content_px = model.effective_content_font_px(BASE_GUIDE_FONT_PX);
+    rendered_line_range_for(model, size, content_px)
 }
 
 /// Parse a `"guide:link:<idx>"` hit-box ID into its rendered link index.
@@ -282,12 +337,21 @@ impl Look {
 pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
     let (w, h) = (clean_non_neg(size.0), clean_non_neg(size.1));
     let font_px = clean_non_neg(theme.font_px).clamp(9.0, 18.0);
+    let (content_font_px, content_small_px, content_tiny_px) =
+        content_font_sizes(model.effective_content_font_px(theme.font_px));
+    let line_h = guide_line_height(content_font_px);
+    let source_gutter_w = guide_source_gutter_width(content_font_px);
     let mut p = Painter {
         dl: UiDrawList::new(w, h),
         theme,
         font_px,
         small_px: (font_px - 1.5).clamp(8.5, 15.0),
         tiny_px: (font_px - 2.5).clamp(8.0, 14.0),
+        content_font_px,
+        content_small_px,
+        content_tiny_px,
+        line_h,
+        source_gutter_w,
         char_aspect: model.effective_char_aspect(),
         next_link_idx: 0,
     };
@@ -341,6 +405,11 @@ struct Painter<'a> {
     font_px: f32,
     small_px: f32,
     tiny_px: f32,
+    content_font_px: f32,
+    content_small_px: f32,
+    content_tiny_px: f32,
+    line_h: f32,
+    source_gutter_w: f32,
     char_aspect: f32,
     next_link_idx: usize,
 }
@@ -408,7 +477,7 @@ impl Painter<'_> {
             pos,
             text: s,
             color: clean_color(color.0),
-            font_px: font_px.clamp(8.0, 24.0),
+            font_px: font_px.clamp(7.0, CONTENT_MAX_FONT_PX),
             max_width: Some(clean_non_neg(max_width)),
             z,
         });
@@ -632,8 +701,8 @@ impl Painter<'_> {
             y += SEARCH_BAR_H + CONTENT_GAP;
         }
 
-        let (start, end) = rendered_line_range(model, self.dl.size);
-        let visible = guide_visible_lines(self.dl.size).max(1);
+        let (start, end) = rendered_line_range_for(model, self.dl.size, self.content_font_px);
+        let visible = guide_visible_lines_for(self.dl.size, self.content_font_px).max(1);
         let total = model.lines.len();
 
         if y + SECTION_HEADER_H <= bottom && w > 20.0 {
@@ -643,16 +712,17 @@ impl Painter<'_> {
 
         let text_w = (w - SCROLLBAR_W - SCROLLBAR_GAP).max(20.0);
         let view_h = (bottom - y).max(0.0);
-        if view_h < LINE_H || start >= end {
+        let line_h = self.line_h;
+        if view_h < line_h || start >= end {
             return;
         }
 
         for (slot, line) in model.lines[start..end].iter().enumerate() {
-            let ly = y + slot as f32 * LINE_H;
-            if ly + LINE_H > bottom + 0.5 {
+            let ly = y + slot as f32 * line_h;
+            if ly + line_h > bottom + 0.5 {
                 break;
             }
-            self.draw_line([x, ly, text_w, LINE_H], line, model.focus_line);
+            self.draw_line([x, ly, text_w, line_h], line, model.focus_line);
         }
 
         if total > visible && view_h >= 24.0 {
@@ -819,7 +889,12 @@ impl Painter<'_> {
     }
 
     fn draw_line(&mut self, rect: [f32; 4], line: &GuideDisplayLine, focus_line: Option<u32>) {
-        let (t, small_px, tiny_px) = (self.theme, self.small_px, self.tiny_px);
+        let (t, heading_px, small_px, tiny_px) = (
+            self.theme,
+            self.content_font_px,
+            self.content_small_px,
+            self.content_tiny_px,
+        );
         let [x, y, w, h] = rect;
         let is_focused = focus_line.is_some() && line.source_line == focus_line;
         if is_focused {
@@ -835,17 +910,17 @@ impl Painter<'_> {
             GuideLineKind::Blank => {}
             GuideLineKind::Subheading => {
                 self.text(
-                    [x, text_y_centered(rect, self.font_px)],
+                    [x, text_y_centered(rect, heading_px)],
                     &line.text,
                     t.accent,
-                    self.font_px,
+                    heading_px,
                     w,
                     0.12,
                 );
                 if let Some(u) = self.clip([x, y + h - 2.0, (w * 0.35).min(180.0), 1.0]) {
                     self.flat(u, t.accent.with_alpha(0.35), 0.0, 0.1);
                 }
-                self.emit_line_links([x, y, w, h], self.font_px, line);
+                self.emit_line_links([x, y, w, h], heading_px, line);
             }
             GuideLineKind::Paragraph => {
                 self.text(
@@ -863,15 +938,17 @@ impl Painter<'_> {
                 indent,
                 continuation,
             } => {
-                let indent_px = f32::from(*indent) * 14.0;
-                let text_offset = indent_px + 18.0;
+                let scale = (heading_px / BASE_GUIDE_FONT_PX).max(0.6);
+                let indent_px = (f32::from(*indent) * 14.0 * scale).round();
+                let marker_w = (18.0 * scale).round();
+                let text_offset = indent_px + marker_w;
                 if !continuation {
                     self.text(
                         [x + indent_px + 2.0, text_y_centered(rect, small_px)],
                         marker,
                         t.accent,
                         small_px,
-                        16.0,
+                        (marker_w - 2.0).max(8.0),
                         0.12,
                     );
                 }
@@ -918,30 +995,31 @@ impl Painter<'_> {
                 line_no,
                 continuation,
             } => {
+                let gutter_w = self.source_gutter_w.min((w * 0.45).max(24.0));
                 if !is_focused {
-                    if let Some(gutter) = self.clip([x, y, SOURCE_GUTTER_W, h]) {
+                    if let Some(gutter) = self.clip([x, y, gutter_w, h]) {
                         self.flat(gutter, t.bg_bar.with_alpha(0.55), 0.0, 0.08);
                     }
                 }
-                if let Some(div) = self.clip([x + SOURCE_GUTTER_W, y, 1.0, h]) {
+                if let Some(div) = self.clip([x + gutter_w, y, 1.0, h]) {
                     self.flat(div, t.border_subtle.with_alpha(0.5), 0.0, 0.1);
                 }
                 if !continuation {
                     let num = line_no.to_string();
                     let nw = self.text_width(&num, tiny_px);
-                    let nx = (x + SOURCE_GUTTER_W - nw - 6.0).max(x + 2.0);
+                    let nx = (x + gutter_w - nw - 6.0).max(x + 2.0);
                     let color = if is_focused { t.accent } else { t.text_muted };
                     self.text(
                         [nx, text_y_centered(rect, tiny_px)],
                         num,
                         color,
                         tiny_px,
-                        (SOURCE_GUTTER_W - 6.0).max(0.0),
+                        (gutter_w - 6.0).max(0.0),
                         0.14,
                     );
                 }
-                let code_x = x + SOURCE_GUTTER_W + 8.0;
-                let code_w = (w - SOURCE_GUTTER_W - 10.0).max(0.0);
+                let code_x = x + gutter_w + 8.0;
+                let code_w = (w - gutter_w - 10.0).max(0.0);
                 self.text(
                     [code_x, text_y_centered(rect, tiny_px)],
                     &line.text,
@@ -1499,6 +1577,148 @@ echo <!-- kept inside code -->
                 validate_draw_list(&dl).unwrap_or_else(|e| {
                     panic!("invalid draw list for {} at {size:?}: {e}", sec.id)
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn guide_and_viewer_content_scale_cleanly_across_10px_13px_24px_and_36px() {
+        let theme = ThemeTokens::dark();
+        assert_eq!(guide_line_height(13.0), 20.0);
+        assert_eq!(guide_source_gutter_width(13.0), 46.0);
+        assert_eq!(
+            guide_visible_lines(GUIDE_DEFAULT_SIZE),
+            guide_visible_lines_for(GUIDE_DEFAULT_SIZE, 13.0)
+        );
+
+        let md = "## Zoom Check\n\n\
+                  A long paragraph with [Stage Docs](https://example.org/stage) that should wrap \
+                  narrower and render with larger font_px and taller non-overlapping rows as the \
+                  content font size increases.\n\n\
+                  - Bullet item with detail\n\n\
+                  ```\n\
+                  let x = 42;\n\
+                  ```\n";
+        let src: String = (1..=60)
+            .map(|i| format!("let line_{i:04} = \"value_{i}_with_padding_for_wrap\";\n"))
+            .collect();
+
+        let sizes = [10.0_f32, 13.0, 24.0, 36.0];
+        let mut prev_line_h = 0.0_f32;
+        let mut prev_gutter = 0.0_f32;
+        let mut prev_visible = usize::MAX;
+        let mut prev_link_w = 0.0_f32;
+        let mut prev_md_max_font = 0.0_f32;
+
+        for &px in &sizes {
+            let line_h = guide_line_height(px);
+            let gutter = guide_source_gutter_width(px);
+            let visible = guide_visible_lines_for(GUIDE_DEFAULT_SIZE, px);
+            assert!(
+                line_h > prev_line_h,
+                "line_h must grow with font_px: {px} -> {line_h} vs {prev_line_h}"
+            );
+            assert!(
+                gutter >= prev_gutter,
+                "gutter must not shrink: {px} -> {gutter} vs {prev_gutter}"
+            );
+            assert!(
+                visible < prev_visible,
+                "visible lines must shrink at larger font_px: {px} -> {visible} vs {prev_visible}"
+            );
+            prev_line_h = line_h;
+            prev_gutter = gutter;
+            prev_visible = visible;
+
+            // Markdown mode
+            let w_md = guide_content_width_px_for(GUIDE_DEFAULT_SIZE, false);
+            let sections = parse_guide_markdown(md);
+            let md_lines = layout_guide_section_with_aspect(&sections[0], w_md, px, 0.54);
+            let md_model = GuideModel {
+                window_title: "zoom.md".to_owned(),
+                show_sidebar: Some(false),
+                char_aspect: 0.54,
+                content_font_px: Some(px),
+                tabs: vec![GuideTabItem {
+                    id: sections[0].id.clone(),
+                    title: sections[0].title.clone(),
+                    active: true,
+                    match_count: None,
+                }],
+                active_title: "Zoom Check".to_owned(),
+                active_index: 0,
+                section_count: 1,
+                lines: md_lines,
+                ..GuideModel::default()
+            };
+            let dl_md = build_guide(&md_model, GUIDE_DEFAULT_SIZE, &theme);
+            validate_draw_list(&dl_md).expect("valid scaled markdown draw list");
+            let max_body_font = dl_md
+                .texts
+                .iter()
+                .filter(|t| t.pos[1] >= HEADER_H + CONTENT_PAD + SEARCH_BAR_H + SECTION_HEADER_H)
+                .map(|t| t.font_px)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_body_font > prev_md_max_font,
+                "rendered content font_px must grow at {px}: got {max_body_font} vs {prev_md_max_font}"
+            );
+            prev_md_max_font = max_body_font;
+
+            // Link hit-box width scales up monotonically with content font_px.
+            let link_hb = dl_md
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == "guide:link:0")
+                .expect("link:0 visible")
+                .rect;
+            assert!(
+                link_hb[2] > prev_link_w,
+                "link hit-box width must grow at {px}: {} vs {prev_link_w}",
+                link_hb[2]
+            );
+            prev_link_w = link_hb[2];
+
+            // Plain-text source mode with line numbers & gutter
+            let src_lines = layout_plain_text_with_aspect(&src, w_md, px, 0.54);
+            let src_model = GuideModel {
+                window_title: "zoom.rs".to_owned(),
+                show_sidebar: Some(false),
+                focus_line: Some(3),
+                char_aspect: 0.54,
+                content_font_px: Some(px),
+                tabs: vec![GuideTabItem {
+                    id: "zoom-rs".to_owned(),
+                    title: "zoom.rs".to_owned(),
+                    active: true,
+                    match_count: None,
+                }],
+                active_title: "zoom.rs".to_owned(),
+                active_index: 0,
+                section_count: 1,
+                lines: src_lines,
+                ..GuideModel::default()
+            };
+            let dl_src = build_guide(&src_model, GUIDE_DEFAULT_SIZE, &theme);
+            validate_draw_list(&dl_src).expect("valid scaled plain-text draw list");
+            // Adjacent rendered source lines must be separated vertically by >= font_px (no overlap).
+            let mut body_ys: Vec<f32> = dl_src
+                .texts
+                .iter()
+                .filter(|t| t.text.starts_with("let line_"))
+                .map(|t| t.pos[1])
+                .collect();
+            body_ys.sort_by(f32::total_cmp);
+            assert!(
+                body_ys.len() >= 2,
+                "expected >= 2 source lines visible at {px}px"
+            );
+            for pair in body_ys.windows(2) {
+                let dy = pair[1] - pair[0];
+                assert!(
+                    dy >= line_h - 0.5,
+                    "source lines overlapped at {px}px: dy={dy}, line_h={line_h}"
+                );
             }
         }
     }
