@@ -442,6 +442,66 @@ impl TrieSnapshot {
             }
         }
 
+        // Pre-seed any non-ASCII scalars and multi-scalar emoji sequences already cached in
+        // `atlas` for `(family, face)` so warm reloads / second scenes incur zero Pass-1 reruns.
+        // Uses the exact advance_fu / flags math of `resolve_and_patch_scalar`.
+        for (cp, slot) in atlas.cached_scalars_for(family, face) {
+            if cp > 0x10_FFFF {
+                continue;
+            }
+            let is_emoji = slot != BLANK_SLOT && atlas.is_bitmap_slot(slot);
+            let wide = is_emoji || glyph_font::char_display_width(cp) == 2;
+            let adv_fu = if wide {
+                bitmap_advance_fu
+            } else {
+                advance_fu as i32
+            };
+            let flags = if slot == BLANK_SLOT { FLAG_MISSING } else { 0 };
+            snap.patch_scalar(cp, slot, adv_fu, is_emoji, flags);
+        }
+
+        if !snap.sequences.is_empty() {
+            let max_seq_len = snap.seq_max as usize;
+            let mut seq_buf = [0u32; 32];
+            let mut overflow_buf: Vec<u32> = Vec::new();
+            for (text, slot) in atlas.cached_clusters_for(family, face) {
+                let slice: &[u32] = if max_seq_len <= seq_buf.len() {
+                    let mut len = 0usize;
+                    let mut too_long = false;
+                    for ch in text.chars() {
+                        if len >= max_seq_len {
+                            too_long = true;
+                            break;
+                        }
+                        seq_buf[len] = ch as u32;
+                        len += 1;
+                    }
+                    if too_long || len < 2 {
+                        continue;
+                    }
+                    &seq_buf[..len]
+                } else {
+                    overflow_buf.clear();
+                    let mut too_long = false;
+                    for ch in text.chars() {
+                        if overflow_buf.len() >= max_seq_len {
+                            too_long = true;
+                            break;
+                        }
+                        overflow_buf.push(ch as u32);
+                    }
+                    if too_long || overflow_buf.len() < 2 {
+                        continue;
+                    }
+                    &overflow_buf
+                };
+                if let SeqLookup::Unresolved(seq_idx) = snap.sequence_lookup_status(slice) {
+                    let is_emoji = slot != BLANK_SLOT && atlas.is_bitmap_slot(slot);
+                    snap.patch_sequence(seq_idx, slot, is_emoji);
+                }
+            }
+        }
+
         snap
     }
 
@@ -961,5 +1021,86 @@ mod tests {
             bitmap_count > 5000,
             "expected >5000 bitmap slots, got {bitmap_count}"
         );
+    }
+
+    #[test]
+    fn warm_trie_snapshot_seeds_non_ascii_and_sequences_with_zero_misses() {
+        let emoji = Arc::new(SparseEmojiSource::open_default().expect("open emoji-sheet.bin"));
+        let fonts_dir = crate::repo_assets_dir().join("fonts");
+        let (mut atlas, family) = glyph_font::FontChainBuilder::new()
+            .fonts_dir(&fonts_dir)
+            .emoji_source(Arc::clone(&emoji) as Arc<dyn glyph_font::EmojiSource>)
+            .build()
+            .expect("build FontAtlas");
+
+        // First (cold) snapshot resolves a mix of non-ASCII outlines, sprites, CJK wide chars,
+        // uncovered codepoints, single emoji, and multi-scalar ZWJ/flag/keycap emoji sequences.
+        let mut cold = TrieSnapshot::new(&mut atlas, family, Face::Regular, Some(emoji.index()));
+        let scalars: [u32; 7] = [
+            'λ' as u32,
+            '─' as u32,
+            '╭' as u32,
+            '漢' as u32,
+            '😀' as u32,
+            '🚀' as u32,
+            0x10_FF00, // uncovered -> FLAG_MISSING
+        ];
+        for cp in scalars {
+            let _ = cold.resolve_and_patch_scalar(&mut atlas, cp);
+        }
+        let seqs: [&[u32]; 3] = [
+            &[0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467], // 👨‍👩‍👧
+            &[0x1F1FA, 0x1F1F8],                          // 🇺🇸
+            &[0x31, 0x20E3],                              // 1️⃣ (FE0F-stripped)
+        ];
+        for seq in seqs {
+            let SeqLookup::Unresolved(idx) = cold.sequence_lookup_status(seq) else {
+                panic!("expected cold sequence {seq:X?} to start unresolved");
+            };
+            let _ = cold.resolve_and_patch_sequence(&mut atlas, idx);
+        }
+
+        // Second (warm) snapshot built from the same FontAtlas must already contain every
+        // resolved scalar and sequence with ZERO unresolved misses and bit-exact entries.
+        let warm = TrieSnapshot::new(&mut atlas, family, Face::Regular, Some(emoji.index()));
+        for cp in scalars {
+            let c_entry = cold.lookup(cp);
+            let w_entry = warm.lookup(cp);
+            assert_eq!(
+                w_entry.flags & FLAG_UNRESOLVED,
+                0,
+                "warm snapshot left U+{cp:04X} unresolved"
+            );
+            assert_eq!(
+                (
+                    w_entry.glyph_id,
+                    w_entry.advance_fu,
+                    w_entry.height_fu,
+                    w_entry.flags,
+                ),
+                (
+                    c_entry.glyph_id,
+                    c_entry.advance_fu,
+                    c_entry.height_fu,
+                    c_entry.flags,
+                ),
+                "warm vs cold TrieEntry mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                warm.is_emoji_glyph(w_entry.glyph_id),
+                cold.is_emoji_glyph(c_entry.glyph_id)
+            );
+        }
+        for seq in seqs {
+            assert_eq!(
+                warm.sequence_lookup_status(seq),
+                cold.sequence_lookup_status(seq),
+                "warm vs cold sequence mismatch for {seq:X?}"
+            );
+            assert!(
+                matches!(warm.sequence_lookup_status(seq), SeqLookup::Resolved(_)),
+                "warm snapshot left sequence {seq:X?} unresolved"
+            );
+        }
     }
 }

@@ -71,7 +71,9 @@ impl SparseEmojiGrid {
     /// - `1..=16` → `8×2×1`
     /// - `17..=32` → `8×4×1`
     /// - `33..=64` → `8×8×1`
-    /// - `>64` → `8×8 × ceil(total_cells / 64).next_power_of_two()`
+    /// - `>64` → `8×8 × L`, where `needed = ceil(total_cells / 64)` grows by powers of two
+    ///   through `8` layers (`2, 4, 8`) and in steps of `4` layers above `8`, always routed
+    ///   through `gles_safe_d2_array_layers` (`>= 2` and `% 6 != 0` for GLES `D2Array` safety).
     ///
     /// Every growth step preserves the exact `(layer, col, row)` coordinates of all previously
     /// allocated cells so `copy_texture_to_texture` transfers them verbatim without remapping.
@@ -89,7 +91,12 @@ impl SparseEmojiGrid {
             (rows, 1)
         } else {
             let needed_layers = total_cells.div_ceil(max_per_layer);
-            (SPARSE_EMOJI_MAX_ROWS, needed_layers.next_power_of_two())
+            let stepped = if needed_layers <= 8 {
+                needed_layers.next_power_of_two()
+            } else {
+                needed_layers.div_ceil(4) * 4
+            };
+            (SPARSE_EMOJI_MAX_ROWS, gles_safe_d2_array_layers(stepped))
         };
         Self {
             cell_w,
@@ -313,6 +320,7 @@ impl SparseEmojiSource {
     pub fn drain_pending(&self) -> Vec<PendingEmojiCell> {
         let mut state = self.state.lock().expect("sparse emoji mutex poisoned");
         state.predecoded.clear();
+        state.predecoded.shrink_to_fit();
         std::mem::take(&mut state.pending)
     }
 
@@ -320,6 +328,7 @@ impl SparseEmojiSource {
     fn drain_pending_with_meta(&self) -> (Vec<PendingEmojiCell>, u32, u64) {
         let mut state = self.state.lock().expect("sparse emoji mutex poisoned");
         state.predecoded.clear();
+        state.predecoded.shrink_to_fit();
         let pending = std::mem::take(&mut state.pending);
         let total = state.cell_inks.len() as u32;
         let rev = self.revision.load(Ordering::Acquire);
@@ -423,6 +432,9 @@ impl SparseEmojiSource {
             added += 1;
         }
         if added > 0 {
+            if state.predecoded.is_empty() {
+                state.predecoded.shrink_to_fit();
+            }
             self.allocated_count
                 .store(state.cell_inks.len() as u32, Ordering::Release);
             self.revision.fetch_add(added, Ordering::AcqRel);
@@ -688,7 +700,6 @@ fn decode_cell_mips_and_ink(
 ///   to `>= 2`.
 /// - Multiples of `6` are assumed by `wgpu_hal::gles` to be `Cube` (`6`) or `CubeArray`
 ///   (`> 6 && % 6 == 0`), so bump any multiple of `6` by `+1` (`6 -> 7`, `12 -> 13`, ...).
-#[cfg(any(feature = "wgpu", test))]
 pub(crate) const fn gles_safe_d2_array_layers(layers: u32) -> u32 {
     let clamped = if layers < 2 { 2 } else { layers };
     if clamped.is_multiple_of(6) {
@@ -827,7 +838,7 @@ impl SparseEmojiTexture {
         if source.revision() == self.revision {
             return false;
         }
-        let (pending, total_cells, rev) = source.drain_pending_with_meta();
+        let (mut pending, total_cells, rev) = source.drain_pending_with_meta();
         if pending.is_empty() {
             self.revision = rev;
             return false;
@@ -898,7 +909,7 @@ impl SparseEmojiTexture {
         }
 
         if pending.len() <= BULK_UPLOAD_THRESHOLD {
-            for cell in &pending {
+            for cell in &mut pending {
                 let Some((layer, col, row)) = self.grid.cell_coords(cell.sparse_idx) else {
                     log::warn!(
                         "sparse emoji: cell {} out of bounds for grid {}x{}x{}",
@@ -907,9 +918,11 @@ impl SparseEmojiTexture {
                         self.grid.rows,
                         self.grid.layers,
                     );
+                    cell.mips = Vec::new();
                     continue;
                 };
                 self.write_single_cell(queue, layer, col, row, cell);
+                cell.mips = Vec::new();
             }
         } else {
             let rects = plan_cell_upload_rects(self.grid, &pending);
@@ -918,6 +931,7 @@ impl SparseEmojiTexture {
                 if rect.cells.len() == 1 {
                     let (col, row, idx) = rect.cells[0];
                     self.write_single_cell(queue, rect.layer, col, row, &pending[idx]);
+                    pending[idx].mips = Vec::new();
                     continue;
                 }
                 let span_cols = rect.col_end - rect.col_start;
@@ -971,6 +985,11 @@ impl SparseEmojiTexture {
                             depth_or_array_layers: 1,
                         },
                     );
+                }
+                // Release decoded CPU mip buffers immediately after each uploaded rect so bulk
+                // sync does not hold all layers in RAM concurrently with GPU staging buffers.
+                for &(_, _, idx) in &rect.cells {
+                    pending[idx].mips = Vec::new();
                 }
             }
         }
@@ -1112,14 +1131,46 @@ mod tests {
         assert_eq!((g4.cols, g4.rows, g4.layers), (8, 8, 2));
         let g5 = SparseEmojiGrid::required(136, 128, 129);
         assert_eq!((g5.cols, g5.rows, g5.layers), (8, 8, 4));
+        let g6 = SparseEmojiGrid::required(136, 128, 257);
+        assert_eq!((g6.cols, g6.rows, g6.layers), (8, 8, 8));
+        // Above 8 layers, grow in +4 steps routed through gles_safe_d2_array_layers (% 6 != 0):
+        // 513..=768 cells (9..=12 layers) -> 12 bumped to 13 (not a cube-array multiple of 6).
+        let g7 = SparseEmojiGrid::required(136, 128, 513);
+        assert_eq!((g7.cols, g7.rows, g7.layers), (8, 8, 13));
+        // 3,189 cells (50 layers) -> 52 layers (saves 12 layers / 67.7 MiB vs 64-layer Po2 jump).
+        let g_repo = SparseEmojiGrid::required(136, 128, 3189);
+        assert_eq!((g_repo.cols, g_repo.rows, g_repo.layers), (8, 8, 52));
+        assert!(g_repo.capacity() >= 3189);
         let g_full = SparseEmojiGrid::required(136, 128, 3985);
         assert_eq!((g_full.cols, g_full.rows, g_full.layers), (8, 8, 64));
         assert!(g_full.capacity() >= 3985);
         assert!(g_full.layers <= 256);
 
+        // Monotonicity + Adreno/GLES D2Array invariant across every cell count 1..=4096.
+        let mut prev_layers = 0u32;
+        for cells in 1..=4096u32 {
+            let g = SparseEmojiGrid::required(136, 128, cells);
+            assert!(g.capacity() >= cells, "insufficient capacity for {cells}");
+            assert!(
+                g.layers >= prev_layers,
+                "layer count decreased at {cells}: {prev_layers} -> {}",
+                g.layers
+            );
+            if g.layers > 1 {
+                assert!(
+                    !g.layers.is_multiple_of(6),
+                    "multi-layer grid for {cells} hit GLES cube-array multiple of 6: {}",
+                    g.layers
+                );
+            }
+            let alloc = gles_safe_d2_array_layers(g.layers);
+            assert!(alloc >= 2 && !alloc.is_multiple_of(6));
+            prev_layers = g.layers;
+        }
+
         // Every cell's (layer, col, row) coordinate must be 100% invariant across EVERY growth step
-        // (including multi-step jumps such as 8x2x1 -> 8x8x4) so GPU copy_texture_to_texture works.
-        let steps = [g1, g2, g3, g4, g5, g_full];
+        // (including multi-step jumps such as 8x2x1 -> 8x8x52) so GPU copy_texture_to_texture works.
+        let steps = [g1, g2, g3, g4, g5, g6, g7, g_repo, g_full];
         for (a_idx, &smaller) in steps.iter().enumerate() {
             for &larger in &steps[a_idx + 1..] {
                 for cell in 0..smaller.capacity() {
