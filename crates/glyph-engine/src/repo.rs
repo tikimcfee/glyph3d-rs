@@ -32,8 +32,9 @@ use glyph_text::TrieSnapshot;
 
 use glyph_layout::repo::{
     build_file_blocks, compact_folds, extension_tint, file_item_params, line_of_byte,
-    line_starts_of, place_views, rederive_cached, tile_views_with_metrics, walk_repo, FileView,
-    LoadStats, PrefetchedRepo, RepoParams, Strategy, WalkResult, MAX_FILE_BYTES,
+    line_starts_of, place_views, rederive_cached, tile_views_with_metrics, walk_repo,
+    walk_repo_with_limits, FileView, LoadStats, PrefetchedRepo, RepoParams, RepoWalkError,
+    RepoWalkLimits, Strategy, WalkResult, MAX_FILE_BYTES,
 };
 use glyph_scene_data::layout_types::RepoFile;
 
@@ -76,6 +77,27 @@ pub fn walk_only_prefetched(dir: &Path, params: RepoParams) -> PrefetchedRepo {
     }
 }
 
+/// Single-pass bounded counterpart to [`walk_only_prefetched`]: enforces [`RepoWalkLimits`]
+/// during directory discovery before reading file contents, then reads and validates UTF-8
+/// files in parallel and builds per-file `ItemParams`.
+pub fn walk_only_prefetched_with_limits(
+    dir: &Path,
+    params: RepoParams,
+    limits: RepoWalkLimits,
+) -> Result<PrefetchedRepo, RepoWalkError> {
+    let walk = walk_repo_with_limits(dir, limits)?;
+    let file_params: Vec<ItemParams> = walk
+        .files
+        .iter()
+        .map(|f| file_item_params(&params, f.bytes.len(), f.newline_count))
+        .collect();
+    Ok(PrefetchedRepo {
+        walk,
+        file_params,
+        hyper_data: None,
+    })
+}
+
 /// Whole-repo load: walk → paint → the layout seam → grid layout.
 ///
 /// `strategy` selects how `HyperLayout` runs (`Hyper` alone gets the
@@ -94,6 +116,27 @@ pub fn load_repo(root: &Path, params: &RepoParams, strategy: Strategy) -> RepoLo
         &mut atlas.font_atlas,
         atlas.family,
         emoji.as_deref().map(|s| s.index()),
+    )
+}
+
+/// Single-pass bounded counterpart to [`load_repo`]: enforces [`RepoWalkLimits`] during
+/// discovery and returns `Err` instead of panicking on limit refusal or budget failure.
+pub fn try_load_repo_with_limits(
+    root: &Path,
+    params: &RepoParams,
+    strategy: Strategy,
+    limits: RepoWalkLimits,
+) -> Result<RepoLoad, String> {
+    let prefetched =
+        walk_only_prefetched_with_limits(root, *params, limits).map_err(|e| e.to_string())?;
+    try_load_repo_from_prefetched(
+        root,
+        prefetched,
+        params,
+        strategy,
+        None,
+        GlyphArena::new(),
+        None,
     )
 }
 

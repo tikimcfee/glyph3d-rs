@@ -30,6 +30,7 @@ pub mod staging;
 pub mod text_scene;
 
 pub use atlas::{repo_family_id, EngineAtlas};
+pub use glyph_layout::repo::{RepoWalkError, RepoWalkLimits};
 pub use glyph_scene::world;
 
 #[cfg(test)]
@@ -148,6 +149,13 @@ pub struct SceneLoad {
     /// Where the scene's glyph slots will live.
     pub home: budget::SlotHome,
     pub prefetch: Prefetch,
+    /// Optional single-pass walk bounds enforced by [`try_build_scene_with_options`] when
+    /// walking a [`SceneChoice::Repo`] directory without an already-completed walk.
+    pub walk_limits: Option<RepoWalkLimits>,
+    /// Optional already-completed [`glyph_layout::repo::PrefetchedRepo`] (for example from
+    /// an async background `walk_only_prefetched_with_limits` worker) consumed directly with
+    /// zero additional filesystem traversal.
+    prefetched_repo: std::sync::Arc<std::sync::Mutex<Option<glyph_layout::repo::PrefetchedRepo>>>,
     #[cfg(feature = "wgpu")]
     pub shared_pipelines: Option<Arc<Mutex<glyph_field_derived::DerivedPipelines>>>,
     #[cfg(feature = "wgpu")]
@@ -157,12 +165,15 @@ pub struct SceneLoad {
 impl SceneLoad {
     #[cfg(feature = "wgpu")]
     /// A wgpu driver's: its adapter's memory and a device copy of the slots.
-    /// Attach background-prefetched loads with [`Self::with_prefetch`] or
-    /// existing shared GPU resources with [`Self::with_shared`].
+    /// Attach background-prefetched loads with [`Self::with_prefetch`], single-pass
+    /// walk bounds with [`Self::with_walk_limits`], or existing shared GPU resources
+    /// with [`Self::with_shared`].
     pub fn of(ctx: &GpuContext) -> Self {
         Self {
             home: budget::SlotHome::of(ctx),
             prefetch: Prefetch::default(),
+            walk_limits: None,
+            prefetched_repo: std::sync::Arc::new(std::sync::Mutex::new(None)),
             shared_pipelines: None,
             shared_atlas: None,
         }
@@ -174,6 +185,8 @@ impl SceneLoad {
         Self {
             home: budget::SlotHome::host(),
             prefetch: Prefetch::default(),
+            walk_limits: None,
+            prefetched_repo: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(feature = "wgpu")]
             shared_pipelines: None,
             #[cfg(feature = "wgpu")]
@@ -184,6 +197,23 @@ impl SceneLoad {
     /// Attach loads started before the scene is built.
     pub fn with_prefetch(mut self, prefetch: Prefetch) -> Self {
         self.prefetch = prefetch;
+        self
+    }
+
+    /// Enforce single-pass [`RepoWalkLimits`] during [`SceneChoice::Repo`] walks
+    /// (eliminating redundant preflight + walk double traversals).
+    pub fn with_walk_limits(mut self, limits: RepoWalkLimits) -> Self {
+        self.walk_limits = Some(limits);
+        self
+    }
+
+    /// Attach an already-completed [`glyph_layout::repo::PrefetchedRepo`] so building a
+    /// [`SceneChoice::Repo`] skips filesystem traversal altogether.
+    pub fn with_prefetched_repo(self, prefetched: glyph_layout::repo::PrefetchedRepo) -> Self {
+        *self
+            .prefetched_repo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(prefetched);
         self
     }
 
@@ -626,19 +656,29 @@ fn build_scene_impl(
                 ..Default::default()
             };
             let t_visual_start = std::time::Instant::now();
+            let ready_prefetched = load
+                .prefetched_repo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             let prefetched_walk_handle = load
                 .prefetch
                 .walk
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            let prefetched = if let Some(h) = prefetched_walk_handle {
+            let prefetched = if let Some(ready) = ready_prefetched {
+                ready
+            } else if let Some(h) = prefetched_walk_handle {
                 let t_wait = std::time::Instant::now();
                 let res = h
                     .join()
                     .unwrap_or_else(|_| repo::walk_only_prefetched(dir, params));
                 log::info!("joined prefetched repo in {:?}", t_wait.elapsed());
                 res
+            } else if let Some(limits) = load.walk_limits {
+                repo::walk_only_prefetched_with_limits(dir, params, limits)
+                    .unwrap_or_else(|e| panic!("{e}"))
             } else {
                 repo::walk_only_prefetched(dir, params)
             };
@@ -959,19 +999,29 @@ fn try_build_scene_impl(
                 ..Default::default()
             };
             let t_visual_start = std::time::Instant::now();
+            let ready_prefetched = load
+                .prefetched_repo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             let prefetched_walk_handle = load
                 .prefetch
                 .walk
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            let prefetched = if let Some(h) = prefetched_walk_handle {
+            let prefetched = if let Some(ready) = ready_prefetched {
+                ready
+            } else if let Some(h) = prefetched_walk_handle {
                 let t_wait = std::time::Instant::now();
                 let res = h
                     .join()
                     .unwrap_or_else(|_| repo::walk_only_prefetched(dir, params));
                 log::info!("joined prefetched repo in {:?}", t_wait.elapsed());
                 res
+            } else if let Some(limits) = load.walk_limits {
+                repo::walk_only_prefetched_with_limits(dir, params, limits)
+                    .map_err(|e| e.to_string())?
             } else {
                 repo::walk_only_prefetched(dir, params)
             };
@@ -1184,5 +1234,66 @@ mod fallible_load_tests {
         .err()
         .expect("missing emoji sheet must return Err without panicking");
         assert!(err2.contains("emoji sheet"), "unexpected err: {err2}");
+    }
+
+    #[test]
+    fn try_build_scene_respects_walk_limits_and_ready_prefetched_repo() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../native/fixtures/g-pick-repo");
+        let choice = SceneChoice::Repo {
+            dir: fixture.clone(),
+            strategy: Strategy::Hyper,
+            focus: None,
+            wrap_mode: fold::WrapMode::Back,
+            z_wrap_spacing: 0.0,
+            cluster_mode: fold::ClusterMode::Leader,
+            tab_width: fold::TabWidth::ONE_CELL,
+            layout_mode: RepoLayoutMode::Shelf,
+            emoji_sheet: glyph_text::default_emoji_sheet(),
+        };
+
+        // Tight file limit returns Err cleanly without panicking.
+        let tight = SceneLoad::host().with_walk_limits(RepoWalkLimits {
+            max_files: 1,
+            max_bytes: 1024 * 1024,
+            max_dirs: 100,
+        });
+        let err = try_build_scene_with_options(
+            &tight,
+            &choice,
+            CameraMode::Fly,
+            SceneCullOptions::default(),
+        )
+        .err()
+        .expect("tight walk_limits must return Err");
+        assert!(err.contains("source files"), "unexpected err: {err}");
+
+        // Ready prefetched walk succeeds via single-pass bounded walk.
+        let params = RepoParams {
+            cluster_mode: fold::ClusterMode::Leader,
+            tab_width: fold::TabWidth::ONE_CELL,
+            layout_mode: RepoLayoutMode::Shelf,
+            ..Default::default()
+        };
+        let prefetched = repo::walk_only_prefetched_with_limits(
+            &fixture,
+            params,
+            RepoWalkLimits {
+                max_files: 100,
+                max_bytes: 10 * 1024 * 1024,
+                max_dirs: 100,
+            },
+        )
+        .expect("generous bounded walk must succeed");
+        assert_eq!(prefetched.walk.files.len(), 5);
+        let ready = SceneLoad::host().with_prefetched_repo(prefetched);
+        let scene = try_build_scene_with_options(
+            &ready,
+            &choice,
+            CameraMode::Fly,
+            SceneCullOptions::default(),
+        )
+        .expect("ready prefetched repo must build cleanly");
+        assert!(scene.instance_count() > 0);
     }
 }

@@ -58,7 +58,10 @@ impl Strategy {
 use glyph_scene_data::layout_types::BackendPhases;
 
 pub mod walk;
-pub use walk::{walk_repo, WalkResult, MAX_FILE_BYTES, SKIP_DIRS, SOURCE_EXTENSIONS};
+pub use walk::{
+    walk_repo, walk_repo_with_limits, RepoWalkError, RepoWalkLimits, WalkResult, MAX_FILE_BYTES,
+    SKIP_DIRS, SOURCE_EXTENSIONS,
+};
 
 pub mod params;
 pub use params::{
