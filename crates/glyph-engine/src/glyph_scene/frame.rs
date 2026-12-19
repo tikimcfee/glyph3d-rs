@@ -24,7 +24,7 @@
 use std::ops::Range;
 
 use super::camera::fov_y_deg;
-use super::cull::{cull_segments, frustum_planes, CullView, PhaseDraws};
+use super::cull::{cull_segments_with_scratch, frustum_planes, CullView, PhaseDraws};
 use super::environment::EnvCamera;
 use super::pick::format_pick;
 use super::selection::Selection;
@@ -134,13 +134,14 @@ impl GlyphScene {
                     chunk_cap,
                     chunk_count,
                 ),
-                None => cull_segments(
+                None => cull_segments_with_scratch(
                     &cull.segments,
                     &cull.hidden,
                     &cull.em_scale,
                     &view,
                     chunk_cap,
                     chunk_count,
+                    &mut cull.scratch.borrow_mut(),
                 ),
             };
             cull_ms = cull_t0.elapsed().as_secs_f32() * 1000.0;

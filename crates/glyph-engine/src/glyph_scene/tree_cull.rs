@@ -660,7 +660,8 @@ impl TreeCull {
             self.cands.sort_unstable();
         }
         self.last_walk = (visited, self.cands.len());
-        let mut acc = CullAcc::new(chunk_cap, chunk_count);
+        let mut scratch = cull.scratch.borrow_mut();
+        let mut acc = CullAcc::with_scratch(&mut scratch, chunk_cap, chunk_count);
         for &si in &self.cands {
             let i = si as usize;
             let geom = self.geom[i];

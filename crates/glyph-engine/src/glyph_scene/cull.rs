@@ -9,8 +9,6 @@
 use glam::{Mat4, Vec3};
 use std::cell::Cell;
 
-#[cfg(feature = "wgpu")]
-use super::target::SCENE_SAMPLE_COUNT;
 use glyph_scene_data::{BackdropInst, BlockCull, GroupRow, SegCull};
 
 // The LOD threshold and backdrop gain are settings: `[lod] min_px` and
@@ -70,14 +68,8 @@ pub(super) struct CullView {
     pub(super) backdrop_at_front: bool,
 }
 
-/// Stage F — CPU cull: frustum + LOD over the segment table. Returns the
-/// frame's draw work as phase lists (Stage L, L2): the Backdrop phase's
-/// compacted quad list and the Glyphs phase's (chunk, chunk-local range)
-/// list — chunk-major, arena-ascending within a chunk, so blending matches
-/// the legacy full draws exactly. See the module header for the contract
-/// and for why this runs on the CPU. Stage G: `hidden` (parallel to
-/// `segments`, empty = nothing hidden) skips user-hidden groups entirely —
-/// no glyph draws AND no backdrop.
+/// Stage F — CPU cull convenience wrapper (allocates fresh scratch per call; tests only).
+#[cfg(test)]
 pub(super) fn cull_segments(
     segments: &[SegCull],
     hidden: &[bool],
@@ -86,7 +78,35 @@ pub(super) fn cull_segments(
     chunk_cap: u32,
     chunk_count: u32,
 ) -> PhaseDraws {
-    let mut acc = CullAcc::new(chunk_cap, chunk_count);
+    let mut scratch = CullScratch::default();
+    cull_segments_with_scratch(
+        segments,
+        hidden,
+        em_scale,
+        view,
+        chunk_cap,
+        chunk_count,
+        &mut scratch,
+    )
+}
+
+/// Stage F — CPU cull: frustum + LOD over the segment table, reusing per-chunk
+/// draw scratch allocations across frames. Returns the frame's draw work as
+/// phase lists (Stage L, L2): the Backdrop phase's compacted quad list and the
+/// Glyphs phase's (chunk, chunk-local range) list — chunk-major, arena-ascending
+/// within a chunk, so blending matches the legacy full draws exactly. Stage G:
+/// `hidden` (parallel to `segments`, empty = nothing hidden) skips user-hidden
+/// groups entirely — no glyph draws AND no backdrop.
+pub(super) fn cull_segments_with_scratch(
+    segments: &[SegCull],
+    hidden: &[bool],
+    em_scale: &[f32],
+    view: &CullView,
+    chunk_cap: u32,
+    chunk_count: u32,
+    scratch: &mut CullScratch,
+) -> PhaseDraws {
+    let mut acc = CullAcc::with_scratch(scratch, chunk_cap, chunk_count);
     for (si, seg) in segments.iter().enumerate() {
         if hidden.get(si).copied().unwrap_or(false) {
             continue;
@@ -158,21 +178,41 @@ impl Blocks<'_> {
     }
 }
 
+/// Reusable per-chunk draw buffers owned by [`CullState`] so per-frame culling
+/// performs zero per-chunk heap allocations across steady-state frames.
+#[derive(Default)]
+pub(super) struct CullScratch {
+    draws: Vec<Vec<std::ops::Range<u32>>>,
+    last_backdrops_len: usize,
+}
+
 /// One frame's cull output under construction: segments go in ascending
 /// segment order (the order the glyph ranges and backdrops are recorded in,
 /// which is the blend order), `finish` flattens it into the phase lists.
-pub(super) struct CullAcc {
-    draws: Vec<Vec<std::ops::Range<u32>>>,
+pub(super) struct CullAcc<'a> {
+    scratch: &'a mut CullScratch,
     backdrops: Vec<BackdropInst>,
     chunk_cap: u32,
     chunk_count: u32,
 }
 
-impl CullAcc {
-    pub(super) fn new(chunk_cap: u32, chunk_count: u32) -> Self {
+impl<'a> CullAcc<'a> {
+    pub(super) fn with_scratch(
+        scratch: &'a mut CullScratch,
+        chunk_cap: u32,
+        chunk_count: u32,
+    ) -> Self {
+        let count = chunk_count as usize;
+        if scratch.draws.len() < count {
+            scratch.draws.resize_with(count, Vec::new);
+        }
+        for ranges in &mut scratch.draws[..count] {
+            ranges.clear();
+        }
+        let backdrops = Vec::with_capacity(scratch.last_backdrops_len);
         Self {
-            draws: (0..chunk_count).map(|_| Vec::new()).collect(),
-            backdrops: Vec::new(),
+            scratch,
+            backdrops,
             chunk_cap,
             chunk_count,
         }
@@ -281,7 +321,7 @@ impl CullAcc {
         // Glyph stream: if the file has sub-blocks and crosses the frustum boundary,
         // perform hierarchical block culling; otherwise add the entire file's slot range.
         if !blocks.is_empty() && !fully_inside {
-            let draws = &mut self.draws;
+            let draws = &mut self.scratch.draws[..chunk_count as usize];
             blocks.for_each(|block| {
                 let mut block_visible = true;
                 for pl in planes {
@@ -317,7 +357,7 @@ impl CullAcc {
             });
         } else if slot_count > 0 {
             add_slot_range(
-                &mut self.draws,
+                &mut self.scratch.draws[..chunk_count as usize],
                 slot_base,
                 slot_base + slot_count,
                 chunk_cap,
@@ -329,13 +369,17 @@ impl CullAcc {
     pub(super) fn finish(self) -> PhaseDraws {
         // Stage L (L2): flatten chunk-major into the Glyphs phase list — the
         // per-chunk vectors are already segment/arena-ascending, so the flat
-        // list's record order matches the pre-L2 loops exactly.
-        let glyph_ranges = self
-            .draws
-            .into_iter()
-            .enumerate()
-            .flat_map(|(c, rs)| rs.into_iter().map(move |r| (c as u32, r)))
-            .collect();
+        // list's record order matches the pre-L2 loops exactly. Draining keeps
+        // every per-chunk Vec capacity warm for the next frame.
+        let count = self.chunk_count as usize;
+        let total_ranges: usize = self.scratch.draws[..count].iter().map(Vec::len).sum();
+        let mut glyph_ranges = Vec::with_capacity(total_ranges);
+        for (c, rs) in self.scratch.draws[..count].iter_mut().enumerate() {
+            for r in rs.drain(..) {
+                glyph_ranges.push((c as u32, r));
+            }
+        }
+        self.scratch.last_backdrops_len = self.backdrops.len();
         PhaseDraws {
             backdrops: self.backdrops,
             glyph_ranges,
@@ -351,22 +395,32 @@ fn add_slot_range(
     chunk_cap: u32,
     chunk_count: u32,
 ) {
-    for c in 0..chunk_count {
-        let c_lo = c * chunk_cap;
-        let lo = slot_base.max(c_lo);
-        let hi = slot_end.min(c_lo + chunk_cap);
-        if hi > lo {
-            let range = (lo - c_lo)..(hi - c_lo);
-            let chunk_draws = &mut draws[c as usize];
-            if let Some(last) = chunk_draws.last_mut() {
-                if last.end == range.start {
-                    last.end = range.end;
-                } else {
-                    chunk_draws.push(range);
-                }
+    if slot_end <= slot_base || chunk_cap == 0 || chunk_count == 0 {
+        return;
+    }
+    let first_chunk = slot_base / chunk_cap;
+    if first_chunk >= chunk_count {
+        return;
+    }
+    let last_chunk = ((slot_end - 1) / chunk_cap).min(chunk_count - 1);
+    let cap_u64 = u64::from(chunk_cap);
+    let base_u64 = u64::from(slot_base);
+    let end_u64 = u64::from(slot_end);
+    for c in first_chunk..=last_chunk {
+        let c_lo = u64::from(c) * cap_u64;
+        let lo = (base_u64.max(c_lo) - c_lo) as u32;
+        let hi = (end_u64.min(c_lo + cap_u64) - c_lo) as u32;
+        debug_assert!(hi > lo);
+        let range = lo..hi;
+        let chunk_draws = &mut draws[c as usize];
+        if let Some(last) = chunk_draws.last_mut() {
+            if last.end == range.start {
+                last.end = range.end;
             } else {
                 chunk_draws.push(range);
             }
+        } else {
+            chunk_draws.push(range);
         }
     }
 }
@@ -440,6 +494,8 @@ pub(super) struct CullState {
     /// `tree_cull.rs`): moves cost no per-file box writes. None for every
     /// other scene, which culls flat.
     pub(super) tree: Option<std::cell::RefCell<super::tree_cull::TreeCull>>,
+    /// Reusable per-chunk cull scratch buffers (zero per-chunk heap allocs across frames).
+    pub(super) scratch: std::cell::RefCell<CullScratch>,
 }
 
 #[cfg(feature = "wgpu")]
@@ -451,6 +507,10 @@ pub(super) struct BackdropGpu {
     pub(super) insts_buf: wgpu::Buffer,
     pub(super) pipeline: wgpu::RenderPipeline,
     pub(super) bind_group: wgpu::BindGroup,
+    /// Exact bytes currently resident in `insts_buf` so stationary frames upload 0 B.
+    uploaded_bytes: std::cell::RefCell<Vec<u8>>,
+    /// Bytes written to `insts_buf` during the most recent frame (`0` on stationary frames).
+    last_upload_bytes: Cell<u64>,
 }
 
 impl CullState {
@@ -537,6 +597,7 @@ impl CullState {
             file_bg_color: Cell::new(glyph_config::settings().glyph_scene.file_bg_color),
             backdrop_at_front: false,
             tree: None,
+            scratch: std::cell::RefCell::new(CullScratch::default()),
         }
     }
 }
@@ -549,6 +610,7 @@ impl BackdropGpu {
         depth_format: wgpu::TextureFormat,
         camera_buf: &wgpu::Buffer,
         seg_count: u32,
+        cache: &super::pipelines::ScenePipelineCache,
     ) -> Self {
         let backdrop_stride = std::mem::size_of::<BackdropInst>() as u64;
         let max_backdrops = (seg_count * 2).max(64) as u64;
@@ -564,52 +626,8 @@ impl BackdropGpu {
             seg_count as u64 * backdrop_stride,
         );
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cull.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/cull.wgsl").into()),
-        });
-
-        // --- backdrop render pipeline ----------------------------------------
-        // Flat tinted quads for far (subpixel-glyph) segments. Same camera
-        // uniform, same premultiplied blend and the SAME depth state as the
-        // glyph pass: test AND write, LessEqual. This used to test without
-        // writing, on the premise that all glyph-plane content lives at z=0
-        // and segments do not overlap, so draw order between streams was
-        // immaterial. `--wrap-mode back` (the default since dde3f82) ended
-        // that premise: a wrapped line steps BACK in z, so a long file's
-        // column recedes behind the pages beside it, and with nothing writing
-        // depth the later-drawn file simply painted over the nearer one —
-        // measured 2026-09-07, wide.txt's column over long.md's pages from a
-        // front-on camera pitched down. LessEqual rather than Less keeps
-        // every coplanar fragment passing, so within a z=0 page the blend
-        // order is exactly what it was.
-        let ro_storage =
-            |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            };
-        let backdrop_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("backdrop bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                ro_storage(1, wgpu::ShaderStages::VERTEX),
-            ],
-        });
+        let (backdrop_bgl, backdrop_pipeline) =
+            cache.backdrop_pipeline(device, color_format, depth_format);
         let backdrop_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("backdrop bg"),
             layout: &backdrop_bgl,
@@ -624,70 +642,41 @@ impl BackdropGpu {
                 },
             ],
         });
-        let backdrop_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("backdrop pl"),
-            bind_group_layouts: &[Some(&backdrop_bgl)],
-            immediate_size: 0,
-        });
-        let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("backdrop pipeline"),
-            layout: Some(&backdrop_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_backdrop"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_backdrop"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: -100,
-                    slope_scale: -1.5,
-                    clamp: 0.0,
-                },
-            }),
-            multisample: wgpu::MultisampleState {
-                count: SCENE_SAMPLE_COUNT, // Stage L (L3): loud non-MSAA pin
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: None,
-        });
 
         Self {
             insts_buf: backdrop_insts_buf,
             pipeline: backdrop_pipeline,
             bind_group: backdrop_bind_group,
+            uploaded_bytes: std::cell::RefCell::new(Vec::new()),
+            last_upload_bytes: Cell::new(0),
         }
+    }
+
+    /// Upload `backdrops` into `insts_buf` only when the payload differs from what is
+    /// already resident on the GPU, avoiding redundant per-frame PCIe writes on stationary views.
+    pub(super) fn upload(&self, queue: &wgpu::Queue, backdrops: &[BackdropInst]) {
+        if backdrops.is_empty() {
+            self.last_upload_bytes.set(0);
+            return;
+        }
+        let max_cap = (self.insts_buf.size() / std::mem::size_of::<BackdropInst>() as u64) as usize;
+        let n = backdrops.len().min(max_cap);
+        let bytes: &[u8] = bytemuck::cast_slice(&backdrops[..n]);
+        let mut uploaded = self.uploaded_bytes.borrow_mut();
+        if uploaded.as_slice() == bytes {
+            self.last_upload_bytes.set(0);
+            return;
+        }
+        queue.write_buffer(&self.insts_buf, 0, bytes);
+        uploaded.clear();
+        uploaded.extend_from_slice(bytes);
+        self.last_upload_bytes.set(bytes.len() as u64);
+    }
+
+    /// Bytes uploaded to `insts_buf` on the most recent frame (`0` when clean/stationary).
+    #[inline]
+    pub(super) fn last_upload_bytes(&self) -> u64 {
+        self.last_upload_bytes.get()
     }
 }
 
@@ -1057,5 +1046,122 @@ mod cull_depth_tests {
         let v = view_clipping_behind_z(-5.0, Vec3::new(0.0, 0.0, 5.0), 0.0);
         let d = cull_segments(&[s], &[false], &[], &v, 2048, 1);
         assert!(!drew_glyphs(&d));
+    }
+
+    #[test]
+    fn add_slot_range_matches_naive_chunk_scan_across_edge_cases() {
+        fn naive_add_slot_range(
+            draws: &mut [Vec<std::ops::Range<u32>>],
+            slot_base: u32,
+            slot_end: u32,
+            chunk_cap: u32,
+            chunk_count: u32,
+        ) {
+            for c in 0..chunk_count {
+                let c_lo = c * chunk_cap;
+                let lo = slot_base.max(c_lo);
+                let hi = slot_end.min(c_lo + chunk_cap);
+                if hi > lo {
+                    let range = (lo - c_lo)..(hi - c_lo);
+                    let chunk_draws = &mut draws[c as usize];
+                    if let Some(last) = chunk_draws.last_mut() {
+                        if last.end == range.start {
+                            last.end = range.end;
+                        } else {
+                            chunk_draws.push(range);
+                        }
+                    } else {
+                        chunk_draws.push(range);
+                    }
+                }
+            }
+        }
+
+        type ChunkCase<'a> = (u32, u32, &'a [(u32, u32)]);
+        let cases: &[ChunkCase<'_>] = &[
+            (100, 1, &[(0, 0), (0, 50), (50, 100), (100, 150)]),
+            (
+                100,
+                5,
+                &[
+                    (0, 10),
+                    (10, 100),
+                    (100, 100),
+                    (100, 250),
+                    (250, 260),
+                    (270, 499),
+                    (499, 600),
+                    (700, 800),
+                ],
+            ),
+            (
+                262_144,
+                274,
+                &[
+                    (0, 100),
+                    (100, 262_144),
+                    (262_144, 524_288),
+                    (70_000_000, 71_703_765),
+                    (71_703_765, 72_000_000),
+                ],
+            ),
+        ];
+
+        for &(chunk_cap, chunk_count, ranges) in cases {
+            let mut fast: Vec<Vec<std::ops::Range<u32>>> =
+                (0..chunk_count).map(|_| Vec::new()).collect();
+            let mut naive: Vec<Vec<std::ops::Range<u32>>> =
+                (0..chunk_count).map(|_| Vec::new()).collect();
+            for &(base, end) in ranges {
+                add_slot_range(&mut fast, base, end, chunk_cap, chunk_count);
+                naive_add_slot_range(&mut naive, base, end, chunk_cap, chunk_count);
+                assert_eq!(
+                    fast, naive,
+                    "mismatch for range {base}..{end} (cap={chunk_cap}, chunks={chunk_count})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cull_scratch_reuses_chunk_allocations_across_frames() {
+        let segs: Vec<SegCull> = (0..16u32)
+            .map(|i| {
+                let mut s = seg(
+                    [i as f32 * 4.0, -1.0, -5.0],
+                    [i as f32 * 4.0 + 2.0, 1.0, -4.0],
+                );
+                s.slot_base = i * 500;
+                s.slot_count = 400;
+                s
+            })
+            .collect();
+        let hidden = vec![false; segs.len()];
+        let v = view_clipping_behind_z(-10.0, Vec3::new(0.0, 0.0, 5.0), 0.0);
+
+        let expected = cull_segments(&segs, &hidden, &[], &v, 1024, 10);
+        let mut scratch = CullScratch::default();
+        let first = cull_segments_with_scratch(&segs, &hidden, &[], &v, 1024, 10, &mut scratch);
+        assert_eq!(first.glyph_ranges, expected.glyph_ranges);
+        assert_eq!(first.backdrops.len(), expected.backdrops.len());
+
+        let ptrs_after_first: Vec<(*const std::ops::Range<u32>, usize)> = scratch
+            .draws
+            .iter()
+            .map(|d| (d.as_ptr(), d.capacity()))
+            .collect();
+        assert!(ptrs_after_first.iter().any(|&(_, cap)| cap > 0));
+
+        let second = cull_segments_with_scratch(&segs, &hidden, &[], &v, 1024, 10, &mut scratch);
+        assert_eq!(second.glyph_ranges, expected.glyph_ranges);
+        let ptrs_after_second: Vec<(*const std::ops::Range<u32>, usize)> = scratch
+            .draws
+            .iter()
+            .map(|d| (d.as_ptr(), d.capacity()))
+            .collect();
+        assert_eq!(
+            ptrs_after_first, ptrs_after_second,
+            "per-chunk scratch Vec buffers must be reused without reallocation"
+        );
     }
 }

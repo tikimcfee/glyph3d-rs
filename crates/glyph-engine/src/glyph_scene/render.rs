@@ -8,15 +8,25 @@
 //! but the frame, as a host renderer (the makepad port) reads nothing else.
 
 use crate::glyph_scene::cull::Phase;
+use crate::glyph_scene::environment::EnvironmentGpu;
+use crate::glyph_scene::mesh::MeshPipeline;
+use crate::glyph_scene::renderer::{MeshGpu, DEPTH_FORMAT};
 use crate::glyph_scene::target::{ViewTarget, POOL_FORMAT};
 use crate::glyph_scene::GlyphRenderer;
 use crate::scene::{SceneLike, SceneRenderer};
+use glyph_field::FieldFrameResources;
 use glyph_gpu::gpu::GpuContext;
-use glyph_scene_data::{BackdropInst, FrameData, GroupRow, MeshInstance, UnitMesh};
+use glyph_scene_data::{FrameData, GroupRow, MeshInstance, UnitMesh};
 
 impl SceneRenderer for GlyphRenderer {
     fn depth_format(&self) -> wgpu::TextureFormat {
-        super::renderer::DEPTH_FORMAT
+        DEPTH_FORMAT
+    }
+
+    fn uses_target_depth(&self) -> bool {
+        // Stage L (L3): every glyph pass renders into `ViewTarget`'s own pooled
+        // depth texture, never into `FrameTarget::depth_view`.
+        false
     }
 
     fn render(
@@ -58,9 +68,8 @@ impl GlyphRenderer {
                 &self.device,
                 w,
                 h,
-                &comp.bind_group_layout,
-                &comp.sampler,
-                comp.selection_fx.as_ref(), // Stage L (L4): mask + tint bind groups
+                &comp.scene_cache.composite_bgl,
+                &comp.scene_cache.composite_sampler,
             ));
         }
     }
@@ -87,6 +96,27 @@ impl GlyphRenderer {
         if color_format != POOL_FORMAT {
             self.composite.ensure_pipeline(&self.device, color_format);
         }
+
+        // Grow the GPU `group_buf` on demand if verbs allocated past its current capacity.
+        let needed_groups = frame.group_rows.len().max(frame.params.max_groups as usize);
+        let mut group_buf_grown = false;
+        if needed_groups > self.group_buf_cap {
+            let new_cap = needed_groups
+                .next_power_of_two()
+                .max(super::setup::MIN_GROUP_BUF_CAPACITY);
+            let new_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("group table"),
+                size: (new_cap * std::mem::size_of::<GroupRow>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            ctx.queue
+                .write_buffer(&new_buf, 0, bytemuck::cast_slice(&frame.group_rows));
+            self.group_buf = new_buf;
+            self.group_buf_cap = new_cap;
+            group_buf_grown = true;
+        }
+
         // Sync dirty slot sub-ranges, growable item_table, and active group_overrides
         // directly from `frame.field` before encoding passes.
         self.field.sync(&ctx.device, &ctx.queue, frame.field);
@@ -95,23 +125,36 @@ impl GlyphRenderer {
         // Lock ordering invariant: `pipelines` first, then `shared_atlas`.
         let atlas_bg = {
             let pl = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            if group_buf_grown {
+                self.frame_bg = pl.layouts().create_frame_bind_group(
+                    &ctx.device,
+                    "glyph scene frame bg (g0)",
+                    &FieldFrameResources {
+                        camera: &self.camera_buf,
+                        params: &self.params_buf,
+                        groups: &self.group_buf,
+                        clip_boxes: &self.clip_boxes_buf,
+                    },
+                );
+            }
             let mut atlas = self.shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
             let _ = atlas.sync(&ctx.device, &ctx.queue, pl.layouts());
             atlas.bind_group().clone()
         };
 
-        let scene = &*self;
         // The tables first: the group rows the resolve changed go up before any
-        // pass reads a row (the glyph pass);
-        // the page faces and regions with them. Nothing moved, nothing written.
-        super::nodes::write_runs(
-            &ctx.queue,
-            &scene.group_buf,
-            bytemuck::cast_slice(&frame.group_rows),
-            std::mem::size_of::<GroupRow>(),
-            &frame.group_runs,
-        );
-        if let (Some(faces), Some(buf)) = (&frame.faces, &scene.face_instances) {
+        // pass reads a row (the glyph pass); when `group_buf` just reallocated,
+        // every live row was uploaded above.
+        if !group_buf_grown {
+            super::nodes::write_runs(
+                &ctx.queue,
+                &self.group_buf,
+                bytemuck::cast_slice(&frame.group_rows),
+                std::mem::size_of::<GroupRow>(),
+                &frame.group_runs,
+            );
+        }
+        if let (Some(faces), Some(buf)) = (&frame.faces, &self.face_instances) {
             super::nodes::write_runs(
                 &ctx.queue,
                 buf,
@@ -120,7 +163,7 @@ impl GlyphRenderer {
                 &frame.face_runs,
             );
         }
-        if let (Some(regions), Some(gpu)) = (&frame.regions, &scene.regions) {
+        if let (Some(regions), Some(gpu)) = (&frame.regions, &self.regions) {
             gpu.upload(&ctx.queue, regions, frame.picked_region, &frame.region_runs);
         }
         if ctx.profiler.is_some() {
@@ -134,7 +177,7 @@ impl GlyphRenderer {
             if c.regions.composed > 0 {
                 glyph_gpu::gpu::record_cpu_scope(ctx, "library regions (CPU)", c.regions.ms);
             }
-            if scene.backdrops.is_some() {
+            if self.backdrops.is_some() {
                 glyph_gpu::gpu::record_cpu_scope(ctx, "cull (CPU)", f64::from(c.cull_ms));
             }
             if c.library != (0.0, 0.0) {
@@ -154,9 +197,82 @@ impl GlyphRenderer {
             );
         }
 
-        // Stage L (L3): the phase lists draw into the pooled view target
-        // (ping-pong slot selected here) and composite into the driver's
-        // view at the end of render.
+        ctx.queue
+            .write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&frame.uniform));
+        if group_buf_grown || self.params_uploaded.get() != frame.params_generation {
+            let mut gpu_params = frame.params;
+            gpu_params.max_groups = self.group_buf_cap as u32;
+            ctx.queue
+                .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&gpu_params));
+            self.params_uploaded.set(frame.params_generation);
+        }
+        // Lazily initialize EnvironmentGpu only when the environment pass is actually enabled.
+        if let Some(env) = &frame.env {
+            let env_gpu = self.environment.get_or_insert_with(|| {
+                EnvironmentGpu::new_cached(&self.device, DEPTH_FORMAT, &self.scene_cache)
+            });
+            env_gpu.write(&ctx.queue, env);
+        }
+        // The CPU cull's backdrop survivors, dirty-gated so stationary frames upload 0 B.
+        if let Some(bd) = &self.backdrops {
+            bd.upload(&ctx.queue, &frame.backdrops);
+        }
+
+        let has_meshes = !frame.quads.is_empty() || !frame.cubes.is_empty();
+        let has_faces = frame.faces.is_some() && self.face_instances.is_some();
+        if has_meshes || has_faces {
+            let mg = self.mesh_gpu.get_or_insert_with(|| {
+                let shared = self.scene_cache.mesh_shared(&ctx.device, POOL_FORMAT);
+                let frame_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mesh frame bg"),
+                    layout: &shared.frame_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.camera_buf.as_entire_binding(),
+                    }],
+                });
+                let pipeline = MeshPipeline::new_with_shared(&ctx.device, shared);
+                MeshGpu { pipeline, frame_bg }
+            });
+            if has_meshes {
+                mg.pipeline.prepare(
+                    &ctx.device,
+                    &ctx.queue,
+                    frame.meshes_generation,
+                    frame.quads,
+                    frame.cubes,
+                );
+            }
+        }
+
+        // Stage L (L4): lazily build `SelectionFx` (`PipeMode::Mask` + `fs_tint`)
+        // and allocate `ViewTarget`'s ping-pong color target + mask texture only on
+        // frames carrying an active selection.
+        if frame.selection.is_some() {
+            self.composite.ensure_selection_fx(
+                &self.device,
+                &self.pipelines,
+                ctx.profile.glyph_footprint(),
+            );
+            let comp = &mut self.composite;
+            let fx = comp
+                .selection_fx
+                .as_ref()
+                .expect("selection_fx just initialized");
+            if let Some(vt) = comp.target.as_mut() {
+                let _ = vt.ensure_selection(
+                    &self.device,
+                    &comp.scene_cache.composite_bgl,
+                    &comp.scene_cache.composite_sampler,
+                    fx,
+                );
+            }
+        }
+
+        // Stage L (L3): the phase lists draw into the pooled view target's
+        // primary slot (`color_a`) and composite into the driver's view at the
+        // end of render (or through `color_b` when a selection is tinted).
+        let scene = &*self;
         let comp = &scene.composite;
         let vt = comp
             .target
@@ -167,43 +283,6 @@ impl GlyphRenderer {
             (width, height),
             "L3: pool/viewport size mismatch (set_viewport out of sync with the driver)"
         );
-        let pool_slot = (comp.parity.get() % 2) as usize;
-        comp.parity.set(comp.parity.get() + 1);
-
-        ctx.queue
-            .write_buffer(&scene.camera_buf, 0, bytemuck::bytes_of(&frame.uniform));
-        if scene.params_uploaded.get() != frame.params_generation {
-            ctx.queue
-                .write_buffer(&scene.params_buf, 0, bytemuck::bytes_of(&frame.params));
-            scene.params_uploaded.set(frame.params_generation);
-        }
-        if let Some(env) = &frame.env {
-            scene.environment.write(&ctx.queue, env);
-        }
-        // The CPU cull's backdrop survivors, up to the buffer's capacity.
-        if let Some(bd) = &scene.backdrops {
-            if !frame.backdrops.is_empty() {
-                let max_cap =
-                    (bd.insts_buf.size() / std::mem::size_of::<BackdropInst>() as u64) as usize;
-                let n = frame.backdrops.len().min(max_cap);
-                ctx.queue.write_buffer(
-                    &bd.insts_buf,
-                    0,
-                    bytemuck::cast_slice(&frame.backdrops[..n]),
-                );
-            }
-        }
-
-        let has_meshes = !frame.quads.is_empty() || !frame.cubes.is_empty();
-        if has_meshes {
-            scene.mesh_pipeline.borrow_mut().prepare(
-                &ctx.device,
-                &ctx.queue,
-                frame.meshes_generation,
-                frame.quads,
-                frame.cubes,
-            );
-        }
 
         // Stage H: pass-level GPU timer (TIMESTAMP_QUERY; pass-boundary writes,
         // so it works on Metal). Nested in-pass scopes below additionally need
@@ -215,9 +294,7 @@ impl GlyphRenderer {
             .map(|p| p.borrow().begin_pass_query("glyph field pass", encoder));
         // Stage L (L3): the pass renders into the pooled target.
         let draw_depth_view = &vt.depth;
-        let draw_color_view = &vt.color_views[pool_slot];
-
-        let mp_ref = scene.mesh_pipeline.borrow();
+        let draw_color_view = &vt.color_view_a;
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("glyph field pass"),
@@ -246,7 +323,9 @@ impl GlyphRenderer {
         // The environment (ground/sky) goes down first, opaque, writing depth;
         // everything after sorts against it. Off: nothing recorded.
         if frame.env.is_some() {
-            scene.environment.draw(&mut pass);
+            if let Some(env_gpu) = &scene.environment {
+                env_gpu.draw(&mut pass);
+            }
         }
         // Stage L (L2): record the phase lists in phase order — Backdrop
         // first, Glyphs second, exactly the Stage F order. Empty phases
@@ -283,12 +362,14 @@ impl GlyphRenderer {
                     // The library's faces take the scene meshes' place (a
                     // library load has no other scene mesh): same pipeline,
                     // same position in the phase.
-                    if let (Some(faces), Some(buf)) = (&frame.faces, &scene.face_instances) {
-                        mp_ref.render_from(
+                    if let (Some(faces), Some(buf), Some(mg)) =
+                        (&frame.faces, &scene.face_instances, &scene.mesh_gpu)
+                    {
+                        mg.pipeline.render_from(
                             &mut pass,
                             UnitMesh::Quad,
                             0..faces.len() as u32,
-                            &scene.mesh_frame_bg,
+                            &mg.frame_bg,
                             buf,
                         );
                     }
@@ -298,23 +379,25 @@ impl GlyphRenderer {
                         regions.draw(&mut pass);
                     }
                     if has_meshes {
-                        let q_len = frame.quads.len() as u32;
-                        let c_len = frame.cubes.len() as u32;
-                        if q_len > 0 {
-                            mp_ref.render(
-                                &mut pass,
-                                UnitMesh::Quad,
-                                0..q_len,
-                                &scene.mesh_frame_bg,
-                            );
-                        }
-                        if c_len > 0 {
-                            mp_ref.render(
-                                &mut pass,
-                                UnitMesh::Cube,
-                                q_len..(q_len + c_len),
-                                &scene.mesh_frame_bg,
-                            );
+                        if let Some(mg) = &scene.mesh_gpu {
+                            let q_len = frame.quads.len() as u32;
+                            let c_len = frame.cubes.len() as u32;
+                            if q_len > 0 {
+                                mg.pipeline.render(
+                                    &mut pass,
+                                    UnitMesh::Quad,
+                                    0..q_len,
+                                    &mg.frame_bg,
+                                );
+                            }
+                            if c_len > 0 {
+                                mg.pipeline.render(
+                                    &mut pass,
+                                    UnitMesh::Cube,
+                                    q_len..(q_len + c_len),
+                                    &mg.frame_bg,
+                                );
+                            }
                         }
                     }
                 }
@@ -344,17 +427,13 @@ impl GlyphRenderer {
         }
 
         // Stage L (L4): the Selection phase — own mask target ⇒ own pass,
-        // rendered after Glyphs. The variant is constructed here, when a
-        // selection exists (no selection → the L3 command stream is
-        // unchanged, which is every golden frame). Both drivers have the mask
-        // machinery (`CompositeState::selection_fx`), so an offscreen frame
-        // with a pick carries the tint.
+        // rendered after Glyphs. When no selection exists, neither `SelectionFx`
+        // nor the ping-pong/mask textures are allocated and the L3 command
+        // stream is unchanged (every golden frame).
         let selection_phase = frame.selection.is_some().then_some(Phase::Selection);
-        // The pool slot the composite will read: the scene slot, or the
-        // tinted ping-pong partner when a selection was rendered.
-        let mut final_slot = pool_slot;
-        if let (Some(Phase::Selection), Some(fx), Some(mask)) =
-            (selection_phase, &comp.selection_fx, &vt.mask)
+        let mut composite_src: (&wgpu::Texture, &wgpu::BindGroup) = (&vt.color_a, &vt.bind_group_a);
+        if let (Some(Phase::Selection), Some(fx), Some(sel_targets)) =
+            (selection_phase, &comp.selection_fx, &vt.selection)
         {
             let sel = frame
                 .selection
@@ -373,7 +452,7 @@ impl GlyphRenderer {
                         .as_ref()
                         .and_then(|q| q.render_pass_timestamp_writes()),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &mask.view,
+                        view: &sel_targets.mask_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             // TRANSPARENT, not BLACK: wgpu::Color::BLACK is
@@ -396,10 +475,9 @@ impl GlyphRenderer {
             if let (Some(p), Some(q)) = (&ctx.profiler, mask_query) {
                 p.borrow().end_query(encoder, q);
             }
-            // Tint pass: pool[pool_slot] + mask → pool[1 - pool_slot]
-            // (additive coverage-weighted tint); the composite reads the
-            // tinted slot below.
-            final_slot = 1 - pool_slot;
+            // Tint pass: color_a + mask → color_b (additive coverage-weighted tint);
+            // the composite reads color_b below.
+            composite_src = (&sel_targets.color_b, &sel_targets.bind_group_b);
             let tint_query = ctx
                 .profiler
                 .as_ref()
@@ -411,7 +489,7 @@ impl GlyphRenderer {
                         .as_ref()
                         .and_then(|q| q.render_pass_timestamp_writes()),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &vt.color_views[final_slot],
+                        view: &sel_targets.color_view_b,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -423,7 +501,7 @@ impl GlyphRenderer {
                     ..Default::default()
                 });
                 pass.set_pipeline(&fx.tint_pipeline);
-                pass.set_bind_group(0, &mask.tint_bgs[pool_slot], &[]);
+                pass.set_bind_group(0, &sel_targets.tint_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
             if let (Some(p), Some(q)) = (&ctx.profiler, tint_query) {
@@ -442,7 +520,7 @@ impl GlyphRenderer {
             );
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &vt.colors[final_slot],
+                    texture: composite_src.0,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -491,7 +569,7 @@ impl GlyphRenderer {
                     .get(&color_format)
                     .expect("composite pipeline cached for color_format above");
                 pass.set_pipeline(comp_pipeline);
-                pass.set_bind_group(0, &vt.bind_groups[final_slot], &[]);
+                pass.set_bind_group(0, composite_src.1, &[]);
                 pass.draw(0..3, 0..1);
             }
             if let (Some(p), Some(q)) = (&ctx.profiler, composite_query) {

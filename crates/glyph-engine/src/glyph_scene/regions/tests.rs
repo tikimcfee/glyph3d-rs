@@ -403,11 +403,13 @@ fn the_gpu_draws_the_regions_the_tree_composes() {
     });
     let table = RegionTable::new(&fx.lib.plan, fx.lib.nodes.as_ref().unwrap(), &fx.tree, spec);
     let regions = LibraryRegions::new(table);
+    let cache = crate::glyph_scene::pipelines::ScenePipelineCache::new(&ctx.device);
     let gpu = RegionsGpu::new(
         &ctx.device,
         &camera_buf,
         crate::glyph_scene::target::POOL_FORMAT,
         &regions,
+        &cache,
     );
     let nodes = fx.lib.nodes.clone().unwrap();
     let frame = |t: &mut NodeTables, fx: &mut Fixture| {

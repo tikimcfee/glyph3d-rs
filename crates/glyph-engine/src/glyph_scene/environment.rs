@@ -21,8 +21,6 @@ use glam::{DVec3, Mat4};
 #[cfg(feature = "wgpu")]
 use wgpu::util::DeviceExt;
 
-#[cfg(feature = "wgpu")]
-use super::target::{POOL_FORMAT, SCENE_SAMPLE_COUNT};
 use glyph_config::EnvironmentMode;
 use glyph_scene_data::EnvUniform;
 
@@ -56,65 +54,12 @@ pub(super) struct EnvironmentGpu {
 
 #[cfg(feature = "wgpu")]
 impl EnvironmentGpu {
-    pub(super) fn new(device: &wgpu::Device, depth_format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("environment.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/environment.wgsl").into()),
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("environment bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("environment pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("environment pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[], // full-screen triangle from vertex_index
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: POOL_FORMAT,
-                    blend: None, // opaque: it IS the background
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(true),
-                // Reverse-Z like every other pass; drawn first, so it only
-                // ever meets the cleared 0.0 and always passes.
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: SCENE_SAMPLE_COUNT,
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: None,
-        });
+    pub(super) fn new_cached(
+        device: &wgpu::Device,
+        depth_format: wgpu::TextureFormat,
+        cache: &super::pipelines::ScenePipelineCache,
+    ) -> Self {
+        let (bgl, pipeline) = cache.environment_pipeline(device, depth_format);
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("environment uniform"),
             contents: bytemuck::bytes_of(&EnvUniform::zeroed()),

@@ -16,6 +16,11 @@ use glyph_layout::layout::EmittedSlots;
 use glyph_scene_data::{seg_tint, GlyphInstance, GroupRow, SegCull};
 use glyph_text::TrieSnapshot;
 
+/// Minimum GPU `group_buf` capacity (`256 × 96 B = 24 KiB` vs the old fixed `6.00 MiB`).
+pub(super) const MIN_GROUP_BUF_CAPACITY: usize = 256;
+/// Hard upper bound for dynamically allocated group rows (verb allocations).
+pub(super) const MAX_DYNAMIC_GROUPS: u32 = 65_536;
+
 impl GlyphScene {
     /// Standalone host constructor (wgpu-free): takes ownership of `atlas`
     /// (`EngineAtlas`), which [`crate::glyph_scene::GlyphRenderer::new`] lazily
@@ -119,7 +124,7 @@ impl GlyphScene {
         let t_scene_start = std::time::Instant::now();
         let instances_len = arena.len();
 
-        let max_groups = groups.len().max(65536);
+        let max_groups = groups.len().next_power_of_two().max(MIN_GROUP_BUF_CAPACITY);
         // The rows as nodes under an identity root: the first frame's resolve
         // rebuilds columns 0-3 of every row with the bits a renderer uploads
         // when it is built, so only a row a library load moved goes up again.
@@ -455,15 +460,16 @@ impl GlyphScene {
 
 #[cfg(all(test, feature = "wgpu"))]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    use super::MIN_GROUP_BUF_CAPACITY;
     use crate::atlas::EngineAtlas;
     use crate::glyph_scene::{CameraMode, GlyphRenderer, GlyphScene};
     use crate::repo;
     use crate::scene::SceneLike;
     use glyph_field::GlyphFieldMode;
     use glyph_layout::repo::{RepoParams, Strategy};
-    use glyph_scene_data::PickCommand;
+    use glyph_scene_data::{GroupRow, PickCommand};
 
     /// g-pick-repo loaded as a Derived scene with its wgpu renderer on
     /// `ctx` (built before the edits, so the device holds the load), then
@@ -620,8 +626,6 @@ mod tests {
     /// atlas VRAM, real rendered ink pixels, and 0 B atlas re-upload on rebuild.
     #[test]
     fn shared_renderer_reuses_atlas_caches_formats_and_stays_under_vram_budget() {
-        use std::sync::Mutex;
-
         use crate::glyph_scene::world::{
             build_repo_world_scene_shared, build_world_blocks_scene_shared, WorldBlockSpec,
         };
@@ -849,6 +853,523 @@ mod tests {
         assert_eq!(
             gen_after_rebuild, gen_after_both,
             "rebuilding a GlyphRenderer over shared atlas must perform 0 atlas re-uploads"
+        );
+    }
+
+    fn render_and_readback_rgba(
+        ctx: &glyph_gpu::gpu::GpuContext,
+        renderer: &mut GlyphRenderer,
+        scene: &GlyphScene,
+        fmt: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        use crate::scene::{FrameTarget, SceneRenderer};
+
+        let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("perf test target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let dummy_depth =
+            glyph_gpu::create_depth(&ctx.device, wgpu::TextureFormat::Depth32Float, 1, 1);
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        let target = FrameTarget {
+            color_view: &view,
+            color_texture: &tex,
+            color_format: fmt,
+            depth_view: &dummy_depth,
+            width: w,
+            height: h,
+        };
+        renderer.render(ctx, &mut enc, &target, scene, 0.0);
+        let bytes_per_row = w * 4;
+        assert_eq!(
+            bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+            0,
+            "test width must be 256-byte row aligned"
+        );
+        let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("perf test readback"),
+            size: u64::from(bytes_per_row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue.submit(Some(enc.finish()));
+        let slice = readback.slice(..);
+        glyph_field::map_read(
+            &ctx.device,
+            &slice,
+            glyph_config::settings().gpu.wait_limit(),
+            "perf test readback",
+        );
+        let out = slice
+            .get_mapped_range()
+            .expect("readback range mapped")
+            .to_vec();
+        readback.unmap();
+        out
+    }
+
+    /// Stationary views must upload `0 B` to `BackdropGpu::insts_buf` after the initial
+    /// upload, and re-upload immediately when any backdrop's transform or tint changes.
+    #[test]
+    fn stationary_backdrop_uploads_zero_bytes_and_reuploads_on_change() {
+        use crate::glyph_scene::world::build_repo_world_scene_shared;
+        use glyph_field_derived::DerivedPipelines;
+        use glyph_layout::repo::RepoLayoutMode;
+
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let pipelines = Arc::new(Mutex::new(DerivedPipelines::new(&ctx.device)));
+        let shared_atlas = {
+            let pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::new(Mutex::new(EngineAtlas::open_default().into_shared(
+                &ctx.device,
+                &ctx.queue,
+                pl.layouts(),
+            )))
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../native/fixtures/g-pick-repo");
+        let home = glyph_gpu::budget::SlotHome::of(&ctx);
+        let mut scene = build_repo_world_scene_shared(
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+            &dir,
+            RepoLayoutMode::Shelf,
+            GlyphFieldMode::Derived,
+            Some(&home),
+        )
+        .expect("build_repo_world_scene_shared");
+        // Force far-LOD backdrops on every segment deterministically.
+        scene.set_show_glyphs_px(10_000.0);
+
+        let mut renderer = GlyphRenderer::new_shared(
+            &ctx,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &scene,
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+        );
+
+        let _ = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+        let first_upload = renderer.last_backdrop_upload_bytes();
+        assert!(
+            first_upload > 0,
+            "first overview frame must upload backdrop instances (got {first_upload} B)"
+        );
+
+        // Stationary second frame: exact byte match -> 0 B uploaded.
+        let _ = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+        assert_eq!(
+            renderer.last_backdrop_upload_bytes(),
+            0,
+            "stationary frame must upload 0 B to backdrop buffer"
+        );
+
+        // Mutate group 0 tint -> backdrop tint changes -> re-upload fires.
+        assert!(scene.nodes.set_tint(0, [0.95, 0.15, 0.10]));
+        scene.group_node_edited(0);
+        let _ = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+        assert_eq!(
+            renderer.last_backdrop_upload_bytes(),
+            first_upload,
+            "changed backdrop tint must trigger a fresh upload"
+        );
+
+        // Stationary again -> 0 B.
+        let _ = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+        assert_eq!(renderer.last_backdrop_upload_bytes(), 0);
+    }
+
+    /// Dynamic `group_buf` starts at `MIN_GROUP_BUF_CAPACITY` (`256` rows = 24 KiB, not
+    /// 6.00 MiB) and grows seamlessly on demand when verbs allocate past 256 group rows,
+    /// updating `@group(0)` + `params.max_groups` so rows >= 256 render visibly.
+    #[test]
+    fn dynamic_group_buf_starts_compact_and_grows_past_256() {
+        use crate::glyph_scene::world::{build_world_blocks_scene_shared, WorldBlockSpec};
+        use glyph_field_derived::DerivedPipelines;
+
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let pipelines = Arc::new(Mutex::new(DerivedPipelines::new(&ctx.device)));
+        let shared_atlas = {
+            let pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::new(Mutex::new(EngineAtlas::open_default().into_shared(
+                &ctx.device,
+                &ctx.queue,
+                pl.layouts(),
+            )))
+        };
+        let mut scene = build_world_blocks_scene_shared(
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+            &[WorldBlockSpec {
+                name: "grow.txt".into(),
+                text: "MMMMMMMMMM\nMMMMMMMMMM\n".into(),
+                pos: [-4.0, 2.0, -12.0],
+                scale: [2.0, 2.0, 2.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                blend: 1.0,
+                ..Default::default()
+            }],
+            GlyphFieldMode::Derived,
+        );
+        let mut renderer = GlyphRenderer::new_shared(
+            &ctx,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &scene,
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+        );
+        assert_eq!(
+            renderer.group_buf_capacity(),
+            MIN_GROUP_BUF_CAPACITY,
+            "small scene must start at 256 group capacity (24 KiB)"
+        );
+        let before_px = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+
+        // Allocate 300 distinct group rows to cross the 256 -> 512 growth boundary.
+        let mut last_row = 0u32;
+        for i in 1..=300u32 {
+            let mut r = scene
+                .nodes
+                .row(0)
+                .unwrap_or_else(|| GroupRow::identity([0.0; 3]));
+            // Distinct bright red tint + tiny per-row offset so every row is unique.
+            r.cols[2] = [1.0, 0.05, 0.05, 1.0];
+            r.cols[5] = [i as f32 * 0.001, 0.0, 0.0, 0.0];
+            last_row = scene
+                .allocate_group_row(r)
+                .expect("allocate_group_row past 256");
+        }
+        assert!(
+            last_row >= 256,
+            "allocated row index must exceed initial 256 capacity (got {last_row})"
+        );
+        // Point every glyph in view 0 to `last_row` (>= 256); if `group_buf` did not
+        // reallocate or `params.max_groups` stayed 256, WGSL clamps/ignores this row.
+        let slots = scene.views.slots(0);
+        for slot in slots {
+            scene.field.write_group_id(slot, 0, last_row);
+        }
+
+        let after_px = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+        assert_eq!(
+            renderer.group_buf_capacity(),
+            512,
+            "group_buf must grow to next power of two (512)"
+        );
+        let diff_px = before_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after_px.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_px > 50,
+            "glyphs assigned to dynamically grown group row {last_row} must change rendered pixels (diff={diff_px})"
+        );
+    }
+
+    /// `ViewTarget`'s ping-pong color target (`color_b`) and `Rgba8Unorm` selection mask
+    /// plus `SelectionFx` (`PipeMode::Mask` + `fs_tint`) stay unallocated when no selection
+    /// is active, allocate lazily on first selection, and visually tint selected glyphs.
+    #[test]
+    fn lazy_view_target_selection_allocates_on_first_pick_and_tints_pixels() {
+        use crate::glyph_scene::world::build_repo_world_scene_shared;
+        use glyph_field_derived::DerivedPipelines;
+        use glyph_layout::repo::RepoLayoutMode;
+
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let pipelines = Arc::new(Mutex::new(DerivedPipelines::new(&ctx.device)));
+        let shared_atlas = {
+            let pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::new(Mutex::new(EngineAtlas::open_default().into_shared(
+                &ctx.device,
+                &ctx.queue,
+                pl.layouts(),
+            )))
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../native/fixtures/g-pick-repo");
+        let home = glyph_gpu::budget::SlotHome::of(&ctx);
+        let mut scene = build_repo_world_scene_shared(
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+            &dir,
+            RepoLayoutMode::Shelf,
+            GlyphFieldMode::Derived,
+            Some(&home),
+        )
+        .expect("build_repo_world_scene_shared");
+        scene.set_show_glyphs_px(0.01);
+
+        let mut renderer = GlyphRenderer::new_shared(
+            &ctx,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &scene,
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+        );
+        assert!(!renderer.has_selection_fx());
+        assert!(!renderer.has_selection_targets());
+
+        let unselected_px = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+        assert!(
+            !renderer.has_selection_fx(),
+            "idle frame must not compile PipeMode::Mask or fs_tint"
+        );
+        assert!(
+            !renderer.has_selection_targets(),
+            "idle frame must not allocate color_b or selection mask textures"
+        );
+
+        let pick_log = scene.apply_pick(&PickCommand::Group(0));
+        assert!(pick_log.is_some(), "group 0 pick must succeed");
+
+        let selected_px = render_and_readback_rgba(
+            &ctx,
+            &mut renderer,
+            &scene,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+        );
+        assert!(
+            renderer.has_selection_fx(),
+            "active selection must lazily build SelectionFx"
+        );
+        assert!(
+            renderer.has_selection_targets(),
+            "active selection must lazily allocate color_b + mask"
+        );
+        let tinted_px = unselected_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(selected_px.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            tinted_px > 20,
+            "lazy selection mask/tint pass must visibly tint selected glyphs (diff={tinted_px})"
+        );
+    }
+
+    /// Helper shaders/pipelines are shared across `GlyphRenderer::new_shared` instances
+    /// sharing one `DerivedPipelines`, and `EnvironmentGpu` + `MeshGpu` compile lazily.
+    #[test]
+    fn shared_helper_pipeline_cache_hits_on_second_renderer_and_lazy_environment() {
+        use crate::glyph_scene::world::build_repo_world_scene_shared;
+        use crate::scene::{DemoRenderer, SceneRenderer};
+        use glyph_config::EnvironmentMode;
+        use glyph_field_derived::DerivedPipelines;
+        use glyph_layout::repo::RepoLayoutMode;
+
+        let ctx = glyph_gpu::gpu::test_device::context();
+        let pipelines = Arc::new(Mutex::new(DerivedPipelines::new(&ctx.device)));
+        let shared_atlas = {
+            let pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::new(Mutex::new(EngineAtlas::open_default().into_shared(
+                &ctx.device,
+                &ctx.queue,
+                pl.layouts(),
+            )))
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../native/fixtures/g-pick-repo");
+        let home = glyph_gpu::budget::SlotHome::of(&ctx);
+        let mut scene = build_repo_world_scene_shared(
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+            &dir,
+            RepoLayoutMode::Shelf,
+            GlyphFieldMode::Derived,
+            Some(&home),
+        )
+        .expect("build_repo_world_scene_shared");
+        // Start with EnvironmentMode::Off so we verify zero environment.wgsl compile
+        // while off, then turn Ground on and verify lazy compile + 2nd-renderer cache hit.
+        scene.set_environment(EnvironmentMode::Off, None);
+
+        let mut r1 = GlyphRenderer::new_shared(
+            &ctx,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &scene,
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+        );
+        assert!(!r1.uses_target_depth());
+        assert!(!r1.has_environment_gpu());
+        assert!(!r1.has_mesh_gpu());
+        assert!(!r1.has_selection_fx());
+        let demo = DemoRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert!(demo.uses_target_depth());
+
+        let shaders_after_r1 = r1.helper_shader_compile_count();
+        let pipes_after_r1 = r1.helper_pipeline_build_count();
+        assert_eq!(
+            shaders_after_r1, 1,
+            "only cull.wgsl should compile up front for POOL_FORMAT repo scene"
+        );
+        assert_eq!(pipes_after_r1, 1);
+
+        // Second renderer sharing `DerivedPipelines`: 0 new shader compiles, 0 new pipelines!
+        let mut r2 = GlyphRenderer::new_shared(
+            &ctx,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &scene,
+            Arc::clone(&pipelines),
+            Arc::clone(&shared_atlas),
+        );
+        assert_eq!(
+            r2.helper_shader_compile_count(),
+            shaders_after_r1,
+            "2nd GlyphRenderer::new_shared must incur 0 helper shader compiles"
+        );
+        assert_eq!(
+            r2.helper_pipeline_build_count(),
+            pipes_after_r1,
+            "2nd GlyphRenderer::new_shared must incur 0 helper pipeline builds"
+        );
+
+        // Render both to Bgra8UnormSrgb: r1 compiles composite.wgsl once, r2 gets cache hit.
+        let env_off_px = render_and_readback_rgba(
+            &ctx,
+            &mut r1,
+            &scene,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            256,
+            256,
+        );
+        let shaders_after_comp = r1.helper_shader_compile_count();
+        let pipes_after_comp = r1.helper_pipeline_build_count();
+        let _ = render_and_readback_rgba(
+            &ctx,
+            &mut r2,
+            &scene,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            256,
+            256,
+        );
+        assert_eq!(r2.composite_pipeline_count(), 1);
+        assert_eq!(r2.helper_shader_compile_count(), shaders_after_comp);
+        assert_eq!(r2.helper_pipeline_build_count(), pipes_after_comp);
+        assert!(!r1.has_environment_gpu());
+        assert!(!r2.has_environment_gpu());
+
+        // Enable ground environment: r1 lazily builds environment.wgsl once; r2 reuses it.
+        scene.environment.mode.set(EnvironmentMode::Ground);
+        let env_on_px = render_and_readback_rgba(
+            &ctx,
+            &mut r1,
+            &scene,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            256,
+            256,
+        );
+        assert!(r1.has_environment_gpu());
+        let shaders_after_env = r1.helper_shader_compile_count();
+        let pipes_after_env = r1.helper_pipeline_build_count();
+        assert_eq!(shaders_after_env, shaders_after_comp + 1);
+        assert_eq!(pipes_after_env, pipes_after_comp + 1);
+
+        let r2_env_px = render_and_readback_rgba(
+            &ctx,
+            &mut r2,
+            &scene,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            256,
+            256,
+        );
+        assert!(r2.has_environment_gpu());
+        assert_eq!(r2.helper_shader_compile_count(), shaders_after_env);
+        assert_eq!(r2.helper_pipeline_build_count(), pipes_after_env);
+        assert_eq!(
+            env_on_px, r2_env_px,
+            "shared environment pipeline must produce identical output on 2nd renderer"
+        );
+        assert_ne!(
+            env_off_px, env_on_px,
+            "enabling EnvironmentMode::Ground must visibly render ground/sky"
         );
     }
 }

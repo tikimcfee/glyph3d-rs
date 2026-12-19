@@ -467,6 +467,7 @@ impl RegionsGpu {
         camera_buf: &wgpu::Buffer,
         color_format: wgpu::TextureFormat,
         regions: &LibraryRegions,
+        cache: &super::pipelines::ScenePipelineCache,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let count = regions.count;
@@ -484,29 +485,7 @@ impl RegionsGpu {
             contents: bytemuck::bytes_of(&params_cpu),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("library_regions.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../../shaders/library_regions.wgsl").into(),
-            ),
-        });
-        let uniform = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let render_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("library regions render bgl"),
-            entries: &[
-                uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
-                uniform(4, wgpu::ShaderStages::VERTEX),
-            ],
-        });
+        let (render_bgl, render) = cache.regions_pipeline(device, color_format);
         let render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("library regions render bg"),
             layout: &render_bgl,
@@ -520,49 +499,6 @@ impl RegionsGpu {
                     resource: camera_buf.as_entire_binding(),
                 },
             ],
-        });
-        let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("library regions render pl"),
-            bind_group_layouts: &[Some(&render_bgl)],
-            immediate_size: 0,
-        });
-        let render = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("library regions"),
-            layout: Some(&render_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_region"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<RegionInstance>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_region"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            // Double-sided: the far walls show through the near ones.
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
-            // Tested (a page hides the walls behind it), never written (the
-            // glyphs drawn after read over every wall).
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
         });
         RegionsGpu {
             count,

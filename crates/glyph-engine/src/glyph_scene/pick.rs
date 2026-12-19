@@ -629,11 +629,16 @@ impl GlyphScene {
         })
     }
 
-    /// Find an existing matching group row or allocate a new one (up to max_groups)
-    /// in amortized O(1) via a lazily seeded 96 B byte-keyed dedup map with live-row
+    /// Find an existing matching group row or allocate a new one (growing
+    /// `params.max_groups` dynamically up to `MAX_DYNAMIC_GROUPS`) in amortized
+    /// O(1) via a lazily seeded 96 B byte-keyed dedup map with live-row
     /// verification (stale entries from later group edits are evicted cleanly).
     pub(super) fn allocate_group_row(&mut self, row: crate::glyph_scene::GroupRow) -> Option<u32> {
-        let max_groups = self.params.get().max_groups;
+        let max_limit = self
+            .params
+            .get()
+            .max_groups
+            .max(super::setup::MAX_DYNAMIC_GROUPS);
         let key: [u8; 96] = *bytemuck::cast_ref(&row);
         if self.group_row_dedup.is_none() {
             let rows = self.nodes.rows();
@@ -663,7 +668,7 @@ impl GlyphScene {
                 .expect("just initialized")
                 .remove(&key);
         }
-        if (self.nodes.len() as u32) < max_groups {
+        if (self.nodes.len() as u32) < max_limit {
             let group_row = self.nodes.len() as u32;
             // The row becomes a node like every other group, and the node
             // uploads the whole row at the next flush (clip and background
@@ -673,6 +678,19 @@ impl GlyphScene {
                 .as_mut()
                 .expect("just initialized")
                 .insert(key, group_row);
+            let live_len = self.nodes.len() as u32;
+            let mut params = self.params.get();
+            if live_len > params.max_groups {
+                params.max_groups = (self
+                    .nodes
+                    .len()
+                    .next_power_of_two()
+                    .max(super::setup::MIN_GROUP_BUF_CAPACITY)
+                    as u32)
+                    .min(max_limit);
+                self.params.set(params);
+                self.params_generation.set(self.params_generation.get() + 1);
+            }
             return Some(group_row);
         }
         None
@@ -1020,7 +1038,10 @@ impl GlyphScene {
                 } else {
                     format!(
                         "verb set-glyph-background: {rel} out of groups (max {})",
-                        self.params.get().max_groups
+                        self.params
+                            .get()
+                            .max_groups
+                            .max(super::setup::MAX_DYNAMIC_GROUPS)
                     )
                 }
             }
@@ -1048,7 +1069,10 @@ impl GlyphScene {
                 } else {
                     format!(
                         "verb set-glyph-transform: {rel} out of groups (max {})",
-                        self.params.get().max_groups
+                        self.params
+                            .get()
+                            .max_groups
+                            .max(super::setup::MAX_DYNAMIC_GROUPS)
                     )
                 }
             }

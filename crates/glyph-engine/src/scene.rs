@@ -199,6 +199,12 @@ pub trait SceneLike {
 /// one beside their scene.
 pub trait SceneRenderer {
     fn depth_format(&self) -> wgpu::TextureFormat;
+    /// Whether this renderer draws into `FrameTarget::depth_view`. Pooled renderers
+    /// (`GlyphRenderer`) own their own depth texture and return `false` so drivers
+    /// can supply a 1×1 placeholder instead of duplicating full-viewport depth VRAM.
+    fn uses_target_depth(&self) -> bool {
+        true
+    }
     /// Upload what `scene`'s frame at `t` changed and encode it into
     /// `encoder`, at `target`'s size.
     fn render(

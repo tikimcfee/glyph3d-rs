@@ -21,10 +21,10 @@
 //! Composite render pipelines are cached per target `wgpu::TextureFormat` so one
 //! `GlyphRenderer` serves both onscreen swapchains and offscreen captures.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
-use glyph_field::{FieldFrameResources, FieldTargets, GlyphFieldGpu, GlyphFieldMode, PipeMode};
+use glyph_field::{FieldFrameResources, FieldTargets, GlyphFieldGpu, GlyphFieldMode};
 use glyph_field_derived::{DerivedFieldGpu, DerivedPipelines};
 use glyph_gpu::gpu::GpuContext;
 use glyph_scene_data::{FrameUniform, GroupRow};
@@ -35,7 +35,7 @@ use super::cull::BackdropGpu;
 use super::environment::EnvironmentGpu;
 use super::mesh::MeshPipeline;
 use super::regions::RegionsGpu;
-use super::target::{CompositeState, MASK_FORMAT, POOL_FORMAT, SCENE_SAMPLE_COUNT};
+use super::target::{CompositeState, POOL_FORMAT, SCENE_SAMPLE_COUNT};
 use super::{pipelines, GlyphScene, SceneAtlasOwner};
 
 /// The depth format every glyph pass tests against.
@@ -49,16 +49,26 @@ const IDENTITY_CLIP_BOX: [f32; 16] = [
     0.0, 0.0, 0.0, 1.0,
 ];
 
+/// Lazily initialized scene-mesh / page-face draw state sharing compiled `mesh.wgsl`
+/// pipeline and unit-mesh VBO/IBO via [`pipelines::ScenePipelineCache`].
+pub(super) struct MeshGpu {
+    pub(super) pipeline: MeshPipeline,
+    pub(super) frame_bg: wgpu::BindGroup,
+}
+
 pub struct GlyphRenderer {
     /// For the pooled targets and per-format composite pipelines created on demand.
     pub(super) device: wgpu::Device,
     /// Shared Derived pipeline cache & 3-bind-group `FieldLayouts`.
     pub(super) pipelines: Arc<Mutex<DerivedPipelines>>,
+    /// Shared per-`DerivedPipelines` helper shader/pipeline cache.
+    pub(super) scene_cache: Arc<pipelines::ScenePipelineCache>,
     /// Shared `@group(1)` glyph + sparse colour-emoji GPU atlas.
     pub(super) shared_atlas: Arc<Mutex<SharedGlyphAtlas>>,
     /// Cloned handle to the cached normal glyph pipeline (`POOL_FORMAT` + `DEPTH_FORMAT`).
     pub(super) normal_pipeline: wgpu::RenderPipeline,
-    pub(super) environment: EnvironmentGpu,
+    /// Ground/sky environment pass, lazily initialized only when `frame.env.is_some()`.
+    pub(super) environment: Option<EnvironmentGpu>,
     /// The far-LOD backdrop pass (`None` without the cull, `--no-cull`).
     pub(super) backdrops: Option<BackdropGpu>,
     /// The library's page-face instances (`None` without page faces).
@@ -75,13 +85,15 @@ pub struct GlyphRenderer {
     /// The 48 B glyph `FieldParams` (`FrameData::params`) and the generation it holds.
     pub(super) params_buf: wgpu::Buffer,
     pub(super) params_uploaded: Cell<u64>,
-    /// The group table (96 B rows), written by the frame's runs.
+    /// The group table (96 B rows), sized dynamically (`min 256` rows, grows on demand).
     pub(super) group_buf: wgpu::Buffer,
+    /// Allocated capacity of `group_buf` in `GroupRow` elements (always synced to `params_buf.max_groups`).
+    pub(super) group_buf_cap: usize,
     /// Oriented 3D clip boxes storage buffer (minimum 1×64 B identity matrix).
-    pub(super) _clip_boxes_buf: wgpu::Buffer,
-    pub(super) mesh_pipeline: RefCell<MeshPipeline>,
-    pub(super) mesh_frame_bg: wgpu::BindGroup,
-    /// Stage L (L3/L4): pooled target, selection mask/tint, and per-format composite cache.
+    pub(super) clip_boxes_buf: wgpu::Buffer,
+    /// Scene-mesh / page-face draw state, lazily initialized on first mesh or page face.
+    pub(super) mesh_gpu: Option<MeshGpu>,
+    /// Stage L (L3/L4): pooled target, lazy selection mask/tint, and per-format composite cache.
     pub(super) composite: CompositeState,
 }
 
@@ -123,9 +135,11 @@ impl GlyphRenderer {
     /// Shared-host constructor: builds a lightweight renderer over `scene` sharing an
     /// existing `Arc<Mutex<DerivedPipelines>>` and `Arc<Mutex<SharedGlyphAtlas>>`.
     ///
-    /// Performs zero per-renderer atlas creation/upload and zero shader recompilation.
-    /// Composite pipelines are cached lazily per target `wgpu::TextureFormat` so one
-    /// renderer can serve both onscreen swapchain targets and offscreen capture targets.
+    /// Performs zero per-renderer atlas creation/upload and shares compiled helper
+    /// shaders/pipelines (`cull.wgsl`, `composite.wgsl`, `mesh.wgsl`, `environment.wgsl`,
+    /// `library_regions.wgsl`) through the per-`DerivedPipelines` `ScenePipelineCache`.
+    /// Helper pipelines (`EnvironmentGpu`, `MeshPipeline`, `PipeMode::Mask` + `SelectionFx`,
+    /// non-`POOL_FORMAT` composite pipelines) are built lazily on first use.
     pub fn new_shared(
         ctx: &GpuContext,
         color_format: wgpu::TextureFormat,
@@ -135,13 +149,19 @@ impl GlyphRenderer {
     ) -> Self {
         let t0 = std::time::Instant::now();
         let device = &ctx.device;
+        let scene_cache = pipelines::scene_pipeline_cache_for(device, &pipelines);
 
-        // The group table, sized for every row a verb may allocate, holding
-        // the rows as they are now (`GroupNodes` starts them sent).
-        let params = scene.params.get();
+        // Size the group table dynamically from the live row count (`min 256` = 24 KiB)
+        // and grow on demand in `encode_frame` if verbs allocate beyond `group_buf_cap`.
+        let mut params = scene.params.get();
+        let group_buf_cap = (params.max_groups as usize)
+            .max(scene.nodes.len())
+            .next_power_of_two()
+            .max(super::setup::MIN_GROUP_BUF_CAPACITY);
+        params.max_groups = group_buf_cap as u32;
         let group_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("group table"),
-            size: (params.max_groups as usize * std::mem::size_of::<GroupRow>()) as u64,
+            size: (group_buf_cap * std::mem::size_of::<GroupRow>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -165,39 +185,13 @@ impl GlyphRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
-        let mesh_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("mesh frame bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let mesh_frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mesh frame bg"),
-            layout: &mesh_frame_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buf.as_entire_binding(),
-            }],
-        });
-        let mesh_pipeline = RefCell::new(MeshPipeline::new(device, POOL_FORMAT, &mesh_frame_bgl));
-
         // Lock ordering invariant: ALWAYS lock `pipelines` before `shared_atlas`.
         let footprint = ctx.profile.glyph_footprint();
-        let (normal_pipeline, mask_pipeline, frame_bg, field, atlas_slots, atlas_bytes) = {
+        let (normal_pipeline, frame_bg, field, atlas_slots, atlas_bytes) = {
             let mut pl = pipelines.lock().unwrap_or_else(|e| e.into_inner());
             let normal_targets =
                 FieldTargets::scene(POOL_FORMAT, DEPTH_FORMAT, SCENE_SAMPLE_COUNT, footprint);
             let normal_pipeline = pl.pipeline(device, normal_targets, None).clone();
-            let mask_targets =
-                FieldTargets::flat(MASK_FORMAT, SCENE_SAMPLE_COUNT, footprint, PipeMode::Mask);
-            let mask_pipeline = pl.pipeline(device, mask_targets, None).clone();
 
             let frame_bg = pl.layouts().create_frame_bind_group(
                 device,
@@ -227,14 +221,7 @@ impl GlyphRenderer {
                 (atlas.font_atlas().slot_count(), atlas.gpu_bytes())
             };
 
-            (
-                normal_pipeline,
-                mask_pipeline,
-                frame_bg,
-                field,
-                atlas_slots,
-                atlas_bytes,
-            )
+            (normal_pipeline, frame_bg, field, atlas_slots, atlas_bytes)
         };
 
         log::info!(
@@ -247,7 +234,7 @@ impl GlyphRenderer {
         let regions = scene
             .library_regions
             .as_ref()
-            .map(|r| RegionsGpu::new(device, &camera_buf, POOL_FORMAT, r));
+            .map(|r| RegionsGpu::new(device, &camera_buf, POOL_FORMAT, r, &scene_cache));
         let backdrops = scene.cull.as_ref().map(|c| {
             BackdropGpu::new(
                 device,
@@ -255,22 +242,26 @@ impl GlyphRenderer {
                 DEPTH_FORMAT,
                 &camera_buf,
                 c.segments.len() as u32,
+                &scene_cache,
             )
         });
-        let composite = pipelines::build_composite_state(device, color_format, Some(mask_pipeline));
+        let composite =
+            pipelines::build_composite_state(device, color_format, Arc::clone(&scene_cache));
         log::info!(
-            "renderer: field upload, pipelines and tables {:.3}s ({} chunk(s), {} MiB binding limit)",
+            "renderer: field upload, pipelines and tables {:.3}s ({} chunk(s), {} MiB binding limit, {} group cap)",
             t0.elapsed().as_secs_f64(),
             scene.field.chunk_count(),
             device.limits().max_storage_buffer_binding_size >> 20,
+            group_buf_cap,
         );
 
         Self {
             device: device.clone(),
             pipelines,
+            scene_cache,
             shared_atlas,
             normal_pipeline,
-            environment: EnvironmentGpu::new(device, DEPTH_FORMAT),
+            environment: None,
             backdrops,
             face_instances,
             regions,
@@ -280,9 +271,9 @@ impl GlyphRenderer {
             params_buf,
             params_uploaded: Cell::new(scene.params_generation.get()),
             group_buf,
-            _clip_boxes_buf: clip_boxes_buf,
-            mesh_pipeline,
-            mesh_frame_bg,
+            group_buf_cap,
+            clip_boxes_buf,
+            mesh_gpu: None,
             composite,
         }
     }
@@ -303,5 +294,61 @@ impl GlyphRenderer {
     #[inline]
     pub fn composite_pipeline_count(&self) -> usize {
         self.composite.pipelines.len()
+    }
+
+    /// Current allocated capacity of the GPU `group_buf` in `GroupRow` elements.
+    #[inline]
+    pub fn group_buf_capacity(&self) -> usize {
+        self.group_buf_cap
+    }
+
+    /// Whether the lazy ground/sky `EnvironmentGpu` has been initialized on this renderer.
+    #[inline]
+    pub fn has_environment_gpu(&self) -> bool {
+        self.environment.is_some()
+    }
+
+    /// Whether the lazy scene-mesh / page-face pipeline has been initialized on this renderer.
+    #[inline]
+    pub fn has_mesh_gpu(&self) -> bool {
+        self.mesh_gpu.is_some()
+    }
+
+    /// Whether the lazy selection mask/tint pipelines (`PipeMode::Mask` + `fs_tint`)
+    /// have been initialized on this renderer.
+    #[inline]
+    pub fn has_selection_fx(&self) -> bool {
+        self.composite.selection_fx.is_some()
+    }
+
+    /// Whether the current `ViewTarget` has allocated its lazy ping-pong tint color
+    /// target (`color_b`) and `Rgba8Unorm` selection mask texture.
+    #[inline]
+    pub fn has_selection_targets(&self) -> bool {
+        self.composite
+            .target
+            .as_ref()
+            .is_some_and(|vt| vt.selection.is_some())
+    }
+
+    /// Total helper WGSL shader modules compiled in this renderer's shared pipeline cache.
+    #[inline]
+    pub fn helper_shader_compile_count(&self) -> usize {
+        self.scene_cache.shader_compile_count()
+    }
+
+    /// Total helper render pipelines built in this renderer's shared pipeline cache.
+    #[inline]
+    pub fn helper_pipeline_build_count(&self) -> usize {
+        self.scene_cache.pipeline_build_count()
+    }
+
+    /// Bytes uploaded to the far-LOD backdrop instance buffer during the most recent frame
+    /// (`0` on stationary views where the backdrop payload did not change).
+    #[inline]
+    pub fn last_backdrop_upload_bytes(&self) -> u64 {
+        self.backdrops
+            .as_ref()
+            .map_or(0, super::cull::BackdropGpu::last_upload_bytes)
     }
 }

@@ -182,7 +182,80 @@ pub struct MeshPipeline {
 }
 
 #[cfg(feature = "wgpu")]
+pub(super) fn create_unit_mesh_buffers(
+    device: &wgpu::Device,
+) -> (
+    wgpu::Buffer,
+    wgpu::Buffer,
+    std::ops::Range<u32>,
+    std::ops::Range<u32>,
+) {
+    let mut all_verts = Vec::new();
+    let mut all_idxs = Vec::new();
+
+    let quad_start_idx = all_idxs.len() as u32;
+    let quad_base_vert = all_verts.len() as u32;
+    all_verts.extend_from_slice(QUAD_VERTS);
+    for &i in QUAD_IDXS {
+        all_idxs.push(i + quad_base_vert);
+    }
+    let quad_end_idx = all_idxs.len() as u32;
+
+    let cube_start_idx = all_idxs.len() as u32;
+    let cube_base_vert = all_verts.len() as u32;
+    all_verts.extend_from_slice(CUBE_VERTS);
+    for &i in CUBE_IDXS {
+        all_idxs.push(i + cube_base_vert);
+    }
+    let cube_end_idx = all_idxs.len() as u32;
+
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("mesh static vertices"),
+        contents: bytemuck::cast_slice(&all_verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("mesh static indices"),
+        contents: bytemuck::cast_slice(&all_idxs),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    (
+        vertex_buffer,
+        index_buffer,
+        quad_start_idx..quad_end_idx,
+        cube_start_idx..cube_end_idx,
+    )
+}
+
+#[cfg(feature = "wgpu")]
 impl MeshPipeline {
+    /// Construct a `MeshPipeline` reusing a cached shader/pipeline and static unit-mesh
+    /// vertex/index buffers from [`super::pipelines::ScenePipelineCache`].
+    pub(super) fn new_with_shared(
+        device: &wgpu::Device,
+        shared: super::pipelines::MeshSharedHandle,
+    ) -> Self {
+        let instance_capacity = 64;
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh instances"),
+            size: (instance_capacity * std::mem::size_of::<MeshInstance>()) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline: shared.pipeline,
+            vertex_buffer: shared.vertex_buffer,
+            index_buffer: shared.index_buffer,
+            quad_indices: shared.quad_indices,
+            cube_indices: shared.cube_indices,
+            instance_buffer,
+            instance_capacity,
+            last_revision: 0,
+        }
+    }
+
     pub fn new(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
@@ -260,36 +333,8 @@ impl MeshPipeline {
             cache: None,
         });
 
-        let mut all_verts = Vec::new();
-        let mut all_idxs = Vec::new();
-
-        let quad_start_idx = all_idxs.len() as u32;
-        let quad_base_vert = all_verts.len() as u32;
-        all_verts.extend_from_slice(QUAD_VERTS);
-        for &i in QUAD_IDXS {
-            all_idxs.push(i + quad_base_vert);
-        }
-        let quad_end_idx = all_idxs.len() as u32;
-
-        let cube_start_idx = all_idxs.len() as u32;
-        let cube_base_vert = all_verts.len() as u32;
-        all_verts.extend_from_slice(CUBE_VERTS);
-        for &i in CUBE_IDXS {
-            all_idxs.push(i + cube_base_vert);
-        }
-        let cube_end_idx = all_idxs.len() as u32;
-
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mesh static vertices"),
-            contents: bytemuck::cast_slice(&all_verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mesh static indices"),
-            contents: bytemuck::cast_slice(&all_idxs),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let (vertex_buffer, index_buffer, quad_indices, cube_indices) =
+            create_unit_mesh_buffers(device);
 
         let instance_capacity = 64;
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -303,8 +348,8 @@ impl MeshPipeline {
             pipeline,
             vertex_buffer,
             index_buffer,
-            quad_indices: quad_start_idx..quad_end_idx,
-            cube_indices: cube_start_idx..cube_end_idx,
+            quad_indices,
+            cube_indices,
             instance_buffer,
             instance_capacity,
             last_revision: 0,

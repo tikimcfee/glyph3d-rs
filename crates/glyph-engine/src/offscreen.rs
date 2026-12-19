@@ -113,12 +113,6 @@ pub fn run_scene(
         view_formats: &[],
     });
     let color_view = texture.create_view(&Default::default());
-    let depth_view = glyph_gpu::create_depth(
-        device,
-        wgpu::TextureFormat::Depth32Float,
-        size.width,
-        size.height,
-    );
 
     // Stage G: scripted picks + verbs, applied in CLI order before the first
     // frame. Deterministic: the Front camera + fixed viewport make --pick-px
@@ -203,6 +197,15 @@ pub fn run_scene(
     // The scene's draw, built from it as it stands after the ops (what they
     // changed it uploads now; what the frames change, frame by frame).
     let mut renderer = scene.make_renderer(ctx, format);
+    // Pooled renderers (`GlyphRenderer`) allocate their own `ViewTarget` depth
+    // texture and ignore `FrameTarget::depth_view`; avoid duplicating a 6.4 MiB
+    // full-viewport depth attachment when unused.
+    let (depth_w, depth_h) = if renderer.uses_target_depth() {
+        (size.width, size.height)
+    } else {
+        (1, 1)
+    };
+    let depth_view = glyph_gpu::create_depth(device, renderer.depth_format(), depth_w, depth_h);
     let mut profiled_in_flight = std::collections::VecDeque::new();
     let t0 = std::time::Instant::now();
     for frame in 0..frames {
