@@ -187,12 +187,18 @@ impl StageStateFile {
         }
     }
 
-    /// Gives every terminal entry without a group the group Stage started in, `start`.
+    /// Gives every local terminal entry without a group the group Stage started in.
     /// A terminal window saved without its group belongs to the file's own namespace (the
     /// group the Stage that wrote it ran in), never to whichever group reads it.
+    /// Remote entries (`host: Some(_)`) keep their explicit `(host, ns)`.
     pub fn read_groups(&mut self) {
         for binding in &mut self.bindings {
-            if let WindowBindingKind::Terminal { ns: ns @ None, .. } = &mut binding.kind {
+            if let WindowBindingKind::Terminal {
+                ns: ns @ None,
+                host: None,
+                ..
+            } = &mut binding.kind
+            {
                 *ns = Some(self.namespace.clone());
             }
         }
@@ -216,6 +222,10 @@ pub enum WindowBindingKind {
         /// none; [`StageStateFile::read_groups`] reads it as the file's own namespace.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ns: Option<String>,
+        /// For remote terminals reached over the fleet bus (`Target::BusStream`), the peer host
+        /// name (`None` for local terminals).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Repo3D {
         path: PathBuf,
@@ -423,9 +433,17 @@ pub fn match_restored_windows(
             continue;
         }
         match &binding.kind {
-            WindowBindingKind::Terminal { termd_id, ns, .. } => {
-                if let Some(&(live_id, _, _)) = live_terminals.iter().find(|(lid, lns, tid)| {
-                    tid == termd_id && ns.as_ref() == Some(lns) && !claimed_live.contains(lid)
+            WindowBindingKind::Terminal {
+                termd_id, ns, host, ..
+            } => {
+                let want_group = ns.as_deref().map(|g| match host.as_deref() {
+                    Some(h) => format!("{g}@{h}"),
+                    None => g.to_owned(),
+                });
+                if let Some(&(live_id, _, _)) = live_terminals.iter().find(|(lid, lgroup, tid)| {
+                    tid == termd_id
+                        && want_group.as_deref() == Some(lgroup.as_str())
+                        && !claimed_live.contains(lid)
                 }) {
                     claimed_live.insert(live_id);
                     remap.insert(binding.window_id, live_id);
@@ -604,6 +622,7 @@ mod tests {
                         termd_id: "term-alpha".to_owned(),
                         title: "shell".to_owned(),
                         ns: None,
+                        host: None,
                     },
                 },
                 WindowBinding {
@@ -812,6 +831,7 @@ mod tests {
                 termd_id: "term-alpha".to_owned(),
                 title: "dup".to_owned(),
                 ns: Some("rs-stage".to_owned()),
+                host: None,
             },
         });
         // The first entry is from an older Stage, without a group: it is in the file's own.

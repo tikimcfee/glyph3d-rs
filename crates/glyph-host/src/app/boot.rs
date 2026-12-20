@@ -3,6 +3,7 @@
 use super::*;
 use term_session::Target;
 
+use crate::app::terminals::group_key;
 use crate::terminal_plan::BootPending;
 
 /// Resolve Stage's `ControlPort` socket path from `--stage-socket` and the group name:
@@ -307,9 +308,9 @@ impl StageApp {
                 .bindings
                 .iter()
                 .filter_map(|b| match &b.kind {
-                    WindowBindingKind::Terminal { termd_id, ns, .. } if *ns == start_group => {
-                        Some(termd_id.clone())
-                    }
+                    WindowBindingKind::Terminal {
+                        termd_id, ns, host, ..
+                    } if host.is_none() && *ns == start_group => Some(termd_id.clone()),
                     _ => None,
                 })
                 .collect()
@@ -333,21 +334,32 @@ impl StageApp {
                     termd_id,
                     title,
                     ns: Some(ns),
+                    host,
                 } = &binding.kind
                 {
-                    let is_home = *ns == self.opts.termd_ns;
-                    let target = if is_home {
-                        local.clone()
+                    let (target, is_home, why) = if let Some(remote_host) = host {
+                        let Some(sock) = resolve_bus_stream_socket(self.fleet.stream_socket())
+                        else {
+                            log::warn!(
+                                "glyph-host: skipping restored remote terminal {remote_host}/{ns}/{termd_id}: no bus stream.sock found"
+                            );
+                            continue;
+                        };
+                        let target = Target::bus_stream(sock, remote_host, ns);
+                        self.terms.dir.watch(&target);
+                        (target, false, format!("dialing {remote_host}/{ns}"))
+                    } else if *ns == self.opts.termd_ns {
+                        (local.clone(), true, "connecting to g3d-termd".to_owned())
                     } else {
                         let target = Target::namespace(ns.as_str());
                         self.terms.dir.watch(&target);
-                        target
+                        (target, false, "connecting to g3d-termd".to_owned())
                     };
                     let _ = self.open_terminal_window(
                         target,
                         termd_id.clone(),
                         Some(title.clone()),
-                        "connecting to g3d-termd",
+                        &why,
                         SplitPlacement::Default,
                         is_home,
                     );
@@ -355,9 +367,12 @@ impl StageApp {
             }
         }
         let saved_elsewhere = preloaded_state.as_ref().is_some_and(|saved| {
-            saved.bindings.iter().any(
-                |b| matches!(&b.kind, WindowBindingKind::Terminal { ns, .. } if *ns != start_group),
-            )
+            saved.bindings.iter().any(|b| match &b.kind {
+                WindowBindingKind::Terminal { ns, host, .. } => {
+                    host.is_some() || *ns != start_group
+                }
+                _ => false,
+            })
         });
         self.terms.boot = Some(BootPending {
             saved: saved_termd_ids,
@@ -558,8 +573,8 @@ impl StageApp {
         for (&win_id, win) in &self.wm.windows {
             match self.providers.get(&win.surface) {
                 Some(HostProvider::Terminal(t)) => {
-                    if let (Some(ns), Some(tid)) = (local_group(t.target()), t.termd_id()) {
-                        live_terminals.push((win_id, ns.to_owned(), tid.to_owned()));
+                    if let Some((_host, _ns)) = terminal_location(t.target()) {
+                        live_terminals.push((win_id, group_key(t.target()), t.id().to_owned()));
                     }
                 }
                 Some(HostProvider::Scene3D(s)) => {
@@ -597,11 +612,12 @@ impl StageApp {
         for (&window_id, win) in &self.wm.windows {
             let kind = match self.providers.get(&win.surface) {
                 Some(HostProvider::Terminal(t)) => {
-                    if let (Some(ns), Some(termd_id)) = (local_group(t.target()), t.termd_id()) {
+                    if let Some((host, ns)) = terminal_location(t.target()) {
                         WindowBindingKind::Terminal {
-                            termd_id: termd_id.to_owned(),
+                            termd_id: t.id().to_owned(),
                             title: win.title.clone(),
                             ns: Some(ns.to_owned()),
+                            host: host.map(str::to_owned),
                         }
                     } else {
                         WindowBindingKind::Ephemeral {
@@ -739,11 +755,13 @@ impl StageApp {
     }
 }
 
-/// The local group (termd namespace) a terminal window's target names; `None` for a remote one.
-fn local_group(target: &Target) -> Option<&str> {
+/// The `(host, namespace)` a terminal window's target names: `(None, ns)` for a local group,
+/// `(Some(host), ns)` for a remote bus-backed terminal, `None` for a raw explicit socket.
+fn terminal_location(target: &Target) -> Option<(Option<&str>, &str)> {
     match target {
-        Target::Namespace(ns) | Target::NamespaceIn { ns, .. } => Some(ns),
-        Target::Socket(_) | Target::BusStream { .. } => None,
+        Target::Namespace(ns) | Target::NamespaceIn { ns, .. } => Some((None, ns)),
+        Target::BusStream { host, ns, .. } => Some((Some(host), ns)),
+        Target::Socket(_) => None,
     }
 }
 
@@ -1104,5 +1122,61 @@ mod tests {
         assert_eq!(m.model_input, "gpt-5.4");
         assert_eq!(m.selected_effort.as_deref(), Some("high"));
         assert!(m.models.iter().any(|c| c.model == "gpt-5.4" && c.is_recent));
+    }
+
+    #[test]
+    fn remote_bus_stream_terminals_save_and_match_by_host_and_ns() {
+        let dir = private_dir("remote-persist");
+        let mut app = test_app(&dir.0);
+        app.booted = true;
+        let sock = dir.0.join("stream.sock");
+        let remote = Target::bus_stream(&sock, "peer-box", "agents");
+        let (remote_win, _) = app
+            .open_terminal_window(
+                remote.clone(),
+                "agent-worker".to_owned(),
+                Some("worker".to_owned()),
+                "dialing peer-box/agents",
+                SplitPlacement::Default,
+                false,
+            )
+            .expect("open remote terminal");
+        assert!(app.write_stage_state());
+
+        let saved = app.load_persisted_state_for_boot().expect("saved state");
+        let saved_remote = saved.bindings.iter().find(|b| b.window_id == remote_win);
+        assert!(matches!(
+            saved_remote.map(|b| &b.kind),
+            Some(WindowBindingKind::Terminal {
+                termd_id,
+                ns: Some(ns),
+                host: Some(host),
+                ..
+            }) if termd_id == "agent-worker" && ns == "agents" && host == "peer-box"
+        ));
+
+        // Same terminal ID on a DIFFERENT host must NOT match the saved window.
+        let remap_wrong_host = match_restored_windows(
+            &saved,
+            &[(
+                WindowId(77),
+                "agents@other-host".to_owned(),
+                "agent-worker".to_owned(),
+            )],
+            &[],
+        );
+        assert!(!remap_wrong_host.contains_key(&remote_win));
+
+        // Same host + ns + id matches cleanly 1-to-1.
+        let remap_ok = match_restored_windows(
+            &saved,
+            &[(
+                WindowId(88),
+                "agents@peer-box".to_owned(),
+                "agent-worker".to_owned(),
+            )],
+            &[],
+        );
+        assert_eq!(remap_ok.get(&remote_win), Some(&WindowId(88)));
     }
 }
