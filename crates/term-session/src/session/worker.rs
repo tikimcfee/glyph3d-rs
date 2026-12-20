@@ -400,28 +400,24 @@ impl SessionWorker {
                 .is_some_and(|h| daemon_speaks_1_11(h.termd_handle().welcome().proto))
     }
 
-    /// Whether to publish now, and if not, how long to wait for more output first.
+    /// Whether to publish now, and if not, what to wait for first.
     fn decide(&mut self, now: Instant, sync_active: bool) -> PublishDecision {
-        let decision = self.coalescer.poll(
+        let live = !self.closed && self.exit_info.is_none() && self.conn_state.is_live();
+        let has_room = self.shared.room.load(Ordering::Acquire) == room::FREE;
+        // Asked only inside the hold a resize started: a screen the program has cleared and
+        // not yet repainted (under two fifths of the text it had) is not shown.
+        let text_at_resize = self.text_at_resize;
+        let (cells_active, screen, vt) = (self.cells_active, &self.working_screen, &self.vt);
+        let blank_since_resize = || {
+            live && text_at_resize > 0
+                && current_text_weight(cells_active, screen, vt) * 5 < text_at_resize * 2
+        };
+        self.coalescer.poll(
             now,
-            (sync_active || self.clear_awaits_frame)
-                && !self.closed
-                && self.exit_info.is_none()
-                && self.conn_state.is_live(),
-            self.shared.room.load(Ordering::Acquire) == room::FREE,
-        );
-        match (decision, self.coalescer.resize_hold_until(now)) {
-            (PublishDecision::PublishNow, Some(until))
-                if self.text_at_resize > 0
-                    && !self.closed
-                    && self.exit_info.is_none()
-                    && self.conn_state.is_live()
-                    && self.text_weight() * 5 < self.text_at_resize * 2 =>
-            {
-                PublishDecision::WaitUntil(until)
-            }
-            (d, _) => d,
-        }
+            (sync_active || self.clear_awaits_frame) && live,
+            has_room,
+            blank_since_resize,
+        )
     }
 
     fn zero_view_offset(&mut self) {

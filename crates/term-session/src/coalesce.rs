@@ -8,16 +8,20 @@
 //!   keystroke's echo waits for nothing), and while output continues there is one screen per
 //!   frame that shows it, on whatever display that is. No interval is kept here.
 //! - What is not screen content (a bell, a title, the terminal's state, a clipboard write)
-//!   neither needs room nor takes it.
-//! - While DEC mode 2026 (`CSI ? 2026 h`, synchronized output) is active, publication waits for
-//!   `CSI ? 2026 l` so partial mid-redraw frames never tear, bounded by `sync_timeout` (`1 s`)
-//!   so a program killed mid-frame cannot freeze its display.
-//! - After a resize, a program that redraws on `SIGWINCH` by clearing the screen in one write
-//!   and repainting in a later one would show its cleared screen until the repaint lands (the
-//!   text "flashes"). For `resize_redraw_max` after a resize, output is published only
-//!   once it has been quiet for `resize_redraw_quiet`, and (the session's half,
-//!   [`Coalescer::resize_hold_until`]) never while the screen is blank when it was not before
-//!   the resize, so the last whole screen stays up until the redraw is done.
+//!   neither needs room nor takes it, and no hold keeps it back.
+//! - The holds keep back a screen that could otherwise go, so they matter only while there is
+//!   room: a screen that waits for room waits for that alone, and a hold picks up, if it still
+//!   applies, when the room is back. (A held screen makes the session ask the daemon for more
+//!   at once, to see when the hold is over; a screen waiting for room asks for nothing.)
+//!   - While DEC mode 2026 (`CSI ? 2026 h`, synchronized output) is active, the screen waits
+//!     for `CSI ? 2026 l` so partial mid-redraw frames never tear, bounded by `sync_timeout`
+//!     (`1 s`) so a program killed mid-frame cannot freeze its display.
+//!   - After a resize, a program that redraws on `SIGWINCH` by clearing the screen in one write
+//!     and repainting in a later one would show its cleared screen until the repaint lands
+//!     (the text "flashes"). For `resize_redraw_max` after a resize, the screen is published
+//!     only once output has been quiet for `resize_redraw_quiet`, and never while it is blank
+//!     when it was not before the resize (the session says so at each [`Coalescer::poll`]), so
+//!     the last whole screen stays up until the redraw is done.
 
 use std::time::{Duration, Instant};
 
@@ -158,12 +162,6 @@ impl Coalescer {
         }
     }
 
-    /// While a resize's redraw hold lasts, its end: the session holds a screen the program has
-    /// cleared (and not yet repainted) until then, whatever the quiet says.
-    pub fn resize_hold_until(&self, now: Instant) -> Option<Instant> {
-        self.resize_hold_until.filter(|&until| now < until)
-    }
-
     /// The program wrote output at `now`.
     pub fn note_output(&mut self, now: Instant) {
         self.dirty_screen = true;
@@ -187,8 +185,15 @@ impl Coalescer {
 
     /// Evaluates whether the session should publish at `now`, given whether the emulator is
     /// currently inside DEC mode 2026 (`sync_output`) and whether the consumer has room for a
-    /// screen (`has_room`).
-    pub fn poll(&mut self, now: Instant, sync_output: bool, has_room: bool) -> PublishDecision {
+    /// screen (`has_room`). `blank_since_resize` is asked only inside the hold a resize
+    /// started: whether the screen is blank now when it was not before the resize.
+    pub fn poll(
+        &mut self,
+        now: Instant,
+        sync_output: bool,
+        has_room: bool,
+        blank_since_resize: impl FnOnce() -> bool,
+    ) -> PublishDecision {
         if !self.dirty_screen && !self.dirty_meta {
             self.sync_deadline = None;
             return PublishDecision::Idle;
@@ -205,12 +210,41 @@ impl Coalescer {
             }
         }
 
+        // Only what is not screen content is unpublished: it waits for nothing, and a
+        // publication of an unchanged screen takes no room.
+        if !self.dirty_screen {
+            return PublishDecision::PublishNow;
+        }
+
+        // The screen waits for room first, and for that alone; with room, a hold may keep it.
+        let wait = if has_room {
+            match self.held_until(now, sync_output, blank_since_resize) {
+                None => return PublishDecision::PublishNow,
+                Some(until) => PublishDecision::WaitUntil(until),
+            }
+        } else {
+            PublishDecision::WaitRoom
+        };
+        if self.dirty_meta {
+            PublishDecision::PublishMeta
+        } else {
+            wait
+        }
+    }
+
+    /// With room for the screen: until when a hold keeps it back, if one does.
+    fn held_until(
+        &mut self,
+        now: Instant,
+        sync_output: bool,
+        blank_since_resize: impl FnOnce() -> bool,
+    ) -> Option<Instant> {
         if sync_output && !self.policy.sync_timeout.is_zero() {
             let deadline = *self
                 .sync_deadline
                 .get_or_insert_with(|| now + self.policy.sync_timeout);
             if now < deadline {
-                return PublishDecision::WaitUntil(deadline);
+                return Some(deadline);
             }
             // Safety timeout elapsed while `?2026h` stayed set: flush anyway and re-arm if more
             // bytes arrive under `?2026h`.
@@ -219,27 +253,17 @@ impl Coalescer {
         }
 
         // A redraw after a resize: publish once its output has gone quiet, not mid-way (where
-        // a program that clears first would show a blank screen). Checked after `sync_output` so
-        // quiet time never tears open an active DEC 2026 frame or post-clear hold.
-        if let Some(until) = self.resize_hold_until {
-            if let Some(last) = self.held_output_at {
-                let quiet_at = last + self.policy.resize_redraw_quiet;
-                if now < quiet_at {
-                    return PublishDecision::WaitUntil(quiet_at.min(until));
-                }
-                return PublishDecision::PublishNow;
+        // a program that clears first would show a blank screen), and not a screen the program
+        // has cleared and not yet repainted. Checked after `sync_output` so quiet time never
+        // tears open an active DEC 2026 frame or post-clear hold.
+        let until = self.resize_hold_until?;
+        if let Some(last) = self.held_output_at {
+            let quiet_at = last + self.policy.resize_redraw_quiet;
+            if now < quiet_at {
+                return Some(quiet_at.min(until));
             }
         }
-
-        // Nothing holds the screen back but room. A publication of an unchanged screen takes
-        // none, so what is not screen content never waits for it.
-        if !self.dirty_screen || has_room {
-            PublishDecision::PublishNow
-        } else if self.dirty_meta {
-            PublishDecision::PublishMeta
-        } else {
-            PublishDecision::WaitRoom
-        }
+        blank_since_resize().then_some(until)
     }
 
     /// Whether an active synchronized-output hold has hit its `sync_timeout` safety ceiling at `now`.
@@ -273,24 +297,36 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
 
-        assert_eq!(c.poll(t0, false, true), PublishDecision::Idle);
-        assert_eq!(c.poll(t0, false, false), PublishDecision::Idle);
+        assert_eq!(c.poll(t0, false, true, || false), PublishDecision::Idle);
+        assert_eq!(c.poll(t0, false, false, || false), PublishDecision::Idle);
 
         // Output with room: at once. The echo of a key typed at a quiet prompt waits for
         // nothing.
         c.note_output(t0);
-        assert_eq!(c.poll(t0, false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(t0, false, true, || false),
+            PublishDecision::PublishNow
+        );
         c.record_published();
 
         // More output, and the consumer has not used the last screen yet: it waits, for as
         // long as that takes. There is no interval after which it goes anyway.
         c.note_output(ms(3));
-        assert_eq!(c.poll(ms(3), false, false), PublishDecision::WaitRoom);
-        assert_eq!(c.poll(ms(60_000), false, false), PublishDecision::WaitRoom);
+        assert_eq!(
+            c.poll(ms(3), false, false, || false),
+            PublishDecision::WaitRoom
+        );
+        assert_eq!(
+            c.poll(ms(60_000), false, false, || false),
+            PublishDecision::WaitRoom
+        );
         // Room is back: at once, however little time has passed since the last one.
-        assert_eq!(c.poll(ms(4), false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(ms(4), false, true, || false),
+            PublishDecision::PublishNow
+        );
         c.record_published();
-        assert_eq!(c.poll(ms(4), false, false), PublishDecision::Idle);
+        assert_eq!(c.poll(ms(4), false, false, || false), PublishDecision::Idle);
     }
 
     #[test]
@@ -301,49 +337,161 @@ mod tests {
         // A bell while the consumer has no room: published now (the screen is unchanged, so
         // the publication takes no room either).
         c.mark_dirty();
-        assert_eq!(c.poll(t0, false, false), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(t0, false, false, || false),
+            PublishDecision::PublishNow
+        );
         c.record_published();
 
         // A screen is waiting for room, and a bell rings: the bell goes, the screen stays.
         c.note_output(t0);
-        assert_eq!(c.poll(t0, false, false), PublishDecision::WaitRoom);
+        assert_eq!(
+            c.poll(t0, false, false, || false),
+            PublishDecision::WaitRoom
+        );
         c.mark_dirty();
-        assert_eq!(c.poll(t0, false, false), PublishDecision::PublishMeta);
+        assert_eq!(
+            c.poll(t0, false, false, || false),
+            PublishDecision::PublishMeta
+        );
         c.record_meta_published();
-        assert_eq!(c.poll(t0, false, false), PublishDecision::WaitRoom);
-        assert_eq!(c.poll(t0, false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(t0, false, false, || false),
+            PublishDecision::WaitRoom
+        );
+        assert_eq!(
+            c.poll(t0, false, true, || false),
+            PublishDecision::PublishNow
+        );
         c.record_published();
 
         // An urgent boundary waits for no room.
         c.mark_immediate();
-        assert_eq!(c.poll(t0, false, false), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(t0, false, false, || false),
+            PublishDecision::PublishNow
+        );
         c.record_published();
         // Output after it does again; what was marked with it that is not screen content
         // still goes at once.
         c.mark_immediate();
         c.note_output(t0);
-        assert_eq!(c.poll(t0, false, false), PublishDecision::PublishMeta);
+        assert_eq!(
+            c.poll(t0, false, false, || false),
+            PublishDecision::PublishMeta
+        );
         c.record_meta_published();
-        assert_eq!(c.poll(t0, false, false), PublishDecision::WaitRoom);
+        assert_eq!(
+            c.poll(t0, false, false, || false),
+            PublishDecision::WaitRoom
+        );
     }
 
-    /// The holds come before room: a half-drawn screen is not published because the consumer
-    /// happens to have room, and a hold is not cut short by the lack of it.
+    /// A hold keeps back a screen that could otherwise go: it matters only while there is
+    /// room. Without room the screen waits for room alone (so the session asks the daemon for
+    /// nothing more), and the end of a hold does not hand over a screen there is no room for.
     #[test]
-    fn a_hold_is_kept_whether_or_not_there_is_room() {
+    fn a_screen_waits_for_room_first_and_a_hold_applies_only_with_room() {
         let policy = CoalescePolicy::default();
-        let mut c = Coalescer::new(policy);
+        let quiet = policy.resize_redraw_quiet;
         let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        // Inside a synchronized update.
+        let mut c = Coalescer::new(policy);
         c.note_output(t0);
-        for has_room in [true, false] {
-            assert_eq!(
-                c.poll(t0, true, has_room),
-                PublishDecision::WaitUntil(t0 + policy.sync_timeout)
-            );
-        }
+        assert_eq!(c.poll(t0, true, false, || false), PublishDecision::WaitRoom);
+        assert_eq!(
+            c.poll(ms(1), true, true, || false),
+            PublishDecision::WaitUntil(ms(1) + policy.sync_timeout),
+            "the update's bound runs from when the hold first kept a screen back"
+        );
+        assert_eq!(
+            c.poll(ms(2), true, false, || false),
+            PublishDecision::WaitRoom
+        );
         // The update ends: now it is a matter of room.
-        assert_eq!(c.poll(t0, false, false), PublishDecision::WaitRoom);
-        assert_eq!(c.poll(t0, false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(ms(3), false, false, || false),
+            PublishDecision::WaitRoom
+        );
+        assert_eq!(
+            c.poll(ms(3), false, true, || false),
+            PublishDecision::PublishNow
+        );
+
+        // After a resize: the resized screen is out, and the redraw arrives before it was used.
+        let mut c = Coalescer::new(policy);
+        c.note_resize(t0);
+        assert_eq!(
+            c.poll(t0, false, true, || false),
+            PublishDecision::PublishNow
+        );
+        c.record_published();
+        c.note_output(ms(5));
+        assert_eq!(
+            c.poll(ms(5), false, false, || false),
+            PublishDecision::WaitRoom
+        );
+        // The quiet is over and there is still no room: nothing is handed over.
+        assert_eq!(
+            c.poll(ms(5) + quiet, false, false, || false),
+            PublishDecision::WaitRoom
+        );
+        // With room inside the hold: quiet first, and a screen the program has cleared and
+        // not repainted stays back until the hold's end.
+        c.note_output(ms(40));
+        assert_eq!(
+            c.poll(ms(41), false, true, || false),
+            PublishDecision::WaitUntil(ms(40) + quiet)
+        );
+        assert_eq!(
+            c.poll(ms(40) + quiet, false, true, || true),
+            PublishDecision::WaitUntil(t0 + policy.resize_redraw_max)
+        );
+        assert_eq!(
+            c.poll(ms(40) + quiet, false, true, || false),
+            PublishDecision::PublishNow
+        );
+        // Past the hold, nothing asks whether the screen is blank.
+        assert_eq!(
+            c.poll(t0 + policy.resize_redraw_max, false, true, || panic!(
+                "not asked"
+            )),
+            PublishDecision::PublishNow
+        );
+    }
+
+    /// No hold keeps back what is not screen content.
+    #[test]
+    fn a_hold_does_not_keep_back_what_is_not_screen_content() {
+        let policy = CoalescePolicy::default();
+        let t0 = Instant::now();
+        let held = PublishDecision::WaitUntil(t0 + policy.sync_timeout);
+
+        // A bell inside a synchronized update, with the screen held: the bell goes.
+        let mut c = Coalescer::new(policy);
+        c.note_output(t0);
+        assert_eq!(c.poll(t0, true, true, || false), held);
+        c.mark_dirty();
+        assert_eq!(
+            c.poll(t0, true, true, || false),
+            PublishDecision::PublishMeta
+        );
+        c.record_meta_published();
+        assert_eq!(c.poll(t0, true, true, || false), held);
+
+        // A bell alone inside a synchronized update: nothing of the screen is waiting.
+        let mut c = Coalescer::new(policy);
+        c.mark_dirty();
+        assert_eq!(
+            c.poll(t0, true, true, || false),
+            PublishDecision::PublishNow
+        );
+        assert_eq!(
+            c.poll(t0, true, false, || false),
+            PublishDecision::PublishNow
+        );
     }
 
     /// After a resize, a redraw that clears in one write and repaints in a later one is
@@ -362,23 +510,26 @@ mod tests {
 
         // The resize itself: the resized screen (still the old text) publishes at once.
         c.note_resize(t0);
-        assert_eq!(c.poll(t0, false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(t0, false, true, || false),
+            PublishDecision::PublishNow
+        );
         c.record_published();
 
         // The program clears at 30 ms (the consumer has room, so it would go out at once)
         // and repaints at 40 ms: held until 20 ms after the repaint.
         c.note_output(ms(30));
         assert_eq!(
-            c.poll(ms(30), false, true),
+            c.poll(ms(30), false, true, || false),
             PublishDecision::WaitUntil(ms(30) + quiet)
         );
         c.note_output(ms(40));
         assert_eq!(
-            c.poll(ms(45), false, true),
+            c.poll(ms(45), false, true, || false),
             PublishDecision::WaitUntil(ms(40) + quiet)
         );
         assert_eq!(
-            c.poll(ms(40) + quiet, false, true),
+            c.poll(ms(40) + quiet, false, true, || false),
             PublishDecision::PublishNow
         );
         c.record_published();
@@ -388,15 +539,21 @@ mod tests {
             c.note_output(ms(n));
         }
         assert_eq!(
-            c.poll(ms(145), false, true),
+            c.poll(ms(145), false, true, || false),
             PublishDecision::WaitUntil(ms(150))
         );
-        assert_eq!(c.poll(ms(150), false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(ms(150), false, true, || false),
+            PublishDecision::PublishNow
+        );
         c.record_published();
 
         // Past the hold: a keystroke's echo after a quiet spell publishes at once again.
         c.note_output(ms(300));
-        assert_eq!(c.poll(ms(300), false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(ms(300), false, true, || false),
+            PublishDecision::PublishNow
+        );
     }
 
     #[test]
@@ -406,30 +563,30 @@ mod tests {
         let t0 = Instant::now();
 
         // Program starts `?2026h` and clears screen: held even though we were quiet!
-        coalescer.mark_dirty();
+        coalescer.note_output(t0);
         assert_eq!(
-            coalescer.poll(t0, true, true),
+            coalescer.poll(t0, true, true, || false),
             PublishDecision::WaitUntil(t0 + policy.sync_timeout)
         );
 
         // 4 ms later program finishes drawing and sends `?2026l` -> publishes whole frame at once!
         let t_done = t0 + Duration::from_millis(4);
         assert_eq!(
-            coalescer.poll(t_done, false, true),
+            coalescer.poll(t_done, false, true, || false),
             PublishDecision::PublishNow
         );
         coalescer.record_published();
 
         // If a program hangs with `?2026h` left on past `sync_timeout`, safety timeout flushes.
         let t_hang = t_done + Duration::from_millis(30);
-        coalescer.mark_dirty();
+        coalescer.note_output(t_hang);
         assert_eq!(
-            coalescer.poll(t_hang, true, true),
+            coalescer.poll(t_hang, true, true, || false),
             PublishDecision::WaitUntil(t_hang + policy.sync_timeout)
         );
         assert!(!coalescer.sync_timed_out(t_hang));
         assert_eq!(
-            coalescer.poll(t_hang + policy.sync_timeout, true, true),
+            coalescer.poll(t_hang + policy.sync_timeout, true, true, || false),
             PublishDecision::PublishNow
         );
         assert!(coalescer.sync_timed_out(t_hang + policy.sync_timeout));
@@ -452,7 +609,10 @@ mod tests {
         let ms = |n: u64| t0 + Duration::from_millis(n);
 
         c.note_resize(t0);
-        assert_eq!(c.poll(ms(3), false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(ms(3), false, true, || false),
+            PublishDecision::PublishNow
+        );
         c.record_published();
 
         // Same-batch post-resize Repaint followed immediately by program Output:
@@ -465,8 +625,15 @@ mod tests {
         // frame (`sync_output = true`). Publication must wait for `?2026l`.
         let t_sync = t0 + policy.resize_redraw_max + Duration::from_millis(3);
         c.note_output(t_sync);
+        // What came with the Repaint that is not screen content goes at once, without the
+        // screen.
         assert_eq!(
-            c.poll(t_sync, true, true),
+            c.poll(t_sync, true, true, || false),
+            PublishDecision::PublishMeta
+        );
+        c.record_meta_published();
+        assert_eq!(
+            c.poll(t_sync, true, true, || false),
             PublishDecision::WaitUntil(t_sync + policy.sync_timeout),
             "stale immediate from earlier Repaint must not bypass active DEC 2026 sync frame"
         );
@@ -482,7 +649,10 @@ mod tests {
         let ms = |n: u64| t0 + Duration::from_millis(n);
 
         c.note_resize(t0);
-        assert_eq!(c.poll(t0, false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(t0, false, true, || false),
+            PublishDecision::PublishNow
+        );
         c.record_published();
 
         // Output arrives with sync_output active and stays quiet longer than
@@ -490,12 +660,15 @@ mod tests {
         c.note_output(ms(10));
         let past_quiet = ms(10) + policy.resize_redraw_quiet + Duration::from_millis(5);
         assert_eq!(
-            c.poll(past_quiet, true, true),
+            c.poll(past_quiet, true, true, || false),
             PublishDecision::WaitUntil(past_quiet + policy.sync_timeout),
             "resize_redraw_quiet must not publish mid-sync-frame"
         );
 
         // Once the sync frame ends (`sync_output = false`), quiet has elapsed so it publishes.
-        assert_eq!(c.poll(past_quiet, false, true), PublishDecision::PublishNow);
+        assert_eq!(
+            c.poll(past_quiet, false, true, || false),
+            PublishDecision::PublishNow
+        );
     }
 }
