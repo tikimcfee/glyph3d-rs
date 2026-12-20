@@ -33,6 +33,9 @@ use termd_client::Event;
 /// stays the single writer of `TerminalView` and ownership recovery state.
 #[derive(Clone, Debug)]
 pub(crate) enum WorkerControl {
+    /// The consumer has room for a screen again, and the worker was parked waiting for it
+    /// (`TerminalSession::frame_presented`). Carries nothing: it is there to end the wait.
+    Room,
     /// The panel was shown or hidden (`TerminalSession::set_visible`). When `awaiting_unsuspend` is
     /// true, pre-hide state is stale and must not trigger recall, durable reclaim, or resize until
     /// a post-unsuspend `EVENT state` with `you.suspended == false` arrives.

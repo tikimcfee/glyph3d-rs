@@ -6,7 +6,7 @@ use super::{
     cell_modes_to_wire_modes, cells_screen_modes, clear_opens_frame, clear_screen_cells,
     current_text_weight, daemon_repaints_after_grow, daemon_speaks_1_11, epoch_now_ms,
     feed_vt_slice, merge_wire_modes_for_proto, push_clipboard_write,
-    release_clear_hold_on_safety_timeout, step_cells_clear_hold, sync_screen_into,
+    release_clear_hold_on_safety_timeout, room, step_cells_clear_hold, sync_screen_into,
     wire_modes_to_cell_modes, AsyncCmd, CachedLease, ClipboardWrite, ExitInfo, PendingFillDelta,
     ScreenFillDelta, ScrollbackState, SessionShared, StateCursor, TakeRefusal,
 };
@@ -112,6 +112,10 @@ pub(super) struct SessionWorker {
 
     // When to publish.
     coalescer: Coalescer,
+    /// The daemon sent a screen frame since it was last granted one (`CREDIT`): it sends no
+    /// other for this terminal until it is granted again ([`Self::settle_credit`]). Cells
+    /// sessions only.
+    credit_owed: bool,
     meta_dirty: bool,
     synth_dirty: bool,
     grow_repaint_due: Option<Instant>,
@@ -197,6 +201,7 @@ impl SessionWorker {
             gap: Gap::default(),
             theme: start.theme,
             coalescer: Coalescer::new(start.policy),
+            credit_owed: false,
             policy: start.policy,
             meta_dirty: false,
             synth_dirty: false,
@@ -267,7 +272,7 @@ impl SessionWorker {
             let proto_1_11 = self.daemon_proto_1_11();
             match decision {
                 PublishDecision::PublishNow => {
-                    self.publish(sync_active, proto_1_11);
+                    self.publish(sync_active, proto_1_11, true);
                     if self.coalescer.sync_timed_out(now) {
                         release_clear_hold_on_safety_timeout(
                             sync_active,
@@ -275,15 +280,34 @@ impl SessionWorker {
                             &mut self.clear_awaits_frame,
                         );
                     }
-                    self.coalescer.record_published(Instant::now());
+                    self.coalescer.record_published();
+                }
+                PublishDecision::PublishMeta => {
+                    self.publish(sync_active, proto_1_11, false);
+                    self.coalescer.record_meta_published();
+                }
+                PublishDecision::WaitRoom => {
+                    if !alive {
+                        if !self.publish_suppressed() {
+                            self.publish(sync_active, proto_1_11, true);
+                        }
+                        return;
+                    }
+                    // Parked until the consumer has used the last screen. A grant owed to the
+                    // daemon waits with this screen: it goes when this one has been used.
+                    if self.park_for_room() {
+                        let _ = self.inbox.wait_for_activity(self.grow_repaint_due);
+                    }
                 }
                 PublishDecision::WaitUntil(deadline) => {
                     if !alive {
                         if !self.publish_suppressed() {
-                            self.publish(sync_active, proto_1_11);
+                            self.publish(sync_active, proto_1_11, true);
                         }
                         return;
                     }
+                    // A hold has to see what the program sends next to know when it is over.
+                    self.grant_credit();
                     let wake_at = self.grow_repaint_due.map_or(deadline, |g| deadline.min(g));
                     let _ = self.inbox.wait_for_activity(Some(wake_at));
                 }
@@ -291,11 +315,63 @@ impl SessionWorker {
                     if !alive || self.closed {
                         return;
                     }
+                    if self.settle_credit() && !self.park_for_room() {
+                        // The consumer used the screen while this turn looked: the next turn
+                        // grants.
+                        continue;
+                    }
                     if !self.inbox.wait_for_activity(self.grow_repaint_due) {
                         return;
                     }
                 }
             }
+        }
+    }
+
+    /// Says that this thread is about to wait for the consumer to use the screen that is out
+    /// (`SPENT` to `WAITING`, so [`TerminalSession::frame_presented`] wakes it). `false` when
+    /// the consumer has used it meanwhile and there is nothing to wait for.
+    ///
+    /// [`TerminalSession::frame_presented`]: super::TerminalSession::frame_presented
+    fn park_for_room(&self) -> bool {
+        self.shared
+            .room
+            .compare_exchange(
+                room::SPENT,
+                room::WAITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_or_else(|now| now == room::WAITING, |_| true)
+    }
+
+    /// With nothing left to hand over: grants the daemon its next screen frame if one is owed
+    /// and everything it sent has been shown, or will not be. Returns whether a grant is still
+    /// owed, waiting for the consumer to use the screen that is out.
+    ///
+    /// The grant goes when the client has shown what it was sent, not when it took it in: the
+    /// daemon then reads the terminal as late as it can for the next frame, and one screen
+    /// crosses the socket for each one shown. A terminal that is not shown gets no frame that
+    /// would say its screen was used, so its grant goes at once (the daemon sends a hidden
+    /// terminal nothing in any case).
+    fn settle_credit(&mut self) -> bool {
+        if !self.credit_owed {
+            return false;
+        }
+        if self.visible() && self.shared.room.load(Ordering::Acquire) != room::FREE {
+            return true;
+        }
+        self.grant_credit();
+        false
+    }
+
+    /// Sends the grant that is owed, if one is.
+    fn grant_credit(&mut self) {
+        if !std::mem::take(&mut self.credit_owed) {
+            return;
+        }
+        if let Some(hub) = self.hub_weak.upgrade() {
+            hub.send_credit(self.handle);
         }
     }
 
@@ -332,6 +408,7 @@ impl SessionWorker {
                 && !self.closed
                 && self.exit_info.is_none()
                 && self.conn_state.is_live(),
+            self.shared.room.load(Ordering::Acquire) == room::FREE,
         );
         match (decision, self.coalescer.resize_hold_until(now)) {
             (PublishDecision::PublishNow, Some(until))
@@ -341,7 +418,7 @@ impl SessionWorker {
                     && self.conn_state.is_live()
                     && self.text_weight() * 5 < self.text_at_resize * 2 =>
             {
-                PublishDecision::WaitUntil(until.min(now + self.policy.interval))
+                PublishDecision::WaitUntil(until)
             }
             (d, _) => d,
         }
@@ -369,6 +446,8 @@ impl SessionWorker {
                     panel_visible,
                     awaiting_unsuspend,
                 } => self.on_visibility(panel_visible, awaiting_unsuspend),
+                // Room is read from the shared flag at the next decision.
+                WorkerControl::Room => {}
                 WorkerControl::ClearOwnershipOnRelease => {
                     // Applied after draining any pre-release `Event::State` already queued in
                     // `inbox` so an in-flight pre-release state cannot re-populate a released lease.
@@ -901,6 +980,7 @@ impl SessionWorker {
 
     fn leave_cells_mode(&mut self) {
         self.cells_active = false;
+        self.credit_owed = false;
         self.cells_state.reset();
         self.cells_fill.take();
     }
@@ -966,6 +1046,9 @@ impl SessionWorker {
     }
 
     fn on_cells(&mut self, payload: &[u8]) {
+        // By sending this frame the daemon used up the subscription's credit, whatever is
+        // made of the frame here: it sends no other until it is granted again.
+        let owed_before = std::mem::replace(&mut self.credit_owed, true);
         if !self.may_paint() {
             return;
         }
@@ -981,6 +1064,10 @@ impl SessionWorker {
             Ok(frame) => frame,
             Err(step) => return self.on_cells_refused(step),
         };
+        if frame.header.is_view() {
+            // The answer to a request for scrollback: it left the credit as it was.
+            self.credit_owed = owed_before;
+        }
         let full = frame.header.is_full();
         if !full && !self.conn_state.is_live() {
             return;
@@ -1198,6 +1285,8 @@ impl SessionWorker {
         self.deferred_unsuspend_resize = None;
         self.pending_live = None;
         self.shared.pending_live.store(false, Ordering::Release);
+        // The subscription is put back with a grant of the daemon's own.
+        self.credit_owed = false;
         self.saw_state_this_conn = false;
         self.saw_unsuspended_state_while_hidden = false;
         self.recall_sent_for_conn = false;
@@ -1459,10 +1548,12 @@ impl SessionWorker {
     }
 
     /// Publishes what changed since the last publish, and wakes the reader if anything did.
-    fn publish(&mut self, sync_active: bool, daemon_proto_1_11: bool) {
+    /// Hands the consumer what changed. `with_screen: false` leaves the screen out of it (the
+    /// consumer has no room for one): only what is not screen content goes.
+    fn publish(&mut self, sync_active: bool, daemon_proto_1_11: bool, with_screen: bool) {
         self.fill_scratch.has_fill = false;
         let parsed_snapshot = self.shared.bytes_parsed.load(Ordering::Relaxed);
-        let publish_screen = self.visible() || self.screen_cleared;
+        let publish_screen = with_screen && (self.visible() || self.screen_cleared);
         let (mut screen_changed, cursor_color) = if publish_screen {
             let (changed, color) = self.fill_working_screen(sync_active);
             (changed, Some(color))
@@ -1477,6 +1568,12 @@ impl SessionWorker {
             }
             self.follow_screen_title();
         }
+        // A changed screen takes the consumer's room, and says so before the consumer can see
+        // the screen: its "used it" (`TerminalSession::frame_presented`) for this screen then
+        // always comes after, and is not overwritten by this.
+        if publish_screen && screen_changed {
+            self.shared.room.store(room::SPENT, Ordering::Release);
+        }
         if !self.state_events_active && (self.synth_dirty || (publish_screen && screen_changed)) {
             self.synthesize_state();
         }
@@ -1484,10 +1581,13 @@ impl SessionWorker {
         let stored =
             self.store_published(publish_screen, cursor_color, sync_active, daemon_proto_1_11);
         let news = screen_changed || stored || self.fill_scratch.has_fill;
+        // Counted before it is news: whoever takes the news finds it counted.
         if news {
             self.shared.publishes.fetch_add(1, Ordering::Relaxed);
-            self.shared.has_news.store(true, Ordering::Release);
         }
+        // The consumer is woken for the first news it has not taken, not for each: what comes
+        // after is in the slot when it looks.
+        let woken_already = news && self.shared.has_news.swap(true, Ordering::AcqRel);
         // Also when these bytes left the screen as it was (e.g. no-op control sequences), so
         // waiters know they were processed and checked.
         if publish_screen {
@@ -1495,7 +1595,7 @@ impl SessionWorker {
                 .published_bytes
                 .store(parsed_snapshot, Ordering::Release);
         }
-        if news {
+        if news && !woken_already {
             (self.wake)();
         }
     }
@@ -1679,7 +1779,10 @@ impl SessionWorker {
         } else if self.cells_active {
             self.working_screen.modes = modes;
         }
-        if daemon_proto_1_11 {
+        // A publication without a screen leaves the published one as it is: its readers get
+        // the modes from `meta` (`TerminalSession::pump`), and a mode written here without a
+        // generation would put the reader's copy ahead of the screen it is a copy of.
+        if daemon_proto_1_11 && publish_screen {
             slot.screen.modes = modes;
         }
 
@@ -1790,7 +1893,7 @@ mod tests {
     }
 
     fn row0(worker: &mut SessionWorker) -> String {
-        worker.publish(false, false);
+        worker.publish(false, false, true);
         screen_text::row_text(&worker.working_screen, 0)
     }
 
@@ -2110,7 +2213,7 @@ mod tests {
         let mut worker = live_worker(&shared, Role::Attach);
         worker.scrollback_max = 42;
         worker.meta_dirty = true;
-        worker.publish(false, false);
+        worker.publish(false, false, true);
         let slot = shared.published.lock().unwrap();
         assert_eq!(slot.meta.scrollback.max, 42);
         assert_eq!(slot.meta.role, Role::Attach);
@@ -2128,7 +2231,7 @@ mod tests {
         shared.bytes_parsed.fetch_add(5, Ordering::Relaxed);
         assert_eq!(shared.published_bytes.load(Ordering::Acquire), 0);
         worker.panel_visible = false;
-        worker.publish(false, false);
+        worker.publish(false, false, true);
         assert_eq!(
             shared.published_bytes.load(Ordering::Acquire),
             0,
@@ -2141,12 +2244,131 @@ mod tests {
         let woke_cb = Arc::clone(&woke);
         worker.wake = Arc::new(move || woke_cb.store(true, Ordering::Release));
         worker.panel_visible = true;
-        worker.publish(false, false);
+        // The consumer took what the hidden publish left (its state), as `pump` does.
+        shared.has_news.store(false, Ordering::Release);
+        worker.publish(false, false, true);
         assert_eq!(shared.published_bytes.load(Ordering::Acquire), 5);
         assert!(shared.has_news.load(Ordering::Acquire));
         assert!(woke.load(Ordering::Acquire));
         let slot = shared.published.lock().unwrap();
         assert_eq!(slot.screen.row(0)[0].content, u32::from('h'));
+    }
+
+    /// The consumer is woken for the first news it has not taken, and not again until it has
+    /// taken it: what is published meanwhile is in the slot when it looks.
+    #[test]
+    fn the_consumer_is_woken_for_the_first_news_it_has_not_taken() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+        let woken = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        worker.wake = {
+            let woken = Arc::clone(&woken);
+            Arc::new(move || {
+                woken.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let ring = |worker: &mut SessionWorker| {
+            worker.bell_delta += 1;
+            worker.publish(false, false, false);
+            woken.load(Ordering::SeqCst)
+        };
+
+        assert_eq!(ring(&mut worker), 1);
+        assert_eq!(ring(&mut worker), 1, "the first has not been taken");
+        assert_eq!(ring(&mut worker), 1);
+        assert_eq!(shared.publishes.load(Ordering::Relaxed), 3);
+        assert_eq!(shared.published.lock().unwrap().meta.bell_total, 3);
+
+        // The consumer takes the news, as `TerminalSession::pump` does.
+        assert!(shared.has_news.swap(false, Ordering::AcqRel));
+        assert_eq!(ring(&mut worker), 2, "taken: the next is news again");
+        assert_eq!(ring(&mut worker), 2);
+
+        // A publication that changes nothing is not news and wakes nobody.
+        assert!(shared.has_news.swap(false, Ordering::AcqRel));
+        worker.publish(false, false, false);
+        assert_eq!(woken.load(Ordering::SeqCst), 2);
+        assert!(!shared.has_news.load(Ordering::Acquire));
+    }
+
+    /// A publication without a screen (the consumer has no room for one) hands over what is
+    /// not screen content and leaves the published screen exactly as it is: its rows, its
+    /// generation, and the modes it carries. The modes go in the metadata, where the reader
+    /// takes them from.
+    #[test]
+    fn a_publication_without_a_screen_leaves_the_published_screen_as_it_is() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+        worker.vt.feed(b"first");
+        worker.publish(false, true, true);
+        let before = shared.published.lock().unwrap().screen.clone();
+        assert_eq!(before.row(0)[0].content, u32::from('f'));
+        assert!(!before.modes.bracketed_paste);
+        assert_eq!(shared.room.load(Ordering::Acquire), room::SPENT);
+
+        // More output, a bell, and the terminal's state says bracketed paste is on.
+        worker.vt.feed(b"\r\nsecond");
+        worker.bell_delta += 1;
+        worker.state_modes = Some(WireModes {
+            bracketed_paste: true,
+            ..cell_modes_to_wire_modes(before.modes, false)
+        });
+        worker.publish(false, true, false);
+
+        let slot = shared.published.lock().unwrap();
+        assert_eq!(slot.meta.bell_total, 1, "the bell is handed over");
+        assert!(slot.meta.modes.bracketed_paste, "and the mode, as metadata");
+        assert_eq!(slot.screen.generation, before.generation);
+        assert_eq!(slot.screen.row_gen, before.row_gen);
+        assert_eq!(slot.screen.modes, before.modes);
+        assert_eq!(slot.screen.row(1)[0].content, before.row(1)[0].content);
+        drop(slot);
+        assert_eq!(
+            shared.room.load(Ordering::Acquire),
+            room::SPENT,
+            "it took no room and gave none back"
+        );
+
+        // With room again, the screen follows, the mode with it.
+        worker.publish(false, true, true);
+        let slot = shared.published.lock().unwrap();
+        assert_eq!(slot.screen.row(1)[0].content, u32::from('s'));
+        assert!(slot.screen.modes.bracketed_paste);
+        assert!(slot.screen.generation > before.generation);
+    }
+
+    /// A changed screen takes the consumer's room; a publication that leaves the screen as it
+    /// was takes none, so nothing has to give it back.
+    #[test]
+    fn only_a_changed_screen_takes_the_consumers_room() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+        assert_eq!(shared.room.load(Ordering::Acquire), room::FREE);
+
+        worker.bell_delta += 1;
+        worker.publish(false, false, true);
+        assert_eq!(
+            shared.room.load(Ordering::Acquire),
+            room::FREE,
+            "a bell with the screen unchanged"
+        );
+
+        worker.panel_visible = false;
+        worker.vt.feed(b"unseen");
+        worker.publish(false, false, true);
+        assert_eq!(
+            shared.room.load(Ordering::Acquire),
+            room::FREE,
+            "a terminal that is not shown hands over no screen"
+        );
+
+        worker.panel_visible = true;
+        worker.publish(false, false, true);
+        assert_eq!(shared.room.load(Ordering::Acquire), room::SPENT);
+        assert_eq!(
+            shared.published.lock().unwrap().screen.row(0)[0].content,
+            u32::from('u')
+        );
     }
 
     #[test]
@@ -2160,7 +2382,7 @@ mod tests {
 
         // OSC 52 write ("hello" = aGVsbG8=) on live output queues cleanly and wakes.
         worker.on_output(b"\x1b]52;c;aGVsbG8=\x07");
-        worker.publish(false, false);
+        worker.publish(false, false, true);
         assert!(shared.has_news.load(Ordering::Acquire));
         assert_eq!(
             shared
@@ -2177,7 +2399,7 @@ mod tests {
 
         // Explicit OSC 52 clear (`ESC ] 52 ; p ; BEL`) queues an empty `text` write.
         worker.on_output(b"\x1b]52;p;\x07");
-        worker.publish(false, false);
+        worker.publish(false, false, true);
         assert_eq!(
             shared
                 .published
@@ -2193,7 +2415,7 @@ mod tests {
 
         // OSC 52 query (`?`) is never queued as a clipboard write.
         worker.on_output(b"\x1b]52;c;?\x07");
-        worker.publish(false, false);
+        worker.publish(false, false, true);
         assert!(shared
             .published
             .lock()
@@ -2203,7 +2425,7 @@ mod tests {
 
         // Repaint preamble containing OSC 52 must NOT re-emit stale clipboard writes.
         worker.on_repaint(80, 24, false, b"\x1b]52;c;aGVsbG8=\x07");
-        worker.publish(false, false);
+        worker.publish(false, false, true);
         assert!(shared
             .published
             .lock()
@@ -2250,7 +2472,7 @@ mod tests {
             selection: "?".to_owned(),
             text: "nope".to_owned(),
         });
-        worker.publish(false, false);
+        worker.publish(false, false, true);
         assert!(shared.has_news.load(Ordering::Acquire));
 
         let mut drained = Vec::new();

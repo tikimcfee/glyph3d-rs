@@ -243,23 +243,39 @@ impl Drop for HubInner {
 }
 
 impl HubInner {
+    /// Who tells this hub's sessions that a screen they handed over has been used.
+    pub(crate) fn pace(&self) -> PublishPace {
+        self.options.pace
+    }
+
     /// The one cells-vs-raw negotiation for every subscribe this hub sends
     /// ([`SessionHub::spawn`] and every attach path through `prepare_subscribe`).
     ///
     /// A `raw` request becomes `cells` under [`SubscribeMode::Cells`], or under
-    /// [`SubscribeMode::Auto`] when the daemon advertises feature `cells`; `history_rows` is
-    /// dropped from a `cells` request (the daemon ignores it; scrollback comes from `Op::View`).
-    pub(crate) fn negotiate_mode(&self, req: &mut Subscribe, welcome: &Welcome) {
+    /// [`SubscribeMode::Auto`] when the daemon streams cells as this client reads them
+    /// ([`WelcomeExt::paces_cells`]: feature `cells` at protocol 1.14 or newer); `history_rows`
+    /// is dropped from a `cells` request (the daemon ignores it; scrollback comes from
+    /// `Op::View`).
+    ///
+    /// A daemon that does not, under `Auto`, is subscribed raw (logged once per hub). Under
+    /// `Cells`, and for a request that asks for cells itself, that is an error: a session in
+    /// cells mode grants the daemon each screen frame, and an older daemon ends the connection
+    /// over a frame it does not know.
+    pub(crate) fn negotiate_mode(
+        &self,
+        req: &mut Subscribe,
+        welcome: &Welcome,
+    ) -> Result<(), Error> {
         if req.mode == Mode::Raw {
             let cells = match self.options.subscribe_mode {
                 SubscribeMode::Raw => false,
                 SubscribeMode::Cells => true,
                 SubscribeMode::Auto => {
-                    let supported = welcome.has_feature("cells");
+                    let supported = welcome.paces_cells();
                     if !supported && !self.cells_fallback_logged.swap(true, Ordering::Relaxed) {
                         let msg = format!(
-                            "g3d-termd {:?} ({}) lacks feature \"cells\" (protocol 1.11); \
-                             subscribing raw and parsing VT locally",
+                            "g3d-termd {:?} ({}) does not stream cells by credit (feature \
+                             \"cells\" at protocol 1.14); subscribing raw and parsing VT locally",
                             welcome.proto, welcome.daemon
                         );
                         log::warn!("{msg}");
@@ -273,8 +289,16 @@ impl HubInner {
             }
         }
         if req.mode == Mode::Cells {
+            if !welcome.paces_cells() {
+                return Err(Error::Protocol(format!(
+                    "g3d-termd {:?} ({}) does not stream cells by credit (feature \"cells\" at \
+                     protocol 1.14): upgrade it, or subscribe raw",
+                    welcome.proto, welcome.daemon
+                )));
+            }
             req.history_rows = None;
         }
+        Ok(())
     }
 
     pub(crate) fn termd_handle(&self) -> TermdHandle {
@@ -299,6 +323,13 @@ impl HubInner {
 
     pub(crate) fn send_async(&self, cmd: AsyncCmd) {
         self.async_queue.push(cmd);
+    }
+
+    /// Grants the daemon its next screen frame on `handle`, a cells subscription: sent by the
+    /// hub's async worker ahead of what is queued, with the other grants pending, in one write.
+    /// Only a session's worker calls this (`SessionWorker::settle_credit`).
+    pub(crate) fn send_credit(&self, handle: u32) {
+        self.async_queue.push_credit(handle);
     }
 
     /// Returns once the async worker has sent every command queued before this call and termd
@@ -453,7 +484,7 @@ impl SessionHub {
             rows: size.map(|pair| pair.1),
             ..subscribe_raw(id, role)
         };
-        let effective = self.prepare_subscribe(&opts);
+        let effective = self.prepare_subscribe(&opts)?;
         self.inner.after_queued();
         let pending = self.inner.begin_subscribe_n(1);
         let sub = self.inner.termd_handle().subscribe_with(&effective)?;
@@ -462,14 +493,14 @@ impl SessionHub {
         self.start_subscribed_session(&effective.id, sub, state_events, cells, pending)
     }
 
-    fn prepare_subscribe(&self, opts: &Subscribe) -> Subscribe {
+    fn prepare_subscribe(&self, opts: &Subscribe) -> Result<Subscribe, Error> {
         let welcome = self.inner.termd_handle().welcome();
         let mut effective = opts.clone();
-        self.inner.negotiate_mode(&mut effective, &welcome);
+        self.inner.negotiate_mode(&mut effective, &welcome)?;
         if effective.state_events.is_none() && welcome.has_feature("state_table") {
             effective.state_events = Some(true);
         }
-        effective
+        Ok(effective)
     }
 
     fn start_subscribed_session(
@@ -568,7 +599,7 @@ impl SessionHub {
             state_events: state_events.then_some(true),
             ..subscribe_raw(&opts.id, Role::Own)
         };
-        self.inner.negotiate_mode(&mut sub_req, &welcome);
+        self.inner.negotiate_mode(&mut sub_req, &welcome)?;
         let cells = sub_req.mode == Mode::Cells;
         self.inner.after_queued();
         let pending = self.inner.begin_subscribe_n(1);

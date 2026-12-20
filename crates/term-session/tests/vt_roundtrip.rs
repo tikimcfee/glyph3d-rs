@@ -393,10 +393,10 @@ fn roundtrip_29(mode: SubscribeMode) {
     )
     .expect("open scratch termd");
     let cells = mode == SubscribeMode::Cells;
-    if cells && !hub.welcome().has_feature("cells") {
+    if cells && !hub.welcome().paces_cells() {
         println!(
-            "SKIP cells round trip: g3d-termd {:?} lacks feature \"cells\" (protocol 1.11); \
-             set G3D_TERMD_BIN to a 1.11 g3d-termd to run it",
+            "SKIP cells round trip: g3d-termd {:?} does not stream cells by credit (protocol \
+             1.14); set G3D_TERMD_BIN to one that does",
             hub.welcome().proto
         );
         return;

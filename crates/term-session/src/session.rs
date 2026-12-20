@@ -16,7 +16,7 @@ use crate::screen_text;
 use glyph_vt::{Theme, Vt};
 use local_sock::sync::Locked;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::PoisonError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -345,9 +345,25 @@ struct PublishedSlot {
     pending_clipboard_writes: VecDeque<ClipboardWrite>,
 }
 
+/// Whether a session's consumer has room for a screen ([`SessionShared::room`]).
+///
+/// The worker hands over a changed screen only from `FREE`, and marks it `SPENT` before the
+/// consumer can see that screen. Before it parks with something that waits for the consumer
+/// (another screen to hand over, or a grant it owes the daemon), it moves `SPENT` to `WAITING`.
+/// The consumer's side ([`TerminalSession::frame_presented`]) swaps in `FREE` and wakes the
+/// worker if what it swapped out was `WAITING`. One value both threads move by swap or
+/// compare-and-swap: a frame presented between "no room" and "parked" is never lost.
+pub(crate) mod room {
+    pub(crate) const FREE: u8 = 0;
+    pub(crate) const SPENT: u8 = 1;
+    pub(crate) const WAITING: u8 = 2;
+}
+
 pub(crate) struct SessionShared {
     published: Mutex<PublishedSlot>,
     has_news: AtomicBool,
+    /// [`room`].
+    pub(crate) room: AtomicU8,
     bytes_parsed: AtomicU64,
     published_bytes: AtomicU64,
     publishes: AtomicU64,
@@ -451,15 +467,25 @@ pub(crate) enum AsyncCmd {
     Barrier {
         done: std::sync::mpsc::SyncSender<()>,
     },
+    /// Grants the daemon its next screen frame on each of these cells subscriptions. Never
+    /// queued as such: [`AsyncCmdQueue::push_credit`] collects the handles, and
+    /// [`AsyncCmdQueue::pop`] hands them over together, ahead of the queued commands.
+    Credit {
+        handles: Vec<u32>,
+    },
 }
 
 struct AsyncQueueState {
     cmds: VecDeque<AsyncCmd>,
+    /// Handles with a grant to send ([`AsyncCmd::Credit`]), each once.
+    credits: Vec<u32>,
     closed: bool,
 }
 
 /// Outbound async command queue preserving FIFO ordering while coalescing queued `Resize` and
-/// `Viewport` and deduplicating queued `Repaint` per handle.
+/// `Viewport` and deduplicating queued `Repaint` per handle. Grants of screen frames
+/// ([`Self::push_credit`]) are not in that order: they go out ahead of what is queued, all in
+/// one write.
 pub(crate) struct AsyncCmdQueue {
     state: Mutex<AsyncQueueState>,
     cv: Condvar,
@@ -470,9 +496,23 @@ impl AsyncCmdQueue {
         Self {
             state: Mutex::new(AsyncQueueState {
                 cmds: VecDeque::with_capacity(32),
+                credits: Vec::new(),
                 closed: false,
             }),
             cv: Condvar::new(),
+        }
+    }
+
+    /// A grant for `handle` is to be sent. One per handle is kept: a second before the first
+    /// has gone says nothing more (the daemon holds one grant at most).
+    pub(crate) fn push_credit(&self, handle: u32) {
+        let mut guard = self.state.locked();
+        if guard.closed {
+            return;
+        }
+        if !guard.credits.contains(&handle) {
+            guard.credits.push(handle);
+            self.cv.notify_one();
         }
     }
 
@@ -561,8 +601,13 @@ impl AsyncCmdQueue {
 
     pub(crate) fn pop(&self) -> Option<AsyncCmd> {
         let mut guard = self.state.locked();
-        while guard.cmds.is_empty() && !guard.closed {
+        while guard.cmds.is_empty() && guard.credits.is_empty() && !guard.closed {
             guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+        if !guard.credits.is_empty() && !guard.closed {
+            return Some(AsyncCmd::Credit {
+                handles: std::mem::take(&mut guard.credits),
+            });
         }
         guard.cmds.pop_front()
     }
@@ -686,6 +731,7 @@ impl TerminalSession {
                 pending_clipboard_writes: VecDeque::new(),
             }),
             has_news: AtomicBool::new(false),
+            room: AtomicU8::new(room::FREE),
             bytes_parsed: AtomicU64::new(0),
             published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
@@ -878,18 +924,24 @@ impl TerminalSession {
 
     /// The host drew this terminal's screen in a frame it presented, or took its news and
     /// will present nothing for it though the terminal is shown: the session may hand over its
-    /// next screen. For hosts whose hub paces by [`crate::PublishPace::Frames`]. Cheap, and
-    /// harmless to call when the session is waiting for nothing.
+    /// next screen. For hosts whose hub paces by [`crate::PublishPace::Frames`]; under
+    /// [`crate::PublishPace::Taken`], [`Self::pump`] calls it.
     ///
-    /// Nothing is behind this yet: sessions still pace themselves by
-    /// [`crate::CoalescePolicy::interval`] until the frame-paced publication lands.
-    pub fn frame_presented(&self) {}
+    /// One atomic swap, and a wake of the session's thread only if it was parked with a
+    /// screen to hand over: harmless to call for a session that waits for nothing, and
+    /// calling it twice is calling it once.
+    pub fn frame_presented(&self) {
+        if self.shared.room.swap(room::FREE, Ordering::AcqRel) == room::WAITING {
+            self.inbox.push_control(WorkerControl::Room);
+        }
+    }
 
-    /// Whether the session holds a screen it may not hand over until
-    /// [`Self::frame_presented`] is called. Always `false` for now (see there).
+    /// Whether the session's thread is parked until [`Self::frame_presented`] is called: it
+    /// has a screen it may not hand over yet, or the daemon is waiting to be told that the
+    /// last one was shown before it sends another.
     #[must_use]
     pub fn waiting_for_frame(&self) -> bool {
-        false
+        self.shared.room.load(Ordering::Acquire) == room::WAITING
     }
 
     /// Marks this panel visible or hidden, and sends termd the matching per-handle suspend.
@@ -986,17 +1038,15 @@ impl TerminalSession {
         if !self.shared.has_news.swap(false, Ordering::Acquire) {
             return false;
         }
+        // A consumer with no frame loop has used a screen by taking it.
+        if self.hub.pace() == crate::PublishPace::Taken {
+            self.frame_presented();
+        }
         let mut guard = self.shared.published.locked();
         let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
-        let next_modes = if meta_changed {
-            guard.meta.modes
-        } else {
-            self.front_screen.modes
-        };
         let screen_changed = ping_pong_sync_screen(
             &guard.screen,
-            next_modes,
-            meta_changed,
+            guard.meta.modes,
             &mut self.front_screen,
             &mut self.back_screen,
         );
@@ -1621,7 +1671,6 @@ fn screen_needs_sync(src: &Screen, effective_title: &str, dst: &Screen) -> bool 
         || dst.row_gen != src.row_gen
         || dst.wrapped != src.wrapped
         || dst.cursor != src.cursor
-        || dst.modes != src.modes
         || dst.default_fg != src.default_fg
         || dst.default_bg != src.default_bg
         || dst.clusters.len() != src.clusters.len()
@@ -1629,29 +1678,30 @@ fn screen_needs_sync(src: &Screen, effective_title: &str, dst: &Screen) -> bool 
 
 /// Sync `published` into the recycled `back` buffer and swap it into `front` while keeping
 /// `front.generation` strictly monotonic on every `screen_changed` (never regressing or colliding
-/// with `prev_front_gen` even after a metadata-only mode flip that left `published.generation`
-/// unchanged).
+/// with `prev_front_gen`). Returns whether what the screen shows changed.
+///
+/// The reader's modes are `modes`, the published metadata's, whatever the published screen
+/// carries: a publication without a screen leaves the published screen as it is and the modes
+/// in the metadata only. A change of modes alone is not a change of the screen (no mode is
+/// drawn), so it moves no generation.
 fn ping_pong_sync_screen(
     published: &Screen,
-    next_modes: Modes,
-    meta_changed: bool,
+    modes: Modes,
     front: &mut Arc<Screen>,
     back: &mut Arc<Screen>,
 ) -> bool {
     let screen_changed = screen_needs_sync(published, &published.title, front);
-    if !screen_changed && front.modes == next_modes {
+    if !screen_changed && front.modes == modes {
         return false;
     }
     let prev_front_gen = front.generation;
     let dst = Arc::make_mut(back);
     let _ = sync_screen_into(published, &published.title, dst);
-    if meta_changed {
-        dst.modes = next_modes;
-    }
+    dst.modes = modes;
     if screen_changed {
         dst.generation = dst.generation.max(prev_front_gen.saturating_add(1));
     } else {
-        dst.generation = dst.generation.max(prev_front_gen);
+        dst.generation = prev_front_gen;
     }
     std::mem::swap(front, back);
     screen_changed
@@ -1864,6 +1914,13 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
 
     while let Some(cmd) = queue.pop() {
         match cmd {
+            AsyncCmd::Credit { handles } => {
+                // A grant that could not be written is not kept: the connection is going
+                // down, and the subscriptions it puts back start with a grant each.
+                if let Err(e) = termd.credit(&handles) {
+                    log::debug!("{} screen grant(s) were not sent: {e}", handles.len());
+                }
+            }
             AsyncCmd::Key { handle, .. }
             | AsyncCmd::Mouse { handle, .. }
             | AsyncCmd::Input { handle, .. } => {
@@ -2260,6 +2317,7 @@ mod tests {
                 pending_clipboard_writes: VecDeque::new(),
             }),
             has_news: AtomicBool::new(false),
+            room: AtomicU8::new(room::FREE),
             bytes_parsed: AtomicU64::new(0),
             published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
@@ -2559,6 +2617,32 @@ mod tests {
         ));
     }
 
+    /// Grants of screen frames go out ahead of the commands queued before them, all in one
+    /// command, each handle once; and none once the queue is closed.
+    #[test]
+    fn grants_go_out_together_ahead_of_what_is_queued() {
+        let q = AsyncCmdQueue::new();
+        q.push(AsyncCmd::Kill { id: "a".into() });
+        q.push_credit(4);
+        q.push(AsyncCmd::Kill { id: "b".into() });
+        q.push_credit(9);
+        q.push_credit(4);
+        let Some(AsyncCmd::Credit { handles }) = q.pop() else {
+            panic!("the grants come first");
+        };
+        assert_eq!(handles, [4, 9]);
+        assert!(matches!(q.pop(), Some(AsyncCmd::Kill { id }) if id == "a"));
+        // Granted again after the first went out: that is a new grant.
+        q.push_credit(4);
+        assert!(matches!(q.pop(), Some(AsyncCmd::Credit { handles }) if handles == [4]));
+        assert!(matches!(q.pop(), Some(AsyncCmd::Kill { id }) if id == "b"));
+
+        q.push_credit(7);
+        q.close();
+        q.push_credit(8);
+        assert!(q.pop().is_none(), "a closed queue sends no grant");
+    }
+
     /// A grow repaint (which nobody waits on) and a gap's repaint (whose asker must hear of a
     /// failure) queued together are one request, and the failure is still reported.
     #[test]
@@ -2761,16 +2845,13 @@ mod tests {
         let mut back = Arc::new(initial);
         let mut published = Screen::new(20, 4);
         let g0 = published.generation;
+        let mut modes = published.modes;
 
         // Initial row write -> gen g0 + 1.
         published.row_mut(0)[0].content = 'A' as u32;
         published.touch_row(0);
         assert!(ping_pong_sync_screen(
-            &published,
-            published.modes,
-            false,
-            &mut front,
-            &mut back
+            &published, modes, &mut front, &mut back
         ));
         assert_eq!(front.screen_id, screen_id);
         assert_eq!(front.generation, g0 + 1);
@@ -2779,62 +2860,58 @@ mod tests {
         published.row_mut(1)[0].content = 'B' as u32;
         published.touch_row(1);
         assert!(ping_pong_sync_screen(
-            &published,
-            published.modes,
-            false,
-            &mut front,
-            &mut back
+            &published, modes, &mut front, &mut back
         ));
         assert_eq!(front.screen_id, screen_id);
         assert_eq!(front.generation, g0 + 2);
         assert_eq!(back.generation, g0 + 1);
 
-        // Metadata-only mode flip without bumping published.generation (still g0 + 2).
-        published.modes.bracketed_paste = !published.modes.bracketed_paste;
-        assert!(ping_pong_sync_screen(
-            &published,
-            published.modes,
-            true,
-            &mut front,
-            &mut back
+        // A mode flips in the metadata, and the published screen is as it was (a publication
+        // without a screen): the reader has the mode, and its screen did not change.
+        modes.bracketed_paste = !modes.bracketed_paste;
+        assert_ne!(published.modes, modes);
+        assert!(!ping_pong_sync_screen(
+            &published, modes, &mut front, &mut back
         ));
         assert_eq!(front.screen_id, screen_id);
-        assert_eq!(front.generation, g0 + 3);
-        assert_eq!(back.generation, g0 + 2);
-        let gen_after_mode_flip = front.generation;
+        assert_eq!(front.modes, modes);
+        assert_eq!(front.generation, g0 + 2, "no mode is drawn");
+        assert_eq!(front.row(1)[0].content, 'B' as u32);
 
-        // Next real PTY row write bumps published.generation to 3 (matching gen_after_mode_flip).
-        // Ping-pong sync MUST advance front.generation strictly past gen_after_mode_flip so
-        // TerminalProvider::poll never drops this PTY frame.
+        // Taken again with nothing new (news that is neither screen nor metadata, say a
+        // notice): the mode stays. The published screen still carries the old one, and the
+        // reader does not go back to it.
+        assert!(!ping_pong_sync_screen(
+            &published, modes, &mut front, &mut back
+        ));
+        assert_eq!(front.modes, modes);
+        assert_eq!(front.generation, g0 + 2);
+
+        // The next row write moves the generation strictly on, so `TerminalProvider::poll`
+        // never drops it.
         published.row_mut(2)[0].content = 'C' as u32;
         published.touch_row(2);
-        assert_eq!(published.generation, gen_after_mode_flip);
         assert!(ping_pong_sync_screen(
-            &published,
-            published.modes,
-            false,
-            &mut front,
-            &mut back
+            &published, modes, &mut front, &mut back
         ));
         assert_eq!(front.screen_id, screen_id);
-        assert!(
-            front.generation > gen_after_mode_flip,
-            "front.generation ({}) must advance strictly past {} after touch_row",
-            front.generation,
-            gen_after_mode_flip
-        );
+        assert!(front.generation > g0 + 2);
         assert_eq!(front.row(2)[0].content, 'C' as u32);
+        assert_eq!(front.modes, modes);
 
-        // Pure meta-only mode override when published itself didn't change must never regress gen.
-        let gen_before_override = front.generation;
-        let mut alt_modes = published.modes;
-        alt_modes.focus_events = !alt_modes.focus_events;
-        assert!(!ping_pong_sync_screen(
-            &published, alt_modes, true, &mut front, &mut back
+        // And once more for the buffer that was the back one through all of this.
+        let gen_before = front.generation;
+        published.row_mut(3)[0].content = 'D' as u32;
+        published.touch_row(3);
+        assert!(ping_pong_sync_screen(
+            &published, modes, &mut front, &mut back
         ));
-        assert_eq!(front.screen_id, screen_id);
-        assert!(front.generation >= gen_before_override);
-        assert_eq!(front.modes.focus_events, alt_modes.focus_events);
+        assert!(front.generation > gen_before);
+        assert_eq!(
+            (0..4).map(|r| front.row(r)[0].content).collect::<Vec<_>>(),
+            "ABCD".chars().map(u32::from).collect::<Vec<_>>()
+        );
+        assert_eq!(front.modes, modes);
     }
 
     fn clear_opens_frame_reference(

@@ -457,7 +457,6 @@ fn clear_after_sync_program_exits_drops_hold_at_safety_timeout_without_lagging_l
         &Target::socket(scratch.socket()),
         HubOptions {
             coalesce: CoalescePolicy {
-                interval: Duration::from_millis(2),
                 sync_timeout,
                 ..CoalescePolicy::default()
             },

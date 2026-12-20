@@ -417,15 +417,21 @@ fn flood_single_terminal_and_key_during_flood() {
 
     let mut seen = wake.current();
     let mut pump_true_calls = 0u64;
+    let mut pump_calls = 0u64;
     let settled = wait_while_progressing(&wake, &mut seen, STALL, FLOOD_CAP, || {
+        pump_calls += 1;
         if session.pump() {
             pump_true_calls += 1;
         }
-        let parsed = session.stats().bytes_parsed;
+        let stats = session.stats();
+        let parsed = stats.bytes_parsed;
         let exited = session.exit_status().is_some();
+        // Every byte is accounted for in cells mode (the daemon counts them). A raw
+        // subscription to a daemon older than 1.14 may be resynced past some of the flood.
+        let all_bytes = parsed >= 14_888_890 || stats.cells_frames == 0;
         let done = session.exit_status().and_then(|e| e.code) == Some(0)
             && last_non_empty_line(&session) == "2000000"
-            && parsed >= 14_888_890;
+            && all_bytes;
         (done, (parsed, exited))
     });
     let elapsed = t_start.elapsed();
@@ -439,7 +445,7 @@ fn flood_single_terminal_and_key_during_flood() {
 
     println!(
         "[bench 1-term seq 1..2000000] bytes={} ({mb:.2} MiB) in {:.3}s => {mb_per_s:.1} MiB/s ({:.1} MB/s) | \
-         publishes={} ({pub_per_s:.1} pub/s, window_swaps={pump_true_calls}) | RSS {rss_before} -> {rss_after} KiB (+{rss_delta_kb} KiB)",
+         publishes={} ({pub_per_s:.1} pub/s, window_swaps={pump_true_calls}, pumps={pump_calls}) | RSS {rss_before} -> {rss_after} KiB (+{rss_delta_kb} KiB)",
         stats.bytes_parsed,
         elapsed.as_secs_f64(),
         (stats.bytes_parsed as f64 / 1_000_000.0) / elapsed.as_secs_f64(),
@@ -454,14 +460,16 @@ fn flood_single_terminal_and_key_during_flood() {
         last_non_empty_line(&session),
         stats.bytes_parsed
     );
-    // Each 16 ms coalescing window can publish at most once, plus a handful of immediate
-    // lifecycle boundaries (`Repaint`, `Role`, `Exit`, `Closed`). Bounding total publishes
-    // against elapsed windows + fixed boundaries holds at any CPU speed without dividing
-    // fixed lifecycle publishes by a short wall-clock duration.
-    let max_coalesced_publishes = (elapsed.as_secs_f64() / 0.016).ceil() as u64 + 8;
+    // A screen is handed over only when the consumer has room for one, and this consumer
+    // makes room by taking (`PublishPace::Taken`): one screen per `pump()` at most, however
+    // fast the flood, plus the first, plus a handful that wait for no room (the lifecycle
+    // boundaries `Repaint`, `Role`, `Exit`, `Closed`, and what is not screen content). No
+    // clock is in this bound.
+    let max_publishes = pump_calls + 1 + 16;
     assert!(
-        stats.publishes <= max_coalesced_publishes,
-        "publish rate was not coalesced: {} publishes in {:.3}s (max {max_coalesced_publishes}, {pub_per_s:.1} pub/s)",
+        stats.publishes <= max_publishes,
+        "screens were handed over that nobody had room for: {} publishes for {pump_calls} \
+         pumps in {:.3}s ({pub_per_s:.1} pub/s)",
         stats.publishes,
         elapsed.as_secs_f64()
     );
@@ -648,7 +656,9 @@ fn flood_fourteen_terminals_concurrently() {
     }
 
     let mut seen = wake.current();
+    let mut pump_rounds = 0u64;
     let all_done = wait_for(&wake, &mut seen, Duration::from_secs(120), || {
+        pump_rounds += 1;
         for s in &mut sessions {
             s.pump();
         }
@@ -671,10 +681,13 @@ fn flood_fourteen_terminals_concurrently() {
         let st = s.stats();
         total_bytes += st.bytes_parsed;
         total_publishes += st.publishes;
-        let per_term_pub_s = st.publishes as f64 / elapsed.as_secs_f64();
+        // One screen per taking at most, plus the first, plus the handful that wait for no
+        // room (as in `flood_single_terminal_and_key_during_flood`). No clock is in this bound.
         assert!(
-            per_term_pub_s <= 120.0,
-            "terminal {i} exceeded publish cap: {per_term_pub_s:.1} pub/s"
+            st.publishes <= pump_rounds + 1 + 16,
+            "terminal {i} was handed screens nobody had room for: {} publishes for \
+             {pump_rounds} pumps",
+            st.publishes
         );
     }
 
@@ -696,7 +709,7 @@ fn flood_fourteen_terminals_concurrently() {
 }
 
 #[test]
-fn typing_echo_latency_after_quiet_spell() {
+fn typing_echo_latency_key_after_key() {
     let scratch = ScratchDaemon::new("echo");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
@@ -739,8 +752,8 @@ fn typing_echo_latency_after_quiet_spell() {
     let mut expected_prefix = String::from("READY:");
 
     for ch in 'a'..='l' {
-        // Quiet spell strictly exceeding the 16 ms coalescer interval.
-        std::thread::sleep(Duration::from_millis(40));
+        // No pause between keys: the last echo was taken, so there is room for the next, and
+        // no interval since the last publication is kept.
         session.pump();
         seen = wake.current();
 
@@ -785,7 +798,7 @@ fn typing_echo_latency_after_quiet_spell() {
     let mean_ms = (samples_us.iter().sum::<u64>() as f64 / samples_us.len() as f64) / 1000.0;
 
     println!(
-        "[bench quiet-spell echo latency (12 keys)] min={min_ms:.3} ms · p50={p50_ms:.3} ms · \
+        "[bench key-after-key echo latency (12 keys)] min={min_ms:.3} ms · p50={p50_ms:.3} ms · \
          mean={mean_ms:.3} ms · p95={p95_ms:.3} ms · max={max_ms:.3} ms (samples_us={samples_us:?})"
     );
 
@@ -1073,7 +1086,8 @@ fn surface_title_pwd_modes_bell_sync2026_selection_and_exit() {
     });
     assert!(mid_fed, "?2026h mid-frame bytes were never fed into Vt");
 
-    // Hold > 16ms coalescing interval while ?2026h remains open and verify no publish leaked.
+    // While ?2026h remains open nothing is published, though the consumer has room: a leak
+    // would have been handed over at once, well inside this wait.
     std::thread::sleep(Duration::from_millis(25));
     if session.pump()
         && screen_lines(&session)

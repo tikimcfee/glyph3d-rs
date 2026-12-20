@@ -132,8 +132,9 @@ terminal windows only).
    own thread.
 3. `term-session`: `directory.rs` keeps one `SessionHub` (`hub.rs`) per group and follows its
    terminal list. Each terminal has a worker in `session.rs`, which applies `CELLS` frames
-   (`cells.rs`) or, on a `raw` subscription, feeds bytes to `glyph-vt`. `coalesce.rs` bounds how
-   often a screen is published. The result is an `Arc<Screen>`.
+   (`cells.rs`) or, on a `raw` subscription, feeds bytes to `glyph-vt`. `coalesce.rs` decides
+   when a screen is handed over (§ One screen for each one shown). The result is an
+   `Arc<Screen>`.
 4. `glyph-host/src/terminal_plan.rs` decides, from the directory snapshot, which windows open,
    wait, reattach or close. `app/terminals.rs` applies those steps.
 5. `providers/terminal.rs` (`TerminalProvider`) is the terminal window; `cell_screen()` hands
@@ -145,6 +146,32 @@ terminal windows only).
 Keys go the other way: `app/input/route.rs` decides who gets a key; a terminal's key is
 encoded in `providers/terminal.rs` and written to termd. Remote terminals take the same path
 through the bus's `stream.sock` (`Target::BusStream`); there is no `ssh` fallback.
+
+### One screen for each one shown
+
+No rate is set anywhere between the program and the glass. What paces a terminal's screens is
+the display that shows them:
+
+- A session hands its host a screen only when the host has room for one. It has room at the
+  start, a changed screen takes it, and the host gives it back when it has used that screen:
+  by presenting a frame that drew it (`TerminalSession::frame_presented`, for a hub made with
+  `PublishPace::Frames`), or simply by taking it (`PublishPace::Taken`, for a consumer with no
+  frame loop: a test, a tool). Output that arrives meanwhile is merged into the session's own
+  copy and goes over as one screen. After a quiet spell there is room, so the echo of a key
+  waits for nothing.
+- What is not screen content (a bell, the title, the terminal's state, a clipboard write, the
+  end of the program) is never held, and takes no room.
+- The same rule crosses the socket (`mode: cells`, protocol 1.14): `g3d-termd` sends a
+  subscriber its next screen frame only when the subscriber has granted it one (`CREDIT`). The
+  session grants when everything it was sent has been shown, so the daemon reads the terminal
+  as late as it can, and a terminal nobody draws costs nothing on either side. A frame the
+  session holds back (inside a synchronized update, after a resize) or does not draw is
+  granted at once. A daemon older than 1.14 is subscribed `raw`: bytes, parsed here.
+- The host is woken (`wake`) for the first news it has not taken, not for each publication,
+  so it must `pump` every session it holds when woken.
+
+`crates/term-session/src/coalesce.rs` and `session/worker.rs` (`settle_credit`) hold the rule;
+`tests/frame_pace.rs` states it case by case.
 
 ## The glyph atlas
 

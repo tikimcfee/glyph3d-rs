@@ -1,6 +1,6 @@
-//! A scripted mock daemon and the helpers the hub flood tests share (`cells_flood.rs`,
-//! `cells_stash.rs`): each of those is its own test binary, because one of them reads the
-//! process's heap and the other holds 42 MB screens on threads it leaves running.
+//! A scripted mock daemon and the helpers the hub tests share (`cells_flood.rs`,
+//! `cells_stash.rs`, `frame_pace.rs`): each of those is its own test binary, because one of
+//! them reads the process's heap and another holds 42 MB screens on threads it leaves running.
 #![allow(
     dead_code,
     reason = "each test binary that includes this module uses part of it"
@@ -90,7 +90,7 @@ impl Wake {
 
 pub fn welcome() -> Welcome {
     Welcome {
-        proto: [1, 11],
+        proto: [1, 14],
         daemon: "g3d-termd/mock".into(),
         engine: "mock".into(),
         ns: Some("mock".into()),
@@ -107,17 +107,29 @@ pub fn welcome() -> Welcome {
     }
 }
 
+/// What the client sent that is not a request, in the order the daemon read it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// A `CREDIT` frame: the handle, and the count it carried (`None` if malformed).
+    Credit(u32, Option<u16>),
+    /// An `INPUT` frame: the handle and the bytes.
+    Input(u32, Vec<u8>),
+}
+
 /// A daemon that gives each `subscribe` the next handle (1, 2, ...) at 80x24; a subscribe for
 /// id `"slow"` is answered only when the test says so, through `release_slow`.
 pub struct Mock {
     writer: Arc<Mutex<UnixStream>>,
     pub release_slow: mpsc::Sender<()>,
+    /// Every `CREDIT` and `INPUT` frame read, in order.
+    pub sent: mpsc::Receiver<Sent>,
 }
 
 pub struct MockStart {
     w_rx: mpsc::Receiver<Arc<Mutex<UnixStream>>>,
     slow_tx: mpsc::Sender<()>,
     h_rx: mpsc::Receiver<u32>,
+    sent_rx: mpsc::Receiver<Sent>,
 }
 
 impl MockStart {
@@ -127,6 +139,7 @@ impl MockStart {
             Mock {
                 writer,
                 release_slow: self.slow_tx,
+                sent: self.sent_rx,
             },
             self.h_rx,
         )
@@ -153,6 +166,7 @@ impl Mock {
         let (w_tx, w_rx) = mpsc::channel();
         let (slow_tx, slow_rx) = mpsc::channel::<()>();
         let (h_tx, h_rx) = mpsc::channel();
+        let (sent_tx, sent_rx) = mpsc::channel();
         thread::spawn(move || {
             let Ok((mut s, _)) = listener.accept() else {
                 return;
@@ -168,6 +182,14 @@ impl Mock {
             let next = AtomicU32::new(1);
             let slow_rx = Mutex::new(slow_rx);
             while let Some(f) = read_frame(&mut s, &mut dec) {
+                if f.ty == ty::CREDIT {
+                    let _ = sent_tx.send(Sent::Credit(f.stream, frame::parse_credit(&f.payload)));
+                    continue;
+                }
+                if f.ty == ty::INPUT {
+                    let _ = sent_tx.send(Sent::Input(f.stream, f.payload.clone()));
+                    continue;
+                }
                 if f.ty != ty::REQUEST {
                     continue;
                 }
@@ -196,7 +218,13 @@ impl Mock {
             w_rx,
             slow_tx,
             h_rx,
+            sent_rx,
         }
+    }
+
+    /// An `EVENT` on `handle`.
+    pub fn event(&self, handle: u32, ev: &serde_json::Value) {
+        self.send(&frame::encode_json(ty::EVENT, handle, ev));
     }
 
     pub fn send(&self, bytes: &[u8]) {
@@ -265,16 +293,33 @@ pub fn frame_with(
 }
 
 pub fn hub(sock: PathBuf, wake: &Arc<Wake>, request_timeout: Duration) -> SessionHub {
+    hub_with(
+        sock,
+        wake,
+        request_timeout,
+        SubscribeMode::Cells,
+        term_session::PublishPace::Taken,
+    )
+}
+
+/// A hub on the mock whose sessions subscribe in `mode` and are paced by `pace`.
+pub fn hub_with(
+    sock: PathBuf,
+    wake: &Arc<Wake>,
+    request_timeout: Duration,
+    mode: SubscribeMode,
+    pace: term_session::PublishPace,
+) -> SessionHub {
     SessionHub::connect_with(
         &Target::socket(sock),
         HubOptions {
             client_name: "cells-flood".into(),
-            subscribe_mode: SubscribeMode::Cells,
+            subscribe_mode: mode,
             connect: ConnectOptions {
                 request_timeout,
                 ..ConnectOptions::default()
             },
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::new(pace)
         },
         wake.waker(),
     )

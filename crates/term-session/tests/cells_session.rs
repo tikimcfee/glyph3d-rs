@@ -1,8 +1,9 @@
-//! Protocol 1.11 `CELLS` sessions against a scripted mock `g3d-termd`: `cells` negotiation and
-//! the `raw` fallback, `FULL` / delta / `HAS_SCROLL` / `VIEW` unpacking into the published
-//! `Screen`, 1.11 `EVENT state` modes, 0-RTT theme switches, `frame_id` gap and malformed-frame
-//! resync (exactly one `Op::Repaint`), `bytes_parsed` from `seq`, and the downgrade to `raw`
-//! when a reconnect lands on a pre-1.11 daemon.
+//! `CELLS` sessions (the frames of protocol 1.11, streamed by credit since 1.14) against a
+//! scripted mock `g3d-termd`: `cells` negotiation and the `raw` fallback for a daemon older than
+//! 1.14, `FULL` / delta / `HAS_SCROLL` / `VIEW` unpacking into the published `Screen`, 1.11
+//! `EVENT state` modes, 0-RTT theme switches, `frame_id` gap and malformed-frame resync (exactly
+//! one `Op::Repaint`), `bytes_parsed` from `seq`, and the downgrade to `raw` when a reconnect
+//! lands on a daemon older than 1.14.
 //!
 //! No sleeps: every wait is on the hub's wake signal or a channel. Sockets live in short
 //! private `/tmp/g3d-cs-*` directories removed on drop.
@@ -353,7 +354,7 @@ fn cells_session_unpacks_frames_resolves_themes_locally_and_resyncs_once() {
     let scratch = ScratchDir::new("main");
     let mock = Mock::start(
         scratch.socket(),
-        vec![welcome([1, 11], true, "i", 1)],
+        vec![welcome([1, 14], true, "i", 1)],
         10,
         3,
     );
@@ -550,7 +551,7 @@ fn cells_session_unpacks_frames_resolves_themes_locally_and_resyncs_once() {
 #[test]
 fn sync_active_holds_display_and_single_burst_redraw_releases_clear_hold() {
     let scratch = ScratchDir::new("sync");
-    let mock = Mock::start(scratch.socket(), vec![welcome([1, 11], true, "i", 1)], 8, 2);
+    let mock = Mock::start(scratch.socket(), vec![welcome([1, 14], true, "i", 1)], 8, 2);
     let wake = Arc::new(WakeSignal::default());
     let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
     let w = mock.writer();
@@ -566,7 +567,7 @@ fn sync_active_holds_display_and_single_burst_redraw_releases_clear_hold() {
         session.row_text(0) == "a"
     }));
 
-    // 1. SYNC_ACTIVE frame holds publication (must NOT show "mid" past the 16 ms coalesce window).
+    // 1. SYNC_ACTIVE frame holds publication (must NOT show "mid", though there is room for it).
     send_cells(
         &w,
         &cells_frame(20, 2, cells_flags::SYNC_ACTIVE, (8, 2), &[(0, "mid")], st),
@@ -579,8 +580,8 @@ fn sync_active_holds_display_and_single_burst_redraw_releases_clear_hold() {
         );
         std::thread::yield_now();
     }
-    // Wait 60 ms (> 16 ms coalesce interval, << 1000 ms sync timeout) on the wake condvar:
-    // if SYNC_ACTIVE were ignored, "mid" would wake and publish inside 16 ms.
+    // Wait 60 ms (<< 1000 ms sync timeout) on the wake condvar: if SYNC_ACTIVE were ignored,
+    // "mid" would be published at once and wake this.
     let g = wake.seq.lock().unwrap();
     let _ = wake.cv.wait_timeout(g, Duration::from_millis(60)).unwrap();
     session.pump();
@@ -640,7 +641,7 @@ fn hidden_cursor_position_hidden_panel_kitty_clear_and_lag_resync_work_end_to_en
     let scratch = ScratchDir::new("hidden-kitty-lag");
     let mock = Mock::start(
         scratch.socket(),
-        vec![welcome([1, 11], true, "i", 1)],
+        vec![welcome([1, 14], true, "i", 1)],
         12,
         4,
     );
@@ -728,50 +729,53 @@ fn hidden_cursor_position_hidden_panel_kitty_clear_and_lag_resync_work_end_to_en
 }
 
 #[test]
-fn auto_falls_back_to_raw_on_a_1_10_daemon_and_raw_mode_never_asks_for_cells() {
-    // A 1.10 daemon: Auto subscribes raw and keeps `history_rows`.
-    let scratch = ScratchDir::new("fallback");
-    let mock = Mock::start(
-        scratch.socket(),
-        vec![welcome([1, 10], false, "i", 1)],
-        8,
-        2,
-    );
+fn auto_falls_back_to_raw_on_a_daemon_older_than_1_14_and_raw_mode_never_asks_for_cells() {
     let wake = Arc::new(WakeSignal::default());
-    let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
-    let w = mock.writer();
-    let mut session = hub.attach_with_role("t1", Role::Attach, None, 50).unwrap();
-    let (sub, _) = mock.next_op("subscribe");
-    assert_eq!(sub["mode"], "raw");
-    assert_eq!(sub["history_rows"], 50);
-    send_state(&w, 1, 8, 2, plain_modes());
-    send(
-        &w,
-        &frame::encode_repaint(
-            1,
-            RepaintHead {
-                seq: 4,
-                cols: 8,
-                rows: 2,
-                flags: 0,
-            },
-            b"rawtext",
-        ),
-    );
-    assert!(wake.wait_until(|| {
-        session.pump();
-        session.row_text(0) == "rawtext"
-    }));
-    assert_eq!(session.stats().cells_frames, 0);
-    drop(session);
-    let _ = hub.stop();
-    w.lock().unwrap().shutdown(Shutdown::Both).ok();
-    drop(mock);
+    // A daemon older than 1.14, with no cells at all (1.10) or with cells it sends without
+    // being granted them (1.13): Auto subscribes raw and keeps `history_rows`.
+    for (proto, has_cells) in [([1, 10], false), ([1, 13], true)] {
+        let scratch = ScratchDir::new("fallback");
+        let mock = Mock::start(
+            scratch.socket(),
+            vec![welcome(proto, has_cells, "i", 1)],
+            8,
+            2,
+        );
+        let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
+        let w = mock.writer();
+        let mut session = hub.attach_with_role("t1", Role::Attach, None, 50).unwrap();
+        let (sub, _) = mock.next_op("subscribe");
+        assert_eq!(sub["mode"], "raw", "{proto:?}");
+        assert_eq!(sub["history_rows"], 50);
+        send_state(&w, 1, 8, 2, plain_modes());
+        send(
+            &w,
+            &frame::encode_repaint(
+                1,
+                RepaintHead {
+                    seq: 4,
+                    cols: 8,
+                    rows: 2,
+                    flags: 0,
+                },
+                b"rawtext",
+            ),
+        );
+        assert!(wake.wait_until(|| {
+            session.pump();
+            session.row_text(0) == "rawtext"
+        }));
+        assert_eq!(session.stats().cells_frames, 0);
+        drop(session);
+        let _ = hub.stop();
+        w.lock().unwrap().shutdown(Shutdown::Both).ok();
+        drop(mock);
+    }
 
-    // A 1.11 daemon with SubscribeMode::Raw stays raw; SubscribeMode::Cells on spawn asks cells.
+    // A 1.14 daemon with SubscribeMode::Raw stays raw; SubscribeMode::Cells on spawn asks cells.
     for (mode, want) in [(SubscribeMode::Raw, "raw"), (SubscribeMode::Cells, "cells")] {
         let scratch = ScratchDir::new("modes");
-        let mock = Mock::start(scratch.socket(), vec![welcome([1, 11], true, "i", 1)], 8, 2);
+        let mock = Mock::start(scratch.socket(), vec![welcome([1, 14], true, "i", 1)], 8, 2);
         let hub = open_hub(&scratch.socket(), mode, &wake);
         let w = mock.writer();
         let session = hub.spawn(&SpawnOptions::shell("t9", 8, 2)).expect("spawn");
@@ -782,16 +786,37 @@ fn auto_falls_back_to_raw_on_a_1_10_daemon_and_raw_mode_never_asks_for_cells() {
         let _ = hub.stop();
         w.lock().unwrap().shutdown(Shutdown::Both).ok();
     }
+
+    // SubscribeMode::Cells against a daemon older than 1.14 is an error that says what to do,
+    // and nothing is asked of the daemon: a cells session would grant it frames with a message
+    // it does not know.
+    let scratch = ScratchDir::new("old");
+    let mock = Mock::start(scratch.socket(), vec![welcome([1, 13], true, "i", 1)], 8, 2);
+    let hub = open_hub(&scratch.socket(), SubscribeMode::Cells, &wake);
+    let w = mock.writer();
+    let err = hub
+        .attach_with_role("t1", Role::Attach, None, 0)
+        .err()
+        .expect("cells from a 1.13 daemon is refused")
+        .to_string();
+    assert!(err.contains("1.14") && err.contains("upgrade"), "{err}");
+    assert!(
+        mock.reqs.try_iter().all(|v| v["op"] != "subscribe"),
+        "no subscribe was sent"
+    );
+    let _ = hub.stop();
+    w.lock().unwrap().shutdown(Shutdown::Both).ok();
 }
 
 #[test]
-fn a_reconnect_to_a_pre_1_11_daemon_falls_back_to_the_local_vt() {
+fn a_reconnect_to_a_daemon_older_than_1_14_falls_back_to_the_local_vt() {
     let scratch = ScratchDir::new("down");
+    // The older daemon has cells, and sends them without being granted them: not for us.
     let mock = Mock::start(
         scratch.socket(),
         vec![
-            welcome([1, 11], true, "inst", 1),
-            welcome([1, 10], false, "inst", 2),
+            welcome([1, 14], true, "inst", 1),
+            welcome([1, 13], true, "inst", 2),
         ],
         8,
         2,
@@ -860,7 +885,7 @@ fn cells_mode_delivers_event_clipboard_writes_and_clears() {
     let scratch = ScratchDir::new("cells-clip");
     let mock = Mock::start(
         scratch.socket(),
-        vec![welcome([1, 12], true, "inst", 1)],
+        vec![welcome([1, 14], true, "inst", 1)],
         12,
         2,
     );

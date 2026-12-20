@@ -282,8 +282,12 @@ fn connect_pair(
         gate.callback(),
     )
     .expect("open raw hub");
-    if !raw_hub.welcome().has_feature("cells") {
-        eprintln!("SKIP cells_parity: daemon lacks feature \"cells\" (protocol 1.11)");
+    if !raw_hub.welcome().paces_cells() {
+        eprintln!(
+            "SKIP cells_parity: g3d-termd {:?} does not stream cells by credit (protocol 1.14); \
+             set G3D_TERMD_BIN to one that does",
+            raw_hub.welcome().proto
+        );
         return None;
     }
     let cells_hub = SessionHub::connect_with(
@@ -662,7 +666,9 @@ fn cells_vs_raw_parity_all_10_wall_replay_recordings() {
             r0 + bytes.len() as u64,
             c0 + bytes.len() as u64,
         );
-        assert!(done_file.exists());
+        // The bytes are all published before `cat` has returned and the script has gone on
+        // to `touch` (no interval delays a publication any more): wait for it.
+        assert!(gate.wait_for(Duration::from_secs(10), || done_file.exists()));
 
         let diffs = diff_screens_strict(raw.screen(), cells.screen(), true, true);
         assert!(

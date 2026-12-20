@@ -69,11 +69,22 @@ const MAX_BUS_DIAL_LINE_BYTES: usize = 4096;
 pub trait WelcomeExt {
     /// Reports whether `WELCOME.features` advertises `feature`.
     fn has_feature(&self, feature: &str) -> bool;
+
+    /// Whether this daemon streams screens (`Mode::Cells`) the way this client reads them:
+    /// feature `cells`, at protocol 1.14 or newer, where the daemon sends a subscriber its next
+    /// screen frame only when the subscriber has granted it one ([`TermdHandle::credit`]). An
+    /// older daemon is subscribed raw.
+    fn paces_cells(&self) -> bool;
 }
 
 impl WelcomeExt for Welcome {
     fn has_feature(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
+    }
+
+    fn paces_cells(&self) -> bool {
+        self.has_feature("cells")
+            && (self.proto[0] > 1 || (self.proto[0] == 1 && self.proto[1] >= 14))
     }
 }
 
@@ -1124,6 +1135,29 @@ impl TermdHandle {
             let encoded = frame::encode(ty::INPUT, handle, chunk);
             stream.write_all(&encoded)?;
         }
+        Ok(())
+    }
+
+    /// Grants the daemon one more screen frame on each of `handles` (`CREDIT`, protocol 1.14):
+    /// the subscriber has shown what it was sent. One write for all of them, and no answer.
+    ///
+    /// While the connection is down the grants are dropped, not kept: a subscription that is
+    /// put back starts with a grant of the daemon's own. Only for the handles of `Mode::Cells`
+    /// subscriptions on a daemon that [`WelcomeExt::paces_cells`]; an older daemon ends the
+    /// connection over a frame type it does not know.
+    pub fn credit(&self, handles: &[u32]) -> Result<(), Error> {
+        if handles.is_empty() || !self.is_writable() {
+            return Ok(());
+        }
+        let mut burst = Vec::with_capacity(handles.len() * (frame::HEADER_LEN + 2));
+        for &handle in handles {
+            burst.extend_from_slice(&frame::encode_credit(handle, 1));
+        }
+        let mut writer_guard = self.shared.writer.locked();
+        let Some(stream) = writer_guard.as_mut() else {
+            return Ok(());
+        };
+        stream.write_all(&burst)?;
         Ok(())
     }
 
@@ -2515,12 +2549,14 @@ impl<'a> Restore<'a> {
 
     /// The request that puts `tracked` back, in terms this daemon understands.
     fn resubscribe(&self, tracked: &mut TrackedSub) -> Subscribe {
-        if tracked.mode == Mode::Cells && !self.welcome.has_feature("cells") {
-            // Reconnected to a pre-1.11 daemon (downgrade): `mode: "cells"` would be refused,
-            // so resubscribe raw. The session sees `REPAINT`/`OUTPUT` again and falls back to
-            // its own VT; the tracked mode stays raw for every later reconnect.
+        if tracked.mode == Mode::Cells && !self.welcome.paces_cells() {
+            // Reconnected to a daemon older than 1.14 (a downgrade): it has no cells, or cells
+            // it sends without being granted them, and would end the connection over a
+            // `CREDIT`. So resubscribe raw. The session sees `REPAINT`/`OUTPUT` again and falls
+            // back to its own VT; the tracked mode stays raw for every later reconnect.
             eprintln!(
-                "termd-client: daemon {:?} lacks feature \"cells\"; resubscribing `{}` in raw mode",
+                "termd-client: daemon {:?} is older than protocol 1.14 (screens by credit); \
+                 resubscribing `{}` in raw mode",
                 self.welcome.proto, tracked.id
             );
             tracked.mode = Mode::Raw;
@@ -3542,9 +3578,82 @@ mod tests {
         crate::cells::encode_cells_payload(frame).unwrap()
     }
 
+    /// A daemon streams cells as this client reads them from protocol 1.14, where it waits to
+    /// be granted each screen frame.
+    #[test]
+    fn a_daemon_paces_cells_from_protocol_1_14() {
+        for (proto, has_cells, paces) in [
+            ([1, 10], false, false),
+            ([1, 13], true, false),
+            ([1, 14], false, false),
+            ([1, 14], true, true),
+            ([1, 15], true, true),
+            ([2, 0], true, true),
+        ] {
+            let mut w = mock_welcome("i", 1, 16 << 20);
+            w.proto = proto;
+            w.features.retain(|f| f != "cells");
+            if has_cells {
+                w.features.push("cells".into());
+            }
+            assert_eq!(w.paces_cells(), paces, "{proto:?} cells={has_cells}");
+        }
+    }
+
+    /// `credit` writes one `CREDIT` frame of one for each handle, in the order given, and
+    /// nothing for no handles.
+    #[test]
+    fn credit_grants_one_frame_to_each_handle() {
+        let scratch = ScratchDir::new("credit");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s, &mut dec).unwrap();
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &cells_welcome("i", 1)))
+                .unwrap();
+            let mut seen = Vec::new();
+            // Two grants, then the ping that says nothing else came before it.
+            loop {
+                let f = read_raw_frame(&mut s, &mut dec).unwrap();
+                if f.ty == ty::CREDIT {
+                    seen.push((f.stream, frame::parse_credit(&f.payload)));
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                assert_eq!(v["op"], "ping");
+                let body = serde_json::json!({"req": v["req"], "ok": true});
+                s.write_all(&frame::encode_json(ty::REPLY, 0, &body))
+                    .unwrap();
+                return seen;
+            }
+        });
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        client.credit(&[]).unwrap();
+        client.credit(&[3, 9]).unwrap();
+        client.ping().unwrap();
+        assert_eq!(server.join().unwrap(), [(3, Some(1)), (9, Some(1))]);
+    }
+
     #[test]
     fn reconnect_to_a_daemon_without_cells_downgrades_the_handle_to_raw_for_good() {
-        let scratch = ScratchDir::new("cellsdown");
+        let mut no_cells = mock_welcome("i", 2, 16 << 20);
+        no_cells.proto = [1, 10];
+        reconnect_downgrades_to_raw("cellsdown", no_cells);
+    }
+
+    /// A daemon older than 1.14 that has cells sends them without being granted them, and
+    /// ends the connection over a `CREDIT`: the handle goes raw there too.
+    #[test]
+    fn reconnect_to_a_daemon_older_than_1_14_downgrades_the_handle_to_raw_for_good() {
+        let mut unpaced = cells_welcome("i", 2);
+        unpaced.proto = [1, 13];
+        reconnect_downgrades_to_raw("cellsold", unpaced);
+    }
+
+    fn reconnect_downgrades_to_raw(tag: &str, old: Welcome) {
+        let scratch = ScratchDir::new(tag);
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let (drop_s1_tx, drop_s1_rx) = mpsc::channel::<()>();
         let (repaint_tx, repaint_rx) = mpsc::channel::<()>();
@@ -3561,12 +3670,10 @@ mod tests {
             drop_s1_rx.recv().unwrap();
             drop(s1);
 
-            // A pre-1.11 daemon: no "cells" feature.
+            // The older daemon.
             let (mut s2, _) = listener.accept().unwrap();
             let mut dec2 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let mut old = mock_welcome("i", 2, 16 << 20);
-            old.proto = [1, 10];
             s2.write_all(&frame::encode_json(ty::WELCOME, 0, &old))
                 .unwrap();
             let resub = read_raw_frame(&mut s2, &mut dec2).unwrap();
