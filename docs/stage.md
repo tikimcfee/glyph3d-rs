@@ -165,10 +165,15 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
   the atlas (`StageCompositor::shared_atlas`). `glyph-host` takes it, for the world field and
   repo scenes, so there `app/render.rs` (`sync_text_render_config`) rebuilds it and tells
   those two, and `app/frame.rs` keeps frames coming until it has.
-- While a 3D repo scene is open, `glyph-host` leaves a full atlas as it is: rebuilding would
-  load the scene again each time. It is rebuilt when the scene closes, and at once when
-  another scene is opened (`rebuild_full_atlas_for_new_scene`), since a scene resolves all
-  its glyphs as it loads and a full atlas has none new to give.
+- A replaced atlas has every open 3D repo scene loaded again
+  (`Scene3DProvider::reload_for_shared_atlas`), in the background: the scene and its renderer
+  are dropped, the window shows what the scene last drew, and the new scene looks from where
+  the old one did. So with a scene open `glyph-host` rebuilds a full atlas at most once a
+  minute (`ATLAS_REBUILD_UNDER_SCENE_EVERY`; the loop wakes when a waiting rebuild may go
+  ahead). In between the atlas stays full.
+- A repo scene resolves all its glyphs as it loads, and a full atlas has none new to give: a
+  full atlas is rebuilt at once when a scene is about to open
+  (`rebuild_full_atlas_for_new_scene`).
 
 ## Where to add things
 

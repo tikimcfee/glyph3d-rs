@@ -977,6 +977,8 @@ mod tests {
     use glyph_wm::{Bounds3D, SurfaceId, Transform3D, WindowId};
     use term_cells::Screen;
 
+    use std::time::Duration;
+
     use super::*;
     use crate::app::control::tests::test_app;
     use crate::app::tests::{draw_mark_stacks, fill_glyph_atlas, ScratchDir};
@@ -1056,10 +1058,11 @@ mod tests {
     }
 
     /// A glyph atlas that has run out of room is the host's to rebuild. Rebuilding replaces
-    /// the atlas as a font weight change does, so what follows a weight change follows it;
-    /// and it waits while a repo scene is open, which would be loaded again each time.
+    /// the atlas as a font weight change does, so what follows a weight change follows it.
+    /// With a repo scene open, which is loaded again each time, it happens at most once a
+    /// minute.
     #[test]
-    fn gpu_a_full_glyph_atlas_is_rebuilt_by_the_host_unless_a_repo_scene_is_open() {
+    fn gpu_a_full_glyph_atlas_is_rebuilt_by_the_host_and_once_a_minute_under_a_repo_scene() {
         let gpu = glyph_gpu::gpu::test_device::context();
         let scratch = ScratchDir::new("full-atlas-host");
         let repo_dir = scratch.0.join("sample-repo");
@@ -1105,13 +1108,13 @@ mod tests {
         app.world_field = world;
         // The settings as they stand are applied once, and replace nothing.
         assert!(!app.sync_text_render_config_with_gpu(&gpu));
-        assert!(!app.atlas_rebuild_wants_frames());
+        assert!(!app.atlas_rebuild_wants_frames(Instant::now()));
 
         // Full, with no repo scene open: frames are asked for, and the next one rebuilds the
         // atlas. The world field, which holds slot numbers of the old one, is told.
         fill_glyph_atlas(&mut app, &gpu, 0);
         let before = generation();
-        assert!(app.atlas_rebuild_wants_frames());
+        assert!(app.atlas_rebuild_wants_frames(Instant::now()));
         assert!(
             app.sync_text_render_config_with_gpu(&gpu),
             "a full glyph atlas was not rebuilt"
@@ -1121,11 +1124,11 @@ mod tests {
             !app.world_field.is_active(),
             "the world field kept the slots of an atlas that is gone"
         );
-        assert!(!app.atlas_rebuild_wants_frames());
+        assert!(!app.atlas_rebuild_wants_frames(Instant::now()));
         assert!(!app.sync_text_render_config_with_gpu(&gpu));
 
-        // Full with a repo scene open, and long enough after the last rebuild that another is
-        // due: left as it is, and nobody is asked to draw for it.
+        // Full and due with a repo scene open: rebuilt as well, and the scene is told (it lays
+        // itself out again). The app notes when.
         let repo = Scene3DProvider::open_repo(
             &gpu,
             app.compositor.as_mut().expect("the compositor"),
@@ -1138,34 +1141,83 @@ mod tests {
         .expect("open a repo scene");
         app.providers
             .insert(SurfaceId(10), HostProvider::Scene3D(Box::new(repo)));
-        for _ in 0..glyph_compose::ATLAS_REBUILD_MIN_FRAMES {
-            draw_mark_stacks(&mut app, &gpu, 0, 0);
-        }
-        assert!(!full(), "a small repo and no stacks filled 64 rows");
-        fill_glyph_atlas(&mut app, &gpu, 100_000);
-        assert!(app
-            .compositor
-            .as_ref()
-            .is_some_and(StageCompositor::atlas_rebuild_due));
+        let due = |app: &StageApp| {
+            app.compositor
+                .as_ref()
+                .is_some_and(StageCompositor::atlas_rebuild_due)
+        };
+        // Full again, with enough frames since the last rebuild that another is due.
+        let fill_until_due = |app: &mut StageApp, from: usize| {
+            for _ in 0..glyph_compose::ATLAS_REBUILD_MIN_FRAMES {
+                draw_mark_stacks(app, &gpu, 0, 0);
+            }
+            assert!(!full(), "a small repo and no stacks filled 64 rows");
+            fill_glyph_atlas(app, &gpu, from);
+            assert!(due(app));
+        };
+        fill_until_due(&mut app, 100_000);
         let before = generation();
+        assert!(app.atlas_replaced_under_scene_at.is_none());
+        assert!(app.atlas_rebuild_wants_frames(Instant::now()));
         assert!(
-            !app.atlas_rebuild_wants_frames(),
-            "frames are asked for on behalf of a rebuild that is held back"
+            app.sync_text_render_config_with_gpu(&gpu),
+            "a full atlas was left as it was under a repo scene"
+        );
+        assert!(!full() && generation() > before);
+        let replaced_at = app
+            .atlas_replaced_under_scene_at
+            .expect("when the atlas was replaced under a scene");
+
+        // Full and due again within the minute: it waits. Nobody is asked to draw for it, and
+        // the loop is told when to wake.
+        fill_until_due(&mut app, 300_000);
+        let before = generation();
+        let now = Instant::now();
+        assert!(
+            !app.atlas_rebuild_wants_frames(now),
+            "frames are asked for on behalf of a rebuild that has to wait"
+        );
+        assert_eq!(
+            app.atlas_rebuild_deadline(now),
+            Some(replaced_at + crate::app::render::ATLAS_REBUILD_UNDER_SCENE_EVERY)
         );
         assert!(
             !app.sync_text_render_config_with_gpu(&gpu),
-            "the atlas was rebuilt under an open repo scene"
+            "the atlas was rebuilt twice in a minute under an open repo scene"
         );
         assert!(full() && generation() == before);
         assert!(app.atlas_rebuild_held);
+        // A setting changed while it waits: the setting is applied, and the atlas still waits.
+        app.live_config.compose.text_gamma += 0.05;
+        assert!(!app.sync_text_render_config_with_gpu(&gpu));
+        assert!(full() && generation() == before);
 
-        // The scene closed: rebuilt at the next frame, which is asked for.
+        // The minute over: frames are asked for and it is rebuilt.
+        let long_ago = Instant::now()
+            .checked_sub(
+                crate::app::render::ATLAS_REBUILD_UNDER_SCENE_EVERY + Duration::from_secs(1),
+            )
+            .expect("a clock that has run for a minute");
+        app.atlas_replaced_under_scene_at = Some(long_ago);
+        let now = Instant::now();
+        assert!(app.atlas_rebuild_wants_frames(now));
+        assert_eq!(app.atlas_rebuild_deadline(now), None);
+        assert!(app.sync_text_render_config_with_gpu(&gpu));
+        assert!(!full() && generation() > before);
+        assert!(!app.atlas_rebuild_held);
+
+        // Waiting once more, and the scene is closed: rebuilt at the next frame, which is
+        // asked for, whatever the clock says.
+        fill_until_due(&mut app, 500_000);
+        let before = generation();
+        assert!(!app.atlas_rebuild_wants_frames(Instant::now()));
+        assert!(!app.sync_text_render_config_with_gpu(&gpu));
         let Some(HostProvider::Scene3D(mut repo)) = app.providers.remove(&SurfaceId(10)) else {
             panic!("expected the repo scene");
         };
         repo.unregister_texture(app.compositor.as_mut().expect("the compositor"));
         drop(repo);
-        assert!(app.atlas_rebuild_wants_frames());
+        assert!(app.atlas_rebuild_wants_frames(Instant::now()));
         assert!(app.sync_text_render_config_with_gpu(&gpu));
         assert!(!full() && generation() > before);
         assert!(!app.atlas_rebuild_held);
@@ -1185,12 +1237,18 @@ mod tests {
             .as_ref()
             .is_some_and(StageCompositor::atlas_rebuild_due));
         let before = generation();
+        let asked_at = Instant::now();
         assert!(app.rebuild_full_atlas_for_new_scene(Some(&gpu)));
         assert!(!full() && generation() > before);
         assert!(
             !app.world_field.is_active(),
             "the world field kept the slots of an atlas that is gone"
         );
+        // The scene about to open counts as one the atlas was replaced under: should it fill
+        // the atlas itself, the next rebuild waits its minute.
+        assert!(app
+            .atlas_replaced_under_scene_at
+            .is_some_and(|at| at >= asked_at));
     }
 
     /// End-to-end GPU verification uniting `StageCompositor`, `WorldFieldHost` (rendering both

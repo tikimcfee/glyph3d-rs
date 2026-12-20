@@ -102,14 +102,30 @@ pub(super) struct PreparedWindow {
 }
 
 /// Whether a 3D repo scene is open among `providers`. Its text is laid out against the shared
-/// glyph atlas's slot numbers, and replacing the atlas means laying it out again, on this
-/// thread.
+/// glyph atlas's slot numbers, and replacing the atlas means loading it again.
 fn repo_scene_open(
     providers: &std::collections::HashMap<glyph_wm::SurfaceId, HostProvider>,
 ) -> bool {
     providers
         .values()
         .any(|provider| matches!(provider, HostProvider::Scene3D(_)))
+}
+
+/// The least time between two replacements of the glyph atlas for its own sake (a rebuild of a
+/// full one) while a 3D repo scene is open. Each has every open scene loaded again: in the
+/// background, but it is a walk and a layout of the repository each time, and a scene that
+/// fills the atlas by itself would have it happen at every rebuild for nothing.
+pub(super) const ATLAS_REBUILD_UNDER_SCENE_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+/// What follows a replaced glyph atlas: the parts of [`StageApp`] that hold slot numbers of
+/// their own, and where to say what went wrong. Borrowed apart from the app so the GPU context
+/// can come from it or from a test.
+struct AtlasFollowers<'a> {
+    world_field: &'a mut super::world::WorldFieldHost,
+    providers: &'a mut std::collections::HashMap<glyph_wm::SurfaceId, HostProvider>,
+    diagnostics: &'a mut crate::metrics::StageDiagnostics,
+    elapsed: f32,
 }
 
 impl StageApp {
@@ -142,17 +158,26 @@ impl StageApp {
         uploaded
     }
 
+    /// Whether a full glyph atlas may be rebuilt at `now`: always with no repo scene open, and
+    /// otherwise once [`ATLAS_REBUILD_UNDER_SCENE_EVERY`] has passed since the atlas was last
+    /// replaced under one.
+    fn atlas_rebuild_allowed(&self, now: Instant) -> bool {
+        !repo_scene_open(&self.providers)
+            || self.atlas_replaced_under_scene_at.is_none_or(|at| {
+                now.saturating_duration_since(at) >= ATLAS_REBUILD_UNDER_SCENE_EVERY
+            })
+    }
+
     /// The settings [`Self::sync_text_render_config`] has to act on now, if it has anything to
     /// do: they changed, or a glyph atlas that ran out of room is due its rebuild.
     ///
     /// A full atlas is rebuilt by replacing it, exactly as a font weight change does, and the
-    /// same things must follow. One of them is reloading every open repo scene, which takes as
-    /// long as loading it did. A person changing a setting waits for that once; a terminal that
-    /// fills the atlas may do it again every few seconds. So while a repo scene is open the
-    /// atlas stays as it is (full: glyphs new to it draw nothing, the rest as ever) and is
-    /// rebuilt once the scene is closed, when another is opened, or by a weight change.
-    /// [`Self::sync_text_render_config_inner`] is where that is held to; here it is said, once.
-    fn text_render_sync_due(&mut self) -> Option<[u32; 3]> {
+    /// same things follow. One of them is loading every open repo scene again, which a scene
+    /// does in the background ([`crate::providers::Scene3DProvider::reload_for_shared_atlas`]).
+    /// With a scene open that is done at most once in [`ATLAS_REBUILD_UNDER_SCENE_EVERY`]; in
+    /// between, the atlas stays full (what it held draws as ever, glyphs new to it wait), and
+    /// the log says so once.
+    fn text_render_sync_due(&mut self, now: Instant) -> Option<[u32; 3]> {
         let want_bits = [
             self.live_config.compose.text_gamma.to_bits(),
             self.live_config.compose.text_softness.to_bits(),
@@ -162,21 +187,22 @@ impl StageApp {
             .compositor
             .as_ref()
             .is_some_and(glyph_compose::StageCompositor::atlas_rebuild_due);
-        let held = due && repo_scene_open(&self.providers);
+        let held = due && !self.atlas_rebuild_allowed(now);
         if held && !self.atlas_rebuild_held {
             log::warn!(
-                "glyph atlas: full, and not rebuilt while a 3D repo scene is open (the scene \
-                 would be loaded again); glyphs new to it draw nothing until the scene is closed"
+                "glyph atlas: full; with a 3D repo scene open it is rebuilt at most once in \
+                 {} s (each rebuild loads the scene again), and glyphs new to it draw nothing \
+                 until then",
+                ATLAS_REBUILD_UNDER_SCENE_EVERY.as_secs()
             );
         }
         self.atlas_rebuild_held = held;
-        (self.last_text_render_cfg != Some(want_bits) || due).then_some(want_bits)
+        (self.last_text_render_cfg != Some(want_bits) || (due && !held)).then_some(want_bits)
     }
 
     /// Rebuilds a full glyph atlas at once, whatever is open, for a repo scene about to load:
     /// it resolves every glyph it shows while it loads, and a full atlas hands out none that
-    /// are new, so the scene would come up blank and then hold the rebuild back itself.
-    /// Returns whether the atlas was replaced.
+    /// are new, so the scene would come up blank. Returns whether the atlas was replaced.
     pub(super) fn rebuild_full_atlas_for_new_scene(
         &mut self,
         gpu_override: Option<&glyph_gpu::gpu::GpuContext>,
@@ -192,22 +218,42 @@ impl StageApp {
         Self::after_atlas_replaced(
             gpu,
             compositor,
-            &mut self.world_field,
-            &mut self.providers,
-            &mut self.diagnostics,
-            self.start_time.elapsed().as_secs_f32(),
+            AtlasFollowers {
+                world_field: &mut self.world_field,
+                providers: &mut self.providers,
+                diagnostics: &mut self.diagnostics,
+                elapsed: self.start_time.elapsed().as_secs_f32(),
+            },
         );
+        // The scene about to open counts: if it fills the atlas itself, that is not rebuilt
+        // again straight away.
+        self.atlas_replaced_under_scene_at = Some(Instant::now());
         true
     }
 
     /// Whether frames should be kept coming for a glyph atlas rebuild that is on its way
-    /// ([`glyph_compose::StageCompositor::atlas_rebuild_pending`]): not while a repo scene
-    /// holds it back, when no number of frames would bring it.
-    pub(super) fn atlas_rebuild_wants_frames(&self) -> bool {
+    /// ([`glyph_compose::StageCompositor::atlas_rebuild_pending`]): not while an open repo
+    /// scene makes it wait ([`Self::atlas_rebuild_deadline`] wakes the loop when that ends).
+    pub(super) fn atlas_rebuild_wants_frames(&self, now: Instant) -> bool {
         self.compositor
             .as_ref()
             .is_some_and(glyph_compose::StageCompositor::atlas_rebuild_pending)
-            && !repo_scene_open(&self.providers)
+            && self.atlas_rebuild_allowed(now)
+    }
+
+    /// When a rebuild that is waiting for [`ATLAS_REBUILD_UNDER_SCENE_EVERY`] to pass may go
+    /// ahead, for the event loop to wake then: nothing else would draw a frame on a still
+    /// screen. `None` when no rebuild is waiting on it.
+    pub(super) fn atlas_rebuild_deadline(&self, now: Instant) -> Option<Instant> {
+        let pending = self
+            .compositor
+            .as_ref()
+            .is_some_and(glyph_compose::StageCompositor::atlas_rebuild_pending);
+        if !pending || self.atlas_rebuild_allowed(now) {
+            return None;
+        }
+        self.atlas_replaced_under_scene_at
+            .map(|at| at + ATLAS_REBUILD_UNDER_SCENE_EVERY)
     }
 
     /// Sync `live_config.compose` text rendering settings into `StageCompositor`, and rebuild
@@ -219,9 +265,11 @@ impl StageApp {
     /// this frame and reloads open `Scene3DProvider` (`+Repo`) windows against the fresh shared
     /// atlas so no 3D scene retains stale slot indices.
     pub(super) fn sync_text_render_config(&mut self) -> bool {
-        let Some(want_bits) = self.text_render_sync_due() else {
+        let now = Instant::now();
+        let Some(want_bits) = self.text_render_sync_due(now) else {
             return false;
         };
+        let rebuild = self.atlas_rebuild_allowed(now);
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return false;
         };
@@ -229,12 +277,25 @@ impl StageApp {
             gpu,
             compositor,
             &self.live_config.compose,
-            &mut self.world_field,
-            &mut self.providers,
-            &mut self.diagnostics,
-            self.start_time.elapsed().as_secs_f32(),
+            rebuild,
+            AtlasFollowers {
+                world_field: &mut self.world_field,
+                providers: &mut self.providers,
+                diagnostics: &mut self.diagnostics,
+                elapsed: self.start_time.elapsed().as_secs_f32(),
+            },
         );
+        self.note_text_render_sync(want_bits, reloaded, now)
+    }
+
+    /// What [`Self::sync_text_render_config`] keeps of a sync it has done: the settings it
+    /// applied, and when the atlas was replaced under an open repo scene (the scene is being
+    /// loaded again, and the next rebuild waits its minute). Returns `reloaded`.
+    fn note_text_render_sync(&mut self, want_bits: [u32; 3], reloaded: bool, now: Instant) -> bool {
         self.last_text_render_cfg = Some(want_bits);
+        if reloaded && repo_scene_open(&self.providers) {
+            self.atlas_replaced_under_scene_at = Some(now);
+        }
         reloaded
     }
 
@@ -243,9 +304,11 @@ impl StageApp {
         &mut self,
         gpu: &glyph_gpu::gpu::GpuContext,
     ) -> bool {
-        let Some(want_bits) = self.text_render_sync_due() else {
+        let now = Instant::now();
+        let Some(want_bits) = self.text_render_sync_due(now) else {
             return false;
         };
+        let rebuild = self.atlas_rebuild_allowed(now);
         let Some(compositor) = self.compositor.as_mut() else {
             return false;
         };
@@ -253,23 +316,23 @@ impl StageApp {
             gpu,
             compositor,
             &self.live_config.compose,
-            &mut self.world_field,
-            &mut self.providers,
-            &mut self.diagnostics,
-            self.start_time.elapsed().as_secs_f32(),
+            rebuild,
+            AtlasFollowers {
+                world_field: &mut self.world_field,
+                providers: &mut self.providers,
+                diagnostics: &mut self.diagnostics,
+                elapsed: self.start_time.elapsed().as_secs_f32(),
+            },
         );
-        self.last_text_render_cfg = Some(want_bits);
-        reloaded
+        self.note_text_render_sync(want_bits, reloaded, now)
     }
 
     fn sync_text_render_config_inner(
         gpu: &glyph_gpu::gpu::GpuContext,
         compositor: &mut glyph_compose::StageCompositor,
         compose_cfg: &crate::live_config::ComposeConfig,
-        world_field: &mut super::world::WorldFieldHost,
-        providers: &mut std::collections::HashMap<glyph_wm::SurfaceId, HostProvider>,
-        diagnostics: &mut crate::metrics::StageDiagnostics,
-        elapsed: f32,
+        rebuild_full_atlas: bool,
+        followers: AtlasFollowers<'_>,
     ) -> bool {
         let cfg = glyph_compose::batch::TextRenderConfig {
             gamma: compose_cfg.text_gamma,
@@ -283,8 +346,8 @@ impl StageApp {
             .generation();
         compositor.set_text_render_config(gpu, cfg);
         // A full atlas that is due its rebuild gets it here, where what follows a replaced
-        // atlas follows it. Not under an open repo scene (`text_render_sync_due` has why).
-        if !repo_scene_open(providers) {
+        // atlas follows it (`text_render_sync_due` has when it must wait).
+        if rebuild_full_atlas {
             compositor.rebuild_full_atlas(gpu);
         }
         let gen_after = compositor
@@ -295,29 +358,25 @@ impl StageApp {
         if gen_after == gen_before {
             return false;
         }
-        Self::after_atlas_replaced(
-            gpu,
-            compositor,
-            world_field,
-            providers,
-            diagnostics,
-            elapsed,
-        );
+        Self::after_atlas_replaced(gpu, compositor, followers);
         true
     }
 
     /// What follows the shared glyph atlas being replaced (a font weight change, or a rebuild
     /// of a full one): every slot number handed out before is void, so the world field is
     /// built again on this frame and each open repo scene is loaded again against the fresh
-    /// atlas.
+    /// atlas, in the background.
     fn after_atlas_replaced(
         gpu: &glyph_gpu::gpu::GpuContext,
         compositor: &mut glyph_compose::StageCompositor,
-        world_field: &mut super::world::WorldFieldHost,
-        providers: &mut std::collections::HashMap<glyph_wm::SurfaceId, HostProvider>,
-        diagnostics: &mut crate::metrics::StageDiagnostics,
-        elapsed: f32,
+        followers: AtlasFollowers<'_>,
     ) {
+        let AtlasFollowers {
+            world_field,
+            providers,
+            diagnostics,
+            elapsed,
+        } = followers;
         world_field.invalidate_for_atlas_reload();
         let fresh_aspect = compositor.font().map(|f| f.aspect);
         let mut reload_errors = Vec::new();

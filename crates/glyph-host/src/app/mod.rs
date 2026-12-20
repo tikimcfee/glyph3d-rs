@@ -214,9 +214,12 @@ pub struct StageApp {
     /// Last synced `TextRenderConfig` bits (`[gamma, softness, font_weight]`) to skip redundant
     /// `shared_atlas` mutex locks when compose text config has not changed.
     last_text_render_cfg: Option<[u32; 3]>,
-    /// A full glyph atlas is waiting for a repo scene to close before it is rebuilt (said once
-    /// in the log each time it starts).
+    /// A full glyph atlas is due its rebuild and waiting, because it was replaced under an open
+    /// repo scene too recently (said once in the log each time it starts).
     atlas_rebuild_held: bool,
+    /// When the glyph atlas was last replaced with a repo scene open, which had the scene
+    /// loaded again.
+    atlas_replaced_under_scene_at: Option<Instant>,
     /// Cached `$HOME` value read once at startup (avoids per-frame `std::env::var("HOME")`).
     home_dir: Option<String>,
     window_titlebars: HashMap<WindowId, Arc<UiDrawList>>,
@@ -378,6 +381,7 @@ impl StageApp {
             last_anim_tick: now,
             last_text_render_cfg: None,
             atlas_rebuild_held: false,
+            atlas_replaced_under_scene_at: None,
             home_dir: std::env::var("HOME").ok(),
             window_titlebars: HashMap::new(),
             titlebar_cache: HashMap::new(),

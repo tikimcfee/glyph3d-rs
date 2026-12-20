@@ -767,7 +767,7 @@ impl StageApp {
 
             // A glyph atlas that ran out of room is rebuilt at the start of a frame, and a
             // still screen draws none: frames are kept coming until it is.
-            let atlas_pending = self.atlas_rebuild_wants_frames();
+            let atlas_pending = self.atlas_rebuild_wants_frames(now);
             let animating = self.step_animations(anim_dt) || atlas_pending;
             let offscreen_rendered = self.render_offscreen_providers();
             // Flush immediate outbox commands and any already-completed GPU buffer releases.
@@ -866,6 +866,7 @@ impl StageApp {
             self.autosave.next_deadline(),
             kill_arm_deadline,
             zoom_resize_deadline,
+            self.atlas_rebuild_deadline(now),
         ]
         .into_iter()
         .flatten()
