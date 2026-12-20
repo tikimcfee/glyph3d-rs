@@ -589,7 +589,9 @@ fn run_sequence(
         if dt > stats.slowest {
             stats.slowest = dt;
         }
-        if dt > Duration::from_millis(500) {
+        // A bound on a hang, not on speed: the slowest frame measured is 15.5 ms in release, and
+        // a debug build on a loaded machine can take many times that.
+        if dt > Duration::from_secs(10) {
             return Err(format!("step {step}: one frame took {dt:?}"));
         }
     }

@@ -1790,7 +1790,10 @@ fn start_paste(
 /// Runs a session thread's `body` so that however it ends, the terminal's inbox is closed (the
 /// hub's router then drops what arrives for it instead of queuing it for a reader that is gone),
 /// and a panic is said where a person will see it: the terminal goes `Lost` with the panic's
-/// message, which its window shows, and the host attaches again, which starts a new thread.
+/// message, which its window shows. A `Lost` session does not come back by itself; the host
+/// attaches the window again by its ordinary rule for a terminal that is still listed (Stage:
+/// when the group's list next changes, so a thread that fails on every attach is not retried
+/// in a loop), and that starts a new thread.
 pub(crate) fn run_session_thread(
     id: &str,
     inbox: &SessionInbox,

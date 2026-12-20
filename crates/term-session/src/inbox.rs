@@ -1,12 +1,13 @@
 //! Byte-bounded FIFO inbox between the hub router thread and a terminal's session thread.
 //!
 //! The router serves every terminal of its hub, so it never waits on one of them: a push that
-//! would take the unread screen content past `max_bytes` drops that content instead (the
+//! would take the unread queue past `max_bytes` drops the screen content in it instead (the
 //! terminal's thread is behind, and what it missed is a screen it will ask for whole) and marks
-//! the inbox overflowed. The session thread sees the mark before anything queued after it,
-//! asks the daemon for a repaint and ignores the rest of the old stream until it arrives. One
-//! terminal that falls behind, or whose thread has stopped, costs the others nothing, and the
-//! memory an unread terminal can hold is `max_bytes` plus its few state events.
+//! the inbox as having a gap. The session thread is told of the gap by the same drain that
+//! hands it what was queued after it ([`Drained::gap`]), asks the daemon for a repaint and
+//! applies nothing of the old stream until one arrives. One terminal that falls behind, or
+//! whose thread has stopped, costs the others nothing, and the memory an unread terminal can
+//! hold is `max_bytes` plus the few events [`shed_events`] keeps.
 
 use glyph_vt::Theme;
 use local_sock::sync::Locked;
@@ -63,35 +64,33 @@ struct QueueState {
     pending_theme: Option<Theme>,
     controls: VecDeque<WorkerControl>,
     closed: bool,
-    /// Screen content was dropped since the session thread last asked ([`SessionInbox::take_overflowed`]).
+    /// Screen content was dropped since the last drain ([`Drained::gap`]).
     overflowed: bool,
 }
 
-impl QueueState {
-    /// Drops what is queued of the screen's content and every `EVENT state` but the newest (each
-    /// is the whole state, so the newest is all of them). What stays is small and says something
-    /// no repaint restates: the terminal's end, a lag, an error, the fields of an older daemon.
-    fn shed(&mut self) {
-        let mut newest_state_kept = false;
-        let mut kept: VecDeque<Event> = VecDeque::with_capacity(self.items.len().min(64));
-        while let Some(event) = self.items.pop_back() {
-            let keep = match &event {
-                Event::Output { .. }
-                | Event::Repaint { .. }
-                | Event::Cells { .. }
-                | Event::Clipboard { .. }
-                | Event::Bell { .. } => false,
-                Event::State { .. } => !std::mem::replace(&mut newest_state_kept, true),
-                _ => true,
-            };
-            if keep {
-                kept.push_front(event);
-            }
+/// Drops what `items` holds of the screen's content and returns the weight of what is left.
+///
+/// Kept: everything a repaint does not restate. Of the events that each say the whole of
+/// something (an `EVENT state`, a clipboard write, a bell) only the newest stays, so a stream of
+/// them cannot grow the queue either; the terminal's end, a lag, an error, a connection event
+/// and the one-field events of an older daemon all stay, in their order.
+pub(crate) fn shed_events(items: &mut VecDeque<Event>) -> usize {
+    let (mut state_kept, mut clipboard_kept, mut bell_kept) = (false, false, false);
+    let mut kept: VecDeque<Event> = VecDeque::with_capacity(items.len().min(64));
+    while let Some(event) = items.pop_back() {
+        let keep = match &event {
+            Event::Output { .. } | Event::Repaint { .. } | Event::Cells { .. } => false,
+            Event::State { .. } => !std::mem::replace(&mut state_kept, true),
+            Event::Clipboard { .. } => !std::mem::replace(&mut clipboard_kept, true),
+            Event::Bell { .. } => !std::mem::replace(&mut bell_kept, true),
+            _ => true,
+        };
+        if keep {
+            kept.push_front(event);
         }
-        self.queued_bytes = kept.iter().map(event_byte_weight).sum();
-        self.items = kept;
-        self.overflowed = true;
     }
+    *items = kept;
+    items.iter().map(event_byte_weight).sum()
 }
 
 /// Whether `event` carries the screen's content: what a repaint restates in full.
@@ -100,6 +99,17 @@ fn is_screen_content(event: &Event) -> bool {
         event,
         Event::Output { .. } | Event::Repaint { .. } | Event::Cells { .. }
     )
+}
+
+/// What one [`SessionInbox::drain_batch`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Drained {
+    /// False once the inbox is closed and holds nothing more for the session thread.
+    pub(crate) alive: bool,
+    /// Screen content was dropped since the last drain, ahead of whatever screen content this
+    /// one handed over. Read in the same critical section as the events, so none of them can
+    /// be taken for a continuation of what the thread applied before.
+    pub(crate) gap: bool,
 }
 
 pub(crate) struct SessionInbox {
@@ -125,9 +135,9 @@ impl SessionInbox {
     }
 
     /// Queues `event` for the session thread and never waits. When it would take the unread
-    /// queue past `max_bytes`, the queue's screen content is dropped and the inbox marked
-    /// overflowed (module docs); `event` is then dropped too if it is screen content. Returns
-    /// `false` if the session was closed.
+    /// queue past `max_bytes`, the queue's screen content is dropped ([`shed_events`]) and the
+    /// gap marked; `event` is then dropped too if it is screen content. Returns `false` if the
+    /// session was closed.
     pub(crate) fn push(&self, event: Event) -> bool {
         let weight = event_byte_weight(&event);
         let mut guard = self.state.locked();
@@ -135,7 +145,8 @@ impl SessionInbox {
             return false;
         }
         if !guard.items.is_empty() && guard.queued_bytes + weight > self.max_bytes {
-            guard.shed();
+            guard.queued_bytes = shed_events(&mut guard.items);
+            guard.overflowed = true;
             if is_screen_content(&event) {
                 self.not_empty.notify_one();
                 return true;
@@ -147,14 +158,14 @@ impl SessionInbox {
         true
     }
 
-    /// Whether screen content was dropped since this was last asked. The session thread asks
-    /// before each drain: what it drains afterwards follows the gap.
+    /// Whether a gap is marked, clearing the mark, for a test that reads it without draining.
+    #[cfg(test)]
     pub(crate) fn take_overflowed(&self) -> bool {
         std::mem::take(&mut self.state.locked().overflowed)
     }
 
-    /// Marks the inbox overflowed without dropping anything: the frames a hub stashed for this
-    /// terminal before its session existed were cut short.
+    /// Marks a gap without dropping anything: the frames a hub stashed for this terminal before
+    /// its session existed were cut short.
     pub(crate) fn mark_overflowed(&self) {
         let mut guard = self.state.locked();
         if !guard.closed {
@@ -185,8 +196,9 @@ impl SessionInbox {
 
     /// Pops up to `budget_bytes` of events without waiting, so the worker can feed `Vt` in
     /// bounded quanta and re-check the coalescing clock between batches.
-    pub(crate) fn drain_batch(&self, out: &mut Vec<Event>, budget_bytes: usize) -> bool {
+    pub(crate) fn drain_batch(&self, out: &mut Vec<Event>, budget_bytes: usize) -> Drained {
         let mut guard = self.state.locked();
+        let gap = std::mem::take(&mut guard.overflowed);
         let mut taken_bytes = 0usize;
         while let Some(front) = guard.items.front() {
             let weight = event_byte_weight(front);
@@ -201,10 +213,11 @@ impl SessionInbox {
                 break;
             }
         }
-        !guard.closed
+        let alive = !guard.closed
             || !guard.items.is_empty()
             || guard.pending_theme.is_some()
-            || !guard.controls.is_empty()
+            || !guard.controls.is_empty();
+        Drained { alive, gap }
     }
 
     /// Queues a live [`Theme`] update for the session worker thread.
@@ -350,10 +363,18 @@ mod tests {
         }
     }
 
-    fn drained(inbox: &SessionInbox) -> Vec<Event> {
+    fn clipboard(text: &str) -> Event {
+        Event::Clipboard {
+            handle: 1,
+            selection: "c".into(),
+            text: text.into(),
+        }
+    }
+
+    fn drained(inbox: &SessionInbox) -> (Vec<Event>, bool) {
         let mut out = Vec::new();
-        inbox.drain_batch(&mut out, usize::MAX);
-        out
+        let gap = inbox.drain_batch(&mut out, usize::MAX).gap;
+        (out, gap)
     }
 
     #[test]
@@ -364,34 +385,59 @@ mod tests {
         assert!(inbox.push(output(0, 2048)));
         assert!(inbox.push(state(2)));
         assert!(inbox.push(Event::Bell { handle: 1 }));
+        assert!(inbox.push(clipboard("old")));
+        assert!(inbox.push(Event::Bell { handle: 1 }));
+        assert!(inbox.push(clipboard("new")));
         assert!(inbox.push(Event::Exit {
             handle: 1,
             code: Some(0),
             signal: None,
             seq: 7,
         }));
-        assert!(!inbox.take_overflowed());
 
         // 4 KiB more does not fit behind what is unread.
         assert!(inbox.push(output(1, 4096)));
-        assert!(inbox.take_overflowed());
-        assert!(!inbox.take_overflowed(), "the mark is taken once");
-        let left = drained(&inbox);
+        let (left, gap) = drained(&inbox);
+        assert!(gap, "the drain that follows a drop says so");
         assert!(
             matches!(
                 left.as_slice(),
-                [Event::State { state, .. }, Event::Exit { .. }] if state.ver == 2
+                [
+                    Event::State { state, .. },
+                    Event::Bell { .. },
+                    Event::Clipboard { text, .. },
+                    Event::Exit { .. },
+                ] if state.ver == 2 && text == "new"
             ),
-            "kept the newest state and the terminal's end, in order: {left:?}"
+            "kept the newest state, one bell, the newest clipboard write and the end, in \
+             order: {left:?}"
         );
 
-        // With room again, the stream is queued as before.
+        // With room again, the stream is queued as before, and no gap is told twice.
         assert!(inbox.push(output(2, 1024)));
-        assert!(matches!(
-            drained(&inbox).as_slice(),
-            [Event::Output { seq: 2, .. }]
-        ));
-        assert!(!inbox.take_overflowed());
+        let (next, gap) = drained(&inbox);
+        assert!(matches!(next.as_slice(), [Event::Output { seq: 2, .. }]));
+        assert!(!gap);
+    }
+
+    #[test]
+    fn the_gap_is_told_by_the_drain_that_hands_over_what_followed_it() {
+        let inbox = SessionInbox::new(4096);
+        assert!(inbox.push(output(0, 1024)));
+        let (before, gap) = drained(&inbox);
+        assert!(matches!(before.as_slice(), [Event::Output { seq: 0, .. }]) && !gap);
+
+        // Unread content, an overflow that drops it, then more of the stream: one drain hands
+        // over only what followed the drop, with the word that a drop came first.
+        assert!(inbox.push(output(1, 3000)));
+        assert!(inbox.push(output(2, 3000)));
+        assert!(inbox.push(output(3, 512)));
+        let (after, gap) = drained(&inbox);
+        assert!(gap);
+        assert!(
+            matches!(after.as_slice(), [Event::Output { seq: 3, .. }]),
+            "content from before the drop was handed over: {after:?}"
+        );
     }
 
     #[test]

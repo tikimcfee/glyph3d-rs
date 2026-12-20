@@ -335,11 +335,14 @@ impl CellsState {
     }
 
     /// Frames of this stream were dropped before they got here (the session's inbox
-    /// overflowed): the next delta cannot follow, so the screen is asked for whole now, even if
-    /// no delta comes to show the gap. [`CellsStep::RequestRepaint`] unless one is already asked.
-    pub(crate) fn on_frames_dropped(&mut self) -> CellsStep {
+    /// overflowed): no delta follows what the mirror holds, so every one is dropped until a
+    /// `FULL` arrives. The session thread asks for that `FULL` itself ([`Gap`]), because the one
+    /// already asked for may be among the frames that were dropped.
+    ///
+    /// [`Gap`]: crate::session::worker
+    pub(crate) fn on_frames_dropped(&mut self) {
         self.last_frame_id = None;
-        self.request_resync()
+        self.awaiting_resync = true;
     }
 
     /// Clears `awaiting_resync` when the requested `Op::Repaint` failed (e.g. timeout or

@@ -115,12 +115,13 @@ impl SpawnOptions {
 const EARLY_HANDLES_MAX: usize = 64;
 
 /// What arrived for a handle between the daemon's answer to its subscribe and the session's
-/// inbox being installed. It is replayed into the inbox, so it is held to the inbox's own bound:
-/// past it the stash is emptied and the session told, at install, that its stream has a gap
-/// (it asks for a repaint, as after an inbox overflow).
+/// inbox being installed. It is replayed into the inbox, so it is held to the inbox's own bound
+/// by the inbox's own rule ([`crate::inbox::shed_events`]): past it the screen content goes, the
+/// state and the terminal's end stay, and the session is told at install that its stream has a
+/// gap (it asks for a repaint, as after an inbox overflow).
 #[derive(Default)]
 struct EarlyStash {
-    events: Vec<Event>,
+    events: VecDeque<Event>,
     bytes: usize,
     cut: bool,
 }
@@ -129,25 +130,22 @@ impl EarlyStash {
     fn push(&mut self, ev: Event, max_bytes: usize) {
         let weight = crate::inbox::event_byte_weight(&ev);
         if !self.events.is_empty() && self.bytes + weight > max_bytes {
-            self.events.clear();
-            self.bytes = 0;
+            self.bytes = crate::inbox::shed_events(&mut self.events);
             self.cut = true;
         }
         self.bytes += weight;
-        self.events.push(ev);
+        self.events.push_back(ev);
     }
 }
 
 struct RoutingTable {
     inboxes: HashMap<u32, Arc<SessionInbox>>,
     early: HashMap<u32, EarlyStash>,
-    closed_handles: VecDeque<u32>,
     pending_subscribes: usize,
 }
 
 impl RoutingTable {
     fn install(&mut self, handle: u32, inbox: Arc<SessionInbox>) {
-        self.closed_handles.retain(|&h| h != handle);
         if let Some(stash) = self.early.remove(&handle) {
             for ev in stash.events {
                 let _ = inbox.push_unbounded(ev);
@@ -346,10 +344,6 @@ impl HubInner {
         let mut table = self.routing.locked();
         table.inboxes.remove(&handle);
         table.early.remove(&handle);
-        if table.closed_handles.len() >= 128 {
-            table.closed_handles.pop_front();
-        }
-        table.closed_handles.push_back(handle);
     }
 }
 
@@ -396,7 +390,6 @@ impl SessionHub {
             routing: Mutex::new(RoutingTable {
                 inboxes: HashMap::new(),
                 early: HashMap::new(),
-                closed_handles: VecDeque::with_capacity(128),
                 pending_subscribes: 0,
             }),
             daemon: Mutex::new(DaemonTracking {
@@ -1115,11 +1108,71 @@ mod tests {
         });
     }
 
+    /// A terminal's thread falls behind, asks for a repaint, and falls behind again before the
+    /// repaint is applied: the second overflow drops that repaint with the rest. It has to be
+    /// asked for again, or the terminal applies nothing more for good.
+    #[test]
+    fn a_repaint_lost_to_a_second_overflow_is_asked_for_again() {
+        let (mut mock, _hub, mut t1, mut t2, wake) = two_terminals("twice");
+        mock.output(7, b"ALPHA");
+        mock.output(8, b"BRAVO");
+        wait_until(&mut t1, &wake, "t1's first output", |s| {
+            shown(s).contains("ALPHA")
+        });
+        wait_until(&mut t2, &wake, "t2's first output", |s| {
+            shown(s).contains("BRAVO")
+        });
+
+        // Held still while twice its inbox arrives: the first overflow.
+        let chunk = vec![b'y'; 32 * 1024];
+        let first = Arc::new(Mutex::new(()));
+        let first_held = first.lock().unwrap();
+        t1.inbox_for_test()
+            .push_control(WorkerControl::StallForTest(Arc::clone(&first)));
+        for _ in 0..128 {
+            mock.output(7, &chunk);
+        }
+        mock.output(8, b" CHARLIE");
+        wait_until(&mut t2, &wake, "t2 behind the first flood", |s| {
+            shown(s).contains("CHARLIE")
+        });
+
+        // Let go, it asks for the screen, and is held again before the answer is applied: the
+        // repaint and twice its inbox arrive meanwhile, the second overflow.
+        let second = Arc::new(Mutex::new(()));
+        let second_held = second.lock().unwrap();
+        t1.inbox_for_test()
+            .push_control(WorkerControl::StallForTest(Arc::clone(&second)));
+        drop(first_held);
+        mock.wait_op("repaint", 7);
+        mock.repaint(7, b"\x1b[2J\x1b[HDROPPED");
+        for _ in 0..128 {
+            mock.output(7, &chunk);
+        }
+        mock.output(8, b" DELTA");
+        wait_until(&mut t2, &wake, "t2 behind the second flood", |s| {
+            shown(s).contains("DELTA")
+        });
+
+        // Let go for good: the screen is asked for a second time and shown when it comes.
+        drop(second_held);
+        mock.wait_op("repaint", 7);
+        mock.repaint(7, b"\x1b[2J\x1b[HWHOLE");
+        wait_until(&mut t1, &wake, "t1's second repaint", |s| {
+            shown(s).contains("WHOLE")
+        });
+        assert!(!shown(&t1).contains('y'), "the screen is {:?}", shown(&t1));
+        assert_eq!(t1.stats().inbox_overflows, 2);
+        mock.output(7, b" and-on");
+        wait_until(&mut t1, &wake, "t1's output after the repaint", |s| {
+            shown(s).contains("WHOLE and-on")
+        });
+    }
+
     fn empty_table(pending_subscribes: usize) -> RoutingTable {
         RoutingTable {
             inboxes: HashMap::new(),
             early: HashMap::new(),
-            closed_handles: VecDeque::new(),
             pending_subscribes,
         }
     }
@@ -1152,6 +1205,15 @@ mod tests {
     #[test]
     fn a_stash_is_held_to_the_inbox_bound_and_tells_the_session_its_stream_was_cut() {
         let mut table = empty_table(1);
+        // The terminal's first state, then far more output than an inbox holds.
+        table.stash(
+            7,
+            Event::Title {
+                handle: 7,
+                title: "first".into(),
+            },
+            4096,
+        );
         for seq in 0..64 {
             table.stash(7, kib_of_output(7, seq), 4096);
             assert!(table.early[&7].bytes <= 4096);
@@ -1159,12 +1221,13 @@ mod tests {
         assert!(table.early[&7].cut);
         let inbox = Arc::new(SessionInbox::new(4096));
         table.install(7, Arc::clone(&inbox));
-        assert!(
-            inbox.take_overflowed(),
-            "the session is not told of the gap"
-        );
         let mut out = Vec::new();
-        inbox.drain_batch(&mut out, usize::MAX);
+        let drained = inbox.drain_batch(&mut out, usize::MAX);
+        assert!(drained.gap, "the session is not told of the gap");
+        assert!(
+            matches!(out.first(), Some(Event::Title { title, .. }) if title == "first"),
+            "what a repaint cannot restate went with the screen content: {out:?}"
+        );
         assert!(
             matches!(out.last(), Some(Event::Output { seq: 63, .. })),
             "the newest frames are the ones kept"
@@ -1175,7 +1238,9 @@ mod tests {
         table.stash(8, kib_of_output(8, 0), 4096);
         let whole = Arc::new(SessionInbox::new(4096));
         table.install(8, Arc::clone(&whole));
-        assert!(!whole.take_overflowed());
+        let mut out = Vec::new();
+        assert!(!whole.drain_batch(&mut out, usize::MAX).gap);
+        assert_eq!(out.len(), 1);
     }
 
     #[test]
@@ -1190,7 +1255,7 @@ mod tests {
             .collect();
         let stashed = EarlyStash {
             bytes: frames.len() * 1024,
-            events: frames,
+            events: frames.into(),
             cut: false,
         };
         table.early.insert(7, stashed);

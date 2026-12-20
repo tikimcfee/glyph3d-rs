@@ -52,6 +52,27 @@ pub(super) struct WorkerStart {
     pub(super) wake: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// A whole screen the session thread owes itself since frames of its stream were dropped (its
+/// inbox overflowed, or the hub's stash for it was cut).
+///
+/// It stays wanted until a whole screen arrives, whatever happens in between: a second overflow
+/// may drop the very repaint the first one asked for, and a reconnect's restore screen may be
+/// among the dropped frames, so a new gap always asks again and the answer is never assumed to
+/// be on its way. Nothing of the old stream is applied while it is wanted.
+#[derive(Default)]
+struct Gap {
+    wanted: bool,
+    /// A request for it is with the daemon.
+    asked: bool,
+    /// Requests the daemon refused or let time out since the gap.
+    refusals: u8,
+}
+
+/// How many refused or timed-out requests a gap's repaint is asked for before the thread stops
+/// waiting for it and applies the stream as it comes (a screen that may be wrong for a while
+/// reads better than one that never moves again).
+const GAP_REPAINT_TRIES: u8 = 3;
+
 /// Ownership answers that arrived out of band, applied after the events queued before them.
 #[derive(Default)]
 struct Refusals {
@@ -85,9 +106,8 @@ pub(super) struct SessionWorker {
     cells_state: CellsState,
     cells_fill: PendingFillDelta,
     cells_changed: bool,
-    /// A raw session whose inbox overflowed: the bytes that still arrive follow a gap, so none
-    /// is fed to the `Vt` until the `REPAINT` this thread asked for rebuilds it.
-    raw_awaiting_repaint: bool,
+    /// The whole screen owed since frames were dropped, if one is.
+    gap: Gap,
 
     // When to publish.
     coalescer: Coalescer,
@@ -173,7 +193,7 @@ impl SessionWorker {
             cells_state: CellsState::new(&start.theme),
             cells_fill: PendingFillDelta::default(),
             cells_changed: false,
-            raw_awaiting_repaint: false,
+            gap: Gap::default(),
             theme: start.theme,
             coalescer: Coalescer::new(start.policy),
             policy: start.policy,
@@ -376,10 +396,26 @@ impl SessionWorker {
                     self.coalescer.mark_immediate();
                 }
                 WorkerControl::RepaintFailed => {
-                    self.cells_state.on_repaint_failed();
-                    if self.raw_awaiting_repaint {
-                        // A raw stream has no later frame that would show the gap: ask again.
-                        self.request_repaint(Some(Arc::clone(&self.inbox)));
+                    if self.gap.wanted {
+                        // Asked again after this batch (`ask_for_owed_screen`), a few times. A
+                        // cells mirror stays latched meanwhile: the gap asks, so a delta that
+                        // follows nothing the mirror holds need not ask as well.
+                        self.gap.asked = false;
+                        self.gap.refusals = self.gap.refusals.saturating_add(1);
+                        if self.gap.refusals >= GAP_REPAINT_TRIES {
+                            log::warn!(
+                                "terminal {}: no repaint after a gap in its stream ({} tries); \
+                                 showing the stream as it comes",
+                                self.session_id,
+                                self.gap.refusals
+                            );
+                            self.gap = Gap::default();
+                            // A cells mirror cannot show deltas without their base: it asks
+                            // again itself at the next one, as after any failed resync.
+                            self.cells_state.on_repaint_failed();
+                        }
+                    } else {
+                        self.cells_state.on_repaint_failed();
                     }
                 }
                 #[cfg(test)]
@@ -456,13 +492,14 @@ impl SessionWorker {
     /// Applies one quantum of queued events. Returns false once the inbox is closed.
     fn drain_events(&mut self, batch: &mut Vec<Event>) -> bool {
         batch.clear();
-        // Asked before the drain: what is drained next was queued after the gap.
-        if self.inbox.take_overflowed() {
-            self.on_inbox_overflow();
-        }
-        let alive = self
+        let drained = self
             .inbox
             .drain_batch(batch, self.policy.feed_quantum_bytes);
+        if drained.gap {
+            // Before the batch is applied: its screen content was queued after the gap.
+            self.on_gap();
+        }
+        let alive = drained.alive;
         if self.shared.resize_asked.swap(false, Ordering::AcqRel) {
             self.coalescer.note_resize(Instant::now());
             self.text_at_resize = self.text_weight();
@@ -477,6 +514,8 @@ impl SessionWorker {
                 .bytes_parsed
                 .fetch_add(self.parsed_in_batch, Ordering::Relaxed);
         }
+        // After the batch: an event in it (a `Reconnected`) may be what makes asking possible.
+        self.ask_for_owed_screen();
         alive
     }
 
@@ -777,30 +816,46 @@ impl SessionWorker {
         }
     }
 
-    /// The hub dropped what it had queued of this terminal's screen because this thread fell
-    /// behind it (`SessionInbox::push`). The screen is asked for whole, and what still arrives of
-    /// the old stream is not applied until it comes: a cells mirror drops deltas until a `FULL`,
-    /// a raw session drops bytes until its `REPAINT`.
-    fn on_inbox_overflow(&mut self) {
+    /// Frames of this terminal's stream were dropped before they reached this thread
+    /// ([`crate::inbox`]): a whole screen is owed, and nothing of the old stream is applied
+    /// until it comes. A cells mirror drops deltas until a `FULL`; raw bytes are not fed.
+    fn on_gap(&mut self) {
         self.shared.inbox_overflows.fetch_add(1, Ordering::Relaxed);
-        if !self.may_paint() {
-            return;
-        }
+        self.gap = Gap {
+            wanted: true,
+            asked: false,
+            refusals: 0,
+        };
         if self.cells_active {
-            if matches!(
-                self.cells_state.on_frames_dropped(),
-                CellsStep::RequestRepaint
-            ) {
-                self.request_repaint(Some(Arc::clone(&self.inbox)));
-            }
-        } else if !self.raw_awaiting_repaint {
-            self.raw_awaiting_repaint = true;
-            self.request_repaint(Some(Arc::clone(&self.inbox)));
+            self.cells_state.on_frames_dropped();
         }
     }
 
+    /// Asks the daemon for the screen a gap owes, once per gap and again after a refusal, when
+    /// there is a terminal and a connection to ask (during a reconnect the request waits for
+    /// `Reconnected`, whose restore screen may itself have been dropped).
+    fn ask_for_owed_screen(&mut self) {
+        if !self.gap.wanted || self.gap.asked {
+            return;
+        }
+        if self.closed || self.conn_state.is_ended() {
+            self.gap = Gap::default();
+            return;
+        }
+        if !self.may_paint() {
+            return;
+        }
+        self.gap.asked = true;
+        self.request_repaint(Some(Arc::clone(&self.inbox)));
+    }
+
+    /// A whole screen arrived: whatever gap there was is behind it.
+    fn gap_closed(&mut self) {
+        self.gap = Gap::default();
+    }
+
     fn on_output(&mut self, bytes: &[u8]) {
-        if !self.conn_state.is_live() || self.raw_awaiting_repaint {
+        if !self.conn_state.is_live() || self.gap.wanted {
             return;
         }
         if self.cells_active {
@@ -862,7 +917,7 @@ impl SessionWorker {
             self.leave_cells_mode();
         }
         self.parsed_in_batch += bytes.len() as u64;
-        self.raw_awaiting_repaint = false;
+        self.gap_closed();
         self.vt = Vt::new(cols, rows, &self.theme);
         feed_vt_slice(
             &mut self.vt,
@@ -954,6 +1009,9 @@ impl SessionWorker {
                 CellsStep::Applied(applied) => applied,
                 step => return self.on_cells_refused(step),
             };
+        if full {
+            self.gap_closed();
+        }
         self.note_cells_applied(&applied, payload.len() as u64);
         let lifecycle = full
             && (resync_full
@@ -1212,7 +1270,8 @@ impl SessionWorker {
 
     /// Blanks the `Vt`, the CELLS mirror and the screen when the session leaves `Live`.
     fn clear_on_leave_live(&mut self) {
-        self.raw_awaiting_repaint = false;
+        // A request made on the connection that just went is void; the screen is still owed.
+        self.gap.asked = false;
         self.cells_state.reset();
         self.cells_fill.take();
         self.cells_changed = false;
@@ -1734,49 +1793,192 @@ mod tests {
         screen_text::row_text(&worker.working_screen, 0)
     }
 
-    #[test]
-    fn a_raw_session_whose_inbox_overflowed_feeds_nothing_until_its_repaint() {
-        let shared = dummy_shared();
-        let mut worker = live_worker(&shared, Role::Attach);
-        let output = |text: &str| Event::Output {
+    fn raw_output(text: &str) -> Event {
+        Event::Output {
             handle: 1,
             seq: 0,
             bytes: text.as_bytes().to_vec(),
-        };
-        worker.on_event(output("before"));
-        assert_eq!(row0(&mut worker), "before");
+        }
+    }
 
-        // The hub dropped part of the stream: what still arrives of it follows a gap.
-        worker.on_inbox_overflow();
-        assert_eq!(shared.inbox_overflows.load(Ordering::Relaxed), 1);
-        worker.on_event(output(" after-the-gap"));
-        assert_eq!(row0(&mut worker), "before", "bytes after a gap were fed");
-
-        worker.on_event(Event::Repaint {
+    fn raw_repaint(text: &str) -> Event {
+        Event::Repaint {
             handle: 1,
             seq: 0,
             cols: 80,
             rows: 24,
             view: false,
-            bytes: b"whole".to_vec(),
-        });
-        worker.on_event(output(" and-on"));
+            bytes: text.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_raw_session_with_a_gap_feeds_nothing_until_a_whole_screen() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Attach);
+        worker.on_event(raw_output("before"));
+        assert_eq!(row0(&mut worker), "before");
+
+        // The hub dropped part of the stream: what still arrives of it follows a gap.
+        worker.on_gap();
+        assert_eq!(shared.inbox_overflows.load(Ordering::Relaxed), 1);
+        worker.on_event(raw_output(" after-the-gap"));
+        assert_eq!(row0(&mut worker), "before", "bytes after a gap were fed");
+
+        worker.on_event(raw_repaint("whole"));
+        assert!(!worker.gap.wanted);
+        worker.on_event(raw_output(" and-on"));
         assert_eq!(row0(&mut worker), "whole and-on");
     }
 
     #[test]
-    fn a_cells_session_whose_inbox_overflowed_asks_for_the_screen_once() {
+    fn every_gap_asks_for_the_screen_again_until_one_arrives() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Attach);
+        worker.on_gap();
+        worker.ask_for_owed_screen();
+        assert!(worker.gap.wanted && worker.gap.asked);
+        // Asked once per gap: a second look with the request out asks nothing.
+        worker.ask_for_owed_screen();
+        assert!(worker.gap.asked);
+
+        // A second overflow may have dropped the repaint that was on its way: asked again.
+        worker.on_gap();
+        assert!(
+            worker.gap.wanted && !worker.gap.asked,
+            "the first request is taken as enough"
+        );
+        worker.ask_for_owed_screen();
+        assert!(worker.gap.asked);
+
+        // A refusal is asked again, a few times; then the stream is shown as it comes.
+        let mut controls = Vec::new();
+        for attempt in 1..GAP_REPAINT_TRIES {
+            worker.inbox.push_control(WorkerControl::RepaintFailed);
+            worker.drain_controls(&mut controls);
+            assert!(
+                worker.gap.wanted && !worker.gap.asked,
+                "after refusal {attempt}"
+            );
+            worker.ask_for_owed_screen();
+            assert!(worker.gap.asked);
+        }
+        worker.inbox.push_control(WorkerControl::RepaintFailed);
+        worker.drain_controls(&mut controls);
+        assert!(
+            !worker.gap.wanted,
+            "a screen the daemon will not send is waited for forever"
+        );
+        worker.on_event(raw_output("live again"));
+        assert_eq!(row0(&mut worker), "live again");
+    }
+
+    #[test]
+    fn a_cells_session_with_a_gap_drops_deltas_until_a_full() {
         let shared = dummy_shared();
         let mut worker = live_worker(&shared, Role::Attach);
         worker.cells_active = true;
-        worker.on_inbox_overflow();
+        worker.on_gap();
         assert!(worker.cells_state.awaiting_resync);
         assert_eq!(worker.cells_state.last_frame_id, None);
-        // A second overflow before the repaint lands asks for nothing more.
-        assert!(matches!(
-            worker.cells_state.on_frames_dropped(),
-            CellsStep::Dropped
-        ));
+        assert!(worker.gap.wanted);
+
+        // A refused request is the gap's to ask again: the mirror stays latched, so the next
+        // delta is dropped quietly instead of asking a second time.
+        let mut controls = Vec::new();
+        worker.ask_for_owed_screen();
+        worker.inbox.push_control(WorkerControl::RepaintFailed);
+        worker.drain_controls(&mut controls);
+        assert!(worker.gap.wanted && !worker.gap.asked);
+        assert!(
+            worker.cells_state.awaiting_resync,
+            "the mirror and the gap would both ask for the screen"
+        );
+
+        // Once the gap stops asking, the mirror is free to ask at its next delta: a cells
+        // session cannot show a stream without its base.
+        for _ in 1..GAP_REPAINT_TRIES {
+            worker.ask_for_owed_screen();
+            worker.inbox.push_control(WorkerControl::RepaintFailed);
+            worker.drain_controls(&mut controls);
+        }
+        assert!(!worker.gap.wanted);
+        assert!(
+            !worker.cells_state.awaiting_resync,
+            "nobody is left to ask for the screen the mirror waits for"
+        );
+    }
+
+    /// The restore screen of a reconnect can be among the frames an overflow drops. The gap is
+    /// seen while the session is still `Reconnecting`, when nothing can be asked; the screen is
+    /// asked for once `Reconnected` has been applied, and its arrival makes the session live.
+    #[test]
+    fn a_gap_seen_while_reconnecting_asks_once_the_daemon_is_back() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Attach);
+        let mut batch = Vec::new();
+        worker.on_event(Event::Reconnecting {
+            planned: false,
+            code: None,
+            reason: "dropped".into(),
+        });
+        assert!(!worker.may_paint());
+
+        // The hub queues the reconnect, the restore screen, and then more than the inbox holds.
+        let inbox = Arc::clone(&worker.inbox);
+        assert!(inbox.push_unbounded(Event::Reconnected {
+            restart: false,
+            instance: Some("inst".into()),
+            generation: Some(1),
+        }));
+        assert!(inbox.push(raw_repaint("restore")));
+        for _ in 0..8 {
+            assert!(inbox.push(Event::Output {
+                handle: 1,
+                seq: 0,
+                bytes: vec![b'y'; 1024],
+            }));
+        }
+        while inbox.has_queued_items() {
+            worker.drain_events(&mut batch);
+        }
+        assert!(worker.pending_live.is_some() && !worker.conn_state.is_live());
+        assert!(
+            worker.gap.wanted && worker.gap.asked,
+            "the session waits for a whole screen nobody was asked for"
+        );
+
+        worker.on_event(raw_repaint("whole"));
+        assert!(worker.conn_state.is_live() && !worker.gap.wanted);
+        assert_eq!(row0(&mut worker), "whole");
+    }
+
+    /// A gap seen when there is nobody to ask (mid-reconnect) is asked about by a later drain,
+    /// the one that brings the daemon back, not only by the drain that reported it.
+    #[test]
+    fn a_gap_nobody_could_be_asked_about_is_asked_about_when_someone_can() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Attach);
+        let mut batch = Vec::new();
+        worker.on_event(Event::Reconnecting {
+            planned: false,
+            code: None,
+            reason: "dropped".into(),
+        });
+        worker.inbox.mark_overflowed();
+        worker.drain_events(&mut batch);
+        assert!(worker.gap.wanted && !worker.gap.asked);
+
+        assert!(worker.inbox.push_unbounded(Event::Reconnected {
+            restart: false,
+            instance: Some("inst".into()),
+            generation: Some(1),
+        }));
+        worker.drain_events(&mut batch);
+        assert!(
+            worker.gap.asked,
+            "the screen owed since the gap was never asked for"
+        );
     }
 
     #[test]
