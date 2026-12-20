@@ -925,6 +925,11 @@ impl Compositor {
                     self.dmabuf_buffer_gone(instance_id);
                 }
             }
+            "wl_output" => {
+                // Released, or its client went: nothing more is sent to it.
+                self.outputs.retain(|&bound| bound != k);
+                self.objs.remove(&k);
+            }
             _ => {
                 self.objs.remove(&k);
             }

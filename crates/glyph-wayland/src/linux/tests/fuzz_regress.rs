@@ -403,7 +403,6 @@ fn selection_threads() -> usize {
 /// the life of Stage, each output size or scale change sends to all of them, and a client
 /// looping bind+release grows the list without bound.
 #[test]
-#[ignore = "fails until the fix that follows in this batch"]
 fn wl_output_entries_outlive_release_and_disconnect() {
     let mut w = World::new();
     let (c, s) = w.connect();
