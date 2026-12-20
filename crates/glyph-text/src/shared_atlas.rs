@@ -43,7 +43,8 @@ pub struct SharedGlyphAtlas {
     font_atlas: FontAtlas,
     banded: BandedSlugBuffer,
     emoji_source: Option<Arc<SparseEmojiSource>>,
-    /// High-water mark of `font_atlas.slot_count()` synced into `banded`.
+    /// How many of `font_atlas`'s slots, from slot 0 up, are in `banded` and so on the GPU:
+    /// all of them until the atlas is full ([`Self::uploaded_slots`]).
     synced_slots: u32,
     glyphmap_tex: wgpu::Texture,
     glyphmap_view: wgpu::TextureView,
@@ -54,6 +55,11 @@ pub struct SharedGlyphAtlas {
     emoji_tex: SparseEmojiTexture,
     bind_group: wgpu::BindGroup,
     generation: u64,
+    /// The glyphs resolved so far need a texture taller than allowed ([`Self::is_full`]).
+    full: bool,
+    /// The tallest a texture of this atlas may grow, in rows, where that is less than the
+    /// device's own limit ([`Self::set_max_rows`]).
+    max_rows: u32,
 }
 
 impl SharedGlyphAtlas {
@@ -119,6 +125,8 @@ impl SharedGlyphAtlas {
             emoji_tex,
             bind_group,
             generation: 1,
+            full: false,
+            max_rows: u32::MAX,
         }
     }
 
@@ -156,10 +164,30 @@ impl SharedGlyphAtlas {
 
         let mut rebind = false;
 
-        if let Some(range) = slot_range {
-            let banded_dirty = self.banded.sync_slots(&self.font_atlas, range);
-            self.synced_slots = self.synced_slots.max(slot_count);
-
+        // A full atlas takes no more slots: what it holds stays as it is until it is replaced.
+        if let Some(range) = slot_range.filter(|_| !self.full) {
+            // A texture taller than the device allows cannot be made: asking for one is a
+            // validation error that leaves this atlas's views and bind group invalid for every
+            // window that draws text. So the textures are held to the limit, and the slots
+            // that do not fit stay out of them: blank in the glyphmap, where they draw nothing.
+            let limit = device.limits().max_texture_dimension_2d.min(self.max_rows);
+            let end = range.end;
+            let (banded_dirty, stop) =
+                self.banded
+                    .sync_slots_within(&self.font_atlas, range, limit);
+            self.synced_slots = self.synced_slots.max(stop);
+            if stop < end {
+                log::warn!(
+                    "glyph atlas: full at {stop} of {slot_count} slots ({} rows of curves, the \
+                     limit is {limit}); the glyphs past it draw nothing until the atlas is \
+                     rebuilt",
+                    self.banded.curve_texture().height
+                );
+                self.full = true;
+                // Whoever holds this atlas resolves glyphs through it between two syncs. From
+                // here on they get no slot the textures do not hold.
+                self.font_atlas.freeze(self.synced_slots);
+            }
             if banded_dirty.curves.is_dirty()
                 && sync_uint_texture(
                     device,
@@ -266,6 +294,43 @@ impl SharedGlyphAtlas {
             &self.emoji_tex,
         );
         self.generation += 1;
+        self.full = false;
+    }
+
+    /// Holds the atlas's textures to `rows` rows where the device would allow more: a budget
+    /// on what glyphs may take of video memory, and of this process's (a row of curves is
+    /// 16 KiB in each), before the atlas counts as full.
+    pub fn set_max_rows(&mut self, rows: u32) {
+        self.max_rows = rows.max(1);
+    }
+
+    /// The budget [`Self::set_max_rows`] set (`u32::MAX` if none was).
+    #[inline]
+    pub fn max_rows(&self) -> u32 {
+        self.max_rows
+    }
+
+    /// How many slots, from slot 0 up, are on the GPU. All of them until the atlas is full.
+    /// From then on the slots at and above this number were resolved and did not fit: they
+    /// draw nothing, and nobody is handed one again (the font atlas is frozen from this
+    /// number, [`FontAtlas::freeze`]).
+    #[inline]
+    pub fn uploaded_slots(&self) -> u32 {
+        self.synced_slots
+    }
+
+    /// Whether the glyphs resolved so far have outgrown what the device can hold as one texture
+    /// (or the budget of [`Self::set_max_rows`]).
+    ///
+    /// A full atlas is frozen: [`Self::sync`] uploads nothing more, and its font atlas makes
+    /// nothing more. What it held draws as before, a cluster new to it draws as its first
+    /// letter, and a glyph new to it does not draw. A holder that kept slots from the sync that
+    /// filled it resolves them again, since some of those did not fit. The owner gets room
+    /// back by replacing the atlas ([`Self::replace_font_atlas`]), after which every holder of
+    /// slot numbers resolves again.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.full
     }
 
     /// Borrow the underlying [`FontAtlas`].
@@ -680,5 +745,138 @@ mod tests {
         assert!(inks[fire_slot as usize].is_some());
         assert!(inks[rocket_slot as usize].is_some());
         assert!(inks[a_slot as usize].is_none());
+    }
+    /// A device whose textures stop at 2048 rows (the downlevel default), so the limit is
+    /// reached with a few thousand glyphs instead of tens of thousands.
+    fn try_small_limit_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()?;
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("shared_atlas small-limit test device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    /// A terminal can print clusters nobody has drawn before for as long as it likes (a base
+    /// letter under a stack of combining marks, each stack new), and each takes rows of the
+    /// curve texture. Past the device's limit the atlas used to ask for a texture the device
+    /// refuses: a validation error, after which its views and bind group were invalid and no
+    /// window drew text. It now stops at the limit, says it is full, and is as good as new
+    /// once replaced.
+    #[test]
+    fn an_atlas_past_the_device_limit_stays_valid_and_says_it_is_full() {
+        let Some((device, queue)) = try_small_limit_device() else {
+            eprintln!("skipping GPU SharedGlyphAtlas test: no headless wgpu adapter available");
+            return;
+        };
+        let limit = device.limits().max_texture_dimension_2d;
+        let layouts = FieldLayouts::new(&device, "test ", &[]);
+        let fonts_dir = crate::repo_assets_dir().join("fonts");
+        let emoji = Arc::new(SparseEmojiSource::open_default().expect("open emoji-sheet.bin"));
+        let build = || {
+            FontChainBuilder::new()
+                .fonts_dir(&fonts_dir)
+                .primary_family("cousine")
+                .emoji_source(Arc::clone(&emoji) as Arc<dyn EmojiSource>)
+                .build()
+                .expect("build cousine atlas")
+        };
+        let (atlas, fam) = build();
+        let mut shared =
+            SharedGlyphAtlas::new(&device, &queue, &layouts, atlas, Some(Arc::clone(&emoji)));
+        let marks: Vec<char> = (0x0300u32..0x0370).filter_map(char::from_u32).collect();
+        // Each `n` a stack of its own: three marks spell `n`, thirteen more make it heavy.
+        let stack = |n: usize| {
+            let m = marks.len();
+            let mut s = String::from("a");
+            for digit in [n % m, (n / m) % m, (n / (m * m)) % m] {
+                s.push(marks[digit]);
+            }
+            for k in 0..13 {
+                s.push(marks[(k * 7 + 3) % m]);
+            }
+            s
+        };
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut drawn = 0usize;
+        // The generation and the texels in use when it filled, and the slots before that sync.
+        let mut when_full = None;
+        let mut slots_when_full = 0;
+        while drawn < 40_000 && (when_full.is_none() || !drawn.is_multiple_of(500)) {
+            let _ = shared
+                .font_atlas_mut()
+                .cluster(fam, Face::Regular, &stack(drawn));
+            drawn += 1;
+            if drawn.is_multiple_of(250) {
+                let before = shared.uploaded_slots();
+                let _ = shared.sync(&device, &queue, &layouts);
+                assert!(shared.curves_dims.1 <= limit, "{:?}", shared.curves_dims);
+                if shared.is_full() && when_full.is_none() {
+                    let texels = shared.banded().curve_texel_count();
+                    slots_when_full = shared.font_atlas().slot_count();
+                    when_full = Some((shared.generation(), texels, before, drawn));
+                } else if !shared.is_full() {
+                    assert_eq!(shared.uploaded_slots(), shared.font_atlas().slot_count());
+                }
+            }
+        }
+        let error = block_on(scope.pop());
+        assert!(
+            error.is_none(),
+            "the device refused a texture after {drawn} clusters: {error:?}"
+        );
+        let (generation, texels, before, at) =
+            when_full.expect("40,000 clusters fit under the limit");
+        assert_eq!(
+            shared.generation(),
+            generation,
+            "a full atlas was rebound (full at {at} clusters, {drawn} resolved)"
+        );
+        // Neither copy passed the limit, and the 250 clusters resolved since took nothing.
+        assert_eq!(shared.banded().curve_texture().height, limit);
+        assert_eq!(shared.curves_dims.1, limit);
+        assert_eq!(shared.banded().curve_texel_count(), texels);
+        // Of the clusters that filled it, those that fit are in; the rest are blank, inside
+        // the glyphmap that is on the GPU. Nothing was made after them: the font atlas froze
+        // in the sync that found it full, at the first slot that did not fit.
+        let uploaded = shared.uploaded_slots();
+        let slots = shared.font_atlas().slot_count();
+        assert_eq!(shared.font_atlas().frozen_from(), Some(uploaded));
+        assert_eq!(slots, slots_when_full, "a full atlas made slots");
+        assert!(
+            before < uploaded && uploaded < slots,
+            "{before} slots before it filled, {uploaded} uploaded, {slots} resolved"
+        );
+        assert_ne!(shared.banded().map_entry(uploaded - 1), [0; 4]);
+        for slot in uploaded..slots {
+            assert_eq!(shared.banded().map_entry(slot), [0; 4], "slot {slot}");
+        }
+        assert!(shared.glyphmap_dims.0 * shared.glyphmap_dims.1 >= slots);
+        assert_eq!(
+            shared.glyphmap_dims.1,
+            shared.banded().glyphmap_texture().height
+        );
+
+        // Replaced, it takes new glyphs again.
+        let (fresh, fam) = build();
+        shared.replace_font_atlas(&device, &queue, &layouts, fresh);
+        assert!(!shared.is_full() && shared.font_atlas().frozen_from().is_none());
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ = shared
+            .font_atlas_mut()
+            .cluster(fam, Face::Regular, &stack(1));
+        let _ = shared.sync(&device, &queue, &layouts);
+        assert!(block_on(scope.pop()).is_none());
+        assert!(!shared.is_full());
     }
 }
