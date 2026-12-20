@@ -1252,8 +1252,32 @@ impl StageApp {
     }
 
     fn fail_pending_repo_load(&mut self, sid: SurfaceId, repo_dir: &Path, err: String) {
+        // A scene that was shown and is being loaded again (the glyph atlas was replaced)
+        // keeps its window: it still has the picture the scene last drew, and the next
+        // replacement tries the load again. Closing it would take away a window a person had
+        // open because of something a program printed.
+        let mut keeps_its_window = false;
         if let Some(HostProvider::Scene3D(scene3d)) = self.providers.get_mut(&sid) {
             scene3d.cancel_pending_load();
+            keeps_its_window = scene3d.shows_its_last_picture();
+        }
+        if keeps_its_window {
+            tracing::error!(
+                target: "glyph_host::repo",
+                dir = %repo_dir.display(),
+                error = %err,
+                "failed loading 3D repo scene again; its window keeps the last picture"
+            );
+            let label = repo_error_notice_label(&err);
+            self.record_diagnostic_error(
+                "repo",
+                label,
+                format!(
+                    "load 3D repo '{}' again: {err}; its window keeps the last picture",
+                    repo_dir.display()
+                ),
+            );
+            return;
         }
         if let Some(&win_id) = self.wm.surface_window.get(&sid) {
             self.wm.dispatch(WmAction::CloseWindow(win_id));
@@ -4178,6 +4202,26 @@ mod tests {
             );
             assert!(scene3d.matches_active_load(2));
         }
+        // The window is given another size while its scene loads: the new scene draws at it.
+        {
+            let Some(HostProvider::Scene3D(scene3d)) = app.providers.get_mut(&sid) else {
+                panic!("expected a Scene3D provider");
+            };
+            assert_ne!(scene3d.rendered_px(), (640, 480));
+            glyph_port::SurfaceProvider::handle_message(
+                scene3d.as_mut(),
+                glyph_port::CompositorMessage::Configure {
+                    surface: sid,
+                    configure: glyph_wm::WindowConfigure {
+                        serial: glyph_wm::ConfigureSerial(77),
+                        width: 640.0,
+                        height: 480.0,
+                        depth: 1.0,
+                        flags: glyph_wm::WindowStateFlags::default(),
+                    },
+                },
+            );
+        }
         assert_eq!(
             app.wm.windows.get(&win_id).expect("window").title,
             "3D: background-repo",
@@ -4211,6 +4255,7 @@ mod tests {
         let (eye, yaw, pitch) = scene3d.cam_pose().expect("the new scene's camera");
         assert_eq!(eye, pose.0);
         assert!((yaw - pose.1).abs() < 1e-5 && (pitch - pose.2).abs() < 1e-5);
+        assert_eq!(scene3d.rendered_px(), (640, 480));
         assert_eq!(
             app.wm.windows.get(&win_id).expect("window").title,
             "3D: background-repo"
@@ -4228,6 +4273,75 @@ mod tests {
             "a key held when the scene was dropped is held for ever"
         );
         assert_eq!(scene3d.cam_pose().map(|pose| pose.0), Some(pose.0));
+    }
+
+    /// A scene being loaded again whose load fails (its directory is gone) keeps its window,
+    /// on the picture it last drew, and is tried again at the next replacement of the atlas.
+    /// The window was open, and what set the reload off may be a program's output.
+    #[test]
+    fn gpu_a_repo_scene_whose_reload_fails_keeps_its_window_and_is_tried_again() {
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let dir = private_dir("repo-reload-fails");
+        let repo_dir = make_sample_repo(&dir.0, "vanishing-repo");
+        let (mut app, wake_rx) = test_gpu_app_with_wake(&dir.0, &gpu);
+        let (win_id, sid) = app
+            .spawn_repo_scene_with_gpu(&gpu, repo_dir.clone(), None, STAGE_REPO_WALK_LIMITS, None)
+            .expect("spawn loading window");
+        wake_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the first load completed");
+        assert!(app.drain_pending_repo_loads_with_gpu(&gpu));
+        let pose = ([1.0, 2.0, 3.0], 0.25, -0.1);
+        {
+            let Some(HostProvider::Scene3D(scene3d)) = app.providers.get_mut(&sid) else {
+                panic!("expected a Scene3D provider");
+            };
+            scene3d.set_cam_pose(pose.0, pose.1, pose.2);
+            let compositor = app.compositor.as_mut().expect("the compositor");
+            assert!(scene3d.render_if_needed(&gpu, compositor, 0.0));
+        }
+
+        // The repository goes away, and the atlas is replaced.
+        std::fs::remove_dir_all(&repo_dir).expect("remove the repo");
+        app.live_config.compose.font_weight = 700.0;
+        assert!(app.sync_text_render_config_with_gpu(&gpu));
+        wake_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the reload came back");
+        assert!(app.drain_pending_repo_loads_with_gpu(&gpu));
+        app.drain_wm_effects();
+        assert!(
+            app.wm.windows.contains_key(&win_id),
+            "the repo window was closed because its background reload failed"
+        );
+        {
+            let Some(HostProvider::Scene3D(scene3d)) = app.providers.get(&sid) else {
+                panic!("the scene's provider went with the failed reload");
+            };
+            assert!(!scene3d.is_loading() && scene3d.shows_its_last_picture());
+        }
+        assert!(
+            app.diagnostics.notice().is_some(),
+            "nothing says the scene could not be loaded again"
+        );
+
+        // It is back, and the atlas is replaced again: the scene is loaded, and looks from
+        // where it did before any of this.
+        let _ = make_sample_repo(&dir.0, "vanishing-repo");
+        app.live_config.compose.font_weight = 520.0;
+        assert!(app.sync_text_render_config_with_gpu(&gpu));
+        wake_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the second reload completed");
+        assert!(app.drain_pending_repo_loads_with_gpu(&gpu));
+        let Some(HostProvider::Scene3D(scene3d)) = app.providers.get(&sid) else {
+            panic!("expected a Scene3D provider");
+        };
+        assert!(!scene3d.is_loading() && !scene3d.shows_its_last_picture());
+        let (eye, yaw, pitch) = scene3d.cam_pose().expect("the new scene's camera");
+        assert_eq!(eye, pose.0);
+        assert!((yaw - pose.1).abs() < 1e-5 && (pitch - pose.2).abs() < 1e-5);
+        assert!(app.wm.windows.contains_key(&win_id));
     }
 
     #[test]

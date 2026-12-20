@@ -1081,11 +1081,18 @@ impl Scene3DProvider {
     }
 
     /// Whether the window is showing the picture a scene drew before it was dropped to be
-    /// loaded again: no scene now, and its texture still with the compositor.
-    #[cfg(test)]
+    /// loaded again: no scene now, and its texture still with the compositor. A load that
+    /// fails then leaves a window worth keeping.
     #[must_use]
     pub fn shows_its_last_picture(&self) -> bool {
         self.texture_registered && self.runtime.get().ready.is_none()
+    }
+
+    /// The size in pixels of the picture the scene draws into.
+    #[cfg(test)]
+    #[must_use]
+    pub fn rendered_px(&self) -> (u32, u32) {
+        self.rendered_px
     }
 
     /// Current 3D fly camera pose `(eye, yaw, pitch)` in radians, if supported by the scene.
@@ -1118,6 +1125,9 @@ impl Scene3DProvider {
     /// texture), and the new scene looks from where the old one did. Walking and laying out a
     /// repository takes as long as opening it did, and a rebuild can follow a program's output
     /// every few seconds: the frame's thread is not the place for it.
+    ///
+    /// If that load fails (the directory is gone, or has outgrown the limits) the window stays
+    /// on its last picture, with no scene, and the next replacement tries again.
     ///
     /// A scene built in place (only tests make one) has no loader, and is built again in place.
     pub fn reload_for_shared_atlas(
