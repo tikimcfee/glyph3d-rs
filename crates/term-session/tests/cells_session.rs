@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use term_cells::{rgb, MouseFormat, MouseTracking};
 use term_session::{
-    CoalescePolicy, DaemonState, HubOptions, PanelConnState, PublishPace, Role, SessionHub,
-    SpawnOptions, SubscribeMode, Target, TerminalSession, Theme, View, Welcome,
+    code, CoalescePolicy, DaemonState, HubOptions, OwnerInfo, PanelConnState, PublishPace, Role,
+    SessionHub, SpawnOptions, SubscribeMode, TakeOptions, Target, TerminalSession, Theme, View,
+    Welcome,
 };
 use termd_client::cells::{
     cells_flags, encode_cells, CellsFrame, CellsHeader, ColorSpec, ScrollShift, WireCell,
@@ -149,6 +150,16 @@ struct Mock {
 
 impl Mock {
     fn start(sock: PathBuf, welcomes: Vec<Welcome>, cols: u16, rows: u16) -> Self {
+        Self::start_with_take_reply(sock, welcomes, cols, rows, None)
+    }
+
+    fn start_with_take_reply(
+        sock: PathBuf,
+        welcomes: Vec<Welcome>,
+        cols: u16,
+        rows: u16,
+        take_reply: Option<serde_json::Value>,
+    ) -> Self {
         let listener = UnixListener::bind(&sock).unwrap();
         let (w_tx, writers) = mpsc::channel();
         let (r_tx, reqs) = mpsc::channel();
@@ -193,19 +204,34 @@ impl Mock {
                     }
                     let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
                     let req = v["req"].clone();
-                    let mut body = match v["op"].as_str() {
-                        Some("subscribe") => serde_json::json!({
-                            "handle": 1, "role": "attach", "seq": 0, "cols": cols, "rows": rows,
-                            "generation": 1, "created_at": 5
-                        }),
-                        Some("create") => serde_json::json!({
-                            "id": v["id"], "handle": 1, "pid": 1, "created": true, "cols": cols,
-                            "rows": rows, "argv": ["sh"], "login": false, "cwd": "/"
-                        }),
-                        Some("status_follow") => serde_json::json!({"interval_ms": 500}),
-                        Some("sync") => serde_json::json!({"seq": 0}),
-                        Some("view") => serde_json::json!({"offset": 0, "max": 10}),
-                        _ => serde_json::json!({}),
+                    let mut body = if v["op"].as_str() == Some("take") {
+                        if let Some(ref custom) = take_reply {
+                            let mut custom_body = custom.clone();
+                            custom_body["req"] = req;
+                            let _ = writer.lock().unwrap().write_all(&frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &custom_body,
+                            ));
+                            let _ = r_tx.send(v);
+                            continue;
+                        }
+                        serde_json::json!({ "role": "own" })
+                    } else {
+                        match v["op"].as_str() {
+                            Some("subscribe") => serde_json::json!({
+                                "handle": 1, "role": "attach", "seq": 0, "cols": cols, "rows": rows,
+                                "generation": 1, "created_at": 5
+                            }),
+                            Some("create") => serde_json::json!({
+                                "id": v["id"], "handle": 1, "pid": 1, "created": true, "cols": cols,
+                                "rows": rows, "argv": ["sh"], "login": false, "cwd": "/"
+                            }),
+                            Some("status_follow") => serde_json::json!({"interval_ms": 500}),
+                            Some("sync") => serde_json::json!({"seq": 0}),
+                            Some("view") => serde_json::json!({"offset": 0, "max": 10}),
+                            _ => serde_json::json!({}),
+                        }
                     };
                     body["req"] = req;
                     body["ok"] = serde_json::json!(true);
@@ -1113,20 +1139,13 @@ fn open_frames_hub(sock: &Path, coalesce: CoalescePolicy, wake: &Arc<WakeSignal>
     .expect("connect frames hub")
 }
 
-/// End-to-end counterfactual test for requested-resize pre-`SIGWINCH` coalescing:
-/// 1. Stage requests resize 10x3 -> 16x5 (`send_resize`).
-/// 2. Daemon immediately sends `EVENT state(16, 5)` + pre-`SIGWINCH` `CELLS (FULL, 16, 5)`.
-/// 3. With `has_room == true`, the worker holds the pre-`SIGWINCH` grid inside `resize_hold`
-///    and immediately grants wire `CREDIT` so the daemon sends the TUI's `SIGWINCH` redraw.
-/// 4. Stage receives **EXACTLY ONE** screen publication containing the TUI redraw — never
-///    publishing the raw pre-`SIGWINCH` grid!
-///
-/// Counterfactual: restoring `applied.fill.resized -> mark_immediate()` publishes the raw
-/// pre-`SIGWINCH` grid immediately (spending room and withholding `CREDIT`), failing right on
-/// the barrier before the TUI redraw is even sent.
+/// End-to-end live-drag test under `PublishPace::Frames`: 8 consecutive resizes publish
+/// resized `CELLS (FULL)` screens immediately with ZERO quiet-window stall (even with a long
+/// `resize_redraw_quiet = 1 s`), while staying strictly paced 1-screen-per-presented-frame
+/// (zero wire `CREDIT` until `frame_presented()`, exactly 1 wire `CREDIT` after).
 #[test]
-fn requested_resize_coalesces_pre_sigwinch_full_with_tui_redraw_into_one_publish() {
-    let scratch = ScratchDir::new("rsz-coalesce");
+fn continuous_live_drag_reflows_every_step_immediately_paced_one_per_presented_frame() {
+    let scratch = ScratchDir::new("rsz-live-drag");
     let mock = Mock::start(
         scratch.socket(),
         vec![welcome([1, 14], true, "inst", 1)],
@@ -1134,12 +1153,13 @@ fn requested_resize_coalesces_pre_sigwinch_full_with_tui_redraw_into_one_publish
         3,
     );
     let wake = Arc::new(WakeSignal::default());
-    // Generous quiet window so loopback `CREDIT` -> TUI redraw always lands well inside it
-    // under load, with zero wall-clock sleeps anywhere in the test.
+    // Deliberately huge `resize_redraw_quiet` / `resize_redraw_max`: if resized `CELLS (FULL)`
+    // were ever held behind the quiet window again, 8 consecutive steps would take >= 8 s
+    // (or freeze completely) instead of completing instantaneously!
     let hub = open_frames_hub(
         &scratch.socket(),
         CoalescePolicy {
-            resize_redraw_quiet: Duration::from_secs(1),
+            resize_redraw_quiet: Duration::from_secs(2),
             resize_redraw_max: Duration::from_secs(10),
             ..CoalescePolicy::default()
         },
@@ -1153,95 +1173,76 @@ fn requested_resize_coalesces_pre_sigwinch_full_with_tui_redraw_into_one_publish
     send_state(&w, 1, 10, 3, plain_modes());
     send_cells(
         &w,
-        &cells_frame(10, 1, cells_flags::FULL, (10, 3), &[(0, "before")], st),
+        &cells_frame(10, 1, cells_flags::FULL, (10, 3), &[(0, "init")], st),
     );
     assert!(wake.wait_until(|| {
         session.pump();
-        session.row_text(0) == "before"
+        session.row_text(0) == "init"
     }));
-    let gen0 = session.screen().generation;
     session.frame_presented();
     assert_eq!(mock.credits.recv_timeout(WAIT).expect("initial CREDIT"), 1);
 
-    // Request resize 10x3 -> 16x5; mock responds with EVENT state + pre-SIGWINCH FULL.
-    session.send_resize(16, 5);
-    let (rsz_req, _) = mock.next_op("resize");
-    assert_eq!(rsz_req["cols"], 16);
-    assert_eq!(rsz_req["rows"], 5);
-    send_state(&w, 2, 16, 5, plain_modes());
-    send_cells(
-        &w,
-        &cells_frame(
-            20,
-            1,
-            cells_flags::FULL,
-            (16, 5),
-            &[(0, "raw-pre-winch")],
-            st,
-        ),
-    );
+    let drag_start = Instant::now();
+    for step in 1u16..=8 {
+        let cols = 10 + step;
+        let label = format!("drag-{step}");
+        let grants_before = session.stats().grants;
 
-    // Barrier: wait for wire CREDIT #2 (proving worker entered WaitUntil while holding the
-    // pre-SIGWINCH FULL). If the bug (`applied.fill.resized -> mark_immediate()`) returned,
-    // `session.pump()` would immediately observe `"raw-pre-winch"` and park with zero CREDIT!
-    let deadline = Instant::now() + WAIT;
-    loop {
-        session.pump();
-        assert_ne!(
-            session.row_text(0),
-            "raw-pre-winch",
-            "raw pre-SIGWINCH FULL was published instead of entering resize hold"
+        session.send_resize(cols, 3);
+        let (rsz_req, _) = mock.next_op("resize");
+        assert_eq!(rsz_req["cols"], cols);
+        assert_eq!(rsz_req["rows"], 3);
+        send_state(&w, u64::from(step) + 1, cols, 3, plain_modes());
+        send_cells(
+            &w,
+            &cells_frame(
+                u64::from(step + 1) * 10,
+                1,
+                cells_flags::FULL,
+                (cols, 3),
+                &[(0, label.as_str())],
+                st,
+            ),
         );
-        assert_eq!(
-            session.screen().generation,
-            gen0,
-            "screen generation must not advance for held pre-SIGWINCH FULL"
-        );
-        if let Ok(h) = mock.credits.try_recv() {
-            assert_eq!(h, 1);
-            break;
+
+        assert!(wake.wait_until(|| {
+            session.pump();
+            (session.screen().cols, session.screen().rows) == (cols, 3)
+                && session.row_text(0) == label
+        }));
+        let delta = session
+            .take_fill_delta()
+            .expect("resized drag step must emit fill delta");
+        assert!(delta.resized, "drag step {step} must report resized = true");
+
+        // Strictly paced 1-screen-per-presented-frame: parks with ZERO wire CREDIT until
+        // `frame_presented()` returns room.
+        let deadline = Instant::now() + WAIT;
+        while !session.waiting_for_frame() {
+            assert!(
+                Instant::now() < deadline,
+                "step {step}: worker never parked waiting for frame_presented()"
+            );
+            std::thread::yield_now();
         }
+        assert_eq!(session.stats().grants, grants_before);
         assert!(
-            Instant::now() < deadline,
-            "worker never granted CREDIT while holding pre-SIGWINCH FULL (waiting_for_frame={})",
-            session.waiting_for_frame()
+            mock.credits.try_recv().is_err(),
+            "step {step}: ZERO wire CREDIT may be sent before frame_presented()"
         );
-        std::thread::yield_now();
+
+        session.frame_presented();
+        assert_eq!(
+            mock.credits
+                .recv_timeout(WAIT)
+                .expect("CREDIT after present"),
+            1
+        );
     }
-
-    // Daemon receives CREDIT and immediately sends the TUI's SIGWINCH redraw.
-    send_cells(
-        &w,
-        &cells_frame(30, 2, 0, (16, 5), &[(0, "tui-redrawn")], st),
-    );
-
-    // Wait on wake condvar (zero sleeps) for the single final publication.
-    let mut observed_rows = Vec::new();
-    let mut last_gen = gen0;
-    assert!(wake.wait_until(|| {
-        session.pump();
-        if session.screen().generation != last_gen {
-            last_gen = session.screen().generation;
-            observed_rows.push((
-                session.screen().cols,
-                session.screen().rows,
-                session.row_text(0),
-            ));
-        }
-        (session.screen().cols, session.screen().rows) == (16, 5)
-    }));
-    assert_eq!(
-        observed_rows,
-        vec![(16, 5, "tui-redrawn".to_owned())],
-        "expected exactly ONE screen publication with the TUI redraw, never raw pre-SIGWINCH"
-    );
-    assert!(session.screen().generation > gen0);
-    let delta = session
-        .take_fill_delta()
-        .expect("merged fill delta after resize + redraw");
     assert!(
-        delta.resized,
-        "merged fill delta must report resized = true"
+        drag_start.elapsed() < Duration::from_secs(1),
+        "8 live-drag steps must publish immediately without waiting on 2 s quiet hold (took {:?})",
+        drag_start.elapsed()
     );
 
     drop(session);
@@ -1249,11 +1250,12 @@ fn requested_resize_coalesces_pre_sigwinch_full_with_tui_redraw_into_one_publish
     w.lock().unwrap().shutdown(Shutdown::Both).ok();
 }
 
-/// A requested resize on an idle program that ignores `SIGWINCH` still publishes cleanly once
-/// `resize_redraw_quiet` elapses (never stalls).
+/// Preserves the `ec807ff6` invariant end-to-end: after a resized `CELLS (FULL)` publishes
+/// immediately and spends room (`!has_room`), subsequent non-lifecycle output (a post-resize
+/// delta) neither publishes nor grants wire `CREDIT` until `frame_presented()` returns room.
 #[test]
-fn requested_resize_with_idle_program_publishes_after_quiet() {
-    let scratch = ScratchDir::new("rsz-idle");
+fn post_resize_non_lifecycle_delta_without_room_waits_for_frame_with_zero_credit() {
+    let scratch = ScratchDir::new("rsz-no-room");
     let mock = Mock::start(
         scratch.socket(),
         vec![welcome([1, 14], true, "inst", 1)],
@@ -1261,7 +1263,15 @@ fn requested_resize_with_idle_program_publishes_after_quiet() {
         3,
     );
     let wake = Arc::new(WakeSignal::default());
-    let hub = open_frames_hub(&scratch.socket(), CoalescePolicy::default(), &wake);
+    let hub = open_frames_hub(
+        &scratch.socket(),
+        CoalescePolicy {
+            resize_redraw_quiet: Duration::from_millis(5),
+            resize_redraw_max: Duration::from_millis(50),
+            ..CoalescePolicy::default()
+        },
+        &wake,
+    );
     let w = mock.writer();
     let mut session = hub.attach_with_role("t1", Role::Own, None, 0).unwrap();
     let _ = mock.next_op("subscribe");
@@ -1270,42 +1280,82 @@ fn requested_resize_with_idle_program_publishes_after_quiet() {
     send_state(&w, 1, 10, 3, plain_modes());
     send_cells(
         &w,
-        &cells_frame(10, 1, cells_flags::FULL, (10, 3), &[(0, "prompt$")], st),
+        &cells_frame(10, 1, cells_flags::FULL, (10, 3), &[(0, "v1")], st),
     );
     assert!(wake.wait_until(|| {
         session.pump();
-        session.row_text(0) == "prompt$"
+        session.row_text(0) == "v1"
     }));
-    let gen0 = session.screen().generation;
     session.frame_presented();
     assert_eq!(mock.credits.recv_timeout(WAIT).expect("initial CREDIT"), 1);
 
-    session.send_resize(14, 4);
+    // Resized FULL publishes immediately and SPENDS room (`!has_room`).
+    session.send_resize(16, 5);
     let _ = mock.next_op("resize");
-    send_state(&w, 2, 14, 4, plain_modes());
+    send_state(&w, 2, 16, 5, plain_modes());
     send_cells(
         &w,
-        &cells_frame(20, 1, cells_flags::FULL, (14, 4), &[(0, "prompt$")], st),
+        &cells_frame(20, 1, cells_flags::FULL, (16, 5), &[(0, "resized")], st),
     );
-    // Worker grants CREDIT while waiting out `resize_redraw_quiet`, and program sends nothing.
-    assert_eq!(mock.credits.recv_timeout(WAIT).expect("hold CREDIT"), 1);
-
-    let mut observed = Vec::new();
-    let mut last_gen = gen0;
     assert!(wake.wait_until(|| {
         session.pump();
-        if session.screen().generation != last_gen {
-            last_gen = session.screen().generation;
-            observed.push((
-                session.screen().cols,
-                session.screen().rows,
-                session.row_text(0),
-            ));
-        }
-        (session.screen().cols, session.screen().rows) == (14, 4)
+        (session.screen().cols, session.screen().rows) == (16, 5)
+            && session.row_text(0) == "resized"
     }));
-    assert_eq!(observed, vec![(14, 4, "prompt$".to_owned())]);
-    assert!(session.screen().generation > gen0);
+    let gen_resized = session.screen().generation;
+    let deadline = Instant::now() + WAIT;
+    while !session.waiting_for_frame() {
+        assert!(Instant::now() < deadline, "never parked after resized FULL");
+        std::thread::yield_now();
+    }
+    let grants_after_resize = session.stats().grants;
+
+    // Do NOT call `frame_presented()`: room stays SPENT (`!has_room`).
+    // A post-resize non-lifecycle delta arrives alongside a bell barrier -> must park in
+    // `WaitRoom`, NOT publish, and grant ZERO wire CREDIT.
+    let waits0 = session.stats().room_waits;
+    send_cells(
+        &w,
+        &cells_frame(30, 2, 0, (16, 5), &[(0, "delta-held")], st),
+    );
+    send(
+        &w,
+        &frame::encode_json(ty::EVENT, 1, &serde_json::json!({"ev": "bell"})),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        assert_ne!(
+            session.row_text(0),
+            "delta-held",
+            "non-lifecycle delta must NOT publish while !has_room"
+        );
+        session.stats().cells_frames >= 3
+            && session.stats().room_waits > waits0
+            && session.take_bell() >= 1
+    }));
+    assert_eq!(session.row_text(0), "resized");
+    assert_eq!(session.screen().generation, gen_resized);
+    assert!(session.waiting_for_frame());
+    assert_eq!(session.stats().grants, grants_after_resize);
+    assert!(
+        mock.credits.try_recv().is_err(),
+        "ZERO wire CREDIT may be sent while !has_room"
+    );
+
+    // Presenting the resized screen returns room -> delta publishes and wire CREDIT flows.
+    session.frame_presented();
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "delta-held"
+    }));
+    assert!(session.screen().generation > gen_resized);
+    session.frame_presented();
+    assert_eq!(
+        mock.credits
+            .recv_timeout(WAIT)
+            .expect("CREDIT after present"),
+        1
+    );
 
     drop(session);
     let _ = hub.stop();
@@ -1403,133 +1453,144 @@ fn unrequested_external_resize_subscribe_unsuspend_and_scrollback_exit_stay_imme
     w.lock().unwrap().shutdown(Shutdown::Both).ok();
 }
 
-/// Preserves the `ec807ff6` invariant end-to-end: when `!has_room`, a requested-resize
-/// `CELLS (FULL)` neither publishes nor grants wire `CREDIT`. Once the host presents the prior
-/// frame (`frame_presented()`), the resize hold grants `CREDIT` and coalesces the TUI redraw.
+/// End-to-end test for `AsyncCmd::Resize` when `take_with` replies `Ok` with `role != Role::Own`:
+/// `TerminalSession::take_refusals()` must surface a structured `TakeRefusal` (with the known
+/// owner) alongside `take_notices()`, and no `resize` op may be sent.
 #[test]
-fn requested_resize_without_room_never_grants_credit_or_publishes_until_presented() {
-    let scratch = ScratchDir::new("rsz-no-room");
-    let mock = Mock::start(
+fn async_resize_take_non_own_role_surfaces_take_refusal_and_skips_resize() {
+    let scratch = ScratchDir::new("rsz-refusal-role");
+    let mock = Mock::start_with_take_reply(
         scratch.socket(),
         vec![welcome([1, 14], true, "inst", 1)],
         10,
         3,
+        Some(serde_json::json!({ "ok": true, "role": "attach" })),
     );
     let wake = Arc::new(WakeSignal::default());
-    let hub = open_frames_hub(
-        &scratch.socket(),
-        CoalescePolicy {
-            resize_redraw_quiet: Duration::from_secs(1),
-            resize_redraw_max: Duration::from_secs(10),
-            ..CoalescePolicy::default()
-        },
-        &wake,
-    );
+    let hub = open_frames_hub(&scratch.socket(), CoalescePolicy::default(), &wake);
     let w = mock.writer();
-    let mut session = hub.attach_with_role("t1", Role::Own, None, 0).unwrap();
+    let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
     let _ = mock.next_op("subscribe");
-    let st = WireStyle::DEFAULT;
 
-    send_state(&w, 1, 10, 3, plain_modes());
-    send_cells(
-        &w,
-        &cells_frame(10, 1, cells_flags::FULL, (10, 3), &[(0, "v1")], st),
-    );
-    assert!(wake.wait_until(|| {
-        session.pump();
-        session.row_text(0) == "v1"
-    }));
-    let gen0 = session.screen().generation;
-    // Do NOT call `frame_presented()`: room stays SPENT (`!has_room`).
-    let deadline = Instant::now() + WAIT;
-    while !session.waiting_for_frame() {
-        assert!(
-            Instant::now() < deadline,
-            "never parked after initial screen"
-        );
-        std::thread::yield_now();
-    }
-    assert_eq!(session.stats().grants, 0);
-
-    // Request resize while `!has_room`.
-    let waits0 = session.stats().room_waits;
-    session.send_resize(16, 5);
-    let _ = mock.next_op("resize");
-    send_state(&w, 2, 16, 5, plain_modes());
-    send_cells(
-        &w,
-        &cells_frame(
-            20,
-            1,
-            cells_flags::FULL,
-            (16, 5),
-            &[(0, "raw-pre-winch")],
-            st,
-        ),
-    );
-    // Synchronize via room_waits + a metadata-only bell barrier to prove the worker processed
-    // the resized FULL, decided `WaitRoom`, and granted zero wire CREDIT.
     send(
         &w,
-        &frame::encode_json(ty::EVENT, 1, &serde_json::json!({"ev": "bell"})),
+        &frame::encode_json(
+            ty::EVENT,
+            1,
+            &serde_json::json!({
+                "ev": "state", "ver": 1, "generation": 1, "created_at": 5,
+                "cols": 10, "rows": 3, "modes": plain_modes(), "title": "", "pwd": "",
+                "owner": { "conn": 9, "client": "home-stage", "transient": false },
+                "last_writer": null,
+                "you": { "conn": 7, "role": "attach", "transient": false, "suspended": false }
+            }),
+        ),
     );
     assert!(wake.wait_until(|| {
         session.pump();
-        assert_ne!(
-            session.row_text(0),
-            "raw-pre-winch",
-            "requested-resize FULL must NOT publish while !has_room"
-        );
-        session.stats().cells_frames >= 2
-            && session.stats().room_waits > waits0
-            && session.take_bell() >= 1
+        session.owner().is_some()
     }));
-    assert_eq!(session.row_text(0), "v1");
-    assert_eq!((session.screen().cols, session.screen().rows), (10, 3));
-    assert_eq!(session.screen().generation, gen0);
-    assert!(session.waiting_for_frame());
-    assert_eq!(session.stats().grants, 0);
-    assert!(
-        mock.credits.try_recv().is_err(),
-        "ZERO wire CREDIT may be sent while !has_room"
-    );
 
-    // Now present "v1": room becomes FREE -> worker enters WaitUntil, grants CREDIT #1,
-    // daemon sends TUI redraw, and Stage receives ONE clean publication with the TUI redraw.
-    session.frame_presented();
-    assert_eq!(
-        mock.credits
-            .recv_timeout(WAIT)
-            .expect("CREDIT after present"),
-        1
+    session.send_take_and_resize_with(
+        18,
+        6,
+        TakeOptions {
+            size: Some((18, 6)),
+            if_vacant: true,
+            transient: true,
+            ..TakeOptions::default()
+        },
     );
-    session.pump();
-    assert_ne!(
-        session.row_text(0),
-        "raw-pre-winch",
-        "pre-SIGWINCH FULL must stay held once room returns inside quiet window"
-    );
-    send_cells(
-        &w,
-        &cells_frame(30, 2, 0, (16, 5), &[(0, "tui-after-room")], st),
-    );
-    let mut observed = Vec::new();
-    let mut last_gen = gen0;
+    let _ = mock.next_op("take");
+    let mut refusals = Vec::new();
+    let mut notices = Vec::new();
     assert!(wake.wait_until(|| {
         session.pump();
-        if session.screen().generation != last_gen {
-            last_gen = session.screen().generation;
-            observed.push((
-                session.screen().cols,
-                session.screen().rows,
-                session.row_text(0),
-            ));
-        }
-        assert_ne!(session.row_text(0), "raw-pre-winch");
-        (session.screen().cols, session.screen().rows) == (16, 5)
+        refusals.extend(session.take_refusals());
+        notices.extend(session.take_notices());
+        !refusals.is_empty() && !notices.is_empty()
     }));
-    assert_eq!(observed, vec![(16, 5, "tui-after-room".to_owned())]);
-    assert!(session.screen().generation > gen0);
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].code, code::OWNED);
+    assert_eq!(
+        refusals[0].owner,
+        Some(OwnerInfo {
+            conn: 9,
+            client: "home-stage".to_owned(),
+            transient: false,
+        })
+    );
+    assert_eq!(notices, vec!["owned by another viewer"]);
+    assert_eq!(session.stats().resizes_sent, 0);
+
+    drop(session);
+    let _ = hub.stop();
+    w.lock().unwrap().shutdown(Shutdown::Both).ok();
+}
+
+/// End-to-end test for `AsyncCmd::Resize` when `take_with` returns `Err` (`code::OWNED`):
+/// `TerminalSession::take_refusals()` must surface the structured `TakeRefusal` (including
+/// `code::OWNED` and `owner`) alongside `take_notices()`, and no `resize` op may be sent.
+#[test]
+fn async_resize_take_owned_error_surfaces_take_refusal_and_skips_resize() {
+    let scratch = ScratchDir::new("rsz-refusal-err");
+    let mock = Mock::start_with_take_reply(
+        scratch.socket(),
+        vec![welcome([1, 14], true, "inst", 1)],
+        10,
+        3,
+        Some(serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": "owned",
+                "message": "owned by remote-stage",
+                "owner": { "conn": 11, "client": "remote-stage", "transient": false }
+            }
+        })),
+    );
+    let wake = Arc::new(WakeSignal::default());
+    let hub = open_frames_hub(&scratch.socket(), CoalescePolicy::default(), &wake);
+    let w = mock.writer();
+    let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
+    let _ = mock.next_op("subscribe");
+
+    send_state(&w, 1, 10, 3, plain_modes());
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.role() == Role::Attach
+    }));
+
+    session.send_take_and_resize_with(
+        20,
+        7,
+        TakeOptions {
+            size: Some((20, 7)),
+            if_vacant: true,
+            transient: true,
+            ..TakeOptions::default()
+        },
+    );
+    let _ = mock.next_op("take");
+    let mut refusals = Vec::new();
+    let mut notices = Vec::new();
+    assert!(wake.wait_until(|| {
+        session.pump();
+        refusals.extend(session.take_refusals());
+        notices.extend(session.take_notices());
+        !refusals.is_empty() && !notices.is_empty()
+    }));
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].code, code::OWNED);
+    assert_eq!(
+        refusals[0].owner,
+        Some(OwnerInfo {
+            conn: 11,
+            client: "remote-stage".to_owned(),
+            transient: false,
+        })
+    );
+    assert_eq!(notices, vec!["owned by remote-stage"]);
+    assert_eq!(session.stats().resizes_sent, 0);
 
     drop(session);
     let _ = hub.stop();

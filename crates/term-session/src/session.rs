@@ -16,7 +16,7 @@ use crate::screen_text;
 use glyph_vt::{Theme, Vt};
 use local_sock::sync::Locked;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::PoisonError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -458,16 +458,6 @@ impl Room {
     }
 }
 
-pub(crate) fn pack_size(cols: u16, rows: u16) -> u32 {
-    (u32::from(cols) << 16) | u32::from(rows)
-}
-
-pub(crate) fn unpack_size(packed: u32) -> Option<(u16, u16)> {
-    let cols = (packed >> 16) as u16;
-    let rows = packed as u16;
-    (cols > 0 && rows > 0).then_some((cols, rows))
-}
-
 pub(crate) struct SessionShared {
     published: Mutex<PublishedSlot>,
     has_news: AtomicBool,
@@ -483,8 +473,6 @@ pub(crate) struct SessionShared {
     pub(crate) inbox_overflows: AtomicU64,
     room_waits: AtomicU64,
     grants: AtomicU64,
-    working_size: AtomicU32,
-    requested_size: AtomicU32,
     resize_asked: AtomicBool,
     pending_live: AtomicBool,
     panel_visible: AtomicBool,
@@ -494,26 +482,6 @@ pub(crate) struct SessionShared {
     /// does, the session leaves that lease alone: no release when the panel or window is
     /// hidden, and no recall after a reconnect (the caller asks again if it still wants it).
     caller_lease: AtomicBool,
-}
-
-impl SessionShared {
-    /// Records that this session asked `g3d-termd` to resize to `(cols, rows)`.
-    ///
-    /// A same-size request (e.g. `attach()`'s `send_take_and_resize_with` at the terminal's
-    /// current dimensions) leaves `resize_asked` clear unless a different target was already
-    /// queued and not yet consumed by the worker.
-    pub(crate) fn note_resize_request(&self, cols: u16, rows: u16) {
-        if cols == 0 || rows == 0 {
-            return;
-        }
-        let target = pack_size(cols, rows);
-        let cur = self.working_size.load(Ordering::Acquire);
-        let prev_req = self.requested_size.load(Ordering::Acquire);
-        if target != cur || (prev_req != 0 && prev_req != target) {
-            self.requested_size.store(target, Ordering::Release);
-            self.resize_asked.store(true, Ordering::Release);
-        }
-    }
 }
 
 /// Non-blocking fire-and-forget commands dispatched from UI callbacks onto the hub's IO worker.
@@ -916,8 +884,6 @@ impl TerminalSession {
             inbox_overflows: AtomicU64::new(0),
             room_waits: AtomicU64::new(0),
             grants: AtomicU64::new(0),
-            working_size: AtomicU32::new(pack_size(cols, rows)),
-            requested_size: AtomicU32::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(panel_visible),
@@ -1339,15 +1305,15 @@ impl TerminalSession {
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
         self.shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
-        self.shared.note_resize_request(cols, rows);
+        self.shared.resize_asked.store(true, Ordering::Release);
         self.hub.termd_handle().resize(self.handle, cols, rows)
     }
 
     /// Sends `take` synchronously; the reply reports success/refusal only and NEVER mutates
     /// `TerminalView` (the authoritative `EVENT state` updates `TerminalView` on the worker).
     pub fn take(&mut self, opts: &TakeOptions) -> Result<TakeReply, Error> {
-        if let Some((cols, rows)) = opts.size {
-            self.shared.note_resize_request(cols, rows);
+        if opts.size.is_some() {
+            self.shared.resize_asked.store(true, Ordering::Release);
         }
         if opts.transient && !opts.recall {
             self.shared.caller_lease.store(true, Ordering::Release);
@@ -1504,7 +1470,7 @@ impl TerminalSession {
         if !self.accepts_input() {
             return;
         }
-        self.shared.note_resize_request(cols, rows);
+        self.shared.resize_asked.store(true, Ordering::Release);
         self.hub.send_async(AsyncCmd::Resize {
             handle: self.handle,
             id: self.id.clone(),
@@ -2190,6 +2156,12 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                             guard
                                 .pending_notices
                                 .push("owned by another viewer".to_owned());
+                            let owner = guard.meta.owner.clone();
+                            guard.pending_take_refusals.push(TakeRefusal {
+                                code: code::OWNED.to_owned(),
+                                message: "owned by another viewer".to_owned(),
+                                owner,
+                            });
                             drop(guard);
                             shared.has_news.store(true, Ordering::Release);
                             wake();
@@ -2207,6 +2179,11 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                             let notice = format_take_refused(&e);
                             let mut guard = shared.published.locked();
                             guard.pending_notices.push(notice);
+                            guard.pending_take_refusals.push(TakeRefusal {
+                                code: e.code().unwrap_or("error").to_owned(),
+                                message: e.to_string(),
+                                owner: e.owner().cloned(),
+                            });
                             drop(guard);
                             shared.has_news.store(true, Ordering::Release);
                             wake();
@@ -2520,8 +2497,6 @@ mod tests {
             inbox_overflows: AtomicU64::new(0),
             room_waits: AtomicU64::new(0),
             grants: AtomicU64::new(0),
-            working_size: AtomicU32::new(pack_size(80, 24)),
-            requested_size: AtomicU32::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(true),
@@ -3393,5 +3368,193 @@ mod tests {
                 old_ms / new_ms.max(1e-9),
             );
         }
+    }
+
+    fn run_async_resize_against_mock_take(
+        take_reply: serde_json::Value,
+        preset_owner: Option<OwnerInfo>,
+    ) -> (Vec<String>, Vec<TakeRefusal>, Vec<String>) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicUsize;
+        use termd_client::frame::{self, ty, FrameDecoder};
+
+        static NEXT_TAG: AtomicUsize = AtomicUsize::new(1);
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let n = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
+        let scratch = Scratch(std::path::PathBuf::from(format!(
+            "/tmp/g3d-tref-{}-{n}",
+            std::process::id()
+        )));
+        let dir = &scratch.0;
+        let _ = std::fs::remove_dir_all(dir);
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let sock = dir.join("termd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (ops_tx, ops_rx) = std::sync::mpsc::channel::<String>();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            let mut next = |s: &mut std::os::unix::net::UnixStream| loop {
+                if let Some(f) = dec.next_frame().unwrap() {
+                    return Some(f);
+                }
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => dec.feed(&buf[..n]),
+                }
+            };
+            let _hello = next(&mut s).unwrap();
+            let welcome = serde_json::json!({
+                "proto": [1, 14], "daemon": "g3d-termd/mock", "engine": "mock",
+                "features": ["raw", "cells", "take_if_vacant", "transient_take"],
+                "max_frame": 16 << 20, "conn": 7
+            });
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+                .unwrap();
+            while let Some(f) = next(&mut s) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let op = v["op"].as_str().unwrap_or("").to_owned();
+                let _ = ops_tx.send(op.clone());
+                let mut body = if op == "take" {
+                    take_reply.clone()
+                } else {
+                    serde_json::json!({ "ok": true })
+                };
+                body["req"] = v["req"].clone();
+                s.write_all(&frame::encode_json(ty::REPLY, 0, &body))
+                    .unwrap();
+            }
+        });
+
+        let termd = termd_client::Termd::connect(
+            &termd_client::Target::socket(sock),
+            "take-refusal-ut",
+            Box::new(|| {}),
+        )
+        .unwrap();
+        let shared = dummy_shared();
+        if let Some(owner) = preset_owner {
+            shared.published.locked().meta.owner = Some(owner);
+        }
+        let cmds = Arc::new(AsyncCmdQueue::new());
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake: Arc<dyn Fn() + Send + Sync> = {
+            let woken = Arc::clone(&woken);
+            Arc::new(move || woken.store(true, Ordering::Release))
+        };
+        let cmd_thread = {
+            let (termd, cmds) = (termd.handle(), Arc::clone(&cmds));
+            thread::spawn(move || run_async_cmd_worker(termd, cmds))
+        };
+
+        cmds.push(AsyncCmd::Resize {
+            handle: 1,
+            id: "t1".to_owned(),
+            cols: 96,
+            rows: 30,
+            take_first: true,
+            take_opts: TakeOptions {
+                size: Some((96, 30)),
+                if_vacant: true,
+                transient: true,
+                ..TakeOptions::default()
+            },
+            shared: Arc::clone(&shared),
+            wake,
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        cmds.push(AsyncCmd::Barrier { done: done_tx });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("async cmd barrier");
+
+        assert!(woken.load(Ordering::Acquire), "refusal must wake session");
+        assert!(
+            shared.has_news.load(Ordering::Acquire),
+            "refusal must set has_news"
+        );
+        assert_eq!(
+            shared.resizes_sent.load(Ordering::Relaxed),
+            0,
+            "refused take must not send resize"
+        );
+
+        let mut guard = shared.published.locked();
+        let notices = std::mem::take(&mut guard.pending_notices);
+        let refusals = std::mem::take(&mut guard.pending_take_refusals);
+        drop(guard);
+
+        cmds.close();
+        cmd_thread.join().unwrap();
+        drop(termd);
+        server.join().unwrap();
+        let ops: Vec<String> = ops_rx.try_iter().collect();
+        (notices, refusals, ops)
+    }
+
+    #[test]
+    fn async_resize_take_non_own_role_pushes_take_refusal() {
+        let owner = OwnerInfo {
+            conn: 42,
+            client: "other-stage".to_owned(),
+            transient: false,
+        };
+        let (notices, refusals, ops) = run_async_resize_against_mock_take(
+            serde_json::json!({ "ok": true, "role": "attach" }),
+            Some(owner.clone()),
+        );
+        assert_eq!(ops, vec!["take"]);
+        assert_eq!(notices, vec!["owned by another viewer"]);
+        assert_eq!(
+            refusals.len(),
+            1,
+            "non-Own take reply during AsyncCmd::Resize must push TakeRefusal"
+        );
+        assert_eq!(refusals[0].code, code::OWNED);
+        assert_eq!(refusals[0].owner, Some(owner));
+    }
+
+    #[test]
+    fn async_resize_take_err_owned_pushes_take_refusal() {
+        let (notices, refusals, ops) = run_async_resize_against_mock_take(
+            serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": "owned",
+                    "message": "terminal is owned by peer-stage",
+                    "owner": { "conn": 9, "client": "peer-stage", "transient": false }
+                }
+            }),
+            None,
+        );
+        assert_eq!(ops, vec!["take"]);
+        assert_eq!(notices, vec!["owned by peer-stage"]);
+        assert_eq!(
+            refusals.len(),
+            1,
+            "take_with Err(code::OWNED) during AsyncCmd::Resize must push TakeRefusal"
+        );
+        assert_eq!(refusals[0].code, code::OWNED);
+        assert_eq!(
+            refusals[0].owner,
+            Some(OwnerInfo {
+                conn: 9,
+                client: "peer-stage".to_owned(),
+                transient: false,
+            })
+        );
     }
 }

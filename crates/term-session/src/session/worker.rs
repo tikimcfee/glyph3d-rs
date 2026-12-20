@@ -5,11 +5,10 @@
 use super::{
     cell_modes_to_wire_modes, cells_screen_modes, clear_opens_frame, clear_screen_cells,
     current_text_weight, daemon_repaints_after_grow, daemon_speaks_1_11, epoch_now_ms,
-    feed_vt_slice, merge_wire_modes_for_proto, pack_size, push_clipboard_write,
+    feed_vt_slice, merge_wire_modes_for_proto, push_clipboard_write,
     release_clear_hold_on_safety_timeout, room, screen_needs_sync, step_cells_clear_hold,
-    sync_screen_into, unpack_size, wire_modes_to_cell_modes, AsyncCmd, CachedLease, ClipboardWrite,
-    ExitInfo, PendingFillDelta, ScreenFillDelta, ScrollbackState, SessionShared, StateCursor,
-    TakeRefusal,
+    sync_screen_into, wire_modes_to_cell_modes, AsyncCmd, CachedLease, ClipboardWrite, ExitInfo,
+    PendingFillDelta, ScreenFillDelta, ScrollbackState, SessionShared, StateCursor, TakeRefusal,
 };
 use crate::cells::{Applied, CellsState, CellsStep};
 use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
@@ -116,25 +115,12 @@ pub(super) struct SessionWorker {
     /// other for this terminal until it is granted again ([`Self::settle_credit`]). Cells
     /// sessions only.
     credit_owed: bool,
-    /// `WaitRoom` (or `PublishMeta` while `!has_room`) withheld wire `CREDIT` for a dirty screen
-    /// inside an active post-resize redraw hold. Once room returns, refresh `held_output_at` to
-    /// `now` (bounded by `resize_hold_until`) so `resize_redraw_quiet` runs after `CREDIT` can be
-    /// granted rather than expiring while `g3d-termd` was credit-starved.
-    waited_for_room_with_credit_owed: bool,
     /// The terminal was shown again and its daemon is about to unsuspend it: the whole screen
     /// that follows is a boundary (handed over at once), as the one after a subscribe is.
     unsuspend_screen_due: bool,
     meta_dirty: bool,
     synth_dirty: bool,
     grow_repaint_due: Option<Instant>,
-    /// End of a post-resize redraw hold armed by a resize *this session* requested
-    /// (`send_resize`, `send_take_and_resize_with`, `resize`, `take(size)`, deferred resize).
-    /// Distinguishes our own pre-`SIGWINCH` `CELLS (FULL)` from an unrequested external resize
-    /// by another client.
-    requested_resize_until: Option<Instant>,
-    /// Latest `(cols, rows)` requested by this session, used to clear `requested_resize_until`
-    /// once a resized screen at that target has published.
-    requested_resize_target: Option<(u16, u16)>,
     text_at_resize: usize,
     output_since_resize_ask: bool,
     uses_sync_frames: bool,
@@ -218,14 +204,11 @@ impl SessionWorker {
             theme: start.theme,
             coalescer: Coalescer::new(start.policy),
             credit_owed: false,
-            waited_for_room_with_credit_owed: false,
             unsuspend_screen_due: false,
             policy: start.policy,
             meta_dirty: false,
             synth_dirty: false,
             grow_repaint_due: None,
-            requested_resize_until: None,
-            requested_resize_target: None,
             text_at_resize: 0,
             output_since_resize_ask: false,
             uses_sync_frames: false,
@@ -386,7 +369,6 @@ impl SessionWorker {
         if !self.visible() || !std::mem::take(&mut self.credit_owed) {
             return;
         }
-        self.waited_for_room_with_credit_owed = false;
         debug_assert!(
             self.cells_active,
             "credit is only granted on Mode::Cells subscriptions"
@@ -428,17 +410,10 @@ impl SessionWorker {
         // applies to it (a hold would wait out its bound for a redraw the daemon will not
         // send). Its screen goes when it is shown again.
         if !self.visible() {
-            self.waited_for_room_with_credit_owed = false;
             return self.coalescer.poll_unshown();
         }
         let live = !self.closed && self.exit_info.is_none() && self.conn_state.is_live();
         let has_room = self.shared.room.state() == room::FREE;
-        if has_room
-            && std::mem::take(&mut self.waited_for_room_with_credit_owed)
-            && self.credit_owed
-        {
-            self.coalescer.refresh_held_output_if_active(now);
-        }
         // Asked only inside the hold a resize started: a screen the program has cleared and
         // not yet repainted (under two fifths of the text it had) is not shown.
         let text_at_resize = self.text_at_resize;
@@ -447,21 +422,12 @@ impl SessionWorker {
             live && text_at_resize > 0
                 && current_text_weight(cells_active, screen, vt) * 5 < text_at_resize * 2
         };
-        let decision = self.coalescer.poll(
+        self.coalescer.poll(
             now,
             (sync_active || self.clear_awaits_frame) && live,
             has_room,
             blank_since_resize,
-        );
-        self.waited_for_room_with_credit_owed = live
-            && !has_room
-            && matches!(
-                decision,
-                PublishDecision::WaitRoom | PublishDecision::PublishMeta
-            )
-            && self.credit_owed
-            && self.coalescer.has_held_output_in_resize_hold(now);
-        decision
+        )
     }
 
     fn zero_view_offset(&mut self) {
@@ -557,9 +523,6 @@ impl SessionWorker {
             self.saw_unsuspended_state_while_hidden = false;
             self.deferred_unsuspend_resize = None;
             self.unsuspend_screen_due = false;
-            self.requested_resize_until = None;
-            self.requested_resize_target = None;
-            self.waited_for_room_with_credit_owed = false;
             // Reset point (7): hiding cancels any pending recall.
             if self.last_transient_lease.take().is_some() {
                 self.transient_own = false;
@@ -634,8 +597,9 @@ impl SessionWorker {
         }
         let alive = drained.alive;
         if self.shared.resize_asked.swap(false, Ordering::AcqRel) {
-            let target = unpack_size(self.shared.requested_size.swap(0, Ordering::AcqRel));
-            self.note_resize_asked(Instant::now(), target);
+            self.coalescer.note_resize(Instant::now());
+            self.text_at_resize = self.text_weight();
+            self.output_since_resize_ask = false;
         }
         self.parsed_in_batch = 0;
         for event in batch.drain(..) {
@@ -850,18 +814,6 @@ impl SessionWorker {
         true
     }
 
-    fn requested_resize_active(&self, now: Instant) -> bool {
-        self.requested_resize_until.is_some_and(|until| now < until)
-    }
-
-    fn note_resize_asked(&mut self, now: Instant, target: Option<(u16, u16)>) {
-        self.coalescer.arm_resize_hold(now);
-        self.requested_resize_until = self.coalescer.resize_hold_until();
-        self.requested_resize_target = target;
-        self.text_at_resize = self.text_weight();
-        self.output_since_resize_ask = false;
-    }
-
     /// Resizes the `Vt` atomically if the authoritative PTY size changed.
     fn adopt_size(&mut self, cols: u16, rows: u16, now: Instant) {
         if cols == 0 || rows == 0 {
@@ -870,21 +822,9 @@ impl SessionWorker {
         let resized = (self.vt.cols(), self.vt.rows()) != (cols, rows);
         if resized {
             self.vt.resize(cols, rows);
-        }
-        if resized {
-            if self.cells_active {
-                if self.requested_resize_active(now) {
-                    self.coalescer.arm_resize_hold(now);
-                    self.requested_resize_until = self.coalescer.resize_hold_until();
-                }
-            } else {
-                self.shared
-                    .working_size
-                    .store(pack_size(cols, rows), Ordering::Release);
-                self.viewing_scrollback = false;
-                self.view_offset_zeroed = true;
-                self.coalescer.note_resize(now);
-            }
+            self.viewing_scrollback = false;
+            self.view_offset_zeroed = true;
+            self.coalescer.note_resize(now);
             if !self.output_since_resize_ask {
                 self.text_at_resize = self.text_weight();
             }
@@ -1063,9 +1003,6 @@ impl SessionWorker {
         self.parsed_in_batch += bytes.len() as u64;
         self.gap_closed();
         self.vt = Vt::new(cols, rows, &self.theme);
-        self.shared
-            .working_size
-            .store(pack_size(cols, rows), Ordering::Release);
         feed_vt_slice(
             &mut self.vt,
             bytes,
@@ -1152,12 +1089,9 @@ impl SessionWorker {
         }
         // A FULL is a lifecycle boundary (published at once, like a `REPAINT`)
         // when it ends a reconnect, a resync or the first subscribe, enters,
-        // moves or leaves scrollback, or reflects an unrequested external
-        // resize. When *this session* requested the resize (`requested_resize_hold`),
-        // the daemon's immediate pre-`SIGWINCH` `FULL` enters the post-resize
-        // redraw hold instead so the program's `SIGWINCH` redraw coalesces into
-        // one publication (and `!has_room` stays respected). A same-size `FULL`
-        // sent mid-stream also coalesces like a delta.
+        // moves or leaves scrollback, or changes the size. A daemon also sends
+        // FULL mid-stream (its grid went fully dirty): that coalesces like a
+        // delta.
         let resync_full =
             full && (self.cells_state.last_frame_id.is_none() || self.cells_state.awaiting_resync);
         // DECSET 2026 Option A: a non-sync frame that empties a non-empty
@@ -1170,12 +1104,6 @@ impl SessionWorker {
         let prev_has_text = watch_clear
             && !self.clear_awaits_frame
             && screen_text::has_visible_text(&self.working_screen);
-        let frame_resizes = full
-            && (frame.header.cols, frame.header.rows)
-                != (self.working_screen.cols, self.working_screen.rows);
-        if frame_resizes && !self.output_since_resize_ask && self.requested_resize_active(now) {
-            self.text_at_resize = self.text_weight();
-        }
         let applied =
             match self
                 .cells_state
@@ -1186,24 +1114,17 @@ impl SessionWorker {
             };
         if full {
             self.gap_closed();
-            self.shared.working_size.store(
-                pack_size(self.working_screen.cols, self.working_screen.rows),
-                Ordering::Release,
-            );
         }
         self.note_cells_applied(&applied, payload.len() as u64);
         // The whole screen a daemon sends when it unsuspends a terminal that is shown again.
         let after_unsuspend = full && std::mem::take(&mut self.unsuspend_screen_due);
-        let requested_resize_hold = applied.fill.resized
-            && self.requested_resize_active(now)
-            && self.coalescer.resize_hold_active(now);
         let lifecycle = full
             && (resync_full
                 || after_unsuspend
                 || self.pending_live.is_some()
                 || applied.view
                 || self.viewing_scrollback
-                || (applied.fill.resized && !requested_resize_hold));
+                || applied.fill.resized);
         let need_next_text = !next_sync
             && !prev_sync
             && !lifecycle
@@ -1294,9 +1215,6 @@ impl SessionWorker {
         let (prev_cols, prev_rows) = (self.vt.cols(), self.vt.rows());
         let on_alt = self.vt.modes().alt_screen;
         self.vt.resize(cols, rows);
-        self.shared
-            .working_size
-            .store(pack_size(cols, rows), Ordering::Release);
         let grew_primary = !on_alt && (cols > prev_cols || rows > prev_rows);
         self.viewing_scrollback = false;
         self.pending_scrollback_repaint = false;
@@ -1329,7 +1247,6 @@ impl SessionWorker {
         self.pending_live = None;
         self.shared.pending_live.store(false, Ordering::Release);
         self.credit_owed = false;
-        self.waited_for_room_with_credit_owed = false;
         self.awaiting_unsuspend_state = false;
         self.saw_unsuspended_state_while_hidden = false;
         self.shared
@@ -1389,7 +1306,6 @@ impl SessionWorker {
         self.shared.pending_live.store(false, Ordering::Release);
         // The subscription is put back with a grant of the daemon's own.
         self.credit_owed = false;
-        self.waited_for_room_with_credit_owed = false;
         self.saw_state_this_conn = false;
         self.saw_unsuspended_state_while_hidden = false;
         self.recall_sent_for_conn = false;
@@ -1429,7 +1345,6 @@ impl SessionWorker {
         self.pending_live = None;
         self.shared.pending_live.store(false, Ordering::Release);
         self.credit_owed = false;
-        self.waited_for_room_with_credit_owed = false;
         self.awaiting_unsuspend_state = false;
         self.saw_unsuspended_state_while_hidden = false;
         self.shared
@@ -1476,9 +1391,6 @@ impl SessionWorker {
         clear_screen_cells(&mut self.working_screen);
         self.clear_awaits_frame = false;
         self.grow_repaint_due = None;
-        self.requested_resize_until = None;
-        self.requested_resize_target = None;
-        self.waited_for_room_with_credit_owed = false;
         self.viewing_scrollback = false;
         self.pending_scrollback_repaint = false;
         self.view_offset_zeroed = true;
@@ -1552,7 +1464,7 @@ impl SessionWorker {
         }
         if let Some((cols, rows, take_first)) = self.deferred_unsuspend_resize.take() {
             if self.current_role == Role::Own || take_first {
-                self.shared.note_resize_request(cols, rows);
+                self.shared.resize_asked.store(true, Ordering::Release);
                 if let Some(hub) = self.hub_weak.upgrade() {
                     hub.send_async(AsyncCmd::Resize {
                         handle: self.handle,
@@ -1662,9 +1574,6 @@ impl SessionWorker {
         self.fill_scratch.has_fill = false;
         let parsed_snapshot = self.shared.bytes_parsed.load(Ordering::Relaxed);
         let publish_screen = with_screen && (self.visible() || self.screen_cleared);
-        if publish_screen {
-            self.waited_for_room_with_credit_owed = false;
-        }
         let (mut screen_changed, cursor_color) = if publish_screen {
             let (changed, color) = self.fill_working_screen(sync_active);
             (changed, Some(color))
@@ -1685,15 +1594,6 @@ impl SessionWorker {
 
         let stored =
             self.store_published(publish_screen, cursor_color, sync_active, daemon_proto_1_11);
-        if publish_screen
-            && self.fill_scratch.has_fill
-            && self.fill_scratch.delta.resized
-            && self.requested_resize_target
-                == Some((self.working_screen.cols, self.working_screen.rows))
-        {
-            self.requested_resize_until = None;
-            self.requested_resize_target = None;
-        }
         let news = screen_changed || stored || self.fill_scratch.has_fill;
         // Counted before it is news: whoever takes the news finds it counted.
         if news {
@@ -3052,127 +2952,99 @@ mod tests {
         worker
     }
 
-    /// Requested resize followed by an immediate pre-`SIGWINCH` `CELLS (FULL)` at the new
-    /// size + a TUI `SIGWINCH` redraw inside `resize_redraw_quiet` must hold the pre-`SIGWINCH`
-    /// grid (while granting wire `CREDIT` because `has_room == true`) and publish **EXACTLY
-    /// ONCE** with the finished TUI redraw — never publishing the raw pre-`SIGWINCH` grid.
+    /// Continuous live drag: 8 consecutive resizes arriving 10 ms apart (`< resize_redraw_quiet`
+    /// = 20 ms), even with intervening TUI deltas at +5 ms, must publish EVERY resized
+    /// `CELLS (FULL)` immediately without freezing behind the 20 ms / 300 ms hold, while staying
+    /// cleanly paced 1-screen-per-presented-frame under `PublishPace::Frames` + wire `CREDIT`.
     #[test]
-    fn requested_resize_full_holds_pre_sigwinch_and_publishes_tui_redraw_once() {
-        use std::time::Duration;
-        use termd_client::cells::cells_flags;
-
-        let shared = dummy_shared();
-        let mut worker = live_cells_worker(&shared);
-        let policy = worker.policy;
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-
-        // 1. Initial subscribe FULL publishes immediately (lifecycle boundary).
-        worker.on_state_at(state_event_sized(1, 80, 24), t0);
-        worker.on_cells_at(
-            &cells_payload_sized(1, cells_flags::FULL, 80, 24, "before-resize"),
-            t0,
-        );
-        assert_eq!(worker.decide(t0, false), PublishDecision::PublishNow);
-        worker.publish(false, true, true);
-        worker.coalescer.record_published();
-        let seq_after_init = shared.room.seq();
-        // Consumer presents the initial screen -> room is FREE.
-        shared.room.set_state(room::FREE);
-        worker.credit_owed = false;
-
-        // 2. Session requests resize 80x24 -> 100x30.
-        shared.note_resize_request(100, 30);
-        assert!(shared.resize_asked.swap(false, Ordering::AcqRel));
-        let target = unpack_size(shared.requested_size.swap(0, Ordering::AcqRel));
-        assert_eq!(target, Some((100, 30)));
-        worker.note_resize_asked(ms(1), target);
-
-        // 3. Daemon sends EVENT state(100, 30) + raw pre-SIGWINCH CELLS(FULL, 100, 30).
-        worker.on_state_at(state_event_sized(2, 100, 30), ms(2));
-        worker.on_cells_at(
-            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "raw-pre-sigwinch"),
-            ms(2),
-        );
-        // Metadata goes out alone first (without touching the published screen or room).
-        assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishMeta);
-        worker.publish(false, true, false);
-        worker.coalescer.record_meta_published();
-        assert_eq!(shared.room.seq(), seq_after_init);
-        assert_eq!(shared.room.state(), room::FREE);
-        assert_eq!(
-            screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
-            "before-resize",
-            "raw pre-SIGWINCH grid must NOT publish immediately"
-        );
-
-        // Next decision enters WaitUntil(quiet_at) — never PublishNow!
-        // Restoring `applied.fill.resized -> mark_immediate()` breaks this assertion immediately.
-        assert_eq!(
-            worker.decide(ms(2), false),
-            PublishDecision::WaitUntil(ms(2) + policy.resize_redraw_quiet),
-            "requested-resize pre-SIGWINCH FULL must enter resize hold instead of mark_immediate"
-        );
-        // Worker's WaitUntil arm grants wire CREDIT immediately so daemon sends the TUI redraw.
-        assert!(worker.credit_owed);
-        worker.grant_credit();
-        assert!(!worker.credit_owed);
-
-        // 4. TUI handles SIGWINCH and sends its redraw within `resize_redraw_quiet` (at +10 ms).
-        worker.on_cells_at(
-            &cells_payload_sized(2, 0, 100, 30, "tui-sigwinch-redraw"),
-            ms(10),
-        );
-        assert_eq!(
-            worker.decide(ms(10), false),
-            PublishDecision::WaitUntil(ms(10) + policy.resize_redraw_quiet)
-        );
-        assert_eq!(
-            worker.decide(ms(29), false),
-            PublishDecision::WaitUntil(ms(10) + policy.resize_redraw_quiet)
-        );
-        assert_eq!(shared.room.seq(), seq_after_init);
-
-        // 5. Quiet elapses -> publishes EXACTLY ONCE with the finished TUI redraw and `resized: true`.
-        assert_eq!(
-            worker.decide(ms(10) + policy.resize_redraw_quiet, false),
-            PublishDecision::PublishNow
-        );
-        worker.publish(false, true, true);
-        worker.coalescer.record_published();
-
-        assert_eq!(
-            shared.room.seq(),
-            seq_after_init + 1,
-            "must publish exactly once across resize + TUI redraw"
-        );
-        let slot = shared.published.lock().unwrap();
-        assert_eq!((slot.screen.cols, slot.screen.rows), (100, 30));
-        assert_eq!(
-            screen_text::row_text(&slot.screen, 0),
-            "tui-sigwinch-redraw"
-        );
-        assert!(
-            slot.pending_delta.delta.resized,
-            "merged fill delta must preserve resized = true"
-        );
-        drop(slot);
-        // Requested-resize flag cleared once target published; coalescer hold stays active for
-        // any late TUI clear/repaint within `resize_redraw_max`.
-        assert!(worker.requested_resize_until.is_none());
-        assert!(worker.coalescer.resize_hold_active(ms(30)));
-    }
-
-    /// A requested resize on an idle program that ignores `SIGWINCH` still publishes the
-    /// resized `FULL` cleanly as soon as `resize_redraw_quiet` elapses (never stalls).
-    #[test]
-    fn requested_resize_idle_program_publishes_after_quiet_never_stalls() {
+    fn continuous_live_drag_publishes_every_resized_full_immediately_without_freezing() {
         use std::time::Duration;
         use termd_client::cells::cells_flags;
 
         let shared = dummy_shared();
         let mut worker = live_cells_worker(&shared);
         let quiet = worker.policy.resize_redraw_quiet;
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        // Initial subscribe screen 80x24 publishes and is presented.
+        worker.on_state_at(state_event_sized(1, 80, 24), t0);
+        worker.on_cells_at(
+            &cells_payload_sized(1, cells_flags::FULL, 80, 24, "init"),
+            t0,
+        );
+        assert_eq!(worker.decide(t0, false), PublishDecision::PublishNow);
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        shared.room.set_state(room::FREE);
+        worker.credit_owed = false;
+
+        for step in 1u16..=8 {
+            let t = ms(u64::from(step) * 10);
+            let cols = 80 + step;
+            let label = format!("drag-{step}");
+            // Simulate `send_resize(cols, 24)` followed by `EVENT state` + resized `CELLS (FULL)`.
+            worker.coalescer.note_resize(t);
+            worker.text_at_resize = worker.text_weight();
+            worker.output_since_resize_ask = false;
+            worker.on_state_at(state_event_sized(u64::from(step) + 1, cols, 24), t);
+            worker.on_cells_at(
+                &cells_payload_sized(1, cells_flags::FULL, cols, 24, &label),
+                t,
+            );
+            assert_eq!(
+                worker.decide(t, false),
+                PublishDecision::PublishNow,
+                "drag step {step} ({cols}x24) at +{}ms must publish immediately, not freeze behind quiet hold",
+                step * 10
+            );
+            let seq_before = shared.room.seq();
+            worker.publish(false, true, true);
+            worker.coalescer.record_published();
+            assert_eq!(shared.room.seq(), seq_before + 1);
+            assert_eq!(shared.room.state(), room::SPENT);
+            assert!(worker.credit_owed);
+            assert!(
+                worker.settle_credit(),
+                "zero wire CREDIT while frame is unpresented"
+            );
+            let slot = shared.published.lock().unwrap();
+            assert_eq!((slot.screen.cols, slot.screen.rows), (cols, 24));
+            assert_eq!(screen_text::row_text(&slot.screen, 0), label);
+            assert!(slot.pending_delta.delta.resized);
+            drop(slot);
+
+            // Consumer presents frame -> room FREE -> wire CREDIT granted.
+            shared.room.set_state(room::FREE);
+            assert!(!worker.settle_credit());
+            assert!(!worker.credit_owed);
+
+            // Even if a non-lifecycle TUI delta arrives 5 ms later and enters the quiet hold
+            // (granting wire CREDIT), the next drag resize 5 ms after that (< 20 ms quiet!)
+            // still publishes immediately without freezing!
+            let t_delta = t + Duration::from_millis(5);
+            worker.on_cells_at(
+                &cells_payload_sized(2, 0, cols, 24, "tui-mid-drag"),
+                t_delta,
+            );
+            assert_eq!(
+                worker.decide(t_delta, false),
+                PublishDecision::WaitUntil(t_delta + quiet)
+            );
+            worker.grant_credit();
+            assert!(!worker.credit_owed);
+        }
+    }
+
+    /// A requested resize on an idle program publishes the resized `CELLS (FULL)` immediately
+    /// at zero delay (`PublishNow`, never waiting for `resize_redraw_quiet`).
+    #[test]
+    fn requested_resize_idle_program_publishes_resized_full_at_zero_delay() {
+        use std::time::Duration;
+        use termd_client::cells::cells_flags;
+
+        let shared = dummy_shared();
+        let mut worker = live_cells_worker(&shared);
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
 
@@ -3183,34 +3055,16 @@ mod tests {
         let seq0 = shared.room.seq();
         shared.room.set_state(room::FREE);
 
-        shared.note_resize_request(100, 30);
-        assert!(shared.resize_asked.swap(false, Ordering::AcqRel));
-        worker.note_resize_asked(
-            ms(1),
-            unpack_size(shared.requested_size.swap(0, Ordering::AcqRel)),
-        );
-
+        worker.coalescer.note_resize(ms(1));
         worker.on_state_at(state_event_sized(2, 100, 30), ms(2));
         worker.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 100, 30, "$ "),
             ms(2),
         );
-        assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishMeta);
-        worker.publish(false, true, false);
-        worker.coalescer.record_meta_published();
         assert_eq!(
             worker.decide(ms(2), false),
-            PublishDecision::WaitUntil(ms(2) + quiet)
-        );
-        assert_eq!(
-            worker.decide(ms(2) + quiet - Duration::from_millis(1), false),
-            PublishDecision::WaitUntil(ms(2) + quiet)
-        );
-
-        // No TUI redraw arrives; once `quiet` elapses, the resized screen publishes cleanly.
-        assert_eq!(
-            worker.decide(ms(2) + quiet, false),
-            PublishDecision::PublishNow
+            PublishDecision::PublishNow,
+            "resized CELLS (FULL) must publish immediately without a 20 ms stall"
         );
         worker.publish(false, true, true);
         worker.coalescer.record_published();
@@ -3218,14 +3072,14 @@ mod tests {
         let slot = shared.published.lock().unwrap();
         assert_eq!((slot.screen.cols, slot.screen.rows), (100, 30));
         assert_eq!(screen_text::row_text(&slot.screen, 0), "$");
+        assert!(slot.pending_delta.delta.resized);
     }
 
-    /// `blank_since_resize`, `SYNC_ACTIVE`, and `USES_SYNC` clear holds all compose cleanly
-    /// with a requested-resize `CELLS (FULL)`: a TUI that clears the screen right after the
-    /// resize stays held past `resize_redraw_quiet` until it repaints (or `resize_redraw_max`
-    /// expires), and an open `SYNC_ACTIVE` frame stays held past both.
+    /// After an immediate resized `CELLS (FULL)` publishes and room returns, `blank_since_resize`,
+    /// `SYNC_ACTIVE` (`?2026h`), and `USES_SYNC` clear-holds all remain intact for subsequent
+    /// post-resize redraws.
     #[test]
-    fn requested_resize_preserves_blank_and_sync_holds() {
+    fn post_resize_blank_clear_and_sync_active_holds_remain_intact() {
         use std::time::Duration;
         use termd_client::cells::cells_flags;
 
@@ -3245,27 +3099,22 @@ mod tests {
         worker.coalescer.record_published();
         shared.room.set_state(room::FREE);
 
-        // Subcase 1: TUI clears screen right after requested-resize FULL -> stays held past
-        // `resize_redraw_quiet` via `blank_since_resize` until TUI paints (or 300 ms cap).
-        shared.note_resize_request(100, 30);
-        assert!(shared.resize_asked.swap(false, Ordering::AcqRel));
-        worker.note_resize_asked(
-            ms(1),
-            unpack_size(shared.requested_size.swap(0, Ordering::AcqRel)),
-        );
+        // Subcase 1: Resized FULL publishes immediately; subsequent blank clear from TUI stays
+        // held past `resize_redraw_quiet` via `blank_since_resize` until repaint or max cap.
+        worker.coalescer.note_resize(ms(1));
+        worker.text_at_resize = worker.text_weight();
+        worker.output_since_resize_ask = false;
         worker.on_state_at(state_event_sized(2, 100, 30), ms(2));
         worker.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 100, 30, &full_line),
             ms(2),
         );
-        assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishMeta);
-        worker.publish(false, true, false);
-        worker.coalescer.record_meta_published();
-        assert_eq!(
-            worker.decide(ms(2), false),
-            PublishDecision::WaitUntil(ms(2) + policy.resize_redraw_quiet)
-        );
-        // TUI clears screen at +5 ms (a FULL frame always carries frame_id = 1).
+        assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishNow);
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        shared.room.set_state(room::FREE);
+
+        // TUI clears screen at +5 ms (same-size FULL -> non-lifecycle -> enters resize hold).
         worker.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 100, 30, ""),
             ms(5),
@@ -3274,7 +3123,7 @@ mod tests {
         assert_eq!(
             worker.decide(ms(5) + policy.resize_redraw_quiet, false),
             PublishDecision::WaitUntil(cap),
-            "blank screen after requested resize must stay held until repaint or cap"
+            "blank screen after resize must stay held until repaint or cap"
         );
         // TUI repaints at +60 ms -> publishes once quiet at +80 ms.
         let repainted = "Y".repeat(60);
@@ -3291,23 +3140,21 @@ mod tests {
         );
         shared.room.set_state(room::FREE);
 
-        // Subcase 2: Requested-resize FULL with `SYNC_ACTIVE` stays held past both `quiet`
-        // AND `resize_redraw_max` until the sync frame closes.
+        // Subcase 2: Post-resize `SYNC_ACTIVE` (`?2026h`) delta stays held past both `quiet`
+        // AND `resize_redraw_max` until the sync frame closes, and `USES_SYNC` clear-hold works.
         let t1 = ms(400);
-        shared.note_resize_request(120, 36);
-        assert!(shared.resize_asked.swap(false, Ordering::AcqRel));
-        worker.note_resize_asked(
-            t1,
-            unpack_size(shared.requested_size.swap(0, Ordering::AcqRel)),
-        );
+        worker.on_state_at(state_event_sized(3, 120, 36), t1);
         worker.on_cells_at(
-            &cells_payload_sized(
-                1,
-                cells_flags::FULL | cells_flags::SYNC_ACTIVE,
-                120,
-                36,
-                "half-sync-frame",
-            ),
+            &cells_payload_sized(1, cells_flags::FULL, 120, 36, &repainted),
+            t1,
+        );
+        assert_eq!(worker.decide(t1, false), PublishDecision::PublishNow);
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        shared.room.set_state(room::FREE);
+
+        worker.on_cells_at(
+            &cells_payload_sized(2, cells_flags::SYNC_ACTIVE, 120, 36, "half-sync-frame"),
             t1 + Duration::from_millis(1),
         );
         let past_max = t1 + policy.resize_redraw_max + Duration::from_millis(50);
@@ -3316,23 +3163,49 @@ mod tests {
                 worker.decide(past_max, worker.sync_active()),
                 PublishDecision::WaitUntil(_)
             ),
-            "SYNC_ACTIVE requested-resize FULL must not tear even past resize_redraw_max"
+            "SYNC_ACTIVE frame must not tear even past resize_redraw_max"
         );
         worker.on_cells_at(
-            &cells_payload_sized(2, cells_flags::USES_SYNC, 120, 36, "complete-sync-frame"),
+            &cells_payload_sized(3, cells_flags::USES_SYNC, 120, 36, "complete-sync-frame"),
             past_max,
         );
         assert_eq!(
             worker.decide(past_max, worker.sync_active()),
             PublishDecision::PublishNow
         );
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        shared.room.set_state(room::FREE);
+
+        // Blank clear after `USES_SYNC` engages `clear_awaits_frame` until next non-empty redraw.
+        // Same-size `FULL` with empty rows clears the whole screen and is non-lifecycle.
+        let t_clear = past_max + Duration::from_millis(10);
+        worker.on_cells_at(
+            &cells_payload_sized(1, cells_flags::FULL, 120, 36, ""),
+            t_clear,
+        );
+        assert!(worker.clear_awaits_frame);
+        assert!(matches!(
+            worker.decide(t_clear, worker.sync_active()),
+            PublishDecision::WaitUntil(_)
+        ));
+        worker.on_cells_at(
+            &cells_payload_sized(2, 0, 120, 36, "after-clear"),
+            t_clear + Duration::from_millis(5),
+        );
+        assert!(!worker.clear_awaits_frame);
+        assert_eq!(
+            worker.decide(t_clear + Duration::from_millis(5), worker.sync_active()),
+            PublishDecision::PublishNow
+        );
     }
 
-    /// Preserves the `ec807ff6` invariant: while `!has_room`, a requested-resize `CELLS (FULL)`
-    /// NEVER publishes and NEVER enters `WaitUntil` (which would grant wire `CREDIT`). Once
-    /// room returns inside `resize_redraw_quiet`, the resize hold picks up and grants credit.
+    /// Preserves the `ec807ff6` invariant: while `!has_room`, resized non-lifecycle output
+    /// (both a post-resize delta and a same-size `FULL`) NEVER publishes and NEVER enters
+    /// `WaitUntil` (which would grant wire `CREDIT`), even after `resize_redraw_quiet` and
+    /// `resize_redraw_max` expire.
     #[test]
-    fn requested_resize_without_room_never_publishes_or_grants_credit() {
+    fn post_resize_non_lifecycle_output_without_room_respects_waitroom() {
         use std::time::Duration;
         use termd_client::cells::cells_flags;
 
@@ -3342,36 +3215,34 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
 
-        // Initial screen publishes and SPENDS room (`!has_room`).
+        // Resized FULL publishes immediately and SPENDS room (`!has_room`).
         worker.on_state_at(state_event_sized(1, 80, 24), t0);
         worker.on_cells_at(&cells_payload_sized(1, cells_flags::FULL, 80, 24, "v1"), t0);
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        shared.room.set_state(room::FREE);
+
+        worker.on_state_at(state_event_sized(2, 100, 30), ms(2));
+        worker.on_cells_at(
+            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "resized-v1"),
+            ms(2),
+        );
+        assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishNow);
         worker.publish(false, true, true);
         worker.coalescer.record_published();
         assert_eq!(shared.room.state(), room::SPENT);
         let seq0 = shared.room.seq();
 
-        // Request resize while `!has_room`.
-        shared.note_resize_request(100, 30);
-        assert!(shared.resize_asked.swap(false, Ordering::AcqRel));
-        worker.note_resize_asked(
-            ms(1),
-            unpack_size(shared.requested_size.swap(0, Ordering::AcqRel)),
-        );
-        worker.on_state_at(state_event_sized(2, 100, 30), ms(2));
+        // While `!has_room`, a post-resize non-lifecycle delta arrives -> MUST return WaitRoom
+        // (never WaitUntil, never PublishNow), even past `quiet` and `resize_redraw_max`.
         worker.on_cells_at(
-            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "raw-pre-sigwinch"),
-            ms(2),
+            &cells_payload_sized(2, 0, 100, 30, "post-resize-delta"),
+            ms(4),
         );
         assert!(worker.credit_owed);
-
-        // Metadata goes out alone; screen stays parked in `WaitRoom` (never `WaitUntil`, never
-        // `PublishNow`), even past `quiet` and `resize_redraw_max`.
-        assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishMeta);
-        worker.publish(false, true, false);
-        worker.coalescer.record_meta_published();
-        assert_eq!(worker.decide(ms(2), false), PublishDecision::WaitRoom);
+        assert_eq!(worker.decide(ms(4), false), PublishDecision::WaitRoom);
         assert_eq!(
-            worker.decide(ms(2) + quiet, false),
+            worker.decide(ms(4) + quiet, false),
             PublishDecision::WaitRoom
         );
         assert_eq!(
@@ -3379,45 +3250,28 @@ mod tests {
             PublishDecision::WaitRoom,
             "expired resize hold must still wait for room"
         );
-        assert!(worker.credit_owed, "no credit granted while !has_room");
+        assert!(worker.credit_owed, "zero wire CREDIT while !has_room");
         assert_eq!(shared.room.seq(), seq0);
         assert_eq!(
             screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
-            "v1"
+            "resized-v1"
         );
 
-        // If room returns before `quiet` elapses (on a fresh resize), the hold picks up cleanly
-        // and measures the full `quiet` window from when room returns (and credit can be granted).
-        let mut worker2 = live_cells_worker(&dummy_shared());
-        worker2.on_cells_at(&cells_payload_sized(1, cells_flags::FULL, 80, 24, "v1"), t0);
-        worker2.publish(false, true, true);
-        worker2.coalescer.record_published();
-        worker2.shared.note_resize_request(100, 30);
-        assert!(worker2.shared.resize_asked.swap(false, Ordering::AcqRel));
-        worker2.note_resize_asked(
-            ms(1),
-            unpack_size(worker2.shared.requested_size.swap(0, Ordering::AcqRel)),
+        // Same-size FULL while `!has_room` is also non-lifecycle -> still WaitRoom.
+        worker.on_cells_at(
+            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "same-size-full"),
+            ms(510),
         );
-        worker2.on_cells_at(
-            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "raw-pre-sigwinch"),
-            ms(2),
-        );
-        assert_eq!(worker2.decide(ms(2), false), PublishDecision::WaitRoom);
-        worker2.shared.room.set_state(room::FREE);
-        assert_eq!(
-            worker2.decide(ms(5), false),
-            PublishDecision::WaitUntil(ms(5) + quiet)
-        );
-        assert_eq!(
-            worker2.decide(ms(8), false),
-            PublishDecision::WaitUntil(ms(5) + quiet),
-            "subsequent poll while room stays free must keep the same deadline"
-        );
+        assert_eq!(worker.decide(ms(510), false), PublishDecision::WaitRoom);
+        assert_eq!(shared.room.seq(), seq0);
+
+        // Once room returns (past the resize hold), publishes immediately.
+        shared.room.set_state(room::FREE);
+        assert_eq!(worker.decide(ms(511), false), PublishDecision::PublishNow);
     }
 
-    /// Initial subscribe, unrequested external resize (even after a same-size attach take or
-    /// after an earlier requested resize finished), unsuspend, and scrollback exit all stay
-    /// immediate lifecycle boundaries (`PublishNow` even while `!has_room`).
+    /// Initial subscribe, external and requested resizes, unsuspend, and scrollback exit all
+    /// remain immediate lifecycle boundaries (`PublishNow` even while `!has_room`).
     #[test]
     fn lifecycle_boundaries_stay_immediate_even_without_room() {
         use std::time::Duration;
@@ -3428,18 +3282,8 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
 
-        // 1. Same-size attach request (`80x24` -> `80x24`) must NOT arm `resize_asked`.
-        shared.note_resize_request(80, 24);
-        assert!(!shared.resize_asked.load(Ordering::Acquire));
-
-        // 2. Even if a different-size attach resize was queued BEFORE initial subscribe `FULL`
-        //    arrived, initial subscribe `FULL` still publishes immediately (`resync_full`).
-        shared.note_resize_request(120, 40);
-        assert!(shared.resize_asked.swap(false, Ordering::AcqRel));
-        worker.note_resize_asked(
-            t0,
-            unpack_size(shared.requested_size.swap(0, Ordering::AcqRel)),
-        );
+        // 1. Initial subscribe FULL publishes immediately even if `!has_room` and resize_asked.
+        worker.coalescer.note_resize(t0);
         shared.room.set_state(room::SPENT);
         worker.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 80, 24, "initial-sub"),
@@ -3448,14 +3292,12 @@ mod tests {
         assert_eq!(
             worker.decide(ms(1), false),
             PublishDecision::PublishNow,
-            "initial subscribe FULL must remain lifecycle = true (zero 20 ms attach delay)"
+            "initial subscribe FULL must remain lifecycle = true"
         );
         worker.publish(false, true, true);
         worker.coalescer.record_published();
 
-        // 3. Unrequested external resize (another client resized; no resize requested by us)
-        //    arriving as `EVENT state(new_size)` + `CELLS (FULL, new_size)` publishes
-        //    immediately even while `!has_room`.
+        // 2. Unrequested external resize publishes immediately even while `!has_room`.
         let shared2 = dummy_shared();
         let mut worker2 = live_cells_worker(&shared2);
         worker2.on_state_at(state_event_sized(1, 80, 24), t0);
@@ -3475,15 +3317,15 @@ mod tests {
         assert_eq!(
             worker2.decide(ms(5), false),
             PublishDecision::PublishNow,
-            "unrequested external resize must stay lifecycle = true"
+            "external resize FULL must stay lifecycle = true"
         );
         worker2.publish(false, true, true);
         worker2.coalescer.record_published();
 
-        // 4. Unsuspend FULL publishes immediately even while `!has_room`.
+        // 3. Unsuspend FULL publishes immediately even while `!has_room`.
         worker2.on_visibility(false, false);
         worker2.on_visibility(true, true);
-        worker2.coalescer.record_published(); // simulate any reveal meta flush before FULL
+        worker2.coalescer.record_published();
         shared2.room.set_state(room::SPENT);
         worker2.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 120, 34, "unsuspended"),
@@ -3497,8 +3339,7 @@ mod tests {
         worker2.publish(false, true, true);
         worker2.coalescer.record_published();
 
-        // 5. Scrollback exit FULL publishes immediately even if a resize hold is armed and
-        //    `!has_room`.
+        // 4. Scrollback enter (`FULL | VIEW`) and scrollback exit (`FULL` live): both immediate!
         worker2.on_cells_at(
             &cells_payload_sized(
                 1,
@@ -3514,13 +3355,8 @@ mod tests {
         worker2.coalescer.record_published();
         assert!(worker2.viewing_scrollback);
 
-        worker2.note_resize_asked(ms(16), Some((130, 36)));
         shared2.room.set_state(room::SPENT);
         worker2.on_state_at(state_event_sized(3, 130, 36), ms(17));
-        assert!(
-            worker2.viewing_scrollback,
-            "cells adopt_size keeps viewing_scrollback until live FULL lands"
-        );
         worker2.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 130, 36, "back-live"),
             ms(17),
@@ -3533,17 +3369,16 @@ mod tests {
         assert!(!worker2.viewing_scrollback);
     }
 
-    /// If `EVENT state(new_size)` arrives *after* the requested-resize `CELLS (FULL, new_size)`,
-    /// `adopt_size` must extend the hold window without clearing `held_output_at`, so the held
-    /// pre-`SIGWINCH` screen never leaks prematurely.
+    /// If `CELLS (FULL, new_size)` arrives before `EVENT state(new_size)`, the resized screen
+    /// publishes immediately and the trailing `EVENT state` updates metadata cleanly without
+    /// stalling.
     #[test]
-    fn state_arriving_after_requested_resize_full_keeps_hold_intact() {
+    fn requested_resize_full_publishes_immediately_even_if_state_arrives_after() {
         use std::time::Duration;
         use termd_client::cells::cells_flags;
 
         let shared = dummy_shared();
         let mut worker = live_cells_worker(&shared);
-        let quiet = worker.policy.resize_redraw_quiet;
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
 
@@ -3556,198 +3391,30 @@ mod tests {
         worker.coalescer.record_published();
         shared.room.set_state(room::FREE);
 
-        shared.note_resize_request(100, 30);
-        assert!(shared.resize_asked.swap(false, Ordering::AcqRel));
-        worker.note_resize_asked(
-            ms(1),
-            unpack_size(shared.requested_size.swap(0, Ordering::AcqRel)),
-        );
-
-        // CELLS(FULL) lands BEFORE EVENT state.
+        worker.coalescer.note_resize(ms(1));
         worker.on_cells_at(
-            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "raw-pre-sigwinch"),
+            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "resized-first"),
             ms(2),
         );
+        assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishNow);
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
         assert_eq!(
-            worker.decide(ms(2), false),
-            PublishDecision::WaitUntil(ms(2) + quiet)
+            screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
+            "resized-first"
         );
+        assert_eq!(shared.room.state(), room::SPENT);
 
-        // EVENT state(100, 30) lands 1 ms later: metadata publishes alone, screen stays held!
+        // Trailing EVENT state(100, 30) publishes metadata without touching the screen or waiting.
         worker.on_state_at(state_event_sized(2, 100, 30), ms(3));
         assert_eq!(worker.decide(ms(3), false), PublishDecision::PublishMeta);
         worker.publish(false, true, false);
         worker.coalescer.record_meta_published();
-        assert_eq!(
-            worker.decide(ms(3), false),
-            PublishDecision::WaitUntil(ms(2) + quiet),
-            "adopt_size must not clear held_output_at and leak pre-SIGWINCH FULL"
-        );
-    }
-
-    /// Counterfactual test for the `WaitRoom` credit-starved quiet clock bug:
-    /// while `!has_room`, `WaitRoom` deliberately withholds wire `CREDIT`, so `g3d-termd`
-    /// cannot send the TUI's `SIGWINCH` redraw. When room returns after `> resize_redraw_quiet`
-    /// (still `< resize_redraw_max`), the quiet clock must refresh to `now` so `decide` returns
-    /// `WaitUntil` (allowing `CREDIT` to be granted for the TUI redraw) instead of `PublishNow`
-    /// on the raw pre-`SIGWINCH` grid — while still strictly honoring `resize_redraw_max`.
-    #[test]
-    fn requested_resize_waitroom_refreshes_quiet_clock_when_room_returns_within_max() {
-        use std::time::Duration;
-        use termd_client::cells::cells_flags;
-
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-
-        // Subcase 1: `!has_room` lasts `quiet + 10 ms` (still `< max`).
-        // Room returns -> `WaitUntil(t_room + quiet)` -> credit granted -> TUI redraw arrives
-        // -> Stage receives 1 single publication with the TUI redraw.
-        let shared = dummy_shared();
-        let mut worker = live_cells_worker(&shared);
-        let policy = worker.policy;
-        let quiet = policy.resize_redraw_quiet;
-        let max = policy.resize_redraw_max;
-
-        worker.on_state_at(state_event_sized(1, 80, 24), t0);
-        worker.on_cells_at(&cells_payload_sized(1, cells_flags::FULL, 80, 24, "v1"), t0);
-        worker.publish(false, true, true);
-        worker.coalescer.record_published();
-        assert_eq!(shared.room.state(), room::SPENT);
-        let seq0 = shared.room.seq();
-
-        shared.note_resize_request(100, 30);
-        assert!(shared.resize_asked.swap(false, Ordering::AcqRel));
-        worker.note_resize_asked(
-            ms(1),
-            unpack_size(shared.requested_size.swap(0, Ordering::AcqRel)),
-        );
-        worker.on_state_at(state_event_sized(2, 100, 30), ms(2));
-        worker.on_cells_at(
-            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "raw-pre-sigwinch"),
-            ms(2),
-        );
-        assert!(worker.credit_owed);
-
-        // Metadata goes out alone; screen parks in `WaitRoom` with zero credit granted.
-        assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishMeta);
-        worker.publish(false, true, false);
-        worker.coalescer.record_meta_published();
-        assert_eq!(worker.decide(ms(2), false), PublishDecision::WaitRoom);
-
-        // Even past `quiet`, while `!has_room` holds, STILL WaitRoom with zero credit/publish.
-        let t_still_blocked = ms(2) + quiet + Duration::from_millis(5);
-        assert_eq!(
-            worker.decide(t_still_blocked, false),
-            PublishDecision::WaitRoom
-        );
-        assert!(worker.credit_owed, "no credit granted while !has_room");
-        assert_eq!(shared.room.seq(), seq0);
-
-        // Room returns at `quiet + 10 ms` (still `< max`): quiet clock refreshes to `t_room`.
-        let t_room = ms(2) + quiet + Duration::from_millis(10);
-        assert!(t_room < ms(2) + max);
-        shared.room.set_state(room::FREE);
-        assert_eq!(
-            worker.decide(t_room, false),
-            PublishDecision::WaitUntil(t_room + quiet),
-            "returning room after credit-starved WaitRoom must refresh quiet clock, not PublishNow"
-        );
-        // Subsequent poll before `t_room + quiet` must keep the same deadline (no infinite push).
-        assert_eq!(
-            worker.decide(t_room + Duration::from_millis(5), false),
-            PublishDecision::WaitUntil(t_room + quiet)
-        );
-        // WaitUntil arm grants wire CREDIT so daemon sends TUI's SIGWINCH redraw.
-        worker.grant_credit();
-        assert!(!worker.credit_owed);
-
-        // Daemon sends TUI redraw delta at `t_room + 8 ms` -> coalesces into 1 clean publish.
-        let t_tui = t_room + Duration::from_millis(8);
-        worker.on_cells_at(
-            &cells_payload_sized(2, 0, 100, 30, "tui-after-waitroom"),
-            t_tui,
-        );
-        assert_eq!(
-            worker.decide(t_tui, false),
-            PublishDecision::WaitUntil(t_tui + quiet)
-        );
-        assert_eq!(
-            worker.decide(t_tui + quiet, false),
-            PublishDecision::PublishNow
-        );
-        worker.publish(false, true, true);
-        worker.coalescer.record_published();
-        assert_eq!(
-            shared.room.seq(),
-            seq0 + 1,
-            "must publish exactly once with the TUI redraw"
-        );
         let slot = shared.published.lock().unwrap();
         assert_eq!((slot.screen.cols, slot.screen.rows), (100, 30));
-        assert_eq!(screen_text::row_text(&slot.screen, 0), "tui-after-waitroom");
-        assert!(slot.pending_delta.delta.resized);
-        drop(slot);
-
-        // Subcase 2: Room returns near `resize_redraw_max` (`max - 5 ms`):
-        // refreshed quiet deadline must still be clamped to `resize_hold_until` (never extend max).
-        let shared2 = dummy_shared();
-        let mut worker2 = live_cells_worker(&shared2);
-        worker2.on_state_at(state_event_sized(1, 80, 24), t0);
-        worker2.on_cells_at(&cells_payload_sized(1, cells_flags::FULL, 80, 24, "v1"), t0);
-        worker2.publish(false, true, true);
-        worker2.coalescer.record_published();
-        worker2.note_resize_asked(ms(1), Some((100, 30)));
-        worker2.on_state_at(state_event_sized(2, 100, 30), ms(2));
-        worker2.on_cells_at(
-            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "raw-pre-sigwinch"),
-            ms(2),
-        );
-        assert_eq!(worker2.decide(ms(2), false), PublishDecision::PublishMeta);
-        worker2.publish(false, true, false);
-        worker2.coalescer.record_meta_published();
-        assert_eq!(worker2.decide(ms(2), false), PublishDecision::WaitRoom);
-
-        let hold_cap = ms(2) + max;
-        let t_near_cap = hold_cap - Duration::from_millis(5);
-        shared2.room.set_state(room::FREE);
         assert_eq!(
-            worker2.decide(t_near_cap, false),
-            PublishDecision::WaitUntil(hold_cap),
-            "refreshed quiet deadline must clamp to resize_hold_until"
+            slot.meta.state_event.as_ref().map(|s| (s.cols, s.rows)),
+            Some((100, 30))
         );
-        assert_eq!(
-            worker2.decide(hold_cap, false),
-            PublishDecision::PublishNow,
-            "resize_redraw_max cap must still fire cleanly"
-        );
-
-        // Subcase 3: Room returns AFTER `resize_redraw_max` (`max + 10 ms` and exact `max`):
-        // `resize_hold_until` already expired -> publishes immediately without hanging!
-        for extra_ms in [0u64, 10u64] {
-            let shared3 = dummy_shared();
-            let mut worker3 = live_cells_worker(&shared3);
-            worker3.on_state_at(state_event_sized(1, 80, 24), t0);
-            worker3.on_cells_at(&cells_payload_sized(1, cells_flags::FULL, 80, 24, "v1"), t0);
-            worker3.publish(false, true, true);
-            worker3.coalescer.record_published();
-            worker3.note_resize_asked(ms(1), Some((100, 30)));
-            worker3.on_state_at(state_event_sized(2, 100, 30), ms(2));
-            worker3.on_cells_at(
-                &cells_payload_sized(1, cells_flags::FULL, 100, 30, "raw-pre-sigwinch"),
-                ms(2),
-            );
-            assert_eq!(worker3.decide(ms(2), false), PublishDecision::PublishMeta);
-            worker3.publish(false, true, false);
-            worker3.coalescer.record_meta_published();
-            assert_eq!(worker3.decide(ms(2), false), PublishDecision::WaitRoom);
-
-            let t_past_max = ms(2) + max + Duration::from_millis(extra_ms);
-            shared3.room.set_state(room::FREE);
-            assert_eq!(
-                worker3.decide(t_past_max, false),
-                PublishDecision::PublishNow,
-                "returning room at/after resize_redraw_max (+{extra_ms}ms) must publish immediately"
-            );
-        }
     }
 }
