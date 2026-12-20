@@ -1686,15 +1686,27 @@ struct ActivePaste {
     held: VecDeque<AsyncCmd>,
 }
 
+/// Writes one input event and goes on without the daemon's answer to it: this thread serves every
+/// terminal of the hub, and waiting made each key cost a round trip to the daemon before the next
+/// key of any terminal could be written (the trip is a network's when the daemon is on another
+/// host). The daemon takes a connection's requests in order, so the events still arrive as typed.
 fn send_immediate_input(termd: &TermdHandle, cmd: AsyncCmd) {
     match cmd {
         AsyncCmd::Key { handle, id, key } => {
-            if let Err(e) = termd.key(handle, &key) {
+            let refused = {
+                let (id, code) = (id.clone(), key.code.clone());
+                move |e| log::warn!("terminal {id}: key {code:?} was not sent: {e}")
+            };
+            if let Err(e) = termd.send_key(handle, &key, refused) {
                 log::warn!("terminal {id}: key {:?} was not sent: {e}", key.code);
             }
         }
         AsyncCmd::Mouse { handle, id, mouse } => {
-            if let Err(e) = termd.mouse(handle, &mouse) {
+            let refused = {
+                let id = id.clone();
+                move |e| log::warn!("terminal {id}: mouse event was not sent: {e}")
+            };
+            if let Err(e) = termd.send_mouse(handle, &mouse, refused) {
                 log::warn!("terminal {id}: mouse event was not sent: {e}");
             }
         }

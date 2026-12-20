@@ -612,9 +612,45 @@ enum PendingEffect {
 }
 
 struct PendingReq {
-    tx: mpsc::SyncSender<Result<Vec<u8>, Error>>,
+    reply: ReplyTo,
     effect: PendingEffect,
 }
+
+/// Where a request's answer goes.
+enum ReplyTo {
+    /// A caller is blocked in [`TermdHandle::wait`] for it.
+    Waiter(mpsc::SyncSender<Result<Vec<u8>, Error>>),
+    /// Nobody waits ([`TermdHandle::send_key`]): a refusal, or the connection dropping first, is
+    /// handed to this on the reader thread.
+    Detached(Box<dyn FnOnce(Error) + Send>),
+}
+
+impl ReplyTo {
+    fn is_detached(&self) -> bool {
+        matches!(self, ReplyTo::Detached(_))
+    }
+
+    /// Hands over the answer. Never call it holding one of [`Shared`]'s locks: a detached
+    /// request's callback is the caller's code.
+    fn deliver(self, outcome: Result<Vec<u8>, Error>) {
+        match self {
+            ReplyTo::Waiter(tx) => {
+                let _ = tx.send(outcome);
+            }
+            ReplyTo::Detached(on_failed) => {
+                if let Err(err) = outcome {
+                    on_failed(err);
+                }
+            }
+        }
+    }
+}
+
+/// The most input requests sent without waiting ([`TermdHandle::send_key`],
+/// [`TermdHandle::send_mouse`]) that may be unanswered at once. The next one waits for its own
+/// answer, and answers come in order, so that wait is for all of them: a daemon or a link that
+/// falls behind holds the sender back instead of growing the table of pending requests.
+const MAX_UNANSWERED_INPUT: usize = 64;
 
 /// Requests that go out in one write, so nothing can land between them.
 #[derive(Default)]
@@ -632,8 +668,25 @@ struct AwaitedReply {
 
 struct ConnState {
     pending: HashMap<u64, PendingReq>,
+    /// How many of `pending` are [`ReplyTo::Detached`].
+    detached: usize,
     reconnecting: bool,
     fatal: Option<DisconnectFatal>,
+}
+
+impl ConnState {
+    fn take_pending(&mut self, req: u64) -> Option<PendingReq> {
+        let pending = self.pending.remove(&req)?;
+        if pending.reply.is_detached() {
+            self.detached -= 1;
+        }
+        Some(pending)
+    }
+
+    fn take_all_pending(&mut self) -> Vec<PendingReq> {
+        self.detached = 0;
+        self.pending.drain().map(|(_, pending)| pending).collect()
+    }
 }
 
 struct SubTable {
@@ -959,6 +1012,36 @@ impl TermdHandle {
         Ok(())
     }
 
+    /// [`key`](Self::key) without the wait for the daemon's answer: returns once the event is
+    /// written, so a key costs its sender one trip to the daemon and not a round trip before the
+    /// next can go. Events sent this way reach the terminal in the order they were sent. A
+    /// refusal, or the connection dropping before the answer, goes to `on_failed` on the reader
+    /// thread, which must not block. When the daemon has fallen 64 answers behind, this waits
+    /// for the answer as `key` does, and a failure is then the returned error.
+    pub fn send_key(
+        &self,
+        handle: u32,
+        key: &Key,
+        on_failed: impl FnOnce(Error) + Send + 'static,
+    ) -> Result<(), Error> {
+        let mut wire_key = key.clone();
+        wire_key.handle = handle;
+        self.send_detached(Op::Key(wire_key), Box::new(on_failed))
+    }
+
+    /// [`mouse`](Self::mouse) without the wait for the daemon's answer, as
+    /// [`send_key`](Self::send_key) is to `key`.
+    pub fn send_mouse(
+        &self,
+        handle: u32,
+        ev: &Mouse,
+        on_failed: impl FnOnce(Error) + Send + 'static,
+    ) -> Result<(), Error> {
+        let mut wire_mouse = ev.clone();
+        wire_mouse.handle = handle;
+        self.send_detached(Op::Mouse(wire_mouse), Box::new(on_failed))
+    }
+
     /// Pastes `text` into `handle` (`allow_unsafe: true`), streaming in chunks with `more: true`
     /// when `text` exceeds a single frame's budget.
     pub fn paste(&self, handle: u32, text: &str) -> Result<(), Error> {
@@ -1263,8 +1346,53 @@ impl TermdHandle {
         }
         let (tx, rx) = mpsc::sync_channel(1);
         burst.bytes.extend_from_slice(&wire_bytes);
-        burst.pending.push((req, PendingReq { tx, effect }));
+        burst.pending.push((
+            req,
+            PendingReq {
+                reply: ReplyTo::Waiter(tx),
+                effect,
+            },
+        ));
         Ok(AwaitedReply { req, name, rx })
+    }
+
+    /// Sends `op` and returns once it is written, without waiting for the daemon's answer:
+    /// `on_failed` gets a refusal, or the connection's loss before the answer, on the reader
+    /// thread. With [`MAX_UNANSWERED_INPUT`] of these unanswered it waits for this one's answer
+    /// instead, and a failure is then the returned error.
+    fn send_detached(&self, op: Op, on_failed: Box<dyn FnOnce(Error) + Send>) -> Result<(), Error> {
+        let behind = {
+            let state = self.shared.conn.lock().expect("conn mutex poisoned");
+            state.detached >= MAX_UNANSWERED_INPUT
+        };
+        if behind {
+            let _: WrittenReply = self.request(op)?;
+            return Ok(());
+        }
+        self.wait_until_writable()?;
+        let name = op_name(&op);
+        let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
+        let wire_bytes = encode_request(req, op);
+        let payload_len = wire_bytes.len() - frame::HEADER_LEN;
+        let max_frame = self.shared.max_frame_bytes();
+        if payload_len > max_frame {
+            return Err(Error::Wire(WireError::new(
+                code::TOO_LARGE,
+                format!(
+                    "the `{name}` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
+                ),
+            )));
+        }
+        self.send(Burst {
+            bytes: wire_bytes,
+            pending: vec![(
+                req,
+                PendingReq {
+                    reply: ReplyTo::Detached(on_failed),
+                    effect: PendingEffect::None,
+                },
+            )],
+        })
     }
 
     /// Registers every staged request, then writes them all in one go.
@@ -1275,6 +1403,11 @@ impl TermdHandle {
             if let Some(ref fatal) = state.fatal {
                 return Err(fatal.to_error());
             }
+            state.detached += burst
+                .pending
+                .iter()
+                .filter(|(_, pending)| pending.reply.is_detached())
+                .count();
             state.pending.extend(burst.pending);
         }
         let written = {
@@ -1293,7 +1426,8 @@ impl TermdHandle {
         let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
         let mut unanswered = false;
         for req in &reqs {
-            unanswered |= state.pending.remove(req).is_some();
+            // Not written: the caller gets the error, so a detached request's callback is dropped.
+            unanswered |= state.take_pending(*req).is_some();
         }
         if !unanswered {
             // The reader saw the drop first and answered them all: that answer says why.
@@ -1318,7 +1452,7 @@ impl TermdHandle {
             Ok(Err(err)) => Err(err),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-                state.pending.remove(&req);
+                state.take_pending(req);
                 Err(Error::Timeout { op: name, timeout })
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
@@ -1553,6 +1687,7 @@ impl Termd {
             next_req: AtomicU64::new(1),
             conn: Mutex::new(ConnState {
                 pending: HashMap::new(),
+                detached: 0,
                 reconnecting: false,
                 fatal: None,
             }),
@@ -2123,10 +2258,13 @@ fn classify_drop(err: &Error) -> DropVerdict {
 }
 
 fn begin_reconnecting(shared: &Shared, restart: bool, code: Option<&str>, message: &str) {
-    let mut state = shared.conn.lock().expect("conn mutex poisoned");
-    state.reconnecting = true;
-    for (_, pending) in state.pending.drain() {
-        let _ = pending.tx.send(Err(Error::Disconnected {
+    let dropped = {
+        let mut state = shared.conn.lock().expect("conn mutex poisoned");
+        state.reconnecting = true;
+        state.take_all_pending()
+    };
+    for pending in dropped {
+        pending.reply.deliver(Err(Error::Disconnected {
             restart,
             code: code.map(str::to_owned),
             message: message.to_owned(),
@@ -2151,15 +2289,16 @@ fn fail_all_pending(
             message: message.to_owned(),
         });
     }
-    for (_, pending) in state.pending.drain() {
-        let _ = pending.tx.send(Err(Error::Disconnected {
+    let dropped = state.take_all_pending();
+    shared.conn_cv.notify_all();
+    drop(state);
+    for pending in dropped {
+        pending.reply.deliver(Err(Error::Disconnected {
             restart,
             code: code_owned.clone(),
             message: message.to_owned(),
         }));
     }
-    shared.conn_cv.notify_all();
-    drop(state);
     if permanent {
         if let Ok(mut tx_slot) = shared.terminals_follow_tx.lock() {
             *tx_slot = None;
@@ -2697,7 +2836,7 @@ fn route_frame(
             if let Ok(head) = serde_json::from_slice::<ReplyHead>(&frame.payload) {
                 let waiter = {
                     let mut state = shared.conn.lock().expect("conn mutex poisoned");
-                    state.pending.remove(&head.req)
+                    state.take_pending(head.req)
                 };
                 if let Some(pending) = waiter {
                     let outcome = if head.ok {
@@ -2709,7 +2848,7 @@ fn route_frame(
                         Err(Error::Wire(wire_err))
                     };
                     apply_pending_effect(shared, pending.effect, &outcome);
-                    let _ = pending.tx.send(outcome);
+                    pending.reply.deliver(outcome);
                 }
             }
             true
@@ -3674,6 +3813,184 @@ mod tests {
 
         client.set_request_timeout(Duration::from_secs(2));
         client.ping().unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    fn key_named(text: &str) -> Key {
+        Key {
+            key: text.to_owned(),
+            text: text.to_owned(),
+            ..Key::default()
+        }
+    }
+
+    /// Answers the handshake, then hands back the stream and its decoder.
+    fn accept_and_welcome(listener: &UnixListener) -> (UnixStream, FrameDecoder) {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_raw_frame(&mut stream, &mut dec).unwrap();
+        stream
+            .write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-1", 1, 16 << 20),
+            ))
+            .unwrap();
+        (stream, dec)
+    }
+
+    #[test]
+    fn send_key_writes_each_key_without_the_answer_to_the_one_before() {
+        let scratch = ScratchDir::new("sendkey");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, mut dec) = accept_and_welcome(&listener);
+            // All three keys arrive with none of them answered: a client that waited for each
+            // answer would stop after the first and this read would time out.
+            let keys: Vec<serde_json::Value> = (0..3)
+                .map(|_| read_request(&mut stream, &mut dec))
+                .collect();
+            for (key, text) in keys.iter().zip(["a", "b", "c"]) {
+                assert_eq!(key["op"], "key");
+                assert_eq!(key["handle"], 7);
+                assert_eq!(key["text"], text, "keys arrive in the order they were sent");
+            }
+            reply_ok(&mut stream, &keys[0], serde_json::json!({"written": 1}));
+            let refusal = serde_json::json!({
+                "req": keys[1]["req"], "ok": false,
+                "error": {"code": "not_owner", "message": "only the owner types"},
+            });
+            stream
+                .write_all(&frame::encode_json(ty::REPLY, 0, &refusal))
+                .unwrap();
+            reply_ok(&mut stream, &keys[2], serde_json::json!({"written": 1}));
+            let ping = read_request(&mut stream, &mut dec);
+            assert_eq!(ping["op"], "ping");
+            reply_ok(&mut stream, &ping, serde_json::json!({}));
+            let _ = read_raw_frame(&mut stream, &mut dec);
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let (failed_tx, failed_rx) = mpsc::channel::<(&'static str, Error)>();
+        for text in ["a", "b", "c"] {
+            let failed_tx = failed_tx.clone();
+            client
+                .send_key(7, &key_named(text), move |err| {
+                    let _ = failed_tx.send((text, err));
+                })
+                .unwrap();
+        }
+        // Answers reach the reader in order, so once the ping's is in, each key's has been
+        // handled: the refusal went to its key's callback and the other two called nothing.
+        client.ping().unwrap();
+        let (text, err) = failed_rx
+            .try_recv()
+            .expect("the refused key's callback ran");
+        assert_eq!(text, "b");
+        assert!(err.is_code("not_owner"), "got {err:?}");
+        assert!(
+            failed_rx.try_recv().is_err(),
+            "an accepted key calls nothing"
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn send_key_waits_for_an_answer_once_the_daemon_is_too_far_behind() {
+        let scratch = ScratchDir::new("sendkeycap");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel::<usize>();
+        let (answer_tx, answer_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, mut dec) = accept_and_welcome(&listener);
+            // One more than may go unanswered: the last is the one its sender waits on.
+            let keys: Vec<serde_json::Value> = (0..=MAX_UNANSWERED_INPUT)
+                .map(|_| read_request(&mut stream, &mut dec))
+                .collect();
+            seen_tx.send(keys.len()).unwrap();
+            answer_rx.recv().unwrap();
+            for key in &keys {
+                reply_ok(&mut stream, key, serde_json::json!({"written": 1}));
+            }
+            let _ = read_raw_frame(&mut stream, &mut dec);
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        for _ in 0..MAX_UNANSWERED_INPUT {
+            client.send_key(7, &key_named("x"), |_| {}).unwrap();
+        }
+        let handle = client.handle();
+        let (done_tx, done_rx) = mpsc::channel::<Result<(), Error>>();
+        let sender = thread::spawn(move || {
+            let _ = done_tx.send(handle.send_key(7, &key_named("y"), |_| {}));
+        });
+        // The daemon has all of them, and the last sender is still inside its call: it returns
+        // only once the answers (which come in order, so every one before its own) are in.
+        assert_eq!(
+            seen_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            MAX_UNANSWERED_INPUT + 1
+        );
+        assert!(
+            matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "the key past the limit returned before any answer"
+        );
+        answer_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the waiting key returns once it is answered")
+            .unwrap();
+        sender.join().unwrap();
+        // With every answer in, the next key goes out without a wait again.
+        client.send_key(7, &key_named("z"), |_| {}).unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_dropped_connection_tells_each_unanswered_key_and_holds_no_lock_doing_it() {
+        let scratch = ScratchDir::new("sendkeydrop");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (drop_tx, drop_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, mut dec) = accept_and_welcome(&listener);
+            for _ in 0..2 {
+                let key = read_request(&mut stream, &mut dec);
+                assert_eq!(key["op"], "key");
+            }
+            drop_rx.recv().unwrap();
+            // A daemon that is leaving for good: no reconnect follows.
+            let bye = WireError::new(code::EXITING, "the namespace is leaving");
+            let _ = stream.write_all(&frame::encode_json(ty::ERROR, 0, &bye));
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let (failed_tx, failed_rx) = mpsc::channel::<bool>();
+        for _ in 0..2 {
+            let failed_tx = failed_tx.clone();
+            let handle = client.handle();
+            client
+                .send_key(7, &key_named("k"), move |_| {
+                    // The callback may use the client, so it must run with the connection's
+                    // state unlocked. `try_lock` says so without waiting on a lock that is held.
+                    let _ = failed_tx.send(handle.shared.conn.try_lock().is_ok());
+                })
+                .unwrap();
+        }
+        drop_tx.send(()).unwrap();
+        for _ in 0..2 {
+            let unlocked = failed_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("each unanswered key is told the connection dropped");
+            assert!(unlocked, "the callback ran under the connection's lock");
+        }
         drop(client);
         server.join().unwrap();
     }
