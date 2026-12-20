@@ -112,12 +112,23 @@ impl Rig {
         }
     }
 
-    /// Waits until the session's thread has taken in `frames` screen frames and is parked for
-    /// the consumer to use the screen that is out.
-    fn parked_after(&self, frames: u64) {
-        self.until("parked for the consumer", |s| {
-            s.stats().cells_frames >= frames && s.waiting_for_frame()
-        });
+    /// Waits until the session's thread is parked for the consumer to use the screen that is
+    /// out. Only where it was not parked before: after a presented frame, or a first screen.
+    fn parked(&self) {
+        self.until(
+            "parked for the consumer",
+            TerminalSession::waiting_for_frame,
+        );
+    }
+
+    /// The daemon sends a frame while the screen that is out has not been used. Returns once
+    /// the session's thread has taken the frame in and is parked with a screen it may not
+    /// hand over (its count of such waits moved: being parked alone would not say that this
+    /// frame was looked at).
+    fn frame_that_waits(&mut self, text: &str) {
+        let waits = self.session.stats().room_waits;
+        self.frame(text);
+        self.until("a screen waits for room", |s| s.stats().room_waits > waits);
     }
 
     /// What the daemon read from the session before a marker sent now: the grants made up to
@@ -161,9 +172,8 @@ fn a_host_that_presents_frames_gets_one_screen_for_each_one_it_shows() {
     let mut rig = Rig::cells("frames", PublishPace::Frames);
     let handed_over = rig.session.stats().publishes;
 
-    rig.frame("two");
-    rig.frame("three");
-    rig.parked_after(3);
+    rig.frame_that_waits("two");
+    rig.frame_that_waits("three");
     assert!(!rig.session.pump(), "nothing is handed over meanwhile");
     assert_eq!(rig.session.row_text(0), "ready");
     assert_eq!(rig.session.stats().publishes, handed_over);
@@ -177,8 +187,7 @@ fn a_host_that_presents_frames_gets_one_screen_for_each_one_it_shows() {
     );
 
     // And again from there: taking the screen is not using it.
-    rig.frame("four");
-    rig.parked_after(4);
+    rig.frame_that_waits("four");
     assert!(!rig.session.pump());
     assert_eq!(rig.session.row_text(0), "three");
     rig.session.frame_presented();
@@ -201,8 +210,7 @@ fn a_consumer_with_no_frames_gets_the_next_screen_by_taking_the_last() {
 #[test]
 fn what_is_not_screen_content_does_not_wait_for_room() {
     let mut rig = Rig::cells("meta", PublishPace::Frames);
-    rig.frame("two");
-    rig.parked_after(2);
+    rig.frame_that_waits("two");
 
     rig.mock
         .event(rig.handle, &serde_json::json!({"ev": "bell"}));
@@ -239,7 +247,7 @@ fn what_is_not_screen_content_does_not_wait_for_room() {
 #[test]
 fn the_daemon_is_granted_a_frame_when_the_last_was_shown() {
     let mut rig = Rig::cells("credit", PublishPace::Frames);
-    rig.parked_after(1);
+    rig.parked();
     assert_eq!(rig.granted(), [] as [u32; 0], "taken is not shown");
 
     rig.session.frame_presented();
@@ -254,11 +262,15 @@ fn the_daemon_is_granted_a_frame_when_the_last_was_shown() {
     // daemon is told "send" only when nothing it sent is still to be shown.
     rig.frame("two");
     rig.shows("two");
-    rig.frame("three");
-    rig.parked_after(3);
+    rig.frame_that_waits("three");
+    assert_eq!(
+        rig.granted(),
+        [] as [u32; 0],
+        "a screen waiting for room asks for nothing"
+    );
     rig.session.frame_presented();
     rig.shows("three");
-    rig.parked_after(3);
+    rig.parked();
     assert_eq!(rig.granted(), [] as [u32; 0], "a screen was still waiting");
     rig.session.frame_presented();
     rig.next_is_a_grant();
@@ -267,6 +279,8 @@ fn the_daemon_is_granted_a_frame_when_the_last_was_shown() {
         [] as [u32; 0],
         "one grant for the two frames"
     );
+    let stats = rig.session.stats();
+    assert_eq!((stats.cells_frames, stats.grants), (3, 2));
 }
 
 /// A consumer with no frame loop grants by taking.
@@ -300,7 +314,7 @@ fn a_frame_that_is_not_handed_over_now_is_granted_at_once() {
     // Not shown. Its screen is out and was never said to be used, and no frame will say so
     // now: hiding it grants at once, and so does a frame that arrives while it is hidden.
     let mut rig = Rig::cells("credit-hidden", PublishPace::Frames);
-    rig.parked_after(1);
+    rig.parked();
     assert_eq!(rig.granted(), [] as [u32; 0]);
     rig.session.set_visible(false);
     rig.next_is_a_grant();

@@ -296,6 +296,7 @@ impl SessionWorker {
                     // Parked until the consumer has used the last screen. A grant owed to the
                     // daemon waits with this screen: it goes when this one has been used.
                     if self.park_for_room() {
+                        self.shared.room_waits.fetch_add(1, Ordering::Relaxed);
                         let _ = self.inbox.wait_for_activity(self.grow_repaint_due);
                     }
                 }
@@ -371,6 +372,7 @@ impl SessionWorker {
             return;
         }
         if let Some(hub) = self.hub_weak.upgrade() {
+            self.shared.grants.fetch_add(1, Ordering::Relaxed);
             hub.send_credit(self.handle);
         }
     }

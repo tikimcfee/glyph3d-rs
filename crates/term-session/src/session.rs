@@ -132,6 +132,12 @@ pub struct SessionStats {
     /// Times the session thread fell so far behind its stream that the hub dropped the unread
     /// screen content and the screen was asked for whole again.
     pub inbox_overflows: u64,
+    /// Times the session thread waited, with a screen to hand over, for the consumer to have
+    /// used the last one (`TerminalSession::frame_presented`). It stands still for a terminal
+    /// whose output its display keeps up with.
+    pub room_waits: u64,
+    /// Screen frames granted to the daemon (`CREDIT`, cells subscriptions only).
+    pub grants: u64,
 }
 
 /// Accumulated per-fill delta across all [`Vt::fill`] runs between two window
@@ -373,6 +379,8 @@ pub(crate) struct SessionShared {
     cells_frames: AtomicU64,
     cells_wire_bytes: AtomicU64,
     pub(crate) inbox_overflows: AtomicU64,
+    room_waits: AtomicU64,
+    grants: AtomicU64,
     resize_asked: AtomicBool,
     pending_live: AtomicBool,
     panel_visible: AtomicBool,
@@ -741,6 +749,8 @@ impl TerminalSession {
             cells_frames: AtomicU64::new(0),
             cells_wire_bytes: AtomicU64::new(0),
             inbox_overflows: AtomicU64::new(0),
+            room_waits: AtomicU64::new(0),
+            grants: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(panel_visible),
@@ -1028,6 +1038,8 @@ impl TerminalSession {
             cells_frames: self.shared.cells_frames.load(Ordering::Relaxed),
             cells_wire_bytes: self.shared.cells_wire_bytes.load(Ordering::Relaxed),
             inbox_overflows: self.shared.inbox_overflows.load(Ordering::Relaxed),
+            room_waits: self.shared.room_waits.load(Ordering::Relaxed),
+            grants: self.shared.grants.load(Ordering::Relaxed),
         }
     }
 
@@ -2327,6 +2339,8 @@ mod tests {
             cells_frames: AtomicU64::new(0),
             cells_wire_bytes: AtomicU64::new(0),
             inbox_overflows: AtomicU64::new(0),
+            room_waits: AtomicU64::new(0),
+            grants: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(true),
