@@ -500,6 +500,8 @@ pub struct FontAtlas {
     /// Flat per-`(family_idx * 4 + face_idx)` cluster cache (`cluster_text -> Slot`); avoids an
     /// outer hash lookup and enables zero-allocation `&str` lookups on cache hits.
     cluster_cache: Vec<FxHashMap<String, Slot>>,
+    /// No slot at or above this is handed out any more ([`Self::freeze`]).
+    frozen_from: Option<Slot>,
     /// Monotonic token incremented on every atlas construction and routing configuration change.
     routing_epoch: u64,
     /// Per-slot advance in em units (`advance_fu / em_height`), indexed by [`Slot`].
@@ -690,6 +692,7 @@ impl FontAtlas {
             ascii_cache,
             sprite_lut,
             cluster_cache,
+            frozen_from: None,
             routing_epoch: next_routing_epoch(),
             slot_advances: vec![0.0],
             slot_modes: vec![SLOT_MODE_OTHER],
@@ -1129,6 +1132,10 @@ impl FontAtlas {
             let table_idx = family.0 * 4 + (face as usize);
             let bytes = text.as_bytes();
             out.reserve(bytes.len());
+            // A slot at or above this is not taken from the table: `u32::MAX` there means
+            // never asked for, and a freeze withdraws the slots from its mark up. Both go the
+            // long way round, through `glyph_u32`.
+            let first_withheld = self.frozen_from.unwrap_or(u32::MAX);
             let mut i = 0usize;
             while i < bytes.len() {
                 let table = &self.ascii_cache[table_idx];
@@ -1139,7 +1146,7 @@ impl FontAtlas {
                     i += 1;
                     if b > 0x20 && b < 0x7F {
                         let slot = table[usize::from(b)];
-                        if slot == u32::MAX {
+                        if slot >= first_withheld {
                             miss_byte = Some(b);
                             break;
                         }
@@ -1215,8 +1222,46 @@ impl FontAtlas {
         self.glyph_u32(family, face, codepoint as u32)
     }
 
+    /// Whether `slot` may still be handed out: no freeze has withdrawn it ([`Self::freeze`]).
+    #[inline]
+    fn handed_out(&self, slot: Slot) -> bool {
+        self.frozen_from.is_none_or(|from| slot < from)
+    }
+
+    /// The slot [`Self::glyph_u32`] has already given `codepoint`, if it was asked before:
+    /// a lookup that makes nothing.
+    fn cached_glyph(&self, family: FamilyId, face: Face, codepoint: u32) -> Option<Slot> {
+        let fam_idx = family.0;
+        let face_bits = face as u8;
+        if codepoint < 128 {
+            let table_idx = fam_idx
+                .saturating_mul(4)
+                .saturating_add(usize::from(face_bits));
+            let cached = self.ascii_cache.get(table_idx)?[codepoint as usize];
+            return (cached != u32::MAX).then_some(cached);
+        }
+        if (SPRITE_LUT_BASE..SPRITE_LUT_BASE + SPRITE_LUT_LEN as u32).contains(&codepoint) {
+            if let Some(table) = self.sprite_lut.get(fam_idx) {
+                let cached = table[(codepoint - SPRITE_LUT_BASE) as usize];
+                if cached != u32::MAX {
+                    return Some(cached);
+                }
+            }
+        }
+        self.lookup_cache
+            .get(&(fam_idx, face_bits, codepoint))
+            .copied()
+    }
+
     /// Same as [`Self::glyph`], taking a Unicode scalar value as `u32`.
     pub fn glyph_u32(&mut self, family: FamilyId, face: Face, codepoint: u32) -> Slot {
+        if self.frozen_from.is_some() {
+            // Frozen: what was asked for before, or nothing.
+            return self
+                .cached_glyph(family, face, codepoint)
+                .filter(|&slot| self.handed_out(slot))
+                .unwrap_or(BLANK_SLOT);
+        }
         let fam_idx = family.0;
         let face_bits = face as u8;
         if codepoint < 128 {
@@ -1331,7 +1376,17 @@ impl FontAtlas {
 
         let table_idx = fam_idx * 4 + (face as usize);
         if let Some(&slot) = self.cluster_cache[table_idx].get(text) {
-            return slot;
+            if self.handed_out(slot) {
+                return slot;
+            }
+        }
+        if self.frozen_from.is_some() {
+            // Frozen: nothing is composed, cached or made. The cluster's first letter as
+            // written stands for it, if that was asked for before (`glyph` sees to that).
+            return match text.chars().find(|&ch| !is_ignorable_cluster_char(ch)) {
+                Some(first) => self.glyph(family, face, first),
+                None => BLANK_SLOT,
+            };
         }
 
         let slot = self.resolve_cluster_uncached(family, face, text);
@@ -1591,7 +1646,6 @@ impl FontAtlas {
         if let Some(&existing) = self.composite_by_parts.get(&parts) {
             return existing;
         }
-
         let mut packed = Vec::new();
         for d in &drafts {
             let ext = self
@@ -1889,6 +1943,25 @@ impl FontAtlas {
         self.buffer.take_dirty()
     }
 
+    /// Stops this atlas handing out any slot at or above `from`. Its holder calls this when
+    /// there is no room left for more where the glyphs are drawn from, with the first slot that
+    /// never got there (slots are numbered in the order they are made).
+    ///
+    /// From then on a glyph or cluster answered below `from` before is answered as ever. A
+    /// glyph that was not is answered with the blank slot, and a cluster that was not with its
+    /// first letter's slot, if that letter was. Nothing is composed, cached or made, so a
+    /// frozen atlas does not grow whatever it is asked for. It stays frozen: its holder gets
+    /// room back by replacing it with a new one.
+    pub fn freeze(&mut self, from: Slot) {
+        self.frozen_from = Some(self.frozen_from.map_or(from, |earlier| earlier.min(from)));
+    }
+
+    /// The slot [`Self::freeze`] was called with, if it was.
+    #[inline]
+    pub fn frozen_from(&self) -> Option<Slot> {
+        self.frozen_from
+    }
+
     /// Total number of slots allocated so far (including slot 0, the blank slot).
     #[inline]
     pub fn slot_count(&self) -> u32 {
@@ -1932,6 +2005,7 @@ impl FontAtlas {
 
     /// Iterate already-cached non-ASCII scalar resolutions `(codepoint, slot)` for `(family, face)`,
     /// including direct-indexed box-drawing and block-element sprites (`U+2500..=U+259F`).
+    /// Without the slots a freeze has withdrawn.
     pub fn cached_scalars_for(
         &self,
         family: FamilyId,
@@ -1954,10 +2028,13 @@ impl FontAtlas {
                 (slot != u32::MAX).then_some((SPRITE_LUT_BASE + offset as u32, slot))
             })
         });
-        map_iter.chain(sprite_iter)
+        map_iter
+            .chain(sprite_iter)
+            .filter(|&(_, slot)| self.handed_out(slot))
     }
 
     /// Iterate already-cached multi-scalar cluster resolutions `(text, slot)` for `(family, face)`.
+    /// Without the slots a freeze has withdrawn.
     pub fn cached_clusters_for(
         &self,
         family: FamilyId,
@@ -1968,6 +2045,7 @@ impl FontAtlas {
             .get(table_idx)
             .into_iter()
             .flat_map(|map| map.iter().map(|(k, &v)| (k.as_str(), v)))
+            .filter(|&(_, slot)| self.handed_out(slot))
     }
 
     /// Returns the emoji-sheet cell index if `slot` is a colour-emoji bitmap slot.
@@ -2289,6 +2367,103 @@ mod tests {
              total={total_ms:.2} ms",
             clusters.len(),
         );
+    }
+
+    #[test]
+    fn a_frozen_atlas_hands_out_nothing_new_and_nothing_at_or_above_its_mark() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root");
+        let specs = crate::default_font_chain(&workspace_root.join("assets/fonts"));
+        let mut atlas = FontAtlas::load(&specs).expect("load default font chain");
+        let family = atlas.family_ids().into_iter().next().expect("a family");
+        let family = atlas.family_id(family).expect("its id");
+
+        // Three letters, then two stacks of marks no font has precomposed (composite slots),
+        // then two more letters.
+        let plain_a = atlas.glyph(family, Face::Regular, 'a');
+        let plain_e = atlas.glyph(family, Face::Regular, 'e');
+        let e_acute = atlas.glyph(family, Face::Regular, '\u{00e9}');
+        let early_stack = "a\u{0301}\u{0302}\u{0303}";
+        let late_stack = "a\u{0304}\u{0305}\u{0306}";
+        let early = atlas.cluster(family, Face::Regular, early_stack);
+        let late = atlas.cluster(family, Face::Regular, late_stack);
+        let plain_z = atlas.glyph(family, Face::Regular, 'z');
+        let n_tilde = atlas.glyph(family, Face::Regular, '\u{00f1}');
+        assert!(plain_a < plain_e && plain_e < e_acute && e_acute < early && early < late);
+        assert!(late < plain_z && plain_z < n_tilde);
+        assert_eq!(atlas.frozen_from(), None);
+
+        // The holder had room for everything up to the second stack, which never got there.
+        atlas.freeze(late);
+        assert_eq!(atlas.frozen_from(), Some(late));
+        let slots = atlas.slot_count();
+        let cached: usize = atlas.cluster_cache.iter().map(FxHashMap::len).sum();
+
+        // Below the mark: as ever.
+        assert_eq!(atlas.glyph(family, Face::Regular, 'a'), plain_a);
+        assert_eq!(atlas.cluster(family, Face::Regular, early_stack), early);
+        // At the mark, though cached: its first letter stands for it. A letter above the mark
+        // is nothing, alone or under marks.
+        assert_eq!(atlas.cluster(family, Face::Regular, late_stack), plain_a);
+        assert_eq!(atlas.glyph(family, Face::Regular, 'z'), BLANK_SLOT);
+        assert_eq!(
+            atlas.cluster(family, Face::Regular, "z\u{0301}\u{0302}\u{0303}"),
+            BLANK_SLOT
+        );
+        // Never composed: its first letter as written, if that was asked for before.
+        assert_eq!(
+            atlas.cluster(family, Face::Regular, "e\u{0301}\u{0302}\u{0303}"),
+            plain_e
+        );
+        assert_eq!(
+            atlas.cluster(family, Face::Regular, "o\u{0301}\u{0302}\u{0303}"),
+            BLANK_SLOT,
+            "a letter nobody asked for was made for a frozen atlas"
+        );
+        // A glyph never asked for: nothing.
+        assert_eq!(atlas.glyph(family, Face::Regular, '\u{0416}'), BLANK_SLOT);
+        assert_eq!(atlas.cluster(family, Face::Regular, "\u{0416}"), BLANK_SLOT);
+        // However much is asked, nothing is made and nothing is kept.
+        for n in 0..500u32 {
+            let mark = char::from_u32(0x0300 + n % 0x60).expect("a combining mark");
+            let text: String = ['e', '\u{0301}', mark, '\u{0303}', '\u{0304}']
+                .iter()
+                .collect();
+            assert_eq!(atlas.cluster(family, Face::Regular, &text), plain_e);
+            let _ = atlas.glyph_u32(family, Face::Regular, 0x4e00 + n);
+        }
+        assert_eq!(atlas.slot_count(), slots, "a frozen atlas made slots");
+        assert_eq!(
+            atlas
+                .cluster_cache
+                .iter()
+                .map(FxHashMap::len)
+                .sum::<usize>(),
+            cached,
+            "a frozen atlas kept the clusters it was asked for"
+        );
+        // A run of text takes its letters from the same tables, and the lists of what is
+        // cached are for whoever copies them (a scene's glyph trie): neither hands out a
+        // slot from the mark up.
+        let mut run = Vec::new();
+        let cols = atlas.resolve_text_into(family, Face::Regular, "a ze", &mut run);
+        assert_eq!(
+            cols, 4,
+            "a letter that draws nothing still takes its column"
+        );
+        let run: Vec<(Slot, u32)> = run.iter().map(|g| (g.slot, g.col_offset)).collect();
+        assert_eq!(run, [(plain_a, 0), (plain_e, 3)]);
+        let clusters: Vec<(&str, Slot)> =
+            atlas.cached_clusters_for(family, Face::Regular).collect();
+        assert_eq!(clusters, [(early_stack, early)]);
+        let scalars: Vec<(u32, Slot)> = atlas.cached_scalars_for(family, Face::Regular).collect();
+        assert_eq!(scalars, [(0xe9, e_acute)]);
+        // A later freeze cannot thaw what an earlier one froze.
+        atlas.freeze(late + 100);
+        assert_eq!(atlas.frozen_from(), Some(late));
     }
 
     #[test]
