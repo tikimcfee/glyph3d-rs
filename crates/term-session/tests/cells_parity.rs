@@ -744,3 +744,187 @@ fn cells_vs_raw_parity_all_10_wall_replay_recordings() {
         drop(raw);
     }
 }
+
+/// Two cells viewers of one terminal that take screens at different paces end with the same
+/// screen, and the same one a raw viewer parsed for itself.
+///
+/// The daemon keeps one record of what changed per terminal and sends each subscriber the
+/// difference from what *that* subscriber was last sent, when that subscriber grants it a
+/// frame. Here one viewer takes every screen and the other one in seven, while the program
+/// replays each recording and then scrolls 300 lines past both: the slow viewer's frames
+/// span many of the fast viewer's, scrolls included.
+///
+/// The program writes the next chunk of a file each time the test names its size through a
+/// fifo, so the test decides where the output stops and who has looked by then: no clock is
+/// involved. (Not `cat` fed through the terminal's input: a recording that asks the terminal
+/// a question would have the answer echoed back as output.)
+///
+/// Shown to fail (2026-12-20) against a daemon changed so that what one subscriber was sent
+/// counts as sent to all: the slow viewer never gets the lines it missed, and the two tests
+/// above stay green. What it does not reach: two subscribers with different baselines served
+/// by the same flush (here each is served when its own grant arrives, or both stand at the
+/// same baseline); a daemon that encoded both against the first one's baseline passed it.
+#[test]
+fn two_cells_viewers_at_different_paces_end_with_the_same_screen() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/fixtures/wall-replay");
+    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("read wall-replay fixture dir")
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            (p.extension().and_then(|s| s.to_str()) == Some("vt")).then_some(p)
+        })
+        .collect();
+    paths.sort();
+    assert_eq!(paths.len(), 10, "expected 10 wall-replay .vt recordings");
+
+    let daemon = ScratchDaemon::new("cp-two");
+    let Some((raw_hub, fast_hub, gate)) = connect_pair(&daemon, Theme::default()) else {
+        return;
+    };
+    let slow_hub = SessionHub::connect_with(
+        &daemon.target(),
+        HubOptions {
+            client_name: "parity-cells-slow".into(),
+            theme: Theme::default(),
+            subscribe_mode: SubscribeMode::Cells,
+            ..HubOptions::new(term_session::PublishPace::Taken)
+        },
+        gate.callback(),
+    )
+    .expect("connect slow cells hub");
+
+    let (mut fast_frames, mut slow_frames) = (0u64, 0u64);
+    for (idx, path) in paths.iter().enumerate() {
+        let name = path.file_stem().unwrap().to_string_lossy();
+        let mut bytes = fs::read(path).expect("read recording");
+        // Then 300 numbered lines: the screen scrolls many times past both viewers.
+        for n in 0..300 {
+            bytes.extend_from_slice(format!("\r\nscrolled line {n:03} of {name}").as_bytes());
+        }
+        let source = daemon.dir.join(format!("two-{idx}.bin"));
+        fs::write(&source, &bytes).expect("write the replay source");
+        let ready_file = daemon.dir.join(format!("two-{idx}.ready"));
+        let go_fifo = daemon.dir.join(format!("two-{idx}.fifo"));
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&go_fifo)
+            .status()
+            .expect("mkfifo")
+            .success());
+        let mut go_fd = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&go_fifo)
+            .expect("open replay fifo");
+        let id = format!("two-{idx}");
+        // Each line read from the fifo is a count: write that many more bytes of the source.
+        let script = format!(
+            "stty raw -echo; touch '{ready}'; off=0; \
+             while read -r n < '{fifo}'; do \
+               tail -c +$((off + 1)) '{src}' | head -c \"$n\"; off=$((off + n)); \
+             done",
+            ready = ready_file.display(),
+            fifo = go_fifo.display(),
+            src = source.display(),
+        );
+        let (cols, rows) = match name.as_ref() {
+            "zsh-prompt" | "vim-rust" | "top-live" | "git-diff" | "man-page" => (100u16, 30u16),
+            _ => (80u16, 24u16),
+        };
+        let mut spawn_opts = SpawnOptions::shell(&id, cols, rows);
+        spawn_opts.argv = Some(vec!["/bin/sh".into(), "-c".into(), script]);
+        spawn_opts.env = clean_env();
+        spawn_opts.colors = Some(default_create_colors());
+        let mut raw = raw_hub.spawn(&spawn_opts).expect("spawn raw");
+        assert!(gate.wait_for(Duration::from_secs(10), || {
+            raw.pump();
+            ready_file.exists() && raw.stats().published_bytes > 0
+        }));
+        let mut fast = fast_hub
+            .attach_with_role(&id, Role::Watch, None, 0)
+            .expect("attach the fast viewer");
+        let mut slow = slow_hub
+            .attach_with_role(&id, Role::Watch, None, 0)
+            .expect("attach the slow viewer");
+        assert!(gate.wait_for(Duration::from_secs(10), || {
+            fast.pump();
+            slow.pump();
+            fast.stats().published_bytes > 0 && slow.stats().published_bytes > 0
+        }));
+
+        let (r0, f0, s0) = (
+            raw.stats().published_bytes,
+            fast.stats().published_bytes,
+            slow.stats().published_bytes,
+        );
+        let mut sent = 0u64;
+        for (n, chunk) in bytes.chunks(97).enumerate() {
+            writeln!(go_fd, "{}", chunk.len()).expect("ask for the next chunk");
+            sent += chunk.len() as u64;
+            // The next chunk is written once this one has been read (the raw viewer counts the
+            // program's bytes exactly; a cells viewer is sent nothing for output that changes
+            // nothing on screen, so its count can wait for the next visible change). The fast
+            // viewer looks every time, the slow one during one chunk in seven.
+            let slow_looks = n % 7 == 6;
+            assert!(
+                gate.wait_for(Duration::from_secs(10), || {
+                    raw.pump();
+                    fast.pump();
+                    if slow_looks {
+                        slow.pump();
+                    }
+                    raw.stats().published_bytes >= r0 + sent
+                }),
+                "{name}: chunk {n} never reached the raw viewer"
+            );
+        }
+        // The last chunk ends in text, so both cells viewers are sent a frame that accounts
+        // for every byte. The slow one catches up: one grant brings it everything it missed.
+        assert!(
+            gate.wait_for(Duration::from_secs(10), || {
+                fast.pump();
+                slow.pump();
+                let (f, s) = (fast.stats(), slow.stats());
+                f.published_bytes >= f0 + sent
+                    && f.published_bytes >= f.bytes_parsed
+                    && s.published_bytes >= s0 + sent
+                    && s.published_bytes >= s.bytes_parsed
+            }),
+            "{name}: the cells viewers never caught up: sent={sent} fast={:?} (from {f0}) \
+             slow={:?} (from {s0})",
+            fast.stats(),
+            slow.stats()
+        );
+        raw.pump();
+        fast.pump();
+        slow.pump();
+
+        let between = diff_screens_strict(fast.screen(), slow.screen(), true, true);
+        assert!(
+            between.is_empty(),
+            "{name}: the slow viewer's screen differs from the fast one's: {between:?}"
+        );
+        let from_raw = diff_screens_strict(raw.screen(), fast.screen(), true, true);
+        assert!(
+            from_raw.is_empty(),
+            "{name}: the cells viewers differ from the raw one: {from_raw:?}"
+        );
+        assert!(
+            fast.row_text(rows - 1).starts_with("scrolled line 299 of"),
+            "{name}: the last line is on screen: {:?}",
+            fast.row_text(rows - 1)
+        );
+        fast_frames += fast.stats().cells_frames;
+        slow_frames += slow.stats().cells_frames;
+
+        let _ = raw_hub.kill(&id);
+        drop(slow);
+        drop(fast);
+        drop(raw);
+    }
+    // They were at different paces: the slow viewer was sent well under half the frames.
+    assert!(
+        slow_frames * 2 < fast_frames,
+        "the slow viewer was sent {slow_frames} frames, the fast one {fast_frames}"
+    );
+    println!("[two viewers] frames sent: fast {fast_frames}, slow {slow_frames}");
+}
