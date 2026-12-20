@@ -1211,9 +1211,11 @@ impl Terminal {
         row.dirty = true;
         row.split_wide_at(x, &pen);
         // A wide character that starts on the right margin has its second half outside the
-        // span, where it would stay behind. One that ends on the margin shifts left whole.
+        // span: the margin cuts it, and both halves go (the first would shift left alone, the
+        // second stay behind). One that ends on the margin shifts left whole.
         if row.cell(right).is_some_and(|c| c.content.is_wide_head()) {
             row.split_wide_at(right, &pen);
+            row.cells[right] = Cell::blank_with_bg(&pen);
         }
         row.cell_mut(right);
         for col in x..=right {

@@ -28,7 +28,8 @@
 //! Env: `VT_FUZZ_ITERS` (cases per target, default 80), `VT_FUZZ_SEED`,
 //! `VT_FUZZ_THREADS` (1..=4), `VT_FUZZ_BUDGET_MS` (per-case watchdog, default
 //! 20000), `VT_FUZZ_SLOW_MS` (a case slower than this is reported, default
-//! 2000), `VT_FUZZ_STRICT=1` (fail the test on any finding).
+//! 2000), `VT_FUZZ_REPORT_ONLY=1` (print every finding, minimised, and pass: for a long hunt
+//! that should list them all; without it any finding fails the test).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell as StdCell;
@@ -1788,7 +1789,9 @@ fn drive(target: &'static str, gen: fn(&mut Rng, &[Vec<u8>]) -> Case) {
     let seed = env_u64("VT_FUZZ_SEED", 0x6c79_7068_5654_0001);
     let budget = Duration::from_millis(env_u64("VT_FUZZ_BUDGET_MS", 20_000));
     let slow_ms = Duration::from_millis(env_u64("VT_FUZZ_SLOW_MS", 2_000));
-    let strict = std::env::var("VT_FUZZ_STRICT").is_ok_and(|v| v == "1");
+    // A finding fails the test: with the failures of the first pass fixed, a harness that only
+    // printed would count as a test and never be able to fail.
+    let strict = !std::env::var("VT_FUZZ_REPORT_ONLY").is_ok_and(|v| v == "1");
     let avoid_known = std::env::var("VT_FUZZ_AVOID_KNOWN").is_ok_and(|v| v == "1");
     println!("[{target}] seed {seed:#x} iters {iters} threads {threads}");
 

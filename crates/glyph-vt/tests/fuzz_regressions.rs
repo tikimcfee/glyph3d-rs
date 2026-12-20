@@ -155,3 +155,30 @@ fn clusters_still_render_after_many_distinct_clusters_and_a_reset() {
     vt.fill(&mut s);
     assert_eq!(s.content_str(&s.row(0)[0]), "q\u{30a}\u{30b}");
 }
+
+// --- Left/right margins that cut a wide character (found in review, 2026-12-20) ----------
+
+/// With DECLRMM margins a wide character can start on the right margin, its second half outside
+/// the span. DCH used to clear only that second half and shift the first one left alone.
+#[test]
+fn dch_with_a_wide_char_across_the_right_margin_leaves_neither_half() {
+    // "abcdefghi" then a wide char at cols 9-10; margins 1..10 put its head on the margin.
+    let (_, s) = screen_of(
+        12,
+        1,
+        &["abcdefghi中\x1b[?69h\x1b[1;10s\x1b[1;1H\x1b[P".as_bytes()],
+    );
+    wide_pairs_intact(&s).unwrap();
+    assert_eq!(row_string(&s, 0), "bcdefghi    ");
+}
+
+#[test]
+fn ich_with_a_wide_char_across_the_right_margin_leaves_neither_half() {
+    let (_, s) = screen_of(
+        12,
+        1,
+        &["abcdefghi中\x1b[?69h\x1b[1;10s\x1b[1;1H\x1b[@".as_bytes()],
+    );
+    wide_pairs_intact(&s).unwrap();
+    assert_eq!(row_string(&s, 0), " abcdefghi  ");
+}
