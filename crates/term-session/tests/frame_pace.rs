@@ -359,6 +359,33 @@ fn a_terminal_that_is_not_shown_grants_nothing_until_it_is_shown_again() {
     );
 }
 
+/// Shown again with no whole screen from the daemon (it was never suspended there, say): what
+/// the terminal took in while it was hidden is handed over once the screen that was out has
+/// been used, and the grant follows.
+#[test]
+fn what_a_hidden_terminal_took_in_is_handed_over_when_it_is_shown_again() {
+    let mut rig = Rig::cells("reveal-kept", PublishPace::Frames);
+    rig.parked();
+    rig.session.set_visible(false);
+    rig.frame("unseen");
+    rig.until("the frame was taken in", |s| s.stats().cells_frames == 2);
+    assert!(
+        !rig.session.pump(),
+        "nothing is handed over while it is hidden"
+    );
+
+    rig.session.set_visible(true);
+    // The first frame after the reveal shows the screen the host had: "ready".
+    assert_eq!(rig.session.row_text(0), "ready");
+    rig.session.frame_presented();
+    rig.shows("unseen");
+    rig.parked();
+    assert_eq!(rig.granted(), 0, "the kept screen has not been shown yet");
+    rig.session.frame_presented();
+    rig.next_is_a_grant();
+    assert_eq!(rig.session.stats().grants, 1);
+}
+
 /// Room comes back for the screen the host took, not for one it has not seen: a whole screen
 /// handed over at a boundary while the last one was still out is not "used" by the frame that
 /// showed the last one.
