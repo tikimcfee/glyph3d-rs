@@ -1,6 +1,7 @@
 //! How one window is drawn: [`StageCompositor::plan_window`] and its steps, back to front.
 
 use std::ops::Range;
+use std::time::Instant;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use glyph_field::{GlesDrawUniform, GroupRow};
@@ -27,6 +28,8 @@ pub(super) struct PlanPass {
     pub glyph_mode: GlyphRenderMode,
     /// The coverage atlas as this plan found it (`None`: every glyph is analytic).
     pub atlas: Option<AtlasPass>,
+    /// Wall-clock timestamp of the render pass (stamps `TermCache::last_used_at`).
+    pub now: Instant,
 }
 
 impl PlanPass {
@@ -45,6 +48,13 @@ impl PlanPass {
             self.target_srgb,
         )
     }
+}
+
+#[derive(Default)]
+struct TerminalCmds {
+    ink: Option<Cmd>,
+    cached: Option<Cmd>,
+    overflow: Option<Cmd>,
 }
 
 /// Reusable scratch lists for grouping non-overlapping opaque slabs into pipeline-batched passes.
@@ -368,14 +378,10 @@ impl StageCompositor {
         }
         for s in &bs.slabs {
             let slab = s.as_slab(&windows[s.window_idx]);
-            self.plan_terminal_split(
-                gpu,
-                plan,
-                &slab,
-                &mut bs.term_ink,
-                &mut bs.term_cached,
-                &mut bs.term_overflow,
-            );
+            let cmds = self.plan_terminal_cmds(gpu, plan, &slab, pass.now);
+            bs.term_ink.extend(cmds.ink);
+            bs.term_cached.extend(cmds.cached);
+            bs.term_overflow.extend(cmds.overflow);
         }
 
         // Phase 2 (quad_pipe): textured slab contents.
@@ -456,7 +462,7 @@ impl StageCompositor {
         if !w.overlays.is_empty() {
             self.plan_overlays(plan, &slab, OverlayBand::Below, &slab.base);
         }
-        self.plan_terminal(gpu, plan, &slab);
+        self.plan_terminal(gpu, plan, &slab, pass.now);
         self.plan_texture(plan, &slab);
         if !w.overlays.is_empty() {
             self.plan_overlays(plan, &slab, OverlayBand::Above, &slab.base);
@@ -517,43 +523,21 @@ impl StageCompositor {
     /// Terminal content: hard-rect fills (`stage_shapes.wgsl`) followed immediately by the
     /// terminal's fixed-grid `DerivedField` ink draw (or `CachedAtlas` tiles + `DerivedField`
     /// emoji/oversized overflow).
-    fn plan_terminal(&mut self, gpu: &GpuContext, plan: &mut Plan, slab: &Slab<'_>) {
-        let mut ink = None;
-        let mut cached = None;
-        let mut overflow = None;
-        self.plan_terminal_inner(gpu, plan, slab, &mut ink, &mut cached, &mut overflow);
-        plan.world.extend(ink);
-        plan.world.extend(cached);
-        plan.world.extend(overflow);
+    fn plan_terminal(&mut self, gpu: &GpuContext, plan: &mut Plan, slab: &Slab<'_>, now: Instant) {
+        let cmds = self.plan_terminal_cmds(gpu, plan, slab, now);
+        plan.world.extend(cmds.ink);
+        plan.world.extend(cmds.cached);
+        plan.world.extend(cmds.overflow);
     }
 
-    fn plan_terminal_split(
+    fn plan_terminal_cmds(
         &mut self,
         gpu: &GpuContext,
         plan: &mut Plan,
         slab: &Slab<'_>,
-        term_ink: &mut Vec<Cmd>,
-        term_cached: &mut Vec<Cmd>,
-        term_overflow: &mut Vec<Cmd>,
-    ) {
-        let mut ink = None;
-        let mut cached = None;
-        let mut overflow = None;
-        self.plan_terminal_inner(gpu, plan, slab, &mut ink, &mut cached, &mut overflow);
-        term_ink.extend(ink);
-        term_cached.extend(cached);
-        term_overflow.extend(overflow);
-    }
-
-    fn plan_terminal_inner(
-        &mut self,
-        gpu: &GpuContext,
-        plan: &mut Plan,
-        slab: &Slab<'_>,
-        ink_out: &mut Option<Cmd>,
-        cached_out: &mut Option<Cmd>,
-        overflow_out: &mut Option<Cmd>,
-    ) {
+        now: Instant,
+    ) -> TerminalCmds {
+        let mut cmds = TerminalCmds::default();
         let WindowContent::Terminal {
             screen,
             cell_size,
@@ -561,10 +545,10 @@ impl StageCompositor {
             selection,
         } = &slab.w.content
         else {
-            return;
+            return cmds;
         };
         let Some(metrics) = self.font_metrics.as_ref().map(|m| m.layout_copy()) else {
-            return;
+            return cmds;
         };
         let window = slab.w.id;
         let view = TermView {
@@ -591,13 +575,13 @@ impl StageCompositor {
             );
             let pipelines = self.lock_pipelines();
             let cache = TermCache::new(
-                &gpu.device,
-                &gpu.queue,
+                gpu,
                 pipelines.layouts(),
                 screen.cols,
                 screen.rows,
                 item,
                 view.atlas.is_some() && self.glyph_cache.is_some(),
+                now,
             );
             drop(pipelines);
             self.terminals.insert(window, cache);
@@ -608,7 +592,7 @@ impl StageCompositor {
                 .terminals
                 .get_mut(&window)
                 .expect("terminal cache inserted above");
-            cache.last_used = self.render_index;
+            cache.last_used_at = now;
             let mut shared = lock_or_recover(&self.shared_atlas);
             let cache_atlas = self.glyph_cache.as_mut().map(|c| &mut c.atlas);
             let outcome = cache.update(
@@ -666,13 +650,13 @@ impl StageCompositor {
                         slab.group_id,
                     ))
                 });
-                *ink_out = Some(Cmd::TerminalInk {
+                cmds.ink = Some(Cmd::TerminalInk {
                     draw: fills_draw,
                     window,
                     gles_draw,
                 });
             }
-            return;
+            return cmds;
         }
 
         self.stats.terminal_instances += cached_count + field_non_blank;
@@ -682,7 +666,7 @@ impl StageCompositor {
             grid.aux = [view.cell.0, view.cell.1, 0.0, 0.0];
             grid.params[1] = z::CONTENT;
             let cached_draw = plan.push_draw(AtlasPass::sampled_by(slab.atlas, grid));
-            *cached_out = Some(Cmd::TerminalCached {
+            cmds.cached = Some(Cmd::TerminalCached {
                 draw: cached_draw,
                 window,
             });
@@ -696,12 +680,13 @@ impl StageCompositor {
                     slab.group_id,
                 ))
             });
-            *overflow_out = Some(Cmd::TerminalOverflow {
+            cmds.overflow = Some(Cmd::TerminalOverflow {
                 draw: fills_draw,
                 window,
                 gles_draw,
             });
         }
+        cmds
     }
 
     /// Texture content, anchored to the top left of the content rect.

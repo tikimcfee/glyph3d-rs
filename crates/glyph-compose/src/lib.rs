@@ -224,6 +224,6 @@ pub use frame::{
 #[cfg(feature = "wgpu")]
 pub use renderer::{
     ComposeStats, GpuMemoryStats, SceneDrawSlot, SceneDump, ShaderReloadReport, StageBatchPass,
-    StageCompositor, StageTarget, TextureEncoding, ATLAS_MAX_ROWS, ATLAS_REBUILD_MIN_FRAMES,
+    StageCompositor, StageTarget, TextureEncoding, ATLAS_MAX_ROWS, ATLAS_REBUILD_MIN_INTERVAL,
     OFFSCREEN_FORMAT, STAGE_DEPTH_FORMAT,
 };

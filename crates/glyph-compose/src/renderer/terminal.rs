@@ -4,7 +4,7 @@
 
 #[cfg(test)]
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use glyph_field::split_at_chunks;
@@ -307,19 +307,22 @@ pub(super) struct TermCache {
     /// True whenever the entire `rows * cols` `cached_buf` needs a full upload (initial sync,
     /// resize, mode switch, epoch wrap, or recovery after an all-blank frame).
     cached_grid_dirty_all: bool,
-    pub last_used: u64,
+    /// Wall-clock timestamp of the most recent render that drew this terminal.
+    pub last_used_at: Instant,
 }
 
 impl TermCache {
     pub fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        gpu: &GpuContext,
         layouts: &FieldLayouts,
         cols: u16,
         rows: u16,
         item: ItemParamsGpu,
         compact_overflow: bool,
+        now: Instant,
     ) -> Self {
+        let device = &gpu.device;
+        let queue = &gpu.queue;
         let grid_len = usize::from(cols) * usize::from(rows);
         let initial_slots = if compact_overflow {
             64
@@ -359,7 +362,7 @@ impl TermCache {
             cached_count: 0,
             cached_non_blank: 0,
             cached_grid_dirty_all: true,
-            last_used: 0,
+            last_used_at: now,
         }
     }
 

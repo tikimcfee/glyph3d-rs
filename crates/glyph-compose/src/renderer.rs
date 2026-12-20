@@ -84,8 +84,8 @@ pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unor
 /// How long a readback waits for the device before treating it as hung.
 const READBACK_WAIT: Duration = Duration::from_secs(30);
 
-/// Renders a terminal cache may go undrawn (on every output) before it is dropped.
-const TERMINAL_CACHE_IDLE_RENDERS: u64 = 600;
+/// Wall-clock time a terminal cache may go undrawn (on every output) before it is dropped.
+const TERMINAL_CACHE_IDLE_EVICT: Duration = Duration::from_secs(10);
 
 /// Block capacity for the per-frame `UiText` `DerivedField`.
 const UI_FIELD_BLOCK_SLOTS: usize = 65_536;
@@ -968,12 +968,11 @@ fn empty_placeholder_font_atlas() -> FontAtlas {
 /// rows). A device with a lower limit of its own is full sooner.
 pub const ATLAS_MAX_ROWS: u32 = 8192;
 
-/// The fewest frames between two rebuilds of a full glyph atlas
-/// ([`StageCompositor::rebuild_full_atlas`]): about ten seconds of one display that redraws
-/// every frame, and no time at all of one that is idle (frames are drawn for events, not on a
-/// clock). Counted in glyph syncs, of which each output's frame and each capture is one, so
-/// with several outputs it is fewer frames of each.
-pub const ATLAS_REBUILD_MIN_FRAMES: u32 = 600;
+/// The least wall-clock time between two rebuilds of a full glyph atlas
+/// ([`StageCompositor::rebuild_full_atlas`]): ten seconds regardless of display refresh rate or
+/// output count, so a high-Hz multi-output stream cannot thrash full rebuilds every couple of
+/// seconds and a slow display is not stuck waiting minutes.
+pub const ATLAS_REBUILD_MIN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// An atlas found full again within this many glyph syncs of its rebuild was filled by what is
 /// on screen alone (each output's frame is one sync): rebuilding it again would change
@@ -982,7 +981,7 @@ const ATLAS_REFILLED_AT_ONCE_SYNCS: u32 = 4;
 
 /// How many rebuilds in a row a host is asked to keep drawing frames for
 /// ([`StageCompositor::atlas_rebuild_pending`]). A rebuild that leaves the atlas with room for
-/// [`ATLAS_REBUILD_MIN_FRAMES`] syncs starts the count again. Past this many, something keeps
+/// [`ATLAS_REBUILD_MIN_INTERVAL`] starts the count again. Past this many, something keeps
 /// filling the atlas that more frames do not cure (output that never stops, a screen across
 /// several outputs that cannot fit, a font that no longer loads): it is still rebuilt when
 /// due, with the frames that events bring.
@@ -1012,8 +1011,12 @@ pub struct StageCompositor {
     /// The shared atlas had no room for the glyphs of the last frame synced
     /// ([`glyph_text::SharedGlyphAtlas::is_full`]).
     atlas_full: bool,
-    /// Frames rendered since the atlas was last loaded or replaced (saturating).
-    frames_since_atlas_reload: u32,
+    /// Wall-clock timestamp of the most recent atlas reload or rebuild attempt (`None` until the
+    /// first reload/rebuild so the first full-atlas rebuild is immediately due).
+    last_atlas_rebuild_at: Option<Instant>,
+    /// Glyph syncs completed since the atlas was last reloaded or rebuilt (saturating; starts at
+    /// `u32::MAX` so the first fill never triggers [`ATLAS_REFILLED_AT_ONCE_SYNCS`]).
+    syncs_since_atlas_reload: u32,
     /// The atlas was full again straight after its last rebuild
     /// ([`ATLAS_REFILLED_AT_ONCE_SYNCS`]).
     atlas_refilled_at_once: bool,
@@ -1285,7 +1288,8 @@ impl StageCompositor {
             shared_atlas,
             last_synced_slots,
             atlas_full: false,
-            frames_since_atlas_reload: u32::MAX,
+            last_atlas_rebuild_at: None,
+            syncs_since_atlas_reload: u32::MAX,
             atlas_refilled_at_once: false,
             atlas_rebuilds_in_a_row: 0,
             glyph_syncs: 0,
@@ -1552,7 +1556,7 @@ impl StageCompositor {
         }
         if weight_changed {
             self.text_config.font_weight = next.font_weight;
-            self.reload_font_atlas(gpu, next.font_weight);
+            self.reload_font_atlas_at(gpu, next.font_weight, Instant::now());
         }
     }
 
@@ -1561,7 +1565,7 @@ impl StageCompositor {
     /// before is void afterwards: this compositor forgets its own (terminal rows, the coverage
     /// cache), and the caller sees the shared atlas's generation move and has everything else
     /// that holds slots resolve again. Returns whether the atlas was replaced.
-    fn reload_font_atlas(&mut self, gpu: &GpuContext, font_weight: f32) -> bool {
+    fn reload_font_atlas_at(&mut self, gpu: &GpuContext, font_weight: f32, now: Instant) -> bool {
         let Some(active_fam) = self.font_metrics.as_ref().map(|m| m.family) else {
             return false;
         };
@@ -1608,7 +1612,8 @@ impl StageCompositor {
                 self.atlas_full = false;
                 self.atlas_refilled_at_once = false;
                 self.terminal_rows_stale = false;
-                self.frames_since_atlas_reload = 0;
+                self.syncs_since_atlas_reload = 0;
+                self.last_atlas_rebuild_at = Some(now);
                 true
             }
             Err(e) => {
@@ -1621,13 +1626,28 @@ impl StageCompositor {
         }
     }
 
+    /// Whether at least [`ATLAS_REBUILD_MIN_INTERVAL`] has elapsed since the last atlas reload or
+    /// rebuild attempt (always `true` before the first reload/rebuild).
+    fn atlas_rebuild_interval_elapsed(&self, now: Instant) -> bool {
+        self.last_atlas_rebuild_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= ATLAS_REBUILD_MIN_INTERVAL)
+    }
+
+    /// Drop terminal GPU caches that have gone undrawn for at least
+    /// [`TERMINAL_CACHE_IDLE_EVICT`].
+    fn evict_idle_terminals(&mut self, now: Instant) {
+        self.terminals.retain(|_, t| {
+            now.saturating_duration_since(t.last_used_at) < TERMINAL_CACHE_IDLE_EVICT
+        });
+    }
+
     /// What every frame does first about the glyph atlas.
-    fn begin_frame_atlas(&mut self, gpu: &GpuContext) {
+    fn begin_frame_atlas(&mut self, gpu: &GpuContext, now: Instant) {
         // An atlas nobody else has is rebuilt here when it has run out of room: every slot
         // number there is belongs to this compositor, which resolves again as it plans the
         // frame. One that was handed out is its holder's to rebuild.
         if !self.atlas_handed_out.load(Ordering::Relaxed) {
-            self.rebuild_full_atlas(gpu);
+            self.rebuild_full_atlas_at(gpu, now);
         }
         // The terminal rows cached before the atlas froze were encoded with slots the freeze
         // has since withdrawn.
@@ -1641,14 +1661,31 @@ impl StageCompositor {
     /// glyph sync found.
     #[must_use]
     pub fn atlas_rebuild_due(&self) -> bool {
-        self.atlas_full && self.frames_since_atlas_reload >= ATLAS_REBUILD_MIN_FRAMES
+        self.atlas_rebuild_due_at(Instant::now())
+    }
+
+    /// Like [`Self::atlas_rebuild_due`], evaluated against `now`.
+    #[must_use]
+    pub fn atlas_rebuild_due_at(&self, now: Instant) -> bool {
+        self.atlas_full && self.atlas_rebuild_interval_elapsed(now)
+    }
+
+    /// When a pending rebuild ([`Self::atlas_rebuild_pending`]) that is currently waiting on
+    /// [`ATLAS_REBUILD_MIN_INTERVAL`] becomes due, evaluated at `now`. Returns `None` when no
+    /// rebuild is pending or when it is already due.
+    #[must_use]
+    pub fn atlas_rebuild_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.atlas_rebuild_pending() || self.atlas_rebuild_due_at(now) {
+            return None;
+        }
+        self.last_atlas_rebuild_at
+            .map(|at| at + ATLAS_REBUILD_MIN_INTERVAL)
     }
 
     /// How many glyph syncs this compositor has done: one for each frame of each output and
-    /// for each capture. A rebuild comes due by these ([`ATLAS_REBUILD_MIN_FRAMES`]), so a host
-    /// that asks for frames on the atlas's behalf ([`Self::atlas_rebuild_pending`]) can tell
-    /// from this number whether the frames it asks for are being drawn. They are not while
-    /// every output is hidden or covered.
+    /// for each capture. A host that asks for frames on the atlas's behalf
+    /// ([`Self::atlas_rebuild_pending`]) can tell from this number whether the frames it asks
+    /// for are being drawn. They are not while every output is hidden or covered.
     #[must_use]
     pub fn glyph_syncs(&self) -> u64 {
         self.glyph_syncs
@@ -1674,16 +1711,21 @@ impl StageCompositor {
     /// a full atlas draws what it already held, a cluster new to it as its first letter, and
     /// a glyph new to it not at all.
     ///
-    /// Not more often than every [`ATLAS_REBUILD_MIN_FRAMES`] frames: a single screen can hold
-    /// more distinct clusters than the device has rows for, and rebuilding for it every frame
-    /// would stall every window for nothing. Returns whether the atlas was replaced.
+    /// Not more often than every [`ATLAS_REBUILD_MIN_INTERVAL`]: a single screen can hold more
+    /// distinct clusters than the device has rows for, and rebuilding for it every frame would
+    /// stall every window for nothing. Returns whether the atlas was replaced.
     ///
     /// The compositor calls this itself at the start of each frame for as long as nobody else
     /// has the atlas. A host that took it ([`Self::shared_atlas`]) calls it instead, at the
     /// start of a frame, and then does what it does after a font weight change (the shared
     /// atlas's generation has moved).
     pub fn rebuild_full_atlas(&mut self, gpu: &GpuContext) -> bool {
-        if !self.atlas_rebuild_due() {
+        self.rebuild_full_atlas_at(gpu, Instant::now())
+    }
+
+    /// Like [`Self::rebuild_full_atlas`], evaluated and timestamped at `now`.
+    pub fn rebuild_full_atlas_at(&mut self, gpu: &GpuContext, now: Instant) -> bool {
+        if !self.atlas_rebuild_due_at(now) {
             return false;
         }
         log::warn!(
@@ -1691,23 +1733,29 @@ impl StageCompositor {
         );
         // Counted from this attempt even if the font does not load, so a failure is not retried
         // at every frame.
-        self.frames_since_atlas_reload = 0;
+        self.syncs_since_atlas_reload = 0;
+        self.last_atlas_rebuild_at = Some(now);
         self.atlas_rebuilds_in_a_row = self.atlas_rebuilds_in_a_row.saturating_add(1);
-        self.reload_font_atlas(gpu, self.text_config.font_weight)
+        self.reload_font_atlas_at(gpu, self.text_config.font_weight, now)
     }
 
     /// [`Self::rebuild_full_atlas`] without the wait between two rebuilds, for a host about to
     /// let something resolve a great many glyphs at once (a repo scene as it loads): against a
     /// full atlas it would get none of them. Returns whether the atlas was replaced.
     pub fn rebuild_full_atlas_now(&mut self, gpu: &GpuContext) -> bool {
+        self.rebuild_full_atlas_now_at(gpu, Instant::now())
+    }
+
+    /// Like [`Self::rebuild_full_atlas_now`], timestamped at `now`.
+    pub fn rebuild_full_atlas_now_at(&mut self, gpu: &GpuContext, now: Instant) -> bool {
         // Asked of the atlas itself: another holder's sync may have filled it since this
         // compositor last drew a frame.
         if !self.lock_atlas().is_full() {
             return false;
         }
         self.atlas_full = true;
-        self.frames_since_atlas_reload = u32::MAX;
-        self.rebuild_full_atlas(gpu)
+        self.last_atlas_rebuild_at = None;
+        self.rebuild_full_atlas_at(gpu, now)
     }
 
     /// Whether the GPU adapter supports the shared coverage cache required by
@@ -2334,7 +2382,18 @@ impl StageCompositor {
 
     /// Render one [`ComposeFrame`] into `target`.
     pub fn render(&mut self, gpu: &GpuContext, target: StageTarget<'_>, frame: &ComposeFrame<'_>) {
-        self.render_inner(gpu, target, frame, false, false);
+        self.render_inner(gpu, target, frame, false, false, Instant::now());
+    }
+
+    #[cfg(test)]
+    fn render_at(
+        &mut self,
+        gpu: &GpuContext,
+        target: StageTarget<'_>,
+        frame: &ComposeFrame<'_>,
+        now: Instant,
+    ) {
+        self.render_inner(gpu, target, frame, false, false, now);
     }
 
     /// Render one [`ComposeFrame`] over an already-rendered colour background (e.g. a live
@@ -2346,7 +2405,7 @@ impl StageCompositor {
         target: StageTarget<'_>,
         frame: &ComposeFrame<'_>,
     ) {
-        self.render_inner(gpu, target, frame, false, true);
+        self.render_inner(gpu, target, frame, false, true, Instant::now());
     }
 
     fn take_plan(&mut self) -> Plan {
@@ -2384,10 +2443,14 @@ impl StageCompositor {
     /// `WindowId` terminal, `render_batch` transparently replans or splits into minimal safe
     /// sub-batches.
     pub fn render_batch(&mut self, gpu: &GpuContext, passes: &[StageBatchPass<'_>]) {
+        self.render_batch_at(gpu, passes, Instant::now());
+    }
+
+    fn render_batch_at(&mut self, gpu: &GpuContext, passes: &[StageBatchPass<'_>], now: Instant) {
         if passes.is_empty() {
             return;
         }
-        self.begin_frame_atlas(gpu);
+        self.begin_frame_atlas(gpu, now);
         self.render_index += 1;
         let mut batch_stats = ComposeStats::default();
         let mut batch_sync = SyncStats::default();
@@ -2418,6 +2481,7 @@ impl StageCompositor {
             self.render_sub_batch(
                 gpu,
                 &passes[start..end],
+                now,
                 &mut batch_stats,
                 &mut batch_sync,
                 &mut batch_upload,
@@ -2430,9 +2494,7 @@ impl StageCompositor {
         self.last_frame_bytes_uploaded = batch_upload.frame_bytes;
         self.last_terminal_fills_bytes_uploaded = batch_upload.fills_bytes;
         self.last_terminal_cached_bytes_uploaded = batch_upload.cached_bytes;
-        let now = self.render_index;
-        self.terminals
-            .retain(|_, t| now.saturating_sub(t.last_used) <= TERMINAL_CACHE_IDLE_RENDERS);
+        self.evict_idle_terminals(now);
     }
 
     fn ensure_frame_slots(&mut self, gpu: &GpuContext, needed: usize) {
@@ -2506,6 +2568,7 @@ impl StageCompositor {
         sub: &[StageBatchPass<'_>],
         field_targets: &[FieldTargets],
         force_analytic: bool,
+        now: Instant,
     ) -> (Vec<PreparedBatchPass>, ComposeStats, SyncStats, u64, u64) {
         let overlay = self.debug_overlay;
         let overdraw = overlay.overdraw;
@@ -2535,6 +2598,7 @@ impl StageCompositor {
                 scale,
                 target_srgb,
                 force_analytic,
+                now,
             );
             if overdraw {
                 for d in &mut plan.draws {
@@ -2584,6 +2648,7 @@ impl StageCompositor {
         &mut self,
         gpu: &GpuContext,
         sub: &[StageBatchPass<'_>],
+        now: Instant,
         batch_stats: &mut ComposeStats,
         batch_sync: &mut SyncStats,
         batch_upload: &mut BatchUploadTotals,
@@ -2595,7 +2660,7 @@ impl StageCompositor {
 
         let epoch0 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
         let (mut prepared, mut slice_stats, mut slice_sync, mut slice_fills, mut slice_cached) =
-            self.plan_batch_slice(gpu, sub, &field_targets, false);
+            self.plan_batch_slice(gpu, sub, &field_targets, false, now);
         let epoch1 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
         if epoch1 != epoch0 {
             self.return_prepared_plans(prepared);
@@ -2603,7 +2668,8 @@ impl StageCompositor {
                 cache.atlas.clear();
             }
             let epoch2 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-            let (p2, s2, sync2, f2, c2) = self.plan_batch_slice(gpu, sub, &field_targets, false);
+            let (p2, s2, sync2, f2, c2) =
+                self.plan_batch_slice(gpu, sub, &field_targets, false, now);
             let epoch3 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
             if epoch3 != epoch2 {
                 self.return_prepared_plans(p2);
@@ -2617,6 +2683,7 @@ impl StageCompositor {
                         self.render_sub_batch(
                             gpu,
                             &sub[i..=i],
+                            now,
                             batch_stats,
                             batch_sync,
                             batch_upload,
@@ -2627,7 +2694,8 @@ impl StageCompositor {
                 log::warn!(
                     "glyph-compose: batch pass exceeded glyph coverage atlas capacity; falling back to AnalyticSlug for this pass"
                 );
-                let (p3, s3, sync3, f3, c3) = self.plan_batch_slice(gpu, sub, &field_targets, true);
+                let (p3, s3, sync3, f3, c3) =
+                    self.plan_batch_slice(gpu, sub, &field_targets, true, now);
                 prepared = p3;
                 slice_stats = s3;
                 slice_sync = sync3;
@@ -2649,7 +2717,7 @@ impl StageCompositor {
         batch_upload.fills_bytes += slice_fills;
         batch_upload.cached_bytes += slice_cached;
 
-        let added_texels = self.sync_glyphs(gpu);
+        let added_texels = self.sync_glyphs(gpu, now);
         batch_stats.glyph_texels_uploaded = batch_stats
             .glyph_texels_uploaded
             .saturating_add(added_texels);
@@ -2799,8 +2867,9 @@ impl StageCompositor {
         frame: &ComposeFrame<'_>,
         preserve_state: bool,
         preserve_background: bool,
+        now: Instant,
     ) {
-        self.begin_frame_atlas(gpu);
+        self.begin_frame_atlas(gpu, now);
         let saved_stats = preserve_state.then_some(self.stats);
         let saved_sync = preserve_state.then(|| self.last_terminal_sync_stats.clone());
         let saved_uploads = preserve_state.then_some((
@@ -2832,7 +2901,7 @@ impl StageCompositor {
 
         let mut plan = {
             let epoch0 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-            let p1 = self.plan(gpu, frame, viewport, scale, target_srgb, false);
+            let p1 = self.plan(gpu, frame, viewport, scale, target_srgb, false, now);
             let epoch1 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
             if epoch1 != epoch0 {
                 self.return_plan(p1);
@@ -2842,7 +2911,7 @@ impl StageCompositor {
                     cache.atlas.clear();
                 }
                 let epoch2 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-                let p2 = self.plan(gpu, frame, viewport, scale, target_srgb, false);
+                let p2 = self.plan(gpu, frame, viewport, scale, target_srgb, false, now);
                 let epoch3 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
                 if epoch3 != epoch2 {
                     self.return_plan(p2);
@@ -2854,7 +2923,7 @@ impl StageCompositor {
                     log::warn!(
                         "glyph-compose: frame exceeded glyph coverage atlas capacity; falling back to AnalyticSlug for this frame"
                     );
-                    self.plan(gpu, frame, viewport, scale, target_srgb, true)
+                    self.plan(gpu, frame, viewport, scale, target_srgb, true, now)
                 } else {
                     p2
                 }
@@ -2872,7 +2941,7 @@ impl StageCompositor {
             self.stats.draws = plan.draws.len() as u32;
             self.stats.shape_instances = plan.shapes.len() as u32;
         }
-        let _ = self.sync_glyphs(gpu);
+        let _ = self.sync_glyphs(gpu, now);
         let slot_idx = self.frame_slot_cursor % self.frame_slots.len();
         if !preserve_state {
             self.frame_slot_cursor = (slot_idx + 1) % self.frame_slots.len();
@@ -3003,9 +3072,7 @@ impl StageCompositor {
             }
             self.render_index = saved_render_index;
         } else {
-            let now = self.render_index;
-            self.terminals
-                .retain(|_, t| now.saturating_sub(t.last_used) <= TERMINAL_CACHE_IDLE_RENDERS);
+            self.evict_idle_terminals(now);
         }
     }
 
@@ -3046,10 +3113,39 @@ impl StageCompositor {
         height: u32,
         frame: &ComposeFrame<'_>,
     ) -> Vec<u8> {
-        self.try_render_to_rgba_inner(gpu, width, height, 1.0, frame, false, |_, _, _, _, _, _| {
-            false
-        })
+        self.try_render_to_rgba_inner(
+            gpu,
+            width,
+            height,
+            1.0,
+            frame,
+            false,
+            Instant::now(),
+            |_, _, _, _, _, _| false,
+        )
         .unwrap_or_else(|e| panic!("glyph-compose render_to_rgba failed: {e}"))
+    }
+
+    #[cfg(test)]
+    fn render_to_rgba_at(
+        &mut self,
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        frame: &ComposeFrame<'_>,
+        now: Instant,
+    ) -> Vec<u8> {
+        self.try_render_to_rgba_inner(
+            gpu,
+            width,
+            height,
+            1.0,
+            frame,
+            false,
+            now,
+            |_, _, _, _, _, _| false,
+        )
+        .unwrap_or_else(|e| panic!("glyph-compose render_to_rgba_at failed: {e}"))
     }
 
     /// Fallible offscreen RGBA8 capture at physical `width`×`height` and `scale_factor` for live
@@ -3070,6 +3166,7 @@ impl StageCompositor {
             scale_factor,
             frame,
             true,
+            Instant::now(),
             |_, _, _, _, _, _| false,
         )
     }
@@ -3096,12 +3193,21 @@ impl StageCompositor {
             u32,
         ) -> bool,
     {
-        self.try_render_to_rgba_inner(gpu, width, height, scale_factor, frame, true, pre_render)
+        self.try_render_to_rgba_inner(
+            gpu,
+            width,
+            height,
+            scale_factor,
+            frame,
+            true,
+            Instant::now(),
+            pre_render,
+        )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal RGBA capture helper threading target dimensions, frame, state mode, and background hook"
+        reason = "internal RGBA capture helper threading target dimensions, frame, state mode, timestamp, and background hook"
     )]
     fn try_render_to_rgba_inner<F>(
         &mut self,
@@ -3111,6 +3217,7 @@ impl StageCompositor {
         scale_factor: f32,
         frame: &ComposeFrame<'_>,
         preserve_state: bool,
+        now: Instant,
         pre_render: F,
     ) -> Result<Vec<u8>, String>
     where
@@ -3187,12 +3294,17 @@ impl StageCompositor {
             frame,
             preserve_state,
             preserve_bg,
+            now,
         );
         read_pixels(gpu, &color)
     }
 
     // ── Planning ────────────────────────────────────────────────────────────
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal per-pass planner threading frame, viewport, scale, sRGB flag, analytic override, and timestamp"
+    )]
     fn plan(
         &mut self,
         gpu: &GpuContext,
@@ -3201,6 +3313,7 @@ impl StageCompositor {
         scale: f32,
         target_srgb: bool,
         force_analytic: bool,
+        now: Instant,
     ) -> Plan {
         self.stats = ComposeStats::default();
         self.last_terminal_sync_stats = SyncStats::default();
@@ -3219,6 +3332,7 @@ impl StageCompositor {
                 inv_size: c.inv_size(),
                 scale,
             }),
+            now,
         };
 
         if self.floor_grid && frame.camera.projection == CameraProjection::Perspective {
@@ -3637,7 +3751,7 @@ impl StageCompositor {
 
     /// Incrementally sync `SharedGlyphAtlas` once per submit (banded Slug curves, glyphmap, and
     /// sparse colour-emoji cells) and return newly uploaded texels (also recorded in `stats`).
-    fn sync_glyphs(&mut self, gpu: &GpuContext) -> u64 {
+    fn sync_glyphs(&mut self, gpu: &GpuContext, now: Instant) -> u64 {
         let (cur_slots, added_curves) = {
             let pipelines = lock_or_recover(&self.shared_pipelines);
             let mut shared = lock_or_recover(&self.shared_atlas);
@@ -3648,19 +3762,20 @@ impl StageCompositor {
             // Out of room, and frozen with it: the atlas hands out nothing new until it is
             // rebuilt (`rebuild_full_atlas`), and nothing of the frames that filled it that
             // did not fit. Rows encoded in those frames may hold such slots.
+            if !self.atlas_full && self.atlas_rebuild_interval_elapsed(now) {
+                self.atlas_rebuilds_in_a_row = 0;
+            }
             if shared.is_full() {
                 if !self.atlas_full {
                     self.atlas_refilled_at_once =
-                        self.frames_since_atlas_reload < ATLAS_REFILLED_AT_ONCE_SYNCS;
+                        self.syncs_since_atlas_reload < ATLAS_REFILLED_AT_ONCE_SYNCS;
                     self.terminal_rows_stale = true;
                 }
                 self.atlas_full = true;
-            } else if self.frames_since_atlas_reload >= ATLAS_REBUILD_MIN_FRAMES {
-                self.atlas_rebuilds_in_a_row = 0;
             }
             (cur_slots, new_curves.saturating_sub(prev_curves))
         };
-        self.frames_since_atlas_reload = self.frames_since_atlas_reload.saturating_add(1);
+        self.syncs_since_atlas_reload = self.syncs_since_atlas_reload.saturating_add(1);
         self.glyph_syncs = self.glyph_syncs.wrapping_add(1);
         let added_slots = cur_slots.saturating_sub(self.last_synced_slots);
         self.last_synced_slots = cur_slots;
