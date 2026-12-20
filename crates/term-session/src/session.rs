@@ -298,7 +298,7 @@ pub const MAX_CLIPBOARD_WRITE_BYTES: usize = termd_client::MAX_CLIPBOARD_BYTES;
 /// Maximum byte length accepted for an OSC 52 selection target string (e.g. `"c"`, `"p"`, `"cp"`).
 const MAX_CLIPBOARD_SELECTION_BYTES: usize = 16;
 /// Maximum queued unread `OSC 52` clipboard writes retained per session (oldest dropped first).
-const MAX_PENDING_CLIPBOARD_WRITES: usize = 8;
+pub(crate) const MAX_PENDING_CLIPBOARD_WRITES: usize = 8;
 
 /// One `OSC 52` clipboard write emitted by a terminal (`Raw` `VtEvent::ClipboardWrite` or
 /// `Cells` `Event::Clipboard`).
@@ -515,13 +515,23 @@ impl AsyncCmdQueue {
                     }
                 }
             }
-            AsyncCmd::Repaint { handle, .. } => {
-                let already_queued = guard
-                    .cmds
-                    .iter()
-                    .any(|c| matches!(c, AsyncCmd::Repaint { handle: h, .. } if h == handle));
-                if already_queued {
-                    return;
+            AsyncCmd::Repaint { handle, inbox, .. } => {
+                for existing in &mut guard.cmds {
+                    if let AsyncCmd::Repaint {
+                        handle: h,
+                        inbox: existing_inbox,
+                        ..
+                    } = existing
+                    {
+                        if h == handle {
+                            // One request serves both askers, and whichever of them wants to
+                            // hear of a failure still does.
+                            if existing_inbox.is_none() {
+                                existing_inbox.clone_from(inbox);
+                            }
+                            return;
+                        }
+                    }
                 }
             }
             AsyncCmd::Viewport {
@@ -2531,6 +2541,48 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A grow repaint (which nobody waits on) and a gap's repaint (whose asker must hear of a
+    /// failure) queued together are one request, and the failure is still reported.
+    #[test]
+    fn a_repaint_merged_into_a_queued_one_keeps_whoever_wants_to_hear_of_a_failure() {
+        let shared = dummy_shared();
+        let inbox = Arc::new(SessionInbox::new(4096));
+        let repaint = |inbox: Option<&Arc<SessionInbox>>| AsyncCmd::Repaint {
+            handle: 1,
+            id: "t1".into(),
+            shared: Arc::clone(&shared),
+            inbox: inbox.cloned(),
+        };
+        for order in [[false, true], [true, false], [true, true]] {
+            let q = AsyncCmdQueue::new();
+            for wants in order {
+                q.push(repaint(wants.then_some(&inbox)));
+            }
+            q.close();
+            let mut popped = Vec::new();
+            while let Some(cmd) = q.pop() {
+                popped.push(cmd);
+            }
+            assert!(
+                matches!(
+                    popped.as_slice(),
+                    [AsyncCmd::Repaint { inbox: Some(_), .. }]
+                ),
+                "{order:?}: {} request(s), or the asker to tell was lost",
+                popped.len()
+            );
+        }
+        let q = AsyncCmdQueue::new();
+        q.push(repaint(None));
+        q.push(repaint(None));
+        q.close();
+        assert!(matches!(
+            q.pop(),
+            Some(AsyncCmd::Repaint { inbox: None, .. })
+        ));
+        assert!(q.pop().is_none());
     }
 
     fn delta(

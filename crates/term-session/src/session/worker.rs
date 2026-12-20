@@ -53,7 +53,8 @@ pub(super) struct WorkerStart {
 }
 
 /// A whole screen the session thread owes itself since frames of its stream were dropped (its
-/// inbox overflowed, or the hub's stash for it was cut).
+/// inbox, or what the hub kept for it before the session existed, went past its bound:
+/// [`crate::inbox`]).
 ///
 /// It stays wanted until a whole screen arrives, whatever happens in between: a second overflow
 /// may drop the very repaint the first one asked for, and a reconnect's restore screen may be
@@ -1965,7 +1966,7 @@ mod tests {
             code: None,
             reason: "dropped".into(),
         });
-        worker.inbox.mark_overflowed();
+        worker.inbox.mark_gap();
         worker.drain_events(&mut batch);
         assert!(worker.gap.wanted && !worker.gap.asked);
 
@@ -1978,6 +1979,120 @@ mod tests {
         assert!(
             worker.gap.asked,
             "the screen owed since the gap was never asked for"
+        );
+    }
+
+    /// The screen a gap asks for arrives behind unread output and is as heavy as the inbox's
+    /// whole bound. It is applied: an inbox that dropped it for its size would have the session
+    /// ask again at every answer, for as long as its program kept writing.
+    #[test]
+    fn the_screen_a_gap_asked_for_is_applied_however_heavy_and_whatever_is_unread() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Attach);
+        let inbox = Arc::clone(&worker.inbox);
+        let mut batch = Vec::new();
+        inbox.mark_gap();
+        worker.drain_events(&mut batch);
+        assert!(worker.gap.wanted && worker.gap.asked);
+
+        // 4 KiB of repaint (most of it SGR resets, which draw nothing) against a 4 KiB bound.
+        assert!(inbox.push(raw_output("more")));
+        assert!(inbox.push(raw_repaint(&format!("{}whole", "\x1b[0m".repeat(1024)))));
+        assert!(inbox.push(raw_output(" and-on")));
+        while inbox.has_queued_items() {
+            worker.drain_events(&mut batch);
+        }
+        assert!(
+            !worker.gap.wanted,
+            "the answer was dropped and asked for again"
+        );
+        assert_eq!(shared.inbox_overflows.load(Ordering::Relaxed), 1);
+        assert_eq!(row0(&mut worker), "whole and-on");
+    }
+
+    /// What a hub kept for the terminal before its session existed was cut at the bound: the
+    /// session's first drain asks for the screen and feeds nothing of what followed the cut.
+    #[test]
+    fn a_stash_cut_before_the_session_existed_is_asked_about_at_the_first_drain() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Attach);
+        let mut early = crate::inbox::Backlog::default();
+        for seq in 0..16 {
+            early.push(
+                Event::Output {
+                    handle: 1,
+                    seq,
+                    bytes: vec![b'y'; 1024],
+                },
+                4096,
+            );
+        }
+        worker.inbox.adopt(early);
+        let mut batch = Vec::new();
+        assert!(worker.inbox.has_queued_items());
+        while worker.inbox.has_queued_items() {
+            worker.drain_events(&mut batch);
+        }
+        assert!(worker.gap.wanted && worker.gap.asked);
+        assert_eq!(
+            row0(&mut worker),
+            "",
+            "bytes that followed the cut were fed"
+        );
+    }
+
+    /// A terminal shrinks, its program draws for the new width, and a run of further state
+    /// changes (a title spinner, say) takes the unread states past the inbox's bound. The
+    /// states are thinned, and the screen is what it would be had they not been: the resize is
+    /// still applied ahead of the output drawn for it. (From the second review, 2026-12-20.)
+    #[test]
+    fn thinned_states_leave_a_resize_ahead_of_the_output_drawn_for_it() {
+        let state = |ver: u64, cols: u16, rows: u16| Event::State {
+            handle: 1,
+            state: Box::new(StateEvent {
+                ver,
+                generation: 1,
+                created_at: 0,
+                cols,
+                rows,
+                modes: termd_client::Modes::default(),
+                title: String::new(),
+                pwd: String::new(),
+                owner: None,
+                last_writer: None,
+                you: termd_client::StateYou {
+                    conn: 0,
+                    role: Role::Attach,
+                    transient: false,
+                    lease: None,
+                    viewport: None,
+                    suspended: false,
+                },
+                reason: None,
+            }),
+        };
+        let run = |more_states: u64| {
+            let shared = dummy_shared();
+            let mut worker = live_worker(&shared, Role::Attach);
+            let inbox = Arc::clone(&worker.inbox);
+            let mut batch = Vec::new();
+            assert!(inbox.push(state(1, 10, 24)));
+            // To the right margin, then a mark: the margin it was drawn for.
+            assert!(inbox.push(raw_output("abc\x1b[999CZ")));
+            for ver in 2..2 + more_states {
+                assert!(inbox.push(state(ver, 10, 24)));
+            }
+            while inbox.has_queued_items() {
+                worker.drain_events(&mut batch);
+            }
+            row0(&mut worker)
+        };
+        // Two more states fit in the worker's 4 KiB inbox; twenty are thinned.
+        assert_eq!(run(2), "abc      Z");
+        assert_eq!(
+            run(20),
+            "abc      Z",
+            "the same stream shows differently once its states are thinned"
         );
     }
 

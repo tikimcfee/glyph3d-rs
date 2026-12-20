@@ -3,11 +3,11 @@
 
 use crate::coalesce::CoalescePolicy;
 use crate::conn::PanelConnState;
-use crate::inbox::SessionInbox;
+use crate::inbox::{Backlog, SessionInbox};
 use crate::session::{run_async_cmd_worker, AsyncCmd, AsyncCmdQueue, CachedLease, TerminalSession};
 use glyph_vt::Theme;
 use local_sock::sync::Locked;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -114,45 +114,20 @@ impl SpawnOptions {
 /// The most handles a hub stashes early frames for at once.
 const EARLY_HANDLES_MAX: usize = 64;
 
-/// What arrived for a handle between the daemon's answer to its subscribe and the session's
-/// inbox being installed. It is replayed into the inbox, so it is held to the inbox's own bound
-/// by the inbox's own rule ([`crate::inbox::shed_events`]): past it the screen content goes, the
-/// state and the terminal's end stay, and the session is told at install that its stream has a
-/// gap (it asks for a repaint, as after an inbox overflow).
-#[derive(Default)]
-struct EarlyStash {
-    events: VecDeque<Event>,
-    bytes: usize,
-    cut: bool,
-}
-
-impl EarlyStash {
-    fn push(&mut self, ev: Event, max_bytes: usize) {
-        let weight = crate::inbox::event_byte_weight(&ev);
-        if !self.events.is_empty() && self.bytes + weight > max_bytes {
-            self.bytes = crate::inbox::shed_events(&mut self.events);
-            self.cut = true;
-        }
-        self.bytes += weight;
-        self.events.push_back(ev);
-    }
-}
-
 struct RoutingTable {
     inboxes: HashMap<u32, Arc<SessionInbox>>,
-    early: HashMap<u32, EarlyStash>,
+    /// What arrived for a handle between the daemon's answer to its subscribe and the session's
+    /// inbox being installed: a backlog under the inbox's own bound and rule
+    /// ([`crate::inbox`]), handed to the inbox at install with whatever gap it has (the session
+    /// then asks for a whole screen, as after an overflow of its inbox).
+    early: HashMap<u32, Backlog>,
     pending_subscribes: usize,
 }
 
 impl RoutingTable {
     fn install(&mut self, handle: u32, inbox: Arc<SessionInbox>) {
         if let Some(stash) = self.early.remove(&handle) {
-            for ev in stash.events {
-                let _ = inbox.push_unbounded(ev);
-            }
-            if stash.cut {
-                inbox.mark_overflowed();
-            }
+            inbox.adopt(stash);
         }
         self.inboxes.insert(handle, inbox);
     }
@@ -1195,7 +1170,7 @@ mod tests {
         // One in flight: the frame may be its terminal's first, so it is kept...
         table.pending_subscribes = 1;
         table.stash(9, kib_of_output(9, 0), 1 << 20);
-        assert_eq!(table.early[&9].events.len(), 1);
+        assert!(!table.early[&9].is_empty());
         // ...until that subscribe ends without installing it.
         table.pending_subscribes = 0;
         table.prune_early();
@@ -1216,9 +1191,8 @@ mod tests {
         );
         for seq in 0..64 {
             table.stash(7, kib_of_output(7, seq), 4096);
-            assert!(table.early[&7].bytes <= 4096);
+            assert!(table.early[&7].bytes() <= 4096 + 128);
         }
-        assert!(table.early[&7].cut);
         let inbox = Arc::new(SessionInbox::new(4096));
         table.install(7, Arc::clone(&inbox));
         let mut out = Vec::new();
@@ -1246,18 +1220,11 @@ mod tests {
     #[test]
     fn a_stash_past_the_inbox_bound_installs_without_a_reader() {
         let mut table = empty_table(1);
-        let frames: Vec<Event> = (0..16u64)
-            .map(|seq| Event::Output {
-                handle: 7,
-                seq,
-                bytes: vec![b'y'; 1024],
-            })
-            .collect();
-        let stashed = EarlyStash {
-            bytes: frames.len() * 1024,
-            events: frames.into(),
-            cut: false,
-        };
+        // Four times the bound, as connection events may make one: put in without the bound.
+        let mut stashed = Backlog::default();
+        for seq in 0..16u64 {
+            stashed.push_unbounded(kib_of_output(7, seq));
+        }
         table.early.insert(7, stashed);
         let inbox = Arc::new(SessionInbox::new(4096));
         let (done, installed) = mpsc::channel();

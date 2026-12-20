@@ -336,13 +336,15 @@ impl CellsState {
 
     /// Frames of this stream were dropped before they got here (the session's inbox
     /// overflowed): no delta follows what the mirror holds, so every one is dropped until a
-    /// `FULL` arrives. The session thread asks for that `FULL` itself ([`Gap`]), because the one
-    /// already asked for may be among the frames that were dropped.
-    ///
-    /// [`Gap`]: crate::session::worker
+    /// `FULL` arrives. The session thread asks for that `FULL` itself (its `Gap`), because the
+    /// one already asked for may be among the frames that were dropped.
     pub(crate) fn on_frames_dropped(&mut self) {
         self.last_frame_id = None;
         self.awaiting_resync = true;
+        // A lag's own resync `FULL` may be among them, so it is no longer waited for as one the
+        // daemon sends unasked: left set, it would drop every delta for good once the session
+        // thread stopped asking.
+        self.lag_resync_pending = false;
     }
 
     /// Clears `awaiting_resync` when the requested `Op::Repaint` failed (e.g. timeout or
@@ -2121,6 +2123,33 @@ mod tests {
             feed(&mut state, &mut screen, &huge),
             CellsStep::DecodeFailed(ref msg) if msg.contains("viewer limit")
         ));
+    }
+
+    /// A daemon lag whose resync `FULL` was among the frames an overflow dropped, and a session
+    /// thread that then gave up asking (three refusals): the next delta asks for the screen,
+    /// because nobody else will.
+    #[test]
+    fn a_gap_given_up_on_after_a_lag_asks_at_the_next_delta() {
+        let mut state = CellsState::new(&Theme::default());
+        let mut screen = Screen::new(4, 2);
+        applied(
+            &mut state,
+            &mut screen,
+            Fb::full(4, 2).text(0, "old", plain()),
+        );
+        state.on_lagged();
+        state.on_frames_dropped();
+        // While the session thread is asking, deltas are dropped without a request of their own.
+        assert_eq!(
+            feed(&mut state, &mut screen, &Fb::delta(4, 2, 6).payload()),
+            CellsStep::Dropped
+        );
+        state.on_repaint_failed();
+        assert_eq!(
+            feed(&mut state, &mut screen, &Fb::delta(4, 2, 7).payload()),
+            CellsStep::RequestRepaint,
+            "a delta with no base is dropped and nobody asks for the screen"
+        );
     }
 
     #[test]
