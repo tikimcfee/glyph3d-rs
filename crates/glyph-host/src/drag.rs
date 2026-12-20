@@ -596,6 +596,32 @@ impl DragController {
         }
     }
 
+    /// Whether a live interactive resize drag (floating edge/corner or coupled split seam) is
+    /// currently underway.
+    #[must_use]
+    pub fn is_resizing(&self) -> bool {
+        matches!(
+            self.state,
+            DragState::ResizeFloating { .. }
+                | DragState::ResizeColumnSeam { .. }
+                | DragState::ResizeStackSeam { .. }
+        )
+    }
+
+    /// Whether `win` (on `workspace`) is currently being resized directly by an active drag.
+    #[must_use]
+    pub fn is_resizing_window(&self, win: WindowId, workspace: Option<WorkspaceId>) -> bool {
+        match self.state {
+            DragState::ResizeFloating { window, .. } => window == win,
+            DragState::ResizeColumnSeam { workspace: ws, .. }
+            | DragState::ResizeStackSeam { workspace: ws, .. } => workspace == Some(ws),
+            DragState::Idle
+            | DragState::PendingTileDrag { .. }
+            | DragState::TileReorder { .. }
+            | DragState::MoveFloating { .. } => false,
+        }
+    }
+
     /// The drop-target rectangle (world, Y down) while a tiled window is being reordered, on the
     /// output hosting the drag only.
     #[must_use]

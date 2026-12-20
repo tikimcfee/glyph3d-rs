@@ -575,10 +575,15 @@ impl StageApp {
                 true
             }
             ButtonStage::DockRelease => {
+                let was_resizing = self.dock.is_resizing();
                 let ev = self.dock.on_mouse_release(btn);
                 if ev.consumed {
                     if ev.config_committed {
                         self.commit_dock_config();
+                        self.drain_wm_effects();
+                    }
+                    if was_resizing && !self.dock.is_resizing() {
+                        self.flush_live_drag_resizes();
                     }
                     if let Some(icon) = ev.cursor {
                         self.set_output_cursor(output_id, icon);
@@ -938,6 +943,7 @@ impl StageApp {
         else {
             return false;
         };
+        let was_resizing = self.drag.is_resizing();
         let ev = self
             .drag
             .on_mouse_release(output_id, pt, viewport, &camera, &self.wm, btn);
@@ -948,6 +954,9 @@ impl StageApp {
             self.dispatch_wm_action(action);
         }
         self.drain_wm_effects();
+        if was_resizing && !self.drag.is_resizing() {
+            self.flush_live_drag_resizes();
+        }
         self.set_output_cursor(output_id, ev.cursor.to_winit_cursor());
         self.screens.mark_redraw_all();
         true

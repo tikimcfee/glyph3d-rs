@@ -188,6 +188,36 @@ impl StageApp {
                 > 1e-4
             || (next.compose.perspective_rows - self.live_config.compose.perspective_rows).abs()
                 > 1e-4;
+        let now = Instant::now();
+        // Update `live_config` BEFORE draining WM effects so `configure_window_at` subtracts the
+        // new `theme.titlebar_height`, and stage terminal `target_cell_size` / `SizeConstraints`
+        // BEFORE `wm` relayouts so editing layout (`wm`/`dock`/`titlebar_height`) AND
+        // `terminal.cell_height` together sends 1 resize instead of 2!
+        let font_aspect = self.compositor_font_aspect();
+        let mut cell_resized_terminals: Vec<SurfaceId> = Vec::new();
+        let mut floating_constraints_changed = false;
+        for (&sid, provider) in &mut self.providers {
+            if let HostProvider::Terminal(term) = provider {
+                let aspect_changed = term.set_font_aspect_deferred_resize(font_aspect, now);
+                let cfg_changed = term.set_config_deferred_resize(next.terminal.clone(), now);
+                if aspect_changed || cfg_changed {
+                    cell_resized_terminals.push(sid);
+                }
+                let fresh_constraints =
+                    glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;
+                if let Some(&win_id) = self.wm.surface_window.get(&sid) {
+                    if let Some(win) = self.wm.windows.get_mut(&win_id) {
+                        if win.constraints != fresh_constraints {
+                            win.constraints = fresh_constraints;
+                            if self.wm.is_floating_window(win_id) {
+                                floating_constraints_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.live_config = next.clone();
         self.wm.apply_config(next.wm.clone());
         self.animator.set_config(next.anim.clone());
         self.screens
@@ -201,6 +231,8 @@ impl StageApp {
         }
         if titlebar_height_changed {
             self.wm.force_reconfigure_all();
+        } else if floating_constraints_changed {
+            self.wm.relayout_all();
         }
         if let Some(comp) = self.compositor.as_mut() {
             comp.set_theme(next.theme.clone());
@@ -219,20 +251,6 @@ impl StageApp {
         }
         self.viewer.set_default_text_scale(next.viewer.text_scale);
         self.guide.set_default_text_scale(next.viewer.text_scale);
-        let font_aspect = self.compositor_font_aspect();
-        for (&sid, provider) in &mut self.providers {
-            if let HostProvider::Terminal(term) = provider {
-                term.set_font_aspect(font_aspect);
-                term.set_config(next.terminal.clone());
-                if let Some(&win_id) = self.wm.surface_window.get(&sid) {
-                    if let Some(win) = self.wm.windows.get_mut(&win_id) {
-                        win.constraints =
-                            glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;
-                    }
-                }
-            }
-        }
-        self.live_config = next;
         self.sync_macos_option_as_alt();
         self.config_gen = self.config_gen.saturating_add(1);
         if !self.live_config.anim.enabled {
@@ -245,7 +263,15 @@ impl StageApp {
                 gen: self.config_gen,
             });
         }
-        self.drain_wm_effects();
+        // Drain WM layout effects FIRST (updating `last_configure_size` and sending 1 exact resize
+        // at the new `target_cell_size` for any reconfigured terminal), then flush only terminals
+        // whose cell size changed without a layout configure.
+        self.drain_wm_effects_with_mode_at(frame::ConfigureResizeMode::Normal, now);
+        for sid in cell_resized_terminals {
+            if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
+                term.flush_deferred_config_resize(now);
+            }
+        }
         self.screens.mark_redraw_all();
         match save_refused {
             Some(why) => Err(why),

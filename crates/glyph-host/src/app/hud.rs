@@ -264,6 +264,27 @@ impl StageApp {
         }
     }
 
+    /// Update `output_id`'s dock `LayerSurface` geometry for an incoming `viewport_width` BEFORE
+    /// `WmAction::ResizeOutput` runs so one OS resize emits at most one `ConfigureWindow` per
+    /// surface even when `effective_dock_width` clamps.
+    pub(super) fn sync_dock_layer_for_output_width(
+        &mut self,
+        output_id: OutputId,
+        viewport_width: f32,
+    ) {
+        let Some(dock_id) = self.outputs.get(&output_id).map(|o| o.hud.dock) else {
+            return;
+        };
+        let cfg = self.dock.config().clone();
+        self.live_config.dock = cfg.clone();
+        let _ = crate::dock::sync_output_dock_layer_for_width(
+            &mut self.wm,
+            dock_id,
+            &cfg,
+            viewport_width,
+        );
+    }
+
     pub(super) fn apply_dock_actions(
         &mut self,
         event_loop: &ActiveEventLoop,

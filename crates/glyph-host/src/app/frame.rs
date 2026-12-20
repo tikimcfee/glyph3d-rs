@@ -3,6 +3,92 @@
 
 use super::*;
 
+/// How [`StageApp::drain_wm_effects_with_mode_at`] should classify outgoing `ConfigureWindow`
+/// effects for terminal live-drag / OS-resize throttling (A3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConfigureResizeMode {
+    /// Standard layout transition (or WM drag where `configure.flags.resizing` / `DragController` /
+    /// `DockController` explicitly signals an active live drag).
+    Normal,
+    /// OS window resize (`WindowEvent::Resized`): throttles PTY resizes to
+    /// `LIVE_DRAG_RESIZE_INTERVAL` with leading + trailing edge without latching drag state.
+    OsPulse,
+    /// `ScaleFactorChanged` logical-size transition: trailing-edge-only throttle so an immediate
+    /// compensating `WindowEvent::Resized` cancels any stale intermediate PTY size.
+    ScaleDefer,
+}
+
+/// Coalesce duplicate `WmEffect::ConfigureWindow` effects per [`SurfaceId`] in one drain batch
+/// (keeping the last configure — preserving final size, serial, and any `resizing: false` release
+/// transition — and dropping configures for surfaces closed later in the same batch) AND deliver
+/// every surviving `ConfigureWindow` before the first `FocusChanged` so `Role::Attach`
+/// `ExplicitFocus` never fires with stale `desired_cells`.
+pub(super) fn coalesce_and_order_wm_effects(effects: Vec<WmEffect>) -> Vec<WmEffect> {
+    if effects.len() <= 1 {
+        return effects;
+    }
+    let mut last_configure_idx: HashMap<SurfaceId, usize> = HashMap::new();
+    let mut closed_after: HashMap<SurfaceId, usize> = HashMap::new();
+    for (idx, effect) in effects.iter().enumerate() {
+        match effect {
+            WmEffect::ConfigureWindow { surface, .. } => {
+                last_configure_idx.insert(*surface, idx);
+            }
+            WmEffect::CloseSurface { surface, .. } => {
+                closed_after.insert(*surface, idx);
+            }
+            _ => {}
+        }
+    }
+
+    let mut kept = Vec::with_capacity(effects.len());
+    for (idx, effect) in effects.into_iter().enumerate() {
+        if let WmEffect::ConfigureWindow { surface, .. } = &effect {
+            if last_configure_idx.get(surface) != Some(&idx) {
+                continue;
+            }
+            if closed_after
+                .get(surface)
+                .is_some_and(|&close_idx| close_idx > idx)
+            {
+                continue;
+            }
+        }
+        kept.push(effect);
+    }
+
+    let Some(first_focus) = kept
+        .iter()
+        .position(|e| matches!(e, WmEffect::FocusChanged { .. }))
+    else {
+        return kept;
+    };
+    let has_configure_after_focus = kept[first_focus + 1..]
+        .iter()
+        .any(|e| matches!(e, WmEffect::ConfigureWindow { .. }));
+    if !has_configure_after_focus {
+        return kept;
+    }
+
+    let mut ordered = Vec::with_capacity(kept.len());
+    let mut tail = Vec::with_capacity(kept.len() - first_focus);
+    let mut iter = kept.into_iter();
+    for _ in 0..first_focus {
+        if let Some(effect) = iter.next() {
+            ordered.push(effect);
+        }
+    }
+    for effect in iter {
+        if matches!(effect, WmEffect::ConfigureWindow { .. }) {
+            ordered.push(effect);
+        } else {
+            tail.push(effect);
+        }
+    }
+    ordered.extend(tail);
+    ordered
+}
+
 impl StageApp {
     /// The `OutputId` hosting `win_id`, if it currently lives on a workspace.
     pub(super) fn output_of_window(&self, win_id: WindowId) -> Option<OutputId> {
@@ -316,12 +402,20 @@ impl StageApp {
     }
 
     pub(super) fn drain_wm_effects(&mut self) {
-        let effects = self.wm.drain_effects();
+        self.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, Instant::now());
+    }
+
+    pub(super) fn drain_wm_effects_with_mode_at(
+        &mut self,
+        mode: ConfigureResizeMode,
+        now: Instant,
+    ) {
+        let effects = coalesce_and_order_wm_effects(self.wm.drain_effects());
         for effect in effects {
             match effect {
                 WmEffect::ConfigureWindow {
                     surface, configure, ..
-                } => self.configure_window(surface, configure),
+                } => self.configure_window_at(surface, configure, mode, now),
                 WmEffect::CloseSurface { window, surface } => self.close_surface(window, surface),
                 WmEffect::FocusChanged { previous, current } => {
                     self.focus_changed(previous, current)
@@ -349,14 +443,134 @@ impl StageApp {
         }
     }
 
-    fn configure_window(&mut self, surface: SurfaceId, mut configure: glyph_wm::WindowConfigure) {
+    pub(super) fn is_live_resizing_window(&self, win_id: WindowId) -> bool {
+        if self.dock.is_resizing() {
+            return true;
+        }
+        let ws = self.wm.window_workspace.get(&win_id).copied();
+        self.drag.is_resizing_window(win_id, ws)
+    }
+
+    /// Synchronize each terminal provider's `size_easing` gate (A2) with `WindowAnimator`:
+    /// - Sets `size_easing = true` while the window slab's `(width, height)` is actively easing
+    ///   (NOT during pure position translation or live drag).
+    /// - On the exact tick `size_easing` flips `true -> false`, atomically flushes any staged
+    ///   screen to display and marks its owning output dirty with zero post-settle delay.
+    pub(super) fn sync_terminal_size_easing_states(&mut self) -> bool {
+        self.sync_terminal_size_easing_states_inner(false)
+    }
+
+    pub(super) fn sync_terminal_size_easing_states_after_step(&mut self) -> bool {
+        self.sync_terminal_size_easing_states_inner(true)
+    }
+
+    fn sync_terminal_size_easing_states_inner(&mut self, synced_animator: bool) -> bool {
+        let mut updates: Vec<(SurfaceId, bool)> = Vec::new();
+        for (&sid, provider) in &self.providers {
+            if !matches!(provider, HostProvider::Terminal(_)) {
+                continue;
+            }
+            let easing = self
+                .wm
+                .surface_window
+                .get(&sid)
+                .and_then(|&win_id| self.wm.windows.get(&win_id).map(|w| (win_id, w)))
+                .is_some_and(|(win_id, win)| {
+                    !self.is_live_resizing_window(win_id)
+                        && if synced_animator {
+                            self.animator.is_size_easing(win_id)
+                        } else {
+                            self.animator.is_window_size_easing(win)
+                        }
+                });
+            updates.push((sid, easing));
+        }
+
+        let mut flushed_surfaces = Vec::new();
+        for (sid, easing) in updates {
+            if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
+                if term.set_size_easing(easing) {
+                    let _ = term.take_visual_swap_dirty();
+                    flushed_surfaces.push((sid, term.displayed_pixel_size()));
+                }
+            }
+        }
+
+        let mut any_flushed = false;
+        let mut refresh_hover = false;
+        for (sid, committed_size) in flushed_surfaces {
+            let _ = self.wm.commit_surface(sid, None, committed_size);
+            self.mark_surface_output_if_shown(sid);
+            if self
+                .hovered_link
+                .as_ref()
+                .is_some_and(|h| h.surface_id == sid)
+            {
+                refresh_hover = true;
+            }
+            any_flushed = true;
+        }
+        if refresh_hover {
+            self.refresh_hovered_terminal_link_from_cursor();
+        }
+        any_flushed
+    }
+
+    /// End any active WM or dock live-drag resize across all terminal providers, flushing exact
+    /// final `(cols, rows)` immediately on release/cancel (zero release lag).
+    pub(super) fn flush_live_drag_resizes(&mut self) {
+        let mut flushed = Vec::new();
+        for (&sid, provider) in &mut self.providers {
+            if let HostProvider::Terminal(term) = provider {
+                if term.end_live_drag_resize() {
+                    flushed.push(sid);
+                }
+            }
+        }
+        for sid in flushed {
+            self.mark_surface_output_if_shown(sid);
+        }
+    }
+
+    fn configure_window_at(
+        &mut self,
+        surface: SurfaceId,
+        mut configure: glyph_wm::WindowConfigure,
+        mode: ConfigureResizeMode,
+        now: Instant,
+    ) {
         if !configure.flags.fullscreen {
             configure.height = (configure.height - self.live_config.theme.titlebar_height).max(1.0);
         }
+        let drag_or_dock_resizing = self
+            .wm
+            .surface_window
+            .get(&surface)
+            .is_some_and(|&win_id| self.is_live_resizing_window(win_id));
         if let Some(provider) = self.providers.get_mut(&surface) {
-            provider
-                .as_provider_mut()
-                .handle_message(CompositorMessage::Configure { surface, configure });
+            match provider {
+                HostProvider::Terminal(term) => {
+                    let persistent_live_drag = configure.flags.resizing || drag_or_dock_resizing;
+                    let throttle_pulse = persistent_live_drag
+                        || matches!(
+                            mode,
+                            ConfigureResizeMode::OsPulse | ConfigureResizeMode::ScaleDefer
+                        );
+                    let defer_only = mode == ConfigureResizeMode::ScaleDefer;
+                    term.handle_configure_at(
+                        configure,
+                        persistent_live_drag,
+                        throttle_pulse,
+                        defer_only,
+                        now,
+                    );
+                }
+                other => {
+                    other
+                        .as_provider_mut()
+                        .handle_message(CompositorMessage::Configure { surface, configure });
+                }
+            }
         }
     }
 
@@ -530,14 +744,13 @@ impl StageApp {
         let compose_cfg = self.live_config.compose.clone();
         let user_orbited = self.user_orbited_3d(out_id);
 
-        let Some(screen_ref) = self.screens.get(out_id) else {
+        let Some((logical_size, target_cam_ref)) = self.screens.camera_target_info(out_id) else {
             return;
         };
-        let logical_size = screen_ref.logical_size;
-        let fov_y = screen_ref.target_camera.fov_y;
-        let cur_yaw = screen_ref.target_camera.yaw;
-        let cur_pitch = screen_ref.target_camera.pitch;
-        let cur_distance = screen_ref.target_camera.distance;
+        let fov_y = target_cam_ref.fov_y;
+        let cur_yaw = target_cam_ref.yaw;
+        let cur_pitch = target_cam_ref.pitch;
+        let cur_distance = target_cam_ref.distance;
 
         match proj {
             CameraProjection::Ortho => {
@@ -559,10 +772,10 @@ impl StageApp {
                         compose_cfg.overview_zoom,
                     )
                 };
-                if let Some(screen) = self.screens.get_mut(out_id) {
-                    screen.target_camera.projection = CameraProjection::Ortho;
-                    screen.target_camera.target = target;
-                    screen.target_camera.zoom = zoom;
+                if let Some(target_cam) = self.screens.target_camera_mut(out_id) {
+                    target_cam.projection = CameraProjection::Ortho;
+                    target_cam.target = target;
+                    target_cam.zoom = zoom;
                 }
             }
             CameraProjection::Perspective => {
@@ -585,13 +798,13 @@ impl StageApp {
                         fov_y,
                         compose_cfg.fit_all_min_zoom,
                     );
-                    if let Some(screen) = self.screens.get_mut(out_id) {
-                        screen.target_camera.projection = CameraProjection::Perspective;
-                        screen.target_camera.zoom = 1.0;
-                        screen.target_camera.yaw = yaw;
-                        screen.target_camera.pitch = pitch;
-                        screen.target_camera.distance = distance;
-                        screen.target_camera.target = target;
+                    if let Some(target_cam) = self.screens.target_camera_mut(out_id) {
+                        target_cam.projection = CameraProjection::Perspective;
+                        target_cam.zoom = 1.0;
+                        target_cam.yaw = yaw;
+                        target_cam.pitch = pitch;
+                        target_cam.distance = distance;
+                        target_cam.target = target;
                     }
                 } else if user_orbited {
                     let target = compute_perspective_target(
@@ -604,10 +817,10 @@ impl StageApp {
                         cur_distance,
                         fov_y,
                     );
-                    if let Some(screen) = self.screens.get_mut(out_id) {
-                        screen.target_camera.projection = CameraProjection::Perspective;
-                        screen.target_camera.zoom = 1.0;
-                        screen.target_camera.target = target;
+                    if let Some(target_cam) = self.screens.target_camera_mut(out_id) {
+                        target_cam.projection = CameraProjection::Perspective;
+                        target_cam.zoom = 1.0;
+                        target_cam.target = target;
                     }
                 } else {
                     let landing = compute_perspective_landing(
@@ -618,12 +831,12 @@ impl StageApp {
                         &compose_cfg,
                         fov_y,
                     );
-                    if let Some(screen) = self.screens.get_mut(out_id) {
-                        let near = screen.target_camera.near;
-                        let far = screen.target_camera.far;
-                        screen.target_camera = landing;
-                        screen.target_camera.near = near;
-                        screen.target_camera.far = far;
+                    if let Some(target_cam) = self.screens.target_camera_mut(out_id) {
+                        let near = target_cam.near;
+                        let far = target_cam.far;
+                        *target_cam = landing;
+                        target_cam.near = near;
+                        target_cam.far = far;
                     }
                 }
             }
@@ -896,21 +1109,25 @@ impl StageApp {
         for sid in zoom_resize_surfaces {
             self.mark_surface_output_if_shown(sid);
         }
+        // Sync terminal size-ease gates BEFORE polling sessions so fast pre-resized screens that
+        // arrive after a t=0 WM resize (fullscreen, preset, pane swap) stage immediately (A2).
+        let _ = self.sync_terminal_size_easing_states();
         // Upload/import frames BEFORE `poll_providers` so failed GPU imports cancel their pending
         // commit/ack before `WmState` observes them.
         let _pixels_uploaded = self.upload_provider_pixels();
         let (mut providers_damaged, mut polled_term_news) = self.poll_providers_with_news(dt);
         let fleet_spawn_dirty = self.drain_fleet_spawn_events();
         let repo_loads_dirty = self.drain_pending_repo_loads();
-        self.drain_wm_effects();
+        self.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, now);
         let (terminals_dirty, attached_any) = self.sync_terminals_with_attached();
         if attached_any {
             // Pump any newly-attached session on the same tick so pre-attach `has_news` is
             // cleared (no missed wake) and the first drawn frame shows its live screen.
+            let _ = self.sync_terminal_size_easing_states();
             let (attached_damaged, attached_news) = self.poll_providers_with_news(0.0);
             providers_damaged |= attached_damaged;
             polled_term_news.extend(attached_news);
-            self.drain_wm_effects();
+            self.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, now);
         }
 
         let non_anim_dirty = clipboard_reads_dirty
@@ -1003,6 +1220,9 @@ impl StageApp {
             // occluded or 0x0).
             let atlas_pending = self.atlas_rebuild_wants_frames(now);
             let animating = self.step_animations(anim_dt) || atlas_pending;
+            // On the exact tick any slab settles inside `SIZE_EASE_SETTLE_PX`, flush its staged
+            // resized screen atomically so the settled frame renders with zero post-settle delay.
+            let _ = self.sync_terminal_size_easing_states_after_step();
             let offscreen_rendered = self.render_offscreen_providers(now);
             // Flush immediate outbox commands and any already-completed GPU buffer releases.
             self.flush_provider_outboxes();

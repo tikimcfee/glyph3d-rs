@@ -40,6 +40,14 @@ pub const MAX_TERMINAL_CELL_HEIGHT: f32 = 48.0;
 pub const TERMINAL_ZOOM_STEP_PX: f32 = 2.0;
 /// Trailing-edge debounce window for rapid terminal zoom PTY resizes (`SIGWINCH` coalescing).
 pub const ZOOM_PTY_RESIZE_DEBOUNCE: Duration = Duration::from_millis(90);
+/// Safety deadline for atomic font-zoom swaps: if a frozen, dead, or non-responsive terminal
+/// never delivers the resized `(target_cols, target_rows)` grid, `displayed_cell_size` still
+/// adopts `target_cell_size` cleanly instead of wedging forever.
+pub const ATOMIC_ZOOM_SWAP_CAP: Duration = Duration::from_millis(400);
+/// Live-drag PTY reflow throttle interval (65 ms ≈ 15 Hz) with trailing-edge flush on release or
+/// settle so Borders/slabs stay locked at 60–240 Hz while TUIs receive smooth, non-strobing
+/// `SIGWINCH` cadence.
+pub const LIVE_DRAG_RESIZE_INTERVAL: Duration = Duration::from_millis(65);
 /// Minimum pointer travel (logical px) before a left press begins a cell selection drag.
 pub const DRAG_SLOP_PX: f32 = 4.0;
 /// Maximum interval between consecutive left presses on the same cell to count as a multi-click.
@@ -618,7 +626,44 @@ enum TerminalBackend {
         modes: term_cells::Modes,
         sent: Vec<MockSent>,
         pending_refusal: bool,
+        pending_screens: std::collections::VecDeque<Screen>,
     },
+}
+
+/// Pending atomic font-zoom swap holding `(cached_screen, displayed_cell_size)` on the old grid
+/// until a PTY screen at `expected_cells` arrives or the bounded safety `deadline` expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingZoomSwap {
+    expected_cells: (u16, u16),
+    deadline: Instant,
+}
+
+/// Incoming live screen held back while a pane is actively size-easing (A2) or while an
+/// intermediate zoom grid arrived ahead of the latest `pending_zoom_swap` target (A1).
+struct StagedScreen {
+    screen: Arc<Screen>,
+    scrollback_offset: u64,
+    fill_delta: Option<term_session::ScreenFillDelta>,
+    alt_screen: bool,
+}
+
+/// Snapshot extracted from a live `TerminalSession` during `poll()` before running
+/// `accept_live_screen` (avoids borrowing `self.backend` across `&mut self`).
+struct LivePollUpdate {
+    screen_arc: Option<Arc<Screen>>,
+    generation: u64,
+    scrollback_offset: u64,
+    alt_screen: bool,
+    fill_delta: Option<term_session::ScreenFillDelta>,
+}
+
+/// Result of updating a terminal's target cell metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CellSizeUpdate {
+    /// True if `target_cell_size` changed.
+    pub target_changed: bool,
+    /// True if `displayed_cell_size` updated immediately (not held behind an atomic zoom swap).
+    pub visual_changed: bool,
 }
 
 /// Terminal surface provider implementing [`glyph_port::SurfaceProvider`]. One window, one
@@ -632,7 +677,12 @@ pub struct TerminalProvider {
     label: String,
     /// The program's own title (OSC), or the one the window opened with, or the terminal id.
     program_title: String,
-    cell_size: (f32, f32),
+    /// Authoritative target cell pitch (logical px) used for `desired_cells`, `SizeConstraints`,
+    /// and outgoing PTY `send_size`.
+    target_cell_size: (f32, f32),
+    /// Visual cell pitch (logical px) returned by [`Self::cell_size`] alongside `cached_screen`
+    /// so `glyph-compose` and pointer/link hit-testing never see a mismatched grid + cell size.
+    displayed_cell_size: (f32, f32),
     /// Live monospace character aspect (`StageFontMetrics::aspect`), used to keep `(cw, ch)` true
     /// when font size changes.
     font_aspect: f32,
@@ -642,7 +692,24 @@ pub struct TerminalProvider {
     /// Whether `self.meta.constraints` changed and must be emitted via `SurfaceMessage::UpdateMeta`.
     constraints_dirty: bool,
     /// Pending trailing-edge PTY resize deadline during rapid zoom key-repeat / multi-tap.
-    pending_pty_resize_at: Option<Instant>,
+    pending_zoom_resize_at: Option<Instant>,
+    /// Pending trailing-edge PTY resize deadline during a throttled live drag or OS resize.
+    pending_live_resize_at: Option<Instant>,
+    /// Timestamp of the last PTY resize dispatched during an active live drag / OS resize burst.
+    last_live_resize_sent_at: Option<Instant>,
+    /// True while an explicit WM or dock resize drag is active on this terminal.
+    live_drag_resizing: bool,
+    /// Pending atomic font-zoom swap waiting for a screen matching `expected_cells` (A1).
+    pending_zoom_swap: Option<PendingZoomSwap>,
+    /// True while `WindowAnimator` is actively easing this window's `(width, height)` (A2).
+    size_easing: bool,
+    /// Incoming live screen staged until `size_easing` settles or final zoom grid arrives.
+    staged_screen: Option<StagedScreen>,
+    /// Set when an atomic swap (animation settle or zoom safety cap) updated the displayed screen
+    /// or cell size outside `session.pump()` and needs a `SurfaceMessage::Commit`.
+    visual_swap_dirty: bool,
+    /// True once at least one live session screen has been displayed on this provider.
+    has_live_screen: bool,
     /// Timestamp of the last interactive zoom step (distinguishes single taps from rapid bursts).
     last_zoom_at: Option<Instant>,
     target: Target,
@@ -662,6 +729,7 @@ pub struct TerminalProvider {
     /// The last live screen (blank before one), which a kept screen's status line goes over.
     kept_base: Arc<Screen>,
     last_screen_gen: u64,
+    last_screen_id: u64,
     /// A kill is under way: the window keeps its last screen and says so.
     closing: bool,
     /// A kept screen (waiting or closing) changed and is not committed yet.
@@ -783,11 +851,20 @@ impl TerminalProvider {
             meta,
             label: String::new(),
             program_title: title,
-            cell_size,
+            target_cell_size: cell_size,
+            displayed_cell_size: cell_size,
             font_aspect: DEFAULT_FONT_ASPECT,
             font_size_override: None,
             constraints_dirty: false,
-            pending_pty_resize_at: None,
+            pending_zoom_resize_at: None,
+            pending_live_resize_at: None,
+            last_live_resize_sent_at: None,
+            live_drag_resizing: false,
+            pending_zoom_swap: None,
+            size_easing: false,
+            staged_screen: None,
+            visual_swap_dirty: false,
+            has_live_screen: false,
             last_zoom_at: None,
             target,
             home_namespace: true,
@@ -798,6 +875,7 @@ impl TerminalProvider {
                 why: why.to_owned(),
             },
             last_screen_gen: screen.generation,
+            last_screen_id: screen.screen_id,
             cached_screen: Arc::new(screen),
             kept_base: Arc::new(base),
             closing: false,
@@ -854,6 +932,25 @@ impl TerminalProvider {
         self.unborn.as_deref()
     }
 
+    /// Update the predicted initial `(cols, rows)` for an unborn terminal before `dir.spawn` runs
+    /// (and keep its waiting placeholder grid aligned with that predicted slot size).
+    pub fn set_spawn_size(&mut self, cols: u16, rows: u16) {
+        let cols = cols.clamp(MIN_ZOOMED_COLS, MAX_COLS);
+        let rows = rows.clamp(MIN_ZOOMED_ROWS, MAX_ROWS);
+        self.desired_cells = (cols, rows);
+        if let Some(opts) = self.unborn.as_deref_mut() {
+            opts.cols = cols;
+            opts.rows = rows;
+        }
+        if let TerminalBackend::Waiting { why } = &self.backend {
+            let why = why.clone();
+            if self.kept_base.cols != cols || self.kept_base.rows != rows {
+                self.kept_base = Arc::new(Screen::new(cols, rows));
+                self.label_kept_screen(&why);
+            }
+        }
+    }
+
     /// Sets the shared label termd listed for this terminal (`""`: none). Returns the window's
     /// new title when that changed it: the label when there is one, else the program's title.
     pub fn set_label(&mut self, label: &str) -> Option<String> {
@@ -885,11 +982,23 @@ impl TerminalProvider {
         self.displayed_scrollback_offset = session.scrollback().offset;
         self.pending_scrollback_shift = false;
         self.last_alt_screen = session.modes().alt_screen;
+        let initial_dims = (session.screen().cols, session.screen().rows);
+        let already_sized_owner = session.role() == Role::Own && initial_dims == self.desired_cells;
         self.backend = TerminalBackend::Live(Box::new(session));
         self.closing = false;
         self.kept_dirty = false;
         self.last_screen_gen = u64::MAX;
-        self.last_sent_cells = (0, 0);
+        self.last_screen_id = u64::MAX;
+        self.staged_screen = None;
+        self.pending_zoom_swap = None;
+        self.visual_swap_dirty = false;
+        self.has_live_screen = false;
+        self.displayed_cell_size = self.target_cell_size;
+        self.last_sent_cells = if already_sized_owner {
+            initial_dims
+        } else {
+            (0, 0)
+        };
         self.pointer_capture = PointerCapture::None;
         self.last_mouse_cell = None;
         self.clear_selection();
@@ -911,6 +1020,16 @@ impl TerminalProvider {
             why: why.to_owned(),
         };
         self.closing = false;
+        self.staged_screen = None;
+        self.pending_zoom_swap = None;
+        self.pending_zoom_resize_at = None;
+        self.pending_live_resize_at = None;
+        self.last_live_resize_sent_at = None;
+        self.live_drag_resizing = false;
+        self.size_easing = false;
+        self.visual_swap_dirty = false;
+        self.has_live_screen = false;
+        self.displayed_cell_size = self.target_cell_size;
         self.label_kept_screen(why);
         self.pointer_capture = PointerCapture::None;
         self.last_mouse_cell = None;
@@ -924,9 +1043,17 @@ impl TerminalProvider {
     pub fn set_closing(&mut self, closing: bool) {
         self.closing = closing;
         match &self.backend {
-            _ if closing => self.label_kept_screen("Closing."),
+            _ if closing => {
+                self.staged_screen = None;
+                self.pending_zoom_swap = None;
+                self.displayed_cell_size = self.target_cell_size;
+                self.label_kept_screen("Closing.");
+            }
             TerminalBackend::Waiting { why } => self.label_kept_screen(&why.clone()),
-            TerminalBackend::Live(_) => self.last_screen_gen = u64::MAX,
+            TerminalBackend::Live(_) => {
+                self.last_screen_gen = u64::MAX;
+                self.last_screen_id = u64::MAX;
+            }
             #[cfg(test)]
             TerminalBackend::Mock { .. } => {}
         }
@@ -939,18 +1066,62 @@ impl TerminalProvider {
     /// `font_aspect`, marks `constraints_dirty` so `WmState` receives updated `SizeConstraints`,
     /// and reflows `desired_cells` into the fixed window frame.
     pub fn set_config(&mut self, config: TerminalConfig) {
+        self.set_config_at(config, Instant::now());
+    }
+
+    /// Like [`Self::set_config`], using an explicit clock `now` for atomic zoom safety caps.
+    pub fn set_config_at(&mut self, config: TerminalConfig, now: Instant) {
         let height_changed = (config.cell_height - self.config.cell_height).abs() > 1e-3
             && config.cell_height.is_finite()
             && config.cell_height >= MIN_TERMINAL_CELL_HEIGHT;
         self.config = config;
         if height_changed && self.font_size_override.is_none() {
-            let _ = self.apply_effective_cell_size(None);
+            let _ = self.apply_effective_cell_size_at(now, None, true);
+        }
+    }
+
+    /// Update `config`, `target_cell_size`, and `SizeConstraints` WITHOUT sending a PTY resize yet.
+    /// Pair with [`Self::flush_deferred_config_resize`] after `drain_wm_effects()` so editing both
+    /// layout (`wm`/`dock`/`titlebar_height`) and `terminal.cell_height` together sends 1 resize.
+    pub fn set_config_deferred_resize(&mut self, config: TerminalConfig, now: Instant) -> bool {
+        let height_changed = (config.cell_height - self.config.cell_height).abs() > 1e-3
+            && config.cell_height.is_finite()
+            && config.cell_height >= MIN_TERMINAL_CELL_HEIGHT;
+        self.config = config;
+        if height_changed && self.font_size_override.is_none() {
+            return self
+                .apply_effective_cell_size_at(now, None, false)
+                .target_changed;
+        }
+        false
+    }
+
+    /// Flush a deferred config cell-size change after `drain_wm_effects()` for any terminal that
+    /// did not already receive a `Configure` matching the new `target_cell_size`.
+    pub fn flush_deferred_config_resize(&mut self, now: Instant) {
+        if let Some((w, h)) = self.last_configure_size {
+            self.desired_cells = configure_to_cells(w, h, self.target_cell_size);
+            if let Some(swap) = &mut self.pending_zoom_swap {
+                swap.expected_cells = self.desired_cells;
+                swap.deadline = now + ATOMIC_ZOOM_SWAP_CAP;
+            }
+            self.send_size(AttachResizeTrigger::PassiveConfigure);
         }
     }
 
     /// Update the live monospace font aspect (`StageFontMetrics::aspect`) so zoomed cell widths
     /// stay aspect-true for the active font family.
     pub fn set_font_aspect(&mut self, aspect: f32) -> bool {
+        self.set_font_aspect_inner(aspect, Instant::now(), true)
+    }
+
+    /// Like [`Self::set_font_aspect`], without sending a PTY resize yet (paired with
+    /// [`Self::flush_deferred_config_resize`]).
+    pub fn set_font_aspect_deferred_resize(&mut self, aspect: f32, now: Instant) -> bool {
+        self.set_font_aspect_inner(aspect, now, false)
+    }
+
+    fn set_font_aspect_inner(&mut self, aspect: f32, now: Instant, send_immediately: bool) -> bool {
         if !aspect.is_finite() || aspect <= 0.2 || aspect > 1.2 {
             return false;
         }
@@ -958,7 +1129,8 @@ impl TerminalProvider {
             return false;
         }
         self.font_aspect = aspect;
-        self.apply_effective_cell_size(None)
+        self.apply_effective_cell_size_at(now, None, send_immediately)
+            .target_changed
     }
 
     /// Current effective terminal font size (cell height in logical px): per-pane override when
@@ -988,14 +1160,29 @@ impl TerminalProvider {
 
     /// Set (or clear with `None`) this terminal's per-pane font size override.
     ///
-    /// Visual `cell_size` updates immediately (0 ms frame feedback). When `debounce_at` is `Some`,
-    /// the PTY `send_size` call is deferred until [`Self::flush_debounced_resize`] reaches that
-    /// deadline, coalescing rapid `SIGWINCH` bursts.
+    /// Under A1 atomic font zoom, `target_cell_size`, `desired_cells`, and `SizeConstraints`
+    /// update immediately while `displayed_cell_size` (`cell_size()`) stays locked to the old grid
+    /// until the resized screen arrives at `(target_cols, target_rows)` (or
+    /// [`ATOMIC_ZOOM_SWAP_CAP`] expires). When `debounce_at` is `Some`, the PTY `send_size` call
+    /// is deferred until [`Self::flush_debounced_resize`] reaches that deadline.
     pub fn set_font_size_override(
         &mut self,
         override_px: Option<f32>,
         debounce_at: Option<Instant>,
     ) -> bool {
+        self.set_font_size_override_at(override_px, Instant::now(), debounce_at, true)
+            .0
+    }
+
+    /// Explicit-clock variant of [`Self::set_font_size_override`], returning
+    /// `(changed, visual_changed)`.
+    pub(crate) fn set_font_size_override_at(
+        &mut self,
+        override_px: Option<f32>,
+        now: Instant,
+        debounce_at: Option<Instant>,
+        send_immediately: bool,
+    ) -> (bool, bool) {
         let normalized = override_px.filter(|v| v.is_finite()).map(|v| {
             v.clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
                 .round()
@@ -1006,16 +1193,32 @@ impl TerminalProvider {
             _ => true,
         };
         self.font_size_override = normalized;
-        let cell_changed = self.apply_effective_cell_size(debounce_at);
-        override_changed || cell_changed
+        let update = self.apply_effective_cell_size_at(now, debounce_at, send_immediately);
+        (
+            override_changed || update.target_changed,
+            update.visual_changed,
+        )
     }
 
     /// Step this terminal's font size by `delta_px` (e.g. `+2.0` / `-2.0`).
     ///
     /// Discrete single taps send the PTY resize immediately (`0 ms`); rapid multi-taps within
     /// [`ZOOM_PTY_RESIZE_DEBOUNCE`] or key-repeat presses (`repeat == true`) coalesce PTY resizes
-    /// on a trailing deadline while updating visual `cell_size` immediately.
+    /// on a trailing deadline while holding `(cached_screen, displayed_cell_size)` steady until
+    /// the final resized grid lands atomically.
+    #[cfg(test)]
     pub fn step_font_size(&mut self, delta_px: f32, now: Instant, repeat: bool) -> (bool, f32) {
+        let (changed, _, px) = self.step_font_size_detailed(delta_px, now, repeat, true);
+        (changed, px)
+    }
+
+    pub(crate) fn step_font_size_detailed(
+        &mut self,
+        delta_px: f32,
+        now: Instant,
+        repeat: bool,
+        send_immediately: bool,
+    ) -> (bool, bool, f32) {
         let cur = self.effective_font_px();
         let next = (cur + delta_px)
             .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
@@ -1026,19 +1229,33 @@ impl TerminalProvider {
                 .is_some_and(|t| now.saturating_duration_since(t) < ZOOM_PTY_RESIZE_DEBOUNCE);
         self.last_zoom_at = Some(now);
         let debounce_at = rapid.then_some(now + ZOOM_PTY_RESIZE_DEBOUNCE);
-        let changed = self.set_font_size_override(Some(next), debounce_at);
-        (changed, self.effective_font_px())
+        let (changed, visual_changed) =
+            self.set_font_size_override_at(Some(next), now, debounce_at, send_immediately);
+        (changed, visual_changed, self.effective_font_px())
     }
 
     /// Clear any per-pane font-size override so this terminal tracks `config.cell_height` again,
     /// flushing any pending debounced PTY resize immediately.
+    #[cfg(test)]
     pub fn reset_font_size(&mut self, now: Instant) -> (bool, f32) {
+        let (changed, _, px) = self.reset_font_size_detailed(now, true);
+        (changed, px)
+    }
+
+    pub(crate) fn reset_font_size_detailed(
+        &mut self,
+        now: Instant,
+        send_immediately: bool,
+    ) -> (bool, bool, f32) {
         self.last_zoom_at = Some(now);
-        let changed = self.set_font_size_override(None, None);
-        let flushed = if self.pending_pty_resize_at.take().is_some() {
+        let (changed, visual_changed) =
+            self.set_font_size_override_at(None, now, None, send_immediately);
+        let flushed = if self.pending_zoom_resize_at.take().is_some() {
             if let Some((w, h)) = self.last_configure_size {
-                self.desired_cells = configure_to_cells(w, h, self.cell_size);
-                self.send_size(AttachResizeTrigger::PassiveConfigure);
+                self.desired_cells = configure_to_cells(w, h, self.target_cell_size);
+                if send_immediately {
+                    self.send_size(AttachResizeTrigger::PassiveConfigure);
+                }
                 true
             } else {
                 false
@@ -1046,53 +1263,489 @@ impl TerminalProvider {
         } else {
             false
         };
-        (changed || flushed, self.effective_font_px())
+        (changed || flushed, visual_changed, self.effective_font_px())
     }
 
-    /// Pending debounced PTY resize deadline, if any (for `ControlFlow::WaitUntil`).
+    /// Whether a rapid-zoom PTY resize debounce timer is currently pending.
     #[must_use]
-    pub const fn next_pty_resize_deadline(&self) -> Option<Instant> {
-        self.pending_pty_resize_at
+    pub const fn has_pending_zoom_resize(&self) -> bool {
+        self.pending_zoom_resize_at.is_some()
     }
 
-    /// Flush a pending debounced PTY resize if `now` has reached its deadline.
+    /// Earliest pending debounced PTY resize, live-drag throttle, or atomic zoom swap safety
+    /// deadline (for `ControlFlow::WaitUntil` — zero busy-wait).
+    #[must_use]
+    pub fn next_pty_resize_deadline(&self) -> Option<Instant> {
+        [
+            self.pending_zoom_resize_at,
+            self.pending_live_resize_at,
+            self.pending_zoom_swap.map(|s| s.deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Flush any due debounced zoom PTY resize, throttled live-drag PTY resize, or atomic zoom
+    /// swap safety deadline at `now`. Returns `true` when any pending timer fired.
     pub fn flush_debounced_resize(&mut self, now: Instant) -> bool {
-        let Some(deadline) = self.pending_pty_resize_at else {
-            return false;
-        };
-        if now < deadline {
+        let mut fired = false;
+
+        if self.pending_zoom_resize_at.is_some_and(|d| now >= d) {
+            self.pending_zoom_resize_at = None;
+            if let Some((w, h)) = self.last_configure_size {
+                self.desired_cells = configure_to_cells(w, h, self.target_cell_size);
+                if let Some(swap) = &mut self.pending_zoom_swap {
+                    swap.expected_cells = self.desired_cells;
+                }
+                self.send_size(AttachResizeTrigger::PassiveConfigure);
+                fired = true;
+            }
+        }
+
+        if self.pending_live_resize_at.is_some_and(|d| now >= d) {
+            self.pending_live_resize_at = None;
+            if let Some((w, h)) = self.last_configure_size {
+                self.desired_cells = configure_to_cells(w, h, self.target_cell_size);
+                self.send_size(AttachResizeTrigger::PassiveConfigure);
+                self.last_live_resize_sent_at = Some(now);
+                fired = true;
+            }
+        }
+
+        if self.pending_zoom_swap.is_some_and(|s| now >= s.deadline) {
+            self.pending_zoom_swap = None;
+            let cell_differs = (self.displayed_cell_size.0 - self.target_cell_size.0).abs() > 1e-3
+                || (self.displayed_cell_size.1 - self.target_cell_size.1).abs() > 1e-3;
+            let promoted = self.promote_staged_if_ready();
+            if cell_differs {
+                self.displayed_cell_size = self.target_cell_size;
+                self.visual_swap_dirty = true;
+            }
+            if cell_differs || promoted {
+                fired = true;
+            }
+        }
+
+        fired
+    }
+
+    /// Whether this terminal can actively send a PTY resize and receive a resized screen reply.
+    fn can_receive_resized_screen(&self) -> bool {
+        if self.closing {
             return false;
         }
-        self.pending_pty_resize_at = None;
+        match &self.backend {
+            TerminalBackend::Live(session) => session.role() != Role::Watch,
+            TerminalBackend::Waiting { .. } => false,
+            #[cfg(test)]
+            TerminalBackend::Mock { role, .. } => *role != Role::Watch,
+        }
+    }
+
+    fn apply_effective_cell_size_at(
+        &mut self,
+        now: Instant,
+        debounce_at: Option<Instant>,
+        send_immediately: bool,
+    ) -> CellSizeUpdate {
+        let next_cell = derive_terminal_cell_size(self.effective_font_px(), self.font_aspect);
+        let changed = (next_cell.0 - self.target_cell_size.0).abs() > 1e-3
+            || (next_cell.1 - self.target_cell_size.1).abs() > 1e-3;
+        if !changed {
+            return CellSizeUpdate::default();
+        }
+        self.target_cell_size = next_cell;
+        self.meta.constraints = terminal_constraints(self.target_cell_size);
+        self.constraints_dirty = true;
         if let Some((w, h)) = self.last_configure_size {
-            self.desired_cells = configure_to_cells(w, h, self.cell_size);
-            self.send_size(AttachResizeTrigger::PassiveConfigure);
-            return true;
+            self.desired_cells = configure_to_cells(w, h, self.target_cell_size);
+        }
+        if let Some(opts) = self.unborn.as_deref_mut() {
+            opts.cols = self.desired_cells.0;
+            opts.rows = self.desired_cells.1;
+        }
+
+        let displayed_dims = (self.cached_screen.cols, self.cached_screen.rows);
+        let needs_atomic_hold = self.last_configure_size.is_some()
+            && self.can_receive_resized_screen()
+            && self.desired_cells != displayed_dims;
+
+        let visual_changed = if needs_atomic_hold {
+            // A1 atomic font zoom: hold `(cached_screen, displayed_cell_size)` on the old grid
+            // until the PTY delivers `(target_cols, target_rows)` or the safety cap expires.
+            let base_time = debounce_at.unwrap_or(now);
+            self.pending_zoom_swap = Some(PendingZoomSwap {
+                expected_cells: self.desired_cells,
+                deadline: base_time + ATOMIC_ZOOM_SWAP_CAP,
+            });
+            false
+        } else {
+            self.pending_zoom_swap = None;
+            let disp_changed = (self.displayed_cell_size.0 - self.target_cell_size.0).abs() > 1e-3
+                || (self.displayed_cell_size.1 - self.target_cell_size.1).abs() > 1e-3;
+            self.displayed_cell_size = self.target_cell_size;
+            if disp_changed {
+                self.kept_dirty = true;
+                self.visual_swap_dirty = true;
+            }
+            disp_changed
+        };
+
+        if self.last_configure_size.is_some() {
+            if let Some(deadline) = debounce_at {
+                if !needs_atomic_hold && self.desired_cells != self.last_sent_cells {
+                    // User bounced back to the displayed grid dimensions during a rapid burst:
+                    // cancel the stale outbound size immediately so the PTY returns cleanly.
+                    self.pending_zoom_resize_at = None;
+                    if send_immediately {
+                        self.send_size(AttachResizeTrigger::PassiveConfigure);
+                    }
+                } else {
+                    self.pending_zoom_resize_at = Some(deadline);
+                }
+            } else {
+                self.pending_zoom_resize_at = None;
+                if send_immediately {
+                    self.send_size(AttachResizeTrigger::PassiveConfigure);
+                }
+            }
+        }
+
+        CellSizeUpdate {
+            target_changed: true,
+            visual_changed,
+        }
+    }
+
+    /// Notify this terminal whether its window slab is actively size-easing in `WindowAnimator`
+    /// (A2). While `true` (and not live-dragging), incoming screens with a different `(cols, rows)`
+    /// are staged until `set_size_easing(false)` settles the slab, then flushed atomically.
+    ///
+    /// Returns `true` when transitioning `true -> false` immediately promoted a staged screen.
+    pub fn set_size_easing(&mut self, easing: bool) -> bool {
+        let next = easing && !self.live_drag_resizing;
+        if self.size_easing == next {
+            return false;
+        }
+        self.size_easing = next;
+        if !next {
+            return self.promote_staged_if_ready();
         }
         false
     }
 
-    fn apply_effective_cell_size(&mut self, debounce_at: Option<Instant>) -> bool {
-        let next_cell = derive_terminal_cell_size(self.effective_font_px(), self.font_aspect);
-        let changed = (next_cell.0 - self.cell_size.0).abs() > 1e-3
-            || (next_cell.1 - self.cell_size.1).abs() > 1e-3;
-        if !changed {
-            return false;
+    /// Handle a WM `Configure` with explicit live-drag / OS-resize throttle mode and clock `now`.
+    ///
+    /// - `persistent_live_drag`: true during active WM split/floating or dock resize drags (snaps
+    ///   out of size-easing and latches until `persistent_live_drag == false` or
+    ///   [`Self::end_live_drag_resize`]).
+    /// - `throttle_pulse`: true during any live drag OR OS `WindowEvent::Resized` burst, throttling
+    ///   outgoing PTY `send_size` to [`LIVE_DRAG_RESIZE_INTERVAL`] (leading + trailing edge).
+    /// - `defer_only`: true on `ScaleFactorChanged` logical-size changes so a compensating
+    ///   `WindowEvent::Resized` arriving immediately afterwards cancels any stale PTY resize.
+    pub fn handle_configure_at(
+        &mut self,
+        configure: glyph_wm::WindowConfigure,
+        persistent_live_drag: bool,
+        throttle_pulse: bool,
+        defer_only: bool,
+        now: Instant,
+    ) {
+        let was_live_drag = self.live_drag_resizing;
+        let is_persistent = persistent_live_drag || configure.flags.resizing;
+        let is_throttled = is_persistent || throttle_pulse || defer_only;
+        self.live_drag_resizing = is_persistent;
+        if is_persistent {
+            self.size_easing = false;
+            self.promote_staged_if_ready();
         }
-        self.cell_size = next_cell;
-        self.meta.constraints = terminal_constraints(self.cell_size);
-        self.constraints_dirty = true;
-        self.kept_dirty = true;
-        if let Some((w, h)) = self.last_configure_size {
-            self.desired_cells = configure_to_cells(w, h, self.cell_size);
-            if let Some(deadline) = debounce_at {
-                self.pending_pty_resize_at = Some(deadline);
-            } else {
-                self.pending_pty_resize_at = None;
+
+        self.last_configure_size = Some((configure.width, configure.height));
+        let (cols, rows) =
+            configure_to_cells(configure.width, configure.height, self.target_cell_size);
+        self.pending_ack = Some(configure.serial);
+        self.desired_cells = (cols, rows);
+        if let Some(opts) = self.unborn.as_deref_mut() {
+            opts.cols = cols;
+            opts.rows = rows;
+        }
+        if let Some(swap) = &mut self.pending_zoom_swap {
+            swap.expected_cells = (cols, rows);
+        }
+
+        // A layout configure supersedes any pending zoom PTY debounce unless explicitly kept.
+        self.pending_zoom_resize_at = None;
+
+        if is_throttled {
+            if (cols, rows) == self.last_sent_cells {
+                // Grid returned to already-sent size (e.g. ScaleFactorChanged + Resized pair, or
+                // pointer stayed within one cell): drop any pending throttled resize.
+                self.pending_live_resize_at = None;
+                return;
+            }
+            if defer_only {
+                self.pending_live_resize_at = Some(now + LIVE_DRAG_RESIZE_INTERVAL);
+                return;
+            }
+            let elapsed = self
+                .last_live_resize_sent_at
+                .map(|prev| now.saturating_duration_since(prev));
+            if elapsed.is_none_or(|e| e >= LIVE_DRAG_RESIZE_INTERVAL) {
+                self.pending_live_resize_at = None;
                 self.send_size(AttachResizeTrigger::PassiveConfigure);
+                self.last_live_resize_sent_at = Some(now);
+            } else if let Some(prev) = self.last_live_resize_sent_at {
+                self.pending_live_resize_at = Some(prev + LIVE_DRAG_RESIZE_INTERVAL);
+            }
+        } else {
+            // Non-drag configure (A2 pre-resize at t = 0) or explicit drag release
+            // (`resizing: true -> false`): cancel any throttle timer and flush exact final size!
+            self.pending_live_resize_at = None;
+            if was_live_drag {
+                self.last_live_resize_sent_at = None;
+            }
+            self.send_size(AttachResizeTrigger::PassiveConfigure);
+        }
+    }
+
+    /// End an active WM or dock live-drag resize and immediately flush any coalesced final
+    /// `(cols, rows)` to the PTY (zero release lag). Returns `true` if a pending resize flushed.
+    pub fn end_live_drag_resize(&mut self) -> bool {
+        let was_active = self.live_drag_resizing;
+        self.live_drag_resizing = false;
+        self.last_live_resize_sent_at = None;
+        if self.pending_live_resize_at.take().is_some() {
+            if let Some((w, h)) = self.last_configure_size {
+                self.desired_cells = configure_to_cells(w, h, self.target_cell_size);
+                self.send_size(AttachResizeTrigger::PassiveConfigure);
+                return true;
             }
         }
+        if was_active {
+            if let Some((w, h)) = self.last_configure_size {
+                let target = configure_to_cells(w, h, self.target_cell_size);
+                if target != self.last_sent_cells {
+                    self.desired_cells = target;
+                    self.send_size(AttachResizeTrigger::PassiveConfigure);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Drain a staged screen into `cached_screen` when neither `size_easing` nor an unmatched
+    /// `pending_zoom_swap` blocks display. Returns `true` if `cached_screen` updated.
+    fn promote_staged_if_ready(&mut self) -> bool {
+        if self.size_easing && !self.live_drag_resizing {
+            return false;
+        }
+        let Some(staged) = self.staged_screen.as_ref() else {
+            return false;
+        };
+        let staged_dims = (staged.screen.cols, staged.screen.rows);
+        if let Some(swap) = self.pending_zoom_swap {
+            if staged_dims != swap.expected_cells {
+                return false;
+            }
+            self.pending_zoom_swap = None;
+        }
+        let staged = self.staged_screen.take().expect("checked above");
+        self.displayed_cell_size = self.target_cell_size;
+        self.apply_displayed_screen(
+            staged.screen,
+            staged.scrollback_offset,
+            staged.alt_screen,
+            staged.fill_delta,
+        );
+        self.visual_swap_dirty = true;
         true
+    }
+
+    /// Accept one newly arrived live screen, applying A2 size-ease staging and A1 atomic zoom
+    /// gating. Returns `true` when `cached_screen` (the displayed screen) changed.
+    fn accept_live_screen(
+        &mut self,
+        arc: Arc<Screen>,
+        gen: u64,
+        scrollback_offset: u64,
+        alt_screen: bool,
+        fill_delta: Option<term_session::ScreenFillDelta>,
+    ) -> bool {
+        self.last_screen_gen = gen;
+        self.last_screen_id = arc.screen_id;
+
+        let incoming_dims = (arc.cols, arc.rows);
+        let displayed_dims = (self.cached_screen.cols, self.cached_screen.rows);
+
+        // A2: while the window slab is actively easing in size (NOT live-dragging, NOT pure
+        // position translation) and we already have a displayed live screen, stage screens whose
+        // grid dimensions changed until `set_size_easing(false)` settles the slab. Same-size live
+        // output is NEVER staged.
+        if self.size_easing && !self.live_drag_resizing && self.has_live_screen {
+            if incoming_dims != displayed_dims {
+                self.staged_screen = Some(StagedScreen {
+                    screen: arc,
+                    scrollback_offset,
+                    fill_delta,
+                    alt_screen,
+                });
+                return false;
+            }
+            // Same-size live output arrived (or user reversed a fullscreen toggle back to the
+            // displayed dimensions): clear any superseded staged screen if we're back at target.
+            if incoming_dims == self.desired_cells {
+                self.staged_screen = None;
+            }
+        }
+
+        // A1: while awaiting a zoomed PTY screen at `expected_cells`, keep `displayed_cell_size`
+        // locked to `cached_screen` until `expected_cells` arrives.
+        if let Some(swap) = self.pending_zoom_swap {
+            if incoming_dims == swap.expected_cells {
+                self.pending_zoom_swap = None;
+                self.displayed_cell_size = self.target_cell_size;
+                self.staged_screen = None;
+                self.apply_displayed_screen(arc, scrollback_offset, alt_screen, fill_delta);
+                return true;
+            }
+            if incoming_dims == displayed_dims && self.has_live_screen {
+                self.apply_displayed_screen(arc, scrollback_offset, alt_screen, fill_delta);
+                return true;
+            }
+            // Intermediate grid (e.g. tap 1 of a rapid 2-tap zoom): stage it so we never draw a
+            // mismatched grid at the old or new cell size.
+            self.staged_screen = Some(StagedScreen {
+                screen: arc,
+                scrollback_offset,
+                fill_delta,
+                alt_screen,
+            });
+            return false;
+        }
+
+        self.displayed_cell_size = self.target_cell_size;
+        self.staged_screen = None;
+        self.apply_displayed_screen(arc, scrollback_offset, alt_screen, fill_delta);
+        true
+    }
+
+    fn apply_displayed_screen(
+        &mut self,
+        arc: Arc<Screen>,
+        scrollback_offset: u64,
+        alt_screen: bool,
+        fill_delta: Option<term_session::ScreenFillDelta>,
+    ) {
+        let dims_changed =
+            arc.cols != self.cached_screen.cols || arc.rows != self.cached_screen.rows;
+        if alt_screen != self.last_alt_screen {
+            self.last_alt_screen = alt_screen;
+            if self.selection.clear() {
+                self.selection_dirty = true;
+            }
+        }
+        self.cached_screen = Arc::clone(&arc);
+        self.kept_base = arc;
+        self.has_live_screen = true;
+        if dims_changed {
+            self.displayed_scrollback_offset = scrollback_offset;
+            self.pending_scrollback_shift = false;
+            if self.selection.clear() {
+                self.selection_dirty = true;
+            }
+        } else if sync_selection_after_screen_poll(
+            &mut self.selection,
+            &self.cached_screen,
+            &mut self.displayed_scrollback_offset,
+            &mut self.pending_scrollback_shift,
+            scrollback_offset,
+            fill_delta.as_ref(),
+        ) {
+            self.selection_dirty = true;
+        }
+    }
+
+    /// Current committed pixel size of the displayed screen at `displayed_cell_size`.
+    #[must_use]
+    pub fn displayed_pixel_size(&self) -> (f32, f32) {
+        (
+            f32::from(self.cached_screen.cols) * self.displayed_cell_size.0,
+            f32::from(self.cached_screen.rows) * self.displayed_cell_size.1,
+        )
+    }
+
+    /// Consume `visual_swap_dirty` (used when `StageApp` commits a settle-synced swap right after
+    /// `step_animations` to avoid a redundant trailing redraw frame).
+    pub fn take_visual_swap_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.visual_swap_dirty)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_staged_screen(&self) -> bool {
+        self.staged_screen.is_some()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_pending_zoom_swap(&self) -> bool {
+        self.pending_zoom_swap.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn push_mock_screen_for_test(&mut self, screen: Screen) {
+        if let TerminalBackend::Mock {
+            pending_screens, ..
+        } = &mut self.backend
+        {
+            pending_screens.push_back(screen);
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn mock_for_stage_test(
+        surface_id: SurfaceId,
+        target: Target,
+        id: String,
+        role: Role,
+        cols: u16,
+        rows: u16,
+        cell_size: (f32, f32),
+    ) -> Self {
+        let mut term = Self::waiting(surface_id, target, id, None, "mock", cell_size);
+        let scr = Arc::new(Screen::new(cols, rows));
+        term.cached_screen = Arc::clone(&scr);
+        term.kept_base = scr;
+        term.has_live_screen = true;
+        term.desired_cells = (cols, rows);
+        term.last_sent_cells = (cols, rows);
+        term.backend = TerminalBackend::Mock {
+            handle: 7,
+            role,
+            modes: term_cells::Modes::default(),
+            sent: Vec::new(),
+            pending_refusal: false,
+            pending_screens: std::collections::VecDeque::new(),
+        };
+        term
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_mock_resizes_for_test(&mut self) -> Vec<(u16, u16, Option<TakeOptions>)> {
+        let TerminalBackend::Mock { sent, .. } = &mut self.backend else {
+            return Vec::new();
+        };
+        std::mem::take(sent)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                MockSent::Resize(c, r) => Some((c, r, None)),
+                MockSent::TakeAndResize(c, r, opts) => Some((c, r, Some(opts))),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Set the effective `option_as_alt` mode applied to the next dispatched key event.
@@ -1251,9 +1904,19 @@ impl TerminalProvider {
         self.kept_dirty = true;
     }
 
+    /// Displayed cell pitch `(cw, ch)` matching [`SurfaceProvider::cell_screen`] for rendering
+    /// and pointer/link hit-testing. Held steady during an atomic font zoom (A1) until the
+    /// resized grid arrives.
     #[must_use]
     pub fn cell_size(&self) -> (f32, f32) {
-        self.cell_size
+        self.displayed_cell_size
+    }
+
+    /// Authoritative target cell pitch `(cw, ch)` derived from `effective_font_px()` and
+    /// `font_aspect`, used for `desired_cells`, `SizeConstraints`, and outgoing PTY resizes.
+    #[must_use]
+    pub fn target_cell_size(&self) -> (f32, f32) {
+        self.target_cell_size
     }
 
     #[must_use]
@@ -1422,8 +2085,8 @@ impl TerminalProvider {
         if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
             return None;
         }
-        let col = (x / self.cell_size.0.max(1.0)).floor() as i64;
-        let row = (y / self.cell_size.1.max(1.0)).floor() as i64;
+        let col = (x / self.displayed_cell_size.0.max(1.0)).floor() as i64;
+        let row = (y / self.displayed_cell_size.1.max(1.0)).floor() as i64;
         let screen = self.cached_screen.as_ref();
         if col < 0 || row < 0 || col >= i64::from(screen.cols) || row >= i64::from(screen.rows) {
             return None;
@@ -1511,10 +2174,7 @@ impl TerminalProvider {
     }
 
     fn commit(&mut self, out: &mut Vec<SurfaceMessage>) {
-        let committed = (
-            f32::from(self.cached_screen.cols) * self.cell_size.0,
-            f32::from(self.cached_screen.rows) * self.cell_size.1,
-        );
+        let committed = self.displayed_pixel_size();
         self.commit_serial += 1;
         self.content_gen += 1;
         out.push(SurfaceMessage::Commit {
@@ -1527,8 +2187,8 @@ impl TerminalProvider {
     }
 
     fn px_to_frac_cell(&self, x: f32, y: f32) -> (f64, f64) {
-        let cw = f64::from(self.cell_size.0.max(1.0));
-        let ch = f64::from(self.cell_size.1.max(1.0));
+        let cw = f64::from(self.displayed_cell_size.0.max(1.0));
+        let ch = f64::from(self.displayed_cell_size.1.max(1.0));
         let fx = if x.is_finite() {
             f64::from(x.max(0.0)) / cw
         } else {
@@ -1960,6 +2620,9 @@ impl SurfaceProvider for TerminalProvider {
         let mut kept = true;
         let mut fresh = false;
         let mut ended = false;
+        let mut live_update: Option<LivePollUpdate> = None;
+        #[cfg(test)]
+        let mut mock_screens: Vec<Screen> = Vec::new();
         match &mut self.backend {
             TerminalBackend::Live(session) => {
                 let pumped = session.pump();
@@ -1982,6 +2645,12 @@ impl SurfaceProvider for TerminalProvider {
                     // Never poison `last_sent_cells` after a refused vacant-only attempt: a later
                     // size change or explicit focus should retry cleanly.
                     self.last_sent_cells = (0, 0);
+                    // Daemon explicitly refused resizing this owned terminal: don't hold
+                    // `displayed_cell_size` behind an atomic zoom swap that cannot arrive.
+                    if self.pending_zoom_swap.take().is_some() {
+                        self.displayed_cell_size = self.target_cell_size;
+                        self.visual_swap_dirty = true;
+                    }
                 }
                 for notice in session.take_notices() {
                     log::debug!("glyph-host: terminal {:?} notice: {notice}", session.id());
@@ -2028,33 +2697,18 @@ impl SurfaceProvider for TerminalProvider {
                 let scrollback_offset = session.scrollback().offset;
                 let alt_screen = session.modes().alt_screen;
                 let gen = session.screen().generation;
+                let screen_id = session.screen().screen_id;
+                let screen_arc = (gen != self.last_screen_gen || screen_id != self.last_screen_id)
+                    .then(|| Arc::clone(session.screen_arc()));
                 self.took_session_news = pumped;
                 if !kept && lost.is_none() {
-                    if alt_screen != self.last_alt_screen {
-                        self.last_alt_screen = alt_screen;
-                        if self.selection.clear() {
-                            self.selection_dirty = true;
-                        }
-                    }
-                    if gen != self.last_screen_gen
-                        || self.cached_screen.screen_id != session.screen().screen_id
-                    {
-                        let arc = Arc::clone(session.screen_arc());
-                        self.cached_screen = Arc::clone(&arc);
-                        self.kept_base = arc;
-                        self.last_screen_gen = gen;
-                        fresh = true;
-                    }
-                    if sync_selection_after_screen_poll(
-                        &mut self.selection,
-                        &self.cached_screen,
-                        &mut self.displayed_scrollback_offset,
-                        &mut self.pending_scrollback_shift,
+                    live_update = Some(LivePollUpdate {
+                        screen_arc,
+                        generation: gen,
                         scrollback_offset,
-                        fill_delta.as_ref(),
-                    ) {
-                        self.selection_dirty = true;
-                    }
+                        alt_screen,
+                        fill_delta,
+                    });
                 }
             }
             TerminalBackend::Waiting { .. } => {}
@@ -2062,11 +2716,57 @@ impl SurfaceProvider for TerminalProvider {
             TerminalBackend::Mock {
                 role,
                 pending_refusal,
+                pending_screens,
                 ..
             } => {
+                kept = false;
                 if std::mem::take(pending_refusal) && *role == Role::Attach {
                     self.last_sent_cells = (0, 0);
+                    if self.pending_zoom_swap.take().is_some() {
+                        self.displayed_cell_size = self.target_cell_size;
+                        self.visual_swap_dirty = true;
+                    }
                 }
+                mock_screens.extend(pending_screens.drain(..));
+            }
+        }
+        if let Some(LivePollUpdate {
+            screen_arc,
+            generation: gen,
+            scrollback_offset,
+            alt_screen,
+            fill_delta,
+        }) = live_update
+        {
+            if let Some(arc) = screen_arc {
+                if self.accept_live_screen(arc, gen, scrollback_offset, alt_screen, fill_delta) {
+                    fresh = true;
+                }
+            } else if self.staged_screen.is_none() {
+                if alt_screen != self.last_alt_screen {
+                    self.last_alt_screen = alt_screen;
+                    if self.selection.clear() {
+                        self.selection_dirty = true;
+                    }
+                }
+                if sync_selection_after_screen_poll(
+                    &mut self.selection,
+                    &self.cached_screen,
+                    &mut self.displayed_scrollback_offset,
+                    &mut self.pending_scrollback_shift,
+                    scrollback_offset,
+                    fill_delta.as_ref(),
+                ) {
+                    self.selection_dirty = true;
+                }
+            }
+        }
+        #[cfg(test)]
+        for scr in mock_screens {
+            let gen = scr.generation;
+            let alt = scr.modes.alt_screen;
+            if self.accept_live_screen(Arc::new(scr), gen, 0, alt, None) {
+                fresh = true;
             }
         }
         // A lost connection shows its kept screen, saying why, on this same tick.
@@ -2093,10 +2793,11 @@ impl SurfaceProvider for TerminalProvider {
                 constraints: None,
             });
         }
+        let swapped = std::mem::take(&mut self.visual_swap_dirty);
         let dirty = if kept || lost.is_some() {
             std::mem::take(&mut self.kept_dirty)
         } else {
-            fresh
+            fresh || swapped
         };
         if dirty || self.pending_ack.is_some() {
             self.commit(&mut out);
@@ -2114,14 +2815,13 @@ impl SurfaceProvider for TerminalProvider {
     fn handle_message(&mut self, msg: CompositorMessage) {
         match msg {
             CompositorMessage::Configure { configure, .. } => {
-                self.last_configure_size = Some((configure.width, configure.height));
-                let (cols, rows) =
-                    configure_to_cells(configure.width, configure.height, self.cell_size);
-                self.pending_ack = Some(configure.serial);
-                self.desired_cells = (cols, rows);
-                self.pending_pty_resize_at = None;
-
-                self.send_size(AttachResizeTrigger::PassiveConfigure);
+                self.handle_configure_at(
+                    configure,
+                    configure.flags.resizing,
+                    configure.flags.resizing,
+                    false,
+                    Instant::now(),
+                );
             }
             CompositorMessage::Visibility { visible, .. } => {
                 if let TerminalBackend::Live(session) = &self.backend {
@@ -3022,12 +3722,14 @@ mod tests {
             (10.0, 20.0),
         );
         term.cached_screen = Arc::new(screen);
+        term.has_live_screen = true;
         term.backend = TerminalBackend::Mock {
             handle: 7,
             role: Role::Own,
             modes,
             sent: Vec::new(),
             pending_refusal: false,
+            pending_screens: std::collections::VecDeque::new(),
         };
         term.focused = focused;
         term
@@ -3824,13 +4526,19 @@ mod tests {
         assert_eq!(term.cell_size(), (10.0, 20.0));
         assert_eq!(term.meta().constraints.step_y, Some(20.0));
 
-        // Patching cell_height to 24px updates BOTH cell width (aspect-locked) and height,
-        // emits UpdateMeta with refreshed SizeConstraints, and reflows desired PTY cols × rows.
+        // Patching cell_height to 24px updates target cell size (aspect-locked), emits UpdateMeta
+        // with refreshed SizeConstraints, reflows desired PTY cols × rows, and holds displayed
+        // cell_size atomically on the old grid until the resized (81×25) screen arrives!
         term.set_config(TerminalConfig {
             cell_height: 24.0,
             ..TerminalConfig::default()
         });
-        assert_eq!(term.cell_size(), (11.0, 24.0));
+        assert_eq!(term.target_cell_size(), (11.0, 24.0));
+        assert_eq!(
+            term.cell_size(),
+            (10.0, 20.0),
+            "displayed cell_size must hold on old grid until resized screen arrives"
+        );
         assert_eq!(term.meta().constraints.step_x, Some(11.0));
         assert_eq!(term.meta().constraints.step_y, Some(24.0));
         assert_eq!(term.desired_cells, (81, 25));
@@ -3844,6 +4552,13 @@ mod tests {
                 } if c.step_x == Some(11.0) && c.step_y == Some(24.0)
             )),
             "cell_height change must emit UpdateMeta with updated SizeConstraints: {msgs:?}"
+        );
+        term.push_mock_screen_for_test(Screen::new(81, 25));
+        let _ = term.poll(0.0);
+        assert_eq!(
+            term.cell_size(),
+            (11.0, 24.0),
+            "displayed cell_size swaps atomically once (81×25) arrives"
         );
     }
 
@@ -4053,9 +4768,11 @@ mod tests {
         );
 
         // 2. Fixed narrow split (200x240px): zooming updates both cw & ch, emits updated
-        //    SizeConstraints, and reflows (cols, rows) strictly inside the narrow slot.
+        //    SizeConstraints, reflows (cols, rows) strictly inside the narrow slot, and holds
+        //    displayed cell_size atomically until the matching resized screen arrives.
         let mut term = mock_terminal(&["narrow"], term_cells::Modes::default(), true);
-        term.cell_size = DEFAULT_CELL_SIZE;
+        term.target_cell_size = DEFAULT_CELL_SIZE;
+        term.displayed_cell_size = DEFAULT_CELL_SIZE;
         term.set_font_aspect(DEFAULT_FONT_ASPECT);
         term.handle_message(CompositorMessage::Configure {
             surface: SurfaceId(99),
@@ -4069,21 +4786,25 @@ mod tests {
         });
         assert_eq!(term.cell_size(), (9.0, 20.0));
         assert_eq!(term.desired_cells(), (22, 12));
+        term.push_mock_screen_for_test(Screen::new(22, 12));
         let _ = take_mock_sent(&mut term);
         let _ = term.poll(0.0);
 
         let t0 = Instant::now();
-        // Discrete zoom in: immediate visual update + immediate PTY resize + constraints update.
+        // Discrete zoom in: target updates + PTY resize sent immediately; displayed cell_size
+        // stays locked to (9, 20) until the (20×10) screen arrives!
         let (changed, px) = term.step_font_size(TERMINAL_ZOOM_STEP_PX, t0, false);
         assert!(changed);
         assert_eq!(px, 22.0);
         assert_eq!(term.font_size_override(), Some(22.0));
+        let expected_22 = derive_terminal_cell_size(22.0, DEFAULT_FONT_ASPECT);
+        assert_eq!(term.target_cell_size(), expected_22);
+        assert_eq!(term.cell_size(), (9.0, 20.0));
         assert_eq!(
-            term.cell_size(),
-            derive_terminal_cell_size(22.0, DEFAULT_FONT_ASPECT)
+            term.next_pty_resize_deadline(),
+            Some(t0 + ATOMIC_ZOOM_SWAP_CAP)
         );
-        assert_eq!(term.next_pty_resize_deadline(), None);
-        let (cw, ch) = term.cell_size();
+        let (cw, ch) = term.target_cell_size();
         let (cols, rows) = term.desired_cells();
         assert!(f32::from(cols) * cw <= 200.0 + 1e-3);
         assert!(f32::from(rows) * ch <= 240.0 + 1e-3);
@@ -4102,13 +4823,20 @@ mod tests {
             )),
             "zoom must emit updated SizeConstraints with min_width <= 180px: {msgs:?}"
         );
+        // Delivering the resized screen swaps displayed cell_size atomically and clears deadline.
+        term.push_mock_screen_for_test(Screen::new(cols, rows));
+        let _ = term.poll(0.0);
+        assert_eq!(term.cell_size(), expected_22);
+        assert_eq!(term.next_pty_resize_deadline(), None);
 
         // 3. Rapid key-repeat burst coalesces PTY resizes on deterministic Instant deadline
-        //    (zero wall-clock sleeps!) while visual cell_size updates immediately.
+        //    (zero wall-clock sleeps!) while keeping displayed cell_size steady until the final
+        //    resized screen arrives.
         let t1 = t0 + Duration::from_millis(20);
         let (changed1, px1) = term.step_font_size(TERMINAL_ZOOM_STEP_PX, t1, true);
         assert!(changed1 && px1 == 24.0);
-        assert_eq!(term.cell_size(), (11.0, 24.0));
+        assert_eq!(term.target_cell_size(), (11.0, 24.0));
+        assert_eq!(term.cell_size(), expected_22);
         assert!(
             take_mock_sent(&mut term).is_empty(),
             "rapid repeat must defer PTY SIGWINCH"
@@ -4122,30 +4850,41 @@ mod tests {
         let (changed2, px2) = term.step_font_size(TERMINAL_ZOOM_STEP_PX, t2, true);
         assert!(changed2 && px2 == 26.0);
         assert_eq!(
-            term.cell_size(),
+            term.target_cell_size(),
             derive_terminal_cell_size(26.0, DEFAULT_FONT_ASPECT)
         );
+        assert_eq!(term.cell_size(), expected_22);
         assert!(take_mock_sent(&mut term).is_empty());
         assert!(!term.flush_debounced_resize(t2 + Duration::from_millis(50)));
         assert!(take_mock_sent(&mut term).is_empty());
 
         // Reaching trailing deadline flushes exactly one coalesced PTY resize.
         assert!(term.flush_debounced_resize(t2 + ZOOM_PTY_RESIZE_DEBOUNCE));
-        assert_eq!(term.next_pty_resize_deadline(), None);
         let (final_cols, final_rows) = term.desired_cells();
         assert_eq!(
             take_mock_sent(&mut term),
             vec![MockSent::Resize(final_cols, final_rows)]
         );
+        // Arriving final screen commits (final_cols, final_rows) + 26px cell_size atomically.
+        term.push_mock_screen_for_test(Screen::new(final_cols, final_rows));
+        let _ = term.poll(0.0);
+        assert_eq!(
+            term.cell_size(),
+            derive_terminal_cell_size(26.0, DEFAULT_FONT_ASPECT)
+        );
+        assert_eq!(term.next_pty_resize_deadline(), None);
 
         // 4. Extreme 48px zoom inside 200x240 narrow slot still fits without right-edge overflow.
         let _ = term.set_font_size_override(Some(48.0), None);
-        assert_eq!(term.cell_size(), (22.0, 48.0));
+        assert_eq!(term.target_cell_size(), (22.0, 48.0));
         let (c48, r48) = term.desired_cells();
         assert_eq!((c48, r48), (9, 5));
         assert!(f32::from(c48) * 22.0 <= 200.0);
         assert!(f32::from(r48) * 48.0 <= 240.0);
         let _ = take_mock_sent(&mut term);
+        term.push_mock_screen_for_test(Screen::new(c48, r48));
+        let _ = term.poll(0.0);
+        assert_eq!(term.cell_size(), (22.0, 48.0));
 
         // 5. Settings default change does NOT clobber an overridden terminal, but reset restores
         //    the new Settings default and flushes any pending resize immediately.
@@ -4166,8 +4905,12 @@ mod tests {
         assert!(reset_changed);
         assert_eq!(reset_px, 24.0);
         assert_eq!(term.font_size_override(), None);
+        assert_eq!(term.target_cell_size(), (11.0, 24.0));
+        let (rc, rr) = term.desired_cells();
+        assert!(!take_mock_sent(&mut term).is_empty());
+        term.push_mock_screen_for_test(Screen::new(rc, rr));
+        let _ = term.poll(0.0);
         assert_eq!(term.cell_size(), (11.0, 24.0));
         assert_eq!(term.next_pty_resize_deadline(), None);
-        assert!(!take_mock_sent(&mut term).is_empty());
     }
 }

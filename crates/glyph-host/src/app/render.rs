@@ -976,8 +976,8 @@ impl StageApp {
             let win_surface = win.surface;
             let win_focused = win.flags.focused;
             let win_urgent = win.flags.urgent;
-            let win_fullscreen = win.flags.fullscreen;
             let anim = self.animator.visual_window(win);
+            let win_fullscreen = anim.fullscreen;
             let width_bits = anim.bounds.width.to_bits();
             let tab_ids = self.wm.tab_siblings(win_id);
 

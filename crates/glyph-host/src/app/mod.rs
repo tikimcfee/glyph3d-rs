@@ -19,6 +19,8 @@ mod output;
 mod plugins;
 mod remote_stream;
 mod render;
+#[cfg(test)]
+mod smooth_resize_tests;
 mod templates;
 mod terminals;
 mod wayland;

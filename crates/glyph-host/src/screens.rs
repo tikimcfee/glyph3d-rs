@@ -479,6 +479,13 @@ impl OutputScreen {
     }
 }
 
+#[cfg(test)]
+struct TestOutputCamera {
+    logical_size: (f32, f32),
+    camera: StageCamera,
+    target_camera: StageCamera,
+}
+
 /// Manages 1..N OS windows / `wgpu::Surface`s mapped bidirectionally to [`OutputId`]s.
 pub struct ScreenSet {
     screens: HashMap<OutputId, OutputScreen>,
@@ -486,6 +493,8 @@ pub struct ScreenSet {
     by_window: HashMap<WinitWindowId, OutputId>,
     preferred_format: Option<wgpu::TextureFormat>,
     camera_lerp_rate: f32,
+    #[cfg(test)]
+    test_cameras: HashMap<OutputId, TestOutputCamera>,
     #[cfg(target_os = "macos")]
     macos_option_as_alt: MacosOptionAsAlt,
 }
@@ -505,6 +514,8 @@ impl ScreenSet {
             by_window: HashMap::new(),
             preferred_format: None,
             camera_lerp_rate: CAMERA_LERP_RATE,
+            #[cfg(test)]
+            test_cameras: HashMap::new(),
             #[cfg(target_os = "macos")]
             macos_option_as_alt: MacosOptionAsAlt::Both,
         }
@@ -881,13 +892,49 @@ impl ScreenSet {
         self.draw_states.values().any(|s| s.needs_redraw)
     }
 
+    /// Read `(logical_size, &target_camera)` for `output_id` (including headless test cameras).
+    #[must_use]
+    pub fn camera_target_info(&self, output_id: OutputId) -> Option<((f32, f32), &StageCamera)> {
+        if let Some(screen) = self.screens.get(&output_id) {
+            return Some((screen.logical_size, &screen.target_camera));
+        }
+        #[cfg(test)]
+        if let Some(tc) = self.test_cameras.get(&output_id) {
+            return Some((tc.logical_size, &tc.target_camera));
+        }
+        None
+    }
+
+    /// Mutable access to `output_id`'s `target_camera` (including headless test cameras).
+    pub fn target_camera_mut(&mut self, output_id: OutputId) -> Option<&mut StageCamera> {
+        if let Some(screen) = self.screens.get_mut(&output_id) {
+            return Some(&mut screen.target_camera);
+        }
+        #[cfg(test)]
+        if let Some(tc) = self.test_cameras.get_mut(&output_id) {
+            return Some(&mut tc.target_camera);
+        }
+        None
+    }
+
     /// Advance `output_id`'s camera smoothly toward `target_camera`; marks ONLY `output_id`
     /// dirty if it moved.
     pub fn step_camera(&mut self, output_id: OutputId, dt_secs: f32) -> bool {
-        let moved = self
+        let screen_moved = self
             .screens
             .get_mut(&output_id)
             .is_some_and(|s| s.step_camera(dt_secs));
+        #[cfg(test)]
+        let moved = if screen_moved {
+            true
+        } else {
+            let rate = self.camera_lerp_rate;
+            self.test_cameras.get_mut(&output_id).is_some_and(|tc| {
+                smooth_step_camera_with_rate(&mut tc.camera, &tc.target_camera, dt_secs, rate)
+            })
+        };
+        #[cfg(not(test))]
+        let moved = screen_moved;
         if moved {
             self.mark_redraw(output_id);
         }
@@ -896,10 +943,20 @@ impl ScreenSet {
 
     /// Snap `output_id`'s camera to `target_camera`; marks ONLY `output_id` dirty if it moved.
     pub fn snap_camera(&mut self, output_id: OutputId) -> bool {
-        let moved = self
+        let screen_moved = self
             .screens
             .get_mut(&output_id)
             .is_some_and(OutputScreen::snap_camera);
+        #[cfg(test)]
+        let moved = if screen_moved {
+            true
+        } else {
+            self.test_cameras
+                .get_mut(&output_id)
+                .is_some_and(|tc| snap_camera_to_target(&mut tc.camera, &tc.target_camera))
+        };
+        #[cfg(not(test))]
+        let moved = screen_moved;
         if moved {
             self.mark_redraw(output_id);
         }
@@ -920,6 +977,36 @@ impl ScreenSet {
     pub fn register_test_output(&mut self, output_id: OutputId, inner_size: (u32, u32)) {
         self.draw_states
             .insert(output_id, OutputDrawState::new(inner_size));
+    }
+
+    /// Opt a headless test output into real `target_camera` / `camera` tracking so OS-resize
+    /// camera snap tests exercise the production `sync_output_camera_target` + `snap_camera` path.
+    #[cfg(test)]
+    pub fn register_test_camera(&mut self, output_id: OutputId, logical_size: (f32, f32)) {
+        let cam = default_camera_for_viewport(logical_size);
+        self.test_cameras.insert(
+            output_id,
+            TestOutputCamera {
+                logical_size,
+                camera: cam,
+                target_camera: cam,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub fn update_test_camera_size(&mut self, output_id: OutputId, logical_size: (f32, f32)) {
+        if let Some(tc) = self.test_cameras.get_mut(&output_id) {
+            tc.logical_size = logical_size;
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn test_camera(&self, output_id: OutputId) -> Option<(StageCamera, StageCamera)> {
+        self.test_cameras
+            .get(&output_id)
+            .map(|tc| (tc.camera, tc.target_camera))
     }
 
     /// Override a headless test output's physical `inner_size` (e.g. `(0, 0)` for minimized).

@@ -431,9 +431,41 @@ impl MockTermd114 {
         self.send_cells_row0_with_flags(handle, seq_val, 1, flags, text);
     }
 
+    fn send_cells_sized_row0(&mut self, handle: u32, cols: u16, rows: u16, full: bool, text: &str) {
+        let fid = self.next_frame_id.entry(handle).or_insert(0);
+        if full {
+            *fid = 1;
+        } else {
+            *fid += 1;
+        }
+        let frame_id = *fid;
+        let seq = self.next_seq.entry(handle).or_insert(0);
+        *seq += 1;
+        let seq_val = *seq;
+        let flags = if full { cells_flags::FULL } else { 0 };
+        self.send_cells_sized_row0_with_flags(handle, cols, rows, seq_val, frame_id, flags, text);
+    }
+
     fn send_cells_row0_with_flags(
         &self,
         handle: u32,
+        seq: u64,
+        frame_id: u64,
+        flags: u32,
+        text: &str,
+    ) {
+        self.send_cells_sized_row0_with_flags(handle, 80, 24, seq, frame_id, flags, text);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test wire-frame helper taking explicit cell grid dimensions and flags"
+    )]
+    fn send_cells_sized_row0_with_flags(
+        &self,
+        handle: u32,
+        cols: u16,
+        rows: u16,
         seq: u64,
         frame_id: u64,
         flags: u32,
@@ -443,8 +475,8 @@ impl MockTermd114 {
             header: CellsHeader {
                 seq,
                 frame_id,
-                cols: 80,
-                rows: 24,
+                cols,
+                rows,
                 flags,
                 cursor_col: 0,
                 cursor_row: 0,
@@ -3878,4 +3910,140 @@ fn live_1_14_daemon_end_to_end_frame_credit_pacing() {
     drop(app);
     drop(client);
     drop(daemon);
+}
+
+#[test]
+fn animated_pane_staging_keeps_frame_credit_pacing_flowing_and_flushes_on_settle() {
+    let scratch = ShortScratch::new("a2-pace");
+    let dir = private_dir("a2-pace");
+    let wake = Arc::new(WakeSignal::default());
+    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    // Animations ON so fullscreen toggle eases slab size via WindowAnimator!
+    app.live_config.anim.enabled = true;
+    app.animator.set_config(app.live_config.anim.clone());
+    let out_a = *app.wm.outputs.keys().next().expect("output A");
+    let ws_a = app.wm.outputs[&out_a].active_workspace;
+    app.install_output_hud_layers(out_a);
+    app.screens.register_test_output(out_a, (1600, 1000));
+    app.wm.dispatch(WmAction::ResizeOutput {
+        output: out_a,
+        logical_size: (1600.0, 1000.0),
+        scale_factor: 1.0,
+    });
+    app.sync_dock_layers_all();
+    app.drain_wm_effects();
+
+    let sock = scratch.sock();
+    let pending = MockTermd114::start(sock.clone(), &["t1"]);
+    let group = Target::Socket(sock);
+    app.terms.local = group.clone();
+    app.terms.dir.watch(&group);
+
+    let (win_a, sid_a) =
+        open_mock_terminal_on(&mut app, &group, ws_a, "t1", SplitPlacement::Default, true);
+    // Open a second sibling so win_a is half-width tiled before fullscreening.
+    let (_win_b, _sid_b) = open_mock_terminal_on(
+        &mut app,
+        &group,
+        ws_a,
+        "t2",
+        SplitPlacement::Vertical,
+        false,
+    );
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    app.drain_wm_effects();
+    app.animator.snap_all(&app.wm);
+
+    let mut mock = pending.connected();
+    let mut clock = Instant::now();
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "attach t1",
+        |a| matches!(a.providers.get(&sid_a), Some(HostProvider::Terminal(t)) if t.is_live()),
+    );
+    let h = term_handle(&app, sid_a);
+    mock.send_state(h, false);
+    mock.send_cells_sized_row0(h, 80, 24, true, "tiled-old");
+    tick_until(&mut app, &wake, &mut clock, "initial tiled screen", |a| {
+        term_row0(a, sid_a) == "tiled-old"
+    });
+    // Present initial frame so session starts with full room/credit.
+    app.present_output_for_test(out_a);
+
+    // Toggle fullscreen at t = 0: slab target jumps to full 1600x1000 while animator eases.
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    let (fs_cols, fs_rows) = match app.providers.get(&sid_a) {
+        Some(HostProvider::Terminal(t)) => t.desired_cells(),
+        _ => panic!("missing terminal"),
+    };
+    assert_ne!((fs_cols, fs_rows), (80, 24));
+    assert!(app.animator.is_window_size_easing(&app.wm.windows[&win_a]));
+
+    // Mid-animation frame 1: daemon delivers pre-resized FULL(fs_cols, fs_rows) -> MUST stage
+    // (displayed screen keeps "tiled-old" 80x24!) while presenting the animation frame grants
+    // `frame_presented()` so `term-session` receives credit for the follow-up SIGWINCH redraw!
+    mock.send_cells_sized_row0(h, fs_cols, fs_rows, true, "sigwinch-1");
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "stage sigwinch-1",
+        |a| matches!(a.providers.get(&sid_a), Some(HostProvider::Terminal(t)) if t.has_staged_screen()),
+    );
+    assert_eq!(
+        term_row0(&app, sid_a),
+        "tiled-old",
+        "pre-resized screen must stay staged while slab is size-easing"
+    );
+    let pre_fs = app.prepare_base_windows(out_a);
+    assert!(
+        !pre_fs.iter().find(|p| p.id == win_a).unwrap().fullscreen,
+        "fullscreen titlebar must stay synced until settle"
+    );
+
+    // Presenting the easing frame grants frame_presented() -> wire CREDIT unblocks sigwinch-2!
+    let grants_before = term_grants(&app, sid_a);
+    app.present_output_for_test(out_a);
+    let pubs_before = term_publishes(&app, sid_a);
+    mock.send_cells_sized_row0(h, fs_cols, fs_rows, false, "sigwinch-final");
+    wait_publishes_at_least(&app, sid_a, pubs_before + 1, "sigwinch-final published");
+    clock += Duration::from_millis(16);
+    let _ = app.tick_frame(clock);
+    assert!(
+        term_grants(&app, sid_a) > grants_before,
+        "animation frame presents must keep granting frame_presented() while staging"
+    );
+    assert_eq!(
+        term_row0(&app, sid_a),
+        "tiled-old",
+        "still easing: displayed grid stays steady on old screen"
+    );
+
+    // Step animation frames until is_size_easing flips false -> on THAT EXACT tick,
+    // "sigwinch-final" swaps onto display with ZERO post-settle delay and fullscreen flips true!
+    let mut settled_at = None;
+    for step in 0..120 {
+        clock += Duration::from_millis(16);
+        let _ = app.tick_frame(clock);
+        if !app.animator.is_size_easing(win_a) {
+            settled_at = Some(step);
+            assert_eq!(
+                term_row0(&app, sid_a),
+                "sigwinch-final",
+                "final staged TUI redraw must display on the exact settle tick with 0ms post-settle lag"
+            );
+            let scr = app.providers[&sid_a].as_provider().cell_screen().unwrap();
+            assert_eq!((scr.cols, scr.rows), (fs_cols, fs_rows));
+            let post_fs = app.prepare_base_windows(out_a);
+            assert!(post_fs.iter().find(|p| p.id == win_a).unwrap().fullscreen);
+            assert!(app.screens.needs_redraw(out_a));
+            break;
+        }
+        assert_eq!(term_row0(&app, sid_a), "tiled-old");
+        app.present_output_for_test(out_a);
+    }
+    assert!(settled_at.is_some(), "fullscreen animation must settle");
 }

@@ -196,6 +196,36 @@ pub fn dock_layer_layout(cfg: &DockConfig, viewport_width: f32) -> (LayerAnchor,
     }
 }
 
+/// Update one output's dock `LayerSurface` geometry (`anchor`, `size`, `exclusive_zone`,
+/// `visible`) for a target `viewport_width` WITHOUT calling `wm.relayout_all()`.
+///
+/// Used before `WmAction::ResizeOutput` so one OS window resize computes layout once with the
+/// already-clamped dock exclusive zone instead of emitting Configure #1 (old dock width) followed
+/// by Configure #2 (new clamped dock width).
+pub fn sync_output_dock_layer_for_width(
+    wm: &mut WmState,
+    dock_layer_id: LayerSurfaceId,
+    cfg: &DockConfig,
+    viewport_width: f32,
+) -> bool {
+    let (anchor, size, exclusive_zone) = dock_layer_layout(cfg, viewport_width);
+    let Some(layer) = wm.layers.get_mut(&dock_layer_id) else {
+        return false;
+    };
+    let geom_changed = layer.anchor != anchor
+        || (layer.size.0 - size.0).abs() > 1e-3
+        || (layer.size.1 - size.1).abs() > 1e-3
+        || (layer.exclusive_zone - exclusive_zone).abs() > 1e-3
+        || !layer.visible;
+    if geom_changed {
+        layer.anchor = anchor;
+        layer.size = size;
+        layer.exclusive_zone = exclusive_zone;
+        layer.visible = true;
+    }
+    geom_changed
+}
+
 /// Synchronize one output's dock and minimap `LayerSurface` entries in `wm` to match `cfg`.
 ///
 /// Returns `true` when any layer geometry or visibility changed.
@@ -212,21 +242,7 @@ pub fn sync_output_dock_and_minimap_layers(
             .outputs
             .get(&output_id)
             .map_or(1600.0, |o| o.logical_size.0);
-        let (anchor, size, exclusive_zone) = dock_layer_layout(cfg, viewport_w);
-        if let Some(layer) = wm.layers.get_mut(&dock_layer_id) {
-            let geom_changed = layer.anchor != anchor
-                || (layer.size.0 - size.0).abs() > 1e-3
-                || (layer.size.1 - size.1).abs() > 1e-3
-                || (layer.exclusive_zone - exclusive_zone).abs() > 1e-3
-                || !layer.visible;
-            if geom_changed {
-                layer.anchor = anchor;
-                layer.size = size;
-                layer.exclusive_zone = exclusive_zone;
-                layer.visible = true;
-                changed = true;
-            }
-        }
+        changed |= sync_output_dock_layer_for_width(wm, dock_layer_id, cfg, viewport_w);
     }
 
     if wm

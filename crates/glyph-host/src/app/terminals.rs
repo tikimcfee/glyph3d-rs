@@ -322,7 +322,10 @@ impl StageApp {
         let (win_id, sid) =
             opened.ok_or_else(|| "no active workspace available to host remote tty".to_owned())?;
         let ticket = match spawn {
-            Some(opts) => self.terms.dir.spawn(&target, opts),
+            Some(mut opts) => {
+                self.apply_predicted_spawn_cells(win_id, sid, &mut opts);
+                self.terms.dir.spawn(&target, opts)
+            }
             None => self.terms.dir.attach(&target, &id),
         };
         self.terms.requests.insert(ticket, sid);
@@ -942,6 +945,51 @@ impl StageApp {
         self.spawn_terminal_with_placement_in(title, command, cwd, split, local)
     }
 
+    /// Predict the initial `(cols, rows)` for a newly placed terminal window from its authoritative
+    /// `WmState` slot bounds and effective `target_cell_size`, falling back to `None` (keeping
+    /// `100×32`) only when no layout/output bounds exist yet.
+    pub(super) fn predicted_spawn_cells(
+        &self,
+        win_id: WindowId,
+        sid: SurfaceId,
+    ) -> Option<(u16, u16)> {
+        let win = self.wm.windows.get(&win_id)?;
+        let w = win.bounds.width;
+        let h = if win.flags.fullscreen {
+            win.bounds.height
+        } else {
+            (win.bounds.height - self.live_config.theme.titlebar_height).max(1.0)
+        };
+        if !w.is_finite() || !h.is_finite() || w <= 1.0 || h <= 1.0 {
+            return None;
+        }
+        let cell_size = match self.providers.get(&sid) {
+            Some(HostProvider::Terminal(term)) => term.target_cell_size(),
+            _ => crate::providers::terminal::derive_terminal_cell_size(
+                self.live_config.terminal.cell_height,
+                self.compositor_font_aspect(),
+            ),
+        };
+        Some(crate::providers::terminal::configure_to_cells(
+            w, h, cell_size,
+        ))
+    }
+
+    fn apply_predicted_spawn_cells(
+        &mut self,
+        win_id: WindowId,
+        sid: SurfaceId,
+        opts: &mut term_session::SpawnOptions,
+    ) {
+        if let Some((cols, rows)) = self.predicted_spawn_cells(win_id, sid) {
+            opts.cols = cols;
+            opts.rows = rows;
+            if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
+                term.set_spawn_size(cols, rows);
+            }
+        }
+    }
+
     /// Opens a window for a new terminal in `target` (local Stage group or another local
     /// `g3d-termd` namespace) and asks the directory to spawn it there.
     pub(super) fn spawn_terminal_with_placement_in(
@@ -954,7 +1002,7 @@ impl StageApp {
     ) -> Result<(WindowId, SurfaceId), String> {
         let id = self.terms.spawner.next_id();
         let is_local = target == self.terms.local;
-        let opts = if is_local {
+        let mut opts = if is_local {
             self.terms.spawner.local(id.clone(), command, cwd.clone())
         } else {
             self.terms
@@ -982,6 +1030,7 @@ impl StageApp {
             self.record_diagnostic_error("terminal", TERM_ERR, &err);
             return Err(err);
         };
+        self.apply_predicted_spawn_cells(win_id, sid, &mut opts);
         let ticket = self.terms.dir.spawn(&target, opts);
         self.terms.requests.insert(ticket, sid);
         if is_local {
