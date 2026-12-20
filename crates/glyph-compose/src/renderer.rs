@@ -1020,6 +1020,8 @@ pub struct StageCompositor {
     /// Rebuilds tried since the atlas last had room for a whole wait
     /// ([`ATLAS_REBUILDS_FORCED`]; saturating).
     atlas_rebuilds_in_a_row: u8,
+    /// Glyph syncs done so far ([`Self::glyph_syncs`]; wrapping).
+    glyph_syncs: u64,
     /// The terminal rows cached so far may hold slots that never reached the GPU (those of
     /// the frame that filled the atlas): dropped before the next frame is planned.
     terminal_rows_stale: bool,
@@ -1286,6 +1288,7 @@ impl StageCompositor {
             frames_since_atlas_reload: u32::MAX,
             atlas_refilled_at_once: false,
             atlas_rebuilds_in_a_row: 0,
+            glyph_syncs: 0,
             terminal_rows_stale: false,
             atlas_handed_out: AtomicBool::new(false),
             draw_bgl,
@@ -1639,6 +1642,16 @@ impl StageCompositor {
     #[must_use]
     pub fn atlas_rebuild_due(&self) -> bool {
         self.atlas_full && self.frames_since_atlas_reload >= ATLAS_REBUILD_MIN_FRAMES
+    }
+
+    /// How many glyph syncs this compositor has done: one for each frame of each output and
+    /// for each capture. A rebuild comes due by these ([`ATLAS_REBUILD_MIN_FRAMES`]), so a host
+    /// that asks for frames on the atlas's behalf ([`Self::atlas_rebuild_pending`]) can tell
+    /// from this number whether the frames it asks for are being drawn. They are not while
+    /// every output is hidden or covered.
+    #[must_use]
+    pub fn glyph_syncs(&self) -> u64 {
+        self.glyph_syncs
     }
 
     /// Whether the host should keep drawing frames for the atlas's sake: it is full, so glyphs
@@ -3648,6 +3661,7 @@ impl StageCompositor {
             (cur_slots, new_curves.saturating_sub(prev_curves))
         };
         self.frames_since_atlas_reload = self.frames_since_atlas_reload.saturating_add(1);
+        self.glyph_syncs = self.glyph_syncs.wrapping_add(1);
         let added_slots = cur_slots.saturating_sub(self.last_synced_slots);
         self.last_synced_slots = cur_slots;
         let uploaded = u64::from(added_slots) + u64::from(added_curves);

@@ -220,6 +220,11 @@ pub struct StageApp {
     /// When the glyph atlas was last replaced with a repo scene open, which had the scene
     /// loaded again.
     atlas_replaced_under_scene_at: Option<Instant>,
+    /// The compositor's count of glyph syncs when a frame was last asked for on the atlas's
+    /// behalf, and how many turns in a row have asked since without it moving
+    /// (`atlas_rebuild_wants_frames`).
+    atlas_syncs_seen: u64,
+    atlas_ticks_without_frame: u32,
     /// Cached `$HOME` value read once at startup (avoids per-frame `std::env::var("HOME")`).
     home_dir: Option<String>,
     window_titlebars: HashMap<WindowId, Arc<UiDrawList>>,
@@ -382,6 +387,8 @@ impl StageApp {
             last_text_render_cfg: None,
             atlas_rebuild_held: false,
             atlas_replaced_under_scene_at: None,
+            atlas_syncs_seen: 0,
+            atlas_ticks_without_frame: 0,
             home_dir: std::env::var("HOME").ok(),
             window_titlebars: HashMap::new(),
             titlebar_cache: HashMap::new(),

@@ -1115,6 +1115,20 @@ mod tests {
         fill_glyph_atlas(&mut app, &gpu, 0);
         let before = generation();
         assert!(app.atlas_rebuild_wants_frames(Instant::now()));
+        // Frames that are asked for and not drawn (every output hidden or covered) bring no
+        // rebuild nearer. After a while they are no longer asked for, until one is drawn.
+        for turn in 0..crate::app::render::ATLAS_TICKS_WITHOUT_FRAME {
+            assert!(
+                app.atlas_rebuild_wants_frames(Instant::now()),
+                "turn {turn}"
+            );
+        }
+        assert!(
+            !app.atlas_rebuild_wants_frames(Instant::now()),
+            "frames are asked for without end though none is drawn"
+        );
+        draw_mark_stacks(&mut app, &gpu, 0, 0);
+        assert!(app.atlas_rebuild_wants_frames(Instant::now()));
         assert!(
             app.sync_text_render_config_with_gpu(&gpu),
             "a full glyph atlas was not rebuilt"

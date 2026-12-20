@@ -118,6 +118,12 @@ fn repo_scene_open(
 pub(super) const ATLAS_REBUILD_UNDER_SCENE_EVERY: std::time::Duration =
     std::time::Duration::from_secs(60);
 
+/// How many turns of the loop in a row Stage asks for a frame on the glyph atlas's behalf
+/// without one being drawn (every output hidden or covered) before it stops asking. A rebuild
+/// comes due by frames drawn, so asking on would wake the loop at the display's rate for
+/// nothing until a window is shown again. A frame drawn for any reason starts the asking again.
+pub(super) const ATLAS_TICKS_WITHOUT_FRAME: u32 = 120;
+
 /// What follows a replaced glyph atlas: the parts of [`StageApp`] that hold slot numbers of
 /// their own, and where to say what went wrong. Borrowed apart from the app so the GPU context
 /// can come from it or from a test.
@@ -232,13 +238,26 @@ impl StageApp {
     }
 
     /// Whether frames should be kept coming for a glyph atlas rebuild that is on its way
-    /// ([`glyph_compose::StageCompositor::atlas_rebuild_pending`]): not while an open repo
-    /// scene makes it wait ([`Self::atlas_rebuild_deadline`] wakes the loop when that ends).
-    pub(super) fn atlas_rebuild_wants_frames(&self, now: Instant) -> bool {
-        self.compositor
-            .as_ref()
-            .is_some_and(glyph_compose::StageCompositor::atlas_rebuild_pending)
-            && self.atlas_rebuild_allowed(now)
+    /// ([`glyph_compose::StageCompositor::atlas_rebuild_pending`]). Asked once each turn of
+    /// the loop. Not while an open repo scene makes the rebuild wait
+    /// ([`Self::atlas_rebuild_deadline`] wakes the loop when that ends), and not once
+    /// [`ATLAS_TICKS_WITHOUT_FRAME`] turns have asked without a frame being drawn.
+    pub(super) fn atlas_rebuild_wants_frames(&mut self, now: Instant) -> bool {
+        let Some(compositor) = self.compositor.as_ref() else {
+            return false;
+        };
+        if !(compositor.atlas_rebuild_pending() && self.atlas_rebuild_allowed(now)) {
+            self.atlas_ticks_without_frame = 0;
+            return false;
+        }
+        let syncs = compositor.glyph_syncs();
+        if syncs == self.atlas_syncs_seen {
+            self.atlas_ticks_without_frame = self.atlas_ticks_without_frame.saturating_add(1);
+        } else {
+            self.atlas_syncs_seen = syncs;
+            self.atlas_ticks_without_frame = 0;
+        }
+        self.atlas_ticks_without_frame <= ATLAS_TICKS_WITHOUT_FRAME
     }
 
     /// When a rebuild that is waiting for [`ATLAS_REBUILD_UNDER_SCENE_EVERY`] to pass may go
