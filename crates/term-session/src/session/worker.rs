@@ -2524,6 +2524,23 @@ mod tests {
             worker.uses_sync_frames,
             "and what is known of the program stays"
         );
+
+        // Shown again, the daemon asked to unsuspend it: the whole screen that follows is a
+        // boundary whether or not a state event got here while it was hidden, and the hold
+        // that was waiting for a redraw is over.
+        for state_seen_while_hidden in [false, true] {
+            worker.panel_visible = false;
+            worker.unsuspend_screen_due = false;
+            worker.clear_awaits_frame = true;
+            worker.saw_unsuspended_state_while_hidden = state_seen_while_hidden;
+            worker.on_visibility(true, true);
+            assert!(worker.unsuspend_screen_due, "{state_seen_while_hidden}");
+            assert!(!worker.clear_awaits_frame, "{state_seen_while_hidden}");
+            worker.coalescer.record_published();
+        }
+        // Hidden again: nothing is due.
+        worker.on_visibility(false, false);
+        assert!(!worker.unsuspend_screen_due);
     }
 
     /// A daemon that holds an open synchronized update itself says so of the program on every
