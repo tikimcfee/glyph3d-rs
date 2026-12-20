@@ -36,9 +36,109 @@ pub fn validate_camera_lerp_rate(rate: f32) -> Result<(), String> {
     Ok(())
 }
 
+/// Why an output entered acquire-held state (0 Hz, no redraws, no terminal grants) after
+/// swapchain texture acquisition failed for a cause that does not pass by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquireHoldCause {
+    Lost,
+    Outdated,
+    Validation,
+    Occluded,
+}
+
+impl AcquireHoldCause {
+    /// Stable lowercase label reported in logs and `stagectl tree` (`acquire_hold_cause`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lost => "lost",
+            Self::Outdated => "outdated",
+            Self::Validation => "validation",
+            Self::Occluded => "occluded",
+        }
+    }
+
+    /// Whether a recovery retry from this hold should reconfigure the swapchain surface before
+    /// calling `get_current_texture()` (R2 + R4): `Lost`, `Outdated`, and `Validation` need a
+    /// surface reconfigure, while swapchain `Occluded` does not (avoiding `configure_surface`'s
+    /// unbounded `PollType::wait_indefinitely()` when un-occluding a healthy surface).
+    #[must_use]
+    pub const fn needs_reconfigure_before_retry(self) -> bool {
+        !matches!(self, Self::Occluded)
+    }
+}
+
+/// Structured observability events emitted by [`OutputDrawState`] transitions and logged via
+/// `tracing` at the [`ScreenSet`] / `StageApp` boundary (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquireLogEvent {
+    /// Output transitioned into acquire hold (`None -> Some(cause)`).
+    HoldEntered { cause: AcquireHoldCause },
+    /// Output transitioned out of acquire hold (`Some(cause) -> None`).
+    HoldLeft {
+        cause: AcquireHoldCause,
+        trigger: &'static str,
+    },
+    /// Renderable swapchain acquire timed out at a logged count (`1, 2, 4, 8, ...`).
+    Timeout { consecutive_timeouts: u32 },
+    /// An active timeout run (`consecutive_acquire_timeouts > 0`) ended (`-> 0`).
+    TimeoutRunEnded {
+        consecutive_timeouts: u32,
+        ended_by: &'static str,
+    },
+}
+
+/// Whether `count` consecutive renderable swapchain acquire timeouts should emit a warning log:
+/// first timeout (`1`) and doubling counts (`2, 4, 8, 16, ...`).
+#[must_use]
+pub const fn should_log_timeout_count(count: u32) -> bool {
+    count.is_power_of_two()
+}
+
+/// Emit one acquire observability event through `tracing` for `output_id` (R5).
+pub fn log_acquire_event(output_id: OutputId, event: AcquireLogEvent) {
+    match event {
+        AcquireLogEvent::HoldEntered { cause } => {
+            tracing::warn!(
+                output = output_id.0,
+                cause = cause.as_str(),
+                "stage output entered acquire hold"
+            );
+        }
+        AcquireLogEvent::HoldLeft { cause, trigger } => {
+            tracing::info!(
+                output = output_id.0,
+                cause = cause.as_str(),
+                trigger,
+                "stage output left acquire hold"
+            );
+        }
+        AcquireLogEvent::Timeout {
+            consecutive_timeouts,
+        } => {
+            tracing::warn!(
+                output = output_id.0,
+                consecutive_timeouts,
+                "stage surface acquire timed out; retrying next frame"
+            );
+        }
+        AcquireLogEvent::TimeoutRunEnded {
+            consecutive_timeouts,
+            ended_by,
+        } => {
+            tracing::info!(
+                output = output_id.0,
+                consecutive_timeouts,
+                ended_by,
+                "stage surface acquire timeout run ended"
+            );
+        }
+    }
+}
+
 /// Per-output visibility, occlusion, acquire-hold, and redraw scheduling state.
 ///
-/// Single source of truth for `needs_redraw`, `occluded`, and `acquire_held` across every open
+/// Single source of truth for `needs_redraw`, `occluded`, and `acquire_hold` across every open
 /// output, driven by the exact same methods in live windowed runs and headless unit tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputDrawState {
@@ -47,24 +147,33 @@ pub struct OutputDrawState {
     pub inner_size: (u32, u32),
     pub redraw_requests: u64,
     /// Consecutive `CurrentSurfaceTexture::Timeout` results since the last successful present
-    /// (or non-held resize / un-occlude). Bounds transient timeout retries without spinning.
-    pub consecutive_acquire_timeouts: u8,
+    /// or ending transition. Uses `u32` so long stalls never saturate at 255. `Timeout` never
+    /// enters `acquire_hold` (G1); wgpu's 1 s acquire wait paces retries at ~0 CPU while
+    /// terminals stay parked.
+    pub consecutive_acquire_timeouts: u32,
     /// Consecutive `CurrentSurfaceTexture::{Lost, Outdated}` reconfigure retries since the last
-    /// successful present (or non-held resize / un-occlude). Bounds lost-surface retries so an
+    /// successful present (or non-held resize / un-occlude). Bounds lost/outdated retries so an
     /// unrecoverable surface cannot spin at 100% CPU.
     pub consecutive_acquire_reconfigures: u8,
-    /// True once swapchain acquire has given up (exhausted bounded retries, `Validation`, or
+    /// Cause of the current acquire hold (`Some(cause)` once swapchain acquire gives up on a
+    /// non-transient cause: `Lost`/`Outdated` past the reconfigure bound, `Validation`, or
     /// `CurrentSurfaceTexture::Occluded`). While held, [`Self::is_renderable`] returns `false`
     /// so commits and damage do not ask this output to redraw and its terminals receive no
-    /// grants, holding at 0 Hz until a recovery event arms a single reconfiguring retry.
-    pub acquire_held: bool,
-    /// True while a single recovery retry from [`Self::acquire_held`] is armed or in flight.
-    /// Ensures that if that retry still fails on any acquire outcome, `handle_acquire_failure`
-    /// immediately returns to `acquire_held` without scheduling another retry.
+    /// grants, holding at 0 Hz until a recovery event arms a single retry.
+    pub acquire_hold: Option<AcquireHoldCause>,
+    /// True while a single recovery retry from [`Self::acquire_hold`] is armed or in flight.
+    /// Ensures that if that retry still fails on a non-transient outcome (`Lost`, `Outdated`,
+    /// `Validation`, `Occluded`), `handle_acquire_failure` immediately returns to `acquire_hold`
+    /// without scheduling another retry. Transient `Timeout` keeps `acquire_retry_once` armed
+    /// and retries until the GPU responds (G1).
     pub acquire_retry_once: bool,
+    /// Hold cause that armed the active `acquire_retry_once` (if any), so a mid-retry occlusion
+    /// or `0x0` transition preserves the original cause and its `reconfigure_before_retry` need.
+    acquire_retry_cause: Option<AcquireHoldCause>,
     /// True when the next `render_output` must reconfigure the swapchain surface *before*
-    /// calling `get_current_texture()` (allowing an `Outdated` surface that gave up past its
-    /// retry bound to recover on the very first recovery retry).
+    /// calling `get_current_texture()` (allowing a `Lost`/`Outdated`/`Validation` surface to
+    /// recover on the first recovery retry, while skipping redundant reconfigures for `Occluded`
+    /// or after `ScreenSet::resize` already reconfigured the surface).
     pub reconfigure_before_retry: bool,
     /// Number of pre-acquire recovery reconfigures executed on this output.
     pub pre_acquire_reconfigures: u64,
@@ -80,50 +189,109 @@ impl OutputDrawState {
             redraw_requests: 0,
             consecutive_acquire_timeouts: 0,
             consecutive_acquire_reconfigures: 0,
-            acquire_held: false,
+            acquire_hold: None,
             acquire_retry_once: false,
+            acquire_retry_cause: None,
             reconfigure_before_retry: false,
             pre_acquire_reconfigures: 0,
         }
     }
 
-    /// Reset all bounded swapchain acquire retry counters (called on successful present, or
-    /// non-held resize / un-occlude — never on another failed acquire or when leaving hold).
-    pub fn reset_acquire_retries(&mut self) {
-        self.consecutive_acquire_timeouts = 0;
-        self.consecutive_acquire_reconfigures = 0;
+    /// Whether this output is currently held after a non-transient acquire failure.
+    #[must_use]
+    pub const fn is_acquire_held(&self) -> bool {
+        self.acquire_hold.is_some()
     }
 
     /// Whether this output is visible, non-zero, and not held after an acquire give-up, so
     /// damage may schedule redraws and terminals may settle credit on it.
     #[must_use]
     pub const fn is_renderable(&self) -> bool {
-        !self.occluded && !self.acquire_held && self.inner_size.0 > 0 && self.inner_size.1 > 0
+        !self.occluded
+            && self.acquire_hold.is_none()
+            && self.inner_size.0 > 0
+            && self.inner_size.1 > 0
     }
 
-    /// Enter acquire-held state after swapchain acquire gives up: clears `needs_redraw` and
-    /// any pending single-shot retry, suppresses future redraws and terminal grants
-    /// (`is_renderable()` becomes `false`), and arms `reconfigure_before_retry` so the next
-    /// recovery retry reconfigures before acquiring.
-    pub fn enter_acquire_hold(&mut self) {
-        self.acquire_held = true;
+    /// End an active timeout run (`consecutive_acquire_timeouts > 0 -> 0`), returning a
+    /// [`AcquireLogEvent::TimeoutRunEnded`] event when at least one timeout had been recorded.
+    pub fn finish_timeout_run(&mut self, ended_by: &'static str) -> Option<AcquireLogEvent> {
+        let prev = std::mem::take(&mut self.consecutive_acquire_timeouts);
+        (prev > 0).then_some(AcquireLogEvent::TimeoutRunEnded {
+            consecutive_timeouts: prev,
+            ended_by,
+        })
+    }
+
+    /// Enter acquire-held state for `cause`: clears `needs_redraw` and any pending single-shot
+    /// retry, suppresses future redraws and terminal grants (`is_renderable()` becomes `false`),
+    /// and arms `reconfigure_before_retry` according to [`AcquireHoldCause::needs_reconfigure_before_retry`].
+    /// Returns [`AcquireLogEvent::HoldEntered`] on `None -> Some(cause)`.
+    pub fn enter_acquire_hold(&mut self, cause: AcquireHoldCause) -> Option<AcquireLogEvent> {
+        let was_held = self.acquire_hold;
+        self.acquire_hold = Some(cause);
         self.acquire_retry_once = false;
-        self.reconfigure_before_retry = true;
+        self.acquire_retry_cause = None;
+        self.reconfigure_before_retry = cause.needs_reconfigure_before_retry();
         self.needs_redraw = false;
+        was_held
+            .is_none()
+            .then_some(AcquireLogEvent::HoldEntered { cause })
+    }
+
+    /// If a single-shot recovery retry is armed (`acquire_retry_once`), abort it and re-enter
+    /// `acquire_hold` preserving the original hold cause (e.g. when the window becomes occluded
+    /// or `0x0` before the retry can present).
+    pub fn reenter_hold_if_retry_armed(&mut self) -> Option<AcquireLogEvent> {
+        if !self.acquire_retry_once {
+            return None;
+        }
+        let cause = self
+            .acquire_retry_cause
+            .unwrap_or(AcquireHoldCause::Outdated);
+        self.enter_acquire_hold(cause)
     }
 
     /// If this output is held after an acquire give-up and is otherwise visible & non-zero,
-    /// release hold for a single reconfiguring recovery retry and schedule a redraw. Does NOT
-    /// reset bounded retry counters (only [`Self::note_presented`] resets them after a frame
-    /// actually presents). Returns `true` when the OS window should receive `request_redraw()`.
-    pub fn request_acquire_recovery_retry(&mut self) -> bool {
-        if !self.acquire_held || self.occluded || self.inner_size.0 == 0 || self.inner_size.1 == 0 {
-            return false;
+    /// release hold for a single recovery retry and schedule a redraw. Does NOT reset bounded
+    /// retry counters (only [`Self::note_presented`] resets them after a frame actually
+    /// presents).
+    ///
+    /// When `already_reconfigured` is `true` (e.g. `ScreenSet::resize` just reconfigured the
+    /// swapchain at the new size), `reconfigure_before_retry` is left `false` to avoid a
+    /// redundant second `configure_surface()` (R4). For `AcquireHoldCause::Occluded`,
+    /// `reconfigure_before_retry` is always `false`.
+    pub fn request_acquire_recovery_retry(
+        &mut self,
+        trigger: &'static str,
+        already_reconfigured: bool,
+    ) -> (bool, Option<AcquireLogEvent>) {
+        let Some(cause) = self.acquire_hold else {
+            return (false, None);
+        };
+        if self.occluded || self.inner_size.0 == 0 || self.inner_size.1 == 0 {
+            return (false, None);
         }
-        self.acquire_held = false;
+        self.acquire_hold = None;
         self.acquire_retry_once = true;
-        self.reconfigure_before_retry = true;
-        self.mark_redraw()
+        self.acquire_retry_cause = Some(cause);
+        self.reconfigure_before_retry =
+            !already_reconfigured && cause.needs_reconfigure_before_retry();
+        let redraw = self.mark_redraw();
+        (redraw, Some(AcquireLogEvent::HoldLeft { cause, trigger }))
+    }
+
+    /// Release `acquire_hold` for a single recovery retry triggered directly by an OS-requested
+    /// `RedrawRequested` arriving at `begin_output_render`.
+    pub fn arm_os_redraw_recovery_retry(&mut self) -> Option<AcquireLogEvent> {
+        let cause = self.acquire_hold.take()?;
+        self.acquire_retry_once = true;
+        self.acquire_retry_cause = Some(cause);
+        self.reconfigure_before_retry = cause.needs_reconfigure_before_retry();
+        Some(AcquireLogEvent::HoldLeft {
+            cause,
+            trigger: "os_redraw",
+        })
     }
 
     /// Mark this output dirty and report whether the OS window should receive `request_redraw()`.
@@ -140,52 +308,88 @@ impl OutputDrawState {
     }
 
     /// Apply a physical resize or scale-factor change (`WindowEvent::Resized` /
-    /// `WindowEvent::ScaleFactorChanged`). Returns `true` when the OS window should receive
-    /// `request_redraw()`.
+    /// `WindowEvent::ScaleFactorChanged`). Returns `(request_redraw, log_events)`.
     ///
-    /// - Zero dimensions clear `needs_redraw` and any armed single-shot retry.
-    /// - Non-zero dimensions while `acquire_held` arm a single reconfiguring recovery retry
-    ///   (when not occluded) without resetting bounded retry counters.
-    /// - Non-zero dimensions while healthy reset bounded retry counters and mark redraw.
-    pub fn on_resized(&mut self, inner_size: (u32, u32)) -> bool {
+    /// - Zero dimensions end any active timeout run, re-enter hold if a recovery retry was
+    ///   armed, and clear `needs_redraw`.
+    /// - Non-zero dimensions while held arm a single recovery retry (when not occluded) without
+    ///   resetting bounded retry counters; `already_reconfigured` avoids double-reconfiguring
+    ///   after `ScreenSet::resize` (R4).
+    /// - Non-zero dimensions while healthy end any timeout run, reset reconfigure retries, and
+    ///   mark redraw.
+    pub fn on_resized(
+        &mut self,
+        inner_size: (u32, u32),
+        scale_changed: bool,
+        already_reconfigured: bool,
+    ) -> (bool, [Option<AcquireLogEvent>; 2]) {
+        let mut events = [None, None];
+        let mut idx = 0;
+        let trigger = if scale_changed {
+            "scale_factor"
+        } else {
+            "resize"
+        };
         self.inner_size = inner_size;
         if inner_size.0 == 0 || inner_size.1 == 0 {
-            if self.acquire_retry_once {
-                self.enter_acquire_hold();
+            if let Some(ev) = self.finish_timeout_run("zero_size") {
+                events[idx] = Some(ev);
+                idx += 1;
+            }
+            if let Some(ev) = self.reenter_hold_if_retry_armed() {
+                events[idx] = Some(ev);
             } else {
                 self.needs_redraw = false;
             }
-            return false;
+            return (false, events);
         }
-        if self.acquire_held {
-            return self.request_acquire_recovery_retry();
+        if self.acquire_hold.is_some() {
+            let (redraw, ev) = self.request_acquire_recovery_retry(trigger, already_reconfigured);
+            events[idx] = ev;
+            return (redraw, events);
+        }
+        if already_reconfigured {
+            self.reconfigure_before_retry = false;
         }
         if !self.occluded && !self.acquire_retry_once {
-            self.reset_acquire_retries();
+            if let Some(ev) = self.finish_timeout_run(trigger) {
+                events[idx] = Some(ev);
+            }
+            self.consecutive_acquire_reconfigures = 0;
         }
-        self.mark_redraw()
+        (self.mark_redraw(), events)
     }
 
-    /// Update occlusion state (`WindowEvent::Occluded`). Returns `true` when the OS window
-    /// should receive `request_redraw()` (un-occluded with non-zero size). When un-occluding
-    /// an acquire-held output, arms a single reconfiguring recovery retry without resetting
-    /// bounded retry counters.
-    pub fn set_occluded(&mut self, occluded: bool) -> bool {
+    /// Update occlusion state (`WindowEvent::Occluded`). Returns `(request_redraw, log_events)`.
+    /// When un-occluding an acquire-held output, arms a single recovery retry without resetting
+    /// bounded retry counters (`reconfigure_before_retry` follows the hold cause per R4).
+    pub fn set_occluded(&mut self, occluded: bool) -> (bool, [Option<AcquireLogEvent>; 2]) {
+        let mut events = [None, None];
+        let mut idx = 0;
         self.occluded = occluded;
         if occluded {
-            if self.acquire_retry_once {
-                self.enter_acquire_hold();
+            if let Some(ev) = self.finish_timeout_run("window_occluded") {
+                events[idx] = Some(ev);
+                idx += 1;
+            }
+            if let Some(ev) = self.reenter_hold_if_retry_armed() {
+                events[idx] = Some(ev);
             } else {
                 self.needs_redraw = false;
             }
-            false
-        } else if self.acquire_held {
-            self.request_acquire_recovery_retry()
+            (false, events)
+        } else if self.acquire_hold.is_some() {
+            let (redraw, ev) = self.request_acquire_recovery_retry("unoccluded", false);
+            events[idx] = ev;
+            (redraw, events)
         } else if self.acquire_retry_once {
-            self.mark_redraw()
+            (self.mark_redraw(), events)
         } else {
-            self.reset_acquire_retries();
-            self.mark_redraw()
+            if let Some(ev) = self.finish_timeout_run("unoccluded") {
+                events[idx] = Some(ev);
+            }
+            self.consecutive_acquire_reconfigures = 0;
+            (self.mark_redraw(), events)
         }
     }
 
@@ -194,15 +398,28 @@ impl OutputDrawState {
         self.needs_redraw = false;
     }
 
-    /// Record a completed `present()` on this output: clears `needs_redraw`, exits any acquire
-    /// hold / single-shot retry state, and resets bounded acquire retry counters so future
-    /// transient failures get a fresh retry budget.
-    pub fn note_presented(&mut self) {
+    /// Record a completed `present()` on this output: clears `needs_redraw`, ends any active
+    /// timeout run (`ended_by = "presented"`), exits any acquire hold / single-shot retry state,
+    /// and resets bounded acquire retry counters so future transient failures get a fresh budget.
+    pub fn note_presented(&mut self) -> [Option<AcquireLogEvent>; 2] {
+        let mut events = [None, None];
+        let mut idx = 0;
+        if let Some(ev) = self.finish_timeout_run("presented") {
+            events[idx] = Some(ev);
+            idx += 1;
+        }
+        if let Some(cause) = self.acquire_hold.take() {
+            events[idx] = Some(AcquireLogEvent::HoldLeft {
+                cause,
+                trigger: "presented",
+            });
+        }
         self.needs_redraw = false;
-        self.acquire_held = false;
         self.acquire_retry_once = false;
+        self.acquire_retry_cause = None;
         self.reconfigure_before_retry = false;
-        self.reset_acquire_retries();
+        self.consecutive_acquire_reconfigures = 0;
+        events
     }
 }
 
@@ -408,28 +625,51 @@ impl ScreenSet {
     ) -> Option<(OutputId, (f32, f32), f32)> {
         let output_id = *self.by_window.get(&window_id)?;
         let screen = self.screens.get_mut(&output_id)?;
+        let scale_changed = scale_factor.is_some();
         if let Some(scale) = scale_factor {
             screen.scale_factor = (scale as f32).max(0.25);
         }
         if new_size.width == 0 || new_size.height == 0 {
-            self.note_output_resized(output_id, (new_size.width, new_size.height));
+            self.note_output_resized(
+                output_id,
+                (new_size.width, new_size.height),
+                scale_changed,
+                false,
+            );
             return None;
         }
         screen.reconfigure(gpu, new_size.width, new_size.height);
         let logical = screen.logical_size;
         let scale = screen.scale_factor;
-        self.note_output_resized(output_id, (new_size.width, new_size.height));
+        // `screen.reconfigure` just reconfigured the swapchain at `(width, height)`, so avoid a
+        // redundant second pre-acquire reconfigure on a held output (R4).
+        self.note_output_resized(
+            output_id,
+            (new_size.width, new_size.height),
+            scale_changed,
+            true,
+        );
         Some((output_id, logical, scale))
     }
 
     /// Update `output_id`'s draw state for a resize or scale-factor change and call
     /// `window.request_redraw()` when the output should draw (or arm a single recovery retry
-    /// from `acquire_held`). Shared by [`Self::resize`] and headless tests.
-    pub fn note_output_resized(&mut self, output_id: OutputId, inner_size: (u32, u32)) -> bool {
+    /// from `acquire_hold`). Shared by [`Self::resize`] and headless tests.
+    pub fn note_output_resized(
+        &mut self,
+        output_id: OutputId,
+        inner_size: (u32, u32),
+        scale_changed: bool,
+        already_reconfigured: bool,
+    ) -> bool {
         let Some(state) = self.draw_states.get_mut(&output_id) else {
             return false;
         };
-        if state.on_resized(inner_size) {
+        let (redraw, events) = state.on_resized(inner_size, scale_changed, already_reconfigured);
+        for ev in events.into_iter().flatten() {
+            log_acquire_event(output_id, ev);
+        }
+        if redraw {
             if let Some(screen) = self.screens.get(&output_id) {
                 screen.window.request_redraw();
             }
@@ -513,14 +753,18 @@ impl ScreenSet {
     }
 
     /// Discrete user input targeted at `output_id`: if that output is held after an acquire
-    /// give-up (and is neither occluded nor `0x0`), arm one reconfiguring recovery retry and
-    /// call `window.request_redraw()`. No-op when `output_id` is not `acquire_held`.
+    /// give-up (and is neither occluded nor `0x0`), arm one recovery retry and call
+    /// `window.request_redraw()`. No-op when `output_id` is not held.
     pub fn note_output_input_activity(&mut self, output_id: OutputId) -> bool {
         self.sync_inner_size(output_id);
         let Some(state) = self.draw_states.get_mut(&output_id) else {
             return false;
         };
-        if state.request_acquire_recovery_retry() {
+        let (redraw, event) = state.request_acquire_recovery_retry("input", false);
+        if let Some(ev) = event {
+            log_acquire_event(output_id, ev);
+        }
+        if redraw {
             if let Some(screen) = self.screens.get(&output_id) {
                 screen.window.request_redraw();
             }
@@ -556,7 +800,11 @@ impl ScreenSet {
         let Some(state) = self.draw_states.get_mut(&output_id) else {
             return;
         };
-        if state.set_occluded(occluded) {
+        let (redraw, events) = state.set_occluded(occluded);
+        for ev in events.into_iter().flatten() {
+            log_acquire_event(output_id, ev);
+        }
+        if redraw {
             if let Some(screen) = self.screens.get(&output_id) {
                 screen.window.request_redraw();
             }
@@ -573,7 +821,9 @@ impl ScreenSet {
     /// Record that `output_id` successfully presented a frame.
     pub fn note_output_presented(&mut self, output_id: OutputId) {
         if let Some(state) = self.draw_states.get_mut(&output_id) {
-            state.note_presented();
+            for ev in state.note_presented().into_iter().flatten() {
+                log_acquire_event(output_id, ev);
+            }
         }
     }
 
@@ -592,13 +842,19 @@ impl ScreenSet {
         self.draw_states.get(&output_id).is_some_and(|s| s.occluded)
     }
 
-    /// Whether `output_id` is currently held after an acquire give-up (`acquire_held`).
+    /// Cause of `output_id`'s current acquire hold, if held after a non-transient acquire failure.
+    #[must_use]
+    pub fn acquire_hold_cause(&self, output_id: OutputId) -> Option<AcquireHoldCause> {
+        self.draw_states
+            .get(&output_id)
+            .and_then(|s| s.acquire_hold)
+    }
+
+    /// Whether `output_id` is currently held after an acquire give-up (`acquire_hold.is_some()`).
     #[cfg(test)]
     #[must_use]
     pub fn is_acquire_held(&self, output_id: OutputId) -> bool {
-        self.draw_states
-            .get(&output_id)
-            .is_some_and(|s| s.acquire_held)
+        self.acquire_hold_cause(output_id).is_some()
     }
 
     /// Number of redraw requests issued for `output_id` since creation.
@@ -672,13 +928,19 @@ impl ScreenSet {
         if let Some(state) = self.draw_states.get_mut(&output_id) {
             state.inner_size = inner_size;
             if inner_size.0 == 0 || inner_size.1 == 0 {
-                if state.acquire_retry_once {
-                    state.enter_acquire_hold();
+                if let Some(ev) = state.finish_timeout_run("zero_size") {
+                    log_acquire_event(output_id, ev);
+                }
+                if let Some(ev) = state.reenter_hold_if_retry_armed() {
+                    log_acquire_event(output_id, ev);
                 } else {
                     state.clear_redraw();
                 }
-            } else if !state.acquire_held && !state.acquire_retry_once {
-                state.reset_acquire_retries();
+            } else if !state.is_acquire_held() && !state.acquire_retry_once {
+                if let Some(ev) = state.finish_timeout_run("resize") {
+                    log_acquire_event(output_id, ev);
+                }
+                state.consecutive_acquire_reconfigures = 0;
             }
         }
     }

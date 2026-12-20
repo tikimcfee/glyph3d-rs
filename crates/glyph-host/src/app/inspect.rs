@@ -171,7 +171,8 @@ impl StageApp {
                         }))
                     })
                     .collect();
-                serde_json::json!({
+                let acquire_hold = self.screens.acquire_hold_cause(out.id);
+                let mut out_json = serde_json::json!({
                     "id": out.id.0,
                     "name": out.name,
                     "logical_size": [out.logical_size.0, out.logical_size.1],
@@ -182,9 +183,14 @@ impl StageApp {
                     "projection": self.wm.projection,
                     "working_area": [working_area.x, working_area.y, working_area.width, working_area.height],
                     "layout_area": [layout_area.x, layout_area.y, layout_area.width, layout_area.height],
+                    "acquire_held": acquire_hold.is_some(),
                     "workspaces": workspaces,
                     "hud_layers": hud_layers,
-                })
+                });
+                if let Some(cause) = acquire_hold {
+                    out_json["acquire_hold_cause"] = serde_json::json!(cause.as_str());
+                }
+                out_json
             })
             .collect();
         let now = Instant::now();

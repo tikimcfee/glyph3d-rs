@@ -9,11 +9,25 @@
 //! - Hidden / occluded / `0x0` terminals hold at 0 Hz, then draw stale-then-fresh on reveal.
 //! - Capture (`capture_output_png`) counts as a presented frame ONLY for terminals it drew.
 //! - Failed swapchain acquire handling through the shared snapshot + `finish_failed_acquire` path:
-//!   bounded `Timeout` and `Lost`/`Outdated` retries, immediate hold on `Validation` and
-//!   `CurrentSurfaceTexture::Occluded`, NEVER granting on failed acquire, holding failed-acquire
-//!   outputs at 0 Hz like occluded ones (`acquire_held`), and trying once with pre-acquire
-//!   reconfigure on resize, scale change, un-occlude, discrete window input, or OS redraw.
-//! - Live `g3d-termd` 1.14 end-to-end credit pacing through `StageApp` -> `TerminalProvider`.
+//!   - `Timeout` uses up no bound and NEVER enters `acquire_hold` (G1): keeps output due, grants
+//!     nothing (terminals stay parked, no R1 loop), logs at doubling counts (`1, 2, 4, 8, ...`)
+//!     and logs run end on recovery/transition (`R5`).
+//!   - Non-transient failures (`Lost`/`Outdated` past `MAX_ACQUIRE_RECONFIGURE_RETRIES`,
+//!     `Validation`, and `CurrentSurfaceTexture::Occluded`) enter `acquire_hold = Some(cause)`
+//!     at 0 Hz with zero grants, logged with exact cause and surfaced in `stagectl tree` (`R5`),
+//!     and try once on resize, scale change, un-occlude, discrete window input, or OS redraw
+//!     (reconfiguring before acquire only for `Lost`/`Outdated`/`Validation` and skipping a
+//!     duplicate reconfigure after `ScreenSet::resize`, `R2` + `R4`).
+//!   - Live `g3d-termd` 1.14 end-to-end credit pacing through `StageApp` -> `TerminalProvider`.
+//!
+//! ### Known headless test coverage boundaries (Q4)
+//! Two production `wgpu::Surface` wiring lines require a real OS window + `wgpu::Surface` and are
+//! NOT covered by these headless unit tests:
+//! 1. `StageApp::render_output` calling `self.apply_pre_acquire_reconfigure(output_id, reconfigure_before_acquire)`
+//!    (headless helpers `present_output_for_test` and `render_output_acquire_failure_for_test`
+//!    invoke `apply_pre_acquire_reconfigure` directly).
+//! 2. `ScreenSet::resize` calling `self.note_output_resized(...)`
+//!    (headless `on_output_resized_for_test` invokes `note_output_resized` directly).
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
@@ -42,9 +56,57 @@ use super::input::AcquireRetryInput;
 use super::render::{AcquireRecovery, MAX_ACQUIRE_RECONFIGURE_RETRIES};
 use super::*;
 use crate::launcher::AppLauncher;
+use crate::screens::AcquireHoldCause;
 use crate::StageOptions;
 
 type AcquireFailFn = fn() -> wgpu::CurrentSurfaceTexture;
+
+#[derive(Clone, Default)]
+struct SharedLogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl SharedLogBuf {
+    fn take(&self) -> String {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let out = String::from_utf8_lossy(&g).into_owned();
+        g.clear();
+        out
+    }
+}
+
+struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuf {
+    type Writer = SharedLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SharedLogWriter(Arc::clone(&self.0))
+    }
+}
+
+fn with_captured_tracing<R>(f: impl FnOnce(&SharedLogBuf) -> R) -> R {
+    let buf = SharedLogBuf::default();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(buf.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || f(&buf))
+}
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -2007,44 +2069,106 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
         );
     };
 
-    // 3. Persistent `Timeout`: 1st retries once, 2nd enters `acquire_held` with NO grant and NO
-    //    loop even when busy terminals push 3 frames each!
+    // 3. G1: 10 consecutive `Timeout`s on a renderable output NEVER enter `acquire_hold`, keep
+    //    `needs_redraw == true`, request a redraw on every timeout, grant 0 terminals (terminals
+    //    stay parked, so NOT the R1 loop), log warnings ONLY at doubling counts (1, 2, 4, 8), and
+    //    recover automatically on attempt 11's `present()` with ZERO clicks or external events!
     send_frame_that_waits(&mut mock, &app, sid1, "s3-timeout");
-    let retry1 = app
-        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
-        .expect("renderable output runs forward pass");
-    assert_eq!(
-        retry1,
-        AcquireRecovery {
-            reconfigure: false,
-            request_redraw: true,
+    with_captured_tracing(|logs| {
+        let grants1_0 = term_grants(&app, sid1);
+        let grants2_0 = term_grants(&app, sid2);
+        let req_before_timeouts = app.screens.redraw_requests(out_a);
+        for attempt in 1..=10u32 {
+            let rec = app
+                .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+                .expect("renderable output runs forward pass on Timeout");
+            assert_eq!(
+                rec,
+                AcquireRecovery {
+                    reconfigure: false,
+                    request_redraw: true,
+                },
+                "G1 timeout {attempt}: must retry next frame without reconfiguring"
+            );
+            assert!(
+                !app.screens.is_acquire_held(out_a),
+                "G1 timeout {attempt}: Timeout must NEVER enter acquire_hold"
+            );
+            assert_eq!(app.screens.acquire_hold_cause(out_a), None);
+            assert!(app.screens.is_output_renderable(out_a));
+            assert!(app.screens.needs_redraw(out_a));
+            assert_eq!(
+                app.screens.redraw_requests(out_a),
+                req_before_timeouts + u64::from(attempt)
+            );
+            assert_eq!(
+                app.screens
+                    .draw_state_mut(out_a)
+                    .unwrap()
+                    .consecutive_acquire_timeouts,
+                attempt
+            );
         }
-    );
-    let req_after_1 = app.screens.redraw_requests(out_a);
-    let retry2 = app
-        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
-        .expect("renderable output runs forward pass");
-    assert_eq!(
-        retry2,
-        AcquireRecovery {
-            reconfigure: false,
-            request_redraw: false,
-        }
-    );
-    assert_eq!(app.screens.redraw_requests(out_a), req_after_1);
-    assert_held_at_zero_hz(&mut mock, &mut app, &mut clock, "s2", "persistent-timeout");
+        // Terminals stay parked across all 10 timeouts (0 grants -> NOT the R1 spin loop).
+        assert_still_parked(
+            &mut mock,
+            &mut app,
+            &mut clock,
+            sid1,
+            "s2",
+            grants1_0,
+            "G1: t1 stayed parked across 10 consecutive Timeouts",
+        );
+        assert_eq!(term_grants(&app, sid2), grants2_0);
+        // `stagectl tree` must report healthy (`acquire_held: false`, no cause) during timeouts.
+        let tree_during_timeouts = app.build_surface_tree();
+        assert_eq!(tree_during_timeouts["outputs"][0]["acquire_held"], false);
+        assert!(tree_during_timeouts["outputs"][0]
+            .get("acquire_hold_cause")
+            .is_none());
 
-    // Recover via present (OS redraw) -> unlocks t1 & t2, resets counters.
-    app.present_output_for_test(out_a);
+        let warn_log = logs.take();
+        let timeout_warn_lines: Vec<&str> = warn_log
+            .lines()
+            .filter(|l| l.contains("stage surface acquire timed out; retrying next frame"))
+            .collect();
+        assert_eq!(
+            timeout_warn_lines.len(),
+            4,
+            "R5: 10 Timeouts must log warnings only at counts 1, 2, 4, 8; got:\n{warn_log}"
+        );
+        for (line, want) in timeout_warn_lines.iter().zip([1, 2, 4, 8]) {
+            assert!(
+                line.contains(&format!("consecutive_timeouts={want}")),
+                "expected consecutive_timeouts={want} in {line:?}"
+            );
+        }
+        assert!(!warn_log.contains("stage output entered acquire hold"));
+
+        // Attempt 11 presents cleanly with ZERO clicks or external events -> resets timeouts,
+        // logs `ended_by="presented"`, grants `prepared`, and unlocks `"s3-timeout"`!
+        app.present_output_for_test(out_a);
+        assert_eq!(
+            app.screens
+                .draw_state_mut(out_a)
+                .unwrap()
+                .consecutive_acquire_timeouts,
+            0
+        );
+        let end_log = logs.take();
+        assert!(
+            end_log.contains("stage surface acquire timeout run ended")
+                && end_log.contains("consecutive_timeouts=10")
+                && end_log.contains("ended_by=\"presented\""),
+            "R5: expected timeout run ended log for 10 timeouts presented; got:\n{end_log}"
+        );
+    });
     tick_until(
         &mut app,
         &wake,
         &mut clock,
-        "t1 + t2 unlock after timeout recovery",
-        |a| {
-            term_row0(a, sid1) == "persistent-timeout-t1-3"
-                && term_row0(a, sid2) == "persistent-timeout-t2-3"
-        },
+        "s3-timeout unlocks after attempt 11 present with zero clicks",
+        |a| term_row0(a, sid1) == "s3-timeout",
     );
     app.present_output_for_test(out_a);
     let _ = mock.credits_before_marker(&app, sid1);
@@ -2141,7 +2265,7 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
         let _ = mock.credits_before_marker(&app, sid1);
         let _ = mock.credits_before_marker(&app, sid2);
         let st = app.screens.draw_state_mut(out_a).unwrap();
-        assert!(!st.acquire_held && !st.acquire_retry_once && !st.reconfigure_before_retry);
+        assert!(!st.is_acquire_held() && !st.acquire_retry_once && !st.reconfigure_before_retry);
         assert_eq!(st.consecutive_acquire_timeouts, 0);
         assert_eq!(st.consecutive_acquire_reconfigures, 0);
     }
@@ -2302,15 +2426,17 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
         OsRedrawRequested,
     }
 
-    let triggers: [(&str, Trigger, AcquireFailFn); 5] = [
-        ("resized", Trigger::Resized, || {
+    let triggers: [(&str, Trigger, bool, AcquireFailFn); 5] = [
+        // `ScreenSet::resize` (modeled by `on_output_resized_for_test`) already reconfigures the
+        // swapchain at the new size, so R4 skips a redundant second pre-acquire reconfigure.
+        ("resized", Trigger::Resized, false, || {
             wgpu::CurrentSurfaceTexture::Lost
         }),
-        ("scale-factor", Trigger::ScaleFactorChanged, || {
+        ("scale-factor", Trigger::ScaleFactorChanged, false, || {
             wgpu::CurrentSurfaceTexture::Outdated
         }),
-        ("un-occlude", Trigger::UnOccluded, || {
-            wgpu::CurrentSurfaceTexture::Timeout
+        ("un-occlude", Trigger::UnOccluded, true, || {
+            wgpu::CurrentSurfaceTexture::Lost
         }),
         (
             "window-input-key",
@@ -2318,14 +2444,15 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
                 pressed: true,
                 repeat: false,
             }),
+            true,
             || wgpu::CurrentSurfaceTexture::Validation,
         ),
-        ("os-redraw", Trigger::OsRedrawRequested, || {
+        ("os-redraw", Trigger::OsRedrawRequested, true, || {
             wgpu::CurrentSurfaceTexture::Outdated
         }),
     ];
 
-    for (idx, (name, trigger, fail_tex)) in triggers.into_iter().enumerate() {
+    for (idx, (name, trigger, expect_pre_reconf, fail_tex)) in triggers.into_iter().enumerate() {
         let shown = format!("shown-{idx}");
         let parked = format!("parked-{idx}");
         mock.send_cells_row0(h, &shown);
@@ -2435,10 +2562,12 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
             }
         };
 
-        // Subcase (i): Recovery retry STILL FAILS -> reconfigures BEFORE acquire (R2!), tries
-        // strictly ONCE (no second retry!), immediately re-enters `acquire_held`, and grants 0!
+        // Subcase (i): Recovery retry STILL FAILS -> reconfigures BEFORE acquire for non-resize
+        // triggers (R2) and avoids double-reconfigure after `ScreenSet::resize` (R4), tries
+        // strictly ONCE (no second retry!), immediately re-enters `acquire_hold`, and grants 0!
         fire_trigger(&mut app, &trigger);
         let pre_reconf_fail = app.screens.pre_acquire_reconfigures(out_a);
+        let expected_delta = u64::from(expect_pre_reconf);
         let grants_before_fail = term_grants(&app, sid);
         let req_before_fail = app.screens.redraw_requests(out_a);
         let failed_retry = app
@@ -2446,8 +2575,8 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
             .expect("recovery retry runs forward pass");
         assert_eq!(
             app.screens.pre_acquire_reconfigures(out_a),
-            pre_reconf_fail + 1,
-            "{name} (failing retry): R2 must reconfigure surface before acquire"
+            pre_reconf_fail + expected_delta,
+            "{name} (failing retry): R2/R4 pre-acquire reconfigure count mismatch"
         );
         assert_eq!(
             failed_retry,
@@ -2470,20 +2599,20 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
             &format!("{name}: failed recovery retry grants 0"),
         );
 
-        // Subcase (ii): Recovery retry SUCCEEDS -> reconfigures BEFORE acquire (R2!), `present()`
-        // resets all retry/hold state, grants `prepared`, and unlocks `parked` without stranding!
+        // Subcase (ii): Recovery retry SUCCEEDS -> `present()` resets all retry/hold state,
+        // grants `prepared`, and unlocks `parked` without stranding!
         fire_trigger(&mut app, &trigger);
         let pre_reconf_ok = app.screens.pre_acquire_reconfigures(out_a);
         app.present_output_for_test(out_a)
             .expect("recovery retry presents");
         assert_eq!(
             app.screens.pre_acquire_reconfigures(out_a),
-            pre_reconf_ok + 1,
-            "{name} (succeeding retry): R2 must reconfigure surface before acquire"
+            pre_reconf_ok + expected_delta,
+            "{name} (succeeding retry): R2/R4 pre-acquire reconfigure count mismatch"
         );
         {
             let st = app.screens.draw_state_mut(out_a).unwrap();
-            assert!(!st.acquire_held);
+            assert!(!st.is_acquire_held());
             assert!(!st.acquire_retry_once);
             assert!(!st.reconfigure_before_retry);
             assert_eq!(st.consecutive_acquire_timeouts, 0);
@@ -2685,6 +2814,720 @@ fn mid_acquire_non_renderable_transition_never_retries_reconfigures_or_grants() 
         "m2 unlocks after un-occlude present",
         |a| term_row0(a, sid) == "m2",
     );
+}
+
+#[test]
+fn timeout_during_recovery_retry_retries_without_hold_and_preserves_retry_once() {
+    let scratch = ShortScratch::new("to-retry");
+    let dir = private_dir("to-retry");
+    let wake = Arc::new(WakeSignal::default());
+    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    app.live_config.anim.enabled = false;
+
+    let out_a = *app.wm.outputs.keys().next().expect("output A");
+    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
+    app.install_output_hud_layers(out_a);
+    app.screens.register_test_output(out_a, (1280, 800));
+
+    let sock = scratch.sock();
+    let pending = MockTermd114::start(sock.clone(), &["t1"]);
+    let group = Target::Socket(sock);
+    app.terms.local = group.clone();
+    app.terms.dir.watch(&group);
+    let (_, sid) =
+        open_mock_terminal_on(&mut app, &group, ws_a1, "t1", SplitPlacement::Default, true);
+
+    let mut mock = pending.connected();
+    let mut clock = Instant::now();
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "attach",
+        |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
+    );
+    let h = term_handle(&app, sid);
+    mock.send_state(h, false);
+    mock.send_cells_row0(h, "g1-shown");
+    tick_until(&mut app, &wake, &mut clock, "g1-shown", |a| {
+        term_row0(a, sid) == "g1-shown"
+    });
+    let _ = mock.credits_before_marker(&app, sid);
+    send_frame_that_waits(&mut mock, &app, sid, "g1-parked");
+
+    // Exhaust `Outdated` retries to enter `acquire_hold = Some(AcquireHoldCause::Outdated)`.
+    for _ in 0..MAX_ACQUIRE_RECONFIGURE_RETRIES {
+        let rec = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Outdated)
+            .expect("retry");
+        assert!(rec.reconfigure && rec.request_redraw);
+    }
+    let _ = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Outdated)
+        .expect("enter hold");
+    assert_eq!(
+        app.screens.acquire_hold_cause(out_a),
+        Some(AcquireHoldCause::Outdated)
+    );
+
+    // 1. Trigger recovery retry -> hit transient `Timeout` twice -> retries without entering hold
+    //    and preserves `acquire_retry_once == true` -> then `Outdated` still sends it STRAIGHT
+    //    back into `acquire_hold = Some(AcquireHoldCause::Outdated)` with 0 grants!
+    with_captured_tracing(|logs| {
+        let grants0 = term_grants(&app, sid);
+        let pre0 = app.screens.pre_acquire_reconfigures(out_a);
+        assert!(app.on_output_input_activity(out_a, AcquireRetryInput::FocusGained));
+        assert!(!app.screens.is_acquire_held(out_a));
+        assert!(
+            app.screens
+                .draw_state_mut(out_a)
+                .unwrap()
+                .acquire_retry_once
+        );
+
+        for attempt in 1..=2u32 {
+            let rec = app
+                .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+                .expect("recovery retry runs");
+            assert_eq!(
+                rec,
+                AcquireRecovery {
+                    reconfigure: false,
+                    request_redraw: true,
+                },
+                "Timeout {attempt} during recovery retry must keep retrying without hold"
+            );
+            assert!(!app.screens.is_acquire_held(out_a));
+            assert!(app.screens.needs_redraw(out_a));
+            let st = app.screens.draw_state_mut(out_a).unwrap();
+            assert!(
+                st.acquire_retry_once,
+                "Timeout must NOT consume acquire_retry_once"
+            );
+            assert_eq!(st.consecutive_acquire_timeouts, attempt);
+        }
+        // Only the 1st recovery attempt ran the pre-acquire reconfigure; Timeout #2 did not.
+        assert_eq!(app.screens.pre_acquire_reconfigures(out_a), pre0 + 1);
+        assert_still_parked(
+            &mut mock,
+            &mut app,
+            &mut clock,
+            sid,
+            "g1-shown",
+            grants0,
+            "Timeout during recovery retry grants 0",
+        );
+
+        let req_before_outdated = app.screens.redraw_requests(out_a);
+        let rec_outdated = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Outdated)
+            .expect("subsequent Outdated runs");
+        assert_eq!(
+            rec_outdated,
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            },
+            "Outdated after Timeout during recovery retry must go straight back to hold"
+        );
+        assert_eq!(
+            app.screens.acquire_hold_cause(out_a),
+            Some(AcquireHoldCause::Outdated)
+        );
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_before_outdated);
+        let log_text = logs.take();
+        assert!(
+            log_text.contains("stage surface acquire timeout run ended")
+                && log_text.contains("consecutive_timeouts=2")
+                && log_text.contains("ended_by=\"outdated\""),
+            "expected TimeoutRunEnded(outdated) log:\n{log_text}"
+        );
+        assert!(
+            log_text.contains("stage output entered acquire hold")
+                && log_text.contains("cause=\"outdated\""),
+            "expected HoldEntered(outdated) log:\n{log_text}"
+        );
+
+        // 2. Trigger recovery retry again -> hit `Timeout` twice -> then `present()` succeeds:
+        //    clears hold/retry/timeouts, logs `ended_by="presented"`, unlocks `"g1-parked"`!
+        assert!(app.on_output_input_activity(out_a, AcquireRetryInput::MouseWheel));
+        for _ in 0..2 {
+            let rec = app
+                .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+                .expect("retry on Timeout");
+            assert_eq!(
+                rec,
+                AcquireRecovery {
+                    reconfigure: false,
+                    request_redraw: true,
+                }
+            );
+        }
+        app.present_output_for_test(out_a)
+            .expect("recovery succeeds after transient Timeouts");
+        let st = app.screens.draw_state_mut(out_a).unwrap();
+        assert!(!st.is_acquire_held());
+        assert!(!st.acquire_retry_once);
+        assert_eq!(st.consecutive_acquire_timeouts, 0);
+        assert_eq!(st.consecutive_acquire_reconfigures, 0);
+        let ok_log = logs.take();
+        assert!(
+            ok_log.contains("stage surface acquire timeout run ended")
+                && ok_log.contains("consecutive_timeouts=2")
+                && ok_log.contains("ended_by=\"presented\""),
+            "expected TimeoutRunEnded(presented) log:\n{ok_log}"
+        );
+    });
+
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "g1-parked unlocks after recovery present",
+        |a| term_row0(a, sid) == "g1-parked",
+    );
+    app.present_output_for_test(out_a);
+    mock.expect_credit_for(h);
+}
+
+/// Q4 Gap 4 counterfactual test: entering hold via `Validation` leaves
+/// `consecutive_acquire_reconfigures == 0`. Deleting `!state.acquire_retry_once &&` from the
+/// `Lost | Outdated` branch of `handle_acquire_failure` would allow 2 spurious retries instead
+/// of immediately re-entering `acquire_hold`, making this test fail immediately.
+#[test]
+fn validation_hold_recovery_retry_failing_with_outdated_or_lost_reenters_hold_immediately() {
+    let scratch = ShortScratch::new("q4-gap4");
+    let dir = private_dir("q4-gap4");
+    let wake = Arc::new(WakeSignal::default());
+    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    app.live_config.anim.enabled = false;
+
+    let out_a = *app.wm.outputs.keys().next().expect("output A");
+    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
+    app.install_output_hud_layers(out_a);
+    app.screens.register_test_output(out_a, (1280, 800));
+
+    let sock = scratch.sock();
+    let pending = MockTermd114::start(sock.clone(), &["t1"]);
+    let group = Target::Socket(sock);
+    app.terms.local = group.clone();
+    app.terms.dir.watch(&group);
+    let (_, sid) =
+        open_mock_terminal_on(&mut app, &group, ws_a1, "t1", SplitPlacement::Default, true);
+
+    let mut mock = pending.connected();
+    let mut clock = Instant::now();
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "attach",
+        |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
+    );
+    let h = term_handle(&app, sid);
+    mock.send_state(h, false);
+    mock.send_cells_row0(h, "v1");
+    tick_until(&mut app, &wake, &mut clock, "v1", |a| {
+        term_row0(a, sid) == "v1"
+    });
+    let _ = mock.credits_before_marker(&app, sid);
+    send_frame_that_waits(&mut mock, &app, sid, "v2");
+
+    let cases: [(&str, AcquireFailFn, AcquireHoldCause); 2] = [
+        (
+            "outdated",
+            || wgpu::CurrentSurfaceTexture::Outdated,
+            AcquireHoldCause::Outdated,
+        ),
+        (
+            "lost",
+            || wgpu::CurrentSurfaceTexture::Lost,
+            AcquireHoldCause::Lost,
+        ),
+    ];
+
+    for (tag, mk_fail, expected_cause) in cases {
+        // Start clean with `consecutive_acquire_reconfigures == 0`.
+        app.screens.draw_state_mut(out_a).unwrap().note_presented();
+        assert_eq!(
+            app.screens
+                .draw_state_mut(out_a)
+                .unwrap()
+                .consecutive_acquire_reconfigures,
+            0
+        );
+
+        // Enter hold via `Validation` -> `consecutive_acquire_reconfigures` stays 0!
+        let enter = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
+            .expect("Validation enters hold");
+        assert_eq!(
+            enter,
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            }
+        );
+        assert_eq!(
+            app.screens.acquire_hold_cause(out_a),
+            Some(AcquireHoldCause::Validation)
+        );
+        assert_eq!(
+            app.screens
+                .draw_state_mut(out_a)
+                .unwrap()
+                .consecutive_acquire_reconfigures,
+            0,
+            "{tag}: Validation hold must leave consecutive_acquire_reconfigures == 0"
+        );
+
+        // Trigger a single recovery retry (`acquire_retry_once == true`).
+        assert!(app.on_output_input_activity(out_a, AcquireRetryInput::FocusGained));
+        assert!(
+            app.screens
+                .draw_state_mut(out_a)
+                .unwrap()
+                .acquire_retry_once
+        );
+        let req_before_fail = app.screens.redraw_requests(out_a);
+        let grants0 = term_grants(&app, sid);
+
+        // Fail that recovery retry with `Outdated` (or `Lost`) while
+        // `consecutive_acquire_reconfigures == 0` -> MUST go straight back to hold!
+        let rec = app
+            .render_output_acquire_failure_for_test(out_a, mk_fail())
+            .expect("recovery retry runs forward pass");
+        assert_eq!(
+            rec,
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            },
+            "{tag}: recovery retry from Validation failing with {tag} must NOT retry 2 more times"
+        );
+        assert_eq!(
+            app.screens.acquire_hold_cause(out_a),
+            Some(expected_cause),
+            "{tag}: must enter hold with exact cause {expected_cause:?}"
+        );
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_before_fail);
+        assert_still_parked(
+            &mut mock,
+            &mut app,
+            &mut clock,
+            sid,
+            "v1",
+            grants0,
+            &format!("Q4 Gap 4 ({tag}): 0 grants"),
+        );
+    }
+}
+
+/// Q4 Gap 1 counterfactual test: exercises the exact production `handle_window_event_for_output`
+/// entry point (called directly by `handle_window_event`) with real `winit::event::WindowEvent`s.
+/// Deleting `self.on_output_input_activity(output_id, retry_input)` makes this test fail.
+#[test]
+fn window_event_entry_wires_discrete_input_to_acquire_hold_recovery() {
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{
+        DeviceId, ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, Touch,
+        TouchPhase, WindowEvent,
+    };
+
+    let dir = private_dir("q4-gap1");
+    let wake = Arc::new(WakeSignal::default());
+    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    app.live_config.anim.enabled = false;
+
+    let out_a = *app.wm.outputs.keys().next().expect("output A");
+    let (out_b, _) = app.wm.add_output("out-b", (1280.0, 800.0), 1.0);
+    app.install_output_hud_layers(out_a);
+    app.install_output_hud_layers(out_b);
+    app.screens.register_test_output(out_a, (1280, 800));
+    app.screens.register_test_output(out_b, (1280, 800));
+
+    let enter_validation_hold = |app: &mut StageApp| {
+        let _ = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
+            .expect("Validation enters hold");
+        assert_eq!(
+            app.screens.acquire_hold_cause(out_a),
+            Some(AcquireHoldCause::Validation)
+        );
+        assert!(!app.screens.needs_redraw(out_a));
+    };
+
+    enter_validation_hold(&mut app);
+    let req_held = app.screens.redraw_requests(out_a);
+
+    // Passive motion, leave, blur, releases, empty IME, non-started touch/pinch, and input on
+    // another output MUST NOT release `out_a`'s hold when routed through `handle_window_event_for_output`.
+    app.handle_window_event_for_output(None, None, out_b, WindowEvent::Focused(true));
+    for ev in [
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(50.0, 50.0),
+        },
+        WindowEvent::CursorLeft {
+            device_id: DeviceId::dummy(),
+        },
+        WindowEvent::Focused(false),
+        WindowEvent::ModifiersChanged(winit::event::Modifiers::default()),
+        WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: ElementState::Released,
+            button: WinitMouseButton::Left,
+        },
+        WindowEvent::Ime(Ime::Commit(String::new())),
+        WindowEvent::Touch(Touch {
+            device_id: DeviceId::dummy(),
+            phase: TouchPhase::Moved,
+            location: PhysicalPosition::new(12.0, 12.0),
+            force: None,
+            id: 1,
+        }),
+        WindowEvent::PinchGesture {
+            device_id: DeviceId::dummy(),
+            delta: 0.1,
+            phase: TouchPhase::Moved,
+        },
+    ] {
+        app.handle_window_event_for_output(None, None, out_a, ev);
+        assert!(
+            app.screens.is_acquire_held(out_a),
+            "non-discrete WindowEvent must NOT release acquire_hold"
+        );
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_held);
+    }
+
+    // Discrete `WindowEvent`s routed through `handle_window_event_for_output` MUST call
+    // `on_output_input_activity`, release hold, schedule one redraw, and log `trigger="input"`.
+    type WindowEventFn = fn() -> WindowEvent;
+    let discrete_events: [(&str, WindowEventFn); 6] = [
+        ("focused-true", || WindowEvent::Focused(true)),
+        ("mouse-press", || WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: WinitMouseButton::Left,
+        }),
+        ("mouse-wheel", || WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: TouchPhase::Moved,
+        }),
+        ("ime-commit", || {
+            WindowEvent::Ime(Ime::Commit("a".to_owned()))
+        }),
+        ("touch-started", || {
+            WindowEvent::Touch(Touch {
+                device_id: DeviceId::dummy(),
+                phase: TouchPhase::Started,
+                location: PhysicalPosition::new(10.0, 10.0),
+                force: None,
+                id: 2,
+            })
+        }),
+        ("pinch-started", || WindowEvent::PinchGesture {
+            device_id: DeviceId::dummy(),
+            delta: 0.2,
+            phase: TouchPhase::Started,
+        }),
+    ];
+
+    with_captured_tracing(|logs| {
+        for (name, mk_event) in discrete_events {
+            if !app.screens.is_acquire_held(out_a) {
+                enter_validation_hold(&mut app);
+            }
+            let _ = logs.take();
+            let req0 = app.screens.redraw_requests(out_a);
+            let pre0 = app.screens.pre_acquire_reconfigures(out_a);
+
+            app.handle_window_event_for_output(None, None, out_a, mk_event());
+            assert!(
+                !app.screens.is_acquire_held(out_a),
+                "Q4 Gap 1 ({name}): handle_window_event_for_output must release acquire_hold"
+            );
+            assert!(app.screens.needs_redraw(out_a));
+            assert_eq!(app.screens.redraw_requests(out_a), req0 + 1);
+            let left_log = logs.take();
+            assert!(
+                left_log.contains("stage output left acquire hold")
+                    && left_log.contains("cause=\"validation\"")
+                    && left_log.contains("trigger=\"input\""),
+                "Q4 Gap 1 ({name}): expected HoldLeft(validation, input) log:\n{left_log}"
+            );
+
+            app.present_output_for_test(out_a)
+                .expect("recovery retry presents");
+            assert_eq!(app.screens.pre_acquire_reconfigures(out_a), pre0 + 1);
+        }
+    });
+}
+
+/// R5 + R4 observability test: verifies real `tracing` output for all 4 hold causes, all 5
+/// recovery exit triggers, doubling timeout warnings (`1, 2, 4, 8, 16`), every timeout-run end
+/// reason, `stagectl tree` (`build_surface_tree`) `acquire_held` / `acquire_hold_cause` JSON,
+/// and R4's no-reconfigure rule for `AcquireHoldCause::Occluded`.
+#[test]
+fn acquire_hold_and_timeout_observability_logs_and_surface_tree() {
+    let dir = private_dir("r5-obs");
+    let wake = Arc::new(WakeSignal::default());
+    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    app.live_config.anim.enabled = false;
+
+    let out_a = *app.wm.outputs.keys().next().expect("output A");
+    let (out_b, _) = app.wm.add_output("out-b", (1280.0, 800.0), 1.0);
+    app.install_output_hud_layers(out_a);
+    app.install_output_hud_layers(out_b);
+    app.screens.register_test_output(out_a, (1280, 800));
+    app.screens.register_test_output(out_b, (1280, 800));
+
+    let find_output_json = |tree: &serde_json::Value, id: OutputId| -> serde_json::Value {
+        tree["outputs"]
+            .as_array()
+            .expect("outputs array")
+            .iter()
+            .find(|o| o["id"].as_u64() == Some(id.0))
+            .cloned()
+            .expect("output entry in tree")
+    };
+
+    // Healthy outputs start with `acquire_held: false` and no `acquire_hold_cause`.
+    let tree0 = app.build_surface_tree();
+    for id in [out_a, out_b] {
+        let oj = find_output_json(&tree0, id);
+        assert_eq!(oj["acquire_held"], false);
+        assert!(
+            oj.get("acquire_hold_cause").is_none(),
+            "healthy output must omit acquire_hold_cause: {oj}"
+        );
+    }
+
+    with_captured_tracing(|logs| {
+        // 1. All 4 hold causes report exact `cause` in logs AND `stagectl tree`, leaving `out_b`
+        //    healthy, and recover cleanly (with R4 skipping reconfigure for `Occluded`).
+        let cause_cases: [(&str, u8, AcquireFailFn, bool); 4] = [
+            (
+                "lost",
+                MAX_ACQUIRE_RECONFIGURE_RETRIES + 1,
+                || wgpu::CurrentSurfaceTexture::Lost,
+                true,
+            ),
+            (
+                "outdated",
+                MAX_ACQUIRE_RECONFIGURE_RETRIES + 1,
+                || wgpu::CurrentSurfaceTexture::Outdated,
+                true,
+            ),
+            (
+                "validation",
+                1,
+                || wgpu::CurrentSurfaceTexture::Validation,
+                true,
+            ),
+            (
+                "occluded",
+                1,
+                || wgpu::CurrentSurfaceTexture::Occluded,
+                false,
+            ),
+        ];
+
+        for (cause_str, attempts, mk_tex, expect_reconf) in cause_cases {
+            let _ = logs.take();
+            for _ in 0..attempts {
+                let _ = app
+                    .render_output_acquire_failure_for_test(out_a, mk_tex())
+                    .expect("acquire failure runs");
+            }
+            let enter_log = logs.take();
+            assert!(
+                enter_log.contains("WARN")
+                    && enter_log.contains("stage output entered acquire hold")
+                    && enter_log.contains(&format!("output={}", out_a.0))
+                    && enter_log.contains(&format!("cause=\"{cause_str}\"")),
+                "R5: missing HoldEntered warn for {cause_str}:\n{enter_log}"
+            );
+
+            let tree_held = app.build_surface_tree();
+            let oa = find_output_json(&tree_held, out_a);
+            let ob = find_output_json(&tree_held, out_b);
+            assert_eq!(
+                oa["acquire_held"], true,
+                "tree must show held for {cause_str}"
+            );
+            assert_eq!(
+                oa["acquire_hold_cause"], cause_str,
+                "tree must show exact cause {cause_str}: {oa}"
+            );
+            assert_eq!(ob["acquire_held"], false);
+            assert!(ob.get("acquire_hold_cause").is_none());
+
+            // Recover via `unoccluded` -> check R4 (`Occluded` skips reconfigure) + R5 log + tree.
+            let pre0 = app.screens.pre_acquire_reconfigures(out_a);
+            app.on_output_occluded(out_a, false);
+            let leave_log = logs.take();
+            assert!(
+                leave_log.contains("INFO")
+                    && leave_log.contains("stage output left acquire hold")
+                    && leave_log.contains(&format!("output={}", out_a.0))
+                    && leave_log.contains(&format!("cause=\"{cause_str}\""))
+                    && leave_log.contains("trigger=\"unoccluded\""),
+                "R5: missing HoldLeft info for {cause_str}:\n{leave_log}"
+            );
+            app.present_output_for_test(out_a)
+                .expect("recovery present succeeds");
+            assert_eq!(
+                app.screens.pre_acquire_reconfigures(out_a),
+                pre0 + u64::from(expect_reconf),
+                "R4 pre-acquire reconfigure expectation failed for cause={cause_str}"
+            );
+            let tree_recovered = app.build_surface_tree();
+            let oa_ok = find_output_json(&tree_recovered, out_a);
+            assert_eq!(oa_ok["acquire_held"], false);
+            assert!(oa_ok.get("acquire_hold_cause").is_none());
+        }
+
+        // 2. All 5 recovery triggers log their exact `trigger` name on leaving hold.
+        let trigger_names = ["resize", "scale_factor", "unoccluded", "input", "os_redraw"];
+        for trigger in trigger_names {
+            let _ = app
+                .render_output_acquire_failure_for_test(
+                    out_a,
+                    wgpu::CurrentSurfaceTexture::Validation,
+                )
+                .expect("enter Validation hold");
+            let _ = logs.take();
+            match trigger {
+                "resize" => app.on_output_resized_for_test(out_a, (1400, 900), None),
+                "scale_factor" => app.on_output_resized_for_test(out_a, (1400, 900), Some(2.0)),
+                "unoccluded" => app.on_output_occluded(out_a, false),
+                "input" => {
+                    assert!(app.on_output_input_activity(out_a, AcquireRetryInput::MouseWheel));
+                }
+                "os_redraw" => {
+                    let _ = app.render_output_preflight(out_a).expect("os_redraw retry");
+                }
+                _ => unreachable!(),
+            }
+            let trig_log = logs.take();
+            assert!(
+                trig_log.contains("stage output left acquire hold")
+                    && trig_log.contains("cause=\"validation\"")
+                    && trig_log.contains(&format!("trigger=\"{trigger}\"")),
+                "R5: missing HoldLeft for trigger={trigger}:\n{trig_log}"
+            );
+            app.present_output_for_test(out_a);
+        }
+
+        // 3. 16 consecutive `Timeout`s log WARN strictly at 1, 2, 4, 8, 16 (5 lines), then
+        //    present ends the run with `consecutive_timeouts=16 ended_by="presented"`.
+        let _ = logs.take();
+        for _ in 0..16 {
+            let rec = app
+                .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+                .expect("Timeout runs");
+            assert_eq!(
+                rec,
+                AcquireRecovery {
+                    reconfigure: false,
+                    request_redraw: true,
+                }
+            );
+        }
+        let warn_log = logs.take();
+        let warn_lines: Vec<&str> = warn_log
+            .lines()
+            .filter(|l| l.contains("stage surface acquire timed out; retrying next frame"))
+            .collect();
+        assert_eq!(
+            warn_lines.len(),
+            5,
+            "R5: 16 timeouts must emit exactly 5 warnings (1, 2, 4, 8, 16); got:\n{warn_log}"
+        );
+        for (line, count) in warn_lines.iter().zip([1, 2, 4, 8, 16]) {
+            assert!(
+                line.contains(&format!("output={}", out_a.0))
+                    && line.contains(&format!("consecutive_timeouts={count}")),
+                "expected output={} consecutive_timeouts={count} in {line:?}",
+                out_a.0
+            );
+        }
+        app.present_output_for_test(out_a);
+        let pres_log = logs.take();
+        assert!(
+            pres_log.contains("stage surface acquire timeout run ended")
+                && pres_log.contains("consecutive_timeouts=16")
+                && pres_log.contains("ended_by=\"presented\""),
+            "expected ended_by=\"presented\" log:\n{pres_log}"
+        );
+
+        // 4. Timeout run ended by `Lost`, `Outdated`, `Validation`, `Occluded`, `0x0`, and
+        //    `WindowEvent::Occluded(true)`.
+        type EndTimeoutFn = fn(&mut StageApp, OutputId);
+        let end_cases: [(&str, EndTimeoutFn); 6] = [
+            ("lost", |a, o| {
+                let _ =
+                    a.render_output_acquire_failure_for_test(o, wgpu::CurrentSurfaceTexture::Lost);
+            }),
+            ("outdated", |a, o| {
+                let _ = a.render_output_acquire_failure_for_test(
+                    o,
+                    wgpu::CurrentSurfaceTexture::Outdated,
+                );
+            }),
+            ("validation", |a, o| {
+                let _ = a.render_output_acquire_failure_for_test(
+                    o,
+                    wgpu::CurrentSurfaceTexture::Validation,
+                );
+            }),
+            ("occluded", |a, o| {
+                let _ = a.render_output_acquire_failure_for_test(
+                    o,
+                    wgpu::CurrentSurfaceTexture::Occluded,
+                );
+            }),
+            ("zero_size", |a, o| {
+                a.on_output_resized_for_test(o, (0, 0), None);
+            }),
+            ("window_occluded", |a, o| {
+                a.on_output_occluded(o, true);
+            }),
+        ];
+        for (ended_by, end_fn) in end_cases {
+            // Reset output to clean visible non-zero state.
+            app.on_output_occluded(out_a, false);
+            app.screens.set_test_inner_size(out_a, (1280, 800));
+            app.present_output_for_test(out_a);
+            for _ in 0..3 {
+                let _ = app.render_output_acquire_failure_for_test(
+                    out_a,
+                    wgpu::CurrentSurfaceTexture::Timeout,
+                );
+            }
+            let _ = logs.take();
+            end_fn(&mut app, out_a);
+            let end_log = logs.take();
+            assert!(
+                end_log.contains("stage surface acquire timeout run ended")
+                    && end_log.contains("consecutive_timeouts=3")
+                    && end_log.contains(&format!("ended_by=\"{ended_by}\"")),
+                "R5: expected TimeoutRunEnded(3, {ended_by}); got:\n{end_log}"
+            );
+            assert_eq!(
+                app.screens
+                    .draw_state_mut(out_a)
+                    .unwrap()
+                    .consecutive_acquire_timeouts,
+                0
+            );
+        }
+    });
 }
 
 /// Private scratch `g3d-termd` daemon under `/tmp` that stops the exact daemon PID it started

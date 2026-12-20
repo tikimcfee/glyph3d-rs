@@ -32,12 +32,12 @@ use crate::providers::HostProvider;
 use crate::viewer::VIEWER_ZOOM_STEP_PX;
 
 /// Classification of a `WindowEvent` delivered to one output used to decide whether it should
-/// arm a single reconfiguring acquire retry when that output is currently `acquire_held`.
+/// arm a single acquire recovery retry when that output is currently in `acquire_hold`.
 ///
 /// Only discrete user input targeting the window triggers a retry: high-rate passive pointer
 /// motion (`CursorMoved`), leave/blur events (`CursorLeft`, `Focused(false)`), modifier-only
 /// notifications (`ModifiersChanged`), key repeats, and button/key releases do NOT, preventing
-/// pointer sweeps or press+release pairs from repeatedly triggering 1 s `Timeout` stalls.
+/// pointer sweeps or press+release pairs from repeatedly probing a held surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AcquireRetryInput {
     FocusGained,
@@ -1159,25 +1159,52 @@ impl StageApp {
         let Some(output_id) = self.screens.output_for_window(window_id) else {
             return;
         };
+        self.handle_window_event_for_output(Some(event_loop), Some(window_id), output_id, event);
+    }
+
+    /// Process a `WindowEvent` already resolved to `output_id`, then notify acquire-hold
+    /// recovery for discrete user input. Shared by production [`Self::handle_window_event`] and
+    /// headless unit tests so the `on_output_input_activity` wiring is tested directly (Q4).
+    pub(super) fn handle_window_event_for_output(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+        window_id: Option<WinitWindowId>,
+        output_id: OutputId,
+        event: WindowEvent,
+    ) {
         self.had_window_event = true;
         let retry_input = window_event_acquire_retry_input(&event);
 
         match event {
-            WindowEvent::CloseRequested => self.on_close_requested(event_loop, window_id),
+            WindowEvent::CloseRequested => {
+                if let (Some(el), Some(wid)) = (event_loop, window_id) {
+                    self.on_close_requested(el, wid);
+                }
+            }
             WindowEvent::Focused(true) => self.on_focus_gained(output_id),
             WindowEvent::Focused(false) => self.on_focus_lost(output_id),
             WindowEvent::Occluded(occluded) => self.on_output_occluded(output_id, occluded),
-            WindowEvent::Ime(Ime::Commit(text)) => self.on_ime_commit(event_loop, output_id, text),
-            WindowEvent::Resized(new_size) => self.on_output_resized(window_id, new_size, None),
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if let Some(el) = event_loop {
+                    self.on_ime_commit(el, output_id, text);
+                }
+            }
+            WindowEvent::Resized(new_size) => {
+                if let Some(wid) = window_id {
+                    self.on_output_resized(wid, new_size, None);
+                }
+            }
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 mut inner_size_writer,
             } => {
                 // Keep the physical size: the logical size changes with the scale.
-                if let Some(screen) = self.screens.get_by_window(window_id) {
-                    let size = screen.window.inner_size();
-                    let _ = inner_size_writer.request_inner_size(size);
-                    self.on_output_resized(window_id, size, Some(scale_factor));
+                if let Some(wid) = window_id {
+                    if let Some(screen) = self.screens.get_by_window(wid) {
+                        let size = screen.window.inner_size();
+                        let _ = inner_size_writer.request_inner_size(size);
+                        self.on_output_resized(wid, size, Some(scale_factor));
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(new_mods) => {
@@ -1187,9 +1214,15 @@ impl StageApp {
                 }
                 self.refresh_hovered_terminal_link_from_cursor();
             }
-            WindowEvent::KeyboardInput { event, .. } => self.on_key(event_loop, output_id, &event),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let Some(el) = event_loop {
+                    self.on_key(el, output_id, &event);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                self.on_cursor_moved(output_id, window_id, (position.x, position.y));
+                if let Some(wid) = window_id {
+                    self.on_cursor_moved(output_id, wid, (position.x, position.y));
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.alt_orbit_drag = None;
@@ -1197,12 +1230,16 @@ impl StageApp {
                 self.leave_hover();
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let pressed = state == ElementState::Pressed;
-                let btn = mouse_button_from_winit(button);
-                self.on_mouse_button(event_loop, output_id, window_id, pressed, btn);
+                if let (Some(el), Some(wid)) = (event_loop, window_id) {
+                    let pressed = state == ElementState::Pressed;
+                    let btn = mouse_button_from_winit(button);
+                    self.on_mouse_button(el, output_id, wid, pressed, btn);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                self.on_wheel(output_id, window_id, delta);
+                if let Some(wid) = window_id {
+                    self.on_wheel(output_id, wid, delta);
+                }
             }
             WindowEvent::RedrawRequested => self.render_output(output_id),
             _ => {}
@@ -1391,7 +1428,8 @@ impl StageApp {
 
     /// Headless equivalent of `WindowEvent::Resized` / `WindowEvent::ScaleFactorChanged` for one
     /// output without an OS window, exercising the exact production `ScreenSet::note_output_resized`
-    /// and `apply_output_resize_state` path.
+    /// and `apply_output_resize_state` path. Mirrors `ScreenSet::resize`, where every non-zero
+    /// resize already ran `screen.reconfigure(...)` before calling `note_output_resized` (R4).
     #[cfg(test)]
     pub(super) fn on_output_resized_for_test(
         &mut self,
@@ -1399,7 +1437,13 @@ impl StageApp {
         size: (u32, u32),
         scale_factor: Option<f32>,
     ) {
-        let _ = self.screens.note_output_resized(output_id, size);
+        let already_reconfigured = size.0 > 0 && size.1 > 0;
+        let _ = self.screens.note_output_resized(
+            output_id,
+            size,
+            scale_factor.is_some(),
+            already_reconfigured,
+        );
         if size.0 == 0 || size.1 == 0 {
             return;
         }
