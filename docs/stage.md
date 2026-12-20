@@ -170,8 +170,25 @@ the display that shows them:
 - The host is woken (`wake`) for the first news it has not taken, not for each publication,
   so it must `pump` every session it holds when woken.
 
-`crates/term-session/src/coalesce.rs` and `session/worker.rs` (`settle_credit`) hold the rule;
-`tests/frame_pace.rs` states it case by case.
+Stage is a `PublishPace::Frames` host (`StageTerminals::new`). It says a terminal's screen was
+used in three places and nowhere else:
+
+- after `present()`, for the terminals drawn in that output's frame
+  (`finish_presented_output`, `grant_presented_terminals`: the `prepared` set, so not a
+  terminal on another output, in a workspace that is not shown, or in a tab behind another);
+- after a capture (`stagectl shot`), for the terminals it drew;
+- at the end of a loop turn, for a shown terminal whose news was taken and for whose output
+  no frame is coming (`grant_shown_terminals_without_present`: a bell, a mode, a screen that
+  changed back).
+
+A terminal that is not shown, or whose output is occluded or has no size, is told nothing: it
+keeps the one screen it handed over and its daemon sends no more until it is drawn again. The
+first frame after it is revealed may show that last screen; the fresh one follows.
+`stagectl tree` shows a terminal's `publishes`, `cells_frames`, `room_waits` and `grants`.
+
+`crates/term-session/src/coalesce.rs` and `session/worker.rs` (`settle_credit`) hold the rule,
+`tests/frame_pace.rs` states it case by case; the host's side is
+`crates/glyph-host/src/app/frame_pace_tests.rs`.
 
 ## The glyph atlas
 
@@ -187,7 +204,7 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
   it draws as its first letter, a glyph new to it does not draw.
 - It is then rebuilt from what is on screen (`StageCompositor::rebuild_full_atlas`): the font
   is loaded again and every holder of slot numbers resolves again. Not more often than every
-  `ATLAS_REBUILD_MIN_FRAMES` frames.
+  `ATLAS_REBUILD_MIN_INTERVAL` (10 s, whatever the display's rate; the loop sleeps until then).
 - Who rebuilds: the compositor itself as a frame begins, for as long as nobody else has taken
   the atlas (`StageCompositor::shared_atlas`). `glyph-host` takes it, for the world field and
   repo scenes, so there `app/render.rs` (`sync_text_render_config`) rebuilds it and tells
