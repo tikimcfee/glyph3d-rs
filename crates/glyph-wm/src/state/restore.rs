@@ -267,6 +267,7 @@ impl<'a> Restore<'a> {
                     && r.width > 0.0
                     && r.height > 0.0
             });
+        let titlebar_height = self.wm.titlebar_height;
         let Some(win) = self.wm.windows.get_mut(&live) else {
             return;
         };
@@ -279,7 +280,7 @@ impl<'a> Restore<'a> {
             },
             |r| (r.width, r.height),
         );
-        let (w, h) = WmState::fit_floating_size(win.constraints, w, h, out_size);
+        let (w, h) = WmState::fit_floating_size(win.constraints, w, h, out_size, titlebar_height);
         let (x, y) = wanted.map_or_else(
             || {
                 let c = area.center();
@@ -349,10 +350,11 @@ impl<'a> Restore<'a> {
     /// Settle the rebuilt state: focus, what changed for the host, dynamic workspaces, and views
     /// refitted so no surviving window is left scrolled off-screen.
     pub(super) fn normalise(mut self) {
+        self.wm.resizing_windows.clear();
         let focus = self.restore_focus();
         self.wm.projection = self.snap.projection;
         self.announce();
-        self.wm.set_focus(focus);
+        let focus_fx = self.wm.update_focus_state(focus);
         for output in self.live_outputs() {
             if let Some(out) = self.wm.outputs.get_mut(&output) {
                 out.pinned_layout_insets = None;
@@ -369,6 +371,7 @@ impl<'a> Restore<'a> {
             }
         }
         self.wm.relayout_all();
+        self.wm.push_effect_opt(focus_fx);
     }
 
     /// The window to focus, its workspace made active: the saved one when it is still here, else

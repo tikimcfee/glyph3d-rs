@@ -38,23 +38,41 @@ impl SizeConstraints {
     /// Clamp and optionally snap `(w, h)` to honor these constraints.
     #[must_use]
     pub fn clamp_size(self, width: f32, height: f32) -> (f32, f32) {
+        self.clamp_size_with_chrome_inset(width, height, 0.0)
+    }
+
+    /// Clamp and optionally snap outer `(width, height)` while reserving `chrome_height` logical
+    /// px of non-content vertical chrome (e.g. a window titlebar) so `min_height`, `max_height`,
+    /// and `step_y` apply to content height (`height - chrome_height`) instead of the outer slab.
+    #[must_use]
+    pub fn clamp_size_with_chrome_inset(
+        self,
+        width: f32,
+        height: f32,
+        chrome_height: f32,
+    ) -> (f32, f32) {
+        let chrome = if chrome_height.is_finite() {
+            chrome_height.max(0.0)
+        } else {
+            0.0
+        };
         let mut w = width.max(self.min_width);
-        let mut h = height.max(self.min_height);
+        let mut content_h = (height - chrome).max(self.min_height);
         if let Some(mw) = self.max_width {
             w = w.min(mw.max(self.min_width));
         }
         if let Some(mh) = self.max_height {
-            h = h.min(mh.max(self.min_height));
+            content_h = content_h.min(mh.max(self.min_height));
         }
-        if let Some(sx) = self.step_x.filter(|&s| s > 0.0) {
+        if let Some(sx) = self.step_x.filter(|&s| s.is_finite() && s > 0.0) {
             let snapped = (w / sx).floor() * sx;
             w = snapped.max(self.min_width);
         }
-        if let Some(sy) = self.step_y.filter(|&s| s > 0.0) {
-            let snapped = (h / sy).floor() * sy;
-            h = snapped.max(self.min_height);
+        if let Some(sy) = self.step_y.filter(|&s| s.is_finite() && s > 0.0) {
+            let snapped = (content_h / sy).floor() * sy;
+            content_h = snapped.max(self.min_height);
         }
-        (w, h)
+        (w, content_h + chrome)
     }
 }
 

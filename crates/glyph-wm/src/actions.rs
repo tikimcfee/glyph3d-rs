@@ -48,6 +48,24 @@ pub enum WmAction {
         top_idx: usize,
         delta_px: f32,
     },
+    /// Begin an interactive live column-seam resize drag between `left_col` and `left_col + 1` on
+    /// the active viewport, setting `WindowStateFlags::resizing = true` on coupled windows.
+    BeginResizeColumnSeam {
+        left_col: usize,
+    },
+    /// Begin an interactive live stack-seam resize drag between panes `top_idx` and `top_idx + 1`
+    /// inside column `col` on the active viewport, setting `WindowStateFlags::resizing = true` on
+    /// coupled windows.
+    BeginResizeStackSeam {
+        col: usize,
+        top_idx: usize,
+    },
+    /// Begin an interactive live edge/corner resize drag on floating `window`, setting
+    /// `WindowStateFlags::resizing = true`.
+    BeginResizeFloating(WindowId),
+    /// End or cancel any active interactive resize drag, clearing `WindowStateFlags::resizing`
+    /// and emitting final `ConfigureWindow { resizing: false, ... }` effects.
+    EndResizeDrag,
     /// Coupled keyboard resize of the focused tiled window's adjacent column/stack seam(s).
     ResizeFocusedCoupled {
         dx_px: f32,

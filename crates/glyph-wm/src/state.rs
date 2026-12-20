@@ -160,6 +160,11 @@ pub struct WmState {
     layer_cache: BTreeMap<OutputId, OutputLayerCache>,
     /// Reusable scratch buffer for `place_workspace` so ticks and relayouts do not allocate.
     place_scratch: Vec<PlacedWindow>,
+    /// Windows currently undergoing an interactive live resize drag (`flags.resizing = true`).
+    pub(super) resizing_windows: BTreeSet<WindowId>,
+    /// Host-reported vertical chrome inset (e.g. titlebar height in logical px) reserved above
+    /// non-fullscreen floating window content when snapping `SizeConstraints::step_y`.
+    pub(super) titlebar_height: f32,
     effects: Vec<WmEffect>,
 }
 
@@ -208,6 +213,8 @@ impl WmState {
             working_areas: BTreeMap::new(),
             layer_cache: BTreeMap::new(),
             place_scratch: Vec::new(),
+            resizing_windows: BTreeSet::new(),
+            titlebar_height: 0.0,
             effects: Vec::new(),
         }
     }
@@ -610,6 +617,16 @@ impl WmState {
             }
         }
 
+        // Clear any active resize drag that involved windows hosted on the removed output.
+        if self.resizing_windows.iter().any(|w| {
+            self.window_workspace
+                .get(w)
+                .is_some_and(|ws| removed_out.workspaces.contains(ws))
+        }) {
+            self.resizing_windows.clear();
+        }
+
+        let mut focus_fx = None;
         let target_out = self.outputs.keys().next().copied();
         if let Some(target_id) = target_out {
             // Migrate non-empty rows before target_out's trailing empty row, preserving 2D grid rows.
@@ -673,7 +690,7 @@ impl WmState {
                 self.workspaces.remove(&ws_id);
             }
             self.seat.active_output = None;
-            self.set_focus(None);
+            focus_fx = self.update_focus_state(None);
         }
 
         if let Some(focused) = self.seat.keyboard_focus {
@@ -687,10 +704,11 @@ impl WmState {
                     .and_then(|o| self.outputs.get(&o))
                     .and_then(|o| self.workspaces.get(&o.active_workspace))
                     .and_then(Workspace::focus_target);
-                self.set_focus(next_focus);
+                focus_fx = self.update_focus_state(next_focus);
             }
         }
         self.relayout_all();
+        self.push_effect_opt(focus_fx);
         true
     }
 
@@ -898,7 +916,7 @@ impl WmState {
         out.active_workspace = ws;
         self.seat.active_output = Some(output);
         let focus = self.workspaces.get(&ws).and_then(Workspace::focus_target);
-        self.set_focus(focus);
+        let focus_fx = self.update_focus_state(focus);
         if changed {
             self.effects.push(WmEffect::WorkspaceChanged {
                 output,
@@ -908,6 +926,7 @@ impl WmState {
         self.update_view_target(ws);
         self.normalize_workspaces(output);
         self.relayout_all();
+        self.push_effect_opt(focus_fx);
         true
     }
 
@@ -1066,10 +1085,13 @@ impl WmState {
                 spec.takes_key_focus,
             );
         }
-        if spec.takes_key_focus && self.is_active_workspace(ws_id) {
-            self.set_focus(Some(win_id));
-        }
+        let focus_fx = if spec.takes_key_focus && self.is_active_workspace(ws_id) {
+            self.update_focus_state(Some(win_id))
+        } else {
+            None
+        };
         self.after_change(ws_id, true);
+        self.push_effect_opt(focus_fx);
         Some(win_id)
     }
 
@@ -1174,6 +1196,27 @@ impl WmState {
         true
     }
 
+    /// Update a window's [`SizeConstraints`]. When the window is currently floating and the
+    /// constraints changed, re-clamps its floating rectangle and emits any resulting configure.
+    /// Returns `true` if the window exists.
+    pub fn set_window_constraints(&mut self, id: WindowId, constraints: SizeConstraints) -> bool {
+        let Some(win) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        if win.constraints == constraints {
+            return true;
+        }
+        win.constraints = constraints;
+        if self.is_floating_window(id) {
+            if let Some(ws_id) = self.workspace_of(id) {
+                if let Some(output) = self.output_of(ws_id) {
+                    self.place_again(ws_id, output, true);
+                }
+            }
+        }
+        true
+    }
+
     /// Close window `id`: emit `CloseSurface`, take it out of its layout, floating layer and
     /// fullscreen slot, and, when it had the keyboard focus, give the focus to what its layout
     /// activates next. Whether it existed.
@@ -1186,6 +1229,9 @@ impl WmState {
             window: id,
             surface: win.surface,
         });
+        if self.resizing_windows.contains(&id) {
+            self.resizing_windows.clear();
+        }
         let ws_id = self.window_workspace.remove(&id);
         if let Some(ws_id) = ws_id {
             self.detach_from_workspace(id, ws_id);
@@ -1196,17 +1242,20 @@ impl WmState {
                 *slot = None;
             }
         }
-        if self.seat.keyboard_focus == Some(id) {
+        let focus_fx = if self.seat.keyboard_focus == Some(id) {
             let next = ws_id
                 .filter(|ws| self.is_active_workspace(*ws))
                 .and_then(|ws| self.workspaces.get(&ws))
                 .and_then(Workspace::focus_target);
-            self.set_focus(next);
-        }
+            self.update_focus_state(next)
+        } else {
+            None
+        };
         match ws_id {
             Some(ws) => self.after_change(ws, true),
             None => self.relayout_all(),
         }
+        self.push_effect_opt(focus_fx);
         true
     }
 
@@ -1297,18 +1346,26 @@ impl WmState {
         if !self.move_window_to_workspace_edge(id, to, entry_edge) {
             return false;
         }
-        self.switch_workspace(to);
-        self.set_focus(Some(id));
+        self.show_workspace(to);
+        if let Some(to_out) = self.output_of(to) {
+            self.seat.active_output = Some(to_out);
+        }
+        let focus_fx = self.update_focus_state(Some(id));
+        self.after_change(to, true);
+        self.push_effect_opt(focus_fx);
         true
     }
 
     // --- focus ---
 
-    /// Point the seat's keyboard focus at `focus`, announcing a change.
-    fn set_focus(&mut self, focus: Option<WindowId>) {
+    /// Point the seat's keyboard focus at `focus` and return the pending [`WmEffect::FocusChanged`]
+    /// without pushing it yet, so callers can run layout (`ConfigureWindow` with updated
+    /// `flags.focused` and geometry) strictly before announcing `FocusChanged`.
+    #[must_use]
+    pub(super) fn update_focus_state(&mut self, focus: Option<WindowId>) -> Option<WmEffect> {
         let previous = self.seat.keyboard_focus;
         if previous == focus {
-            return;
+            return None;
         }
         if focus.is_some() {
             self.seat.set_keyboard_focus(focus);
@@ -1322,21 +1379,26 @@ impl WmState {
         {
             self.seat.active_output = Some(output);
         }
-        self.effects.push(WmEffect::FocusChanged {
+        Some(WmEffect::FocusChanged {
             previous,
             current: focus,
-        });
+        })
     }
 
-    /// The seat's focus follows `ws`'s layout's active window.
-    fn focus_layout_active(&mut self, ws: WorkspaceId) {
-        if let Some(active) = self
-            .workspaces
+    pub(super) fn push_effect_opt(&mut self, effect: Option<WmEffect>) {
+        if let Some(fx) = effect {
+            self.effects.push(fx);
+        }
+    }
+
+    /// Update the seat's focus to `ws`'s layout's active window and return any deferred
+    /// `FocusChanged` effect to emit after relayout.
+    #[must_use]
+    fn focus_layout_active_deferred(&mut self, ws: WorkspaceId) -> Option<WmEffect> {
+        self.workspaces
             .get(&ws)
             .and_then(|w| w.layout.active_window())
-        {
-            self.set_focus(Some(active));
-        }
+            .and_then(|active| self.update_focus_state(Some(active)))
     }
 
     /// Focus window `id` wherever it is, switching to its workspace.
@@ -1350,8 +1412,9 @@ impl WmState {
             }
         }
         self.show_workspace(ws_id);
-        self.set_focus(Some(id));
+        let focus_fx = self.update_focus_state(Some(id));
         self.after_change(ws_id, true);
+        self.push_effect_opt(focus_fx);
         true
     }
 
@@ -1405,6 +1468,13 @@ impl WmState {
         if ws.fullscreen_window.is_some() {
             self.exit_fullscreen(ws_id);
         }
+        if self
+            .resizing_windows
+            .iter()
+            .any(|&w| self.workspace_of(w) == Some(ws_id))
+        {
+            self.resizing_windows.clear();
+        }
         if self.is_floating_window(id) {
             self.set_floating(id, false);
         }
@@ -1415,10 +1485,13 @@ impl WmState {
         ws.layout.focus_window(id);
         ws.saved_view_offset = Some(ws.target_view_offset);
         ws.fullscreen_window = Some(id);
-        if self.is_active_workspace(ws_id) {
-            self.set_focus(Some(id));
-        }
+        let focus_fx = if self.is_active_workspace(ws_id) {
+            self.update_focus_state(Some(id))
+        } else {
+            None
+        };
         self.after_change(ws_id, true);
+        self.push_effect_opt(focus_fx);
     }
 
     /// Maximize (full column width) or un-maximize `id` idempotently.
@@ -1461,6 +1534,9 @@ impl WmState {
         };
         let input = self.layout_input(output);
         let wa = self.working_area(output);
+        if self.resizing_windows.contains(&id) {
+            self.resizing_windows.clear();
+        }
         if floating {
             if self
                 .workspaces
@@ -1479,13 +1555,25 @@ impl WmState {
                 ws.layout.reflow_to_fill(input);
             }
             ws.floating.push(id);
+            let out_size = self
+                .outputs
+                .get(&output)
+                .map_or((wa.width, wa.height), |o| o.logical_size);
+            let titlebar_height = self.titlebar_height;
             if let Some(win) = self.windows.get_mut(&id) {
                 win.flags.floating = true;
                 if win.floating_rect.is_none() {
-                    let w = win.bounds.width.min(wa.width * FLOAT_MAX_SHARE);
-                    let h = win.bounds.height.min(wa.height * FLOAT_MAX_SHARE);
+                    let (w, h) = Self::fit_floating_size(
+                        win.constraints,
+                        win.bounds.width.min(wa.width * FLOAT_MAX_SHARE),
+                        win.bounds.height.min(wa.height * FLOAT_MAX_SHARE),
+                        out_size,
+                        titlebar_height,
+                    );
                     let c = wa.center();
-                    win.floating_rect = Some(Rect2D::new(c.x - w / 2.0, c.y - h / 2.0, w, h));
+                    let (x, y) =
+                        Self::clamp_floating_origin(c.x - w / 2.0, c.y - h / 2.0, w, h, wa);
+                    win.floating_rect = Some(Rect2D::new(x, y, w, h));
                 }
             }
         } else {
@@ -1507,19 +1595,39 @@ impl WmState {
     }
 
     /// The size a floating window gets on an output of `out_size` when it asks for
-    /// `width` x `height`: what its constraints allow, between the floating minimum and the output.
-    fn fit_floating_size(
+    /// `width` x `height`: what its constraints allow, between the floating minimum and the output,
+    /// accounting for `chrome_height` (e.g. titlebar height) when snapping `step_y`.
+    pub(super) fn fit_floating_size(
         constraints: SizeConstraints,
         width: f32,
         height: f32,
         out_size: (f32, f32),
+        chrome_height: f32,
     ) -> (f32, f32) {
+        let chrome = if chrome_height.is_finite() {
+            chrome_height.max(0.0)
+        } else {
+            0.0
+        };
         let max_w = out_size.0.max(FLOAT_MIN_WIDTH);
         let max_h = out_size.1.max(FLOAT_MIN_HEIGHT);
-        let (w, h) = constraints.clamp_size(
+        let (w, mut h) = constraints.clamp_size_with_chrome_inset(
             width.clamp(FLOAT_MIN_WIDTH, max_w),
             height.clamp(FLOAT_MIN_HEIGHT, max_h),
+            chrome,
         );
+        if h < FLOAT_MIN_HEIGHT {
+            if let Some(sy) = constraints.step_y.filter(|&s| s.is_finite() && s > 0.0) {
+                let needed_content = (FLOAT_MIN_HEIGHT - chrome).max(constraints.min_height);
+                let snapped_up = (needed_content / sy).ceil() * sy;
+                let within_max = constraints
+                    .max_height
+                    .is_none_or(|mh| snapped_up <= mh.max(constraints.min_height));
+                if within_max && snapped_up + chrome <= max_h {
+                    h = snapped_up + chrome;
+                }
+            }
+        }
         (
             w.clamp(FLOAT_MIN_WIDTH, max_w),
             h.clamp(FLOAT_MIN_HEIGHT, max_h),
@@ -1588,10 +1696,12 @@ impl WmState {
             return;
         };
         let wa = self.working_area(output);
+        let titlebar_height = self.titlebar_height;
         let Some(win) = self.windows.get_mut(&id) else {
             return;
         };
-        let (final_w, final_h) = Self::fit_floating_size(win.constraints, width, height, out_size);
+        let (final_w, final_h) =
+            Self::fit_floating_size(win.constraints, width, height, out_size, titlebar_height);
         let (cx, cy) = Self::clamp_floating_origin(x, y, final_w, final_h, wa);
         win.floating_rect = Some(Rect2D::new(cx, cy, final_w, final_h));
         self.place_again(ws_id, output, true);
@@ -1612,11 +1722,123 @@ impl WmState {
             ws.floating.push(id);
         }
         let switched = self.show_workspace(ws_id);
-        self.set_focus(Some(id));
+        let focus_fx = self.update_focus_state(Some(id));
         if switched {
             self.normalize_workspaces(output);
         }
         self.place_again(ws_id, output, true);
+        self.push_effect_opt(focus_fx);
+    }
+
+    // --- interactive resize drag state ---
+
+    /// Replace the set of actively resizing windows and re-configure all affected workspaces so
+    /// newly resizing windows receive `flags.resizing = true` and ended ones receive
+    /// `flags.resizing = false` (even when bounds are unchanged).
+    fn set_resizing_windows(&mut self, next: BTreeSet<WindowId>) -> bool {
+        if self.resizing_windows == next {
+            return !next.is_empty();
+        }
+        let mut affected: BTreeSet<(WorkspaceId, OutputId)> = BTreeSet::new();
+        for &id in self.resizing_windows.iter().chain(next.iter()) {
+            if let Some(ws_id) = self.workspace_of(id) {
+                if let Some(output) = self.output_of(ws_id) {
+                    affected.insert((ws_id, output));
+                }
+            }
+        }
+        self.resizing_windows = next;
+        for (ws_id, output) in affected {
+            self.place_again(ws_id, output, true);
+        }
+        true
+    }
+
+    /// Begin an interactive live column-seam resize drag between `left_col` and `left_col + 1` on
+    /// the active workspace, marking every coupled window with `WindowStateFlags::resizing = true`.
+    pub fn begin_resize_column_seam(&mut self, left_col: usize) -> bool {
+        let Some(ws_id) = self.active_workspace() else {
+            return false;
+        };
+        let Some(ws) = self.workspaces.get(&ws_id) else {
+            return false;
+        };
+        if ws.presented().is_some() {
+            return false;
+        }
+        let ids: BTreeSet<WindowId> = ws
+            .layout
+            .column_seam_windows(left_col)
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        self.set_resizing_windows(ids)
+    }
+
+    /// Begin an interactive live stack-seam resize drag between stacked panes `top_idx` and
+    /// `top_idx + 1` in column `col` on the active workspace, marking both panes with
+    /// `WindowStateFlags::resizing = true`.
+    pub fn begin_resize_stack_seam(&mut self, col: usize, top_idx: usize) -> bool {
+        let Some(ws_id) = self.active_workspace() else {
+            return false;
+        };
+        let Some(ws) = self.workspaces.get(&ws_id) else {
+            return false;
+        };
+        if ws.presented().is_some() {
+            return false;
+        }
+        let ids: BTreeSet<WindowId> = ws
+            .layout
+            .stack_seam_windows(col, top_idx)
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        self.set_resizing_windows(ids)
+    }
+
+    /// Begin an interactive live edge/corner resize drag on floating `window`, marking it with
+    /// `WindowStateFlags::resizing = true`.
+    pub fn begin_resize_floating(&mut self, window: WindowId) -> bool {
+        if !self.is_floating_window(window) || !self.windows.contains_key(&window) {
+            return false;
+        }
+        let mut ids = BTreeSet::new();
+        ids.insert(window);
+        self.set_resizing_windows(ids)
+    }
+
+    /// Finish an active interactive resize drag, clearing `WindowStateFlags::resizing` and
+    /// emitting a final `ConfigureWindow { resizing: false, ... }` for every resized window even
+    /// if its bounds did not change on release. Returns `true` if a drag was active.
+    pub fn finish_resize_drag(&mut self) -> bool {
+        if self.resizing_windows.is_empty() {
+            return false;
+        }
+        self.set_resizing_windows(BTreeSet::new())
+    }
+
+    /// Cancel an active interactive resize drag (e.g. on Escape, blur, or output close),
+    /// clearing `WindowStateFlags::resizing` and emitting a final `ConfigureWindow { resizing: false, ... }`
+    /// for every resized window. Returns `true` if a drag was active.
+    pub fn cancel_resize_drag(&mut self) -> bool {
+        self.finish_resize_drag()
+    }
+
+    /// Whether `window` is currently participating in an active live resize drag.
+    #[must_use]
+    pub fn is_window_resizing(&self, window: WindowId) -> bool {
+        self.resizing_windows.contains(&window)
+    }
+
+    /// Whether any interactive resize drag is currently active.
+    #[must_use]
+    pub fn has_active_resize_drag(&self) -> bool {
+        !self.resizing_windows.is_empty()
     }
 
     // --- layer surfaces ---
@@ -1726,8 +1948,9 @@ impl WmState {
                         ws.layout.focus_last();
                     }
                 }
-                self.focus_layout_active(ws_id);
+                let focus_fx = self.focus_layout_active_deferred(ws_id);
                 self.after_change(ws_id, true);
+                self.push_effect_opt(focus_fx);
             }
             WmAction::MoveDir(dir) => self.move_dir(dir),
             WmAction::ConsumeOrExpel(side) => {
@@ -1747,6 +1970,18 @@ impl WmState {
                 self.with_active_layout_unpresented(|ws, input| {
                     ws.layout.resize_stack_seam(col, top_idx, delta_px, input)
                 });
+            }
+            WmAction::BeginResizeColumnSeam { left_col } => {
+                self.begin_resize_column_seam(left_col);
+            }
+            WmAction::BeginResizeStackSeam { col, top_idx } => {
+                self.begin_resize_stack_seam(col, top_idx);
+            }
+            WmAction::BeginResizeFloating(window) => {
+                self.begin_resize_floating(window);
+            }
+            WmAction::EndResizeDrag => {
+                self.finish_resize_drag();
             }
             WmAction::ResizeFocusedCoupled { dx_px, dy_px } => {
                 self.resize_focused_coupled(dx_px, dy_px);
@@ -1947,14 +2182,17 @@ impl WmState {
             return;
         };
         if edit(ws, input) {
-            if !self
+            let focus_fx = if !self
                 .seat
                 .keyboard_focus
                 .is_some_and(|f| self.is_floating_window(f))
             {
-                self.focus_layout_active(ws_id);
-            }
+                self.focus_layout_active_deferred(ws_id)
+            } else {
+                None
+            };
             self.after_change(ws_id, true);
+            self.push_effect_opt(focus_fx);
         }
     }
 
@@ -2038,8 +2276,9 @@ impl WmState {
         };
         match outcome {
             PivotOutcome::Pivoted => {
-                self.set_focus(Some(id));
+                let focus_fx = self.update_focus_state(Some(id));
                 self.after_change(ws_id, true);
+                self.push_effect_opt(focus_fx);
             }
             PivotOutcome::AtEdge(side) => {
                 let grid_dir = match side {
@@ -2068,8 +2307,9 @@ impl WmState {
                 .get(&ws_id)
                 .and_then(|w| w.layout.active_window());
             if let Some(active) = active.filter(|&a| a != f) {
-                self.set_focus(Some(active));
+                let focus_fx = self.update_focus_state(Some(active));
                 self.after_change(ws_id, false);
+                self.push_effect_opt(focus_fx);
                 return;
             }
         }
@@ -2078,8 +2318,9 @@ impl WmState {
         };
         match ws.layout.focus_dir(dir) {
             FocusResult::Moved(id) => {
-                self.set_focus(Some(id));
+                let focus_fx = self.update_focus_state(Some(id));
                 self.after_change(ws_id, true);
+                self.push_effect_opt(focus_fx);
             }
             FocusResult::AtEdge(_) | FocusResult::Empty => {
                 if let Some(to) = self.neighbour_workspace_dir(ws_id, dir) {
@@ -2141,6 +2382,7 @@ impl WmState {
         let Some(output) = self.output_of(to) else {
             return;
         };
+        self.resizing_windows.clear();
         let from = self.workspace_of(id);
         if let Some(from) = from {
             self.detach_from_workspace(id, from);
@@ -2159,10 +2401,12 @@ impl WmState {
             }
         }
         if !self.is_active_workspace(to) {
-            self.switch_workspace(to);
+            self.show_workspace(to);
+            self.seat.active_output = Some(output);
         }
-        self.set_focus(Some(id));
+        let focus_fx = self.update_focus_state(Some(id));
         self.after_change(to, true);
+        self.push_effect_opt(focus_fx);
     }
 
     // --- layout passes ---
@@ -2239,6 +2483,29 @@ impl WmState {
             self.update_view_target(ws_id);
         }
         self.relayout_all();
+    }
+
+    /// Host-reported vertical chrome height (e.g. titlebar height in logical px) reserved above
+    /// non-fullscreen floating window content when snapping `SizeConstraints::step_y`.
+    #[must_use]
+    pub fn titlebar_height(&self) -> f32 {
+        self.titlebar_height
+    }
+
+    /// Update the host-reported vertical chrome height (e.g. `theme.titlebar_height`) used when
+    /// snapping floating window heights to `SizeConstraints::step_y`, re-clamping floating windows
+    /// and forcing a fresh configure on every window when the height changes.
+    pub fn set_titlebar_height(&mut self, height: f32) {
+        let next = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        };
+        if (self.titlebar_height - next).abs() <= 1e-4 {
+            return;
+        }
+        self.titlebar_height = next;
+        self.force_reconfigure_all();
     }
 
     /// Force every managed window to emit a fresh `ConfigureWindow` effect on the next layout pass
@@ -2584,7 +2851,7 @@ impl WmState {
         let mut placed = std::mem::take(&mut self.place_scratch);
         placed.clear();
 
-        let (presented, tiled_count) = {
+        let (presented, tiled_count, out_size) = {
             let Some(ws) = self.workspaces.get(&ws_id) else {
                 self.place_scratch = placed;
                 return;
@@ -2641,10 +2908,11 @@ impl WmState {
                     tab_info: None,
                 });
             }
-            (presented, tiled_count)
+            (presented, tiled_count, out_size)
         };
 
         let focus = self.seat.keyboard_focus;
+        let titlebar_height = self.titlebar_height;
         for (idx, p) in placed.iter().copied().enumerate() {
             let is_floating = idx >= tiled_count
                 || self
@@ -2662,13 +2930,22 @@ impl WmState {
                 let Some(win) = self.windows.get_mut(&p.id) else {
                     continue;
                 };
-                // Floating windows always clamp & snap to their `SizeConstraints`. Tiled and
-                // fullscreen windows with discrete cell-step constraints (e.g. terminals) keep
-                // their allocated slot bounds fixed so live font-size zoom reflows `cols × rows`
+                // Floating windows always clamp & snap to their `SizeConstraints` (accounting for
+                // `titlebar_height` so `step_y` snaps content height rather than outer height).
+                // Tiled and fullscreen windows with discrete cell-step constraints (e.g. terminals)
+                // keep their allocated slot bounds fixed so live font-size zoom reflows `cols × rows`
                 // inside a steady tiled frame and never clips rightmost columns in narrow splits.
                 let discrete_stepped =
                     win.constraints.step_x.is_some() || win.constraints.step_y.is_some();
-                let (cw, ch) = if !is_floating && (is_fullscreen || discrete_stepped) {
+                let (cw, ch) = if is_floating {
+                    Self::fit_floating_size(
+                        win.constraints,
+                        p.bounds.width,
+                        p.bounds.height,
+                        out_size,
+                        titlebar_height,
+                    )
+                } else if is_fullscreen || discrete_stepped {
                     let mut w = p.bounds.width.max(1.0);
                     let mut h = p.bounds.height.max(1.0);
                     if !is_fullscreen {
@@ -2685,22 +2962,34 @@ impl WmState {
                 };
                 win.pose = p.pose;
                 win.bounds = Bounds3D::volume(cw, ch, p.bounds.depth);
-                // Clip to the layout slot so oversized min-width constraints never bleed over neighbors.
-                let clip_bounds = Bounds3D::volume(
-                    p.bounds.width.min(cw),
-                    p.bounds.height.min(ch),
-                    p.bounds.depth,
-                );
-                win.clip = Some(if clip_bounds == p.bounds {
-                    p.clip
+                if is_floating {
+                    let rect = Rect2D::new(p.local_rect.x, p.local_rect.y, cw, ch);
+                    win.floating_rect = Some(rect);
+                    win.local_rect = rect;
+                    win.clip = Some(if cw == p.bounds.width && ch == p.bounds.height {
+                        p.clip
+                    } else {
+                        ClipBox::from_slab(win.pose, win.bounds)
+                    });
                 } else {
-                    ClipBox::from_slab(win.pose, clip_bounds)
-                });
+                    // Clip to the layout slot so oversized min-width constraints never bleed over neighbors.
+                    let clip_bounds = Bounds3D::volume(
+                        p.bounds.width.min(cw),
+                        p.bounds.height.min(ch),
+                        p.bounds.depth,
+                    );
+                    win.clip = Some(if clip_bounds == p.bounds {
+                        p.clip
+                    } else {
+                        ClipBox::from_slab(win.pose, clip_bounds)
+                    });
+                    win.local_rect = p.local_rect;
+                }
                 win.visible = p.shown;
-                win.local_rect = p.local_rect;
                 win.flags.focused = focus == Some(p.id);
                 win.flags.fullscreen = is_fullscreen;
                 win.flags.maximized = is_maximized;
+                win.flags.resizing = self.resizing_windows.contains(&p.id);
                 configure
                     && win.configured.is_none_or(|c| {
                         c.width != cw

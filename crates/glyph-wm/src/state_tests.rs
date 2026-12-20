@@ -2877,3 +2877,454 @@ fn layer_cache_tracks_layer_mutations_resize_and_direct_relayout() {
     assert_eq!(s.working_area(o), Rect2D::new(0.0, 0.0, 1920.0, 1080.0));
     assert!(s.layers_for_output_cached(o).1.is_empty());
 }
+
+fn assert_configures_precede_focus_changed(
+    fx: &[WmEffect],
+    expected_focus: WindowId,
+    label: &str,
+) -> WindowConfigure {
+    let focus_idx = fx
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                WmEffect::FocusChanged {
+                    current: Some(w),
+                    ..
+                } if *w == expected_focus
+            )
+        })
+        .unwrap_or_else(|| panic!("{label}: missing FocusChanged to {expected_focus:?} in {fx:?}"));
+    let mut target_cfg = None;
+    for (idx, e) in fx.iter().enumerate() {
+        if let WmEffect::ConfigureWindow {
+            window, configure, ..
+        } = e
+        {
+            assert!(
+                idx < focus_idx,
+                "{label}: ConfigureWindow({window:?}) at idx {idx} must precede FocusChanged at idx {focus_idx}: {fx:?}"
+            );
+            if *window == expected_focus {
+                target_cfg = Some(*configure);
+            }
+        }
+    }
+    let cfg = target_cfg.unwrap_or_else(|| {
+        panic!("{label}: missing ConfigureWindow for {expected_focus:?} in {fx:?}")
+    });
+    assert!(
+        cfg.flags.focused,
+        "{label}: ConfigureWindow for {expected_focus:?} must already carry focused=true: {cfg:?}"
+    );
+    cfg
+}
+
+#[test]
+fn configure_window_precedes_focus_changed_across_relayout_actions() {
+    // 1. open_window_split (Vertical): opening `b` splits `a` and focuses `b`.
+    let (mut s, o, w1) = wm();
+    let a = open(&mut s, 10);
+    s.drain_effects();
+    let b = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(11), "w11", "test"),
+            SplitPlacement::Vertical,
+        )
+        .unwrap();
+    let fx = s.drain_effects();
+    let cfg_b = assert_configures_precede_focus_changed(&fx, b, "open_window_split(Vertical)");
+    close(cfg_b.width, 485.0);
+
+    // 2. set_window_fullscreen on unfocused `a`: `a` resizes 485x580 -> 1000x600 and takes focus.
+    s.set_window_fullscreen(a, true);
+    let fx = s.drain_effects();
+    let cfg_a = assert_configures_precede_focus_changed(&fx, a, "set_window_fullscreen(unfocused)");
+    assert!(cfg_a.flags.fullscreen);
+    close(cfg_a.width, OUT.0);
+    close(cfg_a.height, OUT.1);
+
+    // Exit fullscreen and verify FocusWindow on unfocused `b` also configures before focusing.
+    s.set_window_fullscreen(a, false);
+    s.drain_effects();
+    s.dispatch(WmAction::FocusWindow(b));
+    let fx = s.drain_effects();
+    assert_configures_precede_focus_changed(&fx, b, "FocusWindow(unfocused)");
+
+    // 3. drop_window on unfocused `a` onto `b`'s top stack (same workspace): resizes + focuses `a`.
+    assert_eq!(s.focused_window(), Some(b));
+    let b_rect = s.windows[&b].local_rect;
+    s.dispatch(WmAction::DropWindow {
+        window: a,
+        workspace: w1,
+        local_x: b_rect.x + b_rect.width * 0.5,
+        local_y: b_rect.y + 5.0,
+    });
+    let fx = s.drain_effects();
+    let cfg_drop = assert_configures_precede_focus_changed(&fx, a, "drop_window(same ws)");
+    close(cfg_drop.width, 980.0);
+
+    // 3b. drop_window of unfocused `b` onto a different workspace `w2`.
+    let w2 = s.create_workspace(o, "two").unwrap();
+    s.drain_effects();
+    assert_eq!(s.focused_window(), Some(a));
+    s.dispatch(WmAction::DropWindow {
+        window: b,
+        workspace: w2,
+        local_x: 100.0,
+        local_y: 100.0,
+    });
+    let fx = s.drain_effects();
+    assert_configures_precede_focus_changed(&fx, b, "drop_window(cross ws)");
+    let focus_events = fx
+        .iter()
+        .filter(|e| matches!(e, WmEffect::FocusChanged { .. }))
+        .count();
+    assert_eq!(
+        focus_events, 1,
+        "cross-workspace drop emits one FocusChanged"
+    );
+
+    // 4. switch_workspace back to `w1` (focuses `a`).
+    s.dispatch(WmAction::SwitchWorkspace(w1));
+    let fx = s.drain_effects();
+    assert_configures_precede_focus_changed(&fx, a, "switch_workspace");
+
+    // 5. close_window on focused `c` reflows remaining `a` (485 -> 980) and focuses `a`.
+    let c = open(&mut s, 12);
+    s.drain_effects();
+    assert_eq!(s.focused_window(), Some(c));
+    s.dispatch(WmAction::CloseWindow(c));
+    let fx = s.drain_effects();
+    let cfg_after_close = assert_configures_precede_focus_changed(&fx, a, "close_window");
+    close(cfg_after_close.width, 980.0);
+
+    // 6. raise_floating on unfocused floating window `flt`.
+    let flt = open(&mut s, 13);
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::FocusWindow(a));
+    s.drain_effects();
+    s.dispatch(WmAction::RaiseFloating(flt));
+    let fx = s.drain_effects();
+    assert_configures_precede_focus_changed(&fx, flt, "raise_floating");
+
+    // 7. FocusDir / FocusFirst / FocusLast emit ConfigureWindow before FocusChanged.
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    let fx = s.drain_effects();
+    assert_configures_precede_focus_changed(&fx, a, "focus_dir(floating -> strip)");
+
+    let d = open(&mut s, 14);
+    s.drain_effects();
+    assert_eq!(s.focused_window(), Some(d));
+    s.dispatch(WmAction::FocusFirst);
+    let fx = s.drain_effects();
+    assert_configures_precede_focus_changed(&fx, a, "focus_first");
+    s.dispatch(WmAction::FocusLast);
+    let fx = s.drain_effects();
+    assert_configures_precede_focus_changed(&fx, d, "focus_last");
+
+    // 8. restore_snapshot emits ConfigureWindow before FocusChanged.
+    let snap = s.snapshot();
+    let mut dst = WmState::new();
+    dst.gap = 10.0;
+    dst.pad = 10.0;
+    dst.centering = Centering::Never;
+    let (_do, _dw) = dst.add_output("main", OUT, 1.0);
+    let mut remap = BTreeMap::new();
+    for (idx, w) in snap.windows.iter().enumerate() {
+        let live = open(&mut dst, 100 + idx as u64);
+        remap.insert(w.id, live);
+    }
+    dst.dispatch(WmAction::FocusWindow(remap[&a]));
+    dst.drain_effects();
+    assert!(dst.restore_snapshot(&snap, &remap));
+    let fx = dst.drain_effects();
+    assert_configures_precede_focus_changed(&fx, remap[&d], "restore_snapshot");
+}
+
+#[test]
+fn split_seam_and_floating_drags_wire_resizing_flag_and_flush_on_end_or_cancel() {
+    let (mut s, _o, _w1) = wm();
+    // Build 3 columns: col 0 = [a, b] (stacked), col 1 = [c], col 2 = [d].
+    let a = open(&mut s, 10);
+    let b = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(11), "w11", "test"),
+            SplitPlacement::Horizontal,
+        )
+        .unwrap();
+    let c = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(12), "w12", "test"),
+            SplitPlacement::Vertical,
+        )
+        .unwrap();
+    let d = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(13), "w13", "test"),
+            SplitPlacement::Vertical,
+        )
+        .unwrap();
+    s.drain_effects();
+
+    // Helper: extract (WindowId, WindowConfigure) pairs from effects.
+    let cfg_pairs = |fx: &[WmEffect]| -> Vec<(WindowId, WindowConfigure)> {
+        fx.iter()
+            .filter_map(|e| match e {
+                WmEffect::ConfigureWindow {
+                    window, configure, ..
+                } => Some((*window, *configure)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Column seam drag between col 0 ([a, b]) and col 1 ([c]); col 2 ([d]) untouched.
+    assert!(!s.has_active_resize_drag());
+    s.dispatch(WmAction::BeginResizeColumnSeam { left_col: 0 });
+    assert!(s.has_active_resize_drag());
+    assert!(s.is_window_resizing(a));
+    assert!(s.is_window_resizing(b));
+    assert!(s.is_window_resizing(c));
+    assert!(!s.is_window_resizing(d));
+    let start_cfgs = cfg_pairs(&s.drain_effects());
+    assert_eq!(start_cfgs.len(), 3);
+    assert!(start_cfgs
+        .iter()
+        .all(|(w, cfg)| *w != d && cfg.flags.resizing));
+
+    // Active drag motion emits resizing == true on a, b, c and nothing on d.
+    s.dispatch(WmAction::ResizeColumnSeam {
+        left_col: 0,
+        delta_px: 40.0,
+    });
+    let drag_cfgs = cfg_pairs(&s.drain_effects());
+    assert_eq!(drag_cfgs.len(), 3);
+    assert!(drag_cfgs
+        .iter()
+        .all(|(w, cfg)| *w != d && cfg.flags.resizing));
+    let final_w_a = s.windows[&a].bounds.width;
+    let final_w_c = s.windows[&c].bounds.width;
+
+    // Mouse-up with NO further bounds change emits resizing == false for a, b, c with final sizes.
+    s.dispatch(WmAction::EndResizeDrag);
+    assert!(!s.has_active_resize_drag());
+    let end_cfgs = cfg_pairs(&s.drain_effects());
+    assert_eq!(end_cfgs.len(), 3);
+    assert!(end_cfgs
+        .iter()
+        .all(|(w, cfg)| *w != d && !cfg.flags.resizing));
+    let end_a = end_cfgs.iter().find(|(w, _)| *w == a).unwrap().1;
+    let end_c = end_cfgs.iter().find(|(w, _)| *w == c).unwrap().1;
+    close(end_a.width, final_w_a);
+    close(end_c.width, final_w_c);
+
+    // Redundant EndResizeDrag is a clean no-op (zero effects).
+    assert!(!s.finish_resize_drag());
+    assert!(s.drain_effects().is_empty());
+
+    // 2. Stack seam drag inside col 0 ([a, b]): only a & b resize; c & d untouched.
+    s.dispatch(WmAction::BeginResizeStackSeam { col: 0, top_idx: 0 });
+    let start_stack = cfg_pairs(&s.drain_effects());
+    assert_eq!(start_stack.len(), 2);
+    assert!(start_stack
+        .iter()
+        .all(|(w, cfg)| (*w == a || *w == b) && cfg.flags.resizing));
+
+    s.dispatch(WmAction::ResizeStackSeam {
+        col: 0,
+        top_idx: 0,
+        delta_px: 50.0,
+    });
+    let drag_stack = cfg_pairs(&s.drain_effects());
+    assert!(drag_stack
+        .iter()
+        .all(|(w, cfg)| (*w == a || *w == b) && cfg.flags.resizing));
+    let h_a = s.windows[&a].bounds.height;
+    let h_b = s.windows[&b].bounds.height;
+
+    // Cancel drag (e.g. Escape / blur) clears resizing and flushes final resizing == false.
+    assert!(s.cancel_resize_drag());
+    let cancel_stack = cfg_pairs(&s.drain_effects());
+    assert_eq!(cancel_stack.len(), 2);
+    assert!(cancel_stack
+        .iter()
+        .all(|(w, cfg)| (*w == a || *w == b) && !cfg.flags.resizing));
+    close(
+        cancel_stack.iter().find(|(w, _)| *w == a).unwrap().1.height,
+        h_a,
+    );
+    close(
+        cancel_stack.iter().find(|(w, _)| *w == b).unwrap().1.height,
+        h_b,
+    );
+
+    // 3. Floating resize drag on `flt`: tiled panes stay untouched.
+    let flt = open(&mut s, 14);
+    s.dispatch(WmAction::ToggleFloating);
+    s.drain_effects();
+
+    // Non-floating window cannot start a floating resize drag.
+    assert!(!s.begin_resize_floating(a));
+    assert!(s.drain_effects().is_empty());
+
+    s.dispatch(WmAction::BeginResizeFloating(flt));
+    let flt_start = cfg_pairs(&s.drain_effects());
+    assert_eq!(flt_start.len(), 1);
+    assert_eq!(flt_start[0].0, flt);
+    assert!(flt_start[0].1.flags.resizing);
+
+    s.dispatch(WmAction::ResizeFloating {
+        window: flt,
+        x: 120.0,
+        y: 80.0,
+        width: 420.0,
+        height: 310.0,
+    });
+    let flt_drag = cfg_pairs(&s.drain_effects());
+    assert_eq!(flt_drag.len(), 1);
+    assert_eq!(flt_drag[0].0, flt);
+    assert!(flt_drag[0].1.flags.resizing);
+    close(flt_drag[0].1.width, 420.0);
+    close(flt_drag[0].1.height, 310.0);
+
+    // Release at unchanged size still emits ConfigureWindow { resizing: false }!
+    assert!(s.finish_resize_drag());
+    let flt_end = cfg_pairs(&s.drain_effects());
+    assert_eq!(flt_end.len(), 1);
+    assert_eq!(flt_end[0].0, flt);
+    assert!(!flt_end[0].1.flags.resizing);
+    close(flt_end[0].1.width, 420.0);
+    close(flt_end[0].1.height, 310.0);
+
+    // 4. Closing a resizing window mid-drag clears its surviving partner's resizing flag.
+    s.dispatch(WmAction::BeginResizeStackSeam { col: 0, top_idx: 0 });
+    s.drain_effects();
+    assert!(s.is_window_resizing(a) && s.is_window_resizing(b));
+    s.dispatch(WmAction::CloseWindow(b));
+    assert!(!s.has_active_resize_drag());
+    assert!(!s.windows[&a].flags.resizing);
+    let close_cfgs = cfg_pairs(&s.drain_effects());
+    let close_a = close_cfgs.iter().find(|(w, _)| *w == a).unwrap().1;
+    assert!(!close_a.flags.resizing);
+}
+
+#[test]
+fn floating_terminal_snaps_content_height_excluding_titlebar_and_reclamps_on_constraints_update() {
+    let (mut s, _o, _w1) = wm();
+    const TITLEBAR_H: f32 = 26.0;
+    assert_eq!(s.titlebar_height(), 0.0);
+    s.set_titlebar_height(TITLEBAR_H);
+    assert_eq!(s.titlebar_height(), TITLEBAR_H);
+
+    // Direct SizeConstraints check: outer 315 with 26px titlebar -> 289 content -> 280 (14*20) + 26 = 306.
+    let term_c = SizeConstraints {
+        min_width: 180.0,
+        min_height: 80.0,
+        max_width: None,
+        max_height: None,
+        step_x: Some(10.0),
+        step_y: Some(20.0),
+        aspect_ratio: None,
+    };
+    let (cw, ch) = term_c.clamp_size_with_chrome_inset(315.0, 315.0, TITLEBAR_H);
+    close(cw, 310.0);
+    close(ch, 306.0);
+    close((ch - TITLEBAR_H) % 20.0, 0.0);
+    assert_eq!(
+        term_c.clamp_size(315.0, 315.0),
+        term_c.clamp_size_with_chrome_inset(315.0, 315.0, 0.0)
+    );
+
+    let mut spec = WindowSpec::new(SurfaceId(20), "term", "terminal");
+    spec.constraints = term_c;
+    let tiled = open(&mut s, 19);
+    let flt = s.open_window(spec).unwrap();
+    s.dispatch(WmAction::ToggleFloating);
+    s.drain_effects();
+
+    // Initial floating toggle already snaps content height (outer - titlebar) to step_y.
+    let init_r = s.floating_rect(flt).unwrap();
+    close((init_r.height - TITLEBAR_H) % 20.0, 0.0);
+    close(s.windows[&flt].bounds.height, init_r.height);
+
+    // ResizeFloating to 417 x 315 -> 410 x 306 (content 280 = 14 * 20, zero dead bottom margin!).
+    s.dispatch(WmAction::ResizeFloating {
+        window: flt,
+        x: 40.0,
+        y: 40.0,
+        width: 417.0,
+        height: 315.0,
+    });
+    let r = s.floating_rect(flt).unwrap();
+    close(r.width, 410.0);
+    close(r.height, 306.0);
+    close((r.height - TITLEBAR_H) % 20.0, 0.0);
+    let fx = s.drain_effects();
+    let cfg = fx
+        .iter()
+        .find_map(|e| match e {
+            WmEffect::ConfigureWindow {
+                window, configure, ..
+            } if *window == flt => Some(*configure),
+            _ => None,
+        })
+        .expect("ConfigureWindow for resized floating terminal");
+    close(cfg.height - TITLEBAR_H, 280.0);
+
+    // Sub-floor request with min_height=60 (< FLOAT_MIN_HEIGHT - 26 = 74) snaps up cleanly to 4*20+26 = 106.
+    let small_c = SizeConstraints {
+        min_height: 60.0,
+        ..term_c
+    };
+    assert!(s.set_window_constraints(flt, small_c));
+    s.drain_effects();
+    s.dispatch(WmAction::ResizeFloating {
+        window: flt,
+        x: 40.0,
+        y: 40.0,
+        width: 200.0,
+        height: 50.0,
+    });
+    let r_min = s.floating_rect(flt).unwrap();
+    assert!(r_min.height >= FLOAT_MIN_HEIGHT);
+    close(r_min.height, 106.0);
+    close((r_min.height - TITLEBAR_H) % 20.0, 0.0);
+    s.drain_effects();
+
+    // Live titlebar_height change (26 -> 30) re-clamps floating outer height and reconfigures.
+    s.set_titlebar_height(30.0);
+    let r_tb = s.floating_rect(flt).unwrap();
+    close((r_tb.height - 30.0) % 20.0, 0.0);
+    close(s.windows[&flt].bounds.height, r_tb.height);
+    assert!(configures(&s.drain_effects()).contains(&flt));
+
+    // Live font zoom (set_window_constraints): raises step_x/step_y and min_width above current width.
+    let zoomed_c = SizeConstraints {
+        min_width: 480.0,
+        min_height: 120.0,
+        max_width: None,
+        max_height: None,
+        step_x: Some(12.0),
+        step_y: Some(24.0),
+        aspect_ratio: None,
+    };
+    assert!(s.set_window_constraints(flt, zoomed_c));
+    let r_zoom = s.floating_rect(flt).unwrap();
+    close(r_zoom.width, 480.0);
+    close(r_zoom.height, 150.0); // 120 (5*24) + 30 titlebar
+    close((r_zoom.height - 30.0) % 24.0, 0.0);
+    close(s.windows[&flt].bounds.width, r_zoom.width);
+    close(s.windows[&flt].bounds.height, r_zoom.height);
+    close(s.windows[&flt].local_rect.width, r_zoom.width);
+    close(s.windows[&flt].local_rect.height, r_zoom.height);
+    // Clip box must NOT stay clipped to the pre-zoom smaller width!
+    let expected_clip = ClipBox::from_slab(s.windows[&flt].pose, s.windows[&flt].bounds);
+    assert_eq!(s.windows[&flt].clip, Some(expected_clip));
+    assert_eq!(configures(&s.drain_effects()), vec![flt]);
+
+    // Updating constraints on a tiled window records them without spurious configures.
+    assert!(s.set_window_constraints(tiled, zoomed_c));
+    assert_eq!(s.windows[&tiled].constraints, zoomed_c);
+    assert!(s.drain_effects().is_empty());
+}

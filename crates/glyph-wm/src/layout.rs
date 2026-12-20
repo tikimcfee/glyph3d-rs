@@ -246,6 +246,15 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     ) -> bool {
         false
     }
+    /// Windows whose width is coupled to the vertical seam between `left_col` and `left_col + 1`.
+    fn column_seam_windows(&self, _left_col: usize) -> Vec<WindowId> {
+        Vec::new()
+    }
+    /// Windows whose height is coupled to the horizontal seam between stacked panes `top_idx` and
+    /// `top_idx + 1` inside column `col`.
+    fn stack_seam_windows(&self, _col: usize, _top_idx: usize) -> Vec<WindowId> {
+        Vec::new()
+    }
     /// Coupled keyboard resize of the active tiled window's adjacent seam(s).
     fn resize_focused_coupled(&mut self, _dx_px: f32, _dy_px: f32, _input: LayoutInput) -> bool {
         false

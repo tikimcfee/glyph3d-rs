@@ -1471,6 +1471,33 @@ impl StripLayout {
         }
     }
 
+    /// All window IDs in `left_col` and `left_col + 1` whose width is coupled to that vertical seam.
+    #[must_use]
+    pub fn column_seam_windows(&self, left_col: usize) -> Vec<WindowId> {
+        if left_col + 1 >= self.columns.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(
+            self.columns[left_col].panes.len() + self.columns[left_col + 1].panes.len(),
+        );
+        out.extend(self.columns[left_col].panes.iter().map(|p| p.id));
+        out.extend(self.columns[left_col + 1].panes.iter().map(|p| p.id));
+        out
+    }
+
+    /// The two stacked window IDs (`top_idx` and `top_idx + 1`) in column `col_idx` coupled to
+    /// that horizontal seam (empty if `col_idx` is out of range, tabbed, or `top_idx + 1` is absent).
+    #[must_use]
+    pub fn stack_seam_windows(&self, col_idx: usize, top_idx: usize) -> Vec<WindowId> {
+        let Some(col) = self.columns.get(col_idx) else {
+            return Vec::new();
+        };
+        if col.display == Display::Tabbed || top_idx + 1 >= col.panes.len() {
+            return Vec::new();
+        }
+        vec![col.panes[top_idx].id, col.panes[top_idx + 1].id]
+    }
+
     /// Coupled horizontal drag of the seam between columns `left_col` and `left_col + 1`: grows
     /// `left_col` by `+delta_px` and shrinks `left_col + 1` by `-delta_px`, clamped so neither
     /// drops below [`MIN_SPLIT_COL_PX`] while preserving the pair's total proportion (total width
@@ -2464,6 +2491,14 @@ impl LayoutEngine for StripLayout {
         input: LayoutInput,
     ) -> bool {
         Self::resize_stack_seam(self, col, top_idx, delta_px, input)
+    }
+
+    fn column_seam_windows(&self, left_col: usize) -> Vec<WindowId> {
+        Self::column_seam_windows(self, left_col)
+    }
+
+    fn stack_seam_windows(&self, col: usize, top_idx: usize) -> Vec<WindowId> {
+        Self::stack_seam_windows(self, col, top_idx)
     }
 
     fn resize_focused_coupled(&mut self, dx_px: f32, dy_px: f32, input: LayoutInput) -> bool {
