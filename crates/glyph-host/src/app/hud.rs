@@ -797,10 +797,17 @@ impl StageApp {
                     if let Some(out_state) = self.outputs.get_mut(&output_id) {
                         out_state.dock_scroll_bounds = scroll_bounds;
                         out_state.cached_dock = if dock_cache_allowed {
-                            dock_key.map(|key| CachedDockDraw {
-                                key,
-                                draw_list: Arc::clone(&dl),
-                                scroll_bounds,
+                            dock_key.map(|mut key| {
+                                // Stamp post-clamp scroll offsets so shrinking a list does not
+                                // cause a redundant cache miss on the next frame.
+                                key.surface_scroll_bits = self.dock.surface_scroll_px().to_bits();
+                                key.hidden_scroll_bits = self.dock.hidden_scroll_px().to_bits();
+                                key.app_scroll_bits = self.dock.app_scroll_px().to_bits();
+                                CachedDockDraw {
+                                    key,
+                                    draw_list: Arc::clone(&dl),
+                                    scroll_bounds,
+                                }
                             })
                         } else {
                             None

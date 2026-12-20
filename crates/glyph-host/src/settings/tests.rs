@@ -1853,3 +1853,259 @@ fn fonts_tab_consolidates_all_font_and_text_settings_with_isolated_reset_and_smo
     }
     assert_eq!(win.step_scroll(1.0 / 60.0), (false, false));
 }
+
+#[test]
+fn clicking_scrollable_pane_background_commits_active_inline_text_edit() {
+    let viewport = (1440.0, 900.0);
+    let cfg = StageLiveConfig::default();
+    let reg = KeybindRegistry::default_for(StageModKey::Super);
+    let theme = ThemeTokens::dark();
+
+    let mut win = SettingsWindow::new();
+    win.open_tab(SettingsTab::Fonts);
+    let (rect, dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+    let (_, start_edit) = click_hit(
+        &mut win,
+        "settings:prop:edit:terminal.cell_height",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    assert_eq!(start_edit, SettingsOutcome::Redraw);
+    assert!(win.is_editing_text());
+
+    // Replace text with "24" and click blank row label space inside the scrolled pane: must commit.
+    let _ = win.clear_active_text();
+    assert_eq!(win.handle_text("24"), SettingsOutcome::Redraw);
+    let clip = dl.clips[0].rect;
+    let label_bg_pt = Vec2::new(rect.x + clip[0] + 18.0, rect.y + clip[1] + 40.0);
+    let (consumed, outcome) = win.handle_mouse_press(
+        label_bg_pt,
+        viewport,
+        MouseButton::Left,
+        Modifiers::default(),
+        &cfg,
+        &reg,
+        &theme,
+        None,
+    );
+    assert!(consumed);
+    assert!(!win.is_editing_text());
+    let SettingsOutcome::ApplyConfig { next, .. } = outcome else {
+        panic!(
+            "expected ApplyConfig when committing edit via pane background click, got {outcome:?}"
+        );
+    };
+    assert!((next.terminal.cell_height - 24.0).abs() < 1e-3);
+}
+
+#[test]
+fn gpu_scrolled_settings_dock_and_guide_render_clipped_with_scrollbars() {
+    use glyph_compose::{ComposeFrame, HudLayerDraw, StageCamera, StageCompositor};
+    use glyph_ui::{
+        build_dock_sidebar_with_bounds, DockHiddenTerminalEntry, DockSidebarModel, ThemeTokens,
+        UiDrawList,
+    };
+    use glyph_wm::{LayerSurfaceId, OutputId, Rect2D};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let theme = ThemeTokens::dark();
+    let proof_dir = std::env::var_os("GLYPH_UI_PROOF_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &proof_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let render_hud =
+        |comp: &mut StageCompositor, name: &str, w: u32, h: u32, rect: Rect2D, dl: &UiDrawList| {
+            validate_draw_list(dl).unwrap_or_else(|e| panic!("{name}: invalid draw list: {e}"));
+            let hud_layers = [HudLayerDraw {
+                layer_id: LayerSurfaceId(900),
+                rect,
+                draw_list: dl,
+            }];
+            let frame = ComposeFrame {
+                output_id: OutputId(1),
+                camera: StageCamera {
+                    target: glam::Vec3::new(w as f32 * 0.5, -(h as f32) * 0.5, 0.0),
+                    ..StageCamera::default()
+                },
+                clear_color: [0.04, 0.05, 0.08, 1.0],
+                windows: &[],
+                hud_layers: &hud_layers,
+                drag_hint: None,
+                glyph_mode: None,
+            };
+            let rgba = comp.render_to_rgba(&gpu, w, h, &frame);
+            if let Some(dir) = &proof_dir {
+                let img =
+                    image::RgbaImage::from_raw(w, h, rgba.clone()).expect("valid rgba buffer");
+                img.save(dir.join(format!("{name}.png")))
+                    .expect("save proof png");
+            }
+            let px = |x: u32, y: u32| -> [u8; 4] {
+                let i = ((y * w + x) * 4) as usize;
+                [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+            };
+            let bg = px(1, 1);
+
+            // Every clip viewport must contain rendered pixels different from the clear color.
+            assert!(
+                !dl.clips.is_empty(),
+                "{name}: expected at least one UiClipRegion"
+            );
+            for (ci, clip) in dl.clips.iter().enumerate() {
+                let x0 = (rect.x + clip.rect[0]).round().max(0.0) as u32;
+                let y0 = (rect.y + clip.rect[1]).round().max(0.0) as u32;
+                let x1 = ((rect.x + clip.rect[0] + clip.rect[2]).round() as u32).min(w);
+                let y1 = ((rect.y + clip.rect[1] + clip.rect[3]).round() as u32).min(h);
+                let mut non_bg = 0usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        if px(x, y) != bg {
+                            non_bg += 1;
+                        }
+                    }
+                }
+                assert!(
+                non_bg > 200,
+                "{name} clip[{ci}]: expected rendered content inside clip rect, got {non_bg} px"
+            );
+            }
+
+            // Zero pixels may bleed outside the card bounds (+2px AA tolerance).
+            let cx0 = (rect.x.floor() as i32 - 2).max(0) as u32;
+            let cy0 = (rect.y.floor() as i32 - 2).max(0) as u32;
+            let cx1 = ((rect.x + rect.width).ceil() as u32 + 2).min(w);
+            let cy1 = ((rect.y + rect.height).ceil() as u32 + 2).min(h);
+            let mut bleed = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    if (x < cx0 || x >= cx1 || y < cy0 || y >= cy1) && px(x, y) != bg {
+                        bleed += 1;
+                    }
+                }
+            }
+            assert_eq!(bleed, 0, "{name}: found {bleed} leaked pixels outside card");
+        };
+
+    // 1. Settings: Fonts & Text tab (inline subsection headers).
+    let cfg = StageLiveConfig::default();
+    let reg = KeybindRegistry::default_for(StageModKey::Super);
+    let mut settings = SettingsWindow::new();
+    settings.open_tab(SettingsTab::Fonts);
+    let (s_rect, s_fonts_dl) = settings.build_draw_list((960.0, 680.0), &cfg, &reg, &theme, None);
+    render_hud(&mut comp, "settings-fonts", 960, 680, s_rect, &s_fonts_dl);
+
+    // 2. Settings: Layout & 3D tab scrolled mid-pixel with slim scrollbar.
+    settings.open_tab(SettingsTab::Geometry);
+    let (s_rect, _) = settings.build_draw_list((960.0, 680.0), &cfg, &reg, &theme, None);
+    let inside_s = Vec2::new(
+        s_rect.x + s_rect.width * 0.65,
+        s_rect.y + s_rect.height * 0.5,
+    );
+    let _ = settings.handle_scroll(
+        inside_s,
+        (960.0, 680.0),
+        VerticalWheel::Pixels(47.5),
+        std::time::Instant::now(),
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let (s_rect, s_layout_dl) = settings.build_draw_list((960.0, 680.0), &cfg, &reg, &theme, None);
+    render_hud(
+        &mut comp,
+        "settings-layout-scrolled",
+        960,
+        680,
+        s_rect,
+        &s_layout_dl,
+    );
+
+    // 3. Dock Sidebar: overflowing GROUPS scrolled mid-pixel with slim scrollbar.
+    let mut hidden_rows = vec![DockHiddenTerminalEntry {
+        termd_id: "default".into(),
+        title: "default".into(),
+        group: Some(false),
+        open: true,
+        ..DockHiddenTerminalEntry::default()
+    }];
+    hidden_rows.extend((0..20).map(|i| DockHiddenTerminalEntry {
+        termd_id: format!("term-{i:02}"),
+        title: format!("agent-session-{i:02}"),
+        subtitle: format!("/workspace/proj-{i:02}"),
+        open: i % 3 == 0,
+        indented: true,
+        ..DockHiddenTerminalEntry::default()
+    }));
+    let dock_model = DockSidebarModel {
+        hidden_terminals: hidden_rows,
+        hidden_scroll_px: 34.5,
+        ..DockSidebarModel::default()
+    };
+    let (dock_dl, dock_bounds) =
+        build_dock_sidebar_with_bounds(&dock_model, (260.0, 560.0), &theme);
+    assert!(dock_bounds.hidden_terminals.max_scroll_px() > 40.0);
+    render_hud(
+        &mut comp,
+        "dock-scrolled",
+        320,
+        600,
+        Rect2D::new(20.0, 20.0, 260.0, 560.0),
+        &dock_dl,
+    );
+
+    // 4. User Guide: overflowing left TOC rail + mid-pixel scrolled body with dual scrollbars.
+    let mut md = String::new();
+    for s in 1..=20 {
+        md.push_str(&format!("## Section {s:02} Topic\n\n"));
+        if s == 1 {
+            for l in 1..=36 {
+                md.push_str(&format!(
+                    "- Guide line {l:02} covering [Stage Docs](https://example.org/{l}) smooth clipping.\n"
+                ));
+            }
+        } else {
+            md.push_str(&format!("Summary notes for section {s}.\n\n"));
+        }
+    }
+    let mut guide = crate::guide::GuideWindow::from_markdown(&md);
+    guide.open();
+    let (g_rect, g_init_dl) = guide.build_draw_list((920.0, 480.0), &theme);
+    let sb_hb = g_init_dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "guide:sidebar")
+        .expect("guide:sidebar");
+    let body_hb = g_init_dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "guide:body")
+        .expect("guide:body");
+    let now = std::time::Instant::now();
+    let _ = guide.handle_scroll(
+        Vec2::new(
+            g_rect.x + sb_hb.rect[0] + 20.0,
+            g_rect.y + sb_hb.rect[1] + 20.0,
+        ),
+        (920.0, 480.0),
+        VerticalWheel::Pixels(48.5),
+        now,
+        &theme,
+    );
+    let _ = guide.handle_scroll(
+        Vec2::new(
+            g_rect.x + body_hb.rect[0] + 20.0,
+            g_rect.y + body_hb.rect[1] + 20.0,
+        ),
+        (920.0, 480.0),
+        VerticalWheel::Pixels(33.5),
+        now,
+        &theme,
+    );
+    let (g_rect, g_dl) = guide.build_draw_list((920.0, 480.0), &theme);
+    assert_eq!(g_dl.clips.len(), 2);
+    render_hud(&mut comp, "guide-scrolled", 920, 480, g_rect, &g_dl);
+}

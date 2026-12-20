@@ -377,7 +377,13 @@ impl FileViewerWindow {
         push_history: bool,
     ) {
         if push_history {
-            if let Some(prev) = self.current.take() {
+            if let Some(mut prev) = self.current.take() {
+                // Settle any in-flight smooth-scroll animation before archiving so `< Back`
+                // restores the exact destination without resuming a stale glide.
+                let body_target = prev.scroll.target_px();
+                prev.scroll.set_offset_px(body_target);
+                let sb_target = prev.sidebar_scroll.target_px();
+                prev.sidebar_scroll.set_offset_px(sb_target);
                 if self.history.len() >= MAX_HISTORY_DEPTH {
                     self.history.remove(0);
                 }
@@ -1175,7 +1181,7 @@ impl FileViewerWindow {
             .last_draw
             .as_ref()
             .and_then(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y).map(str::to_owned));
-        let Some(hit_id) = hit else {
+        let Some(hit_id) = hit.filter(|id| id != "guide:body" && id != "guide:sidebar") else {
             if self.search_focused {
                 self.search_focused = false;
                 return (true, ViewerOutcome::Redraw);
@@ -1778,15 +1784,52 @@ mod tests {
         let after_trackpad = viewer.current.as_ref().expect("doc").scroll.offset_px();
         assert!((after_trackpad - 143.5).abs() < 0.5);
 
-        // Open a second doc on history stack, scroll it, then go `< Back`: first doc keeps its
-        // exact pixel scroll position!
+        // Trigger a discrete wheel scroll WITHOUT settling, push a second doc onto history,
+        // then go `< Back`: first doc must land settled at its destination with no stale glide!
+        let (c3, r3) = viewer.handle_scroll(
+            body_pt,
+            vp,
+            VerticalWheel::Lines(1.0),
+            now + std::time::Duration::from_secs(1),
+            &theme,
+        );
+        assert!(c3 && r3);
+        let expected_target = viewer.current.as_ref().expect("doc").scroll.target_px();
+        assert!(viewer.current.as_ref().expect("doc").scroll.is_animating());
+
         viewer.open_loaded(plain_file("second.rs", 120), LinkOrigin::Local, None, true);
-        let _ = viewer.build_draw_list(vp, &theme);
+        let (rect2, dl2) = viewer.build_draw_list(vp, &theme);
         assert_eq!(
             viewer.current.as_ref().expect("doc").scroll.offset_px(),
             0.0
         );
+
+        // Focusing search then clicking non-link body space must blur search immediately.
+        let search_pt = hit_center(rect2, &dl2, "guide:search:input");
+        let _ = viewer.handle_mouse_press(search_pt, vp, MouseButton::Left, &theme);
+        let _ = viewer.handle_mouse_release(MouseButton::Left);
+        assert!(viewer.is_search_focused());
+        let body_hb = dl2
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "guide:body")
+            .expect("guide:body");
+        let blank_body_pt = Vec2::new(
+            rect2.x + body_hb.rect[0] + body_hb.rect[2] - 24.0,
+            rect2.y + body_hb.rect[1] + body_hb.rect[3] - 12.0,
+        );
+        let (consumed_body, body_outcome) =
+            viewer.handle_mouse_press(blank_body_pt, vp, MouseButton::Left, &theme);
+        assert!(consumed_body && body_outcome == ViewerOutcome::Redraw);
+        assert!(!viewer.is_search_focused());
+        let _ = viewer.handle_mouse_release(MouseButton::Left);
+
         assert!(viewer.go_back());
-        assert!((viewer.current.as_ref().expect("doc").scroll.offset_px() - 143.5).abs() < 0.5);
+        let restored = viewer.current.as_ref().expect("doc");
+        assert!(
+            !restored.scroll.is_animating(),
+            "in-flight scroll animation must settle before history archive"
+        );
+        assert!((restored.scroll.offset_px() - expected_target).abs() < 0.5);
     }
 }

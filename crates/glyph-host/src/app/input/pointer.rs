@@ -726,9 +726,11 @@ impl StageApp {
                 &self.live_config.theme,
             );
         }
-        let moved = match delta {
-            MouseScrollDelta::PixelDelta(p) => self.palette.on_pixel_scroll(-(p.y as f32 / scale)),
-            MouseScrollDelta::LineDelta(_, y) => self.palette.on_line_scroll(-y, Instant::now()),
+        let moved = match crate::input::VerticalWheel::from_winit(delta, scale) {
+            crate::input::VerticalWheel::Pixels(dy) => self.palette.on_pixel_scroll(dy),
+            crate::input::VerticalWheel::Lines(lines) => {
+                self.palette.on_line_scroll(lines, Instant::now())
+            }
         };
         if moved {
             self.screens.mark_redraw(output_id);
@@ -1129,7 +1131,7 @@ impl StageApp {
             .map_or(glyph_ui::DockListScrollBounds::default(), |o| {
                 o.dock_scroll_bounds
             });
-        let consumed = self.dock.on_mouse_wheel_in_dock(
+        let (consumed, moved) = self.dock.on_mouse_wheel_in_dock(
             pt,
             dock.map(|r| r.rect),
             dock.map(|r| r.draw_list.as_ref()),
@@ -1137,7 +1139,7 @@ impl StageApp {
             Instant::now(),
             bounds,
         );
-        if consumed {
+        if consumed && moved {
             self.screens.mark_redraw(output_id);
         }
         consumed

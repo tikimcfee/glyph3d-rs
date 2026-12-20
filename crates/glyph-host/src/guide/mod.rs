@@ -872,7 +872,7 @@ impl GuideWindow {
             .last_draw
             .as_ref()
             .and_then(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y).map(str::to_owned));
-        let Some(hit_id) = hit else {
+        let Some(hit_id) = hit.filter(|id| id != "guide:body" && id != "guide:sidebar") else {
             if self.search_focused {
                 self.search_focused = false;
                 return (true, GuideOutcome::Redraw);
@@ -1358,6 +1358,27 @@ mod tests {
         assert_eq!(g.active_section_id(), Some("companion-tinytab"));
         assert!(g.search_query.is_empty());
         assert!(g.handle_mouse_release(MouseButton::Left));
+
+        // Clicking non-link body text while search is focused blurs search without leaving Guide.
+        let (rect, dl) = g.build_draw_list(vp(), &theme);
+        let search_pt = hit_center(rect, &dl, "guide:search:input");
+        let _ = g.handle_mouse_press(search_pt, vp(), MouseButton::Left, &theme);
+        let _ = g.handle_mouse_release(MouseButton::Left);
+        assert!(g.is_search_focused());
+        let body_hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "guide:body")
+            .expect("guide:body");
+        let blank_body_pt = Vec2::new(
+            rect.x + body_hb.rect[0] + body_hb.rect[2] - 24.0,
+            rect.y + body_hb.rect[1] + body_hb.rect[3] - 12.0,
+        );
+        let (consumed_body, body_outcome) =
+            g.handle_mouse_press(blank_body_pt, vp(), MouseButton::Left, &theme);
+        assert!(consumed_body && body_outcome == GuideOutcome::Redraw);
+        assert!(!g.is_search_focused());
+        let _ = g.handle_mouse_release(MouseButton::Left);
 
         // Clicking outside Guide yields search focus without swallowing the click.
         let (rect, dl) = g.build_draw_list(vp(), &theme);

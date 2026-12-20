@@ -424,6 +424,7 @@ impl SettingsWindow {
         self.search_focused = false;
         self.search_scope_all = true;
         self.scroll.reset();
+        self.last_metrics = SettingsListMetrics::default();
         self.recorder = None;
         self.editing = None;
         self.last_draw = None;
@@ -441,6 +442,7 @@ impl SettingsWindow {
         self.search_focused = false;
         self.search_scope_all = true;
         self.scroll.reset();
+        self.last_metrics = SettingsListMetrics::default();
         self.recorder = None;
         self.editing = None;
         self.last_draw = None;

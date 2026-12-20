@@ -1128,7 +1128,8 @@ impl DockController {
 
     /// Hit-aware mouse wheel handler over the dock sidebar: scrolls `Apps` when the `Apps` tab is
     /// active (or over `dock:app_list`), `GROUPS` when over `dock:hidden_list`, otherwise
-    /// `OTHER WINDOWS`. Consumes all scroll events inside `dock_rect` so they never leak below.
+    /// `OTHER WINDOWS`. Consumes all scroll events inside `dock_rect` so they never leak below;
+    /// returns `(consumed, moved)`.
     pub fn on_mouse_wheel_in_dock(
         &mut self,
         screen_px: Vec2,
@@ -1137,12 +1138,12 @@ impl DockController {
         wheel: VerticalWheel,
         now: Instant,
         bounds: DockListScrollBounds,
-    ) -> bool {
+    ) -> (bool, bool) {
         let Some(rect) = dock_rect else {
-            return false;
+            return (false, false);
         };
         if !rect.contains(screen_px) {
-            return false;
+            return (false, false);
         }
         let hits_region = |region_id: &str| {
             dock_draw_list.is_some_and(|dl| {
@@ -1160,23 +1161,17 @@ impl DockController {
         let over_apps = self.active_tab == DockTab::Apps || hits_region("dock:app_list");
         let over_hidden = !over_apps && hits_region("dock:hidden_list");
 
-        if over_apps {
+        let moved = if over_apps {
             self.sync_app_bounds(bounds.live_apps);
-            if !self.config.collapsed {
-                let _ = wheel.apply(&mut self.app_scroll, now);
-            }
+            !self.config.collapsed && wheel.apply(&mut self.app_scroll, now)
         } else if over_hidden {
             self.sync_hidden_bounds(bounds.hidden_terminals);
-            if !self.config.collapsed {
-                let _ = wheel.apply(&mut self.hidden_scroll, now);
-            }
+            !self.config.collapsed && wheel.apply(&mut self.hidden_scroll, now)
         } else {
             self.sync_surface_bounds(bounds.open_surfaces);
-            if !self.config.collapsed {
-                let _ = wheel.apply(&mut self.surface_scroll, now);
-            }
-        }
-        true
+            !self.config.collapsed && wheel.apply(&mut self.surface_scroll, now)
+        };
+        (true, moved)
     }
 }
 
@@ -1567,47 +1562,59 @@ mod tests {
         };
 
         // Outside dock -> not consumed.
-        assert!(!ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(400.0, 400.0),
-            Some(rect),
-            None,
-            VerticalWheel::Lines(1.0),
-            now,
-            b((400.0, 300.0), (0.0, 0.0)),
-        ));
+        assert_eq!(
+            ctrl.on_mouse_wheel_in_dock(
+                Vec2::new(400.0, 400.0),
+                Some(rect),
+                None,
+                VerticalWheel::Lines(1.0),
+                now,
+                b((400.0, 300.0), (0.0, 0.0)),
+            ),
+            (false, false)
+        );
 
         // Trackpad pixel scroll moves 1:1 exact and clamps cleanly at max_scroll_px = 100.
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(100.0, 400.0),
-            Some(rect),
-            None,
-            VerticalWheel::Pixels(250.0),
-            now,
-            b((400.0, 300.0), (0.0, 0.0)),
-        ));
+        assert_eq!(
+            ctrl.on_mouse_wheel_in_dock(
+                Vec2::new(100.0, 400.0),
+                Some(rect),
+                None,
+                VerticalWheel::Pixels(250.0),
+                now,
+                b((400.0, 300.0), (0.0, 0.0)),
+            ),
+            (true, true)
+        );
         assert!((ctrl.surface_scroll_px() - 100.0).abs() < 1e-3);
         assert_eq!(ctrl.step_scroll(1.0 / 60.0), (false, false));
 
         // Single upward pixel delta immediately pulls back from 100 (zero dead-zone overshoot).
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(100.0, 400.0),
-            Some(rect),
-            None,
-            VerticalWheel::Pixels(-35.0),
-            now,
-            b((400.0, 300.0), (0.0, 0.0)),
-        ));
+        assert_eq!(
+            ctrl.on_mouse_wheel_in_dock(
+                Vec2::new(100.0, 400.0),
+                Some(rect),
+                None,
+                VerticalWheel::Pixels(-35.0),
+                now,
+                b((400.0, 300.0), (0.0, 0.0)),
+            ),
+            (true, true)
+        );
         assert!((ctrl.surface_scroll_px() - 65.0).abs() < 1e-3);
 
         // Discrete line scroll glides crisply and settles to 0 Hz idle.
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(100.0, 400.0),
-            Some(rect),
-            None,
-            VerticalWheel::Lines(-1.0),
-            now,
-            b((400.0, 300.0), (0.0, 0.0)),
-        ));
+        assert_eq!(
+            ctrl.on_mouse_wheel_in_dock(
+                Vec2::new(100.0, 400.0),
+                Some(rect),
+                None,
+                VerticalWheel::Lines(-1.0),
+                now,
+                b((400.0, 300.0), (0.0, 0.0)),
+            ),
+            (true, true)
+        );
         assert!(ctrl.surface_scroll_px() < 65.0);
         let mut steps = 0;
         loop {
@@ -1620,26 +1627,32 @@ mod tests {
         }
         assert!((ctrl.surface_scroll_px() - (65.0 - DOCK_SURFACE_WHEEL_PX)).abs() < 1e-3);
 
-        // When all surfaces fit (`content <= viewport`), scrolling stays pinned at 0.
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(100.0, 400.0),
-            Some(rect),
-            None,
-            VerticalWheel::Lines(3.0),
-            now,
-            b((150.0, 300.0), (0.0, 0.0)),
-        ));
+        // When all surfaces fit (`content <= viewport`), scrolling is consumed without redrawing.
+        assert_eq!(
+            ctrl.on_mouse_wheel_in_dock(
+                Vec2::new(100.0, 400.0),
+                Some(rect),
+                None,
+                VerticalWheel::Lines(3.0),
+                now,
+                b((150.0, 300.0), (0.0, 0.0)),
+            ),
+            (true, false)
+        );
         assert_eq!(ctrl.surface_scroll_px(), 0.0);
 
         // Shrinking the list clamps existing scroll cleanly.
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(100.0, 400.0),
-            Some(rect),
-            None,
-            VerticalWheel::Pixels(200.0),
-            now,
-            b((600.0, 200.0), (0.0, 0.0)),
-        ));
+        assert_eq!(
+            ctrl.on_mouse_wheel_in_dock(
+                Vec2::new(100.0, 400.0),
+                Some(rect),
+                None,
+                VerticalWheel::Pixels(200.0),
+                now,
+                b((600.0, 200.0), (0.0, 0.0)),
+            ),
+            (true, true)
+        );
         assert!((ctrl.surface_scroll_px() - 200.0).abs() < 1e-3);
         ctrl.sync_surface_bounds(DockViewportBounds {
             content_height: 240.0,
@@ -1875,14 +1888,17 @@ mod tests {
         let h_pt = Vec2::new(hidden_box.rect[0] + 40.0, hidden_box.rect[1] + 20.0);
         let h_step = 24.0_f32.min(bounds.hidden_terminals.max_scroll_px());
         assert!(h_step > 0.0);
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            h_pt,
-            Some(rect),
-            Some(&dl),
-            VerticalWheel::Pixels(h_step),
-            now,
-            bounds,
-        ));
+        assert_eq!(
+            ctrl.on_mouse_wheel_in_dock(
+                h_pt,
+                Some(rect),
+                Some(&dl),
+                VerticalWheel::Pixels(h_step),
+                now,
+                bounds,
+            ),
+            (true, true)
+        );
         assert!((ctrl.hidden_scroll_px() - h_step).abs() < 1e-3);
         assert_eq!(ctrl.surface_scroll_px(), 0.0);
 
@@ -1890,14 +1906,17 @@ mod tests {
         let o_pt = Vec2::new(open_box.rect[0] + 40.0, open_box.rect[1] + 20.0);
         let o_step = 30.0_f32.min(bounds.open_surfaces.max_scroll_px());
         assert!(o_step > 0.0);
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            o_pt,
-            Some(rect),
-            Some(&dl),
-            VerticalWheel::Pixels(o_step),
-            now,
-            bounds,
-        ));
+        assert_eq!(
+            ctrl.on_mouse_wheel_in_dock(
+                o_pt,
+                Some(rect),
+                Some(&dl),
+                VerticalWheel::Pixels(o_step),
+                now,
+                bounds,
+            ),
+            (true, true)
+        );
         assert!((ctrl.surface_scroll_px() - o_step).abs() < 1e-3);
         assert!((ctrl.hidden_scroll_px() - h_step).abs() < 1e-3);
 
@@ -1934,14 +1953,17 @@ mod tests {
         assert_eq!(mixed_dl.hit_test(c_pt.x, c_pt.y), Some("dock:close:77"));
         let mut ctrl2 = DockController::new(DockConfig::default());
         let c_step = 20.0_f32.min(mixed_bounds.hidden_terminals.max_scroll_px());
-        assert!(ctrl2.on_mouse_wheel_in_dock(
-            c_pt,
-            Some(rect),
-            Some(&mixed_dl),
-            VerticalWheel::Pixels(c_step),
-            now,
-            mixed_bounds,
-        ));
+        assert_eq!(
+            ctrl2.on_mouse_wheel_in_dock(
+                c_pt,
+                Some(rect),
+                Some(&mixed_dl),
+                VerticalWheel::Pixels(c_step),
+                now,
+                mixed_bounds,
+            ),
+            (true, true)
+        );
         assert!((ctrl2.hidden_scroll_px() - c_step).abs() < 1e-3);
         assert_eq!(ctrl2.surface_scroll_px(), 0.0);
     }
@@ -2048,14 +2070,17 @@ mod tests {
 
         // Wheel scroll on Apps tab scrolls only app_scroll.
         let now = Instant::now();
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(80.0, 220.0),
-            Some(rect),
-            Some(&apps_dl),
-            VerticalWheel::Pixels(74.0),
-            now,
-            bounds,
-        ));
+        assert_eq!(
+            ctrl.on_mouse_wheel_in_dock(
+                Vec2::new(80.0, 220.0),
+                Some(rect),
+                Some(&apps_dl),
+                VerticalWheel::Pixels(74.0),
+                now,
+                bounds,
+            ),
+            (true, true)
+        );
         assert!((ctrl.app_scroll_px() - 74.0).abs() < 1e-3);
         assert_eq!(ctrl.surface_scroll_px(), 0.0);
         assert_eq!(ctrl.hidden_scroll_px(), 0.0);

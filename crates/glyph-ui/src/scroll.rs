@@ -685,7 +685,7 @@ mod tests {
         s.on_line_delta(1.0, t0);
         assert!((s.target_px() - 30.0).abs() < 1e-3);
 
-        // Rapid notches within 160ms ramp up toward 2.5x.
+        // Rapid notches within 120ms ramp up toward 1.75x.
         let t1 = t0 + Duration::from_millis(40);
         s.on_line_delta(1.0, t1);
         let step2 = s.target_px() - 30.0;
@@ -702,7 +702,7 @@ mod tests {
             let delta = s.target_px() - prev;
             assert!(
                 delta <= 30.0 * RAPID_FLICK_MAX_MULT + 1e-3,
-                "accel must cap at 2.5x, got {delta}"
+                "accel must cap at 1.75x, got {delta}"
             );
         }
 
@@ -717,7 +717,7 @@ mod tests {
             "direction reversal must cancel forward ease and use 1.0x step"
         );
 
-        // Pause longer than 160ms resets acceleration back to 1.0x.
+        // Pause longer than 120ms resets acceleration back to 1.0x.
         s.snap();
         let after_pause = now + Duration::from_millis(300);
         let before = s.target_px();
@@ -999,50 +999,58 @@ mod tests {
     fn discrete_wheel_has_monotonic_deceleration_zero_ease_in_and_crisp_settle() {
         for hz in [60.0_f32, 120.0_f32, 240.0_f32] {
             let dt = 1.0 / hz;
-            let mut s = ScrollState::new();
-            s.set_bounds(2000.0, 400.0);
-            let t0 = Instant::now();
+            // Verify both nominal cadence and a 2ms post-hover opening tick remain strictly
+            // decelerating (no ease-in) and settle crisply within 140ms.
+            for first_tick_dt in [dt, 0.002_f32] {
+                let mut s = ScrollState::new();
+                s.set_bounds(2000.0, 400.0);
+                let t0 = Instant::now();
 
-            assert!(s.on_line_delta(1.0, t0));
-            let frame1 = s.offset_px();
-            assert!(frame1 > 0.0, "{hz}Hz: frame 1 must move immediately");
+                assert!(s.on_line_delta(1.0, t0));
+                let kick = s.offset_px();
+                assert!(kick > 0.0, "{hz}Hz: frame 1 must move immediately");
 
-            // Even if tick_frame fires 2ms later (dt starvation after cursor hover), Frame 1 +
-            // subsequent refresh frames must remain strictly decelerating with no ease-in.
-            let mut prev_step = frame1;
-            let mut elapsed = 0.0_f32;
-            let settled_changed;
-            loop {
-                let before = s.offset_px();
-                let (moved, animating) = s.step_with_change(dt);
-                let delta = s.offset_px() - before;
-                elapsed += dt;
-                if animating {
-                    assert!(moved);
-                    assert!(
-                        delta <= prev_step + 1e-3,
-                        "{hz}Hz ease-in detected: step {delta} > prev {prev_step}"
-                    );
-                    prev_step = delta;
-                } else {
-                    settled_changed = moved;
-                    break;
+                // First frame includes the immediate opening kick + first tick step.
+                let (m0, a0) = s.step_with_change(first_tick_dt);
+                assert!(
+                    m0 && a0,
+                    "{hz}Hz (first_dt={first_tick_dt}): should ease smoothly"
+                );
+                let mut prev_step = s.offset_px();
+                let mut elapsed = first_tick_dt;
+                let settled_changed;
+                loop {
+                    let before = s.offset_px();
+                    let (moved, animating) = s.step_with_change(dt);
+                    let delta = s.offset_px() - before;
+                    elapsed += dt;
+                    if animating {
+                        assert!(moved);
+                        assert!(
+                            delta <= prev_step + 1e-3,
+                            "{hz}Hz (first_dt={first_tick_dt}) ease-in detected: step {delta} > prev {prev_step}"
+                        );
+                        prev_step = delta;
+                    } else {
+                        settled_changed = moved;
+                        break;
+                    }
+                    assert!(elapsed < 0.25, "{hz}Hz settle took too long ({elapsed}s)");
                 }
-                assert!(elapsed < 0.25, "{hz}Hz settle took too long ({elapsed}s)");
+                assert!(
+                    settled_changed,
+                    "{hz}Hz: final snapping step must report moved=true for final frame paint"
+                );
+                assert!(
+                    (s.offset_px() - DEFAULT_LINE_HEIGHT_PX).abs() < 1e-4,
+                    "{hz}Hz must settle cleanly on target"
+                );
+                assert!(
+                    elapsed <= 0.14,
+                    "{hz}Hz crisp glide should settle within 140ms, took {elapsed:.3}s"
+                );
+                assert_eq!(s.step_with_change(dt), (false, false));
             }
-            assert!(
-                settled_changed,
-                "{hz}Hz: final snapping step must report moved=true for final frame paint"
-            );
-            assert!(
-                (s.offset_px() - DEFAULT_LINE_HEIGHT_PX).abs() < 1e-4,
-                "{hz}Hz must settle cleanly on target"
-            );
-            assert!(
-                elapsed <= 0.14,
-                "{hz}Hz crisp glide should settle within 140ms, took {elapsed:.3}s"
-            );
-            assert_eq!(s.step_with_change(dt), (false, false));
         }
     }
 

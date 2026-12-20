@@ -522,7 +522,7 @@ impl StageApp {
             None => ControlResponse::err(
                 id,
                 format!(
-                    "unknown settings tab '{tab_name}' (expected keybindings, colors, geometry, or behavior)"
+                    "unknown settings tab '{tab_name}' (expected keybindings, colors, fonts, geometry, or behavior)"
                 ),
             ),
         }

@@ -124,7 +124,7 @@ pub struct SettingsSearchModel {
 pub enum SettingsSearchItem {
     Keybind(SettingsKeybindRow),
     Property {
-        /// Short category badge shown beside the property label (e.g. `"Colors"`, `"Geometry"`, `"Behavior"`).
+        /// Short category badge shown beside the property label (e.g. `"Colors"`, `"Fonts"`, `"Layout"`, `"Behavior"`).
         category: String,
         row: SettingsPropertyRow,
     },
@@ -793,7 +793,6 @@ impl Painter<'_> {
         let Some(vp) = clip_to_bounds([x, y, w, vp_h], self.dl.size) else {
             return;
         };
-        self.hit("settings:scroll_area", vp);
 
         if total == 0 && (is_search || !model.search.query.trim().is_empty()) {
             self.no_matches(vp);
