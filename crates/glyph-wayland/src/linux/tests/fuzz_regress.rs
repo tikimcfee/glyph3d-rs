@@ -426,6 +426,60 @@ fn wl_output_entries_outlive_release_and_disconnect() {
     );
 }
 
+/// A client may bind `wl_output` as often as it has object ids (65,536). Each bind used to
+/// walk every object of every client for the binder's surfaces, and (once bindings were
+/// dropped with their objects) each binding dropped at a disconnect walked every binding:
+/// 60,000 of them took 5 s to bind and 0.4 s to drop in a release build, on the thread every
+/// client shares. The bound here is on a stall, not on speed: in a build like this one the
+/// binds took 15 s and the drop 12.7 s, and take a third of a second together now.
+#[test]
+fn a_client_with_every_output_binding_it_can_hold_stalls_nobody() {
+    let mut w = World::new();
+    let (c, s) = w.connect();
+    let mut sc = Script::new();
+    let reg = sc.registry();
+    let comp = sc.bind(reg, 1, 6);
+    sc.new_id(
+        comp,
+        wl_compositor::REQ_CREATE_SURFACE,
+        &wl_surface::INTERFACE,
+        vec![],
+    );
+    sc.flush(&mut w, &s);
+    pump(&mut w);
+    drain_client(&s);
+
+    const BINDINGS: usize = 60_000;
+    let binding = std::time::Instant::now();
+    for _ in 0..BINDINGS / 2000 {
+        for _ in 0..2000 {
+            sc.bind(reg, 6, 3);
+        }
+        sc.flush(&mut w, &s);
+        pump(&mut w);
+        drain_client(&s);
+    }
+    let bound = binding.elapsed();
+    assert!(w.srv.core.has_client(c));
+    assert_eq!(w.comp.outputs.len(), BINDINGS);
+
+    drop(s);
+    let leaving = std::time::Instant::now();
+    pump(&mut w);
+    let gone = leaving.elapsed();
+    assert!(!w.srv.core.has_client(c));
+    assert!(w.comp.outputs.is_empty() && w.comp.surfaces.is_empty());
+    println!("{BINDINGS} wl_output bindings: bound in {bound:?}, dropped in {gone:?}");
+    assert!(
+        bound < std::time::Duration::from_secs(10),
+        "binding took {bound:?}"
+    );
+    assert!(
+        gone < std::time::Duration::from_secs(3),
+        "the disconnect took {gone:?}"
+    );
+}
+
 /// Finding: `wl_subsurface.place_above` naming the subsurface's own surface removes it from the
 /// parent's pending stack and then inserts past the end, a panic that `Core::dispatch` turns into
 /// "internal server error" (with the parent's stack already changed). It is a protocol error

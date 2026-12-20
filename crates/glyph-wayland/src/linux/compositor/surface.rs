@@ -932,6 +932,7 @@ impl Compositor {
                 }
                 self.input.surface_gone(k);
                 self.objs.remove(&k);
+                self.surfaces.remove(&k);
                 self.events.push(UiEvent::SurfaceGone { surface: k });
                 self.parent_popup_bounds.remove(&k);
             }
@@ -984,7 +985,7 @@ impl Compositor {
             }
             "wl_output" => {
                 // Released, or its client went: nothing more is sent to it.
-                self.outputs.retain(|&bound| bound != k);
+                self.outputs.remove(&k);
                 self.objs.remove(&k);
             }
             _ => {

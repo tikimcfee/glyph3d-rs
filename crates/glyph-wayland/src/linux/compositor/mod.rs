@@ -21,7 +21,7 @@ use crate::linux::schema::Interface;
 use crate::linux::shm::{self, BufferSpec, Pool};
 use crate::linux::wire::Value;
 pub use geom::{Positioner, Rect};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 pub type SurfKey = (ClientId, u32);
@@ -289,7 +289,12 @@ pub struct Compositor {
     /// Output scale as clients are told it (fractional).
     pub(crate) scale: f64,
     pub(crate) fractional: Vec<(ClientId, u32)>,
-    pub(crate) outputs: Vec<(ClientId, u32)>,
+    /// Every bound `wl_output`, and every `wl_surface`, by client: a bind tells its client's
+    /// surfaces, a new surface is told its client's outputs, and each goes when its object
+    /// does. Ordered sets, so that neither a client's bind nor its leaving walks what the
+    /// other clients hold (or what it holds itself, once for each object).
+    pub(crate) outputs: BTreeSet<(ClientId, u32)>,
+    pub(crate) surfaces: BTreeSet<(ClientId, u32)>,
     pub(crate) dmabuf: Option<dmabuf::DmabufState>,
     pub(crate) drm: Option<Arc<syncobj::Drm>>,
     /// Monotonic per-commit counter for DMA-BUF release matching.
@@ -345,7 +350,8 @@ impl Compositor {
             host_writers: Arc::new(()),
             scale: 1.0,
             fractional: Vec::new(),
-            outputs: Vec::new(),
+            outputs: BTreeSet::new(),
+            surfaces: BTreeSet::new(),
             dmabuf: None,
             drm: None,
             next_commit_id: 1,
@@ -420,13 +426,12 @@ impl Handler for Compositor {
                 );
             }
             "wl_output" => {
-                self.outputs.push((c, id));
+                self.outputs.insert((c, id));
                 self.send_output(core, c, id, version);
                 let client_surfs: Vec<u32> = self
-                    .objs
-                    .iter()
-                    .filter(|((sc, _), o)| *sc == c && matches!(o, Obj::Surface(_)))
-                    .map(|((_, sid), _)| *sid)
+                    .surfaces
+                    .range((c, 0)..=(c, u32::MAX))
+                    .map(|&(_, sid)| sid)
                     .collect();
                 for sid in client_surfs {
                     let _ = core.send(c, sid, wl_surface::EVT_ENTER, vec![Value::Object(id)]);
@@ -467,6 +472,7 @@ impl Handler for Compositor {
                     let sid = uint(&args[0]);
                     self.objs
                         .insert((c, sid), Obj::Surface(Box::new(surface::Surface::new())));
+                    self.surfaces.insert((c, sid));
                     if o.version >= 6 {
                         let _ = core.send(
                             c,
@@ -475,11 +481,8 @@ impl Handler for Compositor {
                             vec![Value::Int(self.output.scale)],
                         );
                     }
-                    for &(oc, oid) in &self.outputs {
-                        if oc == c {
-                            let _ =
-                                core.send(c, sid, wl_surface::EVT_ENTER, vec![Value::Object(oid)]);
-                        }
+                    for &(_, oid) in self.outputs.range((c, 0)..=(c, u32::MAX)) {
+                        let _ = core.send(c, sid, wl_surface::EVT_ENTER, vec![Value::Object(oid)]);
                     }
                 }
                 wl_compositor::REQ_CREATE_REGION => {
