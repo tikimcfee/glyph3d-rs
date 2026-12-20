@@ -518,6 +518,15 @@ pub trait AcceptHandler {
     /// Handles an authenticated peer that acquired a [`ClientSlotGuard`].
     fn on_accept(&mut self, stream: UnixStream, slot: ClientSlotGuard);
 
+    /// `max_clients` is reached and another peer waits: the handler may end one of its clients
+    /// to make room. Return `true` only once that client's [`ClientSlotGuard`] is dropped; the
+    /// waiting peer is then given the slot. The default ends nobody, and the peer goes to
+    /// [`AcceptHandler::on_overflow`]: connections that sit idle then hold their slots for as
+    /// long as they like, and a server whose clients can do that should make room.
+    fn make_room(&mut self) -> bool {
+        false
+    }
+
     /// Handles a peer rejected because `max_clients` is already reached.
     fn on_overflow(&mut self, stream: UnixStream) {
         let _ = stream.shutdown(Shutdown::Both);
@@ -574,7 +583,8 @@ impl ReserveFd {
 ///   when zero clients are active, caller-side `rearm_if_paused` is the wake signal because no
 ///   kernel event notifies when an unrelated descriptor closes elsewhere in the process).
 /// - Verifies peer UID via [`verify_peer_uid`]; unauthorized peers go to [`AcceptHandler::on_reject`].
-/// - Enforces `config.max_clients` atomically; overflow peers go to [`AcceptHandler::on_overflow`].
+/// - Enforces `config.max_clients` atomically; a peer past it is given the slot the handler frees
+///   in [`AcceptHandler::make_room`], or goes to [`AcceptHandler::on_overflow`].
 pub fn run_accept_loop(
     listener: UnixListener,
     state: AcceptLoopState,
@@ -675,8 +685,14 @@ pub fn run_accept_loop(
                     }
                     handler.on_reap();
                     if let Some(cap) = config.max_clients {
-                        if state.active_clients.fetch_add(1, Ordering::AcqRel) >= cap {
-                            state.active_clients.fetch_sub(1, Ordering::AcqRel);
+                        let take_slot = || {
+                            let taken = state.active_clients.fetch_add(1, Ordering::AcqRel) < cap;
+                            if !taken {
+                                state.active_clients.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            taken
+                        };
+                        if !take_slot() && !(handler.make_room() && take_slot()) {
                             handler.on_overflow(stream);
                             continue;
                         }
@@ -762,8 +778,17 @@ pub fn run_accept_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Locked;
     use std::io::{Read, Write};
     use std::sync::atomic::AtomicU64;
+    use std::sync::Mutex;
+
+    /// A child being spawned holds a copy of every descriptor this process has open until it
+    /// execs, a held lock file or a listening socket among them. A test that spawns holds this
+    /// while it does, and a test whose outcome depends on nobody else holding its descriptors
+    /// holds it meanwhile: run together without it, the stale-socket takeover found its lock
+    /// still held in 9 runs of 80.
+    static DESCRIPTORS: Mutex<()> = Mutex::new(());
 
     #[cfg(target_os = "linux")]
     impl AcceptLoopHandle {
@@ -799,6 +824,7 @@ mod tests {
 
     #[test]
     fn bound_socket_rejects_regular_file_symlink_and_active_listener_and_guards_dev_ino() {
+        let _descriptors = DESCRIPTORS.locked();
         let scratch = Scratch::new("bind");
         let reg = scratch.0.join("reg.sock");
         fs::write(&reg, b"keep").expect("write reg");
@@ -919,6 +945,108 @@ mod tests {
         assert!(!handle.is_alive());
     }
 
+    #[test]
+    fn a_handler_that_makes_room_has_the_waiting_peer_take_the_freed_slot() {
+        let scratch = Scratch::new("room");
+        let sock = scratch.0.join("srv.sock");
+        let mut bound = BoundSocket::bind_private(&sock, BindOptions::default()).expect("bind");
+        let listener = bound.take_listener().expect("listener");
+        let (handle, state) = AcceptLoopHandle::pair().expect("pair");
+        let (overflow_tx, overflow_rx) = mpsc::channel();
+
+        /// Holds its clients itself, greets each with its number, and ends the oldest for a
+        /// newcomer unless told not to.
+        struct Evicting {
+            held: std::collections::VecDeque<(UnixStream, ClientSlotGuard)>,
+            accepted: u8,
+            make_room: Arc<AtomicBool>,
+            overflow_tx: mpsc::Sender<()>,
+        }
+        impl AcceptHandler for Evicting {
+            fn on_accept(&mut self, mut s: UnixStream, slot: ClientSlotGuard) {
+                self.accepted += 1;
+                let _ = s.write_all(&[b'0' + self.accepted]);
+                self.held.push_back((s, slot));
+            }
+            fn make_room(&mut self) -> bool {
+                if !self.make_room.load(Ordering::Acquire) {
+                    return false;
+                }
+                match self.held.pop_front() {
+                    Some((s, slot)) => {
+                        let _ = s.shutdown(Shutdown::Both);
+                        drop(slot);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            fn on_overflow(&mut self, mut s: UnixStream) {
+                let _ = s.write_all(b"F");
+                let _ = s.shutdown(Shutdown::Both);
+                let _ = self.overflow_tx.send(());
+            }
+        }
+
+        let make_room = Arc::new(AtomicBool::new(true));
+        let switch = Arc::clone(&make_room);
+        let thread = thread::spawn(move || {
+            let mut h = Evicting {
+                held: std::collections::VecDeque::new(),
+                accepted: 0,
+                make_room: switch,
+                overflow_tx,
+            };
+            run_accept_loop(
+                listener,
+                state,
+                AcceptConfig {
+                    expected_uid: current_euid(),
+                    max_clients: Some(2),
+                    nonblocking_streams: false,
+                },
+                &mut h,
+            );
+        });
+        let connect = || {
+            let mut c = UnixStream::connect(&sock).expect("connect");
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut greeting = [0u8; 1];
+            c.read_exact(&mut greeting).expect("a greeting");
+            (c, greeting[0])
+        };
+
+        let (mut c1, g1) = connect();
+        let (_c2, g2) = connect();
+        assert_eq!((g1, g2), (b'1', b'2'));
+        // Both slots are taken: the third is let in, and the first is the one that ends.
+        let (_c3, g3) = connect();
+        assert_eq!(
+            g3, b'3',
+            "the waiting peer was refused although room was made"
+        );
+        let mut rest = [0u8; 1];
+        assert_eq!(c1.read(&mut rest).expect("end of stream"), 0);
+        assert_eq!(
+            handle.active_clients(),
+            2,
+            "the freed slot was not the one taken"
+        );
+        assert!(overflow_rx.try_recv().is_err());
+
+        // A handler that makes no room: the peer overflows, as before.
+        make_room.store(false, Ordering::Release);
+        let (_c4, g4) = connect();
+        assert_eq!(g4, b'F');
+        overflow_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("overflow event");
+        assert_eq!(handle.active_clients(), 2);
+
+        handle.signal_shutdown();
+        thread.join().expect("join accept thread");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn accept_loop_survives_emfile_without_exiting_or_spinning() {
@@ -928,13 +1056,19 @@ mod tests {
             return;
         }
         let exe = std::env::current_exe().expect("current_exe");
-        let output = std::process::Command::new(exe)
-            .env(CHILD_ENV, "1")
-            .arg("--exact")
-            .arg("server::tests::accept_loop_survives_emfile_without_exiting_or_spinning")
-            .arg("--nocapture")
-            .output()
-            .expect("spawn EMFILE child");
+        let child = {
+            let _spawning = DESCRIPTORS.locked();
+            std::process::Command::new(exe)
+                .env(CHILD_ENV, "1")
+                .arg("--exact")
+                .arg("server::tests::accept_loop_survives_emfile_without_exiting_or_spinning")
+                .arg("--nocapture")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn EMFILE child")
+        };
+        let output = child.wait_with_output().expect("EMFILE child's output");
         assert!(
             output.status.success(),
             "EMFILE child failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
