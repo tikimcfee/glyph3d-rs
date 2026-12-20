@@ -8,6 +8,8 @@ mod config;
 mod context;
 mod control;
 mod frame;
+#[cfg(test)]
+mod frame_pace_tests;
 mod hud;
 mod input;
 mod inspect;
@@ -304,6 +306,27 @@ impl StageApp {
         wake: Arc<dyn Fn() + Send + Sync>,
         launcher: AppLauncher,
     ) -> Self {
+        let terms = terminals::StageTerminals::new(&opts.termd_ns, Arc::clone(&wake));
+        Self::with_terminals(opts, wake, launcher, terms)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_pace(
+        opts: StageOptions,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        launcher: AppLauncher,
+        pace: term_session::PublishPace,
+    ) -> Self {
+        let terms = terminals::StageTerminals::with_pace(&opts.termd_ns, Arc::clone(&wake), pace);
+        Self::with_terminals(opts, wake, launcher, terms)
+    }
+
+    fn with_terminals(
+        opts: StageOptions,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        launcher: AppLauncher,
+        terms: terminals::StageTerminals,
+    ) -> Self {
         let now = Instant::now();
         let palette = CommandPalette::new(opts.wm_mod);
         let wm_mod_cli_override = opts.wm_mod_explicit.then_some(opts.wm_mod);
@@ -322,7 +345,6 @@ impl StageApp {
             allow_dir: opts.plugin_dir.clone(),
             initial_plugin: opts.ui_plugin.clone(),
         });
-        let terms = terminals::StageTerminals::new(&opts.termd_ns, Arc::clone(&wake));
         let (repo_load_tx, repo_load_rx) = mpsc::channel();
         Self {
             opts,

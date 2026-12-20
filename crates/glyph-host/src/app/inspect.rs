@@ -390,6 +390,7 @@ impl StageApp {
             Some(HostProvider::Terminal(t)) => {
                 let scr = provider.and_then(|p| p.as_provider().cell_screen());
                 let (cw, ch) = t.cell_size();
+                let stats = t.session_stats();
                 Some(serde_json::json!({
                     "termd_id": t.termd_id(),
                     "cols": scr.as_ref().map_or(0, |s| s.cols),
@@ -399,6 +400,10 @@ impl StageApp {
                     "font_px_override": t.font_size_override(),
                     "generation": scr.as_ref().map_or(0, |s| s.generation),
                     "waiting": t.waiting_why(),
+                    "publishes": stats.map_or(0, |s| s.publishes),
+                    "cells_frames": stats.map_or(0, |s| s.cells_frames),
+                    "room_waits": stats.map_or(0, |s| s.room_waits),
+                    "grants": stats.map_or(0, |s| s.grants),
                 }))
             }
             _ => None,

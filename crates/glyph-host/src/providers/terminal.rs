@@ -691,6 +691,9 @@ pub struct TerminalProvider {
     pending_clipboard_writes: Vec<ClipboardWrite>,
     unregistered: bool,
     registered_emitted: bool,
+    /// Set by [`SurfaceProvider::poll`] when `session.pump()` consumed a screen, mode, or
+    /// fill-delta publication from a live session (which may have spent the session's `room`).
+    took_session_news: bool,
     #[cfg(test)]
     pending_test_meta: Option<(Option<String>, Option<bool>)>,
 }
@@ -823,6 +826,7 @@ impl TerminalProvider {
             pending_clipboard_writes: Vec::new(),
             unregistered: false,
             registered_emitted: false,
+            took_session_news: false,
             #[cfg(test)]
             pending_test_meta: None,
         }
@@ -1254,6 +1258,71 @@ impl TerminalProvider {
     #[must_use]
     pub fn is_live(&self) -> bool {
         matches!(self.backend, TerminalBackend::Live(_))
+    }
+
+    /// Tell the underlying live session that its latest screen was presented in a frame (or
+    /// that its news was taken on a shown renderable output with nothing to present). No-op
+    /// while waiting.
+    pub fn frame_presented(&self) {
+        if let TerminalBackend::Live(session) = &self.backend {
+            session.frame_presented();
+        }
+    }
+
+    /// Whether the last [`SurfaceProvider::poll`] consumed a screen, mode, or fill-delta
+    /// publication from a live session (which may have spent `room`). Drains the flag.
+    pub fn take_session_screen_news(&mut self) -> bool {
+        std::mem::take(&mut self.took_session_news)
+    }
+
+    /// Whether the underlying live session is parked waiting for [`Self::frame_presented`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn waiting_for_frame(&self) -> bool {
+        match &self.backend {
+            TerminalBackend::Live(session) => session.waiting_for_frame(),
+            TerminalBackend::Waiting { .. } | TerminalBackend::Mock { .. } => false,
+        }
+    }
+
+    /// Live throughput/pacing counters of the underlying session, when attached.
+    #[must_use]
+    pub fn session_stats(&self) -> Option<term_session::SessionStats> {
+        match &self.backend {
+            TerminalBackend::Live(session) => Some(session.stats()),
+            TerminalBackend::Waiting { .. } => None,
+            #[cfg(test)]
+            TerminalBackend::Mock { .. } => None,
+        }
+    }
+
+    /// Send raw input bytes through the underlying live session (used by tests to insert
+    /// deterministic ordering markers on the session's async write queue).
+    #[cfg(test)]
+    pub fn send_input_for_test(&self, bytes: Vec<u8>) {
+        if let TerminalBackend::Live(session) = &self.backend {
+            session.send_input(bytes);
+        }
+    }
+
+    /// The daemon subscription handle of the underlying live session, when attached.
+    #[cfg(test)]
+    #[must_use]
+    pub fn live_handle_for_test(&self) -> Option<u32> {
+        match &self.backend {
+            TerminalBackend::Live(session) => Some(session.handle()),
+            TerminalBackend::Waiting { .. } | TerminalBackend::Mock { .. } => None,
+        }
+    }
+
+    /// Current modes reported by the underlying live session, when attached.
+    #[cfg(test)]
+    #[must_use]
+    pub fn live_modes_for_test(&self) -> Option<term_cells::Modes> {
+        match &self.backend {
+            TerminalBackend::Live(session) => Some(session.modes()),
+            TerminalBackend::Waiting { .. } | TerminalBackend::Mock { .. } => None,
+        }
     }
 
     /// Why it is waiting, while it is.
@@ -1885,6 +1954,7 @@ impl SurfaceProvider for TerminalProvider {
     }
 
     fn poll(&mut self, _dt_secs: f32) -> Vec<SurfaceMessage> {
+        self.took_session_news = false;
         let mut out = Vec::new();
         if !self.registered_emitted {
             self.registered_emitted = true;
@@ -1901,7 +1971,10 @@ impl SurfaceProvider for TerminalProvider {
         let mut ended = false;
         match &mut self.backend {
             TerminalBackend::Live(session) => {
-                let _pumped = session.pump();
+                let prev_screen_id = session.screen().screen_id;
+                let prev_screen_gen = session.screen().generation;
+                let prev_modes = session.modes();
+                let pumped = session.pump();
                 while let Some(write) = session.take_clipboard_write() {
                     if self.config.osc52_clipboard {
                         self.pending_clipboard_writes.push(write);
@@ -1967,6 +2040,11 @@ impl SurfaceProvider for TerminalProvider {
                 let scrollback_offset = session.scrollback().offset;
                 let alt_screen = session.modes().alt_screen;
                 let gen = session.screen().generation;
+                self.took_session_news = pumped
+                    && (gen != prev_screen_gen
+                        || session.screen().screen_id != prev_screen_id
+                        || session.modes() != prev_modes
+                        || fill_delta.is_some());
                 if !kept && lost.is_none() {
                     if alt_screen != self.last_alt_screen {
                         self.last_alt_screen = alt_screen;

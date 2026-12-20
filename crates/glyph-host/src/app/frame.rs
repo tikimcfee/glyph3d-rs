@@ -158,11 +158,25 @@ impl StageApp {
         marked_any
     }
 
+    #[cfg(test)]
     pub(super) fn poll_providers(&mut self, dt_secs: f32) -> bool {
+        self.poll_providers_with_news(dt_secs).0
+    }
+
+    /// Pump and poll EVERY provider (never gating out any session when woken). Returns
+    /// `(any_changed, polled_term_news)` where `polled_term_news` lists live terminal surfaces
+    /// whose `poll()` consumed a screen, mode, or fill-delta publication from `term-session`.
+    pub(super) fn poll_providers_with_news(&mut self, dt_secs: f32) -> (bool, Vec<SurfaceId>) {
         let mut any_changed = false;
         let mut messages = Vec::new();
-        for provider in self.providers.values_mut() {
+        let mut polled_term_news = Vec::new();
+        for (&sid, provider) in &mut self.providers {
             messages.extend(provider.as_provider_mut().poll(dt_secs));
+            if let HostProvider::Terminal(term) = provider {
+                if term.take_session_screen_news() {
+                    polled_term_news.push(sid);
+                }
+            }
         }
 
         let mut unregistered = Vec::new();
@@ -277,7 +291,26 @@ impl StageApp {
             self.refresh_hovered_terminal_link_from_cursor();
         }
 
-        any_changed
+        (any_changed, polled_term_news)
+    }
+
+    /// Grant `frame_presented()` at once for any shown terminal on a renderable output whose
+    /// live session delivered screen/mode news on this tick without scheduling a redraw/present
+    /// (for example: mode-only `EVENT state`, unchanged screen fill, or frozen `"Closing."` /
+    /// reconnecting view). Hidden terminals (inactive workspace/tab) and terminals on occluded
+    /// or `0x0` outputs receive NOTHING so they remain at 0 Hz until revealed.
+    pub(super) fn grant_shown_terminals_without_present(&mut self, candidates: &[SurfaceId]) {
+        for &sid in candidates {
+            let Some(out_id) = self.shown_output_of_surface(sid) else {
+                continue;
+            };
+            if !self.screens.is_output_renderable(out_id) || self.screens.needs_redraw(out_id) {
+                continue;
+            }
+            if let Some(HostProvider::Terminal(term)) = self.providers.get(&sid) {
+                term.frame_presented();
+            }
+        }
     }
 
     pub(super) fn drain_wm_effects(&mut self) {
@@ -864,11 +897,19 @@ impl StageApp {
         // Upload/import frames BEFORE `poll_providers` so failed GPU imports cancel their pending
         // commit/ack before `WmState` observes them.
         let _pixels_uploaded = self.upload_provider_pixels();
-        let providers_damaged = self.poll_providers(dt);
+        let (mut providers_damaged, mut polled_term_news) = self.poll_providers_with_news(dt);
         let fleet_spawn_dirty = self.drain_fleet_spawn_events();
         let repo_loads_dirty = self.drain_pending_repo_loads();
         self.drain_wm_effects();
-        let terminals_dirty = self.sync_terminals();
+        let (terminals_dirty, attached_any) = self.sync_terminals_with_attached();
+        if attached_any {
+            // Pump any newly-attached session on the same tick so pre-attach `has_news` is
+            // cleared (no missed wake) and the first drawn frame shows its live screen.
+            let (attached_damaged, attached_news) = self.poll_providers_with_news(0.0);
+            providers_damaged |= attached_damaged;
+            polled_term_news.extend(attached_news);
+            self.drain_wm_effects();
+        }
 
         let non_anim_dirty = clipboard_reads_dirty
             || fleet_dirty
@@ -1031,6 +1072,9 @@ impl StageApp {
         };
         if global_redraw_needed {
             self.screens.mark_redraw_all();
+        }
+        if !polled_term_news.is_empty() {
+            self.grant_shown_terminals_without_present(&polled_term_news);
         }
 
         let any_redraw_scheduled = global_redraw_needed

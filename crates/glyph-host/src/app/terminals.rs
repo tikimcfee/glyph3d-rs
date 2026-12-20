@@ -82,13 +82,24 @@ pub(super) struct StageTerminals {
     pub(super) folds: BTreeMap<String, bool>,
     /// One Stage per namespace: held for the process's life, released by the kernel on exit.
     pub(super) instance_lock: Option<local_sock::SocketLock>,
+    /// Screen publication pace configured on [`Self::dir`].
+    #[cfg(test)]
+    pace: term_session::PublishPace,
 }
 
 impl StageTerminals {
     pub(super) fn new(namespace: &str, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::with_pace(namespace, wake, term_session::PublishPace::Frames)
+    }
+
+    pub(super) fn with_pace(
+        namespace: &str,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        pace: term_session::PublishPace,
+    ) -> Self {
         let options = HubOptions {
             client_name: crate::TERMD_CLIENT_NAME.to_owned(),
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::new(pace)
         };
         Self {
             dir: TerminalDirectory::new(options, wake),
@@ -110,7 +121,14 @@ impl StageTerminals {
             unseen: HashSet::new(),
             held: HashSet::new(),
             instance_lock: None,
+            #[cfg(test)]
+            pace,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn pace(&self) -> term_session::PublishPace {
+        self.pace
     }
 
     /// The target behind a dock group key ([`group_key`]).
@@ -1325,7 +1343,14 @@ impl StageApp {
 
     /// Brings terminal windows in line with the directory: finished requests attach or say why,
     /// then [`crate::terminal_plan::plan`]'s steps run. Returns whether anything changed.
+    #[cfg(test)]
     pub(super) fn sync_terminals(&mut self) -> bool {
+        self.sync_terminals_with_attached().0
+    }
+
+    /// Brings terminal windows in line with the directory, returning `(changed, attached_any)`
+    /// where `attached_any` is true when at least one `Live` session attached on this call.
+    pub(super) fn sync_terminals_with_attached(&mut self) -> (bool, bool) {
         let dir_ver = self.terms.dir.snapshot_version();
         let moved = dir_ver != self.terms.snapshot.version;
         let has_pending = self.terms.dir.has_pending();
@@ -1364,7 +1389,7 @@ impl StageApp {
                     .iter()
                     .all(|sid| providers.contains_key(sid));
             if steady_sets {
-                return false;
+                return (false, false);
             }
         }
 
@@ -1414,6 +1439,7 @@ impl StageApp {
             }
         }
 
+        let mut attached_any = false;
         let mut attached_to_label: Vec<(Target, String, String)> = Vec::new();
         for done in self.terms.dir.take_done() {
             changed = true;
@@ -1429,6 +1455,7 @@ impl StageApp {
             match done.result {
                 Ok(session) => {
                     term.attach(session);
+                    attached_any = true;
                     if let Some(pending_label) = self.terms.pending_spawn_labels.remove(&sid) {
                         attached_to_label.push((
                             term.target().clone(),
@@ -1585,7 +1612,7 @@ impl StageApp {
             self.terms.dir.release(target);
         }
         self.terms.held = held;
-        changed
+        (changed, attached_any)
     }
 
     fn apply_terminal_step(&mut self, step: Step, version: u64) {

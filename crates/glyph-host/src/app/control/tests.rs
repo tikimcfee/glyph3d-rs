@@ -38,8 +38,19 @@ pub(in crate::app) fn test_app(dir: &Path) -> StageApp {
     test_app_waking(dir, Arc::new(|| {}))
 }
 
-/// [`test_app`] with `wake` called whenever its terminals have news.
+/// [`test_app`] with `wake` called whenever its terminals have news. Headless tests never
+/// present frames, so this defaults to [`term_session::PublishPace::Taken`]; use
+/// [`test_app_with_pace`] to opt into [`term_session::PublishPace::Frames`].
 pub(in crate::app) fn test_app_waking(dir: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> StageApp {
+    test_app_with_pace(dir, wake, term_session::PublishPace::Taken)
+}
+
+/// [`test_app_waking`] with an explicit [`term_session::PublishPace`].
+pub(in crate::app) fn test_app_with_pace(
+    dir: &Path,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    pace: term_session::PublishPace,
+) -> StageApp {
     let opts = StageOptions {
         termd_ns: "control-test".to_owned(),
         state_path: Some(dir.join("state.json")),
@@ -47,7 +58,7 @@ pub(in crate::app) fn test_app_waking(dir: &Path, wake: Arc<dyn Fn() + Send + Sy
         ..StageOptions::default()
     };
     let launcher = AppLauncher::with_dirs(dir.join("apps.json"), Vec::<PathBuf>::new());
-    let mut app = StageApp::new(opts, wake, launcher);
+    let mut app = StageApp::with_pace(opts, wake, launcher, pace);
     app.terms.local = Target::bus_stream(dir.join("no-bus.sock"), "nowhere", "control-test");
     app.wm.add_output("test", (1280.0, 800.0), 1.0);
     app

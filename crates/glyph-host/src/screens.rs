@@ -46,6 +46,9 @@ pub struct OutputDrawState {
     pub occluded: bool,
     pub inner_size: (u32, u32),
     pub redraw_requests: u64,
+    /// Consecutive `CurrentSurfaceTexture::Timeout` results since the last successful present,
+    /// resize, reconfigure, or un-occlude. Bounds transient timeout retries without spinning.
+    pub consecutive_acquire_timeouts: u8,
 }
 
 impl OutputDrawState {
@@ -56,6 +59,7 @@ impl OutputDrawState {
             occluded: false,
             inner_size,
             redraw_requests: 0,
+            consecutive_acquire_timeouts: 0,
         }
     }
 
@@ -86,14 +90,21 @@ impl OutputDrawState {
             self.needs_redraw = false;
             false
         } else {
+            self.consecutive_acquire_timeouts = 0;
             self.mark_redraw()
         }
     }
 
-    /// Clear `needs_redraw` (called on present completion and on every early return from
-    /// `render_output`).
+    /// Clear `needs_redraw` (called on early returns from `render_output`).
     pub fn clear_redraw(&mut self) {
         self.needs_redraw = false;
+    }
+
+    /// Record a completed `present()` on this output: clears `needs_redraw` and resets
+    /// `consecutive_acquire_timeouts` so future transient timeouts get a fresh bounded retry.
+    pub fn note_presented(&mut self) {
+        self.needs_redraw = false;
+        self.consecutive_acquire_timeouts = 0;
     }
 }
 
@@ -314,6 +325,9 @@ impl ScreenSet {
         screen.reconfigure(gpu, new_size.width, new_size.height);
         let logical = screen.logical_size;
         let scale = screen.scale_factor;
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.consecutive_acquire_timeouts = 0;
+        }
         self.mark_redraw(output_id);
         Some((output_id, logical, scale))
     }
@@ -426,6 +440,13 @@ impl ScreenSet {
     pub fn clear_redraw(&mut self, output_id: OutputId) {
         if let Some(state) = self.draw_states.get_mut(&output_id) {
             state.clear_redraw();
+        }
+    }
+
+    /// Record that `output_id` successfully presented a frame.
+    pub fn note_output_presented(&mut self, output_id: OutputId) {
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.note_presented();
         }
     }
 

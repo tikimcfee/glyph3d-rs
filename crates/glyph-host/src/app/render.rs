@@ -135,13 +135,23 @@ struct AtlasFollowers<'a> {
     elapsed: f32,
 }
 
+/// Maximum consecutive bounded retries after `CurrentSurfaceTexture::Timeout` on a renderable
+/// output before treating the surface as unable to acquire (preventing spin loops while ensuring
+/// a single transient timeout never strands a shown terminal without a presented frame).
+pub(super) const MAX_ACQUIRE_TIMEOUT_RETRIES: u8 = 1;
+
 /// Outcome of attempting to acquire the current swapchain texture for one output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AcquireOutcome {
     /// Surface lost or outdated: reconfigure and schedule a retry redraw iff renderable.
     Reconfigure,
-    /// Transient or unrecoverable skip (`Timeout`, `Occluded`, `Validation`, `OutOfMemory`):
-    /// clear `needs_redraw` without spinning so `defer_paced_anim` is never poisoned.
+    /// Swapchain acquire timed out: schedule at most [`MAX_ACQUIRE_TIMEOUT_RETRIES`] bounded
+    /// retry redraw while renderable so a transient timeout still delivers the pending screen
+    /// and grants `frame_presented()`, then clear `needs_redraw` without spinning if timeouts
+    /// persist (e.g. a Wayland surface hidden without emitting `WindowEvent::Occluded`).
+    Timeout,
+    /// Occluded or validation skip (`Occluded`, `Validation`): clear `needs_redraw` without
+    /// spinning so `defer_paced_anim` is never poisoned.
     Skip,
 }
 
@@ -171,10 +181,31 @@ pub(super) fn handle_acquire_failure(
 ) -> AcquireRecovery {
     match outcome {
         AcquireOutcome::Reconfigure => {
+            state.consecutive_acquire_timeouts = 0;
             let request_redraw = state.mark_redraw();
             AcquireRecovery {
                 reconfigure: true,
                 request_redraw,
+            }
+        }
+        AcquireOutcome::Timeout => {
+            if state.is_renderable()
+                && state.consecutive_acquire_timeouts < MAX_ACQUIRE_TIMEOUT_RETRIES
+            {
+                state.consecutive_acquire_timeouts += 1;
+                let request_redraw = state.mark_redraw();
+                AcquireRecovery {
+                    reconfigure: false,
+                    request_redraw,
+                }
+            } else {
+                state.consecutive_acquire_timeouts =
+                    state.consecutive_acquire_timeouts.saturating_add(1);
+                state.clear_redraw();
+                AcquireRecovery {
+                    reconfigure: false,
+                    request_redraw: false,
+                }
             }
         }
         AcquireOutcome::Skip => {
@@ -569,6 +600,25 @@ impl StageApp {
         output_id: Option<OutputId>,
         path_str: &str,
     ) -> Result<serde_json::Value, String> {
+        self.capture_output_png_inner(None, output_id, path_str)
+    }
+
+    #[cfg(test)]
+    pub(super) fn capture_output_png_with_gpu(
+        &mut self,
+        gpu: &glyph_gpu::gpu::GpuContext,
+        output_id: Option<OutputId>,
+        path_str: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.capture_output_png_inner(Some(gpu), output_id, path_str)
+    }
+
+    fn capture_output_png_inner(
+        &mut self,
+        gpu_override: Option<&glyph_gpu::gpu::GpuContext>,
+        output_id: Option<OutputId>,
+        path_str: &str,
+    ) -> Result<serde_json::Value, String> {
         let target_out = output_id
             .or(self.wm.seat.active_output)
             .or_else(|| self.screens.output_ids().first().copied())
@@ -591,14 +641,22 @@ impl StageApp {
                 )
             }
         };
-        if self.gpu.is_none() || self.compositor.is_none() {
+        if gpu_override.or(self.gpu.as_ref()).is_none() || self.compositor.is_none() {
             return Err("GPU compositor not initialized".to_owned());
         }
 
         let path = PathBuf::from(path_str);
         verify_capture_target_path(&path)?;
 
+        #[cfg(test)]
+        if let Some(gpu) = gpu_override {
+            self.sync_text_render_config_with_gpu(gpu);
+        } else {
+            self.sync_text_render_config();
+        }
+        #[cfg(not(test))]
         self.sync_text_render_config();
+
         let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(target_out);
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let drag_hint = self.drag.drag_hint_for_output(target_out, &self.wm);
@@ -622,7 +680,9 @@ impl StageApp {
             drag_hint,
             glyph_mode: None,
         };
-        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
+        let (Some(gpu), Some(compositor)) =
+            (gpu_override.or(self.gpu.as_ref()), self.compositor.as_mut())
+        else {
             return Err("GPU compositor not initialized".to_owned());
         };
         let world_field = &mut self.world_field;
@@ -637,6 +697,8 @@ impl StageApp {
             },
         )?;
         let bytes = write_png_atomic(&path, width, height, rgba)?;
+        // A capture counts as a presented frame for the terminals it drew.
+        self.grant_presented_terminals(&prepared);
         Ok(serde_json::json!({
             "output_id": target_out.0,
             "path": path.display().to_string(),
@@ -1083,9 +1145,11 @@ impl StageApp {
                 self.handle_surface_acquire_failure(output_id, AcquireOutcome::Reconfigure);
                 return;
             }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => {
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                self.handle_surface_acquire_failure(output_id, AcquireOutcome::Timeout);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation => {
                 self.handle_surface_acquire_failure(output_id, AcquireOutcome::Skip);
                 return;
             }
@@ -1158,7 +1222,50 @@ impl StageApp {
         screen.window.pre_present_notify();
         gpu.queue.present(frame_tex);
         let present_ms = present_t0.elapsed().as_secs_f64() * 1000.0;
-        self.screens.clear_redraw(output_id);
+        self.finish_presented_output(
+            output_id,
+            &prepared,
+            dump,
+            hud_build_ms,
+            acquire_ms,
+            compose_ms,
+            present_ms,
+        );
+    }
+
+    /// Grant `frame_presented()` to every live terminal drawn in `prepared`. Never grants for
+    /// terminals outside `prepared`.
+    pub(super) fn grant_presented_terminals(&self, prepared: &[PreparedWindow]) {
+        for pw in prepared {
+            let Some(sid) = self.wm.windows.get(&pw.id).map(|w| w.surface) else {
+                continue;
+            };
+            if let Some(HostProvider::Terminal(term)) = self.providers.get(&sid) {
+                term.frame_presented();
+            }
+        }
+    }
+
+    /// Complete post-present bookkeeping for `output_id` after `gpu.queue.present(frame_tex)`:
+    /// clears `needs_redraw` (and resets bounded acquire-timeout retries), grants
+    /// `frame_presented()` ONLY to terminals in `prepared`, flushes GPU releases, records frame
+    /// metrics/probes, and completes Wayland frame callbacks for `prepared`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal post-present bookkeeping taking the phase timings collected in render_output"
+    )]
+    pub(super) fn finish_presented_output(
+        &mut self,
+        output_id: OutputId,
+        prepared: &[PreparedWindow],
+        dump: Option<glyph_compose::SceneDump>,
+        hud_build_ms: f64,
+        acquire_ms: f64,
+        compose_ms: f64,
+        present_ms: f64,
+    ) {
+        self.screens.note_output_presented(output_id);
+        self.grant_presented_terminals(prepared);
 
         let rel_t0 = Instant::now();
         self.flush_completed_gpu_releases();
@@ -1215,6 +1322,20 @@ impl StageApp {
                 }
             }
         }
+    }
+
+    /// Headless test entry point executing the exact production preflight, forward pass, and
+    /// post-present grant/bookkeeping path for `output_id` without a live OS swapchain.
+    #[cfg(test)]
+    pub(super) fn present_output_for_test(&mut self, output_id: OutputId) -> Option<Vec<WindowId>> {
+        if !self.render_output_preflight(output_id) {
+            return None;
+        }
+        self.sync_text_render_config();
+        let (prepared, _world_active, _built_huds) = self.run_presentation_forward_pass(output_id);
+        let drawn: Vec<WindowId> = prepared.iter().map(|pw| pw.id).collect();
+        self.finish_presented_output(output_id, &prepared, None, 0.0, 0.0, 0.0, 0.0);
+        Some(drawn)
     }
 }
 
