@@ -1104,9 +1104,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn run_emfile_child() {
-        // Each wait below returns as soon as what it waits for happens. Five seconds were not
-        // always enough for that when the whole battery ran beside this process ("accept loop
-        // must report EMFILE exhaustion: Timeout", 2026-12-16 and 2026-12-20).
+        // Each wait below returns as soon as what it waits for happens.
         const WAIT: Duration = Duration::from_secs(60);
         let scratch = Scratch::new("emfile");
         let sock = scratch.0.join("emfile.sock");
@@ -1121,8 +1119,15 @@ mod tests {
             warn_tx: mpsc::Sender<String>,
         }
         impl AcceptHandler for EmfileHandler {
-            fn on_accept(&mut self, mut s: UnixStream, _slot: ClientSlotGuard) {
+            fn on_accept(&mut self, mut s: UnixStream, slot: ClientSlotGuard) {
                 let _ = s.write_all(b"HI");
+                // Closed before the test hears of the accept. The test fills the descriptor
+                // table next and leaves room for one: a connection still open here would be
+                // closed a moment later, and the accept that is meant to find no descriptor
+                // would find that one ("accept loop must report EMFILE exhaustion: Timeout",
+                // 2026-12-16 and twice on 2026-12-20, whatever the wait).
+                drop(s);
+                drop(slot);
                 let _ = self.ok_tx.send(());
             }
             fn on_warn(&mut self, msg: &str) {
