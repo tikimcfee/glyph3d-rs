@@ -7,8 +7,8 @@
 //! - Hardware-clipped [`UiClipRegion`] list supporting grouped section headers (when browsing) or
 //!   flat fuzzy-ranked items with quiet category tags (when searching), true sub-pixel smooth
 //!   scrolling, clipped `"palette:<idx>"` hit boxes, and a slim `4px` rounded scrollbar thumb.
-//! - Shared [`palette_list_metrics`] geometry helper so `glyph-host`'s `ScrollState` and
-//!   [`build_palette`] always agree on viewport bounds, content height, and item spans.
+//! - Shared [`palette_list_metrics`] geometry helper so [`ScrollState`](crate::scroll::ScrollState)
+//!   and [`build_palette`] always agree on viewport bounds, content height, and item spans.
 
 use serde::{Deserialize, Serialize};
 
@@ -119,7 +119,7 @@ impl Default for PaletteModel {
     }
 }
 
-/// Shared layout geometry for [`build_palette`] and `glyph-host`'s `ScrollState`.
+/// Shared layout geometry for [`build_palette`] and [`ScrollState`](crate::scroll::ScrollState).
 ///
 /// Computing these numbers from one pure helper guarantees pixel-scroll clamping, scrollbar
 /// thumbs, hit-box clipping, and keyboard `ensure_visible` never drift apart.

@@ -14,6 +14,7 @@ pub mod links;
 pub mod markdown;
 pub mod palette;
 pub mod plugin_wire;
+pub mod scroll;
 pub mod settings;
 pub mod spawn_modal;
 pub mod template;
@@ -66,6 +67,10 @@ pub use palette::{
 pub use plugin_wire::{
     validate_draw_list, MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput,
     WindowFrameInput, MAX_PLUGIN_CLIPS,
+};
+pub use scroll::{
+    ScrollAnchor, ScrollConfig, ScrollState, DEFAULT_LINE_HEIGHT_PX, DISCRETE_SCROLL_EASE_RATE,
+    RAPID_FLICK_MAX_MULT, RAPID_FLICK_STEP, RAPID_FLICK_WINDOW, SCROLL_SNAP_EPSILON_PX,
 };
 pub use settings::{
     build_settings, settings_visible_rows, SettingsKeybindRow, SettingsModel, SettingsPaneContent,

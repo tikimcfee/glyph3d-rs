@@ -1,0 +1,886 @@
+//! Reusable native pixel-smooth scroll controller for GPU-clipped HUD overlays, lists,
+//! documents, chat streams, and terminal scrollback.
+//!
+//! Supports both top-anchored views ([`ScrollAnchor::Top`], e.g. menus, command palettes,
+//! settings, file viewers) and bottom-anchored views ([`ScrollAnchor::Bottom`], e.g. agent chat
+//! streams and terminal scrollback where `offset_px == 0.0` pins the viewport to the live
+//! bottom).
+//!
+//! Input policy:
+//! - **Trackpad / continuous pixel scroll (`on_pixel_delta`)**: 100% direct 1:1 zero-lag pixel
+//!   translation (`offset_px = (offset_px + delta).clamp(0, max)`), immediately canceling any
+//!   active discrete-wheel ease or rapid-flick acceleration so native OS/libinput inertia is
+//!   never hijacked.
+//! - **Touch / pointer drag (`on_drag_delta`)**: anchor-aware 1:1 finger drag where `+dy_px`
+//!   means the finger moves downward (`Top` calls `on_pixel_delta(-dy_px)`, `Bottom` calls
+//!   `on_pixel_delta(dy_px)`), decreasing [`ScrollState::view_top_px`] consistently in both
+//!   modes.
+//! - **Discrete mouse wheel (`on_line_delta`)**: snappy exponential ease-out (`24.0/s`, ~100ms
+//!   settle) with gentle rapid-flick acceleration (consecutive same-direction notches within
+//!   `160ms` ramp smoothly up to `2.5x`, resetting immediately on pause or direction reversal).
+//! - **Keyboard selection follow (`ensure_visible`)**: brings the selected content span `[y0, y1]`
+//!   plus a subtle lookahead margin into view (either animated or immediate snap).
+//! - **0 Hz idle (`step`)**: eases `offset_px -> target_px`, snaps within `snap_epsilon_px`
+//!   (default `0.25px`), and returns `false` once settled so hosts render zero idle frames.
+
+use std::time::{Duration, Instant};
+
+/// Pixel threshold below which `offset_px` snaps to `target_px` (0 Hz idle).
+pub const SCROLL_SNAP_EPSILON_PX: f32 = 0.25;
+/// Default discrete wheel step per line notch in logical pixels.
+pub const DEFAULT_LINE_HEIGHT_PX: f32 = 34.0;
+/// Exponential ease-out rate (1/s) for discrete wheel & keyboard scroll (~100ms settle).
+pub const DISCRETE_SCROLL_EASE_RATE: f32 = 24.0;
+/// Maximum interval between same-direction discrete notches for rapid-flick acceleration.
+pub const RAPID_FLICK_WINDOW: Duration = Duration::from_millis(160);
+/// Maximum multiplier for consecutive rapid discrete wheel notches.
+pub const RAPID_FLICK_MAX_MULT: f32 = 2.5;
+/// Per-notch ramp increment for rapid discrete wheel flicks.
+pub const RAPID_FLICK_STEP: f32 = 0.35;
+
+/// Which end of the scrollable content corresponds to `offset_px == 0.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollAnchor {
+    /// `offset_px == 0.0` shows the top of the content (menus, lists, settings, viewers).
+    #[default]
+    Top,
+    /// `offset_px == 0.0` shows the bottom of the content (chat streams, terminal scrollback).
+    Bottom,
+}
+
+/// Tuning parameters for [`ScrollState`] discrete-wheel easing and rapid-flick acceleration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollConfig {
+    /// Discrete wheel step per line notch in logical pixels (default: [`DEFAULT_LINE_HEIGHT_PX`]).
+    pub line_height_px: f32,
+    /// Exponential ease-out rate in `1/s` (default: [`DISCRETE_SCROLL_EASE_RATE`]).
+    pub ease_rate: f32,
+    /// Pixel threshold below which `offset_px` snaps to `target_px`
+    /// (default: [`SCROLL_SNAP_EPSILON_PX`]).
+    pub snap_epsilon_px: f32,
+    /// Maximum interval between same-direction discrete notches for rapid-flick acceleration
+    /// (default: [`RAPID_FLICK_WINDOW`]).
+    pub rapid_flick_window: Duration,
+    /// Maximum multiplier for consecutive rapid discrete wheel notches
+    /// (default: [`RAPID_FLICK_MAX_MULT`]).
+    pub rapid_flick_max_mult: f32,
+    /// Per-notch ramp increment for rapid discrete wheel flicks (default: [`RAPID_FLICK_STEP`]).
+    pub rapid_flick_step: f32,
+}
+
+impl Default for ScrollConfig {
+    fn default() -> Self {
+        Self {
+            line_height_px: DEFAULT_LINE_HEIGHT_PX,
+            ease_rate: DISCRETE_SCROLL_EASE_RATE,
+            snap_epsilon_px: SCROLL_SNAP_EPSILON_PX,
+            rapid_flick_window: RAPID_FLICK_WINDOW,
+            rapid_flick_max_mult: RAPID_FLICK_MAX_MULT,
+            rapid_flick_step: RAPID_FLICK_STEP,
+        }
+    }
+}
+
+impl ScrollConfig {
+    fn sanitized(self) -> Self {
+        Self {
+            line_height_px: if self.line_height_px.is_finite() && self.line_height_px > 0.0 {
+                self.line_height_px
+            } else {
+                DEFAULT_LINE_HEIGHT_PX
+            },
+            ease_rate: if self.ease_rate.is_finite() && self.ease_rate > 0.0 {
+                self.ease_rate
+            } else {
+                DISCRETE_SCROLL_EASE_RATE
+            },
+            snap_epsilon_px: if self.snap_epsilon_px.is_finite() && self.snap_epsilon_px > 0.0 {
+                self.snap_epsilon_px
+            } else {
+                SCROLL_SNAP_EPSILON_PX
+            },
+            rapid_flick_window: self.rapid_flick_window,
+            rapid_flick_max_mult: if self.rapid_flick_max_mult.is_finite()
+                && self.rapid_flick_max_mult >= 1.0
+            {
+                self.rapid_flick_max_mult
+            } else {
+                RAPID_FLICK_MAX_MULT
+            },
+            rapid_flick_step: if self.rapid_flick_step.is_finite() && self.rapid_flick_step >= 0.0 {
+                self.rapid_flick_step
+            } else {
+                RAPID_FLICK_STEP
+            },
+        }
+    }
+}
+
+/// Reusable vertical pixel-scroll state for GPU-clipped HUD lists, documents, and streams.
+#[derive(Clone, Debug)]
+pub struct ScrollState {
+    anchor: ScrollAnchor,
+    config: ScrollConfig,
+    offset_px: f32,
+    target_px: f32,
+    content_height: f32,
+    viewport_height: f32,
+    last_wheel_at: Option<Instant>,
+    last_wheel_sign: i8,
+    flick_mult: f32,
+}
+
+impl Default for ScrollState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScrollState {
+    /// Create a zeroed top-anchored scroll state using [`ScrollConfig::default`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_config_anchored(ScrollConfig::default(), ScrollAnchor::Top)
+    }
+
+    /// Create a zeroed scroll state with the given [`ScrollAnchor`] and [`ScrollConfig::default`].
+    #[must_use]
+    pub fn new_anchored(anchor: ScrollAnchor) -> Self {
+        Self::with_config_anchored(ScrollConfig::default(), anchor)
+    }
+
+    /// Create a zeroed top-anchored scroll state with a custom per-line discrete wheel step
+    /// (logical px).
+    #[must_use]
+    pub fn with_line_height(line_height_px: f32) -> Self {
+        Self::with_config(ScrollConfig {
+            line_height_px,
+            ..ScrollConfig::default()
+        })
+    }
+
+    /// Create a zeroed top-anchored scroll state with custom [`ScrollConfig`].
+    #[must_use]
+    pub fn with_config(cfg: ScrollConfig) -> Self {
+        Self::with_config_anchored(cfg, ScrollAnchor::Top)
+    }
+
+    /// Create a zeroed scroll state with custom [`ScrollConfig`] and [`ScrollAnchor`].
+    #[must_use]
+    pub fn with_config_anchored(cfg: ScrollConfig, anchor: ScrollAnchor) -> Self {
+        Self {
+            anchor,
+            config: cfg.sanitized(),
+            offset_px: 0.0,
+            target_px: 0.0,
+            content_height: 0.0,
+            viewport_height: 0.0,
+            last_wheel_at: None,
+            last_wheel_sign: 0,
+            flick_mult: 1.0,
+        }
+    }
+
+    /// Which end of the scrollable content represents `offset_px == 0.0`.
+    #[must_use]
+    pub fn anchor(&self) -> ScrollAnchor {
+        self.anchor
+    }
+
+    /// Sanitized tuning configuration for this scroll state.
+    #[must_use]
+    pub fn config(&self) -> ScrollConfig {
+        self.config
+    }
+
+    /// Current rendered vertical scroll offset from the anchor origin in logical pixels
+    /// (`0.0..=max_scroll_px()`).
+    #[must_use]
+    pub fn offset_px(&self) -> f32 {
+        self.offset_px
+    }
+
+    /// Current target vertical scroll offset from the anchor origin in logical pixels
+    /// (`0.0..=max_scroll_px()`).
+    #[must_use]
+    pub fn target_px(&self) -> f32 {
+        self.target_px
+    }
+
+    /// Last synced content height in logical pixels.
+    #[must_use]
+    pub fn content_height(&self) -> f32 {
+        self.content_height
+    }
+
+    /// Last synced viewport height in logical pixels.
+    #[must_use]
+    pub fn viewport_height(&self) -> f32 {
+        self.viewport_height
+    }
+
+    /// Maximum legal vertical scroll offset `(content_height - viewport_height).max(0.0)`.
+    #[must_use]
+    pub fn max_scroll_px(&self) -> f32 {
+        (self.content_height - self.viewport_height).max(0.0)
+    }
+
+    /// Top of the visible viewport in content coordinates (`0.0` = top of content):
+    /// - [`ScrollAnchor::Top`] — `offset_px()`
+    /// - [`ScrollAnchor::Bottom`] — `(max_scroll_px() - offset_px()).max(0.0)`
+    #[must_use]
+    pub fn view_top_px(&self) -> f32 {
+        match self.anchor {
+            ScrollAnchor::Top => self.offset_px,
+            ScrollAnchor::Bottom => (self.max_scroll_px() - self.offset_px).max(0.0),
+        }
+    }
+
+    /// Whether the viewport is currently at (or within `0.5px` of) the bottom of the content.
+    #[must_use]
+    pub fn is_at_bottom(&self) -> bool {
+        match self.anchor {
+            ScrollAnchor::Bottom => self.offset_px <= 0.5,
+            ScrollAnchor::Top => self.offset_px >= self.max_scroll_px() - 0.5,
+        }
+    }
+
+    /// Whether an active ease animation is still settling toward `target_px`.
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        (self.target_px - self.offset_px).abs() > self.config.snap_epsilon_px
+    }
+
+    /// Reset scroll position to the anchor origin (`0.0`: top for [`ScrollAnchor::Top`], bottom
+    /// for [`ScrollAnchor::Bottom`]) and clear any active ease or flick ramp.
+    pub fn reset(&mut self) {
+        self.offset_px = 0.0;
+        self.target_px = 0.0;
+        self.clear_flick();
+    }
+
+    /// Snap immediately to the bottom of the content and cancel active ease / flick ramp.
+    pub fn scroll_to_bottom(&mut self) {
+        let next = match self.anchor {
+            ScrollAnchor::Bottom => 0.0,
+            ScrollAnchor::Top => self.max_scroll_px(),
+        };
+        self.offset_px = next;
+        self.target_px = next;
+        self.clear_flick();
+    }
+
+    /// Snap immediately to the top of the content and cancel active ease / flick ramp.
+    pub fn scroll_to_top(&mut self) {
+        let next = match self.anchor {
+            ScrollAnchor::Top => 0.0,
+            ScrollAnchor::Bottom => self.max_scroll_px(),
+        };
+        self.offset_px = next;
+        self.target_px = next;
+        self.clear_flick();
+    }
+
+    /// Jump immediately to anchor-relative offset `px` (clamped to valid bounds) and cancel active
+    /// ease / flick ramp.
+    pub fn set_offset_px(&mut self, px: f32) -> bool {
+        let clean = if px.is_finite() { px } else { 0.0 };
+        let next = clean.clamp(0.0, self.max_scroll_px());
+        let changed = (self.offset_px - next).abs() > 1e-4 || (self.target_px - next).abs() > 1e-4;
+        self.offset_px = next;
+        self.target_px = next;
+        self.clear_flick();
+        changed
+    }
+
+    /// Sync content and viewport heights, clamping `offset_px` and `target_px` into valid bounds.
+    pub fn set_bounds(&mut self, content_height: f32, viewport_height: f32) {
+        self.content_height = if content_height.is_finite() && content_height > 0.0 {
+            content_height
+        } else {
+            0.0
+        };
+        self.viewport_height = if viewport_height.is_finite() && viewport_height > 0.0 {
+            viewport_height
+        } else {
+            0.0
+        };
+        let max = self.max_scroll_px();
+        self.offset_px = self.offset_px.clamp(0.0, max);
+        self.target_px = self.target_px.clamp(0.0, max);
+    }
+
+    /// Snap any in-flight ease immediately to `target_px` (e.g. when animations are disabled).
+    pub fn snap(&mut self) -> bool {
+        let changed = (self.offset_px - self.target_px).abs() > 1e-4;
+        self.offset_px = self.target_px.clamp(0.0, self.max_scroll_px());
+        self.target_px = self.offset_px;
+        changed
+    }
+
+    /// Apply a continuous trackpad / pixel scroll delta in anchor-relative logical pixels (`> 0`
+    /// increases `offset_px`, `< 0` decreases `offset_px`). Always 1:1 direct zero-lag and cancels
+    /// active discrete-wheel ease/flick.
+    pub fn on_pixel_delta(&mut self, delta_y_px: f32) -> bool {
+        if !delta_y_px.is_finite() || delta_y_px == 0.0 {
+            return false;
+        }
+        let max = self.max_scroll_px();
+        let next = (self.offset_px + delta_y_px).clamp(0.0, max);
+        let changed = (self.offset_px - next).abs() > 1e-4 || (self.target_px - next).abs() > 1e-4;
+        self.offset_px = next;
+        self.target_px = next;
+        self.clear_flick();
+        changed
+    }
+
+    /// Apply a 1:1 finger / pointer drag delta where `+dy_px` means the finger moves DOWN:
+    /// - [`ScrollAnchor::Top`] — calls `on_pixel_delta(-dy_px)`
+    /// - [`ScrollAnchor::Bottom`] — calls `on_pixel_delta(dy_px)`
+    ///
+    /// In both anchor modes, dragging the finger downward moves content downward (decreasing
+    /// [`Self::view_top_px`]).
+    pub fn on_drag_delta(&mut self, dy_px: f32) -> bool {
+        match self.anchor {
+            ScrollAnchor::Top => self.on_pixel_delta(-dy_px),
+            ScrollAnchor::Bottom => self.on_pixel_delta(dy_px),
+        }
+    }
+
+    /// Apply a discrete mouse-wheel delta in lines (`> 0` increases `target_px`, `< 0` decreases
+    /// `target_px`) with snappy exponential ease-out and gentle rapid-flick acceleration (up to
+    /// `config.rapid_flick_max_mult`, resetting immediately on pause or direction reversal).
+    pub fn on_line_delta(&mut self, lines_y: f32, now: Instant) -> bool {
+        if !lines_y.is_finite() || lines_y == 0.0 {
+            return false;
+        }
+        let sign: i8 = if lines_y > 0.0 { 1 } else { -1 };
+        let consecutive_same_dir = self.last_wheel_sign == sign
+            && self.last_wheel_at.is_some_and(|t| {
+                now.saturating_duration_since(t) <= self.config.rapid_flick_window
+            });
+        if consecutive_same_dir {
+            self.flick_mult = (self.flick_mult + self.config.rapid_flick_step)
+                .min(self.config.rapid_flick_max_mult);
+        } else {
+            let reversed = self.last_wheel_sign != 0 && self.last_wheel_sign != sign;
+            self.flick_mult = 1.0;
+            if reversed {
+                // Reversing wheel direction cancels any remaining forward ease immediately.
+                self.target_px = self.offset_px;
+            }
+        }
+        self.last_wheel_sign = sign;
+        self.last_wheel_at = Some(now);
+
+        let max = self.max_scroll_px();
+        let delta_px = lines_y * self.config.line_height_px * self.flick_mult;
+        let next_target = (self.target_px + delta_px).clamp(0.0, max);
+        let changed = (self.target_px - next_target).abs() > 1e-4;
+        self.target_px = next_target;
+        changed || self.is_animating()
+    }
+
+    /// Visual scrollbar thumb position along the track, always `0.0` at the visual top and `1.0`
+    /// at the visual bottom:
+    /// - [`ScrollAnchor::Top`] — `offset_px / max_scroll_px` (`0.0` when `max_scroll_px <= 0.0`)
+    /// - [`ScrollAnchor::Bottom`] — `1.0 - offset_px / max_scroll_px` (`1.0` when
+    ///   `max_scroll_px <= 0.0`)
+    #[must_use]
+    pub fn thumb_fraction(&self) -> f32 {
+        let max = self.max_scroll_px();
+        match self.anchor {
+            ScrollAnchor::Top => {
+                if max <= 0.0 {
+                    0.0
+                } else {
+                    (self.offset_px / max).clamp(0.0, 1.0)
+                }
+            }
+            ScrollAnchor::Bottom => {
+                if max <= 0.0 {
+                    1.0
+                } else {
+                    (1.0 - self.offset_px / max).clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+
+    /// Jump immediately to the position corresponding to visual scrollbar thumb fraction `frac`
+    /// (`0.0` = visual top, `1.0` = visual bottom), clamping `frac` to `0.0..=1.0` and canceling any
+    /// active animation / flick ramp. Returns `true` if the offset or target changed.
+    pub fn set_thumb_fraction(&mut self, frac: f32) -> bool {
+        if !frac.is_finite() {
+            return false;
+        }
+        let f = frac.clamp(0.0, 1.0);
+        let max = self.max_scroll_px();
+        let next = match self.anchor {
+            ScrollAnchor::Top => f * max,
+            ScrollAnchor::Bottom => (1.0 - f) * max,
+        };
+        let changed = (self.offset_px - next).abs() > 1e-4 || (self.target_px - next).abs() > 1e-4;
+        self.offset_px = next;
+        self.target_px = next;
+        self.clear_flick();
+        changed
+    }
+
+    /// Keep the currently viewed content locked on screen when `delta_h` pixels append at the
+    /// bottom of a [`ScrollAnchor::Bottom`] view.
+    ///
+    /// - No-op for [`ScrollAnchor::Top`], non-positive/non-finite `delta_h`, or when pinned at the
+    ///   bottom (`offset_px <= 0.5`).
+    /// - Call [`Self::set_bounds`] with the updated content height *before* calling this method so
+    ///   the clamp against [`Self::max_scroll_px`] includes the appended `delta_h`.
+    pub fn adjust_on_content_append(&mut self, delta_h: f32) {
+        if self.anchor != ScrollAnchor::Bottom
+            || !delta_h.is_finite()
+            || delta_h <= 0.0
+            || self.offset_px <= 0.5
+        {
+            return;
+        }
+        let max = self.max_scroll_px();
+        self.offset_px = (self.offset_px + delta_h).clamp(0.0, max);
+        self.target_px = (self.target_px + delta_h).clamp(0.0, max);
+    }
+
+    /// Ensure content vertical span `[y0, y1]` (in content coordinates from top, plus a bounded
+    /// `lookahead_px` breathing margin) stays visible inside the scroll viewport. Snaps
+    /// immediately when `!animate`.
+    pub fn ensure_visible(&mut self, y0: f32, y1: f32, lookahead_px: f32, animate: bool) -> bool {
+        if !y0.is_finite() || !y1.is_finite() || self.viewport_height <= 0.0 {
+            return false;
+        }
+        let top = y0.min(y1).max(0.0);
+        let bottom = y0.max(y1).max(top);
+        let item_h = bottom - top;
+        let max_margin = ((self.viewport_height - item_h) * 0.5).max(0.0);
+        let margin = if lookahead_px.is_finite() && lookahead_px > 0.0 {
+            lookahead_px.min(max_margin)
+        } else {
+            0.0
+        };
+        let desired_top = (top - margin).max(0.0);
+        let desired_bottom = bottom + margin;
+
+        let max = self.max_scroll_px();
+        let mut next_view_top = match self.anchor {
+            ScrollAnchor::Top => self.target_px,
+            ScrollAnchor::Bottom => (max - self.target_px).max(0.0),
+        };
+        if desired_top < next_view_top {
+            next_view_top = desired_top;
+        } else if desired_bottom > next_view_top + self.viewport_height {
+            next_view_top = desired_bottom - self.viewport_height;
+        }
+        next_view_top = next_view_top.clamp(0.0, max);
+        let next = match self.anchor {
+            ScrollAnchor::Top => next_view_top,
+            ScrollAnchor::Bottom => (max - next_view_top).clamp(0.0, max),
+        };
+        self.clear_flick();
+
+        if !animate {
+            let changed =
+                (self.offset_px - next).abs() > 1e-4 || (self.target_px - next).abs() > 1e-4;
+            self.offset_px = next;
+            self.target_px = next;
+            changed
+        } else {
+            let changed = (self.target_px - next).abs() > 1e-4;
+            self.target_px = next;
+            changed || self.is_animating()
+        }
+    }
+
+    /// Advance exponential ease-out by `dt_secs`. Snaps within `config.snap_epsilon_px` (default
+    /// [`SCROLL_SNAP_EPSILON_PX`]) and returns `false` when fully settled (0 Hz idle).
+    pub fn step(&mut self, dt_secs: f32) -> bool {
+        let max = self.max_scroll_px();
+        self.offset_px = self.offset_px.clamp(0.0, max);
+        self.target_px = self.target_px.clamp(0.0, max);
+
+        let diff = self.target_px - self.offset_px;
+        let eps = self.config.snap_epsilon_px;
+        if !diff.is_finite() || diff.abs() <= eps {
+            self.offset_px = self.target_px;
+            return false;
+        }
+        let dt = if dt_secs.is_finite() {
+            dt_secs.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        let alpha = 1.0 - (-self.config.ease_rate * dt).exp();
+        let prev = self.offset_px;
+        let next = (prev + diff * alpha).clamp(0.0, max);
+        if (alpha > 0.0 && next == prev) || (self.target_px - next).abs() <= eps {
+            self.offset_px = self.target_px;
+            false
+        } else {
+            self.offset_px = next;
+            true
+        }
+    }
+
+    fn clear_flick(&mut self) {
+        self.last_wheel_at = None;
+        self.last_wheel_sign = 0;
+        self.flick_mult = 1.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_delta_is_exact_1_to_1_zero_lag_and_cancels_wheel_ease() {
+        let mut s = ScrollState::new();
+        s.set_bounds(1200.0, 400.0);
+        let t0 = Instant::now();
+
+        // Start a discrete wheel ease first.
+        assert!(s.on_line_delta(2.0, t0));
+        assert!(s.is_animating());
+        assert_eq!(s.offset_px(), 0.0);
+        assert!((s.target_px() - 2.0 * DEFAULT_LINE_HEIGHT_PX).abs() < 1e-3);
+
+        // Continuous trackpad pixel scroll jumps 1:1 from offset_px and cancels the ease.
+        assert!(s.on_pixel_delta(37.5));
+        assert!((s.offset_px() - 37.5).abs() < 1e-4);
+        assert!((s.target_px() - 37.5).abs() < 1e-4);
+        assert!(!s.is_animating());
+        assert!(!s.step(0.016));
+
+        // Clamps cleanly at both 0.0 and max_scroll_px (800.0).
+        assert!(s.on_pixel_delta(5000.0));
+        assert!((s.offset_px() - 800.0).abs() < 1e-4);
+        assert!(!s.on_pixel_delta(10.0));
+        assert!(s.on_pixel_delta(-9999.0));
+        assert_eq!(s.offset_px(), 0.0);
+    }
+
+    #[test]
+    fn line_delta_accelerates_rapid_flicks_resets_on_pause_and_cancels_on_reversal() {
+        let mut s = ScrollState::with_line_height(30.0);
+        s.set_bounds(2000.0, 400.0);
+        let t0 = Instant::now();
+
+        // Notch 1: 1.0x = 30px
+        s.on_line_delta(1.0, t0);
+        assert!((s.target_px() - 30.0).abs() < 1e-3);
+
+        // Rapid notches within 160ms ramp up toward 2.5x.
+        let t1 = t0 + Duration::from_millis(40);
+        s.on_line_delta(1.0, t1);
+        let step2 = s.target_px() - 30.0;
+        assert!(
+            step2 > 30.0 && step2 < 30.0 * RAPID_FLICK_MAX_MULT,
+            "expected ramped step > 30px, got {step2}"
+        );
+
+        let mut now = t1;
+        for _ in 0..8 {
+            now += Duration::from_millis(30);
+            let prev = s.target_px();
+            s.on_line_delta(1.0, now);
+            let delta = s.target_px() - prev;
+            assert!(
+                delta <= 30.0 * RAPID_FLICK_MAX_MULT + 1e-3,
+                "accel must cap at 2.5x, got {delta}"
+            );
+        }
+
+        // Direction reversal cancels forward ease immediately and resets multiplier to 1.0x.
+        s.step(0.016);
+        let cur_offset = s.offset_px();
+        assert!(s.target_px() > cur_offset);
+        now += Duration::from_millis(20);
+        s.on_line_delta(-1.0, now);
+        assert!(
+            (s.target_px() - (cur_offset - 30.0).max(0.0)).abs() < 1e-3,
+            "direction reversal must cancel forward ease and use 1.0x step"
+        );
+
+        // Pause longer than 160ms resets acceleration back to 1.0x.
+        s.snap();
+        let after_pause = now + Duration::from_millis(300);
+        let before = s.target_px();
+        s.on_line_delta(1.0, after_pause);
+        assert!((s.target_px() - (before + 30.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ensure_visible_respects_lookahead_and_step_settles_to_zero_hz_idle() {
+        let mut s = ScrollState::new();
+        s.set_bounds(1000.0, 300.0);
+
+        // Item well below viewport: animates target to keep 20px lookahead below y1=480.
+        assert!(s.ensure_visible(448.0, 480.0, 20.0, true));
+        assert!((s.target_px() - 200.0).abs() < 1e-3);
+        assert!(s.is_animating());
+
+        // Step frames until settled; settles well within 0.5s and then reports 0 Hz idle.
+        let mut frames = 0;
+        while s.step(1.0 / 60.0) {
+            frames += 1;
+            assert!(frames < 60, "scroll ease should settle quickly");
+        }
+        assert!((s.offset_px() - 200.0).abs() < 1e-4);
+        assert!(!s.is_animating());
+        assert!(!s.step(1.0 / 60.0));
+
+        // Immediate (non-animated) ensure_visible snaps offset & target together.
+        assert!(s.ensure_visible(10.0, 42.0, 16.0, false));
+        assert_eq!(s.offset_px(), 0.0);
+        assert_eq!(s.target_px(), 0.0);
+
+        // Shrinking content clamps existing offset cleanly.
+        s.set_offset_px(500.0);
+        assert!((s.offset_px() - 500.0).abs() < 1e-4);
+        s.set_bounds(420.0, 300.0);
+        assert!((s.offset_px() - 120.0).abs() < 1e-4);
+        assert!((s.target_px() - 120.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn top_anchor_view_top_drag_thumb_and_endpoints() {
+        let mut s = ScrollState::new();
+        assert_eq!(s.anchor(), ScrollAnchor::Top);
+        // Empty/non-scrollable bounds: thumb sits at visual top (0.0), bottom check is true.
+        s.set_bounds(200.0, 400.0);
+        assert_eq!(s.max_scroll_px(), 0.0);
+        assert_eq!(s.view_top_px(), 0.0);
+        assert_eq!(s.thumb_fraction(), 0.0);
+        assert!(s.is_at_bottom());
+
+        // Scrollable bounds: max_scroll = 800.
+        s.set_bounds(1200.0, 400.0);
+        assert_eq!(s.content_height(), 1200.0);
+        assert_eq!(s.viewport_height(), 400.0);
+        assert_eq!(s.max_scroll_px(), 800.0);
+        assert_eq!(s.view_top_px(), 0.0);
+        assert!(!s.is_at_bottom());
+
+        // Finger drags UP (-120px) -> content moves up -> view_top increases by 120.
+        assert!(s.on_drag_delta(-120.0));
+        assert!((s.offset_px() - 120.0).abs() < 1e-4);
+        assert!((s.view_top_px() - 120.0).abs() < 1e-4);
+        assert!((s.thumb_fraction() - 0.15).abs() < 1e-4);
+
+        // Finger drags DOWN (+40px) -> content moves down -> view_top decreases by 40.
+        assert!(s.on_drag_delta(40.0));
+        assert!((s.offset_px() - 80.0).abs() < 1e-4);
+        assert!((s.view_top_px() - 80.0).abs() < 1e-4);
+
+        // Thumb drag to visual bottom / middle / top (with out-of-range clamping).
+        assert!(s.set_thumb_fraction(0.5));
+        assert!((s.offset_px() - 400.0).abs() < 1e-4);
+        assert!((s.thumb_fraction() - 0.5).abs() < 1e-4);
+        assert!(!s.is_at_bottom());
+
+        assert!(s.set_thumb_fraction(1.5));
+        assert!((s.offset_px() - 800.0).abs() < 1e-4);
+        assert!((s.thumb_fraction() - 1.0).abs() < 1e-4);
+        assert!(s.is_at_bottom());
+        assert!(!s.set_thumb_fraction(f32::NAN));
+
+        // Explicit scroll_to_top / scroll_to_bottom / reset.
+        s.scroll_to_top();
+        assert_eq!(s.offset_px(), 0.0);
+        assert_eq!(s.view_top_px(), 0.0);
+        assert!(!s.is_at_bottom());
+
+        s.scroll_to_bottom();
+        assert!((s.offset_px() - 800.0).abs() < 1e-4);
+        assert!((s.view_top_px() - 800.0).abs() < 1e-4);
+        assert!(s.is_at_bottom());
+
+        s.reset();
+        assert_eq!(s.offset_px(), 0.0);
+        assert_eq!(s.target_px(), 0.0);
+    }
+
+    #[test]
+    fn bottom_anchor_view_top_drag_thumb_and_endpoints() {
+        let mut s = ScrollState::new_anchored(ScrollAnchor::Bottom);
+        assert_eq!(s.anchor(), ScrollAnchor::Bottom);
+
+        // Non-scrollable bounds: pinned at bottom -> thumb sits at visual bottom (1.0).
+        s.set_bounds(200.0, 400.0);
+        assert_eq!(s.max_scroll_px(), 0.0);
+        assert_eq!(s.view_top_px(), 0.0);
+        assert_eq!(s.thumb_fraction(), 1.0);
+        assert!(s.is_at_bottom());
+
+        // Scrollable bounds: content=1200, viewport=400, max=800.
+        // At anchor origin (offset=0), viewport shows 800..1200 (visual bottom).
+        s.set_bounds(1200.0, 400.0);
+        assert_eq!(s.offset_px(), 0.0);
+        assert!((s.view_top_px() - 800.0).abs() < 1e-4);
+        assert!((s.thumb_fraction() - 1.0).abs() < 1e-4);
+        assert!(s.is_at_bottom());
+
+        // Finger drags DOWN (+200px) -> pulls older history down -> view_top decreases by 200.
+        assert!(s.on_drag_delta(200.0));
+        assert!((s.offset_px() - 200.0).abs() < 1e-4);
+        assert!((s.view_top_px() - 600.0).abs() < 1e-4);
+        assert!((s.thumb_fraction() - 0.75).abs() < 1e-4);
+        assert!(!s.is_at_bottom());
+
+        // Finger drags UP (-50px) -> moves closer to live bottom -> view_top increases by 50.
+        assert!(s.on_drag_delta(-50.0));
+        assert!((s.offset_px() - 150.0).abs() < 1e-4);
+        assert!((s.view_top_px() - 650.0).abs() < 1e-4);
+
+        // Thumb fraction 0.0 = visual top (offset = max, view_top = 0).
+        assert!(s.set_thumb_fraction(0.0));
+        assert!((s.offset_px() - 800.0).abs() < 1e-4);
+        assert_eq!(s.view_top_px(), 0.0);
+        assert_eq!(s.thumb_fraction(), 0.0);
+        assert!(!s.is_at_bottom());
+
+        // Thumb fraction 0.25 = 25% from visual top (view_top = 200, offset = 600).
+        assert!(s.set_thumb_fraction(0.25));
+        assert!((s.offset_px() - 600.0).abs() < 1e-4);
+        assert!((s.view_top_px() - 200.0).abs() < 1e-4);
+        assert!((s.thumb_fraction() - 0.25).abs() < 1e-4);
+
+        // Thumb fraction 1.0 = visual bottom (offset = 0).
+        assert!(s.set_thumb_fraction(1.0));
+        assert_eq!(s.offset_px(), 0.0);
+        assert!((s.view_top_px() - 800.0).abs() < 1e-4);
+        assert!(s.is_at_bottom());
+
+        // scroll_to_top / scroll_to_bottom / reset.
+        s.scroll_to_top();
+        assert!((s.offset_px() - 800.0).abs() < 1e-4);
+        assert_eq!(s.view_top_px(), 0.0);
+        assert!(!s.is_at_bottom());
+
+        s.scroll_to_bottom();
+        assert_eq!(s.offset_px(), 0.0);
+        assert!(s.is_at_bottom());
+
+        s.scroll_to_top();
+        s.reset();
+        assert_eq!(s.offset_px(), 0.0);
+        assert_eq!(s.target_px(), 0.0);
+        assert!(s.is_at_bottom());
+    }
+
+    #[test]
+    fn adjust_on_content_append_locks_scrolled_bottom_view_and_ignores_pinned_or_top() {
+        // Bottom-anchored: pinned at bottom stays pinned when content grows.
+        let mut pinned = ScrollState::new_anchored(ScrollAnchor::Bottom);
+        pinned.set_bounds(1000.0, 400.0);
+        assert!(pinned.is_at_bottom());
+        pinned.set_bounds(1150.0, 400.0);
+        pinned.adjust_on_content_append(150.0);
+        assert_eq!(pinned.offset_px(), 0.0);
+        assert!(pinned.is_at_bottom());
+
+        // Bottom-anchored: scrolled away from bottom locks exact view_top_px on append.
+        let mut s = ScrollState::new_anchored(ScrollAnchor::Bottom);
+        s.set_bounds(1000.0, 400.0); // max = 600
+        s.set_offset_px(250.0); // view_top = 350
+        assert!((s.view_top_px() - 350.0).abs() < 1e-4);
+
+        // Append 120px at bottom: set_bounds first, then adjust_on_content_append.
+        s.set_bounds(1120.0, 400.0); // max = 720
+        s.adjust_on_content_append(120.0);
+        assert!((s.offset_px() - 370.0).abs() < 1e-4);
+        assert!((s.target_px() - 370.0).abs() < 1e-4);
+        assert!((s.view_top_px() - 350.0).abs() < 1e-4);
+
+        // Even when scrolled all the way to the visual top (view_top == 0), append locks view_top == 0.
+        s.scroll_to_top();
+        assert_eq!(s.view_top_px(), 0.0);
+        s.set_bounds(1200.0, 400.0); // max = 800
+        s.adjust_on_content_append(80.0);
+        assert!((s.offset_px() - 800.0).abs() < 1e-4);
+        assert_eq!(s.view_top_px(), 0.0);
+
+        // Non-positive / non-finite deltas are no-ops; oversized delta clamps to max_scroll_px.
+        s.adjust_on_content_append(0.0);
+        s.adjust_on_content_append(-20.0);
+        s.adjust_on_content_append(f32::NAN);
+        assert!((s.offset_px() - 800.0).abs() < 1e-4);
+        s.set_offset_px(300.0);
+        s.adjust_on_content_append(9999.0);
+        assert!((s.offset_px() - 800.0).abs() < 1e-4);
+
+        // Top-anchored view: adjust_on_content_append is always a no-op.
+        let mut top = ScrollState::new();
+        top.set_bounds(1000.0, 400.0);
+        top.set_offset_px(250.0);
+        top.set_bounds(1200.0, 400.0);
+        top.adjust_on_content_append(200.0);
+        assert!((top.offset_px() - 250.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bottom_anchor_ensure_visible_and_custom_config_sanitization() {
+        let cfg = ScrollConfig {
+            line_height_px: 40.0,
+            ease_rate: 30.0,
+            snap_epsilon_px: 0.5,
+            rapid_flick_window: Duration::from_millis(120),
+            rapid_flick_max_mult: 2.0,
+            rapid_flick_step: 0.5,
+        };
+        let mut s = ScrollState::with_config_anchored(cfg, ScrollAnchor::Bottom);
+        assert_eq!(s.config(), cfg);
+        assert_eq!(s.anchor(), ScrollAnchor::Bottom);
+        s.set_bounds(1000.0, 300.0); // max = 700, initially view_top = 700 (700..1000)
+
+        // Ensure content span [100, 140] with 20px lookahead is visible -> view_top = 80, offset = 620.
+        assert!(s.ensure_visible(100.0, 140.0, 20.0, false));
+        assert!((s.view_top_px() - 80.0).abs() < 1e-4);
+        assert!((s.offset_px() - 620.0).abs() < 1e-4);
+
+        // Ensure content span [900, 950] with 20px lookahead is visible -> view_top = 670, offset = 30.
+        assert!(s.ensure_visible(900.0, 950.0, 20.0, false));
+        assert!((s.view_top_px() - 670.0).abs() < 1e-4);
+        assert!((s.offset_px() - 30.0).abs() < 1e-4);
+
+        // Invalid config values fall back to sane defaults.
+        let bad = ScrollConfig {
+            line_height_px: -5.0,
+            ease_rate: f32::NAN,
+            snap_epsilon_px: 0.0,
+            rapid_flick_window: Duration::from_millis(100),
+            rapid_flick_max_mult: 0.5,
+            rapid_flick_step: -1.0,
+        };
+        let sanitized = ScrollState::with_config(bad).config();
+        assert_eq!(sanitized.line_height_px, DEFAULT_LINE_HEIGHT_PX);
+        assert_eq!(sanitized.ease_rate, DISCRETE_SCROLL_EASE_RATE);
+        assert_eq!(sanitized.snap_epsilon_px, SCROLL_SNAP_EPSILON_PX);
+        assert_eq!(sanitized.rapid_flick_max_mult, RAPID_FLICK_MAX_MULT);
+        assert_eq!(sanitized.rapid_flick_step, RAPID_FLICK_STEP);
+    }
+
+    #[test]
+    fn set_bounds_clamps_both_anchors_and_cancels_out_of_range_targets() {
+        let mut b = ScrollState::new_anchored(ScrollAnchor::Bottom);
+        b.set_bounds(1500.0, 500.0); // max = 1000
+        b.set_offset_px(900.0);
+        b.set_bounds(700.0, 500.0); // max = 200
+        assert!((b.offset_px() - 200.0).abs() < 1e-4);
+        assert!((b.target_px() - 200.0).abs() < 1e-4);
+        assert_eq!(b.view_top_px(), 0.0);
+
+        // Non-finite / negative bounds clamp safely to 0.
+        b.set_bounds(f32::NAN, -10.0);
+        assert_eq!(b.content_height(), 0.0);
+        assert_eq!(b.viewport_height(), 0.0);
+        assert_eq!(b.max_scroll_px(), 0.0);
+        assert_eq!(b.offset_px(), 0.0);
+        assert_eq!(b.target_px(), 0.0);
+    }
+}

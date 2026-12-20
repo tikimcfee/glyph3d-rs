@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use glam::Vec2;
 use glyph_port::SurfaceInput;
+use glyph_ui::scroll::ScrollState;
 use glyph_ui::{
     palette_list_metrics, PaletteEntry, PaletteListMetrics, PaletteModel, ThemeTokens,
     PALETTE_DEFAULT_HEIGHT, PALETTE_DEFAULT_WIDTH,
@@ -20,7 +21,6 @@ use winit::window::CursorIcon;
 
 use crate::input::HostKeyCommand;
 use crate::launcher::{parse_command_line, AppEntry, TrackedAppInfo};
-use crate::scroll::ScrollState;
 use crate::StageModKey;
 
 /// Maximum number of recently executed commands surfaced in the `Recent` browsing group.
