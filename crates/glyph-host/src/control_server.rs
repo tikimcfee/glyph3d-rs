@@ -88,6 +88,10 @@ pub struct ControlServer {
     subscribers: Arc<Mutex<Vec<SubscriberEntry>>>,
     #[cfg(test)]
     sub_prune_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    /// Tests hear each time a client's thread has finished with a request
+    /// ([`ClientContext::end_request`]): a client cannot see that from its side of the socket.
+    #[cfg(test)]
+    idle_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     accept_thread: Option<JoinHandle<()>>,
     /// Dropped last (after `Drop` joins `accept_thread`): unlinks `socket_path` iff `(dev, ino)`
     /// matches, then releases the advisory `<socket>.lock` `flock`.
@@ -123,12 +127,16 @@ impl ControlServer {
         let subscribers: Arc<Mutex<Vec<SubscriberEntry>>> = Arc::new(Mutex::new(Vec::new()));
         #[cfg(test)]
         let sub_prune_tx: Arc<Mutex<Option<mpsc::Sender<()>>>> = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let idle_tx: Arc<Mutex<Option<mpsc::Sender<()>>>> = Arc::new(Mutex::new(None));
 
         let shutdown = accept_handle.shutdown_flag();
         let shutdown_rd = accept_handle.shutdown_rd();
         let subs_bg = Arc::clone(&subscribers);
         #[cfg(test)]
         let prune_bg = Arc::clone(&sub_prune_tx);
+        #[cfg(test)]
+        let idle_bg = Arc::clone(&idle_tx);
         let accept_thread = thread::Builder::new()
             .name("glyph-host-control-accept".to_owned())
             .spawn(move || {
@@ -139,6 +147,8 @@ impl ControlServer {
                     subscribers: subs_bg,
                     #[cfg(test)]
                     sub_prune_tx: prune_bg,
+                    #[cfg(test)]
+                    idle_tx: idle_bg,
                     wake,
                     clients: Vec::new(),
                     activity: Arc::new(AtomicU64::new(0)),
@@ -175,6 +185,8 @@ impl ControlServer {
             subscribers,
             #[cfg(test)]
             sub_prune_tx,
+            #[cfg(test)]
+            idle_tx,
             accept_thread: Some(accept_thread),
             _bound: bound,
         })
@@ -267,6 +279,8 @@ struct ControlAcceptHandler {
     subscribers: Arc<Mutex<Vec<SubscriberEntry>>>,
     #[cfg(test)]
     sub_prune_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    #[cfg(test)]
+    idle_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     clients: Vec<(JoinHandle<()>, Arc<ClientState>)>,
     /// Counts requests answered and connections made, to order the clients by when each was
@@ -292,6 +306,8 @@ impl AcceptHandler for ControlAcceptHandler {
             activity: Arc::clone(&self.activity),
             shutdown_rd: Arc::clone(&self.shutdown_rd),
             shutdown: Arc::clone(&self.shutdown),
+            #[cfg(test)]
+            idle_tx: Arc::clone(&self.idle_tx),
         };
         let req_tx = self.requests_tx.clone();
         let subs = Arc::clone(&self.subscribers);
@@ -592,6 +608,8 @@ struct ClientContext {
     activity: Arc<AtomicU64>,
     shutdown_rd: Arc<OwnedFd>,
     shutdown: Arc<AtomicBool>,
+    #[cfg(test)]
+    idle_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
 }
 
 impl ClientContext {
@@ -611,6 +629,10 @@ impl ClientContext {
             Ordering::Relaxed,
         );
         self.state.phase.store(CLIENT_IDLE, Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(tx) = self.idle_tx.lock().ok().and_then(|slot| slot.clone()) {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -957,6 +979,15 @@ mod tests {
     impl ControlServer {
         fn subscriber_count(&self) -> usize {
             self.subscribers.lock().map(|g| g.len()).unwrap_or(0)
+        }
+
+        /// One message for each request a client's thread has finished with, from now on.
+        pub(super) fn idle_signals(&self) -> mpsc::Receiver<()> {
+            let (tx, rx) = mpsc::channel();
+            if let Ok(mut slot) = self.idle_tx.lock() {
+                *slot = Some(tx);
+            }
+            rx
         }
 
         fn install_sub_prune_notifier(&self) -> mpsc::Receiver<()> {
@@ -1598,6 +1629,17 @@ mod fuzz {
         (n > 0).then_some(line)
     }
 
+    /// [`reply`], and then the server's word that the thread serving `c` has finished with the
+    /// request. Until it has, the connection counts as busy (it is not ended for a new client)
+    /// and has not taken its place among the idle ones; the answer can be read a moment
+    /// before, and how long that moment is depends on what else the machine is doing.
+    fn asked(c: &mut UnixStream, request: &str, idle: &mpsc::Receiver<()>) -> Option<String> {
+        let line = reply(c, request)?;
+        idle.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the connection's thread finished with the request");
+        Some(line)
+    }
+
     /// Whether the server ended `c`: end of stream, with nothing sent first.
     fn ended(c: &mut UnixStream) -> bool {
         c.set_read_timeout(Some(std::time::Duration::from_secs(10)))
@@ -1621,6 +1663,7 @@ mod fuzz {
         let dir = Dir::new("lru");
         let sock = dir.0.join("c.sock");
         let server = ControlServer::bind(&sock, Arc::new(|| {})).expect("bind");
+        let idle = server.idle_signals();
         let resp = responder(server);
         let mut held: Vec<UnixStream> = (0..MAX_CONCURRENT_CLIENTS)
             .map(|_| UnixStream::connect(&sock).expect("connect"))
@@ -1628,9 +1671,9 @@ mod fuzz {
         // Each has asked once, in order; then the first asks again: the second is now the one
         // idle longest.
         for (n, c) in held.iter_mut().enumerate() {
-            assert!(reply(c, &ping(n as u64)).is_some_and(|l| l.contains("\"ok\":true")));
+            assert!(asked(c, &ping(n as u64), &idle).is_some_and(|l| l.contains("\"ok\":true")));
         }
-        assert!(reply(&mut held[0], &ping(100)).is_some());
+        assert!(asked(&mut held[0], &ping(100), &idle).is_some());
 
         let mut newcomer = UnixStream::connect(&sock).expect("connect");
         let answer = reply(&mut newcomer, &ping(200));
@@ -1719,6 +1762,7 @@ mod fuzz {
         let dir = Dir::new("subs");
         let sock = dir.0.join("c.sock");
         let server = ControlServer::bind(&sock, Arc::new(|| {})).expect("bind");
+        let idle = server.idle_signals();
         let resp = responder(server);
         let subscribe = |id: u64| {
             encode_line(&ControlRequest {
@@ -1733,13 +1777,12 @@ mod fuzz {
             .collect();
         let last = MAX_CONCURRENT_CLIENTS - 1;
         for (n, c) in held.iter_mut().enumerate().take(last) {
-            assert!(reply(c, &subscribe(n as u64)).is_some_and(|l| l.contains("subscribed")));
+            assert!(asked(c, &subscribe(n as u64), &idle).is_some_and(|l| l.contains("subscribed")));
         }
-        // (The last asks nothing: a connection counts as busy until the thread serving it has
-        // finished with its request, a moment after the answer can be read.)
+        // (The last asks nothing, so it has nothing to finish.)
 
         let mut first = UnixStream::connect(&sock).expect("connect");
-        assert!(reply(&mut first, &ping(200)).is_some_and(|l| l.contains("\"ok\":true")));
+        assert!(asked(&mut first, &ping(200), &idle).is_some_and(|l| l.contains("\"ok\":true")));
         assert!(ended(&mut held[last]), "the idle client is still open");
         assert!(
             open_and_quiet(&mut held[0]),
@@ -1747,7 +1790,7 @@ mod fuzz {
         );
 
         // Now every other slot is a subscriber: the oldest of them makes room.
-        assert!(reply(&mut first, &subscribe(201)).is_some_and(|l| l.contains("subscribed")));
+        assert!(asked(&mut first, &subscribe(201), &idle).is_some_and(|l| l.contains("subscribed")));
         let mut second = UnixStream::connect(&sock).expect("connect");
         assert!(reply(&mut second, &ping(202)).is_some_and(|l| l.contains("\"ok\":true")));
         assert!(ended(&mut held[0]), "no subscriber made room");
