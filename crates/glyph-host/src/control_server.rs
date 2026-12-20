@@ -13,7 +13,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -244,17 +244,21 @@ impl Drop for ControlServer {
 struct ClientState {
     /// A second handle on the connection. Shutting it down ends the client's thread.
     stream: UnixStream,
-    /// A request of it is with the host: not ended until that is answered.
-    busy: AtomicBool,
-    /// The accept thread means to end it. Set before `busy` is read there, and read after
-    /// `busy` is set on the client's thread, so one of the two always sees the other.
-    ending: AtomicBool,
+    /// [`CLIENT_IDLE`], [`CLIENT_BUSY`] (a request of it is being served: not ended until that
+    /// is answered) or [`CLIENT_ENDING`] (the accept thread is ending it). Both threads leave
+    /// idle by compare-and-swap, so exactly one of them does: a request is either served to
+    /// its answer or never started, and the accept thread never waits on one in flight.
+    phase: AtomicU8,
     /// It asked for the event stream, which is meant to stay open: ended only when every
     /// client that could be is one.
     subscriber: AtomicBool,
     /// The server's activity count when it last finished a request (or connected).
     last_active: AtomicU64,
 }
+
+const CLIENT_IDLE: u8 = 0;
+const CLIENT_BUSY: u8 = 1;
+const CLIENT_ENDING: u8 = 2;
 
 struct ControlAcceptHandler {
     shutdown: Arc<AtomicBool>,
@@ -279,8 +283,7 @@ impl AcceptHandler for ControlAcceptHandler {
         };
         let state = Arc::new(ClientState {
             stream: second,
-            busy: AtomicBool::new(false),
-            ending: AtomicBool::new(false),
+            phase: AtomicU8::new(CLIENT_IDLE),
             subscriber: AtomicBool::new(false),
             last_active: AtomicU64::new(self.activity.fetch_add(1, Ordering::Relaxed)),
         });
@@ -328,7 +331,7 @@ impl AcceptHandler for ControlAcceptHandler {
                     .enumerate()
                     .filter(|(_, (handle, state))| {
                         !handle.is_finished()
-                            && !state.busy.load(Ordering::SeqCst)
+                            && state.phase.load(Ordering::SeqCst) == CLIENT_IDLE
                             && state.subscriber.load(Ordering::SeqCst) == subscribers
                     })
                     .min_by_key(|(_, (_, state))| state.last_active.load(Ordering::Relaxed))
@@ -338,10 +341,17 @@ impl AcceptHandler for ControlAcceptHandler {
                 return false;
             };
             let state = Arc::clone(&self.clients[at].1);
-            state.ending.store(true, Ordering::SeqCst);
-            if state.busy.load(Ordering::SeqCst) {
-                // It read a request just now: that one is answered. Another is looked for.
-                state.ending.store(false, Ordering::SeqCst);
+            if state
+                .phase
+                .compare_exchange(
+                    CLIENT_IDLE,
+                    CLIENT_ENDING,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                // It read a request just now and is serving it. Another is looked for.
                 continue;
             }
             let (handle, _) = self.clients.swap_remove(at);
@@ -588,8 +598,10 @@ impl ClientContext {
     /// A request was read: `false` if the accept thread is ending this connection, which then
     /// must not start one.
     fn begin_request(&self) -> bool {
-        self.state.busy.store(true, Ordering::SeqCst);
-        !self.state.ending.load(Ordering::SeqCst)
+        self.state
+            .phase
+            .compare_exchange(CLIENT_IDLE, CLIENT_BUSY, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     /// The request was answered: the connection is idle again, as of now.
@@ -598,7 +610,7 @@ impl ClientContext {
             self.activity.fetch_add(1, Ordering::Relaxed),
             Ordering::Relaxed,
         );
-        self.state.busy.store(false, Ordering::SeqCst);
+        self.state.phase.store(CLIENT_IDLE, Ordering::SeqCst);
     }
 }
 
