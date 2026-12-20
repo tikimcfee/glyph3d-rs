@@ -27,16 +27,33 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Counting;
-static CUR: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+// Counted per thread: each test here runs on a thread of its own, and a count shared by the
+// binary's threads took in what the tests beside it allocated ("an error path kept memory",
+// under plain `cargo test`, for memory another test was holding).
+thread_local! {
+    static CUR: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static PEAK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+/// Adds to this thread's live bytes (below zero is possible: memory is freed on any thread).
+fn note(delta: isize) {
+    // Not while the thread's locals are being torn down.
+    let _ = CUR.try_with(|cur| {
+        let now = cur.get() + delta;
+        cur.set(now);
+        let _ = PEAK.try_with(|peak| {
+            if now > peak.get() {
+                peak.set(now);
+            }
+        });
+    });
+}
 // SAFETY: forwards every call to `System` unchanged; the counters are side bookkeeping only.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         // SAFETY: same contract as the caller's.
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
-            let now = CUR.fetch_add(l.size(), Ordering::Relaxed) + l.size();
-            PEAK.fetch_max(now, Ordering::Relaxed);
+            note(l.size() as isize);
         }
         p
     }
@@ -44,26 +61,20 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: same contract as the caller's.
         let p = unsafe { System.alloc_zeroed(l) };
         if !p.is_null() {
-            let now = CUR.fetch_add(l.size(), Ordering::Relaxed) + l.size();
-            PEAK.fetch_max(now, Ordering::Relaxed);
+            note(l.size() as isize);
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         // SAFETY: same contract as the caller's.
         unsafe { System.dealloc(p, l) };
-        CUR.fetch_sub(l.size(), Ordering::Relaxed);
+        note(-(l.size() as isize));
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         // SAFETY: same contract as the caller's.
         let q = unsafe { System.realloc(p, l, new) };
         if !q.is_null() {
-            if new >= l.size() {
-                let now = CUR.fetch_add(new - l.size(), Ordering::Relaxed) + new - l.size();
-                PEAK.fetch_max(now, Ordering::Relaxed);
-            } else {
-                CUR.fetch_sub(l.size() - new, Ordering::Relaxed);
-            }
+            note(new as isize - l.size() as isize);
         }
         q
     }
@@ -71,10 +82,19 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-fn alloc_mark() -> usize {
-    let now = CUR.load(Ordering::Relaxed);
-    PEAK.store(now, Ordering::Relaxed);
+/// This thread's live bytes.
+fn alloc_live() -> isize {
+    CUR.with(std::cell::Cell::get)
+}
+/// This thread's live bytes, with its peak set back to them.
+fn alloc_mark() -> isize {
+    let now = alloc_live();
+    PEAK.with(|peak| peak.set(now));
     now
+}
+/// How far above `base` this thread's live bytes have been since the last mark.
+fn alloc_peak_over(base: isize) -> usize {
+    (PEAK.with(std::cell::Cell::get) - base).max(0) as usize
 }
 
 struct Rng(u64);
@@ -197,7 +217,7 @@ fn drive(
         let t = Instant::now();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut rng)));
         let el = t.elapsed();
-        let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+        let peak = alloc_peak_over(base);
         match r {
             Ok(true) => rep.oks += 1,
             Ok(false) => rep.errs += 1,
@@ -441,7 +461,7 @@ fn fuzz_rle4_decode() {
                     expected = 4 * rng.below(4096);
                 }
             }
-            let base = CUR.load(Ordering::Relaxed);
+            let base = alloc_live();
             match decode_rle4(&enc, expected) {
                 Ok(v) => {
                     assert_eq!(v.len(), expected);
@@ -451,10 +471,7 @@ fn fuzz_rle4_decode() {
                     true
                 }
                 Err(_) => {
-                    assert!(
-                        CUR.load(Ordering::Relaxed) <= base + 4096,
-                        "an error path kept memory"
-                    );
+                    assert!(alloc_live() <= base + 4096, "an error path kept memory");
                     false
                 }
             }

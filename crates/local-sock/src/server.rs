@@ -1104,6 +1104,10 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn run_emfile_child() {
+        // Each wait below returns as soon as what it waits for happens. Five seconds were not
+        // always enough for that when the whole battery ran beside this process ("accept loop
+        // must report EMFILE exhaustion: Timeout", 2026-12-16 and 2026-12-20).
+        const WAIT: Duration = Duration::from_secs(60);
         let scratch = Scratch::new("emfile");
         let sock = scratch.0.join("emfile.sock");
         let mut bound = BoundSocket::bind_private(&sock, BindOptions::default()).expect("bind");
@@ -1144,15 +1148,11 @@ mod tests {
         // opened its `/dev/null` reserve fd and entered `poll(2)`.
         {
             let mut warmup = UnixStream::connect(&sock).expect("warmup connect");
-            warmup
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("warmup timeout");
+            warmup.set_read_timeout(Some(WAIT)).expect("warmup timeout");
             let mut buf = [0u8; 2];
             warmup.read_exact(&mut buf).expect("warmup HI");
             assert_eq!(&buf, b"HI");
-            ok_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("warmup accepted");
+            ok_rx.recv_timeout(WAIT).expect("warmup accepted");
         }
 
         // Lower RLIMIT_NOFILE in this dedicated child process and fill remaining descriptors so
@@ -1187,12 +1187,10 @@ mod tests {
         let client_fd_slot = fillers.pop();
         drop(client_fd_slot);
         let mut probe = UnixStream::connect(&sock).expect("client connect under EMFILE");
-        probe
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("probe timeout");
+        probe.set_read_timeout(Some(WAIT)).expect("probe timeout");
 
         let warn = warn_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(WAIT)
             .expect("accept loop must report EMFILE exhaustion");
         assert!(
             warn.contains("exhaustion"),
@@ -1224,7 +1222,7 @@ mod tests {
 
         let mut recovered = UnixStream::connect(&sock).expect("connect after FD recovery");
         recovered
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(WAIT))
             .expect("recovered timeout");
         let mut buf = [0u8; 2];
         recovered
@@ -1232,7 +1230,7 @@ mod tests {
             .expect("read HI after EMFILE recovery");
         assert_eq!(&buf, b"HI");
         ok_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(WAIT)
             .expect("accepted callback after recovery");
         assert!(
             !handle.is_paused(),
