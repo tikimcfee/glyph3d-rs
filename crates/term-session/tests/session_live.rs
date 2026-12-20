@@ -963,7 +963,6 @@ fn hidden_then_shown_again_is_current_and_paced() {
 ///
 /// The program does each step when the test asks through a fifo: no clock decides the order.
 #[test]
-#[ignore = "red until the daemon sets USES_SYNC on its frames (the wire has the flag)"]
 fn a_clear_before_a_synchronized_redraw_is_not_shown() {
     let scratch = ScratchDaemon::new("clr");
     let wake = Arc::new(WakeSignal::default());
