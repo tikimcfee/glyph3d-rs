@@ -9,4 +9,5 @@ mod host;
 mod m3;
 mod m4;
 mod shm;
+mod shm_model;
 mod wire_core;

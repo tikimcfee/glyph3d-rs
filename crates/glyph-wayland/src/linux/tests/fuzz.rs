@@ -490,6 +490,12 @@ pub(super) fn drain_client(s: &UnixStream) {
 }
 /// As [`drain_client`], keeping the bytes (for a client that reads configure serials).
 pub(super) fn drain_client_into(s: &UnixStream, keep: &mut Vec<u8>) {
+    // The descriptors that came with them are closed as this returns.
+    drain_client_with_fds(s, keep, &mut Vec::new());
+}
+/// As [`drain_client_into`], keeping the descriptors too, open (for a client that holds on to
+/// a pipe it was sent).
+pub(super) fn drain_client_with_fds(s: &UnixStream, keep: &mut Vec<u8>, fds: &mut Vec<OwnedFd>) {
     let mut tmp = [0u8; 16384];
     loop {
         let mut ctl = [0u64; 64];
@@ -523,8 +529,8 @@ pub(super) fn drain_client_into(s: &UnixStream, keep: &mut Vec<u8>) {
                                 .cast::<i32>(),
                         )
                     };
-                    // SAFETY: the kernel just installed `fd` for us; dropping closes it.
-                    drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                    // SAFETY: the kernel just installed `fd` for us, and nothing else owns it.
+                    fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
                 }
             }
         }
@@ -575,6 +581,18 @@ pub(super) fn leftovers(w: &World, c: ClientId) -> Vec<String> {
     if w.comp.outputs.iter().any(|x| x.0 == c) {
         out.push("wl_output entry".into());
     }
+    if w.comp.surfaces.iter().any(|x| x.0 == c) {
+        out.push("surface index entry".into());
+    }
+    if w.comp.shm_pending.keys().any(|k| k.0 == c) {
+        out.push("wl_shm buffer still to be read".into());
+    }
+    if w.comp.shm_release_owed.iter().any(|x| x.0 == c) {
+        out.push("wl_buffer release still owed".into());
+    }
+    if w.comp.shm_errors_owed.iter().any(|x| x.0 == c) {
+        out.push("wl_shm error still owed".into());
+    }
     if w.comp.parent_popup_bounds.keys().any(|k| k.0 == c) {
         out.push("parent_popup_bounds entry".into());
     }
@@ -591,6 +609,9 @@ pub(super) fn leftovers(w: &World, c: ClientId) -> Vec<String> {
         if matches!(b.source, Some(crate::linux::compositor::data::Source::Client(sc, _)) if sc == c)
         {
             out.push(format!("board {i} source"));
+        }
+        if b.want_read.is_some_and(|(wc, _)| wc == c) {
+            out.push(format!("board {i} selection still to be read"));
         }
     }
     out

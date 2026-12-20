@@ -387,6 +387,150 @@ fn selection_requests_spawn_one_blocked_thread_each() {
     );
 }
 
+/// The events in `bytes` (what the server sent a client) with this opcode, as the ids of the
+/// objects they are on, in order.
+fn events_with_opcode(bytes: &[u8], opcode: u16, on: &[u32]) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let word = |i: usize| u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap());
+        let (object, head) = (word(at), word(at + 4));
+        let size = (head >> 16) as usize;
+        if head as u16 == opcode && on.contains(&object) {
+            found.push(object);
+        }
+        if size < 8 {
+            break;
+        }
+        at += size;
+    }
+    found
+}
+
+/// A focused client with a data device, ready to set selections: `(app, manager, device)`.
+fn selecting_app(w: &mut World) -> (App, u32, u32) {
+    w.comp
+        .set_selection_reader(std::sync::Arc::new(|_, _, _| {}));
+    let mut a = app(w);
+    let seat = a.sc.bind(a.reg, 5, 8);
+    let ddm = a.sc.bind(a.reg, 7, 3);
+    let dev = a.sc.new_id(
+        ddm,
+        wl_data_device_manager::REQ_GET_DATA_DEVICE,
+        &wl_data_device::INTERFACE,
+        vec![Value::Object(seat)],
+    );
+    a.sc.flush(w, &a.s);
+    pump(w);
+    let core = &mut w.srv.core;
+    w.comp.keyboard_focus(core, Some((a.c, a.surf)));
+    w.srv.settle(&mut w.comp);
+    drain_client(&a.s);
+    (a, ddm, dev)
+}
+
+/// Queues the requests of one new selection offering plain text; returns its source.
+fn select_text(a: &mut App, ddm: u32, dev: u32) -> u32 {
+    let src = a.sc.new_id(
+        ddm,
+        wl_data_device_manager::REQ_CREATE_DATA_SOURCE,
+        &wl_data_source::INTERFACE,
+        vec![],
+    );
+    a.sc.req(
+        src,
+        wl_data_source::REQ_OFFER,
+        vec![Value::Str(Some("text/plain;charset=utf-8".into()))],
+    );
+    a.sc.req(
+        dev,
+        wl_data_device::REQ_SET_SELECTION,
+        vec![Value::Object(src), Value::Uint(0)],
+    );
+    src
+}
+
+/// A client can set selections as fast as it can write. Of a burst that arrives in one pass,
+/// only the selection standing at its end is asked for its text: each one asked is a pipe and
+/// a thread reading it for up to five seconds.
+#[test]
+fn a_burst_of_selections_asks_for_the_text_of_the_last_alone() {
+    let mut w = World::new();
+    let (mut a, ddm, dev) = selecting_app(&mut w);
+    let sources: Vec<u32> = (0..64).map(|_| select_text(&mut a, ddm, dev)).collect();
+    a.sc.flush(&mut w, &a.s);
+    w.srv.run_once(&mut w.comp, 0).unwrap();
+    let (mut bytes, mut pipes) = (Vec::new(), Vec::new());
+    drain_client_with_fds(&a.s, &mut bytes, &mut pipes);
+    let asked = events_with_opcode(&bytes, wl_data_source::EVT_SEND, &sources);
+    assert_eq!(
+        asked,
+        [*sources.last().unwrap()],
+        "{} selections were asked for their text ({} pipes sent)",
+        asked.len(),
+        pipes.len()
+    );
+    drop(a.s);
+    pump(&mut w);
+}
+
+/// One selection per pass, by a client that never writes its text: the read of each ends when
+/// the next begins (its pipe loses its reader), and only the newest is still being read. Left
+/// to themselves the reads end after five seconds each.
+#[test]
+fn a_newer_selection_ends_the_read_of_the_one_before() {
+    // Whether the pipe behind this write end has lost its reader, within two seconds.
+    fn reader_gone(pipe: &OwnedFd) -> bool {
+        use crate::linux::sys::{poll, pollfd};
+        use std::os::fd::AsRawFd;
+        // A pipe's write end polls `POLLERR` once nobody holds its read end.
+        const POLLERR: i16 = 0x0008;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let mut pfd = pollfd {
+                fd: pipe.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is one live pollfd.
+            let n = unsafe { poll(&mut pfd, 1, 20) };
+            if n > 0 && pfd.revents & POLLERR != 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+        }
+    }
+
+    let mut w = World::new();
+    let (mut a, ddm, dev) = selecting_app(&mut w);
+    let mut pipes: Vec<OwnedFd> = Vec::new();
+    for round in 0..6 {
+        select_text(&mut a, ddm, dev);
+        a.sc.flush(&mut w, &a.s);
+        w.srv.run_once(&mut w.comp, 0).unwrap();
+        let mut bytes = Vec::new();
+        drain_client_with_fds(&a.s, &mut bytes, &mut pipes);
+        assert_eq!(pipes.len(), round + 1, "one pipe for each selection");
+        if round > 0 {
+            assert!(
+                reader_gone(&pipes[round - 1]),
+                "selection {} is still being read after selection {round} replaced it",
+                round - 1
+            );
+        }
+    }
+    // The newest is being read: its pipe takes a write (one with no reader refuses it).
+    let newest = std::fs::File::from(pipes.pop().expect("a pipe"));
+    assert!(
+        std::io::Write::write(&mut &newest, b"text").is_ok(),
+        "the newest selection is not being read"
+    );
+    drop(a.s);
+    pump(&mut w);
+}
+
 fn selection_threads() -> usize {
     std::fs::read_dir("/proc/self/task")
         .unwrap()
