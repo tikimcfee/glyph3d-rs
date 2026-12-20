@@ -141,6 +141,7 @@ impl ControlServer {
                     sub_prune_tx: prune_bg,
                     wake,
                     clients: Vec::new(),
+                    activity: Arc::new(AtomicU64::new(0)),
                 };
                 run_accept_loop(
                     listener,
@@ -156,7 +157,7 @@ impl ControlServer {
                 // fatal listener error never blocks inside `join()` waiting on long-lived
                 // subscribers).
                 if shutdown.load(Ordering::Acquire) {
-                    for handle in handler.clients.drain(..) {
+                    for (handle, _) in handler.clients.drain(..) {
                         let _ = handle.join();
                     }
                 }
@@ -237,6 +238,24 @@ impl Drop for ControlServer {
     }
 }
 
+/// What the accept thread knows of one client's connection: enough to end the one that has
+/// been idle longest when a new client finds every slot taken. Connections cost a client
+/// nothing to open and leave open, and there are `MAX_CONCURRENT_CLIENTS` slots.
+struct ClientState {
+    /// A second handle on the connection. Shutting it down ends the client's thread.
+    stream: UnixStream,
+    /// A request of it is with the host: not ended until that is answered.
+    busy: AtomicBool,
+    /// The accept thread means to end it. Set before `busy` is read there, and read after
+    /// `busy` is set on the client's thread, so one of the two always sees the other.
+    ending: AtomicBool,
+    /// It asked for the event stream, which is meant to stay open: ended only when every
+    /// client that could be is one.
+    subscriber: AtomicBool,
+    /// The server's activity count when it last finished a request (or connected).
+    last_active: AtomicU64,
+}
+
 struct ControlAcceptHandler {
     shutdown: Arc<AtomicBool>,
     shutdown_rd: Arc<OwnedFd>,
@@ -245,26 +264,47 @@ struct ControlAcceptHandler {
     #[cfg(test)]
     sub_prune_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    clients: Vec<JoinHandle<()>>,
+    clients: Vec<(JoinHandle<()>, Arc<ClientState>)>,
+    /// Counts requests answered and connections made, to order the clients by when each was
+    /// last active.
+    activity: Arc<AtomicU64>,
 }
 
 impl AcceptHandler for ControlAcceptHandler {
     fn on_accept(&mut self, stream: UnixStream, slot: ClientSlotGuard) {
+        // Without a second handle the connection could never be ended for another client.
+        let Ok(second) = stream.try_clone() else {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        };
+        let state = Arc::new(ClientState {
+            stream: second,
+            busy: AtomicBool::new(false),
+            ending: AtomicBool::new(false),
+            subscriber: AtomicBool::new(false),
+            last_active: AtomicU64::new(self.activity.fetch_add(1, Ordering::Relaxed)),
+        });
+        let client = ClientContext {
+            state: Arc::clone(&state),
+            activity: Arc::clone(&self.activity),
+            shutdown_rd: Arc::clone(&self.shutdown_rd),
+            shutdown: Arc::clone(&self.shutdown),
+        };
         let req_tx = self.requests_tx.clone();
         let subs = Arc::clone(&self.subscribers);
         let wake_client = Arc::clone(&self.wake);
-        let shutdown_client = Arc::clone(&self.shutdown);
-        let shutdown_rd_client = Arc::clone(&self.shutdown_rd);
         #[cfg(test)]
         let prune_client = Arc::clone(&self.sub_prune_tx);
+        let closing = EndOnExit(Arc::clone(&state));
         if let Ok(handle) = thread::Builder::new()
             .name("glyph-host-control-client".to_owned())
             .spawn(move || {
+                // Dropped in reverse: the connection is ended before the slot is given back.
                 let _slot = slot;
+                let _closing = closing;
                 handle_client(
                     stream,
-                    shutdown_rd_client,
-                    shutdown_client,
+                    client,
                     req_tx,
                     subs,
                     #[cfg(test)]
@@ -273,7 +313,46 @@ impl AcceptHandler for ControlAcceptHandler {
                 );
             })
         {
-            self.clients.push(handle);
+            self.clients.push((handle, state));
+        }
+    }
+
+    /// Every slot is taken and a client waits: ends the connection that has been idle longest,
+    /// an event subscriber only if there is no other. A connection with a request in flight is
+    /// never ended, so with all of them busy the newcomer is refused.
+    fn make_room(&mut self) -> bool {
+        loop {
+            let idle_longest = |subscribers: bool| {
+                self.clients
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (handle, state))| {
+                        !handle.is_finished()
+                            && !state.busy.load(Ordering::SeqCst)
+                            && state.subscriber.load(Ordering::SeqCst) == subscribers
+                    })
+                    .min_by_key(|(_, (_, state))| state.last_active.load(Ordering::Relaxed))
+                    .map(|(at, _)| at)
+            };
+            let Some(at) = idle_longest(false).or_else(|| idle_longest(true)) else {
+                return false;
+            };
+            let state = Arc::clone(&self.clients[at].1);
+            state.ending.store(true, Ordering::SeqCst);
+            if state.busy.load(Ordering::SeqCst) {
+                // It read a request just now: that one is answered. Another is looked for.
+                state.ending.store(false, Ordering::SeqCst);
+                continue;
+            }
+            let (handle, _) = self.clients.swap_remove(at);
+            log::warn!(
+                "glyph-host: every control slot is taken; ending the connection idle longest \
+                 for a new client"
+            );
+            let _ = state.stream.shutdown(Shutdown::Both);
+            // Its thread sees the connection end and gives its slot back as it returns.
+            let _ = handle.join();
+            return true;
         }
     }
 
@@ -295,8 +374,8 @@ impl AcceptHandler for ControlAcceptHandler {
     fn on_reap(&mut self) {
         let mut idx = 0;
         while idx < self.clients.len() {
-            if self.clients[idx].is_finished() {
-                let finished = self.clients.swap_remove(idx);
+            if self.clients[idx].0.is_finished() {
+                let (finished, _) = self.clients.swap_remove(idx);
                 let _ = finished.join();
             } else {
                 idx += 1;
@@ -484,15 +563,57 @@ fn write_all_interruptible(
     Ok(())
 }
 
-fn handle_client(
-    mut stream: UnixStream,
+/// Ends a client's connection when its thread returns, however it returns. The accept thread
+/// holds a second handle on the connection until it next reaps finished threads, and a
+/// connection with a handle left open is not closed for its peer: a client the server had
+/// stopped serving would wait on it for as long as no other client connected.
+struct EndOnExit(Arc<ClientState>);
+
+impl Drop for EndOnExit {
+    fn drop(&mut self) {
+        let _ = self.0.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// What a client thread is given besides its connection: its side of its [`ClientState`], and
+/// the server's shutdown signal.
+struct ClientContext {
+    state: Arc<ClientState>,
+    activity: Arc<AtomicU64>,
     shutdown_rd: Arc<OwnedFd>,
     shutdown: Arc<AtomicBool>,
+}
+
+impl ClientContext {
+    /// A request was read: `false` if the accept thread is ending this connection, which then
+    /// must not start one.
+    fn begin_request(&self) -> bool {
+        self.state.busy.store(true, Ordering::SeqCst);
+        !self.state.ending.load(Ordering::SeqCst)
+    }
+
+    /// The request was answered: the connection is idle again, as of now.
+    fn end_request(&self) {
+        self.state.last_active.store(
+            self.activity.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.state.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+fn handle_client(
+    mut stream: UnixStream,
+    client: ClientContext,
     requests_tx: mpsc::Sender<PendingControlRequest>,
     subscribers: Arc<Mutex<Vec<SubscriberEntry>>>,
     #[cfg(test)] sub_prune_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
+    let (shutdown_rd, shutdown) = (
+        Arc::clone(&client.shutdown_rd),
+        Arc::clone(&client.shutdown),
+    );
     let mut pending: Vec<u8> = Vec::new();
 
     loop {
@@ -521,6 +642,9 @@ fn handle_client(
         if line.trim().is_empty() {
             continue;
         }
+        if !client.begin_request() {
+            break;
+        }
 
         let request = match decode_request(&line) {
             Ok(req) => req,
@@ -529,6 +653,7 @@ fn handle_client(
                 if write_response(&mut stream, shutdown_rd.as_raw_fd(), &shutdown, &resp).is_err() {
                     break;
                 }
+                client.end_request();
                 continue;
             }
         };
@@ -576,6 +701,8 @@ fn handle_client(
             if write_response(&mut stream, shutdown_rd.as_raw_fd(), &shutdown, &ack).is_err() {
                 break;
             }
+            client.state.subscriber.store(true, Ordering::SeqCst);
+            client.end_request();
 
             run_subscriber_loop(&mut stream, &shutdown_rd, &shutdown, &sub_wake_rd, ev_rx);
             break;
@@ -612,6 +739,7 @@ fn handle_client(
         if write_response(&mut stream, shutdown_rd.as_raw_fd(), &shutdown, &response).is_err() {
             break;
         }
+        client.end_request();
     }
 }
 
@@ -1445,9 +1573,181 @@ mod fuzz {
     /// that leaks its sockets, a hung `stagectl`, `SubscribeEvents` listeners) lock every other
     /// control client out: `stagectl`, TinyTab and agents get "too many concurrent control
     /// clients" until those connections close.
+    /// One answered line from `c`, or `None` if the connection ended instead.
+    fn reply(c: &mut UnixStream, request: &str) -> Option<String> {
+        c.set_nonblocking(false).expect("blocking");
+        c.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        c.write_all(request.as_bytes()).ok()?;
+        let mut line = String::new();
+        let n = BufReader::new(c.try_clone().expect("clone"))
+            .read_line(&mut line)
+            .ok()?;
+        (n > 0).then_some(line)
+    }
+
+    /// Whether the server ended `c`: end of stream, with nothing sent first.
+    fn ended(c: &mut UnixStream) -> bool {
+        c.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        let mut byte = [0u8; 1];
+        matches!(c.read(&mut byte), Ok(0))
+    }
+
+    /// Whether `c` is still open with nothing to read.
+    fn open_and_quiet(c: &mut UnixStream) -> bool {
+        c.set_nonblocking(true).expect("nonblocking");
+        let mut byte = [0u8; 1];
+        let quiet =
+            matches!(c.read(&mut byte), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        c.set_nonblocking(false).expect("blocking");
+        quiet
+    }
+
     #[test]
-    #[ignore = "fails until the fix that follows in this batch"]
-    fn idle_connections_lock_out_every_other_control_client() {
+    fn the_connection_ended_for_a_new_client_is_the_one_idle_longest() {
+        let dir = Dir::new("lru");
+        let sock = dir.0.join("c.sock");
+        let server = ControlServer::bind(&sock, Arc::new(|| {})).expect("bind");
+        let resp = responder(server);
+        let mut held: Vec<UnixStream> = (0..MAX_CONCURRENT_CLIENTS)
+            .map(|_| UnixStream::connect(&sock).expect("connect"))
+            .collect();
+        // Each has asked once, in order; then the first asks again: the second is now the one
+        // idle longest.
+        for (n, c) in held.iter_mut().enumerate() {
+            assert!(reply(c, &ping(n as u64)).is_some_and(|l| l.contains("\"ok\":true")));
+        }
+        assert!(reply(&mut held[0], &ping(100)).is_some());
+
+        let mut newcomer = UnixStream::connect(&sock).expect("connect");
+        let answer = reply(&mut newcomer, &ping(200));
+        assert!(
+            answer.as_ref().is_some_and(|l| l.contains("\"ok\":true")),
+            "the new client was not served: {answer:?}"
+        );
+        assert!(
+            ended(&mut held[1]),
+            "the connection idle longest is still open"
+        );
+        for n in [0, 2, MAX_CONCURRENT_CLIENTS - 1] {
+            assert!(
+                reply(&mut held[n], &ping(300 + n as u64)).is_some(),
+                "connection {n} was ended as well"
+            );
+        }
+        drop(held);
+        drop(newcomer);
+        let _ = std::fs::remove_file(&sock);
+        drop(resp);
+    }
+
+    #[test]
+    fn a_connection_whose_request_is_with_the_host_is_not_the_one_ended() {
+        let dir = Dir::new("busy");
+        let sock = dir.0.join("c.sock");
+        let server = ControlServer::bind(&sock, Arc::new(|| {})).expect("bind");
+        // A host that keeps request 100 until request 999 arrives, and answers the rest at once.
+        let (parked_tx, parked) = mpsc::channel::<()>();
+        let host = thread::spawn(move || {
+            let mut wm = WmState::new();
+            let mut kept: Option<PendingControlRequest> = None;
+            let rx = server.requests_rx.as_ref().expect("requests");
+            while let Ok(p) = rx.recv() {
+                let id = p.request.id;
+                if id == 100 {
+                    kept = Some(p);
+                    let _ = parked_tx.send(());
+                    continue;
+                }
+                let r = handle_wm_control(&mut wm, &p.request).expect("handled");
+                p.respond(r);
+                if id == 999 {
+                    if let Some(p) = kept.take() {
+                        let r = handle_wm_control(&mut wm, &p.request).expect("handled");
+                        p.respond(r);
+                    }
+                }
+            }
+        });
+        let mut held: Vec<UnixStream> = (0..MAX_CONCURRENT_CLIENTS)
+            .map(|_| UnixStream::connect(&sock).expect("connect"))
+            .collect();
+        // The first to connect is the one idle longest, and its request is with the host.
+        held[0].write_all(ping(100).as_bytes()).expect("write");
+        parked
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the host has the request");
+
+        let mut newcomer = UnixStream::connect(&sock).expect("connect");
+        assert!(reply(&mut newcomer, &ping(200)).is_some_and(|l| l.contains("\"ok\":true")));
+        assert!(
+            ended(&mut held[1]),
+            "the next one idle longest is still open"
+        );
+
+        assert!(reply(&mut newcomer, &ping(999)).is_some());
+        held[0]
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        let mut line = String::new();
+        let _ = BufReader::new(held[0].try_clone().expect("clone")).read_line(&mut line);
+        assert!(
+            line.contains("\"ok\":true"),
+            "the request the host was holding lost its connection: {line:?}"
+        );
+        drop(held);
+        drop(newcomer);
+        let _ = std::fs::remove_file(&sock);
+        drop(host);
+    }
+
+    #[test]
+    fn an_event_subscriber_is_ended_only_when_there_is_no_other_idle_connection() {
+        let dir = Dir::new("subs");
+        let sock = dir.0.join("c.sock");
+        let server = ControlServer::bind(&sock, Arc::new(|| {})).expect("bind");
+        let resp = responder(server);
+        let subscribe = |id: u64| {
+            encode_line(&ControlRequest {
+                id,
+                command: ControlCommand::SubscribeEvents,
+            })
+            .expect("encode")
+        };
+        // Every slot but the last holds a subscriber; the last, the newest, an idle client.
+        let mut held: Vec<UnixStream> = (0..MAX_CONCURRENT_CLIENTS)
+            .map(|_| UnixStream::connect(&sock).expect("connect"))
+            .collect();
+        let last = MAX_CONCURRENT_CLIENTS - 1;
+        for (n, c) in held.iter_mut().enumerate().take(last) {
+            assert!(reply(c, &subscribe(n as u64)).is_some_and(|l| l.contains("subscribed")));
+        }
+        // (The last asks nothing: a connection counts as busy until the thread serving it has
+        // finished with its request, a moment after the answer can be read.)
+
+        let mut first = UnixStream::connect(&sock).expect("connect");
+        assert!(reply(&mut first, &ping(200)).is_some_and(|l| l.contains("\"ok\":true")));
+        assert!(ended(&mut held[last]), "the idle client is still open");
+        assert!(
+            open_and_quiet(&mut held[0]),
+            "the oldest subscriber was ended"
+        );
+
+        // Now every other slot is a subscriber: the oldest of them makes room.
+        assert!(reply(&mut first, &subscribe(201)).is_some_and(|l| l.contains("subscribed")));
+        let mut second = UnixStream::connect(&sock).expect("connect");
+        assert!(reply(&mut second, &ping(202)).is_some_and(|l| l.contains("\"ok\":true")));
+        assert!(ended(&mut held[0]), "no subscriber made room");
+        assert!(open_and_quiet(&mut held[1]));
+        drop(held);
+        drop((first, second));
+        let _ = std::fs::remove_file(&sock);
+        drop(resp);
+    }
+
+    #[test]
+    fn idle_connections_do_not_lock_out_other_control_clients() {
         let dir = Dir::new("idle");
         let sock = dir.0.join("c.sock");
         let server = ControlServer::bind(&sock, Arc::new(|| {})).expect("bind");
