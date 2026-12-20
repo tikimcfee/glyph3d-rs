@@ -453,29 +453,52 @@ impl StageApp {
     }
 
     /// Load sanitized per-pane font-size overrides from persisted state into `self.pane_font_sizes`
-    /// and apply them onto `viewer`, `guide`, and any currently open terminal panes.
+    /// and apply them onto `viewer`, `guide`, and any currently open terminal panes. Any persisted
+    /// entry matching the current global default is treated as `None` cleanly so Settings changes
+    /// keep scaling panes that aren't explicitly pinned to a non-default size.
     pub(super) fn restore_pane_font_sizes(&mut self, saved: &BTreeMap<String, f32>) {
         self.pane_font_sizes.clear();
+        let theme_font_px = self.live_config.theme.font_px;
+        let term_default_px = self
+            .live_config
+            .terminal
+            .cell_height
+            .clamp(
+                crate::providers::terminal::MIN_TERMINAL_CELL_HEIGHT,
+                crate::providers::terminal::MAX_TERMINAL_CELL_HEIGHT,
+            )
+            .round();
+        let viewer_default_px = self.viewer.default_font_px(theme_font_px).round();
+        let guide_default_px = self.guide.default_font_px(theme_font_px).round();
         for (key, &raw_px) in saved {
             if !raw_px.is_finite() || raw_px <= 0.0 {
                 continue;
             }
-            let clamped = if key.starts_with("term:") {
-                raw_px
+            if key.starts_with("term:") {
+                let clamped = raw_px
                     .clamp(
                         crate::providers::terminal::MIN_TERMINAL_CELL_HEIGHT,
                         crate::providers::terminal::MAX_TERMINAL_CELL_HEIGHT,
                     )
-                    .round()
+                    .round();
+                if (clamped - term_default_px).abs() >= 0.01 {
+                    self.pane_font_sizes.insert(key.clone(), clamped);
+                }
             } else {
-                raw_px
+                let clamped = raw_px
                     .clamp(glyph_ui::CONTENT_MIN_FONT_PX, glyph_ui::CONTENT_MAX_FONT_PX)
-                    .round()
-            };
-            self.pane_font_sizes.insert(key.clone(), clamped);
+                    .round();
+                let default_px = if key == GUIDE_ZOOM_KEY {
+                    guide_default_px
+                } else {
+                    viewer_default_px
+                };
+                if (clamped - default_px).abs() >= 0.01 {
+                    self.pane_font_sizes.insert(key.clone(), clamped);
+                }
+            }
         }
 
-        let theme_font_px = self.live_config.theme.font_px;
         let viewer_override = self.pane_font_sizes.get(VIEWER_ZOOM_KEY).copied();
         let _ = self
             .viewer
@@ -491,7 +514,7 @@ impl StageApp {
                 term.set_font_aspect(aspect);
                 let key = terminals::term_zoom_key(term.target(), term.id());
                 let saved_px = self.pane_font_sizes.get(&key).copied();
-                let _ = term.set_font_size_override(saved_px, None);
+                let _ = term.set_font_size_override(saved_px);
                 if let Some(&win_id) = self.wm.surface_window.get(&sid) {
                     let fresh_constraints =
                         glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;

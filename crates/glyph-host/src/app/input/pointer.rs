@@ -250,16 +250,8 @@ impl StageApp {
         let popups = self.active_popup_hit_regions(output_id);
         let hud = output::hit_regions(&self.outputs, output_id);
         let over_popup = !popups.is_empty()
-            && hit_popup_region(
-                pt,
-                viewport,
-                &camera,
-                &self.wm,
-                &self.animator,
-                &popups,
-                titlebar_height,
-            )
-            .is_some();
+            && hit_popup_region(pt, viewport, &camera, &self.wm, &popups, titlebar_height)
+                .is_some();
         let mods = self.modifiers.modifiers();
         let res = self.pointer_router.route_motion_with_popups(
             output_id,
@@ -267,7 +259,6 @@ impl StageApp {
             viewport,
             &camera,
             &self.wm,
-            &self.animator,
             hud,
             &popups,
             titlebar_height,
@@ -282,7 +273,6 @@ impl StageApp {
                 viewport,
                 &camera,
                 &self.wm,
-                &self.animator,
                 hud,
                 &self.window_titlebars,
                 titlebar_height,
@@ -460,7 +450,6 @@ impl StageApp {
             screen.logical_size,
             &screen.camera,
             &self.wm,
-            &self.animator,
             &popups,
             self.live_config.theme.titlebar_height,
         )
@@ -586,15 +575,11 @@ impl StageApp {
                 true
             }
             ButtonStage::DockRelease => {
-                let was_resizing = self.dock.is_resizing();
                 let ev = self.dock.on_mouse_release(btn);
                 if ev.consumed {
                     if ev.config_committed {
                         self.commit_dock_config();
                         self.drain_wm_effects();
-                    }
-                    if was_resizing && !self.dock.is_resizing() {
-                        self.flush_live_drag_resizes();
                     }
                     if let Some(icon) = ev.cursor {
                         self.set_output_cursor(output_id, icon);
@@ -924,7 +909,6 @@ impl StageApp {
             viewport,
             &camera,
             &self.wm,
-            &self.animator,
             hud,
             &self.window_titlebars,
             self.live_config.theme.titlebar_height,
@@ -955,7 +939,6 @@ impl StageApp {
         else {
             return false;
         };
-        let was_resizing = self.drag.is_resizing();
         let ev = self
             .drag
             .on_mouse_release(output_id, pt, viewport, &camera, &self.wm, btn);
@@ -966,9 +949,6 @@ impl StageApp {
             self.dispatch_wm_action(action);
         }
         self.drain_wm_effects();
-        if was_resizing && !self.drag.is_resizing() {
-            self.flush_live_drag_resizes();
-        }
         self.set_output_cursor(output_id, ev.cursor.to_winit_cursor());
         self.screens.mark_redraw_all();
         true
@@ -992,7 +972,6 @@ impl StageApp {
             viewport,
             &camera,
             &self.wm,
-            &self.animator,
             hud,
             &popups,
             &self.window_titlebars,
@@ -1186,7 +1165,6 @@ impl StageApp {
             viewport,
             &camera,
             &self.wm,
-            &self.animator,
             hud,
             &popups,
             self.live_config.theme.titlebar_height,

@@ -1053,17 +1053,20 @@ impl StageApp {
                 (current + TERMINAL_ZOOM_STEP_PX)
                     .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
                     .round(),
-            ),
+            )
+            .filter(|&v| (v - default_font_px).abs() >= 0.01),
             ZoomAction::Out { .. } => Some(
                 (current - TERMINAL_ZOOM_STEP_PX)
                     .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
                     .round(),
-            ),
+            )
+            .filter(|&v| (v - default_font_px).abs() >= 0.01),
             ZoomAction::Reset => None,
             ZoomAction::Set(px) => Some(
                 px.clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
                     .round(),
-            ),
+            )
+            .filter(|&v| (v - default_font_px).abs() >= 0.01),
         };
         let map_changed = if matches!(action, ZoomAction::Get) {
             false

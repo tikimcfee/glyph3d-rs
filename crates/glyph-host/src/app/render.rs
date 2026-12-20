@@ -941,23 +941,30 @@ impl StageApp {
 
     pub(super) fn prepare_base_windows(&mut self, output_id: OutputId) -> Vec<PreparedWindow> {
         let mut win_ids = Vec::new();
-        {
+        let in_overview_or_3d = {
             let Some(out) = self.wm.outputs.get(&output_id) else {
                 return Vec::new();
             };
+            let overview_or_3d =
+                out.overview || self.wm.projection == CameraProjection::Perspective;
             let single = [out.active_workspace];
-            let ws_slice: &[WorkspaceId] =
-                if out.overview || self.wm.projection == CameraProjection::Perspective {
-                    out.workspaces.as_slice()
-                } else {
-                    &single
-                };
+            let ws_slice: &[WorkspaceId] = if overview_or_3d {
+                out.workspaces.as_slice()
+            } else {
+                &single
+            };
             for &ws_id in ws_slice {
                 if let Some(ws) = self.wm.workspaces.get(&ws_id) {
                     ws.layout.for_each_window(&mut |wid| win_ids.push(wid));
                     win_ids.extend_from_slice(&ws.floating);
                 }
             }
+            overview_or_3d
+        };
+        if !in_overview_or_3d {
+            // Known-end-state 2D Ortho layout changes snap straight to their final pose/bounds
+            // even when `RedrawRequested` arrives before `about_to_wait`.
+            self.animator.snap_output(&self.wm, output_id);
         }
 
         let now = Instant::now();
@@ -977,7 +984,7 @@ impl StageApp {
             let win_focused = win.flags.focused;
             let win_urgent = win.flags.urgent;
             let anim = self.animator.visual_window(win);
-            let win_fullscreen = anim.fullscreen;
+            let win_fullscreen = win.flags.fullscreen;
             let width_bits = anim.bounds.width.to_bits();
             let tab_ids = self.wm.tab_siblings(win_id);
 

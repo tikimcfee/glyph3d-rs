@@ -3,21 +3,6 @@
 
 use super::*;
 
-/// How [`StageApp::drain_wm_effects_with_mode_at`] should classify outgoing `ConfigureWindow`
-/// effects for terminal live-drag / OS-resize throttling (A3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConfigureResizeMode {
-    /// Standard layout transition (or WM drag where `configure.flags.resizing` / `DragController` /
-    /// `DockController` explicitly signals an active live drag).
-    Normal,
-    /// OS window resize (`WindowEvent::Resized`): throttles PTY resizes to
-    /// `LIVE_DRAG_RESIZE_INTERVAL` with leading + trailing edge without latching drag state.
-    OsPulse,
-    /// `ScaleFactorChanged` logical-size transition: trailing-edge-only throttle so an immediate
-    /// compensating `WindowEvent::Resized` cancels any stale intermediate PTY size.
-    ScaleDefer,
-}
-
 /// Coalesce duplicate `WmEffect::ConfigureWindow` effects per [`SurfaceId`] in one drain batch
 /// (keeping the last configure — preserving final size, serial, and any `resizing: false` release
 /// transition — and dropping configures for surfaces closed later in the same batch) AND deliver
@@ -404,20 +389,12 @@ impl StageApp {
     }
 
     pub(super) fn drain_wm_effects(&mut self) {
-        self.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, Instant::now());
-    }
-
-    pub(super) fn drain_wm_effects_with_mode_at(
-        &mut self,
-        mode: ConfigureResizeMode,
-        now: Instant,
-    ) {
         let effects = coalesce_and_order_wm_effects(self.wm.drain_effects());
         for effect in effects {
             match effect {
                 WmEffect::ConfigureWindow {
                     surface, configure, ..
-                } => self.configure_window_at(surface, configure, mode, now),
+                } => self.configure_window(surface, configure),
                 WmEffect::CloseSurface { window, surface } => self.close_surface(window, surface),
                 WmEffect::FocusChanged { previous, current } => {
                     self.focus_changed(previous, current)
@@ -445,147 +422,27 @@ impl StageApp {
         }
     }
 
-    pub(super) fn is_live_resizing_window(&self, win_id: WindowId) -> bool {
-        self.dock.is_resizing() || self.wm.is_window_resizing(win_id)
-    }
-
     /// Cancel any active or pending window drag/resize in both [`DragController`] and [`WmState`],
-    /// draining the resulting `ConfigureWindow { resizing: false }` effects and flushing any
-    /// throttled live-drag PTY resizes immediately. Returns `true` if a drag was active.
+    /// draining the resulting `ConfigureWindow { resizing: false }` effects immediately.
+    /// Returns `true` if a drag was active.
     pub(super) fn cancel_window_drag(&mut self) -> bool {
         let was_active = self.drag.is_active();
-        let was_resizing = self.drag.is_resizing();
         self.drag.cancel();
         let wm_cancelled = self.wm.cancel_resize_drag();
         if wm_cancelled {
             self.drain_wm_effects();
         }
-        if was_resizing || wm_cancelled {
-            self.flush_live_drag_resizes();
-        }
         was_active || wm_cancelled
     }
 
-    /// Synchronize each terminal provider's `size_easing` gate (A2) with `WindowAnimator`:
-    /// - Sets `size_easing = true` while the window slab's `(width, height)` is actively easing
-    ///   (NOT during pure position translation or live drag).
-    /// - On the exact tick `size_easing` flips `true -> false`, atomically flushes any staged
-    ///   screen to display and marks its owning output dirty with zero post-settle delay.
-    pub(super) fn sync_terminal_size_easing_states(&mut self) -> bool {
-        self.sync_terminal_size_easing_states_inner(false)
-    }
-
-    pub(super) fn sync_terminal_size_easing_states_after_step(&mut self) -> bool {
-        self.sync_terminal_size_easing_states_inner(true)
-    }
-
-    fn sync_terminal_size_easing_states_inner(&mut self, synced_animator: bool) -> bool {
-        let mut updates: Vec<(SurfaceId, bool)> = Vec::new();
-        for (&sid, provider) in &self.providers {
-            if !matches!(provider, HostProvider::Terminal(_)) {
-                continue;
-            }
-            let easing = self
-                .wm
-                .surface_window
-                .get(&sid)
-                .and_then(|&win_id| self.wm.windows.get(&win_id).map(|w| (win_id, w)))
-                .is_some_and(|(win_id, win)| {
-                    !self.is_live_resizing_window(win_id)
-                        && if synced_animator {
-                            self.animator.is_size_easing(win_id)
-                        } else {
-                            self.animator.is_window_size_easing(win)
-                        }
-                });
-            updates.push((sid, easing));
-        }
-
-        let mut flushed_surfaces = Vec::new();
-        for (sid, easing) in updates {
-            if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
-                if term.set_size_easing(easing) {
-                    let _ = term.take_visual_swap_dirty();
-                    flushed_surfaces.push((sid, term.displayed_pixel_size()));
-                }
-            }
-        }
-
-        let mut any_flushed = false;
-        let mut refresh_hover = false;
-        for (sid, committed_size) in flushed_surfaces {
-            let _ = self.wm.commit_surface(sid, None, committed_size);
-            self.mark_surface_output_if_shown(sid);
-            if self
-                .hovered_link
-                .as_ref()
-                .is_some_and(|h| h.surface_id == sid)
-            {
-                refresh_hover = true;
-            }
-            any_flushed = true;
-        }
-        if refresh_hover {
-            self.refresh_hovered_terminal_link_from_cursor();
-        }
-        any_flushed
-    }
-
-    /// End any active WM or dock live-drag resize across all terminal providers, flushing exact
-    /// final `(cols, rows)` immediately on release/cancel (zero release lag).
-    pub(super) fn flush_live_drag_resizes(&mut self) {
-        let mut flushed = Vec::new();
-        for (&sid, provider) in &mut self.providers {
-            if let HostProvider::Terminal(term) = provider {
-                if term.end_live_drag_resize() {
-                    flushed.push(sid);
-                }
-            }
-        }
-        for sid in flushed {
-            self.mark_surface_output_if_shown(sid);
-        }
-    }
-
-    fn configure_window_at(
-        &mut self,
-        surface: SurfaceId,
-        mut configure: glyph_wm::WindowConfigure,
-        mode: ConfigureResizeMode,
-        now: Instant,
-    ) {
+    fn configure_window(&mut self, surface: SurfaceId, mut configure: glyph_wm::WindowConfigure) {
         if !configure.flags.fullscreen {
             configure.height = (configure.height - self.live_config.theme.titlebar_height).max(1.0);
         }
-        let drag_or_dock_resizing = self
-            .wm
-            .surface_window
-            .get(&surface)
-            .is_some_and(|&win_id| self.is_live_resizing_window(win_id));
         if let Some(provider) = self.providers.get_mut(&surface) {
-            match provider {
-                HostProvider::Terminal(term) => {
-                    let persistent_live_drag = configure.flags.resizing || drag_or_dock_resizing;
-                    let throttle_pulse = persistent_live_drag
-                        || matches!(
-                            mode,
-                            ConfigureResizeMode::OsPulse | ConfigureResizeMode::ScaleDefer
-                        );
-                    let defer_only = mode == ConfigureResizeMode::ScaleDefer;
-                    term.handle_configure_at(
-                        configure,
-                        persistent_live_drag,
-                        throttle_pulse,
-                        defer_only,
-                        now,
-                    );
-                }
-                other => {
-                    other
-                        .as_provider_mut()
-                        .handle_message(CompositorMessage::Configure { surface, configure });
-                }
-            }
+            provider
+                .as_provider_mut()
+                .handle_message(CompositorMessage::Configure { surface, configure });
         }
     }
 
@@ -1109,43 +966,31 @@ impl StageApp {
         let _wayland_events = self.drain_wayland_events();
         let _ring_events = self.drain_frame_ring_events();
         let mut wayland_frame_surfaces = Vec::new();
-        let mut zoom_resize_surfaces = Vec::new();
         for (&sid, provider) in &mut self.providers {
             if let HostProvider::Wayland(w) = provider {
                 if w.take_frame_requested() {
                     wayland_frame_surfaces.push(sid);
                 }
             }
-            // Flush any due debounced content-zoom PTY resizes before polling providers.
-            if provider.flush_debounced_resize(now) {
-                zoom_resize_surfaces.push(sid);
-            }
         }
         for sid in wayland_frame_surfaces {
             self.mark_surface_output_if_shown(sid);
         }
-        for sid in zoom_resize_surfaces {
-            self.mark_surface_output_if_shown(sid);
-        }
-        // Sync terminal size-ease gates BEFORE polling sessions so fast pre-resized screens that
-        // arrive after a t=0 WM resize (fullscreen, preset, pane swap) stage immediately (A2).
-        let _ = self.sync_terminal_size_easing_states();
         // Upload/import frames BEFORE `poll_providers` so failed GPU imports cancel their pending
         // commit/ack before `WmState` observes them.
         let _pixels_uploaded = self.upload_provider_pixels();
         let (mut providers_damaged, mut polled_term_news) = self.poll_providers_with_news(dt);
         let fleet_spawn_dirty = self.drain_fleet_spawn_events();
         let repo_loads_dirty = self.drain_pending_repo_loads();
-        self.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, now);
+        self.drain_wm_effects();
         let (terminals_dirty, attached_any) = self.sync_terminals_with_attached();
         if attached_any {
             // Pump any newly-attached session on the same tick so pre-attach `has_news` is
             // cleared (no missed wake) and the first drawn frame shows its live screen.
-            let _ = self.sync_terminal_size_easing_states();
             let (attached_damaged, attached_news) = self.poll_providers_with_news(0.0);
             providers_damaged |= attached_damaged;
             polled_term_news.extend(attached_news);
-            self.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, now);
+            self.drain_wm_effects();
         }
 
         let non_anim_dirty = clipboard_reads_dirty
@@ -1238,9 +1083,6 @@ impl StageApp {
             // occluded or 0x0).
             let atlas_pending = self.atlas_rebuild_wants_frames(now);
             let animating = self.step_animations(anim_dt) || atlas_pending;
-            // On the exact tick any slab settles inside `SIZE_EASE_SETTLE_PX`, flush its staged
-            // resized screen atomically so the settled frame renders with zero post-settle delay.
-            let _ = self.sync_terminal_size_easing_states_after_step();
             let offscreen_rendered = self.render_offscreen_providers(now);
             // Flush immediate outbox commands and any already-completed GPU buffer releases.
             self.flush_provider_outboxes();
@@ -1355,15 +1197,9 @@ impl StageApp {
             .kill_arm
             .next_deadline()
             .map(|d| (now + Duration::from_millis(33)).min(d));
-        let zoom_resize_deadline = self
-            .providers
-            .values()
-            .filter_map(HostProvider::next_resize_deadline)
-            .min();
         let wait_deadline = [
             self.autosave.next_deadline(),
             kill_arm_deadline,
-            zoom_resize_deadline,
             self.atlas_rebuild_deadline(now),
         ]
         .into_iter()

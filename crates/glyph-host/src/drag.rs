@@ -17,7 +17,6 @@ use glyph_wm::{
 };
 use winit::window::CursorIcon;
 
-use crate::anim::WindowAnimator;
 use crate::input::{wm_chord_held, HudHitRegion};
 use crate::StageModKey;
 
@@ -703,7 +702,6 @@ impl DragController {
         viewport: (f32, f32),
         camera: &StageCamera,
         wm: &WmState,
-        animator: &WindowAnimator,
         hud_layers: &[HudHitRegion],
         title_bars: &HashMap<WindowId, D>,
         titlebar_height: f32,
@@ -714,7 +712,6 @@ impl DragController {
             viewport,
             camera,
             wm,
-            animator,
             hud_layers,
             title_bars,
             titlebar_height,
@@ -736,7 +733,6 @@ impl DragController {
         viewport: (f32, f32),
         camera: &StageCamera,
         wm: &WmState,
-        animator: &WindowAnimator,
         hud_layers: &[HudHitRegion],
         title_bars: &HashMap<WindowId, D>,
         titlebar_height: f32,
@@ -748,7 +744,6 @@ impl DragController {
             viewport,
             camera,
             wm,
-            animator,
             hud_layers,
             title_bars,
             titlebar_height,
@@ -767,7 +762,6 @@ impl DragController {
         viewport: (f32, f32),
         camera: &StageCamera,
         wm: &WmState,
-        animator: &WindowAnimator,
         hud_layers: &[HudHitRegion],
         title_bars: &HashMap<WindowId, D>,
         titlebar_height: f32,
@@ -790,11 +784,7 @@ impl DragController {
                     return edge.cursor_hint();
                 }
             }
-            let th = if wm
-                .windows
-                .get(&win_id)
-                .is_some_and(|w| animator.displayed_fullscreen(w))
-            {
+            let th = if wm.windows.get(&win_id).is_some_and(|w| w.flags.fullscreen) {
                 0.0
             } else {
                 titlebar_height
@@ -820,7 +810,7 @@ impl DragController {
         };
         if let Some((win_id, local_pos)) = window_hit {
             if let Some(win) = wm.windows.get(&win_id) {
-                if !animator.displayed_fullscreen(win)
+                if !win.flags.fullscreen
                     && titlebar_height > 0.0
                     && local_pos.y < titlebar_height
                     && !is_titlebar_button(title_bars, win_id, local_pos)
@@ -844,7 +834,6 @@ impl DragController {
         viewport: (f32, f32),
         camera: &StageCamera,
         wm: &WmState,
-        animator: &WindowAnimator,
         hud_layers: &[HudHitRegion],
         title_bars: &HashMap<WindowId, D>,
         titlebar_height: f32,
@@ -858,7 +847,6 @@ impl DragController {
             viewport,
             camera,
             wm,
-            animator,
             hud_layers,
             title_bars,
             titlebar_height,
@@ -882,7 +870,6 @@ impl DragController {
         viewport: (f32, f32),
         camera: &StageCamera,
         wm: &WmState,
-        animator: &WindowAnimator,
         hud_layers: &[HudHitRegion],
         title_bars: &HashMap<WindowId, D>,
         titlebar_height: f32,
@@ -1092,10 +1079,7 @@ impl DragController {
         let Some(win) = wm.windows.get(&win_id) else {
             return DragEvent::default();
         };
-        if animator.displayed_fullscreen(win)
-            || titlebar_height <= 0.0
-            || hit.local_pos.y >= titlebar_height
-        {
+        if win.flags.fullscreen || titlebar_height <= 0.0 || hit.local_pos.y >= titlebar_height {
             return DragEvent::default();
         }
         if is_titlebar_button(title_bars, win_id, hit.local_pos) {
@@ -1143,10 +1127,6 @@ impl DragController {
     }
 
     /// Initiate an interactive move from a client-side decoration request (`xdg_toplevel.move`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "pure client move handler takes immutable camera/wm/animator inputs"
-    )]
     pub fn begin_client_move(
         &mut self,
         output_id: OutputId,
@@ -1155,12 +1135,11 @@ impl DragController {
         viewport: (f32, f32),
         camera: &StageCamera,
         wm: &WmState,
-        animator: &WindowAnimator,
     ) -> DragEvent {
         let Some(win) = wm.windows.get(&win_id) else {
             return DragEvent::default();
         };
-        if animator.displayed_fullscreen(win) {
+        if win.flags.fullscreen {
             return DragEvent::default();
         }
         if win.flags.floating {
@@ -1210,7 +1189,6 @@ impl DragController {
         xdg_edges: u32,
         screen_px: Vec2,
         wm: &WmState,
-        animator: &WindowAnimator,
     ) -> DragEvent {
         let Some(edge) = ResizeEdge::from_xdg_edges(xdg_edges) else {
             return DragEvent::default();
@@ -1218,7 +1196,7 @@ impl DragController {
         let Some(win) = wm.windows.get(&win_id) else {
             return DragEvent::default();
         };
-        if !win.flags.floating || animator.displayed_fullscreen(win) {
+        if !win.flags.floating || win.flags.fullscreen {
             return DragEvent::default();
         }
         let Some(start_rect) = win.floating_rect else {
@@ -1701,7 +1679,6 @@ mod tests {
     fn tiled_titlebar_deadzone_tile_reorder_drag_hint_and_drop() {
         let (mut wm, out_id, ws_id, cam, w1, w2) = setup_wm();
         let mut drag = DragController::new();
-        let anim = WindowAnimator::new();
         let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
 
         // Press on w2's titlebar.
@@ -1714,7 +1691,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &empty_tbs,
             TB_H,
@@ -1789,14 +1765,12 @@ mod tests {
         tbs.insert(w1, tb);
 
         let mut drag = DragController::new();
-        let anim = WindowAnimator::new();
         let ev = drag.on_mouse_press(
             out_id,
             close_screen,
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &tbs,
             theme.titlebar_height,
@@ -1820,7 +1794,6 @@ mod tests {
             height: 300.0,
         });
         let mut drag = DragController::new();
-        let anim = WindowAnimator::new();
         let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
 
         // Titlebar move (well away from 8px edges).
@@ -1831,7 +1804,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &empty_tbs,
             TB_H,
@@ -1868,7 +1840,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &empty_tbs,
             TB_H,
@@ -1963,9 +1934,8 @@ mod tests {
             });
 
             let mut drag = DragController::new();
-            let anim = WindowAnimator::new();
             assert_eq!(
-                drag.hover_cursor(out_id, grab_pt, VP, &cam, &wm, &anim, &[], &empty_tbs, TB_H),
+                drag.hover_cursor(out_id, grab_pt, VP, &cam, &wm, &[], &empty_tbs, TB_H),
                 want_cursor,
                 "hover cursor for {edge:?}"
             );
@@ -1978,7 +1948,6 @@ mod tests {
                 VP,
                 &cam,
                 &wm,
-                &anim,
                 &[],
                 &empty_tbs,
                 TB_H,
@@ -2063,7 +2032,6 @@ mod tests {
             height: 300.0,
         });
         let mut drag = DragController::new();
-        let anim = WindowAnimator::new();
         let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
         let mods = Modifiers {
             ctrl: true,
@@ -2077,7 +2045,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &empty_tbs,
             TB_H,
@@ -2121,7 +2088,6 @@ mod tests {
             height: base.height,
         });
         let mut drag = DragController::new();
-        let anim = WindowAnimator::new();
         let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
         let north_grab = Vec2::new(base.x + 200.0, base.y + 2.0);
         let ev_p = drag.on_mouse_press(
@@ -2130,7 +2096,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &empty_tbs,
             TB_H,
@@ -2183,19 +2148,16 @@ mod tests {
 
         let (mut wm, out_id, _, cam, w1, w2) = setup_wm();
         let mut drag = DragController::new();
-        let anim = WindowAnimator::new();
 
         // Client move on tiled window starts TileReorder immediately.
-        let ev_tile =
-            drag.begin_client_move(out_id, w1, Vec2::new(120.0, 80.0), VP, &cam, &wm, &anim);
+        let ev_tile = drag.begin_client_move(out_id, w1, Vec2::new(120.0, 80.0), VP, &cam, &wm);
         assert!(ev_tile.consumed);
         assert_eq!(ev_tile.cursor, DragCursorHint::Grabbing);
         assert_eq!(drag.active_window(), Some(w1));
         drag.cancel();
 
         // Client resize on tiled window is ignored (tiled uses strip width presets).
-        let ev_tiled_rsz =
-            drag.begin_client_resize(out_id, w1, 10, Vec2::new(120.0, 80.0), &wm, &anim);
+        let ev_tiled_rsz = drag.begin_client_resize(out_id, w1, 10, Vec2::new(120.0, 80.0), &wm);
         assert!(!ev_tiled_rsz.consumed);
         assert!(!drag.is_active());
 
@@ -2203,7 +2165,7 @@ mod tests {
         wm.dispatch(WmAction::FocusWindow(w2));
         wm.dispatch(WmAction::ToggleFloating);
         let start = wm.floating_rect(w2).expect("floating rect");
-        let ev_rsz = drag.begin_client_resize(out_id, w2, 10, Vec2::new(500.0, 400.0), &wm, &anim);
+        let ev_rsz = drag.begin_client_resize(out_id, w2, 10, Vec2::new(500.0, 400.0), &wm);
         assert!(ev_rsz.consumed);
         assert_eq!(ev_rsz.cursor, DragCursorHint::ResizeNWSE);
         let ev_m = drag.on_mouse_move(out_id, Vec2::new(540.0, 430.0), VP, &cam, &wm);
@@ -2247,7 +2209,6 @@ mod tests {
         let ndc = vp_mat.project_point3(w5_tl + glam::Vec3::new(100.0, -10.0, 0.0));
         let press_px = Vec2::new((ndc.x + 1.0) * 0.5 * VP.0, (1.0 - ndc.y) * 0.5 * VP.1);
         let mut drag = DragController::new();
-        let anim = WindowAnimator::new();
         let tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
         let ev_p = drag.on_mouse_press(
             out_id,
@@ -2255,7 +2216,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &tbs,
             26.0,
@@ -2303,7 +2263,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &tbs,
             26.0,
@@ -2355,16 +2314,15 @@ mod tests {
         );
 
         let mut drag = DragController::new();
-        let anim = WindowAnimator::new();
         let tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
 
         // 1. Hover cursor hints match ColResize / RowResize.
         assert_eq!(
-            drag.hover_cursor(out_id, v_mid, VP, &cam, &wm, &anim, &[], &tbs, 26.0),
+            drag.hover_cursor(out_id, v_mid, VP, &cam, &wm, &[], &tbs, 26.0),
             DragCursorHint::ColResize
         );
         assert_eq!(
-            drag.hover_cursor(out_id, h_mid, VP, &cam, &wm, &anim, &[], &tbs, 26.0),
+            drag.hover_cursor(out_id, h_mid, VP, &cam, &wm, &[], &tbs, 26.0),
             DragCursorHint::RowResize
         );
 
@@ -2378,7 +2336,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &tbs,
             26.0,
@@ -2445,7 +2402,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &tbs,
             26.0,
@@ -2500,7 +2456,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &tbs,
             26.0,
@@ -2527,7 +2482,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &tbs,
             26.0,
@@ -2559,7 +2513,7 @@ mod tests {
             height: 160.0,
         });
         assert_eq!(
-            drag.hover_cursor(out_id, v_mid, VP, &cam, &wm, &anim, &[], &tbs, 26.0),
+            drag.hover_cursor(out_id, v_mid, VP, &cam, &wm, &[], &tbs, 26.0),
             DragCursorHint::Default
         );
     }
@@ -2595,7 +2549,6 @@ mod tests {
         let drop_px = project(&cam, drop_world);
 
         let mut drag = DragController::new();
-        let anim = WindowAnimator::new();
         let tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
         let ev_p = drag.on_mouse_press(
             out_id,
@@ -2603,7 +2556,6 @@ mod tests {
             VP,
             &cam,
             &wm,
-            &anim,
             &[],
             &tbs,
             26.0,

@@ -163,7 +163,6 @@ impl StageApp {
             viewport,
             &camera,
             &self.wm,
-            &self.animator,
             hud,
             &popups,
             self.live_config.theme.titlebar_height,

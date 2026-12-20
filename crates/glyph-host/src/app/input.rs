@@ -440,7 +440,7 @@ impl StageApp {
                     "File Viewer",
                     font_px,
                     base_px,
-                    matches!(action, ZoomAction::Reset),
+                    matches!(action, ZoomAction::Reset) || override_font_px.is_none(),
                 );
                 self.record_diagnostic_notice("info", "zoom", pill, msg, ZOOM_NOTICE_COLOR);
             }
@@ -496,7 +496,7 @@ impl StageApp {
                     "Guide",
                     font_px,
                     base_px,
-                    matches!(action, ZoomAction::Reset),
+                    matches!(action, ZoomAction::Reset) || override_font_px.is_none(),
                 );
                 self.record_diagnostic_notice("info", "zoom", pill, msg, ZOOM_NOTICE_COLOR);
             }
@@ -536,7 +536,6 @@ impl StageApp {
         let is_floating = self.wm.is_floating_window(win_id);
         match self.providers.get_mut(&sid)? {
             HostProvider::Terminal(term) => {
-                let now = Instant::now();
                 let zoom_key = term_zoom_key(term.target(), term.id());
                 let default_font_px = self
                     .live_config
@@ -544,76 +543,52 @@ impl StageApp {
                     .cell_height
                     .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
                     .round();
-                // For floating terminals, defer `send_size` until after
-                // `wm.set_window_constraints` re-clamps outer bounds to the new `(step_x, step_y)`
-                // so we send 1 exact resize and never delay-pop outer bounds on a later click!
+                // For floating terminals, defer `send_size` synchronously across
+                // `wm.set_window_constraints` so outer bounds re-clamp to the new `(step_x, step_y)`
+                // before 1 exact resize is sent (zero timers, zero double resize).
                 let send_immediately = !is_floating;
                 if send_immediately {
                     term.set_font_aspect(font_aspect);
                 } else {
-                    let _ = term.set_font_aspect_deferred_resize(font_aspect, now);
+                    let _ = term.set_font_aspect_deferred_resize(font_aspect);
                 }
-                let (changed, visual_changed) = match action {
-                    ZoomAction::Get => (false, false),
-                    ZoomAction::In { repeat } => {
-                        let (c, v, _) = term.step_font_size_detailed(
-                            TERMINAL_ZOOM_STEP_PX,
-                            now,
-                            repeat,
-                            send_immediately,
-                        );
-                        (c, v)
+                let changed = match action {
+                    ZoomAction::Get => false,
+                    ZoomAction::In { .. } => {
+                        term.step_font_size_detailed(TERMINAL_ZOOM_STEP_PX, send_immediately)
+                            .0
                     }
-                    ZoomAction::Out { repeat } => {
-                        let (c, v, _) = term.step_font_size_detailed(
-                            -TERMINAL_ZOOM_STEP_PX,
-                            now,
-                            repeat,
-                            send_immediately,
-                        );
-                        (c, v)
+                    ZoomAction::Out { .. } => {
+                        term.step_font_size_detailed(-TERMINAL_ZOOM_STEP_PX, send_immediately)
+                            .0
                     }
-                    ZoomAction::Reset => {
-                        let (c, v, _) = term.reset_font_size_detailed(now, send_immediately);
-                        (c, v)
-                    }
+                    ZoomAction::Reset => term.reset_font_size_detailed(send_immediately).0,
                     ZoomAction::Set(px) => {
-                        term.set_font_size_override_at(Some(px), now, None, send_immediately)
+                        term.set_font_size_override_inner(Some(px), send_immediately)
                     }
                 };
                 let font_px = term.effective_font_px();
                 let override_font_px = term.font_size_override();
-                let cell_size = term.target_cell_size();
+                let cell_size = term.cell_size();
                 let (mut cols, mut rows) = term.desired_cells();
                 let fresh_constraints =
                     glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;
                 let fallback_name = term.id().to_owned();
-                let had_pending_zoom_debounce = term.has_pending_zoom_resize();
 
                 let constraints_changed = self
                     .wm
                     .windows
                     .get(&win_id)
                     .is_some_and(|w| w.constraints != fresh_constraints);
-                let floating_constraints_changed = constraints_changed && is_floating;
                 if constraints_changed {
                     self.wm.set_window_constraints(win_id, fresh_constraints);
                 }
                 if !matches!(action, ZoomAction::Get) && is_floating {
-                    if floating_constraints_changed {
-                        let mode = if had_pending_zoom_debounce {
-                            super::frame::ConfigureResizeMode::ScaleDefer
-                        } else {
-                            super::frame::ConfigureResizeMode::Normal
-                        };
-                        self.drain_wm_effects_with_mode_at(mode, now);
+                    if constraints_changed {
+                        self.drain_wm_effects();
                     }
-                    if !had_pending_zoom_debounce {
-                        if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
-                            term.flush_deferred_config_resize(now);
-                            (cols, rows) = term.desired_cells();
-                        }
-                    } else if let Some(HostProvider::Terminal(term)) = self.providers.get(&sid) {
+                    if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
+                        term.flush_deferred_config_resize();
                         (cols, rows) = term.desired_cells();
                     }
                 }
@@ -627,7 +602,7 @@ impl StageApp {
                 };
 
                 if !matches!(action, ZoomAction::Get) {
-                    if visual_changed {
+                    if changed {
                         self.clear_hovered_terminal_link();
                         self.refresh_hovered_terminal_link_from_cursor();
                     }
@@ -645,14 +620,11 @@ impl StageApp {
                             font_px,
                             cols,
                             rows,
-                            matches!(action, ZoomAction::Reset),
+                            matches!(action, ZoomAction::Reset) || override_font_px.is_none(),
                         );
                         self.record_diagnostic_notice("info", "zoom", pill, msg, ZOOM_NOTICE_COLOR);
                     }
-                    // When A1 holds `(cached_screen, displayed_cell_size)` awaiting the resized
-                    // screen, avoid scheduling a pointless Frame 0 redraw unless visual metrics,
-                    // floating frame bounds, or a HUD notice actually changed.
-                    if visual_changed || floating_constraints_changed || emit_notice {
+                    if changed || constraints_changed || map_changed || emit_notice {
                         self.screens.mark_redraw_all();
                     }
                 }
@@ -676,13 +648,13 @@ impl StageApp {
                 let changed = match action {
                     ZoomAction::Get => false,
                     ZoomAction::In { .. } => {
-                        other.set_font_px_override(Some(current_px + VIEWER_ZOOM_STEP_PX), None)
+                        other.set_font_px_override(Some(current_px + VIEWER_ZOOM_STEP_PX))
                     }
                     ZoomAction::Out { .. } => {
-                        other.set_font_px_override(Some(current_px - VIEWER_ZOOM_STEP_PX), None)
+                        other.set_font_px_override(Some(current_px - VIEWER_ZOOM_STEP_PX))
                     }
-                    ZoomAction::Reset => other.set_font_px_override(None, None),
-                    ZoomAction::Set(px) => other.set_font_px_override(Some(px), None),
+                    ZoomAction::Reset => other.set_font_px_override(None),
+                    ZoomAction::Set(px) => other.set_font_px_override(Some(px)),
                 };
                 let font_px = other.font_px().unwrap_or(current_px);
                 let override_font_px = other.font_px_override();
@@ -1135,14 +1107,10 @@ impl StageApp {
                 self.set_output_cursor(output_id, CursorIcon::Default);
             }
             if self.dock.is_dragging() {
-                let dock_was_resizing = self.dock.is_resizing();
                 let (_, dock_committed) = self.dock.clear_interaction();
                 if dock_committed {
                     self.commit_dock_config();
                     self.drain_wm_effects();
-                }
-                if dock_was_resizing {
-                    self.flush_live_drag_resizes();
                 }
                 self.set_output_cursor(output_id, CursorIcon::Default);
             }
@@ -1164,14 +1132,10 @@ impl StageApp {
                 self.set_output_cursor(output_id, CursorIcon::Default);
             }
             if self.dock.is_dragging() {
-                let dock_was_resizing = self.dock.is_resizing();
                 let (_, dock_committed) = self.dock.clear_interaction();
                 if dock_committed {
                     self.commit_dock_config();
                     self.drain_wm_effects();
-                }
-                if dock_was_resizing {
-                    self.flush_live_drag_resizes();
                 }
                 self.set_output_cursor(output_id, CursorIcon::Default);
             }
@@ -1378,15 +1342,11 @@ impl StageApp {
             self.pointer_output = None;
         }
         self.alt_orbit_drag = None;
-        let dock_was_resizing = self.dock.is_resizing();
         let _ = self.cancel_window_drag();
         let (_, dock_committed) = self.dock.clear_interaction();
         if dock_committed {
             self.commit_dock_config();
             self.drain_wm_effects();
-        }
-        if dock_was_resizing {
-            self.flush_live_drag_resizes();
         }
         if self.kill_arm.cancel() {
             self.screens.mark_redraw_all();
@@ -1465,13 +1425,7 @@ impl StageApp {
         else {
             return;
         };
-        self.apply_output_resize_state(
-            out_id,
-            logical_size,
-            scale,
-            scale_factor.is_some(),
-            Instant::now(),
-        );
+        self.apply_output_resize_state(out_id, logical_size, scale, scale_factor.is_some());
     }
 
     pub(super) fn apply_output_resize_state(
@@ -1480,7 +1434,6 @@ impl StageApp {
         logical_size: (f32, f32),
         scale: f32,
         from_scale_change: bool,
-        now: Instant,
     ) {
         let prev_logical = self.wm.outputs.get(&out_id).map(|o| o.logical_size);
         let logical_unchanged = prev_logical.is_some_and(|(pw, ph)| {
@@ -1525,17 +1478,9 @@ impl StageApp {
         }
         self.wayland.set_output_scale(f64::from(scale));
         // Snap `WindowAnimator` bounds for this output immediately so slabs track the OS swapchain
-        // 1:1 with zero rubber-band lag (and never stage behind `WindowAnimator`).
+        // 1:1 with zero rubber-band lag.
         self.animator.snap_output(&self.wm, out_id);
-        let resize_mode = if from_scale_change {
-            super::frame::ConfigureResizeMode::ScaleDefer
-        } else {
-            super::frame::ConfigureResizeMode::OsPulse
-        };
-        self.drain_wm_effects_with_mode_at(resize_mode, now);
-        // Sync terminal `size_easing` gates immediately after snapping `animator` and draining
-        // configures so a `RedrawRequested` before `about_to_wait` never lags 1 frame.
-        let _ = self.sync_terminal_size_easing_states();
+        self.drain_wm_effects();
         // Snap `screen.camera` unconditionally AFTER draining `WorkingAreaChanged` so the 3D
         // world never detaches from the screen-space Dock HUD or rubber-bands during OS resizes.
         self.sync_and_snap_camera(out_id);
@@ -1551,17 +1496,6 @@ impl StageApp {
         output_id: OutputId,
         size: (u32, u32),
         scale_factor: Option<f32>,
-    ) {
-        self.on_output_resized_at_for_test(output_id, size, scale_factor, Instant::now());
-    }
-
-    #[cfg(test)]
-    pub(super) fn on_output_resized_at_for_test(
-        &mut self,
-        output_id: OutputId,
-        size: (u32, u32),
-        scale_factor: Option<f32>,
-        now: Instant,
     ) {
         let already_reconfigured = size.0 > 0 && size.1 > 0;
         let _ = self.screens.note_output_resized(
@@ -1579,7 +1513,7 @@ impl StageApp {
             .max(0.25);
         let logical = crate::screens::physical_to_logical(size, scale);
         self.screens.update_test_camera_size(output_id, logical);
-        self.apply_output_resize_state(output_id, logical, scale, scale_factor.is_some(), now);
+        self.apply_output_resize_state(output_id, logical, scale, scale_factor.is_some());
     }
 
     fn on_key(&mut self, event_loop: &ActiveEventLoop, output_id: OutputId, event: &KeyEvent) {
@@ -1712,13 +1646,9 @@ impl StageApp {
                 self.screens.mark_redraw_all();
             }
             KeyRoute::CancelDockDrag => {
-                let was_resizing = self.dock.is_resizing();
                 if self.dock.cancel_drag_revert() {
                     self.sync_dock_layers_all();
                     self.drain_wm_effects();
-                }
-                if was_resizing {
-                    self.flush_live_drag_resizes();
                 }
                 self.set_output_cursor(output_id, CursorIcon::Default);
                 self.screens.mark_redraw_all();

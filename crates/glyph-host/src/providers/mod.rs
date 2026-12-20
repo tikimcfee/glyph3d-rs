@@ -14,8 +14,6 @@ pub use repo_scene::Scene3DProvider;
 pub use terminal::TerminalProvider;
 pub use wayland::{WaylandManager, WaylandSurfaceProvider};
 
-use std::time::Instant;
-
 use glyph_compose::{StageCompositor, SurfaceOverlay};
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{GpuSurfaceHandle, PixelFrame, SurfaceProvider};
@@ -361,30 +359,9 @@ impl HostProvider {
 
     /// Apply (or clear with `None`) a per-pane font size override on zoomable providers.
     /// Returns `true` when the provider's content sizing changed.
-    pub fn set_font_px_override(
-        &mut self,
-        override_px: Option<f32>,
-        debounce_at: Option<Instant>,
-    ) -> bool {
+    pub fn set_font_px_override(&mut self, override_px: Option<f32>) -> bool {
         match self {
-            Self::Terminal(t) => t.set_font_size_override(override_px, debounce_at),
-            _ => false,
-        }
-    }
-
-    /// Earliest pending debounced resize deadline across zoomable providers.
-    #[must_use]
-    pub fn next_resize_deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Terminal(t) => t.next_pty_resize_deadline(),
-            _ => None,
-        }
-    }
-
-    /// Flush any due debounced resize at `now`. Returns `true` when a resize was dispatched.
-    pub fn flush_debounced_resize(&mut self, now: Instant) -> bool {
-        match self {
-            Self::Terminal(t) => t.flush_debounced_resize(now),
+            Self::Terminal(t) => t.set_font_size_override(override_px),
             _ => false,
         }
     }

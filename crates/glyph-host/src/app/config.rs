@@ -188,9 +188,8 @@ impl StageApp {
                 > 1e-4
             || (next.compose.perspective_rows - self.live_config.compose.perspective_rows).abs()
                 > 1e-4;
-        let now = Instant::now();
-        // Update `live_config` BEFORE draining WM effects so `configure_window_at` subtracts the
-        // new `theme.titlebar_height`, and stage terminal `target_cell_size` / `SizeConstraints`
+        // Update `live_config` BEFORE draining WM effects so `configure_window` subtracts the
+        // new `theme.titlebar_height`, and stage terminal `cell_size` / `SizeConstraints`
         // BEFORE `wm` relayouts so editing layout (`wm`/`dock`/`titlebar_height`) AND
         // `terminal.cell_height` together sends 1 resize instead of 2!
         let font_aspect = self.compositor_font_aspect();
@@ -198,8 +197,8 @@ impl StageApp {
         let mut updated_constraints: Vec<(WindowId, glyph_wm::SizeConstraints)> = Vec::new();
         for (&sid, provider) in &mut self.providers {
             if let HostProvider::Terminal(term) = provider {
-                let aspect_changed = term.set_font_aspect_deferred_resize(font_aspect, now);
-                let cfg_changed = term.set_config_deferred_resize(next.terminal.clone(), now);
+                let aspect_changed = term.set_font_aspect_deferred_resize(font_aspect);
+                let cfg_changed = term.set_config_deferred_resize(next.terminal.clone());
                 if aspect_changed || cfg_changed {
                     cell_resized_terminals.push(sid);
                 }
@@ -262,12 +261,12 @@ impl StageApp {
             });
         }
         // Drain WM layout effects FIRST (updating `last_configure_size` and sending 1 exact resize
-        // at the new `target_cell_size` for any reconfigured terminal), then flush only terminals
-        // whose cell size changed without a layout configure.
-        self.drain_wm_effects_with_mode_at(frame::ConfigureResizeMode::Normal, now);
+        // at the new `cell_size` for any reconfigured terminal), then flush only terminals whose
+        // cell size changed without a layout configure.
+        self.drain_wm_effects();
         for sid in cell_resized_terminals {
             if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
-                term.flush_deferred_config_resize(now);
+                term.flush_deferred_config_resize();
             }
         }
         self.screens.mark_redraw_all();

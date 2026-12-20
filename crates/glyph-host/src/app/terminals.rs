@@ -872,7 +872,7 @@ impl StageApp {
             term.set_config(self.live_config.terminal.clone());
             let zoom_key = term_zoom_key(term.target(), term.id());
             if let Some(saved_px) = self.pane_font_sizes.get(&zoom_key).copied() {
-                let _ = term.set_font_size_override(Some(saved_px), None);
+                let _ = term.set_font_size_override(Some(saved_px));
             }
             term.set_isolated(self.opts.isolated);
         }
@@ -956,7 +956,7 @@ impl StageApp {
     }
 
     /// Predict the initial `(cols, rows)` for a newly placed terminal window from its authoritative
-    /// `WmState` slot bounds and effective `target_cell_size`, falling back to `None` (keeping
+    /// `WmState` slot bounds and effective `cell_size`, falling back to `None` (keeping
     /// `100×32`) only when no layout/output bounds exist yet.
     pub(super) fn predicted_spawn_cells(
         &self,
@@ -974,7 +974,7 @@ impl StageApp {
             return None;
         }
         let cell_size = match self.providers.get(&sid) {
-            Some(HostProvider::Terminal(term)) => term.target_cell_size(),
+            Some(HostProvider::Terminal(term)) => term.cell_size(),
             _ => crate::providers::terminal::derive_terminal_cell_size(
                 self.live_config.terminal.cell_height,
                 self.compositor_font_aspect(),

@@ -4,7 +4,10 @@
 use std::collections::HashMap;
 
 use glam::Vec3;
-use glyph_wm::{Bounds3D, ClipBox, OutputId, Transform3D, Window, WindowId, WmState, WorkspaceId};
+use glyph_wm::{
+    Bounds3D, CameraProjection, ClipBox, OutputId, Transform3D, Window, WindowId, WmState,
+    WorkspaceId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::screens::CAMERA_LERP_RATE;
@@ -15,10 +18,6 @@ pub const POSE_EASE_RATE: f32 = 18.0;
 pub const OPACITY_EASE_RATE: f32 = 16.0;
 /// Snap threshold for translation and size deltas (logical pixels / world units).
 pub const GEOM_SNAP_PX: f32 = 0.5;
-/// Near-target settle threshold (logical px) for [`WindowAnimator::is_size_easing`]. Once a
-/// slab's animated width and height are both within this threshold of its WM target, staged
-/// terminal screens and fullscreen titlebar transitions swap atomically.
-pub const SIZE_EASE_SETTLE_PX: f32 = 2.0;
 /// Snap threshold for opacity deltas.
 pub const OPACITY_SNAP: f32 = 0.005;
 /// Snap threshold for uniform scale deltas.
@@ -68,19 +67,14 @@ pub struct AnimatedWindow {
     pub bounds: Bounds3D,
     pub clip: Option<ClipBox>,
     pub opacity: f32,
-    /// Fullscreen presentation state aligned with size-easing transitions so toggling fullscreen
-    /// never pops the titlebar onto Frame 0 while the slab is still easing from its old size.
-    pub fullscreen: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct WindowAnimState {
     pose: Transform3D,
     bounds: Bounds3D,
-    target_bounds: Bounds3D,
     clip_bounds: Bounds3D,
     opacity: f32,
-    displayed_fullscreen: bool,
     was_visible: bool,
     last_seen_frame: u64,
 }
@@ -132,10 +126,8 @@ impl WindowAnimator {
                 WindowAnimState {
                     pose: win.pose,
                     bounds: win.bounds,
-                    target_bounds: win.bounds,
                     clip_bounds: target_clip_bounds(win),
                     opacity: win.opacity,
-                    displayed_fullscreen: win.flags.fullscreen,
                     was_visible: win.visible,
                     last_seen_frame: frame,
                 },
@@ -158,10 +150,8 @@ impl WindowAnimator {
             let next = WindowAnimState {
                 pose: win.pose,
                 bounds: win.bounds,
-                target_bounds: win.bounds,
                 clip_bounds: target_clip,
                 opacity: win.opacity,
-                displayed_fullscreen: win.flags.fullscreen,
                 was_visible: win.visible,
                 last_seen_frame: frame,
             };
@@ -169,7 +159,6 @@ impl WindowAnimator {
                 if prev.pose != next.pose
                     || prev.bounds != next.bounds
                     || prev.clip_bounds != next.clip_bounds
-                    || prev.displayed_fullscreen != next.displayed_fullscreen
                     || (prev.opacity - next.opacity).abs() > 0.0
                 {
                     changed = true;
@@ -182,8 +171,9 @@ impl WindowAnimator {
     }
 
     /// Immediately snap every live window on `output` to its authoritative `(pose, bounds,
-    /// opacity, fullscreen)` so OS window resizes track the swapchain 1:1 with zero rubber-banding.
-    /// Leaves windows on other outputs untouched. Returns `true` if any window moved.
+    /// opacity)` so 2D Ortho layouts and OS window resizes track the swapchain 1:1 with zero
+    /// rubber-banding. Leaves windows on other outputs untouched. Returns `true` if any window
+    /// moved.
     pub fn snap_output(&mut self, wm: &WmState, output: OutputId) -> bool {
         let frame = self.frame;
         let mut changed = false;
@@ -200,10 +190,8 @@ impl WindowAnimator {
             let next = WindowAnimState {
                 pose: win.pose,
                 bounds: win.bounds,
-                target_bounds: win.bounds,
                 clip_bounds: target_clip,
                 opacity: win.opacity,
-                displayed_fullscreen: win.flags.fullscreen,
                 was_visible: win.visible,
                 last_seen_frame: frame,
             };
@@ -211,7 +199,6 @@ impl WindowAnimator {
                 if prev.pose != next.pose
                     || prev.bounds != next.bounds
                     || prev.clip_bounds != next.clip_bounds
-                    || prev.displayed_fullscreen != next.displayed_fullscreen
                     || (prev.opacity - next.opacity).abs() > 0.0
                 {
                     changed = true;
@@ -223,43 +210,23 @@ impl WindowAnimator {
         changed
     }
 
-    /// Whether `win_id`'s animated `(width, height)` currently differs from its last synced target
-    /// `(width, height)` by more than [`SIZE_EASE_SETTLE_PX`]. Pure position translation (strip
-    /// scrolling, equal-size column swaps, camera panning) returns `false`.
-    #[must_use]
-    pub fn is_size_easing(&self, win_id: WindowId) -> bool {
-        if !self.config.enabled {
-            return false;
-        }
-        let Some(entry) = self.entries.get(&win_id) else {
-            return false;
-        };
-        (entry.bounds.width - entry.target_bounds.width).abs() > SIZE_EASE_SETTLE_PX
-            || (entry.bounds.height - entry.target_bounds.height).abs() > SIZE_EASE_SETTLE_PX
-    }
-
-    /// Whether `win`'s animated `(width, height)` differs from `win.bounds` by more than
-    /// [`SIZE_EASE_SETTLE_PX`]. Works immediately at `t = 0` right after `WmState` mutates
-    /// `win.bounds`, even before the next [`Self::sync_and_step_outputs`] tick runs.
-    #[must_use]
-    pub fn is_window_size_easing(&self, win: &Window) -> bool {
-        if !self.config.enabled {
-            return false;
-        }
-        let Some(entry) = self.entries.get(&win.id) else {
-            return false;
-        };
-        (entry.bounds.width - win.bounds.width).abs() > SIZE_EASE_SETTLE_PX
-            || (entry.bounds.height - win.bounds.height).abs() > SIZE_EASE_SETTLE_PX
-    }
-
     /// Remove a single window from the animator.
     pub fn forget(&mut self, id: WindowId) {
         self.entries.remove(&id);
     }
 
-    /// Synchronize with `wm`, step all window animations by `dt_secs`, snap `direct_drag_window`
-    /// with zero lag, and prune closed windows.
+    /// Synchronize with `wm`, step window animations by `dt_secs`, and prune closed windows.
+    ///
+    /// - **2D Ortho layout changes** (`wm.projection == Ortho` and `!output.overview`) jump
+    ///   `pose`, `bounds`, `clip_bounds`, and `opacity` straight to their authoritative WM end
+    ///   state in 1 frame (fullscreen/maximize, pane swap, split/close, equalize, presets,
+    ///   sidebar/dock toggle, live drag, floating zoom re-clamp, OS resize) with zero lingering
+    ///   rubber-band frames (`animating == false`, while reporting `moved_outputs` so the frame
+    ///   draws immediately). Smooth `StageCamera` panning (workspace switches, strip scrolling)
+    ///   and Overview / 3D Perspective pose transitions remain animated.
+    /// - **Overview / 3D Perspective** (`output.overview` or `wm.projection == Perspective`)
+    ///   eases window `pose`, `bounds`, `clip_bounds`, and `opacity` smoothly while snapping
+    ///   `direct_drag_window` 1:1 with zero lag.
     ///
     /// Returns `(animating, moved_outputs)` where `moved_outputs` lists each unique [`OutputId`]
     /// that currently shows a window whose animated pose, bounds, or opacity changed on this tick.
@@ -292,17 +259,24 @@ impl WindowAnimator {
 
         for (&id, win) in &wm.windows {
             let is_direct = direct_drag_window == Some(id);
+            let win_output = wm
+                .window_workspace
+                .get(&id)
+                .and_then(|ws| wm.workspaces.get(ws))
+                .map(|ws| ws.output);
+            let in_overview_or_3d = wm.projection == CameraProjection::Perspective
+                || win_output
+                    .is_some_and(|out_id| wm.outputs.get(&out_id).is_some_and(|o| o.overview));
+            let snap_instant = is_direct || !in_overview_or_3d;
             let target_clip = target_clip_bounds(win);
 
             let entry = self.entries.entry(id).or_insert_with(|| {
-                if is_direct || !win.visible {
+                if snap_instant || !win.visible {
                     WindowAnimState {
                         pose: win.pose,
                         bounds: win.bounds,
-                        target_bounds: win.bounds,
                         clip_bounds: target_clip,
                         opacity: win.opacity,
-                        displayed_fullscreen: win.flags.fullscreen,
                         was_visible: win.visible,
                         last_seen_frame: frame,
                     }
@@ -312,17 +286,14 @@ impl WindowAnimator {
                     WindowAnimState {
                         pose: spawn_pose,
                         bounds: win.bounds,
-                        target_bounds: win.bounds,
                         clip_bounds: target_clip,
                         opacity: 0.0,
-                        displayed_fullscreen: win.flags.fullscreen,
                         was_visible: true,
                         last_seen_frame: frame,
                     }
                 }
             });
             entry.last_seen_frame = frame;
-            entry.target_bounds = win.bounds;
 
             // Hidden windows (inactive tabs) track WM state silently without waking the loop.
             if !win.visible {
@@ -330,36 +301,38 @@ impl WindowAnimator {
                 entry.bounds = win.bounds;
                 entry.clip_bounds = target_clip;
                 entry.opacity = win.opacity;
-                entry.displayed_fullscreen = win.flags.fullscreen;
                 entry.was_visible = false;
                 continue;
             }
 
-            // Tab reveal transition: start at a subtle cross-fade opacity without flying in from Z.
+            // Tab reveal transition: in Overview/3D start at a subtle cross-fade opacity without
+            // flying in from Z; in 2D Ortho jump straight to the revealed tab in 1 frame.
             if !entry.was_visible {
                 entry.was_visible = true;
                 entry.pose = win.pose;
                 entry.bounds = win.bounds;
                 entry.clip_bounds = target_clip;
-                entry.displayed_fullscreen = win.flags.fullscreen;
-                if !is_direct {
+                if snap_instant {
+                    entry.opacity = win.opacity;
+                } else {
                     entry.opacity = (win.opacity * tab_reveal).min(win.opacity);
                 }
             }
 
             let mut win_moved = false;
-            // Direct manipulation window snaps 1:1 with zero rubber-band lag.
-            if is_direct {
-                win_moved = entry.pose != win.pose
-                    || entry.bounds != win.bounds
-                    || entry.clip_bounds != target_clip
-                    || entry.displayed_fullscreen != win.flags.fullscreen
-                    || (entry.opacity - win.opacity).abs() > 0.0;
-                entry.pose = win.pose;
-                entry.bounds = win.bounds;
-                entry.clip_bounds = target_clip;
-                entry.opacity = win.opacity;
-                entry.displayed_fullscreen = win.flags.fullscreen;
+            if snap_instant {
+                // 2D Ortho layout changes and direct manipulation snap straight to the known end
+                // state in 1 frame (sanitizing non-finite targets so NaN never latches or corrupts).
+                win_moved |= snap_vec3(&mut entry.pose.translation, win.pose.translation);
+                win_moved |= snap_quat(&mut entry.pose.rotation, win.pose.rotation);
+                win_moved |= snap_scalar(&mut entry.pose.scale, win.pose.scale);
+                win_moved |= snap_scalar(&mut entry.bounds.width, win.bounds.width);
+                win_moved |= snap_scalar(&mut entry.bounds.height, win.bounds.height);
+                win_moved |= snap_scalar(&mut entry.bounds.depth, win.bounds.depth);
+                win_moved |= snap_scalar(&mut entry.clip_bounds.width, target_clip.width);
+                win_moved |= snap_scalar(&mut entry.clip_bounds.height, target_clip.height);
+                win_moved |= snap_scalar(&mut entry.clip_bounds.depth, target_clip.depth);
+                win_moved |= snap_scalar(&mut entry.opacity, win.opacity);
             } else {
                 win_moved |= step_vec3(
                     &mut entry.pose.translation,
@@ -417,24 +390,14 @@ impl WindowAnimator {
                 );
                 win_moved |=
                     step_scalar(&mut entry.opacity, win.opacity, alpha_opacity, OPACITY_SNAP);
-                let size_easing = (entry.bounds.width - win.bounds.width).abs()
-                    > SIZE_EASE_SETTLE_PX
-                    || (entry.bounds.height - win.bounds.height).abs() > SIZE_EASE_SETTLE_PX;
-                if !size_easing && entry.displayed_fullscreen != win.flags.fullscreen {
-                    entry.displayed_fullscreen = win.flags.fullscreen;
-                    win_moved = true;
-                }
             }
 
             if win_moved {
-                animating = true;
+                if !snap_instant {
+                    animating = true;
+                }
                 if wm.window_shown(id) {
-                    if let Some(out_id) = wm
-                        .window_workspace
-                        .get(&id)
-                        .and_then(|ws| wm.workspaces.get(ws))
-                        .map(|ws| ws.output)
-                    {
+                    if let Some(out_id) = win_output {
                         if !moved_outputs.contains(&out_id) {
                             moved_outputs.push(out_id);
                         }
@@ -451,11 +414,9 @@ impl WindowAnimator {
     /// Synchronize with `wm`, step all window animations by `dt_secs`, snap `direct_drag_window`
     /// with zero lag, and prune closed windows.
     ///
-    /// When `!self.config.enabled`, snaps all windows immediately to their WM targets and returns
-    /// `false` so animations never latch `ControlFlow::Poll`.
-    ///
-    /// Returns `true` while any visible window moved or still has remaining animation delta so
-    /// the host can keep `ControlFlow::Poll` until settled and sleep at 0% CPU afterwards.
+    /// Returns `true` while any visible Overview / 3D Perspective window still has active easing
+    /// so the host keeps display-paced ticks until settled and sleeps at 0% CPU afterwards.
+    /// 2D Ortho layouts snap in 1 frame and return `false`.
     #[cfg(test)]
     pub fn sync_and_step(
         &mut self,
@@ -467,27 +428,7 @@ impl WindowAnimator {
             .0
     }
 
-    /// Canonical displayed fullscreen presentation state for `win`: holds the prior fullscreen
-    /// presentation (and titlebar visibility) while `win` is actively size-easing, and flips
-    /// atomically to `win.flags.fullscreen` on settle (or immediately when animations are
-    /// disabled). Shared by rendering (`visual_window`), pointer hit-testing, and drag handling.
-    #[must_use]
-    pub fn displayed_fullscreen(&self, win: &Window) -> bool {
-        if !self.config.enabled {
-            return win.flags.fullscreen;
-        }
-        let Some(entry) = self.entries.get(&win.id) else {
-            return win.flags.fullscreen;
-        };
-        if self.is_window_size_easing(win) {
-            entry.displayed_fullscreen
-        } else {
-            win.flags.fullscreen
-        }
-    }
-
-    /// Return the animated transform, bounds, slot-clamped [`ClipBox`], opacity, and settle-synced
-    /// fullscreen presentation flag for `win`.
+    /// Return the animated transform, bounds, slot-clamped [`ClipBox`], and opacity for `win`.
     #[must_use]
     pub fn visual_window(&self, win: &Window) -> AnimatedWindow {
         let Some(entry) = self.entries.get(&win.id) else {
@@ -496,7 +437,6 @@ impl WindowAnimator {
                 bounds: win.bounds,
                 clip: win.clip,
                 opacity: win.opacity,
-                fullscreen: win.flags.fullscreen,
             };
         };
         let settled = entry.pose == win.pose
@@ -508,14 +448,48 @@ impl WindowAnimator {
             win.clip
                 .map(|_| ClipBox::from_slab(entry.pose, entry.clip_bounds))
         };
-        let fullscreen = self.displayed_fullscreen(win);
         AnimatedWindow {
             transform: entry.pose,
             bounds: entry.bounds,
             clip,
             opacity: entry.opacity,
-            fullscreen,
         }
+    }
+}
+
+fn snap_scalar(cur: &mut f32, target: f32) -> bool {
+    if !target.is_finite() {
+        return false;
+    }
+    if !cur.is_finite() || *cur != target {
+        *cur = target;
+        true
+    } else {
+        false
+    }
+}
+
+fn snap_vec3(cur: &mut Vec3, target: Vec3) -> bool {
+    if !target.is_finite() {
+        return false;
+    }
+    if !cur.is_finite() || *cur != target {
+        *cur = target;
+        true
+    } else {
+        false
+    }
+}
+
+fn snap_quat(cur: &mut glam::Quat, target: glam::Quat) -> bool {
+    if !target.is_finite() {
+        return false;
+    }
+    if !cur.is_finite() || *cur != target {
+        *cur = target;
+        true
+    } else {
+        false
     }
 }
 
@@ -637,8 +611,9 @@ mod tests {
     }
 
     #[test]
-    fn freshly_opened_window_fades_and_eases_into_place_then_sleeps() {
+    fn freshly_opened_window_fades_and_eases_into_place_in_3d_then_sleeps() {
         let (mut wm, w1, _) = test_wm();
+        wm.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
         let mut anim = WindowAnimator::new();
         anim.snap_all(&wm);
 
@@ -655,7 +630,7 @@ mod tests {
         );
         assert!(
             v3.transform.translation.z < wm.windows[&w3].pose.translation.z,
-            "spawn should ease forward from SPAWN_Z_OFFSET"
+            "spawn should ease forward from SPAWN_Z_OFFSET in 3D Perspective"
         );
         // Existing w1 stays at full opacity.
         assert_eq!(anim.visual_window(&wm.windows[&w1]).opacity, 1.0);
@@ -676,8 +651,9 @@ mod tests {
     }
 
     #[test]
-    fn column_move_glides_smoothly_and_recomputes_clip_box() {
+    fn column_move_glides_smoothly_in_overview_and_recomputes_clip_box() {
         let (mut wm, w1, w2) = test_wm();
+        wm.dispatch(WmAction::ToggleOverview);
         let mut anim = WindowAnimator::new();
         anim.snap_all(&wm);
         let old_w2_x = wm.windows[&w2].pose.translation.x;
@@ -707,8 +683,9 @@ mod tests {
     }
 
     #[test]
-    fn direct_drag_window_snaps_with_zero_lag_while_neighbors_glide() {
+    fn direct_drag_window_snaps_with_zero_lag_while_neighbors_glide_in_3d() {
         let (mut wm, w1, w2) = test_wm();
+        wm.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
         wm.dispatch(WmAction::FocusWindow(w2));
         wm.dispatch(WmAction::ToggleFloating);
         let mut anim = WindowAnimator::new();
@@ -735,7 +712,7 @@ mod tests {
         let v1 = anim.visual_window(&wm.windows[&w1]);
         assert!(
             (v1.bounds.width - target_w1_w).abs() > 1.0,
-            "neighboring tiled window should still be easing smoothly"
+            "neighboring tiled window should still be easing smoothly in 3D Perspective"
         );
     }
 
@@ -817,7 +794,8 @@ mod tests {
         assert!(!anim.sync_and_step(&wm, 1.0 / 60.0, None));
         assert_eq!(anim.entries.len(), 2);
 
-        // Re-enable, start a move mid-flight, then disable mid-flight: next tick snaps & stops.
+        // Re-enable in 3D Perspective, start a move mid-flight, then disable mid-flight: next tick snaps & stops.
+        wm.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
         anim.set_config(AnimConfig::default());
         let prev_w1_x = wm.windows[&w1].pose.translation.x;
         wm.dispatch(WmAction::FocusWindow(w1));
@@ -842,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn size_easing_ignores_pure_translation_syncs_fullscreen_titlebar_and_snaps_per_output() {
+    fn ortho_2d_layout_changes_jump_in_one_frame_while_overview_eases_and_snap_output_isolates() {
         let (mut wm, w1, w2) = test_wm();
         let (out2, ws2) = wm.add_output("out-2", (1200.0, 800.0), 1.0);
         let mut spec3 = WindowSpec::new(SurfaceId(3), "w3", "term");
@@ -852,77 +830,83 @@ mod tests {
 
         let mut anim = WindowAnimator::new();
         anim.snap_all(&wm);
-        assert!(!anim.is_size_easing(w1));
-        assert!(!anim.is_size_easing(w2));
 
-        // 1. Pure position translation (swapping equal-width columns) NEVER triggers size_easing.
+        // 1. In 2D Ortho (`!overview && Ortho`), pane swap jumps pose & bounds in 1 frame with
+        //    `animating == false` and marks `out1` dirty in `moved_outputs`.
         wm.dispatch(WmAction::FocusWindow(w2));
         wm.dispatch(WmAction::MoveDir(Direction::Left));
-        assert!(anim.sync_and_step(&wm, 1.0 / 60.0, None));
+        let (still_anim, moved) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
         assert!(
-            !anim.is_size_easing(w1) && !anim.is_size_easing(w2),
-            "pure horizontal column swap must not report is_size_easing"
+            !still_anim,
+            "2D Ortho pane swap must settle in 1 frame with zero lingering animation ticks"
         );
-        anim.snap_all(&wm);
+        assert_eq!(moved, vec![out1]);
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w1]).transform,
+            wm.windows[&w1].pose
+        );
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w2]).transform,
+            wm.windows[&w2].pose
+        );
 
-        // 2. Fullscreen toggle changes bounds -> is_size_easing == true while easing, and
-        //    visual_window.fullscreen stays aligned with the old state until settle!
+        // 2. Fullscreen enter & exit jump bounds, pose, and clip in 1 frame.
         wm.dispatch(WmAction::FocusWindow(w1));
         wm.dispatch(WmAction::ToggleFullscreen);
-        assert!(wm.windows[&w1].flags.fullscreen);
-        assert!(anim.is_window_size_easing(&wm.windows[&w1]));
-        assert!(
-            !anim.visual_window(&wm.windows[&w1]).fullscreen,
-            "entering fullscreen must not drop titlebar on Frame 0 before slab settles"
-        );
-        assert!(anim.sync_and_step(&wm, 1.0 / 60.0, None));
-        assert!(anim.is_size_easing(w1));
-        assert!(!anim.visual_window(&wm.windows[&w1]).fullscreen);
+        let (still_fs, moved_fs) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
+        assert!(!still_fs);
+        assert_eq!(moved_fs, vec![out1]);
+        let v_fs = anim.visual_window(&wm.windows[&w1]);
+        assert_eq!(v_fs.bounds, wm.windows[&w1].bounds);
+        assert_eq!(v_fs.transform, wm.windows[&w1].pose);
+        assert_eq!(v_fs.clip, wm.windows[&w1].clip);
 
-        // Step until is_size_easing flips false -> fullscreen flips on that exact tick!
-        let mut flipped = false;
-        for _ in 0..180 {
-            let _ = anim.sync_and_step(&wm, 1.0 / 60.0, None);
-            if !anim.is_size_easing(w1) {
-                assert!(
-                    anim.visual_window(&wm.windows[&w1]).fullscreen,
-                    "fullscreen titlebar state must flip on the exact tick is_size_easing settles"
-                );
-                flipped = true;
-                break;
-            }
-            assert!(!anim.visual_window(&wm.windows[&w1]).fullscreen);
-        }
-        assert!(flipped, "fullscreen ease must settle");
-
-        // Exit fullscreen -> stays fullscreen visually while shrinking, flips false on settle.
         wm.dispatch(WmAction::ToggleFullscreen);
-        assert!(!wm.windows[&w1].flags.fullscreen);
-        assert!(anim.is_window_size_easing(&wm.windows[&w1]));
-        assert!(
-            anim.visual_window(&wm.windows[&w1]).fullscreen,
-            "exiting fullscreen must not pop titlebar onto Frame 0 before slab shrinks"
-        );
-
-        // 3. snap_output(out1) snaps w1 immediately while leaving an easing window on out2 untouched.
-        wm.dispatch(WmAction::FocusWindow(w3));
-        wm.dispatch(WmAction::CycleWidthPreset { forward: true });
-        let _ = anim.sync_and_step(&wm, 1.0 / 60.0, None);
-        assert!(anim.is_size_easing(w1));
-        assert!(anim.is_size_easing(w3));
-
-        assert!(anim.snap_output(&wm, out1));
-        assert!(
-            !anim.is_size_easing(w1),
-            "snap_output(out1) must snap w1 bounds immediately"
-        );
+        let (still_exit, moved_exit) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
+        assert!(!still_exit);
+        assert_eq!(moved_exit, vec![out1]);
         assert_eq!(
             anim.visual_window(&wm.windows[&w1]).bounds,
             wm.windows[&w1].bounds
         );
-        assert!(!anim.visual_window(&wm.windows[&w1]).fullscreen);
+
+        // 3. Opening/splitting and closing a pane in 2D Ortho jump immediately in 1 frame.
+        let w4 = wm
+            .open_window(WindowSpec::new(SurfaceId(4), "w4", "term"))
+            .unwrap();
+        let (still_open, _) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
+        assert!(!still_open);
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w4]).transform,
+            wm.windows[&w4].pose
+        );
+        assert_eq!(anim.visual_window(&wm.windows[&w4]).opacity, 1.0);
+        wm.dispatch(WmAction::CloseWindow(w4));
+        let (still_close, _) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
+        assert!(!still_close);
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w1]).bounds,
+            wm.windows[&w1].bounds
+        );
+
+        // 4. Overview mode on out2 preserves smooth easing, and snap_output(out1) leaves out2 alone.
+        wm.dispatch(WmAction::FocusWindow(w3));
+        wm.dispatch(WmAction::ToggleOverview);
+        assert!(wm.outputs[&out2].overview && !wm.outputs[&out1].overview);
+        wm.dispatch(WmAction::CycleWidthPreset { forward: true });
+        let (overview_anim, overview_moved) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
         assert!(
-            anim.is_size_easing(w3),
+            overview_anim,
+            "Overview window resize must still ease smoothly"
+        );
+        assert_eq!(overview_moved, vec![out2]);
+        let mid_w3 = anim.visual_window(&wm.windows[&w3]).bounds.width;
+        assert!((mid_w3 - wm.windows[&w3].bounds.width).abs() > 1.0);
+
+        let _ = anim.snap_output(&wm, out1);
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w3]).bounds.width,
+            mid_w3,
             "snap_output(out1) must not disturb easing windows on out2 ({out2:?})"
         );
     }

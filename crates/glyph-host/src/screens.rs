@@ -727,7 +727,20 @@ impl ScreenSet {
     }
 
     pub fn output_ids(&self) -> Vec<OutputId> {
-        self.screens.keys().copied().collect()
+        #[cfg(not(test))]
+        {
+            self.screens.keys().copied().collect()
+        }
+        #[cfg(test)]
+        {
+            let mut ids: Vec<OutputId> = self.screens.keys().copied().collect();
+            for &id in self.test_cameras.keys() {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
+        }
     }
 
     /// Refresh `output_id`'s cached `inner_size` from its live OS window when present.

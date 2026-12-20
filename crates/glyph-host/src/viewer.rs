@@ -215,10 +215,14 @@ impl FileViewerWindow {
 
     /// Set (or clear with `None`) the File Viewer's per-pane font-size override, re-anchoring
     /// scroll position cleanly to the current source line or proportional document offset.
+    /// Setting an override equal to the current default clears it back to `None` so Settings
+    /// `viewer.text_scale` continues scaling this pane.
     pub fn set_font_px_override(&mut self, override_px: Option<f32>, theme_font_px: f32) -> bool {
+        let default_px = self.default_font_px(theme_font_px).round();
         let normalized = override_px
             .filter(|v| v.is_finite())
-            .map(|v| v.clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX).round());
+            .map(|v| v.clamp(CONTENT_MIN_FONT_PX, CONTENT_MAX_FONT_PX).round())
+            .filter(|&v| (v - default_px).abs() >= 0.01);
         let old_eff = self.effective_font_px(theme_font_px);
         let override_changed = match (self.content_font_override, normalized) {
             (Some(a), Some(b)) => (a - b).abs() > 1e-3,

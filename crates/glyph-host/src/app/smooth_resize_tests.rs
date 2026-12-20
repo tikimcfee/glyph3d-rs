@@ -1,45 +1,38 @@
-//! Zero-sleep deterministic tests covering smooth terminal resizing in `glyph-host` (Task t513):
-//! - A1: Atomic font zoom (`displayed_cell_size` vs `target_cell_size`, unchanged-grid immediate
-//!   swap, rapid 2-tap coalescing without intermediate pop, `400 ms` safety cap via `WaitUntil`).
-//! - A2: Pre-resize at `t = 0` + settle-synced animated pane transitions (`is_size_easing`, pure
-//!   translation never stages, atomic swap on settle tick, fullscreen titlebar sync on enter/exit).
-//! - A3: Smooth live drag throttling (`LIVE_DRAG_RESIZE_INTERVAL = 65 ms`, WM `flags.resizing`,
-//!   dock edge drag, OS `WindowEvent::Resized` burst, `ScaleFactorChanged` + `Resized` pair, and
-//!   immediate exact final flush on release/settle).
-//! - Double-configure & rubber-band elimination (`drain_wm_effects` coalescing + Configure-before-
-//!   Focus ordering, OS resize camera + `WindowAnimator` snap + single Configure with dock clamp,
-//!   `apply_live_config_inner` layout + `cell_height` single resize, predicted spawn `(cols, rows)`,
-//!   and floating terminal zoom immediate relayout).
+//! Zero-sleep deterministic tests covering instant live terminal resizing, 1-frame 2D Ortho
+//! layout transitions, instant live font zoom, sticky override auto-clearing, focused
+//! `Role::Attach` font-size ownership, and zero-delay structural guarantees in `glyph-host`
+//! (Task t518).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glam::Vec2;
-use glyph_port::{Modifiers, MouseButton, SurfaceProvider};
-use glyph_ui::UiDrawList;
+use glyph_port::{CompositorMessage, Modifiers, MouseButton, SurfaceProvider};
+use glyph_ui::{DocumentMode, UiDrawList};
 use glyph_wm::{
-    ClipBox, ConfigureSerial, Direction, GutterOrientation, OutputId, SplitPlacement, SurfaceId,
-    WindowConfigure, WindowId, WindowStateFlags, WmAction, WmEffect,
+    CameraProjection, ClipBox, ConfigureSerial, Direction, GutterOrientation, OutputId,
+    SplitPlacement, SurfaceId, WindowConfigure, WindowId, WindowStateFlags, WmAction, WmEffect,
 };
 use term_cells::Screen;
-use term_session::{CoalescePolicy, HubOptions, PublishPace, Role, Target};
+use term_session::{CoalescePolicy, HubOptions, PublishPace, Role, TakeOptions, Target};
 use winit::event_loop::ControlFlow;
 use winit::keyboard::KeyCode;
 
 use super::control::tests::{private_dir, test_app, test_app_with_hub_options};
-use super::frame::{coalesce_and_order_wm_effects, ConfigureResizeMode};
+use super::frame::coalesce_and_order_wm_effects;
 use super::frame_pace_tests::{
     open_mock_terminal_on, term_handle, term_row0, tick_until, MockTermd114, ShortScratch,
     WakeSignal, WAIT,
 };
 use super::input::ZoomAction;
+use super::terminals::term_zoom_key;
 use super::*;
 use crate::input::HostKeyCommand;
+use crate::links::{LinkOrigin, LoadedViewerFile};
 use crate::providers::terminal::{
-    configure_to_cells, derive_terminal_cell_size, ATOMIC_ZOOM_SWAP_CAP, DEFAULT_CELL_SIZE,
-    DEFAULT_FONT_ASPECT, LIVE_DRAG_RESIZE_INTERVAL, TERMINAL_ZOOM_STEP_PX,
-    ZOOM_PTY_RESIZE_DEBOUNCE,
+    configure_to_cells, derive_terminal_cell_size, DEFAULT_CELL_SIZE, DEFAULT_FONT_ASPECT,
 };
 use crate::StageModKey;
 
@@ -136,398 +129,8 @@ fn open_mock_terminal(
 }
 
 #[test]
-fn a1_atomic_font_zoom_holds_old_grid_swaps_atomically_handles_unchanged_rapid_and_cap() {
-    let dir = private_dir("a1-zoom");
-    let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, (1280.0, 800.0), false);
-    let (win, sid) = open_mock_terminal(
-        &mut app,
-        ws_id,
-        "z-term",
-        Role::Own,
-        SplitPlacement::Default,
-        true,
-    );
-    let (init_cols, init_rows) = {
-        let HostProvider::Terminal(t) = &app.providers[&sid] else {
-            panic!()
-        };
-        let scr = t.cell_screen().unwrap();
-        assert_eq!(t.cell_size(), DEFAULT_CELL_SIZE);
-        (scr.cols, scr.rows)
-    };
-    app.screens.clear_redraw(out_id);
-
-    // 1. Single-tap zoom IN (20 -> 24 px via ControlPort without notice): Frame 0 MUST hold
-    //    (old_screen, old_cell_size) and NOT trigger a pointless Frame 0 redraw!
-    let res = app
-        .apply_content_zoom_to_surface(win, sid, ZoomAction::Set(24.0), false)
-        .expect("zoom 24px");
-    assert_eq!(res.font_px, 24.0);
-    assert_eq!(res.cell_size, Some((11.0, 24.0)));
-    assert!(
-        !app.screens.needs_redraw(out_id),
-        "holding old (screen, cell_size) with emit_notice=false must not trigger pointless Frame 0 redraw"
-    );
-    let (target_c, target_r) = {
-        let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
-            panic!()
-        };
-        assert_eq!(
-            t.cell_size(),
-            DEFAULT_CELL_SIZE,
-            "Frame 0 must keep old displayed_cell_size so old grid never clips"
-        );
-        assert_eq!(t.target_cell_size(), (11.0, 24.0));
-        assert!(t.has_pending_zoom_swap());
-        let scr = t.cell_screen().unwrap();
-        assert_eq!((scr.cols, scr.rows), (init_cols, init_rows));
-        assert_eq!(
-            t.take_mock_resizes_for_test(),
-            vec![(t.desired_cells().0, t.desired_cells().1, None)]
-        );
-        // Live output at the OLD grid dimensions still displays normally while waiting.
-        t.push_mock_screen_for_test(mock_screen_with_row0(init_cols, init_rows, 2, "old-live"));
-        let _ = t.poll(0.0);
-        assert_eq!(t.cell_size(), DEFAULT_CELL_SIZE);
-        assert_eq!(read_row0(&t.cell_screen().unwrap()), "old-live");
-        t.desired_cells()
-    };
-
-    // Delivering the matching resized screen swaps BOTH screen and cell_size on the exact same frame!
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid) {
-        t.push_mock_screen_for_test(mock_screen_with_row0(target_c, target_r, 3, "zoomed-24"));
-    }
-    let t0 = Instant::now();
-    let _ = app.tick_frame(t0);
-    {
-        let HostProvider::Terminal(t) = &app.providers[&sid] else {
-            panic!()
-        };
-        assert_eq!(t.cell_size(), (11.0, 24.0));
-        assert!(!t.has_pending_zoom_swap());
-        let scr = t.cell_screen().unwrap();
-        assert_eq!((scr.cols, scr.rows), (target_c, target_r));
-        assert_eq!(read_row0(&scr), "zoomed-24");
-    }
-    assert!(app.screens.needs_redraw(out_id));
-
-    // 2. Rapid 2-tap zoom (t1 = +0ms sends tap 1; t2 = +30ms debounces tap 2 to +120ms):
-    //    if tap 1's intermediate grid arrives during the 90ms debounce window, it MUST be staged
-    //    (never shown mismatched!), and tap 2's final grid swaps atomically!
-    let t1 = t0 + Duration::from_millis(500);
-    let (tap1_c, tap1_r, tap2_c, tap2_r, cell_28) = {
-        let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
-            panic!()
-        };
-        let (ch1, px1) = t.step_font_size(TERMINAL_ZOOM_STEP_PX, t1, false);
-        assert!(ch1 && px1 == 26.0);
-        let (c1, r1) = t.desired_cells();
-        assert_eq!(t.take_mock_resizes_for_test(), vec![(c1, r1, None)]);
-        assert_eq!(t.cell_size(), (11.0, 24.0));
-
-        let t2 = t1 + Duration::from_millis(30);
-        let (ch2, px2) = t.step_font_size(TERMINAL_ZOOM_STEP_PX, t2, false);
-        assert!(ch2 && px2 == 28.0);
-        let (c2, r2) = t.desired_cells();
-        assert!(
-            t.take_mock_resizes_for_test().is_empty(),
-            "tap 2 within 90ms must debounce PTY resize"
-        );
-        // Tap 1's intermediate (c1, r1) arrives during debounce -> staged, NOT displayed!
-        t.push_mock_screen_for_test(mock_screen_with_row0(c1, r1, 4, "tap1-mid"));
-        let _ = t.poll(0.0);
-        assert_eq!(t.cell_size(), (11.0, 24.0));
-        assert_eq!(read_row0(&t.cell_screen().unwrap()), "zoomed-24");
-        assert!(t.has_staged_screen());
-
-        // Reaching debounce deadline flushes tap 2's final (c2, r2).
-        assert!(t.flush_debounced_resize(t2 + ZOOM_PTY_RESIZE_DEBOUNCE));
-        assert_eq!(t.take_mock_resizes_for_test(), vec![(c2, r2, None)]);
-        // Tap 2's final (c2, r2) arrives -> atomic swap directly to (screen_2, cell_28)!
-        t.push_mock_screen_for_test(mock_screen_with_row0(c2, r2, 5, "tap2-final"));
-        let _ = t.poll(0.0);
-        let cell_28 = derive_terminal_cell_size(28.0, DEFAULT_FONT_ASPECT);
-        assert_eq!(t.cell_size(), cell_28);
-        assert_eq!(read_row0(&t.cell_screen().unwrap()), "tap2-final");
-        assert!(!t.has_staged_screen());
-        assert!(!t.has_pending_zoom_swap());
-        (c1, r1, c2, r2, cell_28)
-    };
-    let _ = (tap1_c, tap1_r, tap2_c, tap2_r);
-
-    // 3. Safety cap (ATOMIC_ZOOM_SWAP_CAP = 400 ms) via ControlFlow::WaitUntil (ZERO busy-wait!):
-    //    if a frozen terminal never delivers the resized screen, displayed_cell_size adopts
-    //    target_cell_size cleanly at deadline without wedging forever.
-    let t_cap = t1 + Duration::from_secs(2);
-    let cell_30 = derive_terminal_cell_size(30.0, DEFAULT_FONT_ASPECT);
-    {
-        let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
-            panic!()
-        };
-        let _ = t.step_font_size(TERMINAL_ZOOM_STEP_PX, t_cap, false);
-        assert_eq!(t.cell_size(), cell_28);
-        assert_eq!(
-            t.next_pty_resize_deadline(),
-            Some(t_cap + ATOMIC_ZOOM_SWAP_CAP)
-        );
-    }
-    let (flow, _) = app.tick_frame(t_cap + Duration::from_millis(200));
-    assert_eq!(
-        flow,
-        ControlFlow::WaitUntil(t_cap + ATOMIC_ZOOM_SWAP_CAP),
-        "safety cap must schedule ControlFlow::WaitUntil, never busy-spin"
-    );
-    assert_eq!(
-        app.providers[&sid].cell_size(),
-        Some(cell_28),
-        "before 400ms cap, displayed_cell_size remains held"
-    );
-    let (flow_after, _) = app.tick_frame(t_cap + ATOMIC_ZOOM_SWAP_CAP);
-    assert_eq!(flow_after, ControlFlow::Wait);
-    assert_eq!(
-        app.providers[&sid].cell_size(),
-        Some(cell_30),
-        "at 400ms cap, displayed_cell_size adopts target_cell_size cleanly"
-    );
-
-    // 4. Unchanged (cols, rows) (e.g. tiny slot or Waiting backend) updates displayed_cell_size immediately!
-    let mut waiting_term = TerminalProvider::waiting(
-        SurfaceId(777),
-        app.terms.local.clone(),
-        "wait-zoom".into(),
-        None,
-        "waiting",
-        DEFAULT_CELL_SIZE,
-    );
-    let _ = waiting_term.set_font_size_override(Some(24.0), None);
-    assert_eq!(
-        waiting_term.cell_size(),
-        (11.0, 24.0),
-        "Waiting backend must update displayed_cell_size immediately"
-    );
-
-    // Same-(cols, rows) live terminal: configure 92x120px with 12px (6x12) vs 14px (6x14? wait:
-    // use a narrow box where min_cols/min_rows clamp or exact same (cols, rows) holds).
-    let mut same_grid = TerminalProvider::mock_for_stage_test(
-        SurfaceId(778),
-        app.terms.local.clone(),
-        "same-grid".into(),
-        Role::Own,
-        20,
-        6,
-        (9.0, 20.0),
-    );
-    // 180x120: at (9, 20) -> (20, 6); at (10, 22) -> min_cols=18, min_rows=5 (differs).
-    // Instead test font_aspect tweak that keeps cell_h=20, changes cell_w 9->10 in a 90px box where
-    // cols would clamp, OR direct screen already at target dims!
-    same_grid.handle_configure_at(
-        WindowConfigure {
-            serial: ConfigureSerial(1),
-            width: 110.0,
-            height: 120.0,
-            depth: 0.0,
-            flags: WindowStateFlags::default(),
-        },
-        false,
-        false,
-        false,
-        t_cap,
-    );
-    let target_24_cells = configure_to_cells(110.0, 120.0, (11.0, 24.0));
-    same_grid.push_mock_screen_for_test(mock_screen_with_row0(
-        target_24_cells.0,
-        target_24_cells.1,
-        10,
-        "already-matching",
-    ));
-    let _ = same_grid.poll(0.0);
-    let _ = same_grid.set_font_size_override_at(Some(24.0), t_cap, None, true);
-    assert_eq!(
-        same_grid.cell_size(),
-        (11.0, 24.0),
-        "when target (cols, rows) already equals displayed (cols, rows), displayed_cell_size updates immediately"
-    );
-    assert!(!same_grid.has_pending_zoom_swap());
-}
-
-#[test]
-fn a2_animated_pane_staging_pre_resizes_stages_until_settle_never_stages_translation_and_syncs_fullscreen_titlebar(
-) {
-    let dir = private_dir("a2-stage");
-    let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, (1600.0, 1000.0), true);
-    let (win_a, sid_a) = open_mock_terminal(
-        &mut app,
-        ws_id,
-        "pane-a",
-        Role::Own,
-        SplitPlacement::Default,
-        true,
-    );
-    let (_win_b, sid_b) = open_mock_terminal(
-        &mut app,
-        ws_id,
-        "pane-b",
-        Role::Own,
-        SplitPlacement::Vertical,
-        false,
-    );
-    app.wm.dispatch(WmAction::FocusWindow(win_a));
-    app.drain_wm_effects();
-    app.animator.snap_all(&app.wm);
-    // Sync initial live screens to post-split sizes.
-    for sid in [sid_a, sid_b] {
-        let (c, r) = match &app.providers[&sid] {
-            HostProvider::Terminal(t) => t.desired_cells(),
-            _ => panic!(),
-        };
-        if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid) {
-            t.push_mock_screen_for_test(mock_screen_with_row0(c, r, 2, "split-steady"));
-            let _ = t.poll(0.0);
-            let _ = t.take_mock_resizes_for_test();
-        }
-    }
-    let (tiled_c, tiled_r) = {
-        let scr = app.providers[&sid_a].as_provider().cell_screen().unwrap();
-        (scr.cols, scr.rows)
-    };
-
-    // 1. Pure position translation (swapping equal-size columns) NEVER stages live output!
-    app.wm.dispatch(WmAction::MoveDir(Direction::Right));
-    app.drain_wm_effects();
-    let mut clock = Instant::now();
-    let _ = app.tick_frame(clock);
-    assert!(!app.animator.is_size_easing(win_a));
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_a) {
-        t.push_mock_screen_for_test(mock_screen_with_row0(tiled_c, tiled_r, 3, "live-pan"));
-    }
-    clock += Duration::from_millis(16);
-    let _ = app.tick_frame(clock);
-    assert_eq!(
-        read_row0(&app.providers[&sid_a].as_provider().cell_screen().unwrap()),
-        "live-pan",
-        "pure position translation must NEVER stage terminal output"
-    );
-    app.animator.snap_all(&app.wm);
-
-    // 2. Fullscreen enter: PTY resize fires at t = 0; arriving fullscreen screen stages while
-    //    is_size_easing is true; titlebar stays aligned; exact settle tick swaps atomically!
-    app.wm.dispatch(WmAction::ToggleFullscreen);
-    app.drain_wm_effects();
-    let (fs_c, fs_r) = {
-        let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() else {
-            panic!()
-        };
-        let sent = t.take_mock_resizes_for_test();
-        let target = t.desired_cells();
-        assert_eq!(
-            sent,
-            vec![(target.0, target.1, None)],
-            "A2 must send PTY RESIZE immediately at t = 0"
-        );
-        target
-    };
-    assert_ne!((fs_c, fs_r), (tiled_c, tiled_r));
-    assert!(app.animator.is_window_size_easing(&app.wm.windows[&win_a]));
-
-    // Pre-resized screen arrives early (t = 16ms) while slab is mid-ease -> STAGED!
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_a) {
-        t.push_mock_screen_for_test(mock_screen_with_row0(fs_c, fs_r, 4, "fs-ready"));
-    }
-    clock += Duration::from_millis(16);
-    let _ = app.tick_frame(clock);
-    assert!(app.animator.is_size_easing(win_a));
-    {
-        let HostProvider::Terminal(t) = &app.providers[&sid_a] else {
-            panic!()
-        };
-        assert!(t.has_staged_screen());
-        let scr = t.cell_screen().unwrap();
-        assert_eq!((scr.cols, scr.rows), (tiled_c, tiled_r));
-        assert_eq!(read_row0(&scr), "live-pan");
-    }
-    let mid_prep = app.prepare_base_windows(out_id);
-    assert!(
-        !mid_prep.iter().find(|p| p.id == win_a).unwrap().fullscreen,
-        "titlebar must stay visible while entering fullscreen until slab settles"
-    );
-
-    // Step until the exact tick is_size_easing flips false -> zero post-settle delay!
-    let mut entered_settled = false;
-    for _ in 0..120 {
-        app.screens.clear_redraw(out_id);
-        clock += Duration::from_millis(16);
-        let _ = app.tick_frame(clock);
-        if !app.animator.is_size_easing(win_a) {
-            entered_settled = true;
-            let HostProvider::Terminal(t) = &app.providers[&sid_a] else {
-                panic!()
-            };
-            assert!(!t.has_staged_screen());
-            let scr = t.cell_screen().unwrap();
-            assert_eq!((scr.cols, scr.rows), (fs_c, fs_r));
-            assert_eq!(read_row0(&scr), "fs-ready");
-            let post_prep = app.prepare_base_windows(out_id);
-            assert!(post_prep.iter().find(|p| p.id == win_a).unwrap().fullscreen);
-            assert!(app.screens.needs_redraw(out_id));
-            break;
-        }
-        assert_eq!(
-            read_row0(&app.providers[&sid_a].as_provider().cell_screen().unwrap()),
-            "live-pan"
-        );
-    }
-    assert!(entered_settled);
-
-    // 3. Fullscreen exit: titlebar MUST stay hidden while shrinking (no 26px Frame 0 shift!)
-    //    and swap cleanly alongside the staged tiled screen on settle!
-    app.wm.dispatch(WmAction::ToggleFullscreen);
-    app.drain_wm_effects();
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_a) {
-        let _ = t.take_mock_resizes_for_test();
-        t.push_mock_screen_for_test(mock_screen_with_row0(tiled_c, tiled_r, 5, "tiled-back"));
-    }
-    clock += Duration::from_millis(16);
-    let _ = app.tick_frame(clock);
-    assert!(app.animator.is_size_easing(win_a));
-    assert_eq!(
-        read_row0(&app.providers[&sid_a].as_provider().cell_screen().unwrap()),
-        "fs-ready"
-    );
-    assert!(
-        app.prepare_base_windows(out_id)
-            .iter()
-            .find(|p| p.id == win_a)
-            .unwrap()
-            .fullscreen,
-        "exiting fullscreen must keep titlebar hidden on Frame 0 until slab settles"
-    );
-
-    let mut exited_settled = false;
-    for _ in 0..120 {
-        clock += Duration::from_millis(16);
-        let _ = app.tick_frame(clock);
-        if !app.animator.is_size_easing(win_a) {
-            exited_settled = true;
-            assert_eq!(
-                read_row0(&app.providers[&sid_a].as_provider().cell_screen().unwrap()),
-                "tiled-back"
-            );
-            assert!(
-                !app.prepare_base_windows(out_id)
-                    .iter()
-                    .find(|p| p.id == win_a)
-                    .unwrap()
-                    .fullscreen
-            );
-            break;
-        }
-    }
-    assert!(exited_settled);
-}
-
-#[test]
-fn a3_live_drag_throttles_pty_resizes_never_stages_and_flushes_exact_final_on_release() {
-    let dir = private_dir("a3-drag");
+fn instant_live_drag_sends_immediate_pty_resizes_with_zero_timers() {
+    let dir = private_dir("instant-live-drag");
     let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, (1400.0, 900.0), true);
     let (_win, sid) = open_mock_terminal(
         &mut app,
@@ -538,18 +141,23 @@ fn a3_live_drag_throttles_pty_resizes_never_stages_and_flushes_exact_final_on_re
         true,
     );
 
-    // 1. WM drag (configure.flags.resizing == true): 10 steps across cell boundaries within 40ms
-    //    send at most 1 PTY resize (NOT 10!), schedule WaitUntil(t0 + 65ms), never stage screens,
-    //    and release (resizing: false) flushes the exact final (cols, rows) immediately!
-    let t0 = Instant::now();
+    // 1. 10 live drag steps across cell boundaries emit 10 immediate PTY resizes at t = 0 ms
+    //    with ZERO timers, ZERO staging, and ControlFlow::Wait!
+    let mut expected_sizes = Vec::new();
     {
         let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
             panic!()
         };
         for step in 0..10u32 {
             let w = 630.0 + (step as f32) * 18.0; // +2 cols per step
-            t.handle_configure_at(
-                WindowConfigure {
+            expected_sizes.push((
+                configure_to_cells(w, 600.0, DEFAULT_CELL_SIZE).0,
+                configure_to_cells(w, 600.0, DEFAULT_CELL_SIZE).1,
+                None,
+            ));
+            t.handle_message(CompositorMessage::Configure {
+                surface: sid,
+                configure: WindowConfigure {
                     serial: ConfigureSerial(100 + u64::from(step)),
                     width: w,
                     height: 600.0,
@@ -559,120 +167,76 @@ fn a3_live_drag_throttles_pty_resizes_never_stages_and_flushes_exact_final_on_re
                         ..WindowStateFlags::default()
                     },
                 },
-                false,
-                false,
-                false,
-                t0 + Duration::from_millis(u64::from(step) * 4),
-            );
+            });
         }
-        let sent_burst = t.take_mock_resizes_for_test();
-        assert_eq!(
-            sent_burst.len(),
-            1,
-            "10 drag steps in 36ms must throttle to 1 leading resize, got {sent_burst:?}"
-        );
-        assert_eq!(
-            t.next_pty_resize_deadline(),
-            Some(t0 + LIVE_DRAG_RESIZE_INTERVAL)
-        );
-        // Live screen arriving during drag is NEVER staged behind WindowAnimator!
-        t.push_mock_screen_for_test(mock_screen_with_row0(70, 30, 10, "live-drag-frame"));
-        let _ = t.poll(0.0);
-        assert!(!t.has_staged_screen());
-        assert_eq!(read_row0(&t.cell_screen().unwrap()), "live-drag-frame");
-
-        // Explicit release (`resizing: false`) at t0 + 42ms flushes exact final (cols, rows) immediately!
-        let final_w = 630.0 + 9.0 * 18.0; // 792 px -> 88 cols
-        let expected_final = configure_to_cells(final_w, 600.0, DEFAULT_CELL_SIZE);
-        t.handle_configure_at(
-            WindowConfigure {
-                serial: ConfigureSerial(200),
-                width: final_w,
-                height: 600.0,
-                depth: 0.0,
-                flags: WindowStateFlags {
-                    resizing: false,
-                    ..WindowStateFlags::default()
-                },
-            },
-            false,
-            false,
-            false,
-            t0 + Duration::from_millis(42),
-        );
         assert_eq!(
             t.take_mock_resizes_for_test(),
-            vec![(expected_final.0, expected_final.1, None)],
-            "drag release must immediately flush exact final (cols, rows)"
+            expected_sizes,
+            "all 10 live drag steps crossing cell boundaries must send immediate PTY resizes"
         );
-        assert_eq!(t.next_pty_resize_deadline(), None);
-    }
 
-    // 2. OS WindowEvent::Resized burst (10 steps in 36ms): throttles to 1 leading resize and
-    //    flushes exact final (cols, rows) at trailing deadline t1 + 65ms via ControlFlow::WaitUntil!
-    let t1 = t0 + Duration::from_secs(1);
+        // Live screen displays immediately with zero staging.
+        t.push_mock_screen_for_test(mock_screen_with_row0(88, 30, 10, "live-drag-frame"));
+        let _ = t.poll(0.0);
+        assert_eq!(read_row0(&t.cell_screen().unwrap()), "live-drag-frame");
+    }
+    let t0 = Instant::now();
+    let (flow, _) = app.tick_frame(t0);
+    assert_eq!(
+        flow,
+        ControlFlow::Wait,
+        "live drag must leave zero pending WaitUntil resize timers"
+    );
+
+    // 2. OS WindowEvent::Resized burst (10 steps across cell boundaries) sends immediate PTY
+    //    resizes on every crossed column with zero trailing timer!
+    let mut os_expected_count = 0usize;
+    let mut prev_cells = match &app.providers[&sid] {
+        HostProvider::Terminal(t) => t.desired_cells(),
+        _ => panic!(),
+    };
     for step in 0..10u32 {
         let phys_w = 1000 + step * 27; // +3 cols per step
-        app.on_output_resized_at_for_test(
-            out_id,
-            (phys_w, 800),
-            None,
-            t1 + Duration::from_millis(u64::from(step) * 4),
-        );
+        app.on_output_resized_for_test(out_id, (phys_w, 800), None);
+        let cur_cells = match &app.providers[&sid] {
+            HostProvider::Terminal(t) => t.desired_cells(),
+            _ => panic!(),
+        };
+        if cur_cells != prev_cells {
+            os_expected_count += 1;
+            prev_cells = cur_cells;
+        }
     }
-    let os_burst = match app.providers.get_mut(&sid).unwrap() {
+    let os_sent = match app.providers.get_mut(&sid).unwrap() {
         HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
         _ => panic!(),
     };
     assert_eq!(
-        os_burst.len(),
-        1,
-        "10 OS resize events in 36ms must throttle to 1 resize, got {os_burst:?}"
+        os_sent.len(),
+        os_expected_count,
+        "every OS resize step crossing a cell boundary must send an immediate PTY resize"
     );
-    let (flow_mid, _) = app.tick_frame(t1 + Duration::from_millis(40));
-    assert_eq!(
-        flow_mid,
-        ControlFlow::WaitUntil(t1 + LIVE_DRAG_RESIZE_INTERVAL)
-    );
-    let _ = app.tick_frame(t1 + LIVE_DRAG_RESIZE_INTERVAL);
-    let os_trailing = match app.providers.get_mut(&sid).unwrap() {
-        HostProvider::Terminal(t) => {
-            let final_desired = t.desired_cells();
-            (t.take_mock_resizes_for_test(), final_desired)
-        }
-        _ => panic!(),
-    };
-    assert_eq!(
-        os_trailing.0,
-        vec![(os_trailing.1 .0, os_trailing.1 .1, None)],
-        "trailing 65ms OS resize deadline must flush exact final (cols, rows)"
-    );
+    let (flow_os, _) = app.tick_frame(t0 + Duration::from_millis(5));
+    assert_eq!(flow_os, ControlFlow::Wait);
 
-    // 3. ScaleFactorChanged + compensating WindowEvent::Resized pair (same final logical size):
-    //    MUST send ZERO stale intermediate PTY resizes!
-    let t2 = t1 + Duration::from_secs(1);
-    let cur_phys = (1243u32, 800u32);
-    // ScaleFactorChanged arrives first with old physical size at 2.0x -> temporary half logical size
-    app.on_output_resized_at_for_test(out_id, cur_phys, Some(2.0), t2);
-    // 2ms later, OS sends compensating Resized with 2x physical size -> logical size unchanged!
-    app.on_output_resized_at_for_test(
-        out_id,
-        (cur_phys.0 * 2, cur_phys.1 * 2),
-        None,
-        t2 + Duration::from_millis(2),
+    // 3. `ScaleFactorChanged` with unchanged logical size keeps its zero-resize fast path!
+    let cur_logical = app.wm.outputs[&out_id].logical_size;
+    let doubled_phys = (
+        (cur_logical.0 * 2.0).round() as u32,
+        (cur_logical.1 * 2.0).round() as u32,
     );
-    let _ = app.tick_frame(t2 + LIVE_DRAG_RESIZE_INTERVAL);
-    let scale_pair_sent = match app.providers.get_mut(&sid).unwrap() {
+    app.on_output_resized_for_test(out_id, doubled_phys, Some(2.0));
+    let scale_same_sent = match app.providers.get_mut(&sid).unwrap() {
         HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
         _ => panic!(),
     };
     assert!(
-        scale_pair_sent.is_empty(),
-        "ScaleFactorChanged + compensating Resized must emit 0 stale PTY resizes, got {scale_pair_sent:?}"
+        scale_same_sent.is_empty(),
+        "ScaleFactorChanged with unchanged logical size must emit 0 PTY resizes, got {scale_same_sent:?}"
     );
+    assert!((app.wm.outputs[&out_id].scale_factor - 2.0).abs() < 1e-4);
 
-    // 4. Dock live-drag throttle (dock.is_resizing() == true) + immediate release flush!
-    let t3 = t2 + Duration::from_secs(1);
+    // 4. Dock live-drag sends immediate PTY resizes on every crossed column with zero timer.
     let mut dock_cfg = app.live_config.clone();
     dock_cfg.dock.collapsed = false;
     dock_cfg.dock.width = 240.0;
@@ -682,50 +246,734 @@ fn a3_live_drag_throttles_pty_resizes_never_stages_and_flushes_exact_final_on_re
         let _ = t.take_mock_resizes_for_test();
     }
     let dock_rect = glyph_wm::Rect2D::new(0.0, 0.0, 240.0, 800.0);
-    // Start dock resize drag on its right resize edge (x = 239.0).
     let press = app.dock.on_mouse_press(
         out_id,
-        glam::Vec2::new(239.0, 400.0),
+        Vec2::new(239.0, 400.0),
         (1243.0, 800.0),
         Some(dock_rect),
         None,
-        glyph_port::MouseButton::Left,
+        MouseButton::Left,
     );
     assert!(press.consumed && app.dock.is_resizing());
-    for step in 0..8u32 {
+    let mut dock_steps_changed = 0usize;
+    let mut last_dock_cells = match &app.providers[&sid] {
+        HostProvider::Terminal(t) => t.desired_cells(),
+        _ => panic!(),
+    };
+    for step in 1..=6u32 {
         let ev = app.dock.on_mouse_move(
             out_id,
-            glam::Vec2::new(240.0 + (step as f32) * 18.0, 400.0),
+            Vec2::new(240.0 + (step as f32) * 18.0, 400.0),
             (1243.0, 800.0),
         );
         if ev.config_mutated {
             app.sync_dock_layers_all();
-            app.drain_wm_effects_with_mode_at(
-                super::frame::ConfigureResizeMode::Normal,
-                t3 + Duration::from_millis(u64::from(step) * 4),
-            );
+            app.drain_wm_effects();
+            let now_cells = match &app.providers[&sid] {
+                HostProvider::Terminal(t) => t.desired_cells(),
+                _ => panic!(),
+            };
+            if now_cells != last_dock_cells {
+                dock_steps_changed += 1;
+                last_dock_cells = now_cells;
+            }
         }
     }
-    let dock_burst = match app.providers.get_mut(&sid).unwrap() {
+    let dock_sent = match app.providers.get_mut(&sid).unwrap() {
+        HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
+        _ => panic!(),
+    };
+    assert_eq!(dock_steps_changed, 6);
+    assert_eq!(
+        dock_sent.len(),
+        6,
+        "every dock-drag step crossing a cell boundary must send an immediate PTY resize"
+    );
+    let _ = app.dock.on_mouse_release(MouseButton::Left);
+}
+
+#[test]
+fn ortho_2d_known_end_state_layout_changes_jump_in_one_frame_while_overview_3d_and_camera_animate()
+{
+    let dir = private_dir("ortho-1frame-jump");
+    let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, (1600.0, 1000.0), true);
+    let mut cfg = app.live_config.clone();
+    cfg.dock.collapsed = true;
+    app.apply_live_config_inner(cfg, false, false)
+        .expect("collapse dock");
+    app.animator.snap_all(&app.wm);
+    app.sync_and_snap_camera(out_id);
+
+    let (win_a, sid_a) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "pane-a",
+        Role::Own,
+        SplitPlacement::Default,
+        true,
+    );
+    let (win_b, _sid_b) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "pane-b",
+        Role::Own,
+        SplitPlacement::Vertical,
+        false,
+    );
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    app.drain_wm_effects();
+    let _ = app.wm.snap_views();
+    app.animator.snap_all(&app.wm);
+    app.sync_and_snap_camera(out_id);
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
+        let _ = t.take_mock_resizes_for_test();
+    }
+
+    let mut clock = Instant::now();
+    let assert_all_snapped = |app: &StageApp, wins: &[WindowId], label: &str| {
+        for &w in wins {
+            let win = &app.wm.windows[&w];
+            let vis = app.animator.visual_window(win);
+            assert_eq!(
+                vis.bounds, win.bounds,
+                "{label}: bounds must jump in 1 frame for {w:?}"
+            );
+            assert_eq!(
+                vis.transform, win.pose,
+                "{label}: pose must jump in 1 frame for {w:?}"
+            );
+            assert_eq!(
+                vis.clip, win.clip,
+                "{label}: clip must match final target in 1 frame for {w:?}"
+            );
+        }
+    };
+
+    // 1. Toggle fullscreen enter & exit -> jumps bounds/pose/titlebar in 1 frame with ZERO
+    //    lingering WindowAnimator ticks and sends PTY resize at t = 0!
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
+        let target = t.desired_cells();
+        assert_eq!(
+            t.take_mock_resizes_for_test(),
+            vec![(target.0, target.1, None)]
+        );
+    }
+    clock += Duration::from_millis(16);
+    let (flow_fs, _) = app.tick_frame(clock);
+    assert_eq!(
+        flow_fs,
+        ControlFlow::Wait,
+        "2D Ortho fullscreen must settle in 1 frame (no lingering animation ticks)"
+    );
+    assert_all_snapped(&app, &[win_a], "fullscreen enter");
+    assert!(
+        app.prepare_base_windows(out_id)
+            .iter()
+            .find(|p| p.id == win_a)
+            .unwrap()
+            .fullscreen
+    );
+
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let (flow_exit, _) = app.tick_frame(clock);
+    assert_eq!(flow_exit, ControlFlow::Wait);
+    assert_all_snapped(&app, &[win_a, win_b], "fullscreen exit");
+    assert!(
+        !app.prepare_base_windows(out_id)
+            .iter()
+            .find(|p| p.id == win_a)
+            .unwrap()
+            .fullscreen
+    );
+
+    // 2. Pane swap (`MoveDir`) -> jumps both panes straight to swapped poses in 1 frame.
+    let old_a_x = app.wm.windows[&win_a].pose.translation.x;
+    app.wm.dispatch(WmAction::MoveDir(Direction::Right));
+    app.drain_wm_effects();
+    assert_ne!(app.wm.windows[&win_a].pose.translation.x, old_a_x);
+    clock += Duration::from_millis(16);
+    let (flow_swap, _) = app.tick_frame(clock);
+    assert_eq!(flow_swap, ControlFlow::Wait);
+    assert_all_snapped(&app, &[win_a, win_b], "pane swap");
+
+    // 3. Split open & close -> jumps layout straight to exact bounds in 1 frame (even when
+    //    `prepare_base_windows` renders BEFORE `tick_frame`!).
+    let (win_c, _sid_c) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "pane-c",
+        Role::Own,
+        SplitPlacement::Horizontal,
+        true,
+    );
+    let prep_split = app.prepare_base_windows(out_id);
+    for &w in &[win_a, win_b, win_c] {
+        let p = prep_split.iter().find(|p| p.id == w).unwrap();
+        assert_eq!(p.bounds, app.wm.windows[&w].bounds);
+        assert_eq!(p.transform, app.wm.windows[&w].pose);
+    }
+    clock += Duration::from_millis(16);
+    let (flow_split, _) = app.tick_frame(clock);
+    assert_eq!(flow_split, ControlFlow::Wait);
+
+    app.wm.dispatch(WmAction::CloseWindow(win_c));
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let (flow_close, _) = app.tick_frame(clock);
+    assert_eq!(flow_close, ControlFlow::Wait);
+    assert_all_snapped(&app, &[win_a, win_b], "pane close");
+
+    // 4. Width preset (50% -> 33%, fitting within viewport), equalize, and sidebar/dock toggle ->
+    //    all jump WindowAnimator bounds & pose in 1 frame with zero lingering ticks!
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    app.wm
+        .dispatch(WmAction::CycleWidthPreset { forward: false });
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let (flow_preset, _) = app.tick_frame(clock);
+    assert_eq!(flow_preset, ControlFlow::Wait);
+    assert_all_snapped(&app, &[win_a, win_b], "width preset");
+
+    app.wm.dispatch(WmAction::EqualizeSplits);
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let (flow_eq, _) = app.tick_frame(clock);
+    assert_eq!(flow_eq, ControlFlow::Wait);
+    assert_all_snapped(&app, &[win_a, win_b], "equalize splits");
+
+    let w_before_dock = app.wm.windows[&win_a].bounds.width;
+    app.dock.toggle_collapsed();
+    app.sync_dock_layers_all();
+    app.drain_wm_effects();
+    assert!(app.wm.windows[&win_a].bounds.width < w_before_dock);
+    clock += Duration::from_millis(16);
+    let (flow_dock, _) = app.tick_frame(clock);
+    assert_eq!(flow_dock, ControlFlow::Wait);
+    assert_all_snapped(&app, &[win_a, win_b], "sidebar toggle");
+
+    // 5. Smooth StageCamera panning IS preserved for workspace switches & strip scrolling!
+    let (win_s3, _) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "strip-3",
+        Role::Own,
+        SplitPlacement::Default,
+        false,
+    );
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    app.wm.dispatch(WmAction::ToggleFullWidth);
+    app.drain_wm_effects();
+    let _ = app.wm.snap_views();
+    app.sync_and_snap_camera(out_id);
+    let (cam_before_strip, _) = app
+        .screens
+        .test_camera(out_id)
+        .expect("camera before strip");
+    app.wm.dispatch(WmAction::FocusWindow(win_s3));
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let (flow_strip, _) = app.tick_frame(clock);
+    assert!(
+        matches!(flow_strip, ControlFlow::WaitUntil(_)),
+        "strip scroll camera pan must remain smoothly animated, got {flow_strip:?}"
+    );
+    let (cam_strip, target_strip) = app.screens.test_camera(out_id).expect("camera strip");
+    assert!(
+        (cam_strip.target.x - cam_before_strip.target.x).abs() > 1.0
+            && (cam_strip.target.x - target_strip.target.x).abs() > 1.0,
+        "strip scroll camera must ease smoothly horizontally"
+    );
+    app.sync_and_snap_camera(out_id);
+
+    let ws2 = app
+        .wm
+        .create_workspace(out_id, "ws-2")
+        .expect("second workspace");
+    let (_win_ws2, _) = open_mock_terminal(
+        &mut app,
+        ws2,
+        "ws2-pane",
+        Role::Own,
+        SplitPlacement::Default,
+        false,
+    );
+    let (cam_before_ws, _) = app.screens.test_camera(out_id).expect("camera before ws");
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws2));
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let (flow_ws, _) = app.tick_frame(clock);
+    assert!(
+        matches!(flow_ws, ControlFlow::WaitUntil(_)),
+        "workspace switch camera pan must remain smoothly animated, got {flow_ws:?}"
+    );
+    let (cam_ws, target_ws) = app.screens.test_camera(out_id).expect("camera");
+    assert!(
+        (cam_ws.target.y - cam_before_ws.target.y).abs() > 1.0
+            && (cam_ws.target.y - target_ws.target.y).abs() > 1.0,
+        "workspace switch camera must ease smoothly toward ws-2: before={} mid={} target={}",
+        cam_before_ws.target.y,
+        cam_ws.target.y,
+        target_ws.target.y
+    );
+
+    // 6. Overview & 3D Perspective camera & pose transitions remain smoothly animated!
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws_id));
+    app.drain_wm_effects();
+    app.sync_and_snap_camera(out_id);
+    app.wm.dispatch(WmAction::ToggleOverview);
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let (flow_ov, _) = app.tick_frame(clock);
+    assert!(
+        matches!(flow_ov, ControlFlow::WaitUntil(_)),
+        "Overview camera zoom must animate smoothly"
+    );
+    let (cam_ov, target_ov) = app.screens.test_camera(out_id).expect("camera overview");
+    assert!((cam_ov.zoom - target_ov.zoom).abs() > 0.01);
+    app.wm.dispatch(WmAction::ToggleOverview);
+    app.drain_wm_effects();
+    app.sync_and_snap_camera(out_id);
+
+    app.wm
+        .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+    app.drain_wm_effects();
+    app.animator.snap_all(&app.wm);
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    app.wm
+        .dispatch(WmAction::CycleWidthPreset { forward: true });
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let (flow_3d, _) = app.tick_frame(clock);
+    assert!(
+        matches!(flow_3d, ControlFlow::WaitUntil(_)),
+        "3D Perspective pose/bounds transition must keep easing smoothly"
+    );
+    assert_ne!(
+        app.animator.visual_window(&app.wm.windows[&win_a]).bounds,
+        app.wm.windows[&win_a].bounds
+    );
+}
+
+#[test]
+fn instant_font_zoom_and_key_repeat_update_cell_size_and_send_resize_immediately() {
+    let dir = private_dir("instant-zoom-repeat");
+    let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, (1280.0, 800.0), false);
+    let (win, sid) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "z-term",
+        Role::Own,
+        SplitPlacement::Default,
+        true,
+    );
+    assert_eq!(app.providers[&sid].cell_size(), Some(DEFAULT_CELL_SIZE));
+    app.screens.clear_redraw(out_id);
+
+    // Holding Super + = (1 initial press + 4 rapid repeats) updates cell_size and sends RESIZE
+    // IMMEDIATELY on EVERY step with zero debounce timer and zero WaitUntil deadline!
+    let expected_pxs = [22.0_f32, 24.0, 26.0, 28.0, 30.0];
+    let mut expected_resizes = Vec::new();
+    for (idx, &want_px) in expected_pxs.iter().enumerate() {
+        let res = app
+            .apply_content_zoom_to_surface(win, sid, ZoomAction::In { repeat: idx > 0 }, false)
+            .expect("zoom step");
+        let want_cell = derive_terminal_cell_size(want_px, DEFAULT_FONT_ASPECT);
+        assert_eq!(res.font_px, want_px);
+        assert_eq!(res.cell_size, Some(want_cell));
+        assert_eq!(
+            app.providers[&sid].cell_size(),
+            Some(want_cell),
+            "cell_size must update IMMEDIATELY on zoom step {idx} ({want_px}px) with zero hold"
+        );
+        expected_resizes.push((res.cols.unwrap(), res.rows.unwrap(), None));
+    }
+    assert!(
+        app.screens.needs_redraw(out_id),
+        "immediate font zoom must schedule redraw on Frame 0"
+    );
+    let sent = match app.providers.get_mut(&sid).unwrap() {
         HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
         _ => panic!(),
     };
     assert_eq!(
-        dock_burst.len(),
-        1,
-        "8 dock-drag moves in 28ms must throttle to 1 resize, got {dock_burst:?}"
+        sent, expected_resizes,
+        "every rapid/repeated Super+= step must send an immediate PTY resize (0 debounce)"
     );
-    let _ = app.dock.on_mouse_release(glyph_port::MouseButton::Left);
-    assert!(!app.dock.is_resizing());
-    app.flush_live_drag_resizes();
-    let dock_final = match app.providers.get_mut(&sid).unwrap() {
-        HostProvider::Terminal(t) => (t.take_mock_resizes_for_test(), t.desired_cells()),
+
+    let (flow, _) = app.tick_frame(Instant::now());
+    assert_eq!(
+        flow,
+        ControlFlow::Wait,
+        "font zoom must leave zero debounce or atomic-swap WaitUntil timers"
+    );
+
+    // Waiting backend also updates cell_size immediately.
+    let mut waiting_term = TerminalProvider::waiting(
+        SurfaceId(777),
+        app.terms.local.clone(),
+        "wait-zoom".into(),
+        None,
+        "waiting",
+        DEFAULT_CELL_SIZE,
+    );
+    let _ = waiting_term.set_font_size_override(Some(24.0));
+    assert_eq!(waiting_term.cell_size(), (11.0, 24.0));
+}
+
+#[test]
+fn sticky_font_size_override_auto_clears_on_return_to_default_for_terminal_viewer_and_guide() {
+    let dir = private_dir("sticky-override-clear");
+    let (mut app, _out_id, ws_id) = setup_stage_with_output(&dir.0, (1280.0, 800.0), false);
+    app.booted = true;
+    let (win_a, sid_a) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "term-a",
+        Role::Own,
+        SplitPlacement::Default,
+        true,
+    );
+    let (win_b, sid_b) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "term-b",
+        Role::Own,
+        SplitPlacement::Vertical,
+        false,
+    );
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    app.drain_wm_effects();
+    let key_a = term_zoom_key(&app.terms.local, "term-a");
+    let key_b = term_zoom_key(&app.terms.local, "term-b");
+
+    // 1. Terminal A: step +2px (20 -> 22) -> pinned override; step -2px (22 -> 20) -> back to
+    //    default MUST clear font_size_override to None AND remove `pane_font_sizes[key_a]`!
+    let up_a = app
+        .dispatch_content_zoom(ZoomAction::In { repeat: false })
+        .expect("term-a +");
+    assert_eq!(up_a.override_font_px, Some(22.0));
+    assert_eq!(app.pane_font_sizes.get(&key_a), Some(&22.0));
+
+    let back_a = app
+        .dispatch_content_zoom(ZoomAction::Out { repeat: false })
+        .expect("term-a -");
+    assert_eq!(back_a.font_px, 20.0);
+    assert_eq!(
+        back_a.override_font_px, None,
+        "stepping terminal back to global default must clear override to None"
+    );
+    assert!(
+        !app.pane_font_sizes.contains_key(&key_a),
+        "returning terminal to default must remove its pane_font_sizes entry"
+    );
+
+    // Terminal B: step to non-default 26px -> stays pinned!
+    let pin_b = app
+        .apply_content_zoom_to_surface(win_b, sid_b, ZoomAction::Set(26.0), false)
+        .expect("term-b 26px");
+    assert_eq!(pin_b.override_font_px, Some(26.0));
+    assert_eq!(app.pane_font_sizes.get(&key_b), Some(&26.0));
+
+    // Changing Settings terminal.cell_height (20 -> 24) MUST resize term-a (returned to default)
+    // while keeping term-b pinned at 26px!
+    let mut next_cfg = app.live_config.clone();
+    next_cfg.terminal.cell_height = 24.0;
+    app.apply_live_config_inner(next_cfg, false, false)
+        .expect("settings cell_height = 24");
+    assert_eq!(
+        app.providers[&sid_a].font_px(),
+        Some(24.0),
+        "term-a returned to default must follow Settings terminal.cell_height"
+    );
+    assert_eq!(
+        app.providers[&sid_b].font_px(),
+        Some(26.0),
+        "term-b pinned to non-default 26px must stay 26px across Settings change"
+    );
+
+    // 2. FileViewer: step + then - back to default clears override & removes pane_font_sizes,
+    //    so Settings viewer.text_scale subsequently scales it (including fractional scale 1.4x!).
+    app.viewer.open_loaded(
+        LoadedViewerFile {
+            path: PathBuf::from("/tmp/notes.md"),
+            title: "notes.md".into(),
+            subtitle: "/tmp/notes.md".into(),
+            mode: DocumentMode::Markdown,
+            text: "# Title\n\nBody.\n".into(),
+        },
+        LinkOrigin::Local,
+        None,
+        false,
+    );
+    let v_up = app
+        .dispatch_content_zoom(ZoomAction::In { repeat: false })
+        .expect("viewer +");
+    assert_eq!(v_up.override_font_px, Some(15.0));
+    assert_eq!(app.pane_font_sizes.get(VIEWER_ZOOM_KEY), Some(&15.0));
+
+    let v_back = app
+        .dispatch_content_zoom(ZoomAction::Out { repeat: false })
+        .expect("viewer -");
+    assert_eq!(v_back.override_font_px, None);
+    assert!(!app.pane_font_sizes.contains_key(VIEWER_ZOOM_KEY));
+
+    let mut scale_cfg = app.live_config.clone();
+    scale_cfg.viewer.text_scale = 1.4; // 13 * 1.4 = 18.2 (fractional default!)
+    app.apply_live_config_inner(scale_cfg, false, false)
+        .expect("viewer.text_scale = 1.4");
+    let theme_px = app.live_config.theme.font_px;
+    assert!(
+        (app.viewer.effective_font_px(theme_px) - 18.2).abs() < 0.05,
+        "viewer returned to default must follow viewer.text_scale=1.4"
+    );
+    // Even with fractional default 18.2px, stepping +2 (20px) then -2 (18px) clears back to None!
+    let _ = app.dispatch_content_zoom(ZoomAction::In { repeat: false });
+    assert_eq!(app.viewer.font_px_override(), Some(20.0));
+    let _ = app.dispatch_content_zoom(ZoomAction::Out { repeat: false });
+    assert_eq!(app.viewer.font_px_override(), None);
+    assert!(!app.pane_font_sizes.contains_key(VIEWER_ZOOM_KEY));
+
+    // Stepping viewer to non-default 22px stays pinned across viewer.text_scale change.
+    let _ = app.dispatch_content_zoom(ZoomAction::Set(22.0));
+    assert_eq!(app.viewer.font_px_override(), Some(22.0));
+    let mut scale_cfg2 = app.live_config.clone();
+    scale_cfg2.viewer.text_scale = 1.2;
+    app.apply_live_config_inner(scale_cfg2, false, false)
+        .expect("viewer.text_scale = 1.2");
+    assert_eq!(app.viewer.effective_font_px(theme_px), 22.0);
+    app.viewer.close();
+
+    // 3. Guide: step + then - back to default clears override & removes pane_font_sizes,
+    //    while non-default stays pinned across Settings viewer.text_scale changes!
+    app.guide.open();
+    let g_up = app
+        .dispatch_content_zoom(ZoomAction::In { repeat: false })
+        .expect("guide +");
+    assert!(g_up.override_font_px.is_some());
+    assert!(app.pane_font_sizes.contains_key(GUIDE_ZOOM_KEY));
+    let g_back = app
+        .dispatch_content_zoom(ZoomAction::Out { repeat: false })
+        .expect("guide -");
+    assert_eq!(g_back.override_font_px, None);
+    assert!(!app.pane_font_sizes.contains_key(GUIDE_ZOOM_KEY));
+
+    let mut scale_cfg3 = app.live_config.clone();
+    scale_cfg3.viewer.text_scale = 1.5; // 13 * 1.5 = 19.5
+    app.apply_live_config_inner(scale_cfg3, false, false)
+        .expect("viewer.text_scale = 1.5");
+    assert!(
+        (app.guide.effective_font_px(theme_px) - 19.5).abs() < 0.05,
+        "guide returned to default must follow viewer.text_scale=1.5"
+    );
+    let _ = app.dispatch_content_zoom(ZoomAction::Set(24.0));
+    let mut scale_cfg4 = app.live_config.clone();
+    scale_cfg4.viewer.text_scale = 1.0;
+    app.apply_live_config_inner(scale_cfg4, false, false)
+        .expect("viewer.text_scale = 1.0");
+    assert_eq!(
+        app.guide.effective_font_px(theme_px),
+        24.0,
+        "guide pinned to non-default 24px must stay pinned"
+    );
+    app.guide.close();
+
+    // 4. `restore_pane_font_sizes` (`app/boot.rs`): persisted entries matching current defaults
+    //    are treated as None cleanly, while non-default entries remain pinned.
+    let mut persisted = BTreeMap::new();
+    persisted.insert(key_a.clone(), 24.0); // matches current terminal.cell_height = 24.0
+    persisted.insert(key_b.clone(), 28.0); // non-default
+    persisted.insert(VIEWER_ZOOM_KEY.to_owned(), 13.0); // matches current viewer default 13.0
+    persisted.insert(GUIDE_ZOOM_KEY.to_owned(), 19.0); // non-default
+    app.restore_pane_font_sizes(&persisted);
+    assert!(
+        !app.pane_font_sizes.contains_key(&key_a),
+        "restore_pane_font_sizes must drop default terminal entry"
+    );
+    assert_eq!(app.pane_font_sizes.get(&key_b), Some(&28.0));
+    assert!(!app.pane_font_sizes.contains_key(VIEWER_ZOOM_KEY));
+    assert_eq!(app.pane_font_sizes.get(GUIDE_ZOOM_KEY), Some(&19.0));
+    assert_eq!(app.providers[&sid_a].font_px_override(), None);
+    assert_eq!(app.providers[&sid_b].font_px_override(), Some(28.0));
+    assert_eq!(app.viewer.font_px_override(), None);
+    assert_eq!(app.guide.font_px_override(), Some(19.0));
+}
+
+#[test]
+fn focused_attach_terminal_font_zoom_uses_explicit_focus_while_unfocused_settings_stays_passive() {
+    let dir = private_dir("attach-font-focus");
+    let (mut app, _out_id, ws_id) = setup_stage_with_output(&dir.0, (1400.0, 900.0), false);
+    let (win_foc, sid_foc) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "att-focused",
+        Role::Attach,
+        SplitPlacement::Default,
+        true,
+    );
+    let (_win_unfoc, sid_unfoc) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "att-unfocused",
+        Role::Attach,
+        SplitPlacement::Vertical,
+        false,
+    );
+    // Mark both as foreign non-isolated attached terminals (e.g. agents/* or shared session).
+    for sid in [sid_foc, sid_unfoc] {
+        if let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() {
+            t.set_home_namespace(false);
+            t.set_isolated(false);
+        }
+    }
+    app.wm.dispatch(WmAction::FocusWindow(win_foc));
+    app.drain_wm_effects();
+    for sid in [sid_foc, sid_unfoc] {
+        if let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() {
+            let _ = t.take_mock_resizes_for_test();
+        }
+    }
+
+    // 1. Focused Role::Attach `Super + =` sends TakeAndResize with ExplicitFocus (if_vacant=false)!
+    let _ = app
+        .dispatch_content_zoom(ZoomAction::In { repeat: false })
+        .expect("focused attach zoom in");
+    let foc_zoom = match app.providers.get_mut(&sid_foc).unwrap() {
+        HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
+        _ => panic!(),
+    };
+    assert_eq!(foc_zoom.len(), 1);
+    assert_eq!(
+        foc_zoom[0].2,
+        Some(TakeOptions::default()),
+        "focused Role::Attach Super+= must take ownership (if_vacant=false), got {foc_zoom:?}"
+    );
+
+    // Reset back to default so Settings edits apply to both terminals.
+    let _ = app
+        .dispatch_content_zoom(ZoomAction::Reset)
+        .expect("focused attach reset");
+    let foc_reset = match app.providers.get_mut(&sid_foc).unwrap() {
+        HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
+        _ => panic!(),
+    };
+    assert_eq!(foc_reset.len(), 1);
+    assert_eq!(foc_reset[0].2, Some(TakeOptions::default()));
+
+    // 2. Settings `terminal.cell_height` change:
+    //    - Focused Role::Attach sends ExplicitFocus (`if_vacant: false`)!
+    //    - Unfocused Role::Attach stays PassiveConfigure (`if_vacant: true`)!
+    let mut cfg1 = app.live_config.clone();
+    cfg1.terminal.cell_height = 24.0;
+    app.apply_live_config_inner(cfg1, false, false)
+        .expect("settings cell_height = 24");
+    let foc_cfg = match app.providers.get_mut(&sid_foc).unwrap() {
+        HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
+        _ => panic!(),
+    };
+    let unfoc_cfg = match app.providers.get_mut(&sid_unfoc).unwrap() {
+        HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
+        _ => panic!(),
+    };
+    assert_eq!(foc_cfg.len(), 1, "focused attach must send 1 resize");
+    assert_eq!(
+        foc_cfg[0].2,
+        Some(TakeOptions::default()),
+        "focused Role::Attach updated by Settings must use ExplicitFocus (if_vacant=false)"
+    );
+    assert_eq!(unfoc_cfg.len(), 1, "unfocused attach must send 1 resize");
+    assert!(
+        unfoc_cfg[0]
+            .2
+            .as_ref()
+            .is_some_and(|o| o.if_vacant && !o.transient),
+        "unfocused Role::Attach updated by Settings must stay PassiveConfigure (if_vacant=true)"
+    );
+
+    // 2b. Combined layout (`wm.gap`) + `terminal.cell_height` Settings patch sends EXACTLY 1
+    //     resize on focused Role::Attach with ExplicitFocus (`if_vacant: false`)!
+    let mut cfg_combo = app.live_config.clone();
+    cfg_combo.wm.gap = 24.0;
+    cfg_combo.terminal.cell_height = 26.0;
+    app.apply_live_config_inner(cfg_combo, false, false)
+        .expect("combined settings gap + cell_height");
+    let foc_combo = match app.providers.get_mut(&sid_foc).unwrap() {
+        HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
+        _ => panic!(),
+    };
+    let unfoc_combo = match app.providers.get_mut(&sid_unfoc).unwrap() {
+        HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
         _ => panic!(),
     };
     assert_eq!(
-        dock_final.0,
-        vec![(dock_final.1 .0, dock_final.1 .1, None)],
-        "ending dock drag must flush exact final (cols, rows) immediately"
+        foc_combo.len(),
+        1,
+        "combined layout+cell_height Settings edit must send 1 resize on focused attach, got {foc_combo:?}"
+    );
+    assert_eq!(
+        foc_combo[0].2,
+        Some(TakeOptions::default()),
+        "combined layout+cell_height Settings edit on focused attach must use ExplicitFocus"
+    );
+    assert_eq!(unfoc_combo.len(), 1);
+    assert!(unfoc_combo[0]
+        .2
+        .as_ref()
+        .is_some_and(|o| o.if_vacant && !o.transient));
+
+    // 3. Floating focused Role::Attach terminal zoom re-clamps bounds and sends 1 resize with
+    //    ExplicitFocus (`if_vacant: false`)!
+    app.wm.dispatch(WmAction::ToggleFloating);
+    app.wm.dispatch(WmAction::ResizeFloating {
+        window: win_foc,
+        x: 120.0,
+        y: 120.0,
+        width: 450.0,
+        height: 300.0,
+    });
+    app.drain_wm_effects();
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_foc).unwrap() {
+        let _ = t.take_mock_resizes_for_test();
+    }
+    let _ = app
+        .dispatch_content_zoom(ZoomAction::Set(28.0))
+        .expect("floating focused attach zoom 28px");
+    let float_zoom = match app.providers.get_mut(&sid_foc).unwrap() {
+        HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
+        _ => panic!(),
+    };
+    assert_eq!(
+        float_zoom.len(),
+        1,
+        "floating focused Role::Attach zoom must send 1 resize, got {float_zoom:?}"
+    );
+    assert_eq!(
+        float_zoom[0].2,
+        Some(TakeOptions::default()),
+        "floating focused Role::Attach zoom must use ExplicitFocus (if_vacant=false)"
+    );
+
+    // 4. Isolated foreign Stage (`isolated == true && !home_namespace`) still stays vacant-only!
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_foc).unwrap() {
+        t.set_isolated(true);
+    }
+    let _ = app
+        .dispatch_content_zoom(ZoomAction::Set(22.0))
+        .expect("isolated foreign focused attach zoom");
+    let iso_zoom = match app.providers.get_mut(&sid_foc).unwrap() {
+        HostProvider::Terminal(t) => t.take_mock_resizes_for_test(),
+        _ => panic!(),
+    };
+    assert_eq!(iso_zoom.len(), 1);
+    assert!(
+        iso_zoom[0]
+            .2
+            .as_ref()
+            .is_some_and(|o| o.if_vacant && !o.transient),
+        "isolated foreign terminal must stay vacant-only even on focused zoom"
     );
 }
 
@@ -755,10 +1003,9 @@ fn os_window_resize_snaps_camera_and_animator_and_emits_single_configure_with_do
     app.sync_and_snap_camera(out_id);
 
     // Resize OS window from 1280x800 down to 700x600 (triggers dock clamping 400 -> 315px!).
-    let t0 = Instant::now();
-    app.on_output_resized_at_for_test(out_id, (700, 600), None, t0);
+    app.on_output_resized_for_test(out_id, (700, 600), None);
 
-    // 1. WindowAnimator snapped immediately (zero rubber-banding, not size-easing).
+    // 1. WindowAnimator snapped immediately (zero rubber-banding).
     let win_ref = &app.wm.windows[&win];
     let vis = app.animator.visual_window(win_ref);
     assert_eq!(
@@ -769,7 +1016,6 @@ fn os_window_resize_snaps_camera_and_animator_and_emits_single_configure_with_do
         vis.transform, win_ref.pose,
         "OS resize must snap WindowAnimator pose immediately"
     );
-    assert!(!app.animator.is_size_easing(win));
 
     // 2. Camera snapped immediately (camera == target_camera, zero detachment from screen-space HUD).
     let (cam, target_cam) = app.screens.test_camera(out_id).expect("test camera");
@@ -1079,22 +1325,20 @@ fn new_terminal_spawn_predicts_slot_cells_and_floating_zoom_relayouts_bounds() {
 }
 
 /// Combined 3-crate end-to-end test (`term-session` + `glyph-wm` + `glyph-host`, zero sleeps):
-/// `Super + =` sends 1 `RESIZE`, real `MockTermd114` emits raw pre-`SIGWINCH` `CELLS (FULL)`
-/// followed by TUI `SIGWINCH` redraw -> `term-session` holds raw `FULL` while granting `CREDIT`,
-/// `glyph-host` holds old `(screen, cell_size)`, and Stage presents EXACTLY ONE atomic
-/// `(new_screen_tui, new_cell_size)` swap (zero raw pre-`SIGWINCH` flash, zero Frame 0 clip).
+/// `Super + =` (including key repeat!) updates `cell_size` immediately and sends `RESIZE` on EVERY
+/// step with zero debounce timer; `MockTermd114` delivers resized `CELLS (FULL)` + follow-up TUI
+/// redraw and Stage displays both live while `PublishPace::Frames` grants wire `CREDIT` cleanly.
+/// Passes identically both on `cc31cd92` and after `term-session`'s requested-resize hold removal.
 #[test]
-fn e2e_atomic_font_zoom_and_requested_resize_hold_swaps_once_with_tui_redraw() {
+fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_termd() {
     let scratch = ShortScratch::new("e2e-zoom");
     let dir = private_dir("e2e-zoom");
     let wake = Arc::new(WakeSignal::default());
-    // Generous quiet window so loopback `CREDIT` -> TUI redraw always lands well inside it under
-    // heavy parallel test load, with zero wall-clock sleeps anywhere in the test.
     let hub_opts = HubOptions {
         client_name: crate::TERMD_CLIENT_NAME.to_owned(),
         coalesce: CoalescePolicy {
-            resize_redraw_quiet: Duration::from_secs(1),
-            resize_redraw_max: Duration::from_secs(10),
+            resize_redraw_quiet: Duration::ZERO,
+            resize_redraw_max: Duration::ZERO,
             ..CoalescePolicy::default()
         },
         ..HubOptions::new(PublishPace::Frames)
@@ -1121,8 +1365,6 @@ fn e2e_atomic_font_zoom_and_requested_resize_hold_swaps_once_with_tui_redraw() {
     app.animator.snap_all(&app.wm);
     app.sync_and_snap_camera(out_id);
 
-    // Pre-open the waiting terminal so we know the exact placed slot `(init_cols, init_rows)`
-    // before connecting `MockTermd114` (avoiding any spurious initial attach resize).
     let sock = scratch.sock();
     let group = Target::Socket(sock.clone());
     app.terms.local = group.clone();
@@ -1151,7 +1393,6 @@ fn e2e_atomic_font_zoom_and_requested_resize_hold_swaps_once_with_tui_redraw() {
     tick_until(&mut app, &wake, &mut clock, "initial screen", |a| {
         term_row0(a, sid) == "before-zoom"
     });
-    // Present initial screen so `term-session` has full room (`has_room == true`) and grants CREDIT.
     assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
     mock.expect_credit_for(handle);
     assert!(
@@ -1160,7 +1401,7 @@ fn e2e_atomic_font_zoom_and_requested_resize_hold_swaps_once_with_tui_redraw() {
     );
     assert_eq!(app.providers[&sid].cell_size(), Some(DEFAULT_CELL_SIZE));
 
-    // Confirm `Super + =` binds to `HostKeyCommand::ContentZoomIn`, then invoke the exact zoom path.
+    // Confirm `Super + =` binds to `HostKeyCommand::ContentZoomIn`.
     assert_eq!(
         app.keybinds.lookup_command(
             KeyCode::Equal,
@@ -1171,121 +1412,54 @@ fn e2e_atomic_font_zoom_and_requested_resize_hold_swaps_once_with_tui_redraw() {
         ),
         Some(HostKeyCommand::ContentZoomIn)
     );
-    let zoom_res = app
+
+    // Press Super+= (20 -> 22) and immediately repeat (22 -> 24): BOTH update cell_size and emit
+    // RESIZE immediately with ZERO debounce timer!
+    let zoom1 = app
         .dispatch_content_zoom(ZoomAction::In { repeat: false })
-        .expect("Super+= zoom");
-    let expected_cell =
-        derive_terminal_cell_size(20.0 + TERMINAL_ZOOM_STEP_PX, DEFAULT_FONT_ASPECT);
-    assert_eq!(zoom_res.cell_size, Some(expected_cell));
-    let (zoom_cols, zoom_rows) = (
-        zoom_res.cols.expect("zoom cols"),
-        zoom_res.rows.expect("zoom rows"),
-    );
-    assert_ne!((zoom_cols, zoom_rows), (init_cols, init_rows));
+        .expect("Super+= #1");
+    let cell1 = derive_terminal_cell_size(22.0, DEFAULT_FONT_ASPECT);
+    assert_eq!(app.providers[&sid].cell_size(), Some(cell1));
+    let (z1_c, z1_r) = (zoom1.cols.unwrap(), zoom1.rows.unwrap());
+    assert_eq!(mock.next_resize(), (handle, z1_c, z1_r));
 
-    // Frame 0: Stage sent EXACTLY ONE `RESIZE(zoom_cols, zoom_rows)` and holds the old
-    // `(before-zoom, DEFAULT_CELL_SIZE)` with zero Frame 0 clip (even if the HUD notice presents).
-    assert_eq!(mock.next_resize(), (handle, zoom_cols, zoom_rows));
-    assert!(
-        mock.try_next_resize().is_none(),
-        "Super+= must emit exactly 1 RESIZE"
-    );
-    assert_eq!(
-        app.providers[&sid].cell_size(),
-        Some(DEFAULT_CELL_SIZE),
-        "Frame 0 must hold old cell_size until matching zoomed screen arrives"
-    );
-    {
-        let scr = app.providers[&sid].as_provider().cell_screen().unwrap();
-        assert_eq!((scr.cols, scr.rows), (init_cols, init_rows));
-        assert_eq!(term_row0(&app, sid), "before-zoom");
-    }
-    assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
+    let zoom2 = app
+        .dispatch_content_zoom(ZoomAction::In { repeat: true })
+        .expect("Super+= #2 repeat");
+    let cell2 = derive_terminal_cell_size(24.0, DEFAULT_FONT_ASPECT);
+    assert_eq!(app.providers[&sid].cell_size(), Some(cell2));
+    let (z2_c, z2_r) = (zoom2.cols.unwrap(), zoom2.rows.unwrap());
+    assert_ne!((z2_c, z2_r), (z1_c, z1_r));
+    assert_eq!(mock.next_resize(), (handle, z2_c, z2_r));
 
-    // Daemon emits `EVENT state` + raw pre-`SIGWINCH` `CELLS (FULL)` at `(zoom_cols, zoom_rows)`.
-    mock.send_state_sized(handle, zoom_cols, zoom_rows, "own");
-    mock.send_cells_sized_row0(handle, zoom_cols, zoom_rows, true, "raw-pre-winch");
-
-    // Deterministic barrier (zero sleeps): wait for wire `CREDIT` proving `term-session` received
-    // the raw pre-`SIGWINCH` `FULL`, held it in `resize_hold`, and granted `CREDIT` WITHOUT
-    // publishing `"raw-pre-winch"` to Stage!
-    let credit_deadline = Instant::now() + WAIT;
-    loop {
-        clock += Duration::from_millis(1);
-        let _ = app.tick_frame(clock);
-        assert_ne!(
-            term_row0(&app, sid),
-            "raw-pre-winch",
-            "raw pre-SIGWINCH FULL must NEVER flash on Stage"
-        );
-        assert_eq!(
-            app.providers[&sid].cell_size(),
-            Some(DEFAULT_CELL_SIZE),
-            "displayed_cell_size must stay locked to old grid while term-session holds raw FULL"
-        );
-        if let Some(h) = mock.try_recv_credit() {
-            assert_eq!(h, handle);
-            break;
-        }
-        assert!(
-            Instant::now() < credit_deadline,
-            "term-session never granted CREDIT while holding pre-SIGWINCH FULL"
-        );
-        std::thread::yield_now();
-    }
-
-    // Daemon receives `CREDIT` and immediately emits the TUI's `SIGWINCH` redraw delta.
-    mock.send_cells_sized_row0(handle, zoom_cols, zoom_rows, false, "tui-sigwinch");
-
-    // Wait on `WakeSignal` condvar (zero sleeps), recording every distinct visual snapshot Stage
-    // ever exposes -> MUST observe EXACTLY ONE atomic `(tui-sigwinch, expected_cell)` swap!
-    let mut transitions: Vec<((f32, f32), u16, u16, String)> = Vec::new();
-    let mut last_state = (
-        DEFAULT_CELL_SIZE,
-        init_cols,
-        init_rows,
-        "before-zoom".to_owned(),
-    );
+    // Daemon emits `EVENT state` + resized `CELLS (FULL)` at `(z2_c, z2_r)` -> displays immediately!
+    mock.send_state_sized(handle, z2_c, z2_r, "own");
+    mock.send_cells_sized_row0(handle, z2_c, z2_r, true, "zoomed-live");
     assert!(
         wake.wait_until(WAIT, || {
             clock += Duration::from_millis(1);
             let _ = app.tick_frame(clock);
-            let cell = app.providers[&sid].cell_size().expect("cell size");
-            let scr = app.providers[&sid].as_provider().cell_screen().unwrap();
-            let cur = (cell, scr.cols, scr.rows, term_row0(&app, sid));
-            assert_ne!(
-                cur.3, "raw-pre-winch",
-                "raw pre-SIGWINCH FULL must never appear on Stage"
-            );
-            if cur != last_state {
-                // Every visual transition must keep cell_size paired with matching grid dims!
-                if cur.0 == expected_cell {
-                    assert_eq!((cur.1, cur.2), (zoom_cols, zoom_rows));
-                }
-                transitions.push(cur.clone());
-                last_state = cur;
-            }
-            last_state.0 == expected_cell && last_state.3 == "tui-sigwinch"
+            term_row0(&app, sid) == "zoomed-live"
         }),
-        "timed out waiting for atomic zoomed TUI swap; observed={transitions:?}"
+        "timed out waiting for instant zoomed FULL screen"
     );
-    assert_eq!(
-        transitions,
-        vec![(
-            expected_cell,
-            zoom_cols,
-            zoom_rows,
-            "tui-sigwinch".to_owned()
-        )],
-        "Stage must present EXACTLY ONE atomic (new_screen_tui, new_cell_size) swap"
-    );
-    assert!(
-        mock.try_next_resize().is_none(),
-        "total RESIZE requests across entire zoom must remain 1"
-    );
-    if let HostProvider::Terminal(t) = &app.providers[&sid] {
-        assert!(!t.has_pending_zoom_swap());
+    {
+        let scr = app.providers[&sid].as_provider().cell_screen().unwrap();
+        assert_eq!((scr.cols, scr.rows), (z2_c, z2_r));
     }
+    assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
+    mock.expect_credit_for(handle);
+
+    // Follow-up TUI redraw delta displays immediately on the next tick and earns CREDIT on present.
+    mock.send_cells_sized_row0(handle, z2_c, z2_r, false, "tui-sigwinch");
+    assert!(
+        wake.wait_until(WAIT, || {
+            clock += Duration::from_millis(1);
+            let _ = app.tick_frame(clock);
+            term_row0(&app, sid) == "tui-sigwinch"
+        }),
+        "timed out waiting for follow-up TUI redraw"
+    );
     assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
     mock.expect_credit_for(handle);
 }
@@ -1294,14 +1468,14 @@ fn e2e_atomic_font_zoom_and_requested_resize_hold_swaps_once_with_tui_redraw() {
 /// `StageApp` -> `TerminalProvider`, zero sleeps):
 /// - Column-seam press emits `BeginResizeColumnSeam` setting `flags.resizing == true` on BOTH
 ///   left and right partner windows (leaving unrelated columns `false`).
-/// - Rapid drag motion throttles PTY resizes on EVERY coupled partner without staging behind
-///   `WindowAnimator`.
+/// - Every drag step crossing a cell boundary reflows ALL coupled partners immediately at t = 0 ms
+///   with zero throttle timer and zero WindowAnimator rubber-band frames.
 /// - Release (`EndResizeDrag`) and cancel (`cancel_window_drag` -> `wm.cancel_resize_drag`)
-///   clear `flags.resizing` on all partners and flush exact final `(cols, rows)` immediately.
+///   clear `flags.resizing` on all partners cleanly.
 /// - Stack-seam (`BeginResizeStackSeam`) and floating-edge (`BeginResizeFloating`) drags follow
 ///   the exact same lifecycle.
 #[test]
-fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_flush_on_release_and_cancel(
+fn e2e_split_seam_and_floating_drags_wire_resizing_flag_reflow_partners_immediately_and_clear_on_release_and_cancel(
 ) {
     let dir = private_dir("e2e-seam-drag");
     let vp = (1600.0_f32, 1000.0_f32);
@@ -1387,7 +1561,6 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         vp,
         &cam,
         &app.wm,
-        &app.animator,
         &[],
         &tbs,
         tb_h,
@@ -1404,7 +1577,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
     for a in ev_press.actions {
         app.dispatch_wm_action(a);
     }
-    app.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, t0);
+    app.drain_wm_effects();
 
     // Coupled left + right partners MUST have flags.resizing == true; unrelated w_other stays false!
     for w in [w_left, w_right_top, w_right_bot] {
@@ -1412,15 +1585,14 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
             app.wm.windows[&w].flags.resizing,
             "partner {w:?} must have flags.resizing == true"
         );
-        assert!(app.is_live_resizing_window(w));
     }
     assert!(
         !app.wm.windows[&w_other].flags.resizing,
         "unrelated column {w_other:?} must NOT be marked resizing"
     );
-    assert!(!app.is_live_resizing_window(w_other));
 
-    // Rapid 8-step column seam drag across 28ms -> throttles ALL 3 partners to 1 leading resize!
+    // 8 column seam drag steps crossing 2 cols each -> sends 8 immediate PTY resizes on ALL 3
+    // partners (zero throttle!), while unrelated w_other receives 0 resizes.
     for step in 1..=8u32 {
         let pt = v_mid + Vec2::new((step as f32) * 18.0, 0.0);
         let ev_m = app.drag.on_mouse_move(out_id, pt, vp, &cam, &app.wm);
@@ -1428,10 +1600,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         for a in ev_m.actions {
             app.dispatch_wm_action(a);
         }
-        app.drain_wm_effects_with_mode_at(
-            ConfigureResizeMode::Normal,
-            t0 + Duration::from_millis(u64::from(step) * 4),
-        );
+        app.drain_wm_effects();
     }
     for sid in [s_left, s_right_top, s_right_bot] {
         let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
@@ -1440,12 +1609,12 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         let burst = t.take_mock_resizes_for_test();
         assert_eq!(
             burst.len(),
-            1,
-            "8 seam-drag moves in 28ms must throttle partner {sid:?} to 1 leading resize, got {burst:?}"
+            8,
+            "8 seam-drag steps crossing cell boundaries must send 8 immediate resizes on partner {sid:?}, got {burst:?}"
         );
-        assert!(
-            t.next_pty_resize_deadline().is_some(),
-            "partner {sid:?} must hold trailing throttle deadline for pending final cells"
+        assert_eq!(
+            burst.last().map(|(c, r, _)| (*c, *r)),
+            Some(t.desired_cells())
         );
     }
     if let HostProvider::Terminal(t) = app.providers.get_mut(&s_other).unwrap() {
@@ -1455,8 +1624,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         );
     }
 
-    // Release at t0 + 36ms (BEFORE 65ms throttle deadline) -> `EndResizeDrag` clears resizing on
-    // ALL 3 partners AND flushes exact final `(cols, rows)` immediately via `ConfigureWindow`!
+    // Release -> `EndResizeDrag` clears resizing on ALL 3 partners cleanly!
     let rel_pt = v_mid + Vec2::new(8.0 * 18.0, 0.0);
     let ev_rel = app
         .drag
@@ -1466,30 +1634,13 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
     for a in ev_rel.actions {
         app.dispatch_wm_action(a);
     }
-    app.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, t0 + Duration::from_millis(36));
-
+    app.drain_wm_effects();
     assert!(!app.wm.has_active_resize_drag());
-    for (w, sid) in [
-        (w_left, s_left),
-        (w_right_top, s_right_top),
-        (w_right_bot, s_right_bot),
-    ] {
+    for w in [w_left, w_right_top, w_right_bot] {
         assert!(!app.wm.windows[&w].flags.resizing);
-        assert!(!app.is_live_resizing_window(w));
-        let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
-            panic!()
-        };
-        let final_cells = t.desired_cells();
-        assert_eq!(
-            t.take_mock_resizes_for_test(),
-            vec![(final_cells.0, final_cells.1, None)],
-            "EndResizeDrag release must immediately flush exact final (cols, rows) on partner {sid:?}"
-        );
-        assert_eq!(t.next_pty_resize_deadline(), None);
     }
 
-    // 2. Cancel path (`cancel_window_drag` -> `wm.cancel_resize_drag` + `drain_wm_effects`):
-    //    re-press moved vertical gutter, drag 6 rapid steps left, then cancel mid-drag!
+    // 2. Cancel path (`cancel_window_drag` -> `wm.cancel_resize_drag` + `drain_wm_effects`).
     let v_gutter2 = app
         .wm
         .split_gutters(out_id)
@@ -1507,7 +1658,6 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         vp,
         &cam,
         &app.wm,
-        &app.animator,
         &[],
         &tbs,
         tb_h,
@@ -1519,7 +1669,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
     for a in ev_p2.actions {
         app.dispatch_wm_action(a);
     }
-    app.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, t1);
+    app.drain_wm_effects();
     assert!(app.wm.windows[&w_left].flags.resizing);
     assert!(app.wm.windows[&w_right_top].flags.resizing);
     assert!(app.wm.windows[&w_right_bot].flags.resizing);
@@ -1530,44 +1680,26 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         for a in ev_m.actions {
             app.dispatch_wm_action(a);
         }
-        app.drain_wm_effects_with_mode_at(
-            ConfigureResizeMode::Normal,
-            t1 + Duration::from_millis(u64::from(step) * 4),
-        );
+        app.drain_wm_effects();
     }
     for sid in [s_left, s_right_top, s_right_bot] {
         let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
             panic!()
         };
-        assert_eq!(t.take_mock_resizes_for_test().len(), 1);
+        assert_eq!(t.take_mock_resizes_for_test().len(), 6);
     }
 
     assert!(app.cancel_window_drag());
     assert!(!app.drag.is_active());
     assert!(!app.wm.has_active_resize_drag());
-    for (w, sid) in [
-        (w_left, s_left),
-        (w_right_top, s_right_top),
-        (w_right_bot, s_right_bot),
-    ] {
+    for w in [w_left, w_right_top, w_right_bot] {
         assert!(
             !app.wm.windows[&w].flags.resizing,
             "cancel_window_drag must leave zero partner windows stuck with resizing == true"
         );
-        let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
-            panic!()
-        };
-        let final_cells = t.desired_cells();
-        assert_eq!(
-            t.take_mock_resizes_for_test(),
-            vec![(final_cells.0, final_cells.1, None)],
-            "cancel_window_drag must immediately flush exact final (cols, rows) on partner {sid:?}"
-        );
-        assert_eq!(t.next_pty_resize_deadline(), None);
     }
 
-    // 3. Horizontal stack seam (`BeginResizeStackSeam`) throttles only the two stacked partners
-    //    in Col 1 and flushes on `EndResizeDrag`.
+    // 3. Horizontal stack seam (`BeginResizeStackSeam`) reflows only the two stacked partners.
     let h_gutter = app
         .wm
         .split_gutters(out_id)
@@ -1585,7 +1717,6 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         vp,
         &cam,
         &app.wm,
-        &app.animator,
         &[],
         &tbs,
         tb_h,
@@ -1601,7 +1732,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
     for a in ev_hp.actions {
         app.dispatch_wm_action(a);
     }
-    app.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, t2);
+    app.drain_wm_effects();
     assert!(!app.wm.windows[&w_left].flags.resizing);
     assert!(app.wm.windows[&w_right_top].flags.resizing);
     assert!(app.wm.windows[&w_right_bot].flags.resizing);
@@ -1617,16 +1748,13 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         for a in ev_m.actions {
             app.dispatch_wm_action(a);
         }
-        app.drain_wm_effects_with_mode_at(
-            ConfigureResizeMode::Normal,
-            t2 + Duration::from_millis(u64::from(step) * 4),
-        );
+        app.drain_wm_effects();
     }
     for sid in [s_right_top, s_right_bot] {
         let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
             panic!()
         };
-        assert_eq!(t.take_mock_resizes_for_test().len(), 1);
+        assert_eq!(t.take_mock_resizes_for_test().len(), 5);
     }
     let ev_hr = app.drag.on_mouse_release(
         out_id,
@@ -1640,21 +1768,11 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
     for a in ev_hr.actions {
         app.dispatch_wm_action(a);
     }
-    app.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, t2 + Duration::from_millis(30));
+    app.drain_wm_effects();
     assert!(!app.wm.windows[&w_right_top].flags.resizing);
     assert!(!app.wm.windows[&w_right_bot].flags.resizing);
-    for sid in [s_right_top, s_right_bot] {
-        let HostProvider::Terminal(t) = app.providers.get_mut(&sid).unwrap() else {
-            panic!()
-        };
-        let final_cells = t.desired_cells();
-        assert_eq!(
-            t.take_mock_resizes_for_test(),
-            vec![(final_cells.0, final_cells.1, None)]
-        );
-    }
 
-    // 4. Floating edge drag (`BeginResizeFloating` -> throttled motion -> `EndResizeDrag`).
+    // 4. Floating edge drag (`BeginResizeFloating` -> instant per-step motion -> `EndResizeDrag`).
     app.wm.dispatch(WmAction::FocusWindow(w_other));
     app.wm.dispatch(WmAction::ToggleFloating);
     app.wm.dispatch(WmAction::ResizeFloating {
@@ -1677,7 +1795,6 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         vp,
         &cam,
         &app.wm,
-        &app.animator,
         &[],
         &tbs,
         tb_h,
@@ -1696,7 +1813,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
     for a in ev_fp.actions {
         app.dispatch_wm_action(a);
     }
-    app.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, t3);
+    app.drain_wm_effects();
     assert!(app.wm.windows[&w_other].flags.resizing);
     for step in 1..=6u32 {
         let ev_m = app.drag.on_mouse_move(
@@ -1709,13 +1826,10 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         for a in ev_m.actions {
             app.dispatch_wm_action(a);
         }
-        app.drain_wm_effects_with_mode_at(
-            ConfigureResizeMode::Normal,
-            t3 + Duration::from_millis(u64::from(step) * 4),
-        );
+        app.drain_wm_effects();
     }
     if let HostProvider::Terminal(t) = app.providers.get_mut(&s_other).unwrap() {
-        assert_eq!(t.take_mock_resizes_for_test().len(), 1);
+        assert_eq!(t.take_mock_resizes_for_test().len(), 6);
     }
     let ev_fr = app.drag.on_mouse_release(
         out_id,
@@ -1729,26 +1843,12 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
     for a in ev_fr.actions {
         app.dispatch_wm_action(a);
     }
-    app.drain_wm_effects_with_mode_at(ConfigureResizeMode::Normal, t3 + Duration::from_millis(30));
+    app.drain_wm_effects();
     assert!(!app.wm.windows[&w_other].flags.resizing);
-    if let HostProvider::Terminal(t) = app.providers.get_mut(&s_other).unwrap() {
-        let final_cells = t.desired_cells();
-        assert_eq!(
-            t.take_mock_resizes_for_test(),
-            vec![(final_cells.0, final_cells.1, None)]
-        );
-    }
 }
 
 /// Combined end-to-end floating terminal titlebar snap + zoom re-clamp test (`StageApp` boot +
-/// `apply_live_config_inner` + `wm.set_titlebar_height` + `wm.set_window_constraints`, zero sleeps):
-/// - `StageApp` boots with `wm.titlebar_height() == 26.0`, so floating terminals snap content
-///   height `(outer_h - 26.0)` to exact multiples of `cell_h` (`0 px` dead bottom band).
-/// - North-edge floating drags preserve the anchored bottom edge with `titlebar_height = 26.0`.
-/// - Live `theme.titlebar_height` config edits re-snap floating terminals with `0 px` dead margin.
-/// - Zooming a compact floating terminal (and `SurfaceMessage::UpdateMeta` constraint updates)
-///   re-clamps `floating_rect`, `local_rect`, `bounds`, and `clip` cleanly through
-///   `wm.set_window_constraints` with zero stale clipping and 1 PTY resize.
+/// `apply_live_config_inner` + `wm.set_titlebar_height` + `wm.set_window_constraints`, zero sleeps).
 #[test]
 fn e2e_floating_terminal_titlebar_snap_and_zoom_reclamp_through_wm_constraints() {
     let dir = private_dir("e2e-float-snap");
@@ -1817,7 +1917,6 @@ fn e2e_floating_terminal_titlebar_snap_and_zoom_reclamp_through_wm_constraints()
         vp,
         &cam,
         &app.wm,
-        &app.animator,
         &[],
         &tbs,
         26.0,
@@ -1885,8 +1984,7 @@ fn e2e_floating_terminal_titlebar_snap_and_zoom_reclamp_through_wm_constraints()
     // 5. Zooming a compact 12px floating terminal (`180 x 122`, `content_h = 96 = 8 * 12`) up to
     //    20px (`min_height = 120`, `outer_min_h = 146 > 122`) MUST grow and re-clamp
     //    `floating_rect`, `local_rect`, `bounds`, AND `clip` immediately via
-    //    `wm.set_window_constraints` (zero stale `122px` clipping, 1 PTY resize), and zooming to
-    //    48px re-snaps to `2 * 48 + 26 = 122` with 0px dead bottom band!
+    //    `wm.set_window_constraints` (zero stale `122px` clipping, 1 PTY resize)!
     let _ = app
         .apply_content_zoom_to_surface(wf, sf, ZoomAction::Set(12.0), false)
         .expect("zoom floating to 12px");
@@ -1920,11 +2018,7 @@ fn e2e_floating_terminal_titlebar_snap_and_zoom_reclamp_through_wm_constraints()
         ((zoomed.bounds.height - 26.0) % 20.0).abs() < 1e-3,
         "zoomed floating content height must have 0px dead bottom band"
     );
-    assert_eq!(
-        zoomed.floating_rect.unwrap().width,
-        zoomed.bounds.width,
-        "floating_rect must stay synchronized with bounds"
-    );
+    assert_eq!(zoomed.floating_rect.unwrap().width, zoomed.bounds.width);
     assert_eq!(zoomed.floating_rect.unwrap().height, zoomed.bounds.height);
     assert_eq!(zoomed.local_rect.width, zoomed.bounds.width);
     assert_eq!(zoomed.local_rect.height, zoomed.bounds.height);
@@ -1977,10 +2071,8 @@ fn e2e_floating_terminal_titlebar_snap_and_zoom_reclamp_through_wm_constraints()
     });
     app.drain_wm_effects();
     assert!((app.wm.windows[&wf2].bounds.height - 122.0).abs() < 1e-3);
-    // Mutate provider font size directly so `constraints_dirty` emits `SurfaceMessage::UpdateMeta`
-    // on the next `tick_frame` (exercising `app/frame.rs` -> `wm.set_window_constraints`).
     if let HostProvider::Terminal(t) = app.providers.get_mut(&sf2).unwrap() {
-        let _ = t.set_font_size_override(Some(20.0), None);
+        let _ = t.set_font_size_override(Some(20.0));
     }
     let _ = app.tick_frame(Instant::now());
     let meta_win = &app.wm.windows[&wf2];
@@ -2002,145 +2094,9 @@ fn e2e_floating_terminal_titlebar_snap_and_zoom_reclamp_through_wm_constraints()
 }
 
 #[test]
-fn rapid_fullscreen_enter_exit_mid_ease_discards_stale_staged_screen_on_settle() {
-    let dir = private_dir("fs-enter-exit-stale");
-    let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, (1280.0, 800.0), true);
-    let (win_a, sid_a) = open_mock_terminal(
-        &mut app,
-        ws_id,
-        "fs-bounce-a",
-        Role::Own,
-        SplitPlacement::Default,
-        true,
-    );
-    let (_win_b, _sid_b) = open_mock_terminal(
-        &mut app,
-        ws_id,
-        "fs-bounce-b",
-        Role::Own,
-        SplitPlacement::Default,
-        false,
-    );
-    app.wm.dispatch(WmAction::FocusWindow(win_a));
-    app.drain_wm_effects();
-    app.animator.snap_all(&app.wm);
-
-    let (tiled_c, tiled_r) = match app.providers.get(&sid_a).unwrap() {
-        HostProvider::Terminal(t) => t.desired_cells(),
-        _ => panic!(),
-    };
-    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
-        t.push_mock_screen_for_test(mock_screen_with_row0(tiled_c, tiled_r, 2, "tiled-A"));
-        let _ = t.poll(0.0);
-        let _ = t.take_mock_resizes_for_test();
-    }
-
-    let mut clock = Instant::now();
-    // 1. Enter fullscreen (A -> B): screen B arrives mid-ease and stages in `staged_screen`.
-    app.wm.dispatch(WmAction::ToggleFullscreen);
-    app.drain_wm_effects();
-    let (fs_c, fs_r) = match app.providers.get_mut(&sid_a).unwrap() {
-        HostProvider::Terminal(t) => {
-            let _ = t.take_mock_resizes_for_test();
-            t.desired_cells()
-        }
-        _ => panic!(),
-    };
-    assert_ne!((fs_c, fs_r), (tiled_c, tiled_r));
-    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
-        t.push_mock_screen_for_test(mock_screen_with_row0(fs_c, fs_r, 3, "fs-B"));
-    }
-    clock += Duration::from_millis(16);
-    let _ = app.tick_frame(clock);
-    assert!(app.animator.is_size_easing(win_a));
-    {
-        let HostProvider::Terminal(t) = &app.providers[&sid_a] else {
-            panic!()
-        };
-        assert!(t.has_staged_screen(), "fullscreen B should stage mid-ease");
-        assert_eq!(read_row0(&t.cell_screen().unwrap()), "tiled-A");
-    }
-
-    // 2. Exit fullscreen (B -> A) mid-ease BEFORE settle, without a new A screen arriving yet
-    //    (modeling term-session's >=20ms resize_redraw_quiet hold). Settling back to A MUST NOT
-    //    promote stale fullscreen B over A!
-    app.wm.dispatch(WmAction::ToggleFullscreen);
-    app.drain_wm_effects();
-    let mut settled = false;
-    for _ in 0..120 {
-        clock += Duration::from_millis(16);
-        let _ = app.tick_frame(clock);
-        if !app.animator.is_size_easing(win_a) {
-            settled = true;
-            break;
-        }
-    }
-    assert!(settled, "reverse fullscreen ease must settle");
-    let HostProvider::Terminal(t) = &app.providers[&sid_a] else {
-        panic!()
-    };
-    assert!(
-        !t.has_staged_screen(),
-        "stale fullscreen staged_screen B must be discarded on return to A"
-    );
-    let scr = t.cell_screen().unwrap();
-    assert_eq!(
-        (scr.cols, scr.rows),
-        (tiled_c, tiled_r),
-        "settling back to tiled A must NOT overwrite displayed grid A with stale fullscreen B"
-    );
-    assert_eq!(read_row0(&scr), "tiled-A");
-    assert!(
-        !app.prepare_base_windows(out_id)
-            .iter()
-            .find(|p| p.id == win_a)
-            .unwrap()
-            .fullscreen
-    );
-
-    // 3. Ordering 2 (in-flight race): exit fullscreen BEFORE B arrives, then delayed in-flight
-    //    fullscreen B lands while reverse ease is still running -> `promote_staged_if_ready`
-    //    defense-in-depth MUST discard stale B on settle and keep tiled A!
-    app.wm.dispatch(WmAction::ToggleFullscreen);
-    app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let _ = app.tick_frame(clock);
-    assert!(app.animator.is_size_easing(win_a));
-    // Reverse back to A before B arrives.
-    app.wm.dispatch(WmAction::ToggleFullscreen);
-    app.drain_wm_effects();
-    // Delayed fullscreen B arrives while reverse ease is still in flight.
-    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
-        t.push_mock_screen_for_test(mock_screen_with_row0(fs_c, fs_r, 4, "late-fs-B"));
-    }
-    clock += Duration::from_millis(16);
-    let _ = app.tick_frame(clock);
-    assert!(app.animator.is_size_easing(win_a));
-    let mut settled_late = false;
-    for _ in 0..120 {
-        clock += Duration::from_millis(16);
-        let _ = app.tick_frame(clock);
-        if !app.animator.is_size_easing(win_a) {
-            settled_late = true;
-            break;
-        }
-    }
-    assert!(settled_late);
-    let HostProvider::Terminal(t) = &app.providers[&sid_a] else {
-        panic!()
-    };
-    assert!(
-        !t.has_staged_screen(),
-        "promote_staged_if_ready must discard delayed stale fullscreen B when displayed == desired A"
-    );
-    let scr_late = t.cell_screen().unwrap();
-    assert_eq!((scr_late.cols, scr_late.rows), (tiled_c, tiled_r));
-    assert_eq!(read_row0(&scr_late), "tiled-A");
-}
-
-#[test]
-fn fullscreen_titlebar_hit_testing_stays_in_lockstep_with_anim_fullscreen_during_eases() {
-    let dir = private_dir("fs-hit-lockstep");
+fn fullscreen_titlebar_hit_testing_matches_win_flags_immediately_on_toggle_and_floating_transition()
+{
+    let dir = private_dir("fs-hit-instant");
     let vp = (1280.0_f32, 800.0_f32);
     let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, vp, true);
     let mut cfg = app.live_config.clone();
@@ -2173,393 +2129,79 @@ fn fullscreen_titlebar_hit_testing_stays_in_lockstep_with_anim_fullscreen_during
     app.animator.snap_all(&app.wm);
     app.sync_and_snap_camera(out_id);
 
-    let mut clock = Instant::now();
-    // 1. Enter fullscreen: mid-ease, logical `win.flags.fullscreen == true`, while visual
-    //    `prepare_base_windows.fullscreen == false` (titlebar IS still visible!). Clicking the top
-    //    26px strip of `win_a` MUST hit `TitleBar(win_a)`, NOT `TerminalBody` (row 0)!
+    let tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
+    let (cam, _) = app.screens.test_camera(out_id).expect("test camera");
+
+    // 1. Enter fullscreen: titlebar disappears IMMEDIATELY on Frame 0 and top strip hits
+    //    WindowSurface row 0 (no drag Grab)!
     app.wm.dispatch(WmAction::ToggleFullscreen);
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let _ = app.tick_frame(clock);
-    assert!(app.wm.windows[&win_a].flags.fullscreen);
-    assert!(app.animator.is_size_easing(win_a));
     let enter_prep = app.prepare_base_windows(out_id);
     assert!(
-        !enter_prep
-            .iter()
-            .find(|p| p.id == win_a)
-            .unwrap()
-            .fullscreen,
-        "visual titlebar must still be shown during fullscreen-enter ease"
-    );
-    let enter_rect = app.wm.windows[&win_a].local_rect;
-    let enter_top_strip = Vec2::new(enter_rect.x + 80.0, enter_rect.y + 10.0);
-    let enter_body = Vec2::new(enter_rect.x + 80.0, enter_rect.y + 46.0);
-    let (cam, _) = app.screens.test_camera(out_id).expect("test camera");
-    let tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
-    let (enter_owner, _, _) = crate::input::resolve_hit(
-        out_id,
-        enter_top_strip,
-        vp,
-        &cam,
-        &app.wm,
-        &app.animator,
-        &[],
-        &[],
-        26.0,
-    );
-    assert_eq!(
-        enter_owner,
-        Some(crate::input::HoverOwner::WindowTitleBar(win_a)),
-        "clicking visible titlebar during fullscreen-enter ease must hit TitleBar, not terminal row 0"
-    );
-    assert_eq!(
-        app.drag.hover_cursor(
-            out_id,
-            enter_top_strip,
-            vp,
-            &cam,
-            &app.wm,
-            &app.animator,
-            &[],
-            &tbs,
-            26.0
-        ),
-        crate::drag::DragCursorHint::Grab,
-        "hovering visible titlebar during fullscreen-enter ease must show Grab"
-    );
-    // DragController::on_mouse_press on visible titlebar during fullscreen-enter ease consumes press.
-    let enter_drag = app.drag.on_mouse_press(
-        out_id,
-        enter_top_strip,
-        vp,
-        &cam,
-        &app.wm,
-        &app.animator,
-        &[],
-        &tbs,
-        26.0,
-        MouseButton::Left,
-        Modifiers::default(),
-        StageModKey::Super,
-    );
-    assert!(
-        enter_drag.consumed,
-        "pressing visible titlebar during fullscreen-enter ease must start titlebar interaction"
-    );
-    app.drag.cancel();
-
-    // PointerRouter capture (`project_onto_window_content`) & `hit_popup_region` subtract 26px
-    // titlebar during fullscreen-enter ease!
-    let sid_a = app.wm.windows[&win_a].surface;
-    let enter_press = app.pointer_router.route_button_with_popups(
-        out_id,
-        enter_body,
-        vp,
-        &cam,
-        &app.wm,
-        &app.animator,
-        &[],
-        &[],
-        &tbs,
-        26.0,
-        MouseButton::Left,
-        true,
-        Modifiers::default(),
-    );
-    assert!(matches!(
-        enter_press.surface_events.as_slice(),
-        [(_, glyph_port::SurfaceInput::PointerButton { y, .. })] if (*y - 20.0).abs() < 1.0
-    ));
-    let enter_drag_motion = app.pointer_router.route_motion_with_popups(
-        out_id,
-        Vec2::new(enter_rect.x + 120.0, enter_rect.y + 56.0),
-        vp,
-        &cam,
-        &app.wm,
-        &app.animator,
-        &[],
-        &[],
-        26.0,
-        Modifiers::default(),
-    );
-    assert!(matches!(
-        enter_drag_motion.surface_events.as_slice(),
-        [(_, glyph_port::SurfaceInput::PointerMotion { y, .. })] if (*y - 30.0).abs() < 1.0
-    ));
-    let _ = app.pointer_router.route_button_with_popups(
-        out_id,
-        Vec2::new(enter_rect.x + 120.0, enter_rect.y + 56.0),
-        vp,
-        &cam,
-        &app.wm,
-        &app.animator,
-        &[],
-        &[],
-        &tbs,
-        26.0,
-        MouseButton::Left,
-        false,
-        Modifiers::default(),
-    );
-    let popup_on_row0 = crate::input::PopupHitRegion {
-        window: win_a,
-        surface: sid_a,
-        content_rect: glyph_wm::Rect2D::new(0.0, 0.0, 200.0, 20.0),
-    };
-    assert!(
-        crate::input::hit_popup_region(
-            enter_top_strip,
-            vp,
-            &cam,
-            &app.wm,
-            &app.animator,
-            &[popup_on_row0],
-            26.0
-        )
-        .is_none(),
-        "top 26px titlebar strip is at content y < 0 while titlebar is still shown during enter ease"
-    );
-    assert!(
-        crate::input::hit_popup_region(
-            Vec2::new(enter_rect.x + 80.0, enter_rect.y + 36.0),
-            vp,
-            &cam,
-            &app.wm,
-            &app.animator,
-            &[popup_on_row0],
-            26.0
-        )
-        .is_some(),
-        "popup at content y=0..20 must hit at slab y=36 (below 26px titlebar) during enter ease"
-    );
-
-    // Step until fullscreen-enter settles.
-    for _ in 0..120 {
-        clock += Duration::from_millis(16);
-        let _ = app.tick_frame(clock);
-        if !app.animator.is_size_easing(win_a) {
-            break;
-        }
-    }
-    assert!(!app.animator.is_size_easing(win_a));
-    assert!(
-        app.prepare_base_windows(out_id)
+        enter_prep
             .iter()
             .find(|p| p.id == win_a)
             .unwrap()
             .fullscreen
     );
+    let fs_rect = app.wm.windows[&win_a].local_rect;
+    let top_strip = Vec2::new(fs_rect.x + 80.0, fs_rect.y + 10.0);
+    let (fs_owner, _, fs_local) =
+        crate::input::resolve_hit(out_id, top_strip, vp, &cam, &app.wm, &[], &[], 26.0);
+    assert!(matches!(
+        fs_owner,
+        Some(crate::input::HoverOwner::WindowSurface(w, _)) if w == win_a
+    ));
+    assert!(fs_local.is_some_and(|p| (p.y - 10.0).abs() < 1.0));
+    assert_eq!(
+        app.drag
+            .hover_cursor(out_id, top_strip, vp, &cam, &app.wm, &[], &tbs, 26.0),
+        crate::drag::DragCursorHint::Default
+    );
 
-    // 2. Exit fullscreen: mid-ease, logical `win.flags.fullscreen == false`, while visual
-    //    `prepare_base_windows.fullscreen == true` (NO titlebar drawn yet!). Clicking the top
-    //    26px strip of `win_a` MUST hit `WindowSurface` (row 0), NOT `WindowTitleBar(win_a)`!
+    // 2. Exit fullscreen: titlebar returns IMMEDIATELY on Frame 0 and top strip hits TitleBar!
     app.wm.dispatch(WmAction::ToggleFullscreen);
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let _ = app.tick_frame(clock);
-    assert!(!app.wm.windows[&win_a].flags.fullscreen);
-    assert!(app.animator.is_size_easing(win_a));
     let exit_prep = app.prepare_base_windows(out_id);
-    assert!(
-        exit_prep.iter().find(|p| p.id == win_a).unwrap().fullscreen,
-        "visual titlebar must stay hidden during fullscreen-exit ease"
-    );
-    let exit_rect = app.wm.windows[&win_a].local_rect;
-    let exit_top_strip = Vec2::new(exit_rect.x + 80.0, exit_rect.y + 10.0);
-    let (cam_exit, _) = app.screens.test_camera(out_id).expect("test camera");
-    let (exit_owner, _, exit_local) = crate::input::resolve_hit(
-        out_id,
-        exit_top_strip,
-        vp,
-        &cam_exit,
-        &app.wm,
-        &app.animator,
-        &[],
-        &[],
-        26.0,
-    );
-    assert!(
-        matches!(exit_owner, Some(crate::input::HoverOwner::WindowSurface(w, _)) if w == win_a),
-        "clicking top strip with no visible titlebar during fullscreen-exit ease must hit WindowSurface row 0, got {exit_owner:?}"
-    );
-    assert!(
-        exit_local.is_some_and(|p| (p.y - 10.0).abs() < 1.0),
-        "fullscreen-exit ease top-strip click must land at content y~10 (row 0), got {exit_local:?}"
+    assert!(!exit_prep.iter().find(|p| p.id == win_a).unwrap().fullscreen);
+    let tiled_rect = app.wm.windows[&win_a].local_rect;
+    let tiled_top = Vec2::new(tiled_rect.x + 80.0, tiled_rect.y + 10.0);
+    let (tiled_owner, _, _) =
+        crate::input::resolve_hit(out_id, tiled_top, vp, &cam, &app.wm, &[], &[], 26.0);
+    assert_eq!(
+        tiled_owner,
+        Some(crate::input::HoverOwner::WindowTitleBar(win_a))
     );
     assert_eq!(
-        app.drag.hover_cursor(
-            out_id,
-            exit_top_strip,
-            vp,
-            &cam_exit,
-            &app.wm,
-            &app.animator,
-            &[],
-            &tbs,
-            26.0
-        ),
-        crate::drag::DragCursorHint::Default,
-        "hovering top strip with no visible titlebar during fullscreen-exit ease must NOT show Grab"
-    );
-    // DragController::on_mouse_press & begin_client_move must NOT drag while visually fullscreen!
-    let exit_drag = app.drag.on_mouse_press(
-        out_id,
-        exit_top_strip,
-        vp,
-        &cam_exit,
-        &app.wm,
-        &app.animator,
-        &[],
-        &tbs,
-        26.0,
-        MouseButton::Left,
-        Modifiers::default(),
-        StageModKey::Super,
-    );
-    assert!(
-        !exit_drag.consumed,
-        "clicking top strip with no visible titlebar during fullscreen-exit ease must NOT start titlebar drag"
-    );
-    assert!(
-        !app.drag
-            .begin_client_move(
-                out_id,
-                win_a,
-                exit_top_strip,
-                vp,
-                &cam_exit,
-                &app.wm,
-                &app.animator
-            )
-            .consumed,
-        "begin_client_move must respect displayed_fullscreen == true during fullscreen-exit ease"
-    );
-    // PointerRouter capture (`project_onto_window_content`) & `hit_popup_region` use th = 0.0!
-    let exit_press = app.pointer_router.route_button_with_popups(
-        out_id,
-        exit_top_strip,
-        vp,
-        &cam_exit,
-        &app.wm,
-        &app.animator,
-        &[],
-        &[],
-        &tbs,
-        26.0,
-        MouseButton::Left,
-        true,
-        Modifiers::default(),
-    );
-    assert!(matches!(
-        exit_press.surface_events.as_slice(),
-        [(_, glyph_port::SurfaceInput::PointerButton { y, .. })] if (*y - 10.0).abs() < 1.0
-    ));
-    let exit_drag_motion = app.pointer_router.route_motion_with_popups(
-        out_id,
-        Vec2::new(exit_rect.x + 120.0, exit_rect.y + 15.0),
-        vp,
-        &cam_exit,
-        &app.wm,
-        &app.animator,
-        &[],
-        &[],
-        26.0,
-        Modifiers::default(),
-    );
-    assert!(matches!(
-        exit_drag_motion.surface_events.as_slice(),
-        [(_, glyph_port::SurfaceInput::PointerMotion { y, .. })] if (*y - 15.0).abs() < 1.0
-    ));
-    let _ = app.pointer_router.route_button_with_popups(
-        out_id,
-        Vec2::new(exit_rect.x + 120.0, exit_rect.y + 15.0),
-        vp,
-        &cam_exit,
-        &app.wm,
-        &app.animator,
-        &[],
-        &[],
-        &tbs,
-        26.0,
-        MouseButton::Left,
-        false,
-        Modifiers::default(),
-    );
-    let popup_hit = crate::input::hit_popup_region(
-        exit_top_strip,
-        vp,
-        &cam_exit,
-        &app.wm,
-        &app.animator,
-        &[popup_on_row0],
-        26.0,
-    );
-    assert!(
-        popup_hit.is_some_and(|(_, _, pt)| (pt.y - 10.0).abs() < 1.0),
-        "popup at content y=0..20 must hit at slab y=10 (th=0) during fullscreen-exit ease, got {popup_hit:?}"
+        app.drag
+            .hover_cursor(out_id, tiled_top, vp, &cam, &app.wm, &[], &tbs, 26.0),
+        crate::drag::DragCursorHint::Grab
     );
 
-    // 3. Fullscreen window transitioning directly to floating (`ToggleFloating` from fullscreen)
-    //    also respects `displayed_fullscreen` in `DragController::hover_cursor` (floating
-    //    titlebar check) and `begin_client_resize` while easing down from fullscreen.
-    for _ in 0..120 {
-        clock += Duration::from_millis(16);
-        let _ = app.tick_frame(clock);
-        if !app.animator.is_size_easing(win_a) {
-            break;
-        }
-    }
-    app.wm.dispatch(WmAction::FocusWindow(win_a));
-    // Enter fullscreen and settle.
+    // 3. Fullscreen -> ToggleFloating immediately exposes floating titlebar & resize handles!
     app.wm.dispatch(WmAction::ToggleFullscreen);
     app.drain_wm_effects();
-    for _ in 0..120 {
-        clock += Duration::from_millis(16);
-        let _ = app.tick_frame(clock);
-        if !app.animator.is_size_easing(win_a) {
-            break;
-        }
-    }
-    assert!(app.wm.windows[&win_a].flags.fullscreen);
-    // ToggleFloating exits fullscreen directly into a floating window: mid-ease,
-    // `flags.floating == true`, `flags.fullscreen == false`, while `displayed_fullscreen == true`
-    // (no titlebar drawn yet!).
     app.wm.dispatch(WmAction::ToggleFloating);
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let _ = app.tick_frame(clock);
-    assert!(app.wm.windows[&win_a].flags.floating);
-    assert!(!app.wm.windows[&win_a].flags.fullscreen);
-    assert!(app.animator.displayed_fullscreen(&app.wm.windows[&win_a]));
+    let flt_prep = app.prepare_base_windows(out_id);
+    assert!(!flt_prep.iter().find(|p| p.id == win_a).unwrap().fullscreen);
     let flt_rect = app.wm.floating_rect(win_a).expect("floating rect");
-    let flt_top_strip = Vec2::new(flt_rect.x + 120.0, flt_rect.y + 14.0);
-    let (cam_flt, _) = app.screens.test_camera(out_id).expect("test camera");
+    let flt_top = Vec2::new(flt_rect.x + 120.0, flt_rect.y + 14.0);
     assert_eq!(
-        app.drag.hover_cursor(
-            out_id,
-            flt_top_strip,
-            vp,
-            &cam_flt,
-            &app.wm,
-            &app.animator,
-            &[],
-            &tbs,
-            26.0
-        ),
-        crate::drag::DragCursorHint::Default,
-        "floating window exiting fullscreen must not show Grab on top strip before titlebar appears"
+        app.drag
+            .hover_cursor(out_id, flt_top, vp, &cam, &app.wm, &[], &tbs, 26.0),
+        crate::drag::DragCursorHint::Grab
     );
     assert!(
-        !app.drag
-            .begin_client_resize(out_id, win_a, 10, flt_top_strip, &app.wm, &app.animator)
-            .consumed,
-        "begin_client_resize must respect displayed_fullscreen == true during floating fullscreen-exit ease"
+        app.drag
+            .begin_client_resize(out_id, win_a, 10, flt_top, &app.wm)
+            .consumed
     );
+    app.drag.cancel();
 }
 
 #[test]
-fn multi_output_os_resize_snaps_only_resized_output_views_and_syncs_size_easing_immediately() {
+fn multi_output_os_resize_snaps_only_resized_output_views_and_preserves_other_output_animations() {
     let dir = private_dir("multi-out-os-resize");
     let (mut app, out_a, ws_a) = setup_stage_with_output(&dir.0, (1200.0, 800.0), true);
     let (out_b, ws_b) = app.wm.add_output("out-b", (1200.0, 800.0), 1.0);
@@ -2572,9 +2214,8 @@ fn multi_output_os_resize_snaps_only_resized_output_views_and_syncs_size_easing_
     app.sync_and_snap_camera(out_a);
     app.sync_and_snap_camera(out_b);
 
-    // Populate Output A with 3 panes so scrolling to a3 creates view_offset != target_view_offset,
-    // and trigger a size-ease on a1 with a staged screen.
-    let (a1, sid_a1) = open_mock_terminal(
+    // Populate Output A & Output B with 3 panes each so scrolling creates view_offset != target.
+    let (a1, _) = open_mock_terminal(
         &mut app,
         ws_a,
         "out-a-1",
@@ -2599,7 +2240,6 @@ fn multi_output_os_resize_snaps_only_resized_output_views_and_syncs_size_easing_
         false,
     );
 
-    // Populate Output B with 3 panes so scrolling to b3 starts an active strip-scroll animation.
     let (b1, _) = open_mock_terminal(
         &mut app,
         ws_b,
@@ -2627,64 +2267,26 @@ fn multi_output_os_resize_snaps_only_resized_output_views_and_syncs_size_easing_
     let _ = app.wm.snap_views();
     app.animator.snap_all(&app.wm);
 
-    // Seed a1's displayed screen to its current 3-pane tiled grid before toggling full-width so
-    // the full-width screen has distinct `(cols, rows)` and stages while size-easing.
-    let (a1_tiled_c, a1_tiled_r) = match app.providers.get(&sid_a1).unwrap() {
-        HostProvider::Terminal(t) => t.desired_cells(),
-        _ => panic!(),
-    };
-    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a1).unwrap() {
-        t.push_mock_screen_for_test(mock_screen_with_row0(a1_tiled_c, a1_tiled_r, 1, "a1-tiled"));
-        let _ = t.poll(0.0);
-        let _ = t.take_mock_resizes_for_test();
-    }
-
-    // Start strip-scroll animation on Output B (make b1 full width, focus b3).
+    // Start strip-scroll animations on BOTH Output B and Output A.
     app.wm.dispatch(WmAction::FocusWindow(b1));
     app.wm.dispatch(WmAction::ToggleFullWidth);
     app.wm.dispatch(WmAction::FocusWindow(b3));
-    app.drain_wm_effects();
-    let b_view_before = app.wm.workspaces[&ws_b].view_offset;
-    let b_target = app.wm.workspaces[&ws_b].target_view_offset;
-    assert_ne!(
-        b_view_before, b_target,
-        "Output B must have an active strip-scroll animation before Output A resizes"
-    );
-
-    // Start strip-scroll + size-ease with a staged screen on Output A.
     app.wm.dispatch(WmAction::FocusWindow(a1));
     app.wm.dispatch(WmAction::ToggleFullWidth);
-    app.drain_wm_effects();
-    let t0 = Instant::now();
-    // Tick once so `sync_terminal_size_easing_states` marks a1 `size_easing = true`, then
-    // deliver the resized screen so it stages cleanly while easing.
-    let _ = app.tick_frame(t0 + Duration::from_millis(16));
-    assert!(app.animator.is_size_easing(a1));
-    let (a1_c, a1_r) = match app.providers.get(&sid_a1).unwrap() {
-        HostProvider::Terminal(t) => t.desired_cells(),
-        _ => panic!(),
-    };
-    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a1).unwrap() {
-        t.push_mock_screen_for_test(mock_screen_with_row0(a1_c, a1_r, 2, "a1-staged"));
-    }
-    let _ = app.tick_frame(t0 + Duration::from_millis(32));
-    assert!(app.animator.is_size_easing(a1));
-    assert!(
-        matches!(app.providers.get(&sid_a1), Some(HostProvider::Terminal(t)) if t.has_staged_screen()),
-        "a1 should hold staged screen while size-easing before OS resize"
-    );
     app.wm.dispatch(WmAction::FocusWindow(a3));
     app.drain_wm_effects();
-    assert_ne!(
-        app.wm.workspaces[&ws_a].view_offset,
-        app.wm.workspaces[&ws_a].target_view_offset
-    );
     let b_view_before_resize = app.wm.workspaces[&ws_b].view_offset;
-    let b_target_before_resize = app.wm.workspaces[&ws_b].target_view_offset;
-    assert_ne!(b_view_before_resize, b_target_before_resize);
+    assert_ne!(
+        b_view_before_resize, app.wm.workspaces[&ws_b].target_view_offset,
+        "Output B must have an active strip-scroll animation"
+    );
+    assert_ne!(
+        app.wm.workspaces[&ws_a].view_offset, app.wm.workspaces[&ws_a].target_view_offset,
+        "Output A must have an active strip-scroll animation"
+    );
 
-    // OS resize on Output A ONLY (no tick_frame yet — simulates RedrawRequested before about_to_wait!).
-    app.on_output_resized_at_for_test(out_a, (900, 700), None, t0 + Duration::from_millis(32));
+    // OS resize on Output A ONLY.
+    app.on_output_resized_for_test(out_a, (900, 700), None);
 
     // 1. Output A's workspace view_offset snapped immediately.
     assert_eq!(
@@ -2699,11 +2301,5 @@ fn multi_output_os_resize_snaps_only_resized_output_views_and_syncs_size_easing_
     assert_ne!(
         app.wm.workspaces[&ws_b].view_offset,
         app.wm.workspaces[&ws_b].target_view_offset
-    );
-    // 3. Output A's terminal synced `size_easing = false` immediately inside apply_output_resize_state
-    //    (flushing its staged screen without waiting 1 frame for about_to_wait!).
-    assert!(
-        matches!(app.providers.get(&sid_a1), Some(HostProvider::Terminal(t)) if !t.has_staged_screen()),
-        "apply_output_resize_state must sync terminal size_easing immediately after animator.snap_output"
     );
 }

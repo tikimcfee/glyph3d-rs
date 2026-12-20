@@ -615,16 +615,6 @@ impl MockTermd114 {
         assert_eq!(got, ClientFrame::Credit(handle, Some(1)));
     }
 
-    pub(super) fn try_recv_credit(&self) -> Option<u32> {
-        match self.sent.try_recv().ok()? {
-            ClientFrame::Credit(h, add) => {
-                assert_eq!(add, Some(1), "each CREDIT frame grants 1");
-                Some(h)
-            }
-            ClientFrame::Input(_, _) => None,
-        }
-    }
-
     pub(super) fn next_resize(&self) -> (u32, u16, u16) {
         self.resizes
             .recv_timeout(WAIT)
@@ -3998,12 +3988,12 @@ fn live_1_14_daemon_end_to_end_frame_credit_pacing() {
 }
 
 #[test]
-fn animated_pane_staging_keeps_frame_credit_pacing_flowing_and_flushes_on_settle() {
-    let scratch = ShortScratch::new("a2-pace");
-    let dir = private_dir("a2-pace");
+fn fullscreen_jump_displays_immediately_and_keeps_frame_credit_pacing_flowing() {
+    let scratch = ShortScratch::new("fs-pace");
+    let dir = private_dir("fs-pace");
     let wake = Arc::new(WakeSignal::default());
     let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
-    // Animations ON so fullscreen toggle eases slab size via WindowAnimator!
+    // Animations ON: 2D Ortho fullscreen still jumps in 1 frame with zero staging!
     app.live_config.anim.enabled = true;
     app.animator.set_config(app.live_config.anim.clone());
     let out_a = *app.wm.outputs.keys().next().expect("output A");
@@ -4057,7 +4047,8 @@ fn animated_pane_staging_keeps_frame_credit_pacing_flowing_and_flushes_on_settle
     // Present initial frame so session starts with full room/credit.
     app.present_output_for_test(out_a);
 
-    // Toggle fullscreen at t = 0: slab target jumps to full 1600x1000 while animator eases.
+    // Toggle fullscreen at t = 0: 2D Ortho slab jumps to exact 1600x1000 in 1 frame with
+    // fullscreen == true immediately and zero staging delay!
     app.wm.dispatch(WmAction::ToggleFullscreen);
     app.drain_wm_effects();
     let (fs_cols, fs_rows) = match app.providers.get(&sid_a) {
@@ -4065,31 +4056,30 @@ fn animated_pane_staging_keeps_frame_credit_pacing_flowing_and_flushes_on_settle
         _ => panic!("missing terminal"),
     };
     assert_ne!((fs_cols, fs_rows), (80, 24));
-    assert!(app.animator.is_window_size_easing(&app.wm.windows[&win_a]));
+    let fs_prep = app.prepare_base_windows(out_a);
+    let fs_win = fs_prep.iter().find(|p| p.id == win_a).unwrap();
+    assert!(
+        fs_win.fullscreen,
+        "fullscreen flag must flip immediately on Frame 0"
+    );
+    assert_eq!(
+        fs_win.bounds, app.wm.windows[&win_a].bounds,
+        "2D Ortho fullscreen bounds must jump straight to final layout in 1 frame"
+    );
 
-    // Mid-animation frame 1: daemon delivers pre-resized FULL(fs_cols, fs_rows) -> MUST stage
-    // (displayed screen keeps "tiled-old" 80x24!) while presenting the animation frame grants
-    // `frame_presented()` so `term-session` receives credit for the follow-up SIGWINCH redraw!
+    // Daemon delivers resized FULL(fs_cols, fs_rows) -> displays IMMEDIATELY with zero staging!
     mock.send_cells_sized_row0(h, fs_cols, fs_rows, true, "sigwinch-1");
     tick_until(
         &mut app,
         &wake,
         &mut clock,
-        "stage sigwinch-1",
-        |a| matches!(a.providers.get(&sid_a), Some(HostProvider::Terminal(t)) if t.has_staged_screen()),
+        "display sigwinch-1 immediately",
+        |a| term_row0(a, sid_a) == "sigwinch-1",
     );
-    assert_eq!(
-        term_row0(&app, sid_a),
-        "tiled-old",
-        "pre-resized screen must stay staged while slab is size-easing"
-    );
-    let pre_fs = app.prepare_base_windows(out_a);
-    assert!(
-        !pre_fs.iter().find(|p| p.id == win_a).unwrap().fullscreen,
-        "fullscreen titlebar must stay synced until settle"
-    );
+    let scr1 = app.providers[&sid_a].as_provider().cell_screen().unwrap();
+    assert_eq!((scr1.cols, scr1.rows), (fs_cols, fs_rows));
 
-    // Presenting the easing frame grants frame_presented() -> wire CREDIT unblocks sigwinch-2!
+    // Presenting grants frame_presented() -> wire CREDIT unblocks follow-up sigwinch-final!
     let grants_before = term_grants(&app, sid_a);
     app.present_output_for_test(out_a);
     let pubs_before = term_publishes(&app, sid_a);
@@ -4099,36 +4089,11 @@ fn animated_pane_staging_keeps_frame_credit_pacing_flowing_and_flushes_on_settle
     let _ = app.tick_frame(clock);
     assert!(
         term_grants(&app, sid_a) > grants_before,
-        "animation frame presents must keep granting frame_presented() while staging"
+        "presenting fullscreen frame must grant frame_presented()"
     );
     assert_eq!(
         term_row0(&app, sid_a),
-        "tiled-old",
-        "still easing: displayed grid stays steady on old screen"
+        "sigwinch-final",
+        "follow-up TUI redraw must display immediately on the next tick"
     );
-
-    // Step animation frames until is_size_easing flips false -> on THAT EXACT tick,
-    // "sigwinch-final" swaps onto display with ZERO post-settle delay and fullscreen flips true!
-    let mut settled_at = None;
-    for step in 0..120 {
-        clock += Duration::from_millis(16);
-        let _ = app.tick_frame(clock);
-        if !app.animator.is_size_easing(win_a) {
-            settled_at = Some(step);
-            assert_eq!(
-                term_row0(&app, sid_a),
-                "sigwinch-final",
-                "final staged TUI redraw must display on the exact settle tick with 0ms post-settle lag"
-            );
-            let scr = app.providers[&sid_a].as_provider().cell_screen().unwrap();
-            assert_eq!((scr.cols, scr.rows), (fs_cols, fs_rows));
-            let post_fs = app.prepare_base_windows(out_a);
-            assert!(post_fs.iter().find(|p| p.id == win_a).unwrap().fullscreen);
-            assert!(app.screens.needs_redraw(out_a));
-            break;
-        }
-        assert_eq!(term_row0(&app, sid_a), "tiled-old");
-        app.present_output_for_test(out_a);
-    }
-    assert!(settled_at.is_some(), "fullscreen animation must settle");
 }

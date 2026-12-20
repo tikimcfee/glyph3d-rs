@@ -46,7 +46,6 @@ impl StageApp {
             screen.logical_size,
             &screen.camera,
             &self.wm,
-            &self.animator,
             super::output::hit_regions(&self.outputs, output_id),
             &popups,
             self.live_config.theme.titlebar_height,
