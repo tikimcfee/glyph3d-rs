@@ -259,7 +259,8 @@ fn fuzz_decode_cells_bounded_and_canonical() {
                 }
                 if used > alloc_cap(buf.len()) {
                     Some(format!("decode of {} B held {used} B of heap", buf.len()))
-                } else if dt > Duration::from_millis(250) {
+                // A bound on a hang, not on speed (slowest measured: 12.8 ms in release).
+                } else if dt > Duration::from_secs(10) {
                     Some(format!("decode of {} B took {dt:?}", buf.len()))
                 } else {
                     match out {

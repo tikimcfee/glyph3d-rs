@@ -201,6 +201,21 @@ pub fn socket_dir_for(runtime: Option<PathBuf>, uid: u32) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("/tmp/g3d-{uid}")))
 }
 
+/// Whether `dir` is the directory `g3d-termd` uses when `$G3D_TERMD_DIR` is not set, however it
+/// is spelled: where the daemons people use live. For a tool that may only touch a scratch
+/// daemon of its own.
+#[cfg(unix)]
+pub fn is_default_socket_dir(dir: &Path) -> bool {
+    same_dir(dir, &socket_dir_for(user_runtime_dir(), current_uid()))
+}
+
+/// Whether two paths name one directory (through `.`, `..`, a trailing slash or a symlink). A
+/// path that does not exist is compared as written.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let resolved = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    resolved(a) == resolved(b)
+}
+
 /// Resolves the active `g3d-termd` socket directory (`$G3D_TERMD_DIR`, else [`socket_dir_for`]).
 #[cfg(unix)]
 pub fn socket_dir() -> PathBuf {
@@ -416,6 +431,26 @@ fn find_termd_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_socket_dir_is_known_however_it_is_spelled() {
+        let default = socket_dir_for(user_runtime_dir(), current_uid());
+        assert!(is_default_socket_dir(&default));
+        assert!(is_default_socket_dir(&default.join(".")));
+        assert!(!is_default_socket_dir(Path::new("/tmp/g3d-some-scratch")));
+
+        let base = std::env::temp_dir().join(format!("g3d-samedir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real/inner")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        let real = base.join("real");
+        assert!(same_dir(&real, &base.join("real/")));
+        assert!(same_dir(&real, &base.join("real/inner/..")));
+        assert!(same_dir(&real, &base.join("link")));
+        assert!(!same_dir(&real, &base.join("real/inner")));
+        assert!(!same_dir(&real, &base.join("gone")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_bus_stream_target_names_its_host_in_one_case() {

@@ -4007,6 +4007,47 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_drops_to_reconnect_tells_each_unanswered_key_unlocked() {
+        let scratch = ScratchDir::new("sendkeyredial");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (told_tx, told_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, mut dec) = accept_and_welcome(&listener);
+            for _ in 0..2 {
+                assert_eq!(read_request(&mut stream, &mut dec)["op"], "key");
+            }
+            // Gone without a word: the client takes it for a daemon that restarts, and dials.
+            drop(stream);
+            // The listener stays until the test has its answers, so the dial finds a socket.
+            let _ = told_rx.recv_timeout(Duration::from_secs(20));
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let (failed_tx, failed_rx) = mpsc::channel::<(bool, bool)>();
+        for _ in 0..2 {
+            let failed_tx = failed_tx.clone();
+            let handle = client.handle();
+            client
+                .send_key(7, &key_named("k"), move |err| {
+                    let unlocked = handle.shared.conn.try_lock().is_ok();
+                    let _ = failed_tx.send((unlocked, matches!(err, Error::Disconnected { .. })));
+                })
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let (unlocked, disconnected) = failed_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("each unanswered key is told the connection dropped");
+            assert!(unlocked, "the callback ran under the connection's lock");
+            assert!(disconnected);
+        }
+        drop(client);
+        let _ = told_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn a_subscribe_granted_after_its_caller_gave_up_is_unsubscribed() {
         let scratch = ScratchDir::new("latesub");
         let listener = UnixListener::bind(scratch.socket()).unwrap();

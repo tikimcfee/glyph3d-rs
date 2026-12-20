@@ -9,10 +9,13 @@
 //!   G3D_TERMD_DIR=/tmp/g3d-rate cargo run --release -p termd-client --example termd_cells_rate -- \
 //!       <namespace> <seconds> <cols> <rows> -- <program> [args...]
 //!
-//! `G3D_TERMD_BIN` names the daemon to start, so two builds of it can be compared (a daemon
-//! already running in the namespace is used as it is, which is how one started with its own flags
-//! is measured). `RATE_MODE=raw` subscribes for the program's bytes instead and counts `OUTPUT`
-//! frames. The namespace is stopped on the way out; `wall`, `agents` and `default` are refused.
+//! It stops the namespace on the way out, which ends every terminal in it. So it runs only where
+//! that can end nothing of anyone's: `G3D_TERMD_DIR` must name a private scratch directory (the
+//! daemons people use live in the runtime directory, not there), and `wall`, `agents` and
+//! `default` are refused as names all the same. `G3D_TERMD_BIN` names the daemon to start, so
+//! two builds of it can be compared; a daemon already running in that directory under the
+//! namespace is used as it is, which is how one started with its own flags is measured.
+//! `RATE_MODE=raw` subscribes for the program's bytes instead and counts `OUTPUT` frames.
 //!
 //! Measured with it on 2026-12-19 (a Linux workstation, `sh -c 'while :; do seq 1 10000; done'`
 //! on 160x48): 3,075 frames a second before the daemon paced them, 233 after
@@ -95,6 +98,18 @@ fn main() {
     if argv.is_empty() || FORBIDDEN_NAMESPACES.contains(&ns.as_str()) {
         usage();
     }
+    // The namespace is stopped at the end: only one in a scratch directory may be. Naming the
+    // default directory outright is no scratch directory either.
+    let scratch = std::env::var_os("G3D_TERMD_DIR")
+        .filter(|dir| !dir.is_empty())
+        .is_some_and(|dir| !termd_client::paths::is_default_socket_dir(dir.as_ref()));
+    if !scratch {
+        eprintln!(
+            "termd_cells_rate: set G3D_TERMD_DIR to a private scratch directory (it stops the \
+             namespace it measures, so it never runs against the default runtime directory)"
+        );
+        std::process::exit(2);
+    }
 
     // `RATE_MODE=raw` subscribes for the program's bytes instead: the daemon then encodes no
     // `CELLS` frame, which is the baseline its parser alone sets.
@@ -118,6 +133,7 @@ fn main() {
         })
         .unwrap_or_else(|err| {
             eprintln!("termd_cells_rate: create: {err}");
+            let _ = client.stop();
             std::process::exit(1);
         });
     let sub = client
@@ -132,6 +148,7 @@ fn main() {
         })
         .unwrap_or_else(|err| {
             eprintln!("termd_cells_rate: subscribe: {err}");
+            let _ = client.stop();
             std::process::exit(1);
         });
     let daemon_pid = client
