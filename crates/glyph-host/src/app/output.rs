@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glyph_compose::SceneDump;
-use glyph_ui::{DockSide, DockTab, UiDrawList};
+use glyph_ui::{DockListScrollBounds, DockSide, DockTab, UiDrawList};
 use glyph_wm::{
     CameraProjection, LayerSurfaceId, OutputId, Rect2D, WindowId, WmAction, WorkspaceId,
 };
@@ -30,9 +30,9 @@ pub(super) struct DockCacheKey {
     pub(super) active_tab: DockTab,
     pub(super) moving: bool,
     pub(super) resizing: bool,
-    pub(super) surface_scroll: usize,
-    pub(super) hidden_scroll: usize,
-    pub(super) app_scroll: usize,
+    pub(super) surface_scroll_bits: u32,
+    pub(super) hidden_scroll_bits: u32,
+    pub(super) app_scroll_bits: u32,
     pub(super) settings_open: bool,
     pub(super) overview: bool,
     pub(super) fit_all_overview: bool,
@@ -47,14 +47,12 @@ pub(super) struct DockCacheKey {
     pub(super) wm_and_dock_sig: u64,
 }
 
-/// Cached Dock sidebar output: shared `Arc<UiDrawList>` plus scroll bounds/capacities.
+/// Cached Dock sidebar output: shared `Arc<UiDrawList>` plus pixel scroll bounds.
 #[derive(Clone, Debug)]
 pub(super) struct CachedDockDraw {
     pub(super) key: DockCacheKey,
     pub(super) draw_list: Arc<UiDrawList>,
-    pub(super) surface_bounds: (usize, usize),
-    pub(super) hidden_bounds: (usize, usize),
-    pub(super) app_bounds: (usize, usize),
+    pub(super) scroll_bounds: DockListScrollBounds,
 }
 
 /// Complete equality key for caching one output's Minimap `Arc<UiDrawList>`.
@@ -112,12 +110,8 @@ pub(super) struct OutputState {
     /// The last frame here came straight after another (no idle wait between).
     pub(super) continuous_frame: bool,
     pub(super) cursor: Option<CursorIcon>,
-    /// `(total, fit)` open surfaces in the dock, for wheel scrolling.
-    pub(super) dock_surface_bounds: (usize, usize),
-    /// `(total, fit)` hidden terminals in the dock, for wheel scrolling.
-    pub(super) dock_hidden_bounds: (usize, usize),
-    /// `(total, fit)` resident live apps in the dock `Apps` tab, for wheel scrolling.
-    pub(super) dock_app_bounds: (usize, usize),
+    /// Pixel scroll bounds for all three scrollable lists inside the dock sidebar.
+    pub(super) dock_scroll_bounds: DockListScrollBounds,
     /// The user turned or zoomed the 3D camera here (`Alt+drag` / `Alt+scroll`), so animation
     /// keeps that angle until `Mod+0` or leaving 3D.
     pub(super) user_orbited_3d: bool,
@@ -141,9 +135,7 @@ impl OutputState {
             last_frame_at: None,
             continuous_frame: false,
             cursor: None,
-            dock_surface_bounds: (0, 0),
-            dock_hidden_bounds: (0, 0),
-            dock_app_bounds: (0, 0),
+            dock_scroll_bounds: DockListScrollBounds::default(),
             user_orbited_3d: false,
         }
     }
@@ -236,9 +228,20 @@ mod tests {
             last_frame_at: Some(Instant::now()),
             continuous_frame: true,
             cursor: Some(CursorIcon::Grab),
-            dock_surface_bounds: (4, 2),
-            dock_hidden_bounds: (3, 1),
-            dock_app_bounds: (5, 3),
+            dock_scroll_bounds: DockListScrollBounds {
+                open_surfaces: glyph_ui::DockViewportBounds {
+                    content_height: 400.0,
+                    viewport_height: 200.0,
+                },
+                hidden_terminals: glyph_ui::DockViewportBounds {
+                    content_height: 300.0,
+                    viewport_height: 100.0,
+                },
+                live_apps: glyph_ui::DockViewportBounds {
+                    content_height: 500.0,
+                    viewport_height: 300.0,
+                },
+            },
             user_orbited_3d: true,
         }
     }
@@ -283,13 +286,6 @@ mod tests {
             fresh.perf_hud.is_none() && fresh.cursor.is_none() && fresh.last_frame_at.is_none()
         );
         assert!(!fresh.probe_redraw_pending && !fresh.continuous_frame && !fresh.user_orbited_3d);
-        assert_eq!(
-            (
-                fresh.dock_surface_bounds,
-                fresh.dock_hidden_bounds,
-                fresh.dock_app_bounds
-            ),
-            ((0, 0), (0, 0), (0, 0))
-        );
+        assert_eq!(fresh.dock_scroll_bounds, DockListScrollBounds::default());
     }
 }

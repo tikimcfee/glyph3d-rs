@@ -83,6 +83,7 @@ impl SettingsWindow {
             .map(|e| (e.buffer.as_str(), e.has_error));
         SettingsPropertyRow {
             key: prop.key.to_owned(),
+            section: prop.section.to_owned(),
             label: prop.label.to_owned(),
             description: prop.description.to_owned(),
             value: prop.view_value(view, edit),
@@ -136,6 +137,7 @@ impl SettingsWindow {
             (prop.label, 600, MatchMode::Fuzzy),
             (prop.key, 540, MatchMode::Fuzzy),
             (value_text.as_str(), 260, MatchMode::Fuzzy),
+            (prop.section, 200, MatchMode::Substring),
             (prop.description, 160, MatchMode::Substring),
         ];
         for &tag in prop.tab.category_tags() {
@@ -176,65 +178,24 @@ impl SettingsWindow {
         hits
     }
 
-    fn current_row_count_and_kind(
-        &self,
-        cfg: &StageLiveConfig,
-        keybinds: &KeybindRegistry,
-    ) -> (usize, bool) {
-        let query = self.search_query.trim();
-        if query.is_empty() {
-            return (self.tab.item_count(), self.tab == SettingsTab::Keybindings);
-        }
-        let view = table::view(cfg, keybinds.wm_mod());
-        if self.search_scope_all {
-            let kb_count = KeybindAction::ALL
-                .into_iter()
-                .filter(|&a| Self::score_keybind_action(a, query, keybinds).is_some())
-                .count();
-            let prop_count: usize = [
-                SettingsTab::Colors,
-                SettingsTab::Geometry,
-                SettingsTab::Behavior,
-            ]
-            .into_iter()
-            .map(|tab| {
-                Setting::for_tab(tab)
-                    .filter(|&p| Self::score_property(p, query, &view).is_some())
-                    .count()
-            })
-            .sum();
-            (kb_count + prop_count, false)
-        } else {
-            match self.tab {
-                SettingsTab::Keybindings => {
-                    let count = KeybindAction::ALL
-                        .into_iter()
-                        .filter(|&a| Self::score_keybind_action(a, query, keybinds).is_some())
-                        .count();
-                    (count, true)
-                }
-                tab => {
-                    let count = Setting::for_tab(tab)
-                        .filter(|&p| Self::score_property(p, query, &view).is_some())
-                        .count();
-                    (count, false)
-                }
-            }
-        }
-    }
-
-    pub(super) fn max_scroll_for(
-        &self,
+    /// Sync [`ScrollState`] bounds from exact [`settings_list_metrics`] and return the clamped
+    /// [`SettingsModel`] ready for [`build_settings`].
+    pub(super) fn sync_scroll_bounds(
+        &mut self,
         viewport: (f32, f32),
         cfg: &StageLiveConfig,
         keybinds: &KeybindRegistry,
-    ) -> usize {
-        let r = self.rect(viewport);
-        let (total, is_kb) = self.current_row_count_and_kind(cfg, keybinds);
-        let recording = self.recorder.is_some()
-            && (is_kb || (self.has_search_query() && self.search_scope_all));
-        let visible = settings_visible_rows((r.width, r.height), is_kb, recording);
-        total.saturating_sub(visible.max(1))
+        theme: &ThemeTokens,
+        config_path: Option<&Path>,
+    ) -> (Rect2D, SettingsModel) {
+        let rect = self.rect(viewport);
+        let mut model = self.model(cfg, keybinds, config_path);
+        let metrics = settings_list_metrics(&model, (rect.width, rect.height), theme);
+        self.scroll
+            .set_bounds(metrics.content_height, metrics.viewport_rect[3]);
+        model.scroll_px = self.scroll.offset_px();
+        self.last_metrics = metrics;
+        (rect, model)
     }
 
     /// Build the [`SettingsModel`] snapshot for `glyph_ui::build_settings`.
@@ -255,12 +216,14 @@ impl SettingsWindow {
         let (tabs, pane, active_title, active_subtitle, match_count) = if searching {
             let kb_hits = self.matched_keybinds_ranked(query, keybinds);
             let color_hits = self.matched_props_ranked(SettingsTab::Colors, query, &view);
+            let font_hits = self.matched_props_ranked(SettingsTab::Fonts, query, &view);
             let geom_hits = self.matched_props_ranked(SettingsTab::Geometry, query, &view);
             let behav_hits = self.matched_props_ranked(SettingsTab::Behavior, query, &view);
 
             let tab_counts = [
                 (SettingsTab::Keybindings, kb_hits.len()),
                 (SettingsTab::Colors, color_hits.len()),
+                (SettingsTab::Fonts, font_hits.len()),
                 (SettingsTab::Geometry, geom_hits.len()),
                 (SettingsTab::Behavior, behav_hits.len()),
             ];
@@ -280,7 +243,11 @@ impl SettingsWindow {
                     Prop(SettingsTab, &'static Setting),
                 }
                 let mut combined: Vec<(i32, usize, RankedEntry)> = Vec::with_capacity(
-                    kb_hits.len() + color_hits.len() + geom_hits.len() + behav_hits.len(),
+                    kb_hits.len()
+                        + color_hits.len()
+                        + font_hits.len()
+                        + geom_hits.len()
+                        + behav_hits.len(),
                 );
                 let mut order = 0usize;
                 for (score, _, action) in kb_hits {
@@ -289,6 +256,7 @@ impl SettingsWindow {
                 }
                 for (tab, hits) in [
                     (SettingsTab::Colors, color_hits),
+                    (SettingsTab::Fonts, font_hits),
                     (SettingsTab::Geometry, geom_hits),
                     (SettingsTab::Behavior, behav_hits),
                 ] {
@@ -346,6 +314,7 @@ impl SettingsWindow {
                     tab => {
                         let hits = match tab {
                             SettingsTab::Colors => color_hits,
+                            SettingsTab::Fonts => font_hits,
                             SettingsTab::Geometry => geom_hits,
                             SettingsTab::Behavior => behav_hits,
                             SettingsTab::Keybindings => Vec::new(),
@@ -439,7 +408,7 @@ impl SettingsWindow {
                 total_count: total_searchable,
             },
             pane,
-            scroll_offset: self.scroll_offset,
+            scroll_px: self.scroll.offset_px(),
             dirty: self.dirty,
             status_text,
             status_tone,
@@ -455,10 +424,7 @@ impl SettingsWindow {
         theme: &ThemeTokens,
         config_path: Option<&Path>,
     ) -> (Rect2D, UiDrawList) {
-        let rect = self.rect(viewport);
-        let max_scroll = self.max_scroll_for(viewport, cfg, keybinds);
-        self.scroll_offset = self.scroll_offset.min(max_scroll);
-        let model = self.model(cfg, keybinds, config_path);
+        let (rect, model) = self.sync_scroll_bounds(viewport, cfg, keybinds, theme, config_path);
         let dl = build_settings(&model, (rect.width, rect.height), theme);
         self.last_draw = Some(dl.clone());
         (rect, dl)

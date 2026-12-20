@@ -152,7 +152,7 @@ Because `g3d-termd` owns every terminal process independently of Stage, hiding a
 
 ### Native Settings Window (`Mod+,`)
 
-- Floating, draggable two-pane configuration window covering **Keybindings**, **Colors & Theme**, **Geometry**, and **Behavior & Dock**.
+- Floating, draggable two-pane configuration window covering **Keybindings**, **Colors & Theme**, **Fonts & Text**, **Layout & 3D**, and **Behavior & Dock**.
 - **Search**: Type immediately (or press `/` / `Ctrl+F`) to fuzzy-filter across all keybindings and settings; `Ctrl+U` clears the query; `Esc` clears the query first, then closes Settings.
 - **Live Keybinding Recorder**: Click any shortcut badge to start recording. Held modifiers (`Ctrl`, `Alt`, `Shift`, `Super`/`Cmd`) highlight live as you hold them; press a trigger key and release to commit automatically (`Esc` cancels). Conflicting bindings are flagged immediately.
 - **Live Property Controls & Atomic Save**: Toggles, enum cyclers, numeric steppers, and inline hex/float text fields apply live immediately. Use per-row `Rst`, `Reset Tab`, or `Reset All` to revert, and click **Save** to write `stage.json` atomically. If `stage.json` was edited externally on disk since Stage last read it, Save refuses to overwrite your external edits and reports why.
@@ -340,40 +340,45 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Colors & Theme | `theme.border_urgent` | Urgent Border | `#f57057f2` | `#RRGGBB` / `#RRGGBBAA` | Alert border for urgent badges, warnings, and errors |
 | Colors & Theme | `theme.text_primary` | Primary Text | `#e8edf7` | `#RRGGBB` / `#RRGGBBAA` | Main foreground color for labels and titles |
 | Colors & Theme | `theme.text_muted` | Muted Text | `#94a1b8` | `#RRGGBB` / `#RRGGBBAA` | Secondary foreground color for hints and descriptions |
-| Geometry | `wm.gap` | Column & Pane Gap | `8px` | `0..=100000px` (UI `0..=200px`) | Spacing between neighboring columns and stacked panes |
-| Geometry | `wm.pad` | Workspace Outer Padding | `8px` | `0..=100000px` (UI `0..=200px`) | Outer margin around the workspace tiled strip |
-| Geometry | `wm.workspace_x_spacing` | Workspace X Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Horizontal gap between adjacent growing-grid viewports |
-| Geometry | `wm.workspace_y_spacing` | Workspace Y Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Vertical gap between stacked workspaces in 3D/overview |
-| Geometry | `wm.workspace_z_spacing` | Workspace Z Depth Step | `0u` | `0..=100000u` (UI `0..=2000u`) | Depth offset stepping back each workspace row in 3D |
-| Geometry | `wm.fullscreen_z_lift` | Fullscreen Z Lift | `4u` | `0..=100000u` (UI `0..=500u`) | Forward Z lift applied to presented fullscreen slabs |
-| Geometry | `wm.floating_z_lift` | Floating Base Z Lift | `8u` | `0..=100000u` (UI `0..=500u`) | Base forward Z lift for floating windows over the strip |
-| Geometry | `wm.floating_z_step` | Floating Stack Z Step | `1u` | `0..=100000u` (UI `0..=100u`) | Z separation between each stacked floating window |
-| Geometry | `theme.font_px` | UI Font Size | `13px` | `>0..=1000px` (UI `8..=36px`) | Base font size for HUD bars, titlebars, and panels |
-| Geometry | `theme.titlebar_height` | Titlebar Height | `24px` | `>0..=10000px` (UI `16..=56px`) | Height of each window's native Stage titlebar |
-| Geometry | `theme.spacing` | UI Spacing | `8px` | `0..=10000px` (UI `0..=32px`) | Standard interior spacing between native UI elements |
-| Geometry | `theme.radius_sm` | Small Corner Radius | `5px` | `0..=10000px` (UI `0..=24px`) | Corner rounding radius for pills, badges, and buttons |
-| Geometry | `theme.radius_md` | Medium Corner Radius | `8px` | `0..=10000px` (UI `0..=32px`) | Corner rounding radius for floating panels and cards |
-| Geometry | `theme.border_width` | Chrome Border Width | `1px` | `0..=10000px` (UI `0..=8px`) | Stroke thickness for window and panel borders |
-| Geometry | `compose.floor_grid` | 3D Floor Grid | `true` | `true` / `false` | Render the procedural reference floor grid in 3D mode |
-| Geometry | `compose.perspective_yaw_deg` | 3D Landing Yaw | `16deg` | `-75..=75deg` | Horizontal angle (deg) on 3D jump; positive shifts eye right, looking left |
-| Geometry | `compose.perspective_pitch_deg` | 3D Landing Pitch | `-19.5deg` | `-75..=75deg` | Vertical tilt (deg) on 3D jump; negative lifts eye above, looking down |
-| Geometry | `compose.perspective_rows` | 3D Landing Rows | `3.2rows` | `1..=8rows` | Workspace rows framed by default when jumping to 3D Perspective |
-| Geometry | `compose.overview_zoom` | 2D Overview Zoom | `0.55x` | `0.15..=1x` | Zoom level for standard 2D Overview (Mod+O) |
-| Geometry | `compose.fit_all_min_zoom` | Fit-All Min Zoom | `0.18x` | `0.08..=0.8x` | Minimum readability zoom floor for Fit-All / Fit-Most Overview (Mod+G) |
-| Geometry | `compose.text_gamma` | Text Perceptual Gamma | `0.75` | `0.5..=2.5` | Luminance-aware coverage gamma (1.0 = pure linear; default 0.75) |
-| Geometry | `compose.text_softness` | Text AA Softness | `1.6x` | `0.8..=2x` | Slug reconstruction filter width scale (1.0 = crisp 1px; default 1.6x) |
-| Geometry | `compose.font_weight` | Text Optical Weight | `520` | `200..=800` | Monaspace Neon variable-font weight axis (200..800; default 520) |
-| Geometry | `terminal.cell_height` | Terminal Font Size | `20px` | `12..=48px` | Default terminal cell height in logical pixels (aspect-locked width; default 20px) |
-| Geometry | `viewer.text_scale` | Viewer Text Scale | `1x` | `0.6..=3x` | Default content text scale multiplier for File Viewer and Guide (default 1x) |
-| Geometry | `palette.width` | Command Palette Width | `480px` | `320..=960px` | Width of the Command Palette card in logical pixels (default 480px) |
-| Geometry | `palette.height` | Command Palette Height | `520px` | `240..=900px` | Maximum height of the Command Palette card in logical pixels (default 520px) |
-| Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
+| Fonts & Text | `terminal.cell_height` | Terminal Font Size | `20px` | `12..=48px` | Default terminal cell height in logical pixels (aspect-locked width; default 20px) |
+| Fonts & Text | `viewer.text_scale` | Viewer Text Scale | `1x` | `0.6..=3x` | Default content text scale multiplier for File Viewer and Guide (default 1x) |
+| Fonts & Text | `theme.font_px` | UI Font Size | `13px` | `>0..=1000px` (UI `8..=36px`) | Base font size for HUD bars, titlebars, and panels |
+| Fonts & Text | `compose.font_weight` | Text Optical Weight | `520` | `200..=800` | Monaspace Neon variable-font weight axis (200..800; default 520) |
+| Fonts & Text | `compose.text_gamma` | Text Perceptual Gamma | `0.75` | `0.5..=2.5` | Luminance-aware coverage gamma (1.0 = pure linear; default 0.75) |
+| Fonts & Text | `compose.text_softness` | Text AA Softness | `1.6x` | `0.8..=2x` | Slug reconstruction filter width scale (1.0 = crisp 1px; default 1.6x) |
+| Layout & 3D | `wm.gap` | Column & Pane Gap | `8px` | `0..=100000px` (UI `0..=200px`) | Spacing between neighboring columns and stacked panes |
+| Layout & 3D | `wm.pad` | Workspace Outer Padding | `8px` | `0..=100000px` (UI `0..=200px`) | Outer margin around the workspace tiled strip |
+| Layout & 3D | `theme.titlebar_height` | Titlebar Height | `24px` | `>0..=10000px` (UI `16..=56px`) | Height of each window's native Stage titlebar |
+| Layout & 3D | `theme.spacing` | UI Spacing | `8px` | `0..=10000px` (UI `0..=32px`) | Standard interior spacing between native UI elements |
+| Layout & 3D | `theme.radius_sm` | Small Corner Radius | `5px` | `0..=10000px` (UI `0..=24px`) | Corner rounding radius for pills, badges, and buttons |
+| Layout & 3D | `theme.radius_md` | Medium Corner Radius | `8px` | `0..=10000px` (UI `0..=32px`) | Corner rounding radius for floating panels and cards |
+| Layout & 3D | `theme.border_width` | Chrome Border Width | `1px` | `0..=10000px` (UI `0..=8px`) | Stroke thickness for window and panel borders |
+| Layout & 3D | `palette.width` | Command Palette Width | `480px` | `320..=960px` | Width of the Command Palette card in logical pixels (default 480px) |
+| Layout & 3D | `palette.height` | Command Palette Height | `520px` | `240..=900px` | Maximum height of the Command Palette card in logical pixels (default 520px) |
+| Layout & 3D | `wm.workspace_x_spacing` | Workspace X Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Horizontal gap between adjacent growing-grid viewports |
+| Layout & 3D | `wm.workspace_y_spacing` | Workspace Y Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Vertical gap between stacked workspaces in 3D/overview |
+| Layout & 3D | `wm.workspace_z_spacing` | Workspace Z Depth Step | `0u` | `0..=100000u` (UI `0..=2000u`) | Depth offset stepping back each workspace row in 3D |
+| Layout & 3D | `wm.fullscreen_z_lift` | Fullscreen Z Lift | `4u` | `0..=100000u` (UI `0..=500u`) | Forward Z lift applied to presented fullscreen slabs |
+| Layout & 3D | `wm.floating_z_lift` | Floating Base Z Lift | `8u` | `0..=100000u` (UI `0..=500u`) | Base forward Z lift for floating windows over the strip |
+| Layout & 3D | `wm.floating_z_step` | Floating Stack Z Step | `1u` | `0..=100000u` (UI `0..=100u`) | Z separation between each stacked floating window |
+| Layout & 3D | `compose.floor_grid` | 3D Floor Grid | `true` | `true` / `false` | Render the procedural reference floor grid in 3D mode |
+| Layout & 3D | `compose.perspective_yaw_deg` | 3D Landing Yaw | `16deg` | `-75..=75deg` | Horizontal angle (deg) on 3D jump; positive shifts eye right, looking left |
+| Layout & 3D | `compose.perspective_pitch_deg` | 3D Landing Pitch | `-19.5deg` | `-75..=75deg` | Vertical tilt (deg) on 3D jump; negative lifts eye above, looking down |
+| Layout & 3D | `compose.perspective_rows` | 3D Landing Rows | `3.2rows` | `1..=8rows` | Workspace rows framed by default when jumping to 3D Perspective |
+| Layout & 3D | `compose.overview_zoom` | 2D Overview Zoom | `0.55x` | `0.15..=1x` | Zoom level for standard 2D Overview (Mod+O) |
+| Layout & 3D | `compose.fit_all_min_zoom` | Fit-All Min Zoom | `0.18x` | `0.08..=0.8x` | Minimum readability zoom floor for Fit-All / Fit-Most Overview (Mod+G) |
 | Behavior & Dock | `dock.side` | Dock Sidebar Edge | `Left` | `Left` / `Right` | Screen edge where the Stage dock sidebar attaches |
 | Behavior & Dock | `dock.width` | Dock Sidebar Width | `240px` | `180..=480px` | Expanded width of the Stage dock sidebar in logical pixels |
 | Behavior & Dock | `dock.collapsed` | Collapse Dock Sidebar | `false` | `true` / `false` | Collapse the dock sidebar to its compact edge pull-tab |
 | Behavior & Dock | `dock.minimap_visible` | Show Workspace Minimap | `true` | `true` / `false` | Show or hide the Stage workspace minimap overlay |
 | Behavior & Dock | `dock.show_hidden_terminals` | Show Hidden Terminals | `false` | `true` / `false` | Reveal unmounted background terminals in the dock Groups list |
 | Behavior & Dock | `dock.group_sort` | Dock Group Sort | `Host` | `Host` / `Active` / `Name` | Order of machines, groups, and terminals in the dock Groups list |
+| Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
+| Behavior & Dock | `terminal.macos_option_as_alt` | macOS Option as Alt | `Both` | `Both` / `Left` / `Right` / `None` | Which macOS Option key sends Alt/Meta (ESC) in focused terminals |
+| Behavior & Dock | `terminal.selection_clear_on_typing` | Clear Selection on Typing | `true` | `true` / `false` | Automatically clear active terminal text selection when typing |
+| Behavior & Dock | `terminal.copy_on_select` | Copy on Select | `true` (`false` on macOS) | `true` / `false` | Copy completed terminal selections automatically (PRIMARY on Linux, clipboard on macOS) |
+| Behavior & Dock | `terminal.osc52_clipboard` | Allow OSC 52 Clipboard Writes | `true` | `true` / `false` | Allow terminal programs to write to the host clipboard via OSC 52 (reads stay blocked) |
+| Behavior & Dock | `links.remote_oauth_ssh_forward` | Remote OAuth SSH Forward | `false` | `true` / `false` | Opt-in SSH loopback forwarding when clicking remote OAuth callbacks |
 | Behavior & Dock | `wm.navigation_mode` | Navigation Mode | `Camera Pan` | `Camera Pan` / `Row Slide` | Pan camera across fixed columns, or slide each row |
 | Behavior & Dock | `wm.centering` | Strip Centering Mode | `On Overflow` | `Never` / `On Overflow` / `Always` | When the horizontal strip scrolls to center focus |
 | Behavior & Dock | `anim.enabled` | Smooth Animations | `true` | `true` / `false` | Enable smooth easing for moves, fades, and camera motion |
@@ -386,11 +391,6 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `anim.spawn_z_offset` | Window Spawn Z Offset | `-18u` | `-100000..=100000u` (UI `-200..=200u`) | Starting Z offset for newly opened window fly-in |
 | Behavior & Dock | `anim.spawn_y_offset` | Window Spawn Y Offset | `-12px` | `-100000..=100000px` (UI `-200..=200px`) | Starting Y offset for newly opened window fly-in |
 | Behavior & Dock | `anim.tab_reveal_opacity` | Tab Reveal Start Opacity | `0.55` | `0..=1` | Initial opacity (0..1) when switching to a hidden tab |
-| Behavior & Dock | `links.remote_oauth_ssh_forward` | Remote OAuth SSH Forward | `false` | `true` / `false` | Opt-in SSH loopback forwarding when clicking remote OAuth callbacks |
-| Behavior & Dock | `terminal.macos_option_as_alt` | macOS Option as Alt | `Both` | `Both` / `Left` / `Right` / `None` | Which macOS Option key sends Alt/Meta (ESC) in focused terminals |
-| Behavior & Dock | `terminal.selection_clear_on_typing` | Clear Selection on Typing | `true` | `true` / `false` | Automatically clear active terminal text selection when typing |
-| Behavior & Dock | `terminal.copy_on_select` | Copy on Select | `true` (`false` on macOS) | `true` / `false` | Copy completed terminal selections automatically (PRIMARY on Linux, clipboard on macOS) |
-| Behavior & Dock | `terminal.osc52_clipboard` | Allow OSC 52 Clipboard Writes | `true` | `true` / `false` | Allow terminal programs to write to the host clipboard via OSC 52 (reads stay blocked) |
 <!-- END:stage-settings -->
 
 ## stagectl Reference
@@ -426,7 +426,7 @@ Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (`
 | `stagectl live <load NAME [FILE\|-] [--keep] \| stream NAME \| unload NAME \| enable NAME [--hook HOOK] \| disable NAME [--hook HOOK] \| eval <CODE\|FILE\|-> \| send NAME TOPIC [PAYLOAD] \| keep NAME \| drop NAME \| list \| call NAME [PAYLOAD] \| patch PATH [FILE\|-] [--keep] \| revert PATH>` | Resident Rust programs of a live Stage (load, toggle, eval, IPC) and source patches |
 | `stagectl template <set <FILE\|-> \| remove <ID> \| list>` | Manage declarative Tier-3a HUD overlay cards |
 | `stagectl probe <set <FILE\|-> \| set --id ID --expr EXPR --label LABEL [...] \| remove <ID> \| list>` | Manage live telemetry alert probes |
-| `stagectl settings <open [TAB] \| close>` | Open or close Stage Settings (keybindings\|colors\|geometry\|behavior) |
+| `stagectl settings <open [TAB] \| close>` | Open or close Stage Settings (keybindings\|colors\|fonts\|geometry\|behavior) |
 | `stagectl dock-tab <workspace\|apps>` | Switch the active Stage dock sidebar tab |
 | `stagectl guide <open [SECTION] \| close>` | Open or close the floating in-app Stage User Guide |
 | `stagectl viewer <open <PATH> [--line N] \| close>` | Open a local Markdown or text file in the floating viewer modal, or close it |

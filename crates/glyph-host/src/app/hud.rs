@@ -762,20 +762,12 @@ impl StageApp {
                 let cached_hit = dock_cache_allowed.then_some(()).and_then(|()| {
                     let key = dock_key.as_ref()?;
                     let cached = self.outputs.get(&output_id)?.cached_dock.as_ref()?;
-                    (cached.key == *key).then(|| {
-                        (
-                            Arc::clone(&cached.draw_list),
-                            cached.surface_bounds,
-                            cached.hidden_bounds,
-                            cached.app_bounds,
-                        )
-                    })
+                    (cached.key == *key)
+                        .then(|| (Arc::clone(&cached.draw_list), cached.scroll_bounds))
                 });
-                if let Some((cached_dl, surface_bounds, hidden_bounds, app_bounds)) = cached_hit {
+                if let Some((cached_dl, scroll_bounds)) = cached_hit {
                     if let Some(out_state) = self.outputs.get_mut(&output_id) {
-                        out_state.dock_surface_bounds = surface_bounds;
-                        out_state.dock_hidden_bounds = hidden_bounds;
-                        out_state.dock_app_bounds = app_bounds;
+                        out_state.dock_scroll_bounds = scroll_bounds;
                     }
                     cached_dl
                 } else {
@@ -785,51 +777,30 @@ impl StageApp {
                     let fleet_view = self.fleet.view();
                     let dock_model =
                         self.dock_sidebar_model_with_fleet(out, output_id, &dock_cfg, &fleet_view);
-                    let total_surfaces = dock_model.surfaces.len();
-                    let total_hidden = dock_model.hidden_terminals.len();
-                    let total_apps = dock_model.live_apps.len();
-                    let (dl, surface_bounds, hidden_bounds, app_bounds) = if dock_cfg.collapsed {
+                    let (dl, scroll_bounds) = if dock_cfg.collapsed {
                         let dl = Arc::new(build_dock_collapsed_tab(
                             dock_cfg.side,
                             dock_model.notice.is_some(),
                             (placed.rect.width, placed.rect.height),
                             &self.live_config.theme,
                         ));
-                        (dl, (total_surfaces, 0), (total_hidden, 0), (total_apps, 0))
+                        (dl, glyph_ui::DockListScrollBounds::default())
                     } else {
-                        let (dl, caps) = build_dock_sidebar_with_capacities(
+                        let (dl, bounds) = build_dock_sidebar_with_bounds(
                             &dock_model,
                             (placed.rect.width, placed.rect.height),
                             &self.live_config.theme,
                         );
-                        match dock_model.active_tab {
-                            DockTab::Workspace => {
-                                self.dock.clamp_scroll(total_surfaces, caps.open_surfaces);
-                                self.dock
-                                    .clamp_hidden_scroll(total_hidden, caps.hidden_terminals);
-                            }
-                            DockTab::Apps => {
-                                self.dock.clamp_app_scroll(total_apps, caps.live_apps);
-                            }
-                        }
-                        (
-                            Arc::new(dl),
-                            (total_surfaces, caps.open_surfaces),
-                            (total_hidden, caps.hidden_terminals),
-                            (total_apps, caps.live_apps),
-                        )
+                        self.dock.sync_scroll_bounds(bounds);
+                        (Arc::new(dl), bounds)
                     };
                     if let Some(out_state) = self.outputs.get_mut(&output_id) {
-                        out_state.dock_surface_bounds = surface_bounds;
-                        out_state.dock_hidden_bounds = hidden_bounds;
-                        out_state.dock_app_bounds = app_bounds;
+                        out_state.dock_scroll_bounds = scroll_bounds;
                         out_state.cached_dock = if dock_cache_allowed {
                             dock_key.map(|key| CachedDockDraw {
                                 key,
                                 draw_list: Arc::clone(&dl),
-                                surface_bounds,
-                                hidden_bounds,
-                                app_bounds,
+                                scroll_bounds,
                             })
                         } else {
                             None
@@ -987,9 +958,9 @@ impl StageApp {
             active_tab: self.dock.active_tab(),
             moving: self.dock.is_moving(),
             resizing: self.dock.is_resizing(),
-            surface_scroll: self.dock.surface_scroll(),
-            hidden_scroll: self.dock.hidden_scroll(),
-            app_scroll: self.dock.app_scroll(),
+            surface_scroll_bits: self.dock.surface_scroll_px().to_bits(),
+            hidden_scroll_bits: self.dock.hidden_scroll_px().to_bits(),
+            app_scroll_bits: self.dock.app_scroll_px().to_bits(),
             settings_open: self.settings.is_open(),
             overview: out.overview,
             fit_all_overview: out.overview && out.overview_fit_all,
@@ -1213,9 +1184,9 @@ impl StageApp {
             window_count: self.wm.windows.len(),
             notice: self.status_bar_notice(),
             surfaces,
-            surface_scroll: self.dock.surface_scroll(),
+            surface_scroll_px: self.dock.surface_scroll_px(),
             hidden_terminals,
-            hidden_scroll: self.dock.hidden_scroll(),
+            hidden_scroll_px: self.dock.hidden_scroll_px(),
             show_hidden_terminals: dock_cfg.show_hidden_terminals,
             hidden_terminal_count,
             group_sort_label: dock_cfg.group_sort.label().to_owned(),
@@ -1224,7 +1195,7 @@ impl StageApp {
             active_tab,
             live_summary,
             live_apps,
-            live_app_scroll: self.dock.app_scroll(),
+            live_app_scroll_px: self.dock.app_scroll_px(),
             fleet_enabled: self.fleet.is_enabled(),
         }
     }

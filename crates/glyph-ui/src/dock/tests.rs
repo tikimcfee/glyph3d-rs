@@ -5,6 +5,18 @@ fn center_of(rect: [f32; 4]) -> (f32, f32) {
     (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
 }
 
+fn all_rects(dl: &UiDrawList) -> impl Iterator<Item = &UiRect> {
+    dl.rects
+        .iter()
+        .chain(dl.clips.iter().flat_map(|c| c.rects.iter()))
+}
+
+fn all_texts(dl: &UiDrawList) -> impl Iterator<Item = &UiText> {
+    dl.texts
+        .iter()
+        .chain(dl.clips.iter().flat_map(|c| c.texts.iter()))
+}
+
 fn sample_model(side: DockSide) -> DockSidebarModel {
     DockSidebarModel {
         side,
@@ -66,9 +78,9 @@ fn sample_model(side: DockSide) -> DockSidebarModel {
                 kill_armed_progress: 0.0,
             },
         ],
-        surface_scroll: 0,
+        surface_scroll_px: 0.0,
         hidden_terminals: Vec::new(),
-        hidden_scroll: 0,
+        hidden_scroll_px: 0.0,
         moving: false,
         resizing: false,
         ..DockSidebarModel::default()
@@ -172,20 +184,38 @@ fn dock_sidebar_scroll_slicing_keeps_visible_window_in_bounds() {
             kill_armed_progress: 0.0,
         })
         .collect();
-    model.surface_scroll = 999; // Overshoot must clamp cleanly to final page.
+    model.surface_scroll_px = 99999.0; // Overshoot must clamp cleanly to bottom.
 
-    let dl = build_dock_sidebar(&model, (240.0, 520.0), &theme);
+    let (dl, bounds) = build_dock_sidebar_with_bounds(&model, (240.0, 520.0), &theme);
     validate_draw_list(&dl).expect("scrolled dock valid");
+    assert!(bounds.open_surfaces.max_scroll_px() > 0.0);
+    assert_eq!(dl.clips.len(), 1, "expected UiClipRegion for surface list");
+    // Slim scrollbar emitted outside clip region; clean total count ("25"), no range label.
+    assert!(dl
+        .rects
+        .iter()
+        .any(|r| (r.rect[2] - crate::scroll::SCROLLBAR_WIDTH_PX).abs() < 0.05));
+    assert!(dl.texts.iter().any(|t| t.text == "25"));
 
-    // Final surface (window 124) must be visible, and total visible rows < 25.
-    let win_hits: Vec<&str> = dl
+    // Final surface (window 124) must be visible, total visible rows < 25, and all hit boxes
+    // stay strictly inside the list clip viewport.
+    let vp = dl.clips[0].rect;
+    let win_hits: Vec<&UiHitBox> = dl
         .hit_boxes
         .iter()
         .filter(|h| h.id.starts_with("dock:win:"))
-        .map(|h| h.id.as_str())
         .collect();
     assert!(!win_hits.is_empty() && win_hits.len() < 25);
-    assert_eq!(win_hits.last().copied(), Some("dock:win:124"));
+    assert_eq!(win_hits.last().map(|h| h.id.as_str()), Some("dock:win:124"));
+    for hb in &win_hits {
+        assert!(
+            hb.rect[1] >= vp[1] - 0.01 && hb.rect[1] + hb.rect[3] <= vp[1] + vp[3] + 0.01,
+            "hit box {} {:?} escaped viewport {:?}",
+            hb.id,
+            hb.rect,
+            vp
+        );
+    }
 }
 
 #[test]
@@ -280,15 +310,16 @@ fn single_char_workspace_pill_centers_text_and_reports_exact_surface_capacity() 
         })
         .collect();
 
-    let (dl, capacity) = build_dock_sidebar_with_capacity(&model, (240.0, 560.0), &theme);
+    let (dl, bounds) = build_dock_sidebar_with_bounds(&model, (240.0, 560.0), &theme);
     validate_draw_list(&dl).expect("valid dock");
     let rendered_rows = dl
         .hit_boxes
         .iter()
         .filter(|h| h.id.starts_with("dock:win:"))
         .count();
-    assert!(capacity > 0 && capacity < 15);
-    assert_eq!(rendered_rows, capacity);
+    assert!(bounds.open_surfaces.viewport_height > 0.0);
+    assert!(bounds.open_surfaces.content_height > bounds.open_surfaces.viewport_height);
+    assert!(rendered_rows > 0 && rendered_rows < 15);
 
     // Single-char workspace pill label `"1"` is centered horizontally inside its pill.
     let pill = dl.hit_boxes.iter().find(|h| h.id == "ws:1").unwrap();
@@ -329,14 +360,14 @@ fn dock_hidden_section_and_armed_kill_rows_validate_and_preserve_hit_precedence(
         (180.0, 200.0),
         (480.0, 1200.0),
     ] {
-        let (dl, _caps) = build_dock_sidebar_with_capacities(&model, (w, h), &theme);
+        let (dl, _bounds) = build_dock_sidebar_with_bounds(&model, (w, h), &theme);
         validate_draw_list(&dl).unwrap_or_else(|e| panic!("hidden dock failed ({w}x{h}): {e}"));
     }
 
-    let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 900.0), &theme);
-    assert!(caps.open_surfaces >= 3);
-    assert!(caps.hidden_terminals >= 6);
-    assert!(dl.texts.iter().any(|t| t.text == "GROUPS"));
+    let (dl, bounds) = build_dock_sidebar_with_bounds(&model, (240.0, 900.0), &theme);
+    assert!(bounds.open_surfaces.viewport_height >= bounds.open_surfaces.content_height);
+    assert!(bounds.hidden_terminals.viewport_height >= bounds.hidden_terminals.content_height);
+    assert!(all_texts(&dl).any(|t| t.text == "GROUPS"));
     assert!(dl.hit_boxes.iter().any(|h| h.id == "dock:group:stage-99-0"));
     assert!(dl
         .hit_boxes
@@ -345,12 +376,12 @@ fn dock_hidden_section_and_armed_kill_rows_validate_and_preserve_hit_precedence(
     // A group that isn't running has nothing to stop.
     let mut stopped = model.clone();
     stopped.hidden_terminals[0].open = false;
-    let (quiet, _) = build_dock_sidebar_with_capacities(&stopped, (240.0, 900.0), &theme);
+    let (quiet, _) = build_dock_sidebar_with_bounds(&stopped, (240.0, 900.0), &theme);
     assert!(!quiet
         .hit_boxes
         .iter()
         .any(|h| h.id.starts_with("dock:stop_group:")));
-    assert!(dl.texts.iter().any(|t| t.text == "KILL"));
+    assert!(all_texts(&dl).any(|t| t.text == "KILL"));
     assert!(dl.hit_boxes.iter().any(|h| h.id == "dock:hidden_list"));
 
     // Clicking left side of hidden row hits `dock:attach:<id>`, while kill button wins on right.
@@ -402,9 +433,9 @@ fn groups_header_renders_sort_and_hidden_toggle_pills_and_auto_hides_empty_other
     model.show_hidden_terminals = false;
     model.group_sort_label = String::new(); // empty defaults to "Host"
 
-    let (dl_off, caps_no_win) = build_dock_sidebar_with_capacities(&model, (240.0, 720.0), &theme);
+    let (dl_off, bounds_no_win) = build_dock_sidebar_with_bounds(&model, (240.0, 720.0), &theme);
     validate_draw_list(&dl_off).expect("groups header (hidden off) valid");
-    assert_eq!(caps_no_win.open_surfaces, 0);
+    assert_eq!(bounds_no_win.open_surfaces.viewport_height, 0.0);
     assert!(!dl_off.texts.iter().any(|t| t.text == "OTHER WINDOWS"));
     assert!(!dl_off.hit_boxes.iter().any(|h| h.id == "dock:surface_list"));
     assert!(dl_off.texts.iter().any(|t| t.text == "GROUPS"));
@@ -476,12 +507,13 @@ fn groups_header_renders_sort_and_hidden_toggle_pills_and_auto_hides_empty_other
     let dl_zero = build_dock_sidebar(&model, (240.0, 720.0), &theme);
     assert!(dl_zero.texts.iter().any(|t| t.text == "Hidden"));
 
-    // Auto-hiding empty OTHER WINDOWS gives GROUPS more visible row capacity than when windows exist.
+    // Auto-hiding empty OTHER WINDOWS gives GROUPS more vertical viewport than when windows exist.
     let mut with_win = sample_model(DockSide::Left);
     with_win.hidden_terminals = group_rows("default", 3);
-    let (_, caps_with_win) = build_dock_sidebar_with_capacities(&with_win, (240.0, 720.0), &theme);
+    let (_, bounds_with_win) = build_dock_sidebar_with_bounds(&with_win, (240.0, 720.0), &theme);
     assert!(
-        caps_no_win.hidden_terminals > caps_with_win.hidden_terminals,
+        bounds_no_win.hidden_terminals.viewport_height
+            > bounds_with_win.hidden_terminals.viewport_height,
         "auto-hiding empty OTHER WINDOWS should reclaim vertical space for GROUPS"
     );
 }
@@ -495,8 +527,8 @@ fn a_terminals_name_comes_before_its_path() {
         model.hidden_terminals[1].title = "outside1".into();
         model.hidden_terminals[1].subtitle = "~/dev/a-project/rmuxai".into();
         let dl = build_dock_sidebar(&model, (width, 900.0), &ThemeTokens::dark());
-        let name = dl.texts.iter().find(|t| t.text == "outside1").unwrap();
-        let path = dl.texts.iter().find(|t| t.text.ends_with("/rmuxai"));
+        let name = all_texts(&dl).find(|t| t.text == "outside1").unwrap();
+        let path = all_texts(&dl).find(|t| t.text.ends_with("/rmuxai"));
         let allowed = name.max_width.unwrap();
         assert!(allowed > approx_text_width("outside1", name.font_px) + 1.0);
         assert!(path.is_none_or(|p| name.pos[0] + allowed < p.pos[0]));
@@ -545,26 +577,20 @@ fn an_open_terminals_cross_hides_its_window_and_a_hidden_ones_kills() {
         row.rect[0] > group_hdr.rect[0],
         "child terminal row should indent under its group header"
     );
-    let boxed = dl
-        .rects
-        .iter()
+    let boxed = all_rects(&dl)
         .find(|r| r.rect == row.rect)
         .expect("its box");
     assert_eq!(boxed.border_width, 0.0);
     assert_eq!(boxed.fill[..3], theme.bg_selected.0[..3]);
     // Group header is a borderless tonal strip, and neither list container draws a border box.
-    let hdr_box = dl
-        .rects
-        .iter()
+    let hdr_box = all_rects(&dl)
         .find(|r| r.rect == group_hdr.rect)
         .expect("group header strip");
     assert_eq!(hdr_box.border_width, 0.0);
     for list_id in ["dock:surface_list", "dock:hidden_list"] {
         let list_hb = dl.hit_boxes.iter().find(|h| h.id == list_id).unwrap();
         assert!(
-            !dl.rects
-                .iter()
-                .any(|r| r.rect == list_hb.rect && r.border_width > 0.0),
+            !all_rects(&dl).any(|r| r.rect == list_hb.rect && r.border_width > 0.0),
             "{list_id} container must not draw an enclosing border"
         );
     }
@@ -579,9 +605,7 @@ fn an_open_terminals_cross_hides_its_window_and_a_hidden_ones_kills() {
         .iter()
         .find(|h| h.id == "dock:attach:g/0")
         .unwrap();
-    let armed_box = dl_armed
-        .rects
-        .iter()
+    let armed_box = all_rects(&dl_armed)
         .find(|r| r.rect == armed_row.rect)
         .expect("armed row box");
     assert!(armed_box.border_width > 0.0);
@@ -663,36 +687,33 @@ fn dock_apps_tab_renders_running_paused_faulted_rows_summary_and_hit_boxes() {
         (360.0, 900.0),
         (180.0, 180.0),
     ] {
-        let (dl, _) = build_dock_sidebar_with_capacities(&model, (w, h), &theme);
+        let (dl, _) = build_dock_sidebar_with_bounds(&model, (w, h), &theme);
         validate_draw_list(&dl).unwrap_or_else(|e| panic!("apps tab failed at ({w}x{h}): {e}"));
     }
 
-    let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 900.0), &theme);
-    assert_eq!(caps.open_surfaces, 0);
-    assert_eq!(caps.hidden_terminals, 0);
-    assert!(caps.live_apps >= 3);
+    let (dl, bounds) = build_dock_sidebar_with_bounds(&model, (240.0, 900.0), &theme);
+    assert_eq!(bounds.open_surfaces.viewport_height, 0.0);
+    assert_eq!(bounds.hidden_terminals.viewport_height, 0.0);
+    assert!(bounds.live_apps.viewport_height >= bounds.live_apps.content_height);
 
     // Tab bar shows the live count badge and hides Workspace-only sections.
-    assert!(dl.texts.iter().any(|t| t.text == "Apps 3"));
+    assert!(all_texts(&dl).any(|t| t.text == "Apps 3"));
     assert!(!dl.hit_boxes.iter().any(|h| h.id == "ws:1"));
     assert!(!dl.hit_boxes.iter().any(|h| h.id == "dock:surface_list"));
 
     // Summary strip shows running count and exclusive owners.
-    assert!(dl.texts.iter().any(|t| t.text == "1/3 running"));
-    assert!(dl
-        .texts
-        .iter()
-        .any(|t| t.text.contains("Arrange: arc_stage")));
+    assert!(all_texts(&dl).any(|t| t.text == "1/3 running"));
+    assert!(all_texts(&dl).any(|t| t.text.contains("Arrange: arc_stage")));
 
     // Status labels, fuel, and kept markers appear cleanly.
-    assert!(dl.texts.iter().any(|t| t.text == "RUNNING"));
-    assert!(dl.texts.iter().any(|t| t.text == "PAUSED"));
-    assert!(dl.texts.iter().any(|t| t.text == "FAULTED"));
-    assert!(dl.texts.iter().any(|t| t.text.contains("20k")));
-    assert!(dl.texts.iter().any(|t| t.text.contains("[ARR]")));
-    assert!(dl.texts.iter().any(|t| t.text == "Kept"));
-    assert!(dl.texts.iter().any(|t| t.text == "Kept*"));
-    assert!(dl.texts.iter().any(|t| t.text == "Keep"));
+    assert!(all_texts(&dl).any(|t| t.text == "RUNNING"));
+    assert!(all_texts(&dl).any(|t| t.text == "PAUSED"));
+    assert!(all_texts(&dl).any(|t| t.text == "FAULTED"));
+    assert!(all_texts(&dl).any(|t| t.text.contains("20k")));
+    assert!(all_texts(&dl).any(|t| t.text.contains("[ARR]")));
+    assert!(all_texts(&dl).any(|t| t.text == "Kept"));
+    assert!(all_texts(&dl).any(|t| t.text == "Kept*"));
+    assert!(all_texts(&dl).any(|t| t.text == "Keep"));
 
     // Calm borderless aesthetic: neither dock:app_list nor app cards draw outer borders.
     let list_hb = dl
@@ -700,10 +721,7 @@ fn dock_apps_tab_renders_running_paused_faulted_rows_summary_and_hit_boxes() {
         .iter()
         .find(|h| h.id == "dock:app_list")
         .expect("dock:app_list hit box");
-    assert!(!dl
-        .rects
-        .iter()
-        .any(|r| r.rect == list_hb.rect && r.border_width > 0.0));
+    assert!(!all_rects(&dl).any(|r| r.rect == list_hb.rect && r.border_width > 0.0));
     for name in ["arc_stage", "os_launcher", "broken_app"] {
         let toggle_id = format!("dock:app:toggle:{name}");
         let keep_id = format!("dock:app:keep:{name}");
@@ -714,9 +732,7 @@ fn dock_apps_tab_renders_running_paused_faulted_rows_summary_and_hit_boxes() {
             .iter()
             .find(|h| h.id == toggle_id)
             .unwrap_or_else(|| panic!("missing {toggle_id}"));
-        let row_rect = dl
-            .rects
-            .iter()
+        let row_rect = all_rects(&dl)
             .find(|r| r.rect == toggle_hb.rect)
             .expect("app row box");
         assert_eq!(row_rect.border_width, 0.0, "app row must be borderless");
@@ -814,18 +830,24 @@ fn dock_apps_tab_scroll_slicing_clamps_overshoot_and_reports_capacity() {
         total_count: 16,
         ..DockLiveSummary::default()
     };
-    model.live_app_scroll = 999;
+    model.live_app_scroll_px = 99999.0;
 
-    let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 480.0), &theme);
+    let (dl, bounds) = build_dock_sidebar_with_bounds(&model, (240.0, 480.0), &theme);
     validate_draw_list(&dl).expect("scrolled apps tab valid");
+    assert!(bounds.live_apps.max_scroll_px() > 0.0);
+    assert_eq!(dl.clips.len(), 1);
+    assert!(dl
+        .rects
+        .iter()
+        .any(|r| (r.rect[2] - crate::scroll::SCROLLBAR_WIDTH_PX).abs() < 0.05));
+    assert!(dl.texts.iter().any(|t| t.text == "16"));
     let app_hits: Vec<&str> = dl
         .hit_boxes
         .iter()
         .filter(|h| h.id.starts_with("dock:app:toggle:"))
         .map(|h| h.id.as_str())
         .collect();
-    assert!(caps.live_apps > 0 && caps.live_apps < 16);
-    assert_eq!(app_hits.len(), caps.live_apps);
+    assert!(!app_hits.is_empty() && app_hits.len() < 16);
     assert_eq!(app_hits.last().copied(), Some("dock:app:toggle:app_15"));
 }
 
@@ -945,11 +967,11 @@ fn dock_machine_headers_indented_groups_and_dimmed_hidden_only_rows_render_clean
     }
 
     let dl = build_dock_sidebar(&model, (240.0, 800.0), &theme);
-    assert!(dl.texts.iter().any(|t| t.text == "WORKSTATION"));
-    assert!(dl.texts.iter().any(|t| t.text == "local"));
-    assert!(dl.texts.iter().any(|t| t.text == "PEER-OFF"));
-    assert!(dl.texts.iter().any(|t| t.text == "offline"));
-    assert!(dl.texts.iter().any(|t| t.text == "2 hidden"));
+    assert!(all_texts(&dl).any(|t| t.text == "WORKSTATION"));
+    assert!(all_texts(&dl).any(|t| t.text == "local"));
+    assert!(all_texts(&dl).any(|t| t.text == "PEER-OFF"));
+    assert!(all_texts(&dl).any(|t| t.text == "offline"));
+    assert!(all_texts(&dl).any(|t| t.text == "2 hidden"));
 
     // Machine header fold hit box + `+` spawn-on-host button hit precedence.
     let m_hb = dl
@@ -995,8 +1017,8 @@ fn dock_machine_headers_indented_groups_and_dimmed_hidden_only_rows_render_clean
         .iter()
         .find(|h| h.id == "dock:group:rmux-bus")
         .expect("rmux-bus header");
-    let active_box = dl.rects.iter().find(|r| r.rect == grp_hb.rect).unwrap();
-    let dimmed_box = dl.rects.iter().find(|r| r.rect == bus_hb.rect).unwrap();
+    let active_box = all_rects(&dl).find(|r| r.rect == grp_hb.rect).unwrap();
+    let dimmed_box = all_rects(&dl).find(|r| r.rect == bus_hb.rect).unwrap();
     assert!(
         dimmed_box.fill[3] < active_box.fill[3],
         "hidden-only group fill alpha ({}) should be dimmer than active group ({})",

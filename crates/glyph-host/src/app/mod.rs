@@ -39,7 +39,7 @@ use glyph_port::{
     CompositorMessage, DebugOverlayFlags, ShaderSource, StageShaderKind, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_dock_collapsed_tab, build_dock_sidebar_with_capacities, build_empty_viewport_cue,
+    build_dock_collapsed_tab, build_dock_sidebar_with_bounds, build_empty_viewport_cue,
     DockHiddenTerminalEntry, DockLiveAppEntry, DockLiveSummary, DockSidebarModel, DockTab,
     EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, UiDrawList, UiTemplate,
 };

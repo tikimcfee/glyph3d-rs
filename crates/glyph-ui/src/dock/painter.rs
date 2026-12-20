@@ -3,8 +3,8 @@
 
 use super::{DockSide, DockSidebarModel, DockTab, DOCK_RESIZE_EDGE_PX};
 use crate::draw::{
-    approx_text_width, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList,
-    UiHitBox, UiRect, UiText,
+    approx_text_width, clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered,
+    UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
@@ -55,6 +55,7 @@ pub(super) struct TextStyle {
 
 pub(super) struct Painter<'a> {
     pub dl: UiDrawList,
+    pub active_clip: Option<UiClipRegion>,
     pub model: &'a DockSidebarModel,
     pub theme: &'a ThemeTokens,
     /// The surface's size. Every box is clipped to it.
@@ -113,6 +114,7 @@ impl<'a> Painter<'a> {
         };
         Self {
             dl: UiDrawList::with_capacity(w, h, rects_cap, texts_cap, hits_cap),
+            active_clip: None,
             model,
             theme,
             bounds: (w, h),
@@ -128,26 +130,69 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Draw a box and return the part of it inside the dock, or `None` when none of it is.
+    /// Open a hardware-clipped scroll viewport so subsequent boxes/texts route into `UiClipRegion`
+    /// and hit boxes are clipped strictly to `rect`.
+    pub fn begin_clip(&mut self, rect: [f32; 4], est_rows: usize) {
+        debug_assert!(self.active_clip.is_none());
+        self.active_clip = Some(UiClipRegion {
+            rect,
+            rects: Vec::with_capacity(est_rows * 4),
+            texts: Vec::with_capacity(est_rows * 4),
+        });
+    }
+
+    /// Finish the active scroll viewport and push it to `dl.clips` when non-empty.
+    pub fn end_clip(&mut self) {
+        if let Some(clip) = self.active_clip.take() {
+            if !clip.rects.is_empty() || !clip.texts.is_empty() {
+                self.dl.clips.push(clip);
+            }
+        }
+    }
+
+    /// Clip `rect` against canvas bounds when unclipped, or preserve full widget geometry inside
+    /// an active [`UiClipRegion`] so GPU scissor clips rounded borders cleanly.
+    pub fn clip_rect(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
+        if self.active_clip.is_some() {
+            if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+                Some(rect)
+            } else {
+                None
+            }
+        } else {
+            clip_to_bounds(rect, self.bounds)
+        }
+    }
+
+    /// Draw a box and return its rect, or `None` when empty/out of bounds.
     pub fn boxed(&mut self, rect: [f32; 4], style: BoxStyle) -> Option<[f32; 4]> {
-        let r = clip_to_bounds(rect, self.bounds)?;
-        self.dl.rects.push(UiRect {
+        let r = self.clip_rect(rect)?;
+        let prim = UiRect {
             rect: r,
-            fill: style.fill.0,
-            border: style.border.0,
+            fill: clean_color(style.fill.0),
+            border: clean_color(style.border.0),
             border_width: safe_border(style.border_width, r),
             radius: safe_radius(style.radius, r),
             corners: 0,
             z: style.z,
-        });
+        };
+        if let Some(clip) = self.active_clip.as_mut() {
+            clip.rects.push(prim);
+        } else {
+            self.dl.rects.push(prim);
+        }
         Some(r)
     }
 
     pub fn hit(&mut self, id: impl Into<String>, rect: [f32; 4]) {
-        self.dl.hit_boxes.push(UiHitBox {
-            id: id.into(),
-            rect,
-        });
+        if let Some(clip) = &self.active_clip {
+            self.dl.push_clipped_hit_box(id, rect, clip.rect);
+        } else {
+            self.dl.hit_boxes.push(UiHitBox {
+                id: id.into(),
+                rect,
+            });
+        }
     }
 
     pub fn text(
@@ -157,14 +202,19 @@ impl<'a> Painter<'a> {
         max_width: f32,
         style: TextStyle,
     ) {
-        self.dl.texts.push(UiText {
+        let prim = UiText {
             pos,
             text: text.into(),
-            color: style.color.0,
+            color: clean_color(style.color.0),
             font_px: style.px,
-            max_width: Some(max_width),
+            max_width: Some(clean_non_neg(max_width)),
             z: style.z,
-        });
+        };
+        if let Some(clip) = self.active_clip.as_mut() {
+            clip.texts.push(prim);
+        } else {
+            self.dl.texts.push(prim);
+        }
     }
 
     /// Text at `x`, centered vertically in `rect`.

@@ -753,12 +753,13 @@ impl CommandPalette {
         self.scroll.on_line_delta(lines_down, now)
     }
 
-    /// Advance discrete/keyboard scroll ease by `dt_secs`; returns `false` at 0 Hz idle.
-    pub fn step_scroll(&mut self, dt_secs: f32) -> bool {
+    /// Advance discrete/keyboard scroll ease by `dt_secs`, returning `(moved, still_animating)`.
+    /// `moved` is `true` even on the final snapping frame so hosts always paint the settled offset.
+    pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {
         if !self.open {
-            return false;
+            return (false, false);
         }
-        self.scroll.step(dt_secs)
+        self.scroll.step_with_change(dt_secs)
     }
 
     /// Snap any in-flight scroll ease immediately (used when `anim.enabled == false`).

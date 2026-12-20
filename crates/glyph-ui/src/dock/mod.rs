@@ -210,12 +210,27 @@ pub struct DockLiveSummary {
     pub boot_errors: Vec<(String, String)>,
 }
 
-/// Visible row capacities reported by [`build_dock_sidebar_with_capacities`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DockListCapacities {
-    pub open_surfaces: usize,
-    pub hidden_terminals: usize,
-    pub live_apps: usize,
+/// Pixel `(content_height, viewport_height)` scroll bounds for one scrollable list in the dock.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DockViewportBounds {
+    pub content_height: f32,
+    pub viewport_height: f32,
+}
+
+impl DockViewportBounds {
+    /// Maximum legal vertical scroll offset `(content_height - viewport_height).max(0.0)`.
+    #[must_use]
+    pub fn max_scroll_px(self) -> f32 {
+        (self.content_height - self.viewport_height).max(0.0)
+    }
+}
+
+/// Pixel scroll bounds reported by [`build_dock_sidebar_with_bounds`] for all three dock lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DockListScrollBounds {
+    pub open_surfaces: DockViewportBounds,
+    pub hidden_terminals: DockViewportBounds,
+    pub live_apps: DockViewportBounds,
 }
 
 /// Data model for the expanded Stage dock sidebar surface.
@@ -239,15 +254,15 @@ pub struct DockSidebarModel {
     pub notice: Option<(String, [f32; 4])>,
     /// Open windows/surfaces across workspaces on this output.
     pub surfaces: Vec<DockSurfaceEntry>,
-    /// First visible row index in `surfaces` (for wheel scrolling).
+    /// Vertical pixel scroll offset in `surfaces` (`0.0..=max_scroll_px`).
     #[serde(default)]
-    pub surface_scroll: usize,
+    pub surface_scroll_px: f32,
     /// Live detached `g3d-termd` terminals in this namespace not currently open on Stage.
     #[serde(default)]
     pub hidden_terminals: Vec<DockHiddenTerminalEntry>,
-    /// First visible row index in `hidden_terminals` (for wheel scrolling).
+    /// Vertical pixel scroll offset in `hidden_terminals` (`0.0..=max_scroll_px`).
     #[serde(default)]
-    pub hidden_scroll: usize,
+    pub hidden_scroll_px: f32,
     /// True while dragging the dock header to move Left <-> Right.
     #[serde(default)]
     pub moving: bool,
@@ -263,9 +278,9 @@ pub struct DockSidebarModel {
     /// Loaded resident live programs displayed when `active_tab == DockTab::Apps`.
     #[serde(default)]
     pub live_apps: Vec<DockLiveAppEntry>,
-    /// First visible row index in `live_apps` (for wheel scrolling).
+    /// Vertical pixel scroll offset in `live_apps` (`0.0..=max_scroll_px`).
     #[serde(default)]
-    pub live_app_scroll: usize,
+    pub live_app_scroll_px: f32,
     /// True when fleet agent spawning is available (`+ New` opens Spawn Modal instead of `+ Term`).
     #[serde(default)]
     pub fleet_enabled: bool,
@@ -280,19 +295,10 @@ pub struct DockSidebarModel {
     pub group_sort_label: String,
 }
 
-/// Clamp `scroll` so the open-surfaces list never scrolls past its final page.
-#[must_use]
-pub fn clamp_surface_scroll(scroll: usize, total: usize, visible: usize) -> usize {
-    if visible == 0 || total <= visible {
-        0
-    } else {
-        scroll.min(total - visible)
-    }
-}
-
 /// Build the expanded movable left/right Stage dock sidebar surface.
 ///
-/// Emits deterministic, non-overlapping SDF rects, Slug text runs, and interactive hit boxes:
+/// Emits deterministic, non-overlapping SDF rects, Slug text runs, GPU-clipped list regions, and
+/// interactive hit boxes:
 /// - Header drag handle (`dock:drag_move`), side-flip (`dock:flip_side`), collapse (`dock:toggle_collapse`)
 /// - Workspace pills (`ws:<id>`)
 /// - Utility row (`dock:spawn_agent` when `fleet_enabled` else `dock:spawn_terminal`,
@@ -308,38 +314,26 @@ pub fn build_dock_sidebar(
     size: (f32, f32),
     theme: &ThemeTokens,
 ) -> UiDrawList {
-    build_dock_sidebar_with_capacity(model, size, theme).0
+    build_dock_sidebar_with_bounds(model, size, theme).0
 }
 
-/// Build the expanded Stage dock sidebar and also return the exact number of open-surface rows
-/// (`max_visible`) that fit in the list viewport at `size`, so callers can clamp scroll offsets
-/// without dead-zone overshoot.
+/// Build the expanded Stage dock sidebar and return exact pixel `(content_height, viewport_height)`
+/// bounds for each scrollable list (`OTHER WINDOWS`, `GROUPS`, `RESIDENT APPS`) so callers can
+/// sync [`ScrollState`](crate::scroll::ScrollState) cleanly.
 #[must_use]
-pub fn build_dock_sidebar_with_capacity(
+pub fn build_dock_sidebar_with_bounds(
     model: &DockSidebarModel,
     size: (f32, f32),
     theme: &ThemeTokens,
-) -> (UiDrawList, usize) {
-    let (dl, caps) = build_dock_sidebar_with_capacities(model, size, theme);
-    (dl, caps.open_surfaces)
-}
-
-/// Build the expanded Stage dock sidebar and return how many rows fit in each of its lists: the
-/// other windows, and the groups with their terminals.
-#[must_use]
-pub fn build_dock_sidebar_with_capacities(
-    model: &DockSidebarModel,
-    size: (f32, f32),
-    theme: &ThemeTokens,
-) -> (UiDrawList, DockListCapacities) {
+) -> (UiDrawList, DockListScrollBounds) {
     let mut dock = Painter::new(model, size, theme);
     if dock.background().is_none() {
-        return (dock.dl, DockListCapacities::default());
+        return (dock.dl, DockListScrollBounds::default());
     }
     dock.header();
     dock.tab_bar();
     dock.notice();
-    let capacities = match model.active_tab {
+    let bounds = match model.active_tab {
         DockTab::Workspace => {
             dock.workspaces();
             dock.controls();
@@ -349,7 +343,7 @@ pub fn build_dock_sidebar_with_capacities(
     };
     dock.footer();
     dock.resize_edge();
-    (dock.dl, capacities)
+    (dock.dl, bounds)
 }
 
 /// Build the compact vertically centered edge pull-tab shown when the dock sidebar is collapsed.

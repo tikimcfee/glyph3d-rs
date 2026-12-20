@@ -1040,10 +1040,10 @@ impl StageApp {
         for stage in route_wheel(&view) {
             let consumed = match stage {
                 WheelStage::Palette => self.palette_wheel(output_id, delta),
-                WheelStage::Viewer => self.viewer_wheel(output_id, pt, dy),
-                WheelStage::Guide => self.guide_wheel(output_id, pt, dy),
-                WheelStage::Settings => self.settings_wheel(output_id, pt, dy),
-                WheelStage::Dock => self.dock_wheel(output_id, pt, dy),
+                WheelStage::Viewer => self.viewer_wheel(output_id, pt, delta),
+                WheelStage::Guide => self.guide_wheel(output_id, pt, delta),
+                WheelStage::Settings => self.settings_wheel(output_id, pt, delta),
+                WheelStage::Dock => self.dock_wheel(output_id, pt, delta),
                 WheelStage::AltZoom => {
                     self.alt_zoom(output_id, dy);
                     true
@@ -1059,62 +1059,82 @@ impl StageApp {
         }
     }
 
-    fn viewer_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {
-        let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
+    fn viewer_wheel(&mut self, output_id: OutputId, pt: Vec2, delta: MouseScrollDelta) -> bool {
+        let Some((viewport, scale)) = self
+            .screens
+            .get(output_id)
+            .map(|s| (s.logical_size, s.scale_factor))
+        else {
             return false;
         };
+        let wheel = crate::input::VerticalWheel::from_winit(delta, scale);
         let (consumed, redraw) =
             self.viewer
-                .handle_scroll(pt, viewport, dy, &self.live_config.theme);
+                .handle_scroll(pt, viewport, wheel, Instant::now(), &self.live_config.theme);
         if consumed && redraw {
             self.screens.mark_redraw(output_id);
         }
         consumed
     }
 
-    fn guide_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {
-        let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
+    fn guide_wheel(&mut self, output_id: OutputId, pt: Vec2, delta: MouseScrollDelta) -> bool {
+        let Some((viewport, scale)) = self
+            .screens
+            .get(output_id)
+            .map(|s| (s.logical_size, s.scale_factor))
+        else {
             return false;
         };
+        let wheel = crate::input::VerticalWheel::from_winit(delta, scale);
         let (consumed, redraw) =
             self.guide
-                .handle_scroll(pt, viewport, dy, &self.live_config.theme);
+                .handle_scroll(pt, viewport, wheel, Instant::now(), &self.live_config.theme);
         if consumed && redraw {
             self.screens.mark_redraw(output_id);
         }
         consumed
     }
 
-    fn settings_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {
-        let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
+    fn settings_wheel(&mut self, output_id: OutputId, pt: Vec2, delta: MouseScrollDelta) -> bool {
+        let Some((viewport, scale)) = self
+            .screens
+            .get(output_id)
+            .map(|s| (s.logical_size, s.scale_factor))
+        else {
             return false;
         };
-        let (consumed, redraw) =
-            self.settings
-                .handle_scroll(pt, viewport, dy, &self.live_config, &self.keybinds);
+        let wheel = crate::input::VerticalWheel::from_winit(delta, scale);
+        let (consumed, redraw) = self.settings.handle_scroll(
+            pt,
+            viewport,
+            wheel,
+            Instant::now(),
+            &self.live_config,
+            &self.keybinds,
+            &self.live_config.theme,
+        );
         if consumed && redraw {
             self.screens.mark_redraw(output_id);
         }
         consumed
     }
 
-    fn dock_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {
+    fn dock_wheel(&mut self, output_id: OutputId, pt: Vec2, delta: MouseScrollDelta) -> bool {
+        let scale = self.screens.get(output_id).map_or(1.0, |s| s.scale_factor);
+        let wheel = crate::input::VerticalWheel::from_winit(delta, scale);
         let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
-        let bounds =
-            self.outputs
-                .get(&output_id)
-                .map_or(crate::dock::DockScrollBounds::default(), |o| {
-                    crate::dock::DockScrollBounds {
-                        surfaces: o.dock_surface_bounds,
-                        hidden: o.dock_hidden_bounds,
-                        apps: o.dock_app_bounds,
-                    }
-                });
+        let bounds = self
+            .outputs
+            .get(&output_id)
+            .map_or(glyph_ui::DockListScrollBounds::default(), |o| {
+                o.dock_scroll_bounds
+            });
         let consumed = self.dock.on_mouse_wheel_in_dock(
             pt,
             dock.map(|r| r.rect),
             dock.map(|r| r.draw_list.as_ref()),
-            dy,
+            wheel,
+            Instant::now(),
             bounds,
         );
         if consumed {

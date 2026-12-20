@@ -15,28 +15,36 @@
 //!   means the finger moves downward (`Top` calls `on_pixel_delta(-dy_px)`, `Bottom` calls
 //!   `on_pixel_delta(dy_px)`), decreasing [`ScrollState::view_top_px`] consistently in both
 //!   modes.
-//! - **Discrete mouse wheel (`on_line_delta`)**: snappy exponential ease-out (`24.0/s`, ~100ms
-//!   settle) with gentle rapid-flick acceleration (consecutive same-direction notches within
-//!   `160ms` ramp smoothly up to `2.5x`, resetting immediately on pause or direction reversal).
+//! - **Discrete mouse wheel (`on_line_delta`)**: crisp exponential ease-out (`40.0/s`, ~95–110ms
+//!   settle) with an immediate Frame-1 opening advance from rest (zero ease-in or 1-frame latency on
+//!   60–240 Hz displays) and mild rapid-flick acceleration (consecutive same-direction notches
+//!   within `120ms` ramp smoothly up to `1.75x`, resetting immediately on pause or reversal).
 //! - **Keyboard selection follow (`ensure_visible`)**: brings the selected content span `[y0, y1]`
 //!   plus a subtle lookahead margin into view (either animated or immediate snap).
 //! - **0 Hz idle (`step`)**: eases `offset_px -> target_px`, snaps within `snap_epsilon_px`
-//!   (default `0.25px`), and returns `false` once settled so hosts render zero idle frames.
+//!   (default `0.5px`), and returns `false` once settled so hosts render zero idle frames.
 
 use std::time::{Duration, Instant};
 
+use crate::draw::{clean_color, clip_to_bounds, safe_radius, UiDrawList, UiRect};
+use crate::theme::ThemeTokens;
+
 /// Pixel threshold below which `offset_px` snaps to `target_px` (0 Hz idle).
-pub const SCROLL_SNAP_EPSILON_PX: f32 = 0.25;
+pub const SCROLL_SNAP_EPSILON_PX: f32 = 0.5;
 /// Default discrete wheel step per line notch in logical pixels.
 pub const DEFAULT_LINE_HEIGHT_PX: f32 = 34.0;
-/// Exponential ease-out rate (1/s) for discrete wheel & keyboard scroll (~100ms settle).
-pub const DISCRETE_SCROLL_EASE_RATE: f32 = 24.0;
+/// Exponential ease-out rate (1/s) for discrete wheel & keyboard scroll (~95–110ms crisp settle).
+pub const DISCRETE_SCROLL_EASE_RATE: f32 = 40.0;
 /// Maximum interval between same-direction discrete notches for rapid-flick acceleration.
-pub const RAPID_FLICK_WINDOW: Duration = Duration::from_millis(160);
+pub const RAPID_FLICK_WINDOW: Duration = Duration::from_millis(120);
 /// Maximum multiplier for consecutive rapid discrete wheel notches.
-pub const RAPID_FLICK_MAX_MULT: f32 = 2.5;
+pub const RAPID_FLICK_MAX_MULT: f32 = 1.75;
 /// Per-notch ramp increment for rapid discrete wheel flicks.
-pub const RAPID_FLICK_STEP: f32 = 0.35;
+pub const RAPID_FLICK_STEP: f32 = 0.20;
+/// Shared slim scrollbar thumb width in logical pixels across all Stage scrollable surfaces.
+pub const SCROLLBAR_WIDTH_PX: f32 = 4.0;
+/// Shared right-hand horizontal gutter reserved when a scrollable viewport overflows.
+pub const SCROLLBAR_GUTTER_PX: f32 = 10.0;
 
 /// Which end of the scrollable content corresponds to `offset_px == 0.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -191,6 +199,13 @@ impl ScrollState {
     #[must_use]
     pub fn config(&self) -> ScrollConfig {
         self.config
+    }
+
+    /// Update the discrete wheel step per line notch (e.g. after content font zoom).
+    pub fn set_line_height(&mut self, line_height_px: f32) {
+        if line_height_px.is_finite() && line_height_px > 0.0 {
+            self.config.line_height_px = line_height_px;
+        }
     }
 
     /// Current rendered vertical scroll offset from the anchor origin in logical pixels
@@ -348,28 +363,32 @@ impl ScrollState {
     }
 
     /// Apply a discrete mouse-wheel delta in lines (`> 0` increases `target_px`, `< 0` decreases
-    /// `target_px`) with snappy exponential ease-out and gentle rapid-flick acceleration (up to
-    /// `config.rapid_flick_max_mult`, resetting immediately on pause or direction reversal).
+    /// `target_px`) with crisp exponential ease-out, immediate Frame-1 kick from rest, and gentle
+    /// rapid-flick acceleration (up to `config.rapid_flick_max_mult`, resetting immediately on pause
+    /// or direction reversal).
     pub fn on_line_delta(&mut self, lines_y: f32, now: Instant) -> bool {
         if !lines_y.is_finite() || lines_y == 0.0 {
             return false;
         }
+        let was_animating = self.is_animating();
         let sign: i8 = if lines_y > 0.0 { 1 } else { -1 };
         let consecutive_same_dir = self.last_wheel_sign == sign
             && self.last_wheel_at.is_some_and(|t| {
                 now.saturating_duration_since(t) <= self.config.rapid_flick_window
             });
-        if consecutive_same_dir {
+        let reversed = if consecutive_same_dir {
             self.flick_mult = (self.flick_mult + self.config.rapid_flick_step)
                 .min(self.config.rapid_flick_max_mult);
+            false
         } else {
-            let reversed = self.last_wheel_sign != 0 && self.last_wheel_sign != sign;
+            let rev = self.last_wheel_sign != 0 && self.last_wheel_sign != sign;
             self.flick_mult = 1.0;
-            if reversed {
+            if rev {
                 // Reversing wheel direction cancels any remaining forward ease immediately.
                 self.target_px = self.offset_px;
             }
-        }
+            rev
+        };
         self.last_wheel_sign = sign;
         self.last_wheel_at = Some(now);
 
@@ -378,6 +397,9 @@ impl ScrollState {
         let next_target = (self.target_px + delta_px).clamp(0.0, max);
         let changed = (self.target_px - next_target).abs() > 1e-4;
         self.target_px = next_target;
+        if changed && (!was_animating || reversed) {
+            self.kick_opening_step();
+        }
         changed || self.is_animating()
     }
 
@@ -490,16 +512,23 @@ impl ScrollState {
             self.target_px = next;
             changed
         } else {
+            let was_animating = self.is_animating();
             let changed = (self.target_px - next).abs() > 1e-4;
             self.target_px = next;
+            if changed && !was_animating {
+                self.kick_opening_step();
+            }
             changed || self.is_animating()
         }
     }
 
-    /// Advance exponential ease-out by `dt_secs`. Snaps within `config.snap_epsilon_px` (default
-    /// [`SCROLL_SNAP_EPSILON_PX`]) and returns `false` when fully settled (0 Hz idle).
-    pub fn step(&mut self, dt_secs: f32) -> bool {
+    /// Advance exponential ease-out by `dt_secs`, returning `(moved, still_animating)`.
+    ///
+    /// `moved` is `true` even on the final settling frame that snaps `offset_px` to `target_px`
+    /// so callers always paint the settled pixel position before going 0 Hz idle.
+    pub fn step_with_change(&mut self, dt_secs: f32) -> (bool, bool) {
         let max = self.max_scroll_px();
+        let before = self.offset_px;
         self.offset_px = self.offset_px.clamp(0.0, max);
         self.target_px = self.target_px.clamp(0.0, max);
 
@@ -507,7 +536,7 @@ impl ScrollState {
         let eps = self.config.snap_epsilon_px;
         if !diff.is_finite() || diff.abs() <= eps {
             self.offset_px = self.target_px;
-            return false;
+            return ((self.offset_px - before).abs() > 1e-4, false);
         }
         let dt = if dt_secs.is_finite() {
             dt_secs.clamp(0.0, 0.1)
@@ -519,10 +548,36 @@ impl ScrollState {
         let next = (prev + diff * alpha).clamp(0.0, max);
         if (alpha > 0.0 && next == prev) || (self.target_px - next).abs() <= eps {
             self.offset_px = self.target_px;
-            false
+            ((self.offset_px - before).abs() > 1e-4, false)
         } else {
             self.offset_px = next;
-            true
+            ((self.offset_px - before).abs() > 1e-4, true)
+        }
+    }
+
+    /// Advance exponential ease-out by `dt_secs`. Snaps within `config.snap_epsilon_px` (default
+    /// [`SCROLL_SNAP_EPSILON_PX`]) and returns `false` when fully settled (0 Hz idle).
+    pub fn step(&mut self, dt_secs: f32) -> bool {
+        self.step_with_change(dt_secs).1
+    }
+
+    /// Advance `offset_px` by one crisp opening fraction (~36% at `40/s`) when starting a discrete
+    /// impulse from rest so Frame 1 is always the largest step across 60–240 Hz displays (zero
+    /// ease-in and zero dead latency frame).
+    fn kick_opening_step(&mut self) {
+        let max = self.max_scroll_px();
+        let diff = self.target_px - self.offset_px;
+        let eps = self.config.snap_epsilon_px;
+        if !diff.is_finite() || diff.abs() <= eps {
+            self.offset_px = self.target_px;
+            return;
+        }
+        let alpha = 1.0 - (-self.config.ease_rate / 90.0).exp();
+        let next = (self.offset_px + diff * alpha).clamp(0.0, max);
+        if (self.target_px - next).abs() <= eps {
+            self.offset_px = self.target_px;
+        } else {
+            self.offset_px = next;
         }
     }
 
@@ -531,6 +586,58 @@ impl ScrollState {
         self.last_wheel_sign = 0;
         self.flick_mult = 1.0;
     }
+}
+
+/// Paint Stage's shared slim rounded scrollbar thumb along the right edge of `viewport` whenever
+/// `content_height > viewport[3] + 0.5`. Returns `true` when a thumb was emitted.
+pub fn paint_scrollbar(
+    dl: &mut UiDrawList,
+    viewport: [f32; 4],
+    content_height: f32,
+    offset_px: f32,
+    bounds: (f32, f32),
+    theme: &ThemeTokens,
+    z: f32,
+) -> bool {
+    if !content_height.is_finite()
+        || !viewport[2].is_finite()
+        || !viewport[3].is_finite()
+        || content_height <= 0.0
+        || viewport[2] <= SCROLLBAR_WIDTH_PX + 4.0
+        || viewport[3] < 12.0
+    {
+        return false;
+    }
+    let max_scroll = (content_height - viewport[3]).max(0.0);
+    if max_scroll <= 0.5 {
+        return false;
+    }
+    let pad_y = 4.0_f32.min(viewport[3] * 0.15);
+    let track_h = (viewport[3] - pad_y * 2.0).max(8.0);
+    let min_thumb = 20.0_f32.min(track_h);
+    let thumb_h = (track_h * (viewport[3] / content_height)).clamp(min_thumb, track_h);
+    let clean_offset = if offset_px.is_finite() {
+        offset_px.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    let frac = (clean_offset / max_scroll).clamp(0.0, 1.0);
+    let thumb_x = viewport[0] + viewport[2] - SCROLLBAR_WIDTH_PX - 2.0;
+    let thumb_y = viewport[1] + pad_y + (track_h - thumb_h) * frac;
+    let Some(thumb) = clip_to_bounds([thumb_x, thumb_y, SCROLLBAR_WIDTH_PX, thumb_h], bounds)
+    else {
+        return false;
+    };
+    dl.rects.push(UiRect {
+        rect: thumb,
+        fill: clean_color(theme.text_muted.with_alpha(0.42).0),
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: safe_radius(SCROLLBAR_WIDTH_PX * 0.5, thumb),
+        corners: 0,
+        z,
+    });
+    true
 }
 
 #[cfg(test)]
@@ -543,16 +650,20 @@ mod tests {
         s.set_bounds(1200.0, 400.0);
         let t0 = Instant::now();
 
-        // Start a discrete wheel ease first.
+        // Start a discrete wheel ease first: Frame 1 immediately advances from rest (zero ease-in).
         assert!(s.on_line_delta(2.0, t0));
         assert!(s.is_animating());
-        assert_eq!(s.offset_px(), 0.0);
+        let after_kick = s.offset_px();
+        assert!(
+            after_kick > 0.0 && after_kick < 2.0 * DEFAULT_LINE_HEIGHT_PX,
+            "expected immediate Frame-1 advance from rest, got {after_kick}"
+        );
         assert!((s.target_px() - 2.0 * DEFAULT_LINE_HEIGHT_PX).abs() < 1e-3);
 
-        // Continuous trackpad pixel scroll jumps 1:1 from offset_px and cancels the ease.
+        // Continuous trackpad pixel scroll jumps 1:1 from current offset_px and cancels the ease.
         assert!(s.on_pixel_delta(37.5));
-        assert!((s.offset_px() - 37.5).abs() < 1e-4);
-        assert!((s.target_px() - 37.5).abs() < 1e-4);
+        assert!((s.offset_px() - (after_kick + 37.5)).abs() < 1e-3);
+        assert!((s.target_px() - (after_kick + 37.5)).abs() < 1e-3);
         assert!(!s.is_animating());
         assert!(!s.step(0.016));
 
@@ -882,5 +993,97 @@ mod tests {
         assert_eq!(b.max_scroll_px(), 0.0);
         assert_eq!(b.offset_px(), 0.0);
         assert_eq!(b.target_px(), 0.0);
+    }
+
+    #[test]
+    fn discrete_wheel_has_monotonic_deceleration_zero_ease_in_and_crisp_settle() {
+        for hz in [60.0_f32, 120.0_f32, 240.0_f32] {
+            let dt = 1.0 / hz;
+            let mut s = ScrollState::new();
+            s.set_bounds(2000.0, 400.0);
+            let t0 = Instant::now();
+
+            assert!(s.on_line_delta(1.0, t0));
+            let frame1 = s.offset_px();
+            assert!(frame1 > 0.0, "{hz}Hz: frame 1 must move immediately");
+
+            // Even if tick_frame fires 2ms later (dt starvation after cursor hover), Frame 1 +
+            // subsequent refresh frames must remain strictly decelerating with no ease-in.
+            let mut prev_step = frame1;
+            let mut elapsed = 0.0_f32;
+            let settled_changed;
+            loop {
+                let before = s.offset_px();
+                let (moved, animating) = s.step_with_change(dt);
+                let delta = s.offset_px() - before;
+                elapsed += dt;
+                if animating {
+                    assert!(moved);
+                    assert!(
+                        delta <= prev_step + 1e-3,
+                        "{hz}Hz ease-in detected: step {delta} > prev {prev_step}"
+                    );
+                    prev_step = delta;
+                } else {
+                    settled_changed = moved;
+                    break;
+                }
+                assert!(elapsed < 0.25, "{hz}Hz settle took too long ({elapsed}s)");
+            }
+            assert!(
+                settled_changed,
+                "{hz}Hz: final snapping step must report moved=true for final frame paint"
+            );
+            assert!(
+                (s.offset_px() - DEFAULT_LINE_HEIGHT_PX).abs() < 1e-4,
+                "{hz}Hz must settle cleanly on target"
+            );
+            assert!(
+                elapsed <= 0.14,
+                "{hz}Hz crisp glide should settle within 140ms, took {elapsed:.3}s"
+            );
+            assert_eq!(s.step_with_change(dt), (false, false));
+        }
+    }
+
+    #[test]
+    fn paint_scrollbar_only_emits_on_overflow_and_validates() {
+        let theme = ThemeTokens::dark();
+        let mut dl = UiDrawList::new(400.0, 300.0);
+        // No overflow -> nothing drawn.
+        assert!(!paint_scrollbar(
+            &mut dl,
+            [10.0, 10.0, 380.0, 280.0],
+            200.0,
+            0.0,
+            (400.0, 300.0),
+            &theme,
+            0.25,
+        ));
+        assert!(dl.rects.is_empty());
+
+        // Overflow -> slim 4px thumb positioned at top then bottom.
+        assert!(paint_scrollbar(
+            &mut dl,
+            [10.0, 10.0, 380.0, 200.0],
+            800.0,
+            0.0,
+            (400.0, 300.0),
+            &theme,
+            0.25,
+        ));
+        assert!(paint_scrollbar(
+            &mut dl,
+            [10.0, 10.0, 380.0, 200.0],
+            800.0,
+            600.0,
+            (400.0, 300.0),
+            &theme,
+            0.25,
+        ));
+        assert_eq!(dl.rects.len(), 2);
+        assert!((dl.rects[0].rect[2] - SCROLLBAR_WIDTH_PX).abs() < 1e-4);
+        assert!(dl.rects[1].rect[1] > dl.rects[0].rect[1]);
+        crate::validate_draw_list(&dl).expect("scrollbar draw list valid");
     }
 }

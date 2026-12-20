@@ -10,25 +10,28 @@
 //!   origins cleanly without coupling to OS commands or network I/O).
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use glam::Vec2;
 use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
-    build_guide, guide_content_width_px_for, guide_link_at, guide_visible_lines_for,
-    layout_document, layout_guide_section_with_aspect, layout_plain_text_with_aspect,
-    parse_guide_link_hit, DocumentMode, GuideDisplayLine, GuideLineKind, GuideModel, GuideSection,
-    GuideTabItem, LinkKind, ThemeTokens, UiDrawList, CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX,
-    GUIDE_DEFAULT_SIZE,
+    build_guide, guide_content_width_px_for, guide_layout_metrics, guide_link_at, layout_document,
+    layout_guide_section_with_aspect, layout_plain_text_with_aspect, parse_guide_link_hit,
+    DocumentMode, GuideDisplayLine, GuideLayoutMetrics, GuideLineKind, GuideModel, GuideSection,
+    GuideTabItem, LinkKind, ScrollState, ThemeTokens, UiDrawList, CONTENT_MAX_FONT_PX,
+    CONTENT_MIN_FONT_PX, GUIDE_DEFAULT_SIZE,
 };
 use glyph_wm::Rect2D;
 use winit::keyboard::{Key, KeyCode, NamedKey};
 use winit::window::CursorIcon;
 
+use crate::input::VerticalWheel;
 use crate::links::{load_local_viewer_file, LinkOrigin, LoadedViewerFile};
 
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
 const MAX_HISTORY_DEPTH: usize = 64;
-const WHEEL_SCROLL_LINES: usize = 3;
+const DEFAULT_BODY_WHEEL_STEP_PX: f32 = 60.0;
+const SIDEBAR_WHEEL_STEP_PX: f32 = 48.0;
 /// Step size (logical px) for File Viewer interactive content zoom.
 pub const VIEWER_ZOOM_STEP_PX: f32 = 2.0;
 
@@ -108,7 +111,8 @@ struct ViewerDoc {
     plain_text: Option<String>,
     active_section: usize,
     focus_line: Option<u32>,
-    scroll_offset: usize,
+    scroll: ScrollState,
+    sidebar_scroll: ScrollState,
     /// One-shot line number to center once the live viewport dimensions are known.
     pending_center_line: Option<u32>,
     /// Present when this document is a large-remote-file confirmation prompt.
@@ -229,38 +233,50 @@ impl FileViewerWindow {
             (None, None) => false,
             _ => true,
         };
+        let mut theme_probe = ThemeTokens::dark();
+        theme_probe.font_px = theme_font_px;
+        let win_size = self.window_size(self.last_viewport);
         let old_anchor = self.current.as_ref().map(|doc| {
             let old_model = self.build_model(self.last_viewport, theme_font_px);
-            let top_src_line = old_model
-                .lines
-                .get(doc.scroll_offset)
-                .and_then(|l| l.source_line);
-            (doc.scroll_offset, old_model.lines.len(), top_src_line)
+            let old_metrics = guide_layout_metrics(&old_model, win_size, &theme_probe);
+            let top_idx = (doc.scroll.offset_px() / old_metrics.line_height.max(1.0))
+                .floor()
+                .max(0.0) as usize;
+            let top_src_line = old_model.lines.get(top_idx).and_then(|l| l.source_line);
+            (
+                doc.scroll.offset_px(),
+                old_metrics.body_content_height,
+                top_src_line,
+            )
         });
         self.content_font_override = normalized;
         let new_eff = self.effective_font_px(theme_font_px);
         if (new_eff - old_eff).abs() > 1e-3 {
-            if let Some((old_scroll, old_total, top_src_line)) = old_anchor {
-                let win_size = self.window_size(self.last_viewport);
+            if let Some((old_scroll_px, old_content_h, top_src_line)) = old_anchor {
                 let new_model = self.build_model(self.last_viewport, theme_font_px);
-                let new_visible = guide_visible_lines_for(win_size, new_eff).max(1);
-                let new_max = new_model.lines.len().saturating_sub(new_visible);
-                let anchored = if let Some(src_line) = top_src_line {
+                let new_metrics = guide_layout_metrics(&new_model, win_size, &theme_probe);
+                let anchored_px = if let Some(src_line) = top_src_line {
                     new_model
                         .lines
                         .iter()
                         .position(|l| l.source_line.is_some_and(|n| n >= src_line))
-                        .unwrap_or(new_max)
-                        .min(new_max)
-                } else if old_total > 0 {
-                    let frac = (old_scroll as f32 / old_total as f32).clamp(0.0, 1.0);
-                    (frac * new_model.lines.len() as f32).round() as usize
+                        .map_or(new_metrics.body_max_scroll_px, |idx| {
+                            idx as f32 * new_metrics.line_height
+                        })
+                } else if old_content_h > 0.0 {
+                    let frac = (old_scroll_px / old_content_h).clamp(0.0, 1.0);
+                    frac * new_metrics.body_content_height
                 } else {
-                    0
+                    0.0
                 }
-                .min(new_max);
+                .clamp(0.0, new_metrics.body_max_scroll_px);
                 if let Some(doc) = self.current.as_mut() {
-                    doc.scroll_offset = anchored;
+                    doc.scroll.set_line_height(new_metrics.line_height * 3.0);
+                    doc.scroll.set_bounds(
+                        new_metrics.body_content_height,
+                        new_metrics.body_viewport[3],
+                    );
+                    doc.scroll.set_offset_px(anchored_px);
                 }
             }
             self.last_draw = None;
@@ -399,7 +415,8 @@ impl FileViewerWindow {
             plain_text: (loaded.mode == DocumentMode::PlainText).then_some(loaded.text),
             active_section: 0,
             focus_line: clean_line,
-            scroll_offset: 0,
+            scroll: ScrollState::with_line_height(DEFAULT_BODY_WHEEL_STEP_PX),
+            sidebar_scroll: ScrollState::with_line_height(SIDEBAR_WHEEL_STEP_PX),
             pending_center_line: clean_line,
             large_confirm: None,
         };
@@ -493,6 +510,25 @@ impl FileViewerWindow {
         self.last_draw = None;
     }
 
+    /// Advance body and TOC sidebar smooth-scroll animations by `dt_secs`.
+    /// Returns `(moved, still_animating)`.
+    pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {
+        let Some(doc) = self.current.as_mut() else {
+            return (false, false);
+        };
+        let (m1, a1) = doc.scroll.step_with_change(dt_secs);
+        let (m2, a2) = doc.sidebar_scroll.step_with_change(dt_secs);
+        (m1 || m2, a1 || a2)
+    }
+
+    /// Immediately settle body and TOC sidebar smooth-scroll animations (when animations are off).
+    pub fn snap_scroll(&mut self) -> bool {
+        let Some(doc) = self.current.as_mut() else {
+            return false;
+        };
+        doc.scroll.snap() | doc.sidebar_scroll.snap()
+    }
+
     /// Clear transient drag, pointer capture, and search focus on OS blur or palette open.
     pub fn on_blur(&mut self) -> bool {
         let mut changed = false;
@@ -534,26 +570,30 @@ impl FileViewerWindow {
         (r.width, r.height)
     }
 
-    fn apply_pending_center(&mut self, viewport: (f32, f32), font_px: f32) {
+    fn apply_pending_center(&mut self, viewport: (f32, f32), theme: &ThemeTokens) {
         let Some(target_line) = self.current.as_ref().and_then(|d| d.pending_center_line) else {
             return;
         };
-        let win_size = self.window_size(viewport);
-        let eff_px = self.effective_font_px(font_px);
-        let model = self.build_model(viewport, font_px);
-        let visible = guide_visible_lines_for(win_size, eff_px).max(1);
-        let max_s = model.lines.len().saturating_sub(visible);
+        let rect = self.rect(viewport);
+        let model = self.build_model(viewport, theme.font_px);
+        let metrics = guide_layout_metrics(&model, (rect.width, rect.height), theme);
         let hit_idx = model
             .lines
             .iter()
             .position(|l| l.source_line == Some(target_line))
             .unwrap_or_else(|| {
                 // For Markdown (no 1:1 source gutter), estimate proportionally by line number.
-                (target_line.saturating_sub(1) as usize).min(max_s)
+                let approx_max_idx =
+                    (metrics.body_max_scroll_px / metrics.line_height.max(1.0)).ceil() as usize;
+                (target_line.saturating_sub(1) as usize).min(approx_max_idx)
             });
-        let centered = hit_idx.saturating_sub(visible / 3).min(max_s);
+        let target_px = (hit_idx as f32 * metrics.line_height - metrics.body_viewport[3] / 3.0)
+            .clamp(0.0, metrics.body_max_scroll_px);
         if let Some(doc) = self.current.as_mut() {
-            doc.scroll_offset = centered;
+            doc.scroll.set_line_height(metrics.line_height * 3.0);
+            doc.scroll
+                .set_bounds(metrics.body_content_height, metrics.body_viewport[3]);
+            doc.scroll.set_offset_px(target_px);
             doc.pending_center_line = None;
         }
     }
@@ -692,8 +732,6 @@ impl FileViewerWindow {
         let content_w = guide_content_width_px_for(win_size, show_sidebar);
         let laid = self.laid_out(doc, content_w, eff_px);
         let lines = laid.lines.clone();
-        let visible = guide_visible_lines_for(win_size, eff_px).max(1);
-        let scroll_offset = doc.scroll_offset.min(lines.len().saturating_sub(visible));
 
         let (tabs, active_title, search_match_count) = match &laid.search {
             None => {
@@ -735,15 +773,31 @@ impl FileViewerWindow {
             search_focused: self.search_focused,
             search_match_count,
             lines,
-            scroll_offset,
+            scroll_px: doc.scroll.offset_px(),
+            sidebar_scroll_px: doc.sidebar_scroll.offset_px(),
         }
     }
 
-    fn max_scroll_for(&self, viewport: (f32, f32), font_px: f32) -> usize {
-        let eff_px = self.effective_font_px(font_px);
-        let model = self.build_model(viewport, font_px);
-        let visible = guide_visible_lines_for(self.window_size(viewport), eff_px).max(1);
-        model.lines.len().saturating_sub(visible)
+    fn sync_scroll_bounds(
+        &mut self,
+        viewport: (f32, f32),
+        theme: &ThemeTokens,
+    ) -> (Rect2D, GuideModel, GuideLayoutMetrics) {
+        self.last_viewport = viewport;
+        self.last_font_px = theme.font_px;
+        let rect = self.rect(viewport);
+        let mut model = self.build_model(viewport, theme.font_px);
+        let metrics = guide_layout_metrics(&model, (rect.width, rect.height), theme);
+        if let Some(doc) = self.current.as_mut() {
+            doc.scroll.set_line_height(metrics.line_height * 3.0);
+            doc.scroll
+                .set_bounds(metrics.body_content_height, metrics.body_viewport[3]);
+            doc.sidebar_scroll
+                .set_bounds(metrics.sidebar_content_height, metrics.sidebar_viewport[3]);
+            model.scroll_px = doc.scroll.offset_px();
+            model.sidebar_scroll_px = doc.sidebar_scroll.offset_px();
+        }
+        (rect, model, metrics)
     }
 
     fn step_section(&mut self, delta: isize) {
@@ -760,7 +814,9 @@ impl FileViewerWindow {
         };
         if next != doc.active_section || !self.search_query.is_empty() {
             doc.active_section = next;
-            doc.scroll_offset = 0;
+            doc.scroll.reset();
+            let (y0, y1) = GuideLayoutMetrics::sidebar_tab_span(next);
+            doc.sidebar_scroll.ensure_visible(y0, y1, 12.0, true);
             self.search_query.clear();
             self.search_focused = false;
         }
@@ -875,7 +931,7 @@ impl FileViewerWindow {
             if !self.search_query.is_empty() {
                 self.search_query.clear();
                 if let Some(doc) = self.current.as_mut() {
-                    doc.scroll_offset = 0;
+                    doc.scroll.reset();
                 }
                 self.search_focused = false;
                 return ViewerOutcome::Redraw;
@@ -909,7 +965,7 @@ impl FileViewerWindow {
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
                     if let Some(doc) = self.current.as_mut() {
-                        doc.scroll_offset = 0;
+                        doc.scroll.reset();
                     }
                 }
                 return ViewerOutcome::Redraw;
@@ -934,6 +990,7 @@ impl FileViewerWindow {
 
         if code == Some(KeyCode::Tab) || matches!(logical, Key::Named(NamedKey::Tab)) {
             let prev = self.current.as_ref().map(|d| d.active_section);
+            let _ = self.sync_scroll_bounds(viewport, theme);
             self.step_section(if mods.shift { -1 } else { 1 });
             return if self.current.as_ref().map(|d| d.active_section) != prev {
                 ViewerOutcome::Redraw
@@ -943,39 +1000,42 @@ impl FileViewerWindow {
         }
 
         // Scroll navigation.
-        let win_size = self.window_size(viewport);
-        let eff_px = self.effective_font_px(theme.font_px);
-        let visible = guide_visible_lines_for(win_size, eff_px).max(1);
-        let page = visible.saturating_sub(2).max(1);
-        let max_s = self.max_scroll_for(viewport, theme.font_px);
-        let cur_scroll = self.current.as_ref().map_or(0, |d| d.scroll_offset);
-        let mut next_scroll = cur_scroll;
-        let mut scroll_key = true;
-
-        if code == Some(KeyCode::ArrowUp) || matches!(logical, Key::Named(NamedKey::ArrowUp)) {
-            next_scroll = cur_scroll.saturating_sub(1);
-        } else if code == Some(KeyCode::ArrowDown)
-            || matches!(logical, Key::Named(NamedKey::ArrowDown))
-        {
-            next_scroll = (cur_scroll + 1).min(max_s);
-        } else if code == Some(KeyCode::PageUp) || matches!(logical, Key::Named(NamedKey::PageUp)) {
-            next_scroll = cur_scroll.saturating_sub(page);
-        } else if code == Some(KeyCode::PageDown)
-            || matches!(logical, Key::Named(NamedKey::PageDown))
-        {
-            next_scroll = (cur_scroll + page).min(max_s);
-        } else if code == Some(KeyCode::Home) || matches!(logical, Key::Named(NamedKey::Home)) {
-            next_scroll = 0;
-        } else if code == Some(KeyCode::End) || matches!(logical, Key::Named(NamedKey::End)) {
-            next_scroll = max_s;
-        } else {
-            scroll_key = false;
-        }
-        if scroll_key {
-            if let Some(doc) = self.current.as_mut() {
-                doc.scroll_offset = next_scroll;
-            }
-            return if next_scroll != cur_scroll {
+        let is_up =
+            code == Some(KeyCode::ArrowUp) || matches!(logical, Key::Named(NamedKey::ArrowUp));
+        let is_down =
+            code == Some(KeyCode::ArrowDown) || matches!(logical, Key::Named(NamedKey::ArrowDown));
+        let is_pgup =
+            code == Some(KeyCode::PageUp) || matches!(logical, Key::Named(NamedKey::PageUp));
+        let is_pgdn =
+            code == Some(KeyCode::PageDown) || matches!(logical, Key::Named(NamedKey::PageDown));
+        let is_home = code == Some(KeyCode::Home) || matches!(logical, Key::Named(NamedKey::Home));
+        let is_end = code == Some(KeyCode::End) || matches!(logical, Key::Named(NamedKey::End));
+        if is_up || is_down || is_pgup || is_pgdn || is_home || is_end {
+            let (_, _, metrics) = self.sync_scroll_bounds(viewport, theme);
+            let moved = if let Some(doc) = self.current.as_mut() {
+                let step_px = doc.scroll.config().line_height_px.max(1.0);
+                let line_delta = metrics.line_height / step_px;
+                let page_px =
+                    (metrics.body_viewport[3] - metrics.line_height * 2.0).max(metrics.line_height);
+                let page_delta = page_px / step_px;
+                let now = Instant::now();
+                if is_up {
+                    doc.scroll.on_line_delta(-line_delta, now)
+                } else if is_down {
+                    doc.scroll.on_line_delta(line_delta, now)
+                } else if is_pgup {
+                    doc.scroll.on_line_delta(-page_delta, now)
+                } else if is_pgdn {
+                    doc.scroll.on_line_delta(page_delta, now)
+                } else if is_home {
+                    doc.scroll.set_offset_px(0.0)
+                } else {
+                    doc.scroll.set_offset_px(doc.scroll.max_scroll_px())
+                }
+            } else {
+                false
+            };
+            return if moved {
                 ViewerOutcome::Redraw
             } else {
                 ViewerOutcome::Ignored
@@ -1003,7 +1063,7 @@ impl FileViewerWindow {
         {
             if self.search_query.pop().is_some() {
                 if let Some(doc) = self.current.as_mut() {
-                    doc.scroll_offset = 0;
+                    doc.scroll.reset();
                 }
                 return ViewerOutcome::Redraw;
             }
@@ -1035,7 +1095,7 @@ impl FileViewerWindow {
         }
         self.search_query.clear();
         if let Some(doc) = self.current.as_mut() {
-            doc.scroll_offset = 0;
+            doc.scroll.reset();
         }
         ViewerOutcome::Redraw
     }
@@ -1058,7 +1118,7 @@ impl FileViewerWindow {
         }
         if changed {
             if let Some(doc) = self.current.as_mut() {
-                doc.scroll_offset = 0;
+                doc.scroll.reset();
             }
             ViewerOutcome::Redraw
         } else {
@@ -1074,12 +1134,8 @@ impl FileViewerWindow {
     ) -> (Rect2D, UiDrawList) {
         self.last_viewport = viewport;
         self.last_font_px = theme.font_px;
-        self.apply_pending_center(viewport, theme.font_px);
-        let rect = self.rect(viewport);
-        let model = self.build_model(viewport, theme.font_px);
-        if let Some(doc) = self.current.as_mut() {
-            doc.scroll_offset = model.scroll_offset;
-        }
+        self.apply_pending_center(viewport, theme);
+        let (rect, model, _) = self.sync_scroll_bounds(viewport, theme);
         let dl = build_guide(&model, (rect.width, rect.height), theme);
         self.last_draw = Some(dl.clone());
         (rect, dl)
@@ -1151,39 +1207,15 @@ impl FileViewerWindow {
             "guide:search:clear" => {
                 self.search_query.clear();
                 if let Some(doc) = self.current.as_mut() {
-                    doc.scroll_offset = 0;
+                    doc.scroll.reset();
                 }
                 self.search_focused = true;
                 ViewerOutcome::Redraw
             }
-            "guide:scroll_up" => {
-                let Some(doc) = self.current.as_mut() else {
-                    return (true, ViewerOutcome::Ignored);
-                };
-                let prev = doc.scroll_offset;
-                doc.scroll_offset = doc.scroll_offset.saturating_sub(WHEEL_SCROLL_LINES);
-                if doc.scroll_offset != prev {
-                    ViewerOutcome::Redraw
-                } else {
-                    ViewerOutcome::Ignored
-                }
-            }
-            "guide:scroll_down" => {
-                let max_s = self.max_scroll_for(viewport, theme.font_px);
-                let Some(doc) = self.current.as_mut() else {
-                    return (true, ViewerOutcome::Ignored);
-                };
-                let prev = doc.scroll_offset;
-                doc.scroll_offset = (doc.scroll_offset + WHEEL_SCROLL_LINES).min(max_s);
-                if doc.scroll_offset != prev {
-                    ViewerOutcome::Redraw
-                } else {
-                    ViewerOutcome::Ignored
-                }
-            }
             "guide:prev_section" => {
                 let prev = self.current.as_ref().map(|d| d.active_section);
                 let had_q = !self.search_query.is_empty();
+                let _ = self.sync_scroll_bounds(viewport, theme);
                 self.step_section(-1);
                 if self.current.as_ref().map(|d| d.active_section) != prev || had_q {
                     ViewerOutcome::Redraw
@@ -1194,6 +1226,7 @@ impl FileViewerWindow {
             "guide:next_section" => {
                 let prev = self.current.as_ref().map(|d| d.active_section);
                 let had_q = !self.search_query.is_empty();
+                let _ = self.sync_scroll_bounds(viewport, theme);
                 self.step_section(1);
                 if self.current.as_ref().map(|d| d.active_section) != prev || had_q {
                     ViewerOutcome::Redraw
@@ -1233,10 +1266,13 @@ impl FileViewerWindow {
                     .strip_prefix("guide:tab:")
                     .or_else(|| other.strip_prefix("guide:jump:"))
                 {
+                    let _ = self.sync_scroll_bounds(viewport, theme);
                     if let Some(doc) = self.current.as_mut() {
                         if let Some(idx) = doc.sections.iter().position(|s| s.id == sec_id) {
                             doc.active_section = idx;
-                            doc.scroll_offset = 0;
+                            doc.scroll.reset();
+                            let (y0, y1) = GuideLayoutMetrics::sidebar_tab_span(idx);
+                            doc.sidebar_scroll.ensure_visible(y0, y1, 12.0, true);
                             self.search_query.clear();
                             self.search_focused = false;
                             ViewerOutcome::Redraw
@@ -1295,8 +1331,6 @@ impl FileViewerWindow {
                 if id == "guide:close"
                     || id == "guide:nav:back"
                     || id == "guide:search:clear"
-                    || id == "guide:scroll_up"
-                    || id == "guide:scroll_down"
                     || id == "guide:prev_section"
                     || id == "guide:next_section"
                     || id.starts_with("guide:link:")
@@ -1326,12 +1360,14 @@ impl FileViewerWindow {
         consumed
     }
 
-    /// Handle scroll wheel inside the File Viewer window.
+    /// Handle scroll wheel or trackpad inside the File Viewer window (independent left TOC rail
+    /// when overflowing, otherwise document body).
     pub fn handle_scroll(
         &mut self,
         pt: Vec2,
         viewport: (f32, f32),
-        dy: f32,
+        wheel: VerticalWheel,
+        now: Instant,
         theme: &ThemeTokens,
     ) -> (bool, bool) {
         if !self.is_open() {
@@ -1341,17 +1377,26 @@ impl FileViewerWindow {
         if !rect.contains(pt) {
             return (false, false);
         }
-        let max_s = self.max_scroll_for(viewport, theme.font_px);
+        let (_, _, metrics) = self.sync_scroll_bounds(viewport, theme);
+        let local_x = pt.x - rect.x;
+        let local_y = pt.y - rect.y;
+        let sb = metrics.sidebar_viewport;
+        let in_scrollable_sidebar = metrics.sidebar_max_scroll_px > 0.5
+            && sb[2] > 0.0
+            && sb[3] > 0.0
+            && local_x >= sb[0]
+            && local_x <= sb[0] + sb[2]
+            && local_y >= sb[1]
+            && local_y <= sb[1] + sb[3];
         let Some(doc) = self.current.as_mut() else {
             return (true, false);
         };
-        let prev = doc.scroll_offset;
-        if dy < 0.0 {
-            doc.scroll_offset = (doc.scroll_offset + WHEEL_SCROLL_LINES).min(max_s);
-        } else if dy > 0.0 {
-            doc.scroll_offset = doc.scroll_offset.saturating_sub(WHEEL_SCROLL_LINES);
-        }
-        (true, doc.scroll_offset != prev)
+        let moved = if in_scrollable_sidebar {
+            wheel.apply(&mut doc.sidebar_scroll, now)
+        } else {
+            wheel.apply(&mut doc.scroll, now)
+        };
+        (true, moved)
     }
 }
 
@@ -1438,10 +1483,10 @@ mod tests {
         let (rect2, dl2) = viewer.build_draw_list(vp, &theme);
         validate_draw_list(&dl2).expect("valid viewer plain_text draw list");
         // Verify scroll auto-centered around line 45 (not stuck at 0).
-        let scroll = viewer.current.as_ref().expect("doc").scroll_offset;
+        let scroll_px = viewer.current.as_ref().expect("doc").scroll.offset_px();
         assert!(
-            scroll > 10 && scroll < 45,
-            "expected centered scroll, got {scroll}"
+            scroll_px > 200.0 && scroll_px < 900.0,
+            "expected centered pixel scroll, got {scroll_px}"
         );
 
         // Click `< Back` button to return to README.md.
@@ -1478,16 +1523,25 @@ mod tests {
                 .and_then(|d| d.pending_center_line),
             None
         );
-        let visible_small = guide_visible_lines_for(
-            small_viewer.window_size(small_vp),
-            small_viewer.effective_font_px(big_font_theme.font_px),
-        )
-        .max(1);
-        let scroll_small = small_viewer.current.as_ref().expect("doc").scroll_offset;
+        let eff_small = small_viewer.effective_font_px(big_font_theme.font_px);
+        let line_h_small = glyph_ui::guide_line_height(eff_small);
+        let scroll_small_px = small_viewer
+            .current
+            .as_ref()
+            .expect("doc")
+            .scroll
+            .offset_px();
+        let vp_small_h = small_viewer
+            .current
+            .as_ref()
+            .expect("doc")
+            .scroll
+            .viewport_height();
+        let line45_y = 44.0 * line_h_small;
         assert!(
-            44 >= scroll_small && 44 < scroll_small + visible_small,
-            "line 45 (idx 44) must be inside visible window {scroll_small}..{}",
-            scroll_small + visible_small
+            line45_y >= scroll_small_px && line45_y < scroll_small_px + vp_small_h,
+            "line 45 (y={line45_y}) must be inside visible pixel window {scroll_small_px}..{}",
+            scroll_small_px + vp_small_h
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -1580,7 +1634,7 @@ mod tests {
         let (_, again) = viewer.build_draw_list(vp, &theme);
         assert_eq!(again, first);
         assert_eq!(kept(&viewer), layout);
-        viewer.current.as_mut().unwrap().scroll_offset = 37;
+        viewer.current.as_mut().unwrap().scroll.set_offset_px(740.0);
         let (_, scrolled) = viewer.build_draw_list(vp, &theme);
         assert_eq!(
             kept(&viewer),
@@ -1590,7 +1644,8 @@ mod tests {
         assert_ne!(scrolled, first);
         let mut afresh = FileViewerWindow::new();
         afresh.open_loaded(plain_file("a.txt", 400), LinkOrigin::Local, None, false);
-        afresh.current.as_mut().unwrap().scroll_offset = 37;
+        let _ = afresh.build_draw_list(vp, &theme);
+        afresh.current.as_mut().unwrap().scroll.set_offset_px(740.0);
         assert_eq!(afresh.build_draw_list(vp, &theme).1, scrolled);
 
         // Each of these changes what the layout reads, and the drawing follows it.
@@ -1608,8 +1663,16 @@ mod tests {
         viewer.search_query = "line 399".into();
         let (_, searched) = viewer.build_draw_list(narrow, &theme);
         assert_ne!(kept(&viewer), layout, "a search kept the unfiltered lines");
-        assert!(searched.texts.iter().any(|t| t.text.contains("line 399")));
-        assert!(!searched.texts.iter().any(|t| t.text.contains("line 12:")));
+        assert!(searched
+            .texts
+            .iter()
+            .chain(searched.clips.iter().flat_map(|c| c.texts.iter()))
+            .any(|t| t.text.contains("line 399")));
+        assert!(!searched
+            .texts
+            .iter()
+            .chain(searched.clips.iter().flat_map(|c| c.texts.iter()))
+            .any(|t| t.text.contains("line 12:")));
 
         // Another document, then back: each is laid out as itself.
         let layout = kept(&viewer);
@@ -1617,8 +1680,16 @@ mod tests {
         viewer.open_loaded(plain_file("b.txt", 50), LinkOrigin::Local, None, true);
         let (_, other) = viewer.build_draw_list(narrow, &theme);
         assert_ne!(kept(&viewer), layout);
-        assert!(other.texts.iter().any(|t| t.text.contains("b.txt line 1:")));
-        assert!(!other.texts.iter().any(|t| t.text.contains("a.txt line")));
+        assert!(other
+            .texts
+            .iter()
+            .chain(other.clips.iter().flat_map(|c| c.texts.iter()))
+            .any(|t| t.text.contains("b.txt line 1:")));
+        assert!(!other
+            .texts
+            .iter()
+            .chain(other.clips.iter().flat_map(|c| c.texts.iter()))
+            .any(|t| t.text.contains("a.txt line")));
     }
 
     #[test]
@@ -1643,8 +1714,11 @@ mod tests {
         );
         let _ = viewer.build_draw_list(vp, &theme);
         assert_eq!(viewer.effective_font_px(theme.font_px), 13.0);
-        let scroll_at_13 = viewer.current.as_ref().expect("doc").scroll_offset;
-        assert!(scroll_at_13 > 0, "focus_line=60 must scroll into document");
+        let scroll_at_13 = viewer.current.as_ref().expect("doc").scroll.offset_px();
+        assert!(
+            scroll_at_13 > 0.0,
+            "focus_line=60 must scroll into document"
+        );
 
         // Scale across 10px, 13px, 24px, 36px: zero panic, draw lists emit scaled text, and
         // scroll stays anchored near source line 60.
@@ -1654,11 +1728,14 @@ mod tests {
             let (_rect, dl) = viewer.build_draw_list(vp, &theme);
             let (_, _, code_px) = glyph_ui::content_font_sizes(px);
             assert!(
-                dl.texts.iter().any(|t| (t.font_px - code_px).abs() < 0.05),
+                dl.texts
+                    .iter()
+                    .chain(dl.clips.iter().flat_map(|c| c.texts.iter()))
+                    .any(|t| (t.font_px - code_px).abs() < 0.05),
                 "viewer source lines must render at {code_px}px for base {px}px"
             );
             assert!(
-                viewer.current.as_ref().expect("doc").scroll_offset > 0,
+                viewer.current.as_ref().expect("doc").scroll.offset_px() > 0.0,
                 "scroll must stay re-anchored in document at {px}px"
             );
         }
@@ -1673,5 +1750,43 @@ mod tests {
         assert!((reset_px - 19.5).abs() < 0.01);
         let (_rect, dl) = viewer.build_draw_list(vp, &theme);
         assert!(!dl.texts.is_empty());
+    }
+
+    #[test]
+    fn viewer_smooth_wheel_trackpad_and_back_history_preserve_per_doc_scroll() {
+        let theme = ThemeTokens::dark();
+        let vp = (1400.0, 900.0);
+        let mut viewer = FileViewerWindow::new();
+        viewer.open_loaded(plain_file("first.rs", 200), LinkOrigin::Local, None, false);
+        let (rect, dl) = viewer.build_draw_list(vp, &theme);
+        let body_pt = hit_center(rect, &dl, "guide:body");
+        let now = Instant::now();
+
+        let (c, r) = viewer.handle_scroll(body_pt, vp, VerticalWheel::Lines(2.0), now, &theme);
+        assert!(c && r);
+        for _ in 0..40 {
+            let (_, anim) = viewer.step_scroll(1.0 / 120.0);
+            if !anim {
+                break;
+            }
+        }
+        let settled = viewer.current.as_ref().expect("doc").scroll.offset_px();
+        assert!((settled - 120.0).abs() < 0.5);
+
+        let (c2, r2) = viewer.handle_scroll(body_pt, vp, VerticalWheel::Pixels(23.5), now, &theme);
+        assert!(c2 && r2);
+        let after_trackpad = viewer.current.as_ref().expect("doc").scroll.offset_px();
+        assert!((after_trackpad - 143.5).abs() < 0.5);
+
+        // Open a second doc on history stack, scroll it, then go `< Back`: first doc keeps its
+        // exact pixel scroll position!
+        viewer.open_loaded(plain_file("second.rs", 120), LinkOrigin::Local, None, true);
+        let _ = viewer.build_draw_list(vp, &theme);
+        assert_eq!(
+            viewer.current.as_ref().expect("doc").scroll.offset_px(),
+            0.0
+        );
+        assert!(viewer.go_back());
+        assert!((viewer.current.as_ref().expect("doc").scroll.offset_px() - 143.5).abs() < 0.5);
     }
 }

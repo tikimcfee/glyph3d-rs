@@ -34,22 +34,23 @@ pub use display_width::{
     display_width, grapheme_clusters, truncate_to_cols, truncate_with_ellipsis, GraphemeClusters,
 };
 pub use dock::{
-    build_dock_collapsed_tab, build_dock_sidebar, build_dock_sidebar_with_capacities,
-    build_dock_sidebar_with_capacity, clamp_surface_scroll, DockHiddenTerminalEntry,
-    DockListCapacities, DockLiveAppEntry, DockLiveSummary, DockSide, DockSidebarModel,
-    DockSurfaceEntry, DockTab, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
+    build_dock_collapsed_tab, build_dock_sidebar, build_dock_sidebar_with_bounds,
+    DockHiddenTerminalEntry, DockListScrollBounds, DockLiveAppEntry, DockLiveSummary, DockSide,
+    DockSidebarModel, DockSurfaceEntry, DockTab, DockViewportBounds, DOCK_COLLAPSED_TAB_SIZE,
+    DOCK_RESIZE_EDGE_PX,
 };
 pub use draw::{UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText};
 pub use guide::{
     build_guide, clean_inline_markdown, content_font_sizes, content_source_gutter_width,
-    guide_content_width_px, guide_content_width_px_for, guide_line_height, guide_link_at,
-    guide_rendered_links, guide_source_gutter_width, guide_visible_lines, guide_visible_lines_for,
-    layout_document, layout_guide_section, layout_guide_section_with_aspect,
-    layout_markdown_snippet, layout_plain_text, layout_plain_text_with_aspect,
-    parse_guide_link_hit, parse_guide_markdown, parse_inline_spans, slugify_heading, wrap_chars,
-    wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine, GuideLineKind, GuideModel,
-    GuideSection, GuideTabItem, InlineSpan, InlineStyle, RenderedGuideLink, WrappedLinkSpan,
-    CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX, DEFAULT_CHAR_ASPECT, GUIDE_DEFAULT_SIZE,
+    guide_content_width_px, guide_content_width_px_for, guide_layout_metrics, guide_line_height,
+    guide_link_at, guide_rendered_links, guide_source_gutter_width, guide_visible_lines,
+    guide_visible_lines_for, layout_document, layout_guide_section,
+    layout_guide_section_with_aspect, layout_markdown_snippet, layout_plain_text,
+    layout_plain_text_with_aspect, parse_guide_link_hit, parse_guide_markdown, parse_inline_spans,
+    slugify_heading, wrap_chars, wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine,
+    GuideLayoutMetrics, GuideLineKind, GuideModel, GuideSection, GuideTabItem, InlineSpan,
+    InlineStyle, RenderedGuideLink, WrappedLinkSpan, CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX,
+    DEFAULT_CHAR_ASPECT, GUIDE_DEFAULT_SIZE,
 };
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
 pub use links::{
@@ -69,13 +70,15 @@ pub use plugin_wire::{
     WindowFrameInput, MAX_PLUGIN_CLIPS,
 };
 pub use scroll::{
-    ScrollAnchor, ScrollConfig, ScrollState, DEFAULT_LINE_HEIGHT_PX, DISCRETE_SCROLL_EASE_RATE,
-    RAPID_FLICK_MAX_MULT, RAPID_FLICK_STEP, RAPID_FLICK_WINDOW, SCROLL_SNAP_EPSILON_PX,
+    paint_scrollbar, ScrollAnchor, ScrollConfig, ScrollState, DEFAULT_LINE_HEIGHT_PX,
+    DISCRETE_SCROLL_EASE_RATE, RAPID_FLICK_MAX_MULT, RAPID_FLICK_STEP, RAPID_FLICK_WINDOW,
+    SCROLLBAR_GUTTER_PX, SCROLLBAR_WIDTH_PX, SCROLL_SNAP_EPSILON_PX,
 };
 pub use settings::{
-    build_settings, settings_visible_rows, SettingsKeybindRow, SettingsModel, SettingsPaneContent,
-    SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel, SettingsSearchItem,
-    SettingsSearchModel, SettingsStatusTone, SettingsTabItem, SETTINGS_DEFAULT_SIZE,
+    build_settings, settings_list_metrics, SettingsKeybindRow, SettingsListMetrics, SettingsModel,
+    SettingsPaneContent, SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel,
+    SettingsSearchItem, SettingsSearchModel, SettingsStatusTone, SettingsTabItem,
+    SETTINGS_DEFAULT_SIZE,
 };
 pub use spawn_modal::{
     build_spawn_modal, SpawnField, SpawnHarnessChoice, SpawnHostChoice, SpawnModalModel, SpawnMode,

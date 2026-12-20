@@ -14,7 +14,7 @@ use glyph_wm::{
     CameraProjection, HitTarget, LayerSurfaceId, OutputId, Rect2D, SurfaceId, WindowId, WmAction,
     WmState, WorkspaceId,
 };
-use winit::event::{ElementState, KeyEvent, MouseButton as WinitMouseButton};
+use winit::event::{ElementState, KeyEvent, MouseButton as WinitMouseButton, MouseScrollDelta};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 use crate::live_config::MacosOptionAsAlt;
@@ -23,6 +23,40 @@ use crate::StageModKey;
 const ORBIT_SENSITIVITY_RAD_PER_PX: f32 = 0.0065;
 const MIN_PITCH_RAD: f32 = -1.45;
 const MAX_PITCH_RAD: f32 = 1.45;
+
+/// Normalized vertical scroll wheel input preserving exact trackpad logical pixels vs discrete
+/// mouse-wheel line notches. Positive values scroll **down** (increasing `ScrollState::offset_px`
+/// for top-anchored lists and documents).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VerticalWheel {
+    Pixels(f32),
+    Lines(f32),
+}
+
+impl VerticalWheel {
+    /// Convert a raw winit [`MouseScrollDelta`] into normalized logical scroll input using the
+    /// output's `scale_factor`.
+    #[must_use]
+    pub fn from_winit(delta: MouseScrollDelta, scale_factor: f32) -> Self {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.max(0.5)
+        } else {
+            1.0
+        };
+        match delta {
+            MouseScrollDelta::PixelDelta(p) => Self::Pixels(-(p.y as f32) / scale),
+            MouseScrollDelta::LineDelta(_, y) => Self::Lines(-y),
+        }
+    }
+
+    /// Apply this scroll event directly to a top-anchored [`glyph_ui::ScrollState`].
+    pub fn apply(self, scroll: &mut glyph_ui::ScrollState, now: std::time::Instant) -> bool {
+        match self {
+            Self::Pixels(px) => scroll.on_pixel_delta(px),
+            Self::Lines(lines) => scroll.on_line_delta(lines, now),
+        }
+    }
+}
 
 /// High-level host command matched by the WM keymap or chosen in the command palette.
 #[derive(Clone, Debug, PartialEq)]

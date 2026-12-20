@@ -2,12 +2,13 @@
 //! and pointer interaction controller (resize-edge drag, left/right move drag, scroll, and clicks).
 
 use std::collections::{BTreeSet, HashSet};
+use std::time::Instant;
 
 use glam::Vec2;
 use glyph_port::MouseButton;
 use glyph_ui::{
-    clamp_surface_scroll, DockSide, DockSurfaceEntry, DockTab, UiDrawList, DOCK_COLLAPSED_TAB_SIZE,
-    DOCK_RESIZE_EDGE_PX,
+    DockListScrollBounds, DockSide, DockSurfaceEntry, DockTab, DockViewportBounds, ScrollState,
+    UiDrawList, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
 };
 use glyph_wm::{
     LayerAnchor, LayerSurfaceId, OutputId, Rect2D, Window, WindowId, WmAction, WmState,
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use winit::window::CursorIcon;
 
 use crate::context_menu::MenuTarget;
-use crate::input::parse_hud_hit_action;
+use crate::input::{parse_hud_hit_action, VerticalWheel};
 use crate::providers::HostProvider;
 
 /// Minimum expanded dock sidebar width in logical pixels.
@@ -415,13 +416,10 @@ pub enum DockAction {
     ContextMenu(MenuTarget),
 }
 
-/// `(total, visible)` row counts for each scrollable list inside the dock sidebar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DockScrollBounds {
-    pub surfaces: (usize, usize),
-    pub hidden: (usize, usize),
-    pub apps: (usize, usize),
-}
+/// Default discrete wheel steps (logical px per notch) for each dock list viewport.
+const DOCK_SURFACE_WHEEL_PX: f32 = 46.0;
+const DOCK_HIDDEN_WHEEL_PX: f32 = 40.0;
+const DOCK_APP_WHEEL_PX: f32 = 53.0;
 
 /// Outcome of routing one pointer event through [`DockController`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -466,14 +464,14 @@ enum DockDragState {
     },
 }
 
-/// Pure, deterministic Stage dock sidebar controller (config + resize/move drag + scroll).
+/// Pure, deterministic Stage dock sidebar controller (config + resize/move drag + smooth scroll).
 #[derive(Clone, Debug)]
 pub struct DockController {
     config: DockConfig,
     active_tab: DockTab,
-    surface_scroll: usize,
-    hidden_scroll: usize,
-    app_scroll: usize,
+    surface_scroll: ScrollState,
+    hidden_scroll: ScrollState,
+    app_scroll: ScrollState,
     collapsed_machines: BTreeSet<String>,
     drag: DockDragState,
 }
@@ -585,9 +583,9 @@ impl DockController {
         Self {
             config,
             active_tab: DockTab::Workspace,
-            surface_scroll: 0,
-            hidden_scroll: 0,
-            app_scroll: 0,
+            surface_scroll: ScrollState::with_line_height(DOCK_SURFACE_WHEEL_PX),
+            hidden_scroll: ScrollState::with_line_height(DOCK_HIDDEN_WHEEL_PX),
+            app_scroll: ScrollState::with_line_height(DOCK_APP_WHEEL_PX),
             collapsed_machines: BTreeSet::new(),
             drag: DockDragState::Idle,
         }
@@ -655,35 +653,66 @@ impl DockController {
     }
 
     #[must_use]
-    pub fn surface_scroll(&self) -> usize {
+    pub fn surface_scroll_px(&self) -> f32 {
+        self.surface_scroll.offset_px()
+    }
+
+    #[must_use]
+    pub fn hidden_scroll_px(&self) -> f32 {
+        self.hidden_scroll.offset_px()
+    }
+
+    #[must_use]
+    pub fn app_scroll_px(&self) -> f32 {
+        self.app_scroll.offset_px()
+    }
+
+    /// Sync live pixel `(content_height, viewport_height)` bounds for the currently visible dock
+    /// tab so shrinking lists or resizing the output never leave stale scroll overshoot.
+    pub fn sync_scroll_bounds(&mut self, bounds: DockListScrollBounds) {
+        match self.active_tab {
+            DockTab::Workspace => {
+                self.sync_surface_bounds(bounds.open_surfaces);
+                self.sync_hidden_bounds(bounds.hidden_terminals);
+            }
+            DockTab::Apps => {
+                self.sync_app_bounds(bounds.live_apps);
+            }
+        }
+    }
+
+    /// Sync pixel scroll bounds for `OTHER WINDOWS`.
+    pub fn sync_surface_bounds(&mut self, bounds: DockViewportBounds) {
         self.surface_scroll
+            .set_bounds(bounds.content_height, bounds.viewport_height);
     }
 
-    #[must_use]
-    pub fn hidden_scroll(&self) -> usize {
+    /// Sync pixel scroll bounds for `GROUPS`.
+    pub fn sync_hidden_bounds(&mut self, bounds: DockViewportBounds) {
         self.hidden_scroll
+            .set_bounds(bounds.content_height, bounds.viewport_height);
     }
 
-    #[must_use]
-    pub fn app_scroll(&self) -> usize {
+    /// Sync pixel scroll bounds for `RESIDENT APPS`.
+    pub fn sync_app_bounds(&mut self, bounds: DockViewportBounds) {
         self.app_scroll
+            .set_bounds(bounds.content_height, bounds.viewport_height);
     }
 
-    /// Clamp stored `surface_scroll` to the live `(total_surfaces, max_visible)` window so
-    /// closing windows or resizing the output never leaves stale scroll overshoot.
-    pub fn clamp_scroll(&mut self, total_surfaces: usize, max_visible: usize) {
-        self.surface_scroll =
-            clamp_surface_scroll(self.surface_scroll, total_surfaces, max_visible);
+    /// Advance all active dock scroll eases by `dt_secs`, returning `(moved, still_animating)`.
+    pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {
+        let (m1, a1) = self.surface_scroll.step_with_change(dt_secs);
+        let (m2, a2) = self.hidden_scroll.step_with_change(dt_secs);
+        let (m3, a3) = self.app_scroll.step_with_change(dt_secs);
+        (m1 || m2 || m3, a1 || a2 || a3)
     }
 
-    /// Clamp stored `hidden_scroll` to the live `(total_hidden, max_visible)` window.
-    pub fn clamp_hidden_scroll(&mut self, total_hidden: usize, max_visible: usize) {
-        self.hidden_scroll = clamp_surface_scroll(self.hidden_scroll, total_hidden, max_visible);
-    }
-
-    /// Clamp stored `app_scroll` to the live `(total_apps, max_visible)` window.
-    pub fn clamp_app_scroll(&mut self, total_apps: usize, max_visible: usize) {
-        self.app_scroll = clamp_surface_scroll(self.app_scroll, total_apps, max_visible);
+    /// Snap any in-flight dock scroll eases immediately (used when `anim.enabled == false`).
+    pub fn snap_scroll(&mut self) -> bool {
+        let s1 = self.surface_scroll.snap();
+        let s2 = self.hidden_scroll.snap();
+        let s3 = self.app_scroll.snap();
+        s1 || s2 || s3
     }
 
     /// Whether a dock pointer capture, resize drag, or side-move drag is active.
@@ -1105,8 +1134,9 @@ impl DockController {
         screen_px: Vec2,
         dock_rect: Option<Rect2D>,
         dock_draw_list: Option<&UiDrawList>,
-        dy: f32,
-        bounds: DockScrollBounds,
+        wheel: VerticalWheel,
+        now: Instant,
+        bounds: DockListScrollBounds,
     ) -> bool {
         let Some(rect) = dock_rect else {
             return false;
@@ -1129,49 +1159,22 @@ impl DockController {
         };
         let over_apps = self.active_tab == DockTab::Apps || hits_region("dock:app_list");
         let over_hidden = !over_apps && hits_region("dock:hidden_list");
-        let (total_surfaces, open_visible) = bounds.surfaces;
-        let (total_hidden, hidden_visible) = bounds.hidden;
-        let (total_apps, apps_visible) = bounds.apps;
 
-        if !self.config.collapsed && dy.is_finite() && dy.abs() > 1e-4 {
-            let step = dy.abs().ceil().clamp(1.0, 4.0) as usize;
-            if over_apps {
-                if total_apps > 0 {
-                    let raw = if dy < 0.0 {
-                        self.app_scroll.saturating_add(step)
-                    } else {
-                        self.app_scroll.saturating_sub(step)
-                    };
-                    self.app_scroll = clamp_surface_scroll(raw, total_apps, apps_visible);
-                } else {
-                    self.app_scroll = 0;
-                }
-            } else if over_hidden {
-                if total_hidden > 0 {
-                    let raw = if dy < 0.0 {
-                        self.hidden_scroll.saturating_add(step)
-                    } else {
-                        self.hidden_scroll.saturating_sub(step)
-                    };
-                    self.hidden_scroll = clamp_surface_scroll(raw, total_hidden, hidden_visible);
-                } else {
-                    self.hidden_scroll = 0;
-                }
-            } else if total_surfaces > 0 {
-                let raw = if dy < 0.0 {
-                    self.surface_scroll.saturating_add(step)
-                } else {
-                    self.surface_scroll.saturating_sub(step)
-                };
-                self.surface_scroll = clamp_surface_scroll(raw, total_surfaces, open_visible);
-            } else {
-                self.surface_scroll = 0;
+        if over_apps {
+            self.sync_app_bounds(bounds.live_apps);
+            if !self.config.collapsed {
+                let _ = wheel.apply(&mut self.app_scroll, now);
             }
-        } else if over_apps {
-            self.clamp_app_scroll(total_apps, apps_visible);
+        } else if over_hidden {
+            self.sync_hidden_bounds(bounds.hidden_terminals);
+            if !self.config.collapsed {
+                let _ = wheel.apply(&mut self.hidden_scroll, now);
+            }
         } else {
-            self.clamp_scroll(total_surfaces, open_visible);
-            self.clamp_hidden_scroll(total_hidden, hidden_visible);
+            self.sync_surface_bounds(bounds.open_surfaces);
+            if !self.config.collapsed {
+                let _ = wheel.apply(&mut self.surface_scroll, now);
+            }
         }
         true
     }
@@ -1549,11 +1552,18 @@ mod tests {
     fn wheel_scroll_advances_and_clamps_without_dead_zone_or_leaking() {
         let mut ctrl = DockController::new(DockConfig::default());
         let rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
+        let now = Instant::now();
 
-        let b = |surfaces, hidden| DockScrollBounds {
-            surfaces,
-            hidden,
-            apps: (0, 0),
+        let b = |surfaces: (f32, f32), hidden: (f32, f32)| DockListScrollBounds {
+            open_surfaces: DockViewportBounds {
+                content_height: surfaces.0,
+                viewport_height: surfaces.1,
+            },
+            hidden_terminals: DockViewportBounds {
+                content_height: hidden.0,
+                viewport_height: hidden.1,
+            },
+            live_apps: DockViewportBounds::default(),
         };
 
         // Outside dock -> not consumed.
@@ -1561,67 +1571,81 @@ mod tests {
             Vec2::new(400.0, 400.0),
             Some(rect),
             None,
-            -1.0,
-            b((12, 10), (0, 0)),
+            VerticalWheel::Lines(1.0),
+            now,
+            b((400.0, 300.0), (0.0, 0.0)),
         ));
 
-        // 12 surfaces with 10 visible -> max scroll is strictly 2 (zero dead ticks).
+        // Trackpad pixel scroll moves 1:1 exact and clamps cleanly at max_scroll_px = 100.
         assert!(ctrl.on_mouse_wheel_in_dock(
             Vec2::new(100.0, 400.0),
             Some(rect),
             None,
-            -4.0,
-            b((12, 10), (0, 0)),
+            VerticalWheel::Pixels(250.0),
+            now,
+            b((400.0, 300.0), (0.0, 0.0)),
         ));
-        assert_eq!(ctrl.surface_scroll(), 2);
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(100.0, 400.0),
-            Some(rect),
-            None,
-            -4.0,
-            b((12, 10), (0, 0)),
-        ));
-        assert_eq!(ctrl.surface_scroll(), 2);
+        assert!((ctrl.surface_scroll_px() - 100.0).abs() < 1e-3);
+        assert_eq!(ctrl.step_scroll(1.0 / 60.0), (false, false));
 
-        // Single upward tick immediately moves from 2 -> 1 (no dead-zone overshoot).
+        // Single upward pixel delta immediately pulls back from 100 (zero dead-zone overshoot).
         assert!(ctrl.on_mouse_wheel_in_dock(
             Vec2::new(100.0, 400.0),
             Some(rect),
             None,
-            1.0,
-            b((12, 10), (0, 0)),
+            VerticalWheel::Pixels(-35.0),
+            now,
+            b((400.0, 300.0), (0.0, 0.0)),
         ));
-        assert_eq!(ctrl.surface_scroll(), 1);
-        assert!(ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(100.0, 400.0),
-            Some(rect),
-            None,
-            5.0,
-            b((12, 10), (0, 0)),
-        ));
-        assert_eq!(ctrl.surface_scroll(), 0);
+        assert!((ctrl.surface_scroll_px() - 65.0).abs() < 1e-3);
 
-        // When all surfaces fit (`total <= max_visible`), scrolling down stays pinned at 0.
+        // Discrete line scroll glides crisply and settles to 0 Hz idle.
         assert!(ctrl.on_mouse_wheel_in_dock(
             Vec2::new(100.0, 400.0),
             Some(rect),
             None,
-            -3.0,
-            b((5, 10), (0, 0)),
+            VerticalWheel::Lines(-1.0),
+            now,
+            b((400.0, 300.0), (0.0, 0.0)),
         ));
-        assert_eq!(ctrl.surface_scroll(), 0);
+        assert!(ctrl.surface_scroll_px() < 65.0);
+        let mut steps = 0;
+        loop {
+            let (_, anim) = ctrl.step_scroll(1.0 / 60.0);
+            steps += 1;
+            assert!(steps < 30, "dock scroll should settle briskly");
+            if !anim {
+                break;
+            }
+        }
+        assert!((ctrl.surface_scroll_px() - (65.0 - DOCK_SURFACE_WHEEL_PX)).abs() < 1e-3);
+
+        // When all surfaces fit (`content <= viewport`), scrolling stays pinned at 0.
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            Vec2::new(100.0, 400.0),
+            Some(rect),
+            None,
+            VerticalWheel::Lines(3.0),
+            now,
+            b((150.0, 300.0), (0.0, 0.0)),
+        ));
+        assert_eq!(ctrl.surface_scroll_px(), 0.0);
 
         // Shrinking the list clamps existing scroll cleanly.
         assert!(ctrl.on_mouse_wheel_in_dock(
             Vec2::new(100.0, 400.0),
             Some(rect),
             None,
-            -4.0,
-            b((20, 5), (0, 0)),
+            VerticalWheel::Pixels(200.0),
+            now,
+            b((600.0, 200.0), (0.0, 0.0)),
         ));
-        assert_eq!(ctrl.surface_scroll(), 4);
-        ctrl.clamp_scroll(6, 5);
-        assert_eq!(ctrl.surface_scroll(), 1);
+        assert!((ctrl.surface_scroll_px() - 200.0).abs() < 1e-3);
+        ctrl.sync_surface_bounds(DockViewportBounds {
+            content_height: 240.0,
+            viewport_height: 200.0,
+        });
+        assert!((ctrl.surface_scroll_px() - 40.0).abs() < 1e-3);
     }
 
     #[test]
@@ -1789,7 +1813,7 @@ mod tests {
 
     #[test]
     fn hidden_hit_actions_and_dual_wheel_scroll_work_independently() {
-        use glyph_ui::{build_dock_sidebar_with_capacities, DockHiddenTerminalEntry};
+        use glyph_ui::{build_dock_sidebar_with_bounds, DockHiddenTerminalEntry};
 
         assert_eq!(
             parse_dock_hit_action("dock:attach:stage-123-4"),
@@ -1809,6 +1833,7 @@ mod tests {
         let theme = ThemeTokens::dark();
         let mut ctrl = DockController::new(DockConfig::default());
         let rect = Rect2D::new(0.0, 0.0, 240.0, 620.0);
+        let now = Instant::now();
         let model = DockSidebarModel {
             surfaces: (0..12)
                 .map(|i| DockSurfaceEntry {
@@ -1831,9 +1856,9 @@ mod tests {
                 .collect(),
             ..DockSidebarModel::default()
         };
-        let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 620.0), &theme);
-        assert!(caps.open_surfaces > 0 && caps.open_surfaces < 12);
-        assert!(caps.hidden_terminals > 0 && caps.hidden_terminals < 10);
+        let (dl, bounds) = build_dock_sidebar_with_bounds(&model, (240.0, 620.0), &theme);
+        assert!(bounds.open_surfaces.max_scroll_px() > 0.0);
+        assert!(bounds.hidden_terminals.max_scroll_px() > 0.0);
 
         let hidden_box = dl
             .hit_boxes
@@ -1846,26 +1871,41 @@ mod tests {
             .find(|h| h.id == "dock:surface_list")
             .expect("surface_list hit box");
 
-        let bounds = DockScrollBounds {
-            surfaces: (12, caps.open_surfaces),
-            hidden: (10, caps.hidden_terminals),
-            apps: (0, 0),
-        };
-
         // Scrolling over hidden list advances only hidden_scroll.
         let h_pt = Vec2::new(hidden_box.rect[0] + 40.0, hidden_box.rect[1] + 20.0);
-        assert!(ctrl.on_mouse_wheel_in_dock(h_pt, Some(rect), Some(&dl), -2.0, bounds));
-        assert_eq!(ctrl.hidden_scroll(), 2);
-        assert_eq!(ctrl.surface_scroll(), 0);
+        let h_step = 24.0_f32.min(bounds.hidden_terminals.max_scroll_px());
+        assert!(h_step > 0.0);
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            h_pt,
+            Some(rect),
+            Some(&dl),
+            VerticalWheel::Pixels(h_step),
+            now,
+            bounds,
+        ));
+        assert!((ctrl.hidden_scroll_px() - h_step).abs() < 1e-3);
+        assert_eq!(ctrl.surface_scroll_px(), 0.0);
 
         // Scrolling over open list advances only surface_scroll.
         let o_pt = Vec2::new(open_box.rect[0] + 40.0, open_box.rect[1] + 20.0);
-        assert!(ctrl.on_mouse_wheel_in_dock(o_pt, Some(rect), Some(&dl), -3.0, bounds));
-        assert_eq!(ctrl.surface_scroll(), 3);
-        assert_eq!(ctrl.hidden_scroll(), 2);
+        let o_step = 30.0_f32.min(bounds.open_surfaces.max_scroll_px());
+        assert!(o_step > 0.0);
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            o_pt,
+            Some(rect),
+            Some(&dl),
+            VerticalWheel::Pixels(o_step),
+            now,
+            bounds,
+        ));
+        assert!((ctrl.surface_scroll_px() - o_step).abs() < 1e-3);
+        assert!((ctrl.hidden_scroll_px() - h_step).abs() < 1e-3);
 
-        ctrl.clamp_hidden_scroll(2, caps.hidden_terminals);
-        assert_eq!(ctrl.hidden_scroll(), 0);
+        ctrl.sync_hidden_bounds(DockViewportBounds {
+            content_height: 60.0,
+            viewport_height: bounds.hidden_terminals.viewport_height,
+        });
+        assert_eq!(ctrl.hidden_scroll_px(), 0.0);
 
         // Scrolling over an open terminal's hide `×` (`dock:close:<id>`) inside `GROUPS`
         // must still scroll `GROUPS`, never `OTHER WINDOWS`.
@@ -1880,8 +1920,8 @@ mod tests {
             kind_badge: "TERM".into(),
             ..DockSurfaceEntry::default()
         });
-        let (mixed_dl, mixed_caps) =
-            build_dock_sidebar_with_capacities(&mixed_model, (240.0, 620.0), &theme);
+        let (mixed_dl, mixed_bounds) =
+            build_dock_sidebar_with_bounds(&mixed_model, (240.0, 620.0), &theme);
         let close_box = mixed_dl
             .hit_boxes
             .iter()
@@ -1893,25 +1933,22 @@ mod tests {
         );
         assert_eq!(mixed_dl.hit_test(c_pt.x, c_pt.y), Some("dock:close:77"));
         let mut ctrl2 = DockController::new(DockConfig::default());
-        let mixed_bounds = DockScrollBounds {
-            surfaces: (12, mixed_caps.open_surfaces),
-            hidden: (10, mixed_caps.hidden_terminals),
-            apps: (0, 0),
-        };
+        let c_step = 20.0_f32.min(mixed_bounds.hidden_terminals.max_scroll_px());
         assert!(ctrl2.on_mouse_wheel_in_dock(
             c_pt,
             Some(rect),
             Some(&mixed_dl),
-            -2.0,
+            VerticalWheel::Pixels(c_step),
+            now,
             mixed_bounds,
         ));
-        assert_eq!(ctrl2.hidden_scroll(), 2);
-        assert_eq!(ctrl2.surface_scroll(), 0);
+        assert!((ctrl2.hidden_scroll_px() - c_step).abs() < 1e-3);
+        assert_eq!(ctrl2.surface_scroll_px(), 0.0);
     }
 
     #[test]
     fn dock_apps_tab_clicks_hover_cursor_and_wheel_scroll() {
-        use glyph_ui::{build_dock_sidebar_with_capacities, DockLiveAppEntry, DockLiveSummary};
+        use glyph_ui::{build_dock_sidebar_with_bounds, DockLiveAppEntry, DockLiveSummary};
 
         assert_eq!(
             parse_dock_hit_action("dock:tab:workspace"),
@@ -1989,17 +2026,15 @@ mod tests {
                 .collect(),
             ..DockSidebarModel::default()
         };
-        let (apps_dl, caps) =
-            build_dock_sidebar_with_capacities(&apps_model, (240.0, 480.0), &theme);
-        assert!(caps.live_apps > 0 && caps.live_apps < 10);
+        let (apps_dl, bounds) = build_dock_sidebar_with_bounds(&apps_model, (240.0, 480.0), &theme);
+        assert!(bounds.live_apps.max_scroll_px() > 0.0);
 
         // Empty list space inside `dock:app_list` shows default cursor, not pointer.
         let empty_model = DockSidebarModel {
             active_tab: DockTab::Apps,
             ..DockSidebarModel::default()
         };
-        let (empty_dl, _) =
-            build_dock_sidebar_with_capacities(&empty_model, (240.0, 480.0), &theme);
+        let (empty_dl, _) = build_dock_sidebar_with_bounds(&empty_model, (240.0, 480.0), &theme);
         let list_hb = empty_dl
             .hit_boxes
             .iter()
@@ -2012,22 +2047,22 @@ mod tests {
         );
 
         // Wheel scroll on Apps tab scrolls only app_scroll.
-        let bounds = DockScrollBounds {
-            surfaces: (10, 4),
-            hidden: (10, 4),
-            apps: (10, caps.live_apps),
-        };
+        let now = Instant::now();
         assert!(ctrl.on_mouse_wheel_in_dock(
             Vec2::new(80.0, 220.0),
             Some(rect),
             Some(&apps_dl),
-            -2.0,
+            VerticalWheel::Pixels(74.0),
+            now,
             bounds,
         ));
-        assert_eq!(ctrl.app_scroll(), 2);
-        assert_eq!(ctrl.surface_scroll(), 0);
-        assert_eq!(ctrl.hidden_scroll(), 0);
-        ctrl.clamp_app_scroll(1, caps.live_apps);
-        assert_eq!(ctrl.app_scroll(), 0);
+        assert!((ctrl.app_scroll_px() - 74.0).abs() < 1e-3);
+        assert_eq!(ctrl.surface_scroll_px(), 0.0);
+        assert_eq!(ctrl.hidden_scroll_px(), 0.0);
+        ctrl.sync_app_bounds(DockViewportBounds {
+            content_height: 50.0,
+            viewport_height: bounds.live_apps.viewport_height,
+        });
+        assert_eq!(ctrl.app_scroll_px(), 0.0);
     }
 }

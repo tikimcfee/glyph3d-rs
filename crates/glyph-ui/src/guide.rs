@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::display_width::display_width;
 use crate::draw::{
-    clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList, UiHitBox,
-    UiRect, UiText,
+    clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiClipRegion,
+    UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
+use crate::scroll::{paint_scrollbar, SCROLLBAR_GUTTER_PX};
 use crate::theme::{Color, ThemeTokens};
 
 pub use crate::markdown::{
@@ -43,8 +44,10 @@ const CONTENT_PAD: f32 = 12.0;
 const CONTENT_GAP: f32 = 7.0;
 const SEARCH_BAR_H: f32 = 30.0;
 const SECTION_HEADER_H: f32 = 26.0;
-const SCROLLBAR_W: f32 = 5.0;
-const SCROLLBAR_GAP: f32 = 8.0;
+const SIDEBAR_PAD: f32 = 8.0;
+const SIDEBAR_TAB_H: f32 = 28.0;
+const SIDEBAR_TAB_GAP: f32 = 4.0;
+const SIDEBAR_HINT_RESERVE: f32 = 54.0;
 
 /// Compute the scaled visual row height (px) for Guide / File Viewer content at `content_font_px`
 /// (`20.0 px` exact parity at `13.0 px`).
@@ -104,7 +107,12 @@ pub struct GuideModel {
     pub search_focused: bool,
     pub search_match_count: usize,
     pub lines: Vec<GuideDisplayLine>,
-    pub scroll_offset: usize,
+    /// Vertical pixel scroll offset for the document body (`0.0..=body_max_scroll_px`).
+    #[serde(default)]
+    pub scroll_px: f32,
+    /// Vertical pixel scroll offset for the left section/TOC rail (`0.0..=sidebar_max_scroll_px`).
+    #[serde(default)]
+    pub sidebar_scroll_px: f32,
 }
 
 impl Default for GuideModel {
@@ -125,8 +133,39 @@ impl Default for GuideModel {
             search_focused: false,
             search_match_count: 0,
             lines: Vec::new(),
-            scroll_offset: 0,
+            scroll_px: 0.0,
+            sidebar_scroll_px: 0.0,
         }
+    }
+}
+
+/// Shared layout metrics for [`build_guide`] and [`ScrollState`](crate::scroll::ScrollState)
+/// covering both the document body and the left section/TOC sidebar rail.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GuideLayoutMetrics {
+    /// Scrollable document body clip viewport `[x, y, width, height]`.
+    pub body_viewport: [f32; 4],
+    /// Total pixel content height of all wrapped lines.
+    pub body_content_height: f32,
+    /// Maximum vertical scroll offset for the document body.
+    pub body_max_scroll_px: f32,
+    /// Visual line pitch (px) at the active `content_font_px`.
+    pub line_height: f32,
+    /// Scrollable left TOC rail clip viewport `[x, y, width, height]` (`[0; 4]` when hidden).
+    pub sidebar_viewport: [f32; 4],
+    /// Total pixel content height of all left TOC tabs.
+    pub sidebar_content_height: f32,
+    /// Maximum vertical scroll offset for the left TOC rail.
+    pub sidebar_max_scroll_px: f32,
+}
+
+impl GuideLayoutMetrics {
+    /// Content-local `(y0, y1)` vertical span for left TOC tab `index`.
+    #[must_use]
+    pub fn sidebar_tab_span(index: usize) -> (f32, f32) {
+        let pitch = SIDEBAR_TAB_H + SIDEBAR_TAB_GAP;
+        let y0 = SIDEBAR_PAD + index as f32 * pitch;
+        (y0, y0 + SIDEBAR_TAB_H)
     }
 }
 
@@ -184,7 +223,7 @@ pub fn guide_content_width_px_for(size: (f32, f32), show_sidebar: bool) -> f32 {
         0.0
     };
     let pane_w = (w - sidebar_w).max(0.0);
-    (pane_w - CONTENT_PAD * 2.0 - SCROLLBAR_W - SCROLLBAR_GAP).max(80.0)
+    (pane_w - CONTENT_PAD * 2.0 - SCROLLBAR_GUTTER_PX).max(80.0)
 }
 
 /// Compute the right-pane text budget in pixels for a two-pane guide window of `size`.
@@ -204,28 +243,149 @@ pub fn guide_visible_lines(size: (f32, f32)) -> usize {
 /// `content_font_px`.
 #[must_use]
 pub fn guide_visible_lines_for(size: (f32, f32), content_font_px: f32) -> usize {
+    let view_h = body_viewport_height(size);
+    (view_h / guide_line_height(content_font_px)).floor() as usize
+}
+
+fn body_viewport_height(size: (f32, f32)) -> f32 {
     let h = clean_non_neg(size.1);
     let header_h = HEADER_H.min(h * 0.2);
     let footer_h = FOOTER_H.min(h * 0.2);
     let body_h = (h - header_h - footer_h).max(0.0);
-    let view_h =
-        (body_h - CONTENT_PAD * 2.0 - SEARCH_BAR_H - CONTENT_GAP - SECTION_HEADER_H - CONTENT_GAP)
-            .max(0.0);
-    (view_h / guide_line_height(content_font_px)).floor() as usize
+    (body_h - CONTENT_PAD * 2.0 - SEARCH_BAR_H - CONTENT_GAP - SECTION_HEADER_H - CONTENT_GAP)
+        .max(0.0)
 }
 
-/// Compute the visible `[start, end)` line slice rendered by [`build_guide`] for `model` and `size`
-/// at `content_font_px`.
-fn visible_line_range_for(
+fn sidebar_content_height(tab_count: usize) -> f32 {
+    if tab_count == 0 {
+        0.0
+    } else {
+        SIDEBAR_PAD * 2.0
+            + tab_count as f32 * SIDEBAR_TAB_H
+            + (tab_count.saturating_sub(1)) as f32 * SIDEBAR_TAB_GAP
+    }
+}
+
+fn clean_scroll(raw: f32, max_scroll: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(0.0, max_scroll.max(0.0))
+    } else {
+        0.0
+    }
+}
+
+/// Compute shared pixel scroll metrics for both the document body and left TOC rail.
+#[must_use]
+pub fn guide_layout_metrics(
+    model: &GuideModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+) -> GuideLayoutMetrics {
+    let content_px = model.effective_content_font_px(theme.font_px);
+    guide_layout_metrics_for(model, size, content_px)
+}
+
+fn guide_layout_metrics_for(
+    model: &GuideModel,
+    size: (f32, f32),
+    content_font_px: f32,
+) -> GuideLayoutMetrics {
+    let (w, h) = (clean_non_neg(size.0), clean_non_neg(size.1));
+    let line_height = guide_line_height(content_font_px);
+    if w < 120.0 || h < 120.0 {
+        return GuideLayoutMetrics {
+            line_height,
+            ..GuideLayoutMetrics::default()
+        };
+    }
+    let header_h = HEADER_H.min(h * 0.2);
+    let footer_h = FOOTER_H.min(h * 0.2);
+    let show_sidebar = model.sidebar_visible();
+    let sidebar_w = if show_sidebar {
+        guide_sidebar_width(w)
+    } else {
+        0.0
+    };
+    let body_h = (h - header_h - footer_h).max(0.0);
+
+    let pane_x = sidebar_w;
+    let pane_w = (w - sidebar_w).max(0.0);
+    let x = pane_x + CONTENT_PAD;
+    let inner_w = (pane_w - CONTENT_PAD * 2.0).max(0.0);
+    let mut y = header_h + CONTENT_PAD;
+    let bottom = header_h + body_h - CONTENT_PAD;
+    let mut chrome_fits = false;
+    if y + SEARCH_BAR_H <= bottom && inner_w > 40.0 {
+        y += SEARCH_BAR_H + CONTENT_GAP;
+        if y + SECTION_HEADER_H <= bottom && inner_w > 20.0 {
+            y += SECTION_HEADER_H + CONTENT_GAP;
+            chrome_fits = true;
+        }
+    }
+    let vp_h = if chrome_fits {
+        (bottom - y).max(0.0)
+    } else {
+        0.0
+    };
+    let body_viewport = if inner_w > 4.0 && vp_h >= line_height {
+        [x, y, inner_w, vp_h]
+    } else {
+        [0.0; 4]
+    };
+    let body_content_height = model.lines.len() as f32 * line_height;
+    let body_max_scroll_px = (body_content_height - body_viewport[3]).max(0.0);
+
+    let sidebar_content_height = if show_sidebar {
+        sidebar_content_height(model.tabs.len())
+    } else {
+        0.0
+    };
+    let sidebar_viewport = if show_sidebar && sidebar_w > 1.0 && body_h > 0.0 {
+        // Reserve footer hints at the bottom of the rail only when all tabs fit above them.
+        let show_hints =
+            sidebar_w > 100.0 && sidebar_content_height + SIDEBAR_HINT_RESERVE <= body_h;
+        let rail_vp_h = if show_hints {
+            (body_h - SIDEBAR_HINT_RESERVE).max(0.0)
+        } else {
+            body_h
+        };
+        [0.0, header_h, (sidebar_w - 1.0).max(0.0), rail_vp_h]
+    } else {
+        [0.0; 4]
+    };
+    let sidebar_max_scroll_px = (sidebar_content_height - sidebar_viewport[3]).max(0.0);
+
+    GuideLayoutMetrics {
+        body_viewport,
+        body_content_height,
+        body_max_scroll_px,
+        line_height,
+        sidebar_viewport,
+        sidebar_content_height,
+        sidebar_max_scroll_px,
+    }
+}
+
+/// Exact `[start, end)` line slice that [`build_guide`] renders inside its clipped viewport for
+/// `model` at `size` and `content_font_px` (returns `(0, 0)` when the viewport cannot show a line).
+fn rendered_line_range_for(
     model: &GuideModel,
     size: (f32, f32),
     content_font_px: f32,
 ) -> (usize, usize) {
-    let visible = guide_visible_lines_for(size, content_font_px).max(1);
+    let metrics = guide_layout_metrics_for(model, size, content_font_px);
+    let vp_h = metrics.body_viewport[3];
     let total = model.lines.len();
-    let start = model.scroll_offset.min(total.saturating_sub(visible));
-    let end = (start + visible).min(total);
-    (start, end)
+    if total == 0 || vp_h < metrics.line_height || metrics.body_viewport[2] <= 4.0 {
+        return (0, 0);
+    }
+    let scroll = clean_scroll(model.scroll_px, metrics.body_max_scroll_px);
+    let line_h = metrics.line_height;
+    let first = ((scroll / line_h).floor().max(0.0) as usize).min(total);
+    let end = (((scroll + vp_h) / line_h).ceil().max(0.0) as usize)
+        .min(total)
+        .max(first);
+    (first, end)
 }
 
 /// Whether [`Painter::draw_line`] emits clickable `guide:link:<idx>` hit boxes for this line kind.
@@ -239,20 +399,6 @@ fn line_kind_supports_links(kind: &GuideLineKind) -> bool {
             | GuideLineKind::SourceLine { .. }
             | GuideLineKind::TableRow { .. }
     )
-}
-
-/// Exact `[start, end)` line slice that [`build_guide`] actually renders for `model` at `size`
-/// and `content_font_px` (returns `(0, 0)` when the window is too small to draw any line rows).
-fn rendered_line_range_for(
-    model: &GuideModel,
-    size: (f32, f32),
-    content_font_px: f32,
-) -> (usize, usize) {
-    let (w, h) = (clean_non_neg(size.0), clean_non_neg(size.1));
-    if w < 120.0 || h < 120.0 || guide_visible_lines_for((w, h), content_font_px) == 0 {
-        return (0, 0);
-    }
-    visible_line_range_for(model, (w, h), content_font_px)
 }
 
 fn rendered_line_range(model: &GuideModel, size: (f32, f32)) -> (usize, usize) {
@@ -343,6 +489,7 @@ pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) ->
     let source_gutter_w = guide_source_gutter_width(content_font_px);
     let mut p = Painter {
         dl: UiDrawList::new(w, h),
+        active_clip: None,
         theme,
         font_px,
         small_px: (font_px - 1.5).clamp(8.5, 15.0),
@@ -387,7 +534,7 @@ pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) ->
     }
     if show_sidebar {
         if let Some(rect) = p.clip([0.0, header_h, sidebar_w, body_h]) {
-            p.sidebar(rect, &model.tabs, model.active_index);
+            p.sidebar(rect, model);
         }
     }
     if let Some(rect) = p.clip([sidebar_w, header_h, w - sidebar_w, body_h]) {
@@ -401,6 +548,7 @@ pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) ->
 
 struct Painter<'a> {
     dl: UiDrawList,
+    active_clip: Option<UiClipRegion>,
     theme: &'a ThemeTokens,
     font_px: f32,
     small_px: f32,
@@ -415,12 +563,47 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
+    fn begin_clip(&mut self, rect: [f32; 4], est_rows: usize) {
+        debug_assert!(self.active_clip.is_none());
+        self.active_clip = Some(UiClipRegion {
+            rect,
+            rects: Vec::with_capacity(est_rows * 2),
+            texts: Vec::with_capacity(est_rows * 2),
+        });
+    }
+
+    fn end_clip(&mut self) {
+        if let Some(clip) = self.active_clip.take() {
+            if !clip.rects.is_empty() || !clip.texts.is_empty() {
+                self.dl.clips.push(clip);
+            }
+        }
+    }
+
+    fn set_last_rect_corners(&mut self, corners: u32) {
+        if let Some(clip) = self.active_clip.as_mut() {
+            if let Some(last) = clip.rects.last_mut() {
+                last.corners = corners;
+            }
+        } else if let Some(last) = self.dl.rects.last_mut() {
+            last.corners = corners;
+        }
+    }
+
     fn text_width(&self, text: &str, font_px: f32) -> f32 {
         display_width(text) as f32 * font_px * self.char_aspect
     }
 
     fn clip(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
-        clip_to_bounds(rect, self.dl.size)
+        if self.active_clip.is_some() {
+            if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+                Some(rect)
+            } else {
+                None
+            }
+        } else {
+            clip_to_bounds(rect, self.dl.size)
+        }
     }
 
     fn outlined(
@@ -431,7 +614,7 @@ impl Painter<'_> {
         radius: f32,
         z: f32,
     ) {
-        self.dl.rects.push(UiRect {
+        let prim = UiRect {
             rect,
             fill: clean_color(fill.0),
             border: clean_color(border.0),
@@ -439,7 +622,12 @@ impl Painter<'_> {
             radius: safe_radius(radius, rect),
             corners: 0,
             z,
-        });
+        };
+        if let Some(clip) = self.active_clip.as_mut() {
+            clip.rects.push(prim);
+        } else {
+            self.dl.rects.push(prim);
+        }
     }
 
     fn flat(&mut self, rect: [f32; 4], fill: Color, radius: f32, z: f32) {
@@ -455,9 +643,7 @@ impl Painter<'_> {
             t.radius_md,
             0.05,
         );
-        if let Some(bar) = self.dl.rects.last_mut() {
-            bar.corners = corners;
-        }
+        self.set_last_rect_corners(corners);
     }
 
     fn text(
@@ -473,21 +659,30 @@ impl Painter<'_> {
         if s.is_empty() || max_width <= 0.0 {
             return;
         }
-        self.dl.texts.push(UiText {
+        let prim = UiText {
             pos,
             text: s,
             color: clean_color(color.0),
             font_px: font_px.clamp(7.0, CONTENT_MAX_FONT_PX),
             max_width: Some(clean_non_neg(max_width)),
             z,
-        });
+        };
+        if let Some(clip) = self.active_clip.as_mut() {
+            clip.texts.push(prim);
+        } else {
+            self.dl.texts.push(prim);
+        }
     }
 
     fn hit(&mut self, id: impl Into<String>, rect: [f32; 4]) {
-        self.dl.hit_boxes.push(UiHitBox {
-            id: id.into(),
-            rect,
-        });
+        if let Some(clip) = &self.active_clip {
+            self.dl.push_clipped_hit_box(id, rect, clip.rect);
+        } else {
+            self.dl.hit_boxes.push(UiHitBox {
+                id: id.into(),
+                rect,
+            });
+        }
     }
 
     fn button(&mut self, rect: [f32; 4], label: &str, id: &str, look: Look, font_px: f32, z: f32) {
@@ -586,48 +781,66 @@ impl Painter<'_> {
         self.button(close, "×", "guide:close", look, self.font_px, 0.14);
     }
 
-    fn sidebar(&mut self, rail: [f32; 4], tabs: &[GuideTabItem], active_index: usize) {
-        const PAD: f32 = 8.0;
-        const TAB_H: f32 = 28.0;
-        const TAB_GAP: f32 = 4.0;
+    fn sidebar(&mut self, rail: [f32; 4], model: &GuideModel) {
         let (t, tiny_px) = (self.theme, self.tiny_px);
         self.flat(rail, t.bg_bar.with_alpha(1.0), 0.0, 0.04);
         if let Some(divider) = self.clip([rail[0] + rail[2] - 1.0, rail[1], 1.0, rail[3]]) {
             self.flat(divider, t.border_subtle, 0.0, 0.08);
         }
 
-        let avail_h = (rail[3] - PAD * 2.0).max(0.0);
-        let max_fit = ((avail_h + TAB_GAP) / (TAB_H + TAB_GAP)).floor() as usize;
-        if max_fit == 0 {
+        let metrics = guide_layout_metrics_for(model, self.dl.size, self.content_font_px);
+        let Some(vp) = clip_to_bounds(metrics.sidebar_viewport, self.dl.size) else {
             return;
-        }
-        let start = if tabs.len() <= max_fit {
-            0
-        } else {
-            active_index
-                .saturating_sub(max_fit / 2)
-                .min(tabs.len().saturating_sub(max_fit))
         };
-        let end = (start + max_fit).min(tabs.len());
+        self.hit("guide:sidebar", vp);
 
-        let mut y = rail[1] + PAD;
-        let tab_w = (rail[2] - PAD * 2.0 - 1.0).max(0.0);
-        for tab in &tabs[start..end] {
-            if y + TAB_H > rail[1] + rail[3] - PAD + 0.5 {
-                break;
+        let total = model.tabs.len();
+        let scroll = clean_scroll(model.sidebar_scroll_px, metrics.sidebar_max_scroll_px);
+        let has_sb = metrics.sidebar_max_scroll_px > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 40.0;
+        let tab_w =
+            (vp[2] - SIDEBAR_PAD * 2.0 - if has_sb { SCROLLBAR_GUTTER_PX } else { 0.0 }).max(0.0);
+
+        if total > 0 && tab_w > 4.0 && vp[3] > 2.0 {
+            let pitch = SIDEBAR_TAB_H + SIDEBAR_TAB_GAP;
+            let first =
+                (((scroll - SIDEBAR_PAD - 2.0) / pitch).floor().max(0.0) as usize).min(total);
+            let end = (((scroll + vp[3] - SIDEBAR_PAD + 2.0) / pitch)
+                .ceil()
+                .max(0.0) as usize)
+                .min(total)
+                .max(first);
+            self.begin_clip(vp, end.saturating_sub(first));
+            for idx in first..end {
+                let ty = vp[1] + SIDEBAR_PAD + idx as f32 * pitch - scroll;
+                self.tab(
+                    [vp[0] + SIDEBAR_PAD, ty, tab_w, SIDEBAR_TAB_H],
+                    &model.tabs[idx],
+                );
             }
-            if let Some(rect) = self.clip([rail[0] + PAD, y, tab_w, TAB_H]) {
-                self.tab(rect, tab);
-            }
-            y += TAB_H + TAB_GAP;
+            self.end_clip();
         }
 
-        let hint_y = rail[1] + rail[3] - 46.0;
-        if hint_y > y + 8.0 && rail[2] > 100.0 {
-            let max_width = (rail[2] - PAD * 2.0).max(0.0);
+        if has_sb {
+            let bounds = self.dl.size;
+            let _ = paint_scrollbar(
+                &mut self.dl,
+                vp,
+                metrics.sidebar_content_height,
+                scroll,
+                bounds,
+                self.theme,
+                0.28,
+            );
+        }
+
+        let show_hints =
+            rail[2] > 100.0 && metrics.sidebar_content_height + SIDEBAR_HINT_RESERVE <= rail[3];
+        if show_hints {
+            let hint_y = rail[1] + rail[3] - 46.0;
+            let max_width = (rail[2] - SIDEBAR_PAD * 2.0).max(0.0);
             let hints = ["/: search  Esc: close", "Up/Dn/PgUp/PgDn", "Wheel: scroll"];
             for (i, hint) in hints.into_iter().enumerate() {
-                let pos = [rail[0] + PAD, hint_y + i as f32 * (tiny_px + 3.0)];
+                let pos = [rail[0] + SIDEBAR_PAD, hint_y + i as f32 * (tiny_px + 3.0)];
                 self.text(
                     pos,
                     hint,
@@ -695,49 +908,63 @@ impl Painter<'_> {
         let w = (pane[2] - CONTENT_PAD * 2.0).max(0.0);
         let mut y = pane[1] + CONTENT_PAD;
         let bottom = pane[1] + pane[3] - CONTENT_PAD;
+        let total = model.lines.len();
 
+        let mut chrome_fits = false;
         if y + SEARCH_BAR_H <= bottom && w > 40.0 {
             self.search_bar([x, y, w, SEARCH_BAR_H], model);
             y += SEARCH_BAR_H + CONTENT_GAP;
+            if y + SECTION_HEADER_H <= bottom && w > 20.0 {
+                self.section_header([x, y, w, SECTION_HEADER_H], model, total);
+                y += SECTION_HEADER_H + CONTENT_GAP;
+                chrome_fits = true;
+            }
         }
+
+        let view_h = if chrome_fits {
+            (bottom - y).max(0.0)
+        } else {
+            0.0
+        };
+        let line_h = self.line_h;
+        if view_h < line_h || w <= 4.0 {
+            return;
+        }
+        let Some(vp) = clip_to_bounds([x, y, w, view_h], self.dl.size) else {
+            return;
+        };
+        self.hit("guide:body", vp);
 
         let (start, end) = rendered_line_range_for(model, self.dl.size, self.content_font_px);
-        let visible = guide_visible_lines_for(self.dl.size, self.content_font_px).max(1);
-        let total = model.lines.len();
-
-        if y + SECTION_HEADER_H <= bottom && w > 20.0 {
-            self.section_header([x, y, w, SECTION_HEADER_H], model, start, end, total);
-            y += SECTION_HEADER_H + CONTENT_GAP;
-        }
-
-        let text_w = (w - SCROLLBAR_W - SCROLLBAR_GAP).max(20.0);
-        let view_h = (bottom - y).max(0.0);
-        let line_h = self.line_h;
-        if view_h < line_h || start >= end {
+        if start >= end {
             return;
         }
 
-        for (slot, line) in model.lines[start..end].iter().enumerate() {
-            let ly = y + slot as f32 * line_h;
-            if ly + line_h > bottom + 0.5 {
-                break;
-            }
-            self.draw_line([x, ly, text_w, line_h], line, model.focus_line);
-        }
+        let content_h = total as f32 * line_h;
+        let max_scroll = (content_h - vp[3]).max(0.0);
+        let scroll = clean_scroll(model.scroll_px, max_scroll);
+        let has_sb = max_scroll > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 40.0;
+        let text_w = (vp[2] - if has_sb { SCROLLBAR_GUTTER_PX } else { 0.0 }).max(20.0);
 
-        if total > visible && view_h >= 24.0 {
-            let track_x = x + text_w + SCROLLBAR_GAP;
-            if let Some(track) = self.clip([track_x, y, SCROLLBAR_W, view_h]) {
-                self.flat(track, t.bg_raised.with_alpha(0.55), 2.5, 0.08);
-                let frac = (visible as f32 / total as f32).clamp(0.08, 1.0);
-                let thumb_h = (view_h * frac).max(18.0).min(view_h);
-                let max_s = total.saturating_sub(visible).max(1) as f32;
-                let progress = (start as f32 / max_s).clamp(0.0, 1.0);
-                let thumb_y = y + (view_h - thumb_h) * progress;
-                if let Some(thumb) = self.clip([track_x, thumb_y, SCROLLBAR_W, thumb_h]) {
-                    self.flat(thumb, t.accent.with_alpha(0.75), 2.5, 0.12);
-                }
-            }
+        self.begin_clip(vp, end - start);
+        for (offset, line) in model.lines[start..end].iter().enumerate() {
+            let line_idx = start + offset;
+            let ly = vp[1] + line_idx as f32 * line_h - scroll;
+            self.draw_line([vp[0], ly, text_w, line_h], line, model.focus_line);
+        }
+        self.end_clip();
+
+        if has_sb {
+            let bounds = self.dl.size;
+            let _ = paint_scrollbar(
+                &mut self.dl,
+                vp,
+                content_h,
+                scroll,
+                bounds,
+                self.theme,
+                0.28,
+            );
         }
     }
 
@@ -793,19 +1020,22 @@ impl Painter<'_> {
         }
     }
 
-    fn section_header(
-        &mut self,
-        rect: [f32; 4],
-        model: &GuideModel,
-        start: usize,
-        end: usize,
-        total: usize,
-    ) {
+    fn section_header(&mut self, rect: [f32; 4], model: &GuideModel, total: usize) {
         let (t, tiny_px) = (self.theme, self.tiny_px);
         let [x, y, w, h] = rect;
-        let scrolls = total > 0 && (start > 0 || end < total);
-        let title_max = (w - if scrolls { 136.0 } else { 0.0 }).max(40.0);
-        let title = if model.search_query.trim().is_empty() {
+        let filtering = !model.search_query.trim().is_empty();
+        let count_text = (!filtering && total > 0).then(|| {
+            if total == 1 {
+                "1 line".to_owned()
+            } else {
+                format!("{total} lines")
+            }
+        });
+        let count_reserve = count_text
+            .as_deref()
+            .map_or(0.0, |c| self.text_width(c, tiny_px) + 14.0);
+        let title_max = (w - count_reserve).max(40.0);
+        let title = if !filtering {
             model.active_title.clone()
         } else {
             format!(
@@ -825,39 +1055,16 @@ impl Painter<'_> {
         if let Some(rule) = self.clip([x, y + h - 1.0, w, 1.0]) {
             self.flat(rule, t.border_subtle.with_alpha(0.6), 0.0, 0.08);
         }
-        if !scrolls {
-            return;
-        }
-        const ARROW: f32 = 20.0;
-        let down_x = x + w - ARROW;
-        let up_x = down_x - ARROW - 4.0;
-        let range = format!("{}-{end} / {total}", start + 1);
-        let range_x = (up_x - self.text_width(&range, tiny_px) - 8.0).max(x);
-        self.text(
-            [range_x, text_y_centered(rect, tiny_px)],
-            range,
-            t.text_muted,
-            tiny_px,
-            84.0,
-            0.12,
-        );
-        for (ax, label, id, live) in [
-            (up_x, "^", "guide:scroll_up", start > 0),
-            (down_x, "v", "guide:scroll_down", end < total),
-        ] {
-            let color = if live {
-                t.text_primary
-            } else {
-                t.text_muted.with_alpha(0.45)
-            };
-            let look = Look::new(t.bg_raised, t.border_subtle, 1.0, color);
-            self.button(
-                [ax, y + (h - ARROW) * 0.5, ARROW, ARROW],
-                label,
-                id,
-                look,
+        if let Some(count) = count_text {
+            let cw = self.text_width(&count, tiny_px);
+            let cx = (x + w - cw).max(x);
+            self.text(
+                [cx, text_y_centered(rect, tiny_px)],
+                count,
+                t.text_muted.with_alpha(0.75),
                 tiny_px,
-                0.14,
+                cw + 4.0,
+                0.12,
             );
         }
     }
@@ -973,9 +1180,7 @@ impl Painter<'_> {
                 if let Some(bg) = self.clip([x, y, w, h]) {
                     let radius = if *first || *last { 4.0 } else { 0.0 };
                     self.flat(bg, t.bg_bar.with_alpha(0.95), radius, 0.08);
-                    if let Some(last_r) = self.dl.rects.last_mut() {
-                        last_r.corners = corners;
-                    }
+                    self.set_last_rect_corners(corners);
                 }
                 if let Some(stripe) = self.clip([x, y, 3.0, h]) {
                     self.flat(stripe, t.accent.with_alpha(0.65), 0.0, 0.1);
@@ -1460,11 +1665,15 @@ echo <!-- kept inside code -->
                 "narrow aspect must produce narrower hit-box than wide aspect for link {idx}"
             );
             assert!(
-                dl_narrow.rects.iter().any(|r| {
-                    (r.rect[0] - hb_n[0]).abs() < 0.01
-                        && (r.rect[2] - hb_n[2]).abs() < 0.01
-                        && (r.rect[3] - 1.0).abs() < 0.01
-                }),
+                dl_narrow
+                    .rects
+                    .iter()
+                    .chain(dl_narrow.clips.iter().flat_map(|c| c.rects.iter()))
+                    .any(|r| {
+                        (r.rect[0] - hb_n[0]).abs() < 0.01
+                            && (r.rect[2] - hb_n[2]).abs() < 0.01
+                            && (r.rect[3] - 1.0).abs() < 0.01
+                    }),
                 "missing aligned underline rect for {id}"
             );
         }
@@ -1654,9 +1863,9 @@ echo <!-- kept inside code -->
             let dl_md = build_guide(&md_model, GUIDE_DEFAULT_SIZE, &theme);
             validate_draw_list(&dl_md).expect("valid scaled markdown draw list");
             let max_body_font = dl_md
-                .texts
+                .clips
                 .iter()
-                .filter(|t| t.pos[1] >= HEADER_H + CONTENT_PAD + SEARCH_BAR_H + SECTION_HEADER_H)
+                .flat_map(|c| c.texts.iter())
                 .map(|t| t.font_px)
                 .fold(0.0_f32, f32::max);
             assert!(
@@ -1703,8 +1912,9 @@ echo <!-- kept inside code -->
             validate_draw_list(&dl_src).expect("valid scaled plain-text draw list");
             // Adjacent rendered source lines must be separated vertically by >= font_px (no overlap).
             let mut body_ys: Vec<f32> = dl_src
-                .texts
+                .clips
                 .iter()
+                .flat_map(|c| c.texts.iter())
                 .filter(|t| t.text.starts_with("let line_"))
                 .map(|t| t.pos[1])
                 .collect();
@@ -1721,5 +1931,117 @@ echo <!-- kept inside code -->
                 );
             }
         }
+    }
+
+    #[test]
+    fn guide_smooth_scroll_clips_body_and_overflowing_toc_sidebar_with_scrollbars() {
+        let theme = ThemeTokens::dark();
+        let size = (720.0, 380.0);
+        let mut md = String::new();
+        for s in 1..=22 {
+            md.push_str(&format!("## Section {s:02}\n\n"));
+            if s == 1 {
+                for l in 1..=45 {
+                    md.push_str(&format!(
+                        "- Line {l:02} with [link {l}](https://example.org/{l}) in body.\n"
+                    ));
+                }
+            } else {
+                md.push_str(&format!("Details for section {s}.\n\n"));
+            }
+        }
+        let sections = parse_guide_markdown(&md);
+        assert_eq!(sections.len(), 22);
+        let content_w = guide_content_width_px_for(size, true);
+        let lines = layout_guide_section(&sections[0], content_w, theme.font_px);
+        let tabs: Vec<GuideTabItem> = sections
+            .iter()
+            .enumerate()
+            .map(|(i, s)| GuideTabItem {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                active: i == 0,
+                match_count: None,
+            })
+            .collect();
+        let mut model = GuideModel {
+            tabs,
+            active_title: sections[0].title.clone(),
+            active_index: 0,
+            section_count: sections.len(),
+            lines,
+            scroll_px: 37.5,
+            sidebar_scroll_px: 52.5,
+            ..GuideModel::default()
+        };
+        let metrics = guide_layout_metrics(&model, size, &theme);
+        assert!(metrics.body_max_scroll_px > 100.0);
+        assert!(metrics.sidebar_max_scroll_px > 100.0);
+
+        let dl = build_guide(&model, size, &theme);
+        validate_draw_list(&dl).expect("mid-scroll guide draw list must validate");
+        assert_eq!(
+            dl.clips.len(),
+            2,
+            "expected independent clip regions for left TOC rail and document body"
+        );
+        // No legacy pagination arrow hit boxes or `1-N / M` range text.
+        assert!(!dl
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "guide:scroll_up" || h.id == "guide:scroll_down"));
+        assert!(
+            dl.texts
+                .iter()
+                .any(|t| t.text == format!("{} lines", model.lines.len())),
+            "section header should show clean total line count"
+        );
+
+        // Every sidebar tab hit box stays strictly inside sidebar_viewport, and every body link
+        // hit box stays strictly inside body_viewport.
+        let sb = metrics.sidebar_viewport;
+        let body = metrics.body_viewport;
+        let tab_hits: Vec<_> = dl
+            .hit_boxes
+            .iter()
+            .filter(|h| h.id.starts_with("guide:tab:"))
+            .collect();
+        assert!(!tab_hits.is_empty());
+        assert!(
+            !tab_hits.iter().any(|h| h.id == "guide:tab:section-01"),
+            "tab 0 should scroll above top of sidebar at sidebar_scroll_px=52.5"
+        );
+        for hb in &tab_hits {
+            assert!(hb.rect[1] >= sb[1] - 0.01 && hb.rect[1] + hb.rect[3] <= sb[1] + sb[3] + 0.01);
+        }
+
+        let link_hits: Vec<_> = dl
+            .hit_boxes
+            .iter()
+            .filter(|h| h.id.starts_with("guide:link:"))
+            .collect();
+        assert!(!link_hits.is_empty());
+        let rendered_links = guide_rendered_links(&model, size);
+        for hb in &link_hits {
+            assert!(
+                hb.rect[1] >= body[1] - 0.01 && hb.rect[1] + hb.rect[3] <= body[1] + body[3] + 0.01
+            );
+            let idx = parse_guide_link_hit(&hb.id).expect("valid link idx");
+            assert_eq!(
+                guide_link_at(&model, size, idx),
+                rendered_links.get(idx).map(|r| r.span.clone()),
+                "guide_link_at must match rendered link index mid-pixel-scroll"
+            );
+        }
+
+        // Scroll to the bottom of both body and TOC rail: last tab & last line become visible.
+        model.scroll_px = metrics.body_max_scroll_px;
+        model.sidebar_scroll_px = metrics.sidebar_max_scroll_px;
+        let dl_end = build_guide(&model, size, &theme);
+        validate_draw_list(&dl_end).expect("bottom-scrolled guide draw list must validate");
+        assert!(dl_end
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "guide:tab:section-22"));
     }
 }

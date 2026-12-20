@@ -99,7 +99,7 @@ impl SettingsWindow {
         {
             if !self.search_query.is_empty() {
                 self.search_query.clear();
-                self.scroll_offset = 0;
+                self.scroll.reset();
                 self.search_scope_all = true;
                 self.search_focused = true;
                 return SettingsOutcome::Redraw;
@@ -118,7 +118,7 @@ impl SettingsWindow {
                 self.search_focused = true;
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
-                    self.scroll_offset = 0;
+                    self.scroll.reset();
                     self.search_scope_all = true;
                 }
                 return SettingsOutcome::Redraw;
@@ -128,11 +128,47 @@ impl SettingsWindow {
         if mods.ctrl || mods.alt || mods.super_key {
             return SettingsOutcome::Ignored;
         }
+        if !mods.shift {
+            let page_px = (self.last_metrics.viewport_rect[3] - 48.0).max(SETTINGS_WHEEL_STEP_PX);
+            let now = std::time::Instant::now();
+            if code == Some(KeyCode::PageDown) || matches!(logical, Key::Named(NamedKey::PageDown))
+            {
+                let lines = page_px / self.scroll.config().line_height_px.max(1.0);
+                return if self.scroll.on_line_delta(lines, now) {
+                    SettingsOutcome::Redraw
+                } else {
+                    SettingsOutcome::Ignored
+                };
+            }
+            if code == Some(KeyCode::PageUp) || matches!(logical, Key::Named(NamedKey::PageUp)) {
+                let lines = page_px / self.scroll.config().line_height_px.max(1.0);
+                return if self.scroll.on_line_delta(-lines, now) {
+                    SettingsOutcome::Redraw
+                } else {
+                    SettingsOutcome::Ignored
+                };
+            }
+            if code == Some(KeyCode::Home) || matches!(logical, Key::Named(NamedKey::Home)) {
+                return if self.scroll.set_offset_px(0.0) {
+                    SettingsOutcome::Redraw
+                } else {
+                    SettingsOutcome::Ignored
+                };
+            }
+            if code == Some(KeyCode::End) || matches!(logical, Key::Named(NamedKey::End)) {
+                let max = self.scroll.max_scroll_px();
+                return if self.scroll.set_offset_px(max) {
+                    SettingsOutcome::Redraw
+                } else {
+                    SettingsOutcome::Ignored
+                };
+            }
+        }
         if code == Some(KeyCode::Backspace) || matches!(logical, Key::Named(NamedKey::Backspace)) {
             let mut changed = !self.search_focused;
             self.search_focused = true;
             if self.search_query.pop().is_some() {
-                self.scroll_offset = 0;
+                self.scroll.reset();
                 if self.search_query.trim().is_empty() {
                     self.search_scope_all = true;
                 }
@@ -179,7 +215,7 @@ impl SettingsWindow {
         }
         if added {
             self.search_focused = true;
-            self.scroll_offset = 0;
+            self.scroll.reset();
             SettingsOutcome::Redraw
         } else {
             SettingsOutcome::Ignored
@@ -345,20 +381,15 @@ impl SettingsWindow {
             return (true, SettingsOutcome::Ignored);
         };
 
-        let outcome = self.handle_hit(&hit, pt, rect, viewport, mods, cfg, keybinds);
+        let outcome = self.handle_hit(&hit, pt, rect, mods, cfg, keybinds);
         (true, outcome)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hit dispatcher keeps press routing flat and readable"
-    )]
     fn handle_hit(
         &mut self,
         hit: &str,
         pt: Vec2,
         rect: Rect2D,
-        viewport: (f32, f32),
         mods: Modifiers,
         cfg: &StageLiveConfig,
         keybinds: &KeybindRegistry,
@@ -374,7 +405,6 @@ impl SettingsWindow {
         }
         self.handle_search_hit(hit, cfg)
             .or_else(|| self.handle_tab_hit(hit))
-            .or_else(|| self.handle_scroll_hit(hit, viewport, cfg, keybinds))
             .or_else(|| self.handle_keybind_hit(hit, mods, cfg, keybinds))
             .or_else(|| self.handle_property_hit(hit, cfg, keybinds))
             .or_else(|| self.handle_footer_hit(hit, cfg))
@@ -393,7 +423,7 @@ impl SettingsWindow {
         }
         if hit == "settings:search:clear" {
             self.search_query.clear();
-            self.scroll_offset = 0;
+            self.scroll.reset();
             self.search_scope_all = true;
             self.search_focused = true;
             self.recorder = None;
@@ -402,7 +432,7 @@ impl SettingsWindow {
         }
         if hit == "settings:search:scope_all" {
             self.search_scope_all = true;
-            self.scroll_offset = 0;
+            self.scroll.reset();
             self.search_focused = true;
             self.recorder = None;
             self.editing = None;
@@ -422,43 +452,18 @@ impl SettingsWindow {
                         self.tab = tab;
                         self.search_scope_all = false;
                     }
-                    self.scroll_offset = 0;
+                    self.scroll.reset();
                     self.recorder = None;
                     self.editing = None;
                     return Some(SettingsOutcome::Redraw);
                 }
                 if self.tab != tab {
                     self.tab = tab;
-                    self.scroll_offset = 0;
+                    self.scroll.reset();
                     self.recorder = None;
                     self.editing = None;
                     return Some(SettingsOutcome::Redraw);
                 }
-            }
-            return Some(SettingsOutcome::Ignored);
-        }
-        None
-    }
-
-    fn handle_scroll_hit(
-        &mut self,
-        hit: &str,
-        viewport: (f32, f32),
-        cfg: &StageLiveConfig,
-        keybinds: &KeybindRegistry,
-    ) -> Option<SettingsOutcome> {
-        if hit == "settings:scroll_up" {
-            if self.scroll_offset > 0 {
-                self.scroll_offset -= 1;
-                return Some(SettingsOutcome::Redraw);
-            }
-            return Some(SettingsOutcome::Ignored);
-        }
-        if hit == "settings:scroll_down" {
-            let max_s = self.max_scroll_for(viewport, cfg, keybinds);
-            if self.scroll_offset < max_s {
-                self.scroll_offset += 1;
-                return Some(SettingsOutcome::Redraw);
             }
             return Some(SettingsOutcome::Ignored);
         }
@@ -819,13 +824,19 @@ impl SettingsWindow {
     }
 
     /// Handle scroll wheel inside the Settings window; returns `(consumed, needs_redraw)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure wheel handler syncs viewport metrics and applies exact pixel or line scroll"
+    )]
     pub fn handle_scroll(
         &mut self,
         pt: Vec2,
         viewport: (f32, f32),
-        dy: f32,
+        wheel: VerticalWheel,
+        now: std::time::Instant,
         cfg: &StageLiveConfig,
         keybinds: &KeybindRegistry,
+        theme: &ThemeTokens,
     ) -> (bool, bool) {
         if !self.open {
             return (false, false);
@@ -834,13 +845,8 @@ impl SettingsWindow {
         if !rect.contains(pt) {
             return (false, false);
         }
-        let max_s = self.max_scroll_for(viewport, cfg, keybinds);
-        let prev = self.scroll_offset;
-        if dy < 0.0 {
-            self.scroll_offset = (self.scroll_offset + 1).min(max_s);
-        } else if dy > 0.0 {
-            self.scroll_offset = self.scroll_offset.saturating_sub(1);
-        }
-        (true, self.scroll_offset != prev)
+        let _ = self.sync_scroll_bounds(viewport, cfg, keybinds, theme, None);
+        let moved = wheel.apply(&mut self.scroll, now);
+        (true, moved)
     }
 }

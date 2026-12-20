@@ -2,13 +2,15 @@
 //! boot-error shelf, rendered in Stage's calm, borderless `ui-soft` aesthetic.
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
-use super::{clamp_surface_scroll, DockListCapacities, DockLiveAppEntry};
+use super::{DockListScrollBounds, DockLiveAppEntry, DockViewportBounds};
 use crate::draw::{approx_text_width, clip_to_bounds, join_prefix_str};
+use crate::scroll::{paint_scrollbar, SCROLLBAR_GUTTER_PX};
 use crate::theme::Color;
 
 /// Height of one resident-app row (name + inline actions on top, status/hooks/fuel below).
 const APP_ROW_H: f32 = 48.0;
 const APP_ROW_GAP: f32 = 5.0;
+const APP_LIST_PAD_Y: f32 = 2.0;
 const BOOT_ERR_ROW_H: f32 = 20.0;
 const BOOT_ERR_GAP: f32 = 3.0;
 const MAX_VISIBLE_BOOT_ERRORS: usize = 3;
@@ -19,18 +21,18 @@ const COLOR_PAUSED: Color = Color([0.95, 0.68, 0.18, 1.0]);
 const COLOR_FAULTED: Color = Color([0.96, 0.36, 0.32, 1.0]);
 
 impl Painter<'_> {
-    /// Paint the `Apps` tab contents: summary strip, scrollable resident-app list (`dock:app_list`),
-    /// and optional boot-error shelf at the bottom.
-    pub fn apps_view(&mut self) -> DockListCapacities {
+    /// Paint the `Apps` tab contents: summary strip, GPU-clipped scrollable resident-app list
+    /// (`dock:app_list`), slim scrollbar, and optional boot-error shelf at the bottom.
+    pub fn apps_view(&mut self) -> DockListScrollBounds {
         if self.y + self.caption_h + 18.0 > self.max_y || self.w < 40.0 {
-            return DockListCapacities::default();
+            return DockListScrollBounds::default();
         }
 
         // Compact runtime summary strip above the scrollable list.
         self.apps_summary();
 
         if self.y + self.caption_h + 16.0 > self.max_y {
-            return DockListCapacities::default();
+            return DockListScrollBounds::default();
         }
 
         // Reserve bottom space for boot errors only when present and the dock is tall enough.
@@ -56,44 +58,61 @@ impl Painter<'_> {
 
         let list_bottom = (self.max_y - boot_err_h).max(self.y);
         let total = self.model.live_apps.len();
-
-        // Compute visible row capacity before drawing the heading so pagination is exact.
         let body_y = self.y + self.caption_h + 4.0;
         let list_h = (list_bottom - body_y).max(0.0);
-        let visible = if total == 0 || list_h < APP_ROW_H {
-            0
-        } else {
-            ((list_h + APP_ROW_GAP) / (APP_ROW_H + APP_ROW_GAP))
-                .floor()
-                .max(0.0) as usize
-        };
-        let start = clamp_surface_scroll(self.model.live_app_scroll, total, visible);
-        let end = (start + visible).min(total);
-        let shown = end.saturating_sub(start);
 
-        let meta = if total == 0 {
-            "0".to_owned()
-        } else if total > shown && shown > 0 {
-            format!("{}-{}/{total}", start + 1, end)
-        } else {
-            total.to_string()
-        };
-        self.heading("RESIDENT APPS", &meta);
+        self.heading("RESIDENT APPS", &total.to_string());
         self.y = body_y;
 
+        let content_height = if total == 0 {
+            0.0
+        } else {
+            total as f32 * APP_ROW_H
+                + (total.saturating_sub(1)) as f32 * APP_ROW_GAP
+                + APP_LIST_PAD_Y * 2.0
+        };
+        let mut viewport_height = 0.0;
+
         if list_h >= 12.0 {
-            if let Some(list_rect) = clip_to_bounds([self.x, self.y, self.w, list_h], self.bounds) {
-                self.hit("dock:app_list", list_rect);
+            if let Some(vp) = clip_to_bounds([self.x, self.y, self.w, list_h], self.bounds) {
+                viewport_height = vp[3];
+                self.hit("dock:app_list", vp);
                 if self.model.live_apps.is_empty() {
-                    self.apps_empty_state(list_rect);
+                    self.apps_empty_state(vp);
                 } else {
-                    let mut row_y = list_rect[1];
-                    for entry in &self.model.live_apps[start..end] {
-                        if row_y + APP_ROW_H > list_rect[1] + list_rect[3] + 0.5 {
-                            break;
-                        }
-                        self.app_row([list_rect[0], row_y, list_rect[2], APP_ROW_H], entry);
-                        row_y += APP_ROW_H + APP_ROW_GAP;
+                    let max_scroll = (content_height - vp[3]).max(0.0);
+                    let scroll = if self.model.live_app_scroll_px.is_finite() {
+                        self.model.live_app_scroll_px.clamp(0.0, max_scroll)
+                    } else {
+                        0.0
+                    };
+                    let has_sb = max_scroll > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 48.0;
+                    let row_w = (vp[2] - if has_sb { SCROLLBAR_GUTTER_PX } else { 0.0 }).max(0.0);
+                    let pitch = APP_ROW_H + APP_ROW_GAP;
+                    let first = (((scroll - APP_LIST_PAD_Y - 2.0) / pitch).floor().max(0.0)
+                        as usize)
+                        .min(total);
+                    let end = (((scroll + vp[3] - APP_LIST_PAD_Y + 2.0) / pitch)
+                        .ceil()
+                        .max(0.0) as usize)
+                        .min(total)
+                        .max(first);
+                    self.begin_clip(vp, end.saturating_sub(first));
+                    for idx in first..end {
+                        let ry = vp[1] + APP_LIST_PAD_Y + idx as f32 * pitch - scroll;
+                        self.app_row([vp[0], ry, row_w, APP_ROW_H], &self.model.live_apps[idx]);
+                    }
+                    self.end_clip();
+                    if has_sb {
+                        let _ = paint_scrollbar(
+                            &mut self.dl,
+                            vp,
+                            content_height,
+                            scroll,
+                            self.bounds,
+                            self.theme,
+                            0.28,
+                        );
                     }
                 }
             }
@@ -104,10 +123,13 @@ impl Painter<'_> {
             self.apps_boot_errors(boot_err_count);
         }
 
-        DockListCapacities {
-            open_surfaces: 0,
-            hidden_terminals: 0,
-            live_apps: visible,
+        DockListScrollBounds {
+            open_surfaces: DockViewportBounds::default(),
+            hidden_terminals: DockViewportBounds::default(),
+            live_apps: DockViewportBounds {
+                content_height,
+                viewport_height,
+            },
         }
     }
 

@@ -6,7 +6,7 @@
 use glyph_ui::{Color, SettingsPropertyValue, ThemeTokens};
 use glyph_wm::{Centering, NavigationMode};
 
-use super::SettingsTab::{self, Behavior, Colors, Geometry};
+use super::SettingsTab::{self, Behavior, Colors, Fonts, Geometry};
 use crate::dock::{DockGroupSort, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
 use crate::live_config::{
     resolve_theme_preset, MacosOptionAsAlt, StageLiveConfig as Cfg, MAX_TERMINAL_CELL_HEIGHT,
@@ -23,6 +23,8 @@ pub struct Setting {
     pub label: &'static str,
     pub description: &'static str,
     pub tab: SettingsTab,
+    /// Inline subsection heading grouping related settings inside `tab`.
+    pub section: &'static str,
     pub kind: Kind,
 }
 
@@ -134,14 +136,15 @@ const fn range(min: f32, max: f32, step: f32, unit: &'static str) -> Range {
     }
 }
 
-/// Every Stage setting, in Settings window order within each tab.
+/// Every Stage setting, in Settings window order within each tab and subsection.
 pub static SETTINGS: &[Setting] = &[
-    // Colors & Theme
+    // Colors & Theme — Theme & Canvas
     Setting {
         key: "theme_preset",
         label: "Theme Preset",
         description: "Built-in base color palette and sizing preset",
         tab: Colors,
+        section: "Theme & Canvas",
         kind: Kind::Enum {
             choices: &[
                 Choice {
@@ -167,7 +170,7 @@ pub static SETTINGS: &[Setting] = &[
                     c.theme = tokens;
                 }
             },
-            // The preset's colors only: its sizes belong to the Geometry tab.
+            // The preset's colors only: its sizes belong to the Fonts and Layout tabs.
             reset: Some(|c, d| {
                 c.theme_preset.clone_from(&d.theme_preset);
                 copy_theme_colors(&mut c.theme, &d.theme);
@@ -179,6 +182,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Canvas Clear Color",
         description: "Background color cleared behind the 3D Stage",
         tab: Colors,
+        section: "Theme & Canvas",
         kind: Kind::Color {
             get: |c| Color(c.compose.clear_color),
             set: |c, v| c.compose.clear_color = v.0,
@@ -189,16 +193,19 @@ pub static SETTINGS: &[Setting] = &[
         label: "Accent Color",
         description: "Primary accent highlight for active UI elements",
         tab: Colors,
+        section: "Theme & Canvas",
         kind: Kind::Color {
             get: |c| c.theme.accent,
             set: |c, v| c.theme.accent = v,
         },
     },
+    // Colors & Theme — Surfaces
     Setting {
         key: "theme.bg_bar",
         label: "Bar Background",
         description: "Background fill for sidebar, rail, and footer chrome",
         tab: Colors,
+        section: "Surfaces",
         kind: Kind::Color {
             get: |c| c.theme.bg_bar,
             set: |c, v| c.theme.bg_bar = v,
@@ -209,6 +216,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Panel Background",
         description: "Base fill for floating cards, menus, and window panels",
         tab: Colors,
+        section: "Surfaces",
         kind: Kind::Color {
             get: |c| c.theme.bg_panel,
             set: |c, v| c.theme.bg_panel = v,
@@ -219,6 +227,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Raised Control Fill",
         description: "Surface fill for buttons, pills, and input boxes",
         tab: Colors,
+        section: "Surfaces",
         kind: Kind::Color {
             get: |c| c.theme.bg_raised,
             set: |c, v| c.theme.bg_raised = v,
@@ -229,6 +238,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Selected Fill",
         description: "Highlight fill for active tabs, rows, and toggles",
         tab: Colors,
+        section: "Surfaces",
         kind: Kind::Color {
             get: |c| c.theme.bg_selected,
             set: |c, v| c.theme.bg_selected = v,
@@ -239,16 +249,19 @@ pub static SETTINGS: &[Setting] = &[
         label: "Modal Scrim Tint",
         description: "Translucent dimming layer behind modal overlays",
         tab: Colors,
+        section: "Surfaces",
         kind: Kind::Color {
             get: |c| c.theme.bg_scrim,
             set: |c, v| c.theme.bg_scrim = v,
         },
     },
+    // Colors & Theme — Borders & Text
     Setting {
         key: "theme.border_subtle",
         label: "Subtle Border",
         description: "Default hairline border and panel divider color",
         tab: Colors,
+        section: "Borders & Text",
         kind: Kind::Color {
             get: |c| c.theme.border_subtle,
             set: |c, v| c.theme.border_subtle = v,
@@ -259,6 +272,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Focused Border",
         description: "Outline color highlighting the focused window or box",
         tab: Colors,
+        section: "Borders & Text",
         kind: Kind::Color {
             get: |c| c.theme.border_focused,
             set: |c, v| c.theme.border_focused = v,
@@ -269,6 +283,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Urgent Border",
         description: "Alert border for urgent badges, warnings, and errors",
         tab: Colors,
+        section: "Borders & Text",
         kind: Kind::Color {
             get: |c| c.theme.border_urgent,
             set: |c, v| c.theme.border_urgent = v,
@@ -279,6 +294,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Primary Text",
         description: "Main foreground color for labels and titles",
         tab: Colors,
+        section: "Borders & Text",
         kind: Kind::Color {
             get: |c| c.theme.text_primary,
             set: |c, v| c.theme.text_primary = v,
@@ -289,269 +305,19 @@ pub static SETTINGS: &[Setting] = &[
         label: "Muted Text",
         description: "Secondary foreground color for hints and descriptions",
         tab: Colors,
+        section: "Borders & Text",
         kind: Kind::Color {
             get: |c| c.theme.text_muted,
             set: |c, v| c.theme.text_muted = v,
         },
     },
-    // Geometry & Layout
-    Setting {
-        key: "wm.gap",
-        label: "Column & Pane Gap",
-        description: "Spacing between neighboring columns and stacked panes",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 200.0, 2.0, "px").accept(0.0, 1e5),
-            get: |c| c.wm.gap,
-            set: |c, v| c.wm.gap = v,
-        },
-    },
-    Setting {
-        key: "wm.pad",
-        label: "Workspace Outer Padding",
-        description: "Outer margin around the workspace tiled strip",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 200.0, 2.0, "px").accept(0.0, 1e5),
-            get: |c| c.wm.pad,
-            set: |c, v| c.wm.pad = v,
-        },
-    },
-    Setting {
-        key: "wm.workspace_x_spacing",
-        label: "Workspace X Spacing",
-        description: "Horizontal gap between adjacent growing-grid viewports",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 2000.0, 10.0, "px").accept(0.0, 1e5),
-            get: |c| c.wm.workspace_x_spacing,
-            set: |c, v| c.wm.workspace_x_spacing = v,
-        },
-    },
-    Setting {
-        key: "wm.workspace_y_spacing",
-        label: "Workspace Y Spacing",
-        description: "Vertical gap between stacked workspaces in 3D/overview",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 2000.0, 10.0, "px").accept(0.0, 1e5),
-            get: |c| c.wm.workspace_y_spacing,
-            set: |c, v| c.wm.workspace_y_spacing = v,
-        },
-    },
-    Setting {
-        key: "wm.workspace_z_spacing",
-        label: "Workspace Z Depth Step",
-        description: "Depth offset stepping back each workspace row in 3D",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 2000.0, 10.0, "u").accept(0.0, 1e5),
-            get: |c| c.wm.workspace_z_spacing,
-            set: |c, v| c.wm.workspace_z_spacing = v,
-        },
-    },
-    Setting {
-        key: "wm.fullscreen_z_lift",
-        label: "Fullscreen Z Lift",
-        description: "Forward Z lift applied to presented fullscreen slabs",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 500.0, 1.0, "u").accept(0.0, 1e5),
-            get: |c| c.wm.fullscreen_z_lift,
-            set: |c, v| c.wm.fullscreen_z_lift = v,
-        },
-    },
-    Setting {
-        key: "wm.floating_z_lift",
-        label: "Floating Base Z Lift",
-        description: "Base forward Z lift for floating windows over the strip",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 500.0, 1.0, "u").accept(0.0, 1e5),
-            get: |c| c.wm.floating_z_lift,
-            set: |c, v| c.wm.floating_z_lift = v,
-        },
-    },
-    Setting {
-        key: "wm.floating_z_step",
-        label: "Floating Stack Z Step",
-        description: "Z separation between each stacked floating window",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 100.0, 0.5, "u").accept(0.0, 1e5),
-            get: |c| c.wm.floating_z_step,
-            set: |c, v| c.wm.floating_z_step = v,
-        },
-    },
-    Setting {
-        key: "theme.font_px",
-        label: "UI Font Size",
-        description: "Base font size for HUD bars, titlebars, and panels",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(8.0, 36.0, 1.0, "px").above(0.0, 1e3),
-            get: |c| c.theme.font_px,
-            set: |c, v| c.theme.font_px = v,
-        },
-    },
-    Setting {
-        key: "theme.titlebar_height",
-        label: "Titlebar Height",
-        description: "Height of each window's native Stage titlebar",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(16.0, 56.0, 2.0, "px").above(0.0, 1e4),
-            get: |c| c.theme.titlebar_height,
-            set: |c, v| c.theme.titlebar_height = v,
-        },
-    },
-    Setting {
-        key: "theme.spacing",
-        label: "UI Spacing",
-        description: "Standard interior spacing between native UI elements",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 32.0, 1.0, "px").accept(0.0, 1e4),
-            get: |c| c.theme.spacing,
-            set: |c, v| c.theme.spacing = v,
-        },
-    },
-    Setting {
-        key: "theme.radius_sm",
-        label: "Small Corner Radius",
-        description: "Corner rounding radius for pills, badges, and buttons",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 24.0, 1.0, "px").accept(0.0, 1e4),
-            get: |c| c.theme.radius_sm,
-            set: |c, v| c.theme.radius_sm = v,
-        },
-    },
-    Setting {
-        key: "theme.radius_md",
-        label: "Medium Corner Radius",
-        description: "Corner rounding radius for floating panels and cards",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 32.0, 1.0, "px").accept(0.0, 1e4),
-            get: |c| c.theme.radius_md,
-            set: |c, v| c.theme.radius_md = v,
-        },
-    },
-    Setting {
-        key: "theme.border_width",
-        label: "Chrome Border Width",
-        description: "Stroke thickness for window and panel borders",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.0, 8.0, 0.5, "px").accept(0.0, 1e4),
-            get: |c| c.theme.border_width,
-            set: |c, v| c.theme.border_width = v,
-        },
-    },
-    Setting {
-        key: "compose.floor_grid",
-        label: "3D Floor Grid",
-        description: "Render the procedural reference floor grid in 3D mode",
-        tab: Geometry,
-        kind: Kind::Bool {
-            get: |c| c.compose.floor_grid,
-            set: |c, v| c.compose.floor_grid = v,
-        },
-    },
-    Setting {
-        key: "compose.perspective_yaw_deg",
-        label: "3D Landing Yaw",
-        description: "Horizontal angle (deg) on 3D jump; positive shifts eye right, looking left",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(-75.0, 75.0, 2.0, "deg"),
-            get: |c| c.compose.perspective_yaw_deg,
-            set: |c, v| c.compose.perspective_yaw_deg = v,
-        },
-    },
-    Setting {
-        key: "compose.perspective_pitch_deg",
-        label: "3D Landing Pitch",
-        description: "Vertical tilt (deg) on 3D jump; negative lifts eye above, looking down",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(-75.0, 75.0, 2.0, "deg"),
-            get: |c| c.compose.perspective_pitch_deg,
-            set: |c, v| c.compose.perspective_pitch_deg = v,
-        },
-    },
-    Setting {
-        key: "compose.perspective_rows",
-        label: "3D Landing Rows",
-        description: "Workspace rows framed by default when jumping to 3D Perspective",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(1.0, 8.0, 0.2, "rows"),
-            get: |c| c.compose.perspective_rows,
-            set: |c, v| c.compose.perspective_rows = v,
-        },
-    },
-    Setting {
-        key: "compose.overview_zoom",
-        label: "2D Overview Zoom",
-        description: "Zoom level for standard 2D Overview (Mod+O)",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.15, 1.0, 0.05, "x"),
-            get: |c| c.compose.overview_zoom,
-            set: |c, v| c.compose.overview_zoom = v,
-        },
-    },
-    Setting {
-        key: "compose.fit_all_min_zoom",
-        label: "Fit-All Min Zoom",
-        description: "Minimum readability zoom floor for Fit-All / Fit-Most Overview (Mod+G)",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.08, 0.8, 0.02, "x"),
-            get: |c| c.compose.fit_all_min_zoom,
-            set: |c, v| c.compose.fit_all_min_zoom = v,
-        },
-    },
-    Setting {
-        key: "compose.text_gamma",
-        label: "Text Perceptual Gamma",
-        description: "Luminance-aware coverage gamma (1.0 = pure linear; default 0.75)",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.5, 2.5, 0.05, ""),
-            get: |c| c.compose.text_gamma,
-            set: |c, v| c.compose.text_gamma = v,
-        },
-    },
-    Setting {
-        key: "compose.text_softness",
-        label: "Text AA Softness",
-        description: "Slug reconstruction filter width scale (1.0 = crisp 1px; default 1.6x)",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(0.8, 2.0, 0.05, "x"),
-            get: |c| c.compose.text_softness,
-            set: |c, v| c.compose.text_softness = v,
-        },
-    },
-    Setting {
-        key: "compose.font_weight",
-        label: "Text Optical Weight",
-        description: "Monaspace Neon variable-font weight axis (200..800; default 520)",
-        tab: Geometry,
-        kind: Kind::Float {
-            range: range(200.0, 800.0, 10.0, ""),
-            get: |c| c.compose.font_weight,
-            set: |c, v| c.compose.font_weight = v,
-        },
-    },
+    // Fonts & Text — Font Sizes
     Setting {
         key: "terminal.cell_height",
         label: "Terminal Font Size",
         description: "Default terminal cell height in logical pixels (aspect-locked width; default 20px)",
-        tab: Geometry,
+        tab: Fonts,
+        section: "Font Sizes",
         kind: Kind::Float {
             range: range(
                 MIN_TERMINAL_CELL_HEIGHT,
@@ -567,7 +333,8 @@ pub static SETTINGS: &[Setting] = &[
         key: "viewer.text_scale",
         label: "Viewer Text Scale",
         description: "Default content text scale multiplier for File Viewer and Guide (default 1x)",
-        tab: Geometry,
+        tab: Fonts,
+        section: "Font Sizes",
         kind: Kind::Float {
             range: range(
                 MIN_VIEWER_TEXT_SCALE,
@@ -580,10 +347,145 @@ pub static SETTINGS: &[Setting] = &[
         },
     },
     Setting {
+        key: "theme.font_px",
+        label: "UI Font Size",
+        description: "Base font size for HUD bars, titlebars, and panels",
+        tab: Fonts,
+        section: "Font Sizes",
+        kind: Kind::Float {
+            range: range(8.0, 36.0, 1.0, "px").above(0.0, 1e3),
+            get: |c| c.theme.font_px,
+            set: |c, v| c.theme.font_px = v,
+        },
+    },
+    // Fonts & Text — Text Rendering
+    Setting {
+        key: "compose.font_weight",
+        label: "Text Optical Weight",
+        description: "Monaspace Neon variable-font weight axis (200..800; default 520)",
+        tab: Fonts,
+        section: "Text Rendering",
+        kind: Kind::Float {
+            range: range(200.0, 800.0, 10.0, ""),
+            get: |c| c.compose.font_weight,
+            set: |c, v| c.compose.font_weight = v,
+        },
+    },
+    Setting {
+        key: "compose.text_gamma",
+        label: "Text Perceptual Gamma",
+        description: "Luminance-aware coverage gamma (1.0 = pure linear; default 0.75)",
+        tab: Fonts,
+        section: "Text Rendering",
+        kind: Kind::Float {
+            range: range(0.5, 2.5, 0.05, ""),
+            get: |c| c.compose.text_gamma,
+            set: |c, v| c.compose.text_gamma = v,
+        },
+    },
+    Setting {
+        key: "compose.text_softness",
+        label: "Text AA Softness",
+        description: "Slug reconstruction filter width scale (1.0 = crisp 1px; default 1.6x)",
+        tab: Fonts,
+        section: "Text Rendering",
+        kind: Kind::Float {
+            range: range(0.8, 2.0, 0.05, "x"),
+            get: |c| c.compose.text_softness,
+            set: |c, v| c.compose.text_softness = v,
+        },
+    },
+    // Layout & 3D — Tiling & Chrome
+    Setting {
+        key: "wm.gap",
+        label: "Column & Pane Gap",
+        description: "Spacing between neighboring columns and stacked panes",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(0.0, 200.0, 2.0, "px").accept(0.0, 1e5),
+            get: |c| c.wm.gap,
+            set: |c, v| c.wm.gap = v,
+        },
+    },
+    Setting {
+        key: "wm.pad",
+        label: "Workspace Outer Padding",
+        description: "Outer margin around the workspace tiled strip",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(0.0, 200.0, 2.0, "px").accept(0.0, 1e5),
+            get: |c| c.wm.pad,
+            set: |c, v| c.wm.pad = v,
+        },
+    },
+    Setting {
+        key: "theme.titlebar_height",
+        label: "Titlebar Height",
+        description: "Height of each window's native Stage titlebar",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(16.0, 56.0, 2.0, "px").above(0.0, 1e4),
+            get: |c| c.theme.titlebar_height,
+            set: |c, v| c.theme.titlebar_height = v,
+        },
+    },
+    Setting {
+        key: "theme.spacing",
+        label: "UI Spacing",
+        description: "Standard interior spacing between native UI elements",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(0.0, 32.0, 1.0, "px").accept(0.0, 1e4),
+            get: |c| c.theme.spacing,
+            set: |c, v| c.theme.spacing = v,
+        },
+    },
+    Setting {
+        key: "theme.radius_sm",
+        label: "Small Corner Radius",
+        description: "Corner rounding radius for pills, badges, and buttons",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(0.0, 24.0, 1.0, "px").accept(0.0, 1e4),
+            get: |c| c.theme.radius_sm,
+            set: |c, v| c.theme.radius_sm = v,
+        },
+    },
+    Setting {
+        key: "theme.radius_md",
+        label: "Medium Corner Radius",
+        description: "Corner rounding radius for floating panels and cards",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(0.0, 32.0, 1.0, "px").accept(0.0, 1e4),
+            get: |c| c.theme.radius_md,
+            set: |c, v| c.theme.radius_md = v,
+        },
+    },
+    Setting {
+        key: "theme.border_width",
+        label: "Chrome Border Width",
+        description: "Stroke thickness for window and panel borders",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(0.0, 8.0, 0.5, "px").accept(0.0, 1e4),
+            get: |c| c.theme.border_width,
+            set: |c, v| c.theme.border_width = v,
+        },
+    },
+    Setting {
         key: "palette.width",
         label: "Command Palette Width",
         description: "Width of the Command Palette card in logical pixels (default 480px)",
         tab: Geometry,
+        section: "Tiling & Chrome",
         kind: Kind::Float {
             range: range(
                 glyph_ui::PALETTE_MIN_WIDTH,
@@ -600,6 +502,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Command Palette Height",
         description: "Maximum height of the Command Palette card in logical pixels (default 520px)",
         tab: Geometry,
+        section: "Tiling & Chrome",
         kind: Kind::Float {
             range: range(
                 glyph_ui::PALETTE_MIN_HEIGHT,
@@ -611,36 +514,158 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, v| c.palette.height = v,
         },
     },
-    // Behavior & Dock
+    // Layout & 3D — Workspaces & Depth
     Setting {
-        key: WM_MOD_KEY,
-        label: "Primary Modifier",
-        description: "Primary modifier key for Stage shortcuts and drag",
-        tab: Behavior,
-        kind: Kind::Enum {
-            choices: &[
-                Choice {
-                    label: StageModKey::Super.display_label(),
-                    search: "Super Cmd Meta",
-                },
-                Choice {
-                    label: StageModKey::CtrlAlt.display_label(),
-                    search: "Ctrl+Alt ctrl-alt",
-                },
-            ],
-            get: |c| usize::from(c.keybinds.wm_mod == Some(StageModKey::CtrlAlt)),
-            set: |c, i| {
-                c.keybinds.wm_mod = Some([StageModKey::Super, StageModKey::CtrlAlt][i]);
-            },
-            // Unset, so the modifier given at boot applies again.
-            reset: Some(|c, d| c.keybinds.wm_mod = d.keybinds.wm_mod),
+        key: "wm.workspace_x_spacing",
+        label: "Workspace X Spacing",
+        description: "Horizontal gap between adjacent growing-grid viewports",
+        tab: Geometry,
+        section: "Workspaces & Depth",
+        kind: Kind::Float {
+            range: range(0.0, 2000.0, 10.0, "px").accept(0.0, 1e5),
+            get: |c| c.wm.workspace_x_spacing,
+            set: |c, v| c.wm.workspace_x_spacing = v,
         },
     },
+    Setting {
+        key: "wm.workspace_y_spacing",
+        label: "Workspace Y Spacing",
+        description: "Vertical gap between stacked workspaces in 3D/overview",
+        tab: Geometry,
+        section: "Workspaces & Depth",
+        kind: Kind::Float {
+            range: range(0.0, 2000.0, 10.0, "px").accept(0.0, 1e5),
+            get: |c| c.wm.workspace_y_spacing,
+            set: |c, v| c.wm.workspace_y_spacing = v,
+        },
+    },
+    Setting {
+        key: "wm.workspace_z_spacing",
+        label: "Workspace Z Depth Step",
+        description: "Depth offset stepping back each workspace row in 3D",
+        tab: Geometry,
+        section: "Workspaces & Depth",
+        kind: Kind::Float {
+            range: range(0.0, 2000.0, 10.0, "u").accept(0.0, 1e5),
+            get: |c| c.wm.workspace_z_spacing,
+            set: |c, v| c.wm.workspace_z_spacing = v,
+        },
+    },
+    Setting {
+        key: "wm.fullscreen_z_lift",
+        label: "Fullscreen Z Lift",
+        description: "Forward Z lift applied to presented fullscreen slabs",
+        tab: Geometry,
+        section: "Workspaces & Depth",
+        kind: Kind::Float {
+            range: range(0.0, 500.0, 1.0, "u").accept(0.0, 1e5),
+            get: |c| c.wm.fullscreen_z_lift,
+            set: |c, v| c.wm.fullscreen_z_lift = v,
+        },
+    },
+    Setting {
+        key: "wm.floating_z_lift",
+        label: "Floating Base Z Lift",
+        description: "Base forward Z lift for floating windows over the strip",
+        tab: Geometry,
+        section: "Workspaces & Depth",
+        kind: Kind::Float {
+            range: range(0.0, 500.0, 1.0, "u").accept(0.0, 1e5),
+            get: |c| c.wm.floating_z_lift,
+            set: |c, v| c.wm.floating_z_lift = v,
+        },
+    },
+    Setting {
+        key: "wm.floating_z_step",
+        label: "Floating Stack Z Step",
+        description: "Z separation between each stacked floating window",
+        tab: Geometry,
+        section: "Workspaces & Depth",
+        kind: Kind::Float {
+            range: range(0.0, 100.0, 0.5, "u").accept(0.0, 1e5),
+            get: |c| c.wm.floating_z_step,
+            set: |c, v| c.wm.floating_z_step = v,
+        },
+    },
+    // Layout & 3D — 3D Camera & Overview
+    Setting {
+        key: "compose.floor_grid",
+        label: "3D Floor Grid",
+        description: "Render the procedural reference floor grid in 3D mode",
+        tab: Geometry,
+        section: "3D Camera & Overview",
+        kind: Kind::Bool {
+            get: |c| c.compose.floor_grid,
+            set: |c, v| c.compose.floor_grid = v,
+        },
+    },
+    Setting {
+        key: "compose.perspective_yaw_deg",
+        label: "3D Landing Yaw",
+        description: "Horizontal angle (deg) on 3D jump; positive shifts eye right, looking left",
+        tab: Geometry,
+        section: "3D Camera & Overview",
+        kind: Kind::Float {
+            range: range(-75.0, 75.0, 2.0, "deg"),
+            get: |c| c.compose.perspective_yaw_deg,
+            set: |c, v| c.compose.perspective_yaw_deg = v,
+        },
+    },
+    Setting {
+        key: "compose.perspective_pitch_deg",
+        label: "3D Landing Pitch",
+        description: "Vertical tilt (deg) on 3D jump; negative lifts eye above, looking down",
+        tab: Geometry,
+        section: "3D Camera & Overview",
+        kind: Kind::Float {
+            range: range(-75.0, 75.0, 2.0, "deg"),
+            get: |c| c.compose.perspective_pitch_deg,
+            set: |c, v| c.compose.perspective_pitch_deg = v,
+        },
+    },
+    Setting {
+        key: "compose.perspective_rows",
+        label: "3D Landing Rows",
+        description: "Workspace rows framed by default when jumping to 3D Perspective",
+        tab: Geometry,
+        section: "3D Camera & Overview",
+        kind: Kind::Float {
+            range: range(1.0, 8.0, 0.2, "rows"),
+            get: |c| c.compose.perspective_rows,
+            set: |c, v| c.compose.perspective_rows = v,
+        },
+    },
+    Setting {
+        key: "compose.overview_zoom",
+        label: "2D Overview Zoom",
+        description: "Zoom level for standard 2D Overview (Mod+O)",
+        tab: Geometry,
+        section: "3D Camera & Overview",
+        kind: Kind::Float {
+            range: range(0.15, 1.0, 0.05, "x"),
+            get: |c| c.compose.overview_zoom,
+            set: |c, v| c.compose.overview_zoom = v,
+        },
+    },
+    Setting {
+        key: "compose.fit_all_min_zoom",
+        label: "Fit-All Min Zoom",
+        description: "Minimum readability zoom floor for Fit-All / Fit-Most Overview (Mod+G)",
+        tab: Geometry,
+        section: "3D Camera & Overview",
+        kind: Kind::Float {
+            range: range(0.08, 0.8, 0.02, "x"),
+            get: |c| c.compose.fit_all_min_zoom,
+            set: |c, v| c.compose.fit_all_min_zoom = v,
+        },
+    },
+    // Behavior & Dock — Dock Sidebar
     Setting {
         key: "dock.side",
         label: "Dock Sidebar Edge",
         description: "Screen edge where the Stage dock sidebar attaches",
         tab: Behavior,
+        section: "Dock Sidebar",
         kind: Kind::Enum {
             choices: &[
                 Choice {
@@ -662,6 +687,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Dock Sidebar Width",
         description: "Expanded width of the Stage dock sidebar in logical pixels",
         tab: Behavior,
+        section: "Dock Sidebar",
         kind: Kind::Float {
             range: range(DOCK_MIN_WIDTH, DOCK_MAX_WIDTH, 10.0, "px"),
             get: |c| c.dock.width,
@@ -673,6 +699,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Collapse Dock Sidebar",
         description: "Collapse the dock sidebar to its compact edge pull-tab",
         tab: Behavior,
+        section: "Dock Sidebar",
         kind: Kind::Bool {
             get: |c| c.dock.collapsed,
             set: |c, v| c.dock.collapsed = v,
@@ -683,6 +710,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Show Workspace Minimap",
         description: "Show or hide the Stage workspace minimap overlay",
         tab: Behavior,
+        section: "Dock Sidebar",
         kind: Kind::Bool {
             get: |c| c.dock.minimap_visible,
             set: |c, v| c.dock.minimap_visible = v,
@@ -693,6 +721,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Show Hidden Terminals",
         description: "Reveal unmounted background terminals in the dock Groups list",
         tab: Behavior,
+        section: "Dock Sidebar",
         kind: Kind::Bool {
             get: |c| c.dock.show_hidden_terminals,
             set: |c, v| c.dock.show_hidden_terminals = v,
@@ -703,6 +732,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Dock Group Sort",
         description: "Order of machines, groups, and terminals in the dock Groups list",
         tab: Behavior,
+        section: "Dock Sidebar",
         kind: Kind::Enum {
             choices: &[
                 Choice {
@@ -733,176 +763,30 @@ pub static SETTINGS: &[Setting] = &[
             reset: None,
         },
     },
+    // Behavior & Dock — Input & Terminal
     Setting {
-        key: "wm.navigation_mode",
-        label: "Navigation Mode",
-        description: "Pan camera across fixed columns, or slide each row",
+        key: WM_MOD_KEY,
+        label: "Primary Modifier",
+        description: "Primary modifier key for Stage shortcuts and drag",
         tab: Behavior,
+        section: "Input & Terminal",
         kind: Kind::Enum {
             choices: &[
                 Choice {
-                    label: "Camera Pan",
-                    search: "Camera Pan camera_pan",
+                    label: StageModKey::Super.display_label(),
+                    search: "Super Cmd Meta",
                 },
                 Choice {
-                    label: "Row Slide",
-                    search: "Row Slide row_slide",
+                    label: StageModKey::CtrlAlt.display_label(),
+                    search: "Ctrl+Alt ctrl-alt",
                 },
             ],
-            get: |c| usize::from(c.wm.navigation_mode == NavigationMode::RowSlide),
+            get: |c| usize::from(c.keybinds.wm_mod == Some(StageModKey::CtrlAlt)),
             set: |c, i| {
-                c.wm.navigation_mode = [NavigationMode::CameraPan, NavigationMode::RowSlide][i];
+                c.keybinds.wm_mod = Some([StageModKey::Super, StageModKey::CtrlAlt][i]);
             },
-            reset: None,
-        },
-    },
-    Setting {
-        key: "wm.centering",
-        label: "Strip Centering Mode",
-        description: "When the horizontal strip scrolls to center focus",
-        tab: Behavior,
-        kind: Kind::Enum {
-            choices: &[
-                Choice {
-                    label: "Never",
-                    search: "Never",
-                },
-                Choice {
-                    label: "On Overflow",
-                    search: "On Overflow on_overflow",
-                },
-                Choice {
-                    label: "Always",
-                    search: "Always",
-                },
-            ],
-            get: |c| {
-                CENTERINGS
-                    .iter()
-                    .position(|&m| m == c.wm.centering)
-                    .unwrap_or(1)
-            },
-            set: |c, i| c.wm.centering = CENTERINGS[i],
-            reset: None,
-        },
-    },
-    Setting {
-        key: "anim.enabled",
-        label: "Smooth Animations",
-        description: "Enable smooth easing for moves, fades, and camera motion",
-        tab: Behavior,
-        kind: Kind::Bool {
-            get: |c| c.anim.enabled,
-            set: |c, v| c.anim.enabled = v,
-        },
-    },
-    Setting {
-        key: "wm.view_ease_rate",
-        label: "Strip Scroll Ease Rate",
-        description: "Exponential rate (1/s) for workspace strip scrolling",
-        tab: Behavior,
-        kind: Kind::Float {
-            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
-            get: |c| c.wm.view_ease_rate,
-            set: |c, v| c.wm.view_ease_rate = v,
-        },
-    },
-    Setting {
-        key: "wm.view_snap",
-        label: "Strip Scroll Snap Threshold",
-        description: "Distance (px) at which strip scroll snaps to target",
-        tab: Behavior,
-        kind: Kind::Float {
-            range: range(0.05, 20.0, 0.25, "px").above(0.0, 1e4),
-            get: |c| c.wm.view_snap,
-            set: |c, v| c.wm.view_snap = v,
-        },
-    },
-    Setting {
-        key: "anim.pose_ease_rate",
-        label: "Window Move Ease Rate",
-        description: "Exponential rate (1/s) for window pose/size transitions",
-        tab: Behavior,
-        kind: Kind::Float {
-            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
-            get: |c| c.anim.pose_ease_rate,
-            set: |c, v| c.anim.pose_ease_rate = v,
-        },
-    },
-    Setting {
-        key: "anim.opacity_ease_rate",
-        label: "Window Fade Ease Rate",
-        description: "Exponential rate (1/s) for window opacity fades",
-        tab: Behavior,
-        kind: Kind::Float {
-            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
-            get: |c| c.anim.opacity_ease_rate,
-            set: |c, v| c.anim.opacity_ease_rate = v,
-        },
-    },
-    Setting {
-        key: "anim.camera_lerp_rate",
-        label: "Camera Smooth Rate",
-        description: "Exponential rate (1/s) for 3D camera smoothing",
-        tab: Behavior,
-        kind: Kind::Float {
-            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
-            get: |c| c.anim.camera_lerp_rate,
-            set: |c, v| c.anim.camera_lerp_rate = v,
-        },
-    },
-    Setting {
-        key: "anim.geom_snap_px",
-        label: "Window Snap Threshold",
-        description: "Snap distance (px) ending window pose animations",
-        tab: Behavior,
-        kind: Kind::Float {
-            range: range(0.05, 20.0, 0.25, "px").above(0.0, 1e5),
-            get: |c| c.anim.geom_snap_px,
-            set: |c, v| c.anim.geom_snap_px = v,
-        },
-    },
-    Setting {
-        key: "anim.spawn_z_offset",
-        label: "Window Spawn Z Offset",
-        description: "Starting Z offset for newly opened window fly-in",
-        tab: Behavior,
-        kind: Kind::Float {
-            range: range(-200.0, 200.0, 2.0, "u").accept(-1e5, 1e5),
-            get: |c| c.anim.spawn_z_offset,
-            set: |c, v| c.anim.spawn_z_offset = v,
-        },
-    },
-    Setting {
-        key: "anim.spawn_y_offset",
-        label: "Window Spawn Y Offset",
-        description: "Starting Y offset for newly opened window fly-in",
-        tab: Behavior,
-        kind: Kind::Float {
-            range: range(-200.0, 200.0, 2.0, "px").accept(-1e5, 1e5),
-            get: |c| c.anim.spawn_y_offset,
-            set: |c, v| c.anim.spawn_y_offset = v,
-        },
-    },
-    Setting {
-        key: "anim.tab_reveal_opacity",
-        label: "Tab Reveal Start Opacity",
-        description: "Initial opacity (0..1) when switching to a hidden tab",
-        tab: Behavior,
-        kind: Kind::Float {
-            range: range(0.0, 1.0, 0.05, ""),
-            get: |c| c.anim.tab_reveal_opacity,
-            set: |c, v| c.anim.tab_reveal_opacity = v,
-        },
-    },
-    Setting {
-        key: "links.remote_oauth_ssh_forward",
-        label: "Remote OAuth SSH Forward",
-        description: "Opt-in SSH loopback forwarding when clicking remote OAuth callbacks",
-        tab: Behavior,
-        kind: Kind::Bool {
-            get: |c| c.links.remote_oauth_ssh_forward,
-            set: |c, v| c.links.remote_oauth_ssh_forward = v,
+            // Unset, so the modifier given at boot applies again.
+            reset: Some(|c, d| c.keybinds.wm_mod = d.keybinds.wm_mod),
         },
     },
     Setting {
@@ -910,6 +794,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "macOS Option as Alt",
         description: "Which macOS Option key sends Alt/Meta (ESC) in focused terminals",
         tab: Behavior,
+        section: "Input & Terminal",
         kind: Kind::Enum {
             choices: &[
                 Choice {
@@ -944,6 +829,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Clear Selection on Typing",
         description: "Automatically clear active terminal text selection when typing",
         tab: Behavior,
+        section: "Input & Terminal",
         kind: Kind::Bool {
             get: |c| c.terminal.selection_clear_on_typing,
             set: |c, v| c.terminal.selection_clear_on_typing = v,
@@ -954,6 +840,7 @@ pub static SETTINGS: &[Setting] = &[
         label: "Copy on Select",
         description: "Copy completed terminal selections automatically (PRIMARY on Linux, clipboard on macOS)",
         tab: Behavior,
+        section: "Input & Terminal",
         kind: Kind::Bool {
             get: |c| c.terminal.copy_on_select,
             set: |c, v| c.terminal.copy_on_select = v,
@@ -964,9 +851,196 @@ pub static SETTINGS: &[Setting] = &[
         label: "Allow OSC 52 Clipboard Writes",
         description: "Allow terminal programs to write to the host clipboard via OSC 52 (reads stay blocked)",
         tab: Behavior,
+        section: "Input & Terminal",
         kind: Kind::Bool {
             get: |c| c.terminal.osc52_clipboard,
             set: |c, v| c.terminal.osc52_clipboard = v,
+        },
+    },
+    Setting {
+        key: "links.remote_oauth_ssh_forward",
+        label: "Remote OAuth SSH Forward",
+        description: "Opt-in SSH loopback forwarding when clicking remote OAuth callbacks",
+        tab: Behavior,
+        section: "Input & Terminal",
+        kind: Kind::Bool {
+            get: |c| c.links.remote_oauth_ssh_forward,
+            set: |c, v| c.links.remote_oauth_ssh_forward = v,
+        },
+    },
+    // Behavior & Dock — Navigation & Motion
+    Setting {
+        key: "wm.navigation_mode",
+        label: "Navigation Mode",
+        description: "Pan camera across fixed columns, or slide each row",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Camera Pan",
+                    search: "Camera Pan camera_pan",
+                },
+                Choice {
+                    label: "Row Slide",
+                    search: "Row Slide row_slide",
+                },
+            ],
+            get: |c| usize::from(c.wm.navigation_mode == NavigationMode::RowSlide),
+            set: |c, i| {
+                c.wm.navigation_mode = [NavigationMode::CameraPan, NavigationMode::RowSlide][i];
+            },
+            reset: None,
+        },
+    },
+    Setting {
+        key: "wm.centering",
+        label: "Strip Centering Mode",
+        description: "When the horizontal strip scrolls to center focus",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Never",
+                    search: "Never",
+                },
+                Choice {
+                    label: "On Overflow",
+                    search: "On Overflow on_overflow",
+                },
+                Choice {
+                    label: "Always",
+                    search: "Always",
+                },
+            ],
+            get: |c| {
+                CENTERINGS
+                    .iter()
+                    .position(|&m| m == c.wm.centering)
+                    .unwrap_or(1)
+            },
+            set: |c, i| c.wm.centering = CENTERINGS[i],
+            reset: None,
+        },
+    },
+    Setting {
+        key: "anim.enabled",
+        label: "Smooth Animations",
+        description: "Enable smooth easing for moves, fades, and camera motion",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Bool {
+            get: |c| c.anim.enabled,
+            set: |c, v| c.anim.enabled = v,
+        },
+    },
+    Setting {
+        key: "wm.view_ease_rate",
+        label: "Strip Scroll Ease Rate",
+        description: "Exponential rate (1/s) for workspace strip scrolling",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
+            get: |c| c.wm.view_ease_rate,
+            set: |c, v| c.wm.view_ease_rate = v,
+        },
+    },
+    Setting {
+        key: "wm.view_snap",
+        label: "Strip Scroll Snap Threshold",
+        description: "Distance (px) at which strip scroll snaps to target",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(0.05, 20.0, 0.25, "px").above(0.0, 1e4),
+            get: |c| c.wm.view_snap,
+            set: |c, v| c.wm.view_snap = v,
+        },
+    },
+    Setting {
+        key: "anim.pose_ease_rate",
+        label: "Window Move Ease Rate",
+        description: "Exponential rate (1/s) for window pose/size transitions",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
+            get: |c| c.anim.pose_ease_rate,
+            set: |c, v| c.anim.pose_ease_rate = v,
+        },
+    },
+    Setting {
+        key: "anim.opacity_ease_rate",
+        label: "Window Fade Ease Rate",
+        description: "Exponential rate (1/s) for window opacity fades",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
+            get: |c| c.anim.opacity_ease_rate,
+            set: |c, v| c.anim.opacity_ease_rate = v,
+        },
+    },
+    Setting {
+        key: "anim.camera_lerp_rate",
+        label: "Camera Smooth Rate",
+        description: "Exponential rate (1/s) for 3D camera smoothing",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
+            get: |c| c.anim.camera_lerp_rate,
+            set: |c, v| c.anim.camera_lerp_rate = v,
+        },
+    },
+    Setting {
+        key: "anim.geom_snap_px",
+        label: "Window Snap Threshold",
+        description: "Snap distance (px) ending window pose animations",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(0.05, 20.0, 0.25, "px").above(0.0, 1e5),
+            get: |c| c.anim.geom_snap_px,
+            set: |c, v| c.anim.geom_snap_px = v,
+        },
+    },
+    Setting {
+        key: "anim.spawn_z_offset",
+        label: "Window Spawn Z Offset",
+        description: "Starting Z offset for newly opened window fly-in",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(-200.0, 200.0, 2.0, "u").accept(-1e5, 1e5),
+            get: |c| c.anim.spawn_z_offset,
+            set: |c, v| c.anim.spawn_z_offset = v,
+        },
+    },
+    Setting {
+        key: "anim.spawn_y_offset",
+        label: "Window Spawn Y Offset",
+        description: "Starting Y offset for newly opened window fly-in",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(-200.0, 200.0, 2.0, "px").accept(-1e5, 1e5),
+            get: |c| c.anim.spawn_y_offset,
+            set: |c, v| c.anim.spawn_y_offset = v,
+        },
+    },
+    Setting {
+        key: "anim.tab_reveal_opacity",
+        label: "Tab Reveal Start Opacity",
+        description: "Initial opacity (0..1) when switching to a hidden tab",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(0.0, 1.0, 0.05, ""),
+            get: |c| c.anim.tab_reveal_opacity,
+            set: |c, v| c.anim.tab_reveal_opacity = v,
         },
     },
 ];

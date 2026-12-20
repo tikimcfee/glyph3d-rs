@@ -842,18 +842,76 @@ impl StageApp {
         }
 
         if self.palette.is_open() {
-            let scroll_moved = if anim_enabled {
+            let (moved, still_animating) = if anim_enabled {
                 self.palette.step_scroll(dt)
             } else {
-                self.palette.snap_scroll()
+                (self.palette.snap_scroll(), false)
             };
-            if scroll_moved {
+            if moved || still_animating {
                 if let Some(out_id) = self.active_overlay_output() {
                     self.screens.mark_redraw(out_id);
                 }
-                if anim_enabled {
-                    animating = true;
+            }
+            if still_animating {
+                animating = true;
+            }
+        }
+        if self.settings.is_open() {
+            let (moved, still_animating) = if anim_enabled {
+                self.settings.step_scroll(dt)
+            } else {
+                (self.settings.snap_scroll(), false)
+            };
+            if moved || still_animating {
+                if let Some(out_id) = self.active_overlay_output() {
+                    self.screens.mark_redraw(out_id);
                 }
+            }
+            if still_animating {
+                animating = true;
+            }
+        }
+        if self.guide.is_open() {
+            let (moved, still_animating) = if anim_enabled {
+                self.guide.step_scroll(dt)
+            } else {
+                (self.guide.snap_scroll(), false)
+            };
+            if moved || still_animating {
+                if let Some(out_id) = self.active_overlay_output() {
+                    self.screens.mark_redraw(out_id);
+                }
+            }
+            if still_animating {
+                animating = true;
+            }
+        }
+        if self.viewer.is_open() {
+            let (moved, still_animating) = if anim_enabled {
+                self.viewer.step_scroll(dt)
+            } else {
+                (self.viewer.snap_scroll(), false)
+            };
+            if moved || still_animating {
+                if let Some(out_id) = self.active_overlay_output() {
+                    self.screens.mark_redraw(out_id);
+                }
+            }
+            if still_animating {
+                animating = true;
+            }
+        }
+        {
+            let (moved, still_animating) = if anim_enabled {
+                self.dock.step_scroll(dt)
+            } else {
+                (self.dock.snap_scroll(), false)
+            };
+            if moved || still_animating {
+                self.screens.mark_redraw_all();
+            }
+            if still_animating {
+                animating = true;
             }
         }
 

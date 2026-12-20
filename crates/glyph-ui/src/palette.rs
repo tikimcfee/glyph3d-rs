@@ -151,8 +151,7 @@ impl PaletteListMetrics {
 const ROW_GAP: f32 = 2.0;
 const HEADER_TOP_GAP: f32 = 8.0;
 const LIST_PAD_Y: f32 = 6.0;
-const SCROLLBAR_W: f32 = 4.0;
-const SCROLLBAR_GUTTER: f32 = 10.0;
+const SCROLLBAR_GUTTER: f32 = crate::scroll::SCROLLBAR_GUTTER_PX;
 
 #[derive(Clone, Copy)]
 struct PaletteTypography {
@@ -820,24 +819,16 @@ fn render_scroll_list(
     }
 
     // Slim 4px rounded scrollbar thumb when content overflows `vp`.
-    if has_scrollbar && geom.content_height > 0.0 {
-        let track_h = (vp[3] - 8.0).max(8.0);
-        let thumb_h =
-            (track_h * (vp[3] / geom.content_height)).clamp(20.0_f32.min(track_h), track_h);
-        let frac = (scroll / geom.max_scroll_px).clamp(0.0, 1.0);
-        let thumb_x = vp[0] + vp[2] - SCROLLBAR_W - 2.0;
-        let thumb_y = vp[1] + 4.0 + (track_h - thumb_h) * frac;
-        if let Some(thumb) = clip_to_bounds([thumb_x, thumb_y, SCROLLBAR_W, thumb_h], bounds) {
-            dl.rects.push(UiRect {
-                rect: thumb,
-                fill: clean_color(theme.text_muted.with_alpha(0.42).0),
-                border: [0.0; 4],
-                border_width: 0.0,
-                radius: safe_radius(SCROLLBAR_W * 0.5, thumb),
-                corners: 0,
-                z: 0.28,
-            });
-        }
+    if has_scrollbar {
+        let _ = crate::scroll::paint_scrollbar(
+            dl,
+            vp,
+            geom.content_height,
+            scroll,
+            bounds,
+            theme,
+            0.28,
+        );
     }
 }
 
@@ -924,7 +915,7 @@ mod tests {
         assert!(dl
             .rects
             .iter()
-            .any(|r| (r.rect[2] - SCROLLBAR_W).abs() < 0.05));
+            .any(|r| (r.rect[2] - crate::scroll::SCROLLBAR_WIDTH_PX).abs() < 0.05));
         // Count badge and footer hint present.
         assert!(dl.texts.iter().any(|t| t.text == "25 / 25"));
         assert!(dl

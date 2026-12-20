@@ -1,12 +1,13 @@
 //! The dock's two scrolling lists: the other windows, and the groups with their terminals.
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
-use super::{clamp_surface_scroll, DockHiddenTerminalEntry, DockListCapacities, DockSurfaceEntry};
+use super::{DockHiddenTerminalEntry, DockListScrollBounds, DockSurfaceEntry, DockViewportBounds};
 use crate::display_width::display_width;
 use crate::draw::{
     approx_cols_width, approx_text_width, clean_color, clip_to_bounds, decimal_digits,
     join_prefix_str, join_prefix_u64, join_u64_suffix,
 };
+use crate::scroll::{paint_scrollbar, SCROLLBAR_GUTTER_PX};
 use crate::theme::Color;
 
 const LIST_PAD_Y: f32 = 2.0;
@@ -24,41 +25,6 @@ const ONLINE_DOT: Color = Color([0.30, 0.80, 0.56, 0.92]);
 /// Border of anything that ends a terminal, and the bars of a row whose kill is armed.
 const HAZARD: Color = Color([0.98, 0.48, 0.14, 1.0]);
 const HAZARD_BAR: Color = Color([1.0, 0.72, 0.12, 1.0]);
-
-/// Which rows of a list show in a box of a given height.
-struct Page {
-    start: usize,
-    end: usize,
-    total: usize,
-    capacity: usize,
-}
-
-impl Page {
-    fn new(scroll: usize, total: usize, box_h: f32, row_h: f32) -> Self {
-        let inner_h = (box_h - LIST_PAD_Y * 2.0).max(0.0);
-        let capacity = if inner_h >= row_h {
-            ((inner_h + ROW_GAP) / (row_h + ROW_GAP)).floor() as usize
-        } else {
-            0
-        };
-        let start = clamp_surface_scroll(scroll, total, capacity);
-        Self {
-            start,
-            end: (start + capacity).min(total),
-            total,
-            capacity,
-        }
-    }
-
-    /// The count, or which rows of it show when they don't all fit.
-    fn label(&self) -> String {
-        if self.total > self.capacity && self.capacity > 0 {
-            format!("{}-{}/{}", self.start + 1, self.end, self.total)
-        } else {
-            self.total.to_string()
-        }
-    }
-}
 
 /// A row being filled from both ends: what is left between `left` and `right` is the title's.
 struct Row {
@@ -78,21 +44,32 @@ struct EndButton {
     border_width: f32,
 }
 
-/// Height of a list region that shows `count` rows without scrolling.
+/// Total pixel content height of a list containing `count` rows of height `row_h`.
 fn box_height(count: usize, row_h: f32) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
     let count = count as f32;
     count * row_h + (count - 1.0).max(0.0) * ROW_GAP + LIST_PAD_Y * 2.0
 }
 
-/// Each entry with its row's rect, top to bottom inside `list`.
-fn rows<T>(list: [f32; 4], row_h: f32, entries: &[T]) -> impl Iterator<Item = ([f32; 4], &T)> {
-    let w = list[2].max(0.0);
-    let mut y = list[1] + LIST_PAD_Y;
-    entries.iter().map(move |entry| {
-        let rect = [list[0], y, w, row_h];
-        y += row_h + ROW_GAP;
-        (rect, entry)
-    })
+fn clean_scroll_offset(raw: f32, max_scroll: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(0.0, max_scroll.max(0.0))
+    } else {
+        0.0
+    }
+}
+
+/// O(1) visible index range `[first, end)` for uniform-pitch rows inside a clipped viewport.
+fn visible_index_range(total: usize, scroll: f32, vp_h: f32, row_h: f32) -> (usize, usize) {
+    if total == 0 || vp_h <= 0.0 {
+        return (0, 0);
+    }
+    let pitch = row_h + ROW_GAP;
+    let first = (((scroll - LIST_PAD_Y - 2.0) / pitch).floor().max(0.0) as usize).min(total);
+    let end = (((scroll + vp_h - LIST_PAD_Y + 2.0) / pitch).ceil().max(0.0) as usize).min(total);
+    (first, end.max(first))
 }
 
 /// `path` in at most `max_cols` display columns: whole, or its last folders behind a `…`.
@@ -162,23 +139,26 @@ impl Painter<'_> {
     ///
     /// Auto-hides `OTHER WINDOWS` completely when `model.surfaces` is empty so `GROUPS` reclaims
     /// the full vertical height.
-    pub fn lists(&mut self) -> DockListCapacities {
+    pub fn lists(&mut self) -> DockListScrollBounds {
         if self.model.surfaces.is_empty() && self.model.hidden_terminals.is_empty() {
-            return DockListCapacities::default();
+            return DockListScrollBounds::default();
         }
         if self.y + 1.0 < self.max_y && self.w >= 16.0 {
             self.divider();
             self.y += 1.0 + SECTION_GAP;
         }
         if self.y + self.caption_h + 16.0 > self.max_y || self.w < 24.0 {
-            return DockListCapacities::default();
+            return DockListScrollBounds::default();
         }
         let (windows_h, groups_h) = self.list_heights();
         let has_windows = windows_h.is_some();
-        DockListCapacities {
-            open_surfaces: windows_h.map_or(0, |h| self.window_list(h)),
-            hidden_terminals: groups_h.map_or(0, |h| self.group_list(h, has_windows)),
-            live_apps: 0,
+        DockListScrollBounds {
+            open_surfaces: windows_h
+                .map_or_else(DockViewportBounds::default, |h| self.window_list(h)),
+            hidden_terminals: groups_h.map_or_else(DockViewportBounds::default, |h| {
+                self.group_list(h, has_windows)
+            }),
+            live_apps: DockViewportBounds::default(),
         }
     }
 
@@ -227,44 +207,94 @@ impl Painter<'_> {
         }
     }
 
-    fn window_list(&mut self, h: f32) -> usize {
+    fn window_list(&mut self, h: f32) -> DockViewportBounds {
         let model = self.model;
-        let page = Page::new(model.surface_scroll, model.surfaces.len(), h, WINDOW_ROW_H);
-        self.heading("OTHER WINDOWS", &page.label());
+        let total = model.surfaces.len();
+        self.heading("OTHER WINDOWS", &total.to_string());
         self.y += self.caption_h + 4.0;
-        if let Some(list) = self.list_region(h, "dock:surface_list") {
-            let shown = &model.surfaces[page.start..page.end];
-            for (rect, entry) in rows(list, WINDOW_ROW_H, shown) {
-                self.window_row(rect, entry);
+        let content_height = box_height(total, WINDOW_ROW_H);
+        let mut viewport_height = 0.0;
+        if let Some(vp) = self.list_region(h, "dock:surface_list") {
+            viewport_height = vp[3];
+            let max_scroll = (content_height - vp[3]).max(0.0);
+            let scroll = clean_scroll_offset(model.surface_scroll_px, max_scroll);
+            let has_sb = max_scroll > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 40.0;
+            let row_w = (vp[2] - if has_sb { SCROLLBAR_GUTTER_PX } else { 0.0 }).max(0.0);
+            let (first, end) = visible_index_range(total, scroll, vp[3], WINDOW_ROW_H);
+            let pitch = WINDOW_ROW_H + ROW_GAP;
+            self.begin_clip(vp, end.saturating_sub(first));
+            for i in first..end {
+                let ry = vp[1] + LIST_PAD_Y + i as f32 * pitch - scroll;
+                self.window_row([vp[0], ry, row_w, WINDOW_ROW_H], &model.surfaces[i]);
+            }
+            self.end_clip();
+            if has_sb {
+                let _ = paint_scrollbar(
+                    &mut self.dl,
+                    vp,
+                    content_height,
+                    scroll,
+                    self.bounds,
+                    self.theme,
+                    0.28,
+                );
             }
         }
         self.y += h;
-        page.capacity
+        DockViewportBounds {
+            content_height,
+            viewport_height,
+        }
     }
 
-    fn group_list(&mut self, h: f32, draw_top_divider: bool) -> usize {
+    fn group_list(&mut self, h: f32, draw_top_divider: bool) -> DockViewportBounds {
         let model = self.model;
         let total = model.hidden_terminals.len();
-        let page = Page::new(model.hidden_scroll, total, h, GROUP_ROW_H);
         if draw_top_divider {
             self.y += 6.0;
             self.divider();
             self.y += 7.0;
         }
         self.groups_header();
-        if let Some(list) = self.list_region(h, "dock:hidden_list") {
-            let shown = &model.hidden_terminals[page.start..page.end];
-            for (offset, (rect, entry)) in rows(list, GROUP_ROW_H, shown).enumerate() {
+        let content_height = box_height(total, GROUP_ROW_H);
+        let mut viewport_height = 0.0;
+        if let Some(vp) = self.list_region(h, "dock:hidden_list") {
+            viewport_height = vp[3];
+            let max_scroll = (content_height - vp[3]).max(0.0);
+            let scroll = clean_scroll_offset(model.hidden_scroll_px, max_scroll);
+            let has_sb = max_scroll > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 40.0;
+            let row_w = (vp[2] - if has_sb { SCROLLBAR_GUTTER_PX } else { 0.0 }).max(0.0);
+            let (first, end) = visible_index_range(total, scroll, vp[3], GROUP_ROW_H);
+            let pitch = GROUP_ROW_H + ROW_GAP;
+            self.begin_clip(vp, end.saturating_sub(first));
+            for idx in first..end {
+                let ry = vp[1] + LIST_PAD_Y + idx as f32 * pitch - scroll;
+                let rect = [vp[0], ry, row_w, GROUP_ROW_H];
+                let entry = &model.hidden_terminals[idx];
                 if entry.machine.is_some() {
                     self.machine_row(rect, entry);
                 } else {
-                    let idx = page.start + offset;
                     let hidden_only = is_hidden_only_group(&model.hidden_terminals, idx, entry);
                     self.group_row(rect, entry, hidden_only);
                 }
             }
+            self.end_clip();
+            if has_sb {
+                let _ = paint_scrollbar(
+                    &mut self.dl,
+                    vp,
+                    content_height,
+                    scroll,
+                    self.bounds,
+                    self.theme,
+                    0.28,
+                );
+            }
         }
-        page.capacity
+        DockViewportBounds {
+            content_height,
+            viewport_height,
+        }
     }
 
     /// `GROUPS` heading on the left with compact borderless Sort + Hidden toggle pills on the right.
@@ -967,7 +997,7 @@ impl Painter<'_> {
             };
             self.boxed(rect, style)?
         } else {
-            clip_to_bounds(rect, self.bounds)?
+            self.clip_rect(rect)?
         };
         if armed > 0.0 && r[2] > 6.0 && r[3] > 6.0 {
             let w = ((r[2] - 4.0) * armed).max(2.0);
@@ -1000,7 +1030,7 @@ impl Painter<'_> {
             };
             self.boxed([x, y, w, h], style)
         } else {
-            clip_to_bounds([x, y, w, h], self.bounds)
+            self.clip_rect([x, y, w, h])
         };
         if let Some(r) = r {
             let px = button.max_px.min(r[3] * 0.72).max(8.0);

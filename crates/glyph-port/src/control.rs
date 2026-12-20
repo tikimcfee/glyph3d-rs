@@ -350,7 +350,7 @@ pub enum ControlCommand {
     /// List installed telemetry probes and their current evaluation status.
     ListProbes,
     /// Open or close the native floating Stage Settings window (optionally selecting a tab:
-    /// `"keybindings"`, `"colors"`, `"geometry"`, or `"behavior"`).
+    /// `"keybindings"`, `"colors"`, `"fonts"`, `"geometry"`, or `"behavior"`).
     SetSettingsWindow {
         open: bool,
         #[serde(default)]
@@ -721,7 +721,7 @@ pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
     StagectlVerbSpec {
         verb: "settings",
         syntax: "settings <open [TAB] | close>",
-        summary: "Open or close Stage Settings (keybindings|colors|geometry|behavior)",
+        summary: "Open or close Stage Settings (keybindings|colors|fonts|geometry|behavior)",
     },
     StagectlVerbSpec {
         verb: "dock-tab",

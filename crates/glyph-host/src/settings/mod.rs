@@ -1,24 +1,25 @@
 //! Pure state machine for the native floating two-pane Stage Settings window.
 //!
-//! Coordinates category tabs (`Keybindings`, `Colors & Theme`, `Geometry & Layout`,
-//! `Behavior & Dock`), floating header drag & viewport clamping, live keybinding recording via
-//! [`LiveKeyRecorder`], typed property editing (booleans, enums, floats with steppers/text input,
-//! colors with swatch/hex input), per-item/tab/global resets, and atomic Save via
-//! [`crate::live_config::StageLiveConfig`].
+//! Coordinates category tabs (`Keybindings`, `Colors & Theme`, `Fonts & Text`, `Layout & 3D`,
+//! `Behavior & Dock`), floating header drag & viewport clamping, pixel-smooth GPU-clipped
+//! scrolling via [`ScrollState`], live keybinding recording via [`LiveKeyRecorder`], typed
+//! property editing, per-item/tab/global resets, and atomic Save via [`StageLiveConfig`].
 
 use std::path::Path;
 
 use glam::Vec2;
 use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
-    build_settings, settings_visible_rows, SettingsKeybindRow, SettingsModel, SettingsPaneContent,
-    SettingsPropertyRow, SettingsRecorderModel, SettingsSearchItem, SettingsSearchModel,
-    SettingsStatusTone, SettingsTabItem, ThemeTokens, UiDrawList, SETTINGS_DEFAULT_SIZE,
+    build_settings, settings_list_metrics, ScrollState, SettingsKeybindRow, SettingsListMetrics,
+    SettingsModel, SettingsPaneContent, SettingsPropertyRow, SettingsRecorderModel,
+    SettingsSearchItem, SettingsSearchModel, SettingsStatusTone, SettingsTabItem, ThemeTokens,
+    UiDrawList, SETTINGS_DEFAULT_SIZE,
 };
 use glyph_wm::Rect2D;
 use winit::keyboard::{Key, KeyCode, NamedKey};
 use winit::window::CursorIcon;
 
+use crate::input::VerticalWheel;
 use crate::keybinds::{KeyChord, KeybindAction, KeybindRegistry, LiveKeyRecorder, RecorderStep};
 use crate::live_config::StageLiveConfig;
 use crate::StageModKey;
@@ -29,15 +30,17 @@ pub enum SettingsTab {
     #[default]
     Keybindings,
     Colors,
+    Fonts,
     Geometry,
     Behavior,
 }
 
 impl SettingsTab {
     /// All tabs in sidebar display order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Keybindings,
         Self::Colors,
+        Self::Fonts,
         Self::Geometry,
         Self::Behavior,
     ];
@@ -48,6 +51,7 @@ impl SettingsTab {
         match self {
             Self::Keybindings => "keybindings",
             Self::Colors => "colors",
+            Self::Fonts => "fonts",
             Self::Geometry => "geometry",
             Self::Behavior => "behavior",
         }
@@ -59,7 +63,8 @@ impl SettingsTab {
         match self {
             Self::Keybindings => "Keybindings",
             Self::Colors => "Colors & Theme",
-            Self::Geometry => "Geometry",
+            Self::Fonts => "Fonts & Text",
+            Self::Geometry => "Layout & 3D",
             Self::Behavior => "Behavior & Dock",
         }
     }
@@ -70,7 +75,8 @@ impl SettingsTab {
         match self {
             Self::Keybindings => "Keybindings",
             Self::Colors => "Colors & Theme",
-            Self::Geometry => "Geometry & Layout",
+            Self::Fonts => "Fonts & Text",
+            Self::Geometry => "Layout & 3D",
             Self::Behavior => "Behavior & Dock",
         }
     }
@@ -82,11 +88,14 @@ impl SettingsTab {
             Self::Keybindings => {
                 "Click any shortcut badge to record with Ctrl, Alt, Shift, or Super live"
             }
-            Self::Colors => "Theme preset, Stage canvas background, and UI token colors (#RRGGBB)",
-            Self::Geometry => "Column gaps, padding, 3D Z lifts, UI chrome sizes, and floor grid",
-            Self::Behavior => {
-                "Primary modifier, dock edge, width, collapse, minimap, centering, and easing"
+            Self::Colors => "Theme preset, canvas clear color, surfaces, borders, and text colors",
+            Self::Fonts => {
+                "Terminal, viewer, and UI font sizes plus optical weight, gamma, and anti-aliasing"
             }
+            Self::Geometry => {
+                "Column gaps, chrome sizing, workspace Z depth, and 3D camera framing"
+            }
+            Self::Behavior => "Dock sidebar, input & terminal behavior, navigation, and easing",
         }
     }
 
@@ -96,8 +105,9 @@ impl SettingsTab {
         match raw.trim().to_ascii_lowercase().as_str() {
             "keybindings" | "keybinds" | "keys" | "shortcuts" => Some(Self::Keybindings),
             "colors" | "color" | "theme" | "appearance" => Some(Self::Colors),
-            "geometry" | "geom" | "layout" | "wm" => Some(Self::Geometry),
-            "behavior" | "behaviour" | "anim" | "animation" | "dock" | "stage" => {
+            "fonts" | "font" | "text" | "typography" => Some(Self::Fonts),
+            "geometry" | "geom" | "layout" | "wm" | "3d" => Some(Self::Geometry),
+            "behavior" | "behaviour" | "anim" | "animation" | "dock" | "stage" | "terminal" => {
                 Some(Self::Behavior)
             }
             _ => None,
@@ -110,19 +120,21 @@ impl SettingsTab {
         match self {
             Self::Keybindings => "Keybind",
             Self::Colors => "Colors",
-            Self::Geometry => "Geometry",
+            Self::Fonts => "Fonts",
+            Self::Geometry => "Layout",
             Self::Behavior => "Behavior",
         }
     }
 
     /// Concise category tags matched only by prefix (length >= 3) so category queries like
-    /// `"keybind"`, `"color"`, `"theme"`, `"geom"`, or `"behavior"` work without introducing
-    /// cross-word fuzzy subsequence noise into unrelated searches such as `"dock"` or `"minimap"`.
+    /// `"keybind"`, `"color"`, `"theme"`, `"fonts"`, `"layout"`, or `"behavior"` work without
+    /// introducing cross-word fuzzy subsequence noise into unrelated searches.
     #[must_use]
     const fn category_tags(self) -> &'static [&'static str] {
         match self {
             Self::Keybindings => &["keybindings", "keybinds"],
             Self::Colors => &["colors", "theme"],
+            Self::Fonts => &["fonts", "typography"],
             Self::Geometry => &["geometry", "layout"],
             Self::Behavior => &["behavior"],
         }
@@ -131,7 +143,9 @@ impl SettingsTab {
     fn item_count(self) -> usize {
         match self {
             Self::Keybindings => KeybindAction::ALL.len(),
-            Self::Colors | Self::Geometry | Self::Behavior => Setting::for_tab(self).count(),
+            Self::Colors | Self::Fonts | Self::Geometry | Self::Behavior => {
+                Setting::for_tab(self).count()
+            }
         }
     }
 
@@ -177,6 +191,7 @@ pub enum SettingsOutcome {
 }
 
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
+const SETTINGS_WHEEL_STEP_PX: f32 = 58.0;
 
 /// Pure, headless-testable state machine for the native floating two-pane Settings window.
 #[derive(Clone, Debug)]
@@ -186,7 +201,8 @@ pub struct SettingsWindow {
     origin: Option<Vec2>,
     drag_offset: Option<Vec2>,
     captured_buttons: Vec<MouseButton>,
-    scroll_offset: usize,
+    scroll: ScrollState,
+    last_metrics: SettingsListMetrics,
     search_query: String,
     search_focused: bool,
     search_scope_all: bool,
@@ -214,7 +230,8 @@ impl SettingsWindow {
             origin: None,
             drag_offset: None,
             captured_buttons: Vec::new(),
-            scroll_offset: 0,
+            scroll: ScrollState::with_line_height(SETTINGS_WHEEL_STEP_PX),
+            last_metrics: SettingsListMetrics::default(),
             search_query: String::new(),
             search_focused: false,
             search_scope_all: true,
@@ -225,6 +242,25 @@ impl SettingsWindow {
             status_tone: SettingsStatusTone::Muted,
             last_draw: None,
         }
+    }
+
+    /// Advance discrete/keyboard scroll ease by `dt_secs`, returning `(moved, still_animating)`.
+    pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {
+        if !self.open {
+            return (false, false);
+        }
+        self.scroll.step_with_change(dt_secs)
+    }
+
+    /// Snap any in-flight scroll ease immediately (used when `anim.enabled == false`).
+    pub fn snap_scroll(&mut self) -> bool {
+        self.scroll.snap()
+    }
+
+    /// Current pixel scroll offset for tests.
+    #[cfg(test)]
+    pub(crate) fn scroll_px(&self) -> f32 {
+        self.scroll.offset_px()
     }
 
     /// Whether the floating Settings window is currently visible.
@@ -297,7 +333,7 @@ impl SettingsWindow {
         if self.is_search_focused() && !self.search_query.is_empty() {
             self.search_query.clear();
             self.search_scope_all = true;
-            self.scroll_offset = 0;
+            self.scroll.reset();
             return SettingsOutcome::Redraw;
         }
         SettingsOutcome::Ignored
@@ -344,6 +380,14 @@ impl SettingsWindow {
             || matches!(logical, Key::Named(NamedKey::Backspace))
             || code == Some(KeyCode::Escape)
             || matches!(logical, Key::Named(NamedKey::Escape))
+            || matches!(
+                code,
+                Some(KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End)
+            )
+            || matches!(
+                logical,
+                Key::Named(NamedKey::PageUp | NamedKey::PageDown | NamedKey::Home | NamedKey::End)
+            )
         {
             return true;
         }
@@ -365,7 +409,7 @@ impl SettingsWindow {
         self.search_scope_all = true;
         if self.tab != tab || had_query {
             self.tab = tab;
-            self.scroll_offset = 0;
+            self.scroll.reset();
             self.recorder = None;
             self.editing = None;
         }
@@ -379,7 +423,7 @@ impl SettingsWindow {
         self.search_query.clear();
         self.search_focused = false;
         self.search_scope_all = true;
-        self.scroll_offset = 0;
+        self.scroll.reset();
         self.recorder = None;
         self.editing = None;
         self.last_draw = None;
@@ -396,7 +440,7 @@ impl SettingsWindow {
         self.search_query.clear();
         self.search_focused = false;
         self.search_scope_all = true;
-        self.scroll_offset = 0;
+        self.scroll.reset();
         self.recorder = None;
         self.editing = None;
         self.last_draw = None;

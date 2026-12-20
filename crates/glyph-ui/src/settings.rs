@@ -1,19 +1,18 @@
 //! Native floating two-pane Stage Settings window builder (zero `egui`).
 //!
 //! Renders a draggable, closable floating window inside Stage's HUD pass with left-hand category
-//! tabs (`Keybindings`, `Colors & Theme`, `Geometry & Layout`, `Behavior & Dock`), a scrollable
-//! row-sliced right-hand content pane (with live held-keys recording banner and typed property
-//! controls), and a footer action bar (`Save`, `Reset Tab`, `Reset All`).
-
-use std::ops::Range;
+//! tabs (`Keybindings`, `Colors & Theme`, `Fonts & Text`, `Layout & 3D`, `Behavior & Dock`), a
+//! GPU-clipped pixel-scrolled right-hand content pane with logical inline subsections, live
+//! held-keys recording banner, typed property controls, slim rounded scrollbar, and footer bar.
 
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
     approx_text_width, clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered,
-    UiDrawList, UiHitBox, UiRect, UiText,
+    UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
+use crate::scroll::{paint_scrollbar, SCROLLBAR_GUTTER_PX};
 use crate::theme::{Color, ThemeTokens};
 
 /// Default logical window size `(width, height)` for the floating Stage Settings window.
@@ -26,6 +25,9 @@ const CONTENT_GAP: f32 = 7.0;
 const SEARCH_BAR_H: f32 = 30.0;
 const SECTION_HEADER_H: f32 = 28.0;
 const RECORDER_BANNER_H: f32 = 76.0;
+const LIST_PAD_Y: f32 = 4.0;
+const SUBHEADER_H: f32 = 22.0;
+const SUBHEADER_TOP_GAP: f32 = 10.0;
 const KEYBIND_ROW_H: f32 = 48.0;
 const PROPERTY_ROW_H: f32 = 52.0;
 const ROW_GAP: f32 = 6.0;
@@ -95,6 +97,9 @@ pub enum SettingsPropertyValue {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingsPropertyRow {
     pub key: String,
+    /// Optional subsection heading grouping related properties inside a tab (e.g. `"Font Sizes"`).
+    #[serde(default)]
+    pub section: String,
     pub label: String,
     pub description: String,
     pub value: SettingsPropertyValue,
@@ -159,41 +164,189 @@ pub struct SettingsModel {
     #[serde(default)]
     pub search: SettingsSearchModel,
     pub pane: SettingsPaneContent,
-    pub scroll_offset: usize,
+    /// Vertical pixel scroll offset inside the right-pane viewport (`0.0..=max_scroll_px`).
+    #[serde(default)]
+    pub scroll_px: f32,
     pub dirty: bool,
     pub status_text: String,
     pub status_tone: SettingsStatusTone,
 }
 
-/// Compute how many rows fit inside the right-hand scrollable list pane for a given window `size`.
-#[must_use]
-pub fn settings_visible_rows(size: (f32, f32), is_keybinds: bool, recording: bool) -> usize {
-    let h = clean_non_neg(size.1);
+/// Shared layout geometry for [`build_settings`] and [`ScrollState`](crate::scroll::ScrollState).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsListMetrics {
+    /// Scrollable clip viewport `[x, y, width, height]` inside the Settings window.
+    pub viewport_rect: [f32; 4],
+    /// Total vertical content height of all subsection headers + rows + padding in logical px.
+    pub content_height: f32,
+    /// Maximum vertical scroll offset `(content_height - viewport_rect[3]).max(0.0)`.
+    pub max_scroll_px: f32,
+}
+
+#[derive(Clone, Debug)]
+enum LayoutEntry {
+    Subheader(String),
+    Row(usize),
+}
+
+#[derive(Clone, Debug)]
+struct LayoutSpan {
+    entry: LayoutEntry,
+    y0: f32,
+    y1: f32,
+}
+
+fn show_subsection_headers(model: &SettingsModel) -> bool {
+    model.search.query.trim().is_empty()
+        && matches!(
+            model.pane,
+            SettingsPaneContent::Keybindings { .. } | SettingsPaneContent::Properties { .. }
+        )
+}
+
+fn layout_pane_entries(model: &SettingsModel) -> (Vec<LayoutSpan>, f32) {
+    let grouped = show_subsection_headers(model);
+    let mut spans = Vec::new();
+    let mut y = LIST_PAD_Y;
+
+    let push_subheader = |spans: &mut Vec<LayoutSpan>, y: &mut f32, title: &str| {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !spans.is_empty() {
+            *y += SUBHEADER_TOP_GAP;
+        }
+        let y1 = *y + SUBHEADER_H;
+        spans.push(LayoutSpan {
+            entry: LayoutEntry::Subheader(trimmed.to_owned()),
+            y0: *y,
+            y1,
+        });
+        *y = y1 + ROW_GAP;
+    };
+
+    match &model.pane {
+        SettingsPaneContent::Keybindings { rows, .. } => {
+            if rows.is_empty() {
+                return (spans, 0.0);
+            }
+            let mut last_group = "";
+            for (idx, row) in rows.iter().enumerate() {
+                if grouped && row.group.trim() != last_group {
+                    last_group = row.group.trim();
+                    push_subheader(&mut spans, &mut y, last_group);
+                }
+                let y1 = y + KEYBIND_ROW_H;
+                spans.push(LayoutSpan {
+                    entry: LayoutEntry::Row(idx),
+                    y0: y,
+                    y1,
+                });
+                y = y1 + ROW_GAP;
+            }
+        }
+        SettingsPaneContent::Properties { rows } => {
+            if rows.is_empty() {
+                return (spans, 0.0);
+            }
+            let mut last_section = "";
+            for (idx, row) in rows.iter().enumerate() {
+                if grouped && row.section.trim() != last_section {
+                    last_section = row.section.trim();
+                    push_subheader(&mut spans, &mut y, last_section);
+                }
+                let y1 = y + PROPERTY_ROW_H;
+                spans.push(LayoutSpan {
+                    entry: LayoutEntry::Row(idx),
+                    y0: y,
+                    y1,
+                });
+                y = y1 + ROW_GAP;
+            }
+        }
+        SettingsPaneContent::SearchResults { rows, .. } => {
+            if rows.is_empty() {
+                return (spans, 0.0);
+            }
+            for (idx, item) in rows.iter().enumerate() {
+                let row_h = match item {
+                    SettingsSearchItem::Keybind(_) => KEYBIND_ROW_H,
+                    SettingsSearchItem::Property { .. } => PROPERTY_ROW_H,
+                };
+                let y1 = y + row_h;
+                spans.push(LayoutSpan {
+                    entry: LayoutEntry::Row(idx),
+                    y0: y,
+                    y1,
+                });
+                y = y1 + ROW_GAP;
+            }
+        }
+    }
+
+    let content_height = if spans.is_empty() {
+        0.0
+    } else {
+        (y - ROW_GAP + LIST_PAD_Y).max(0.0)
+    };
+    (spans, content_height)
+}
+
+fn settings_viewport_rect(model: &SettingsModel, size: (f32, f32)) -> [f32; 4] {
+    let (w, h) = (clean_non_neg(size.0), clean_non_neg(size.1));
+    if w < 120.0 || h < 120.0 {
+        return [0.0; 4];
+    }
     let header_h = HEADER_H.min(h * 0.2);
     let footer_h = FOOTER_H.min(h * 0.2);
+    let sidebar_w = (w * 0.23).clamp(124.0, 178.0).min(w * 0.42);
     let body_h = (h - header_h - footer_h).max(0.0);
-    let banner_cost = if recording {
-        RECORDER_BANNER_H + CONTENT_GAP
-    } else {
-        0.0
-    };
-    let list_h = (body_h
-        - CONTENT_PAD * 2.0
-        - SEARCH_BAR_H
-        - CONTENT_GAP
-        - SECTION_HEADER_H
-        - CONTENT_GAP
-        - banner_cost)
-        .max(0.0);
-    let row_h = if is_keybinds {
-        KEYBIND_ROW_H
-    } else {
-        PROPERTY_ROW_H
-    };
-    if list_h < row_h {
-        0
-    } else {
-        ((list_h + ROW_GAP) / (row_h + ROW_GAP)).floor() as usize
+    let pane_x = sidebar_w;
+    let pane_w = (w - sidebar_w).max(0.0);
+
+    let x = pane_x + CONTENT_PAD;
+    let inner_w = (pane_w - CONTENT_PAD * 2.0).max(0.0);
+    let mut y = header_h + CONTENT_PAD;
+    let bottom = header_h + body_h - CONTENT_PAD;
+
+    if y + SEARCH_BAR_H <= bottom && inner_w > 40.0 {
+        y += SEARCH_BAR_H + CONTENT_GAP;
+    }
+    if y + SECTION_HEADER_H <= bottom && inner_w > 20.0 {
+        y += SECTION_HEADER_H + CONTENT_GAP;
+    }
+    let has_recorder = matches!(
+        &model.pane,
+        SettingsPaneContent::Keybindings {
+            recorder: Some(_),
+            ..
+        } | SettingsPaneContent::SearchResults {
+            recorder: Some(_),
+            ..
+        }
+    );
+    if has_recorder && y + RECORDER_BANNER_H <= bottom && inner_w > 60.0 {
+        y += RECORDER_BANNER_H + CONTENT_GAP;
+    }
+
+    [x, y, inner_w, (bottom - y).max(0.0)]
+}
+
+/// Compute exact shared layout metrics for the Settings scrollable right-hand viewport.
+#[must_use]
+pub fn settings_list_metrics(
+    model: &SettingsModel,
+    size: (f32, f32),
+    _theme: &ThemeTokens,
+) -> SettingsListMetrics {
+    let viewport_rect = settings_viewport_rect(model, size);
+    let (_, content_height) = layout_pane_entries(model);
+    let max_scroll_px = (content_height - viewport_rect[3]).max(0.0);
+    SettingsListMetrics {
+        viewport_rect,
+        content_height,
+        max_scroll_px,
     }
 }
 
@@ -234,14 +387,15 @@ impl Look {
 
 /// Build the native floating two-pane Stage Settings window surface.
 ///
-/// All geometry is deterministic, finite, clamped inside `(0..size.0, 0..size.1)`, and sliced cleanly
-/// by `model.scroll_offset` so scrolled rows never overflow the content pane.
+/// All geometry is deterministic, finite, clamped inside `(0..size.0, 0..size.1)`, and renders
+/// scrolled rows inside a hardware-clipped [`UiClipRegion`] with strictly clipped hit boxes.
 #[must_use]
 pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
     let (w, h) = (clean_non_neg(size.0), clean_non_neg(size.1));
     let font_px = clean_non_neg(theme.font_px).clamp(9.0, 18.0);
     let mut p = Painter {
         dl: UiDrawList::new(w, h),
+        active_clip: None,
         theme,
         font_px,
         small_px: (font_px - 1.5).clamp(8.5, 15.0),
@@ -284,9 +438,10 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     p.dl
 }
 
-/// One Settings surface being drawn: the list so far, the theme, and the three type sizes.
+/// One Settings surface being drawn: the list so far, active clip region, theme, and type sizes.
 struct Painter<'a> {
     dl: UiDrawList,
+    active_clip: Option<UiClipRegion>,
     theme: &'a ThemeTokens,
     font_px: f32,
     small_px: f32,
@@ -294,8 +449,35 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
+    fn begin_clip(&mut self, rect: [f32; 4], est_rows: usize) {
+        debug_assert!(self.active_clip.is_none());
+        self.active_clip = Some(UiClipRegion {
+            rect,
+            rects: Vec::with_capacity(est_rows * 6),
+            texts: Vec::with_capacity(est_rows * 6),
+        });
+    }
+
+    fn end_clip(&mut self) {
+        if let Some(clip) = self.active_clip.take() {
+            if !clip.rects.is_empty() || !clip.texts.is_empty() {
+                self.dl.clips.push(clip);
+            }
+        }
+    }
+
     fn clip(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
-        clip_to_bounds(rect, self.dl.size)
+        if self.active_clip.is_some() {
+            // Inside a hardware-clipped scroll viewport, preserve full widget geometry so
+            // partially scrolled cards keep intact rounded corners and borders under GPU scissor.
+            if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+                Some(rect)
+            } else {
+                None
+            }
+        } else {
+            clip_to_bounds(rect, self.dl.size)
+        }
     }
 
     /// A box with a `(color, width)` outline.
@@ -307,15 +489,20 @@ impl Painter<'_> {
         radius: f32,
         z: f32,
     ) {
-        self.dl.rects.push(UiRect {
+        let prim = UiRect {
             rect,
-            fill: fill.0,
-            border: border.0,
+            fill: clean_color(fill.0),
+            border: clean_color(border.0),
             border_width: safe_border(border_width, rect),
             radius: safe_radius(radius, rect),
             corners: 0,
             z,
-        });
+        };
+        if let Some(clip) = self.active_clip.as_mut() {
+            clip.rects.push(prim);
+        } else {
+            self.dl.rects.push(prim);
+        }
     }
 
     fn flat(&mut self, rect: [f32; 4], fill: Color, radius: f32, z: f32) {
@@ -346,14 +533,19 @@ impl Painter<'_> {
         max_width: f32,
         z: f32,
     ) {
-        self.dl.texts.push(UiText {
+        let prim = UiText {
             pos,
             text: text.into(),
-            color: color.0,
+            color: clean_color(color.0),
             font_px,
-            max_width: Some(max_width),
+            max_width: Some(clean_non_neg(max_width)),
             z,
-        });
+        };
+        if let Some(clip) = self.active_clip.as_mut() {
+            clip.texts.push(prim);
+        } else {
+            self.dl.texts.push(prim);
+        }
     }
 
     /// Tiny text in the middle of `rect`, at least `margin` narrower than it.
@@ -372,10 +564,14 @@ impl Painter<'_> {
     }
 
     fn hit(&mut self, id: impl Into<String>, rect: [f32; 4]) {
-        self.dl.hit_boxes.push(UiHitBox {
-            id: id.into(),
-            rect,
-        });
+        if let Some(clip) = &self.active_clip {
+            self.dl.push_clipped_hit_box(id, rect, clip.rect);
+        } else {
+            self.dl.hit_boxes.push(UiHitBox {
+                id: id.into(),
+                rect,
+            });
+        }
     }
 
     fn button(&mut self, rect: [f32; 4], label: &str, id: &str, look: Look, font_px: f32, z: f32) {
@@ -558,7 +754,7 @@ impl Painter<'_> {
         self.hit(format!("settings:tab:{}", tab.id), rect);
     }
 
-    /// Right pane: search bar, section header, recorder, then the rows that fit from the scroll offset.
+    /// Right pane: search bar, section header, recorder, then GPU-clipped pixel-scrolled rows.
     fn content(&mut self, pane: [f32; 4], model: &SettingsModel) {
         self.flat(pane, self.theme.bg_panel.with_alpha(1.0), 0.0, 0.04);
         let x = pane[0] + CONTENT_PAD;
@@ -566,27 +762,22 @@ impl Painter<'_> {
         let mut y = pane[1] + CONTENT_PAD;
         let bottom = pane[1] + pane[3] - CONTENT_PAD;
 
-        let (recorder, total, row_h) = match &model.pane {
-            SettingsPaneContent::Keybindings { recorder, rows } => {
-                (recorder.as_ref(), rows.len(), KEYBIND_ROW_H)
-            }
-            SettingsPaneContent::Properties { rows } => (None, rows.len(), PROPERTY_ROW_H),
+        let (recorder, total) = match &model.pane {
+            SettingsPaneContent::Keybindings { recorder, rows } => (recorder.as_ref(), rows.len()),
+            SettingsPaneContent::Properties { rows } => (None, rows.len()),
             SettingsPaneContent::SearchResults { recorder, rows } => {
-                (recorder.as_ref(), rows.len(), PROPERTY_ROW_H)
+                (recorder.as_ref(), rows.len())
             }
         };
-        let is_keybinds = matches!(model.pane, SettingsPaneContent::Keybindings { .. });
         let is_search = matches!(model.pane, SettingsPaneContent::SearchResults { .. });
-        let fit = settings_visible_rows(self.dl.size, is_keybinds, recorder.is_some());
-        let start = model.scroll_offset.min(total.saturating_sub(fit.max(1)));
-        let shown = start..(start + fit).min(total);
+        let grouped = show_subsection_headers(model);
 
         if y + SEARCH_BAR_H <= bottom && w > 40.0 {
             self.search_bar([x, y, w, SEARCH_BAR_H], &model.search);
             y += SEARCH_BAR_H + CONTENT_GAP;
         }
         if y + SECTION_HEADER_H <= bottom && w > 20.0 {
-            self.section_header([x, y, w, SECTION_HEADER_H], model, &shown, total);
+            self.section_header([x, y, w, SECTION_HEADER_H], model, total);
             y += SECTION_HEADER_H + CONTENT_GAP;
         }
         if let Some(recorder) = recorder {
@@ -595,45 +786,128 @@ impl Painter<'_> {
                 y += RECORDER_BANNER_H + CONTENT_GAP;
             }
         }
-        if total == 0 && (is_search || !model.search.query.trim().is_empty()) {
-            self.no_matches([x, y, w, (bottom - y).max(0.0)]);
+        let vp_h = (bottom - y).max(0.0);
+        if vp_h <= 2.0 || w <= 4.0 {
+            return;
         }
-        for i in shown {
-            if y + row_h > bottom + 0.5 {
-                break;
-            }
-            if let Some(rect) = self.clip([x, y, w, row_h]) {
-                match &model.pane {
+        let Some(vp) = clip_to_bounds([x, y, w, vp_h], self.dl.size) else {
+            return;
+        };
+        self.hit("settings:scroll_area", vp);
+
+        if total == 0 && (is_search || !model.search.query.trim().is_empty()) {
+            self.no_matches(vp);
+            return;
+        }
+
+        let (spans, content_height) = layout_pane_entries(model);
+        let max_scroll = (content_height - vp[3]).max(0.0);
+        let scroll = if model.scroll_px.is_finite() {
+            model.scroll_px.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
+        let has_scrollbar = max_scroll > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 80.0;
+        let row_w = (vp[2]
+            - if has_scrollbar {
+                SCROLLBAR_GUTTER_PX
+            } else {
+                0.0
+            })
+        .max(0.0);
+
+        let first = spans.partition_point(|s| s.y1 <= scroll - 2.0);
+        let max_y_local = scroll + vp[3] + 2.0;
+        let end = first + spans[first..].partition_point(|s| s.y0 < max_y_local);
+        let visible = &spans[first..end];
+
+        self.begin_clip(vp, visible.len());
+        for span in visible {
+            let sy0 = vp[1] + span.y0 - scroll;
+            let sh = (span.y1 - span.y0).max(0.0);
+            let rect = [vp[0], sy0, row_w, sh];
+            match &span.entry {
+                LayoutEntry::Subheader(title) => {
+                    self.subsection_header(rect, title);
+                }
+                LayoutEntry::Row(idx) => match &model.pane {
                     SettingsPaneContent::Keybindings { rows, .. } => {
-                        self.keybind_row(rect, &rows[i]);
+                        self.keybind_row(rect, &rows[*idx], !grouped);
                     }
                     SettingsPaneContent::Properties { rows } => {
-                        self.property_row(rect, &rows[i], "");
+                        self.property_row(rect, &rows[*idx], "");
                     }
-                    SettingsPaneContent::SearchResults { rows, .. } => match &rows[i] {
-                        SettingsSearchItem::Keybind(row) => self.keybind_row(rect, row),
+                    SettingsPaneContent::SearchResults { rows, .. } => match &rows[*idx] {
+                        SettingsSearchItem::Keybind(row) => self.keybind_row(rect, row, true),
                         SettingsSearchItem::Property { category, row } => {
                             self.property_row(rect, row, category);
                         }
                     },
-                }
+                },
             }
-            y += row_h + ROW_GAP;
+        }
+        self.end_clip();
+
+        if has_scrollbar {
+            let bounds = self.dl.size;
+            let _ = paint_scrollbar(
+                &mut self.dl,
+                vp,
+                content_height,
+                scroll,
+                bounds,
+                self.theme,
+                0.28,
+            );
         }
     }
 
-    /// Category title and subtitle, with the scroll range and arrows when not every row is `shown`.
-    fn section_header(
-        &mut self,
-        rect: [f32; 4],
-        model: &SettingsModel,
-        shown: &Range<usize>,
-        total: usize,
-    ) {
+    /// Calm uppercase muted subsection divider rendered inside the scrolled viewport.
+    fn subsection_header(&mut self, rect: [f32; 4], title: &str) {
+        let (t, tiny_px) = (self.theme, self.tiny_px);
+        let heading = title.trim().to_ascii_uppercase();
+        if heading.is_empty() || rect[2] <= 16.0 {
+            return;
+        }
+        let label_w = approx_text_width(&heading, tiny_px);
+        let max_w = (rect[2] - 8.0).max(0.0);
+        self.text(
+            [rect[0] + 2.0, text_y_centered(rect, tiny_px)],
+            heading,
+            t.text_muted.with_alpha(0.78),
+            tiny_px,
+            max_w,
+            0.16,
+        );
+        let rule_x = rect[0] + label_w.min(max_w) + 10.0;
+        let rule_w = (rect[0] + rect[2] - rule_x).max(0.0);
+        if rule_w > 12.0 {
+            let rule_y = rect[1] + rect[3] * 0.5;
+            self.flat(
+                [rule_x, rule_y, rule_w, 1.0],
+                t.border_subtle.with_alpha(0.32),
+                0.0,
+                0.12,
+            );
+        }
+    }
+
+    /// Category title and subtitle, with a quiet right-aligned total item count when browsing.
+    fn section_header(&mut self, rect: [f32; 4], model: &SettingsModel, total: usize) {
         let (t, tiny_px) = (self.theme, self.tiny_px);
         let [x, y, w, _] = rect;
-        let scrolls = !shown.is_empty() && shown.len() < total;
-        let title_max = (w - if scrolls { 132.0 } else { 0.0 }).max(40.0);
+        let filtering = !model.search.query.trim().is_empty();
+        let count_text = (!filtering && total > 0).then(|| {
+            if total == 1 {
+                "1 item".to_owned()
+            } else {
+                format!("{total} items")
+            }
+        });
+        let count_reserve = count_text
+            .as_deref()
+            .map_or(0.0, |c| approx_text_width(c, tiny_px) + 14.0);
+        let title_max = (w - count_reserve).max(40.0);
         let title = &model.active_title;
         self.text(
             [x, y + 1.0],
@@ -654,29 +928,15 @@ impl Painter<'_> {
                 0.12,
             );
         }
-        if !scrolls {
-            return;
-        }
-        const ARROW: f32 = 22.0;
-        let down_x = x + w - ARROW;
-        let up_x = down_x - ARROW - 4.0;
-        let range = format!("{}-{} / {total}", shown.start + 1, shown.end);
-        let range_x = (up_x - approx_text_width(&range, tiny_px) - 8.0).max(x);
-        let range_pos = [range_x, text_y_centered(rect, tiny_px)];
-        self.text(range_pos, range, t.text_muted, tiny_px, 80.0, 0.12);
-        for (arrow_x, label, id, live) in [
-            (up_x, "^", "settings:scroll_up", shown.start > 0),
-            (down_x, "v", "settings:scroll_down", shown.end < total),
-        ] {
-            let dim = t.text_muted.with_alpha(0.45);
-            let color = if live { t.text_primary } else { dim };
-            let look = Look::new(t.bg_raised, t.border_subtle, 1.0, color);
-            self.button(
-                [arrow_x, y + 3.0, ARROW, ARROW],
-                label,
-                id,
-                look,
+        if let Some(count) = count_text {
+            let cw = approx_text_width(&count, tiny_px);
+            let cx = (x + w - cw).max(x);
+            self.text(
+                [cx, text_y_centered(rect, tiny_px)],
+                count,
+                t.text_muted.with_alpha(0.75),
                 tiny_px,
+                cw + 4.0,
                 0.12,
             );
         }
@@ -936,8 +1196,8 @@ impl Painter<'_> {
         }
     }
 
-    /// One keybinding: group, label and description on the left, its chord and reset on the right.
-    fn keybind_row(&mut self, rect: [f32; 4], row: &SettingsKeybindRow) {
+    /// One keybinding: optional group badge, label and description on the left, chord and reset on right.
+    fn keybind_row(&mut self, rect: [f32; 4], row: &SettingsKeybindRow, show_group_badge: bool) {
         let (t, small_px, tiny_px) = (self.theme, self.small_px, self.tiny_px);
         let conflicts = row.conflict_label.is_some();
         let (fill, outline) = if row.recording {
@@ -991,7 +1251,7 @@ impl Painter<'_> {
         }
         let mut x = rect[0] + ROW_PAD;
         let top = rect[1] + 7.0;
-        if !row.group.is_empty() && left_w > 120.0 {
+        if show_group_badge && !row.group.is_empty() && left_w > 120.0 {
             x += self.badge([x, top], &row.group) + 6.0;
         }
         let label_max = (chord_x - x - 10.0).max(0.0);
@@ -1146,15 +1406,7 @@ impl Painter<'_> {
         let (mut x, mut room, mut color) = (left, width, t.text_primary);
         if row.modified {
             if let Some(dot) = self.clip([x, top + 11.0, 5.0, 5.0]) {
-                self.dl.rects.push(UiRect {
-                    rect: dot,
-                    fill: t.accent.0,
-                    border: [0.0; 4],
-                    border_width: 0.0,
-                    radius: 2.5,
-                    corners: 0,
-                    z: 0.18,
-                });
+                self.flat(dot, t.accent, 2.5, 0.18);
             }
             x += 9.0;
             room = (room - 9.0).max(0.0);
@@ -1265,7 +1517,7 @@ mod tests {
                     },
                 ],
             },
-            scroll_offset: 0,
+            scroll_px: 0.0,
             dirty: true,
             status_text: "Unsaved changes".to_owned(),
             status_tone: SettingsStatusTone::Muted,
@@ -1327,6 +1579,7 @@ mod tests {
         let rows = vec![
             SettingsPropertyRow {
                 key: "theme_preset".to_owned(),
+                section: "Theme & Canvas".to_owned(),
                 label: "Theme Preset".to_owned(),
                 description: "Base palette".to_owned(),
                 value: SettingsPropertyValue::Enum {
@@ -1336,6 +1589,7 @@ mod tests {
             },
             SettingsPropertyRow {
                 key: "theme.accent".to_owned(),
+                section: "Theme & Canvas".to_owned(),
                 label: "Accent Color".to_owned(),
                 description: "Primary highlight".to_owned(),
                 value: SettingsPropertyValue::Color {
@@ -1348,6 +1602,7 @@ mod tests {
             },
             SettingsPropertyRow {
                 key: "wm.gap".to_owned(),
+                section: "Tiling & Chrome".to_owned(),
                 label: "Column Gap".to_owned(),
                 description: "Space between columns".to_owned(),
                 value: SettingsPropertyValue::Float {
@@ -1360,6 +1615,7 @@ mod tests {
             },
             SettingsPropertyRow {
                 key: "anim.enabled".to_owned(),
+                section: "Navigation & Animations".to_owned(),
                 label: "Animations Enabled".to_owned(),
                 description: "Smooth easing".to_owned(),
                 value: SettingsPropertyValue::Bool { value: true },
@@ -1373,7 +1629,7 @@ mod tests {
             active_subtitle: "Palette and theme colors".to_owned(),
             search: SettingsSearchModel::default(),
             pane: SettingsPaneContent::Properties { rows },
-            scroll_offset: 0,
+            scroll_px: 0.0,
             dirty: false,
             status_text: "Saved to stage.json".to_owned(),
             status_tone: SettingsStatusTone::Success,
@@ -1413,7 +1669,7 @@ mod tests {
             active_subtitle: "Dock and behavior".to_owned(),
             search: SettingsSearchModel::default(),
             pane: SettingsPaneContent::Properties { rows: Vec::new() },
-            scroll_offset: 0,
+            scroll_px: 0.0,
             dirty: false,
             status_text: "Config: stage.json".to_owned(),
             status_tone: SettingsStatusTone::Muted,
@@ -1481,6 +1737,7 @@ mod tests {
                         category: "Behavior".to_owned(),
                         row: SettingsPropertyRow {
                             key: "dock.width".to_owned(),
+                            section: "Dock Sidebar".to_owned(),
                             label: "Dock Sidebar Width".to_owned(),
                             description: "Expanded width of the Stage dock sidebar".to_owned(),
                             value: SettingsPropertyValue::Float {
@@ -1494,7 +1751,7 @@ mod tests {
                     },
                 ],
             },
-            scroll_offset: 0,
+            scroll_px: 0.0,
             dirty: false,
             status_text: "Config: stage.json".to_owned(),
             status_tone: SettingsStatusTone::Muted,
@@ -1551,5 +1808,87 @@ mod tests {
             .iter()
             .any(|t| t.text == "No matching settings or keybindings"));
         assert!(empty_dl.texts.iter().any(|t| t.text == "0 / 82 matches"));
+    }
+
+    #[test]
+    fn settings_clip_region_emits_subsection_headers_scrollbar_and_clips_hit_boxes() {
+        let theme = ThemeTokens::dark();
+        let mut rows = Vec::new();
+        for i in 0..16 {
+            rows.push(SettingsPropertyRow {
+                key: format!("prop.{i}"),
+                section: if i < 8 {
+                    "First Group".to_owned()
+                } else {
+                    "Second Group".to_owned()
+                },
+                label: format!("Setting {i}"),
+                description: format!("Description {i}"),
+                value: SettingsPropertyValue::Bool { value: i % 2 == 0 },
+                modified: false,
+            });
+        }
+        let mut model = SettingsModel {
+            tabs: sample_tabs("colors"),
+            active_title: "Colors & Theme".to_owned(),
+            active_subtitle: "Grouped properties".to_owned(),
+            search: SettingsSearchModel::default(),
+            pane: SettingsPaneContent::Properties { rows },
+            scroll_px: 0.0,
+            dirty: false,
+            status_text: String::new(),
+            status_tone: SettingsStatusTone::Muted,
+        };
+        let metrics = settings_list_metrics(&model, SETTINGS_DEFAULT_SIZE, &theme);
+        assert!(metrics.max_scroll_px > 200.0);
+
+        let dl_top = build_settings(&model, SETTINGS_DEFAULT_SIZE, &theme);
+        validate_draw_list(&dl_top).expect("top settings draw list valid");
+        assert!(
+            dl_top.clips[0]
+                .texts
+                .iter()
+                .any(|t| t.text == "FIRST GROUP"),
+            "expected uppercase subsection header inside clip at scroll=0"
+        );
+
+        model.scroll_px = 37.5; // Mid-row pixel scroll (culls FIRST GROUP above viewport)
+        let dl = build_settings(&model, SETTINGS_DEFAULT_SIZE, &theme);
+        validate_draw_list(&dl).expect("mid-scroll settings draw list valid");
+        assert_eq!(
+            dl.clips.len(),
+            1,
+            "expected 1 UiClipRegion for settings list"
+        );
+        let clip = &dl.clips[0];
+        assert_eq!(clip.rect, metrics.viewport_rect);
+        assert!(
+            !clip.texts.iter().any(|t| t.text == "FIRST GROUP"),
+            "scrolled-past header should be culled"
+        );
+        // Slim scrollbar emitted outside clip region, and no legacy pagination arrows.
+        assert!(dl
+            .rects
+            .iter()
+            .any(|r| (r.rect[2] - crate::scroll::SCROLLBAR_WIDTH_PX).abs() < 0.05));
+        assert!(!dl
+            .hit_boxes
+            .iter()
+            .any(|hb| hb.id == "settings:scroll_up" || hb.id == "settings:scroll_down"));
+        // Every clipped property hit box stays strictly inside viewport_rect.
+        let vp = metrics.viewport_rect;
+        for hb in dl
+            .hit_boxes
+            .iter()
+            .filter(|hb| hb.id.starts_with("settings:prop:"))
+        {
+            assert!(
+                hb.rect[1] >= vp[1] - 0.01 && hb.rect[1] + hb.rect[3] <= vp[1] + vp[3] + 0.01,
+                "hit box {} {:?} escaped viewport {:?}",
+                hb.id,
+                hb.rect,
+                vp
+            );
+        }
     }
 }

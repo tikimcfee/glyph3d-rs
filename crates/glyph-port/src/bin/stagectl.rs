@@ -1447,7 +1447,7 @@ fn parse_dock_tab_subcommand(args: &[String]) -> Result<ParsedAction, String> {
 fn parse_settings_subcommand(args: &[String]) -> Result<ParsedAction, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(
-            "usage: stagectl settings <open [keybindings|colors|geometry|behavior] | close>"
+            "usage: stagectl settings <open [keybindings|colors|fonts|geometry|behavior] | close>"
                 .to_owned(),
         );
     };

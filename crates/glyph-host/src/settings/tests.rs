@@ -5,6 +5,36 @@ use crate::StageModKey;
 
 use super::*;
 
+fn scroll_to_hit(
+    win: &mut SettingsWindow,
+    hit_id: &str,
+    viewport: (f32, f32),
+    cfg: &StageLiveConfig,
+    reg: &KeybindRegistry,
+    theme: &ThemeTokens,
+) {
+    let now = std::time::Instant::now();
+    for _ in 0..32 {
+        let (rect, dl) = win.build_draw_list(viewport, cfg, reg, theme, None);
+        if dl
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == hit_id && h.rect[3] >= 8.0)
+        {
+            return;
+        }
+        let _ = win.handle_scroll(
+            Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5),
+            viewport,
+            VerticalWheel::Pixels(80.0),
+            now,
+            cfg,
+            reg,
+            theme,
+        );
+    }
+}
+
 fn click_hit(
     win: &mut SettingsWindow,
     hit_id: &str,
@@ -332,13 +362,13 @@ fn properties_edit_color_float_enum_bool_save_and_reset_work() {
     cfg = *next;
     assert!(cfg.dock.show_hidden_terminals);
 
-    let (rect, _) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
-    win.handle_scroll(
-        Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5),
+    scroll_to_hit(
+        &mut win,
+        "settings:prop:next:wm.navigation_mode",
         viewport,
-        -2.0,
         &cfg,
         &reg,
+        &theme,
     );
     let (_, nav_next) = click_hit(
         &mut win,
@@ -353,23 +383,14 @@ fn properties_edit_color_float_enum_bool_save_and_reset_work() {
     };
     cfg = *next;
     assert_eq!(cfg.wm.navigation_mode, NavigationMode::RowSlide);
-    for _ in 0..8 {
-        let (rect, dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
-        if dl
-            .hit_boxes
-            .iter()
-            .any(|h| h.id == "settings:prop:toggle:anim.enabled")
-        {
-            break;
-        }
-        win.handle_scroll(
-            Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5),
-            viewport,
-            -1.0,
-            &cfg,
-            &reg,
-        );
-    }
+    scroll_to_hit(
+        &mut win,
+        "settings:prop:toggle:anim.enabled",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
     let (_, tog) = click_hit(
         &mut win,
         "settings:prop:toggle:anim.enabled",
@@ -805,9 +826,9 @@ fn settings_and_dock_roundtrip_stage_config_keybinds_and_palette_shortcuts() {
             window_count: 1,
             notice: None,
             surfaces: Vec::new(),
-            surface_scroll: 0,
+            surface_scroll_px: 0.0,
             hidden_terminals: Vec::new(),
-            hidden_scroll: 0,
+            hidden_scroll_px: 0.0,
             moving: false,
             resizing: false,
             ..glyph_ui::DockSidebarModel::default()
@@ -827,6 +848,14 @@ fn primary_modifier_switches_live_persists_and_resets_in_settings() {
     win.open_tab(SettingsTab::Behavior);
 
     // 1. Cycle Primary Modifier Super -> Ctrl+Alt live via Settings Behavior & Dock tab.
+    scroll_to_hit(
+        &mut win,
+        "settings:prop:next:keybinds.wm_mod",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
     let (_, out) = click_hit(
         &mut win,
         "settings:prop:next:keybinds.wm_mod",
@@ -988,6 +1017,7 @@ fn primary_modifier_switches_live_persists_and_resets_in_settings() {
     assert!(clear_cli_wm_mod);
 
     // Unrelated setting edit & Save preserve active CLI `--stage-mod` override.
+    win.open_tab(SettingsTab::Behavior);
     let (_, dock_inc) = click_hit(
         &mut win,
         "settings:prop:inc:dock.width",
@@ -1251,11 +1281,20 @@ fn search_escape_cascade_scroll_reset_utf8_and_blur_work() {
     let mut win = SettingsWindow::new();
     win.open_tab(SettingsTab::Keybindings);
 
-    // Scroll down first, then typing into search must reset scroll_offset to 0.
-    let _ = win.handle_scroll(Vec2::new(720.0, 450.0), viewport, -3.0, &cfg, &reg);
-    assert!(win.scroll_offset > 0);
+    // Scroll down first, then typing into search must reset scroll_px to 0.
+    let now = std::time::Instant::now();
+    let _ = win.handle_scroll(
+        Vec2::new(720.0, 450.0),
+        viewport,
+        VerticalWheel::Lines(3.0),
+        now,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    assert!(win.scroll_px() > 0.0);
     win.handle_text("dock");
-    assert_eq!(win.scroll_offset, 0);
+    assert_eq!(win.scroll_px(), 0.0);
 
     // UTF-8 IME text append and Backspace pop one full scalar cleanly.
     win.handle_text("é");
@@ -1717,4 +1756,100 @@ fn yield_to_overlay_clears_recording_inline_edit_and_search_focus() {
     assert!(win.yield_to_overlay());
     assert!(!win.is_editing_text());
     assert!(!win.is_search_focused());
+}
+
+#[test]
+fn fonts_tab_consolidates_all_font_and_text_settings_with_isolated_reset_and_smooth_scroll() {
+    let viewport = (1440.0, 900.0);
+    let mut cfg = StageLiveConfig::default();
+    let reg = KeybindRegistry::default_for(StageModKey::Super);
+    let theme = ThemeTokens::dark();
+
+    assert_eq!(SettingsTab::parse("fonts"), Some(SettingsTab::Fonts));
+    assert_eq!(SettingsTab::parse("typography"), Some(SettingsTab::Fonts));
+
+    let keys: Vec<&str> = Setting::for_tab(SettingsTab::Fonts)
+        .map(|s| s.key)
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "terminal.cell_height",
+            "viewer.text_scale",
+            "theme.font_px",
+            "compose.font_weight",
+            "compose.text_gamma",
+            "compose.text_softness",
+        ]
+    );
+
+    let mut win = SettingsWindow::new();
+    win.open_tab(SettingsTab::Fonts);
+    let (_, dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+    validate_draw_list(&dl).expect("fonts tab draw list valid");
+    let clip = &dl.clips[0];
+    assert!(clip.texts.iter().any(|t| t.text == "FONT SIZES"));
+    assert!(clip.texts.iter().any(|t| t.text == "TEXT RENDERING"));
+
+    // Customize a Fonts setting + an unrelated Geometry setting; Reset Tab on Fonts resets only Fonts.
+    cfg.terminal.cell_height = 28.0;
+    cfg.compose.text_gamma = 1.25;
+    cfg.wm.gap = 30.0;
+    let (_, rst) = click_hit(&mut win, "settings:reset_tab", viewport, &cfg, &reg, &theme);
+    let SettingsOutcome::ApplyConfig { next, .. } = rst else {
+        panic!("expected ApplyConfig on Fonts reset_tab");
+    };
+    assert_eq!(
+        next.terminal.cell_height,
+        StageLiveConfig::default().terminal.cell_height
+    );
+    assert_eq!(
+        next.compose.text_gamma,
+        StageLiveConfig::default().compose.text_gamma
+    );
+    assert!((next.wm.gap - 30.0).abs() < 1e-3);
+
+    // Trackpad pixel scroll is 1:1 immediate; discrete line scroll glides smoothly to 0 Hz idle.
+    win.open_tab(SettingsTab::Keybindings);
+    let (rect, _) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+    let inside = Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5);
+    let now = std::time::Instant::now();
+    assert_eq!(
+        win.handle_scroll(
+            inside,
+            viewport,
+            VerticalWheel::Pixels(42.5),
+            now,
+            &cfg,
+            &reg,
+            &theme
+        ),
+        (true, true)
+    );
+    assert!((win.scroll_px() - 42.5).abs() < 1e-3);
+    assert_eq!(win.step_scroll(1.0 / 60.0), (false, false));
+
+    assert_eq!(
+        win.handle_scroll(
+            inside,
+            viewport,
+            VerticalWheel::Lines(1.0),
+            now,
+            &cfg,
+            &reg,
+            &theme
+        ),
+        (true, true)
+    );
+    assert!(win.scroll_px() > 42.5);
+    let mut steps = 0;
+    loop {
+        let (_, anim) = win.step_scroll(1.0 / 60.0);
+        steps += 1;
+        assert!(steps < 30, "settings scroll should settle briskly");
+        if !anim {
+            break;
+        }
+    }
+    assert_eq!(win.step_scroll(1.0 / 60.0), (false, false));
 }
