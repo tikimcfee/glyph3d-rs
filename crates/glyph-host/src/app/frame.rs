@@ -765,7 +765,10 @@ impl StageApp {
                 }
             }
 
-            let animating = self.step_animations(anim_dt);
+            // A glyph atlas that ran out of room is rebuilt at the start of a frame, and a
+            // still screen draws none: frames are kept coming until it is.
+            let atlas_pending = self.atlas_rebuild_wants_frames();
+            let animating = self.step_animations(anim_dt) || atlas_pending;
             let offscreen_rendered = self.render_offscreen_providers();
             // Flush immediate outbox commands and any already-completed GPU buffer releases.
             self.flush_provider_outboxes();

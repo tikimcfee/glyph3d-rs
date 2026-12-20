@@ -146,6 +146,30 @@ Keys go the other way: `app/input/route.rs` decides who gets a key; a terminal's
 encoded in `providers/terminal.rs` and written to termd. Remote terminals take the same path
 through the bus's `stream.sock` (`Target::BusStream`); there is no `ssh` fallback.
 
+## The glyph atlas
+
+Every glyph a window draws comes from one atlas (`glyph_text::SharedGlyphAtlas`): a slot
+number per glyph, and two textures the slots point into. A slot is made the first time a
+glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn, and kept.
+
+- The atlas has a budget: `glyph_compose::ATLAS_MAX_ROWS` rows of curves, or the device's
+  largest texture if that is less. The slots that do not fit stay out of the textures and
+  draw nothing, and the atlas is full (`is_full`). The device is not asked for a texture
+  taller than it allows, which it would refuse with an error that ends all text.
+- A full atlas is frozen (`FontAtlas::freeze`): what it held draws as before, a cluster new to
+  it draws as its first letter, a glyph new to it does not draw.
+- It is then rebuilt from what is on screen (`StageCompositor::rebuild_full_atlas`): the font
+  is loaded again and every holder of slot numbers resolves again. Not more often than every
+  `ATLAS_REBUILD_MIN_FRAMES` frames.
+- Who rebuilds: the compositor itself as a frame begins, for as long as nobody else has taken
+  the atlas (`StageCompositor::shared_atlas`). `glyph-host` takes it, for the world field and
+  repo scenes, so there `app/render.rs` (`sync_text_render_config`) rebuilds it and tells
+  those two, and `app/frame.rs` keeps frames coming until it has.
+- While a 3D repo scene is open, `glyph-host` leaves a full atlas as it is: rebuilding would
+  load the scene again each time. It is rebuilt when the scene closes, and at once when
+  another scene is opened (`rebuild_full_atlas_for_new_scene`), since a scene resolves all
+  its glyphs as it loads and a full atlas has none new to give.
+
 ## Where to add things
 
 - **A setting:** one entry in `SETTINGS` (`glyph-host/src/settings/table.rs`) and the field it

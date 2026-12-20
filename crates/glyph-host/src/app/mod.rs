@@ -214,6 +214,9 @@ pub struct StageApp {
     /// Last synced `TextRenderConfig` bits (`[gamma, softness, font_weight]`) to skip redundant
     /// `shared_atlas` mutex locks when compose text config has not changed.
     last_text_render_cfg: Option<[u32; 3]>,
+    /// A full glyph atlas is waiting for a repo scene to close before it is rebuilt (said once
+    /// in the log each time it starts).
+    atlas_rebuild_held: bool,
     /// Cached `$HOME` value read once at startup (avoids per-frame `std::env::var("HOME")`).
     home_dir: Option<String>,
     window_titlebars: HashMap<WindowId, Arc<UiDrawList>>,
@@ -374,6 +377,7 @@ impl StageApp {
             next_anim_frame_at: None,
             last_anim_tick: now,
             last_text_render_cfg: None,
+            atlas_rebuild_held: false,
             home_dir: std::env::var("HOME").ok(),
             window_titlebars: HashMap::new(),
             titlebar_cache: HashMap::new(),
@@ -643,6 +647,90 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     use super::*;
+
+    /// Draws one frame of a terminal through `app`'s compositor: `count` letters, each under
+    /// a stack of combining marks that spells its number, from `from` up. A stack nobody has
+    /// drawn before takes room of its own in the glyph atlas.
+    pub(super) fn draw_mark_stacks(
+        app: &mut StageApp,
+        gpu: &glyph_gpu::gpu::GpuContext,
+        from: usize,
+        count: usize,
+    ) {
+        use term_cells::{Cell, Screen, CLUSTER_BASE};
+
+        let marks: Vec<char> = (0x0300u32..0x0370).filter_map(char::from_u32).collect();
+        let m = marks.len();
+        let mut screen = Screen::new(40, 2);
+        for (col, n) in (from..from + count).enumerate() {
+            let mut text = String::from("a");
+            for digit in [n % m, (n / m) % m, (n / (m * m)) % m] {
+                text.push(marks[digit]);
+            }
+            text.extend((0..9).map(|k| marks[(k * 7 + 3) % m]));
+            screen.clusters.push(text);
+            screen.row_mut(0)[col] = Cell {
+                content: CLUSTER_BASE + col as u32,
+                ..Cell::BLANK
+            };
+        }
+        screen.touch_row(0);
+        let window = glyph_compose::WindowDraw {
+            id: glyph_wm::WindowId(1),
+            transform: glyph_wm::Transform3D::from_translation(glam::Vec3::new(0.0, 240.0, 0.0)),
+            bounds: glyph_wm::Bounds3D::flat(320.0, 200.0),
+            clip: None,
+            focused: true,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: glyph_compose::WindowContent::Terminal {
+                screen: &screen,
+                cell_size: (8.0, 16.0),
+                cursor_visible: false,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: None,
+        };
+        let frame = glyph_compose::ComposeFrame {
+            output_id: glyph_wm::OutputId(1),
+            camera: crate::screens::default_camera_for_viewport((320.0, 240.0)),
+            clear_color: [0.05, 0.06, 0.09, 1.0],
+            windows: &[window],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        app.compositor
+            .as_mut()
+            .expect("the compositor")
+            .try_render_to_rgba_scaled_with_bg(gpu, 320, 240, 1.0, &frame, |_, _, _, _, _, _| false)
+            .expect("compositor offscreen render succeeds");
+    }
+
+    /// Draws frames of forty new mark stacks, from `from` up, until `app`'s glyph atlas is full.
+    pub(super) fn fill_glyph_atlas(
+        app: &mut StageApp,
+        gpu: &glyph_gpu::gpu::GpuContext,
+        from: usize,
+    ) {
+        let full = |app: &StageApp| {
+            app.shared_atlas
+                .as_ref()
+                .expect("the shared atlas")
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_full()
+        };
+        let mut drawn = 0;
+        while !full(app) {
+            assert!(drawn < 8_000, "{drawn} new stacks did not fill the atlas");
+            draw_mark_stacks(app, gpu, from + drawn, 40);
+            drawn += 40;
+        }
+    }
 
     pub(super) struct ScratchDir(pub(super) PathBuf);
 

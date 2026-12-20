@@ -1070,6 +1070,10 @@ impl StageApp {
             }
         };
 
+        // The scene resolves every glyph it shows as it loads: a full atlas gets its room back
+        // first.
+        self.rebuild_full_atlas_for_new_scene(gpu_override);
+
         let sid = self.alloc_surface_id();
         let tex_id = self.alloc_texture_id();
         let scale_factor = self
@@ -4030,6 +4034,56 @@ mod tests {
         assert!(!app.drain_pending_repo_loads_with_gpu(&gpu));
         assert!(app.wm.windows.is_empty());
         assert!(app.providers.is_empty());
+    }
+
+    /// A repo scene resolves every glyph it shows while it loads, and a full glyph atlas hands
+    /// out none that are new: a scene opened then would come up blank, and then hold back the
+    /// rebuild that would fix it. So opening one rebuilds a full atlas first, due or not.
+    #[test]
+    fn gpu_a_repo_scene_opened_on_a_full_glyph_atlas_gets_one_with_room() {
+        use crate::app::tests::fill_glyph_atlas;
+
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let dir = private_dir("repo-on-full-atlas");
+        let repo_dir = make_sample_repo(&dir.0, "full-atlas-repo");
+        let (mut app, wake_rx) = test_gpu_app_with_wake(&dir.0, &gpu);
+        let shared_atlas = Arc::clone(app.shared_atlas.as_ref().expect("the shared atlas"));
+        let atlas = || shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+        // A budget a few frames of new mark stacks fill, with room to spare for a small repo.
+        atlas().set_max_rows(64);
+
+        // Full, rebuilt, and full again straight away: the next rebuild is not due for a
+        // while, so nothing but the scene's opening would bring it now.
+        fill_glyph_atlas(&mut app, &gpu, 0);
+        assert!(app.sync_text_render_config_with_gpu(&gpu));
+        fill_glyph_atlas(&mut app, &gpu, 100_000);
+        assert!(!app.sync_text_render_config_with_gpu(&gpu));
+        assert!(atlas().is_full());
+        let generation = atlas().generation();
+
+        let (_win_id, sid) = app
+            .spawn_repo_scene_with_gpu(&gpu, repo_dir, None, STAGE_REPO_WALK_LIMITS, None)
+            .expect("spawn loading window");
+        // Rebuilt before the load began.
+        assert!(
+            !atlas().is_full() && atlas().generation() > generation,
+            "a repo scene was left to load against a full glyph atlas"
+        );
+        let slots = atlas().font_atlas().slot_count();
+        wake_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the load completed and woke the event loop");
+        assert!(app.drain_pending_repo_loads_with_gpu(&gpu));
+        let Some(HostProvider::Scene3D(scene3d)) = app.providers.get(&sid) else {
+            panic!("expected a ready Scene3D provider");
+        };
+        assert!(!scene3d.is_loading());
+        // The scene's glyphs were made, not refused.
+        assert!(
+            atlas().font_atlas().slot_count() > slots,
+            "the scene resolved no glyph of its own"
+        );
+        assert!(!atlas().is_full());
     }
 
     #[test]

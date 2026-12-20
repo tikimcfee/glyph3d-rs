@@ -979,7 +979,7 @@ mod tests {
 
     use super::*;
     use crate::app::control::tests::test_app;
-    use crate::app::tests::ScratchDir;
+    use crate::app::tests::{draw_mark_stacks, fill_glyph_atlas, ScratchDir};
     use crate::providers::{HostProvider, Scene3DProvider};
     use crate::screens::default_camera_for_viewport;
 
@@ -1053,6 +1053,144 @@ mod tests {
         assert_eq!(total_lines, 2);
         // "   1 | let x = \"日本語🔥\";" = 16 ASCII + 4 wide (8 cols) + 2 ASCII = 26 cols.
         assert_eq!(max_cols, 26);
+    }
+
+    /// A glyph atlas that has run out of room is the host's to rebuild. Rebuilding replaces
+    /// the atlas as a font weight change does, so what follows a weight change follows it;
+    /// and it waits while a repo scene is open, which would be loaded again each time.
+    #[test]
+    fn gpu_a_full_glyph_atlas_is_rebuilt_by_the_host_unless_a_repo_scene_is_open() {
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let scratch = ScratchDir::new("full-atlas-host");
+        let repo_dir = scratch.0.join("sample-repo");
+        std::fs::create_dir_all(repo_dir.join("src")).expect("mkdir sample-repo/src");
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .expect("write sample lib.rs");
+
+        let compositor = StageCompositor::new(&gpu, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let shared_atlas = Arc::clone(compositor.shared_atlas());
+        let shared_pipelines = Arc::clone(compositor.shared_pipelines());
+        // A budget a few frames of new mark stacks fill, with room to spare for a small repo.
+        shared_atlas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_max_rows(64);
+        let full = || {
+            shared_atlas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_full()
+        };
+        let generation = || {
+            shared_atlas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation()
+        };
+
+        let mut world = WorldFieldHost::default();
+        world.bind_shared(Arc::clone(&shared_pipelines), Arc::clone(&shared_atlas));
+        assert!(world
+            .apply_output(Some(&gpu), blocks_output(1, "fn world() {}"), 0, Vec::new)
+            .is_none());
+        assert!(world.is_active());
+
+        let mut app = test_app(&scratch.0);
+        app.shared_pipelines = Some(Arc::clone(&shared_pipelines));
+        app.shared_atlas = Some(Arc::clone(&shared_atlas));
+        app.compositor = Some(compositor);
+        app.world_field = world;
+        // The settings as they stand are applied once, and replace nothing.
+        assert!(!app.sync_text_render_config_with_gpu(&gpu));
+        assert!(!app.atlas_rebuild_wants_frames());
+
+        // Full, with no repo scene open: frames are asked for, and the next one rebuilds the
+        // atlas. The world field, which holds slot numbers of the old one, is told.
+        fill_glyph_atlas(&mut app, &gpu, 0);
+        let before = generation();
+        assert!(app.atlas_rebuild_wants_frames());
+        assert!(
+            app.sync_text_render_config_with_gpu(&gpu),
+            "a full glyph atlas was not rebuilt"
+        );
+        assert!(!full() && generation() > before);
+        assert!(
+            !app.world_field.is_active(),
+            "the world field kept the slots of an atlas that is gone"
+        );
+        assert!(!app.atlas_rebuild_wants_frames());
+        assert!(!app.sync_text_render_config_with_gpu(&gpu));
+
+        // Full with a repo scene open, and long enough after the last rebuild that another is
+        // due: left as it is, and nobody is asked to draw for it.
+        let repo = Scene3DProvider::open_repo(
+            &gpu,
+            app.compositor.as_mut().expect("the compositor"),
+            SurfaceId(10),
+            10,
+            &repo_dir,
+            Some("3D: sample-repo".to_owned()),
+            (256, 192),
+        )
+        .expect("open a repo scene");
+        app.providers
+            .insert(SurfaceId(10), HostProvider::Scene3D(Box::new(repo)));
+        for _ in 0..glyph_compose::ATLAS_REBUILD_MIN_FRAMES {
+            draw_mark_stacks(&mut app, &gpu, 0, 0);
+        }
+        assert!(!full(), "a small repo and no stacks filled 64 rows");
+        fill_glyph_atlas(&mut app, &gpu, 100_000);
+        assert!(app
+            .compositor
+            .as_ref()
+            .is_some_and(StageCompositor::atlas_rebuild_due));
+        let before = generation();
+        assert!(
+            !app.atlas_rebuild_wants_frames(),
+            "frames are asked for on behalf of a rebuild that is held back"
+        );
+        assert!(
+            !app.sync_text_render_config_with_gpu(&gpu),
+            "the atlas was rebuilt under an open repo scene"
+        );
+        assert!(full() && generation() == before);
+        assert!(app.atlas_rebuild_held);
+
+        // The scene closed: rebuilt at the next frame, which is asked for.
+        let Some(HostProvider::Scene3D(mut repo)) = app.providers.remove(&SurfaceId(10)) else {
+            panic!("expected the repo scene");
+        };
+        repo.unregister_texture(app.compositor.as_mut().expect("the compositor"));
+        drop(repo);
+        assert!(app.atlas_rebuild_wants_frames());
+        assert!(app.sync_text_render_config_with_gpu(&gpu));
+        assert!(!full() && generation() > before);
+        assert!(!app.atlas_rebuild_held);
+
+        // A repo scene about to open has a full atlas rebuilt at once, due or not, and the
+        // world field is told as after any replacement. An atlas with room is left alone.
+        assert!(app
+            .world_field
+            .apply_output(Some(&gpu), blocks_output(2, "fn world() {}"), 0, Vec::new)
+            .is_none());
+        assert!(app.world_field.is_active());
+        assert!(!app.rebuild_full_atlas_for_new_scene(Some(&gpu)));
+        assert!(app.world_field.is_active());
+        fill_glyph_atlas(&mut app, &gpu, 200_000);
+        assert!(!app
+            .compositor
+            .as_ref()
+            .is_some_and(StageCompositor::atlas_rebuild_due));
+        let before = generation();
+        assert!(app.rebuild_full_atlas_for_new_scene(Some(&gpu)));
+        assert!(!full() && generation() > before);
+        assert!(
+            !app.world_field.is_active(),
+            "the world field kept the slots of an atlas that is gone"
+        );
     }
 
     /// End-to-end GPU verification uniting `StageCompositor`, `WorldFieldHost` (rendering both
