@@ -5,7 +5,9 @@
 #   tools/stage-macos-bundle.sh [OPTIONS]
 #
 # Options:
-#   --no-build                  Use existing target/release/{glyph3d-stage,stagectl} binaries
+#   --profile NAME              Cargo profile to build and bundle (default: dist; `release` is the
+#                               edit loop's, quicker to build and slower to run)
+#   --no-build                  Use the binaries that profile last built (target/NAME/{glyph3d-stage,stagectl})
 #   --termd-bin PATH            Explicit path to g3d-termd binary to bundle (and sibling g3d if present)
 #   --without-termd             Allow building a bundle without g3d-termd (dev/testing only)
 #   --icon PATH                 Custom icon image (converted to 1024x1024 PNG for AppIcon.icns)
@@ -49,6 +51,7 @@ DMG_OUT=""
 NOTARIZE_PROFILE=""
 PORTABLE=0
 VERSION_OVERRIDE=""
+PROFILE=dist
 
 print_help() {
     awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "${BASH_SOURCE[0]}"
@@ -65,6 +68,16 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-build)
             DO_BUILD=0
+            shift
+            ;;
+        --profile)
+            require_value "$@"
+            PROFILE="$2"
+            shift 2
+            ;;
+        --profile=*)
+            PROFILE="${1#*=}"
+            require_value "--profile" "$PROFILE"
             shift
             ;;
         --termd-bin)
@@ -265,16 +278,16 @@ if [[ "$WITHOUT_TERMD" -eq 0 ]]; then
 fi
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
-    echo "==> Building release binaries (glyph3d-stage, stagectl)..."
+    echo "==> Building the $PROFILE profile (glyph3d-stage, stagectl)..."
     (
         cd "$REPO_ROOT"
         unset CARGO_TARGET_DIR
-        cargo build --release -p glyph-host -p glyph-port --bin glyph3d-stage --bin stagectl
+        cargo build --profile "$PROFILE" -p glyph-host -p glyph-port --bin glyph3d-stage --bin stagectl
     )
 fi
 
-STAGE_BIN="$REPO_ROOT/target/release/glyph3d-stage"
-STAGECTL_BIN="$REPO_ROOT/target/release/stagectl"
+STAGE_BIN="$REPO_ROOT/target/$PROFILE/glyph3d-stage"
+STAGECTL_BIN="$REPO_ROOT/target/$PROFILE/stagectl"
 for req in "$STAGE_BIN" "$STAGECTL_BIN"; do
     if [[ ! -x "$req" ]]; then
         echo "error: missing executable $req (run without --no-build first)" >&2
@@ -397,9 +410,9 @@ install -m 0644 "$REPO_ROOT/docs/stage-guide.md" "$RESOURCES_DIR/stage-guide.md"
 STAMP="$(git -C "$REPO_ROOT" describe --always --dirty 2>/dev/null || echo unknown)"
 STAMP="$STAMP $(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?') $(date '+%Y-%m-%d %H:%M')"
 if [[ "$PORTABLE" -eq 1 ]]; then
-    printf '%s\n' "$STAMP" > "$RESOURCES_DIR/BUILD"
+    printf '%s\nprofile %s\n' "$STAMP" "$PROFILE" > "$RESOURCES_DIR/BUILD"
 else
-    printf '%s\ntree %s\n' "$STAMP" "$REPO_ROOT" > "$RESOURCES_DIR/BUILD"
+    printf '%s\ntree %s\nprofile %s\n' "$STAMP" "$REPO_ROOT" "$PROFILE" > "$RESOURCES_DIR/BUILD"
 fi
 chmod 0644 "$RESOURCES_DIR/BUILD"
 

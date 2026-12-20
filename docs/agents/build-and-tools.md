@@ -66,6 +66,20 @@ may change how the build is made, never what it computes: it lands with a
 full `cargo glyph test` green on that host, every golden byte-equal, and says
 what it measured.
 
+**The install profile** (2026-12-19). `[profile.dist]` is what `tools/stage-install.sh` and
+`tools/stage-macos-bundle.sh` build: `release` with `incremental = false`,
+`codegen-units = 1` and `lto = "thin"`. The release profile's 256 incremental units and
+`lto = "off"` are what make an edit rebuild in 2 s, and they are also why nothing is inlined
+across a unit. Measured on the Linux workstation, both built from one tree and run alternately
+under the same load, release to dist: glyph-vt's parser 208 to 774 MB/s on plain text, 181 to
+252 on SGR-heavy output, 155 to 215 on full-screen redraws
+(`cargo run --profile dist -p glyph-vt --example vt_bench`); a Stage session worker applying a
+flood of `CELLS` frames 21% to 14% of a core; `glyph3d-stage` 187 to 129 MB. The terminal
+bodies of one scene, captured from each build with `stagectl shot`, were pixel-equal. The cost
+is the build: 77 s cold and about a minute after a one-file edit (glyph-host is one unit), so
+`--fast` installs the release build for a Stage that is only being tried. Nothing else builds
+`dist`: the checks and `cargo glyph` run `release`, so a change is still tested as it was.
+
 **The dependency graph is declared in `build.toml`** (artifact, input globs,
 build command, class) and executed by `glyph` (`glyph/src/`: `manifest.rs` the
 types, `gates.rs`, `golden.rs`, `relax.rs`, `products.rs`, `main.rs` the CLI). The baseline PNGs are class **golden**: verified,

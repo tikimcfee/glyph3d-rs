@@ -65,6 +65,24 @@ incremental = true
 debug = "line-tables-only"
 lto = "off"
 
+# What an install runs (tools/stage-install.sh, 2026-12-19). The release profile
+# above is the edit loop's: incremental, which is 256 codegen units a crate, and
+# no LTO, so nothing is inlined across a unit, in this tree or in a dependency.
+# Measured on the Linux workstation, the two built from one tree and run
+# alternately under the same load, release -> dist: glyph-vt's parser 208 -> 774
+# MB/s on plain text, 181 -> 252 on SGR-heavy output, 155 -> 215 on full-screen
+# redraws (cargo run -p glyph-vt --example vt_bench); a Stage session worker
+# applying a flood of CELLS frames 21% -> 14% of a core; glyph3d-stage 187 -> 129
+# MB. A one-file edit then rebuilds in about a minute (glyph-host is one unit)
+# where release takes 2 s, which is why this is a profile of its own. Without the
+# LTO the parser and the worker measured within a few percent of these and the
+# binary was 170 MB; with sixteen units and no LTO the parser reached 280 MB/s.
+[profile.dist]
+inherits = "release"
+incremental = false
+codegen-units = 1
+lto = "thin"
+
 [profile.dev]
 # Test and debug builds (2026-12-05, measured on the Linux host for the t40
 # refactor plan): line tables for the workspace's own crates, none for

@@ -2,7 +2,13 @@
 # Atomically install Stage.
 #
 # Usage:
-#   tools/stage-install.sh [--no-build] [--uninstall] [--sign <ID|auto|->] [--termd-bin PATH | --without-termd]
+#   tools/stage-install.sh [--fast] [--no-build] [--uninstall] [--sign <ID|auto|->] [--termd-bin PATH | --without-termd]
+#
+# Builds the `dist` profile (Cargo.toml: one codegen unit a crate, thin LTO): the Stage people
+# run all day. That build takes about a minute after an edit. --fast builds the edit loop's
+# `release` profile instead, in seconds, for a Stage that is only being tried; it uses more CPU
+# (measured: a third more in a session worker under a flood). --no-build installs what the chosen
+# profile last built. `g3d-stage --installed` says which profile is installed.
 #
 # What it installs:
 #   Linux (default prefix: ~/.local):
@@ -29,6 +35,7 @@ UNINSTALL=0
 SIGN_ARG=""
 TERMD_BIN_ARG=""
 WITHOUT_TERMD=0
+PROFILE=dist
 
 print_help() {
     awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "${BASH_SOURCE[0]}"
@@ -44,6 +51,7 @@ require_value() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-build) DO_BUILD=0; shift ;;
+        --fast) PROFILE=release; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --sign)
             require_value "$@"
@@ -113,7 +121,9 @@ fi
 
 STAMP="$(git -C "$REPO_ROOT" describe --always --dirty 2>/dev/null || echo unknown)"
 STAMP="$STAMP $(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?') $(date '+%Y-%m-%d %H:%M')"
-BUILD_TEXT="$(printf '%s\ntree %s' "$STAMP" "$REPO_ROOT")"
+BUILD_TEXT="$(printf '%s\ntree %s\nprofile %s' "$STAMP" "$REPO_ROOT" "$PROFILE")"
+# Cargo names a profile's directory after it.
+BUILT_DIR="$REPO_ROOT/target/$PROFILE"
 
 # Write beside destination and rename over so running binaries are never modified in place.
 install_over() {
@@ -132,7 +142,7 @@ write_over() {
 }
 
 if [[ "$OS" == Darwin ]]; then
-    bundle_args=()
+    bundle_args=(--profile "$PROFILE")
     if [[ "$DO_BUILD" -eq 0 ]]; then
         bundle_args+=(--no-build)
     fi
@@ -217,13 +227,13 @@ EOF
 fi
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
-    echo "==> Building release binaries (${BINS[*]})..."
-    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --release -p glyph-host -p glyph-port "${BINS[@]/#/--bin=}")
+    echo "==> Building the $PROFILE profile (${BINS[*]})..."
+    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --profile "$PROFILE" -p glyph-host -p glyph-port "${BINS[@]/#/--bin=}")
 fi
 
 for req in "${BINS[@]}"; do
-    if [[ ! -x "$REPO_ROOT/target/release/$req" ]]; then
-        echo "error: missing target/release/$req (run without --no-build first)" >&2
+    if [[ ! -x "$BUILT_DIR/$req" ]]; then
+        echo "error: missing target/$PROFILE/$req (run without --no-build first)" >&2
         exit 1
     fi
 done
@@ -231,7 +241,7 @@ done
 echo "==> Installing Stage into $PREFIX..."
 mkdir -p "$BIN_DIR"
 for bin in "${BINS[@]}"; do
-    install_over 0755 "$REPO_ROOT/target/release/$bin" "$BIN_DIR/$bin"
+    install_over 0755 "$BUILT_DIR/$bin" "$BIN_DIR/$bin"
 done
 
 for atlas_file in emoji-sheet.bin curves.bin glyphmap.bin glyphs.bin codepoints.bin; do
