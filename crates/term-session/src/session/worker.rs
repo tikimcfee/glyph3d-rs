@@ -85,6 +85,9 @@ pub(super) struct SessionWorker {
     cells_state: CellsState,
     cells_fill: PendingFillDelta,
     cells_changed: bool,
+    /// A raw session whose inbox overflowed: the bytes that still arrive follow a gap, so none
+    /// is fed to the `Vt` until the `REPAINT` this thread asked for rebuilds it.
+    raw_awaiting_repaint: bool,
 
     // When to publish.
     coalescer: Coalescer,
@@ -170,6 +173,7 @@ impl SessionWorker {
             cells_state: CellsState::new(&start.theme),
             cells_fill: PendingFillDelta::default(),
             cells_changed: false,
+            raw_awaiting_repaint: false,
             theme: start.theme,
             coalescer: Coalescer::new(start.policy),
             policy: start.policy,
@@ -373,7 +377,15 @@ impl SessionWorker {
                 }
                 WorkerControl::RepaintFailed => {
                     self.cells_state.on_repaint_failed();
+                    if self.raw_awaiting_repaint {
+                        // A raw stream has no later frame that would show the gap: ask again.
+                        self.request_repaint(Some(Arc::clone(&self.inbox)));
+                    }
                 }
+                #[cfg(test)]
+                WorkerControl::FailForTest(why) => panic!("{why}"),
+                #[cfg(test)]
+                WorkerControl::StallForTest(gate) => drop(gate.locked()),
             }
         }
         refusals
@@ -444,6 +456,10 @@ impl SessionWorker {
     /// Applies one quantum of queued events. Returns false once the inbox is closed.
     fn drain_events(&mut self, batch: &mut Vec<Event>) -> bool {
         batch.clear();
+        // Asked before the drain: what is drained next was queued after the gap.
+        if self.inbox.take_overflowed() {
+            self.on_inbox_overflow();
+        }
         let alive = self
             .inbox
             .drain_batch(batch, self.policy.feed_quantum_bytes);
@@ -761,8 +777,30 @@ impl SessionWorker {
         }
     }
 
+    /// The hub dropped what it had queued of this terminal's screen because this thread fell
+    /// behind it (`SessionInbox::push`). The screen is asked for whole, and what still arrives of
+    /// the old stream is not applied until it comes: a cells mirror drops deltas until a `FULL`,
+    /// a raw session drops bytes until its `REPAINT`.
+    fn on_inbox_overflow(&mut self) {
+        self.shared.inbox_overflows.fetch_add(1, Ordering::Relaxed);
+        if !self.may_paint() {
+            return;
+        }
+        if self.cells_active {
+            if matches!(
+                self.cells_state.on_frames_dropped(),
+                CellsStep::RequestRepaint
+            ) {
+                self.request_repaint(Some(Arc::clone(&self.inbox)));
+            }
+        } else if !self.raw_awaiting_repaint {
+            self.raw_awaiting_repaint = true;
+            self.request_repaint(Some(Arc::clone(&self.inbox)));
+        }
+    }
+
     fn on_output(&mut self, bytes: &[u8]) {
-        if !self.conn_state.is_live() {
+        if !self.conn_state.is_live() || self.raw_awaiting_repaint {
             return;
         }
         if self.cells_active {
@@ -824,6 +862,7 @@ impl SessionWorker {
             self.leave_cells_mode();
         }
         self.parsed_in_batch += bytes.len() as u64;
+        self.raw_awaiting_repaint = false;
         self.vt = Vt::new(cols, rows, &self.theme);
         feed_vt_slice(
             &mut self.vt,
@@ -1173,6 +1212,7 @@ impl SessionWorker {
 
     /// Blanks the `Vt`, the CELLS mirror and the screen when the session leaves `Live`.
     fn clear_on_leave_live(&mut self) {
+        self.raw_awaiting_repaint = false;
         self.cells_state.reset();
         self.cells_fill.take();
         self.cells_changed = false;
@@ -1687,6 +1727,56 @@ mod tests {
             hub_weak: Weak::new(),
             wake: Arc::new(|| {}),
         })
+    }
+
+    fn row0(worker: &mut SessionWorker) -> String {
+        worker.publish(false, false);
+        screen_text::row_text(&worker.working_screen, 0)
+    }
+
+    #[test]
+    fn a_raw_session_whose_inbox_overflowed_feeds_nothing_until_its_repaint() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Attach);
+        let output = |text: &str| Event::Output {
+            handle: 1,
+            seq: 0,
+            bytes: text.as_bytes().to_vec(),
+        };
+        worker.on_event(output("before"));
+        assert_eq!(row0(&mut worker), "before");
+
+        // The hub dropped part of the stream: what still arrives of it follows a gap.
+        worker.on_inbox_overflow();
+        assert_eq!(shared.inbox_overflows.load(Ordering::Relaxed), 1);
+        worker.on_event(output(" after-the-gap"));
+        assert_eq!(row0(&mut worker), "before", "bytes after a gap were fed");
+
+        worker.on_event(Event::Repaint {
+            handle: 1,
+            seq: 0,
+            cols: 80,
+            rows: 24,
+            view: false,
+            bytes: b"whole".to_vec(),
+        });
+        worker.on_event(output(" and-on"));
+        assert_eq!(row0(&mut worker), "whole and-on");
+    }
+
+    #[test]
+    fn a_cells_session_whose_inbox_overflowed_asks_for_the_screen_once() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Attach);
+        worker.cells_active = true;
+        worker.on_inbox_overflow();
+        assert!(worker.cells_state.awaiting_resync);
+        assert_eq!(worker.cells_state.last_frame_id, None);
+        // A second overflow before the repaint lands asks for nothing more.
+        assert!(matches!(
+            worker.cells_state.on_frames_dropped(),
+            CellsStep::Dropped
+        ));
     }
 
     #[test]

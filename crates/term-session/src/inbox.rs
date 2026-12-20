@@ -1,9 +1,12 @@
 //! Byte-bounded FIFO inbox between the hub router thread and a terminal's session thread.
 //!
-//! Bounding queued payload bytes (`max_bytes`) ensures a terminal flooded with `yes` cannot
-//! accumulate unbounded memory on the client side even if CPU scheduling momentarily starves its
-//! worker thread; backpressure propagates naturally to `termd-client`'s socket reader and
-//! `g3d-termd`'s per-subscription queue.
+//! The router serves every terminal of its hub, so it never waits on one of them: a push that
+//! would take the unread screen content past `max_bytes` drops that content instead (the
+//! terminal's thread is behind, and what it missed is a screen it will ask for whole) and marks
+//! the inbox overflowed. The session thread sees the mark before anything queued after it,
+//! asks the daemon for a repaint and ignores the rest of the old stream until it arrives. One
+//! terminal that falls behind, or whose thread has stopped, costs the others nothing, and the
+//! memory an unread terminal can hold is `max_bytes` plus its few state events.
 
 use glyph_vt::Theme;
 use local_sock::sync::Locked;
@@ -45,6 +48,13 @@ pub(crate) enum WorkerControl {
     /// An async `Op::Repaint` request failed (timeout or refusal), routed back to the worker so
     /// `CellsState` clears `awaiting_resync` and can retry instead of latching frozen.
     RepaintFailed,
+    /// The session thread panics with this message.
+    #[cfg(test)]
+    FailForTest(String),
+    /// The session thread waits for this lock, which a test holds for as long as the thread
+    /// should fall behind its stream.
+    #[cfg(test)]
+    StallForTest(std::sync::Arc<Mutex<()>>),
 }
 
 struct QueueState {
@@ -53,12 +63,48 @@ struct QueueState {
     pending_theme: Option<Theme>,
     controls: VecDeque<WorkerControl>,
     closed: bool,
+    /// Screen content was dropped since the session thread last asked ([`SessionInbox::take_overflowed`]).
+    overflowed: bool,
+}
+
+impl QueueState {
+    /// Drops what is queued of the screen's content and every `EVENT state` but the newest (each
+    /// is the whole state, so the newest is all of them). What stays is small and says something
+    /// no repaint restates: the terminal's end, a lag, an error, the fields of an older daemon.
+    fn shed(&mut self) {
+        let mut newest_state_kept = false;
+        let mut kept: VecDeque<Event> = VecDeque::with_capacity(self.items.len().min(64));
+        while let Some(event) = self.items.pop_back() {
+            let keep = match &event {
+                Event::Output { .. }
+                | Event::Repaint { .. }
+                | Event::Cells { .. }
+                | Event::Clipboard { .. }
+                | Event::Bell { .. } => false,
+                Event::State { .. } => !std::mem::replace(&mut newest_state_kept, true),
+                _ => true,
+            };
+            if keep {
+                kept.push_front(event);
+            }
+        }
+        self.queued_bytes = kept.iter().map(event_byte_weight).sum();
+        self.items = kept;
+        self.overflowed = true;
+    }
+}
+
+/// Whether `event` carries the screen's content: what a repaint restates in full.
+fn is_screen_content(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Output { .. } | Event::Repaint { .. } | Event::Cells { .. }
+    )
 }
 
 pub(crate) struct SessionInbox {
     state: Mutex<QueueState>,
     not_empty: Condvar,
-    not_full: Condvar,
     max_bytes: usize,
 }
 
@@ -71,34 +117,56 @@ impl SessionInbox {
                 pending_theme: None,
                 controls: VecDeque::new(),
                 closed: false,
+                overflowed: false,
             }),
             not_empty: Condvar::new(),
-            not_full: Condvar::new(),
             max_bytes: max_bytes.max(4096),
         }
     }
 
-    /// Pushes `event` into the session's FIFO queue, blocking only if unread data frames already
-    /// exceed `max_bytes`. Returns `false` if the session was closed.
+    /// Queues `event` for the session thread and never waits. When it would take the unread
+    /// queue past `max_bytes`, the queue's screen content is dropped and the inbox marked
+    /// overflowed (module docs); `event` is then dropped too if it is screen content. Returns
+    /// `false` if the session was closed.
     pub(crate) fn push(&self, event: Event) -> bool {
         let weight = event_byte_weight(&event);
         let mut guard = self.state.locked();
-        while !guard.closed
-            && !guard.items.is_empty()
-            && guard.queued_bytes + weight > self.max_bytes
-        {
-            guard = self
-                .not_full
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
         if guard.closed {
             return false;
+        }
+        if !guard.items.is_empty() && guard.queued_bytes + weight > self.max_bytes {
+            guard.shed();
+            if is_screen_content(&event) {
+                self.not_empty.notify_one();
+                return true;
+            }
         }
         guard.queued_bytes += weight;
         guard.items.push_back(event);
         self.not_empty.notify_one();
         true
+    }
+
+    /// Whether screen content was dropped since this was last asked. The session thread asks
+    /// before each drain: what it drains afterwards follows the gap.
+    pub(crate) fn take_overflowed(&self) -> bool {
+        std::mem::take(&mut self.state.locked().overflowed)
+    }
+
+    /// Marks the inbox overflowed without dropping anything: the frames a hub stashed for this
+    /// terminal before its session existed were cut short.
+    pub(crate) fn mark_overflowed(&self) {
+        let mut guard = self.state.locked();
+        if !guard.closed {
+            guard.overflowed = true;
+            self.not_empty.notify_one();
+        }
+    }
+
+    /// Bytes of unread events (their queue weight).
+    #[cfg(test)]
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.state.locked().queued_bytes
     }
 
     /// Pushes `event` without waiting for room, past `max_bytes` if need be (for stashed early
@@ -120,7 +188,6 @@ impl SessionInbox {
     pub(crate) fn drain_batch(&self, out: &mut Vec<Event>, budget_bytes: usize) -> bool {
         let mut guard = self.state.locked();
         let mut taken_bytes = 0usize;
-        let was_full = guard.queued_bytes >= self.max_bytes / 2;
         while let Some(front) = guard.items.front() {
             let weight = event_byte_weight(front);
             if !out.is_empty() && taken_bytes + weight > budget_bytes {
@@ -133,9 +200,6 @@ impl SessionInbox {
             if taken_bytes >= budget_bytes {
                 break;
             }
-        }
-        if was_full || guard.items.is_empty() {
-            self.not_full.notify_all();
         }
         !guard.closed
             || !guard.items.is_empty()
@@ -187,6 +251,7 @@ impl SessionInbox {
         while guard.items.is_empty()
             && guard.pending_theme.is_none()
             && guard.controls.is_empty()
+            && !guard.overflowed
             && !guard.closed
         {
             match deadline {
@@ -228,11 +293,10 @@ impl SessionInbox {
         let mut guard = self.state.locked();
         guard.closed = true;
         self.not_empty.notify_all();
-        self.not_full.notify_all();
     }
 }
 
-fn event_byte_weight(event: &Event) -> usize {
+pub(crate) fn event_byte_weight(event: &Event) -> usize {
     match event {
         Event::Output { bytes, .. } | Event::Repaint { bytes, .. } => bytes.len().max(64),
         Event::Cells { payload, .. } => payload.len().max(64),
@@ -243,5 +307,118 @@ fn event_byte_weight(event: &Event) -> usize {
         Event::Pwd { pwd, .. } => 64 + pwd.len(),
         Event::State { .. } => 256,
         _ => 64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termd_client::{Modes, Role, StateEvent, StateYou};
+
+    fn output(seq: u64, len: usize) -> Event {
+        Event::Output {
+            handle: 1,
+            seq,
+            bytes: vec![b'y'; len],
+        }
+    }
+
+    fn state(ver: u64) -> Event {
+        Event::State {
+            handle: 1,
+            state: Box::new(StateEvent {
+                ver,
+                generation: 1,
+                created_at: 0,
+                cols: 80,
+                rows: 24,
+                modes: Modes::default(),
+                title: String::new(),
+                pwd: String::new(),
+                owner: None,
+                last_writer: None,
+                you: StateYou {
+                    conn: 0,
+                    role: Role::Attach,
+                    transient: false,
+                    lease: None,
+                    viewport: None,
+                    suspended: false,
+                },
+                reason: None,
+            }),
+        }
+    }
+
+    fn drained(inbox: &SessionInbox) -> Vec<Event> {
+        let mut out = Vec::new();
+        inbox.drain_batch(&mut out, usize::MAX);
+        out
+    }
+
+    #[test]
+    fn a_push_past_the_bound_drops_the_unread_screen_content_and_keeps_what_a_repaint_cannot_restate(
+    ) {
+        let inbox = SessionInbox::new(4096);
+        assert!(inbox.push(state(1)));
+        assert!(inbox.push(output(0, 2048)));
+        assert!(inbox.push(state(2)));
+        assert!(inbox.push(Event::Bell { handle: 1 }));
+        assert!(inbox.push(Event::Exit {
+            handle: 1,
+            code: Some(0),
+            signal: None,
+            seq: 7,
+        }));
+        assert!(!inbox.take_overflowed());
+
+        // 4 KiB more does not fit behind what is unread.
+        assert!(inbox.push(output(1, 4096)));
+        assert!(inbox.take_overflowed());
+        assert!(!inbox.take_overflowed(), "the mark is taken once");
+        let left = drained(&inbox);
+        assert!(
+            matches!(
+                left.as_slice(),
+                [Event::State { state, .. }, Event::Exit { .. }] if state.ver == 2
+            ),
+            "kept the newest state and the terminal's end, in order: {left:?}"
+        );
+
+        // With room again, the stream is queued as before.
+        assert!(inbox.push(output(2, 1024)));
+        assert!(matches!(
+            drained(&inbox).as_slice(),
+            [Event::Output { seq: 2, .. }]
+        ));
+        assert!(!inbox.take_overflowed());
+    }
+
+    #[test]
+    fn nobody_reading_costs_the_pusher_no_wait_and_the_inbox_no_more_than_its_bound() {
+        let inbox = SessionInbox::new(64 * 1024);
+        // 64 MiB with no reader: a push that waited for room would never return.
+        for seq in 0..4096 {
+            assert!(inbox.push(output(seq, 16 * 1024)));
+            assert!(inbox.queued_bytes() <= 64 * 1024);
+        }
+        assert!(inbox.take_overflowed());
+    }
+
+    #[test]
+    fn an_overflow_wakes_a_thread_that_waits_with_nothing_queued() {
+        let inbox = std::sync::Arc::new(SessionInbox::new(4096));
+        inbox.mark_overflowed();
+        // Returns at once: the mark alone is activity.
+        assert!(inbox.wait_for_activity(None));
+        assert!(inbox.take_overflowed());
+    }
+
+    #[test]
+    fn a_closed_inbox_takes_nothing() {
+        let inbox = SessionInbox::new(4096);
+        inbox.close();
+        assert!(!inbox.push(output(0, 16)));
+        assert_eq!(inbox.queued_bytes(), 0);
     }
 }

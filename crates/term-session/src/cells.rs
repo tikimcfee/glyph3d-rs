@@ -334,6 +334,14 @@ impl CellsState {
         self.lag_resync_pending = true;
     }
 
+    /// Frames of this stream were dropped before they got here (the session's inbox
+    /// overflowed): the next delta cannot follow, so the screen is asked for whole now, even if
+    /// no delta comes to show the gap. [`CellsStep::RequestRepaint`] unless one is already asked.
+    pub(crate) fn on_frames_dropped(&mut self) -> CellsStep {
+        self.last_frame_id = None;
+        self.request_resync()
+    }
+
     /// Clears `awaiting_resync` when the requested `Op::Repaint` failed (e.g. timeout or
     /// refusal), so the next out-of-order delta can retry instead of latching frozen forever.
     pub(crate) fn on_repaint_failed(&mut self) {

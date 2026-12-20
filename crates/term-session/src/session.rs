@@ -129,6 +129,9 @@ pub struct SessionStats {
     pub cells_frames: u64,
     /// Total `CELLS` payload bytes received.
     pub cells_wire_bytes: u64,
+    /// Times the session thread fell so far behind its stream that the hub dropped the unread
+    /// screen content and the screen was asked for whole again.
+    pub inbox_overflows: u64,
 }
 
 /// Accumulated per-fill delta across all [`Vt::fill`] runs between two window
@@ -353,6 +356,7 @@ pub(crate) struct SessionShared {
     vt_errors: AtomicU64,
     cells_frames: AtomicU64,
     cells_wire_bytes: AtomicU64,
+    pub(crate) inbox_overflows: AtomicU64,
     resize_asked: AtomicBool,
     pending_live: AtomicBool,
     panel_visible: AtomicBool,
@@ -680,6 +684,7 @@ impl TerminalSession {
             vt_errors: AtomicU64::new(0),
             cells_frames: AtomicU64::new(0),
             cells_wire_bytes: AtomicU64::new(0),
+            inbox_overflows: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(panel_visible),
@@ -693,32 +698,44 @@ impl TerminalSession {
         let worker_id = id.clone();
         let thread_name = format!("term-vt:{id}");
 
+        let guard_inbox = Arc::clone(&inbox);
+        let guard_shared = Arc::clone(&shared);
+        let guard_wake = Arc::clone(&wake);
+        let guard_id = id.clone();
         let worker = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                SessionWorker::new(WorkerStart {
-                    handle,
-                    session_id: worker_id,
-                    cols,
-                    rows,
-                    role,
-                    transient_own: initial_transient,
-                    lease: initial_lease,
-                    was_durable_owner: initial_durable,
-                    created_at: initial_created_at,
-                    conn_state: initial_conn_state,
-                    panel_visible,
-                    state_events_active: state_events,
-                    cells_mode,
-                    theme,
-                    policy,
-                    vt: initial_vt,
-                    inbox: worker_inbox,
-                    shared: worker_shared,
-                    hub_weak: worker_hub,
-                    wake,
-                })
-                .run();
+                run_session_thread(
+                    &guard_id,
+                    &guard_inbox,
+                    &guard_shared,
+                    &*guard_wake,
+                    move || {
+                        SessionWorker::new(WorkerStart {
+                            handle,
+                            session_id: worker_id,
+                            cols,
+                            rows,
+                            role,
+                            transient_own: initial_transient,
+                            lease: initial_lease,
+                            was_durable_owner: initial_durable,
+                            created_at: initial_created_at,
+                            conn_state: initial_conn_state,
+                            panel_visible,
+                            state_events_active: state_events,
+                            cells_mode,
+                            theme,
+                            policy,
+                            vt: initial_vt,
+                            inbox: worker_inbox,
+                            shared: worker_shared,
+                            hub_weak: worker_hub,
+                            wake,
+                        })
+                        .run();
+                    },
+                );
             })
             .map_err(Error::Io)?;
 
@@ -740,6 +757,12 @@ impl TerminalSession {
             seen_meta_gen: 0,
             worker: Some(worker),
         })
+    }
+
+    /// The inbox the session thread reads, for a test to send it a `WorkerControl`.
+    #[cfg(test)]
+    pub(crate) fn inbox_for_test(&self) -> &Arc<SessionInbox> {
+        &self.inbox
     }
 
     pub fn id(&self) -> &str {
@@ -926,6 +949,7 @@ impl TerminalSession {
             vt_errors: self.shared.vt_errors.load(Ordering::Relaxed),
             cells_frames: self.shared.cells_frames.load(Ordering::Relaxed),
             cells_wire_bytes: self.shared.cells_wire_bytes.load(Ordering::Relaxed),
+            inbox_overflows: self.shared.inbox_overflows.load(Ordering::Relaxed),
         }
     }
 
@@ -1763,6 +1787,45 @@ fn start_paste(
     }
 }
 
+/// Runs a session thread's `body` so that however it ends, the terminal's inbox is closed (the
+/// hub's router then drops what arrives for it instead of queuing it for a reader that is gone),
+/// and a panic is said where a person will see it: the terminal goes `Lost` with the panic's
+/// message, which its window shows, and the host attaches again, which starts a new thread.
+pub(crate) fn run_session_thread(
+    id: &str,
+    inbox: &SessionInbox,
+    shared: &SessionShared,
+    wake: &(dyn Fn() + Send + Sync),
+    body: impl FnOnce(),
+) {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    inbox.close();
+    let Err(panic) = ran else {
+        return;
+    };
+    let why = panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_owned());
+    log::error!("terminal {id}: its session thread failed ({why}); the terminal shows as lost");
+    {
+        let mut slot = shared.published.locked();
+        // What the thread was writing when it failed is not read again.
+        slot.screen = Screen::default();
+        slot.meta.conn_state = PanelConnState::Lost {
+            detail: format!("this terminal's view stopped ({why})"),
+        };
+        slot.meta.meta_gen += 1;
+    }
+    shared.pending_live.store(false, Ordering::Release);
+    shared
+        .awaiting_unsuspend_state
+        .store(false, Ordering::Release);
+    shared.has_news.store(true, Ordering::Release);
+    wake();
+}
+
 /// Runs outbound async RPCs without ever mutating `PublishedMeta` (single-writer invariant:
 /// replies only push onto `pending_notices`/`pending_take_refusals` or post `WorkerControl`
 /// reset signals to `SessionWorker`).
@@ -2036,6 +2099,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_session_thread_that_panics_closes_its_inbox_and_says_the_terminal_is_lost() {
+        let shared = dummy_shared();
+        let inbox = SessionInbox::new(4096);
+        let woken = std::sync::atomic::AtomicUsize::new(0);
+        let wake = || {
+            woken.fetch_add(1, Ordering::SeqCst);
+        };
+        let seen_meta_gen = shared.published.lock().unwrap().meta.meta_gen;
+        // The worst place to fail: holding the slot the event loop reads.
+        run_session_thread("t", &inbox, &shared, &wake, || {
+            let _slot = shared.published.lock().unwrap();
+            panic!("made to fail");
+        });
+
+        assert!(
+            !inbox.push(termd_client::Event::Bell { handle: 1 }),
+            "the router still queues for a thread that is gone"
+        );
+        assert!(shared.published.is_poisoned());
+        let slot = shared.published.locked();
+        assert!(
+            matches!(&slot.meta.conn_state, PanelConnState::Lost { detail } if detail.contains("made to fail")),
+            "got {:?}",
+            slot.meta.conn_state
+        );
+        assert!(slot.meta.meta_gen > seen_meta_gen);
+        assert_eq!((slot.screen.cols, slot.screen.rows), (0, 0));
+        assert!(shared.has_news.load(Ordering::Acquire));
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_session_thread_that_returns_closes_its_inbox_and_says_nothing() {
+        let shared = dummy_shared();
+        let inbox = SessionInbox::new(4096);
+        let seen_meta_gen = shared.published.lock().unwrap().meta.meta_gen;
+        run_session_thread("t", &inbox, &shared, &|| panic!("woken"), || {});
+        assert!(!inbox.push(termd_client::Event::Bell { handle: 1 }));
+        assert_eq!(shared.published.locked().meta.meta_gen, seen_meta_gen);
+        assert!(!shared.has_news.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn state_cursor_accepts_non_dense_monotonic_ver_and_new_instance_and_rejects_stale() {
         let cur = StateCursor {
             instance: "inst-a".into(),
@@ -2133,6 +2239,7 @@ mod tests {
             vt_errors: AtomicU64::new(0),
             cells_frames: AtomicU64::new(0),
             cells_wire_bytes: AtomicU64::new(0),
+            inbox_overflows: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(true),

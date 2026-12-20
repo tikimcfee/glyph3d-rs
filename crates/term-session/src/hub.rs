@@ -111,9 +111,36 @@ impl SpawnOptions {
     }
 }
 
+/// The most handles a hub stashes early frames for at once.
+const EARLY_HANDLES_MAX: usize = 64;
+
+/// What arrived for a handle between the daemon's answer to its subscribe and the session's
+/// inbox being installed. It is replayed into the inbox, so it is held to the inbox's own bound:
+/// past it the stash is emptied and the session told, at install, that its stream has a gap
+/// (it asks for a repaint, as after an inbox overflow).
+#[derive(Default)]
+struct EarlyStash {
+    events: Vec<Event>,
+    bytes: usize,
+    cut: bool,
+}
+
+impl EarlyStash {
+    fn push(&mut self, ev: Event, max_bytes: usize) {
+        let weight = crate::inbox::event_byte_weight(&ev);
+        if !self.events.is_empty() && self.bytes + weight > max_bytes {
+            self.events.clear();
+            self.bytes = 0;
+            self.cut = true;
+        }
+        self.bytes += weight;
+        self.events.push(ev);
+    }
+}
+
 struct RoutingTable {
     inboxes: HashMap<u32, Arc<SessionInbox>>,
-    early: HashMap<u32, Vec<Event>>,
+    early: HashMap<u32, EarlyStash>,
     closed_handles: VecDeque<u32>,
     pending_subscribes: usize,
 }
@@ -121,18 +148,34 @@ struct RoutingTable {
 impl RoutingTable {
     fn install(&mut self, handle: u32, inbox: Arc<SessionInbox>) {
         self.closed_handles.retain(|&h| h != handle);
-        if let Some(stashed) = self.early.remove(&handle) {
-            for ev in stashed {
+        if let Some(stash) = self.early.remove(&handle) {
+            for ev in stash.events {
                 let _ = inbox.push_unbounded(ev);
+            }
+            if stash.cut {
+                inbox.mark_overflowed();
             }
         }
         self.inboxes.insert(handle, inbox);
     }
 
-    fn prune_closed_early(&mut self) {
+    /// With no subscribe in flight nothing can claim a stash: every install happens inside one
+    /// (`PendingSubscribeGuard`). What is stashed then belongs to a subscribe that gave up (its
+    /// answer came after the request timeout) or to a handle this hub never asked for.
+    fn prune_early(&mut self) {
         if self.pending_subscribes == 0 {
-            let closed = &self.closed_handles;
-            self.early.retain(|h, _| !closed.contains(h));
+            self.early.clear();
+        }
+    }
+
+    /// Keeps `ev` for a handle whose session is not installed yet, if a subscribe that could
+    /// install it is in flight.
+    fn stash(&mut self, handle: u32, ev: Event, max_bytes: usize) {
+        if self.pending_subscribes == 0 {
+            return;
+        }
+        if self.early.len() < EARLY_HANDLES_MAX || self.early.contains_key(&handle) {
+            self.early.entry(handle).or_default().push(ev, max_bytes);
         }
     }
 }
@@ -149,7 +192,7 @@ impl PendingSubscribeGuard<'_> {
         if self.remaining > 0 {
             self.remaining -= 1;
             table.pending_subscribes = table.pending_subscribes.saturating_sub(1);
-            table.prune_closed_early();
+            table.prune_early();
         }
     }
 
@@ -166,7 +209,7 @@ impl Drop for PendingSubscribeGuard<'_> {
         let mut table = self.inner.routing.locked();
         table.pending_subscribes = table.pending_subscribes.saturating_sub(self.remaining);
         self.remaining = 0;
-        table.prune_closed_early();
+        table.prune_early();
     }
 }
 
@@ -774,36 +817,370 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
     let inbox = {
         let mut table = inner.routing.locked();
         if let Some(inbox) = table.inboxes.get(&handle) {
-            Some(Arc::clone(inbox))
-        } else if table.closed_handles.contains(&handle) && table.pending_subscribes == 0 {
-            None
+            Arc::clone(inbox)
         } else {
-            if table.early.len() < 64 || table.early.contains_key(&handle) {
-                table.early.entry(handle).or_default().push(ev);
-            }
+            table.stash(handle, ev, inner.options.coalesce.inbox_max_bytes);
             return;
         }
     };
 
-    if let Some(inbox) = inbox {
-        let _ = inbox.push(ev);
-    }
+    // Never waits: a session that is behind, or whose thread has stopped, drops its own frames
+    // (`SessionInbox::push`), and every other terminal of the hub is routed on time.
+    let _ = inbox.push(ev);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conn::PanelConnState;
+    use crate::inbox::WorkerControl;
     use std::sync::mpsc;
     use std::time::Duration;
 
+    /// A scripted raw-mode daemon on a private socket: it answers the handshake and every
+    /// request (a subscribe of `t1` with handle 7, of anything else with 8), tells the test each
+    /// request's op and handle, and writes whatever frames the test hands it.
+    struct MockDaemon {
+        frames: mpsc::Sender<Vec<u8>>,
+        ops: mpsc::Receiver<(String, u64)>,
+        dir: std::path::PathBuf,
+        seq: u64,
+    }
+
+    impl MockDaemon {
+        fn start(tag: &str) -> (Self, Target) {
+            use std::io::{Read, Write};
+            use std::os::unix::fs::DirBuilderExt;
+            use termd_client::frame::{self, ty, FrameDecoder};
+
+            let dir =
+                std::path::PathBuf::from(format!("/tmp/g3d-hub-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let sock = dir.join("termd.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let (frames, frames_rx) = mpsc::channel::<Vec<u8>>();
+            let (ops_tx, ops) = mpsc::channel();
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                thread::spawn(move || {
+                    for bytes in frames_rx {
+                        if writer.write_all(&bytes).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut dec = FrameDecoder::default();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => dec.feed(&buf[..n]),
+                    }
+                    while let Ok(Some(f)) = dec.next_frame() {
+                        let answer = match f.ty {
+                            ty::HELLO => frame::encode_json(
+                                ty::WELCOME,
+                                0,
+                                &serde_json::json!({
+                                    "proto": [1, 10], "daemon": "mock/1.10", "engine": "direct",
+                                    "ns": "mock", "pid": 1, "features": ["raw"],
+                                    "max_frame": 65536, "instance": "inst-mock", "generation": 1,
+                                }),
+                            ),
+                            ty::REQUEST => {
+                                let v: serde_json::Value =
+                                    serde_json::from_slice(&f.payload).unwrap();
+                                let op = v["op"].as_str().unwrap_or("").to_owned();
+                                let body = if op == "subscribe" {
+                                    let handle = if v["id"] == "t1" { 7 } else { 8 };
+                                    serde_json::json!({
+                                        "req": v["req"], "ok": true, "handle": handle,
+                                        "role": "attach", "seq": 1, "cols": 80, "rows": 24,
+                                    })
+                                } else {
+                                    serde_json::json!({"req": v["req"], "ok": true})
+                                };
+                                let _ = ops_tx.send((op, v["handle"].as_u64().unwrap_or(0)));
+                                frame::encode_json(ty::REPLY, 0, &body)
+                            }
+                            _ => continue,
+                        };
+                        if stream.write_all(&answer).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+            let target = Target::socket(&sock);
+            let mock = Self {
+                frames,
+                ops,
+                dir,
+                seq: 1,
+            };
+            (mock, target)
+        }
+
+        fn output(&mut self, handle: u32, bytes: &[u8]) {
+            self.seq += bytes.len() as u64;
+            let frame = termd_client::frame::encode_output(handle, self.seq, bytes);
+            self.frames.send(frame).unwrap();
+        }
+
+        fn repaint(&mut self, handle: u32, vt: &[u8]) {
+            let head = termd_client::frame::RepaintHead {
+                seq: self.seq,
+                cols: 80,
+                rows: 24,
+                flags: 0,
+            };
+            let frame = termd_client::frame::encode_repaint(handle, head, vt);
+            self.frames.send(frame).unwrap();
+        }
+
+        /// Waits for a request of `op` on `handle`, passing over the others.
+        fn wait_op(&self, op: &str, handle: u64) {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = until
+                    .checked_duration_since(std::time::Instant::now())
+                    .unwrap_or_else(|| panic!("the daemon was never sent `{op}` for {handle}"));
+                if let Ok((got, on)) = self.ops.recv_timeout(left) {
+                    if got == op && on == handle {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for MockDaemon {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Two raw terminals, `t1` (handle 7) and `t2` (handle 8), on one hub of a mock daemon, and
+    /// the hub's wake as a channel.
+    fn two_terminals(
+        tag: &str,
+    ) -> (
+        MockDaemon,
+        SessionHub,
+        TerminalSession,
+        TerminalSession,
+        mpsc::Receiver<()>,
+    ) {
+        let (mock, target) = MockDaemon::start(tag);
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wake_tx = Mutex::new(wake_tx);
+        let hub = SessionHub::connect_with(
+            &target,
+            HubOptions::default(),
+            Arc::new(move || {
+                let _ = wake_tx.locked().send(());
+            }),
+        )
+        .expect("connect to the mock daemon");
+        let t1 = hub
+            .attach_with_role("t1", Role::Attach, None, 0)
+            .expect("attach t1");
+        let t2 = hub
+            .attach_with_role("t2", Role::Attach, None, 0)
+            .expect("attach t2");
+        (mock, hub, t1, t2, wake_rx)
+    }
+
+    fn shown(session: &TerminalSession) -> String {
+        let screen = session.screen();
+        (0..screen.rows)
+            .map(|row| crate::screen_text::row_text(screen, row))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Pumps `session` on each wake until `done`, for at most ten seconds.
+    fn wait_until(
+        session: &mut TerminalSession,
+        wake: &mpsc::Receiver<()>,
+        what: &str,
+        mut done: impl FnMut(&TerminalSession) -> bool,
+    ) {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            session.pump();
+            if done(session) {
+                return;
+            }
+            let left = until
+                .checked_duration_since(std::time::Instant::now())
+                .unwrap_or_else(|| panic!("never saw: {what}; the screen is {:?}", shown(session)));
+            let _ = wake.recv_timeout(left);
+        }
+    }
+
     #[test]
-    fn a_stash_past_the_inbox_bound_installs_without_a_reader() {
-        let mut table = RoutingTable {
+    fn a_terminal_whose_thread_failed_says_so_and_its_neighbour_carries_on() {
+        let (mut mock, _hub, mut t1, mut t2, wake) = two_terminals("dead");
+        mock.output(7, b"ALPHA");
+        mock.output(8, b"BRAVO");
+        wait_until(&mut t1, &wake, "t1's first output", |s| {
+            shown(s).contains("ALPHA")
+        });
+        wait_until(&mut t2, &wake, "t2's first output", |s| {
+            shown(s).contains("BRAVO")
+        });
+
+        t1.inbox_for_test()
+            .push_control(WorkerControl::FailForTest("made to fail".to_owned()));
+        wait_until(
+            &mut t1,
+            &wake,
+            "t1 lost, with the reason",
+            |s| matches!(s.conn_state(), PanelConnState::Lost { detail } if detail.contains("made to fail")),
+        );
+
+        // Its program keeps printing, twice what its inbox holds, and the neighbour's output
+        // that the daemon sends after all of that still arrives.
+        let chunk = vec![b'y'; 32 * 1024];
+        for _ in 0..128 {
+            mock.output(7, &chunk);
+        }
+        mock.output(8, b" CHARLIE");
+        wait_until(
+            &mut t2,
+            &wake,
+            "t2's output behind the dead terminal's flood",
+            |s| shown(s).contains("CHARLIE"),
+        );
+        assert_eq!(
+            t1.inbox_for_test().queued_bytes(),
+            0,
+            "a closed inbox holds nothing"
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_falls_behind_delays_no_neighbour_and_is_caught_up_with_a_repaint() {
+        let (mut mock, _hub, mut t1, mut t2, wake) = two_terminals("slow");
+        mock.output(7, b"ALPHA");
+        mock.output(8, b"BRAVO");
+        wait_until(&mut t1, &wake, "t1's first output", |s| {
+            shown(s).contains("ALPHA")
+        });
+        wait_until(&mut t2, &wake, "t2's first output", |s| {
+            shown(s).contains("BRAVO")
+        });
+
+        // t1's thread stops where it next takes a control, for as long as the test holds this.
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        t1.inbox_for_test()
+            .push_control(WorkerControl::StallForTest(Arc::clone(&gate)));
+
+        // Twice what its inbox holds, then the neighbour's output behind it on the same socket.
+        let chunk = vec![b'y'; 32 * 1024];
+        for _ in 0..128 {
+            mock.output(7, &chunk);
+        }
+        mock.output(8, b" CHARLIE");
+        wait_until(
+            &mut t2,
+            &wake,
+            "t2's output behind the slow terminal's flood",
+            |s| shown(s).contains("CHARLIE"),
+        );
+        let bound = HubOptions::default().coalesce.inbox_max_bytes;
+        let queued = t1.inbox_for_test().queued_bytes();
+        assert!(
+            queued <= bound,
+            "t1's unread inbox is {queued} B, past its {bound} B bound"
+        );
+
+        // Running again, it asks the daemon for the screen whole and shows that, with nothing
+        // of the stream that followed the gap.
+        drop(held);
+        mock.wait_op("repaint", 7);
+        mock.repaint(7, b"\x1b[2J\x1b[HWHOLE");
+        wait_until(&mut t1, &wake, "t1's repaint", |s| {
+            shown(s).contains("WHOLE")
+        });
+        assert!(!shown(&t1).contains('y'), "the screen is {:?}", shown(&t1));
+        assert!(t1.stats().inbox_overflows >= 1);
+        mock.output(7, b" and-on");
+        wait_until(&mut t1, &wake, "t1's output after the repaint", |s| {
+            shown(s).contains("WHOLE and-on")
+        });
+    }
+
+    fn empty_table(pending_subscribes: usize) -> RoutingTable {
+        RoutingTable {
             inboxes: HashMap::new(),
             early: HashMap::new(),
             closed_handles: VecDeque::new(),
-            pending_subscribes: 1,
-        };
+            pending_subscribes,
+        }
+    }
+
+    fn kib_of_output(handle: u32, seq: u64) -> Event {
+        Event::Output {
+            handle,
+            seq,
+            bytes: vec![b'y'; 1024],
+        }
+    }
+
+    #[test]
+    fn frames_for_a_handle_no_subscribe_can_claim_are_not_kept() {
+        // No subscribe in flight: nothing will ever install handle 9.
+        let mut table = empty_table(0);
+        table.stash(9, kib_of_output(9, 0), 1 << 20);
+        assert!(table.early.is_empty());
+
+        // One in flight: the frame may be its terminal's first, so it is kept...
+        table.pending_subscribes = 1;
+        table.stash(9, kib_of_output(9, 0), 1 << 20);
+        assert_eq!(table.early[&9].events.len(), 1);
+        // ...until that subscribe ends without installing it.
+        table.pending_subscribes = 0;
+        table.prune_early();
+        assert!(table.early.is_empty());
+    }
+
+    #[test]
+    fn a_stash_is_held_to_the_inbox_bound_and_tells_the_session_its_stream_was_cut() {
+        let mut table = empty_table(1);
+        for seq in 0..64 {
+            table.stash(7, kib_of_output(7, seq), 4096);
+            assert!(table.early[&7].bytes <= 4096);
+        }
+        assert!(table.early[&7].cut);
+        let inbox = Arc::new(SessionInbox::new(4096));
+        table.install(7, Arc::clone(&inbox));
+        assert!(
+            inbox.take_overflowed(),
+            "the session is not told of the gap"
+        );
+        let mut out = Vec::new();
+        inbox.drain_batch(&mut out, usize::MAX);
+        assert!(
+            matches!(out.last(), Some(Event::Output { seq: 63, .. })),
+            "the newest frames are the ones kept"
+        );
+
+        // A stash that fit is replayed whole and marks nothing.
+        table.pending_subscribes = 1;
+        table.stash(8, kib_of_output(8, 0), 4096);
+        let whole = Arc::new(SessionInbox::new(4096));
+        table.install(8, Arc::clone(&whole));
+        assert!(!whole.take_overflowed());
+    }
+
+    #[test]
+    fn a_stash_past_the_inbox_bound_installs_without_a_reader() {
+        let mut table = empty_table(1);
         let frames: Vec<Event> = (0..16u64)
             .map(|seq| Event::Output {
                 handle: 7,
@@ -811,7 +1188,12 @@ mod tests {
                 bytes: vec![b'y'; 1024],
             })
             .collect();
-        table.early.insert(7, frames);
+        let stashed = EarlyStash {
+            bytes: frames.len() * 1024,
+            events: frames,
+            cut: false,
+        };
+        table.early.insert(7, stashed);
         let inbox = Arc::new(SessionInbox::new(4096));
         let (done, installed) = mpsc::channel();
         let into = Arc::clone(&inbox);
