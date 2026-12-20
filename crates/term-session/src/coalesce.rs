@@ -183,6 +183,30 @@ impl Coalescer {
         self.resize_hold_until.is_some_and(|until| now < until)
     }
 
+    /// Whether an unpublished screen update currently holds a quiet-window timestamp inside an
+    /// active post-resize redraw hold at `now`.
+    pub(crate) fn has_held_output_in_resize_hold(&self, now: Instant) -> bool {
+        self.dirty_screen
+            && self.held_output_at.is_some()
+            && self.resize_hold_until.is_some_and(|until| now < until)
+    }
+
+    /// Refreshes `held_output_at` to `now` while an unpublished screen update is inside an active
+    /// post-resize redraw hold (`now < resize_hold_until`), leaving `resize_hold_until` untouched
+    /// so `resize_redraw_max` stays strictly bounded.
+    ///
+    /// Used when `WaitRoom` withheld wire `CREDIT` while `!has_room`: `g3d-termd` could not send
+    /// the program's `SIGWINCH` redraw while credit-starved, so `resize_redraw_quiet` must be
+    /// measured from when room returns (and credit can be granted), not from when the held frame
+    /// arrived without room.
+    pub(crate) fn refresh_held_output_if_active(&mut self, now: Instant) {
+        if self.dirty_screen && self.resize_hold_until.is_some_and(|until| now < until) {
+            if let Some(last) = self.held_output_at {
+                self.held_output_at = Some(last.max(now));
+            }
+        }
+    }
+
     /// The screen changed for a reason that is not output and not a boundary (the terminal is
     /// shown again): it is handed over when there is room, like output.
     pub fn mark_screen_dirty(&mut self) {
@@ -773,5 +797,52 @@ mod tests {
         disabled.arm_resize_hold(t0);
         assert!(!disabled.resize_hold_active(t0));
         assert_eq!(disabled.resize_hold_until(), None);
+    }
+
+    #[test]
+    fn refresh_held_output_if_active_restarts_quiet_without_extending_max() {
+        let policy = CoalescePolicy::default();
+        let quiet = policy.resize_redraw_quiet;
+        let max = policy.resize_redraw_max;
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        let mut c = Coalescer::new(policy);
+        c.arm_resize_hold(t0);
+        let cap = t0 + max;
+        // No held output yet -> no-op.
+        assert!(!c.has_held_output_in_resize_hold(ms(5)));
+        c.refresh_held_output_if_active(ms(5));
+        assert_eq!(c.poll(ms(5), false, true, || false), PublishDecision::Idle);
+
+        // Output enters hold at +2 ms; parked past `quiet` until +32 ms.
+        c.note_output(ms(2));
+        assert!(c.has_held_output_in_resize_hold(ms(2)));
+        let t_room = ms(2) + quiet + Duration::from_millis(10);
+        c.refresh_held_output_if_active(t_room);
+        assert_eq!(
+            c.resize_hold_until(),
+            Some(cap),
+            "refresh must leave resize_hold_until untouched"
+        );
+        assert_eq!(
+            c.poll(t_room, false, true, || false),
+            PublishDecision::WaitUntil(t_room + quiet)
+        );
+
+        // Refreshing near `resize_hold_until` clamps the WaitUntil deadline to `cap`.
+        let t_near_cap = cap - Duration::from_millis(5);
+        c.refresh_held_output_if_active(t_near_cap);
+        assert_eq!(
+            c.poll(t_near_cap, false, true, || false),
+            PublishDecision::WaitUntil(cap)
+        );
+
+        // Past `resize_hold_until`: no-op and immediate publish.
+        c.refresh_held_output_if_active(cap);
+        assert_eq!(
+            c.poll(cap, false, true, || false),
+            PublishDecision::PublishNow
+        );
     }
 }

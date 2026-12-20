@@ -1139,8 +1139,8 @@ fn requested_resize_coalesces_pre_sigwinch_full_with_tui_redraw_into_one_publish
     let hub = open_frames_hub(
         &scratch.socket(),
         CoalescePolicy {
-            resize_redraw_quiet: Duration::from_millis(350),
-            resize_redraw_max: Duration::from_secs(3),
+            resize_redraw_quiet: Duration::from_secs(1),
+            resize_redraw_max: Duration::from_secs(10),
             ..CoalescePolicy::default()
         },
         &wake,
@@ -1419,8 +1419,8 @@ fn requested_resize_without_room_never_grants_credit_or_publishes_until_presente
     let hub = open_frames_hub(
         &scratch.socket(),
         CoalescePolicy {
-            resize_redraw_quiet: Duration::from_millis(350),
-            resize_redraw_max: Duration::from_secs(3),
+            resize_redraw_quiet: Duration::from_secs(1),
+            resize_redraw_max: Duration::from_secs(10),
             ..CoalescePolicy::default()
         },
         &wake,

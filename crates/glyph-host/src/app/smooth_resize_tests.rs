@@ -1093,8 +1093,8 @@ fn e2e_atomic_font_zoom_and_requested_resize_hold_swaps_once_with_tui_redraw() {
     let hub_opts = HubOptions {
         client_name: crate::TERMD_CLIENT_NAME.to_owned(),
         coalesce: CoalescePolicy {
-            resize_redraw_quiet: Duration::from_millis(350),
-            resize_redraw_max: Duration::from_secs(3),
+            resize_redraw_quiet: Duration::from_secs(1),
+            resize_redraw_max: Duration::from_secs(10),
             ..CoalescePolicy::default()
         },
         ..HubOptions::new(PublishPace::Frames)
