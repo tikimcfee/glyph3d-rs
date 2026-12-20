@@ -6,6 +6,7 @@ use crate::conn::PanelConnState;
 use crate::inbox::SessionInbox;
 use crate::session::{run_async_cmd_worker, AsyncCmd, AsyncCmdQueue, CachedLease, TerminalSession};
 use glyph_vt::Theme;
+use local_sock::sync::Locked;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -143,7 +144,7 @@ struct PendingSubscribeGuard<'a> {
 
 impl PendingSubscribeGuard<'_> {
     fn finish_one(&mut self, handle: u32, inbox: Arc<SessionInbox>) {
-        let mut table = self.inner.routing.lock().expect("routing mutex poisoned");
+        let mut table = self.inner.routing.locked();
         table.install(handle, inbox);
         if self.remaining > 0 {
             self.remaining -= 1;
@@ -162,7 +163,7 @@ impl Drop for PendingSubscribeGuard<'_> {
         if self.remaining == 0 {
             return;
         }
-        let mut table = self.inner.routing.lock().expect("routing mutex poisoned");
+        let mut table = self.inner.routing.locked();
         table.pending_subscribes = table.pending_subscribes.saturating_sub(self.remaining);
         self.remaining = 0;
         table.prune_closed_early();
@@ -195,20 +196,22 @@ impl Drop for HubInner {
         self.closing.store(true, Ordering::Release);
         self.async_queue.close();
         {
-            let table = self.routing.lock().expect("routing mutex poisoned");
+            let table = self.routing.locked();
             for inbox in table.inboxes.values() {
                 inbox.close();
             }
         }
         self.termd_handle.close();
-        if let Ok(mut router) = self.router_thread.lock() {
+        {
+            let mut router = self.router_thread.locked();
             if let Some(join) = router.take() {
                 if join.thread().id() != thread::current().id() {
                     let _ = join.join();
                 }
             }
         }
-        if let Ok(mut worker) = self.async_worker.lock() {
+        {
+            let mut worker = self.async_worker.locked();
             if let Some(join) = worker.take() {
                 if join.thread().id() != thread::current().id() {
                     let _ = join.join();
@@ -266,11 +269,11 @@ impl HubInner {
     }
 
     pub(crate) fn current_theme(&self) -> Theme {
-        self.theme.lock().expect("theme mutex poisoned").clone()
+        self.theme.locked().clone()
     }
 
     pub(crate) fn set_theme(&self, theme: Theme) {
-        *self.theme.lock().expect("theme mutex poisoned") = theme;
+        *self.theme.locked() = theme;
     }
 
     pub(crate) fn send_async(&self, cmd: AsyncCmd) {
@@ -288,7 +291,7 @@ impl HubInner {
     }
 
     fn begin_subscribe_n(&self, count: usize) -> PendingSubscribeGuard<'_> {
-        let mut table = self.routing.lock().expect("routing mutex poisoned");
+        let mut table = self.routing.locked();
         table.pending_subscribes += count;
         PendingSubscribeGuard {
             inner: self,
@@ -297,7 +300,7 @@ impl HubInner {
     }
 
     pub(crate) fn unregister_session(&self, handle: u32) {
-        let mut table = self.routing.lock().expect("routing mutex poisoned");
+        let mut table = self.routing.locked();
         table.inboxes.remove(&handle);
         table.early.remove(&handle);
         if table.closed_handles.len() >= 128 {
@@ -377,10 +380,7 @@ impl SessionHub {
             .name("term-session-router".into())
             .spawn(move || router_loop(termd, weak_inner))
             .map_err(Error::Io)?;
-        *inner
-            .router_thread
-            .lock()
-            .expect("router_thread mutex poisoned") = Some(router);
+        *inner.router_thread.locked() = Some(router);
 
         Ok(Self { inner })
     }
@@ -394,7 +394,8 @@ impl SessionHub {
     pub(crate) fn shutdown(&self) {
         self.inner.closing.store(true, Ordering::Release);
         self.inner.async_queue.close();
-        if let Ok(table) = self.inner.routing.lock() {
+        {
+            let table = self.inner.routing.locked();
             for inbox in table.inboxes.values() {
                 inbox.close();
             }
@@ -414,12 +415,7 @@ impl SessionHub {
 
     /// Current daemon connection state (`Connected`, `Reconnecting`, or `Gone`).
     pub fn daemon_state(&self) -> DaemonState {
-        self.inner
-            .daemon
-            .lock()
-            .expect("daemon mutex poisoned")
-            .state
-            .clone()
+        self.inner.daemon.locked().state.clone()
     }
 
     /// Lists all live terminals in the connected namespace.
@@ -640,7 +636,7 @@ fn router_loop(termd: Termd, weak: std::sync::Weak<HubInner>) {
     if let Some(inner) = weak.upgrade() {
         if !inner.is_closing() {
             let notify = {
-                let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
+                let mut guard = inner.daemon.locked();
                 if matches!(guard.state, DaemonState::Gone { .. }) {
                     false
                 } else {
@@ -654,7 +650,7 @@ fn router_loop(termd: Termd, weak: std::sync::Weak<HubInner>) {
                 }
             };
             if notify {
-                let table = inner.routing.lock().expect("routing mutex poisoned");
+                let table = inner.routing.locked();
                 for inbox in table.inboxes.values() {
                     let _ = inbox.push_unbounded(Event::Disconnected {
                         restart: false,
@@ -696,7 +692,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
             reason,
         } => {
             {
-                let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
+                let mut guard = inner.daemon.locked();
                 guard.state = DaemonState::Reconnecting {
                     planned: *planned,
                     code: code.clone(),
@@ -704,7 +700,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
                 };
             }
             {
-                let table = inner.routing.lock().expect("routing mutex poisoned");
+                let table = inner.routing.locked();
                 for inbox in table.inboxes.values() {
                     let _ = inbox.push_unbounded(Event::Reconnecting {
                         planned: *planned,
@@ -722,7 +718,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
             generation,
         } => {
             {
-                let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
+                let mut guard = inner.daemon.locked();
                 guard.state = DaemonState::Connected {
                     instance: instance.clone(),
                     generation: *generation,
@@ -730,7 +726,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
                 };
             }
             {
-                let table = inner.routing.lock().expect("routing mutex poisoned");
+                let table = inner.routing.locked();
                 for inbox in table.inboxes.values() {
                     let _ = inbox.push_unbounded(Event::Reconnected {
                         restart: *restart,
@@ -748,7 +744,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
             message,
         } => {
             {
-                let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
+                let mut guard = inner.daemon.locked();
                 guard.state = DaemonState::Gone {
                     restart: *restart,
                     code: code.clone(),
@@ -756,7 +752,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
                 };
             }
             {
-                let table = inner.routing.lock().expect("routing mutex poisoned");
+                let table = inner.routing.locked();
                 for inbox in table.inboxes.values() {
                     let _ = inbox.push_unbounded(Event::Disconnected {
                         restart: *restart,
@@ -776,7 +772,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
     };
 
     let inbox = {
-        let mut table = inner.routing.lock().expect("routing mutex poisoned");
+        let mut table = inner.routing.locked();
         if let Some(inbox) = table.inboxes.get(&handle) {
             Some(Arc::clone(inbox))
         } else if table.closed_handles.contains(&handle) && table.pending_subscribes == 0 {

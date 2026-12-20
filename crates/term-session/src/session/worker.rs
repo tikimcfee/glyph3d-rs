@@ -17,6 +17,7 @@ use crate::hub::HubInner;
 use crate::inbox::{SessionInbox, WorkerControl};
 use crate::screen_text;
 use glyph_vt::{Theme, Vt, VtEvent};
+use local_sock::sync::Locked;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -1270,7 +1271,8 @@ impl SessionWorker {
             } else {
                 // Demoted while hidden: push a refusal so the host snaps the
                 // preview box back and offers ownership confirmation cleanly.
-                if let Ok(mut guard) = self.shared.published.lock() {
+                {
+                    let mut guard = self.shared.published.locked();
                     guard.pending_take_refusals.push(TakeRefusal {
                         code: code::NOT_OWNER.to_owned(),
                         message: "only the owner resizes; use take".to_owned(),
@@ -1544,11 +1546,7 @@ impl SessionWorker {
         sync_active: bool,
         daemon_proto_1_11: bool,
     ) -> bool {
-        let mut slot = self
-            .shared
-            .published
-            .lock()
-            .expect("published mutex poisoned");
+        let mut slot = self.shared.published.locked();
         let slot = &mut *slot;
         let base_modes = if publish_screen {
             self.working_screen.modes

@@ -17,9 +17,11 @@
 //! - Dropping the directory closes its connections and wakes its threads; it waits on nothing
 //!   remote. A dial already under way ends on its own handshake bound and drops what it got.
 
+use local_sock::sync::Locked;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::PoisonError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 
@@ -534,9 +536,7 @@ fn label(target: &Target) -> String {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .expect("terminal directory mutex poisoned")
+        self.state.locked()
     }
 
     /// Records `next` for `key` under the lock; returns whether the snapshot changed.
@@ -727,7 +727,7 @@ impl Shared {
             st = self
                 .changed
                 .wait(st)
-                .expect("terminal directory mutex poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -767,7 +767,7 @@ impl Shared {
             st = self
                 .changed
                 .wait(st)
-                .expect("terminal directory mutex poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 

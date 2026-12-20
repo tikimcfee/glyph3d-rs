@@ -29,6 +29,7 @@ use crate::msg::{
 };
 use crate::paths::{self, Target};
 use crate::Subscription;
+use local_sock::sync::Locked;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -38,6 +39,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::PoisonError;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -724,15 +726,15 @@ impl Shared {
     /// wakes callers waiting out a reconnect. The flag is set under the `reader_ctl` lock, so a
     /// dial in progress either sees it or has its socket shut here.
     fn shut_down(&self) {
-        let ctl = self.reader_ctl.lock();
+        let mut ctl = self.reader_ctl.locked();
         self.closed_by_client.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = ctl {
-            if let Some(stream) = guard.take() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
+        if let Some(stream) = ctl.take() {
+            let _ = stream.shutdown(Shutdown::Both);
         }
+        drop(ctl);
         self.conn_cv.notify_all();
-        if let Ok(mut guard) = self.writer.lock() {
+        {
+            let mut guard = self.writer.locked();
             if let Some(stream) = guard.take() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
@@ -815,11 +817,7 @@ pub struct TermdHandle {
 impl TermdHandle {
     /// Latest `WELCOME` handshake received from the daemon (updated across reconnects).
     pub fn welcome(&self) -> Welcome {
-        self.shared
-            .welcome
-            .lock()
-            .expect("welcome mutex poisoned")
-            .clone()
+        self.shared.welcome.locked().clone()
     }
 
     /// Lists all live terminals in the connected namespace.
@@ -860,7 +858,7 @@ impl TermdHandle {
             (Ok(created), Ok(sub)) => Ok((created, sub)),
             (Err(create_err), Ok(sub)) => {
                 let _ = self.unsubscribe(sub.handle);
-                let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = self.shared.subs.locked();
                 table.by_handle.remove(&sub.handle);
                 Err(create_err)
             }
@@ -1109,7 +1107,7 @@ impl TermdHandle {
     pub fn input(&self, handle: u32, bytes: &[u8]) -> Result<(), Error> {
         self.wait_until_writable()?;
         let max_payload = self.shared.max_frame_bytes().max(1);
-        let mut writer_guard = self.shared.writer.lock().expect("writer mutex poisoned");
+        let mut writer_guard = self.shared.writer.locked();
         let Some(stream) = writer_guard.as_mut() else {
             return Err(self.disconnected_err());
         };
@@ -1127,12 +1125,11 @@ impl TermdHandle {
     /// closed by the client) from its state alone: never waits on the writer, which a stalled
     /// daemon can hold for as long as it stops reading.
     pub fn is_writable(&self) -> bool {
-        !self.shared.closed_by_client.load(Ordering::Acquire)
-            && self
-                .shared
-                .conn
-                .lock()
-                .is_ok_and(|state| !state.reconnecting && state.fatal.is_none())
+        if self.shared.closed_by_client.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = self.shared.conn.locked();
+        !state.reconnecting && state.fatal.is_none()
     }
 
     /// Kills terminal `id` by the daemon's process-tree close rule.
@@ -1217,9 +1214,7 @@ impl TermdHandle {
     /// Aborts an in-flight reconnect dial (`dial_for_reconnect`) that is blocked waiting on a
     /// silent holder, causing the reader thread to close that socket and immediately dial fresh.
     pub fn redial(&self) -> bool {
-        let Ok(mut guard) = self.shared.reader_ctl.lock() else {
-            return false;
-        };
+        let mut guard = self.shared.reader_ctl.locked();
         if !self.shared.dialing.load(Ordering::SeqCst)
             || self.shared.closed_by_client.load(Ordering::SeqCst)
         {
@@ -1260,7 +1255,7 @@ impl TermdHandle {
     }
 
     fn disconnected_err(&self) -> Error {
-        let state = self.shared.conn.lock().expect("conn mutex poisoned");
+        let state = self.shared.conn.locked();
         if let Some(ref fatal) = state.fatal {
             fatal.to_error()
         } else {
@@ -1275,7 +1270,7 @@ impl TermdHandle {
     fn wait_until_writable(&self) -> Result<(), Error> {
         let timeout = self.shared.request_timeout();
         let deadline = Instant::now() + timeout;
-        let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+        let mut state = self.shared.conn.locked();
         while state.reconnecting {
             if let Some(ref fatal) = state.fatal {
                 return Err(fatal.to_error());
@@ -1298,7 +1293,7 @@ impl TermdHandle {
                 .shared
                 .conn_cv
                 .wait_timeout(state, remaining)
-                .expect("conn mutex poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
             state = next_state;
         }
         if let Some(ref fatal) = state.fatal {
@@ -1362,7 +1357,7 @@ impl TermdHandle {
     /// instead, and a failure is then the returned error.
     fn send_detached(&self, op: Op, on_failed: Box<dyn FnOnce(Error) + Send>) -> Result<(), Error> {
         let behind = {
-            let state = self.shared.conn.lock().expect("conn mutex poisoned");
+            let state = self.shared.conn.locked();
             state.detached >= MAX_UNANSWERED_INPUT
         };
         if behind {
@@ -1399,7 +1394,7 @@ impl TermdHandle {
     fn send(&self, burst: Burst) -> Result<(), Error> {
         let reqs: Vec<u64> = burst.pending.iter().map(|(req, _)| *req).collect();
         {
-            let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+            let mut state = self.shared.conn.locked();
             if let Some(ref fatal) = state.fatal {
                 return Err(fatal.to_error());
             }
@@ -1411,7 +1406,7 @@ impl TermdHandle {
             state.pending.extend(burst.pending);
         }
         let written = {
-            let mut writer_guard = self.shared.writer.lock().expect("writer mutex poisoned");
+            let mut writer_guard = self.shared.writer.locked();
             match writer_guard.as_mut() {
                 Some(stream) => stream.write_all(&burst.bytes),
                 None => Err(io::Error::new(
@@ -1423,7 +1418,7 @@ impl TermdHandle {
         let Err(io_err) = written else {
             return Ok(());
         };
-        let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+        let mut state = self.shared.conn.locked();
         let mut unanswered = false;
         for req in &reqs {
             // Not written: the caller gets the error, so a detached request's callback is dropped.
@@ -1451,7 +1446,7 @@ impl TermdHandle {
                 .map_err(|err| Error::Protocol(format!("{name} reply: {err}"))),
             Ok(Err(err)) => Err(err),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+                let mut state = self.shared.conn.locked();
                 state.take_pending(req);
                 Err(Error::Timeout { op: name, timeout })
             }
@@ -1900,7 +1895,7 @@ fn dial_for_reconnect(
     let mut sock = connect_checked(socket_path)?;
     let ctl = sock.try_clone()?;
     {
-        let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
+        let mut guard = shared.reader_ctl.locked();
         if shared.closed_by_client.load(Ordering::SeqCst) {
             let _ = sock.shutdown(Shutdown::Both);
             return Ok(DialOutcome::Closed);
@@ -1925,7 +1920,7 @@ fn dial_for_reconnect(
     let first_frame = dial_res.and_then(|()| say_hello(&mut sock, &mut decoder, client_name));
 
     let (closed, redial) = {
-        let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
+        let mut guard = shared.reader_ctl.locked();
         shared.dialing.store(false, Ordering::SeqCst);
         let redial = shared.redial_requested.swap(false, Ordering::SeqCst);
         let closed = shared.closed_by_client.load(Ordering::SeqCst);
@@ -2010,10 +2005,9 @@ fn send_fire_and_forget(shared: &Arc<Shared>, op: Op) {
     let _ = thread::Builder::new()
         .name("termd-fire-and-forget".into())
         .spawn(move || {
-            if let Ok(mut guard) = shared_clone.writer.lock() {
-                if let Some(stream) = guard.as_mut() {
-                    let _ = stream.write_all(&wire_bytes);
-                }
+            let mut guard = shared_clone.writer.locked();
+            if let Some(stream) = guard.as_mut() {
+                let _ = stream.write_all(&wire_bytes);
             }
         });
 }
@@ -2047,16 +2041,18 @@ fn reader_loop(
                 }
 
                 let verdict = drop_verdict(&shared, &drop_err);
-                if let Ok(mut writer_guard) = shared.writer.lock() {
+                {
+                    let mut writer_guard = shared.writer.locked();
                     *writer_guard = None;
                 }
-                if let Ok(mut ctl_guard) = shared.reader_ctl.lock() {
+                {
+                    let mut ctl_guard = shared.reader_ctl.locked();
                     *ctl_guard = None;
                 }
                 // On `Target::BusStream`, with nothing registered to restore, end the connection:
                 // the caller (term-session's `TerminalDirectory`) owns redialing.
                 let bus_stream_nothing_to_restore = target.bus_stream_target().is_some() && {
-                    let table = shared.subs.lock().expect("subs mutex poisoned");
+                    let table = shared.subs.locked();
                     table.by_handle.is_empty()
                         && table.status_follow.is_none()
                         && !table.terminals_follow
@@ -2088,12 +2084,7 @@ fn reader_loop(
                 ) {
                     return;
                 }
-                let prev_instance = shared
-                    .welcome
-                    .lock()
-                    .expect("welcome mutex poisoned")
-                    .instance
-                    .clone();
+                let prev_instance = shared.welcome.locked().instance.clone();
 
                 match reconnect_and_restore(
                     &shared,
@@ -2142,7 +2133,8 @@ fn reader_loop(
                         return;
                     }
                     Err(fatal) => {
-                        if let Ok(mut ctl_guard) = shared.reader_ctl.lock() {
+                        {
+                            let mut ctl_guard = shared.reader_ctl.locked();
                             *ctl_guard = None;
                         }
                         if shared.closed_by_client.load(Ordering::Acquire) {
@@ -2192,11 +2184,7 @@ fn drop_verdict(shared: &Shared, drop_err: &Error) -> DropVerdict {
     if !verdict.recoverable || !shared.namespace_exiting.load(Ordering::Acquire) {
         return verdict;
     }
-    let why = shared
-        .namespace_exit_reason
-        .lock()
-        .map(|reason| reason.clone())
-        .unwrap_or_default();
+    let why = shared.namespace_exit_reason.locked().clone();
     DropVerdict {
         planned: false,
         recoverable: false,
@@ -2259,7 +2247,7 @@ fn classify_drop(err: &Error) -> DropVerdict {
 
 fn begin_reconnecting(shared: &Shared, restart: bool, code: Option<&str>, message: &str) {
     let dropped = {
-        let mut state = shared.conn.lock().expect("conn mutex poisoned");
+        let mut state = shared.conn.locked();
         state.reconnecting = true;
         state.take_all_pending()
     };
@@ -2279,7 +2267,7 @@ fn fail_all_pending(
     message: &str,
     permanent: bool,
 ) {
-    let mut state = shared.conn.lock().expect("conn mutex poisoned");
+    let mut state = shared.conn.locked();
     state.reconnecting = false;
     let code_owned = code.map(str::to_owned);
     if permanent {
@@ -2300,7 +2288,8 @@ fn fail_all_pending(
         }));
     }
     if permanent {
-        if let Ok(mut tx_slot) = shared.terminals_follow_tx.lock() {
+        {
+            let mut tx_slot = shared.terminals_follow_tx.locked();
             *tx_slot = None;
         }
     }
@@ -2470,7 +2459,7 @@ impl<'a> Restore<'a> {
         let _ = self.sock.set_read_timeout(Some(RESTORE_IO_TIMEOUT));
         let _ = self.sock.set_write_timeout(Some(RESTORE_IO_TIMEOUT));
         let (subs, status_follow, conn_suspended) = {
-            let table = self.shared.subs.lock().expect("subs mutex poisoned");
+            let table = self.shared.subs.locked();
             self.terminals_follow = table.terminals_follow;
             (
                 table.by_handle.values().cloned().collect::<Vec<_>>(),
@@ -2657,32 +2646,33 @@ impl<'a> Restore<'a> {
         // sees `Disconnected` instead of waiting on a feed that will never come.
         let follower_lost = self.terminals_follow && self.terminals_snapshot.is_none();
         {
-            let mut table = shared.subs.lock().expect("subs mutex poisoned");
+            let mut table = shared.subs.locked();
             table.by_handle = self.subs;
             if follower_lost {
                 table.terminals_follow = false;
             }
         }
         if follower_lost {
-            if let Ok(mut slot) = shared.terminals_follow_tx.lock() {
+            {
+                let mut slot = shared.terminals_follow_tx.locked();
                 *slot = None;
             }
         }
-        *shared.welcome.lock().expect("welcome mutex poisoned") = self.welcome;
+        *shared.welcome.locked() = self.welcome;
         if max_frame > 0 {
             shared.max_frame.store(max_frame, Ordering::Relaxed);
         }
         {
-            let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
+            let mut guard = shared.reader_ctl.locked();
             if shared.closed_by_client.load(Ordering::SeqCst) {
                 let _ = self.sock.shutdown(Shutdown::Both);
                 return Ok(None);
             }
             *guard = Some(ctl);
         }
-        *shared.writer.lock().expect("writer mutex poisoned") = Some(writer);
+        *shared.writer.locked() = Some(writer);
         {
-            let mut state = shared.conn.lock().expect("conn mutex poisoned");
+            let mut state = shared.conn.locked();
             state.reconnecting = false;
             shared.conn_cv.notify_all();
         }
@@ -2715,7 +2705,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
         } => {
             if let Ok(payload) = outcome {
                 if let Ok(sub) = serde_json::from_slice::<Subscription>(payload) {
-                    let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                    let mut table = shared.subs.locked();
                     table.by_handle.insert(
                         sub.handle,
                         TrackedSub {
@@ -2736,13 +2726,13 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
         }
         PendingEffect::Unsubscribe { handle } => {
             if outcome.is_ok() {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 table.by_handle.remove(&handle);
             }
         }
         PendingEffect::Viewport { handle, viewport } => {
             if outcome.is_ok() {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 if let Some(tracked) = table.by_handle.get_mut(&handle) {
                     tracked.viewport = Some(viewport);
                 }
@@ -2754,7 +2744,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
             suspended,
         } => {
             if outcome.is_ok() {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 if all {
                     table.conn_suspended = suspended;
                 } else if let Some(h) = handle {
@@ -2766,31 +2756,33 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
         }
         PendingEffect::StatusFollow { interval_ms } => {
             if outcome.is_ok() {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 table.status_follow = Some(interval_ms);
             }
         }
         PendingEffect::StatusUnfollow => {
             if outcome.is_ok() {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 table.status_follow = None;
             }
         }
         PendingEffect::TerminalsFollow { tx } => {
             if outcome.is_ok() {
-                if let Ok(mut slot) = shared.terminals_follow_tx.lock() {
+                {
+                    let mut slot = shared.terminals_follow_tx.locked();
                     *slot = Some(tx);
                 }
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 table.terminals_follow = true;
             }
         }
         PendingEffect::TerminalsUnfollow => {
             if outcome.is_ok() {
-                if let Ok(mut slot) = shared.terminals_follow_tx.lock() {
+                {
+                    let mut slot = shared.terminals_follow_tx.locked();
                     *slot = None;
                 }
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 table.terminals_follow = false;
             }
         }
@@ -2802,10 +2794,7 @@ fn push_terminals_follow_event(
     wake: &(dyn Fn() + Send),
     ev: TerminalsFollowEvent,
 ) {
-    let mut slot = match shared.terminals_follow_tx.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut slot = shared.terminals_follow_tx.locked();
     if let Some(tx) = slot.as_ref() {
         if tx.send(ev).is_ok() {
             drop(slot);
@@ -2815,11 +2804,7 @@ fn push_terminals_follow_event(
             // on every reconnect.
             *slot = None;
             drop(slot);
-            shared
-                .subs
-                .lock()
-                .expect("subs mutex poisoned")
-                .terminals_follow = false;
+            shared.subs.locked().terminals_follow = false;
             send_fire_and_forget(shared, Op::TerminalsUnfollow);
         }
     }
@@ -2835,7 +2820,7 @@ fn route_frame(
         ty::REPLY => {
             if let Ok(head) = serde_json::from_slice::<ReplyHead>(&frame.payload) {
                 let waiter = {
-                    let mut state = shared.conn.lock().expect("conn mutex poisoned");
+                    let mut state = shared.conn.locked();
                     state.take_pending(head.req)
                 };
                 if let Some(pending) = waiter {
@@ -2920,7 +2905,8 @@ fn route_json_event(
                     .and_then(serde_json::Value::as_bool)
                     == Some(true)
                 {
-                    if let Ok(mut why) = shared.namespace_exit_reason.lock() {
+                    {
+                        let mut why = shared.namespace_exit_reason.locked();
                         *why = doc
                             .pointer("/daemon/exit_reason")
                             .and_then(serde_json::Value::as_str)
@@ -2940,7 +2926,7 @@ fn route_json_event(
     match ev {
         WireEvent::State(state) => {
             {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 if let Some(tracked) = table.by_handle.get_mut(&handle) {
                     tracked.last_created_at = Some(state.created_at);
                     // Do NOT copy `state.you.suspended` into `handle_suspended`: `you.suspended`
@@ -2992,7 +2978,7 @@ fn route_json_event(
         WireEvent::Pwd { pwd } => push_event(events_tx, wake, Event::Pwd { handle, pwd }),
         WireEvent::Role { role, reason } => {
             {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 if let Some(tracked) = table.by_handle.get_mut(&handle) {
                     if !tracked.state_events {
                         tracked.role = role;
@@ -3030,8 +3016,7 @@ fn route_json_event(
             // FULL frame.
             let is_cells = shared
                 .subs
-                .lock()
-                .expect("subs mutex poisoned")
+                .locked()
                 .by_handle
                 .get(&handle)
                 .is_some_and(|t| t.mode == Mode::Cells);
@@ -3060,7 +3045,7 @@ fn route_json_event(
         ),
         WireEvent::Closed { .. } => {
             {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                let mut table = shared.subs.locked();
                 table.by_handle.remove(&handle);
             }
             push_event(
@@ -3088,7 +3073,8 @@ fn route_json_event(
             exiting: true,
             exit_reason,
         } => {
-            if let Ok(mut why) = shared.namespace_exit_reason.lock() {
+            {
+                let mut why = shared.namespace_exit_reason.locked();
                 *why = exit_reason.clone();
             }
             shared.namespace_exiting.store(true, Ordering::Release);

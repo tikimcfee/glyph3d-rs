@@ -14,8 +14,10 @@ use crate::hub::HubInner;
 use crate::inbox::{SessionInbox, WorkerControl};
 use crate::screen_text;
 use glyph_vt::{Theme, Vt};
+use local_sock::sync::Locked;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::PoisonError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -469,7 +471,7 @@ impl AsyncCmdQueue {
     }
 
     pub(crate) fn push(&self, cmd: AsyncCmd) {
-        let mut guard = self.state.lock().expect("async cmd queue mutex poisoned");
+        let mut guard = self.state.locked();
         if guard.closed {
             return;
         }
@@ -542,15 +544,15 @@ impl AsyncCmdQueue {
     }
 
     pub(crate) fn pop(&self) -> Option<AsyncCmd> {
-        let mut guard = self.state.lock().expect("async cmd queue mutex poisoned");
+        let mut guard = self.state.locked();
         while guard.cmds.is_empty() && !guard.closed {
-            guard = self.cv.wait(guard).expect("async cmd queue mutex poisoned");
+            guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
         guard.cmds.pop_front()
     }
 
     pub(crate) fn close(&self) {
-        let mut guard = self.state.lock().expect("async cmd queue mutex poisoned");
+        let mut guard = self.state.locked();
         guard.closed = true;
         self.cv.notify_all();
     }
@@ -803,11 +805,7 @@ impl TerminalSession {
     /// (`Role::Own` with `transient == true`).
     #[must_use]
     pub fn is_transient_owner(&self) -> bool {
-        let slot = self
-            .shared
-            .published
-            .lock()
-            .expect("published mutex poisoned");
+        let slot = self.shared.published.locked();
         slot.meta.role == Role::Own && slot.meta.transient_own
     }
 
@@ -862,11 +860,7 @@ impl TerminalSession {
             .store(awaiting, Ordering::Release);
         if !visible {
             let is_transient = {
-                let slot = self
-                    .shared
-                    .published
-                    .lock()
-                    .expect("published mutex poisoned");
+                let slot = self.shared.published.locked();
                 slot.meta.role == Role::Own && slot.meta.transient_own
             };
             if is_transient && !self.shared.caller_lease.load(Ordering::Acquire) {
@@ -940,11 +934,7 @@ impl TerminalSession {
         if !self.shared.has_news.swap(false, Ordering::Acquire) {
             return false;
         }
-        let mut guard = self
-            .shared
-            .published
-            .lock()
-            .expect("published mutex poisoned");
+        let mut guard = self.shared.published.locked();
         let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
         let next_modes = if meta_changed {
             guard.meta.modes
@@ -1196,7 +1186,8 @@ impl TerminalSession {
             if take_first {
                 // Never blindly steal ownership before post-unsuspend `EVENT state` reveals the
                 // current owner; emit a refusal so the host snaps any preview box back.
-                if let Ok(mut guard) = self.shared.published.lock() {
+                {
+                    let mut guard = self.shared.published.locked();
                     guard.pending_take_refusals.push(TakeRefusal {
                         code: code::BUSY.to_owned(),
                         message: "panel is refreshing after show; retry".to_owned(),
@@ -1853,8 +1844,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                                 "terminal {id}: take returned {:?}; skipping resize",
                                 reply.role
                             );
-                            let mut guard =
-                                shared.published.lock().expect("published mutex poisoned");
+                            let mut guard = shared.published.locked();
                             guard
                                 .pending_notices
                                 .push("owned by another viewer".to_owned());
@@ -1873,8 +1863,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                         Err(e) => {
                             log::debug!("terminal {id}: take before resize was refused: {e}");
                             let notice = format_take_refused(&e);
-                            let mut guard =
-                                shared.published.lock().expect("published mutex poisoned");
+                            let mut guard = shared.published.locked();
                             guard.pending_notices.push(notice);
                             drop(guard);
                             shared.has_news.store(true, Ordering::Release);
@@ -1890,7 +1879,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                         e.code(),
                         Some(code::NOT_OWNER | code::TOO_LARGE | code::READ_ONLY | code::OWNED)
                     ) {
-                        let mut guard = shared.published.lock().expect("published mutex poisoned");
+                        let mut guard = shared.published.locked();
                         guard.pending_take_refusals.push(TakeRefusal {
                             code: e.code().unwrap_or("error").to_owned(),
                             message: e.to_string(),
@@ -1965,7 +1954,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                         inbox.push_control(WorkerControl::DurableReclaimRefused);
                     }
                     if !silent_refusal {
-                        let mut guard = shared.published.lock().expect("published mutex poisoned");
+                        let mut guard = shared.published.locked();
                         guard.pending_take_refusals.push(TakeRefusal {
                             code: e.code().unwrap_or("error").to_owned(),
                             message: e.to_string(),

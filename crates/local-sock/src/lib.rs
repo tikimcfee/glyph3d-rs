@@ -1,6 +1,7 @@
 //! Hardened local Unix-domain socket and private-directory primitives shared across `glyph3d-rs`.
 //!
 //! Zero domain types, zero serialization crates, zero async runtime: `libc` only on Unix.
+//! [`sync`] is the one rule these crates share for a lock another thread panicked under.
 //! Event loops in [`server::run_accept_loop`] block in `poll(2)` with zero timers; the only
 //! bounded wait in this crate is the stale-socket probe ceiling (1 s).
 
@@ -12,6 +13,7 @@ pub mod fs_watch;
 pub mod pipe;
 #[cfg(unix)]
 pub mod server;
+pub mod sync;
 
 #[cfg(unix)]
 pub use creds::{current_euid, current_uid, peer_uid, verify_peer_uid};

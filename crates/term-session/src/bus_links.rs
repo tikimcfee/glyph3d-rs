@@ -6,6 +6,7 @@
 //! means the host is alive and serves streams). Between connections the watcher sleeps in
 //! `inotify`/`kqueue` on `stream.sock`: no timers, no polling.
 
+use local_sock::sync::Locked;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
@@ -70,7 +71,7 @@ pub(crate) struct BusLinkWatcher {
 impl Drop for BusLinkWatcher {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
-        if let Some(s) = self.active.lock().ok().and_then(|mut g| g.take()) {
+        if let Some(s) = self.active.locked().take() {
             let _ = s.shutdown(Shutdown::Both);
         }
         if let Some(wake) = self.wake.take() {
@@ -200,7 +201,7 @@ fn watch_links_loop(
         let sig = path_signature(path);
         if let Ok(sock) = connect_watch_links(path) {
             {
-                let mut guard = active.lock().expect("bus_links active mutex poisoned");
+                let mut guard = active.locked();
                 if stopped.load(Ordering::SeqCst) {
                     let _ = sock.shutdown(Shutdown::Both);
                     return;
@@ -209,7 +210,7 @@ fn watch_links_loop(
             }
             let connected_at = Instant::now();
             let served = read_links(sock, on_event);
-            *active.lock().expect("bus_links active mutex poisoned") = None;
+            *active.locked() = None;
             if stopped.load(Ordering::SeqCst) {
                 return;
             }

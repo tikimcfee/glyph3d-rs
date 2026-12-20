@@ -6,7 +6,9 @@
 //! `g3d-termd`'s per-subscription queue.
 
 use glyph_vt::Theme;
+use local_sock::sync::Locked;
 use std::collections::VecDeque;
+use std::sync::PoisonError;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use termd_client::Event;
@@ -80,12 +82,15 @@ impl SessionInbox {
     /// exceed `max_bytes`. Returns `false` if the session was closed.
     pub(crate) fn push(&self, event: Event) -> bool {
         let weight = event_byte_weight(&event);
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        let mut guard = self.state.locked();
         while !guard.closed
             && !guard.items.is_empty()
             && guard.queued_bytes + weight > self.max_bytes
         {
-            guard = self.not_full.wait(guard).expect("inbox mutex poisoned");
+            guard = self
+                .not_full
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         if guard.closed {
             return false;
@@ -100,7 +105,7 @@ impl SessionInbox {
     /// frames replayed under the routing lock before the worker thread starts).
     pub(crate) fn push_unbounded(&self, event: Event) -> bool {
         let weight = event_byte_weight(&event);
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        let mut guard = self.state.locked();
         if guard.closed {
             return false;
         }
@@ -113,7 +118,7 @@ impl SessionInbox {
     /// Pops up to `budget_bytes` of events without waiting, so the worker can feed `Vt` in
     /// bounded quanta and re-check the coalescing clock between batches.
     pub(crate) fn drain_batch(&self, out: &mut Vec<Event>, budget_bytes: usize) -> bool {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        let mut guard = self.state.locked();
         let mut taken_bytes = 0usize;
         let was_full = guard.queued_bytes >= self.max_bytes / 2;
         while let Some(front) = guard.items.front() {
@@ -140,7 +145,7 @@ impl SessionInbox {
 
     /// Queues a live [`Theme`] update for the session worker thread.
     pub(crate) fn set_theme(&self, theme: Theme) {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        let mut guard = self.state.locked();
         if guard.closed {
             return;
         }
@@ -150,13 +155,13 @@ impl SessionInbox {
 
     /// Takes the latest pending [`Theme`] update queued by the host, if any.
     pub(crate) fn take_theme(&self) -> Option<Theme> {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        let mut guard = self.state.locked();
         guard.pending_theme.take()
     }
 
     /// Queues a [`WorkerControl`] directive for `SessionWorker::run` and wakes it immediately.
     pub(crate) fn push_control(&self, ctrl: WorkerControl) {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        let mut guard = self.state.locked();
         if guard.closed {
             return;
         }
@@ -166,24 +171,19 @@ impl SessionInbox {
 
     /// Drains all queued [`WorkerControl`] directives in FIFO order.
     pub(crate) fn drain_controls(&self, out: &mut Vec<WorkerControl>) {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        let mut guard = self.state.locked();
         out.extend(guard.controls.drain(..));
     }
 
     /// Returns `true` while unread wire events remain queued in `items`.
     pub(crate) fn has_queued_items(&self) -> bool {
-        !self
-            .state
-            .lock()
-            .expect("inbox mutex poisoned")
-            .items
-            .is_empty()
+        !self.state.locked().items.is_empty()
     }
 
     /// Waits for at least one event, theme update, or control directive to arrive, `deadline`
     /// (when `Some`) to pass, or closure. Returns `false` when closed and empty.
     pub(crate) fn wait_for_activity(&self, deadline: Option<Instant>) -> bool {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        let mut guard = self.state.locked();
         while guard.items.is_empty()
             && guard.pending_theme.is_none()
             && guard.controls.is_empty()
@@ -191,7 +191,10 @@ impl SessionInbox {
         {
             match deadline {
                 None => {
-                    guard = self.not_empty.wait(guard).expect("inbox mutex poisoned");
+                    guard = self
+                        .not_empty
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
                 Some(until) => {
                     let Some(remaining) = until.checked_duration_since(Instant::now()) else {
@@ -203,7 +206,7 @@ impl SessionInbox {
                     let (next_guard, timed_out) = self
                         .not_empty
                         .wait_timeout(guard, remaining)
-                        .expect("inbox mutex poisoned");
+                        .unwrap_or_else(PoisonError::into_inner);
                     guard = next_guard;
                     if timed_out.timed_out() {
                         return !guard.closed
@@ -222,7 +225,7 @@ impl SessionInbox {
 
     /// Marks the inbox closed and wakes both producer and consumer threads immediately.
     pub(crate) fn close(&self) {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
+        let mut guard = self.state.locked();
         guard.closed = true;
         self.not_empty.notify_all();
         self.not_full.notify_all();
