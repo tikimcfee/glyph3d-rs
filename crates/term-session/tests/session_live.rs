@@ -1070,10 +1070,12 @@ fn surface_title_pwd_modes_bell_sync2026_selection_and_exit() {
         "second take_bell with no new BEL must be 0"
     );
 
-    // Rest > 16ms so the upcoming ?2026h frame arrives after a genuine quiet spell.
-    std::thread::sleep(Duration::from_millis(35));
     session.pump();
     let bytes_before_2026 = session.stats().bytes_parsed;
+    // A daemon that streams cells by credit sends no screen while the update is open (it
+    // holds the half-drawn frame itself, for a second at most), so a cells session is fed
+    // nothing until the update ends; a raw session is fed the bytes at once and holds them.
+    let held_by_the_daemon = session.stats().cells_frames > 0;
     fs::write(&start_2026, b"1").expect("trigger ?2026h frame");
 
     let mut ever_saw_torn = false;
@@ -1085,9 +1087,14 @@ fn surface_title_pwd_modes_bell_sync2026_selection_and_exit() {
         {
             ever_saw_torn = true;
         }
-        mid_2026.exists() && session.stats().bytes_parsed >= bytes_before_2026 + 24
+        mid_2026.exists()
+            && (held_by_the_daemon || session.stats().bytes_parsed >= bytes_before_2026 + 24)
     });
-    assert!(mid_fed, "?2026h mid-frame bytes were never fed into Vt");
+    assert!(
+        mid_fed,
+        "the program never got to the middle of its ?2026h update (or its bytes never \
+         reached the raw session)"
+    );
 
     // While ?2026h remains open nothing is published, though the consumer has room: a leak
     // would have been handed over at once, well inside this wait.
