@@ -956,6 +956,144 @@ fn hidden_then_shown_again_is_current_and_paced() {
     let _ = hub.kill("hide1");
 }
 
+/// Against a real daemon: a program that uses synchronized updates and clears the screen in
+/// one write before it redraws inside an update in the next must not show the cleared screen
+/// in between (the full-screen flash this was first fixed for). The session holds a screen
+/// that such a program has just emptied until the redraw arrives.
+///
+/// The program does each step when the test asks through a fifo: no clock decides the order.
+#[test]
+#[ignore = "red until the daemon sets USES_SYNC on its frames (the wire has the flag)"]
+fn a_clear_before_a_synchronized_redraw_is_not_shown() {
+    let scratch = ScratchDaemon::new("clr");
+    let wake = Arc::new(WakeSignal::default());
+    scratch.start();
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
+    if !hub.welcome().paces_cells() {
+        println!(
+            "SKIP clear before a synchronized redraw: g3d-termd {:?} does not stream cells by \
+             credit (protocol 1.14); set G3D_TERMD_BIN to one that does",
+            hub.welcome().proto
+        );
+        return;
+    }
+
+    let fifo = scratch.dir.join("step.fifo");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo")
+        .success());
+    let mut step = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .expect("open the fifo");
+    let done = scratch.dir.join("done");
+    // One step per line read from the fifo; each writes its number to `done` when it is out.
+    //   1: a first screen of text
+    //   2: open a synchronized update and write half of it   (the daemon sees the update open)
+    //   3: finish it
+    //   4: clear the screen, outside any update
+    //   5: the redraw, inside one update
+    let script = format!(
+        "n=0; while read -r _ < '{fifo}'; do n=$((n + 1)); case $n in \
+           1) printf 'FIRST-SCREEN-OF-TEXT\\r\\nsecond line\\r\\n';; \
+           2) printf '\\033[?2026h\\033[2J\\033[HHALF';; \
+           3) printf ' DONE\\r\\nUPDATE-ONE\\033[?2026l';; \
+           4) printf '\\033[2J\\033[H';; \
+           5) printf '\\033[?2026hREDRAWN-SCREEN\\r\\nall of it\\033[?2026l';; \
+         esac; printf '%s' \"$n\" > '{done}.tmp'; mv '{done}.tmp' '{done}'; done",
+        fifo = fifo.display(),
+        done = done.display(),
+    );
+    let mut session = hub
+        .spawn(&SpawnOptions {
+            id: "clr1".into(),
+            argv: Some(vec!["/bin/sh".into(), "-c".into(), script]),
+            cols: 80,
+            rows: 24,
+            env_base: Some(base_env()),
+            ..SpawnOptions::shell("clr1", 80, 24)
+        })
+        .expect("spawn clr1");
+    let mut seen = wake.current();
+    let mut steps = 0u32;
+    let mut do_step = || {
+        writeln!(step, "go").expect("ask for a step");
+        steps += 1;
+        let want = steps.to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::read_to_string(&done).ok().as_deref() != Some(want.as_str()) {
+            assert!(Instant::now() < deadline, "step {want} never ran");
+            std::thread::yield_now();
+        }
+    };
+    let on_screen = |s: &TerminalSession, text: &str| screen_lines(s).iter().any(|l| l == text);
+    let shows = |session: &mut TerminalSession, seen: &mut u64, text: &str| {
+        assert!(
+            wait_for(&wake, seen, Duration::from_secs(10), || {
+                session.pump();
+                on_screen(session, text)
+            }),
+            "{text:?} never showed: {:?}",
+            screen_lines(session)
+        );
+    };
+
+    do_step();
+    shows(&mut session, &mut seen, "FIRST-SCREEN-OF-TEXT");
+    // An update the daemon sees open (its two halves are separate writes, a step apart).
+    do_step();
+    do_step();
+    shows(&mut session, &mut seen, "UPDATE-ONE");
+
+    // The clear. The daemon may send the emptied screen (nothing holds it there: no update
+    // is open). The session takes it in and does not show it.
+    let frames = session.stats().cells_frames;
+    do_step();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.stats().cells_frames == frames {
+        assert!(
+            Instant::now() < deadline,
+            "the cleared screen was never sent"
+        );
+        std::thread::yield_now();
+    }
+    let mut ever_blank = false;
+    let mut look = |session: &mut TerminalSession| {
+        session.pump();
+        ever_blank |= screen_lines(session).iter().all(|l| l.trim().is_empty());
+    };
+    look(&mut session);
+    assert!(
+        on_screen(&session, "UPDATE-ONE"),
+        "the cleared screen was shown: {:?}",
+        screen_lines(&session)
+    );
+
+    // The redraw.
+    do_step();
+    assert!(
+        wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+            look(&mut session);
+            on_screen(&session, "REDRAWN-SCREEN")
+        }),
+        "the redraw never showed: {:?}",
+        screen_lines(&session)
+    );
+    assert!(
+        !ever_blank,
+        "the cleared screen was shown before the redraw"
+    );
+    let _ = hub.kill("clr1");
+}
+
 #[test]
 fn resize_while_output_streams() {
     let scratch = ScratchDaemon::new("resize");

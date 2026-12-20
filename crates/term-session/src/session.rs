@@ -16,7 +16,7 @@ use crate::screen_text;
 use glyph_vt::{Theme, Vt};
 use local_sock::sync::Locked;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::PoisonError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -352,29 +352,116 @@ struct PublishedSlot {
     pending_clipboard_writes: VecDeque<ClipboardWrite>,
 }
 
-/// Whether a session's consumer has room for a screen ([`SessionShared::room`]).
+/// The states of a session's room for a screen ([`Room`]).
 ///
 /// The worker hands over a changed screen only from `FREE`, and marks it `SPENT` before the
 /// consumer can see that screen. Before it parks with something that waits for the consumer
 /// (another screen to hand over, or a grant it owes the daemon), it moves `SPENT` to `WAITING`.
-/// The consumer's side ([`TerminalSession::frame_presented`]) swaps in `FREE` and wakes the
-/// worker if what it swapped out was `WAITING`. One value both threads move by swap or
-/// compare-and-swap: a frame presented between "no room" and "parked" is never lost.
+/// The consumer's side ([`TerminalSession::frame_presented`]) moves it back to `FREE` and wakes
+/// the worker if it was `WAITING`.
 pub(crate) mod room {
     pub(crate) const FREE: u8 = 0;
     pub(crate) const SPENT: u8 = 1;
     pub(crate) const WAITING: u8 = 2;
 }
 
+/// Whether a session's consumer has room for a screen, and which screen took it: one word,
+/// so that "room back for the screen I took" is a single compare-and-swap.
+///
+/// The low two bits are the state ([`room`]); the rest is the number of the last screen that
+/// took room. Only the worker changes the number, as it hands that screen over with the slot
+/// held. The consumer only moves the state, and only while the number is the one it took: a
+/// frame that showed an older screen returns nothing, whatever the two threads' timing.
+pub(crate) struct Room(AtomicU64);
+
+impl Room {
+    const STATE: u64 = 0b11;
+
+    pub(crate) fn new() -> Self {
+        Self(AtomicU64::new(u64::from(room::FREE)))
+    }
+
+    pub(crate) fn state(&self) -> u8 {
+        (self.0.load(Ordering::Acquire) & Self::STATE) as u8
+    }
+
+    /// The number of the last screen that took room.
+    pub(crate) fn seq(&self) -> u64 {
+        self.0.load(Ordering::Acquire) >> 2
+    }
+
+    /// The worker, with the slot held: a changed screen is handed over. It takes the room and
+    /// the next number.
+    pub(crate) fn take(&self) {
+        // Only this thread changes the number, so a plain store cannot lose one; a consumer
+        // returning room for the screen before this one at the same moment either lands
+        // first and is overwritten, or finds the number changed.
+        let seq = self.seq();
+        self.0.store(
+            (seq.wrapping_add(1) << 2) | u64::from(room::SPENT),
+            Ordering::Release,
+        );
+    }
+
+    /// The worker, about to wait for the consumer to use the screen that is out. `false` when
+    /// there is room: nothing to wait for.
+    pub(crate) fn park(&self) -> bool {
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            match (cur & Self::STATE) as u8 {
+                room::FREE => return false,
+                room::WAITING => return true,
+                _ => {
+                    let parked = (cur & !Self::STATE) | u64::from(room::WAITING);
+                    match self.0.compare_exchange_weak(
+                        cur,
+                        parked,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(now) => cur = now,
+                    }
+                }
+            }
+        }
+    }
+
+    /// The consumer: the screen numbered `taken` was used. Returns whether the worker was
+    /// parked and is to be woken. Does nothing when a newer screen has been handed over since
+    /// (its room is not this caller's to return), or when the room is free already.
+    pub(crate) fn give_back(&self, taken: u64) -> bool {
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let state = (cur & Self::STATE) as u8;
+            if cur >> 2 != taken || state == room::FREE {
+                return false;
+            }
+            let free = (cur & !Self::STATE) | u64::from(room::FREE);
+            match self
+                .0
+                .compare_exchange_weak(cur, free, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return state == room::WAITING,
+                Err(now) => cur = now,
+            }
+        }
+    }
+
+    /// Puts the room in `state`, the number as it is: for tests that stand in for the consumer
+    /// or the worker.
+    #[cfg(test)]
+    pub(crate) fn set_state(&self, state: u8) {
+        let cur = self.0.load(Ordering::Acquire);
+        self.0
+            .store((cur & !Self::STATE) | u64::from(state), Ordering::Release);
+    }
+}
+
 pub(crate) struct SessionShared {
     published: Mutex<PublishedSlot>,
     has_news: AtomicBool,
-    /// [`room`].
-    pub(crate) room: AtomicU8,
-    /// The number of the last screen that took room: written by the worker with the slot
-    /// held, as it takes the room. The consumer returns room only for the screen it last took
-    /// ([`TerminalSession::frame_presented`]).
-    pub(crate) screen_seq: AtomicU64,
+    pub(crate) room: Room,
     bytes_parsed: AtomicU64,
     published_bytes: AtomicU64,
     publishes: AtomicU64,
@@ -691,7 +778,7 @@ pub struct TerminalSession {
     display_title: String,
     seen_bells: u64,
     seen_meta_gen: u64,
-    /// [`SessionShared::screen_seq`] as it stood when this side last took the slot.
+    /// The number of the screen this side last took from the slot ([`Room::seq`]).
     taken_seq: AtomicU64,
     worker: Option<JoinHandle<()>>,
 }
@@ -785,8 +872,7 @@ impl TerminalSession {
                 pending_clipboard_writes: VecDeque::new(),
             }),
             has_news: AtomicBool::new(false),
-            room: AtomicU8::new(room::FREE),
-            screen_seq: AtomicU64::new(0),
+            room: Room::new(),
             bytes_parsed: AtomicU64::new(0),
             published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
@@ -991,15 +1077,15 @@ impl TerminalSession {
     /// draw it, and this returns nothing: the host was woken for that screen, takes it, and
     /// says so again once it has shown it.
     ///
-    /// Two atomic reads and a swap, and a wake of the session's thread only if it was parked:
+    /// One compare-and-swap, and a wake of the session's thread only if it was parked:
     /// harmless to call for a session that waits for nothing, and calling it twice is calling
     /// it once.
     pub fn frame_presented(&self) {
-        let taken = self.taken_seq.load(Ordering::Relaxed);
-        if self.shared.screen_seq.load(Ordering::Acquire) != taken {
-            return;
-        }
-        if self.shared.room.swap(room::FREE, Ordering::AcqRel) == room::WAITING {
+        if self
+            .shared
+            .room
+            .give_back(self.taken_seq.load(Ordering::Relaxed))
+        {
             self.inbox.push_control(WorkerControl::Room);
         }
     }
@@ -1009,7 +1095,7 @@ impl TerminalSession {
     /// last one was shown before it sends another.
     #[must_use]
     pub fn waiting_for_frame(&self) -> bool {
-        self.shared.room.load(Ordering::Acquire) == room::WAITING
+        self.shared.room.state() == room::WAITING
     }
 
     /// Marks this panel visible or hidden, and sends termd the matching per-handle suspend.
@@ -1110,10 +1196,8 @@ impl TerminalSession {
         }
         let mut guard = self.shared.published.locked();
         // Which screen this is: the one room will be returned for.
-        self.taken_seq.store(
-            self.shared.screen_seq.load(Ordering::Acquire),
-            Ordering::Relaxed,
-        );
+        self.taken_seq
+            .store(self.shared.room.seq(), Ordering::Relaxed);
         let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
         let screen_changed = ping_pong_sync_screen(
             &guard.screen,
@@ -2390,8 +2474,7 @@ mod tests {
                 pending_clipboard_writes: VecDeque::new(),
             }),
             has_news: AtomicBool::new(false),
-            room: AtomicU8::new(room::FREE),
-            screen_seq: AtomicU64::new(0),
+            room: Room::new(),
             bytes_parsed: AtomicU64::new(0),
             published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
@@ -2719,9 +2802,25 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use termd_client::frame::{self, ty, FrameDecoder};
 
-        let dir = std::env::temp_dir().join(format!("g3d-grant-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // A short path under /tmp (a socket path has about 100 bytes, and a temporary
+        // directory can be longer than that), for this user only (the client refuses a
+        // socket directory others can write to), removed when the test ends either way.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::path::PathBuf::from(format!(
+            "/tmp/g3d-grant-{}",
+            std::process::id()
+        )));
+        let dir = &scratch.0;
+        let _ = std::fs::remove_dir_all(dir);
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
         let sock = dir.join("termd.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let (seen_tx, seen_rx) = std::sync::mpsc::channel::<(u8, u32)>();
@@ -2796,7 +2895,43 @@ mod tests {
         grant_thread.join().unwrap();
         drop(termd);
         server.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Room is one word with the number of the screen that took it: the consumer returns it
+    /// only for the screen it took, the worker parks only while it is taken.
+    #[test]
+    fn room_comes_back_only_for_the_screen_that_took_it() {
+        let r = Room::new();
+        assert_eq!((r.state(), r.seq()), (room::FREE, 0));
+        assert!(!r.park(), "with room there is nothing to wait for");
+        assert!(
+            !r.give_back(0),
+            "free already: nothing to return, nobody to wake"
+        );
+
+        r.take();
+        assert_eq!((r.state(), r.seq()), (room::SPENT, 1));
+        assert!(!r.give_back(0), "an older screen's frame returns nothing");
+        assert_eq!(r.state(), room::SPENT);
+        assert!(!r.give_back(1), "returned; the worker was not parked");
+        assert_eq!((r.state(), r.seq()), (room::FREE, 1));
+
+        r.take();
+        assert!(r.park());
+        assert!(r.park(), "parked already");
+        assert_eq!((r.state(), r.seq()), (room::WAITING, 2));
+        // A second screen at a boundary, handed over while the first was still out.
+        r.take();
+        assert_eq!((r.state(), r.seq()), (room::SPENT, 3));
+        assert!(r.park());
+        assert!(
+            !r.give_back(2),
+            "the frame that showed screen 2 does not return 3's room"
+        );
+        assert_eq!(r.state(), room::WAITING);
+        assert!(r.give_back(3), "the worker was parked: wake it");
+        assert_eq!((r.state(), r.seq()), (room::FREE, 3));
+        assert!(!r.give_back(3), "twice is once");
     }
 
     /// A grow repaint (which nobody waits on) and a gap's repaint (whose asker must hear of a
@@ -3046,15 +3181,32 @@ mod tests {
         assert_eq!(front.generation, g0 + 2, "no mode is drawn");
         assert_eq!(front.row(1)[0].content, 'B' as u32);
 
+        // The same for a title: in the metadata only, and the reader's screen carries it.
+        assert_ne!(published.title, "a new title");
+        assert!(!ping_pong_sync_screen(
+            &published,
+            modes,
+            "a new title",
+            &mut front,
+            &mut back
+        ));
+        assert_eq!(front.title, "a new title");
+        assert_eq!(front.modes, modes);
+        assert_eq!(front.generation, g0 + 2, "nor a title");
+        assert!(!ping_pong_sync_screen(
+            &published,
+            modes,
+            "a new title",
+            &mut front,
+            &mut back
+        ));
+        let title = "a new title";
+
         // Taken again with nothing new (news that is neither screen nor metadata, say a
         // notice): the mode stays. The published screen still carries the old one, and the
         // reader does not go back to it.
         assert!(!ping_pong_sync_screen(
-            &published,
-            modes,
-            &published.title,
-            &mut front,
-            &mut back
+            &published, modes, title, &mut front, &mut back
         ));
         assert_eq!(front.modes, modes);
         assert_eq!(front.generation, g0 + 2);
@@ -3064,11 +3216,7 @@ mod tests {
         published.row_mut(2)[0].content = 'C' as u32;
         published.touch_row(2);
         assert!(ping_pong_sync_screen(
-            &published,
-            modes,
-            &published.title,
-            &mut front,
-            &mut back
+            &published, modes, title, &mut front, &mut back
         ));
         assert_eq!(front.screen_id, screen_id);
         assert!(front.generation > g0 + 2);
@@ -3080,11 +3228,7 @@ mod tests {
         published.row_mut(3)[0].content = 'D' as u32;
         published.touch_row(3);
         assert!(ping_pong_sync_screen(
-            &published,
-            modes,
-            &published.title,
-            &mut front,
-            &mut back
+            &published, modes, title, &mut front, &mut back
         ));
         assert!(front.generation > gen_before);
         assert_eq!(
@@ -3092,6 +3236,7 @@ mod tests {
             "ABCD".chars().map(u32::from).collect::<Vec<_>>()
         );
         assert_eq!(front.modes, modes);
+        assert_eq!(front.title, title);
     }
 
     fn clear_opens_frame_reference(

@@ -24,8 +24,8 @@ mod mock_hub;
 use mock_hub::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use term_session::{PublishPace, Role, SessionHub, SubscribeMode, TerminalSession};
-use termd_client::cells::{cells_flags, encode_cells, CellsFrame};
+use term_session::{PublishPace, Role, SessionHub, SubscribeMode, TerminalSession, View};
+use termd_client::cells::{cells_flags, encode_cells, CellsFrame, CellsHeader, WireCursorShape};
 use termd_client::frame::{self, RepaintHead};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -244,6 +244,7 @@ fn what_is_not_screen_content_does_not_wait_for_room() {
     );
     assert_eq!(rig.session.row_text(0), "ready", "the screen stayed");
     assert_eq!(rig.session.screen().generation, generation);
+    assert_eq!(rig.session.screen().title, "a new title");
     assert!(rig.session.waiting_for_frame());
 
     rig.mock.event(
@@ -333,13 +334,15 @@ fn a_terminal_that_is_not_shown_grants_nothing_until_it_is_shown_again() {
     let mut rig = Rig::cells("credit-hidden", PublishPace::Frames);
     rig.parked();
     rig.session.set_visible(false);
-    // A frame that was on its way when it was hidden.
+    // A frame that was on its way when it was hidden, and a state event the daemon sent
+    // before the suspend reached it (it says "not suspended", as every state did until then).
     rig.frame("unseen");
+    rig.mock.state_titled(rig.handle, 2, "t");
     rig.until("the frame was taken in", |s| s.stats().cells_frames == 2);
 
     rig.session.set_visible(true);
     // The daemon unsuspends it: its state, then a whole screen.
-    rig.mock.state(rig.handle);
+    rig.mock.state_titled(rig.handle, 3, "t");
     let fresh = frame_with(1, 9, (80, 24), &[(0, "fresh".into())]);
     rig.send_frame(fresh);
     // Handed over with no frame presented since "ready": a boundary waits for no room.
@@ -456,6 +459,65 @@ fn a_raw_session_is_paced_by_room_and_never_grants() {
         session.row_text(1) == "more"
     }));
     rig.session.frame_presented();
+    // Two more screens, each shown and used: when the second is on screen the session's
+    // thread has been through the turn that follows the first one's frame, where a grant
+    // would have been made.
+    for (seq, text) in [(17, "tail one"), (27, "tail two")] {
+        rig.mock.send(&frame::encode_output(
+            rig.handle,
+            seq,
+            format!("\r\n{text}").as_bytes(),
+        ));
+        let (wake, session) = (&rig.wake, &mut rig.session);
+        assert!(wake.wait_until(WAIT, || {
+            session.pump();
+            (0..24).any(|row| session.row_text(row) == text)
+        }));
+        rig.session.frame_presented();
+    }
     assert_eq!(rig.granted(), 0);
+    assert_eq!(rig.session.stats().grants, 0);
     let _ = rig.hub.stop();
+}
+
+/// Back from scrollback: the whole live screen that follows the daemon's reply is a boundary.
+/// It is handed over at once, though the scrollback page was never said to be used, and the
+/// session says it is at the bottom only once that screen is what it shows.
+#[test]
+fn the_screen_that_returns_from_scrollback_waits_for_no_room() {
+    let mut rig = Rig::cells("view-live", PublishPace::Frames);
+    rig.session.frame_presented();
+    rig.next_is_a_grant();
+    // The daemon's answer to a scroll back: a page of history.
+    let mut page = frame_with(1, 1, (80, 24), &[(0, "old lines".into())]);
+    page.header.flags = cells_flags::FULL | cells_flags::VIEW;
+    page.header.cursor_flags =
+        CellsHeader::pack_cursor_flags(false, false, false, WireCursorShape::Block, false);
+    rig.send_frame(page);
+    rig.shows("old lines");
+    assert!(rig.session.scrollback().viewing);
+
+    // The user returns to the bottom before any frame showed the page. The daemon answers
+    // the request (offset 0), then sends the live screen whole.
+    rig.session.send_view(View::Live);
+    rig.until("the request was answered", |s| s.stats().publishes > 0);
+    let (wake, session) = (&rig.wake, &mut rig.session);
+    assert!(
+        wake.wait_until(WAIT, || {
+            session.pump();
+            session.scrollback().max == 10
+        }),
+        "the reply's offsets never reached the host"
+    );
+    assert!(
+        rig.session.scrollback().viewing,
+        "the page is still what is shown: not at the bottom yet"
+    );
+    assert_eq!(rig.session.row_text(0), "old lines");
+
+    let live = frame_with(1, 7, (80, 24), &[(0, "live again".into())]);
+    rig.send_frame(live);
+    rig.shows("live again");
+    assert!(!rig.session.scrollback().viewing);
+    assert!(rig.session.scrollback().at_bottom);
 }

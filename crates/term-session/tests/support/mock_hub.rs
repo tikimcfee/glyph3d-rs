@@ -204,6 +204,8 @@ impl Mock {
                         serde_json::json!({"handle": h, "role": "attach", "seq": 0,
                             "cols": 80, "rows": 24, "generation": 1, "created_at": 5})
                     }
+                    // Back to the live screen: at the bottom, ten rows of history.
+                    Some("view") => serde_json::json!({"offset": 0, "max": 10}),
                     _ => serde_json::json!({}),
                 };
                 body["req"] = v["req"].clone();

@@ -241,6 +241,20 @@ impl Coalescer {
         }
     }
 
+    /// For a terminal that is not shown: whatever is unpublished is published now. What is
+    /// not screen content goes to the host; the screen is handed to nobody (the session
+    /// publishes none for a hidden terminal) and goes when it is shown again. No hold is
+    /// started or kept: its bound would run out waiting for a redraw nobody is sent, and
+    /// running out says something about the program that is not true.
+    pub fn poll_unshown(&mut self) -> PublishDecision {
+        self.sync_deadline = None;
+        if self.dirty_screen || self.dirty_meta {
+            PublishDecision::PublishNow
+        } else {
+            PublishDecision::Idle
+        }
+    }
+
     /// With room for the screen: until when a hold keeps it back, if one does.
     fn held_until(
         &mut self,

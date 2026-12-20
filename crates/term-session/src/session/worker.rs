@@ -334,20 +334,12 @@ impl SessionWorker {
     }
 
     /// Says that this thread is about to wait for the consumer to use the screen that is out
-    /// (`SPENT` to `WAITING`, so [`TerminalSession::frame_presented`] wakes it). `false` when
-    /// the consumer has used it meanwhile and there is nothing to wait for.
+    /// (so [`TerminalSession::frame_presented`] wakes it). `false` when the consumer has used
+    /// it meanwhile and there is nothing to wait for.
     ///
     /// [`TerminalSession::frame_presented`]: super::TerminalSession::frame_presented
     fn park_for_room(&self) -> bool {
-        self.shared
-            .room
-            .compare_exchange(
-                room::SPENT,
-                room::WAITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map_or_else(|now| now == room::WAITING, |_| true)
+        self.shared.room.park()
     }
 
     /// With nothing left to hand over: grants the daemon its next screen frame if one is owed
@@ -361,7 +353,7 @@ impl SessionWorker {
         if !self.credit_owed || !self.visible() {
             return false;
         }
-        if self.shared.room.load(Ordering::Acquire) != room::FREE {
+        if self.shared.room.state() != room::FREE {
             return true;
         }
         self.grant_credit();
@@ -411,10 +403,14 @@ impl SessionWorker {
 
     /// Whether to publish now, and if not, what to wait for first.
     fn decide(&mut self, now: Instant, sync_active: bool) -> PublishDecision {
+        // A terminal that is not shown hands over no screen: it waits for no room, and no hold
+        // applies to it (a hold would wait out its bound for a redraw the daemon will not
+        // send). Its screen goes when it is shown again.
+        if !self.visible() {
+            return self.coalescer.poll_unshown();
+        }
         let live = !self.closed && self.exit_info.is_none() && self.conn_state.is_live();
-        // A terminal that is not shown hands over no screen, so it waits for no room either
-        // (its screen goes when it is shown again).
-        let has_room = !self.visible() || self.shared.room.load(Ordering::Acquire) == room::FREE;
+        let has_room = self.shared.room.state() == room::FREE;
         // Asked only inside the hold a resize started: a screen the program has cleared and
         // not yet repainted (under two fifths of the text it had) is not shown.
         let text_at_resize = self.text_at_resize;
@@ -474,11 +470,12 @@ impl SessionWorker {
                     self.deferred_unsuspend_resize = Some((cols, rows, take_first));
                 }
                 WorkerControl::ViewReply { offset, max } => {
+                    // The offsets only. Whether the screen is a scrollback page changes with
+                    // the whole screen that follows the reply (`on_whole_screen`): until it
+                    // arrives the page is still what is shown, and that screen has to find
+                    // the session "viewing" to be the boundary it is.
                     self.scrollback_offset = offset;
                     self.scrollback_max = max.max(offset);
-                    if offset == 0 {
-                        self.viewing_scrollback = false;
-                    }
                     self.meta_dirty = true;
                     self.coalescer.mark_dirty();
                 }
@@ -530,6 +527,11 @@ impl SessionWorker {
                 self.coalescer.mark_dirty();
             }
         } else if !prev_eff {
+            // The daemon is asked to unsuspend it: the whole screen it sends then is a
+            // boundary, whichever way the state event raced this control. And a hold that
+            // waited for a redraw while it was hidden does not outlive the reveal.
+            self.unsuspend_screen_due = awaiting_unsuspend;
+            self.clear_awaits_frame = false;
             if awaiting_unsuspend && self.saw_unsuspended_state_while_hidden {
                 // `g3d-termd` already unsuspended this handle and delivered the
                 // authoritative `EVENT state { you.suspended: false }` before this
@@ -546,7 +548,6 @@ impl SessionWorker {
                 }
             } else {
                 self.awaiting_unsuspend_state = awaiting_unsuspend;
-                self.unsuspend_screen_due = awaiting_unsuspend;
                 self.saw_unsuspended_state_while_hidden = false;
                 if !self.awaiting_unsuspend_state && self.conn_state.is_live() {
                     // Non-suspend peer (e.g. legacy mock server): flush kept VT
@@ -1079,6 +1080,12 @@ impl SessionWorker {
         if frame.header.is_view() {
             // The answer to a request for scrollback: it left the credit as it was.
             self.credit_owed = owed_before;
+        }
+        if frame.header.uses_sync() {
+            // The daemon has seen this program open a synchronized update. (It holds an open
+            // update itself, so a frame that says `SYNC_ACTIVE` is rare now; this is how the
+            // session knows to keep back a screen such a program has just emptied.)
+            self.uses_sync_frames = true;
         }
         let full = frame.header.is_full();
         if !full && !self.conn_state.is_live() {
@@ -1784,8 +1791,7 @@ impl SessionWorker {
             // can see it: the consumer's "used it" (`TerminalSession::frame_presented`) counts
             // only for the screen it took, so room is never returned for one it has not.
             if screen_needs_sync(&self.working_screen, &slot.screen) {
-                self.shared.screen_seq.fetch_add(1, Ordering::AcqRel);
-                self.shared.room.store(room::SPENT, Ordering::Release);
+                self.shared.room.take();
             }
             copied = sync_screen_into(&self.working_screen, &self.osc_title, &mut slot.screen);
             if self.fill_scratch.has_fill {
@@ -2323,7 +2329,7 @@ mod tests {
         let before = shared.published.lock().unwrap().screen.clone();
         assert_eq!(before.row(0)[0].content, u32::from('f'));
         assert!(!before.modes.bracketed_paste);
-        assert_eq!(shared.room.load(Ordering::Acquire), room::SPENT);
+        assert_eq!(shared.room.state(), room::SPENT);
 
         // More output, a bell, and the terminal's state says bracketed paste is on.
         worker.vt.feed(b"\r\nsecond");
@@ -2343,7 +2349,7 @@ mod tests {
         assert_eq!(slot.screen.row(1)[0].content, before.row(1)[0].content);
         drop(slot);
         assert_eq!(
-            shared.room.load(Ordering::Acquire),
+            shared.room.state(),
             room::SPENT,
             "it took no room and gave none back"
         );
@@ -2457,18 +2463,18 @@ mod tests {
         worker.credit_owed = true;
 
         worker.panel_visible = false;
-        shared.room.store(room::SPENT, Ordering::Release);
+        shared.room.set_state(room::SPENT);
         assert!(!worker.settle_credit(), "hidden: nothing to wait for");
         worker.grant_credit();
         assert!(worker.credit_owed, "hidden: and nothing granted");
-        shared.room.store(room::FREE, Ordering::Release);
+        shared.room.set_state(room::FREE);
         assert!(!worker.settle_credit());
         assert!(worker.credit_owed, "not with room either");
 
         // A screen that was waiting for room when it was hidden waits for no room now (none
         // is handed over for a hidden terminal).
         worker.coalescer.note_output(Instant::now());
-        shared.room.store(room::SPENT, Ordering::Release);
+        shared.room.set_state(room::SPENT);
         assert_eq!(
             worker.decide(Instant::now(), false),
             PublishDecision::PublishNow
@@ -2480,15 +2486,80 @@ mod tests {
         );
         worker.coalescer.record_published();
 
-        shared.room.store(room::SPENT, Ordering::Release);
+        shared.room.set_state(room::SPENT);
         assert!(
             worker.settle_credit(),
             "shown: owed until the screen is used"
         );
         assert!(worker.credit_owed);
-        shared.room.store(room::FREE, Ordering::Release);
+        shared.room.set_state(room::FREE);
         assert!(!worker.settle_credit());
         assert!(!worker.credit_owed, "shown, with room: granted");
+    }
+
+    /// A hold is for a screen that is shown. Hidden while one is open, a terminal publishes
+    /// what it has (to nobody: no screen is handed over for it) and starts no bound: waiting
+    /// one out would end in "this program's update never closed", which is not what happened.
+    #[test]
+    fn a_hidden_terminal_applies_no_hold() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+        let t0 = Instant::now();
+        worker.uses_sync_frames = true;
+        worker.clear_awaits_frame = true;
+        worker.coalescer.note_output(t0);
+        assert!(
+            matches!(worker.decide(t0, false), PublishDecision::WaitUntil(_)),
+            "shown: the emptied screen is held for its redraw"
+        );
+
+        worker.panel_visible = false;
+        assert_eq!(worker.decide(t0, false), PublishDecision::PublishNow);
+        assert!(!worker
+            .coalescer
+            .sync_timed_out(t0 + std::time::Duration::from_secs(5)));
+        worker.coalescer.record_published();
+        assert_eq!(worker.decide(t0, false), PublishDecision::Idle);
+        assert!(
+            worker.uses_sync_frames,
+            "and what is known of the program stays"
+        );
+    }
+
+    /// A daemon that holds an open synchronized update itself says so of the program on every
+    /// frame (`USES_SYNC`); the session then keeps back a screen such a program has just
+    /// emptied, as it did when it saw the updates open itself.
+    #[test]
+    fn a_program_the_daemon_says_uses_synchronized_updates_gets_the_clear_hold() {
+        use termd_client::cells::cells_flags;
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+        let now = Instant::now();
+
+        // Text, then an emptied screen, from a program nothing is known of: shown as it comes.
+        worker.on_cells(&cells_payload(1, cells_flags::FULL, 'a'));
+        worker.coalescer.record_published();
+        worker.on_cells(&cells_payload(2, 0, ' '));
+        assert!(!worker.uses_sync_frames && !worker.clear_awaits_frame);
+        assert_eq!(worker.decide(now, false), PublishDecision::PublishNow);
+        worker.coalescer.record_published();
+
+        // The same from a program the daemon has seen open an update.
+        worker.on_cells(&cells_payload(3, cells_flags::USES_SYNC, 'b'));
+        assert!(worker.uses_sync_frames);
+        worker.coalescer.record_published();
+        worker.on_cells(&cells_payload(4, cells_flags::USES_SYNC, ' '));
+        assert!(
+            worker.clear_awaits_frame,
+            "the emptied screen waits for the redraw"
+        );
+        assert!(matches!(
+            worker.decide(now, false),
+            PublishDecision::WaitUntil(_)
+        ));
+        worker.on_cells(&cells_payload(5, cells_flags::USES_SYNC, 'c'));
+        assert!(!worker.clear_awaits_frame);
+        assert_eq!(worker.decide(now, false), PublishDecision::PublishNow);
     }
 
     /// A changed screen takes the consumer's room; a publication that leaves the screen as it
@@ -2497,19 +2568,19 @@ mod tests {
     fn only_a_changed_screen_takes_the_consumers_room() {
         let shared = dummy_shared();
         let mut worker = live_worker(&shared, Role::Own);
-        assert_eq!(shared.room.load(Ordering::Acquire), room::FREE);
-        let used = || shared.room.store(room::FREE, Ordering::Release);
+        assert_eq!(shared.room.state(), room::FREE);
+        let used = || shared.room.set_state(room::FREE);
 
         // The first screen of a terminal is a change from the empty one it replaces (its
         // colours and its cursor, with not a byte of output yet).
         worker.publish(false, false, true);
-        assert_eq!(shared.room.load(Ordering::Acquire), room::SPENT);
+        assert_eq!(shared.room.state(), room::SPENT);
         used();
 
         worker.bell_delta += 1;
         worker.publish(false, false, true);
         assert_eq!(
-            shared.room.load(Ordering::Acquire),
+            shared.room.state(),
             room::FREE,
             "a bell with the screen unchanged"
         );
@@ -2523,11 +2594,7 @@ mod tests {
         });
         worker.publish(false, true, true);
         assert_ne!(shared.published.lock().unwrap().screen.modes, modes);
-        assert_eq!(
-            shared.room.load(Ordering::Acquire),
-            room::FREE,
-            "a mode alone"
-        );
+        assert_eq!(shared.room.state(), room::FREE, "a mode alone");
 
         // A new title, and nothing else.
         worker.osc_title = "a new title".into();
@@ -2537,25 +2604,21 @@ mod tests {
             shared.published.lock().unwrap().meta.osc_title,
             "a new title"
         );
-        assert_eq!(
-            shared.room.load(Ordering::Acquire),
-            room::FREE,
-            "a title alone"
-        );
-        assert_eq!(shared.screen_seq.load(Ordering::Acquire), 1);
+        assert_eq!(shared.room.state(), room::FREE, "a title alone");
+        assert_eq!(shared.room.seq(), 1);
 
         worker.panel_visible = false;
         worker.vt.feed(b"unseen");
         worker.publish(false, false, true);
         assert_eq!(
-            shared.room.load(Ordering::Acquire),
+            shared.room.state(),
             room::FREE,
             "a terminal that is not shown hands over no screen"
         );
 
         worker.panel_visible = true;
         worker.publish(false, false, true);
-        assert_eq!(shared.room.load(Ordering::Acquire), room::SPENT);
+        assert_eq!(shared.room.state(), room::SPENT);
         assert_eq!(
             shared.published.lock().unwrap().screen.row(0)[0].content,
             u32::from('u')
