@@ -134,26 +134,85 @@ struct AtlasFollowers<'a> {
     elapsed: f32,
 }
 
+/// Outcome of attempting to acquire the current swapchain texture for one output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AcquireOutcome {
+    /// Surface lost or outdated: reconfigure and schedule a retry redraw iff renderable.
+    Reconfigure,
+    /// Transient or unrecoverable skip (`Timeout`, `Occluded`, `Validation`, `OutOfMemory`):
+    /// clear `needs_redraw` without spinning so `defer_paced_anim` is never poisoned.
+    Skip,
+}
+
+/// Recovery actions for a failed swapchain texture acquire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AcquireRecovery {
+    pub(super) reconfigure: bool,
+    pub(super) request_redraw: bool,
+}
+
+/// Preflight gate before snapshot and `get_current_texture()`: returns `true` only when `state`
+/// is renderable (neither occluded nor `0x0`). Otherwise clears `needs_redraw = false` so
+/// `defer_paced_anim` is never poisoned and the caller skips acquire/present completely.
+pub(super) fn begin_output_render(state: &mut crate::screens::OutputDrawState) -> bool {
+    if !state.is_renderable() {
+        state.clear_redraw();
+        return false;
+    }
+    true
+}
+
+/// Apply a failed `get_current_texture()` outcome onto `state`, reporting whether to reconfigure
+/// and whether to call `window.request_redraw()` (only when visible and non-zero).
+pub(super) fn handle_acquire_failure(
+    state: &mut crate::screens::OutputDrawState,
+    outcome: AcquireOutcome,
+) -> AcquireRecovery {
+    match outcome {
+        AcquireOutcome::Reconfigure => {
+            let request_redraw = state.mark_redraw();
+            AcquireRecovery {
+                reconfigure: true,
+                request_redraw,
+            }
+        }
+        AcquireOutcome::Skip => {
+            state.clear_redraw();
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            }
+        }
+    }
+}
+
 impl StageApp {
     pub(super) fn upload_provider_pixels(&mut self) -> bool {
-        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
-            return false;
-        };
         let mut next_tex = self.next_texture_id;
         let mut uploaded = false;
+        let mut child_synced_surfaces = Vec::new();
         let mut gpu_errors = Vec::new();
-        for provider in self.providers.values_mut() {
-            uploaded |= provider.upload_pixels_with_errors(gpu, compositor, &mut gpu_errors);
-            uploaded |= provider.sync_child_surfaces_with_errors(
-                gpu,
-                compositor,
-                &mut || {
-                    let id = next_tex;
-                    next_tex += 1;
-                    id
-                },
-                &mut gpu_errors,
-            );
+        {
+            let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut())
+            else {
+                return false;
+            };
+            for (&sid, provider) in &mut self.providers {
+                uploaded |= provider.upload_pixels_with_errors(gpu, compositor, &mut gpu_errors);
+                if provider.sync_child_surfaces_with_errors(
+                    gpu,
+                    compositor,
+                    &mut || {
+                        let id = next_tex;
+                        next_tex += 1;
+                        id
+                    },
+                    &mut gpu_errors,
+                ) {
+                    uploaded = true;
+                    child_synced_surfaces.push(sid);
+                }
+            }
         }
         for err in gpu_errors {
             self.diagnostics.record("warn", "dmabuf", err);
@@ -161,6 +220,12 @@ impl StageApp {
         self.next_texture_id = next_tex;
         self.collect_retired_buffers();
         self.schedule_pending_gpu_releases();
+        // Child surface uploads (Wayland popups/subsurfaces) do not always emit a toplevel
+        // `SurfaceMessage::Commit`, so mark only the owning output if the window is shown.
+        // Toplevel uploads flow through `poll_providers -> wm.commit_surface -> WmEffect::Damage`.
+        for sid in child_synced_surfaces {
+            self.mark_surface_output_if_shown(sid);
+        }
         uploaded
     }
 
@@ -428,29 +493,41 @@ impl StageApp {
     }
 
     pub(super) fn render_offscreen_providers(&mut self) -> bool {
-        // Avoid accumulating unresolved `GpuProfiler` timestamp queries on minimized 0x0 windows
-        // where `render_output` skips presenting and never calls `end_frame()`.
-        let any_visible_output = self.screens.output_ids().into_iter().any(|out_id| {
-            self.screens.get(out_id).is_some_and(|s| {
-                let sz = s.window.inner_size();
-                sz.width > 0 && sz.height > 0
-            })
-        });
-        if !any_visible_output {
+        // Avoid accumulating unresolved `GpuProfiler` timestamp queries when every output is
+        // minimized (`0x0`) or occluded and `render_output` skips presenting (`end_frame()`).
+        if !self.screens.any_renderable_output() {
             return false;
         }
-        self.sync_text_render_config();
-        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
-            return false;
-        };
+        let atlas_reloaded = self.sync_text_render_config();
+        if atlas_reloaded {
+            self.screens.mark_redraw_all();
+        }
         let elapsed = self.start_time.elapsed().as_secs_f32();
-        let mut rendered_any = false;
-        for provider in self.providers.values_mut() {
-            if provider.render_offscreen(gpu, compositor, elapsed) {
-                rendered_any = true;
+        let mut candidate_surfaces = Vec::new();
+        for &sid in self.providers.keys() {
+            if let Some(out_id) = self.shown_output_of_surface(sid) {
+                if self.screens.is_output_renderable(out_id) {
+                    candidate_surfaces.push((sid, out_id));
+                }
             }
         }
-        rendered_any
+        let mut rendered_outputs = Vec::new();
+        if let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) {
+            for (sid, out_id) in candidate_surfaces {
+                if let Some(provider) = self.providers.get_mut(&sid) {
+                    if provider.render_offscreen(gpu, compositor, elapsed)
+                        && !rendered_outputs.contains(&out_id)
+                    {
+                        rendered_outputs.push(out_id);
+                    }
+                }
+            }
+        }
+        let rendered_any = !rendered_outputs.is_empty();
+        for out_id in rendered_outputs {
+            self.screens.mark_redraw(out_id);
+        }
+        atlas_reloaded || rendered_any
     }
 
     pub(super) fn capture_output_png(
@@ -884,11 +961,51 @@ impl StageApp {
             .collect()
     }
 
+    /// Preflight gate at the top of [`Self::render_output`]: refreshes `inner_size` from the OS
+    /// window when present, returns `false` (and clears `needs_redraw`) when occluded or `0x0`,
+    /// and returns `true` only when the output may proceed to snapshot + `get_current_texture()`.
+    pub(super) fn render_output_preflight(&mut self, output_id: OutputId) -> bool {
+        self.screens.sync_inner_size(output_id);
+        match self.screens.draw_state_mut(output_id) {
+            Some(state) => begin_output_render(state),
+            None => false,
+        }
+    }
+
+    /// Handle a failed swapchain texture acquire for `output_id`: reconfigures on
+    /// `Lost | Outdated`, schedules a retry `request_redraw()` ONLY if renderable (not occluded
+    /// and non-zero), and clears `needs_redraw` on every non-retrying skip so `defer_paced_anim`
+    /// is never poisoned.
+    pub(super) fn handle_surface_acquire_failure(
+        &mut self,
+        output_id: OutputId,
+        outcome: AcquireOutcome,
+    ) -> AcquireRecovery {
+        self.screens.sync_inner_size(output_id);
+        let Some(state) = self.screens.draw_state_mut(output_id) else {
+            return AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            };
+        };
+        let recovery = handle_acquire_failure(state, outcome);
+        if recovery.reconfigure {
+            if let (Some(gpu), Some(screen)) = (self.gpu.as_ref(), self.screens.get_mut(output_id))
+            {
+                let (w, h) = screen.physical_size();
+                screen.reconfigure(gpu, w, h);
+            }
+        }
+        if recovery.request_redraw {
+            if let Some(screen) = self.screens.get(output_id) {
+                screen.window.request_redraw();
+            }
+        }
+        recovery
+    }
+
     pub(super) fn render_output(&mut self, output_id: OutputId) {
-        if self.screens.get(output_id).is_some_and(|s| {
-            let sz = s.window.inner_size();
-            sz.width == 0 || sz.height == 0
-        }) {
+        if !self.render_output_preflight(output_id) {
             return;
         }
         let hud_t0 = Instant::now();
@@ -912,9 +1029,34 @@ impl StageApp {
         }
         let hud_build_ms = hud_t0.elapsed().as_secs_f64() * 1000.0;
 
-        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
+        if self.gpu.is_none() || self.compositor.is_none() {
+            self.screens.clear_redraw(output_id);
             return;
+        }
+
+        let acquire_t0 = Instant::now();
+        let acquired = {
+            let Some(screen) = self.screens.get_mut(output_id) else {
+                self.screens.clear_redraw(output_id);
+                return;
+            };
+            screen.surface.get_current_texture()
         };
+        let frame_tex = match acquired {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.handle_surface_acquire_failure(output_id, AcquireOutcome::Reconfigure);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                self.handle_surface_acquire_failure(output_id, AcquireOutcome::Skip);
+                return;
+            }
+        };
+        let acquire_ms = acquire_t0.elapsed().as_secs_f64() * 1000.0;
 
         let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
@@ -926,29 +1068,14 @@ impl StageApp {
             })
             .collect();
 
-        let Some(screen) = self.screens.get_mut(output_id) else {
+        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
+            self.screens.clear_redraw(output_id);
             return;
         };
-
-        let acquire_t0 = Instant::now();
-        let frame_tex = match screen.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(tex) => tex,
-            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
-                screen.needs_redraw = true;
-                tex
-            }
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                let (w, h) = screen.physical_size();
-                screen.reconfigure(gpu, w, h);
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => {
-                return;
-            }
+        let Some(screen) = self.screens.get_mut(output_id) else {
+            self.screens.clear_redraw(output_id);
+            return;
         };
-        let acquire_ms = acquire_t0.elapsed().as_secs_f64() * 1000.0;
 
         let compose_t0 = Instant::now();
         let color_view = frame_tex
@@ -994,9 +1121,10 @@ impl StageApp {
         let dump = compositor.inspect_last_plan();
 
         let present_t0 = Instant::now();
+        screen.window.pre_present_notify();
         gpu.queue.present(frame_tex);
         let present_ms = present_t0.elapsed().as_secs_f64() * 1000.0;
-        screen.needs_redraw = false;
+        self.screens.clear_redraw(output_id);
 
         let rel_t0 = Instant::now();
         self.flush_completed_gpu_releases();
@@ -1252,5 +1380,156 @@ mod tests {
         app.config_gen = app.config_gen.saturating_add(1);
         let p6 = app.prepare_base_windows(out_id);
         assert!(!Arc::ptr_eq(&p5[0].title_bar, &p6[0].title_bar));
+    }
+
+    #[test]
+    fn occlusion_skips_render_clears_redraw_and_unocclude_schedules_only_that_output() {
+        let dir = ScratchDir::new("occluded-per-output");
+        let mut app = crate::app::control::tests::test_app(&dir.0);
+        let out_a = *app.wm.outputs.keys().next().expect("output A");
+        let (out_b, _) = app.wm.add_output("out-b", (1280.0, 800.0), 1.0);
+        app.install_output_hud_layers(out_a);
+        app.install_output_hud_layers(out_b);
+        app.screens.register_test_output(out_a, (1280, 800));
+        app.screens.register_test_output(out_b, (1280, 800));
+        app.drain_wm_effects();
+
+        app.screens.mark_redraw(out_a);
+        app.screens.mark_redraw(out_b);
+        assert!(app.screens.needs_redraw(out_a) && app.screens.needs_redraw(out_b));
+
+        // Occluding Output A sets occluded, clears A's needs_redraw, and leaves Output B intact.
+        app.on_output_occluded(out_a, true);
+        assert!(app.screens.is_occluded(out_a));
+        assert!(!app.screens.is_occluded(out_b));
+        assert!(!app.screens.needs_redraw(out_a));
+        assert!(app.screens.needs_redraw(out_b));
+
+        // Further redraw requests while A is occluded skip A completely while still marking B.
+        let req_a_before = app.screens.redraw_requests(out_a);
+        let req_b_before = app.screens.redraw_requests(out_b);
+        app.screens.mark_redraw(out_a);
+        app.screens.mark_redraw_all();
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_a_before);
+        assert!(app.screens.needs_redraw(out_b));
+        assert_eq!(app.screens.redraw_requests(out_b), req_b_before + 1);
+
+        // Even if a queued RedrawRequested arrives for occluded Output A, render_output returns
+        // before presentation forward pass / get_current_texture() and clears needs_redraw.
+        if let Some(st) = app.screens.draw_state_mut(out_a) {
+            st.needs_redraw = true;
+        }
+        assert!(app.outputs[&out_a].hit_regions.is_empty());
+        app.render_output(out_a);
+        assert!(
+            !app.screens.needs_redraw(out_a),
+            "render_output on occluded output must clear needs_redraw"
+        );
+        assert!(
+            app.outputs[&out_a].hit_regions.is_empty(),
+            "occluded render_output must return before presentation forward pass and acquire"
+        );
+
+        // Un-occluding Output A clears occluded and schedules a redraw ONLY on Output A.
+        app.screens.clear_redraw(out_b);
+        let req_a_unocc = app.screens.redraw_requests(out_a);
+        let req_b_unocc = app.screens.redraw_requests(out_b);
+        app.on_output_occluded(out_a, false);
+        assert!(!app.screens.is_occluded(out_a));
+        assert!(app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_a_unocc + 1);
+        assert!(!app.screens.needs_redraw(out_b));
+        assert_eq!(app.screens.redraw_requests(out_b), req_b_unocc);
+
+        // Non-occluded render_output with missing GPU runs forward pass and clears needs_redraw.
+        app.render_output(out_a);
+        assert!(!app.screens.needs_redraw(out_a));
+        assert!(
+            !app.outputs[&out_a].hit_regions.is_empty(),
+            "un-occluded render_output must proceed past preflight"
+        );
+    }
+
+    #[test]
+    fn failed_acquires_and_zero_size_clear_redraw_and_retry_only_when_renderable() {
+        let dir = ScratchDir::new("failed-acquire-and-zero");
+        let mut app = crate::app::control::tests::test_app(&dir.0);
+        let out_a = *app.wm.outputs.keys().next().expect("output A");
+        app.screens.register_test_output(out_a, (1280, 800));
+
+        // 1. 0x0 size early return clears needs_redraw and suppresses redraw scheduling.
+        app.screens.set_test_inner_size(out_a, (0, 0));
+        if let Some(st) = app.screens.draw_state_mut(out_a) {
+            st.needs_redraw = true;
+        }
+        let req0 = app.screens.redraw_requests(out_a);
+        assert!(!app.render_output_preflight(out_a));
+        assert!(!app.screens.needs_redraw(out_a));
+        app.screens.mark_redraw(out_a);
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req0);
+
+        // 2. Restore visible non-zero size -> Timeout/Occluded/Validation (`Skip`) clears
+        //    needs_redraw with no reconfigure and no retry spin.
+        app.screens.set_test_inner_size(out_a, (1280, 800));
+        app.screens.mark_redraw(out_a);
+        assert!(app.screens.needs_redraw(out_a));
+        let req_before_skip = app.screens.redraw_requests(out_a);
+        let skip = app.handle_surface_acquire_failure(out_a, AcquireOutcome::Skip);
+        assert_eq!(
+            skip,
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            }
+        );
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_before_skip);
+
+        // 3. Lost | Outdated (`Reconfigure`) when visible & non-zero -> reconfigures and
+        //    schedules exactly one retry redraw.
+        let req_before_lost = app.screens.redraw_requests(out_a);
+        let lost_visible = app.handle_surface_acquire_failure(out_a, AcquireOutcome::Reconfigure);
+        assert_eq!(
+            lost_visible,
+            AcquireRecovery {
+                reconfigure: true,
+                request_redraw: true,
+            }
+        );
+        assert!(app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_before_lost + 1);
+
+        // 4. Lost | Outdated when occluded -> reconfigures without spinning request_redraw,
+        //    and leaves needs_redraw == false.
+        app.on_output_occluded(out_a, true);
+        let req_occluded = app.screens.redraw_requests(out_a);
+        let lost_occluded = app.handle_surface_acquire_failure(out_a, AcquireOutcome::Reconfigure);
+        assert_eq!(
+            lost_occluded,
+            AcquireRecovery {
+                reconfigure: true,
+                request_redraw: false,
+            }
+        );
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_occluded);
+
+        // 5. Lost | Outdated when 0x0 -> reconfigures without spinning request_redraw, and
+        //    leaves needs_redraw == false.
+        app.on_output_occluded(out_a, false);
+        app.screens.set_test_inner_size(out_a, (0, 0));
+        let req_zero = app.screens.redraw_requests(out_a);
+        let lost_zero = app.handle_surface_acquire_failure(out_a, AcquireOutcome::Reconfigure);
+        assert_eq!(
+            lost_zero,
+            AcquireRecovery {
+                reconfigure: true,
+                request_redraw: false,
+            }
+        );
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_zero);
     }
 }

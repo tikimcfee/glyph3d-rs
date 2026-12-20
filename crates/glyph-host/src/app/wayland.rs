@@ -242,8 +242,25 @@ impl StageApp {
                     }
                 }
                 WaylandRoute::Surface(sid, ev) => {
+                    // Non-commit visual state changes (popups, subsurfaces, geometry, src_crop,
+                    // map/unmap) mutate the provider directly without emitting a toplevel
+                    // `SurfaceMessage::Commit`, so mark `sid`'s owning output if shown.
+                    let visual_non_commit = matches!(
+                        ev,
+                        glyph_wayland::WaylandEvent::WindowGeometry { .. }
+                            | glyph_wayland::WaylandEvent::SurfaceState { .. }
+                            | glyph_wayland::WaylandEvent::PopupNew { .. }
+                            | glyph_wayland::WaylandEvent::PopupMoved { .. }
+                            | glyph_wayland::WaylandEvent::PopupClosed { .. }
+                            | glyph_wayland::WaylandEvent::SubsurfaceTree { .. }
+                            | glyph_wayland::WaylandEvent::Mapped { .. }
+                            | glyph_wayland::WaylandEvent::Unmapped { .. }
+                    );
                     if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
                         w.handle_wayland_event(ev);
+                    }
+                    if visual_non_commit {
+                        self.mark_surface_output_if_shown(sid);
                     }
                 }
                 WaylandRoute::Closed(sids) => {

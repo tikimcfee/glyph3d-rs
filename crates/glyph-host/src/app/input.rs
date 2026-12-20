@@ -223,9 +223,7 @@ impl StageApp {
                 if let Some(out) = self.outputs.get_mut(&output_id) {
                     out.user_orbited_3d = false;
                 }
-                if let Some(screen) = self.screens.get_mut(output_id) {
-                    screen.reset_camera();
-                }
+                self.screens.reset_camera(output_id);
                 self.sync_output_camera_target(output_id);
                 self.screens.mark_redraw(output_id);
             }
@@ -815,7 +813,7 @@ impl StageApp {
     /// writes never accumulate and fire later upon focus), but only writes from the currently
     /// keyboard-focused terminal are forwarded to the host / nested Wayland clipboard.
     pub(super) fn drain_terminal_side_effects(&mut self) -> bool {
-        let mut changed = false;
+        let mut selection_dirty_surfaces = Vec::new();
         let mut copy_on_select_texts = Vec::new();
         let mut middle_paste_surfaces = Vec::new();
         let mut osc52_writes = Vec::new();
@@ -828,7 +826,7 @@ impl StageApp {
         for (&sid, provider) in &mut self.providers {
             if let HostProvider::Terminal(term) = provider {
                 if term.take_selection_dirty() {
-                    changed = true;
+                    selection_dirty_surfaces.push(sid);
                 }
                 if let Some(text) = term.take_copy_on_select() {
                     copy_on_select_texts.push(text);
@@ -841,6 +839,10 @@ impl StageApp {
                     osc52_writes.extend(writes);
                 }
             }
+        }
+        let mut changed = false;
+        for sid in selection_dirty_surfaces {
+            changed |= self.mark_surface_output_if_shown(sid);
         }
         for text in copy_on_select_texts {
             #[cfg(target_os = "linux")]
@@ -1059,9 +1061,11 @@ impl StageApp {
                     .handle_message(CompositorMessage::Input { surface, event });
             }
         }
-        if self.drain_terminal_side_effects() {
-            self.screens.mark_redraw_all();
-        }
+        let _ = self.drain_terminal_side_effects();
+    }
+
+    pub(super) fn on_output_occluded(&mut self, output_id: OutputId, occluded: bool) {
+        self.screens.set_occluded(output_id, occluded);
     }
 
     pub(super) fn handle_window_event(
@@ -1079,6 +1083,7 @@ impl StageApp {
             WindowEvent::CloseRequested => self.on_close_requested(event_loop, window_id),
             WindowEvent::Focused(true) => self.on_focus_gained(output_id),
             WindowEvent::Focused(false) => self.on_focus_lost(output_id),
+            WindowEvent::Occluded(occluded) => self.on_output_occluded(output_id, occluded),
             WindowEvent::Ime(Ime::Commit(text)) => self.on_ime_commit(event_loop, output_id, text),
             WindowEvent::Resized(new_size) => self.on_output_resized(window_id, new_size, None),
             WindowEvent::ScaleFactorChanged {

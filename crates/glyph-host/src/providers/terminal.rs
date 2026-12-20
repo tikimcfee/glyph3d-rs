@@ -691,6 +691,8 @@ pub struct TerminalProvider {
     pending_clipboard_writes: Vec<ClipboardWrite>,
     unregistered: bool,
     registered_emitted: bool,
+    #[cfg(test)]
+    pending_test_meta: Option<(Option<String>, Option<bool>)>,
 }
 
 /// What a terminal's title bar shows: its shared label, else the program's title.
@@ -821,6 +823,8 @@ impl TerminalProvider {
             pending_clipboard_writes: Vec::new(),
             unregistered: false,
             registered_emitted: false,
+            #[cfg(test)]
+            pending_test_meta: None,
         }
     }
 
@@ -1149,6 +1153,15 @@ impl TerminalProvider {
         if self.config.osc52_clipboard {
             self.pending_clipboard_writes.push(write);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_meta_update_for_test(
+        &mut self,
+        title: Option<String>,
+        urgent: Option<bool>,
+    ) {
+        self.pending_test_meta = Some((title, urgent));
     }
 
     /// Whether hovering this terminal should display an I-beam text cursor (`CursorIcon::Text`):
@@ -2004,6 +2017,18 @@ impl SurfaceProvider for TerminalProvider {
                 title: None,
                 urgent: None,
                 constraints: Some(self.meta.constraints),
+            });
+        }
+        #[cfg(test)]
+        if let Some((title, urgent)) = self.pending_test_meta.take() {
+            if let Some(ref t) = title {
+                self.meta.title = t.clone();
+            }
+            out.push(SurfaceMessage::UpdateMeta {
+                surface: self.surface_id,
+                title,
+                urgent,
+                constraints: None,
             });
         }
         let dirty = if kept || lost.is_some() {

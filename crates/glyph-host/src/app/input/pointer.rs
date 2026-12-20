@@ -191,9 +191,8 @@ impl StageApp {
                 scr.target_camera.distance = d;
             }
             apply_alt_orbit_drag(&mut scr.target_camera, delta);
-            scr.needs_redraw = true;
-            scr.window.request_redraw();
         }
+        self.screens.mark_redraw(output_id);
         if entering_perspective {
             self.wm
                 .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
@@ -1143,9 +1142,8 @@ impl StageApp {
             let factor = (1.0 - dy * 0.08).clamp(0.5, 1.5);
             scr.target_camera.distance =
                 (scr.target_camera.distance * factor).clamp(150.0, 12_000.0);
-            scr.needs_redraw = true;
-            scr.window.request_redraw();
         }
+        self.screens.mark_redraw(output_id);
     }
 
     fn router_wheel(&mut self, output_id: OutputId, pt: Vec2, dx: f32, dy: f32) {

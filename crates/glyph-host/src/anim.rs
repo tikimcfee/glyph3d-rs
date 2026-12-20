@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use glam::Vec3;
-use glyph_wm::{Bounds3D, ClipBox, Transform3D, Window, WindowId, WmState, WorkspaceId};
+use glyph_wm::{Bounds3D, ClipBox, OutputId, Transform3D, Window, WindowId, WmState, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::screens::CAMERA_LERP_RATE;
@@ -175,20 +175,17 @@ impl WindowAnimator {
     /// Synchronize with `wm`, step all window animations by `dt_secs`, snap `direct_drag_window`
     /// with zero lag, and prune closed windows.
     ///
-    /// When `!self.config.enabled`, snaps all windows immediately to their WM targets and returns
-    /// `false` so animations never latch `ControlFlow::Poll`.
-    ///
-    /// Returns `true` while any visible window moved or still has remaining animation delta so
-    /// the host can keep `ControlFlow::Poll` until settled and sleep at 0% CPU afterwards.
-    pub fn sync_and_step(
+    /// Returns `(animating, moved_outputs)` where `moved_outputs` lists each unique [`OutputId`]
+    /// that currently shows a window whose animated pose, bounds, or opacity changed on this tick.
+    pub fn sync_and_step_outputs(
         &mut self,
         wm: &WmState,
         dt_secs: f32,
         direct_drag_window: Option<WindowId>,
-    ) -> bool {
+    ) -> (bool, Vec<OutputId>) {
         if !self.config.enabled {
             self.snap_all(wm);
-            return false;
+            return (false, Vec::new());
         }
         self.frame = self.frame.wrapping_add(1);
         let frame = self.frame;
@@ -205,6 +202,7 @@ impl WindowAnimator {
         let tab_reveal = self.config.tab_reveal_opacity;
 
         let mut animating = false;
+        let mut moved_outputs = Vec::new();
 
         for (&id, win) in &wm.windows {
             let is_direct = direct_drag_window == Some(id);
@@ -256,9 +254,10 @@ impl WindowAnimator {
                 }
             }
 
+            let mut win_moved = false;
             // Direct manipulation window snaps 1:1 with zero rubber-band lag.
             if is_direct {
-                let changed = entry.pose != win.pose
+                win_moved = entry.pose != win.pose
                     || entry.bounds != win.bounds
                     || entry.clip_bounds != target_clip
                     || (entry.opacity - win.opacity).abs() > 0.0;
@@ -266,72 +265,104 @@ impl WindowAnimator {
                 entry.bounds = win.bounds;
                 entry.clip_bounds = target_clip;
                 entry.opacity = win.opacity;
-                if changed {
-                    animating = true;
-                }
-                continue;
+            } else {
+                win_moved |= step_vec3(
+                    &mut entry.pose.translation,
+                    win.pose.translation,
+                    alpha_pose,
+                    geom_snap,
+                );
+                win_moved |= step_quat(
+                    &mut entry.pose.rotation,
+                    win.pose.rotation,
+                    alpha_pose,
+                    ROTATION_SNAP_RAD,
+                );
+                win_moved |= step_scalar(
+                    &mut entry.pose.scale,
+                    win.pose.scale,
+                    alpha_pose,
+                    SCALE_SNAP,
+                );
+                win_moved |= step_scalar(
+                    &mut entry.bounds.width,
+                    win.bounds.width,
+                    alpha_pose,
+                    geom_snap,
+                );
+                win_moved |= step_scalar(
+                    &mut entry.bounds.height,
+                    win.bounds.height,
+                    alpha_pose,
+                    geom_snap,
+                );
+                win_moved |= step_scalar(
+                    &mut entry.bounds.depth,
+                    win.bounds.depth,
+                    alpha_pose,
+                    geom_snap,
+                );
+                win_moved |= step_scalar(
+                    &mut entry.clip_bounds.width,
+                    target_clip.width,
+                    alpha_pose,
+                    geom_snap,
+                );
+                win_moved |= step_scalar(
+                    &mut entry.clip_bounds.height,
+                    target_clip.height,
+                    alpha_pose,
+                    geom_snap,
+                );
+                win_moved |= step_scalar(
+                    &mut entry.clip_bounds.depth,
+                    target_clip.depth,
+                    alpha_pose,
+                    geom_snap,
+                );
+                win_moved |=
+                    step_scalar(&mut entry.opacity, win.opacity, alpha_opacity, OPACITY_SNAP);
             }
 
-            animating |= step_vec3(
-                &mut entry.pose.translation,
-                win.pose.translation,
-                alpha_pose,
-                geom_snap,
-            );
-            animating |= step_quat(
-                &mut entry.pose.rotation,
-                win.pose.rotation,
-                alpha_pose,
-                ROTATION_SNAP_RAD,
-            );
-            animating |= step_scalar(
-                &mut entry.pose.scale,
-                win.pose.scale,
-                alpha_pose,
-                SCALE_SNAP,
-            );
-            animating |= step_scalar(
-                &mut entry.bounds.width,
-                win.bounds.width,
-                alpha_pose,
-                geom_snap,
-            );
-            animating |= step_scalar(
-                &mut entry.bounds.height,
-                win.bounds.height,
-                alpha_pose,
-                geom_snap,
-            );
-            animating |= step_scalar(
-                &mut entry.bounds.depth,
-                win.bounds.depth,
-                alpha_pose,
-                geom_snap,
-            );
-            animating |= step_scalar(
-                &mut entry.clip_bounds.width,
-                target_clip.width,
-                alpha_pose,
-                geom_snap,
-            );
-            animating |= step_scalar(
-                &mut entry.clip_bounds.height,
-                target_clip.height,
-                alpha_pose,
-                geom_snap,
-            );
-            animating |= step_scalar(
-                &mut entry.clip_bounds.depth,
-                target_clip.depth,
-                alpha_pose,
-                geom_snap,
-            );
-            animating |= step_scalar(&mut entry.opacity, win.opacity, alpha_opacity, OPACITY_SNAP);
+            if win_moved {
+                animating = true;
+                if wm.window_shown(id) {
+                    if let Some(out_id) = wm
+                        .window_workspace
+                        .get(&id)
+                        .and_then(|ws| wm.workspaces.get(ws))
+                        .map(|ws| ws.output)
+                    {
+                        if !moved_outputs.contains(&out_id) {
+                            moved_outputs.push(out_id);
+                        }
+                    }
+                }
+            }
         }
 
         // Prune closed windows automatically.
         self.entries.retain(|_, e| e.last_seen_frame == frame);
-        animating
+        (animating, moved_outputs)
+    }
+
+    /// Synchronize with `wm`, step all window animations by `dt_secs`, snap `direct_drag_window`
+    /// with zero lag, and prune closed windows.
+    ///
+    /// When `!self.config.enabled`, snaps all windows immediately to their WM targets and returns
+    /// `false` so animations never latch `ControlFlow::Poll`.
+    ///
+    /// Returns `true` while any visible window moved or still has remaining animation delta so
+    /// the host can keep `ControlFlow::Poll` until settled and sleep at 0% CPU afterwards.
+    #[cfg(test)]
+    pub fn sync_and_step(
+        &mut self,
+        wm: &WmState,
+        dt_secs: f32,
+        direct_drag_window: Option<WindowId>,
+    ) -> bool {
+        self.sync_and_step_outputs(wm, dt_secs, direct_drag_window)
+            .0
     }
 
     /// Return the animated transform, bounds, slot-clamped [`ClipBox`], and opacity for `win`.

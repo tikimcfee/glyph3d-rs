@@ -36,6 +36,67 @@ pub fn validate_camera_lerp_rate(rate: f32) -> Result<(), String> {
     Ok(())
 }
 
+/// Per-output visibility, occlusion, and redraw scheduling state.
+///
+/// Single source of truth for `needs_redraw` and `occluded` across every open output, driven by
+/// the exact same methods in live windowed runs and headless unit tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputDrawState {
+    pub needs_redraw: bool,
+    pub occluded: bool,
+    pub inner_size: (u32, u32),
+    pub redraw_requests: u64,
+}
+
+impl OutputDrawState {
+    #[must_use]
+    pub const fn new(inner_size: (u32, u32)) -> Self {
+        Self {
+            needs_redraw: inner_size.0 > 0 && inner_size.1 > 0,
+            occluded: false,
+            inner_size,
+            redraw_requests: 0,
+        }
+    }
+
+    /// Whether this output is visible and non-zero, so it can acquire and present frames.
+    #[must_use]
+    pub const fn is_renderable(&self) -> bool {
+        !self.occluded && self.inner_size.0 > 0 && self.inner_size.1 > 0
+    }
+
+    /// Mark this output dirty and report whether the OS window should receive `request_redraw()`.
+    /// Occluded or zero-sized outputs are never scheduled so `needs_redraw` cannot stay stuck
+    /// `true` and poison `defer_paced_anim`.
+    pub fn mark_redraw(&mut self) -> bool {
+        if !self.is_renderable() {
+            self.needs_redraw = false;
+            return false;
+        }
+        self.needs_redraw = true;
+        self.redraw_requests = self.redraw_requests.wrapping_add(1);
+        true
+    }
+
+    /// Update occlusion state (`WindowEvent::Occluded`). Returns `true` when the OS window
+    /// should receive `request_redraw()` (un-occluded with non-zero size).
+    pub fn set_occluded(&mut self, occluded: bool) -> bool {
+        self.occluded = occluded;
+        if occluded {
+            self.needs_redraw = false;
+            false
+        } else {
+            self.mark_redraw()
+        }
+    }
+
+    /// Clear `needs_redraw` (called on present completion and on every early return from
+    /// `render_output`).
+    pub fn clear_redraw(&mut self) {
+        self.needs_redraw = false;
+    }
+}
+
 /// Per-output swapchain, depth target, and camera state owned by [`ScreenSet`].
 pub struct OutputScreen {
     pub window: Arc<Window>,
@@ -47,7 +108,6 @@ pub struct OutputScreen {
     pub camera: StageCamera,
     pub target_camera: StageCamera,
     pub camera_lerp_rate: f32,
-    pub needs_redraw: bool,
 }
 
 impl OutputScreen {
@@ -67,28 +127,21 @@ impl OutputScreen {
         self.surface.configure(&gpu.device, &self.config);
         self.depth_view = glyph_gpu::create_depth(&gpu.device, STAGE_DEPTH_FORMAT, w, h);
         self.logical_size = physical_to_logical((w, h), self.scale_factor);
-        self.needs_redraw = true;
     }
 
     /// Advance `camera` smoothly toward `target_camera`; returns `true` if the camera moved.
     pub fn step_camera(&mut self, dt_secs: f32) -> bool {
-        let moved = smooth_step_camera_with_rate(
+        smooth_step_camera_with_rate(
             &mut self.camera,
             &self.target_camera,
             dt_secs,
             self.camera_lerp_rate,
-        );
-        if moved {
-            self.needs_redraw = true;
-        }
-        moved
+        )
     }
 
     /// Snap `camera` immediately to `target_camera`, eliminating any residual lerp delta.
-    pub fn snap_camera(&mut self) {
-        if snap_camera_to_target(&mut self.camera, &self.target_camera) {
-            self.needs_redraw = true;
-        }
+    pub fn snap_camera(&mut self) -> bool {
+        snap_camera_to_target(&mut self.camera, &self.target_camera)
     }
 
     /// Reset orbit/zoom parameters back to clean defaults for the current logical viewport.
@@ -97,13 +150,13 @@ impl OutputScreen {
         let mut reset = default_camera_for_viewport(self.logical_size);
         reset.projection = proj;
         self.target_camera = reset;
-        self.needs_redraw = true;
     }
 }
 
 /// Manages 1..N OS windows / `wgpu::Surface`s mapped bidirectionally to [`OutputId`]s.
 pub struct ScreenSet {
     screens: HashMap<OutputId, OutputScreen>,
+    draw_states: HashMap<OutputId, OutputDrawState>,
     by_window: HashMap<WinitWindowId, OutputId>,
     preferred_format: Option<wgpu::TextureFormat>,
     camera_lerp_rate: f32,
@@ -122,6 +175,7 @@ impl ScreenSet {
     pub fn new() -> Self {
         Self {
             screens: HashMap::new(),
+            draw_states: HashMap::new(),
             by_window: HashMap::new(),
             preferred_format: None,
             camera_lerp_rate: CAMERA_LERP_RATE,
@@ -222,18 +276,20 @@ impl ScreenSet {
             camera: initial_camera,
             target_camera: initial_camera,
             camera_lerp_rate: self.camera_lerp_rate,
-            needs_redraw: true,
         };
 
         self.by_window.insert(win_id, output_id);
         self.screens.insert(output_id, screen);
+        self.draw_states
+            .insert(output_id, OutputDrawState::new((phys.width, phys.height)));
 
         Ok((win_id, actual_logical, scale_factor, format))
     }
 
     /// Resize one output's swapchain and depth buffer, taking a new scale factor when it has
     /// one (a window moved to a monitor of another DPI). A zero size (minimized) only records
-    /// the scale. Returns the output, its logical size and its scale.
+    /// the scale and clears any pending redraw so `defer_paced_anim` is never poisoned. Returns
+    /// the output, its logical size and its scale.
     pub fn resize(
         &mut self,
         gpu: &GpuContext,
@@ -242,21 +298,31 @@ impl ScreenSet {
         scale_factor: Option<f64>,
     ) -> Option<(OutputId, (f32, f32), f32)> {
         let output_id = *self.by_window.get(&window_id)?;
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.inner_size = (new_size.width, new_size.height);
+        }
         let screen = self.screens.get_mut(&output_id)?;
         if let Some(scale) = scale_factor {
             screen.scale_factor = (scale as f32).max(0.25);
         }
         if new_size.width == 0 || new_size.height == 0 {
+            if let Some(state) = self.draw_states.get_mut(&output_id) {
+                state.clear_redraw();
+            }
             return None;
         }
         screen.reconfigure(gpu, new_size.width, new_size.height);
-        Some((output_id, screen.logical_size, screen.scale_factor))
+        let logical = screen.logical_size;
+        let scale = screen.scale_factor;
+        self.mark_redraw(output_id);
+        Some((output_id, logical, scale))
     }
 
     /// Remove and drop an OS window + surface, returning its [`OutputId`].
     pub fn close_window(&mut self, window_id: WinitWindowId) -> Option<OutputId> {
         let output_id = self.by_window.remove(&window_id)?;
         self.screens.remove(&output_id);
+        self.draw_states.remove(&output_id);
         Some(output_id)
     }
 
@@ -265,6 +331,7 @@ impl ScreenSet {
     pub fn clear(&mut self) {
         self.by_window.clear();
         self.screens.clear();
+        self.draw_states.clear();
     }
 
     #[must_use]
@@ -291,24 +358,157 @@ impl ScreenSet {
         self.screens.keys().copied().collect()
     }
 
+    /// Refresh `output_id`'s cached `inner_size` from its live OS window when present.
+    pub fn sync_inner_size(&mut self, output_id: OutputId) {
+        if let (Some(screen), Some(state)) = (
+            self.screens.get(&output_id),
+            self.draw_states.get_mut(&output_id),
+        ) {
+            let sz = screen.window.inner_size();
+            state.inner_size = (sz.width, sz.height);
+        }
+    }
+
+    pub fn draw_state_mut(&mut self, output_id: OutputId) -> Option<&mut OutputDrawState> {
+        self.draw_states.get_mut(&output_id)
+    }
+
+    /// Whether `output_id` is currently visible (not occluded and non-zero size).
+    #[must_use]
+    pub fn is_output_renderable(&mut self, output_id: OutputId) -> bool {
+        self.sync_inner_size(output_id);
+        self.draw_states
+            .get(&output_id)
+            .is_some_and(OutputDrawState::is_renderable)
+    }
+
+    /// Whether any tracked output is currently visible (not occluded and non-zero size).
+    #[must_use]
+    pub fn any_renderable_output(&mut self) -> bool {
+        let ids: Vec<OutputId> = self.draw_states.keys().copied().collect();
+        ids.into_iter().any(|id| self.is_output_renderable(id))
+    }
+
     pub fn mark_redraw(&mut self, output_id: OutputId) {
-        if let Some(screen) = self.screens.get_mut(&output_id) {
-            screen.needs_redraw = true;
-            screen.window.request_redraw();
+        self.sync_inner_size(output_id);
+        let Some(state) = self.draw_states.get_mut(&output_id) else {
+            return;
+        };
+        if state.mark_redraw() {
+            if let Some(screen) = self.screens.get(&output_id) {
+                screen.window.request_redraw();
+            }
         }
     }
 
     pub fn mark_redraw_all(&mut self) {
-        for screen in self.screens.values_mut() {
-            screen.needs_redraw = true;
-            screen.window.request_redraw();
+        let ids: Vec<OutputId> = self.draw_states.keys().copied().collect();
+        for id in ids {
+            self.mark_redraw(id);
         }
+    }
+
+    /// Update per-output occlusion (`WindowEvent::Occluded`). Clears `needs_redraw` when
+    /// occluded; marks dirty and calls `request_redraw()` when un-occluded with non-zero size.
+    pub fn set_occluded(&mut self, output_id: OutputId, occluded: bool) {
+        self.sync_inner_size(output_id);
+        let Some(state) = self.draw_states.get_mut(&output_id) else {
+            return;
+        };
+        if state.set_occluded(occluded) {
+            if let Some(screen) = self.screens.get(&output_id) {
+                screen.window.request_redraw();
+            }
+        }
+    }
+
+    /// Clear `output_id`'s pending redraw flag.
+    pub fn clear_redraw(&mut self, output_id: OutputId) {
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.clear_redraw();
+        }
+    }
+
+    /// Whether `output_id` currently has a pending redraw request.
+    #[must_use]
+    pub fn needs_redraw(&self, output_id: OutputId) -> bool {
+        self.draw_states
+            .get(&output_id)
+            .is_some_and(|s| s.needs_redraw)
+    }
+
+    /// Whether `output_id` is currently occluded (`WindowEvent::Occluded(true)`).
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_occluded(&self, output_id: OutputId) -> bool {
+        self.draw_states.get(&output_id).is_some_and(|s| s.occluded)
+    }
+
+    /// Number of redraw requests issued for `output_id` since creation.
+    #[cfg(test)]
+    #[must_use]
+    pub fn redraw_requests(&self, output_id: OutputId) -> u64 {
+        self.draw_states
+            .get(&output_id)
+            .map_or(0, |s| s.redraw_requests)
     }
 
     /// Whether any output screen currently has a pending redraw request.
     #[must_use]
     pub fn any_needs_redraw(&self) -> bool {
-        self.screens.values().any(|s| s.needs_redraw)
+        self.draw_states.values().any(|s| s.needs_redraw)
+    }
+
+    /// Advance `output_id`'s camera smoothly toward `target_camera`; marks ONLY `output_id`
+    /// dirty if it moved.
+    pub fn step_camera(&mut self, output_id: OutputId, dt_secs: f32) -> bool {
+        let moved = self
+            .screens
+            .get_mut(&output_id)
+            .is_some_and(|s| s.step_camera(dt_secs));
+        if moved {
+            self.mark_redraw(output_id);
+        }
+        moved
+    }
+
+    /// Snap `output_id`'s camera to `target_camera`; marks ONLY `output_id` dirty if it moved.
+    pub fn snap_camera(&mut self, output_id: OutputId) -> bool {
+        let moved = self
+            .screens
+            .get_mut(&output_id)
+            .is_some_and(OutputScreen::snap_camera);
+        if moved {
+            self.mark_redraw(output_id);
+        }
+        moved
+    }
+
+    /// Reset `output_id`'s camera target to defaults and mark ONLY `output_id` dirty.
+    pub fn reset_camera(&mut self, output_id: OutputId) {
+        if let Some(screen) = self.screens.get_mut(&output_id) {
+            screen.reset_camera();
+            self.mark_redraw(output_id);
+        }
+    }
+
+    /// Register a headless test output into `draw_states` so per-output damage, occlusion, and
+    /// acquire-failure logic execute identically without an OS window.
+    #[cfg(test)]
+    pub fn register_test_output(&mut self, output_id: OutputId, inner_size: (u32, u32)) {
+        self.draw_states
+            .insert(output_id, OutputDrawState::new(inner_size));
+    }
+
+    /// Override a headless test output's physical `inner_size` (e.g. `(0, 0)` for minimized).
+    #[cfg(test)]
+    pub fn set_test_inner_size(&mut self, output_id: OutputId, inner_size: (u32, u32)) {
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.inner_size = inner_size;
+            if inner_size.0 == 0 || inner_size.1 == 0 {
+                state.clear_redraw();
+            }
+        }
     }
 
     /// Shortest display refresh interval across open outputs (`MonitorHandle::refresh_rate_millihertz`
@@ -531,8 +731,9 @@ mod tests {
 
         /// Immediately snap every output's camera to its `target_camera`.
         pub(crate) fn snap_all_cameras(&mut self) {
-            for screen in self.screens.values_mut() {
-                screen.snap_camera();
+            let ids = self.output_ids();
+            for id in ids {
+                self.snap_camera(id);
             }
         }
     }

@@ -859,6 +859,16 @@ impl StageApp {
         let win_id = self.wm.open_window_split(spec, split)?;
         self.providers.insert(sid, provider);
         self.mark_state_dirty();
+        // A newly opened window changes `window_count` / dock lists on outputs with an expanded
+        // dock even when `focus == false` (focused opens also emit `FocusChanged`).
+        if !self.dock.config().collapsed {
+            let outputs: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
+            for out_id in outputs {
+                if self.output_has_expanded_dock(out_id) {
+                    self.screens.mark_redraw(out_id);
+                }
+            }
+        }
         if let Some(ctrl) = &self.control_server {
             ctrl.broadcast_event(&WmEvent::WindowOpened {
                 window: win_id,
@@ -1199,8 +1209,11 @@ impl StageApp {
                     match finish_res {
                         Ok(Some(ready_title)) => {
                             let gpu_ms = gpu_t0.elapsed().as_secs_f64() * 1000.0;
-                            self.set_window_title(done.surface_id, ready_title);
                             let win_id = self.wm.surface_window.get(&done.surface_id).copied();
+                            let title_changed = win_id
+                                .and_then(|wid| self.wm.windows.get(&wid))
+                                .is_some_and(|w| w.title != ready_title);
+                            self.set_window_title(done.surface_id, ready_title);
                             tracing::info!(
                                 target: "glyph_host::repo",
                                 dir = %done.repo_dir.display(),
@@ -1226,12 +1239,26 @@ impl StageApp {
                                     gpu_ms,
                                 ),
                             );
-                            if self
+                            let cleared_notice = self
                                 .diagnostics
                                 .notice()
                                 .is_some_and(|(label, _)| label.starts_with("Loading "))
-                            {
-                                self.diagnostics.clear_notice();
+                                && self.diagnostics.clear_notice();
+                            if cleared_notice {
+                                self.screens.mark_redraw_all();
+                            } else {
+                                self.mark_surface_output_if_shown(done.surface_id);
+                                if title_changed {
+                                    if let Some(wid) = win_id {
+                                        self.mark_outputs_for_window_meta(
+                                            wid,
+                                            done.surface_id,
+                                            true,
+                                            false,
+                                            false,
+                                        );
+                                    }
+                                }
                             }
                             any_changed = true;
                         }
