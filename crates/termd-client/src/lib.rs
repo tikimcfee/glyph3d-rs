@@ -16,6 +16,24 @@ pub use g3d_wire::cells;
 pub use g3d_wire::frame;
 pub use g3d_wire::msg;
 
+/// Whether a `CELLS` payload (an [`Event::Cells`]'s) is a whole screen (`FULL`), read from its
+/// header without decoding the frame: for code that routes frames it does not decode.
+///
+/// `false` for a payload too short to hold the flags. A payload [`cells::decode_cells`] would
+/// refuse can answer either way, so nothing may be built on a `true` but keeping the frame for
+/// the decoder to judge.
+///
+/// The one piece of the wire's layout this crate reads itself (`g3d-wire` has no header-only
+/// decode): `tests/cells_peek.rs` holds it to what `decode_cells` reads from the same bytes.
+pub fn cells_payload_is_full(payload: &[u8]) -> bool {
+    // `CellsHeader`, little-endian: seq u64, frame_id u64, cols u16, rows u16, flags u32, ...
+    const FLAGS_AT: usize = 8 + 8 + 2 + 2;
+    payload
+        .get(FLAGS_AT..FLAGS_AT + 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .is_some_and(|b| u32::from_le_bytes(b) & cells::cells_flags::FULL != 0)
+}
+
 /// Wire error codes from `g3d-wire` plus client-side disconnect/bus-dial codes.
 pub mod code {
     pub use g3d_wire::msg::code::*;
