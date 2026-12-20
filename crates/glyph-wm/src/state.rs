@@ -1073,7 +1073,13 @@ impl WmState {
         Some(win_id)
     }
 
-    /// Record a surface's commit acknowledgement and actual committed size.
+    /// Record a surface's commit acknowledgement and actual committed size. Returns whether an
+    /// output has to be drawn again for it, and pushes that output's [`WmEffect::Damage`].
+    ///
+    /// New contents of a window no output shows ([`Self::window_shown`]: another workspace, a
+    /// tab behind another) damage nothing: a terminal printing there used to redraw the shown
+    /// workspace at its own rate, each frame the same as the last. Its size or an acknowledged
+    /// configure still counts, because layout reads those.
     pub fn commit_surface(
         &mut self,
         surface: SurfaceId,
@@ -1086,6 +1092,7 @@ impl WmState {
         let Some(win) = self.windows.get_mut(&win_id) else {
             return false;
         };
+        let mut layout_input_changed = win.committed_size != committed_size;
         if let Some(serial) = ack_configure {
             let max_valid = win
                 .configured
@@ -1093,20 +1100,44 @@ impl WmState {
                 .unwrap_or(ConfigureSerial(0));
             if serial <= max_valid {
                 if serial >= win.acked_serial {
+                    layout_input_changed |= serial != win.acked_serial;
                     win.acked_serial = serial;
                 }
                 if win.pending_configure.is_some_and(|c| c.serial <= serial) {
                     win.pending_configure = None;
+                    layout_input_changed = true;
                 }
             }
         }
         win.committed_size = committed_size;
+        if !layout_input_changed && !self.window_shown(win_id) {
+            return false;
+        }
         if let Some(ws_id) = self.workspace_of(win_id) {
             if let Some(ws) = self.workspaces.get(&ws_id) {
                 self.effects.push(WmEffect::Damage { output: ws.output });
             }
         }
         true
+    }
+
+    /// Whether some output draws `win_id` now: it is not a tab behind another, and its workspace
+    /// is one its output shows (the active one, or any in overview and perspective: the
+    /// workspaces a pointer can reach there).
+    pub fn window_shown(&self, win_id: WindowId) -> bool {
+        let Some(win) = self.windows.get(&win_id) else {
+            return false;
+        };
+        if !win.visible {
+            return false;
+        }
+        let Some(ws_id) = self.workspace_of(win_id) else {
+            return false;
+        };
+        self.workspaces
+            .get(&ws_id)
+            .and_then(|ws| self.outputs.get(&ws.output))
+            .is_some_and(|out| self.reachable_workspaces(out).contains(&ws_id))
     }
 
     /// Update a window's title, app id or urgency (each `None` keeps it). Whether it exists.

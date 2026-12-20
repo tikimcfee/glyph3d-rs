@@ -123,6 +123,72 @@ fn commits_acknowledge_pending_configures() {
     assert!(!s.commit_surface(SurfaceId(99), None, (1.0, 1.0)));
 }
 
+fn damaged(s: &mut WmState) -> bool {
+    s.drain_effects()
+        .iter()
+        .any(|e| matches!(e, WmEffect::Damage { .. }))
+}
+
+#[test]
+fn new_contents_of_a_window_no_output_shows_damage_nothing() {
+    let (mut s, o, _) = wm();
+    let shown = open(&mut s, 10);
+    let below = s.workspace_grid(o)[1][0];
+    let mut spec = WindowSpec::new(SurfaceId(11), "elsewhere", "test");
+    spec.workspace = Some(below);
+    let hidden = s.open_window(spec).unwrap();
+    assert!(s.window_shown(shown) && !s.window_shown(hidden));
+    // Both have committed once at their size: what follows is new contents only.
+    assert!(s.commit_surface(SurfaceId(10), None, (400.0, 300.0)));
+    assert!(s.commit_surface(SurfaceId(11), None, (400.0, 300.0)));
+    s.drain_effects();
+
+    assert!(s.commit_surface(SurfaceId(10), None, (400.0, 300.0)));
+    assert!(damaged(&mut s), "a shown window's new contents are drawn");
+    assert!(!s.commit_surface(SurfaceId(11), None, (400.0, 300.0)));
+    assert!(!damaged(&mut s), "a workspace nobody is shown was redrawn");
+
+    // Its size is layout's to read, shown or not.
+    assert!(s.commit_surface(SurfaceId(11), None, (410.0, 300.0)));
+    assert!(damaged(&mut s));
+
+    // In overview every workspace is on screen.
+    s.dispatch(WmAction::ToggleOverview);
+    s.drain_effects();
+    assert!(s.window_shown(hidden));
+    assert!(s.commit_surface(SurfaceId(11), None, (410.0, 300.0)));
+    assert!(damaged(&mut s));
+    s.dispatch(WmAction::ToggleOverview);
+    s.drain_effects();
+    assert!(!s.commit_surface(SurfaceId(11), None, (410.0, 300.0)));
+
+    // Shown again once its workspace is.
+    s.dispatch(WmAction::FocusWindow(hidden));
+    s.drain_effects();
+    assert!(s.window_shown(hidden) && !s.window_shown(shown));
+    assert!(s.commit_surface(SurfaceId(11), None, (410.0, 300.0)));
+    assert!(!s.commit_surface(SurfaceId(10), None, (400.0, 300.0)));
+}
+
+#[test]
+fn a_tab_behind_another_damages_nothing_with_new_contents() {
+    let (mut s, _, _) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    // One column, tabbed: b in front, a behind it.
+    s.dispatch(WmAction::ConsumeOrExpel(Side::Left));
+    s.dispatch(WmAction::ToggleTabbed);
+    assert!(s.windows[&b].visible && !s.windows[&a].visible);
+    s.commit_surface(SurfaceId(10), None, (400.0, 300.0));
+    s.commit_surface(SurfaceId(11), None, (400.0, 300.0));
+    s.drain_effects();
+
+    assert!(s.commit_surface(SurfaceId(11), None, (400.0, 300.0)));
+    assert!(damaged(&mut s));
+    assert!(!s.commit_surface(SurfaceId(10), None, (400.0, 300.0)));
+    assert!(!damaged(&mut s));
+}
+
 #[test]
 fn unnamed_workspaces_are_numbered_by_position() {
     let (mut s, o, w1) = wm();
