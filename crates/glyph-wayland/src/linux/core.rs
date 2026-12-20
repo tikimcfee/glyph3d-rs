@@ -88,6 +88,10 @@ pub trait Handler {
     /// A client was added (after `add_client`), so the handler can set per-client state.
     fn client_added(&mut self, _core: &mut Core, _client: ClientId) {}
     fn client_gone(&mut self, _core: &mut Core, _client: ClientId) {}
+    /// The requests read in this pass of the server loop are dispatched, and output is about
+    /// to be flushed: the place for work that only the last of a burst of requests should
+    /// cause. Can be called more than once a pass.
+    fn batch_done(&mut self, _core: &mut Core) {}
 }
 
 #[derive(Debug)]

@@ -270,6 +270,7 @@ impl Server {
     /// Flushes queued output, arms/disarms EPOLLOUT, and drops clients that are dying.
     /// Call after handing events to `core` from outside `run_once`.
     pub fn settle(&mut self, h: &mut dyn Handler) {
+        h.batch_done(&mut self.core);
         let dirty = std::mem::take(&mut self.core.dirty);
         for c in dirty {
             if !self.core.has_client(c) {

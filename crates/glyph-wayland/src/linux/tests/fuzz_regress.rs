@@ -249,7 +249,6 @@ fn commit_flood_queues_a_full_frame_copy_per_commit() {
 /// and the server disconnects that client: app A's clipboard costs app B its connection.
 /// (Offers after `set_selection` are taken too, so A itself never hears the long list.)
 #[test]
-#[ignore = "fails until the fix that follows in this batch"]
 fn huge_mime_list_disconnects_the_next_focused_app() {
     let mut w = World::new();
     let mut a = app(&mut w);
@@ -335,7 +334,6 @@ fn huge_mime_list_disconnects_the_next_focused_app() {
 /// bytes) in a loop gets ~4,000 threads per 256 KiB wakeup, each reading up to 64 MiB.
 /// `wl_data_offer.receive` of a host selection does the same with a writer thread per request.
 #[test]
-#[ignore = "fails until the fix that follows in this batch"]
 fn selection_requests_spawn_one_blocked_thread_each() {
     let mut w = World::new();
     w.comp

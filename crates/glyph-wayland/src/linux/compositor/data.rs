@@ -11,6 +11,19 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 const SELECTION_IO_DEADLINE: Duration = Duration::from_secs(5);
+/// The mime types one source may offer. Every keyboard focus change replays the selection's
+/// list to the client that gets the keyboard, so the list is held to what real sources offer
+/// (tens of types) with room to spare: an unbounded one cost the next focused client its
+/// connection (4 MiB of offers overflowed its output queue).
+const MAX_SOURCE_MIMES: usize = 128;
+/// The length of one offered mime type. A type and a subtype are at most 127 bytes each; the
+/// rest is parameters.
+const MAX_MIME_BYTES: usize = 256;
+/// How many receivers the compositor serves a host selection to at once. Each is a thread
+/// writing to a pipe its client may never read, for up to `SELECTION_IO_DEADLINE`; a request
+/// past this many gets its pipe closed unanswered, as one for a type the text is not offered
+/// in does.
+const MAX_HOST_WRITERS: usize = 8;
 
 fn set_nonblocking(fd: i32) {
     // SAFETY: valid open fd; F_GETFL/F_SETFL with O_NONBLOCK is standard POSIX.
@@ -71,7 +84,49 @@ fn write_all_with_deadline(fd: OwnedFd, data: &[u8], deadline: Instant) {
     }
 }
 
-fn read_cap_with_deadline(fd: OwnedFd, cap: usize, deadline: Instant) -> Option<Vec<u8>> {
+/// Waits until `fd` is readable (true), or `cancel`'s other end is closed or `deadline` passes
+/// (false).
+fn poll_readable_or_cancelled(fd: i32, cancel: i32, deadline: Instant) -> bool {
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let timeout_ms = i32::try_from(rem.as_millis()).unwrap_or(i32::MAX).max(1);
+        let mut fds = [
+            crate::linux::sys::pollfd {
+                fd,
+                events: crate::linux::sys::POLLIN,
+                revents: 0,
+            },
+            crate::linux::sys::pollfd {
+                fd: cancel,
+                events: crate::linux::sys::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` is a live two-element pollfd array.
+        let r = unsafe { crate::linux::sys::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+        if r > 0 {
+            // Nothing is ever written to the cancel pipe: any event on it is its writer going.
+            return fds[1].revents == 0;
+        }
+        if r == 0 {
+            return false;
+        }
+        if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+/// Reads `fd` to its end: `None` past `cap` bytes or `deadline`, on an error, or once the other
+/// end of `cancel` is closed (a newer selection replaced the one being read).
+fn read_cap_with_deadline(
+    fd: OwnedFd,
+    cancel: &OwnedFd,
+    cap: usize,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
     set_nonblocking(fd.as_raw_fd());
     let raw_fd = fd.as_raw_fd();
     let mut file = std::fs::File::from(fd);
@@ -88,7 +143,7 @@ fn read_cap_with_deadline(fd: OwnedFd, cap: usize, deadline: Instant) -> Option<
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                if !poll_fd_until(raw_fd, crate::linux::sys::POLLIN, deadline) {
+                if !poll_readable_or_cancelled(raw_fd, cancel.as_raw_fd(), deadline) {
                     return None;
                 }
             }
@@ -137,6 +192,12 @@ pub(crate) struct BoardState {
     /// The generation of a client source that went away before its text was read: the text,
     /// when it arrives, becomes the selection (nothing else was selected since).
     pub orphan: Option<u64>,
+    /// The client source whose text is still to be asked for. Asked once per pass of the server
+    /// loop (`start_wanted_reads`), so a burst of selections reads only the last.
+    pub want_read: Option<(ClientId, u32)>,
+    /// Held while a thread reads a client selection's text: dropping it ends that read. There
+    /// is one read per board at a time, the newest selection's.
+    pub reading: Option<OwnedFd>,
 }
 
 /// The protocol numbers of one board.
@@ -259,7 +320,12 @@ impl Compositor {
             }
             Req::Offer => {
                 if let Some(Obj::DataSource { mimes, .. }) = self.objs.get_mut(&(c, o.id)) {
-                    mimes.push(a[0].as_str().to_string());
+                    // Past either bound the type is not offered on: a receiver cannot ask for
+                    // it, and the rest of the selection works.
+                    let mime = a[0].as_str();
+                    if mimes.len() < MAX_SOURCE_MIMES && mime.len() <= MAX_MIME_BYTES {
+                        mimes.push(mime.to_string());
+                    }
                 }
             }
             Req::SetSelection => {
@@ -312,7 +378,13 @@ impl Compositor {
                         );
                     }
                     Some(Source::Host(text)) if TEXT_MIMES.contains(&mime.as_str()) => {
-                        // the reader may be slow or gone; bounded by SELECTION_IO_DEADLINE
+                        // The reader may be slow or gone: each write is bounded by
+                        // SELECTION_IO_DEADLINE, and their number by MAX_HOST_WRITERS (the
+                        // count is the handles the writing threads hold).
+                        let writing = Arc::clone(&self.host_writers);
+                        if Arc::strong_count(&writing) > MAX_HOST_WRITERS + 1 {
+                            return Ok(());
+                        }
                         let _ = std::thread::Builder::new()
                             .name("wayland-selection-write".into())
                             .spawn(move || {
@@ -321,6 +393,7 @@ impl Compositor {
                                     text.as_bytes(),
                                     Instant::now() + SELECTION_IO_DEADLINE,
                                 );
+                                drop(writing);
                             });
                     }
                     // other mime types of host text, or no selection: the fd closes unanswered
@@ -339,8 +412,22 @@ impl Compositor {
         }
         let new = (src != 0).then_some(Source::Client(c, src));
         self.replace_selection(core, board, new);
-        if src != 0 {
-            self.read_client_selection(core, board, c, src);
+        // Its text is asked for once this pass's requests are all in (`start_wanted_reads`).
+        self.board(board).want_read = (src != 0).then_some((c, src));
+    }
+
+    /// Asks for the text of each selection set since the last pass, if it is still the
+    /// selection. A client can set selections as fast as it can write; this reads the last of a
+    /// burst, and the read of an older selection ends when a newer one starts.
+    pub(crate) fn start_wanted_reads(&mut self, core: &mut Core) {
+        for board in [Board::Clipboard, Board::Primary] {
+            let st = self.board(board);
+            let Some((c, src)) = st.want_read.take() else {
+                continue;
+            };
+            if matches!(st.source, Some(Source::Client(sc, sid)) if (sc, sid) == (c, src)) {
+                self.read_client_selection(core, board, c, src);
+            }
         }
     }
 
@@ -382,7 +469,9 @@ impl Compositor {
         let Some(mime) = TEXT_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m)) else {
             return;
         };
-        let Some((rd, wr)) = pipe() else { return };
+        let (Some((rd, wr)), Some((cancelled, cancel))) = (pipe(), pipe()) else {
+            return;
+        };
         if core
             .send(
                 c,
@@ -394,13 +483,19 @@ impl Compositor {
         {
             return;
         }
-        let generation = self.board(board).generation;
+        let st = self.board(board);
+        let generation = st.generation;
+        // Replacing the handle ends the read of the selection before this one.
+        st.reading = Some(cancel);
         let _ = std::thread::Builder::new()
             .name("wayland-selection-read".into())
             .spawn(move || {
-                if let Some(bytes) =
-                    read_cap_with_deadline(rd, READ_CAP, Instant::now() + SELECTION_IO_DEADLINE)
-                {
+                if let Some(bytes) = read_cap_with_deadline(
+                    rd,
+                    &cancelled,
+                    READ_CAP,
+                    Instant::now() + SELECTION_IO_DEADLINE,
+                ) {
                     reader(
                         board,
                         generation,

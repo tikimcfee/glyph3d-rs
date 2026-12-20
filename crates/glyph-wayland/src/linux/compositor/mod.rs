@@ -277,6 +277,9 @@ pub struct Compositor {
     /// The clipboard and the primary selection (`data::Board` order).
     pub(crate) boards: [data::BoardState; 2],
     pub(crate) selection_reader: Option<data::SelectionReader>,
+    /// Held once by the compositor and once by each thread writing a host selection to a
+    /// receiver: its count is how many are writing.
+    pub(crate) host_writers: Arc<()>,
     /// Output scale as clients are told it (fractional).
     pub(crate) scale: f64,
     pub(crate) fractional: Vec<(ClientId, u32)>,
@@ -325,6 +328,7 @@ impl Compositor {
             input: input::InputState::new(keymap)?,
             boards: Default::default(),
             selection_reader: None,
+            host_writers: Arc::new(()),
             scale: 1.0,
             fractional: Vec::new(),
             outputs: Vec::new(),
@@ -551,5 +555,8 @@ impl Handler for Compositor {
         self.pending_commits.retain(|_, p| p.client != c);
         self.blocked_clients.retain(|&k| k != c);
         self.events.push(UiEvent::ClientGone(c));
+    }
+    fn batch_done(&mut self, core: &mut Core) {
+        self.start_wanted_reads(core);
     }
 }
