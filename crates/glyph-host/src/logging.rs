@@ -6,7 +6,7 @@
 //!   non-ANSI log file (`$XDG_STATE_HOME/<APP_NAME>/stage-<ns>.log` by default, `0o700` dir,
 //!   `0o600` file, single-step boot rotation `> 5 MiB` -> `.log.1`, opt-out via
 //!   `--stage-log none` or `GLYPH_STAGE_LOG=none`).
-//! - Installs a panic hook that preserves `"Broken pipe"` suppression, captures
+//! - Installs a panic hook that exits quietly when printing finds its pipe closed, captures
 //!   `Backtrace::force_capture()`, appends the crash report to the active session log, and writes
 //!   it atomically to `<state_dir>/last-crash-<ns>.log` before delegating to the default hook.
 
@@ -247,8 +247,18 @@ fn append_crash_report(session_log: &Path, report: &str) {
     }
 }
 
+/// Whether a panic is only `println!` or `eprintln!` finding its pipe closed
+/// (`glyph3d-stage --help | head`), which ends the process quietly. Nothing else that names a
+/// broken pipe is: a write to a daemon, a bus or a client that went away, unwrapped on any
+/// thread, carries the same words, and exiting 0 on those would end Stage with no report and no
+/// saved layout.
+fn is_closed_stdio_panic(msg: &str) -> bool {
+    (msg.starts_with("failed printing to stdout") || msg.starts_with("failed printing to stderr"))
+        && (msg.contains("Broken pipe") || msg.contains("os error 32"))
+}
+
 /// Install the Stage panic hook:
-/// - preserves silent `exit(0)` on `"Broken pipe"` / `"os error 32"`;
+/// - exits 0 quietly when printing found stdout or stderr closed ([`is_closed_stdio_panic`]);
 /// - captures `Backtrace::force_capture()` and persists the report both to `session_log_path`
 ///   (if active) and atomically to `crash_path` (`last-crash-<ns>.log`);
 /// - delegates to the previously registered default hook.
@@ -256,10 +266,8 @@ pub fn install_stage_panic_hook(session_log_path: Option<PathBuf>, crash_path: P
     let state_dir = stage_state_dir();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Some(msg) = panic_payload_str(info) {
-            if msg.contains("Broken pipe") || msg.contains("os error 32") {
-                std::process::exit(0);
-            }
+        if panic_payload_str(info).is_some_and(is_closed_stdio_panic) {
+            std::process::exit(0);
         }
         let bt = Backtrace::force_capture();
         let report = format_panic_report(info, &bt);
@@ -380,6 +388,27 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn only_a_print_to_a_closed_pipe_is_a_quiet_exit() {
+        // What `println!` panics with when its reader has gone (`--help | head`).
+        assert!(is_closed_stdio_panic(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(is_closed_stdio_panic(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        ));
+        // A socket write to a peer that went away, unwrapped: the same words, a real failure.
+        assert!(!is_closed_stdio_panic(
+            "called `Result::unwrap()` on an `Err` value: Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" }"
+        ));
+        assert!(!is_closed_stdio_panic(
+            "writing to termd: Broken pipe (os error 32)"
+        ));
+        assert!(!is_closed_stdio_panic(
+            "failed printing to stdout: No space left on device"
+        ));
+    }
 
     struct TempDir {
         path: PathBuf,
