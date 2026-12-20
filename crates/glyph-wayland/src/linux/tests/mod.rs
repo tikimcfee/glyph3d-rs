@@ -3,6 +3,8 @@
 mod client;
 mod compositor;
 mod e2e;
+mod fuzz;
+mod fuzz_regress;
 mod host;
 mod m3;
 mod m4;

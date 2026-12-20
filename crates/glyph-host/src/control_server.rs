@@ -1374,3 +1374,196 @@ mod tests {
         );
     }
 }
+
+/// Fuzz pass (robustness of the reader and the client slots), in-process over a private socket.
+#[cfg(test)]
+mod fuzz {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(tag: &str) -> Self {
+            let p = PathBuf::from(format!("/tmp/ghfz-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).expect("mkdir");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+            Self(p)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Serves Ping (and anything else with an error) until the server's channel closes.
+    fn responder(server: ControlServer) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut wm = WmState::new();
+            while let Ok(p) = server
+                .requests_rx
+                .as_ref()
+                .ok_or(mpsc::RecvError)
+                .and_then(mpsc::Receiver::recv)
+            {
+                let r = handle_wm_control(&mut wm, &p.request)
+                    .unwrap_or_else(|| ControlResponse::err(p.request.id, "unhandled"));
+                p.respond(r);
+            }
+        })
+    }
+
+    fn ping(id: u64) -> String {
+        encode_line(&ControlRequest {
+            id,
+            command: ControlCommand::Ping,
+        })
+        .expect("encode")
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// Finding: a client slot is held for as long as its connection is open, with no idle bound,
+    /// and the server takes at most 32. Thirty-two connections that never send a byte (a script
+    /// that leaks its sockets, a hung `stagectl`, `SubscribeEvents` listeners) lock every other
+    /// control client out: `stagectl`, TinyTab and agents get "too many concurrent control
+    /// clients" until those connections close.
+    #[test]
+    #[ignore = "fails until the fix that follows in this batch"]
+    fn idle_connections_lock_out_every_other_control_client() {
+        let dir = Dir::new("idle");
+        let sock = dir.0.join("c.sock");
+        let server = ControlServer::bind(&sock, Arc::new(|| {})).expect("bind");
+        let resp = responder(server);
+        let idle: Vec<UnixStream> = (0..MAX_CONCURRENT_CLIENTS)
+            .map(|_| UnixStream::connect(&sock).expect("connect"))
+            .collect();
+        // Every idle connection has been accepted (and holds its slot) once a Ping on it answers.
+        let mut probe = UnixStream::connect(&sock).expect("connect");
+        probe
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        probe.write_all(ping(9).as_bytes()).expect("write");
+        let mut line = String::new();
+        let _ = BufReader::new(probe.try_clone().expect("clone")).read_line(&mut line);
+        drop(idle);
+        drop(probe);
+        let _ = std::fs::remove_file(&sock);
+        drop(resp);
+        assert!(
+            line.contains("\"ok\":true"),
+            "a well-behaved client was refused while {MAX_CONCURRENT_CLIENTS} idle connections were open: {line}"
+        );
+    }
+
+    /// Garbage and mutated lines over a real connection: after each, a Ping on the same
+    /// connection must still be answered, or the connection closed (over-long lines), never a
+    /// hang. Count with `CTRL_FUZZ_ITERS` (default 300).
+    #[test]
+    fn fuzz_control_socket_lines() {
+        let iters: u64 = std::env::var("CTRL_FUZZ_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300);
+        let dir = Dir::new("lines");
+        let sock = dir.0.join("c.sock");
+        let server = ControlServer::bind(&sock, Arc::new(|| {})).expect("bind");
+        let _resp = responder(server);
+        let mut rng = Rng(0xc0_ffee);
+        let (mut answered, mut closed, mut silent_drops) = (0usize, 0usize, 0usize);
+        let mut conn = None::<(UnixStream, BufReader<UnixStream>)>;
+        for i in 0..iters {
+            if conn.is_none() {
+                let s = UnixStream::connect(&sock).expect("connect");
+                s.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+                    .expect("timeout");
+                let r = BufReader::new(s.try_clone().expect("clone"));
+                conn = Some((s, r));
+            }
+            let Some((s, r)) = conn.as_mut() else {
+                unreachable!()
+            };
+            let mut junk: Vec<u8> = ping(i).into_bytes();
+            match rng.below(6) {
+                0 => junk = (0..rng.below(300)).map(|_| rng.next() as u8).collect(),
+                1 => {
+                    for _ in 0..1 + rng.below(4) {
+                        let k = rng.below(junk.len());
+                        junk[k] ^= 1 << rng.below(8);
+                    }
+                }
+                2 => junk.truncate(rng.below(junk.len())),
+                3 => {
+                    junk = format!(
+                        "{{\"id\":1,\"command\":{}{}}}",
+                        "[".repeat(200),
+                        "]".repeat(200)
+                    )
+                    .into_bytes()
+                }
+                4 => junk = vec![0xff, 0xfe, b'\n'],
+                _ => junk = vec![b' '; rng.below(5000)],
+            }
+            junk.retain(|&b| b != b'\n');
+            junk.push(b'\n');
+            let _ = s.write_all(&junk);
+            let _ = s.write_all(ping(1_000_000 + i).as_bytes());
+            // Read until the ping's answer, or the connection closes.
+            let want = format!("\"id\":{}", 1_000_000 + i);
+            let mut done = false;
+            for _ in 0..4 {
+                let mut line = String::new();
+                match r.read_line(&mut line) {
+                    Ok(0) => {
+                        closed += 1;
+                        if std::str::from_utf8(&junk).is_err() {
+                            silent_drops += 1;
+                        }
+                        conn = None;
+                        done = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                        closed += 1;
+                        if std::str::from_utf8(&junk).is_err() {
+                            silent_drops += 1;
+                        }
+                        conn = None;
+                        done = true;
+                        break;
+                    }
+                    Ok(_) if line.contains(&want) => {
+                        answered += 1;
+                        done = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("input {i}: no answer and no close: {e}"),
+                }
+            }
+            assert!(done, "input {i}: no answer to the ping");
+        }
+        println!(
+            "control socket: {iters} inputs, {answered} pings answered, {closed} connections closed ({silent_drops} on invalid UTF-8, with no error reply)"
+        );
+        drop(conn);
+        let _ = std::fs::remove_file(&sock);
+    }
+}
