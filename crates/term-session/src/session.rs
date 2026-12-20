@@ -1762,13 +1762,22 @@ fn step_cells_clear_hold(
     }
 }
 
-fn clear_opens_frame(bytes: &[u8], mut in_frame: bool, uses_sync: &mut bool, awaiting: &mut bool) {
+/// Scans raw VT output bytes for DEC mode 2026 (`?2026h`/`?2026l`) and screen clears (`\x1b[2J`),
+/// updating `uses_sync` and `awaiting`, and returns `true` when `bytes` cleanly closes a DEC 2026
+/// synchronized update right at the end of the chunk (with no subsequent open frame or clear hold).
+fn clear_opens_frame(
+    bytes: &[u8],
+    mut in_frame: bool,
+    uses_sync: &mut bool,
+    awaiting: &mut bool,
+) -> bool {
     const BEGIN: &[u8] = b"\x1b[?2026h";
     const END: &[u8] = b"\x1b[?2026l";
     const CLEAR: &[u8] = b"\x1b[2J";
     if in_frame {
         *uses_sync = true;
     }
+    let mut last_closed_end: Option<usize> = None;
     let mut i = 0;
     while i < bytes.len() {
         let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) else {
@@ -1779,20 +1788,26 @@ fn clear_opens_frame(bytes: &[u8], mut in_frame: bool, uses_sync: &mut bool, awa
         if tail.starts_with(BEGIN) {
             *uses_sync = true;
             in_frame = true;
+            last_closed_end = None;
             i = pos + BEGIN.len();
         } else if tail.starts_with(END) {
+            if in_frame {
+                last_closed_end = Some(pos + END.len());
+            }
             in_frame = false;
             *awaiting = false;
             i = pos + END.len();
         } else if tail.starts_with(CLEAR) {
             if *uses_sync && !in_frame {
                 *awaiting = true;
+                last_closed_end = None;
             }
             i = pos + CLEAR.len();
         } else {
             i = pos + 1;
         }
     }
+    last_closed_end == Some(bytes.len()) && !in_frame && !*awaiting
 }
 
 fn vt_text_weight(vt: &Vt) -> usize {
@@ -3255,7 +3270,7 @@ mod tests {
         in_frame: bool,
         uses_sync: &mut bool,
         awaiting: &mut bool,
-    ) {
+    ) -> bool {
         const BEGIN: &[u8] = b"\x1b[?2026h";
         const END: &[u8] = b"\x1b[?2026l";
         const CLEAR: &[u8] = b"\x1b[2J";
@@ -3278,20 +3293,29 @@ mod tests {
         if in_frame {
             *uses_sync = true;
         }
-        for (_, kind) in events {
+        let mut last_closed_end: Option<usize> = None;
+        for (pos, kind) in events {
             match kind {
                 b'b' => {
                     *uses_sync = true;
                     in_frame = true;
+                    last_closed_end = None;
                 }
                 b'e' => {
+                    if in_frame {
+                        last_closed_end = Some(pos + END.len());
+                    }
                     in_frame = false;
                     *awaiting = false;
                 }
-                _ if *uses_sync && !in_frame => *awaiting = true,
+                _ if *uses_sync && !in_frame => {
+                    *awaiting = true;
+                    last_closed_end = None;
+                }
                 _ => {}
             }
         }
+        last_closed_end == Some(bytes.len()) && !in_frame && !*awaiting
     }
 
     #[test]
@@ -3310,6 +3334,8 @@ mod tests {
             b"\x1b[?2026l\x1b[2J\x1b[?2026h\x1b[?2026l",
             b"\x1b[?2026h\x1b[?2026h\x1b[2J\x1b[?2026l\x1b[2J\x1b[?2026h",
             b"tail\x1b[?2026hpartial\x1b[?2026",
+            b"body\x1b[?2026l",
+            b"\x1b[?2026hbody\x1b[?2026ltrailing",
         ];
         for &bytes in cases {
             for in_frame in [false, true] {
@@ -3317,11 +3343,11 @@ mod tests {
                     for init_await in [false, true] {
                         let (mut u1, mut a1) = (init_uses, init_await);
                         let (mut u2, mut a2) = (init_uses, init_await);
-                        clear_opens_frame(bytes, in_frame, &mut u1, &mut a1);
-                        clear_opens_frame_reference(bytes, in_frame, &mut u2, &mut a2);
+                        let c1 = clear_opens_frame(bytes, in_frame, &mut u1, &mut a1);
+                        let c2 = clear_opens_frame_reference(bytes, in_frame, &mut u2, &mut a2);
                         assert_eq!(
-                            (u1, a1),
-                            (u2, a2),
+                            (u1, a1, c1),
+                            (u2, a2, c2),
                             "mismatch for bytes={bytes:?} in_frame={in_frame} init=({init_uses},{init_await})"
                         );
                     }

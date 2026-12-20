@@ -18,10 +18,13 @@
 //!     (`1 s`) so a program killed mid-frame cannot freeze its display.
 //!   - After a resize, a program that redraws on `SIGWINCH` by clearing the screen in one write
 //!     and repainting in a later one would show its cleared screen until the repaint lands
-//!     (the text "flashes"). For `resize_redraw_max` after a resize, the screen is published
+//!     (the text "flashes"). For `resize_redraw_max` after a resize, unframed output is published
 //!     only once output has been quiet for `resize_redraw_quiet`, and never while it is blank
 //!     when it was not before the resize (the session says so at each [`Coalescer::poll`]), so
-//!     the last whole screen stays up until the redraw is done.
+//!     the last whole screen stays up until the redraw is done. A completed atomic DEC mode 2026
+//!     synchronized update (`?2026h ... ?2026l`) already declares a whole frame boundary, so it
+//!     skips the `resize_redraw_quiet` wait while still honoring `blank_since_resize` and room
+//!     backpressure.
 
 use std::time::{Duration, Instant};
 
@@ -180,6 +183,19 @@ impl Coalescer {
         if self.resize_hold_until.is_some_and(|until| now < until) {
             self.held_output_at = Some(now);
         }
+    }
+
+    /// The program completed an atomic DEC mode 2026 synchronized update (`?2026h ... ?2026l`).
+    ///
+    /// Because a closed synchronized update already marks a complete frame boundary, it does not
+    /// arm the post-resize quiet delay (`resize_redraw_quiet`) and clears any pending quiet delay
+    /// from earlier unframed output. Room backpressure, active synchronized updates,
+    /// `clear_awaits_frame`, and `blank_since_resize` (while `resize_hold_until` remains active)
+    /// still apply as usual.
+    pub fn note_sync_frame_completed(&mut self) {
+        self.dirty_screen = true;
+        self.immediate = false;
+        self.held_output_at = None;
     }
 
     /// Marks a boundary of the screen itself (a whole screen from the daemon, the end of the
@@ -797,6 +813,101 @@ mod tests {
         assert_eq!(
             c2.poll(past_max, false, true, || false),
             PublishDecision::PublishNow
+        );
+    }
+
+    /// Inside `resize_hold_until`, a completed atomic DEC 2026 sync frame skips the 20 ms
+    /// `resize_redraw_quiet` delay (`held_until == None`), while mid-sync (`sync_output == true`),
+    /// blank (`blank_since_resize == true`), `!has_room`, and plain unframed `note_output` frames
+    /// keep their existing hold rules.
+    #[test]
+    fn completed_atomic_sync_frame_skips_resize_quiet_while_blank_mid_sync_and_plain_hold() {
+        let policy = CoalescePolicy::default();
+        let quiet = policy.resize_redraw_quiet;
+        let max = policy.resize_redraw_max;
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        let mut c = Coalescer::new(policy);
+        c.note_resize(t0);
+        c.mark_immediate();
+        assert_eq!(
+            c.poll(t0, false, true, || false),
+            PublishDecision::PublishNow
+        );
+        c.record_published();
+
+        // Plain output at +3 ms arms the 20 ms quiet hold.
+        c.note_output(ms(3));
+        assert_eq!(
+            c.poll(ms(3), false, true, || false),
+            PublishDecision::WaitUntil(ms(3) + quiet)
+        );
+
+        // Completed atomic DEC 2026 frame at +5 ms clears the quiet hold and publishes at once.
+        c.note_sync_frame_completed();
+        assert_eq!(
+            c.held_until(ms(5), false, || false),
+            None,
+            "completed atomic DEC 2026 redraw inside resize_hold_until must not be held for quiet"
+        );
+        assert_eq!(
+            c.poll(ms(5), false, true, || false),
+            PublishDecision::PublishNow
+        );
+        c.record_published();
+
+        // Multiple rapid completed atomic DEC 2026 frames inside the 300 ms window publish at 0 ms.
+        for &offset in &[15u64, 25, 35] {
+            c.note_sync_frame_completed();
+            assert_eq!(c.held_until(ms(offset), false, || false), None);
+            assert_eq!(
+                c.poll(ms(offset), false, true, || false),
+                PublishDecision::PublishNow
+            );
+            c.record_published();
+        }
+
+        // Blank cleared screen still holds until `resize_redraw_max` even on `note_sync_frame_completed`.
+        c.note_sync_frame_completed();
+        assert_eq!(
+            c.held_until(ms(45), false, || true),
+            Some(t0 + max),
+            "blank screen inside resize hold must stay held until resize_redraw_max"
+        );
+        assert_eq!(
+            c.poll(ms(45), false, true, || true),
+            PublishDecision::WaitUntil(t0 + max)
+        );
+
+        // Active mid-sync (`sync_output == true`) still holds for `sync_timeout`.
+        assert_eq!(
+            c.held_until(ms(50), true, || false),
+            Some(ms(50) + policy.sync_timeout)
+        );
+        assert_eq!(
+            c.poll(ms(50), true, true, || false),
+            PublishDecision::WaitUntil(ms(50) + policy.sync_timeout)
+        );
+
+        // Without room, a completed atomic DEC 2026 frame still waits in WaitRoom.
+        c.note_sync_frame_completed();
+        assert_eq!(
+            c.poll(ms(55), false, false, || false),
+            PublishDecision::WaitRoom
+        );
+        assert_eq!(
+            c.poll(ms(56), false, true, || false),
+            PublishDecision::PublishNow
+        );
+        c.record_published();
+
+        // Because `resize_hold_until` stays benignly armed until `t0 + max`, subsequent plain
+        // unframed output inside the window still observes the 20 ms quiet hold.
+        c.note_output(ms(70));
+        assert_eq!(
+            c.poll(ms(70), false, true, || false),
+            PublishDecision::WaitUntil(ms(70) + quiet)
         );
     }
 }

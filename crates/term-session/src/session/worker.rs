@@ -980,16 +980,21 @@ impl SessionWorker {
         if had_clipboard {
             self.coalescer.mark_dirty();
         }
-        if self.visible() {
-            self.coalescer.note_output(Instant::now());
-        }
         self.output_since_resize_ask = true;
-        clear_opens_frame(
+        let sync_completed = clear_opens_frame(
             bytes,
             in_frame_before,
             &mut self.uses_sync_frames,
             &mut self.clear_awaits_frame,
-        );
+        ) && !self.vt.synchronized_output()
+            && !self.clear_awaits_frame;
+        if self.visible() {
+            if sync_completed {
+                self.coalescer.note_sync_frame_completed();
+            } else {
+                self.coalescer.note_output(Instant::now());
+            }
+        }
     }
 
     fn may_paint(&self) -> bool {
@@ -1075,7 +1080,8 @@ impl SessionWorker {
             // The answer to a request for scrollback: it left the credit as it was.
             self.credit_owed = owed_before;
         }
-        if frame.header.uses_sync() {
+        let frame_uses_sync = frame.header.uses_sync();
+        if frame_uses_sync {
             // A program opened a synchronized update since the last frame. (The daemon holds
             // an open update itself, so a frame that says `SYNC_ACTIVE` is rare now; this is
             // how the session knows to keep back a screen such a program has just emptied.)
@@ -1146,7 +1152,17 @@ impl SessionWorker {
             self.on_whole_screen(applied.view);
         } else {
             if self.visible() {
-                self.coalescer.note_output(now);
+                // A frame that either carries `USES_SYNC` (daemon-coalesced `?2026h...?2026l`)
+                // or closes an open `SYNC_ACTIVE` episode (`prev_sync && !next_sync`) is an
+                // atomic DEC 2026 redraw boundary: skip the 20 ms `resize_redraw_quiet` stall
+                // while still letting `Coalescer` enforce room, `clear_awaits_frame`, and
+                // `blank_since_resize`.
+                let sync_completed = (frame_uses_sync || prev_sync) && !next_sync;
+                if sync_completed {
+                    self.coalescer.note_sync_frame_completed();
+                } else {
+                    self.coalescer.note_output(now);
+                }
             }
             self.output_since_resize_ask = true;
         }
@@ -3415,6 +3431,225 @@ mod tests {
         assert_eq!(
             slot.meta.state_event.as_ref().map(|s| (s.cols, s.rows)),
             Some((100, 30))
+        );
+    }
+
+    /// Inside `resize_hold_until`, a completed atomic DEC 2026 `CELLS` redraw (`USES_SYNC` with
+    /// `!SYNC_ACTIVE`, or the closing edge `prev_sync && !next_sync`) skips the 20 ms
+    /// `resize_redraw_quiet` stall and publishes at once, while mid-sync (`SYNC_ACTIVE`),
+    /// blank/cleared screens (`blank_since_resize` / `clear_awaits_frame`), non-sync frames, and
+    /// `!has_room` keep their existing hold rules.
+    #[test]
+    fn post_resize_completed_atomic_sync_cells_skips_quiet_hold_while_guards_remain() {
+        use std::time::Duration;
+        use termd_client::cells::cells_flags;
+
+        let shared = dummy_shared();
+        let mut worker = live_cells_worker(&shared);
+        let policy = worker.policy;
+        let quiet = policy.resize_redraw_quiet;
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        let full_a = "A".repeat(60);
+        worker.on_state_at(state_event_sized(1, 80, 24), t0);
+        worker.on_cells_at(
+            &cells_payload_sized(1, cells_flags::FULL, 80, 24, &full_a),
+            t0,
+        );
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        shared.room.set_state(room::FREE);
+
+        // Resize at +1 ms arms `resize_hold_until = ms(1) + 300 ms`; resized FULL publishes at once.
+        worker.coalescer.note_resize(ms(1));
+        worker.text_at_resize = worker.text_weight();
+        worker.output_since_resize_ask = false;
+        worker.on_state_at(state_event_sized(2, 100, 30), ms(1));
+        worker.on_cells_at(
+            &cells_payload_sized(1, cells_flags::FULL, 100, 30, &full_a),
+            ms(1),
+        );
+        assert_eq!(worker.decide(ms(1), false), PublishDecision::PublishNow);
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        shared.room.set_state(room::FREE);
+        let cap = ms(1) + policy.resize_redraw_max;
+
+        // (a1) Single-burst completed atomic DEC 2026 redraw (`USES_SYNC`, `!SYNC_ACTIVE`,
+        //      non-blank) at +5 ms publishes immediately (NO 20 ms `resize_redraw_quiet` stall!).
+        let full_b = "B".repeat(60);
+        worker.on_cells_at(
+            &cells_payload_sized(2, cells_flags::USES_SYNC, 100, 30, &full_b),
+            ms(5),
+        );
+        assert!(!worker.sync_active());
+        assert_eq!(
+            worker.decide(ms(5), worker.sync_active()),
+            PublishDecision::PublishNow,
+            "completed atomic DEC 2026 redraw inside resize hold must publish at 0 ms delay"
+        );
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        assert_eq!(
+            screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
+            full_b
+        );
+        shared.room.set_state(room::FREE);
+
+        // (a2) Multiple rapid completed atomic DEC 2026 frames inside the 300 ms window all
+        //      publish immediately at 0 ms delay.
+        for (idx, offset) in [(3u64, 15u64), (4, 25), (5, 35)] {
+            let line = format!("{}frame-{idx}", "C".repeat(52));
+            worker.on_cells_at(
+                &cells_payload_sized(idx, cells_flags::USES_SYNC, 100, 30, &line),
+                ms(offset),
+            );
+            assert_eq!(
+                worker.decide(ms(offset), worker.sync_active()),
+                PublishDecision::PublishNow,
+                "rapid atomic DEC 2026 frame {idx} at +{offset}ms must publish immediately"
+            );
+            worker.publish(false, true, true);
+            worker.coalescer.record_published();
+            shared.room.set_state(room::FREE);
+        }
+
+        // (a3) Multi-frame DEC 2026: mid-sync (`SYNC_ACTIVE = 1`) at +50 ms MUST stay held, and
+        //      the closing frame (`SYNC_ACTIVE = 0`, `USES_SYNC = 0` — no new `?2026h`) at +55 ms
+        //      publishes immediately without a 20 ms quiet stall.
+        let full_mid = "M".repeat(60);
+        worker.on_cells_at(
+            &cells_payload_sized(
+                6,
+                cells_flags::SYNC_ACTIVE | cells_flags::USES_SYNC,
+                100,
+                30,
+                &full_mid,
+            ),
+            ms(50),
+        );
+        assert!(worker.sync_active());
+        assert_eq!(
+            worker.decide(ms(50), worker.sync_active()),
+            PublishDecision::WaitUntil(ms(50) + policy.sync_timeout),
+            "mid-sync SYNC_ACTIVE frame must stay held"
+        );
+        let full_closed = "D".repeat(60);
+        worker.on_cells_at(&cells_payload_sized(7, 0, 100, 30, &full_closed), ms(55));
+        assert!(!worker.sync_active());
+        assert_eq!(
+            worker.decide(ms(55), worker.sync_active()),
+            PublishDecision::PublishNow,
+            "closing edge of multi-frame DEC 2026 update must publish immediately"
+        );
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        shared.room.set_state(room::FREE);
+
+        // (b1) Blank / mostly-cleared atomic DEC 2026 frame (< 40% text, so `blank_since_resize`
+        //      is true while `has_visible_text` is still true) MUST stay held until `cap`.
+        worker.on_cells_at(
+            &cells_payload_sized(8, cells_flags::USES_SYNC, 100, 30, "S"),
+            ms(80),
+        );
+        assert!(!worker.clear_awaits_frame);
+        assert_eq!(
+            worker.decide(ms(80), worker.sync_active()),
+            PublishDecision::WaitUntil(cap),
+            "mostly-blank atomic DEC 2026 frame must still be held by blank_since_resize"
+        );
+        // Completely blank frame opens `clear_awaits_frame` and holds on `sync_timeout`.
+        worker.on_cells_at(
+            &cells_payload_sized(1, cells_flags::FULL | cells_flags::USES_SYNC, 100, 30, ""),
+            ms(90),
+        );
+        assert!(worker.clear_awaits_frame);
+        assert_eq!(
+            worker.decide(ms(90), worker.sync_active()),
+            PublishDecision::WaitUntil(ms(90) + policy.sync_timeout),
+            "completely blank atomic DEC 2026 frame must hold via clear_awaits_frame"
+        );
+        // Non-blank atomic DEC 2026 repaint clears `clear_awaits_frame` and publishes at once.
+        let full_e = "E".repeat(60);
+        worker.on_cells_at(
+            &cells_payload_sized(2, cells_flags::USES_SYNC, 100, 30, &full_e),
+            ms(95),
+        );
+        assert!(!worker.clear_awaits_frame);
+        assert_eq!(
+            worker.decide(ms(95), worker.sync_active()),
+            PublishDecision::PublishNow
+        );
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+        shared.room.set_state(room::FREE);
+
+        // (b2) Plain non-sync delta (`flags = 0`, `!prev_sync`) inside `resize_hold_until` STILL
+        //      obeys the 20 ms `resize_redraw_quiet` hold (even when `uses_sync_frames` was
+        //      latched by an earlier TUI).
+        let full_f = "F".repeat(60);
+        worker.on_cells_at(&cells_payload_sized(3, 0, 100, 30, &full_f), ms(110));
+        assert!(worker.uses_sync_frames);
+        assert_eq!(
+            worker.decide(ms(110), worker.sync_active()),
+            PublishDecision::WaitUntil(ms(110) + quiet),
+            "plain non-sync frame inside resize hold must still wait resize_redraw_quiet"
+        );
+        assert_eq!(
+            worker.decide(ms(110) + quiet, worker.sync_active()),
+            PublishDecision::PublishNow
+        );
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
+
+        // (b3) With room SPENT (`!has_room`), a completed atomic DEC 2026 redraw MUST park in
+        //      `WaitRoom` and publish immediately once room returns.
+        assert_eq!(shared.room.state(), room::SPENT);
+        let full_g = "G".repeat(60);
+        worker.on_cells_at(
+            &cells_payload_sized(4, cells_flags::USES_SYNC, 100, 30, &full_g),
+            ms(140),
+        );
+        assert_eq!(
+            worker.decide(ms(140), worker.sync_active()),
+            PublishDecision::WaitRoom
+        );
+        shared.room.set_state(room::FREE);
+        assert_eq!(
+            worker.decide(ms(142), worker.sync_active()),
+            PublishDecision::PublishNow
+        );
+
+        // (b4) Fresh non-sync worker (`!uses_sync_frames`): plain post-resize delta waits 20 ms.
+        let shared2 = dummy_shared();
+        let mut plain_worker = live_cells_worker(&shared2);
+        plain_worker.on_state_at(state_event_sized(1, 80, 24), t0);
+        plain_worker.on_cells_at(
+            &cells_payload_sized(1, cells_flags::FULL, 80, 24, &full_a),
+            t0,
+        );
+        plain_worker.publish(false, true, true);
+        plain_worker.coalescer.record_published();
+        shared2.room.set_state(room::FREE);
+
+        plain_worker.coalescer.note_resize(ms(1));
+        plain_worker.text_at_resize = plain_worker.text_weight();
+        plain_worker.on_state_at(state_event_sized(2, 100, 30), ms(1));
+        plain_worker.on_cells_at(
+            &cells_payload_sized(1, cells_flags::FULL, 100, 30, &full_a),
+            ms(1),
+        );
+        plain_worker.publish(false, true, true);
+        plain_worker.coalescer.record_published();
+        shared2.room.set_state(room::FREE);
+
+        plain_worker.on_cells_at(&cells_payload_sized(2, 0, 100, 30, &full_b), ms(5));
+        assert!(!plain_worker.uses_sync_frames);
+        assert_eq!(
+            plain_worker.decide(ms(5), false),
+            PublishDecision::WaitUntil(ms(5) + quiet),
+            "non-sync program must still wait resize_redraw_quiet"
         );
     }
 }
