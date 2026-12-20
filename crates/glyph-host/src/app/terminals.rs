@@ -2699,7 +2699,11 @@ mod tests {
     use std::sync::mpsc;
 
     use serde_json::json;
-    use termd_client::frame::{self, ty, FrameDecoder, RepaintHead};
+    use termd_client::cells::{
+        cells_flags, encode_cells, CellsFrame, CellsHeader, WireCell, WireCursorShape, WireRow,
+        WireStyle, CELLS_FORMAT_VER,
+    };
+    use termd_client::frame::{self, ty, FrameDecoder};
 
     use super::*;
     use crate::app::control::tests::{private_dir, test_app, test_app_waking};
@@ -2965,15 +2969,17 @@ mod tests {
             while let Ok(n @ 1..) = sock.read(&mut buf) {
                 frames.feed(&buf[..n]);
                 while let Some(got) = frames.next_frame().expect("a whole frame") {
-                    let reply = if got.ty == ty::REQUEST {
-                        scripted_reply(&got.payload, &refuse)
-                    } else {
-                        let welcome = json!({
-                            "proto": [1, 6], "daemon": "g3d-termd/scripted", "engine": "none",
-                            "ns": "scripted", "features": ["raw", "view", "terminals_follow"], "max_frame": 16 << 20,
-                            "instance": "scripted", "generation": 1,
-                        });
-                        frame::encode_json(ty::WELCOME, 0, &welcome)
+                    let reply = match got.ty {
+                        ty::REQUEST => scripted_reply(&got.payload, &refuse),
+                        ty::HELLO => {
+                            let welcome = json!({
+                                "proto": [1, 14], "daemon": "g3d-termd/scripted", "engine": "none",
+                                "ns": "scripted", "features": ["raw", "cells", "view", "terminals_follow"],
+                                "max_frame": 16 << 20, "instance": "scripted", "generation": 1,
+                            });
+                            frame::encode_json(ty::WELCOME, 0, &welcome)
+                        }
+                        _ => continue,
                     };
                     if sock.write_all(&reply).is_err() {
                         return;
@@ -3003,13 +3009,45 @@ mod tests {
         };
         let mut out = frame::encode_json(ty::REPLY, 0, &body);
         if request["op"] == "subscribe" {
-            let head = RepaintHead {
-                seq: 1,
-                cols: 80,
-                rows: 24,
-                flags: 0,
+            let cells: Vec<WireCell> = "still here"
+                .chars()
+                .map(|c| WireCell {
+                    content: u32::from(c),
+                    style_idx: 0,
+                    width: 1,
+                })
+                .collect();
+            let frame = CellsFrame {
+                header: CellsHeader {
+                    seq: 1,
+                    frame_id: 1,
+                    cols: 80,
+                    rows: 24,
+                    flags: cells_flags::FULL,
+                    cursor_col: 0,
+                    cursor_row: 0,
+                    cursor_flags: CellsHeader::pack_cursor_flags(
+                        true,
+                        false,
+                        false,
+                        WireCursorShape::Block,
+                        false,
+                    ),
+                    format_ver: CELLS_FORMAT_VER,
+                    dirty_row_count: 1,
+                },
+                scroll: None,
+                colors: None,
+                styles: vec![WireStyle::DEFAULT],
+                rows: vec![WireRow {
+                    row_y: 0,
+                    flags: 0,
+                    cells,
+                }],
+                clusters: Vec::new(),
+                hyperlinks: None,
             };
-            out.extend(frame::encode_repaint(1, head, b"still here"));
+            out.extend(encode_cells(1, &frame).expect("encode cells frame"));
         }
         out
     }

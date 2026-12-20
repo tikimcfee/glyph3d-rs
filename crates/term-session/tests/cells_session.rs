@@ -1,9 +1,9 @@
 //! `CELLS` sessions (the frames of protocol 1.11, streamed by credit since 1.14) against a
-//! scripted mock `g3d-termd`: `cells` negotiation and the `raw` fallback for a daemon older than
-//! 1.14, `FULL` / delta / `HAS_SCROLL` / `VIEW` unpacking into the published `Screen`, 1.11
-//! `EVENT state` modes, 0-RTT theme switches, `frame_id` gap and malformed-frame resync (exactly
-//! one `Op::Repaint`), `bytes_parsed` from `seq`, and the downgrade to `raw` when a reconnect
-//! lands on a daemon older than 1.14.
+//! scripted mock `g3d-termd`: `cells` negotiation and refusal of daemons older than 1.14 (while
+//! explicit `SubscribeMode::Raw` stays raw), `FULL` / delta / `HAS_SCROLL` / `VIEW` unpacking
+//! into the published `Screen`, 1.11 `EVENT state` modes, 0-RTT theme switches, `frame_id` gap
+//! and malformed-frame resync (exactly one `Op::Repaint`), `bytes_parsed` from `seq`, and fatal
+//! disconnect when a `cells` reconnect lands on a daemon older than 1.14.
 //!
 //! No sleeps: every wait is on the hub's wake signal or a channel. Sockets live in short
 //! private `/tmp/g3d-cs-*` directories removed on drop.
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use term_cells::{rgb, MouseFormat, MouseTracking};
 use term_session::{
-    HubOptions, PanelConnState, Role, SessionHub, SpawnOptions, SubscribeMode, Target,
+    DaemonState, HubOptions, PanelConnState, Role, SessionHub, SpawnOptions, SubscribeMode, Target,
     TerminalSession, Theme, Welcome,
 };
 use termd_client::cells::{
@@ -142,6 +142,7 @@ fn welcome(proto: [u32; 2], cells: bool, instance: &str, generation: u64) -> Wel
 struct Mock {
     writers: mpsc::Receiver<Arc<Mutex<UnixStream>>>,
     reqs: mpsc::Receiver<serde_json::Value>,
+    credits_on_old: Arc<AtomicUsize>,
     server: Option<thread::JoinHandle<()>>,
 }
 
@@ -150,6 +151,8 @@ impl Mock {
         let listener = UnixListener::bind(&sock).unwrap();
         let (w_tx, writers) = mpsc::channel();
         let (r_tx, reqs) = mpsc::channel();
+        let credits_on_old = Arc::new(AtomicUsize::new(0));
+        let credits_on_old_bg = Arc::clone(&credits_on_old);
         let server = thread::spawn(move || {
             for w in welcomes {
                 let Ok((mut s, _)) = listener.accept() else {
@@ -165,6 +168,7 @@ impl Mock {
                 let _ = w_tx.send(Arc::clone(&writer));
                 while let Some(f) = read_frame(&mut s, &mut dec) {
                     if f.ty == ty::CREDIT && w.proto < [1, 14] {
+                        credits_on_old_bg.fetch_add(1, Ordering::Relaxed);
                         // What a daemon older than 1.14 does with a frame type it does not
                         // know: an error, and the connection is over.
                         let err = serde_json::json!({
@@ -210,6 +214,7 @@ impl Mock {
         Self {
             writers,
             reqs,
+            credits_on_old,
             server: Some(server),
         }
     }
@@ -743,23 +748,78 @@ fn hidden_cursor_position_hidden_panel_kitty_clear_and_lag_resync_work_end_to_en
 }
 
 #[test]
-fn auto_falls_back_to_raw_on_a_daemon_older_than_1_14_and_raw_mode_never_asks_for_cells() {
+fn auto_and_cells_refuse_a_daemon_older_than_1_14_without_subscribing() {
     let wake = Arc::new(WakeSignal::default());
-    // A daemon older than 1.14, with no cells at all (1.10) or with cells it sends without
-    // being granted them (1.13): Auto subscribes raw and keeps `history_rows`.
-    for (proto, has_cells) in [([1, 10], false), ([1, 13], true)] {
-        let scratch = ScratchDir::new("fallback");
+    // Neither `SubscribeMode::Auto` nor `SubscribeMode::Cells` falls back to raw against a
+    // daemon older than 1.14 (with no cells at 1.10, or unpaced cells at 1.13). Both fail
+    // locally naming 1.14 and the upgrade before sending `subscribe` or `create`.
+    for mode in [SubscribeMode::Auto, SubscribeMode::Cells] {
+        for (proto, has_cells) in [([1, 10], false), ([1, 13], true)] {
+            let scratch = ScratchDir::new("refuse");
+            let mock = Mock::start(
+                scratch.socket(),
+                vec![welcome(proto, has_cells, "i", 1)],
+                8,
+                2,
+            );
+            let hub = open_hub(&scratch.socket(), mode, &wake);
+            let w = mock.writer();
+
+            let attach_err = hub
+                .attach_with_role("t1", Role::Attach, None, 50)
+                .err()
+                .expect("attach to < 1.14 must fail")
+                .to_string();
+            assert!(
+                attach_err.contains("1.14") && attach_err.contains("upgrade"),
+                "{mode:?} {proto:?} attach: {attach_err}"
+            );
+
+            let spawn_err = hub
+                .spawn(&SpawnOptions::shell("t2", 8, 2))
+                .err()
+                .expect("spawn on < 1.14 must fail")
+                .to_string();
+            assert!(
+                spawn_err.contains("1.14") && spawn_err.contains("upgrade"),
+                "{mode:?} {proto:?} spawn: {spawn_err}"
+            );
+
+            // Ping orders behind any request that would have been written: proves zero
+            // `subscribe` or `create` requests reached the older daemon.
+            hub.client().ping().expect("ping marker");
+            let (_, before) = mock.next_op("ping");
+            assert!(
+                before.is_empty(),
+                "{mode:?} {proto:?}: expected no requests before ping, saw {before:?}"
+            );
+            assert_eq!(mock.credits_on_old.load(Ordering::Relaxed), 0);
+
+            let _ = hub.stop();
+            w.lock().unwrap().shutdown(Shutdown::Both).ok();
+            drop(mock);
+        }
+    }
+}
+
+#[test]
+fn explicit_raw_mode_subscribes_raw_on_both_older_and_1_14_daemons() {
+    let wake = Arc::new(WakeSignal::default());
+    // Explicit `SubscribeMode::Raw` works on both older (`1.10`, `1.13`) and `1.14` daemons,
+    // keeping `history_rows` and parsing VT locally.
+    for (proto, has_cells) in [([1, 10], false), ([1, 13], true), ([1, 14], true)] {
+        let scratch = ScratchDir::new("explicit-raw");
         let mock = Mock::start(
             scratch.socket(),
             vec![welcome(proto, has_cells, "i", 1)],
             8,
             2,
         );
-        let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
+        let hub = open_hub(&scratch.socket(), SubscribeMode::Raw, &wake);
         let w = mock.writer();
         let mut session = hub.attach_with_role("t1", Role::Attach, None, 50).unwrap();
         let (sub, _) = mock.next_op("subscribe");
-        assert_eq!(sub["mode"], "raw", "{proto:?}");
+        assert_eq!(sub["mode"], "raw", "{proto:?}: {sub}");
         assert_eq!(sub["history_rows"], 50);
         send_state(&w, 1, 8, 2, plain_modes());
         send(
@@ -786,7 +846,7 @@ fn auto_falls_back_to_raw_on_a_daemon_older_than_1_14_and_raw_mode_never_asks_fo
         drop(mock);
     }
 
-    // A 1.14 daemon with SubscribeMode::Raw stays raw; SubscribeMode::Cells on spawn asks cells.
+    // Spawn on 1.14 honors both `SubscribeMode::Raw` and `SubscribeMode::Cells`.
     for (mode, want) in [(SubscribeMode::Raw, "raw"), (SubscribeMode::Cells, "cells")] {
         let scratch = ScratchDir::new("modes");
         let mock = Mock::start(scratch.socket(), vec![welcome([1, 14], true, "i", 1)], 8, 2);
@@ -800,32 +860,13 @@ fn auto_falls_back_to_raw_on_a_daemon_older_than_1_14_and_raw_mode_never_asks_fo
         let _ = hub.stop();
         w.lock().unwrap().shutdown(Shutdown::Both).ok();
     }
-
-    // SubscribeMode::Cells against a daemon older than 1.14 is an error that says what to do,
-    // and nothing is asked of the daemon: a cells session would grant it frames with a message
-    // it does not know.
-    let scratch = ScratchDir::new("old");
-    let mock = Mock::start(scratch.socket(), vec![welcome([1, 13], true, "i", 1)], 8, 2);
-    let hub = open_hub(&scratch.socket(), SubscribeMode::Cells, &wake);
-    let w = mock.writer();
-    let err = hub
-        .attach_with_role("t1", Role::Attach, None, 0)
-        .err()
-        .expect("cells from a 1.13 daemon is refused")
-        .to_string();
-    assert!(err.contains("1.14") && err.contains("upgrade"), "{err}");
-    assert!(
-        mock.reqs.try_iter().all(|v| v["op"] != "subscribe"),
-        "no subscribe was sent"
-    );
-    let _ = hub.stop();
-    w.lock().unwrap().shutdown(Shutdown::Both).ok();
 }
 
 #[test]
-fn a_reconnect_to_a_daemon_older_than_1_14_falls_back_to_the_local_vt() {
-    let scratch = ScratchDir::new("down");
-    // The older daemon has cells, and sends them without being granted them: not for us.
+fn a_cells_reconnect_to_a_daemon_older_than_1_14_loses_the_session_with_upgrade_error() {
+    let scratch = ScratchDir::new("down-err");
+    // The older daemon has cells, and sends them without being granted them: reconnect must
+    // fail fatally naming 1.14 and the upgrade rather than downgrading to raw.
     let mock = Mock::start(
         scratch.socket(),
         vec![
@@ -858,7 +899,88 @@ fn a_reconnect_to_a_daemon_older_than_1_14_falls_back_to_the_local_vt() {
         session.row_text(0) == "before"
     }));
 
-    // The daemon goes away; the reconnect lands on a 1.13 daemon.
+    // The 1.14 daemon goes away; the reconnect lands on a 1.13 daemon.
+    w1.lock().unwrap().shutdown(Shutdown::Both).unwrap();
+    let _w2 = mock.writer();
+    assert!(wake.wait_until(|| {
+        session.pump();
+        matches!(session.conn_state(), PanelConnState::Lost { .. })
+    }));
+    match session.conn_state() {
+        PanelConnState::Lost { detail } => {
+            assert!(
+                detail.contains("1.14") && detail.contains("upgrade"),
+                "expected 1.14 upgrade error in PanelConnState::Lost, got: {detail}"
+            );
+        }
+        other => panic!("expected PanelConnState::Lost, got {other:?}"),
+    }
+    match hub.daemon_state() {
+        DaemonState::Gone { message, .. } => {
+            assert!(
+                message.contains("1.14") && message.contains("upgrade"),
+                "expected 1.14 upgrade error in DaemonState::Gone, got: {message}"
+            );
+        }
+        other => panic!("expected DaemonState::Gone, got {other:?}"),
+    }
+
+    drop(session);
+    drop(hub);
+    drop(_w2);
+    // Server joins on drop once conn 2 sees EOF; prove zero subscribe/CREDIT reached conn 2.
+    let credits_on_old = Arc::clone(&mock.credits_on_old);
+    let leftover_reqs: Vec<_> = mock.reqs.try_iter().collect();
+    drop(mock);
+    assert!(
+        leftover_reqs.is_empty(),
+        "no subscribe or other request may reach the < 1.14 daemon: {leftover_reqs:?}"
+    );
+    assert_eq!(
+        credits_on_old.load(Ordering::Relaxed),
+        0,
+        "no CREDIT frame may reach the < 1.14 daemon"
+    );
+}
+
+#[test]
+fn a_raw_reconnect_to_a_daemon_older_than_1_14_stays_live_in_raw_mode() {
+    let scratch = ScratchDir::new("raw-down-ok");
+    let mock = Mock::start(
+        scratch.socket(),
+        vec![
+            welcome([1, 14], true, "inst", 1),
+            welcome([1, 13], true, "inst", 2),
+        ],
+        8,
+        2,
+    );
+    let wake = Arc::new(WakeSignal::default());
+    let hub = open_hub(&scratch.socket(), SubscribeMode::Raw, &wake);
+    let w1 = mock.writer();
+    let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
+    let (sub, _) = mock.next_op("subscribe");
+    assert_eq!(sub["mode"], "raw");
+    send_state(&w1, 1, 8, 2, plain_modes());
+    send(
+        &w1,
+        &frame::encode_repaint(
+            1,
+            RepaintHead {
+                seq: 10,
+                cols: 8,
+                rows: 2,
+                flags: 0,
+            },
+            b"before",
+        ),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "before"
+    }));
+
+    // Drop conn 1; explicit raw reconnects cleanly onto 1.13 and stays live.
     w1.lock().unwrap().shutdown(Shutdown::Both).unwrap();
     let w2 = mock.writer();
     let (resub, _) = mock.next_op("subscribe");
@@ -877,18 +999,12 @@ fn a_reconnect_to_a_daemon_older_than_1_14_falls_back_to_the_local_vt() {
             b"after",
         ),
     );
-    // The REPAINT alone must switch the session back to its own VT.
     assert!(wake.wait_until(|| {
         session.pump();
         session.row_text(0) == "after"
             && matches!(session.conn_state(), PanelConnState::Live { .. })
     }));
-    send(&w2, &frame::encode_output(1, 25, b"!"));
-    assert!(wake.wait_until(|| {
-        session.pump();
-        session.row_text(0) == "after!"
-            && matches!(session.conn_state(), PanelConnState::Live { .. })
-    }));
+    assert_eq!(mock.credits_on_old.load(Ordering::Relaxed), 0);
     drop(session);
     let _ = hub.stop();
     w2.lock().unwrap().shutdown(Shutdown::Both).ok();

@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use term_cells::Screen;
-use term_session::{CoalescePolicy, HubOptions, Role, SessionHub, Target};
+use term_session::{CoalescePolicy, HubOptions, Role, SessionHub, SubscribeMode, Target};
 use termd_client::frame::{self, ty, Frame, FrameDecoder, RepaintHead};
 
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -252,6 +252,7 @@ fn post_resize_repaint_and_open_sync_frame_never_publish_mid_frame() {
                 sync_timeout: Duration::from_secs(5),
                 ..CoalescePolicy::default()
             },
+            subscribe_mode: SubscribeMode::Raw,
             ..HubOptions::new(term_session::PublishPace::Taken)
         },
         Arc::new(|| {}),
@@ -460,6 +461,7 @@ fn clear_after_sync_program_exits_drops_hold_at_safety_timeout_without_lagging_l
                 sync_timeout,
                 ..CoalescePolicy::default()
             },
+            subscribe_mode: SubscribeMode::Raw,
             ..HubOptions::new(term_session::PublishPace::Taken)
         },
         wake_cb,
@@ -701,6 +703,7 @@ fn slow_open_sync_frame_past_safety_timeout_preserves_uses_sync_frames() {
                 sync_timeout,
                 ..CoalescePolicy::default()
             },
+            subscribe_mode: SubscribeMode::Raw,
             ..HubOptions::new(term_session::PublishPace::Taken)
         },
         Arc::new(|| {}),

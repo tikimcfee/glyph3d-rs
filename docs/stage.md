@@ -167,7 +167,8 @@ the display that shows them:
   as late as it can, and a terminal nobody draws costs nothing on either side: one that is not
   shown grants nothing. A frame the session holds back although there is room for it (after a
   resize, or a screen kept back for its redraw) is granted at once, because the hold has to
-  see what follows to end. A daemon older than 1.14 is subscribed `raw`: bytes, parsed here.
+  see what follows to end. A daemon older than 1.14 is refused with an upgrade error unless
+  `raw` mode is requested explicitly.
 - A synchronized update (DEC 2026) is held by the daemon, for a second at most, so the session
   is sent whole updates. What the session still keeps back is a screen such a program has
   just emptied, until the redraw arrives: the daemon says on the first frame after an update

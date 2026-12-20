@@ -72,8 +72,8 @@ pub trait WelcomeExt {
 
     /// Whether this daemon streams screens (`Mode::Cells`) the way this client reads them:
     /// feature `cells`, at protocol 1.14 or newer, where the daemon sends a subscriber its next
-    /// screen frame only when the subscriber has granted it one ([`TermdHandle::credit`]). An
-    /// older daemon is subscribed raw.
+    /// screen frame only when the subscriber has granted it one ([`TermdHandle::credit`]).
+    /// Subscribing or reconnecting a cells handle against an older daemon is an error.
     fn paces_cells(&self) -> bool;
 }
 
@@ -1142,9 +1142,9 @@ impl TermdHandle {
     /// the subscriber has shown what it was sent. One write for all of them, and no answer.
     ///
     /// While the connection is down the grants are dropped, not kept: a subscription that is
-    /// put back starts with a grant of the daemon's own. They are dropped too when the daemon
-    /// on the other end does not [`WelcomeExt::paces_cells`] (the connection came back on an
-    /// older one): such a daemon ends the connection over a frame type it does not know.
+    /// put back starts with a grant of the daemon's own. Only for the handles of `Mode::Cells`
+    /// subscriptions (protocol 1.14, [`WelcomeExt::paces_cells`]); a reconnect with a cells
+    /// handle refuses an older daemon before installing its writer, so no `CREDIT` can reach one.
     pub fn credit(&self, handles: &[u32]) -> Result<(), Error> {
         if handles.is_empty() || !self.is_writable() {
             return Ok(());
@@ -1157,13 +1157,6 @@ impl TermdHandle {
         let Some(stream) = writer_guard.as_mut() else {
             return Ok(());
         };
-        // Whose daemon this writer is: a reconnect may have landed on an older one since the
-        // grant was made (it sets the new `WELCOME` before it installs the new writer, so with
-        // the writer held this is the daemon these bytes would reach). An older daemon ends
-        // the connection for good over a frame it does not know; and the handle went raw there.
-        if !self.shared.welcome.locked().paces_cells() {
-            return Ok(());
-        }
         stream.write_all(&burst)?;
         Ok(())
     }
@@ -2531,8 +2524,8 @@ impl<'a> Restore<'a> {
             });
             self.suspend_req = Some(self.push_request(&mut burst, suspend_all));
         }
-        for mut tracked in subs {
-            let resubscribe = Op::Subscribe(self.resubscribe(&mut tracked));
+        for tracked in subs {
+            let resubscribe = Op::Subscribe(self.resubscribe(&tracked)?);
             let req = self.push_request(&mut burst, resubscribe);
             self.unanswered.insert(req, tracked);
         }
@@ -2555,18 +2548,20 @@ impl<'a> Restore<'a> {
     }
 
     /// The request that puts `tracked` back, in terms this daemon understands.
-    fn resubscribe(&self, tracked: &mut TrackedSub) -> Subscribe {
+    ///
+    /// A `Mode::Cells` handle is never downgraded to `Mode::Raw`: if the reconnected daemon does
+    /// not stream cells by credit ([`WelcomeExt::paces_cells`], protocol 1.14), the restore fails
+    /// fatally before any subscribe is written.
+    fn resubscribe(&self, tracked: &TrackedSub) -> Result<Subscribe, DisconnectFatal> {
         if tracked.mode == Mode::Cells && !self.welcome.paces_cells() {
-            // Reconnected to a daemon older than 1.14 (a downgrade): it has no cells, or cells
-            // it sends without being granted them, and would end the connection over a
-            // `CREDIT`. So resubscribe raw. The session sees `REPAINT`/`OUTPUT` again and falls
-            // back to its own VT; the tracked mode stays raw for every later reconnect.
-            eprintln!(
-                "termd-client: daemon {:?} is older than protocol 1.14 (screens by credit); \
-                 resubscribing `{}` in raw mode",
-                self.welcome.proto, tracked.id
-            );
-            tracked.mode = Mode::Raw;
+            return Err(DisconnectFatal::new(
+                None,
+                format!(
+                    "re-subscribe `{}` failed: g3d-termd {:?} ({}) does not stream cells by \
+                     credit (feature \"cells\" at protocol 1.14): upgrade it, or subscribe raw",
+                    tracked.id, self.welcome.proto, self.welcome.daemon
+                ),
+            ));
         }
         let role = if tracked.state_events && tracked.role != Role::Watch {
             // 1.10 handles always re-subscribe `Attach` so they repaint cleanly without stealing
@@ -2576,7 +2571,7 @@ impl<'a> Restore<'a> {
         } else {
             tracked.role
         };
-        Subscribe {
+        Ok(Subscribe {
             id: tracked.id.clone(),
             mode: tracked.mode,
             role,
@@ -2596,7 +2591,7 @@ impl<'a> Restore<'a> {
             suspended: (tracked.handle_suspended && self.welcome.has_feature("suspend"))
                 .then_some(true),
             last_created_at: tracked.last_created_at,
-        }
+        })
     }
 
     /// Reads until every request is answered. Anything else that arrives (`EVENT state`,
@@ -3643,12 +3638,11 @@ mod tests {
         assert_eq!(server.join().unwrap(), [(3, Some(1)), (9, Some(1))]);
     }
 
-    /// A grant is never written to a daemon older than 1.14, which ends the connection for
-    /// good over a frame type it does not know (a grant made just before the connection came
-    /// back on an older daemon is the case).
+    /// `credit` writes `CREDIT` unconditionally on a writable connection (no pre-1.14 version
+    /// guard under the writer lock) and drops grants once the connection is closed.
     #[test]
-    fn credit_writes_nothing_to_a_daemon_that_does_not_pace_cells() {
-        let scratch = ScratchDir::new("credit-old");
+    fn credit_writes_without_daemon_version_guard_and_drops_when_closed() {
+        let scratch = ScratchDir::new("credit-unconditional");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let server = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
@@ -3658,14 +3652,11 @@ mod tests {
             old.proto = [1, 13];
             s.write_all(&frame::encode_json(ty::WELCOME, 0, &old))
                 .unwrap();
-            // As a 1.13 daemon: an unknown frame type is an error and the end.
-            let mut credits = 0;
+            let mut seen = Vec::new();
             while let Some(f) = read_raw_frame(&mut s, &mut dec) {
                 if f.ty == ty::CREDIT {
-                    credits += 1;
-                    let err = serde_json::json!({"code": "bad_frame", "message": "0x04"});
-                    let _ = s.write_all(&frame::encode_json(ty::ERROR, 0, &err));
-                    break;
+                    seen.push((f.stream, frame::parse_credit(&f.payload)));
+                    continue;
                 }
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
                 assert_eq!(v["op"], "ping");
@@ -3673,40 +3664,45 @@ mod tests {
                 s.write_all(&frame::encode_json(ty::REPLY, 0, &body))
                     .unwrap();
             }
-            credits
+            seen
         });
         let client =
             Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
         assert!(!client.welcome().paces_cells());
         client.credit(&[3]).unwrap();
-        // The connection is alive and nothing but the pings reached the daemon.
         client.ping().unwrap();
-        client.ping().unwrap();
+        let handle = client.handle();
         drop(client);
-        assert_eq!(server.join().unwrap(), 0, "no CREDIT frame was written");
+        assert_eq!(
+            server.join().unwrap(),
+            [(3, Some(1))],
+            "credit must write directly without a pre-1.14 version guard"
+        );
+        // After close, grants are silently dropped as a no-op.
+        handle.credit(&[3]).unwrap();
     }
 
     #[test]
-    fn reconnect_to_a_daemon_without_cells_downgrades_the_handle_to_raw_for_good() {
+    fn reconnect_of_cells_handle_to_a_daemon_without_cells_fails_with_upgrade_error() {
         let mut no_cells = mock_welcome("i", 2, 16 << 20);
         no_cells.proto = [1, 10];
-        reconnect_downgrades_to_raw("cellsdown", no_cells);
+        reconnect_cells_refuses_older_daemon("cellsdown", no_cells);
     }
 
-    /// A daemon older than 1.14 that has cells sends them without being granted them, and
-    /// ends the connection over a `CREDIT`: the handle goes raw there too.
+    /// A daemon older than 1.14 that advertises `cells` sends them without being granted them;
+    /// reconnecting a `Mode::Cells` handle onto it must fail with a 1.14 upgrade error rather
+    /// than downgrading to `raw`, and must write neither `subscribe` nor `CREDIT` to it.
     #[test]
-    fn reconnect_to_a_daemon_older_than_1_14_downgrades_the_handle_to_raw_for_good() {
+    fn reconnect_of_cells_handle_to_a_daemon_older_than_1_14_fails_with_upgrade_error() {
         let mut unpaced = cells_welcome("i", 2);
         unpaced.proto = [1, 13];
-        reconnect_downgrades_to_raw("cellsold", unpaced);
+        reconnect_cells_refuses_older_daemon("cellsold", unpaced);
     }
 
-    fn reconnect_downgrades_to_raw(tag: &str, old: Welcome) {
+    fn reconnect_cells_refuses_older_daemon(tag: &str, old: Welcome) {
         let scratch = ScratchDir::new(tag);
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let (drop_s1_tx, drop_s1_rx) = mpsc::channel::<()>();
-        let (repaint_tx, repaint_rx) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (mut s1, _) = listener.accept().unwrap();
             let mut dec1 = FrameDecoder::default();
@@ -3720,31 +3716,24 @@ mod tests {
             drop_s1_rx.recv().unwrap();
             drop(s1);
 
-            // The older daemon.
+            // The older daemon: answers HELLO with `old` and must see zero frames afterwards.
             let (mut s2, _) = listener.accept().unwrap();
             let mut dec2 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
             s2.write_all(&frame::encode_json(ty::WELCOME, 0, &old))
                 .unwrap();
-            let resub = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let resub_val: serde_json::Value = serde_json::from_slice(&resub.payload).unwrap();
-            assert_eq!(resub_val["op"], "subscribe");
-            assert_eq!(
-                resub_val["mode"], "raw",
-                "downgraded resubscribe: {resub_val}"
-            );
-            assert!(resub_val.get("history_rows").is_none(), "{resub_val}");
-            reply_subscribe(&mut s2, &resub_val, 3);
-            // Raw lag on the downgraded handle: the legacy auto-repaint is back.
-            let lagged = serde_json::json!({"ev": "lagged", "dropped": 1, "seq": 2});
-            s2.write_all(&frame::encode_json(ty::EVENT, 3, &lagged))
-                .unwrap();
-            let repaint = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let repaint_val: serde_json::Value = serde_json::from_slice(&repaint.payload).unwrap();
-            assert_eq!(repaint_val["op"], "repaint");
-            assert_eq!(repaint_val["handle"], 3);
-            repaint_tx.send(()).unwrap();
-            let _ = read_raw_frame(&mut s2, &mut dec2);
+            let mut frames_after_welcome = Vec::new();
+            while let Some(f) = read_raw_frame(&mut s2, &mut dec2) {
+                frames_after_welcome.push(f.ty);
+                if f.ty == ty::REQUEST {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&f.payload) {
+                        if v["op"] == "subscribe" {
+                            reply_subscribe(&mut s2, &v, 3);
+                        }
+                    }
+                }
+            }
+            frames_after_welcome
         });
 
         let client =
@@ -3754,23 +3743,104 @@ mod tests {
             .unwrap();
         assert_eq!(sub.handle, 3);
         drop_s1_tx.send(()).unwrap();
-        let mut saw_lagged = false;
-        while !saw_lagged {
+
+        let mut saw_reconnecting = false;
+        let disconnected_msg = loop {
             match client
                 .events()
-                .recv_timeout(Duration::from_secs(3))
+                .recv_timeout(Duration::from_secs(5))
                 .unwrap()
             {
-                Event::Lagged { handle: 3, .. } => saw_lagged = true,
-                Event::Reconnecting { .. } | Event::Reconnected { .. } => {}
-                other => panic!("unexpected {other:?}"),
+                Event::Reconnecting { .. } => saw_reconnecting = true,
+                Event::Disconnected {
+                    restart: false,
+                    code: None,
+                    message,
+                } => break message,
+                other => panic!("unexpected event on pre-1.14 cells reconnect: {other:?}"),
             }
+        };
+        assert!(saw_reconnecting);
+        assert!(
+            disconnected_msg.contains("1.14")
+                && disconnected_msg.contains("upgrade")
+                && disconnected_msg.contains("t1"),
+            "missing 1.14/upgrade/id in disconnect message: {disconnected_msg}"
+        );
+        // Any subsequent RPC surfaces the same 1.14 upgrade error; credit is a no-op.
+        let ping_err = client.ping().unwrap_err().to_string();
+        assert!(
+            ping_err.contains("1.14") && ping_err.contains("upgrade"),
+            "ping error after disconnect: {ping_err}"
+        );
+        client.credit(&[3]).unwrap();
+        drop(client);
+        assert!(
+            server.join().unwrap().is_empty(),
+            "older daemon must receive neither subscribe nor CREDIT after WELCOME"
+        );
+    }
+
+    /// Explicit `Mode::Raw` subscriptions keep reconnecting cleanly across both older (`1.10`,
+    /// `1.13`) and `1.14` daemons.
+    #[test]
+    fn reconnect_of_explicit_raw_handle_succeeds_on_older_and_1_14_daemons() {
+        let scratch = ScratchDir::new("raw-reconn");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (drop_tx, drop_rx) = mpsc::channel::<()>();
+
+        let mut w_110 = mock_welcome("i", 2, 16 << 20);
+        w_110.proto = [1, 10];
+        let mut w_113 = cells_welcome("i", 3);
+        w_113.proto = [1, 13];
+        let w_114 = cells_welcome("i", 4);
+        let welcomes = [cells_welcome("i", 1), w_110, w_113, w_114];
+
+        let server = thread::spawn(move || {
+            for (idx, w) in welcomes.into_iter().enumerate() {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut dec = FrameDecoder::default();
+                let _ = read_raw_frame(&mut s, &mut dec).unwrap();
+                s.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                    .unwrap();
+                let sub = read_raw_frame(&mut s, &mut dec).unwrap();
+                let sub_val: serde_json::Value = serde_json::from_slice(&sub.payload).unwrap();
+                assert_eq!(sub_val["op"], "subscribe");
+                assert_eq!(sub_val["mode"], "raw", "conn {idx}: {sub_val}");
+                reply_subscribe(&mut s, &sub_val, 3);
+                s.write_all(&frame::encode_output(3, idx as u64 + 1, b"ok"))
+                    .unwrap();
+                drop_rx.recv().unwrap();
+                drop(s);
+            }
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let sub = client
+            .subscribe_with(&subscribe_raw("t1", Role::Attach))
+            .unwrap();
+        assert_eq!(sub.handle, 3);
+
+        for conn_idx in 0..4usize {
+            let mut saw_reconnected = conn_idx == 0;
+            let mut saw_output = false;
+            while !(saw_reconnected && saw_output) {
+                match client
+                    .events()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                {
+                    Event::Reconnecting { .. } => {}
+                    Event::Reconnected { .. } => saw_reconnected = true,
+                    Event::Output {
+                        handle: 3, bytes, ..
+                    } if bytes == b"ok" => saw_output = true,
+                    other => panic!("conn {conn_idx}: unexpected {other:?}"),
+                }
+            }
+            drop_tx.send(()).unwrap();
         }
-        {
-            let table = client.shared.subs.lock().unwrap();
-            assert_eq!(table.by_handle.get(&3).map(|t| t.mode), Some(Mode::Raw));
-        }
-        repaint_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         drop(client);
         server.join().unwrap();
     }

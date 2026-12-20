@@ -15,7 +15,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use term_session::{HubOptions, Role, SessionHub, Target};
+use term_session::{HubOptions, Role, SessionHub, SubscribeMode, Target};
 use termd_client::frame::{self, ty, Frame, FrameDecoder, RepaintHead};
 use termd_client::{Key, KeyAction};
 
@@ -192,7 +192,10 @@ fn blocked_paste_on_one_terminal_does_not_block_other_terminals_or_kill() {
 
     let hub = SessionHub::connect_with(
         &Target::socket(scratch.socket()),
-        HubOptions::new(term_session::PublishPace::Taken),
+        HubOptions {
+            subscribe_mode: SubscribeMode::Raw,
+            ..HubOptions::new(term_session::PublishPace::Taken)
+        },
         Arc::new(|| {}),
     )
     .expect("connect mock hub");

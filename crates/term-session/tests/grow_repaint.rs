@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use term_session::{HubOptions, Role, SessionHub, Target, DEFAULT_GROW_REPAINT_SETTLE};
+use term_session::{
+    HubOptions, Role, SessionHub, SubscribeMode, Target, DEFAULT_GROW_REPAINT_SETTLE,
+};
 use termd_client::frame::{self, ty, Frame, FrameDecoder, RepaintHead};
 
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -236,7 +238,10 @@ fn drag(proto: [u32; 2], after: AfterSize) -> (usize, usize) {
     let mock = mock_daemon(proto, after);
     let hub = SessionHub::connect_with(
         &Target::socket(mock.socket()),
-        HubOptions::new(term_session::PublishPace::Taken),
+        HubOptions {
+            subscribe_mode: SubscribeMode::Raw,
+            ..HubOptions::new(term_session::PublishPace::Taken)
+        },
         Arc::new(|| {}),
     )
     .expect("connect to the mock");

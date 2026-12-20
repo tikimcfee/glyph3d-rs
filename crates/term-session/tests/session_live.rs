@@ -426,9 +426,8 @@ fn flood_single_terminal_and_key_during_flood() {
         let stats = session.stats();
         let parsed = stats.bytes_parsed;
         let exited = session.exit_status().is_some();
-        // Every byte is accounted for in cells mode (the daemon counts them). A raw
-        // subscription to a daemon older than 1.14 may be resynced past some of the flood.
-        let all_bytes = parsed >= 14_888_890 || stats.cells_frames == 0;
+        // Every byte is accounted for in cells mode (the daemon counts them).
+        let all_bytes = parsed >= 14_888_890;
         let done = session.exit_status().and_then(|e| e.code) == Some(0)
             && last_non_empty_line(&session) == "2000000"
             && all_bytes;

@@ -46,13 +46,13 @@ pub enum DaemonState {
 /// Which `subscribe.mode` a [`SessionHub`] asks for on the terminals it shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SubscribeMode {
-    /// `cells` (`CELLS` frames, no local VT parse) when the daemon streams them by credit
-    /// (`WelcomeExt::paces_cells`: feature `cells` at protocol 1.14 or newer); otherwise `raw`,
-    /// logged loudly once per hub.
+    /// `cells` (`CELLS` frames paced by client credit, no local VT parse); requires a daemon
+    /// advertising [`WelcomeExt::paces_cells`] (feature `cells` at protocol 1.14 or newer), and
+    /// fails with an error before anything is asked of an older daemon.
     #[default]
     Auto,
     /// Always `raw`: `g3d-termd` sends PTY bytes and the session parses them with `glyph-vt`
-    /// (differential parity tests, and what a daemon older than 1.14 gets).
+    /// (for differential parity tests and explicit raw consumers).
     Raw,
     /// Always `cells`; with a daemon that does not stream them by credit the subscribe is an
     /// error here, before anything is asked of the daemon.
@@ -215,8 +215,6 @@ pub(crate) struct HubInner {
     closing: AtomicBool,
     theme: Mutex<Theme>,
     options: HubOptions,
-    /// The `SubscribeMode::Auto` fallback to `raw` was already logged for this hub.
-    cells_fallback_logged: AtomicBool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -248,44 +246,27 @@ impl HubInner {
         self.options.pace
     }
 
-    /// The one cells-vs-raw negotiation for every subscribe this hub sends
+    /// The one cells-vs-raw check for every subscribe this hub sends
     /// ([`SessionHub::spawn`] and every attach path through `prepare_subscribe`).
     ///
-    /// A `raw` request becomes `cells` under [`SubscribeMode::Cells`], or under
-    /// [`SubscribeMode::Auto`] when the daemon streams cells as this client reads them
-    /// ([`WelcomeExt::paces_cells`]: feature `cells` at protocol 1.14 or newer); `history_rows`
-    /// is dropped from a `cells` request (the daemon ignores it; scrollback comes from
-    /// `Op::View`).
+    /// A `raw` request becomes `cells` under [`SubscribeMode::Auto`] and
+    /// [`SubscribeMode::Cells`]; `history_rows` is dropped from a `cells` request (the daemon
+    /// ignores it; scrollback comes from `Op::View`). [`SubscribeMode::Raw`] leaves a raw
+    /// request raw.
     ///
-    /// A daemon that does not, under `Auto`, is subscribed raw (logged once per hub). Under
-    /// `Cells`, and for a request that asks for cells itself, that is an error: a session in
-    /// cells mode grants the daemon each screen frame, and an older daemon ends the connection
-    /// over a frame it does not know.
+    /// Any `cells` request against a daemon that does not stream cells by credit
+    /// ([`WelcomeExt::paces_cells`]: feature `cells` at protocol 1.14 or newer) is an error
+    /// before anything is asked of the daemon: a cells session grants the daemon each screen
+    /// frame, and an older daemon ends the connection over a frame it does not know.
     pub(crate) fn negotiate_mode(
         &self,
         req: &mut Subscribe,
         welcome: &Welcome,
     ) -> Result<(), Error> {
         if req.mode == Mode::Raw {
-            let cells = match self.options.subscribe_mode {
-                SubscribeMode::Raw => false,
-                SubscribeMode::Cells => true,
-                SubscribeMode::Auto => {
-                    let supported = welcome.paces_cells();
-                    if !supported && !self.cells_fallback_logged.swap(true, Ordering::Relaxed) {
-                        let msg = format!(
-                            "g3d-termd {:?} ({}) does not stream cells by credit (feature \
-                             \"cells\" at protocol 1.14); subscribing raw and parsing VT locally",
-                            welcome.proto, welcome.daemon
-                        );
-                        log::warn!("{msg}");
-                        eprintln!("term-session: {msg}");
-                    }
-                    supported
-                }
-            };
-            if cells {
-                req.mode = Mode::Cells;
+            match self.options.subscribe_mode {
+                SubscribeMode::Raw => {}
+                SubscribeMode::Auto | SubscribeMode::Cells => req.mode = Mode::Cells,
             }
         }
         if req.mode == Mode::Cells {
@@ -428,7 +409,6 @@ impl SessionHub {
             closing: AtomicBool::new(false),
             theme: Mutex::new(options.theme.clone()),
             options,
-            cells_fallback_logged: AtomicBool::new(false),
             wake,
         });
 
@@ -993,7 +973,10 @@ mod tests {
         let wake_tx = Mutex::new(wake_tx);
         let hub = SessionHub::connect_with(
             &target,
-            HubOptions::new(crate::PublishPace::Taken),
+            HubOptions {
+                subscribe_mode: SubscribeMode::Raw,
+                ..HubOptions::new(crate::PublishPace::Taken)
+            },
             Arc::new(move || {
                 let _ = wake_tx.locked().send(());
             }),
@@ -1459,7 +1442,10 @@ mod tests {
 
         let hub3 = SessionHub::connect_with(
             &target,
-            HubOptions::new(crate::PublishPace::Taken),
+            HubOptions {
+                subscribe_mode: SubscribeMode::Raw,
+                ..HubOptions::new(crate::PublishPace::Taken)
+            },
             Arc::new(|| {}),
         )
         .expect("connect hub3");

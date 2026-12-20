@@ -101,8 +101,7 @@ pub(super) struct SessionWorker {
     vt_errors_since_publish: u64,
     parsed_in_batch: u64,
 
-    /// The subscription is in `mode: "cells"` (protocol 1.11). A `REPAINT` or `OUTPUT` after a
-    /// downgrade reconnect turns it off.
+    /// The subscription is in `mode: "cells"` (protocol 1.14), fixed for the life of the session.
     cells_active: bool,
     cells_state: CellsState,
     cells_fill: PendingFillDelta,
@@ -370,6 +369,10 @@ impl SessionWorker {
         if !self.visible() || !std::mem::take(&mut self.credit_owed) {
             return;
         }
+        debug_assert!(
+            self.cells_active,
+            "credit is only granted on Mode::Cells subscriptions"
+        );
         if let Some(hub) = self.hub_weak.upgrade() {
             self.shared.grants.fetch_add(1, Ordering::Relaxed);
             hub.send_credit(self.handle);
@@ -948,12 +951,8 @@ impl SessionWorker {
     }
 
     fn on_output(&mut self, bytes: &[u8]) {
-        if !self.conn_state.is_live() || self.gap.wanted {
+        if !self.conn_state.is_live() || self.gap.wanted || self.cells_active {
             return;
-        }
-        if self.cells_active {
-            // Raw bytes on a cells session: the handle was resubscribed raw.
-            self.leave_cells_mode();
         }
         self.parsed_in_batch += bytes.len() as u64;
         let in_frame_before = self.vt.synchronized_output();
@@ -991,24 +990,13 @@ impl SessionWorker {
         );
     }
 
-    fn leave_cells_mode(&mut self) {
-        self.cells_active = false;
-        self.credit_owed = false;
-        self.cells_state.reset();
-        self.cells_fill.take();
-    }
-
     fn may_paint(&self) -> bool {
         self.pending_live.is_some() || self.conn_state.is_live()
     }
 
     fn on_repaint(&mut self, cols: u16, rows: u16, view: bool, bytes: &[u8]) {
-        if !self.may_paint() {
+        if !self.may_paint() || self.cells_active {
             return;
-        }
-        if self.cells_active {
-            // A downgrade reconnect resubscribed this handle raw.
-            self.leave_cells_mode();
         }
         self.parsed_in_batch += bytes.len() as u64;
         self.gap_closed();
@@ -1252,6 +1240,7 @@ impl SessionWorker {
         self.deferred_unsuspend_resize = None;
         self.pending_live = None;
         self.shared.pending_live.store(false, Ordering::Release);
+        self.credit_owed = false;
         self.awaiting_unsuspend_state = false;
         self.saw_unsuspended_state_while_hidden = false;
         self.shared
@@ -1349,6 +1338,7 @@ impl SessionWorker {
         self.deferred_unsuspend_resize = None;
         self.pending_live = None;
         self.shared.pending_live.store(false, Ordering::Release);
+        self.credit_owed = false;
         self.awaiting_unsuspend_state = false;
         self.saw_unsuspended_state_while_hidden = false;
         self.shared
@@ -2410,9 +2400,9 @@ mod tests {
 
     /// Every screen frame the daemon sends uses up the subscription's credit, so the worker
     /// owes a grant for each, whatever it makes of the frame: except the answer to a request
-    /// for scrollback, which the daemon does not count. Nothing stays owed on a subscription
-    /// that is gone: one that went raw, or one the connection dropped (it is put back with a
-    /// grant of the daemon's own).
+    /// for scrollback, which the daemon does not count. Nothing stays owed once the connection
+    /// drops (on reconnect it is put back with a grant of the daemon's own; on disconnect it is
+    /// over).
     #[test]
     fn a_grant_is_owed_for_a_screen_frame_and_not_for_a_view_reply() {
         use termd_client::cells::cells_flags;
@@ -2444,15 +2434,15 @@ mod tests {
         worker.on_cells(b"not a frame");
         assert!(worker.credit_owed);
 
-        // The subscription went raw (a reconnect to an older daemon): no grants there.
-        worker.on_repaint(80, 24, false, b"raw");
-        assert!(!worker.cells_active);
+        // The connection dropped recoverably.
+        worker.on_reconnecting();
         assert!(!worker.credit_owed);
 
-        // The connection dropped.
+        // The connection ended permanently.
+        worker.on_reconnected(Some("inst".to_owned()), Some(2));
         worker.on_cells(&cells_payload(1, cells_flags::FULL, 'b'));
         assert!(worker.credit_owed);
-        worker.on_reconnecting();
+        worker.on_disconnected(None, "older daemon".to_owned());
         assert!(!worker.credit_owed);
     }
 
@@ -2462,6 +2452,7 @@ mod tests {
     fn a_hidden_terminal_keeps_its_grant_owed() {
         let shared = dummy_shared();
         let mut worker = live_worker(&shared, Role::Own);
+        worker.cells_active = true;
         worker.credit_owed = true;
 
         worker.panel_visible = false;
