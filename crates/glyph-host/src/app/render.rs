@@ -69,6 +69,7 @@ struct PreparedOutputFrame {
     built_huds: Vec<BuiltHudLayer>,
     elapsed: f32,
     hud_build_ms: f64,
+    reconfigure_before_acquire: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,48 +148,61 @@ struct AtlasFollowers<'a> {
 
 /// Maximum consecutive bounded retries after `CurrentSurfaceTexture::Timeout` on a renderable
 /// output before giving up. On a transient timeout (within the bound), Stage schedules one retry
-/// redraw without granting `frame_presented()`. Once retries are exhausted, Stage clears
-/// `needs_redraw` (preventing spin loops) and grants `prepared` terminals so their taken screens
-/// are not stranded; their next commit retries acquire at the program's rate.
+/// redraw without granting `frame_presented()`. Once retries are exhausted, Stage enters
+/// `acquire_held` (holding the output at 0 Hz like an occluded one, with no redraws and no
+/// terminal grants) until a recovery event triggers a single reconfiguring retry.
 pub(super) const MAX_ACQUIRE_TIMEOUT_RETRIES: u8 = 1;
 
 /// Maximum consecutive bounded reconfigure + redraw retries after
 /// `CurrentSurfaceTexture::{Lost, Outdated}` on a renderable output before giving up. Once
-/// retries are exhausted (e.g. an unrecoverable `Lost` surface), Stage stops reconfiguring,
-/// clears `needs_redraw` (preventing a 100% CPU spin), and grants `prepared` terminals so they
-/// are not stranded.
+/// retries are exhausted, Stage enters `acquire_held` (clearing `needs_redraw`, stopping
+/// commits from waking the output, and granting nothing) with `reconfigure_before_retry` armed
+/// so the next recovery event tries once after reconfiguring the surface.
 pub(super) const MAX_ACQUIRE_RECONFIGURE_RETRIES: u8 = 2;
 
 /// Outcome of attempting to acquire the current swapchain texture for one output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AcquireOutcome {
     /// Surface lost or outdated (`Lost`, `Outdated`): reconfigure and schedule at most
-    /// [`MAX_ACQUIRE_RECONFIGURE_RETRIES`] bounded retry redraws while renderable, then clear
-    /// `needs_redraw` and grant `prepared` terminals if failures persist so a lost surface
-    /// cannot spin the loop or strand terminals.
+    /// [`MAX_ACQUIRE_RECONFIGURE_RETRIES`] bounded retry redraws while renderable, then enter
+    /// `acquire_held` (0 Hz, no grants, `reconfigure_before_retry = true`) if failures persist
+    /// so a lost or stale surface cannot spin the loop.
     Reconfigure,
     /// Swapchain acquire timed out (`Timeout`): schedule at most [`MAX_ACQUIRE_TIMEOUT_RETRIES`]
     /// bounded retry redraw while renderable so a transient timeout still delivers the pending
-    /// screen and grants `frame_presented()`, then clear `needs_redraw` and grant `prepared`
-    /// terminals if timeouts persist. In winit 0.30.13, `WindowEvent::Occluded` is emitted on
-    /// X11 and macOS only (Wayland emits no `Occluded` event; `pre_present_notify()` holds back
-    /// `RedrawRequested` on hidden Wayland surfaces via compositor frame callbacks).
+    /// screen and grants `frame_presented()`, then enter `acquire_held` (0 Hz, no grants,
+    /// `reconfigure_before_retry = true`) if timeouts persist so a broken output cannot block
+    /// the main thread on repeated 1 s timeouts. In winit 0.30.13, `WindowEvent::Occluded` is
+    /// emitted on X11 and macOS only (Wayland emits no `Occluded` event; `pre_present_notify()`
+    /// holds back `RedrawRequested` on hidden Wayland surfaces via compositor frame callbacks).
     Timeout,
-    /// Swapchain reported occluded (`Occluded`): clear `needs_redraw` without spinning and do
-    /// NOT grant `prepared` terminals — the output stays at 0 Hz until
-    /// `WindowEvent::Occluded(false)` arrives (macOS/X11).
+    /// Swapchain reported occluded (`Occluded`): enter `acquire_held` without spinning and do
+    /// NOT grant terminals — the output stays at 0 Hz until `WindowEvent::Occluded(false)` or
+    /// another recovery event triggers a single reconfiguring retry.
     Occluded,
-    /// Swapchain validation error (`Validation`): clear `needs_redraw` without spinning and
-    /// grant `prepared` terminals when renderable so taken screens are not stranded.
+    /// Swapchain validation error (`Validation`): immediately enter `acquire_held` (0 Hz, no
+    /// grants, `reconfigure_before_retry = true`) without spinning.
     Validation,
 }
 
 /// Recovery actions for a failed swapchain texture acquire.
+///
+/// Failed acquires NEVER grant `frame_presented()` to terminals: Stage grants terminals in only
+/// three places (`finish_presented_output`, `capture_output_png_inner`, and
+/// `grant_shown_terminals_without_present`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AcquireRecovery {
     pub(super) reconfigure: bool,
     pub(super) request_redraw: bool,
-    pub(super) grant_prepared: bool,
+}
+
+/// Preflight decision returned by [`begin_output_render`] when an output may proceed into
+/// frame preparation and `get_current_texture()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OutputRenderPreflight {
+    /// Whether `render_output` must reconfigure the swapchain surface *before* calling
+    /// `get_current_texture()` (recovery retry after an acquire give-up).
+    pub(super) reconfigure_before_acquire: bool,
 }
 
 /// Classify a `wgpu::Surface::get_current_texture()` result into either a drawable
@@ -208,28 +222,67 @@ pub(super) fn classify_surface_acquire(
     }
 }
 
-/// Preflight gate before snapshot and `get_current_texture()`: returns `true` only when `state`
-/// is renderable (neither occluded nor `0x0`). Otherwise clears `needs_redraw = false` so
-/// `defer_paced_anim` is never poisoned and the caller skips acquire/present completely.
-pub(super) fn begin_output_render(state: &mut crate::screens::OutputDrawState) -> bool {
-    if !state.is_renderable() {
-        state.clear_redraw();
-        return false;
+/// Preflight gate before snapshot and `get_current_texture()`: returns `Some(preflight)` when
+/// `state` is visible and non-zero. Returns `None` (and clears `needs_redraw`) when occluded or
+/// `0x0` so `defer_paced_anim` is never poisoned and acquire/present are skipped completely.
+///
+/// While `state.acquire_held` is `true`, Stage never calls `window.request_redraw()`; therefore
+/// a `RedrawRequested` arriving here came from the OS/compositor, so preflight releases hold for
+/// a single reconfiguring retry (`acquire_retry_once = true`, `reconfigure_before_acquire = true`).
+pub(super) fn begin_output_render(
+    state: &mut crate::screens::OutputDrawState,
+) -> Option<OutputRenderPreflight> {
+    if state.occluded || state.inner_size.0 == 0 || state.inner_size.1 == 0 {
+        if state.acquire_retry_once {
+            state.enter_acquire_hold();
+        } else {
+            state.clear_redraw();
+        }
+        return None;
     }
-    true
+    if state.acquire_held {
+        state.acquire_held = false;
+        state.acquire_retry_once = true;
+        state.reconfigure_before_retry = true;
+    }
+    let reconfigure_before_acquire = std::mem::take(&mut state.reconfigure_before_retry);
+    Some(OutputRenderPreflight {
+        reconfigure_before_acquire,
+    })
 }
 
-/// Apply a failed `get_current_texture()` outcome onto `state`, reporting whether to reconfigure,
-/// whether to call `window.request_redraw()` (only when renderable and within bounded retries),
-/// and whether to grant `frame_presented()` to the frame's `prepared` terminals (only when giving
-/// up for good on a renderable output — never on `Occluded` or while occluded/`0x0`).
+/// Apply a failed `get_current_texture()` outcome onto `state`, reporting whether to reconfigure
+/// and whether to call `window.request_redraw()` (only when visible, non-zero, not on a
+/// single-shot recovery retry, and within bounded retries).
+///
+/// On give-up (exhausted bounded retries, `Validation`, `Occluded`, or any failure during a
+/// single-shot recovery retry), enters `acquire_held` with `reconfigure_before_retry = true` and
+/// `needs_redraw = false`, and NEVER grants terminals.
 pub(super) fn handle_acquire_failure(
     state: &mut crate::screens::OutputDrawState,
     outcome: AcquireOutcome,
 ) -> AcquireRecovery {
+    if state.occluded || state.inner_size.0 == 0 || state.inner_size.1 == 0 {
+        if state.acquire_retry_once {
+            state.enter_acquire_hold();
+        } else {
+            state.clear_redraw();
+        }
+        return AcquireRecovery {
+            reconfigure: false,
+            request_redraw: false,
+        };
+    }
+    if state.acquire_held {
+        state.enter_acquire_hold();
+        return AcquireRecovery {
+            reconfigure: false,
+            request_redraw: false,
+        };
+    }
     match outcome {
         AcquireOutcome::Reconfigure => {
-            if state.is_renderable()
+            if !state.acquire_retry_once
                 && state.consecutive_acquire_reconfigures < MAX_ACQUIRE_RECONFIGURE_RETRIES
             {
                 state.consecutive_acquire_reconfigures += 1;
@@ -237,28 +290,19 @@ pub(super) fn handle_acquire_failure(
                 AcquireRecovery {
                     reconfigure: true,
                     request_redraw,
-                    grant_prepared: false,
-                }
-            } else if !state.is_renderable() {
-                state.clear_redraw();
-                AcquireRecovery {
-                    reconfigure: false,
-                    request_redraw: false,
-                    grant_prepared: false,
                 }
             } else {
                 state.consecutive_acquire_reconfigures =
                     state.consecutive_acquire_reconfigures.saturating_add(1);
-                state.clear_redraw();
+                state.enter_acquire_hold();
                 AcquireRecovery {
                     reconfigure: false,
                     request_redraw: false,
-                    grant_prepared: true,
                 }
             }
         }
         AcquireOutcome::Timeout => {
-            if state.is_renderable()
+            if !state.acquire_retry_once
                 && state.consecutive_acquire_timeouts < MAX_ACQUIRE_TIMEOUT_RETRIES
             {
                 state.consecutive_acquire_timeouts += 1;
@@ -266,41 +310,22 @@ pub(super) fn handle_acquire_failure(
                 AcquireRecovery {
                     reconfigure: false,
                     request_redraw,
-                    grant_prepared: false,
-                }
-            } else if !state.is_renderable() {
-                state.clear_redraw();
-                AcquireRecovery {
-                    reconfigure: false,
-                    request_redraw: false,
-                    grant_prepared: false,
                 }
             } else {
                 state.consecutive_acquire_timeouts =
                     state.consecutive_acquire_timeouts.saturating_add(1);
-                state.clear_redraw();
+                state.enter_acquire_hold();
                 AcquireRecovery {
                     reconfigure: false,
                     request_redraw: false,
-                    grant_prepared: true,
                 }
             }
         }
-        AcquireOutcome::Occluded => {
-            state.clear_redraw();
+        AcquireOutcome::Occluded | AcquireOutcome::Validation => {
+            state.enter_acquire_hold();
             AcquireRecovery {
                 reconfigure: false,
                 request_redraw: false,
-                grant_prepared: false,
-            }
-        }
-        AcquireOutcome::Validation => {
-            let grant_prepared = state.is_renderable();
-            state.clear_redraw();
-            AcquireRecovery {
-                reconfigure: false,
-                request_redraw: false,
-                grant_prepared,
             }
         }
     }
@@ -1146,50 +1171,71 @@ impl StageApp {
     }
 
     /// Preflight gate at the top of [`Self::render_output`]: refreshes `inner_size` from the OS
-    /// window when present, returns `false` (and clears `needs_redraw`) when occluded or `0x0`,
-    /// and returns `true` only when the output may proceed to snapshot + `get_current_texture()`.
-    pub(super) fn render_output_preflight(&mut self, output_id: OutputId) -> bool {
+    /// window when present, returns `None` (and clears `needs_redraw`) when occluded or `0x0`,
+    /// and returns `Some(preflight)` when the output may proceed to snapshot +
+    /// `get_current_texture()` (including a single reconfiguring OS-redraw retry from
+    /// `acquire_held`).
+    pub(super) fn render_output_preflight(
+        &mut self,
+        output_id: OutputId,
+    ) -> Option<OutputRenderPreflight> {
         self.screens.sync_inner_size(output_id);
-        match self.screens.draw_state_mut(output_id) {
-            Some(state) => begin_output_render(state),
-            None => false,
+        self.screens
+            .draw_state_mut(output_id)
+            .and_then(begin_output_render)
+    }
+
+    /// Reconfigure `output_id`'s swapchain surface and depth target at its current non-zero
+    /// physical size.
+    fn reconfigure_output_surface(&mut self, output_id: OutputId) {
+        if let (Some(gpu), Some(screen)) = (self.gpu.as_ref(), self.screens.get_mut(output_id)) {
+            let sz = screen.window.inner_size();
+            let (w, h) = if sz.width > 0 && sz.height > 0 {
+                (sz.width, sz.height)
+            } else {
+                screen.physical_size()
+            };
+            screen.reconfigure(gpu, w, h);
         }
     }
 
-    /// Complete a failed `get_current_texture()` for `output_id` after the forward pass produced
-    /// `prepared`: applies bounded retry/reconfigure recovery onto `OutputDrawState`, reconfigures
-    /// or schedules a redraw when requested, and grants `frame_presented()` to `prepared`
-    /// terminals when giving up for good on a renderable output (never on `Occluded` or while
-    /// occluded/`0x0`). Shared by production `render_output` and headless tests.
+    /// Execute the pre-acquire surface reconfigure when recovering from `acquire_held` (R2).
+    /// Shared by production `render_output` and headless present / acquire-failure test entry
+    /// points.
+    fn apply_pre_acquire_reconfigure(&mut self, output_id: OutputId, reconfigure: bool) {
+        if !reconfigure {
+            return;
+        }
+        if let Some(state) = self.screens.draw_state_mut(output_id) {
+            state.pre_acquire_reconfigures = state.pre_acquire_reconfigures.wrapping_add(1);
+        }
+        self.reconfigure_output_surface(output_id);
+    }
+
+    /// Complete a failed `get_current_texture()` for `output_id`: applies bounded retry /
+    /// acquire-hold transitions onto `OutputDrawState`, reconfigures or schedules a redraw when
+    /// within retry bounds, and NEVER grants `frame_presented()` to terminals. Shared by
+    /// production `render_output` and headless tests.
     pub(super) fn finish_failed_acquire(
         &mut self,
         output_id: OutputId,
         outcome: AcquireOutcome,
-        prepared: &[PreparedWindow],
     ) -> AcquireRecovery {
         self.screens.sync_inner_size(output_id);
         let Some(state) = self.screens.draw_state_mut(output_id) else {
             return AcquireRecovery {
                 reconfigure: false,
                 request_redraw: false,
-                grant_prepared: false,
             };
         };
         let recovery = handle_acquire_failure(state, outcome);
         if recovery.reconfigure {
-            if let (Some(gpu), Some(screen)) = (self.gpu.as_ref(), self.screens.get_mut(output_id))
-            {
-                let (w, h) = screen.physical_size();
-                screen.reconfigure(gpu, w, h);
-            }
+            self.reconfigure_output_surface(output_id);
         }
         if recovery.request_redraw {
             if let Some(screen) = self.screens.get(output_id) {
                 screen.window.request_redraw();
             }
-        }
-        if recovery.grant_prepared {
-            self.grant_presented_terminals(prepared);
         }
         recovery
     }
@@ -1197,9 +1243,7 @@ impl StageApp {
     /// Shared preflight + presentation forward pass prelude executed by `render_output` and
     /// headless present / acquire-failure test entry points.
     fn prepare_output_frame(&mut self, output_id: OutputId) -> Option<PreparedOutputFrame> {
-        if !self.render_output_preflight(output_id) {
-            return None;
-        }
+        let preflight = self.render_output_preflight(output_id)?;
         let hud_t0 = Instant::now();
         self.sync_text_render_config();
         let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(output_id);
@@ -1226,6 +1270,7 @@ impl StageApp {
             built_huds,
             elapsed,
             hud_build_ms,
+            reconfigure_before_acquire: preflight.reconfigure_before_acquire,
         })
     }
 
@@ -1236,6 +1281,7 @@ impl StageApp {
             built_huds,
             elapsed,
             hud_build_ms,
+            reconfigure_before_acquire,
         }) = self.prepare_output_frame(output_id)
         else {
             return;
@@ -1245,6 +1291,8 @@ impl StageApp {
             self.screens.clear_redraw(output_id);
             return;
         }
+
+        self.apply_pre_acquire_reconfigure(output_id, reconfigure_before_acquire);
 
         let acquire_t0 = Instant::now();
         let acquired = {
@@ -1257,7 +1305,7 @@ impl StageApp {
         let frame_tex = match classify_surface_acquire(acquired) {
             Ok(tex) => tex,
             Err(outcome) => {
-                self.finish_failed_acquire(output_id, outcome, &prepared);
+                self.finish_failed_acquire(output_id, outcome);
                 return;
             }
         };
@@ -1431,11 +1479,13 @@ impl StageApp {
         }
     }
 
-    /// Headless test entry point executing the exact production preflight, forward pass, and
-    /// post-present grant/bookkeeping path for `output_id` without a live OS swapchain.
+    /// Headless test entry point executing the exact production preflight, forward pass,
+    /// pre-acquire recovery reconfigure, and post-present grant/bookkeeping path for `output_id`
+    /// without a live OS swapchain.
     #[cfg(test)]
     pub(super) fn present_output_for_test(&mut self, output_id: OutputId) -> Option<Vec<WindowId>> {
         let frame = self.prepare_output_frame(output_id)?;
+        self.apply_pre_acquire_reconfigure(output_id, frame.reconfigure_before_acquire);
         let drawn: Vec<WindowId> = frame.prepared.iter().map(|pw| pw.id).collect();
         self.finish_presented_output(
             output_id,
@@ -1450,8 +1500,8 @@ impl StageApp {
     }
 
     /// Headless test entry point executing the exact production `render_output` preflight,
-    /// presentation forward pass, `wgpu::CurrentSurfaceTexture` classification, and
-    /// `finish_failed_acquire` recovery/grant path without a live OS swapchain.
+    /// presentation forward pass, pre-acquire recovery reconfigure, `wgpu::CurrentSurfaceTexture`
+    /// classification, and `finish_failed_acquire` path without a live OS swapchain.
     #[cfg(test)]
     pub(super) fn render_output_acquire_failure_for_test(
         &mut self,
@@ -1459,9 +1509,28 @@ impl StageApp {
         acquired: wgpu::CurrentSurfaceTexture,
     ) -> Option<AcquireRecovery> {
         let frame = self.prepare_output_frame(output_id)?;
+        self.apply_pre_acquire_reconfigure(output_id, frame.reconfigure_before_acquire);
         let outcome = classify_surface_acquire(acquired)
             .expect_err("render_output_acquire_failure_for_test expects a failed acquire outcome");
-        Some(self.finish_failed_acquire(output_id, outcome, &frame.prepared))
+        Some(self.finish_failed_acquire(output_id, outcome))
+    }
+
+    /// Headless test entry point simulating an output becoming `0x0` or occluded *between*
+    /// preflight and `finish_failed_acquire` (e.g. minimized during a 1 s acquire timeout).
+    #[cfg(test)]
+    pub(super) fn render_output_acquire_failure_with_mid_transition_for_test(
+        &mut self,
+        output_id: OutputId,
+        acquired: wgpu::CurrentSurfaceTexture,
+        mid_acquire: impl FnOnce(&mut Self),
+    ) -> Option<AcquireRecovery> {
+        let frame = self.prepare_output_frame(output_id)?;
+        self.apply_pre_acquire_reconfigure(output_id, frame.reconfigure_before_acquire);
+        mid_acquire(self);
+        let outcome = classify_surface_acquire(acquired).expect_err(
+            "render_output_acquire_failure_with_mid_transition_for_test expects a failed acquire outcome",
+        );
+        Some(self.finish_failed_acquire(output_id, outcome))
     }
 }
 
@@ -1745,14 +1814,14 @@ mod tests {
             st.needs_redraw = true;
         }
         let req0 = app.screens.redraw_requests(out_a);
-        assert!(!app.render_output_preflight(out_a));
+        assert_eq!(app.render_output_preflight(out_a), None);
         assert!(!app.screens.needs_redraw(out_a));
         app.screens.mark_redraw(out_a);
         assert!(!app.screens.needs_redraw(out_a));
         assert_eq!(app.screens.redraw_requests(out_a), req0);
 
-        // 2. Restore visible non-zero size -> `Occluded` clears needs_redraw with no reconfigure,
-        //    no retry spin, and no grant; `Validation` clears needs_redraw and grants prepared.
+        // 2. Restore visible non-zero size -> `Occluded` and `Validation` both enter
+        //    `acquire_held` (0 Hz, no spin, `is_renderable() == false`, `reconfigure_before_retry`).
         app.screens.set_test_inner_size(out_a, (1280, 800));
         app.screens.mark_redraw(out_a);
         assert!(app.screens.needs_redraw(out_a));
@@ -1765,11 +1834,24 @@ mod tests {
             AcquireRecovery {
                 reconfigure: false,
                 request_redraw: false,
-                grant_prepared: false,
             }
         );
         assert!(!app.screens.needs_redraw(out_a));
+        assert!(app.screens.is_acquire_held(out_a));
+        assert!(!app.screens.is_output_renderable(out_a));
         assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
+        // While acquire-held, damage (`mark_redraw`) is suppressed just like occlusion.
+        app.screens.mark_redraw(out_a);
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
+
+        // Un-occlude + present clears hold so we test `Validation` from a clean renderable state.
+        app.on_output_occluded(out_a, false);
+        assert!(app.screens.needs_redraw(out_a));
+        let pre_reconf0 = app.screens.pre_acquire_reconfigures(out_a);
+        app.present_output_for_test(out_a);
+        assert_eq!(app.screens.pre_acquire_reconfigures(out_a), pre_reconf0 + 1);
+        assert!(!app.screens.is_acquire_held(out_a));
 
         app.screens.mark_redraw(out_a);
         let req_before_val = app.screens.redraw_requests(out_a);
@@ -1781,16 +1863,35 @@ mod tests {
             AcquireRecovery {
                 reconfigure: false,
                 request_redraw: false,
-                grant_prepared: true,
             }
         );
         assert!(!app.screens.needs_redraw(out_a));
+        assert!(app.screens.is_acquire_held(out_a));
         assert_eq!(app.screens.redraw_requests(out_a), req_before_val);
 
-        // 3. Lost | Outdated (`Reconfigure`) when visible & non-zero -> reconfigures and
-        //    schedules bounded retry redraws up to `MAX_ACQUIRE_RECONFIGURE_RETRIES`, then stops
-        //    and grants prepared terminals so the loop cannot spin or strand terminals.
-        let req_before_lost = app.screens.redraw_requests(out_a);
+        // Recover via present before testing `Outdated` and `Lost`.
+        app.present_output_for_test(out_a);
+        assert!(!app.screens.is_acquire_held(out_a));
+
+        // 3. `Outdated` explicitly reaches `classify_surface_acquire` on a renderable output and
+        //    maps to `AcquireOutcome::Reconfigure` (reconfiguring + retrying, NOT `Validation`).
+        let req_before_outdated = app.screens.redraw_requests(out_a);
+        let outdated_visible = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Outdated)
+            .expect("renderable output runs forward pass");
+        assert_eq!(
+            outdated_visible,
+            AcquireRecovery {
+                reconfigure: true,
+                request_redraw: true,
+            }
+        );
+        assert!(!app.screens.is_acquire_held(out_a));
+        assert!(app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_before_outdated + 1);
+
+        // Second `Reconfigure` (`Lost`) uses the remaining retry slot, then the third gives up
+        // and enters `acquire_held`.
         let lost_visible = app
             .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Lost)
             .expect("renderable output runs forward pass");
@@ -1799,34 +1900,44 @@ mod tests {
             AcquireRecovery {
                 reconfigure: true,
                 request_redraw: true,
-                grant_prepared: false,
             }
         );
-        assert!(app.screens.needs_redraw(out_a));
-        assert_eq!(app.screens.redraw_requests(out_a), req_before_lost + 1);
+        assert!(!app.screens.is_acquire_held(out_a));
+        let lost_give_up = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Lost)
+            .expect("renderable output runs forward pass");
+        assert_eq!(
+            lost_give_up,
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            }
+        );
+        assert!(app.screens.is_acquire_held(out_a));
+        assert!(!app.screens.needs_redraw(out_a));
 
         // 4. Lost | Outdated when occluded -> preflight returns None before snapshot/acquire;
-        //    direct `finish_failed_acquire` also suppresses reconfigure, redraw, and grants.
+        //    direct `finish_failed_acquire` also suppresses reconfigure and redraw.
+        app.present_output_for_test(out_a);
         app.on_output_occluded(out_a, true);
         let req_occluded = app.screens.redraw_requests(out_a);
         assert_eq!(
             app.render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Lost),
             None
         );
-        let lost_occluded = app.finish_failed_acquire(out_a, AcquireOutcome::Reconfigure, &[]);
+        let lost_occluded = app.finish_failed_acquire(out_a, AcquireOutcome::Reconfigure);
         assert_eq!(
             lost_occluded,
             AcquireRecovery {
                 reconfigure: false,
                 request_redraw: false,
-                grant_prepared: false,
             }
         );
         assert!(!app.screens.needs_redraw(out_a));
         assert_eq!(app.screens.redraw_requests(out_a), req_occluded);
 
         // 5. Lost | Outdated when 0x0 -> preflight returns None; direct `finish_failed_acquire`
-        //    suppresses reconfigure, redraw, and grants.
+        //    suppresses reconfigure and redraw.
         app.on_output_occluded(out_a, false);
         app.screens.set_test_inner_size(out_a, (0, 0));
         let req_zero = app.screens.redraw_requests(out_a);
@@ -1837,13 +1948,12 @@ mod tests {
             ),
             None
         );
-        let lost_zero = app.finish_failed_acquire(out_a, AcquireOutcome::Reconfigure, &[]);
+        let lost_zero = app.finish_failed_acquire(out_a, AcquireOutcome::Reconfigure);
         assert_eq!(
             lost_zero,
             AcquireRecovery {
                 reconfigure: false,
                 request_redraw: false,
-                grant_prepared: false,
             }
         );
         assert!(!app.screens.needs_redraw(out_a));
@@ -1854,7 +1964,7 @@ mod tests {
     fn lost_reconfigure_retries_are_bounded_and_do_not_spin() {
         let mut state = crate::screens::OutputDrawState::new((1280, 800));
         let mut retried = 0u32;
-        let mut gave_up = 0u32;
+        let mut held = 0u32;
         for i in 0..1_000u32 {
             let rec = handle_acquire_failure(&mut state, AcquireOutcome::Reconfigure);
             if i < u32::from(MAX_ACQUIRE_RECONFIGURE_RETRIES) {
@@ -1863,11 +1973,11 @@ mod tests {
                     AcquireRecovery {
                         reconfigure: true,
                         request_redraw: true,
-                        grant_prepared: false,
                     },
                     "initial Reconfigure attempt {i} must reconfigure and retry"
                 );
                 assert!(state.needs_redraw);
+                assert!(!state.acquire_held);
                 retried += 1;
             } else {
                 assert_eq!(
@@ -1875,40 +1985,96 @@ mod tests {
                     AcquireRecovery {
                         reconfigure: false,
                         request_redraw: false,
-                        grant_prepared: true,
                     },
-                    "exhausted Reconfigure attempt {i} must stop spinning and grant prepared"
+                    "exhausted Reconfigure attempt {i} must hold without spinning"
                 );
                 assert!(!state.needs_redraw);
-                gave_up += 1;
+                assert!(state.acquire_held);
+                assert!(state.reconfigure_before_retry);
+                assert!(!state.is_renderable());
+                held += 1;
             }
         }
         assert_eq!(retried, u32::from(MAX_ACQUIRE_RECONFIGURE_RETRIES));
-        assert_eq!(gave_up, 1_000 - u32::from(MAX_ACQUIRE_RECONFIGURE_RETRIES));
+        assert_eq!(held, 1_000 - u32::from(MAX_ACQUIRE_RECONFIGURE_RETRIES));
         assert!(!state.needs_redraw);
 
-        // `Timeout` must NOT reset `consecutive_acquire_reconfigures` (and `Reconfigure` must not
-        // reset `consecutive_acquire_timeouts`), preventing alternating failure spin loops.
-        let _ = handle_acquire_failure(&mut state, AcquireOutcome::Timeout);
-        assert!(
-            state.consecutive_acquire_reconfigures >= MAX_ACQUIRE_RECONFIGURE_RETRIES,
-            "Timeout must not reset consecutive_acquire_reconfigures"
-        );
+        // Once held, a recovery retry (from resize, un-occlude, input, or OS redraw) tries
+        // strictly ONCE with `reconfigure_before_acquire == true`, and immediately re-enters
+        // `acquire_held` on ANY failure (`Reconfigure`, `Timeout`, `Validation`, `Occluded`).
+        for outcome in [
+            AcquireOutcome::Reconfigure,
+            AcquireOutcome::Timeout,
+            AcquireOutcome::Validation,
+            AcquireOutcome::Occluded,
+        ] {
+            assert!(state.request_acquire_recovery_retry());
+            assert!(!state.acquire_held);
+            assert!(state.acquire_retry_once);
+            assert!(state.reconfigure_before_retry);
+            let preflight = begin_output_render(&mut state).expect("recovery retry runs");
+            assert!(
+                preflight.reconfigure_before_acquire,
+                "recovery retry must reconfigure before acquire (R2)"
+            );
+            assert_eq!(
+                handle_acquire_failure(&mut state, outcome),
+                AcquireRecovery {
+                    reconfigure: false,
+                    request_redraw: false,
+                },
+                "failed recovery retry ({outcome:?}) must immediately re-enter hold"
+            );
+            assert!(state.acquire_held);
+            assert!(!state.acquire_retry_once);
+            assert!(state.reconfigure_before_retry);
+            assert!(!state.needs_redraw);
+        }
+
+        // OS-requested `RedrawRequested` arriving directly while `acquire_held` also retries once
+        // with `reconfigure_before_acquire == true`, then immediately re-enters hold if it fails.
+        let os_preflight = begin_output_render(&mut state).expect("OS redraw retries once");
+        assert!(os_preflight.reconfigure_before_acquire);
+        assert!(!state.acquire_held && state.acquire_retry_once);
         assert_eq!(
-            handle_acquire_failure(&mut state, AcquireOutcome::Reconfigure),
+            handle_acquire_failure(&mut state, AcquireOutcome::Timeout),
             AcquireRecovery {
                 reconfigure: false,
                 request_redraw: false,
-                grant_prepared: true,
             }
         );
-        assert!(
-            state.consecutive_acquire_timeouts >= 1,
-            "Reconfigure must not reset consecutive_acquire_timeouts"
-        );
+        assert!(state.acquire_held && state.reconfigure_before_retry && !state.needs_redraw);
 
-        // Successful present and un-occlude reset both retry counters.
+        // `Timeout` must NOT reset `consecutive_acquire_reconfigures` (and `Reconfigure` must not
+        // reset `consecutive_acquire_timeouts`) before hold, preventing alternating spin loops.
         state.note_presented();
+        assert!(
+            !state.acquire_held && !state.acquire_retry_once && !state.reconfigure_before_retry
+        );
+        assert_eq!(state.consecutive_acquire_reconfigures, 0);
+        assert_eq!(state.consecutive_acquire_timeouts, 0);
+
+        let _ = handle_acquire_failure(&mut state, AcquireOutcome::Reconfigure);
+        let _ = handle_acquire_failure(&mut state, AcquireOutcome::Timeout);
+        assert_eq!(state.consecutive_acquire_reconfigures, 1);
+        assert_eq!(state.consecutive_acquire_timeouts, 1);
+        let _ = handle_acquire_failure(&mut state, AcquireOutcome::Reconfigure);
+        assert_eq!(state.consecutive_acquire_reconfigures, 2);
+        assert_eq!(state.consecutive_acquire_timeouts, 1);
+        // Next Timeout hits cap and enters hold even though Reconfigure intervened.
+        assert_eq!(
+            handle_acquire_failure(&mut state, AcquireOutcome::Timeout),
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            }
+        );
+        assert!(state.acquire_held);
+
+        // Successful present resets hold and both retry counters; non-held un-occlude also resets
+        // transient retry counters.
+        state.note_presented();
+        assert!(!state.acquire_held && !state.reconfigure_before_retry);
         assert_eq!(state.consecutive_acquire_reconfigures, 0);
         assert_eq!(state.consecutive_acquire_timeouts, 0);
         let _ = handle_acquire_failure(&mut state, AcquireOutcome::Reconfigure);

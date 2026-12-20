@@ -298,8 +298,9 @@ impl StageApp {
     /// live session delivered news on this tick without scheduling a redraw/present (for
     /// example: a frozen `"Closing."` / reconnecting view consuming live `CELLS` frames without
     /// committing, or a scrollback `VIEW` A -> B -> A roundtrip leaving the visible screen
-    /// unchanged). Hidden terminals (inactive workspace/tab) and terminals on occluded or `0x0`
-    /// outputs receive NOTHING so they remain at 0 Hz until revealed.
+    /// unchanged). Hidden terminals (inactive workspace/tab) and terminals on occluded, `0x0`,
+    /// or acquire-held outputs receive NOTHING so they remain at 0 Hz until revealed or
+    /// recovered.
     pub(super) fn grant_shown_terminals_without_present(&mut self, candidates: &[SurfaceId]) {
         for &sid in candidates {
             let Some(out_id) = self.shown_output_of_surface(sid) else {
@@ -1797,13 +1798,15 @@ mod pacing_tests {
         app.last_anim_tick = t0;
 
         // 1. Output B receives a non-retrying acquire failure (`Validation`) while marked dirty
-        //    -> must clear `needs_redraw(out_b)` so `defer_paced_anim` sleeps cleanly to `due`.
+        //    -> must enter `acquire_held` and clear `needs_redraw(out_b)` so `defer_paced_anim`
+        //    sleeps cleanly to `due`.
         app.screens.mark_redraw(out_b);
         assert!(app.screens.needs_redraw(out_b));
         let rec = app
             .render_output_acquire_failure_for_test(out_b, wgpu::CurrentSurfaceTexture::Validation)
             .expect("renderable output runs forward pass");
         assert!(!rec.reconfigure && !rec.request_redraw);
+        assert!(app.screens.is_acquire_held(out_b));
         assert!(!app.screens.any_needs_redraw());
 
         let (flow, _) = app.tick_frame(t0 + Duration::from_millis(2));
@@ -1813,13 +1816,17 @@ mod pacing_tests {
             "defer_paced_anim must skip animation stepping when no output is dirty"
         );
 
+        // Recover Output B before exercising 0x0 and occlusion preflight clears.
+        app.present_output_for_test(out_b);
+        assert!(!app.screens.is_acquire_held(out_b));
+
         // 2. Output B becomes 0x0 while dirty -> preflight clears `needs_redraw(out_b)`.
         app.screens.mark_redraw(out_b);
         app.screens.set_test_inner_size(out_b, (0, 0));
         if let Some(st) = app.screens.draw_state_mut(out_b) {
             st.needs_redraw = true;
         }
-        assert!(!app.render_output_preflight(out_b));
+        assert_eq!(app.render_output_preflight(out_b), None);
         assert!(!app.screens.any_needs_redraw());
 
         let (flow, _) = app.tick_frame(t0 + Duration::from_millis(4));

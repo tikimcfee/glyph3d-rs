@@ -36,23 +36,38 @@ pub fn validate_camera_lerp_rate(rate: f32) -> Result<(), String> {
     Ok(())
 }
 
-/// Per-output visibility, occlusion, and redraw scheduling state.
+/// Per-output visibility, occlusion, acquire-hold, and redraw scheduling state.
 ///
-/// Single source of truth for `needs_redraw` and `occluded` across every open output, driven by
-/// the exact same methods in live windowed runs and headless unit tests.
+/// Single source of truth for `needs_redraw`, `occluded`, and `acquire_held` across every open
+/// output, driven by the exact same methods in live windowed runs and headless unit tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputDrawState {
     pub needs_redraw: bool,
     pub occluded: bool,
     pub inner_size: (u32, u32),
     pub redraw_requests: u64,
-    /// Consecutive `CurrentSurfaceTexture::Timeout` results since the last successful present,
-    /// non-zero resize, or un-occlude. Bounds transient timeout retries without spinning.
+    /// Consecutive `CurrentSurfaceTexture::Timeout` results since the last successful present
+    /// (or non-held resize / un-occlude). Bounds transient timeout retries without spinning.
     pub consecutive_acquire_timeouts: u8,
     /// Consecutive `CurrentSurfaceTexture::{Lost, Outdated}` reconfigure retries since the last
-    /// successful present, non-zero resize, or un-occlude. Bounds lost-surface retries so an
+    /// successful present (or non-held resize / un-occlude). Bounds lost-surface retries so an
     /// unrecoverable surface cannot spin at 100% CPU.
     pub consecutive_acquire_reconfigures: u8,
+    /// True once swapchain acquire has given up (exhausted bounded retries, `Validation`, or
+    /// `CurrentSurfaceTexture::Occluded`). While held, [`Self::is_renderable`] returns `false`
+    /// so commits and damage do not ask this output to redraw and its terminals receive no
+    /// grants, holding at 0 Hz until a recovery event arms a single reconfiguring retry.
+    pub acquire_held: bool,
+    /// True while a single recovery retry from [`Self::acquire_held`] is armed or in flight.
+    /// Ensures that if that retry still fails on any acquire outcome, `handle_acquire_failure`
+    /// immediately returns to `acquire_held` without scheduling another retry.
+    pub acquire_retry_once: bool,
+    /// True when the next `render_output` must reconfigure the swapchain surface *before*
+    /// calling `get_current_texture()` (allowing an `Outdated` surface that gave up past its
+    /// retry bound to recover on the very first recovery retry).
+    pub reconfigure_before_retry: bool,
+    /// Number of pre-acquire recovery reconfigures executed on this output.
+    pub pre_acquire_reconfigures: u64,
 }
 
 impl OutputDrawState {
@@ -65,25 +80,55 @@ impl OutputDrawState {
             redraw_requests: 0,
             consecutive_acquire_timeouts: 0,
             consecutive_acquire_reconfigures: 0,
+            acquire_held: false,
+            acquire_retry_once: false,
+            reconfigure_before_retry: false,
+            pre_acquire_reconfigures: 0,
         }
     }
 
-    /// Reset all bounded swapchain acquire retry counters (called on successful present,
-    /// non-zero resize, or un-occlude — never on another failed acquire).
+    /// Reset all bounded swapchain acquire retry counters (called on successful present, or
+    /// non-held resize / un-occlude — never on another failed acquire or when leaving hold).
     pub fn reset_acquire_retries(&mut self) {
         self.consecutive_acquire_timeouts = 0;
         self.consecutive_acquire_reconfigures = 0;
     }
 
-    /// Whether this output is visible and non-zero, so it can acquire and present frames.
+    /// Whether this output is visible, non-zero, and not held after an acquire give-up, so
+    /// damage may schedule redraws and terminals may settle credit on it.
     #[must_use]
     pub const fn is_renderable(&self) -> bool {
-        !self.occluded && self.inner_size.0 > 0 && self.inner_size.1 > 0
+        !self.occluded && !self.acquire_held && self.inner_size.0 > 0 && self.inner_size.1 > 0
+    }
+
+    /// Enter acquire-held state after swapchain acquire gives up: clears `needs_redraw` and
+    /// any pending single-shot retry, suppresses future redraws and terminal grants
+    /// (`is_renderable()` becomes `false`), and arms `reconfigure_before_retry` so the next
+    /// recovery retry reconfigures before acquiring.
+    pub fn enter_acquire_hold(&mut self) {
+        self.acquire_held = true;
+        self.acquire_retry_once = false;
+        self.reconfigure_before_retry = true;
+        self.needs_redraw = false;
+    }
+
+    /// If this output is held after an acquire give-up and is otherwise visible & non-zero,
+    /// release hold for a single reconfiguring recovery retry and schedule a redraw. Does NOT
+    /// reset bounded retry counters (only [`Self::note_presented`] resets them after a frame
+    /// actually presents). Returns `true` when the OS window should receive `request_redraw()`.
+    pub fn request_acquire_recovery_retry(&mut self) -> bool {
+        if !self.acquire_held || self.occluded || self.inner_size.0 == 0 || self.inner_size.1 == 0 {
+            return false;
+        }
+        self.acquire_held = false;
+        self.acquire_retry_once = true;
+        self.reconfigure_before_retry = true;
+        self.mark_redraw()
     }
 
     /// Mark this output dirty and report whether the OS window should receive `request_redraw()`.
-    /// Occluded or zero-sized outputs are never scheduled so `needs_redraw` cannot stay stuck
-    /// `true` and poison `defer_paced_anim`.
+    /// Occluded, zero-sized, or acquire-held outputs are never scheduled so `needs_redraw`
+    /// cannot stay stuck `true` and poison `defer_paced_anim` or loop failing acquires.
     pub fn mark_redraw(&mut self) -> bool {
         if !self.is_renderable() {
             self.needs_redraw = false;
@@ -94,13 +139,50 @@ impl OutputDrawState {
         true
     }
 
+    /// Apply a physical resize or scale-factor change (`WindowEvent::Resized` /
+    /// `WindowEvent::ScaleFactorChanged`). Returns `true` when the OS window should receive
+    /// `request_redraw()`.
+    ///
+    /// - Zero dimensions clear `needs_redraw` and any armed single-shot retry.
+    /// - Non-zero dimensions while `acquire_held` arm a single reconfiguring recovery retry
+    ///   (when not occluded) without resetting bounded retry counters.
+    /// - Non-zero dimensions while healthy reset bounded retry counters and mark redraw.
+    pub fn on_resized(&mut self, inner_size: (u32, u32)) -> bool {
+        self.inner_size = inner_size;
+        if inner_size.0 == 0 || inner_size.1 == 0 {
+            if self.acquire_retry_once {
+                self.enter_acquire_hold();
+            } else {
+                self.needs_redraw = false;
+            }
+            return false;
+        }
+        if self.acquire_held {
+            return self.request_acquire_recovery_retry();
+        }
+        if !self.occluded && !self.acquire_retry_once {
+            self.reset_acquire_retries();
+        }
+        self.mark_redraw()
+    }
+
     /// Update occlusion state (`WindowEvent::Occluded`). Returns `true` when the OS window
-    /// should receive `request_redraw()` (un-occluded with non-zero size).
+    /// should receive `request_redraw()` (un-occluded with non-zero size). When un-occluding
+    /// an acquire-held output, arms a single reconfiguring recovery retry without resetting
+    /// bounded retry counters.
     pub fn set_occluded(&mut self, occluded: bool) -> bool {
         self.occluded = occluded;
         if occluded {
-            self.needs_redraw = false;
+            if self.acquire_retry_once {
+                self.enter_acquire_hold();
+            } else {
+                self.needs_redraw = false;
+            }
             false
+        } else if self.acquire_held {
+            self.request_acquire_recovery_retry()
+        } else if self.acquire_retry_once {
+            self.mark_redraw()
         } else {
             self.reset_acquire_retries();
             self.mark_redraw()
@@ -112,10 +194,14 @@ impl OutputDrawState {
         self.needs_redraw = false;
     }
 
-    /// Record a completed `present()` on this output: clears `needs_redraw` and resets
-    /// bounded acquire retry counters so future transient failures get a fresh retry budget.
+    /// Record a completed `present()` on this output: clears `needs_redraw`, exits any acquire
+    /// hold / single-shot retry state, and resets bounded acquire retry counters so future
+    /// transient failures get a fresh retry budget.
     pub fn note_presented(&mut self) {
         self.needs_redraw = false;
+        self.acquire_held = false;
+        self.acquire_retry_once = false;
+        self.reconfigure_before_retry = false;
         self.reset_acquire_retries();
     }
 }
@@ -321,27 +407,36 @@ impl ScreenSet {
         scale_factor: Option<f64>,
     ) -> Option<(OutputId, (f32, f32), f32)> {
         let output_id = *self.by_window.get(&window_id)?;
-        if let Some(state) = self.draw_states.get_mut(&output_id) {
-            state.inner_size = (new_size.width, new_size.height);
-        }
         let screen = self.screens.get_mut(&output_id)?;
         if let Some(scale) = scale_factor {
             screen.scale_factor = (scale as f32).max(0.25);
         }
         if new_size.width == 0 || new_size.height == 0 {
-            if let Some(state) = self.draw_states.get_mut(&output_id) {
-                state.clear_redraw();
-            }
+            self.note_output_resized(output_id, (new_size.width, new_size.height));
             return None;
         }
         screen.reconfigure(gpu, new_size.width, new_size.height);
         let logical = screen.logical_size;
         let scale = screen.scale_factor;
-        if let Some(state) = self.draw_states.get_mut(&output_id) {
-            state.reset_acquire_retries();
-        }
-        self.mark_redraw(output_id);
+        self.note_output_resized(output_id, (new_size.width, new_size.height));
         Some((output_id, logical, scale))
+    }
+
+    /// Update `output_id`'s draw state for a resize or scale-factor change and call
+    /// `window.request_redraw()` when the output should draw (or arm a single recovery retry
+    /// from `acquire_held`). Shared by [`Self::resize`] and headless tests.
+    pub fn note_output_resized(&mut self, output_id: OutputId, inner_size: (u32, u32)) -> bool {
+        let Some(state) = self.draw_states.get_mut(&output_id) else {
+            return false;
+        };
+        if state.on_resized(inner_size) {
+            if let Some(screen) = self.screens.get(&output_id) {
+                screen.window.request_redraw();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Remove and drop an OS window + surface, returning its [`OutputId`].
@@ -399,7 +494,8 @@ impl ScreenSet {
         self.draw_states.get_mut(&output_id)
     }
 
-    /// Whether `output_id` is currently visible (not occluded and non-zero size).
+    /// Whether `output_id` is currently renderable (not occluded, not acquire-held, and non-zero
+    /// size).
     #[must_use]
     pub fn is_output_renderable(&mut self, output_id: OutputId) -> bool {
         self.sync_inner_size(output_id);
@@ -408,11 +504,30 @@ impl ScreenSet {
             .is_some_and(OutputDrawState::is_renderable)
     }
 
-    /// Whether any tracked output is currently visible (not occluded and non-zero size).
+    /// Whether any tracked output is currently renderable (not occluded, not acquire-held, and
+    /// non-zero size).
     #[must_use]
     pub fn any_renderable_output(&mut self) -> bool {
         let ids: Vec<OutputId> = self.draw_states.keys().copied().collect();
         ids.into_iter().any(|id| self.is_output_renderable(id))
+    }
+
+    /// Discrete user input targeted at `output_id`: if that output is held after an acquire
+    /// give-up (and is neither occluded nor `0x0`), arm one reconfiguring recovery retry and
+    /// call `window.request_redraw()`. No-op when `output_id` is not `acquire_held`.
+    pub fn note_output_input_activity(&mut self, output_id: OutputId) -> bool {
+        self.sync_inner_size(output_id);
+        let Some(state) = self.draw_states.get_mut(&output_id) else {
+            return false;
+        };
+        if state.request_acquire_recovery_retry() {
+            if let Some(screen) = self.screens.get(&output_id) {
+                screen.window.request_redraw();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn mark_redraw(&mut self, output_id: OutputId) {
@@ -477,6 +592,15 @@ impl ScreenSet {
         self.draw_states.get(&output_id).is_some_and(|s| s.occluded)
     }
 
+    /// Whether `output_id` is currently held after an acquire give-up (`acquire_held`).
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_acquire_held(&self, output_id: OutputId) -> bool {
+        self.draw_states
+            .get(&output_id)
+            .is_some_and(|s| s.acquire_held)
+    }
+
     /// Number of redraw requests issued for `output_id` since creation.
     #[cfg(test)]
     #[must_use]
@@ -484,6 +608,15 @@ impl ScreenSet {
         self.draw_states
             .get(&output_id)
             .map_or(0, |s| s.redraw_requests)
+    }
+
+    /// Number of pre-acquire recovery reconfigures executed on `output_id`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn pre_acquire_reconfigures(&self, output_id: OutputId) -> u64 {
+        self.draw_states
+            .get(&output_id)
+            .map_or(0, |s| s.pre_acquire_reconfigures)
     }
 
     /// Whether any output screen currently has a pending redraw request.
@@ -539,8 +672,12 @@ impl ScreenSet {
         if let Some(state) = self.draw_states.get_mut(&output_id) {
             state.inner_size = inner_size;
             if inner_size.0 == 0 || inner_size.1 == 0 {
-                state.clear_redraw();
-            } else {
+                if state.acquire_retry_once {
+                    state.enter_acquire_hold();
+                } else {
+                    state.clear_redraw();
+                }
+            } else if !state.acquire_held && !state.acquire_retry_once {
                 state.reset_acquire_retries();
             }
         }

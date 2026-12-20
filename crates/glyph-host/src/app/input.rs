@@ -11,7 +11,7 @@ use std::time::Instant;
 use glyph_port::{CompositorMessage, SurfaceInput};
 use glyph_wm::{NavigationMode, OutputId, SplitPlacement, SurfaceId, WindowId, WmAction};
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, TouchPhase, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::PhysicalKey;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
@@ -30,6 +30,74 @@ use crate::providers::terminal::{
 };
 use crate::providers::HostProvider;
 use crate::viewer::VIEWER_ZOOM_STEP_PX;
+
+/// Classification of a `WindowEvent` delivered to one output used to decide whether it should
+/// arm a single reconfiguring acquire retry when that output is currently `acquire_held`.
+///
+/// Only discrete user input targeting the window triggers a retry: high-rate passive pointer
+/// motion (`CursorMoved`), leave/blur events (`CursorLeft`, `Focused(false)`), modifier-only
+/// notifications (`ModifiersChanged`), key repeats, and button/key releases do NOT, preventing
+/// pointer sweeps or press+release pairs from repeatedly triggering 1 s `Timeout` stalls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AcquireRetryInput {
+    FocusGained,
+    FocusLost,
+    Key { pressed: bool, repeat: bool },
+    MouseButton { pressed: bool },
+    MouseWheel,
+    ImeCommit { empty: bool },
+    Touch { started: bool },
+    CursorMoved,
+    CursorLeft,
+    ModifiersChanged,
+    Other,
+}
+
+impl AcquireRetryInput {
+    #[must_use]
+    pub(super) const fn triggers_retry(self) -> bool {
+        matches!(
+            self,
+            Self::FocusGained
+                | Self::Key {
+                    pressed: true,
+                    repeat: false,
+                }
+                | Self::MouseButton { pressed: true }
+                | Self::MouseWheel
+                | Self::ImeCommit { empty: false }
+                | Self::Touch { started: true }
+        )
+    }
+}
+
+fn window_event_acquire_retry_input(event: &WindowEvent) -> AcquireRetryInput {
+    match event {
+        WindowEvent::Focused(true) => AcquireRetryInput::FocusGained,
+        WindowEvent::Focused(false) => AcquireRetryInput::FocusLost,
+        WindowEvent::KeyboardInput { event, .. } => AcquireRetryInput::Key {
+            pressed: event.state == ElementState::Pressed,
+            repeat: event.repeat,
+        },
+        WindowEvent::MouseInput { state, .. } => AcquireRetryInput::MouseButton {
+            pressed: *state == ElementState::Pressed,
+        },
+        WindowEvent::MouseWheel { .. } => AcquireRetryInput::MouseWheel,
+        WindowEvent::Ime(Ime::Commit(text)) => AcquireRetryInput::ImeCommit {
+            empty: text.is_empty(),
+        },
+        WindowEvent::Touch(touch) => AcquireRetryInput::Touch {
+            started: touch.phase == TouchPhase::Started,
+        },
+        WindowEvent::PinchGesture { phase, .. } => AcquireRetryInput::Touch {
+            started: *phase == TouchPhase::Started,
+        },
+        WindowEvent::CursorMoved { .. } => AcquireRetryInput::CursorMoved,
+        WindowEvent::CursorLeft { .. } => AcquireRetryInput::CursorLeft,
+        WindowEvent::ModifiersChanged(_) => AcquireRetryInput::ModifiersChanged,
+        _ => AcquireRetryInput::Other,
+    }
+}
 
 /// Transient HUD notice color for content font-size zoom feedback.
 const ZOOM_NOTICE_COLOR: [f32; 4] = [0.24, 0.78, 0.96, 1.0];
@@ -1068,6 +1136,20 @@ impl StageApp {
         self.screens.set_occluded(output_id, occluded);
     }
 
+    /// If `input` is discrete user activity targeting `output_id` and that output is currently
+    /// held after an acquire give-up (and neither occluded nor `0x0`), arm one reconfiguring
+    /// recovery retry for `output_id` alone.
+    pub(super) fn on_output_input_activity(
+        &mut self,
+        output_id: OutputId,
+        input: AcquireRetryInput,
+    ) -> bool {
+        if !input.triggers_retry() {
+            return false;
+        }
+        self.screens.note_output_input_activity(output_id)
+    }
+
     pub(super) fn handle_window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1078,6 +1160,7 @@ impl StageApp {
             return;
         };
         self.had_window_event = true;
+        let retry_input = window_event_acquire_retry_input(&event);
 
         match event {
             WindowEvent::CloseRequested => self.on_close_requested(event_loop, window_id),
@@ -1124,6 +1207,8 @@ impl StageApp {
             WindowEvent::RedrawRequested => self.render_output(output_id),
             _ => {}
         }
+
+        self.on_output_input_activity(output_id, retry_input);
     }
 
     fn on_close_requested(&mut self, event_loop: &ActiveEventLoop, window_id: WinitWindowId) {
@@ -1274,6 +1359,15 @@ impl StageApp {
         else {
             return;
         };
+        self.apply_output_resize_state(out_id, logical_size, scale);
+    }
+
+    fn apply_output_resize_state(
+        &mut self,
+        out_id: OutputId,
+        logical_size: (f32, f32),
+        scale: f32,
+    ) {
         let (width, height) = wayland_output_size(logical_size);
         // `scale: 0` leaves the scale to `set_output_scale` below.
         self.wayland
@@ -1293,6 +1387,28 @@ impl StageApp {
         }
         self.wayland.set_output_scale(f64::from(scale));
         self.drain_wm_effects();
+    }
+
+    /// Headless equivalent of `WindowEvent::Resized` / `WindowEvent::ScaleFactorChanged` for one
+    /// output without an OS window, exercising the exact production `ScreenSet::note_output_resized`
+    /// and `apply_output_resize_state` path.
+    #[cfg(test)]
+    pub(super) fn on_output_resized_for_test(
+        &mut self,
+        output_id: OutputId,
+        size: (u32, u32),
+        scale_factor: Option<f32>,
+    ) {
+        let _ = self.screens.note_output_resized(output_id, size);
+        if size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        let scale = scale_factor
+            .or_else(|| self.wm.outputs.get(&output_id).map(|o| o.scale_factor))
+            .unwrap_or(1.0)
+            .max(0.25);
+        let logical = crate::screens::physical_to_logical(size, scale);
+        self.apply_output_resize_state(output_id, logical, scale);
     }
 
     fn on_key(&mut self, event_loop: &ActiveEventLoop, output_id: OutputId, event: &KeyEvent) {
@@ -1649,6 +1765,103 @@ mod tests {
             sanitize_single_line_paste("foo\r\nbar\nbaz\tqux\x07!"),
             "foo bar baz qux!"
         );
+    }
+
+    #[test]
+    fn acquire_retry_input_accepts_discrete_window_input_and_rejects_cursor_motion_and_blur() {
+        use super::{window_event_acquire_retry_input, AcquireRetryInput};
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{
+            DeviceId, ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, Touch,
+            TouchPhase, WindowEvent,
+        };
+
+        // Discrete user input targeting the window triggers a single recovery retry.
+        for ev in [
+            WindowEvent::Focused(true),
+            WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state: ElementState::Pressed,
+                button: WinitMouseButton::Left,
+            },
+            WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+                phase: TouchPhase::Moved,
+            },
+            WindowEvent::Ime(Ime::Commit("x".to_owned())),
+            WindowEvent::Touch(Touch {
+                device_id: DeviceId::dummy(),
+                phase: TouchPhase::Started,
+                location: PhysicalPosition::new(10.0, 10.0),
+                force: None,
+                id: 1,
+            }),
+            WindowEvent::PinchGesture {
+                device_id: DeviceId::dummy(),
+                delta: 0.1,
+                phase: TouchPhase::Started,
+            },
+        ] {
+            assert!(
+                window_event_acquire_retry_input(&ev).triggers_retry(),
+                "discrete window input {ev:?} must trigger acquire recovery retry"
+            );
+        }
+        assert!(AcquireRetryInput::Key {
+            pressed: true,
+            repeat: false,
+        }
+        .triggers_retry());
+
+        // Passive pointer motion, blur/leave, empty IME, releases, repeats, and non-started touch
+        // phases MUST NOT trigger recovery retries (preventing 1000 Hz cursor-sweep stalls or
+        // double-firing on press+release).
+        for ev in [
+            WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: PhysicalPosition::new(50.0, 50.0),
+            },
+            WindowEvent::CursorLeft {
+                device_id: DeviceId::dummy(),
+            },
+            WindowEvent::Focused(false),
+            WindowEvent::CloseRequested,
+            WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state: ElementState::Released,
+                button: WinitMouseButton::Left,
+            },
+            WindowEvent::Ime(Ime::Commit(String::new())),
+            WindowEvent::Touch(Touch {
+                device_id: DeviceId::dummy(),
+                phase: TouchPhase::Moved,
+                location: PhysicalPosition::new(12.0, 12.0),
+                force: None,
+                id: 1,
+            }),
+            WindowEvent::PinchGesture {
+                device_id: DeviceId::dummy(),
+                delta: 0.1,
+                phase: TouchPhase::Moved,
+            },
+        ] {
+            assert!(
+                !window_event_acquire_retry_input(&ev).triggers_retry(),
+                "non-discrete or release/blur event {ev:?} must NOT trigger acquire retry"
+            );
+        }
+        assert!(!AcquireRetryInput::Key {
+            pressed: true,
+            repeat: true,
+        }
+        .triggers_retry());
+        assert!(!AcquireRetryInput::Key {
+            pressed: false,
+            repeat: false,
+        }
+        .triggers_retry());
+        assert!(!AcquireRetryInput::ModifiersChanged.triggers_retry());
     }
 
     #[test]

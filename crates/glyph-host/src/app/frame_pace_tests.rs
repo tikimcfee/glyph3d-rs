@@ -9,9 +9,10 @@
 //! - Hidden / occluded / `0x0` terminals hold at 0 Hz, then draw stale-then-fresh on reveal.
 //! - Capture (`capture_output_png`) counts as a presented frame ONLY for terminals it drew.
 //! - Failed swapchain acquire handling through the shared snapshot + `finish_failed_acquire` path:
-//!   bounded `Timeout` and `Lost`/`Outdated` retries, immediate give-up on `Validation`, granting
-//!   `prepared` terminals when giving up on a renderable output (never stranding), and staying at
-//!   0 Hz without granting on `wgpu::CurrentSurfaceTexture::Occluded` or while occluded / `0x0`.
+//!   bounded `Timeout` and `Lost`/`Outdated` retries, immediate hold on `Validation` and
+//!   `CurrentSurfaceTexture::Occluded`, NEVER granting on failed acquire, holding failed-acquire
+//!   outputs at 0 Hz like occluded ones (`acquire_held`), and trying once with pre-acquire
+//!   reconfigure on resize, scale change, un-occlude, discrete window input, or OS redraw.
 //! - Live `g3d-termd` 1.14 end-to-end credit pacing through `StageApp` -> `TerminalProvider`.
 
 use std::collections::HashMap;
@@ -37,10 +38,13 @@ use termd_client::{
 };
 
 use super::control::tests::{private_dir, test_app_waking, test_app_with_pace};
+use super::input::AcquireRetryInput;
 use super::render::{AcquireRecovery, MAX_ACQUIRE_RECONFIGURE_RETRIES};
 use super::*;
 use crate::launcher::AppLauncher;
 use crate::StageOptions;
+
+type AcquireFailFn = fn() -> wgpu::CurrentSurfaceTexture;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -572,9 +576,11 @@ fn send_frame_that_waits(mock: &mut MockTermd114, app: &StageApp, sid: SurfaceId
 }
 
 /// Synchronize with `sid`'s worker via a metadata-only bell barrier, tick `StageApp`, and prove
-/// that `sid` is STILL parked on `expected_row0` with zero new grants and its queued next screen
-/// never released. Catches BOTH a premature `frame_presented()` that unlocks a parked screen
-/// without emitting wire `CREDIT` AND one that emits `CREDIT`.
+/// that `sid` is STILL parked on `expected_row0` with its queued next screen never released.
+///
+/// The `term_row0 == expected_row0` check after the barrier tick is what catches any premature
+/// `frame_presented()` (including one that unlocked the parked screen and re-spent room without
+/// emitting a wire `CREDIT`), while `expected_grants` checks that no wire grant was emitted.
 fn assert_still_parked(
     mock: &mut MockTermd114,
     app: &mut StageApp,
@@ -1509,7 +1515,7 @@ fn shown_terminal_no_damage_screen_roundtrip_grants_and_does_not_deadlock() {
     assert_eq!(
         polled_news,
         vec![sid_s],
-        "poll() must report take_session_news() == true whenever session.pump() returns true"
+        "poll() must report session news for sid_s so grant_shown_terminals_without_present can settle credit"
     );
     app.grant_shown_terminals_without_present(&polled_news);
     mock.expect_credit_for(hs);
@@ -1807,9 +1813,727 @@ fn gpu_capture_output_png_grants_only_captured_output_terminals() {
 }
 
 #[test]
-fn acquire_timeout_retries_once_without_stalling_shown_terminal_and_stops_on_persistent_timeout() {
-    let scratch = ShortScratch::new("timeout");
-    let dir = private_dir("timeout");
+fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting() {
+    let scratch = ShortScratch::new("acq-hold");
+    let dir = private_dir("acq-hold");
+    let wake = Arc::new(WakeSignal::default());
+    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    app.live_config.anim.enabled = false;
+
+    let out_a = *app.wm.outputs.keys().next().expect("output A");
+    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
+    app.install_output_hud_layers(out_a);
+    app.screens.register_test_output(out_a, (1280, 800));
+
+    let sock = scratch.sock();
+    let pending = MockTermd114::start(sock.clone(), &["t1", "t2"]);
+    let group = Target::Socket(sock);
+    app.terms.local = group.clone();
+    app.terms.dir.watch(&group);
+    let (_, sid1) =
+        open_mock_terminal_on(&mut app, &group, ws_a1, "t1", SplitPlacement::Default, true);
+    let (_, sid2) = open_mock_terminal_on(
+        &mut app,
+        &group,
+        ws_a1,
+        "t2",
+        SplitPlacement::Vertical,
+        false,
+    );
+
+    let mut mock = pending.connected();
+    let mut clock = Instant::now();
+    tick_until(&mut app, &wake, &mut clock, "both attach", |a| {
+        [sid1, sid2]
+            .iter()
+            .all(|&s| matches!(a.providers.get(&s), Some(HostProvider::Terminal(t)) if t.is_live()))
+    });
+    let h1 = term_handle(&app, sid1);
+    let h2 = term_handle(&app, sid2);
+    for (h, text) in [(h1, "s1"), (h2, "b1")] {
+        mock.send_state(h, false);
+        mock.send_cells_row0(h, text);
+    }
+    tick_until(&mut app, &wake, &mut clock, "initial s1 + b1", |a| {
+        term_row0(a, sid1) == "s1" && term_row0(a, sid2) == "b1"
+    });
+    send_frame_that_waits(&mut mock, &app, sid1, "s2");
+
+    // 1. Transient 1st `Timeout` schedules ONE bounded retry redraw without granting.
+    let req0 = app.screens.redraw_requests(out_a);
+    let first = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+        .expect("renderable output runs forward pass");
+    assert_eq!(
+        first,
+        AcquireRecovery {
+            reconfigure: false,
+            request_redraw: true,
+        }
+    );
+    assert!(app.screens.needs_redraw(out_a));
+    assert!(!app.screens.is_acquire_held(out_a));
+    assert_eq!(app.screens.redraw_requests(out_a), req0 + 1);
+    assert!(
+        term_waiting(&app, sid1),
+        "transient Timeout retry must wait for the retry present before granting"
+    );
+
+    // 2. Retry present succeeds -> delivers s1, resets timeout counter, unlocks s2 (and grants b1).
+    app.present_output_for_test(out_a);
+    assert_eq!(
+        app.screens
+            .draw_state_mut(out_a)
+            .unwrap()
+            .consecutive_acquire_timeouts,
+        0
+    );
+    tick_until(&mut app, &wake, &mut clock, "s2 after retry present", |a| {
+        term_row0(a, sid1) == "s2"
+    });
+    let _ = mock.credits_before_marker(&app, sid1);
+
+    // Helper: once `out_a` is in `acquire_held`, push 3 `CELLS` frames on `sid1` (already parked
+    // on `expected_t1`) AND commit + park 3 `CELLS` frames on `sid2` (which starts with
+    // `room == FREE`, so frame 1 commits while held and frames 2..3 park), proving 0 redraw
+    // requests, `needs_redraw == false`, and 0 grants from Stage (no R1 loop!).
+    let assert_held_at_zero_hz = |mock: &mut MockTermd114,
+                                  app: &mut StageApp,
+                                  clock: &mut Instant,
+                                  expected_t1: &str,
+                                  tag: &str| {
+        assert!(
+            app.screens.is_acquire_held(out_a),
+            "{tag}: output must be acquire_held"
+        );
+        assert!(
+            !app.screens.is_output_renderable(out_a),
+            "{tag}: acquire_held output must report is_output_renderable == false"
+        );
+        assert!(
+            !app.screens.needs_redraw(out_a),
+            "{tag}: acquire_held output must clear needs_redraw"
+        );
+        let req_held = app.screens.redraw_requests(out_a);
+        let grants1_0 = term_grants(app, sid1);
+
+        // 3 frames on `sid1` (already parked on `expected_t1`): ZERO redraws, ZERO grants!
+        for idx in 1..=3 {
+            mock.send_cells_row0(h1, &format!("{tag}-t1-{idx}"));
+            *clock += Duration::from_millis(1);
+            let _ = app.tick_frame(*clock);
+            assert!(
+                !app.screens.needs_redraw(out_a),
+                "{tag} t1 frame {idx}: held output must ignore terminal commits"
+            );
+            assert_eq!(
+                app.screens.redraw_requests(out_a),
+                req_held,
+                "{tag} t1 frame {idx}: held output must issue zero redraw requests"
+            );
+        }
+        assert_still_parked(
+            mock,
+            app,
+            clock,
+            sid1,
+            expected_t1,
+            grants1_0,
+            &format!("{tag} (t1 stayed parked on held output across 3 frames)"),
+        );
+        assert_eq!(
+            term_grants(app, sid1),
+            grants1_0,
+            "{tag}: t1 must receive 0 grants while held"
+        );
+
+        // Now send 1 live commit on `sid2` (whose `room` was FREE) -> its Commit MUST NOT mark
+        // the held output dirty (`needs_redraw == false`, 0 redraw requests) and Stage MUST NOT
+        // grant it (`room` stays SPENT, so the next frames park at WaitRoom with 0 grants!).
+        let t2_commit = format!("{tag}-t2-1");
+        mock.send_cells_row0(h2, &t2_commit);
+        tick_until(app, &wake, clock, &format!("{tag} t2 commit"), |a| {
+            term_row0(a, sid2) == t2_commit
+        });
+        assert!(
+            !app.screens.needs_redraw(out_a),
+            "{tag}: live commit on t2 must NOT mark held output dirty"
+        );
+        assert_eq!(
+            app.screens.redraw_requests(out_a),
+            req_held,
+            "{tag}: live commit on t2 must issue 0 redraw requests on held output"
+        );
+        // Drain any WaitUntil credit from the initial attach resize hold before asserting 0 grants
+        // once `t2`'s room is SPENT on the held output.
+        let _ = mock.credits_before_marker(app, sid2);
+        let grants2_parked = term_grants(app, sid2);
+        send_frame_that_waits(mock, app, sid2, &format!("{tag}-t2-2"));
+        mock.send_cells_row0(h2, &format!("{tag}-t2-3"));
+        *clock += Duration::from_millis(1);
+        let _ = app.tick_frame(*clock);
+        assert_still_parked(
+            mock,
+            app,
+            clock,
+            sid2,
+            &t2_commit,
+            grants2_parked,
+            &format!("{tag} (t2 stayed parked after commit on held output)"),
+        );
+        assert_eq!(
+            term_grants(app, sid1),
+            grants1_0,
+            "{tag}: t1 must still have 0 grants while held"
+        );
+        assert_eq!(
+            term_grants(app, sid2),
+            grants2_parked,
+            "{tag}: t2 must receive 0 grants while held"
+        );
+        assert!(
+            !app.screens.needs_redraw(out_a),
+            "{tag}: held output must keep needs_redraw == false"
+        );
+        assert_eq!(
+            app.screens.redraw_requests(out_a),
+            req_held,
+            "{tag}: held output must issue 0 redraw requests across all frames"
+        );
+        assert_eq!(
+            mock.credits_before_marker(app, sid1),
+            Vec::<u32>::new(),
+            "{tag}: zero wire CREDIT on held output"
+        );
+    };
+
+    // 3. Persistent `Timeout`: 1st retries once, 2nd enters `acquire_held` with NO grant and NO
+    //    loop even when busy terminals push 3 frames each!
+    send_frame_that_waits(&mut mock, &app, sid1, "s3-timeout");
+    let retry1 = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+        .expect("renderable output runs forward pass");
+    assert_eq!(
+        retry1,
+        AcquireRecovery {
+            reconfigure: false,
+            request_redraw: true,
+        }
+    );
+    let req_after_1 = app.screens.redraw_requests(out_a);
+    let retry2 = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+        .expect("renderable output runs forward pass");
+    assert_eq!(
+        retry2,
+        AcquireRecovery {
+            reconfigure: false,
+            request_redraw: false,
+        }
+    );
+    assert_eq!(app.screens.redraw_requests(out_a), req_after_1);
+    assert_held_at_zero_hz(&mut mock, &mut app, &mut clock, "s2", "persistent-timeout");
+
+    // Recover via present (OS redraw) -> unlocks t1 & t2, resets counters.
+    app.present_output_for_test(out_a);
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "t1 + t2 unlock after timeout recovery",
+        |a| {
+            term_row0(a, sid1) == "persistent-timeout-t1-3"
+                && term_row0(a, sid2) == "persistent-timeout-t2-3"
+        },
+    );
+    app.present_output_for_test(out_a);
+    let _ = mock.credits_before_marker(&app, sid1);
+    let _ = mock.credits_before_marker(&app, sid2);
+
+    // 4. `Validation`: immediate `acquire_held`, NO grant, NO loop across 3 busy frames.
+    mock.send_cells_row0(h1, "s4-val");
+    tick_until(&mut app, &wake, &mut clock, "s4-val", |a| {
+        term_row0(a, sid1) == "s4-val"
+    });
+    let _ = mock.credits_before_marker(&app, sid1);
+    send_frame_that_waits(&mut mock, &app, sid1, "s4-parked");
+    let req_before_val = app.screens.redraw_requests(out_a);
+    let val = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
+        .expect("renderable output runs forward pass");
+    assert_eq!(
+        val,
+        AcquireRecovery {
+            reconfigure: false,
+            request_redraw: false,
+        }
+    );
+    assert_eq!(app.screens.redraw_requests(out_a), req_before_val);
+    assert_held_at_zero_hz(&mut mock, &mut app, &mut clock, "s4-val", "validation");
+
+    // Recover via present -> unlocks t1 & t2.
+    app.present_output_for_test(out_a);
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "t1 + t2 unlock after validation recovery",
+        |a| term_row0(a, sid1) == "validation-t1-3" && term_row0(a, sid2) == "validation-t2-3",
+    );
+    app.present_output_for_test(out_a);
+    let _ = mock.credits_before_marker(&app, sid1);
+    let _ = mock.credits_before_marker(&app, sid2);
+
+    // 5. Exhausted `Lost` AND exhausted `Outdated` (explicitly hitting `classify_surface_acquire`
+    //    on a renderable output!): bounded to `MAX_ACQUIRE_RECONFIGURE_RETRIES` retries, then enters
+    //    `acquire_held` with NO grant and NO loop across 3 busy frames.
+    let reconf_cases: [(&str, AcquireFailFn); 2] = [
+        ("lost", || wgpu::CurrentSurfaceTexture::Lost),
+        ("outdated", || wgpu::CurrentSurfaceTexture::Outdated),
+    ];
+    for (tag, mk_outcome) in reconf_cases {
+        let shown_text = format!("s5-{tag}-shown");
+        mock.send_cells_row0(h1, &shown_text);
+        tick_until(&mut app, &wake, &mut clock, &shown_text, |a| {
+            term_row0(a, sid1) == shown_text
+        });
+        let _ = mock.credits_before_marker(&app, sid1);
+        send_frame_that_waits(&mut mock, &app, sid1, &format!("s5-{tag}-parked"));
+
+        for attempt in 0..MAX_ACQUIRE_RECONFIGURE_RETRIES {
+            let rec = app
+                .render_output_acquire_failure_for_test(out_a, mk_outcome())
+                .expect("renderable output runs forward pass");
+            assert_eq!(
+                rec,
+                AcquireRecovery {
+                    reconfigure: true,
+                    request_redraw: true,
+                },
+                "{tag} retry {attempt} must reconfigure and retry without granting"
+            );
+            assert!(app.screens.needs_redraw(out_a));
+            assert!(!app.screens.is_acquire_held(out_a));
+            assert!(term_waiting(&app, sid1));
+        }
+        let req_before_stop = app.screens.redraw_requests(out_a);
+        let stopped = app
+            .render_output_acquire_failure_for_test(out_a, mk_outcome())
+            .expect("renderable output runs forward pass");
+        assert_eq!(
+            stopped,
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            }
+        );
+        assert_eq!(app.screens.redraw_requests(out_a), req_before_stop);
+        assert_held_at_zero_hz(&mut mock, &mut app, &mut clock, &shown_text, tag);
+
+        // Recover via present -> unlocks t1 & t2 and resets retry counters.
+        app.present_output_for_test(out_a);
+        let expected_after_t1 = format!("{tag}-t1-3");
+        let expected_after_t2 = format!("{tag}-t2-3");
+        tick_until(&mut app, &wake, &mut clock, &expected_after_t1, |a| {
+            term_row0(a, sid1) == expected_after_t1 && term_row0(a, sid2) == expected_after_t2
+        });
+        app.present_output_for_test(out_a);
+        let _ = mock.credits_before_marker(&app, sid1);
+        let _ = mock.credits_before_marker(&app, sid2);
+        let st = app.screens.draw_state_mut(out_a).unwrap();
+        assert!(!st.acquire_held && !st.acquire_retry_once && !st.reconfigure_before_retry);
+        assert_eq!(st.consecutive_acquire_timeouts, 0);
+        assert_eq!(st.consecutive_acquire_reconfigures, 0);
+    }
+
+    // 6. `wgpu::CurrentSurfaceTexture::Occluded` enters `acquire_held` with NO grant and stays at
+    //    0 Hz (even if `WindowEvent::Occluded(true)` arrives after it, and also under kept
+    //    `"Closing."` no-damage frames!) until `WindowEvent::Occluded(false)` + present.
+    mock.send_cells_row0(h1, "s6-shown");
+    tick_until(&mut app, &wake, &mut clock, "s6-shown", |a| {
+        term_row0(a, sid1) == "s6-shown"
+    });
+    let _ = mock.credits_before_marker(&app, sid1);
+    send_frame_that_waits(&mut mock, &app, sid1, "s6-parked");
+    let grants_occ = term_grants(&app, sid1);
+    let req_before_occ = app.screens.redraw_requests(out_a);
+    let occ = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Occluded)
+        .expect("renderable output runs forward pass before wgpu reports Occluded");
+    assert_eq!(
+        occ,
+        AcquireRecovery {
+            reconfigure: false,
+            request_redraw: false,
+        }
+    );
+    assert!(!app.screens.needs_redraw(out_a));
+    assert!(app.screens.is_acquire_held(out_a));
+    assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
+    assert_eq!(term_grants(&app, sid1), grants_occ);
+
+    // Even a kept `"Closing."` terminal with `room == FREE` on the held output receives 0 grants
+    // from `grant_shown_terminals_without_present`: after its first live frame publishes
+    // (`room: FREE -> SPENT`) and `tick_frame` runs with no damage, `room` MUST stay `SPENT`
+    // (proving Stage did not grant it), so a second frame parks at `WaitRoom` with 0 grants.
+    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid2) {
+        t.set_closing(true);
+    }
+    let pubs2_closing = term_publishes(&app, sid2);
+    mock.send_cells_row0(h2, "s6-closing-1");
+    wait_publishes_at_least(&app, sid2, pubs2_closing + 1, "s6-closing-1 published");
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
+    assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
+    let _ = mock.credits_before_marker(&app, sid2);
+    let grants2_after_1 = term_grants(&app, sid2);
+    let pubs2_after_1 = term_publishes(&app, sid2);
+    let waits2_before_2 = term_room_waits(&app, sid2);
+    mock.send_cells_row0(h2, "s6-closing-2");
+    let deadline_c2 = Instant::now() + WAIT;
+    while Instant::now() < deadline_c2
+        && term_publishes(&app, sid2) == pubs2_after_1
+        && term_room_waits(&app, sid2) == waits2_before_2
+    {
+        std::thread::yield_now();
+    }
+    assert!(
+        term_room_waits(&app, sid2) > waits2_before_2,
+        "grant_shown_terminals_without_present must NOT free room on acquire_held output"
+    );
+    assert_eq!(
+        term_publishes(&app, sid2),
+        pubs2_after_1,
+        "second frame under kept Closing. view on acquire_held output must stay parked"
+    );
+    assert_eq!(
+        term_grants(&app, sid2),
+        grants2_after_1,
+        "grant_shown_terminals_without_present must grant 0 on acquire_held output"
+    );
+    assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
+    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid2) {
+        t.set_closing(false);
+    }
+
+    app.on_output_occluded(out_a, true);
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid1,
+        "s6-shown",
+        grants_occ,
+        "wgpu Occluded holds at 0 Hz until Occluded(false)",
+    );
+    app.on_output_occluded(out_a, false);
+    assert!(app.screens.needs_redraw(out_a));
+    app.present_output_for_test(out_a);
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "s6-parked unlocks after Occluded(false) + present",
+        |a| term_row0(a, sid1) == "s6-parked",
+    );
+
+    // 7. Preflight while occluded or 0x0 short-circuits before snapshot/acquire (returns None,
+    //    never retries, never grants).
+    app.on_output_occluded(out_a, true);
+    assert_eq!(
+        app.render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout),
+        None
+    );
+    app.on_output_occluded(out_a, false);
+    app.screens.set_test_inner_size(out_a, (0, 0));
+    assert_eq!(
+        app.render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout),
+        None
+    );
+}
+
+#[test]
+fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
+    let scratch = ShortScratch::new("acq-recov");
+    let dir = private_dir("acq-recov");
+    let wake = Arc::new(WakeSignal::default());
+    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    app.live_config.anim.enabled = false;
+
+    let out_a = *app.wm.outputs.keys().next().expect("output A");
+    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
+    let (out_b, _ws_b1) = app.wm.add_output("out-b", (1280.0, 800.0), 1.0);
+    app.install_output_hud_layers(out_a);
+    app.install_output_hud_layers(out_b);
+    app.screens.register_test_output(out_a, (1280, 800));
+    app.screens.register_test_output(out_b, (1280, 800));
+
+    let sock = scratch.sock();
+    let pending = MockTermd114::start(sock.clone(), &["t1"]);
+    let group = Target::Socket(sock);
+    app.terms.local = group.clone();
+    app.terms.dir.watch(&group);
+    let (_, sid) =
+        open_mock_terminal_on(&mut app, &group, ws_a1, "t1", SplitPlacement::Default, true);
+
+    let mut mock = pending.connected();
+    let mut clock = Instant::now();
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "attach",
+        |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
+    );
+    let h = term_handle(&app, sid);
+    mock.send_state(h, false);
+    mock.send_cells_row0(h, "init");
+    tick_until(&mut app, &wake, &mut clock, "init", |a| {
+        term_row0(a, sid) == "init"
+    });
+    app.present_output_for_test(out_a);
+    mock.expect_credit_for(h);
+
+    enum Trigger {
+        Resized,
+        ScaleFactorChanged,
+        UnOccluded,
+        WindowInput(AcquireRetryInput),
+        OsRedrawRequested,
+    }
+
+    let triggers: [(&str, Trigger, AcquireFailFn); 5] = [
+        ("resized", Trigger::Resized, || {
+            wgpu::CurrentSurfaceTexture::Lost
+        }),
+        ("scale-factor", Trigger::ScaleFactorChanged, || {
+            wgpu::CurrentSurfaceTexture::Outdated
+        }),
+        ("un-occlude", Trigger::UnOccluded, || {
+            wgpu::CurrentSurfaceTexture::Timeout
+        }),
+        (
+            "window-input-key",
+            Trigger::WindowInput(AcquireRetryInput::Key {
+                pressed: true,
+                repeat: false,
+            }),
+            || wgpu::CurrentSurfaceTexture::Validation,
+        ),
+        ("os-redraw", Trigger::OsRedrawRequested, || {
+            wgpu::CurrentSurfaceTexture::Outdated
+        }),
+    ];
+
+    for (idx, (name, trigger, fail_tex)) in triggers.into_iter().enumerate() {
+        let shown = format!("shown-{idx}");
+        let parked = format!("parked-{idx}");
+        mock.send_cells_row0(h, &shown);
+        tick_until(&mut app, &wake, &mut clock, &shown, |a| {
+            term_row0(a, sid) == shown
+        });
+        let _ = mock.credits_before_marker(&app, sid);
+        send_frame_that_waits(&mut mock, &app, sid, &parked);
+
+        // Put `out_a` into `acquire_held` via exhausted `Outdated` (also covers the R2 scenario
+        // where retries were exhausted on `Outdated` and recovery must reconfigure first).
+        for _ in 0..MAX_ACQUIRE_RECONFIGURE_RETRIES {
+            let rec = app
+                .render_output_acquire_failure_for_test(
+                    out_a,
+                    wgpu::CurrentSurfaceTexture::Outdated,
+                )
+                .expect("renderable retry");
+            assert_eq!(
+                rec,
+                AcquireRecovery {
+                    reconfigure: true,
+                    request_redraw: true,
+                }
+            );
+        }
+        let give_up = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Outdated)
+            .expect("renderable give-up");
+        assert_eq!(
+            give_up,
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            }
+        );
+        assert!(app.screens.is_acquire_held(out_a));
+        assert!(!app.screens.needs_redraw(out_a));
+
+        // Unrelated output input and passive/non-discrete input on `out_a` MUST NOT release hold!
+        let req_held = app.screens.redraw_requests(out_a);
+        assert!(!app.on_output_input_activity(
+            out_b,
+            AcquireRetryInput::Key {
+                pressed: true,
+                repeat: false,
+            }
+        ));
+        for non_trigger in [
+            AcquireRetryInput::CursorMoved,
+            AcquireRetryInput::CursorLeft,
+            AcquireRetryInput::FocusLost,
+            AcquireRetryInput::ModifiersChanged,
+            AcquireRetryInput::Key {
+                pressed: true,
+                repeat: true,
+            },
+            AcquireRetryInput::Key {
+                pressed: false,
+                repeat: false,
+            },
+            AcquireRetryInput::MouseButton { pressed: false },
+            AcquireRetryInput::ImeCommit { empty: true },
+            AcquireRetryInput::Touch { started: false },
+        ] {
+            assert!(
+                !app.on_output_input_activity(out_a, non_trigger),
+                "{name}: non-trigger {non_trigger:?} must NOT release acquire_held"
+            );
+        }
+        assert!(app.screens.is_acquire_held(out_a));
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_held);
+
+        let fire_trigger = |app: &mut StageApp, trig: &Trigger| {
+            let req_before = app.screens.redraw_requests(out_a);
+            match *trig {
+                Trigger::Resized => {
+                    app.on_output_resized_for_test(out_a, (1440, 900), None);
+                    assert!(!app.screens.is_acquire_held(out_a));
+                    assert!(app.screens.needs_redraw(out_a));
+                    assert!(app.screens.redraw_requests(out_a) > req_before);
+                }
+                Trigger::ScaleFactorChanged => {
+                    app.on_output_resized_for_test(out_a, (1440, 900), Some(2.0));
+                    assert!(!app.screens.is_acquire_held(out_a));
+                    assert!(app.screens.needs_redraw(out_a));
+                    assert!(app.screens.redraw_requests(out_a) > req_before);
+                }
+                Trigger::UnOccluded => {
+                    app.on_output_occluded(out_a, false);
+                    assert!(!app.screens.is_acquire_held(out_a));
+                    assert!(app.screens.needs_redraw(out_a));
+                    assert_eq!(app.screens.redraw_requests(out_a), req_before + 1);
+                }
+                Trigger::WindowInput(input) => {
+                    assert!(app.on_output_input_activity(out_a, input));
+                    assert!(!app.screens.is_acquire_held(out_a));
+                    assert!(app.screens.needs_redraw(out_a));
+                    assert_eq!(app.screens.redraw_requests(out_a), req_before + 1);
+                }
+                Trigger::OsRedrawRequested => {
+                    // OS-requested RedrawRequested arrives directly while still `acquire_held`.
+                    assert!(app.screens.is_acquire_held(out_a));
+                    assert_eq!(app.screens.redraw_requests(out_a), req_before);
+                }
+            }
+        };
+
+        // Subcase (i): Recovery retry STILL FAILS -> reconfigures BEFORE acquire (R2!), tries
+        // strictly ONCE (no second retry!), immediately re-enters `acquire_held`, and grants 0!
+        fire_trigger(&mut app, &trigger);
+        let pre_reconf_fail = app.screens.pre_acquire_reconfigures(out_a);
+        let grants_before_fail = term_grants(&app, sid);
+        let req_before_fail = app.screens.redraw_requests(out_a);
+        let failed_retry = app
+            .render_output_acquire_failure_for_test(out_a, fail_tex())
+            .expect("recovery retry runs forward pass");
+        assert_eq!(
+            app.screens.pre_acquire_reconfigures(out_a),
+            pre_reconf_fail + 1,
+            "{name} (failing retry): R2 must reconfigure surface before acquire"
+        );
+        assert_eq!(
+            failed_retry,
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            },
+            "{name} (failing retry): must immediately re-enter hold without a second retry"
+        );
+        assert!(app.screens.is_acquire_held(out_a));
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_before_fail);
+        assert_still_parked(
+            &mut mock,
+            &mut app,
+            &mut clock,
+            sid,
+            &shown,
+            grants_before_fail,
+            &format!("{name}: failed recovery retry grants 0"),
+        );
+
+        // Subcase (ii): Recovery retry SUCCEEDS -> reconfigures BEFORE acquire (R2!), `present()`
+        // resets all retry/hold state, grants `prepared`, and unlocks `parked` without stranding!
+        fire_trigger(&mut app, &trigger);
+        let pre_reconf_ok = app.screens.pre_acquire_reconfigures(out_a);
+        app.present_output_for_test(out_a)
+            .expect("recovery retry presents");
+        assert_eq!(
+            app.screens.pre_acquire_reconfigures(out_a),
+            pre_reconf_ok + 1,
+            "{name} (succeeding retry): R2 must reconfigure surface before acquire"
+        );
+        {
+            let st = app.screens.draw_state_mut(out_a).unwrap();
+            assert!(!st.acquire_held);
+            assert!(!st.acquire_retry_once);
+            assert!(!st.reconfigure_before_retry);
+            assert_eq!(st.consecutive_acquire_timeouts, 0);
+            assert_eq!(st.consecutive_acquire_reconfigures, 0);
+        }
+        tick_until(
+            &mut app,
+            &wake,
+            &mut clock,
+            &format!("{name}: {parked} unlocks after recovery present"),
+            |a| term_row0(a, sid) == parked,
+        );
+        app.present_output_for_test(out_a);
+        mock.expect_credit_for(h);
+    }
+
+    // Also verify the remaining discrete window input triggers (MouseButton press, MouseWheel,
+    // FocusGained, non-empty ImeCommit, Touch Started) each release hold for a single
+    // reconfiguring retry on `out_a` alone.
+    for input in [
+        AcquireRetryInput::FocusGained,
+        AcquireRetryInput::MouseButton { pressed: true },
+        AcquireRetryInput::MouseWheel,
+        AcquireRetryInput::ImeCommit { empty: false },
+        AcquireRetryInput::Touch { started: true },
+    ] {
+        let _ = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
+            .expect("enter hold");
+        assert!(app.screens.is_acquire_held(out_a));
+        let pre0 = app.screens.pre_acquire_reconfigures(out_a);
+        assert!(
+            app.on_output_input_activity(out_a, input),
+            "{input:?} must arm recovery retry on held output"
+        );
+        // Second input before RedrawRequested is a no-op (single-shot retry already armed).
+        let req_armed = app.screens.redraw_requests(out_a);
+        assert!(!app.on_output_input_activity(out_a, input));
+        assert_eq!(app.screens.redraw_requests(out_a), req_armed);
+        app.present_output_for_test(out_a)
+            .expect("recovery present succeeds");
+        assert_eq!(app.screens.pre_acquire_reconfigures(out_a), pre0 + 1);
+        assert!(!app.screens.is_acquire_held(out_a));
+    }
+}
+
+#[test]
+fn mid_acquire_non_renderable_transition_never_retries_reconfigures_or_grants() {
+    let scratch = ShortScratch::new("mid-acq");
+    let dir = private_dir("mid-acq");
     let wake = Arc::new(WakeSignal::default());
     let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
     app.live_config.anim.enabled = false;
@@ -1838,218 +2562,128 @@ fn acquire_timeout_retries_once_without_stalling_shown_terminal_and_stops_on_per
     );
     let h = term_handle(&app, sid);
     mock.send_state(h, false);
-    mock.send_cells_row0(h, "s1");
-    tick_until(&mut app, &wake, &mut clock, "s1", |a| {
-        term_row0(a, sid) == "s1"
+    mock.send_cells_row0(h, "m1");
+    tick_until(&mut app, &wake, &mut clock, "m1", |a| {
+        term_row0(a, sid) == "m1"
     });
-    send_frame_that_waits(&mut mock, &app, sid, "s2");
+    send_frame_that_waits(&mut mock, &app, sid, "m2");
 
-    // 1. Transient 1st `Timeout` through the shared snapshot + `finish_failed_acquire` path
-    //    schedules ONE bounded retry redraw without prematurely granting `frame_presented()`.
-    let req0 = app.screens.redraw_requests(out_a);
-    let first = app
-        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
-        .expect("renderable output runs forward pass");
-    assert_eq!(
-        first,
-        AcquireRecovery {
-            reconfigure: false,
-            request_redraw: true,
-            grant_prepared: false,
-        }
-    );
-    assert!(app.screens.needs_redraw(out_a));
-    assert_eq!(app.screens.redraw_requests(out_a), req0 + 1);
-    assert!(
-        term_waiting(&app, sid),
-        "transient Timeout retry must wait for the retry present before granting"
-    );
-
-    // 2. Retry present succeeds -> delivers s1, resets consecutive timeout counter, unlocks s2!
-    app.present_output_for_test(out_a);
-    assert_eq!(
-        app.screens
-            .draw_state_mut(out_a)
-            .unwrap()
-            .consecutive_acquire_timeouts,
-        0
-    );
-    tick_until(&mut app, &wake, &mut clock, "s2 after retry present", |a| {
-        term_row0(a, sid) == "s2"
-    });
-
-    // 3. Persistent consecutive Timeouts: 1st retries once without granting, 2nd clears
-    //    needs_redraw (stops spinning) AND grants `prepared` terminals so "s3" is NOT stranded!
-    let retry1 = app
-        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
-        .expect("renderable output runs forward pass");
-    assert_eq!(
-        retry1,
-        AcquireRecovery {
-            reconfigure: false,
-            request_redraw: true,
-            grant_prepared: false,
-        }
-    );
-    let req_after_1 = app.screens.redraw_requests(out_a);
-    let retry2 = app
-        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
-        .expect("renderable output runs forward pass");
-    assert_eq!(
-        retry2,
-        AcquireRecovery {
-            reconfigure: false,
-            request_redraw: false,
-            grant_prepared: true,
-        }
-    );
-    assert!(!app.screens.needs_redraw(out_a));
-    assert_eq!(app.screens.redraw_requests(out_a), req_after_1);
-    mock.send_cells_row0(h, "s3");
-    tick_until(&mut app, &wake, &mut clock, "s3", |a| {
-        term_row0(a, sid) == "s3"
-    });
-    assert!(app.screens.needs_redraw(out_a));
-
-    // 4. `Validation` gives up immediately without spinning AND grants `prepared` terminals so
-    //    parked "s4" is never stranded.
-    let _ = mock.credits_before_marker(&app, sid);
-    send_frame_that_waits(&mut mock, &app, sid, "s4");
-    let req_before_val = app.screens.redraw_requests(out_a);
-    let val = app
-        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
-        .expect("renderable output runs forward pass");
-    assert_eq!(
-        val,
-        AcquireRecovery {
-            reconfigure: false,
-            request_redraw: false,
-            grant_prepared: true,
-        }
-    );
-    assert!(!app.screens.needs_redraw(out_a));
-    assert_eq!(app.screens.redraw_requests(out_a), req_before_val);
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "s4 unlocks after Validation give-up",
-        |a| term_row0(a, sid) == "s4",
-    );
-    assert!(app.screens.needs_redraw(out_a));
-
-    // 5. Exhausted `Lost` (`Reconfigure`): bounded to `MAX_ACQUIRE_RECONFIGURE_RETRIES` retries
-    //    without granting, then gives up, clears `needs_redraw`, and grants `prepared` so parked
-    //    "s5" is never stranded; a subsequent present resets both retry counters to 0.
-    let _ = mock.credits_before_marker(&app, sid);
-    send_frame_that_waits(&mut mock, &app, sid, "s5");
-    for attempt in 0..MAX_ACQUIRE_RECONFIGURE_RETRIES {
+    // 1. Mid-acquire minimize (`0x0`) between preflight and `finish_failed_acquire` while retry
+    //    counters are 0: even on 1st `Timeout`, 1st `Lost`, 1st `Outdated`, or `Validation`,
+    //    Stage MUST NOT reconfigure, MUST NOT request redraw, and MUST NOT grant!
+    let zero_cases: [(&str, AcquireFailFn); 4] = [
+        ("timeout-0x0", || wgpu::CurrentSurfaceTexture::Timeout),
+        ("lost-0x0", || wgpu::CurrentSurfaceTexture::Lost),
+        ("outdated-0x0", || wgpu::CurrentSurfaceTexture::Outdated),
+        ("validation-0x0", || wgpu::CurrentSurfaceTexture::Validation),
+    ];
+    for (tag, mk_tex) in zero_cases {
+        app.screens.set_test_inner_size(out_a, (1280, 800));
+        app.screens.mark_redraw(out_a);
+        let grants0 = term_grants(&app, sid);
+        let req0 = app.screens.redraw_requests(out_a);
         let rec = app
-            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Lost)
-            .expect("renderable output runs forward pass");
+            .render_output_acquire_failure_with_mid_transition_for_test(out_a, mk_tex(), |a| {
+                a.screens.set_test_inner_size(out_a, (0, 0));
+            })
+            .expect("preflight passed while non-zero");
         assert_eq!(
             rec,
             AcquireRecovery {
-                reconfigure: true,
-                request_redraw: true,
-                grant_prepared: false,
+                reconfigure: false,
+                request_redraw: false,
             },
-            "Lost retry {attempt} must reconfigure and retry without granting"
+            "{tag}: mid-acquire 0x0 must not reconfigure or request redraw"
         );
-        assert!(app.screens.needs_redraw(out_a));
-        assert!(term_waiting(&app, sid));
-    }
-    let req_before_lost_stop = app.screens.redraw_requests(out_a);
-    let lost_stop = app
-        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Lost)
-        .expect("renderable output runs forward pass");
-    assert_eq!(
-        lost_stop,
-        AcquireRecovery {
-            reconfigure: false,
-            request_redraw: false,
-            grant_prepared: true,
-        }
-    );
-    assert!(!app.screens.needs_redraw(out_a));
-    assert_eq!(app.screens.redraw_requests(out_a), req_before_lost_stop);
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "s5 unlocks after exhausted Lost give-up",
-        |a| term_row0(a, sid) == "s5",
-    );
-    app.present_output_for_test(out_a);
-    {
-        let st = app.screens.draw_state_mut(out_a).unwrap();
-        assert_eq!(st.consecutive_acquire_timeouts, 0);
-        assert_eq!(st.consecutive_acquire_reconfigures, 0);
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req0);
+        assert_still_parked(&mut mock, &mut app, &mut clock, sid, "m1", grants0, tag);
     }
 
-    // 6. `wgpu::CurrentSurfaceTexture::Occluded` clears `needs_redraw` and does NOT grant
-    //    `prepared` — the terminal stays parked at 0 Hz until `WindowEvent::Occluded(false)` +
-    //    present.
-    let _ = mock.credits_before_marker(&app, sid);
-    mock.send_cells_row0(h, "s6-shown");
-    tick_until(&mut app, &wake, &mut clock, "s6-shown", |a| {
-        term_row0(a, sid) == "s6-shown"
-    });
-    let _ = mock.credits_before_marker(&app, sid);
-    send_frame_that_waits(&mut mock, &app, sid, "s6-parked");
-    let grants_occ = term_grants(&app, sid);
-    let req_before_occ = app.screens.redraw_requests(out_a);
-    let occ = app
-        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Occluded)
-        .expect("renderable output runs forward pass before wgpu reports Occluded");
+    // 2. Mid-acquire occlusion (`Occluded(true)`) between preflight and `finish_failed_acquire`:
+    //    same guarantee across `Timeout`, `Lost`, `Outdated`, and `Validation`.
+    let occ_cases: [(&str, AcquireFailFn); 4] = [
+        ("timeout-occ", || wgpu::CurrentSurfaceTexture::Timeout),
+        ("lost-occ", || wgpu::CurrentSurfaceTexture::Lost),
+        ("outdated-occ", || wgpu::CurrentSurfaceTexture::Outdated),
+        ("validation-occ", || wgpu::CurrentSurfaceTexture::Validation),
+    ];
+    for (tag, mk_tex) in occ_cases {
+        app.screens.set_test_inner_size(out_a, (1280, 800));
+        app.on_output_occluded(out_a, false);
+        let grants0 = term_grants(&app, sid);
+        let req0 = app.screens.redraw_requests(out_a);
+        let rec = app
+            .render_output_acquire_failure_with_mid_transition_for_test(out_a, mk_tex(), |a| {
+                a.on_output_occluded(out_a, true);
+            })
+            .expect("preflight passed while visible");
+        assert_eq!(
+            rec,
+            AcquireRecovery {
+                reconfigure: false,
+                request_redraw: false,
+            },
+            "{tag}: mid-acquire occlusion must not reconfigure or request redraw"
+        );
+        assert!(!app.screens.needs_redraw(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req0);
+        assert_still_parked(&mut mock, &mut app, &mut clock, sid, "m1", grants0, tag);
+    }
+
+    // 3. Mid-acquire occlusion during a single-shot recovery retry from `acquire_held`:
+    //    preserves `acquire_held = true` + `reconfigure_before_retry = true` so later un-occlude
+    //    still reconfigures before trying once.
+    app.on_output_occluded(out_a, false);
+    let _ = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
+        .expect("enter hold");
+    assert!(app.screens.is_acquire_held(out_a));
+    assert!(app.on_output_input_activity(out_a, AcquireRetryInput::FocusGained));
+    let grants_retry = term_grants(&app, sid);
+    let rec_mid_retry = app
+        .render_output_acquire_failure_with_mid_transition_for_test(
+            out_a,
+            wgpu::CurrentSurfaceTexture::Timeout,
+            |a| {
+                a.on_output_occluded(out_a, true);
+            },
+        )
+        .expect("recovery retry preflight passed");
     assert_eq!(
-        occ,
+        rec_mid_retry,
         AcquireRecovery {
             reconfigure: false,
             request_redraw: false,
-            grant_prepared: false,
         }
     );
-    assert!(!app.screens.needs_redraw(out_a));
-    assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
     assert!(
-        term_waiting(&app, sid),
-        "wgpu Occluded must NOT grant prepared terminals"
+        app.screens.is_acquire_held(out_a),
+        "mid-retry occlusion must preserve acquire_held so un-occlude still reconfigures"
     );
-    assert_eq!(term_grants(&app, sid), grants_occ);
-    app.on_output_occluded(out_a, true);
     assert_still_parked(
         &mut mock,
         &mut app,
         &mut clock,
         sid,
-        "s6-shown",
-        grants_occ,
-        "wgpu Occluded holds at 0 Hz until Occluded(false)",
+        "m1",
+        grants_retry,
+        "mid-retry occlusion grants 0",
     );
+    let pre_before_unocc = app.screens.pre_acquire_reconfigures(out_a);
     app.on_output_occluded(out_a, false);
-    assert!(app.screens.needs_redraw(out_a));
-    app.present_output_for_test(out_a);
+    app.present_output_for_test(out_a)
+        .expect("un-occlude recovery retry presents");
+    assert_eq!(
+        app.screens.pre_acquire_reconfigures(out_a),
+        pre_before_unocc + 1
+    );
     tick_until(
         &mut app,
         &wake,
         &mut clock,
-        "s6-parked unlocks after Occluded(false) + present",
-        |a| term_row0(a, sid) == "s6-parked",
-    );
-
-    // 7. Preflight while occluded or 0x0 short-circuits before snapshot/acquire (returns None,
-    //    never retries, never grants).
-    app.on_output_occluded(out_a, true);
-    assert_eq!(
-        app.render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout),
-        None
-    );
-    app.on_output_occluded(out_a, false);
-    app.screens.set_test_inner_size(out_a, (0, 0));
-    assert_eq!(
-        app.render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout),
-        None
+        "m2 unlocks after un-occlude present",
+        |a| term_row0(a, sid) == "m2",
     );
 }
 
