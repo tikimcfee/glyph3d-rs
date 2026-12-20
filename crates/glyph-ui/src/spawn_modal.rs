@@ -2,21 +2,25 @@
 //!
 //! Emits a pure GPU-ready [`UiDrawList`] following Stage's calm `ui-soft` visual language:
 //! soft scrim backdrop, opaque rounded modal card, `Agent | Shell` segmented tabs, host
-//! selection pills, `--pick` task & live roster model chips, focused text inputs with carets,
-//! local `--trust-workspace` toggle (or remote pre-trusted notice), inline error banner, and
-//! deterministic hit boxes for `glyph-host`.
+//! selection pills, **Harness → Model (chips + free-text input) → Effort** (or optional
+//! `Auto (--pick)` task-kind picker), focused text inputs with carets, side-by-side local
+//! `Trust workspace` + `Skip permissions` toggles (or remote host notice), inline error
+//! banner, and deterministic hit boxes for `glyph-host`.
 
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered,
-    UiDrawList, UiHitBox, UiRect, UiText,
+    approx_text_width, clean_color, clip_to_bounds, join_prefix_str, join_prefix_u64, safe_border,
+    safe_radius, text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
 
-/// Default `--pick` task kinds offered as quick chips in [`SpawnMode::Agent`].
+/// Default `--pick` task kinds offered when `Auto (--pick)` is active in [`SpawnMode::Agent`].
 pub const DEFAULT_PICK_KINDS: [&str; 5] = ["feature", "bugfix", "review", "research", "edit"];
+
+/// Canonical reasoning effort levels rendered in [`SpawnMode::Agent`].
+pub const DEFAULT_EFFORT_LEVELS: [&str; 6] = ["default", "low", "medium", "high", "xhigh", "max"];
 
 fn default_true() -> bool {
     true
@@ -62,6 +66,8 @@ impl SpawnMode {
 pub enum SpawnField {
     #[default]
     Name,
+    Backend,
+    Model,
     Cwd,
     Namespace,
     Command,
@@ -73,6 +79,8 @@ impl SpawnField {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Name => "name",
+            Self::Backend => "backend",
+            Self::Model => "model",
             Self::Cwd => "cwd",
             Self::Namespace => "ns",
             Self::Command => "cmd",
@@ -106,61 +114,97 @@ impl Default for SpawnHostChoice {
     }
 }
 
-/// One live roster harness/model chip displayed in [`SpawnMode::Agent`].
+/// One harness / CLI backend choice displayed in the `HARNESS` selector of [`SpawnMode::Agent`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SpawnModelChoice {
-    /// Backend/harness identifier (e.g. `"claude"`, `"agy"`, `"codex"`).
+pub struct SpawnHarnessChoice {
+    /// Canonical backend/harness identifier (e.g. `"claude"`, `"agy"`, `"codex"`).
     pub backend: String,
-    /// Model identifier (e.g. `"opus"`, `"sonnet"`, `"gemini-pro"`).
-    pub model: String,
-    /// Preferred human-readable chip label (falls back to `backend/model` when empty).
+    /// Human-readable pill label (falls back to `backend` when empty).
     pub label: String,
-    /// Optional compact speed tag (e.g. `"fast"`, `"med"`, `"slow"`).
-    pub speed: String,
-    /// Optional compact cost tag (e.g. `"$"`, `"$$"`, `"$$$"` or `"low"`/`"high"`).
-    pub cost: String,
-    /// True when this backend/model is currently available on the selected host.
+    /// Number of models advertised for this harness on the selected host.
+    pub model_count: usize,
+    /// True when this harness is currently available on the selected host.
     #[serde(default = "default_true")]
     pub available: bool,
 }
 
-impl Default for SpawnModelChoice {
+impl Default for SpawnHarnessChoice {
     fn default() -> Self {
         Self {
             backend: String::new(),
-            model: String::new(),
             label: String::new(),
-            speed: String::new(),
-            cost: String::new(),
+            model_count: 0,
             available: true,
         }
     }
 }
 
+impl SpawnHarnessChoice {
+    /// Compact pill text combining display label and optional model count.
+    #[must_use]
+    pub fn pill_label(&self) -> String {
+        let base = if !self.label.trim().is_empty() {
+            self.label.trim()
+        } else if !self.backend.trim().is_empty() {
+            self.backend.trim()
+        } else {
+            "harness"
+        };
+        if self.model_count > 0 {
+            format!("{base} · {}", self.model_count)
+        } else {
+            base.to_owned()
+        }
+    }
+}
+
+/// One short deduplicated model chip displayed under the selected harness in [`SpawnMode::Agent`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpawnModelChoice {
+    /// Model identifier (`""` represents the harness's `"default"` chip).
+    pub model: String,
+    /// Short clean chip label (falls back to `model` or `"default"` when empty).
+    pub label: String,
+    /// Optional default reasoning effort associated with this model (e.g. `"high"`).
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    /// True when this model is currently available on the selected host (unavailable models stay
+    /// clickable with softer text/border styling).
+    #[serde(default = "default_true")]
+    pub available: bool,
+    /// True when this chip originates from the user's recent models list.
+    #[serde(default)]
+    pub is_recent: bool,
+}
+
+impl Default for SpawnModelChoice {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            label: String::new(),
+            default_effort: None,
+            available: true,
+            is_recent: false,
+        }
+    }
+}
+
 impl SpawnModelChoice {
-    /// Formatted chip text combining display label with optional speed/cost tags.
+    /// Clean short chip text without redundant harness prefixes or speed/cost clutter.
     #[must_use]
     pub fn chip_label(&self) -> String {
-        let base = if !self.label.trim().is_empty() {
-            self.label.trim().to_owned()
+        let lbl = self.label.trim();
+        if !lbl.is_empty() {
+            lbl.to_owned()
         } else {
-            let b = self.backend.trim();
             let m = self.model.trim();
-            match (b.is_empty(), m.is_empty()) {
-                (false, false) => format!("{b}/{m}"),
-                (false, true) => b.to_owned(),
-                (true, false) => m.to_owned(),
-                (true, true) => "model".to_owned(),
+            if m.is_empty() {
+                "default".to_owned()
+            } else {
+                m.to_owned()
             }
-        };
-        let speed = self.speed.trim();
-        let cost = self.cost.trim();
-        match (speed.is_empty(), cost.is_empty()) {
-            (true, true) => base,
-            (false, true) => format!("{base} · {speed}"),
-            (true, false) => format!("{base} · {cost}"),
-            (false, false) => format!("{base} · {speed} · {cost}"),
         }
     }
 }
@@ -177,15 +221,35 @@ pub struct SpawnModalModel {
     pub hosts: Vec<SpawnHostChoice>,
     /// Index into `hosts` of the currently selected host.
     pub selected_host: usize,
+    /// Available harness choices for the selected host (`spawn:harness:<idx>`).
+    pub harnesses: Vec<SpawnHarnessChoice>,
+    /// Index into `harnesses` when a roster/known harness pill is selected.
+    pub selected_harness: Option<usize>,
+    /// True when the `+ custom` harness pill (`spawn:harness:custom`) is active.
+    pub custom_harness_active: bool,
+    /// Free-text custom harness/backend input (`SpawnField::Backend`).
+    pub custom_harness: String,
+    /// Optional character-index caret inside `custom_harness` (`None` places caret at end).
+    pub custom_harness_cursor: Option<usize>,
+    /// True when `Auto (--pick)` (`spawn:harness:auto`) is active instead of manual Harness/Model/Effort.
+    pub auto_pick_active: bool,
     /// Quick `--pick` task kinds (defaults to [`DEFAULT_PICK_KINDS`]).
     #[serde(default = "default_pick_kinds")]
     pub pick_kinds: Vec<String>,
-    /// Selected `--pick` task kind, when choosing a model by task kind.
+    /// Selected `--pick` task kind when `auto_pick_active` is true.
     pub selected_pick: Option<String>,
-    /// Live roster models for the selected host.
+    /// Short deduplicated model chips for the active harness (`spawn:model:<idx>`).
     pub models: Vec<SpawnModelChoice>,
-    /// Index into `models` when a concrete model is selected (inactive when `selected_pick` is `Some`).
+    /// Highlighted chip index matching `model_input` (e.g. `Some(0)` for `"default"` when empty).
     pub selected_model: Option<usize>,
+    /// Editable free-text model identifier input (`SpawnField::Model`).
+    pub model_input: String,
+    /// Optional character-index caret inside `model_input` (`None` places caret at end).
+    pub model_cursor: Option<usize>,
+    /// Placeholder shown when `model_input` is empty.
+    pub model_placeholder: String,
+    /// Selected reasoning effort level (`None` or `"default"` highlights the `"default"` pill).
+    pub selected_effort: Option<String>,
     /// True while a roster query is currently in flight.
     pub roster_loading: bool,
     /// Optional status/error note when the roster could not be fetched or is empty.
@@ -202,8 +266,12 @@ pub struct SpawnModalModel {
     pub cwd_cursor: Option<usize>,
     /// Quick repo / working-directory chips (`spawn:cwd_chip:<idx>`).
     pub cwd_chips: Vec<String>,
-    /// Whether `--trust-workspace` is enabled for local agent spawns.
+    /// Whether `Trust workspace` (`--trust-workspace`) is enabled for local agent spawns (ON by default).
+    #[serde(default = "default_true")]
     pub trust_workspace: bool,
+    /// Whether `Skip permissions` is enabled for local agent spawns (ON by default).
+    #[serde(default = "default_true")]
+    pub skip_permissions: bool,
     /// Target `g3d-termd` namespace input (`SpawnField::Namespace`, Shell mode).
     pub namespace: String,
     /// Optional character-index caret inside `namespace` (`None` places caret at end).
@@ -227,10 +295,20 @@ impl Default for SpawnModalModel {
             focused_field: SpawnField::Name,
             hosts: Vec::new(),
             selected_host: 0,
+            harnesses: Vec::new(),
+            selected_harness: None,
+            custom_harness_active: false,
+            custom_harness: String::new(),
+            custom_harness_cursor: None,
+            auto_pick_active: false,
             pick_kinds: default_pick_kinds(),
             selected_pick: None,
             models: Vec::new(),
             selected_model: None,
+            model_input: String::new(),
+            model_cursor: None,
+            model_placeholder: String::new(),
+            selected_effort: None,
             roster_loading: false,
             roster_error: None,
             name: String::new(),
@@ -239,7 +317,8 @@ impl Default for SpawnModalModel {
             cwd: String::new(),
             cwd_cursor: None,
             cwd_chips: Vec::new(),
-            trust_workspace: false,
+            trust_workspace: true,
+            skip_permissions: true,
             namespace: String::new(),
             namespace_cursor: None,
             namespace_chips: Vec::new(),
@@ -270,19 +349,24 @@ impl SpawnModalModel {
 }
 
 // Layout rhythm constants (logical pixels).
-const CARD_MAX_W: f32 = 620.0;
+const CARD_MAX_W: f32 = 660.0;
 const CARD_MIN_W: f32 = 240.0;
 const HEADER_H: f32 = 30.0;
-const FOOTER_H: f32 = 32.0;
+const FOOTER_H: f32 = 30.0;
 const CAPTION_H: f32 = 14.0;
-const PILL_H: f32 = 25.0;
+const PILL_H: f32 = 24.0;
 const CHIP_H: f32 = 22.0;
-const INPUT_H: f32 = 30.0;
-const TRUST_H: f32 = 26.0;
+const INPUT_H: f32 = 28.0;
+const OPTIONS_H: f32 = 26.0;
 const ERROR_H: f32 = 28.0;
 const ROW_GAP: f32 = 5.0;
 const CHIP_GAP: f32 = 6.0;
-const SECTION_GAP: f32 = 11.0;
+const SECTION_GAP: f32 = 9.0;
+
+const REMOTE_OPTIONS_NOTICE: &str =
+    "Remote spawns use the target host's trust & permission settings";
+const DEFAULT_MODEL_PLACEHOLDER: &str = "harness default — or type any model id";
+const DEFAULT_BACKEND_PLACEHOLDER: &str = "claude, agy, codex, kimi...";
 
 #[derive(Clone, Copy)]
 struct PillStyle {
@@ -302,10 +386,32 @@ struct ModalPainter<'a> {
 }
 
 impl<'a> ModalPainter<'a> {
-    fn new(bounds: (f32, f32), theme: &'a ThemeTokens) -> Self {
+    fn new(bounds: (f32, f32), theme: &'a ThemeTokens, model: &SpawnModalModel) -> Self {
         let font_px = clean_non_neg(theme.font_px).clamp(10.0, 18.0);
+        let item_est = 16
+            + model.hosts.len()
+            + match model.mode {
+                SpawnMode::Agent => {
+                    model.harnesses.len()
+                        + 2
+                        + if model.auto_pick_active {
+                            model.pick_kinds.len().max(DEFAULT_PICK_KINDS.len())
+                        } else {
+                            model.models.len() + DEFAULT_EFFORT_LEVELS.len() + 2
+                        }
+                        + model.cwd_chips.len()
+                        + 6
+                }
+                SpawnMode::Shell => model.namespace_chips.len() + model.cwd_chips.len() + 6,
+            };
         Self {
-            dl: UiDrawList::new(bounds.0, bounds.1),
+            dl: UiDrawList::with_capacity(
+                bounds.0,
+                bounds.1,
+                item_est + 8,
+                item_est + 12,
+                item_est + 4,
+            ),
             theme,
             bounds,
             font_px,
@@ -490,13 +596,16 @@ impl<'a> ModalPainter<'a> {
         }
 
         if focused && inner_w > 4.0 {
-            let char_count = value.chars().count();
-            let caret_chars = cursor.unwrap_or(char_count).min(char_count);
-            let prefix_w = if caret_chars == 0 {
-                0.0
-            } else {
-                let prefix: String = value.chars().take(caret_chars).collect();
-                approx_text_width(&prefix, self.small_px)
+            let prefix_w = match cursor {
+                Some(0) => 0.0,
+                Some(caret_chars) => {
+                    let prefix = value
+                        .char_indices()
+                        .nth(caret_chars)
+                        .map_or(value, |(byte_idx, _)| &value[..byte_idx]);
+                    approx_text_width(prefix, self.small_px)
+                }
+                None => approx_text_width(value, self.small_px),
             };
             let caret_x = (tx + prefix_w).min(r[0] + r[2] - pad_x - 1.5);
             let caret_h = (r[3] - 10.0).max(10.0);
@@ -639,15 +748,33 @@ fn resolve_pick_kinds(model: &SpawnModalModel) -> Vec<String> {
     }
 }
 
+fn effort_is_active(selected_effort: Option<&str>, level: &str) -> bool {
+    let trimmed = selected_effort.map(str::trim).filter(|s| !s.is_empty());
+    if level.eq_ignore_ascii_case("default") {
+        trimmed.is_none_or(|s| s.eq_ignore_ascii_case("default"))
+    } else {
+        trimmed.is_some_and(|s| s.eq_ignore_ascii_case(level))
+    }
+}
+
+fn checkbox_label(checked: bool, text: &str) -> String {
+    join_prefix_str(if checked { "[✓] " } else { "[ ] " }, text)
+}
+
 /// Build the centered Fleet Spawn modal surface (`Agent | Shell`) over a soft scrim.
 ///
 /// Hit box IDs emitted deterministically:
 /// - Backdrop & shell: `spawn:backdrop`, `spawn:card`, `spawn:close`
 /// - Mode tabs: `spawn:mode:agent`, `spawn:mode:shell`
 /// - Hosts: `spawn:host:<idx>`
-/// - Agent mode: `spawn:refresh_roster`, `spawn:pick:<kind>`, `spawn:model:<idx>`,
-///   `spawn:field:name`, `spawn:field:cwd`, `spawn:cwd_chip:<idx>`, `spawn:toggle_trust`
-///   (emitted only when the selected host is local)
+/// - Agent mode:
+///   - Harness row: `spawn:refresh_roster`, `spawn:harness:<idx>`, `spawn:harness:custom`,
+///     `spawn:harness:auto` (+ `spawn:field:backend` when `custom_harness_active` is true)
+///   - When `auto_pick_active`: `spawn:pick:<kind>`
+///   - When manual (default): `spawn:model:<idx>`, `spawn:field:model`, `spawn:effort:<level>`
+///   - Common agent fields: `spawn:field:name`, `spawn:field:cwd`, `spawn:cwd_chip:<idx>`
+///   - Local options (emitted only when `selected_host_is_local()`): `spawn:toggle_trust`,
+///     `spawn:toggle_skip_perms`
 /// - Shell mode: `spawn:field:ns`, `spawn:ns_chip:<idx>`, `spawn:field:cwd`,
 ///   `spawn:cwd_chip:<idx>`, `spawn:field:cmd`
 /// - Primary submit button: `spawn:submit`
@@ -659,10 +786,10 @@ pub fn build_spawn_modal(
 ) -> UiDrawList {
     let w = clean_non_neg(viewport.0);
     let h = clean_non_neg(viewport.1);
-    let mut p = ModalPainter::new((w, h), theme);
     if w <= 0.0 || h <= 0.0 {
-        return p.dl;
+        return UiDrawList::new(w, h);
     }
+    let mut p = ModalPainter::new((w, h), theme, model);
 
     // 1. Soft full-viewport scrim (registered first so clicking outside the card dismisses).
     if let Some(bg) = p.flat([0.0, 0.0, w, h], theme.bg_scrim, 0.0, 0.0) {
@@ -670,10 +797,10 @@ pub fn build_spawn_modal(
     }
 
     let margin_x = 24.0_f32.min(w * 0.08);
-    let margin_y = 24.0_f32.min(h * 0.08);
+    let margin_y = 20.0_f32.min(h * 0.06);
     let card_w = CARD_MAX_W.min((w - margin_x * 2.0).max(CARD_MIN_W)).min(w);
     let pad_x = 18.0_f32.min((card_w * 0.06).max(8.0));
-    let pad_y = 14.0_f32.min((h * 0.05).max(8.0));
+    let pad_y = 12.0_f32.min((h * 0.04).max(8.0));
     let inner_w = (card_w - pad_x * 2.0).max(0.0);
 
     let pick_kinds = resolve_pick_kinds(model);
@@ -707,43 +834,89 @@ pub fn build_spawn_modal(
 
     let body_natural_h = match model.mode {
         SpawnMode::Agent => {
-            let pick_prefix_w = approx_text_width("--pick", p.tiny_px) + 8.0;
-            let pick_avail = if inner_w > pick_prefix_w + 80.0 {
-                (inner_w - pick_prefix_w).max(0.0)
+            let mut harness_widths: Vec<f32> = Vec::with_capacity(model.harnesses.len() + 2);
+            for h_choice in &model.harnesses {
+                let lbl = h_choice.pill_label();
+                harness_widths.push(pill_width(&lbl, p.small_px, 16.0, 34.0, inner_w));
+            }
+            harness_widths.push(pill_width("+ custom", p.small_px, 16.0, 34.0, inner_w));
+            harness_widths.push(pill_width("Auto (--pick)", p.small_px, 16.0, 34.0, inner_w));
+            let harness_rows_h =
+                measure_wrapped_height(&harness_widths, inner_w, PILL_H, CHIP_GAP, ROW_GAP, 2);
+            let custom_harness_h = if model.custom_harness_active && !model.auto_pick_active {
+                6.0 + CAPTION_H + 4.0 + INPUT_H
             } else {
-                inner_w
+                0.0
             };
-            let pick_widths: Vec<f32> = pick_kinds
-                .iter()
-                .map(|k| pill_width(k, p.tiny_px, 16.0, 34.0, pick_avail))
-                .collect();
-            let pick_rows_h =
-                measure_wrapped_height(&pick_widths, pick_avail, CHIP_H, CHIP_GAP, ROW_GAP, 2);
+            let harness_sec_h = 20.0 + 5.0 + harness_rows_h + custom_harness_h + SECTION_GAP;
 
-            let model_widths: Vec<f32> = model
-                .models
-                .iter()
-                .map(|m| pill_width(&m.chip_label(), p.tiny_px, 16.0, 34.0, inner_w))
-                .collect();
-            let model_rows_h = if model.models.is_empty() {
-                PILL_H
+            let picker_sec_h = if model.auto_pick_active {
+                let pick_widths: Vec<f32> = pick_kinds
+                    .iter()
+                    .map(|k| pill_width(k, p.tiny_px, 16.0, 34.0, inner_w))
+                    .collect();
+                let pick_rows_h =
+                    measure_wrapped_height(&pick_widths, inner_w, CHIP_H, CHIP_GAP, ROW_GAP, 2);
+                CAPTION_H + 5.0 + pick_rows_h + SECTION_GAP
             } else {
-                measure_wrapped_height(&model_widths, inner_w, PILL_H, CHIP_GAP, ROW_GAP, 2)
+                let model_widths: Vec<f32> = model
+                    .models
+                    .iter()
+                    .map(|m| pill_width(&m.chip_label(), p.tiny_px, 16.0, 34.0, inner_w))
+                    .collect();
+                let has_status_bar = model.models.is_empty()
+                    && (model.roster_loading
+                        || model
+                            .roster_error
+                            .as_deref()
+                            .is_some_and(|e| !e.trim().is_empty()));
+                let model_chips_h = if !model_widths.is_empty() {
+                    measure_wrapped_height(&model_widths, inner_w, CHIP_H, CHIP_GAP, ROW_GAP, 4)
+                        + 6.0
+                } else if has_status_bar {
+                    CHIP_H + 6.0
+                } else {
+                    0.0
+                };
+                let model_sec_h = CAPTION_H + 4.0 + model_chips_h + INPUT_H + SECTION_GAP;
+
+                let effort_rows_h = if inner_w >= 280.0 {
+                    CHIP_H
+                } else {
+                    let ew: Vec<f32> = DEFAULT_EFFORT_LEVELS
+                        .iter()
+                        .map(|lvl| pill_width(lvl, p.tiny_px, 14.0, 34.0, inner_w))
+                        .collect();
+                    measure_wrapped_height(&ew, inner_w, CHIP_H, CHIP_GAP, ROW_GAP, 2)
+                };
+                let effort_sec_h = CAPTION_H + 4.0 + effort_rows_h + SECTION_GAP;
+                model_sec_h + effort_sec_h
             };
 
-            let model_sec_h = 20.0 + 6.0 + pick_rows_h + 6.0 + model_rows_h + SECTION_GAP;
             let name_sec_h = CAPTION_H + 4.0 + INPUT_H + SECTION_GAP;
             let cwd_sec_h = CAPTION_H
                 + 4.0
                 + INPUT_H
                 + if cwd_chips_h > 0.0 {
-                    6.0 + cwd_chips_h
+                    5.0 + cwd_chips_h
                 } else {
                     0.0
                 }
                 + SECTION_GAP;
-            let trust_sec_h = TRUST_H + SECTION_GAP;
-            model_sec_h + name_sec_h + cwd_sec_h + trust_sec_h
+            let options_sec_h = if model.selected_host_is_local() {
+                let trust_lbl = checkbox_label(model.trust_workspace, "Trust workspace");
+                let skip_lbl = checkbox_label(model.skip_permissions, "Skip permissions");
+                let tw = pill_width(&trust_lbl, p.small_px, 20.0, 110.0, inner_w);
+                let sw = pill_width(&skip_lbl, p.small_px, 20.0, 110.0, inner_w);
+                if tw + 8.0 + sw <= inner_w + 0.5 {
+                    OPTIONS_H + SECTION_GAP
+                } else {
+                    OPTIONS_H * 2.0 + ROW_GAP + SECTION_GAP
+                }
+            } else {
+                OPTIONS_H + SECTION_GAP
+            };
+            harness_sec_h + picker_sec_h + name_sec_h + cwd_sec_h + options_sec_h
         }
         SpawnMode::Shell => {
             let ns_chip_widths: Vec<f32> = model
@@ -760,7 +933,7 @@ pub fn build_spawn_modal(
                 + 4.0
                 + INPUT_H
                 + if ns_chips_h > 0.0 {
-                    6.0 + ns_chips_h
+                    5.0 + ns_chips_h
                 } else {
                     0.0
                 }
@@ -769,7 +942,7 @@ pub fn build_spawn_modal(
                 + 4.0
                 + INPUT_H
                 + if cwd_chips_h > 0.0 {
-                    6.0 + cwd_chips_h
+                    5.0 + cwd_chips_h
                 } else {
                     0.0
                 }
@@ -779,10 +952,10 @@ pub fn build_spawn_modal(
         }
     };
 
-    let header_block_h = HEADER_H + 10.0 + 1.0 + 11.0;
-    let host_sec_h = CAPTION_H + 5.0 + host_rows_h + SECTION_GAP;
-    let error_block_h = if has_error { ERROR_H + 10.0 } else { 0.0 };
-    let footer_block_h = 1.0 + 10.0 + FOOTER_H;
+    let header_block_h = HEADER_H + 8.0 + 1.0 + 9.0;
+    let host_sec_h = CAPTION_H + 4.0 + host_rows_h + SECTION_GAP;
+    let error_block_h = if has_error { ERROR_H + 8.0 } else { 0.0 };
+    let footer_block_h = 1.0 + 9.0 + FOOTER_H;
     let natural_h =
         pad_y * 2.0 + header_block_h + host_sec_h + body_natural_h + error_block_h + footer_block_h;
     let card_h = natural_h.min((h - margin_y * 2.0).max(160.0)).min(h);
@@ -813,30 +986,30 @@ pub fn build_spawn_modal(
     // Reserve bottom chrome (footer + optional inline error banner) so submit/errors stay reachable
     // even on compact viewports.
     let footer_y = (card_bottom - FOOTER_H).max(y);
-    let footer_div_y = (footer_y - 10.0).max(y);
+    let footer_div_y = (footer_y - 9.0).max(y);
     let error_y = if has_error {
-        (footer_div_y - 10.0 - ERROR_H).max(y)
+        (footer_div_y - 8.0 - ERROR_H).max(y)
     } else {
         footer_div_y
     };
     let body_max_y = if has_error {
-        (error_y - 6.0).max(y)
+        (error_y - 5.0).max(y)
     } else {
-        (footer_div_y - 4.0).max(y)
+        (footer_div_y - 3.0).max(y)
     };
 
     // 3. Header: title + segmented `Agent | Shell` tabs + `×` close button.
     render_header(&mut p, model, x, y, inner_w);
-    y += HEADER_H + 10.0;
+    y += HEADER_H + 8.0;
     if y + 1.0 < body_max_y {
         p.divider(x, y, inner_w);
-        y += 12.0;
+        y += 10.0;
     }
 
     // 4. Host selector section (shared by Agent & Shell modes).
-    if y + CAPTION_H + 5.0 + PILL_H <= body_max_y + 0.5 {
+    if y + CAPTION_H + 4.0 + PILL_H <= body_max_y + 0.5 {
         p.caption(x, y, inner_w, "HOST");
-        y += CAPTION_H + 5.0;
+        y += CAPTION_H + 4.0;
         if model.hosts.is_empty() {
             p.pill(
                 [x, y, inner_w, PILL_H],
@@ -891,7 +1064,7 @@ pub fn build_spawn_modal(
                             text: theme.text_primary.with_alpha(0.86),
                         }
                     };
-                    (format!("spawn:host:{idx}"), label, style)
+                    (join_prefix_u64("spawn:host:", idx as u64), label, style)
                 })
                 .collect();
             let used = p.chip_rows(
@@ -1083,179 +1256,18 @@ fn render_agent_body(
     w: f32,
     max_y: f32,
 ) {
-    let t = p.theme;
+    // 1. HARNESS section (+ Refresh + optional custom harness input).
+    render_harness_section(p, model, x, y, w, max_y);
 
-    // Model header + Refresh pill.
-    if *y + 20.0 <= max_y + 0.5 {
-        let refresh_label = if model.roster_loading {
-            "Loading..."
-        } else {
-            "Refresh"
-        };
-        let refresh_w = pill_width(refresh_label, p.tiny_px, 14.0, 54.0, (w * 0.35).max(54.0));
-        let caption_w = (w - refresh_w - 8.0).max(20.0);
-        p.caption(x, *y + 3.0, caption_w, "MODEL");
-        p.pill(
-            [x + w - refresh_w, *y, refresh_w, 20.0],
-            Some("spawn:refresh_roster".to_owned()),
-            refresh_label,
-            p.tiny_px,
-            PillStyle {
-                fill: t.bg_raised.with_alpha(0.45),
-                border: Color([0.0; 4]),
-                border_width: 0.0,
-                text: t.text_muted,
-            },
-            0.18,
-        );
-        *y += 26.0;
+    // 2. Either Auto (--pick) task-kind picker OR manual Model (chips + input) + Effort.
+    if model.auto_pick_active {
+        render_auto_pick_section(p, model, pick_kinds, x, y, w, max_y);
+    } else {
+        render_model_section(p, model, x, y, w, max_y);
+        render_effort_section(p, model, x, y, w, max_y);
     }
 
-    // `--pick` task chips row.
-    if *y + CHIP_H <= max_y + 0.5 {
-        let prefix = "--pick";
-        let prefix_w = approx_text_width(prefix, p.tiny_px) + 8.0;
-        let show_prefix = w > prefix_w + 80.0;
-        let chip_x = if show_prefix {
-            p.text(
-                [x, text_y_centered([x, *y, prefix_w, CHIP_H], p.tiny_px)],
-                prefix,
-                t.text_muted.with_alpha(0.78),
-                p.tiny_px,
-                prefix_w,
-                0.22,
-            );
-            x + prefix_w
-        } else {
-            x
-        };
-        let chip_avail = (x + w - chip_x).max(0.0);
-        let pick_items: Vec<(String, String, PillStyle)> = pick_kinds
-            .iter()
-            .map(|kind| {
-                let active = model
-                    .selected_pick
-                    .as_deref()
-                    .is_some_and(|sel| sel.eq_ignore_ascii_case(kind));
-                let style = if active {
-                    PillStyle {
-                        fill: t.bg_selected,
-                        border: t.accent.with_alpha(0.78),
-                        border_width: 1.0,
-                        text: t.text_primary,
-                    }
-                } else {
-                    PillStyle {
-                        fill: t.bg_raised.with_alpha(0.42),
-                        border: Color([0.0; 4]),
-                        border_width: 0.0,
-                        text: t.text_muted,
-                    }
-                };
-                (format!("spawn:pick:{kind}"), kind.clone(), style)
-            })
-            .collect();
-        let used = p.chip_rows(
-            ChipFlow {
-                x: chip_x,
-                y: *y,
-                max_w: chip_avail,
-                max_y,
-                row_h: CHIP_H,
-                font_px: p.tiny_px,
-                max_rows: 2,
-            },
-            &pick_items,
-        );
-        if used > 0.0 {
-            *y += used + 6.0;
-        }
-    }
-
-    // Live roster model chips (or loading / empty-roster notice).
-    if *y + PILL_H <= max_y + 0.5 {
-        if model.models.is_empty() {
-            let notice = if model.roster_loading {
-                "Loading host roster..."
-            } else {
-                model
-                    .roster_error
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("No roster models available — use --pick or Refresh")
-            };
-            if let Some(bar) = p.flat(
-                [x, *y, w, PILL_H],
-                t.bg_bar.with_alpha(0.50),
-                t.radius_sm,
-                0.16,
-            ) {
-                p.text(
-                    [bar[0] + 10.0, text_y_centered(bar, p.tiny_px)],
-                    notice,
-                    t.text_muted,
-                    p.tiny_px,
-                    (bar[2] - 20.0).max(0.0),
-                    0.22,
-                );
-            }
-            *y += PILL_H + SECTION_GAP;
-        } else {
-            let model_items: Vec<(String, String, PillStyle)> = model
-                .models
-                .iter()
-                .enumerate()
-                .map(|(idx, choice)| {
-                    let active = model.selected_pick.is_none() && model.selected_model == Some(idx);
-                    let style = if !choice.available {
-                        PillStyle {
-                            fill: t.bg_bar.with_alpha(0.42),
-                            border: if active {
-                                t.border_urgent.with_alpha(0.55)
-                            } else {
-                                Color([0.0; 4])
-                            },
-                            border_width: if active { 1.0 } else { 0.0 },
-                            text: t.text_muted.with_alpha(0.52),
-                        }
-                    } else if active {
-                        PillStyle {
-                            fill: t.bg_selected,
-                            border: t.accent.with_alpha(0.78),
-                            border_width: 1.0,
-                            text: t.text_primary,
-                        }
-                    } else {
-                        PillStyle {
-                            fill: t.bg_raised.with_alpha(0.52),
-                            border: Color([0.0; 4]),
-                            border_width: 0.0,
-                            text: t.text_primary.with_alpha(0.84),
-                        }
-                    };
-                    (format!("spawn:model:{idx}"), choice.chip_label(), style)
-                })
-                .collect();
-            let used = p.chip_rows(
-                ChipFlow {
-                    x,
-                    y: *y,
-                    max_w: w,
-                    max_y,
-                    row_h: PILL_H,
-                    font_px: p.tiny_px,
-                    max_rows: 2,
-                },
-                &model_items,
-            );
-            if used > 0.0 {
-                *y += used + SECTION_GAP;
-            }
-        }
-    }
-
-    // Name input.
+    // 3. Name input.
     if *y + CAPTION_H + 4.0 + INPUT_H <= max_y + 0.5 {
         p.caption(x, *y, w, "NAME");
         *y += CAPTION_H + 4.0;
@@ -1275,25 +1287,472 @@ fn render_agent_body(
         *y += INPUT_H + SECTION_GAP;
     }
 
-    // Working directory input + quick repo chips.
+    // 4. Working directory input + quick repo chips.
     render_cwd_section(p, model, x, y, w, max_y);
 
-    // Local `--trust-workspace` toggle pill OR calm muted remote-host note.
-    if *y + TRUST_H <= max_y + 0.5 {
-        if model.selected_host_is_local() {
-            let toggle_text = if w >= 360.0 {
-                "--trust-workspace  (trust local directory)"
+    // 5. Local side-by-side options (`Trust workspace` + `Skip permissions`) OR remote notice.
+    render_agent_options_row(p, model, x, y, w, max_y);
+}
+
+fn render_harness_section(
+    p: &mut ModalPainter<'_>,
+    model: &SpawnModalModel,
+    x: f32,
+    y: &mut f32,
+    w: f32,
+    max_y: f32,
+) {
+    let t = p.theme;
+
+    // Header row: `HARNESS` caption on left, `Refresh` / `Loading...` button on right.
+    if *y + 20.0 <= max_y + 0.5 {
+        let refresh_label = if model.roster_loading {
+            "Loading..."
+        } else {
+            "Refresh"
+        };
+        let refresh_w = pill_width(refresh_label, p.tiny_px, 14.0, 54.0, (w * 0.35).max(54.0));
+        let caption_w = (w - refresh_w - 8.0).max(20.0);
+        p.caption(x, *y + 3.0, caption_w, "HARNESS");
+        p.pill(
+            [x + w - refresh_w, *y, refresh_w, 20.0],
+            Some("spawn:refresh_roster".to_owned()),
+            refresh_label,
+            p.tiny_px,
+            PillStyle {
+                fill: t.bg_raised.with_alpha(0.45),
+                border: Color([0.0; 4]),
+                border_width: 0.0,
+                text: t.text_muted,
+            },
+            0.18,
+        );
+        *y += 25.0;
+    }
+
+    // Harness pills (`spawn:harness:<idx>`) + `+ custom` + `Auto (--pick)`.
+    if *y + PILL_H <= max_y + 0.5 {
+        let mut items: Vec<(String, String, PillStyle)> =
+            Vec::with_capacity(model.harnesses.len() + 2);
+        for (idx, choice) in model.harnesses.iter().enumerate() {
+            let active = !model.auto_pick_active
+                && !model.custom_harness_active
+                && model.selected_harness == Some(idx);
+            let style = if !choice.available {
+                PillStyle {
+                    fill: if active {
+                        t.bg_selected.with_alpha(0.55)
+                    } else {
+                        t.bg_bar.with_alpha(0.45)
+                    },
+                    border: if active {
+                        t.border_urgent.with_alpha(0.60)
+                    } else {
+                        t.border_subtle.with_alpha(0.28)
+                    },
+                    border_width: 1.0,
+                    text: if active {
+                        t.text_primary.with_alpha(0.80)
+                    } else {
+                        t.text_muted.with_alpha(0.58)
+                    },
+                }
+            } else if active {
+                PillStyle {
+                    fill: t.bg_selected,
+                    border: t.accent.with_alpha(0.80),
+                    border_width: 1.0,
+                    text: t.text_primary,
+                }
             } else {
-                "--trust-workspace"
+                PillStyle {
+                    fill: t.bg_raised.with_alpha(0.55),
+                    border: Color([0.0; 4]),
+                    border_width: 0.0,
+                    text: t.text_primary.with_alpha(0.86),
+                }
             };
-            let check = if model.trust_workspace {
-                "[x] "
+            items.push((
+                join_prefix_u64("spawn:harness:", idx as u64),
+                choice.pill_label(),
+                style,
+            ));
+        }
+
+        let custom_active = !model.auto_pick_active && model.custom_harness_active;
+        items.push((
+            "spawn:harness:custom".to_owned(),
+            "+ custom".to_owned(),
+            if custom_active {
+                PillStyle {
+                    fill: t.bg_selected,
+                    border: t.accent.with_alpha(0.80),
+                    border_width: 1.0,
+                    text: t.text_primary,
+                }
             } else {
-                "[ ] "
+                PillStyle {
+                    fill: t.bg_raised.with_alpha(0.44),
+                    border: t.border_subtle.with_alpha(0.35),
+                    border_width: 1.0,
+                    text: t.text_muted,
+                }
+            },
+        ));
+
+        items.push((
+            "spawn:harness:auto".to_owned(),
+            "Auto (--pick)".to_owned(),
+            if model.auto_pick_active {
+                PillStyle {
+                    fill: t.bg_selected,
+                    border: t.accent.with_alpha(0.80),
+                    border_width: 1.0,
+                    text: t.text_primary,
+                }
+            } else {
+                PillStyle {
+                    fill: t.bg_raised.with_alpha(0.44),
+                    border: t.border_subtle.with_alpha(0.35),
+                    border_width: 1.0,
+                    text: t.text_muted,
+                }
+            },
+        ));
+
+        let used = p.chip_rows(
+            ChipFlow {
+                x,
+                y: *y,
+                max_w: w,
+                max_y,
+                row_h: PILL_H,
+                font_px: p.small_px,
+                max_rows: 2,
+            },
+            &items,
+        );
+        if used > 0.0 {
+            *y += used;
+        }
+    }
+
+    // Optional compact `HARNESS / BACKEND` text input when `+ custom` is active.
+    if model.custom_harness_active
+        && !model.auto_pick_active
+        && *y + 6.0 + CAPTION_H + 4.0 + INPUT_H <= max_y + 0.5
+    {
+        *y += 6.0;
+        p.caption(x, *y, w, "HARNESS / BACKEND");
+        *y += CAPTION_H + 4.0;
+        p.text_input(
+            [x, *y, w, INPUT_H],
+            "spawn:field:backend",
+            &model.custom_harness,
+            model.custom_harness_cursor,
+            DEFAULT_BACKEND_PLACEHOLDER,
+            model.focused_field == SpawnField::Backend,
+        );
+        *y += INPUT_H;
+    }
+
+    *y += SECTION_GAP;
+}
+
+fn render_auto_pick_section(
+    p: &mut ModalPainter<'_>,
+    model: &SpawnModalModel,
+    pick_kinds: &[String],
+    x: f32,
+    y: &mut f32,
+    w: f32,
+    max_y: f32,
+) {
+    let t = p.theme;
+    if *y + CAPTION_H + 5.0 + CHIP_H > max_y + 0.5 {
+        return;
+    }
+    p.caption(x, *y, w, "TASK KIND (--pick)");
+    *y += CAPTION_H + 5.0;
+
+    let pick_items: Vec<(String, String, PillStyle)> = pick_kinds
+        .iter()
+        .map(|kind| {
+            let active = model
+                .selected_pick
+                .as_deref()
+                .is_some_and(|sel| sel.eq_ignore_ascii_case(kind));
+            let style = if active {
+                PillStyle {
+                    fill: t.bg_selected,
+                    border: t.accent.with_alpha(0.78),
+                    border_width: 1.0,
+                    text: t.text_primary,
+                }
+            } else {
+                PillStyle {
+                    fill: t.bg_raised.with_alpha(0.46),
+                    border: Color([0.0; 4]),
+                    border_width: 0.0,
+                    text: t.text_muted,
+                }
             };
-            let full_label = format!("{check}{toggle_text}");
-            let pill_w = pill_width(&full_label, p.small_px, 22.0, 140.0, w);
-            let style = if model.trust_workspace {
+            (join_prefix_str("spawn:pick:", kind), kind.clone(), style)
+        })
+        .collect();
+    let used = p.chip_rows(
+        ChipFlow {
+            x,
+            y: *y,
+            max_w: w,
+            max_y,
+            row_h: CHIP_H,
+            font_px: p.tiny_px,
+            max_rows: 2,
+        },
+        &pick_items,
+    );
+    if used > 0.0 {
+        *y += used + SECTION_GAP;
+    }
+}
+
+fn render_model_section(
+    p: &mut ModalPainter<'_>,
+    model: &SpawnModalModel,
+    x: f32,
+    y: &mut f32,
+    w: f32,
+    max_y: f32,
+) {
+    let t = p.theme;
+    if *y + CAPTION_H + 4.0 + INPUT_H > max_y + 0.5 {
+        return;
+    }
+
+    p.caption(x, *y, w, "MODEL");
+    *y += CAPTION_H + 4.0;
+
+    if !model.models.is_empty() && *y + CHIP_H + 6.0 + INPUT_H <= max_y + 0.5 {
+        let model_items: Vec<(String, String, PillStyle)> = model
+            .models
+            .iter()
+            .enumerate()
+            .map(|(idx, choice)| {
+                let active = model.selected_model == Some(idx);
+                let style = if !choice.available {
+                    PillStyle {
+                        fill: if active {
+                            t.bg_selected.with_alpha(0.52)
+                        } else {
+                            t.bg_bar.with_alpha(0.42)
+                        },
+                        border: if active {
+                            t.border_urgent.with_alpha(0.60)
+                        } else {
+                            t.border_subtle.with_alpha(0.28)
+                        },
+                        border_width: 1.0,
+                        text: if active {
+                            t.text_primary.with_alpha(0.78)
+                        } else {
+                            t.text_muted.with_alpha(0.56)
+                        },
+                    }
+                } else if active {
+                    PillStyle {
+                        fill: t.bg_selected,
+                        border: t.accent.with_alpha(0.78),
+                        border_width: 1.0,
+                        text: t.text_primary,
+                    }
+                } else if choice.is_recent {
+                    PillStyle {
+                        fill: t.bg_raised.with_alpha(0.56),
+                        border: t.accent.with_alpha(0.32),
+                        border_width: 1.0,
+                        text: t.text_primary.with_alpha(0.88),
+                    }
+                } else {
+                    PillStyle {
+                        fill: t.bg_raised.with_alpha(0.52),
+                        border: Color([0.0; 4]),
+                        border_width: 0.0,
+                        text: t.text_primary.with_alpha(0.86),
+                    }
+                };
+                (
+                    join_prefix_u64("spawn:model:", idx as u64),
+                    choice.chip_label(),
+                    style,
+                )
+            })
+            .collect();
+        let chips_max_y = (max_y - INPUT_H - 6.0).max(*y);
+        let used = p.chip_rows(
+            ChipFlow {
+                x,
+                y: *y,
+                max_w: w,
+                max_y: chips_max_y,
+                row_h: CHIP_H,
+                font_px: p.tiny_px,
+                max_rows: 4,
+            },
+            &model_items,
+        );
+        if used > 0.0 {
+            *y += used + 6.0;
+        }
+    } else if model.models.is_empty() && *y + CHIP_H + 6.0 + INPUT_H <= max_y + 0.5 {
+        let notice = if model.roster_loading {
+            Some("Loading host roster...")
+        } else {
+            model
+                .roster_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(msg) = notice {
+            if let Some(bar) = p.flat(
+                [x, *y, w, CHIP_H],
+                t.bg_bar.with_alpha(0.50),
+                t.radius_sm,
+                0.16,
+            ) {
+                p.text(
+                    [bar[0] + 10.0, text_y_centered(bar, p.tiny_px)],
+                    msg,
+                    t.text_muted,
+                    p.tiny_px,
+                    (bar[2] - 20.0).max(0.0),
+                    0.22,
+                );
+            }
+            *y += CHIP_H + 6.0;
+        }
+    }
+
+    // Editable model ID input directly underneath the model chips.
+    if *y + INPUT_H <= max_y + 0.5 {
+        let placeholder = if model.model_placeholder.trim().is_empty() {
+            DEFAULT_MODEL_PLACEHOLDER
+        } else {
+            model.model_placeholder.trim()
+        };
+        p.text_input(
+            [x, *y, w, INPUT_H],
+            "spawn:field:model",
+            &model.model_input,
+            model.model_cursor,
+            placeholder,
+            model.focused_field == SpawnField::Model,
+        );
+        *y += INPUT_H + SECTION_GAP;
+    }
+}
+
+fn render_effort_section(
+    p: &mut ModalPainter<'_>,
+    model: &SpawnModalModel,
+    x: f32,
+    y: &mut f32,
+    w: f32,
+    max_y: f32,
+) {
+    let t = p.theme;
+    if *y + CAPTION_H + 4.0 + CHIP_H > max_y + 0.5 {
+        return;
+    }
+    p.caption(x, *y, w, "EFFORT");
+    *y += CAPTION_H + 4.0;
+
+    let style_for = |level: &str| {
+        let active = effort_is_active(model.selected_effort.as_deref(), level);
+        if active {
+            PillStyle {
+                fill: t.bg_selected,
+                border: t.accent.with_alpha(0.78),
+                border_width: 1.0,
+                text: t.text_primary,
+            }
+        } else {
+            PillStyle {
+                fill: t.bg_raised.with_alpha(0.46),
+                border: Color([0.0; 4]),
+                border_width: 0.0,
+                text: t.text_muted,
+            }
+        }
+    };
+
+    if w >= 280.0 {
+        let count = DEFAULT_EFFORT_LEVELS.len();
+        let total_gap = CHIP_GAP * (count - 1) as f32;
+        let seg_w = ((w - total_gap) / count as f32).max(24.0);
+        let mut cx = x;
+        for (i, &level) in DEFAULT_EFFORT_LEVELS.iter().enumerate() {
+            let pw = if i + 1 == count {
+                (x + w - cx).max(24.0)
+            } else {
+                seg_w
+            };
+            p.pill(
+                [cx, *y, pw, CHIP_H],
+                Some(join_prefix_str("spawn:effort:", level)),
+                level,
+                p.tiny_px,
+                style_for(level),
+                0.18,
+            );
+            cx += seg_w + CHIP_GAP;
+        }
+        *y += CHIP_H + SECTION_GAP;
+    } else {
+        let items: Vec<(String, String, PillStyle)> = DEFAULT_EFFORT_LEVELS
+            .iter()
+            .map(|&level| {
+                (
+                    join_prefix_str("spawn:effort:", level),
+                    level.to_owned(),
+                    style_for(level),
+                )
+            })
+            .collect();
+        let used = p.chip_rows(
+            ChipFlow {
+                x,
+                y: *y,
+                max_w: w,
+                max_y,
+                row_h: CHIP_H,
+                font_px: p.tiny_px,
+                max_rows: 2,
+            },
+            &items,
+        );
+        if used > 0.0 {
+            *y += used + SECTION_GAP;
+        }
+    }
+}
+
+fn render_agent_options_row(
+    p: &mut ModalPainter<'_>,
+    model: &SpawnModalModel,
+    x: f32,
+    y: &mut f32,
+    w: f32,
+    max_y: f32,
+) {
+    let t = p.theme;
+    if *y + OPTIONS_H > max_y + 0.5 {
+        return;
+    }
+    if model.selected_host_is_local() {
+        let style_for = |checked: bool| {
+            if checked {
                 PillStyle {
                     fill: t.bg_selected.with_alpha(0.78),
                     border: t.accent.with_alpha(0.70),
@@ -1307,31 +1766,71 @@ fn render_agent_body(
                     border_width: 1.0,
                     text: t.text_muted,
                 }
-            };
+            }
+        };
+        let trust_label = checkbox_label(model.trust_workspace, "Trust workspace");
+        let skip_label = checkbox_label(model.skip_permissions, "Skip permissions");
+        let trust_w = pill_width(&trust_label, p.small_px, 20.0, 110.0, w);
+        let skip_w = pill_width(&skip_label, p.small_px, 20.0, 110.0, w);
+        let gap = 8.0;
+
+        if trust_w + gap + skip_w <= w + 0.5 {
             p.pill(
-                [x, *y, pill_w, TRUST_H],
+                [x, *y, trust_w, OPTIONS_H],
                 Some("spawn:toggle_trust".to_owned()),
-                &full_label,
+                &trust_label,
                 p.small_px,
-                style,
+                style_for(model.trust_workspace),
                 0.18,
             );
-        } else if let Some(note) = p.flat(
-            [x, *y, w, TRUST_H],
+            p.pill(
+                [x + trust_w + gap, *y, skip_w, OPTIONS_H],
+                Some("spawn:toggle_skip_perms".to_owned()),
+                &skip_label,
+                p.small_px,
+                style_for(model.skip_permissions),
+                0.18,
+            );
+            *y += OPTIONS_H + SECTION_GAP;
+        } else {
+            p.pill(
+                [x, *y, trust_w, OPTIONS_H],
+                Some("spawn:toggle_trust".to_owned()),
+                &trust_label,
+                p.small_px,
+                style_for(model.trust_workspace),
+                0.18,
+            );
+            *y += OPTIONS_H + ROW_GAP;
+            if *y + OPTIONS_H <= max_y + 0.5 {
+                p.pill(
+                    [x, *y, skip_w, OPTIONS_H],
+                    Some("spawn:toggle_skip_perms".to_owned()),
+                    &skip_label,
+                    p.small_px,
+                    style_for(model.skip_permissions),
+                    0.18,
+                );
+                *y += OPTIONS_H + SECTION_GAP;
+            }
+        }
+    } else {
+        if let Some(note) = p.flat(
+            [x, *y, w, OPTIONS_H],
             t.bg_bar.with_alpha(0.46),
             t.radius_sm,
             0.16,
         ) {
             p.text(
                 [note[0] + 10.0, text_y_centered(note, p.tiny_px)],
-                "Remote hosts use pre-trusted dirs",
+                REMOTE_OPTIONS_NOTICE,
                 t.text_muted,
                 p.tiny_px,
                 (note[2] - 20.0).max(0.0),
                 0.22,
             );
         }
-        *y += TRUST_H + SECTION_GAP;
+        *y += OPTIONS_H + SECTION_GAP;
     }
 }
 
@@ -1357,7 +1856,7 @@ fn render_shell_body(
             "default",
             model.focused_field == SpawnField::Namespace,
         );
-        *y += INPUT_H + 6.0;
+        *y += INPUT_H + 5.0;
 
         if !model.namespace_chips.is_empty() && *y + CHIP_H <= max_y + 0.5 {
             let items: Vec<(String, String, PillStyle)> = model
@@ -1385,7 +1884,11 @@ fn render_shell_body(
                             text: t.text_muted,
                         }
                     };
-                    Some((format!("spawn:ns_chip:{idx}"), label.to_owned(), style))
+                    Some((
+                        join_prefix_u64("spawn:ns_chip:", idx as u64),
+                        label.to_owned(),
+                        style,
+                    ))
                 })
                 .collect();
             let used = p.chip_rows(
@@ -1403,10 +1906,10 @@ fn render_shell_body(
             if used > 0.0 {
                 *y += used + SECTION_GAP;
             } else {
-                *y += SECTION_GAP - 6.0;
+                *y += SECTION_GAP - 5.0;
             }
         } else {
-            *y += SECTION_GAP - 6.0;
+            *y += SECTION_GAP - 5.0;
         }
     }
 
@@ -1455,7 +1958,7 @@ fn render_cwd_section(
         "~/dev",
         model.focused_field == SpawnField::Cwd,
     );
-    *y += INPUT_H + 6.0;
+    *y += INPUT_H + 5.0;
 
     if !model.cwd_chips.is_empty() && *y + CHIP_H <= max_y + 0.5 {
         let items: Vec<(String, String, PillStyle)> = model
@@ -1483,7 +1986,11 @@ fn render_cwd_section(
                         text: t.text_muted,
                     }
                 };
-                Some((format!("spawn:cwd_chip:{idx}"), label.to_owned(), style))
+                Some((
+                    join_prefix_u64("spawn:cwd_chip:", idx as u64),
+                    label.to_owned(),
+                    style,
+                ))
             })
             .collect();
         let used = p.chip_rows(
@@ -1503,7 +2010,7 @@ fn render_cwd_section(
             return;
         }
     }
-    *y += SECTION_GAP - 6.0;
+    *y += SECTION_GAP - 5.0;
 }
 
 fn render_footer(p: &mut ModalPainter<'_>, model: &SpawnModalModel, x: f32, y: f32, w: f32) {
@@ -1574,13 +2081,13 @@ mod tests {
                     host: "local-box".into(),
                     is_local: true,
                     online: true,
-                    roster_count: 4,
+                    roster_count: 6,
                 },
                 SpawnHostChoice {
                     host: "peer-a".into(),
                     is_local: false,
                     online: true,
-                    roster_count: 2,
+                    roster_count: 3,
                 },
                 SpawnHostChoice {
                     host: "peer-off".into(),
@@ -1590,49 +2097,83 @@ mod tests {
                 },
             ],
             selected_host: 0,
-            selected_pick: Some("feature".into()),
-            models: vec![
-                SpawnModelChoice {
+            harnesses: vec![
+                SpawnHarnessChoice {
                     backend: "claude".into(),
-                    model: "opus".into(),
-                    label: "Claude Opus".into(),
-                    speed: "med".into(),
-                    cost: "$$$".into(),
+                    label: "Claude".into(),
+                    model_count: 4,
                     available: true,
                 },
-                SpawnModelChoice {
+                SpawnHarnessChoice {
                     backend: "agy".into(),
-                    model: "gemini-pro".into(),
-                    label: "Gemini Pro".into(),
-                    speed: "fast".into(),
-                    cost: "$".into(),
+                    label: "AGY".into(),
+                    model_count: 3,
                     available: true,
                 },
-                SpawnModelChoice {
+                SpawnHarnessChoice {
                     backend: "codex".into(),
-                    model: "o3".into(),
-                    label: "Codex o3".into(),
-                    speed: "slow".into(),
-                    cost: "$$".into(),
+                    label: "Codex".into(),
+                    model_count: 1,
                     available: false,
                 },
             ],
+            selected_harness: Some(0),
+            models: vec![
+                SpawnModelChoice {
+                    model: String::new(),
+                    label: "default".into(),
+                    default_effort: None,
+                    available: true,
+                    is_recent: false,
+                },
+                SpawnModelChoice {
+                    model: "opus".into(),
+                    label: "opus".into(),
+                    default_effort: Some("high".into()),
+                    available: true,
+                    is_recent: false,
+                },
+                SpawnModelChoice {
+                    model: "sonnet".into(),
+                    label: "sonnet".into(),
+                    default_effort: Some("medium".into()),
+                    available: true,
+                    is_recent: false,
+                },
+                SpawnModelChoice {
+                    model: "haiku".into(),
+                    label: "haiku".into(),
+                    default_effort: Some("low".into()),
+                    available: false,
+                    is_recent: false,
+                },
+                SpawnModelChoice {
+                    model: "claude-4-custom".into(),
+                    label: "claude-4-custom".into(),
+                    default_effort: None,
+                    available: true,
+                    is_recent: true,
+                },
+            ],
             selected_model: Some(1),
+            model_input: "opus".into(),
+            selected_effort: Some("high".into()),
             name: String::new(),
             name_placeholder: "stage-feature-1".into(),
             cwd: "~/dev/app".into(),
             cwd_chips: vec!["~/dev/app".into(), "~/dev/tools".into()],
             trust_workspace: true,
+            skip_permissions: true,
             ..SpawnModalModel::default()
         }
     }
 
     #[test]
-    fn agent_mode_local_emits_all_expected_hit_ids_and_validates() {
+    fn agent_mode_manual_emits_harness_model_effort_options_and_validates() {
         let theme = ThemeTokens::dark();
         let model = sample_agent_model();
 
-        for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (800.0, 600.0)] {
+        for (w, h) in [(1280.0, 800.0), (1600.0, 1000.0), (1280.0, 720.0)] {
             let dl = build_spawn_modal(&model, (w, h), &theme);
             validate_draw_list(&dl).unwrap_or_else(|e| panic!("invalid at {w}x{h}: {e}"));
 
@@ -1646,19 +2187,29 @@ mod tests {
                 "spawn:host:1",
                 "spawn:host:2",
                 "spawn:refresh_roster",
-                "spawn:pick:feature",
-                "spawn:pick:bugfix",
-                "spawn:pick:review",
-                "spawn:pick:research",
-                "spawn:pick:edit",
+                "spawn:harness:0",
+                "spawn:harness:1",
+                "spawn:harness:2",
+                "spawn:harness:custom",
+                "spawn:harness:auto",
                 "spawn:model:0",
                 "spawn:model:1",
                 "spawn:model:2",
+                "spawn:model:3",
+                "spawn:model:4",
+                "spawn:field:model",
+                "spawn:effort:default",
+                "spawn:effort:low",
+                "spawn:effort:medium",
+                "spawn:effort:high",
+                "spawn:effort:xhigh",
+                "spawn:effort:max",
                 "spawn:field:name",
                 "spawn:field:cwd",
                 "spawn:cwd_chip:0",
                 "spawn:cwd_chip:1",
                 "spawn:toggle_trust",
+                "spawn:toggle_skip_perms",
                 "spawn:submit",
             ];
             for id in expected {
@@ -1677,42 +2228,176 @@ mod tests {
                 }
             }
 
+            // Manual mode must NOT emit --pick chips or backend field when custom is inactive.
+            assert!(!dl
+                .hit_boxes
+                .iter()
+                .any(|hb| hb.id.starts_with("spawn:pick:")));
+            assert!(!dl.hit_boxes.iter().any(|hb| hb.id == "spawn:field:backend"));
+
             // Clicking outside the card hits `spawn:backdrop`.
             assert_eq!(dl.hit_test(4.0, 4.0), Some("spawn:backdrop"));
             // Host pills mark (local), offline status, and roster counts.
-            assert!(dl.texts.iter().any(|t| t.text == "local-box (local) · 4"));
-            assert!(dl.texts.iter().any(|t| t.text == "peer-a · 2"));
+            assert!(dl.texts.iter().any(|t| t.text == "local-box (local) · 6"));
+            assert!(dl.texts.iter().any(|t| t.text == "peer-a · 3"));
             assert!(dl.texts.iter().any(|t| t.text == "peer-off (offline)"));
-            // Roster chips surface speed & cost metadata.
-            assert!(dl.texts.iter().any(|t| t.text == "Claude Opus · med · $$$"));
-            assert!(dl.texts.iter().any(|t| t.text == "Gemini Pro · fast · $"));
-            // Placeholder + footer hints + primary CTA appear cleanly.
-            assert!(dl.texts.iter().any(|t| t.text == "stage-feature-1"));
-            assert!(dl
-                .texts
+            // Harness pills show clean labels + counts.
+            assert!(dl.texts.iter().any(|t| t.text == "Claude · 4"));
+            assert!(dl.texts.iter().any(|t| t.text == "AGY · 3"));
+            assert!(dl.texts.iter().any(|t| t.text == "+ custom"));
+            assert!(dl.texts.iter().any(|t| t.text == "Auto (--pick)"));
+            // Clean short model chips (no redundant harness/ or speed/cost clutter).
+            assert!(dl.texts.iter().any(|t| t.text == "default"));
+            assert!(dl.texts.iter().any(|t| t.text == "opus"));
+            assert!(dl.texts.iter().any(|t| t.text == "haiku"));
+            // Both checkboxes render side-by-side on the same row.
+            let trust_hb = dl
+                .hit_boxes
                 .iter()
-                .any(|t| t.text.contains("Tab field") && t.text.contains("Esc close")));
+                .find(|hb| hb.id == "spawn:toggle_trust")
+                .unwrap();
+            let skip_hb = dl
+                .hit_boxes
+                .iter()
+                .find(|hb| hb.id == "spawn:toggle_skip_perms")
+                .unwrap();
+            assert!((trust_hb.rect[1] - skip_hb.rect[1]).abs() < 0.5);
+            assert!(skip_hb.rect[0] > trust_hb.rect[0] + trust_hb.rect[2]);
+            assert!(dl.texts.iter().any(|t| t.text == "[✓] Trust workspace"));
+            assert!(dl.texts.iter().any(|t| t.text == "[✓] Skip permissions"));
             assert!(dl.texts.iter().any(|t| t.text == "Spawn Agent"));
         }
     }
 
     #[test]
-    fn remote_host_replaces_trust_toggle_with_pretrusted_notice() {
+    fn custom_harness_shows_backend_input_alongside_model_and_effort() {
+        let theme = ThemeTokens::dark();
+        let mut model = sample_agent_model();
+        model.custom_harness_active = true;
+        model.custom_harness = "kimi".into();
+        model.focused_field = SpawnField::Backend;
+        model.models = vec![SpawnModelChoice {
+            model: String::new(),
+            label: "default".into(),
+            ..Default::default()
+        }];
+        model.selected_model = Some(0);
+        model.model_input.clear();
+
+        let dl = build_spawn_modal(&model, (1280.0, 800.0), &theme);
+        validate_draw_list(&dl).expect("valid custom harness modal");
+        for id in [
+            "spawn:harness:custom",
+            "spawn:field:backend",
+            "spawn:model:0",
+            "spawn:field:model",
+            "spawn:effort:default",
+            "spawn:toggle_trust",
+            "spawn:toggle_skip_perms",
+        ] {
+            let hb = dl
+                .hit_boxes
+                .iter()
+                .find(|hb| hb.id == id)
+                .unwrap_or_else(|| panic!("missing hit box '{id}'"));
+            let (cx, cy) = center_of(hb.rect);
+            assert_eq!(dl.hit_test(cx, cy), Some(id));
+        }
+        assert!(dl.texts.iter().any(|t| t.text == "kimi"));
+        assert!(dl.texts.iter().any(|t| t.text == DEFAULT_MODEL_PLACEHOLDER));
+    }
+
+    #[test]
+    fn auto_pick_mode_shows_pick_chips_and_hides_model_and_effort() {
+        let theme = ThemeTokens::dark();
+        let mut model = sample_agent_model();
+        model.auto_pick_active = true;
+        model.selected_pick = Some("review".into());
+
+        let dl = build_spawn_modal(&model, (1280.0, 800.0), &theme);
+        validate_draw_list(&dl).expect("valid auto-pick modal");
+
+        for kind in DEFAULT_PICK_KINDS {
+            let id = format!("spawn:pick:{kind}");
+            let hb = dl
+                .hit_boxes
+                .iter()
+                .find(|hb| hb.id == id)
+                .unwrap_or_else(|| panic!("missing pick hit box '{id}'"));
+            let (cx, cy) = center_of(hb.rect);
+            assert_eq!(dl.hit_test(cx, cy), Some(id.as_str()));
+        }
+        assert!(!dl
+            .hit_boxes
+            .iter()
+            .any(|hb| hb.id.starts_with("spawn:model:")));
+        assert!(!dl.hit_boxes.iter().any(|hb| hb.id == "spawn:field:model"));
+        assert!(!dl
+            .hit_boxes
+            .iter()
+            .any(|hb| hb.id.starts_with("spawn:effort:")));
+        assert!(!dl.hit_boxes.iter().any(|hb| hb.id == "spawn:field:backend"));
+    }
+
+    #[test]
+    fn model_chips_support_up_to_four_rows_without_truncating_many_models() {
+        let theme = ThemeTokens::dark();
+        let mut model = sample_agent_model();
+        model.models = (0..14)
+            .map(|i| SpawnModelChoice {
+                model: if i == 0 {
+                    String::new()
+                } else {
+                    format!("model-tier-{i}")
+                },
+                label: if i == 0 {
+                    "default".into()
+                } else {
+                    format!("model-tier-{i}")
+                },
+                default_effort: None,
+                available: i % 5 != 4,
+                is_recent: i >= 12,
+            })
+            .collect();
+        model.selected_model = Some(0);
+        model.model_input.clear();
+
+        let dl = build_spawn_modal(&model, (1600.0, 1000.0), &theme);
+        validate_draw_list(&dl).expect("valid many-models modal");
+        for i in 0..14 {
+            let id = format!("spawn:model:{i}");
+            let hb = dl
+                .hit_boxes
+                .iter()
+                .find(|hb| hb.id == id)
+                .unwrap_or_else(|| panic!("model chip '{id}' should not be clipped"));
+            let (cx, cy) = center_of(hb.rect);
+            assert_eq!(dl.hit_test(cx, cy), Some(id.as_str()));
+        }
+    }
+
+    #[test]
+    fn remote_host_replaces_both_option_toggles_with_remote_notice() {
         let theme = ThemeTokens::dark();
         let mut model = sample_agent_model();
         model.selected_host = 1; // remote peer-a
 
-        let dl = build_spawn_modal(&model, (1280.0, 720.0), &theme);
+        let dl = build_spawn_modal(&model, (1280.0, 800.0), &theme);
         validate_draw_list(&dl).expect("valid remote agent modal");
         assert!(
             !dl.hit_boxes.iter().any(|hb| hb.id == "spawn:toggle_trust"),
             "remote hosts must not expose spawn:toggle_trust"
         );
         assert!(
-            dl.texts
+            !dl.hit_boxes
                 .iter()
-                .any(|t| t.text == "Remote hosts use pre-trusted dirs"),
-            "remote hosts must render pre-trusted dirs notice"
+                .any(|hb| hb.id == "spawn:toggle_skip_perms"),
+            "remote hosts must not expose spawn:toggle_skip_perms"
+        );
+        assert!(
+            dl.texts.iter().any(|t| t.text == REMOTE_OPTIONS_NOTICE),
+            "remote hosts must render trust & permission notice"
         );
     }
 
@@ -1745,7 +2430,7 @@ mod tests {
             ..SpawnModalModel::default()
         };
 
-        let dl = build_spawn_modal(&model, (1280.0, 720.0), &theme);
+        let dl = build_spawn_modal(&model, (1280.0, 800.0), &theme);
         validate_draw_list(&dl).expect("valid shell modal");
 
         for id in [
@@ -1777,7 +2462,12 @@ mod tests {
             }
         }
         assert!(!dl.hit_boxes.iter().any(|hb| hb.id == "spawn:field:name"));
+        assert!(!dl.hit_boxes.iter().any(|hb| hb.id == "spawn:field:model"));
         assert!(!dl.hit_boxes.iter().any(|hb| hb.id == "spawn:toggle_trust"));
+        assert!(!dl
+            .hit_boxes
+            .iter()
+            .any(|hb| hb.id == "spawn:toggle_skip_perms"));
         assert!(!dl
             .hit_boxes
             .iter()
@@ -1794,7 +2484,7 @@ mod tests {
             ..SpawnModalModel::default()
         };
 
-        let loading_dl = build_spawn_modal(&model, (1280.0, 720.0), &theme);
+        let loading_dl = build_spawn_modal(&model, (1280.0, 800.0), &theme);
         validate_draw_list(&loading_dl).expect("valid loading modal");
         assert!(loading_dl
             .texts
@@ -1804,29 +2494,27 @@ mod tests {
             .texts
             .iter()
             .any(|t| t.text == "Host 'peer-off' is offline"));
+        // Model input remains editable even while roster is loading.
+        assert!(loading_dl
+            .hit_boxes
+            .iter()
+            .any(|hb| hb.id == "spawn:field:model"));
 
         model.roster_loading = false;
         model.roster_error = Some("roster timed out".into());
-        let empty_err_dl = build_spawn_modal(&model, (1280.0, 720.0), &theme);
+        let empty_err_dl = build_spawn_modal(&model, (1280.0, 800.0), &theme);
         validate_draw_list(&empty_err_dl).expect("valid empty-roster error modal");
         assert!(empty_err_dl
             .texts
             .iter()
             .any(|t| t.text == "roster timed out"));
-
-        model.roster_error = None;
-        let empty_dl = build_spawn_modal(&model, (1280.0, 720.0), &theme);
-        validate_draw_list(&empty_dl).expect("valid empty-roster fallback modal");
-        assert!(empty_dl
-            .texts
-            .iter()
-            .any(|t| t.text.contains("No roster models available")));
     }
 
     #[test]
     fn degenerate_and_narrow_viewports_always_validate() {
         let theme = ThemeTokens::high_contrast();
         let mut model = sample_agent_model();
+        model.custom_harness_active = true;
         model.error = Some("Validation failed".into());
 
         for (w, h) in [
@@ -1836,7 +2524,8 @@ mod tests {
             (100.0, 80.0),
             (320.0, 240.0),
             (480.0, 360.0),
-            (1280.0, 720.0),
+            (800.0, 600.0),
+            (1280.0, 800.0),
             (1920.0, 1080.0),
         ] {
             let dl = build_spawn_modal(&model, (w, h), &theme);
@@ -1851,15 +2540,34 @@ mod tests {
         assert_eq!(empty.mode, SpawnMode::Agent);
         assert_eq!(empty.focused_field, SpawnField::Name);
         assert_eq!(empty.pick_kinds.len(), DEFAULT_PICK_KINDS.len());
+        assert!(!empty.auto_pick_active);
+        assert!(!empty.custom_harness_active);
+        assert!(empty.trust_workspace);
+        assert!(empty.skip_permissions);
+
+        assert_eq!(SpawnField::Backend.as_str(), "backend");
+        assert_eq!(SpawnField::Model.as_str(), "model");
+        assert_eq!(
+            DEFAULT_EFFORT_LEVELS,
+            ["default", "low", "medium", "high", "xhigh", "max"]
+        );
 
         let host: SpawnHostChoice = serde_json::from_str(r#"{"host":"node1"}"#).expect("host");
         assert!(host.online);
         assert!(!host.is_local);
 
-        let choice: SpawnModelChoice =
-            serde_json::from_str(r#"{"backend":"agy","model":"flash"}"#).expect("model");
-        assert!(choice.available);
-        assert_eq!(choice.chip_label(), "agy/flash");
+        let harness: SpawnHarnessChoice =
+            serde_json::from_str(r#"{"backend":"claude","model_count":4}"#).expect("harness");
+        assert!(harness.available);
+        assert_eq!(harness.pill_label(), "claude · 4");
+
+        let default_model: SpawnModelChoice = serde_json::from_str("{}").expect("default model");
+        assert!(default_model.available);
+        assert_eq!(default_model.chip_label(), "default");
+
+        let custom_model: SpawnModelChoice =
+            serde_json::from_str(r#"{"model":"gemini-4-helium"}"#).expect("custom model");
+        assert_eq!(custom_model.chip_label(), "gemini-4-helium");
 
         let full = sample_agent_model();
         let json = serde_json::to_string(&full).expect("serialize");
@@ -1868,18 +2576,18 @@ mod tests {
     }
 
     #[test]
-    fn caret_position_card_shield_and_concrete_model_selection() {
+    fn caret_position_card_shield_and_selected_effort_and_model_styling() {
         let theme = ThemeTokens::dark();
         let mut model = sample_agent_model();
-        model.selected_pick = None;
         model.selected_model = Some(1);
+        model.selected_effort = None; // None highlights "default"
         model.name = "builder-agent".into();
         model.name_cursor = Some(3);
 
-        let dl_mid = build_spawn_modal(&model, (1280.0, 720.0), &theme);
+        let dl_mid = build_spawn_modal(&model, (1280.0, 800.0), &theme);
         validate_draw_list(&dl_mid).expect("valid mid-caret modal");
 
-        // Dead space inside card corner is shielded by `spawn:card` (never falls through to backdrop).
+        // Dead space inside card corner is shielded by `spawn:card`.
         let card = dl_mid
             .hit_boxes
             .iter()
@@ -1890,18 +2598,20 @@ mod tests {
             Some("spawn:card")
         );
 
-        // Selected model chip gets `bg_selected` fill when `selected_pick` is None.
-        let m1_hb = dl_mid
-            .hit_boxes
-            .iter()
-            .find(|hb| hb.id == "spawn:model:1")
-            .expect("model 1 hit box");
-        let m1_rect = dl_mid
-            .rects
-            .iter()
-            .find(|r| r.rect == m1_hb.rect)
-            .expect("model 1 rect");
-        assert_eq!(m1_rect.fill, theme.bg_selected.0);
+        // Selected model chip and `"default"` effort pill get `bg_selected` fill.
+        for id in ["spawn:model:1", "spawn:effort:default"] {
+            let hb = dl_mid
+                .hit_boxes
+                .iter()
+                .find(|hb| hb.id == id)
+                .unwrap_or_else(|| panic!("missing '{id}'"));
+            let rect = dl_mid
+                .rects
+                .iter()
+                .find(|r| r.rect == hb.rect)
+                .unwrap_or_else(|| panic!("missing rect for '{id}'"));
+            assert_eq!(rect.fill, theme.bg_selected.0);
+        }
 
         // Caret rect sits inside `spawn:field:name` and advances rightward when cursor moves to end.
         let name_hb = dl_mid
@@ -1925,7 +2635,7 @@ mod tests {
         let mid_x = find_caret_x(&dl_mid);
 
         model.name_cursor = None;
-        let dl_end = build_spawn_modal(&model, (1280.0, 720.0), &theme);
+        let dl_end = build_spawn_modal(&model, (1280.0, 800.0), &theme);
         let end_x = find_caret_x(&dl_end);
         assert!(
             end_x > mid_x,
@@ -1938,11 +2648,11 @@ mod tests {
         let theme = ThemeTokens::dark();
         let mut model = sample_agent_model();
         model.submitting = true;
-        let dl_agent = build_spawn_modal(&model, (1280.0, 720.0), &theme);
+        let dl_agent = build_spawn_modal(&model, (1280.0, 800.0), &theme);
         assert!(dl_agent.texts.iter().any(|t| t.text == "Spawning..."));
 
         model.mode = SpawnMode::Shell;
-        let dl_shell = build_spawn_modal(&model, (1280.0, 720.0), &theme);
+        let dl_shell = build_spawn_modal(&model, (1280.0, 800.0), &theme);
         assert!(dl_shell.texts.iter().any(|t| t.text == "Opening..."));
     }
 }

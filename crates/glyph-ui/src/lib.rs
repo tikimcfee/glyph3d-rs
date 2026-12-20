@@ -73,8 +73,8 @@ pub use settings::{
     SettingsSearchModel, SettingsStatusTone, SettingsTabItem, SETTINGS_DEFAULT_SIZE,
 };
 pub use spawn_modal::{
-    build_spawn_modal, SpawnField, SpawnHostChoice, SpawnModalModel, SpawnMode, SpawnModelChoice,
-    DEFAULT_PICK_KINDS,
+    build_spawn_modal, SpawnField, SpawnHarnessChoice, SpawnHostChoice, SpawnModalModel, SpawnMode,
+    SpawnModelChoice, DEFAULT_EFFORT_LEVELS, DEFAULT_PICK_KINDS,
 };
 pub use template::{
     interpolate_template_str, validate_identifier, validate_template_str, ColorRef, ColorSpec,
