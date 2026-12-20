@@ -65,11 +65,11 @@ impl SizeConstraints {
             content_h = content_h.min(mh.max(self.min_height));
         }
         if let Some(sx) = self.step_x.filter(|&s| s.is_finite() && s > 0.0) {
-            let snapped = (w / sx).floor() * sx;
+            let snapped = ((w / sx) + 1e-4).floor() * sx;
             w = snapped.max(self.min_width);
         }
         if let Some(sy) = self.step_y.filter(|&s| s.is_finite() && s > 0.0) {
-            let snapped = (content_h / sy).floor() * sy;
+            let snapped = ((content_h / sy) + 1e-4).floor() * sy;
             content_h = snapped.max(self.min_height);
         }
         (w, content_h + chrome)

@@ -623,6 +623,7 @@ enum TerminalBackend {
     Mock {
         handle: u32,
         role: Role,
+        reconnecting: bool,
         modes: term_cells::Modes,
         sent: Vec<MockSent>,
         pending_refusal: bool,
@@ -1323,6 +1324,7 @@ impl TerminalProvider {
                 self.visual_swap_dirty = true;
             }
             if cell_differs || promoted {
+                self.kept_dirty = true;
                 fired = true;
             }
         }
@@ -1336,10 +1338,12 @@ impl TerminalProvider {
             return false;
         }
         match &self.backend {
-            TerminalBackend::Live(session) => session.role() != Role::Watch,
+            TerminalBackend::Live(session) => session.is_live() && session.role() != Role::Watch,
             TerminalBackend::Waiting { .. } => false,
             #[cfg(test)]
-            TerminalBackend::Mock { role, .. } => *role != Role::Watch,
+            TerminalBackend::Mock {
+                role, reconnecting, ..
+            } => !*reconnecting && *role != Role::Watch,
         }
     }
 
@@ -1370,8 +1374,25 @@ impl TerminalProvider {
         let needs_atomic_hold = self.last_configure_size.is_some()
             && self.can_receive_resized_screen()
             && self.desired_cells != displayed_dims;
+        let promoted_matching_staged = needs_atomic_hold
+            && (!self.size_easing || self.live_drag_resizing)
+            && self
+                .staged_screen
+                .as_ref()
+                .is_some_and(|s| (s.screen.cols, s.screen.rows) == self.desired_cells);
+        let holding_atomic_swap = needs_atomic_hold && !promoted_matching_staged;
 
-        let visual_changed = if needs_atomic_hold {
+        let visual_changed = if promoted_matching_staged {
+            // Zoom bounced back onto an already-staged PTY grid (e.g. `+ -> + -> -` back to
+            // staged `B` where `last_sent_cells == B` would make `send_size` a no-op): promote
+            // and adopt `target_cell_size` immediately instead of stalling for the safety cap.
+            self.pending_zoom_swap = None;
+            let promoted = self.promote_staged_if_ready();
+            if promoted {
+                self.kept_dirty = true;
+            }
+            promoted
+        } else if holding_atomic_swap {
             // A1 atomic font zoom: hold `(cached_screen, displayed_cell_size)` on the old grid
             // until the PTY delivers `(target_cols, target_rows)` or the safety cap expires.
             let base_time = debounce_at.unwrap_or(now);
@@ -1382,6 +1403,7 @@ impl TerminalProvider {
             false
         } else {
             self.pending_zoom_swap = None;
+            self.staged_screen = None;
             let disp_changed = (self.displayed_cell_size.0 - self.target_cell_size.0).abs() > 1e-3
                 || (self.displayed_cell_size.1 - self.target_cell_size.1).abs() > 1e-3;
             self.displayed_cell_size = self.target_cell_size;
@@ -1394,11 +1416,12 @@ impl TerminalProvider {
 
         if self.last_configure_size.is_some() {
             if let Some(deadline) = debounce_at {
-                if !needs_atomic_hold && self.desired_cells != self.last_sent_cells {
-                    // User bounced back to the displayed grid dimensions during a rapid burst:
-                    // cancel the stale outbound size immediately so the PTY returns cleanly.
+                if !holding_atomic_swap {
+                    // User bounced back to the displayed (or just-promoted staged) grid during a
+                    // rapid burst, or this backend cannot receive resized screens: cancel any
+                    // pending debounce timer and restore `desired_cells` immediately if needed.
                     self.pending_zoom_resize_at = None;
-                    if send_immediately {
+                    if send_immediately && self.desired_cells != self.last_sent_cells {
                         self.send_size(AttachResizeTrigger::PassiveConfigure);
                     }
                 } else {
@@ -1456,10 +1479,6 @@ impl TerminalProvider {
         let is_persistent = persistent_live_drag || configure.flags.resizing;
         let is_throttled = is_persistent || throttle_pulse || defer_only;
         self.live_drag_resizing = is_persistent;
-        if is_persistent {
-            self.size_easing = false;
-            self.promote_staged_if_ready();
-        }
 
         self.last_configure_size = Some((configure.width, configure.height));
         let (cols, rows) =
@@ -1470,8 +1489,36 @@ impl TerminalProvider {
             opts.cols = cols;
             opts.rows = rows;
         }
+        let displayed_dims = (self.cached_screen.cols, self.cached_screen.rows);
+        if (cols, rows) == displayed_dims
+            && self
+                .staged_screen
+                .as_ref()
+                .is_some_and(|s| (s.screen.cols, s.screen.rows) != (cols, rows))
+        {
+            self.staged_screen = None;
+        }
         if let Some(swap) = &mut self.pending_zoom_swap {
-            swap.expected_cells = (cols, rows);
+            if (cols, rows) == displayed_dims && self.last_sent_cells == (cols, rows) {
+                // Live config or layout change returned to the already-displayed and already-sent
+                // cell grid (no new PTY resize will arrive): adopt `displayed_cell_size`
+                // immediately instead of waiting for the 400 ms safety cap.
+                self.pending_zoom_swap = None;
+                let cell_differs = (self.displayed_cell_size.0 - self.target_cell_size.0).abs()
+                    > 1e-3
+                    || (self.displayed_cell_size.1 - self.target_cell_size.1).abs() > 1e-3;
+                self.displayed_cell_size = self.target_cell_size;
+                if cell_differs {
+                    self.kept_dirty = true;
+                    self.visual_swap_dirty = true;
+                }
+            } else {
+                swap.expected_cells = (cols, rows);
+            }
+        }
+        if is_persistent {
+            self.size_easing = false;
+            self.promote_staged_if_ready();
         }
 
         // A layout configure supersedes any pending zoom PTY debounce unless explicitly kept.
@@ -1545,6 +1592,11 @@ impl TerminalProvider {
             return false;
         };
         let staged_dims = (staged.screen.cols, staged.screen.rows);
+        let displayed_dims = (self.cached_screen.cols, self.cached_screen.rows);
+        if staged_dims != self.desired_cells && displayed_dims == self.desired_cells {
+            self.staged_screen = None;
+            return false;
+        }
         if let Some(swap) = self.pending_zoom_swap {
             if staged_dims != swap.expected_cells {
                 return false;
@@ -1695,6 +1747,16 @@ impl TerminalProvider {
     }
 
     #[cfg(test)]
+    pub fn set_mock_reconnecting_for_test(&mut self, reconnecting: bool) {
+        if let TerminalBackend::Mock {
+            reconnecting: flag, ..
+        } = &mut self.backend
+        {
+            *flag = reconnecting;
+        }
+    }
+
+    #[cfg(test)]
     pub fn push_mock_screen_for_test(&mut self, screen: Screen) {
         if let TerminalBackend::Mock {
             pending_screens, ..
@@ -1725,6 +1787,7 @@ impl TerminalProvider {
         term.backend = TerminalBackend::Mock {
             handle: 7,
             role,
+            reconnecting: false,
             modes: term_cells::Modes::default(),
             sent: Vec::new(),
             pending_refusal: false,
@@ -2715,11 +2778,12 @@ impl SurfaceProvider for TerminalProvider {
             #[cfg(test)]
             TerminalBackend::Mock {
                 role,
+                reconnecting,
                 pending_refusal,
                 pending_screens,
                 ..
             } => {
-                kept = false;
+                kept = self.closing || *reconnecting;
                 if std::mem::take(pending_refusal) && *role == Role::Attach {
                     self.last_sent_cells = (0, 0);
                     if self.pending_zoom_swap.take().is_some() {
@@ -2727,7 +2791,9 @@ impl SurfaceProvider for TerminalProvider {
                         self.visual_swap_dirty = true;
                     }
                 }
-                mock_screens.extend(pending_screens.drain(..));
+                if !kept {
+                    mock_screens.extend(pending_screens.drain(..));
+                }
             }
         }
         if let Some(LivePollUpdate {
@@ -2795,8 +2861,9 @@ impl SurfaceProvider for TerminalProvider {
         }
         let swapped = std::mem::take(&mut self.visual_swap_dirty);
         let dirty = if kept || lost.is_some() {
-            std::mem::take(&mut self.kept_dirty)
+            std::mem::take(&mut self.kept_dirty) || swapped
         } else {
+            self.kept_dirty = false;
             fresh || swapped
         };
         if dirty || self.pending_ack.is_some() {
@@ -3726,6 +3793,7 @@ mod tests {
         term.backend = TerminalBackend::Mock {
             handle: 7,
             role: Role::Own,
+            reconnecting: false,
             modes,
             sent: Vec::new(),
             pending_refusal: false,
@@ -4899,7 +4967,14 @@ mod tests {
             "override must survive Settings default update"
         );
         let t3 = t2 + Duration::from_millis(200);
+        // 48px -> 46px stays (9, 5) in 200x240 (unchanged grid: adopts immediately with no
+        // spurious 90ms timer); stepping again to 44px changes the grid to (10, 5) and arms
+        // the rapid-zoom debounce timer, which `reset_font_size` flushes immediately.
         let _ = term.step_font_size(-TERMINAL_ZOOM_STEP_PX, t3, true);
+        assert_eq!(term.desired_cells(), (9, 5));
+        assert_eq!(term.next_pty_resize_deadline(), None);
+        let _ = term.step_font_size(-TERMINAL_ZOOM_STEP_PX, t3 + Duration::from_millis(2), true);
+        assert_eq!(term.desired_cells(), (10, 5));
         assert!(term.next_pty_resize_deadline().is_some());
         let (reset_changed, reset_px) = term.reset_font_size(t3 + Duration::from_millis(5));
         assert!(reset_changed);
@@ -4912,5 +4987,235 @@ mod tests {
         let _ = term.poll(0.0);
         assert_eq!(term.cell_size(), (11.0, 24.0));
         assert_eq!(term.next_pty_resize_deadline(), None);
+    }
+
+    fn tagged_screen(cols: u16, rows: u16, gen: u64, tag: &str) -> Screen {
+        let mut s = Screen::new(cols, rows);
+        s.generation = gen;
+        for (i, ch) in tag.chars().enumerate() {
+            if i >= usize::from(cols) {
+                break;
+            }
+            s.row_mut(0)[i].content = u32::from(ch);
+        }
+        s.touch_row(0);
+        s
+    }
+
+    fn screen_row0(screen: &Screen) -> String {
+        screen
+            .row(0)
+            .iter()
+            .filter_map(|c| char::from_u32(c.content))
+            .filter(|&c| c != '\0')
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn zoom_bounce_clears_stale_staged_promotes_matching_staged_and_handles_same_grid_and_reconnecting(
+    ) {
+        let cfg = |serial: u64, w: f32, h: f32, resizing: bool| WindowConfigure {
+            serial: ConfigureSerial(serial),
+            width: w,
+            height: h,
+            depth: 0.0,
+            flags: WindowStateFlags {
+                resizing,
+                ..WindowStateFlags::default()
+            },
+        };
+
+        // 1. Rapid zoom `+ + - -` back to displayed grid A MUST clear stale intermediate staged
+        //    screen B so a later drag or settle can never overwrite A with stale B!
+        let mut term = TerminalProvider::mock_for_stage_test(
+            SurfaceId(101),
+            Target::namespace("test"),
+            "bounce-aa".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+        let t0 = Instant::now();
+        term.handle_configure_at(cfg(1, 720.0, 480.0, false), false, false, false, t0);
+        term.push_mock_screen_for_test(tagged_screen(80, 24, 1, "grid-A"));
+        let _ = term.poll(0.0);
+        let _ = take_mock_sent(&mut term);
+        assert_eq!(term.cell_size(), (9.0, 20.0));
+
+        // Tap 1 (+ -> 22px, grid B): sends Resize(B).
+        let _ = term.step_font_size(TERMINAL_ZOOM_STEP_PX, t0, false);
+        let grid_b = term.desired_cells();
+        assert_ne!(grid_b, (80, 24));
+        assert_eq!(
+            take_mock_sent(&mut term),
+            vec![MockSent::Resize(grid_b.0, grid_b.1)]
+        );
+
+        // Tap 2 (+ -> 24px, grid C, rapid): defers resize, pending_zoom_swap expects C.
+        let t1 = t0 + Duration::from_millis(20);
+        let _ = term.step_font_size(TERMINAL_ZOOM_STEP_PX, t1, true);
+        let grid_c = term.desired_cells();
+        assert_ne!(grid_c, grid_b);
+
+        // Tap 1's intermediate grid B arrives while awaiting C -> staged in `staged_screen`.
+        term.push_mock_screen_for_test(tagged_screen(grid_b.0, grid_b.1, 2, "grid-B"));
+        let _ = term.poll(0.0);
+        assert!(term.has_staged_screen());
+        assert_eq!(screen_row0(&term.cell_screen().unwrap()), "grid-A");
+
+        // Bounce directly back to original 20px grid A (!needs_atomic_hold): must clear stale B!
+        let t2 = t0 + Duration::from_millis(40);
+        let _ = term.reset_font_size(t2);
+        assert!(
+            !term.has_staged_screen(),
+            "returning to displayed grid A must clear stale intermediate staged_screen B"
+        );
+        assert!(!term.has_pending_zoom_swap());
+        assert_eq!(term.cell_size(), (9.0, 20.0));
+        // Starting a drag (which calls promote_staged_if_ready) must keep grid-A intact!
+        term.handle_configure_at(cfg(2, 720.0, 480.0, true), true, true, false, t2);
+        let scr = term.cell_screen().unwrap();
+        assert_eq!((scr.cols, scr.rows), (80, 24));
+        assert_eq!(screen_row0(&scr), "grid-A");
+
+        // 2. Rapid zoom `+ + -` back to already-staged grid B (where last_sent_cells == B would
+        //    make send_size a no-op!) MUST promote staged B immediately (0 ms wait, not 490 ms!).
+        let mut term2 = TerminalProvider::mock_for_stage_test(
+            SurfaceId(102),
+            Target::namespace("test"),
+            "bounce-ab".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+        term2.handle_configure_at(cfg(1, 720.0, 480.0, false), false, false, false, t0);
+        term2.push_mock_screen_for_test(tagged_screen(80, 24, 1, "grid-A"));
+        let _ = term2.poll(0.0);
+        let _ = take_mock_sent(&mut term2);
+
+        let _ = term2.step_font_size(TERMINAL_ZOOM_STEP_PX, t0, false);
+        let expected_22 = derive_terminal_cell_size(22.0, DEFAULT_FONT_ASPECT);
+        let grid_b2 = term2.desired_cells();
+        assert_eq!(
+            take_mock_sent(&mut term2),
+            vec![MockSent::Resize(grid_b2.0, grid_b2.1)]
+        );
+        let _ = term2.step_font_size(TERMINAL_ZOOM_STEP_PX, t1, true);
+        term2.push_mock_screen_for_test(tagged_screen(grid_b2.0, grid_b2.1, 2, "grid-B"));
+        let _ = term2.poll(0.0);
+        assert!(term2.has_staged_screen());
+
+        // Tap 3 (- -> 22px, rapid): staged_screen ALREADY matches grid_b2 and !size_easing!
+        let _ = term2.step_font_size(-TERMINAL_ZOOM_STEP_PX, t2, true);
+        assert_eq!(
+            term2.cell_size(),
+            expected_22,
+            "zooming back to an already-staged grid must adopt target_cell_size immediately (0 ms)"
+        );
+        assert!(!term2.has_staged_screen());
+        assert!(!term2.has_pending_zoom_swap());
+        assert_eq!(
+            term2.next_pty_resize_deadline(),
+            None,
+            "no 90ms debounce or 490ms stall when staged grid already matches last_sent_cells"
+        );
+        let scr2 = term2.cell_screen().unwrap();
+        assert_eq!((scr2.cols, scr2.rows), grid_b2);
+        assert_eq!(screen_row0(&scr2), "grid-B");
+        let msgs2 = term2.poll(0.0);
+        assert!(
+            msgs2
+                .iter()
+                .any(|m| matches!(m, SurfaceMessage::Commit { .. })),
+            "immediate promotion of matching staged screen must emit Commit"
+        );
+
+        // 3. Live config simultaneously changing layout + cell_height resulting in the exact same
+        //    (cols, rows) == displayed_dims == last_sent_cells must adopt immediately (not 400 ms!).
+        let mut term3 = TerminalProvider::mock_for_stage_test(
+            SurfaceId(103),
+            Target::namespace("test"),
+            "same-grid-cfg".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+        term3.handle_configure_at(cfg(1, 720.0, 480.0, false), false, false, false, t0);
+        term3.push_mock_screen_for_test(tagged_screen(80, 24, 1, "grid-80x24"));
+        let _ = term3.poll(0.0);
+        let _ = take_mock_sent(&mut term3);
+        assert!(term3.set_config_deferred_resize(
+            TerminalConfig {
+                cell_height: 24.0,
+                ..TerminalConfig::default()
+            },
+            t0
+        ));
+        assert!(term3.has_pending_zoom_swap());
+        // Pane widens simultaneously to 880x576 -> 880/11 = 80 cols, 576/24 = 24 rows (same grid!).
+        term3.handle_configure_at(cfg(2, 880.0, 576.0, false), false, false, false, t0);
+        assert!(
+            !term3.has_pending_zoom_swap(),
+            "configure yielding displayed_dims == last_sent_cells must clear pending_zoom_swap immediately"
+        );
+        assert_eq!(term3.cell_size(), (11.0, 24.0));
+        assert_eq!(term3.next_pty_resize_deadline(), None);
+        assert!(take_mock_sent(&mut term3).is_empty());
+
+        // 4. Reconnecting terminal zoom adopts immediately (0 ms wait) AND timeout-cap swap
+        //    in flush_debounced_resize while kept==true still emits SurfaceMessage::Commit!
+        let mut term4 = TerminalProvider::mock_for_stage_test(
+            SurfaceId(104),
+            Target::namespace("test"),
+            "reconnecting-zoom".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+        term4.handle_configure_at(cfg(1, 720.0, 480.0, false), false, false, false, t0);
+        term4.push_mock_screen_for_test(tagged_screen(80, 24, 1, "live-before-drop"));
+        let _ = term4.poll(0.0);
+        let _ = take_mock_sent(&mut term4);
+
+        // 4a. Zoom while Reconnecting -> adopts immediately without waiting 400 ms!
+        term4.set_mock_reconnecting_for_test(true);
+        let _ = term4.step_font_size(TERMINAL_ZOOM_STEP_PX, t0, false);
+        assert!(
+            !term4.has_pending_zoom_swap(),
+            "Reconnecting terminal must not arm 400 ms atomic zoom hold"
+        );
+        assert_eq!(term4.cell_size(), expected_22);
+        assert_eq!(term4.next_pty_resize_deadline(), None);
+        let msgs4a = term4.poll(0.0);
+        assert!(
+            msgs4a
+                .iter()
+                .any(|m| matches!(m, SurfaceMessage::Commit { .. })),
+            "Reconnecting zoom must emit Commit even while kept==true"
+        );
+
+        // 4b. Start zoom while live, THEN disconnect into Reconnecting -> timeout cap fires in
+        //     flush_debounced_resize while kept==true -> poll() MUST NOT skip Commit!
+        term4.set_mock_reconnecting_for_test(false);
+        let _ = term4.poll(0.0);
+        let t3 = t0 + Duration::from_secs(1);
+        let _ = term4.step_font_size(TERMINAL_ZOOM_STEP_PX, t3, false);
+        assert!(term4.has_pending_zoom_swap());
+        term4.set_mock_reconnecting_for_test(true);
+        assert!(term4.flush_debounced_resize(t3 + ATOMIC_ZOOM_SWAP_CAP));
+        assert_eq!(term4.cell_size(), (11.0, 24.0));
+        let msgs4b = term4.poll(0.0);
+        assert!(
+            msgs4b
+                .iter()
+                .any(|m| matches!(m, SurfaceMessage::Commit { .. })),
+            "flush_debounced_resize timeout cap swap must emit Commit even while kept==true"
+        );
     }
 }

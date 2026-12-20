@@ -2534,6 +2534,24 @@ impl WmState {
         any
     }
 
+    /// Snap the `view_offset` of every workspace belonging to `output` straight to its
+    /// `target_view_offset` (no easing), re-placing any workspace that moved while leaving
+    /// workspaces on other outputs untouched. Returns `true` if any workspace snapped.
+    pub fn snap_views_for_output(&mut self, output: OutputId) -> bool {
+        let mut moved = Vec::new();
+        for ws in self.workspaces.values_mut() {
+            if ws.output == output && ws.view_offset != ws.target_view_offset {
+                ws.view_offset = ws.target_view_offset;
+                moved.push(ws.id);
+            }
+        }
+        let any = !moved.is_empty();
+        for ws in moved {
+            self.place_again(ws, output, false);
+        }
+        any
+    }
+
     /// Ease every workspace's view offset toward its target by `dt_secs`, re-placing the windows
     /// that scrolled (no configures: sizes are unchanged). Whether any view is still moving.
     pub fn tick(&mut self, dt_secs: f32) -> bool {

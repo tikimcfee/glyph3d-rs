@@ -1387,6 +1387,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         vp,
         &cam,
         &app.wm,
+        &app.animator,
         &[],
         &tbs,
         tb_h,
@@ -1506,6 +1507,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         vp,
         &cam,
         &app.wm,
+        &app.animator,
         &[],
         &tbs,
         tb_h,
@@ -1583,6 +1585,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         vp,
         &cam,
         &app.wm,
+        &app.animator,
         &[],
         &tbs,
         tb_h,
@@ -1674,6 +1677,7 @@ fn e2e_split_seam_and_floating_drags_wire_resizing_flag_throttle_partners_and_fl
         vp,
         &cam,
         &app.wm,
+        &app.animator,
         &[],
         &tbs,
         tb_h,
@@ -1813,6 +1817,7 @@ fn e2e_floating_terminal_titlebar_snap_and_zoom_reclamp_through_wm_constraints()
         vp,
         &cam,
         &app.wm,
+        &app.animator,
         &[],
         &tbs,
         26.0,
@@ -1993,5 +1998,712 @@ fn e2e_floating_terminal_titlebar_snap_and_zoom_reclamp_through_wm_constraints()
     assert_eq!(
         meta_win.clip,
         Some(ClipBox::from_slab(meta_win.pose, meta_win.bounds))
+    );
+}
+
+#[test]
+fn rapid_fullscreen_enter_exit_mid_ease_discards_stale_staged_screen_on_settle() {
+    let dir = private_dir("fs-enter-exit-stale");
+    let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, (1280.0, 800.0), true);
+    let (win_a, sid_a) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "fs-bounce-a",
+        Role::Own,
+        SplitPlacement::Default,
+        true,
+    );
+    let (_win_b, _sid_b) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "fs-bounce-b",
+        Role::Own,
+        SplitPlacement::Default,
+        false,
+    );
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    app.drain_wm_effects();
+    app.animator.snap_all(&app.wm);
+
+    let (tiled_c, tiled_r) = match app.providers.get(&sid_a).unwrap() {
+        HostProvider::Terminal(t) => t.desired_cells(),
+        _ => panic!(),
+    };
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
+        t.push_mock_screen_for_test(mock_screen_with_row0(tiled_c, tiled_r, 2, "tiled-A"));
+        let _ = t.poll(0.0);
+        let _ = t.take_mock_resizes_for_test();
+    }
+
+    let mut clock = Instant::now();
+    // 1. Enter fullscreen (A -> B): screen B arrives mid-ease and stages in `staged_screen`.
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    let (fs_c, fs_r) = match app.providers.get_mut(&sid_a).unwrap() {
+        HostProvider::Terminal(t) => {
+            let _ = t.take_mock_resizes_for_test();
+            t.desired_cells()
+        }
+        _ => panic!(),
+    };
+    assert_ne!((fs_c, fs_r), (tiled_c, tiled_r));
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
+        t.push_mock_screen_for_test(mock_screen_with_row0(fs_c, fs_r, 3, "fs-B"));
+    }
+    clock += Duration::from_millis(16);
+    let _ = app.tick_frame(clock);
+    assert!(app.animator.is_size_easing(win_a));
+    {
+        let HostProvider::Terminal(t) = &app.providers[&sid_a] else {
+            panic!()
+        };
+        assert!(t.has_staged_screen(), "fullscreen B should stage mid-ease");
+        assert_eq!(read_row0(&t.cell_screen().unwrap()), "tiled-A");
+    }
+
+    // 2. Exit fullscreen (B -> A) mid-ease BEFORE settle, without a new A screen arriving yet
+    //    (modeling term-session's >=20ms resize_redraw_quiet hold). Settling back to A MUST NOT
+    //    promote stale fullscreen B over A!
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    let mut settled = false;
+    for _ in 0..120 {
+        clock += Duration::from_millis(16);
+        let _ = app.tick_frame(clock);
+        if !app.animator.is_size_easing(win_a) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "reverse fullscreen ease must settle");
+    let HostProvider::Terminal(t) = &app.providers[&sid_a] else {
+        panic!()
+    };
+    assert!(
+        !t.has_staged_screen(),
+        "stale fullscreen staged_screen B must be discarded on return to A"
+    );
+    let scr = t.cell_screen().unwrap();
+    assert_eq!(
+        (scr.cols, scr.rows),
+        (tiled_c, tiled_r),
+        "settling back to tiled A must NOT overwrite displayed grid A with stale fullscreen B"
+    );
+    assert_eq!(read_row0(&scr), "tiled-A");
+    assert!(
+        !app.prepare_base_windows(out_id)
+            .iter()
+            .find(|p| p.id == win_a)
+            .unwrap()
+            .fullscreen
+    );
+
+    // 3. Ordering 2 (in-flight race): exit fullscreen BEFORE B arrives, then delayed in-flight
+    //    fullscreen B lands while reverse ease is still running -> `promote_staged_if_ready`
+    //    defense-in-depth MUST discard stale B on settle and keep tiled A!
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let _ = app.tick_frame(clock);
+    assert!(app.animator.is_size_easing(win_a));
+    // Reverse back to A before B arrives.
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    // Delayed fullscreen B arrives while reverse ease is still in flight.
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
+        t.push_mock_screen_for_test(mock_screen_with_row0(fs_c, fs_r, 4, "late-fs-B"));
+    }
+    clock += Duration::from_millis(16);
+    let _ = app.tick_frame(clock);
+    assert!(app.animator.is_size_easing(win_a));
+    let mut settled_late = false;
+    for _ in 0..120 {
+        clock += Duration::from_millis(16);
+        let _ = app.tick_frame(clock);
+        if !app.animator.is_size_easing(win_a) {
+            settled_late = true;
+            break;
+        }
+    }
+    assert!(settled_late);
+    let HostProvider::Terminal(t) = &app.providers[&sid_a] else {
+        panic!()
+    };
+    assert!(
+        !t.has_staged_screen(),
+        "promote_staged_if_ready must discard delayed stale fullscreen B when displayed == desired A"
+    );
+    let scr_late = t.cell_screen().unwrap();
+    assert_eq!((scr_late.cols, scr_late.rows), (tiled_c, tiled_r));
+    assert_eq!(read_row0(&scr_late), "tiled-A");
+}
+
+#[test]
+fn fullscreen_titlebar_hit_testing_stays_in_lockstep_with_anim_fullscreen_during_eases() {
+    let dir = private_dir("fs-hit-lockstep");
+    let vp = (1280.0_f32, 800.0_f32);
+    let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, vp, true);
+    let mut cfg = app.live_config.clone();
+    cfg.dock.collapsed = true;
+    cfg.theme.titlebar_height = 26.0;
+    app.apply_live_config_inner(cfg, false, false)
+        .expect("collapse dock & set titlebar 26px");
+    app.animator.snap_all(&app.wm);
+    app.sync_and_snap_camera(out_id);
+
+    let (win_a, _sid_a) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "fs-hit-a",
+        Role::Own,
+        SplitPlacement::Default,
+        true,
+    );
+    let (_win_b, _sid_b) = open_mock_terminal(
+        &mut app,
+        ws_id,
+        "fs-hit-b",
+        Role::Own,
+        SplitPlacement::Default,
+        false,
+    );
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    app.drain_wm_effects();
+    let _ = app.wm.snap_views();
+    app.animator.snap_all(&app.wm);
+    app.sync_and_snap_camera(out_id);
+
+    let mut clock = Instant::now();
+    // 1. Enter fullscreen: mid-ease, logical `win.flags.fullscreen == true`, while visual
+    //    `prepare_base_windows.fullscreen == false` (titlebar IS still visible!). Clicking the top
+    //    26px strip of `win_a` MUST hit `TitleBar(win_a)`, NOT `TerminalBody` (row 0)!
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let _ = app.tick_frame(clock);
+    assert!(app.wm.windows[&win_a].flags.fullscreen);
+    assert!(app.animator.is_size_easing(win_a));
+    let enter_prep = app.prepare_base_windows(out_id);
+    assert!(
+        !enter_prep
+            .iter()
+            .find(|p| p.id == win_a)
+            .unwrap()
+            .fullscreen,
+        "visual titlebar must still be shown during fullscreen-enter ease"
+    );
+    let enter_rect = app.wm.windows[&win_a].local_rect;
+    let enter_top_strip = Vec2::new(enter_rect.x + 80.0, enter_rect.y + 10.0);
+    let enter_body = Vec2::new(enter_rect.x + 80.0, enter_rect.y + 46.0);
+    let (cam, _) = app.screens.test_camera(out_id).expect("test camera");
+    let tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
+    let (enter_owner, _, _) = crate::input::resolve_hit(
+        out_id,
+        enter_top_strip,
+        vp,
+        &cam,
+        &app.wm,
+        &app.animator,
+        &[],
+        &[],
+        26.0,
+    );
+    assert_eq!(
+        enter_owner,
+        Some(crate::input::HoverOwner::WindowTitleBar(win_a)),
+        "clicking visible titlebar during fullscreen-enter ease must hit TitleBar, not terminal row 0"
+    );
+    assert_eq!(
+        app.drag.hover_cursor(
+            out_id,
+            enter_top_strip,
+            vp,
+            &cam,
+            &app.wm,
+            &app.animator,
+            &[],
+            &tbs,
+            26.0
+        ),
+        crate::drag::DragCursorHint::Grab,
+        "hovering visible titlebar during fullscreen-enter ease must show Grab"
+    );
+    // DragController::on_mouse_press on visible titlebar during fullscreen-enter ease consumes press.
+    let enter_drag = app.drag.on_mouse_press(
+        out_id,
+        enter_top_strip,
+        vp,
+        &cam,
+        &app.wm,
+        &app.animator,
+        &[],
+        &tbs,
+        26.0,
+        MouseButton::Left,
+        Modifiers::default(),
+        StageModKey::Super,
+    );
+    assert!(
+        enter_drag.consumed,
+        "pressing visible titlebar during fullscreen-enter ease must start titlebar interaction"
+    );
+    app.drag.cancel();
+
+    // PointerRouter capture (`project_onto_window_content`) & `hit_popup_region` subtract 26px
+    // titlebar during fullscreen-enter ease!
+    let sid_a = app.wm.windows[&win_a].surface;
+    let enter_press = app.pointer_router.route_button_with_popups(
+        out_id,
+        enter_body,
+        vp,
+        &cam,
+        &app.wm,
+        &app.animator,
+        &[],
+        &[],
+        &tbs,
+        26.0,
+        MouseButton::Left,
+        true,
+        Modifiers::default(),
+    );
+    assert!(matches!(
+        enter_press.surface_events.as_slice(),
+        [(_, glyph_port::SurfaceInput::PointerButton { y, .. })] if (*y - 20.0).abs() < 1.0
+    ));
+    let enter_drag_motion = app.pointer_router.route_motion_with_popups(
+        out_id,
+        Vec2::new(enter_rect.x + 120.0, enter_rect.y + 56.0),
+        vp,
+        &cam,
+        &app.wm,
+        &app.animator,
+        &[],
+        &[],
+        26.0,
+        Modifiers::default(),
+    );
+    assert!(matches!(
+        enter_drag_motion.surface_events.as_slice(),
+        [(_, glyph_port::SurfaceInput::PointerMotion { y, .. })] if (*y - 30.0).abs() < 1.0
+    ));
+    let _ = app.pointer_router.route_button_with_popups(
+        out_id,
+        Vec2::new(enter_rect.x + 120.0, enter_rect.y + 56.0),
+        vp,
+        &cam,
+        &app.wm,
+        &app.animator,
+        &[],
+        &[],
+        &tbs,
+        26.0,
+        MouseButton::Left,
+        false,
+        Modifiers::default(),
+    );
+    let popup_on_row0 = crate::input::PopupHitRegion {
+        window: win_a,
+        surface: sid_a,
+        content_rect: glyph_wm::Rect2D::new(0.0, 0.0, 200.0, 20.0),
+    };
+    assert!(
+        crate::input::hit_popup_region(
+            enter_top_strip,
+            vp,
+            &cam,
+            &app.wm,
+            &app.animator,
+            &[popup_on_row0],
+            26.0
+        )
+        .is_none(),
+        "top 26px titlebar strip is at content y < 0 while titlebar is still shown during enter ease"
+    );
+    assert!(
+        crate::input::hit_popup_region(
+            Vec2::new(enter_rect.x + 80.0, enter_rect.y + 36.0),
+            vp,
+            &cam,
+            &app.wm,
+            &app.animator,
+            &[popup_on_row0],
+            26.0
+        )
+        .is_some(),
+        "popup at content y=0..20 must hit at slab y=36 (below 26px titlebar) during enter ease"
+    );
+
+    // Step until fullscreen-enter settles.
+    for _ in 0..120 {
+        clock += Duration::from_millis(16);
+        let _ = app.tick_frame(clock);
+        if !app.animator.is_size_easing(win_a) {
+            break;
+        }
+    }
+    assert!(!app.animator.is_size_easing(win_a));
+    assert!(
+        app.prepare_base_windows(out_id)
+            .iter()
+            .find(|p| p.id == win_a)
+            .unwrap()
+            .fullscreen
+    );
+
+    // 2. Exit fullscreen: mid-ease, logical `win.flags.fullscreen == false`, while visual
+    //    `prepare_base_windows.fullscreen == true` (NO titlebar drawn yet!). Clicking the top
+    //    26px strip of `win_a` MUST hit `WindowSurface` (row 0), NOT `WindowTitleBar(win_a)`!
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let _ = app.tick_frame(clock);
+    assert!(!app.wm.windows[&win_a].flags.fullscreen);
+    assert!(app.animator.is_size_easing(win_a));
+    let exit_prep = app.prepare_base_windows(out_id);
+    assert!(
+        exit_prep.iter().find(|p| p.id == win_a).unwrap().fullscreen,
+        "visual titlebar must stay hidden during fullscreen-exit ease"
+    );
+    let exit_rect = app.wm.windows[&win_a].local_rect;
+    let exit_top_strip = Vec2::new(exit_rect.x + 80.0, exit_rect.y + 10.0);
+    let (cam_exit, _) = app.screens.test_camera(out_id).expect("test camera");
+    let (exit_owner, _, exit_local) = crate::input::resolve_hit(
+        out_id,
+        exit_top_strip,
+        vp,
+        &cam_exit,
+        &app.wm,
+        &app.animator,
+        &[],
+        &[],
+        26.0,
+    );
+    assert!(
+        matches!(exit_owner, Some(crate::input::HoverOwner::WindowSurface(w, _)) if w == win_a),
+        "clicking top strip with no visible titlebar during fullscreen-exit ease must hit WindowSurface row 0, got {exit_owner:?}"
+    );
+    assert!(
+        exit_local.is_some_and(|p| (p.y - 10.0).abs() < 1.0),
+        "fullscreen-exit ease top-strip click must land at content y~10 (row 0), got {exit_local:?}"
+    );
+    assert_eq!(
+        app.drag.hover_cursor(
+            out_id,
+            exit_top_strip,
+            vp,
+            &cam_exit,
+            &app.wm,
+            &app.animator,
+            &[],
+            &tbs,
+            26.0
+        ),
+        crate::drag::DragCursorHint::Default,
+        "hovering top strip with no visible titlebar during fullscreen-exit ease must NOT show Grab"
+    );
+    // DragController::on_mouse_press & begin_client_move must NOT drag while visually fullscreen!
+    let exit_drag = app.drag.on_mouse_press(
+        out_id,
+        exit_top_strip,
+        vp,
+        &cam_exit,
+        &app.wm,
+        &app.animator,
+        &[],
+        &tbs,
+        26.0,
+        MouseButton::Left,
+        Modifiers::default(),
+        StageModKey::Super,
+    );
+    assert!(
+        !exit_drag.consumed,
+        "clicking top strip with no visible titlebar during fullscreen-exit ease must NOT start titlebar drag"
+    );
+    assert!(
+        !app.drag
+            .begin_client_move(
+                out_id,
+                win_a,
+                exit_top_strip,
+                vp,
+                &cam_exit,
+                &app.wm,
+                &app.animator
+            )
+            .consumed,
+        "begin_client_move must respect displayed_fullscreen == true during fullscreen-exit ease"
+    );
+    // PointerRouter capture (`project_onto_window_content`) & `hit_popup_region` use th = 0.0!
+    let exit_press = app.pointer_router.route_button_with_popups(
+        out_id,
+        exit_top_strip,
+        vp,
+        &cam_exit,
+        &app.wm,
+        &app.animator,
+        &[],
+        &[],
+        &tbs,
+        26.0,
+        MouseButton::Left,
+        true,
+        Modifiers::default(),
+    );
+    assert!(matches!(
+        exit_press.surface_events.as_slice(),
+        [(_, glyph_port::SurfaceInput::PointerButton { y, .. })] if (*y - 10.0).abs() < 1.0
+    ));
+    let exit_drag_motion = app.pointer_router.route_motion_with_popups(
+        out_id,
+        Vec2::new(exit_rect.x + 120.0, exit_rect.y + 15.0),
+        vp,
+        &cam_exit,
+        &app.wm,
+        &app.animator,
+        &[],
+        &[],
+        26.0,
+        Modifiers::default(),
+    );
+    assert!(matches!(
+        exit_drag_motion.surface_events.as_slice(),
+        [(_, glyph_port::SurfaceInput::PointerMotion { y, .. })] if (*y - 15.0).abs() < 1.0
+    ));
+    let _ = app.pointer_router.route_button_with_popups(
+        out_id,
+        Vec2::new(exit_rect.x + 120.0, exit_rect.y + 15.0),
+        vp,
+        &cam_exit,
+        &app.wm,
+        &app.animator,
+        &[],
+        &[],
+        &tbs,
+        26.0,
+        MouseButton::Left,
+        false,
+        Modifiers::default(),
+    );
+    let popup_hit = crate::input::hit_popup_region(
+        exit_top_strip,
+        vp,
+        &cam_exit,
+        &app.wm,
+        &app.animator,
+        &[popup_on_row0],
+        26.0,
+    );
+    assert!(
+        popup_hit.is_some_and(|(_, _, pt)| (pt.y - 10.0).abs() < 1.0),
+        "popup at content y=0..20 must hit at slab y=10 (th=0) during fullscreen-exit ease, got {popup_hit:?}"
+    );
+
+    // 3. Fullscreen window transitioning directly to floating (`ToggleFloating` from fullscreen)
+    //    also respects `displayed_fullscreen` in `DragController::hover_cursor` (floating
+    //    titlebar check) and `begin_client_resize` while easing down from fullscreen.
+    for _ in 0..120 {
+        clock += Duration::from_millis(16);
+        let _ = app.tick_frame(clock);
+        if !app.animator.is_size_easing(win_a) {
+            break;
+        }
+    }
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    // Enter fullscreen and settle.
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    for _ in 0..120 {
+        clock += Duration::from_millis(16);
+        let _ = app.tick_frame(clock);
+        if !app.animator.is_size_easing(win_a) {
+            break;
+        }
+    }
+    assert!(app.wm.windows[&win_a].flags.fullscreen);
+    // ToggleFloating exits fullscreen directly into a floating window: mid-ease,
+    // `flags.floating == true`, `flags.fullscreen == false`, while `displayed_fullscreen == true`
+    // (no titlebar drawn yet!).
+    app.wm.dispatch(WmAction::ToggleFloating);
+    app.drain_wm_effects();
+    clock += Duration::from_millis(16);
+    let _ = app.tick_frame(clock);
+    assert!(app.wm.windows[&win_a].flags.floating);
+    assert!(!app.wm.windows[&win_a].flags.fullscreen);
+    assert!(app.animator.displayed_fullscreen(&app.wm.windows[&win_a]));
+    let flt_rect = app.wm.floating_rect(win_a).expect("floating rect");
+    let flt_top_strip = Vec2::new(flt_rect.x + 120.0, flt_rect.y + 14.0);
+    let (cam_flt, _) = app.screens.test_camera(out_id).expect("test camera");
+    assert_eq!(
+        app.drag.hover_cursor(
+            out_id,
+            flt_top_strip,
+            vp,
+            &cam_flt,
+            &app.wm,
+            &app.animator,
+            &[],
+            &tbs,
+            26.0
+        ),
+        crate::drag::DragCursorHint::Default,
+        "floating window exiting fullscreen must not show Grab on top strip before titlebar appears"
+    );
+    assert!(
+        !app.drag
+            .begin_client_resize(out_id, win_a, 10, flt_top_strip, &app.wm, &app.animator)
+            .consumed,
+        "begin_client_resize must respect displayed_fullscreen == true during floating fullscreen-exit ease"
+    );
+}
+
+#[test]
+fn multi_output_os_resize_snaps_only_resized_output_views_and_syncs_size_easing_immediately() {
+    let dir = private_dir("multi-out-os-resize");
+    let (mut app, out_a, ws_a) = setup_stage_with_output(&dir.0, (1200.0, 800.0), true);
+    let (out_b, ws_b) = app.wm.add_output("out-b", (1200.0, 800.0), 1.0);
+    app.install_output_hud_layers(out_b);
+    app.screens.register_test_output(out_b, (1200, 800));
+    app.screens.register_test_camera(out_b, (1200.0, 800.0));
+    app.sync_dock_layers_all();
+    app.drain_wm_effects();
+    app.animator.snap_all(&app.wm);
+    app.sync_and_snap_camera(out_a);
+    app.sync_and_snap_camera(out_b);
+
+    // Populate Output A with 3 panes so scrolling to a3 creates view_offset != target_view_offset,
+    // and trigger a size-ease on a1 with a staged screen.
+    let (a1, sid_a1) = open_mock_terminal(
+        &mut app,
+        ws_a,
+        "out-a-1",
+        Role::Own,
+        SplitPlacement::Default,
+        true,
+    );
+    let (_a2, _) = open_mock_terminal(
+        &mut app,
+        ws_a,
+        "out-a-2",
+        Role::Own,
+        SplitPlacement::Default,
+        false,
+    );
+    let (a3, _) = open_mock_terminal(
+        &mut app,
+        ws_a,
+        "out-a-3",
+        Role::Own,
+        SplitPlacement::Default,
+        false,
+    );
+
+    // Populate Output B with 3 panes so scrolling to b3 starts an active strip-scroll animation.
+    let (b1, _) = open_mock_terminal(
+        &mut app,
+        ws_b,
+        "out-b-1",
+        Role::Own,
+        SplitPlacement::Default,
+        true,
+    );
+    let (_b2, _) = open_mock_terminal(
+        &mut app,
+        ws_b,
+        "out-b-2",
+        Role::Own,
+        SplitPlacement::Default,
+        false,
+    );
+    let (b3, _) = open_mock_terminal(
+        &mut app,
+        ws_b,
+        "out-b-3",
+        Role::Own,
+        SplitPlacement::Default,
+        false,
+    );
+    let _ = app.wm.snap_views();
+    app.animator.snap_all(&app.wm);
+
+    // Seed a1's displayed screen to its current 3-pane tiled grid before toggling full-width so
+    // the full-width screen has distinct `(cols, rows)` and stages while size-easing.
+    let (a1_tiled_c, a1_tiled_r) = match app.providers.get(&sid_a1).unwrap() {
+        HostProvider::Terminal(t) => t.desired_cells(),
+        _ => panic!(),
+    };
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a1).unwrap() {
+        t.push_mock_screen_for_test(mock_screen_with_row0(a1_tiled_c, a1_tiled_r, 1, "a1-tiled"));
+        let _ = t.poll(0.0);
+        let _ = t.take_mock_resizes_for_test();
+    }
+
+    // Start strip-scroll animation on Output B (make b1 full width, focus b3).
+    app.wm.dispatch(WmAction::FocusWindow(b1));
+    app.wm.dispatch(WmAction::ToggleFullWidth);
+    app.wm.dispatch(WmAction::FocusWindow(b3));
+    app.drain_wm_effects();
+    let b_view_before = app.wm.workspaces[&ws_b].view_offset;
+    let b_target = app.wm.workspaces[&ws_b].target_view_offset;
+    assert_ne!(
+        b_view_before, b_target,
+        "Output B must have an active strip-scroll animation before Output A resizes"
+    );
+
+    // Start strip-scroll + size-ease with a staged screen on Output A.
+    app.wm.dispatch(WmAction::FocusWindow(a1));
+    app.wm.dispatch(WmAction::ToggleFullWidth);
+    app.drain_wm_effects();
+    let t0 = Instant::now();
+    // Tick once so `sync_terminal_size_easing_states` marks a1 `size_easing = true`, then
+    // deliver the resized screen so it stages cleanly while easing.
+    let _ = app.tick_frame(t0 + Duration::from_millis(16));
+    assert!(app.animator.is_size_easing(a1));
+    let (a1_c, a1_r) = match app.providers.get(&sid_a1).unwrap() {
+        HostProvider::Terminal(t) => t.desired_cells(),
+        _ => panic!(),
+    };
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a1).unwrap() {
+        t.push_mock_screen_for_test(mock_screen_with_row0(a1_c, a1_r, 2, "a1-staged"));
+    }
+    let _ = app.tick_frame(t0 + Duration::from_millis(32));
+    assert!(app.animator.is_size_easing(a1));
+    assert!(
+        matches!(app.providers.get(&sid_a1), Some(HostProvider::Terminal(t)) if t.has_staged_screen()),
+        "a1 should hold staged screen while size-easing before OS resize"
+    );
+    app.wm.dispatch(WmAction::FocusWindow(a3));
+    app.drain_wm_effects();
+    assert_ne!(
+        app.wm.workspaces[&ws_a].view_offset,
+        app.wm.workspaces[&ws_a].target_view_offset
+    );
+    let b_view_before_resize = app.wm.workspaces[&ws_b].view_offset;
+    let b_target_before_resize = app.wm.workspaces[&ws_b].target_view_offset;
+    assert_ne!(b_view_before_resize, b_target_before_resize);
+
+    // OS resize on Output A ONLY (no tick_frame yet — simulates RedrawRequested before about_to_wait!).
+    app.on_output_resized_at_for_test(out_a, (900, 700), None, t0 + Duration::from_millis(32));
+
+    // 1. Output A's workspace view_offset snapped immediately.
+    assert_eq!(
+        app.wm.workspaces[&ws_a].view_offset, app.wm.workspaces[&ws_a].target_view_offset,
+        "OS resize on Output A must snap Output A's view_offset"
+    );
+    // 2. Output B's active strip-scroll animation is completely untouched!
+    assert_eq!(
+        app.wm.workspaces[&ws_b].view_offset, b_view_before_resize,
+        "OS resize on Output A must NOT snap Output B's active strip-scroll animation"
+    );
+    assert_ne!(
+        app.wm.workspaces[&ws_b].view_offset,
+        app.wm.workspaces[&ws_b].target_view_offset
+    );
+    // 3. Output A's terminal synced `size_easing = false` immediately inside apply_output_resize_state
+    //    (flushing its staged screen without waiting 1 frame for about_to_wait!).
+    assert!(
+        matches!(app.providers.get(&sid_a1), Some(HostProvider::Terminal(t)) if !t.has_staged_screen()),
+        "apply_output_resize_state must sync terminal size_easing immediately after animator.snap_output"
     );
 }

@@ -17,6 +17,7 @@ use glyph_wm::{
 use winit::event::{ElementState, KeyEvent, MouseButton as WinitMouseButton};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
+use crate::anim::WindowAnimator;
 use crate::live_config::MacosOptionAsAlt;
 use crate::StageModKey;
 
@@ -508,6 +509,7 @@ impl PointerRouter {
         viewport: (f32, f32),
         camera: &StageCamera,
         wm: &WmState,
+        animator: &WindowAnimator,
         hud_layers: &[HudHitRegion],
         popups: &[PopupHitRegion],
         titlebar_height: f32,
@@ -519,6 +521,7 @@ impl PointerRouter {
                 viewport,
                 camera,
                 wm,
+                animator,
                 cap_win,
                 titlebar_height,
             )
@@ -551,6 +554,7 @@ impl PointerRouter {
             viewport,
             camera,
             wm,
+            animator,
             hud_layers,
             popups,
             titlebar_height,
@@ -597,6 +601,7 @@ impl PointerRouter {
         viewport: (f32, f32),
         camera: &StageCamera,
         wm: &WmState,
+        animator: &WindowAnimator,
         hud_layers: &[HudHitRegion],
         popups: &[PopupHitRegion],
         title_bars: &HashMap<WindowId, D>,
@@ -617,6 +622,7 @@ impl PointerRouter {
                         viewport,
                         camera,
                         wm,
+                        animator,
                         cap_win,
                         titlebar_height,
                     )
@@ -638,6 +644,7 @@ impl PointerRouter {
                         viewport,
                         camera,
                         wm,
+                        animator,
                         hud_layers,
                         popups,
                         titlebar_height,
@@ -661,6 +668,7 @@ impl PointerRouter {
             viewport,
             camera,
             wm,
+            animator,
             hud_layers,
             popups,
             titlebar_height,
@@ -751,6 +759,7 @@ impl PointerRouter {
         viewport: (f32, f32),
         camera: &StageCamera,
         wm: &WmState,
+        animator: &WindowAnimator,
         hud_layers: &[HudHitRegion],
         popups: &[PopupHitRegion],
         titlebar_height: f32,
@@ -764,6 +773,7 @@ impl PointerRouter {
             viewport,
             camera,
             wm,
+            animator,
             hud_layers,
             popups,
             titlebar_height,
@@ -793,6 +803,7 @@ fn project_onto_window_content(
     viewport: (f32, f32),
     camera: &StageCamera,
     wm: &WmState,
+    animator: &WindowAnimator,
     win_id: WindowId,
     titlebar_height: f32,
 ) -> Option<Vec2> {
@@ -808,7 +819,7 @@ fn project_onto_window_content(
         return None;
     }
     let hit = local_origin + local_dir * t;
-    let th = if win.flags.fullscreen {
+    let th = if animator.displayed_fullscreen(win) {
         0.0
     } else {
         titlebar_height
@@ -825,6 +836,7 @@ pub fn hit_popup_region(
     viewport: (f32, f32),
     camera: &StageCamera,
     wm: &WmState,
+    animator: &WindowAnimator,
     popups: &[PopupHitRegion],
     titlebar_height: f32,
 ) -> Option<(WindowId, SurfaceId, Vec2)> {
@@ -846,7 +858,7 @@ pub fn hit_popup_region(
             continue;
         }
         let hit = local_origin + local_dir * t;
-        let th = if win.flags.fullscreen {
+        let th = if animator.displayed_fullscreen(win) {
             0.0
         } else {
             titlebar_height
@@ -878,6 +890,7 @@ fn resolve_hit_detailed(
     viewport: (f32, f32),
     camera: &StageCamera,
     wm: &WmState,
+    animator: &WindowAnimator,
     hud_layers: &[HudHitRegion],
     popups: &[PopupHitRegion],
     titlebar_height: f32,
@@ -900,9 +913,15 @@ fn resolve_hit_detailed(
     // 2. Unclipped popup overlays take priority over window slabs (topmost first) so overhanging
     // dropdowns and context menus stay hoverable and clickable outside their parent slab.
     if !popups.is_empty() {
-        if let Some((win_id, surface, content_local)) =
-            hit_popup_region(screen_px, viewport, camera, wm, popups, titlebar_height)
-        {
+        if let Some((win_id, surface, content_local)) = hit_popup_region(
+            screen_px,
+            viewport,
+            camera,
+            wm,
+            animator,
+            popups,
+            titlebar_height,
+        ) {
             return ResolvedHit {
                 owner: Some(HoverOwner::WindowSurface(win_id, surface)),
                 hud_hit_id: None,
@@ -925,7 +944,7 @@ fn resolve_hit_detailed(
                     window_ray_hit: None,
                 };
             };
-            let th = if win.flags.fullscreen {
+            let th = if animator.displayed_fullscreen(win) {
                 0.0
             } else {
                 titlebar_height
@@ -979,6 +998,7 @@ pub(crate) fn resolve_hit(
     viewport: (f32, f32),
     camera: &StageCamera,
     wm: &WmState,
+    animator: &WindowAnimator,
     hud_layers: &[HudHitRegion],
     popups: &[PopupHitRegion],
     titlebar_height: f32,
@@ -989,6 +1009,7 @@ pub(crate) fn resolve_hit(
         viewport,
         camera,
         wm,
+        animator,
         hud_layers,
         popups,
         titlebar_height,
@@ -1054,12 +1075,14 @@ mod tests {
             hud_layers: &[HudHitRegion],
             titlebar_height: f32,
         ) -> PointerMotionResult {
+            let anim = WindowAnimator::new();
             self.route_motion_with_popups(
                 output_id,
                 screen_px,
                 viewport,
                 camera,
                 wm,
+                &anim,
                 hud_layers,
                 &[],
                 titlebar_height,
@@ -1084,12 +1107,14 @@ mod tests {
             button: MouseButton,
             pressed: bool,
         ) -> PointerButtonResult {
+            let anim = WindowAnimator::new();
             self.route_button_with_popups(
                 output_id,
                 screen_px,
                 viewport,
                 camera,
                 wm,
+                &anim,
                 hud_layers,
                 &[],
                 title_bars,
@@ -1866,12 +1891,14 @@ mod tests {
             w1_pose.translation.x + w1_bounds.width + 60.0,
             -w1_pose.translation.y + 24.0 + 80.0,
         );
+        let anim = WindowAnimator::new();
         let m = router.route_motion_with_popups(
             out_id,
             overhang_screen,
             viewport,
             &cam,
             &wm,
+            &anim,
             &[],
             &[popup],
             24.0,
@@ -1889,6 +1916,7 @@ mod tests {
             viewport,
             &cam,
             &wm,
+            &anim,
             &[],
             &[popup],
             &empty_tbs,

@@ -467,6 +467,25 @@ impl WindowAnimator {
             .0
     }
 
+    /// Canonical displayed fullscreen presentation state for `win`: holds the prior fullscreen
+    /// presentation (and titlebar visibility) while `win` is actively size-easing, and flips
+    /// atomically to `win.flags.fullscreen` on settle (or immediately when animations are
+    /// disabled). Shared by rendering (`visual_window`), pointer hit-testing, and drag handling.
+    #[must_use]
+    pub fn displayed_fullscreen(&self, win: &Window) -> bool {
+        if !self.config.enabled {
+            return win.flags.fullscreen;
+        }
+        let Some(entry) = self.entries.get(&win.id) else {
+            return win.flags.fullscreen;
+        };
+        if self.is_window_size_easing(win) {
+            entry.displayed_fullscreen
+        } else {
+            win.flags.fullscreen
+        }
+    }
+
     /// Return the animated transform, bounds, slot-clamped [`ClipBox`], opacity, and settle-synced
     /// fullscreen presentation flag for `win`.
     #[must_use]
@@ -489,11 +508,7 @@ impl WindowAnimator {
             win.clip
                 .map(|_| ClipBox::from_slab(entry.pose, entry.clip_bounds))
         };
-        let fullscreen = if self.config.enabled && self.is_window_size_easing(win) {
-            entry.displayed_fullscreen
-        } else {
-            win.flags.fullscreen
-        };
+        let fullscreen = self.displayed_fullscreen(win);
         AnimatedWindow {
             transform: entry.pose,
             bounds: entry.bounds,

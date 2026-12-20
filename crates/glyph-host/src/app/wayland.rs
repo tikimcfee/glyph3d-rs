@@ -140,9 +140,15 @@ impl StageApp {
                 };
                 let viewport = screen.logical_size;
                 let camera = screen.camera;
-                let ev = self
-                    .drag
-                    .begin_client_move(output_id, win_id, screen_px, viewport, &camera, &self.wm);
+                let ev = self.drag.begin_client_move(
+                    output_id,
+                    win_id,
+                    screen_px,
+                    viewport,
+                    &camera,
+                    &self.wm,
+                    &self.animator,
+                );
                 if ev.consumed {
                     self.dismiss_grabbing_popups_except(None);
                     if let Some(leave) = self.pointer_router.clear_hover() {
@@ -175,9 +181,14 @@ impl StageApp {
                 let Some(screen_px) = self.cursor_pos.get(&winit_id).copied() else {
                     return;
                 };
-                let ev = self
-                    .drag
-                    .begin_client_resize(output_id, win_id, edges, screen_px, &self.wm);
+                let ev = self.drag.begin_client_resize(
+                    output_id,
+                    win_id,
+                    edges,
+                    screen_px,
+                    &self.wm,
+                    &self.animator,
+                );
                 if ev.consumed {
                     self.dismiss_grabbing_popups_except(None);
                     if let Some(leave) = self.pointer_router.clear_hover() {

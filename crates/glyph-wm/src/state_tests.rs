@@ -1535,6 +1535,50 @@ fn snap_views_and_force_reconfigure_all_update_every_window() {
     assert!(!s.tick(1.0 / 60.0));
     assert!(!s.snap_views(), "already snapped");
 
+    // snap_views_for_output snaps only workspaces belonging to the named output, leaving active
+    // strip-scroll animations on other outputs untouched.
+    let (out1, out2_ws) = {
+        let out1 = s.workspaces[&w1].output;
+        let (_out2, ws2) = s.add_output("out-2", (1000.0, 800.0), 1.0);
+        (out1, ws2)
+    };
+    let mut sb1 = WindowSpec::new(SurfaceId(20), "b1", "term");
+    sb1.workspace = Some(out2_ws);
+    let b1 = s.open_window(sb1).unwrap();
+    let mut sb2 = WindowSpec::new(SurfaceId(21), "b2", "term");
+    sb2.workspace = Some(out2_ws);
+    let _b2 = s.open_window(sb2).unwrap();
+    let mut sb3 = WindowSpec::new(SurfaceId(22), "b3", "term");
+    sb3.workspace = Some(out2_ws);
+    let b3 = s.open_window(sb3).unwrap();
+    s.snap_views();
+    // Create active strip-scroll animations on both out1 and out2.
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::FocusWindow(b1));
+    s.dispatch(WmAction::ToggleFullWidth);
+    s.dispatch(WmAction::FocusWindow(b3));
+    let out2_view_before = s.workspaces[&out2_ws].view_offset;
+    assert_ne!(out2_view_before, s.workspaces[&out2_ws].target_view_offset);
+    assert_ne!(
+        s.workspaces[&w1].view_offset,
+        s.workspaces[&w1].target_view_offset
+    );
+    assert!(s.snap_views_for_output(out1));
+    close(
+        s.workspaces[&w1].view_offset,
+        s.workspaces[&w1].target_view_offset,
+    );
+    assert_eq!(
+        s.workspaces[&out2_ws].view_offset, out2_view_before,
+        "snap_views_for_output(out1) must leave out2's strip-scroll animation untouched"
+    );
+    assert!(!s.snap_views_for_output(out1), "out1 already snapped");
+    assert!(s.snap_views_for_output(s.workspaces[&out2_ws].output));
+    close(
+        s.workspaces[&out2_ws].view_offset,
+        s.workspaces[&out2_ws].target_view_offset,
+    );
+
     // force_reconfigure_all emits ConfigureWindow for every open window even with unchanged sizes.
     s.drain_effects();
     s.force_reconfigure_all();
@@ -3327,4 +3371,93 @@ fn floating_terminal_snaps_content_height_excluding_titlebar_and_reclamps_on_con
     assert!(s.set_window_constraints(tiled, zoomed_c));
     assert_eq!(s.windows[&tiled].constraints, zoomed_c);
     assert!(s.drain_effects().is_empty());
+}
+
+#[test]
+fn clamp_size_with_chrome_inset_is_idempotent_across_fractional_chrome_and_steps() {
+    let chromes = [0.0_f32, 20.1, 26.0, 26.3, 33.7, 37.9];
+    let step_xs = [6.0_f32, 9.0, 9.3, 11.0, 14.7, 22.0];
+    let mut step_ys: Vec<f32> = (10..=48).map(|s| s as f32).collect();
+    step_ys.extend_from_slice(&[10.3, 13.7, 19.3, 24.6]);
+
+    for &chrome in &chromes {
+        for &sy in &step_ys {
+            let c = SizeConstraints {
+                min_width: 60.0,
+                min_height: sy,
+                max_width: None,
+                max_height: None,
+                step_x: Some(9.0),
+                step_y: Some(sy),
+                aspect_ratio: None,
+            };
+            for n in 1..=80u32 {
+                for &offset in &[0.0_f32, 0.37 * sy] {
+                    let raw_h = (n as f32) * sy + chrome + offset;
+                    let (w1, h1) = c.clamp_size_with_chrome_inset(360.0, raw_h, chrome);
+                    let (w2, h2) = c.clamp_size_with_chrome_inset(w1, h1, chrome);
+                    assert_eq!(
+                        (w2, h2),
+                        (w1, h1),
+                        "non-idempotent height clamp for chrome={chrome}, sy={sy}, n={n}, raw_h={raw_h}: first={h1}, second={h2}"
+                    );
+                }
+            }
+        }
+        for &sx in &step_xs {
+            let c = SizeConstraints {
+                min_width: sx,
+                min_height: 80.0,
+                max_width: None,
+                max_height: None,
+                step_x: Some(sx),
+                step_y: Some(20.0),
+                aspect_ratio: None,
+            };
+            for m in 1..=100u32 {
+                let raw_w = (m as f32) * sx;
+                let (w1, h1) = c.clamp_size_with_chrome_inset(raw_w, 400.0, chrome);
+                let (w2, h2) = c.clamp_size_with_chrome_inset(w1, h1, chrome);
+                assert_eq!(
+                    (w2, h2),
+                    (w1, h1),
+                    "non-idempotent width clamp for chrome={chrome}, sx={sx}, m={m}: first={w1}, second={w2}"
+                );
+            }
+        }
+    }
+
+    // End-to-end WmState check with fractional titlebar_height = 20.1 and sy = 10.0, n = 51
+    // (530.1): repeated relayout / place_workspace passes must never drop rows!
+    let (mut s, _o, _w1) = wm();
+    s.set_titlebar_height(20.1);
+    let mut spec = WindowSpec::new(SurfaceId(90), "frac", "terminal");
+    spec.constraints = SizeConstraints {
+        min_width: 100.0,
+        min_height: 40.0,
+        max_width: None,
+        max_height: None,
+        step_x: Some(10.0),
+        step_y: Some(10.0),
+        aspect_ratio: None,
+    };
+    let flt = s.open_window(spec).unwrap();
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: flt,
+        x: 50.0,
+        y: 50.0,
+        width: 300.0,
+        height: 530.1,
+    });
+    let h_after_first = s.floating_rect(flt).unwrap().height;
+    close(h_after_first, 530.1);
+    for pass in 0..5 {
+        s.relayout_all();
+        assert_eq!(
+            s.floating_rect(flt).unwrap().height,
+            h_after_first,
+            "relayout pass {pass} dropped row(s) with fractional titlebar_height=20.1"
+        );
+    }
 }

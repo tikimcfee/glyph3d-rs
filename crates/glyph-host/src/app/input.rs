@@ -1518,7 +1518,7 @@ impl StageApp {
             logical_size,
             scale_factor: scale,
         });
-        let _ = self.wm.snap_views();
+        let _ = self.wm.snap_views_for_output(out_id);
         self.sync_dock_layers_all();
         for provider in self.providers.values_mut() {
             provider.set_scale_factor(scale);
@@ -1533,6 +1533,9 @@ impl StageApp {
             super::frame::ConfigureResizeMode::OsPulse
         };
         self.drain_wm_effects_with_mode_at(resize_mode, now);
+        // Sync terminal `size_easing` gates immediately after snapping `animator` and draining
+        // configures so a `RedrawRequested` before `about_to_wait` never lags 1 frame.
+        let _ = self.sync_terminal_size_easing_states();
         // Snap `screen.camera` unconditionally AFTER draining `WorkingAreaChanged` so the 3D
         // world never detaches from the screen-space Dock HUD or rubber-bands during OS resizes.
         self.sync_and_snap_camera(out_id);

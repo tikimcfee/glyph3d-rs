@@ -250,8 +250,16 @@ impl StageApp {
         let popups = self.active_popup_hit_regions(output_id);
         let hud = output::hit_regions(&self.outputs, output_id);
         let over_popup = !popups.is_empty()
-            && hit_popup_region(pt, viewport, &camera, &self.wm, &popups, titlebar_height)
-                .is_some();
+            && hit_popup_region(
+                pt,
+                viewport,
+                &camera,
+                &self.wm,
+                &self.animator,
+                &popups,
+                titlebar_height,
+            )
+            .is_some();
         let mods = self.modifiers.modifiers();
         let res = self.pointer_router.route_motion_with_popups(
             output_id,
@@ -259,6 +267,7 @@ impl StageApp {
             viewport,
             &camera,
             &self.wm,
+            &self.animator,
             hud,
             &popups,
             titlebar_height,
@@ -273,6 +282,7 @@ impl StageApp {
                 viewport,
                 &camera,
                 &self.wm,
+                &self.animator,
                 hud,
                 &self.window_titlebars,
                 titlebar_height,
@@ -450,6 +460,7 @@ impl StageApp {
             screen.logical_size,
             &screen.camera,
             &self.wm,
+            &self.animator,
             &popups,
             self.live_config.theme.titlebar_height,
         )
@@ -913,6 +924,7 @@ impl StageApp {
             viewport,
             &camera,
             &self.wm,
+            &self.animator,
             hud,
             &self.window_titlebars,
             self.live_config.theme.titlebar_height,
@@ -980,6 +992,7 @@ impl StageApp {
             viewport,
             &camera,
             &self.wm,
+            &self.animator,
             hud,
             &popups,
             &self.window_titlebars,
@@ -1173,6 +1186,7 @@ impl StageApp {
             viewport,
             &camera,
             &self.wm,
+            &self.animator,
             hud,
             &popups,
             self.live_config.theme.titlebar_height,
