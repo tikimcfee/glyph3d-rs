@@ -336,8 +336,8 @@ fn a_terminal_that_is_not_shown_grants_nothing_until_it_is_shown_again() {
     rig.session.set_visible(false);
     // A frame that was on its way when it was hidden, and a state event the daemon sent
     // before the suspend reached it (it says "not suspended", as every state did until then).
-    rig.frame("unseen");
     rig.mock.state_titled(rig.handle, 2, "t");
+    rig.frame("unseen");
     rig.until("the frame was taken in", |s| s.stats().cells_frames == 2);
 
     rig.session.set_visible(true);
@@ -498,21 +498,27 @@ fn the_screen_that_returns_from_scrollback_waits_for_no_room() {
     assert!(rig.session.scrollback().viewing);
 
     // The user returns to the bottom before any frame showed the page. The daemon answers
-    // the request (offset 0), then sends the live screen whole.
-    rig.session.send_view(View::Live);
-    rig.until("the request was answered", |s| s.stats().publishes > 0);
-    let (wake, session) = (&rig.wake, &mut rig.session);
+    // the request (offset 0, ten rows of history), then sends the live screen whole. Asked
+    // the way that waits for the answer: the offsets are known at once, and the page is
+    // still what is shown.
+    let reply = rig.session.view(View::Live).expect("the view request");
+    assert_eq!((reply.offset, reply.max), (0, 10));
+    assert_eq!(rig.session.scrollback().max, 10);
     assert!(
-        wake.wait_until(WAIT, || {
-            session.pump();
-            session.scrollback().max == 10
-        }),
-        "the reply's offsets never reached the host"
-    );
-    assert!(
-        rig.session.scrollback().viewing,
+        rig.session.scrollback().viewing && !rig.session.scrollback().at_bottom,
         "the page is still what is shown: not at the bottom yet"
     );
+    // The session's thread has the answer too, and says the same.
+    let (wake, session) = (&rig.wake, &mut rig.session);
+    let mut told = false;
+    assert!(
+        wake.wait_until(WAIT, || {
+            told |= session.pump();
+            told
+        }),
+        "the reply's offsets never came through the session"
+    );
+    assert!(rig.session.scrollback().viewing && !rig.session.scrollback().at_bottom);
     assert_eq!(rig.session.row_text(0), "old lines");
 
     let live = frame_with(1, 7, (80, 24), &[(0, "live again".into())]);

@@ -1361,13 +1361,13 @@ impl TerminalSession {
         self.hub.termd_handle().input(self.handle, bytes)
     }
 
+    /// Asks the daemon for a scrollback view and waits for its answer. The offsets are known
+    /// at once; whether the screen is a scrollback page (`scrollback().viewing`) changes when
+    /// the whole screen the daemon sends next arrives, as it does for [`Self::send_view`].
     pub fn view(&mut self, view: View) -> Result<ViewReply, Error> {
         let reply = self.hub.termd_handle().view(self.handle, view)?;
         self.meta.scrollback.offset = reply.offset;
         self.meta.scrollback.max = reply.max.max(reply.offset);
-        if reply.offset == 0 {
-            self.meta.scrollback.viewing = false;
-        }
         self.meta.scrollback.at_bottom =
             self.meta.scrollback.offset == 0 && !self.meta.scrollback.viewing;
         self.inbox.push_control(WorkerControl::ViewReply {
