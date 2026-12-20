@@ -661,6 +661,9 @@ impl Compositor {
     /// does every later event of the same client; other clients' events pass. What is still held
     /// is described by [`Compositor::gates`] and [`Compositor::blocked_clients`].
     pub fn take_events(&mut self) -> Vec<UiEvent> {
+        // The end of a pass has read them already; a caller that takes events sooner still
+        // gets frames with their pixels.
+        self.read_shm_frames();
         let now = Instant::now();
         let mut blocked: Vec<ClientId> = Vec::new();
         let mut held = Vec::new();

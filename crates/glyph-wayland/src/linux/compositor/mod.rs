@@ -42,6 +42,12 @@ pub enum BufferUpdate {
     Attach(Frame),
     /// A DMA-BUF, held in the queue until its writer's fence signalled.
     Dmabuf(dmabuf::DmabufCommit),
+    /// A `wl_shm` buffer whose pixels are still to be read, at the end of the pass of the
+    /// server loop that committed it (`Compositor::settle_shm_frames`). No taken event has it.
+    AttachPending,
+    /// A `wl_shm` buffer the same surface replaced with another before its pixels were read:
+    /// the commit stands in everything but its buffer, which nobody will see.
+    Superseded,
 }
 
 #[derive(Debug)]
@@ -292,6 +298,14 @@ pub struct Compositor {
     pub(crate) next_buffer_instance: u64,
     /// Outstanding DMA-BUF commits awaiting `buffer_done`, keyed by unique `commit_id`.
     pub(crate) pending_commits: HashMap<u64, dmabuf::PendingDmabufCommit>,
+    /// The `wl_shm` buffer each surface committed last in this pass of the server loop, read
+    /// once at its end (`settle_shm_frames`): a client can commit as fast as it can write, and
+    /// each read copies a whole frame.
+    pub(crate) shm_pending: HashMap<SurfKey, surface::ShmPending>,
+    /// Buffers read and not yet released to their clients, and buffers that could not be read
+    /// (their clients' protocol errors): said by the next `settle_shm_frames`.
+    pub(crate) shm_release_owed: Vec<(ClientId, u32)>,
+    pub(crate) shm_errors_owed: Vec<(ClientId, Fatal)>,
     /// Live (non-destroyed) DMA-BUF `wl_buffer` instances -> outstanding commit count.
     pub(crate) live_buffer_commits: HashMap<u64, usize>,
     /// Clients currently blocked behind an unsignalled acquire fence (for socket backpressure).
@@ -337,6 +351,9 @@ impl Compositor {
             next_commit_id: 1,
             next_buffer_instance: 1,
             pending_commits: HashMap::new(),
+            shm_pending: HashMap::new(),
+            shm_release_owed: Vec::new(),
+            shm_errors_owed: Vec::new(),
             live_buffer_commits: HashMap::new(),
             blocked_clients: Vec::new(),
             gates: Vec::new(),
@@ -553,10 +570,14 @@ impl Handler for Compositor {
         self.events
             .retain(|e| e.client() != Some(c) || matches!(e, UiEvent::ClientAdded { .. }));
         self.pending_commits.retain(|_, p| p.client != c);
+        self.shm_pending.retain(|k, _| k.0 != c);
+        self.shm_release_owed.retain(|&(oc, _)| oc != c);
+        self.shm_errors_owed.retain(|(oc, _)| *oc != c);
         self.blocked_clients.retain(|&k| k != c);
         self.events.push(UiEvent::ClientGone(c));
     }
     fn batch_done(&mut self, core: &mut Core) {
+        self.settle_shm_frames(core);
         self.start_wanted_reads(core);
     }
 }

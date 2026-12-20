@@ -173,7 +173,6 @@ fn kills(w: &mut World) -> Vec<String> {
 /// The host coalesces to the newest frame per surface only after that. A fix holds the copies
 /// a wakeup may queue to a small multiple of one frame per surface (or copies at drain time).
 #[test]
-#[ignore = "fails until the fix that follows in this batch"]
 fn commit_flood_queues_a_full_frame_copy_per_commit() {
     let mut w = World::new();
     let (c, s) = w.connect();

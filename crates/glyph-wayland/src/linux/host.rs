@@ -758,6 +758,8 @@ impl Translate {
             BufferUpdate::Detach => {
                 self.sent.remove(&k);
             }
+            // A later commit of the surface, in this same batch, carries the frame.
+            BufferUpdate::Superseded | BufferUpdate::AttachPending => {}
         }
     }
 
@@ -775,6 +777,8 @@ impl Translate {
                     self.discard(k, old);
                 }
             }
+            // What is held stays until the commit that replaced this one arrives.
+            BufferUpdate::Superseded | BufferUpdate::AttachPending => {}
             b => {
                 if let Some((old, _)) = self.held.insert(k, (b, meta)) {
                     self.discard(k, old);

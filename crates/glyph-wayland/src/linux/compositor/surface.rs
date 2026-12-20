@@ -480,39 +480,18 @@ impl Compositor {
                 }) {
                     Some((spec, pool)) => {
                         let (w, h) = (spec.width as i32, spec.height as i32);
-                        // The whole buffer, tightly packed: the host keeps no copy to patch damage into.
-                        let pool = pool
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let mut data = Vec::new();
-                        match copy_rows(&pool, &spec, 0, spec.height, &mut data) {
-                            Ok(()) => {
-                                update = BufferUpdate::Attach(Frame {
-                                    width: spec.width as u32,
-                                    height: spec.height as u32,
-                                    format: spec.format,
-                                    data,
-                                });
-                                if let Some(s) = self.surface(k) {
-                                    s.buffer_size = (w, h);
-                                }
-                            }
-                            Err(ShmError::Truncated) => {
-                                buffer_err = Some(Fatal::new(
-                                    b,
-                                    wl_shm::ERROR_INVALID_FD,
-                                    "pool memory was truncated",
-                                ))
-                            }
-                            Err(_) => {
-                                buffer_err = Some(Fatal::new(
-                                    b,
-                                    wl_shm::ERROR_INVALID_STRIDE,
-                                    "buffer out of pool",
-                                ))
-                            }
+                        // Read at the end of this pass, and released then. A buffer the surface
+                        // had committed earlier in the pass and nobody read is released now.
+                        let pending = ShmPending {
+                            buffer: b,
+                            spec,
+                            pool,
+                        };
+                        released = self.shm_pending.insert(k, pending).map(|old| old.buffer);
+                        update = BufferUpdate::AttachPending;
+                        if let Some(s) = self.surface(k) {
+                            s.buffer_size = (w, h);
                         }
-                        released = Some(b);
                     }
                     None => {
                         buffer_err = Some(Fatal::new(
@@ -548,9 +527,11 @@ impl Compositor {
             s.vp = v;
         }
         match &update {
-            BufferUpdate::Attach(_) | BufferUpdate::Dmabuf(_) => s.has_buffer = true,
+            BufferUpdate::Attach(_) | BufferUpdate::AttachPending | BufferUpdate::Dmabuf(_) => {
+                s.has_buffer = true
+            }
             BufferUpdate::Detach => s.has_buffer = false,
-            BufferUpdate::Keep => {}
+            BufferUpdate::Keep | BufferUpdate::Superseded => {}
         }
         s.serial += 1;
         let serial = s.serial;
@@ -595,6 +576,82 @@ impl Compositor {
             self.apply_children(core, k)?;
         }
         Ok(())
+    }
+
+    /// Reads the pixels of each surface's last `wl_shm` commit of this pass, once, and releases
+    /// its buffer; the earlier commits of the pass keep everything but a buffer. A buffer that
+    /// cannot be read is its client's protocol error, as it was when each commit read at once.
+    pub(crate) fn settle_shm_frames(&mut self, core: &mut Core) {
+        self.read_shm_frames();
+        for (c, buffer) in std::mem::take(&mut self.shm_release_owed) {
+            let _ = core.send(c, buffer, wl_buffer::EVT_RELEASE, vec![]);
+        }
+        for (c, f) in std::mem::take(&mut self.shm_errors_owed) {
+            if core.has_client(c) && !core.is_dying(c) {
+                core.post_error(c, f);
+            }
+        }
+    }
+
+    /// The reading half of [`Compositor::settle_shm_frames`], which needs no connection: what
+    /// it owes the clients (a release, an error) is said by the next `settle_shm_frames`. So
+    /// events can be taken before a pass's end and still carry their pixels.
+    pub(crate) fn read_shm_frames(&mut self) {
+        if self.shm_pending.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.shm_pending);
+        for ev in self.events.iter_mut().rev() {
+            let UiEvent::Commit {
+                surface, buffer, ..
+            } = ev
+            else {
+                continue;
+            };
+            if !matches!(buffer, BufferUpdate::AttachPending) {
+                continue;
+            }
+            // The newest commit of a surface takes its entry; the ones before it find none.
+            let Some(p) = pending.remove(surface) else {
+                *buffer = BufferUpdate::Superseded;
+                continue;
+            };
+            let mut data = Vec::new();
+            let read = {
+                let pool = p
+                    .pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // The whole buffer, tightly packed: the host keeps no copy to patch damage into.
+                copy_rows(&pool, &p.spec, 0, p.spec.height, &mut data)
+            };
+            self.shm_release_owed.push((surface.0, p.buffer));
+            match read {
+                Ok(()) => {
+                    *buffer = BufferUpdate::Attach(Frame {
+                        width: p.spec.width as u32,
+                        height: p.spec.height as u32,
+                        format: p.spec.format,
+                        data,
+                    });
+                }
+                Err(e) => {
+                    *buffer = BufferUpdate::Superseded;
+                    let (code, why) = match e {
+                        ShmError::Truncated => {
+                            (wl_shm::ERROR_INVALID_FD, "pool memory was truncated")
+                        }
+                        _ => (wl_shm::ERROR_INVALID_STRIDE, "buffer out of pool"),
+                    };
+                    self.shm_errors_owed
+                        .push((surface.0, Fatal::new(p.buffer, code, why)));
+                }
+            }
+        }
+        // A commit whose event is gone (its surface or client went) leaves only a buffer to
+        // release.
+        self.shm_release_owed
+            .extend(pending.into_iter().map(|(k, p)| (k.0, p.buffer)));
     }
 
     fn apply_children(&mut self, core: &mut Core, k: SurfKey) -> Result<(), Fatal> {
@@ -935,6 +992,14 @@ impl Compositor {
             }
         }
     }
+}
+
+/// A committed `wl_shm` buffer whose pixels are still to be read. Holding the pool keeps its
+/// memory mapped if the client destroys the buffer or the pool first.
+pub(crate) struct ShmPending {
+    pub(crate) buffer: u32,
+    pub(crate) spec: BufferSpec,
+    pub(crate) pool: Arc<Mutex<Pool>>,
 }
 
 impl Surface {
