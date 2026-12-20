@@ -753,21 +753,25 @@ impl Compositor {
                     return Ok(());
                 };
                 let target = if sib == parent { 0 } else { sib };
-                let Some(ti) = p.pending_stack.iter().position(|&i| i == target) else {
+                // The subsurface's own surface is in its parent's stack too, and is no sibling
+                // of itself: taken for one, it left the stack and went back in past its end.
+                if sib == surf || !p.pending_stack.contains(&target) {
                     return Err(Fatal::new(
                         o.id,
                         wl_subsurface::ERROR_BAD_SURFACE,
                         "sibling is not a sibling or the parent",
                     ));
-                };
+                }
                 p.pending_stack.retain(|&i| i != surf);
+                // The target is another entry than the one just taken out, so it is still there.
+                let end = p.pending_stack.len();
                 let ti = p
                     .pending_stack
                     .iter()
                     .position(|&i| i == target)
-                    .unwrap_or(ti);
-                p.pending_stack
-                    .insert(if above { ti + 1 } else { ti }, surf);
+                    .unwrap_or(end);
+                let at = if above { ti + 1 } else { ti };
+                p.pending_stack.insert(at.min(end), surf);
             }
             _ => {}
         }

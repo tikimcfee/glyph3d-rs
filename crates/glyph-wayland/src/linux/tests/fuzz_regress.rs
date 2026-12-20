@@ -435,7 +435,6 @@ fn wl_output_entries_outlive_release_and_disconnect() {
 /// "internal server error" (with the parent's stack already changed). It is a protocol error
 /// (`bad_surface`: not a sibling).
 #[test]
-#[ignore = "fails until the fix that follows in this batch"]
 fn subsurface_place_above_itself_is_a_protocol_error() {
     install_panic_recorder();
     let mut w = World::new();
