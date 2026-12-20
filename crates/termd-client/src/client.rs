@@ -1142,9 +1142,9 @@ impl TermdHandle {
     /// the subscriber has shown what it was sent. One write for all of them, and no answer.
     ///
     /// While the connection is down the grants are dropped, not kept: a subscription that is
-    /// put back starts with a grant of the daemon's own. Only for the handles of `Mode::Cells`
-    /// subscriptions on a daemon that [`WelcomeExt::paces_cells`]; an older daemon ends the
-    /// connection over a frame type it does not know.
+    /// put back starts with a grant of the daemon's own. They are dropped too when the daemon
+    /// on the other end does not [`WelcomeExt::paces_cells`] (the connection came back on an
+    /// older one): such a daemon ends the connection over a frame type it does not know.
     pub fn credit(&self, handles: &[u32]) -> Result<(), Error> {
         if handles.is_empty() || !self.is_writable() {
             return Ok(());
@@ -1157,6 +1157,13 @@ impl TermdHandle {
         let Some(stream) = writer_guard.as_mut() else {
             return Ok(());
         };
+        // Whose daemon this writer is: a reconnect may have landed on an older one since the
+        // grant was made (it sets the new `WELCOME` before it installs the new writer, so with
+        // the writer held this is the daemon these bytes would reach). An older daemon ends
+        // the connection for good over a frame it does not know; and the handle went raw there.
+        if !self.shared.welcome.locked().paces_cells() {
+            return Ok(());
+        }
         stream.write_all(&burst)?;
         Ok(())
     }
@@ -3634,6 +3641,49 @@ mod tests {
         client.credit(&[3, 9]).unwrap();
         client.ping().unwrap();
         assert_eq!(server.join().unwrap(), [(3, Some(1)), (9, Some(1))]);
+    }
+
+    /// A grant is never written to a daemon older than 1.14, which ends the connection for
+    /// good over a frame type it does not know (a grant made just before the connection came
+    /// back on an older daemon is the case).
+    #[test]
+    fn credit_writes_nothing_to_a_daemon_that_does_not_pace_cells() {
+        let scratch = ScratchDir::new("credit-old");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s, &mut dec).unwrap();
+            let mut old = cells_welcome("i", 1);
+            old.proto = [1, 13];
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &old))
+                .unwrap();
+            // As a 1.13 daemon: an unknown frame type is an error and the end.
+            let mut credits = 0;
+            while let Some(f) = read_raw_frame(&mut s, &mut dec) {
+                if f.ty == ty::CREDIT {
+                    credits += 1;
+                    let err = serde_json::json!({"code": "bad_frame", "message": "0x04"});
+                    let _ = s.write_all(&frame::encode_json(ty::ERROR, 0, &err));
+                    break;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                assert_eq!(v["op"], "ping");
+                let body = serde_json::json!({"req": v["req"], "ok": true});
+                s.write_all(&frame::encode_json(ty::REPLY, 0, &body))
+                    .unwrap();
+            }
+            credits
+        });
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        assert!(!client.welcome().paces_cells());
+        client.credit(&[3]).unwrap();
+        // The connection is alive and nothing but the pings reached the daemon.
+        client.ping().unwrap();
+        client.ping().unwrap();
+        drop(client);
+        assert_eq!(server.join().unwrap(), 0, "no CREDIT frame was written");
     }
 
     #[test]

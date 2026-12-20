@@ -656,11 +656,13 @@ fn flood_fourteen_terminals_concurrently() {
     }
 
     let mut seen = wake.current();
-    let mut pump_rounds = 0u64;
+    // How many times each terminal's news was taken.
+    let mut taken = vec![0u64; sessions.len()];
     let all_done = wait_for(&wake, &mut seen, Duration::from_secs(120), || {
-        pump_rounds += 1;
-        for s in &mut sessions {
-            s.pump();
+        for (s, taken) in sessions.iter_mut().zip(&mut taken) {
+            if s.pump() {
+                *taken += 1;
+            }
         }
         sessions.iter().all(|s| {
             s.exit_status().and_then(|e| e.code) == Some(0) && last_non_empty_line(s) == "300000"
@@ -681,13 +683,14 @@ fn flood_fourteen_terminals_concurrently() {
         let st = s.stats();
         total_bytes += st.bytes_parsed;
         total_publishes += st.publishes;
-        // One screen per taking at most, plus the first, plus the handful that wait for no
-        // room (as in `flood_single_terminal_and_key_during_flood`). No clock is in this bound.
+        // One screen per taking of this terminal's news at most, plus the first, plus the
+        // handful that wait for no room (as in `flood_single_terminal_and_key_during_flood`).
+        // No clock is in this bound.
         assert!(
-            st.publishes <= pump_rounds + 1 + 16,
-            "terminal {i} was handed screens nobody had room for: {} publishes for \
-             {pump_rounds} pumps",
-            st.publishes
+            st.publishes <= taken[i] + 1 + 16,
+            "terminal {i} was handed screens nobody had room for: {} publishes for {} takings",
+            st.publishes,
+            taken[i]
         );
     }
 

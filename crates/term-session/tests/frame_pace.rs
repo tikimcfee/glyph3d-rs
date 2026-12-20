@@ -216,6 +216,36 @@ fn what_is_not_screen_content_does_not_wait_for_room() {
     assert_eq!(rig.session.row_text(0), "ready", "the screen stayed");
     assert!(rig.session.waiting_for_frame());
 
+    // A clipboard write from the program, and a new title: the same.
+    let generation = rig.session.screen().generation;
+    rig.mock.event(
+        rig.handle,
+        &serde_json::json!({"ev": "clipboard", "selection": "c", "text": "copied"}),
+    );
+    let (wake, session) = (&rig.wake, &mut rig.session);
+    let mut copied = None;
+    assert!(
+        wake.wait_until(WAIT, || {
+            session.pump();
+            copied = copied.take().or_else(|| session.take_clipboard_write());
+            copied.is_some()
+        }),
+        "the clipboard write waited for the screen"
+    );
+    assert_eq!(copied.unwrap().text, "copied");
+    rig.mock.state_titled(rig.handle, 2, "a new title");
+    let (wake, session) = (&rig.wake, &mut rig.session);
+    assert!(
+        wake.wait_until(WAIT, || {
+            session.pump();
+            session.title() == "a new title"
+        }),
+        "the title waited for the screen"
+    );
+    assert_eq!(rig.session.row_text(0), "ready", "the screen stayed");
+    assert_eq!(rig.session.screen().generation, generation);
+    assert!(rig.session.waiting_for_frame());
+
     rig.mock.event(
         rig.handle,
         &serde_json::json!({"ev": "exit", "code": 0, "seq": 2}),
@@ -280,11 +310,10 @@ fn a_consumer_with_no_frames_grants_by_taking() {
     assert_eq!(rig.granted(), 0);
 }
 
-/// A terminal that is not shown gets no frame that would say its screen was used, and a held
-/// screen has to see what follows to know when the hold is over: both grant at once.
+/// A held screen has to see what follows to know when the hold is over: its frame is granted
+/// at once (here a frame inside a synchronized update, which a daemon sends only when it must).
 #[test]
-fn a_frame_that_is_not_handed_over_now_is_granted_at_once() {
-    // Held: a frame inside a synchronized update (the daemon sends one only when it must).
+fn a_frame_held_back_with_room_for_it_is_granted_at_once() {
     let mut rig = Rig::cells("credit-held", PublishPace::Frames);
     rig.session.frame_presented();
     rig.next_is_a_grant();
@@ -294,19 +323,74 @@ fn a_frame_that_is_not_handed_over_now_is_granted_at_once() {
     rig.next_is_a_grant();
     assert_eq!(rig.session.row_text(0), "ready", "and the screen is held");
     assert!(!rig.session.waiting_for_frame());
-    drop(rig);
+}
 
-    // Not shown. Its screen is out and was never said to be used, and no frame will say so
-    // now: hiding it grants at once, and so does a frame that arrives while it is hidden.
+/// A terminal that is not shown grants nothing, whatever it takes in: nothing more is sent for
+/// it. When it is shown again, the whole screen its daemon sends is handed over at once,
+/// though the last one was never used, and the grant follows the frame that shows it.
+#[test]
+fn a_terminal_that_is_not_shown_grants_nothing_until_it_is_shown_again() {
     let mut rig = Rig::cells("credit-hidden", PublishPace::Frames);
     rig.parked();
-    assert_eq!(rig.granted(), 0);
     rig.session.set_visible(false);
-    rig.next_is_a_grant();
+    // A frame that was on its way when it was hidden.
     rig.frame("unseen");
+    rig.until("the frame was taken in", |s| s.stats().cells_frames == 2);
+
+    rig.session.set_visible(true);
+    // The daemon unsuspends it: its state, then a whole screen.
+    rig.mock.state(rig.handle);
+    let fresh = frame_with(1, 9, (80, 24), &[(0, "fresh".into())]);
+    rig.send_frame(fresh);
+    // Handed over with no frame presented since "ready": a boundary waits for no room.
+    rig.shows("fresh");
+    rig.parked();
+    assert_eq!(
+        rig.granted(),
+        0,
+        "nothing was granted while it was hidden, nor before it was shown"
+    );
+    rig.session.frame_presented();
     rig.next_is_a_grant();
-    assert!(!rig.session.pump(), "no screen is handed over for it");
+    assert_eq!(
+        rig.session.stats().grants,
+        1,
+        "one grant for the three frames"
+    );
+}
+
+/// Room comes back for the screen the host took, not for one it has not seen: a whole screen
+/// handed over at a boundary while the last one was still out is not "used" by the frame that
+/// showed the last one.
+#[test]
+fn room_is_returned_for_the_screen_the_host_took() {
+    let mut rig = Rig::cells("token", PublishPace::Frames);
+    rig.parked();
+    let handed_over = rig.session.stats().publishes;
+    // A whole screen at a boundary (here the terminal was resized): handed over at once,
+    // room or not.
+    let again = frame_with(1, 5, (100, 30), &[(0, "again".into())]);
+    rig.send_frame(again);
+    rig.until("the whole screen was handed over", |s| {
+        s.stats().publishes > handed_over
+    });
+    rig.parked();
+
+    // The host presents the frame it drew before it took that screen.
     assert_eq!(rig.session.row_text(0), "ready");
+    rig.session.frame_presented();
+    assert!(
+        rig.session.waiting_for_frame(),
+        "no room for a screen the host has not taken"
+    );
+    assert_eq!(rig.granted(), 0);
+
+    // It takes the screen, shows it, and says so.
+    rig.shows("again");
+    rig.session.frame_presented();
+    rig.next_is_a_grant();
+    assert!(!rig.session.waiting_for_frame());
+    assert_eq!(rig.session.stats().grants, 1);
 }
 
 /// A raw subscription has no grants: its screens are paced by room alone. (That the answer to

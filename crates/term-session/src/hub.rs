@@ -46,14 +46,16 @@ pub enum DaemonState {
 /// Which `subscribe.mode` a [`SessionHub`] asks for on the terminals it shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SubscribeMode {
-    /// `cells` (protocol 1.11 `CELLS` frames, no local VT parse) when the daemon advertises
-    /// feature `cells`; otherwise `raw`, logged loudly once per hub.
+    /// `cells` (`CELLS` frames, no local VT parse) when the daemon streams them by credit
+    /// (`WelcomeExt::paces_cells`: feature `cells` at protocol 1.14 or newer); otherwise `raw`,
+    /// logged loudly once per hub.
     #[default]
     Auto,
     /// Always `raw`: `g3d-termd` sends PTY bytes and the session parses them with `glyph-vt`
-    /// (differential parity tests and pre-1.11 behavior).
+    /// (differential parity tests, and what a daemon older than 1.14 gets).
     Raw,
-    /// Always `cells`; a daemon without the feature refuses the subscribe.
+    /// Always `cells`; with a daemon that does not stream them by credit the subscribe is an
+    /// error here, before anything is asked of the daemon.
     Cells,
 }
 
@@ -325,7 +327,7 @@ impl HubInner {
 
     /// Grants the daemon its next screen frame on `handle`, a cells subscription: written by
     /// the hub's grant thread, with the other grants pending, in one write. Only a session's
-    /// worker calls this (`SessionWorker::settle_credit`).
+    /// worker calls this (`SessionWorker::grant_credit`).
     pub(crate) fn send_credit(&self, handle: u32) {
         self.grants.push(handle);
     }

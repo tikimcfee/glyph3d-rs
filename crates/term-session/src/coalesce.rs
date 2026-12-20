@@ -147,7 +147,8 @@ impl Coalescer {
     }
 
     /// Something that is not screen content changed since the last publish (a bell, a title,
-    /// the terminal's state): it is published without waiting for the consumer to have room.
+    /// the terminal's state, a clipboard write, who owns the terminal): it is published at
+    /// once, whatever holds the screen back, and without the screen.
     pub fn mark_dirty(&mut self) {
         self.dirty_meta = true;
     }
@@ -160,6 +161,12 @@ impl Coalescer {
             self.resize_hold_until = Some(now + self.policy.resize_redraw_max);
             self.held_output_at = None;
         }
+    }
+
+    /// The screen changed for a reason that is not output and not a boundary (the terminal is
+    /// shown again): it is handed over when there is room, like output.
+    pub fn mark_screen_dirty(&mut self) {
+        self.dirty_screen = true;
     }
 
     /// The program wrote output at `now`.
@@ -175,8 +182,10 @@ impl Coalescer {
         }
     }
 
-    /// Marks an urgent boundary (`Exit`, `Closed`, or explicit view `Repaint`) that waits for
-    /// neither room nor the mode-2026 hold.
+    /// Marks a boundary of the screen itself (a whole screen from the daemon, the end of the
+    /// program, the terminal closing, the connection going or coming back, a new theme): the
+    /// screen goes now, waiting for neither room nor a hold. Not for news that is not screen
+    /// content, however urgent: that is [`Self::mark_dirty`], which nothing holds back either.
     pub fn mark_immediate(&mut self) {
         self.dirty_screen = true;
         self.dirty_meta = true;
@@ -210,10 +219,10 @@ impl Coalescer {
             }
         }
 
-        // Only what is not screen content is unpublished: it waits for nothing, and a
-        // publication of an unchanged screen takes no room.
+        // Only what is not screen content is unpublished: it goes, alone. It waits for
+        // nothing, and the screen is not touched.
         if !self.dirty_screen {
-            return PublishDecision::PublishNow;
+            return PublishDecision::PublishMeta;
         }
 
         // The screen waits for room first, and for that alone; with room, a hold may keep it.
@@ -334,14 +343,16 @@ mod tests {
         let mut c = Coalescer::new(CoalescePolicy::default());
         let t0 = Instant::now();
 
-        // A bell while the consumer has no room: published now (the screen is unchanged, so
-        // the publication takes no room either).
-        c.mark_dirty();
-        assert_eq!(
-            c.poll(t0, false, false, || false),
-            PublishDecision::PublishNow
-        );
-        c.record_published();
+        // A bell, with or without room: it goes now, alone (the screen has nothing new).
+        for has_room in [false, true] {
+            c.mark_dirty();
+            assert_eq!(
+                c.poll(t0, false, has_room, || false),
+                PublishDecision::PublishMeta
+            );
+            c.record_meta_published();
+            assert_eq!(c.poll(t0, false, has_room, || false), PublishDecision::Idle);
+        }
 
         // A screen is waiting for room, and a bell rings: the bell goes, the screen stays.
         c.note_output(t0);
@@ -486,10 +497,23 @@ mod tests {
         c.mark_dirty();
         assert_eq!(
             c.poll(t0, true, true, || false),
-            PublishDecision::PublishNow
+            PublishDecision::PublishMeta
         );
         assert_eq!(
             c.poll(t0, true, false, || false),
+            PublishDecision::PublishMeta
+        );
+
+        // The terminal is shown again with nothing new on its screen: handed over when there
+        // is room, like output, and held like output.
+        let mut c = Coalescer::new(policy);
+        c.mark_screen_dirty();
+        assert_eq!(
+            c.poll(t0, false, false, || false),
+            PublishDecision::WaitRoom
+        );
+        assert_eq!(
+            c.poll(t0, false, true, || false),
             PublishDecision::PublishNow
         );
     }

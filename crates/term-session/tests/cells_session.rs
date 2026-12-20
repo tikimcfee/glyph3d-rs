@@ -164,6 +164,20 @@ impl Mock {
                 let writer = Arc::new(Mutex::new(s.try_clone().unwrap()));
                 let _ = w_tx.send(Arc::clone(&writer));
                 while let Some(f) = read_frame(&mut s, &mut dec) {
+                    if f.ty == ty::CREDIT && w.proto < [1, 14] {
+                        // What a daemon older than 1.14 does with a frame type it does not
+                        // know: an error, and the connection is over.
+                        let err = serde_json::json!({
+                            "code": "bad_frame", "message": "unknown frame type 0x04"
+                        });
+                        let _ = writer.lock().unwrap().write_all(&frame::encode_json(
+                            ty::ERROR,
+                            0,
+                            &err,
+                        ));
+                        let _ = s.shutdown(Shutdown::Both);
+                        break;
+                    }
                     if f.ty != ty::REQUEST {
                         continue;
                     }
@@ -844,7 +858,7 @@ fn a_reconnect_to_a_daemon_older_than_1_14_falls_back_to_the_local_vt() {
         session.row_text(0) == "before"
     }));
 
-    // The daemon goes away; the reconnect lands on a 1.10 daemon.
+    // The daemon goes away; the reconnect lands on a 1.13 daemon.
     w1.lock().unwrap().shutdown(Shutdown::Both).unwrap();
     let w2 = mock.writer();
     let (resub, _) = mock.next_op("subscribe");

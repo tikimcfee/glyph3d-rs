@@ -193,8 +193,13 @@ fn run(seed: u64, steps: usize, stats: &mut [u64; 4]) -> Result<(), String> {
             has_news = false;
             let prev = seen(&front);
             let prev_row_gen = front.row_gen.clone();
-            let changed =
-                ping_pong_sync_screen(&slot_screen, slot_screen.modes, &mut front, &mut back);
+            let changed = ping_pong_sync_screen(
+                &slot_screen,
+                slot_screen.modes,
+                &slot_screen.title,
+                &mut front,
+                &mut back,
+            );
             if let Some(next) = slot_pending.take() {
                 match &mut last_fill {
                     Some(existing) => {

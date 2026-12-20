@@ -95,7 +95,7 @@ pub fn welcome() -> Welcome {
         engine: "mock".into(),
         ns: Some("mock".into()),
         pid: Some(std::process::id()),
-        features: ["raw", "view", "status", "state_table", "cells"]
+        features: ["raw", "view", "status", "state_table", "cells", "suspend"]
             .iter()
             .map(|s| (*s).to_owned())
             .collect(),
@@ -232,11 +232,16 @@ impl Mock {
     }
 
     pub fn state(&self, handle: u32) {
+        self.state_titled(handle, 1, "t");
+    }
+
+    /// The terminal's state at version `ver`, with `title`.
+    pub fn state_titled(&self, handle: u32, ver: u64, title: &str) {
         let ev = serde_json::json!({
-            "ev": "state", "ver": 1, "generation": 1, "created_at": 5, "cols": 80, "rows": 24,
+            "ev": "state", "ver": ver, "generation": 1, "created_at": 5, "cols": 80, "rows": 24,
             "modes": {"alt": false, "mouse": false, "mouse_sgr": false, "bracketed_paste": false,
                       "app_cursor": false, "focus": false},
-            "title": "t", "pwd": "/", "owner": null, "last_writer": null,
+            "title": title, "pwd": "/", "owner": null, "last_writer": null,
             "you": {"conn": 7, "role": "attach", "transient": false, "lease": null,
                     "suspended": false}
         });

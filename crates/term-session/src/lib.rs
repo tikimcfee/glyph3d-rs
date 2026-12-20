@@ -1,4 +1,4 @@
-//! Live terminal sessions over `g3d-termd` 1.10/1.11.
+//! Live terminal sessions over `g3d-termd` (protocol 1.14; an older daemon is read `raw`).
 //!
 //! Joins [`termd_client`] (Unix socket / `stream.sock` transport, reader thread, pipelined
 //! reconnect), [`glyph_vt`] (pure-Rust Ghostty VT emulator producing [`term_cells::Screen`]

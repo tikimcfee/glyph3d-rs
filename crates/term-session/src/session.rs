@@ -132,9 +132,10 @@ pub struct SessionStats {
     /// Times the session thread fell so far behind its stream that the hub dropped the unread
     /// screen content and the screen was asked for whole again.
     pub inbox_overflows: u64,
-    /// Times the session thread waited, with a screen to hand over, for the consumer to have
-    /// used the last one (`TerminalSession::frame_presented`). It stands still for a terminal
-    /// whose output its display keeps up with.
+    /// Times the session thread parked with a screen it could not hand over yet, the consumer
+    /// not having used the last one (`TerminalSession::frame_presented`). It parks again each
+    /// time something else wakes it while that screen still waits, so this counts parkings,
+    /// not screens. It stands still for a terminal whose output its display keeps up with.
     pub room_waits: u64,
     /// Screen frames granted to the daemon (`CREDIT`, cells subscriptions only).
     pub grants: u64,
@@ -370,6 +371,10 @@ pub(crate) struct SessionShared {
     has_news: AtomicBool,
     /// [`room`].
     pub(crate) room: AtomicU8,
+    /// The number of the last screen that took room: written by the worker with the slot
+    /// held, as it takes the room. The consumer returns room only for the screen it last took
+    /// ([`TerminalSession::frame_presented`]).
+    pub(crate) screen_seq: AtomicU64,
     bytes_parsed: AtomicU64,
     published_bytes: AtomicU64,
     publishes: AtomicU64,
@@ -686,6 +691,8 @@ pub struct TerminalSession {
     display_title: String,
     seen_bells: u64,
     seen_meta_gen: u64,
+    /// [`SessionShared::screen_seq`] as it stood when this side last took the slot.
+    taken_seq: AtomicU64,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -779,6 +786,7 @@ impl TerminalSession {
             }),
             has_news: AtomicBool::new(false),
             room: AtomicU8::new(room::FREE),
+            screen_seq: AtomicU64::new(0),
             bytes_parsed: AtomicU64::new(0),
             published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
@@ -860,6 +868,7 @@ impl TerminalSession {
             meta: initial_meta,
             seen_bells: 0,
             seen_meta_gen: 0,
+            taken_seq: AtomicU64::new(0),
             worker: Some(worker),
         })
     }
@@ -976,10 +985,20 @@ impl TerminalSession {
     /// next screen. For hosts whose hub paces by [`crate::PublishPace::Frames`]; under
     /// [`crate::PublishPace::Taken`], [`Self::pump`] calls it.
     ///
-    /// One atomic swap, and a wake of the session's thread only if it was parked with a
-    /// screen to hand over: harmless to call for a session that waits for nothing, and
-    /// calling it twice is calling it once.
+    /// Room comes back for the screen this side last took ([`Self::pump`]). If the session
+    /// has handed over a newer one since (at a boundary it does so without room: a whole
+    /// screen from the daemon, the end of the program), the frame that was presented did not
+    /// draw it, and this returns nothing: the host was woken for that screen, takes it, and
+    /// says so again once it has shown it.
+    ///
+    /// Two atomic reads and a swap, and a wake of the session's thread only if it was parked:
+    /// harmless to call for a session that waits for nothing, and calling it twice is calling
+    /// it once.
     pub fn frame_presented(&self) {
+        let taken = self.taken_seq.load(Ordering::Relaxed);
+        if self.shared.screen_seq.load(Ordering::Acquire) != taken {
+            return;
+        }
         if self.shared.room.swap(room::FREE, Ordering::AcqRel) == room::WAITING {
             self.inbox.push_control(WorkerControl::Room);
         }
@@ -1089,15 +1108,17 @@ impl TerminalSession {
         if !self.shared.has_news.swap(false, Ordering::Acquire) {
             return false;
         }
-        // A consumer with no frame loop has used a screen by taking it.
-        if self.hub.pace() == crate::PublishPace::Taken {
-            self.frame_presented();
-        }
         let mut guard = self.shared.published.locked();
+        // Which screen this is: the one room will be returned for.
+        self.taken_seq.store(
+            self.shared.screen_seq.load(Ordering::Acquire),
+            Ordering::Relaxed,
+        );
         let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
         let screen_changed = ping_pong_sync_screen(
             &guard.screen,
             guard.meta.modes,
+            &guard.meta.osc_title,
             &mut self.front_screen,
             &mut self.back_screen,
         );
@@ -1128,6 +1149,10 @@ impl TerminalSession {
         let has_refusals = !refusals.is_empty();
         if has_refusals {
             self.last_take_refusals.extend(refusals);
+        }
+        // A consumer with no frame loop has used a screen by taking it: the one it just took.
+        if self.hub.pace() == crate::PublishPace::Taken {
+            self.frame_presented();
         }
         let has_fill_delta = fill_delta.is_some();
         if let Some(next) = fill_delta {
@@ -1712,10 +1737,13 @@ fn feed_vt_slice(
     }
 }
 
-fn screen_needs_sync(src: &Screen, effective_title: &str, dst: &Screen) -> bool {
+/// Whether `dst` would show something else than `src`: what a frame draws, so not the modes
+/// and not the title (hosts read both from the session, which takes them from the published
+/// metadata). The reader's test of whether its screen changed, and the worker's test of
+/// whether a screen takes room.
+fn screen_needs_sync(src: &Screen, dst: &Screen) -> bool {
     dst.cols != src.cols
         || dst.rows != src.rows
-        || dst.title != effective_title
         || dst.hyperlinks != src.hyperlinks
         || dst.link_spans != src.link_spans
         || dst.cursor_color != src.cursor_color
@@ -1731,23 +1759,24 @@ fn screen_needs_sync(src: &Screen, effective_title: &str, dst: &Screen) -> bool 
 /// `front.generation` strictly monotonic on every `screen_changed` (never regressing or colliding
 /// with `prev_front_gen`). Returns whether what the screen shows changed.
 ///
-/// The reader's modes are `modes`, the published metadata's, whatever the published screen
-/// carries: a publication without a screen leaves the published screen as it is and the modes
-/// in the metadata only. A change of modes alone is not a change of the screen (no mode is
-/// drawn), so it moves no generation.
+/// The reader's modes and title are `modes` and `title`, the published metadata's, whatever
+/// the published screen carries: a publication without a screen leaves the published screen as
+/// it is and puts both in the metadata only. A change of either alone is not a change of the
+/// screen (no frame draws them from here), so it moves no generation.
 fn ping_pong_sync_screen(
     published: &Screen,
     modes: Modes,
+    title: &str,
     front: &mut Arc<Screen>,
     back: &mut Arc<Screen>,
 ) -> bool {
-    let screen_changed = screen_needs_sync(published, &published.title, front);
-    if !screen_changed && front.modes == modes {
+    let screen_changed = screen_needs_sync(published, front);
+    if !screen_changed && front.modes == modes && front.title == title {
         return false;
     }
     let prev_front_gen = front.generation;
     let dst = Arc::make_mut(back);
-    let _ = sync_screen_into(published, &published.title, dst);
+    let _ = sync_screen_into(published, title, dst);
     dst.modes = modes;
     if screen_changed {
         dst.generation = dst.generation.max(prev_front_gen.saturating_add(1));
@@ -2362,6 +2391,7 @@ mod tests {
             }),
             has_news: AtomicBool::new(false),
             room: AtomicU8::new(room::FREE),
+            screen_seq: AtomicU64::new(0),
             bytes_parsed: AtomicU64::new(0),
             published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
@@ -2977,7 +3007,11 @@ mod tests {
         published.row_mut(0)[0].content = 'A' as u32;
         published.touch_row(0);
         assert!(ping_pong_sync_screen(
-            &published, modes, &mut front, &mut back
+            &published,
+            modes,
+            &published.title,
+            &mut front,
+            &mut back
         ));
         assert_eq!(front.screen_id, screen_id);
         assert_eq!(front.generation, g0 + 1);
@@ -2986,7 +3020,11 @@ mod tests {
         published.row_mut(1)[0].content = 'B' as u32;
         published.touch_row(1);
         assert!(ping_pong_sync_screen(
-            &published, modes, &mut front, &mut back
+            &published,
+            modes,
+            &published.title,
+            &mut front,
+            &mut back
         ));
         assert_eq!(front.screen_id, screen_id);
         assert_eq!(front.generation, g0 + 2);
@@ -2997,7 +3035,11 @@ mod tests {
         modes.bracketed_paste = !modes.bracketed_paste;
         assert_ne!(published.modes, modes);
         assert!(!ping_pong_sync_screen(
-            &published, modes, &mut front, &mut back
+            &published,
+            modes,
+            &published.title,
+            &mut front,
+            &mut back
         ));
         assert_eq!(front.screen_id, screen_id);
         assert_eq!(front.modes, modes);
@@ -3008,7 +3050,11 @@ mod tests {
         // notice): the mode stays. The published screen still carries the old one, and the
         // reader does not go back to it.
         assert!(!ping_pong_sync_screen(
-            &published, modes, &mut front, &mut back
+            &published,
+            modes,
+            &published.title,
+            &mut front,
+            &mut back
         ));
         assert_eq!(front.modes, modes);
         assert_eq!(front.generation, g0 + 2);
@@ -3018,7 +3064,11 @@ mod tests {
         published.row_mut(2)[0].content = 'C' as u32;
         published.touch_row(2);
         assert!(ping_pong_sync_screen(
-            &published, modes, &mut front, &mut back
+            &published,
+            modes,
+            &published.title,
+            &mut front,
+            &mut back
         ));
         assert_eq!(front.screen_id, screen_id);
         assert!(front.generation > g0 + 2);
@@ -3030,7 +3080,11 @@ mod tests {
         published.row_mut(3)[0].content = 'D' as u32;
         published.touch_row(3);
         assert!(ping_pong_sync_screen(
-            &published, modes, &mut front, &mut back
+            &published,
+            modes,
+            &published.title,
+            &mut front,
+            &mut back
         ));
         assert!(front.generation > gen_before);
         assert_eq!(
