@@ -672,6 +672,10 @@ struct ConnState {
     pending: HashMap<u64, PendingReq>,
     /// How many of `pending` are [`ReplyTo::Detached`].
     detached: usize,
+    /// Subscribes whose caller stopped waiting (the request timeout) before the daemon
+    /// answered. The daemon may still grant one; its late answer is then the only word of a
+    /// subscription nobody holds, and is answered with an unsubscribe.
+    abandoned_subscribes: std::collections::HashSet<u64>,
     reconnecting: bool,
     fatal: Option<DisconnectFatal>,
 }
@@ -687,6 +691,8 @@ impl ConnState {
 
     fn take_all_pending(&mut self) -> Vec<PendingReq> {
         self.detached = 0;
+        // The connection they were asked on is gone, and their subscriptions with it.
+        self.abandoned_subscribes.clear();
         self.pending.drain().map(|(_, pending)| pending).collect()
     }
 }
@@ -1447,7 +1453,11 @@ impl TermdHandle {
             Ok(Err(err)) => Err(err),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut state = self.shared.conn.locked();
-                state.take_pending(req);
+                if let Some(pending) = state.take_pending(req) {
+                    if matches!(pending.effect, PendingEffect::Subscribe { .. }) {
+                        state.abandoned_subscribes.insert(req);
+                    }
+                }
                 Err(Error::Timeout { op: name, timeout })
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
@@ -1683,6 +1693,7 @@ impl Termd {
             conn: Mutex::new(ConnState {
                 pending: HashMap::new(),
                 detached: 0,
+                abandoned_subscribes: std::collections::HashSet::new(),
                 reconnecting: false,
                 fatal: None,
             }),
@@ -2819,10 +2830,24 @@ fn route_frame(
     match frame.ty {
         ty::REPLY => {
             if let Ok(head) = serde_json::from_slice::<ReplyHead>(&frame.payload) {
-                let waiter = {
+                let (waiter, abandoned) = {
                     let mut state = shared.conn.locked();
-                    state.take_pending(head.req)
+                    let waiter = state.take_pending(head.req);
+                    let abandoned =
+                        waiter.is_none() && state.abandoned_subscribes.remove(&head.req);
+                    (waiter, abandoned)
                 };
+                if abandoned && head.ok {
+                    // Granted after its caller gave up: nobody holds this subscription, and
+                    // until it is dropped the daemon streams the terminal to this connection
+                    // and answers a new subscribe of it with `already_subscribed`.
+                    if let Ok(sub) = serde_json::from_slice::<Subscription>(&frame.payload) {
+                        send_fire_and_forget(
+                            shared,
+                            Op::Unsubscribe(HandleOnly { handle: sub.handle }),
+                        );
+                    }
+                }
                 if let Some(pending) = waiter {
                     let outcome = if head.ok {
                         Ok(frame.payload)
@@ -3977,6 +4002,67 @@ mod tests {
                 .expect("each unanswered key is told the connection dropped");
             assert!(unlocked, "the callback ran under the connection's lock");
         }
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_subscribe_granted_after_its_caller_gave_up_is_unsubscribed() {
+        let scratch = ScratchDir::new("latesub");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (gave_up_tx, gave_up_rx) = mpsc::channel::<()>();
+        let (unsubscribed_tx, unsubscribed_rx) = mpsc::channel::<u64>();
+        let server = thread::spawn(move || {
+            let (mut stream, mut dec) = accept_and_welcome(&listener);
+            let subscribe = read_request(&mut stream, &mut dec);
+            assert_eq!(subscribe["op"], "subscribe");
+            // Answered only once the client has stopped waiting.
+            gave_up_rx.recv().unwrap();
+            reply_ok(
+                &mut stream,
+                &subscribe,
+                serde_json::json!({"handle": 5, "role": "attach", "seq": 0, "cols": 80, "rows": 24}),
+            );
+            let next = read_request(&mut stream, &mut dec);
+            assert_eq!(next["op"], "unsubscribe", "got {next}");
+            unsubscribed_tx
+                .send(next["handle"].as_u64().unwrap())
+                .unwrap();
+            let _ = read_raw_frame(&mut stream, &mut dec);
+        });
+
+        let opts = ConnectOptions {
+            request_timeout: Duration::from_millis(80),
+            ..ConnectOptions::default()
+        };
+        let client = Termd::connect_with(
+            &Target::socket(scratch.socket()),
+            "ut",
+            opts,
+            Box::new(|| {}),
+        )
+        .unwrap();
+        let err = client
+            .subscribe_with(&subscribe_raw("t", Role::Attach))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Timeout {
+                    op: "subscribe",
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        gave_up_tx.send(()).unwrap();
+        assert_eq!(
+            unsubscribed_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap(),
+            5,
+            "the late grant's handle is the one unsubscribed"
+        );
         drop(client);
         server.join().unwrap();
     }
