@@ -876,6 +876,22 @@ impl TerminalSession {
         self.shared.panel_visible.load(Ordering::Acquire)
     }
 
+    /// The host drew this terminal's screen in a frame it presented, or took its news and
+    /// will present nothing for it though the terminal is shown: the session may hand over its
+    /// next screen. For hosts whose hub paces by [`crate::PublishPace::Frames`]. Cheap, and
+    /// harmless to call when the session is waiting for nothing.
+    ///
+    /// Nothing is behind this yet: sessions still pace themselves by
+    /// [`crate::CoalescePolicy::interval`] until the frame-paced publication lands.
+    pub fn frame_presented(&self) {}
+
+    /// Whether the session holds a screen it may not hand over until
+    /// [`Self::frame_presented`] is called. Always `false` for now (see there).
+    #[must_use]
+    pub fn waiting_for_frame(&self) -> bool {
+        false
+    }
+
     /// Marks this panel visible or hidden, and sends termd the matching per-handle suspend.
     ///
     /// - Hiding releases any transient lease first (in FIFO order), then sends the suspend.

@@ -1,7 +1,7 @@
 //! Namespace connection hub: owns `termd-client`, routes per-terminal frames onto dedicated
 //! session threads, tracks daemon restarts/disconnects, and spawns/adopts/kills terminals.
 
-use crate::coalesce::CoalescePolicy;
+use crate::coalesce::{CoalescePolicy, PublishPace};
 use crate::conn::PanelConnState;
 use crate::inbox::{Backlog, SessionInbox};
 use crate::session::{run_async_cmd_worker, AsyncCmd, AsyncCmdQueue, CachedLease, TerminalSession};
@@ -54,7 +54,8 @@ pub enum SubscribeMode {
     Cells,
 }
 
-/// Configuration for [`SessionHub::connect_with`].
+/// Configuration for [`SessionHub::connect_with`]. Made with [`HubOptions::new`]: there is no
+/// default, because nothing can guess a consumer's [`PublishPace`].
 #[derive(Clone, Debug)]
 pub struct HubOptions {
     pub client_name: String,
@@ -62,16 +63,20 @@ pub struct HubOptions {
     pub theme: Theme,
     pub coalesce: CoalescePolicy,
     pub subscribe_mode: SubscribeMode,
+    /// Who tells this hub's sessions that a screen they handed over has been used.
+    pub pace: PublishPace,
 }
 
-impl Default for HubOptions {
-    fn default() -> Self {
+impl HubOptions {
+    /// The options of a consumer that paces its sessions by `pace`, everything else as usual.
+    pub fn new(pace: PublishPace) -> Self {
         Self {
             client_name: "term-session".into(),
             connect: ConnectOptions::default(),
             theme: Theme::default(),
             coalesce: CoalescePolicy::default(),
             subscribe_mode: SubscribeMode::default(),
+            pace,
         }
     }
 }
@@ -946,7 +951,7 @@ mod tests {
         let wake_tx = Mutex::new(wake_tx);
         let hub = SessionHub::connect_with(
             &target,
-            HubOptions::default(),
+            HubOptions::new(crate::PublishPace::Taken),
             Arc::new(move || {
                 let _ = wake_tx.locked().send(());
             }),
@@ -1060,7 +1065,9 @@ mod tests {
             "t2's output behind the slow terminal's flood",
             |s| shown(s).contains("CHARLIE"),
         );
-        let bound = HubOptions::default().coalesce.inbox_max_bytes;
+        let bound = HubOptions::new(crate::PublishPace::Taken)
+            .coalesce
+            .inbox_max_bytes;
         let queued = t1.inbox_for_test().queued_bytes();
         assert!(
             queued <= bound,
@@ -1339,8 +1346,12 @@ mod tests {
         });
 
         let target = Target::socket(&sock_path);
-        let hub1 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
-            .expect("connect hub1");
+        let hub1 = SessionHub::connect_with(
+            &target,
+            HubOptions::new(crate::PublishPace::Taken),
+            Arc::new(|| {}),
+        )
+        .expect("connect hub1");
         hub1.client().ping().expect("ping hub1");
 
         #[cfg(target_os = "linux")]
@@ -1390,8 +1401,12 @@ mod tests {
         drop(hub1);
         assert_eq!(eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
 
-        let hub2 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
-            .expect("connect hub2");
+        let hub2 = SessionHub::connect_with(
+            &target,
+            HubOptions::new(crate::PublishPace::Taken),
+            Arc::new(|| {}),
+        )
+        .expect("connect hub2");
         hub2.client().ping().expect("ping hub2");
         hub2.shutdown();
         assert_eq!(eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
@@ -1400,8 +1415,12 @@ mod tests {
         }
         drop(hub2);
 
-        let hub3 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
-            .expect("connect hub3");
+        let hub3 = SessionHub::connect_with(
+            &target,
+            HubOptions::new(crate::PublishPace::Taken),
+            Arc::new(|| {}),
+        )
+        .expect("connect hub3");
         let sess = hub3
             .attach_with_role("t1", Role::Attach, None, 0)
             .expect("attach t1");

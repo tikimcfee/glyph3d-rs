@@ -236,7 +236,7 @@ fn drag(proto: [u32; 2], after: AfterSize) -> (usize, usize) {
     let mock = mock_daemon(proto, after);
     let hub = SessionHub::connect_with(
         &Target::socket(mock.socket()),
-        HubOptions::default(),
+        HubOptions::new(term_session::PublishPace::Taken),
         Arc::new(|| {}),
     )
     .expect("connect to the mock");

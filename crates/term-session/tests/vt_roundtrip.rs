@@ -387,7 +387,7 @@ fn roundtrip_29(mode: SubscribeMode) {
         &scratch.target(),
         HubOptions {
             subscribe_mode: mode,
-            ..HubOptions::default()
+            ..HubOptions::new(term_session::PublishPace::Taken)
         },
         wake_sig.waker(),
     )
@@ -406,7 +406,7 @@ fn roundtrip_29(mode: SubscribeMode) {
         HubOptions {
             client_name: "vt-conf-late".into(),
             subscribe_mode: mode,
-            ..HubOptions::default()
+            ..HubOptions::new(term_session::PublishPace::Taken)
         },
         wake_sig.waker(),
     )

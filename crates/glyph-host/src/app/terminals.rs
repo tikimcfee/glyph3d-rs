@@ -88,7 +88,7 @@ impl StageTerminals {
     pub(super) fn new(namespace: &str, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let options = HubOptions {
             client_name: crate::TERMD_CLIENT_NAME.to_owned(),
-            ..HubOptions::default()
+            ..HubOptions::new(term_session::PublishPace::Taken)
         };
         Self {
             dir: TerminalDirectory::new(options, wake),

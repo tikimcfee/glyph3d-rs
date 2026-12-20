@@ -274,7 +274,7 @@ pub fn hub(sock: PathBuf, wake: &Arc<Wake>, request_timeout: Duration) -> Sessio
                 request_timeout,
                 ..ConnectOptions::default()
             },
-            ..HubOptions::default()
+            ..HubOptions::new(term_session::PublishPace::Taken)
         },
         wake.waker(),
     )

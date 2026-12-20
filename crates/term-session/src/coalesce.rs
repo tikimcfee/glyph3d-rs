@@ -45,6 +45,25 @@ pub const DEFAULT_RESIZE_REDRAW_MAX: Duration = Duration::from_millis(300);
 /// Per-terminal unread event-queue ceiling before backpressure pushes back to the socket (2 MiB).
 pub const DEFAULT_INBOX_MAX_BYTES: usize = 2 * 1024 * 1024;
 
+/// Who tells a terminal's session that the screen it last handed over has been used, which is
+/// what lets it hand over the next. There is no default: whoever makes a hub says which.
+///
+/// A screen moves from the program to the glass at most once per frame that shows it. The
+/// session cannot know when that is; its consumer can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishPace {
+    /// The host says so: it calls [`TerminalSession::frame_presented`] for each terminal a
+    /// frame it presented has drawn. For hosts with a frame loop.
+    ///
+    /// [`TerminalSession::frame_presented`]: crate::TerminalSession::frame_presented
+    Frames,
+    /// Taking the news says so: [`TerminalSession::pump`] does it when it takes a screen. For
+    /// consumers with no frame loop (tests, tools), whose pace is how fast they take.
+    ///
+    /// [`TerminalSession::pump`]: crate::TerminalSession::pump
+    Taken,
+}
+
 /// Tunable parameters for per-session coalescing and queue bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoalescePolicy {

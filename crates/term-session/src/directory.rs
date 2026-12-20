@@ -1227,7 +1227,7 @@ mod request_tests {
         let (tx, wakes) = mpsc::channel();
         let tx = Mutex::new(tx);
         let dir = TerminalDirectory::new(
-            HubOptions::default(),
+            HubOptions::new(crate::PublishPace::Taken),
             Arc::new(move || {
                 let _ = tx.lock().unwrap().send(());
             }),
@@ -1259,7 +1259,7 @@ mod release_tests {
     use super::*;
 
     fn directory() -> TerminalDirectory {
-        TerminalDirectory::new(HubOptions::default(), Arc::new(|| {}))
+        TerminalDirectory::new(HubOptions::new(crate::PublishPace::Taken), Arc::new(|| {}))
     }
 
     /// A released group leaves at once when discovery does not list it, and only once
@@ -1299,7 +1299,7 @@ mod generation_tests {
 
     fn shared() -> Shared {
         Shared {
-            options: HubOptions::default(),
+            options: HubOptions::new(crate::PublishPace::Taken),
             wake: Arc::new(|| {}),
             state: Mutex::new(State::default()),
             changed: Condvar::new(),

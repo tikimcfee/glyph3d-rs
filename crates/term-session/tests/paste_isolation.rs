@@ -192,7 +192,7 @@ fn blocked_paste_on_one_terminal_does_not_block_other_terminals_or_kill() {
 
     let hub = SessionHub::connect_with(
         &Target::socket(scratch.socket()),
-        HubOptions::default(),
+        HubOptions::new(term_session::PublishPace::Taken),
         Arc::new(|| {}),
     )
     .expect("connect mock hub");

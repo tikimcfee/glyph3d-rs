@@ -389,8 +389,12 @@ fn flood_single_terminal_and_key_during_flood() {
 
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
-        .expect("open scratch hub");
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
 
     let rss_before = current_rss_kb();
     let t_start = Instant::now();
@@ -612,8 +616,12 @@ fn flood_fourteen_terminals_concurrently() {
 
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
-        .expect("open scratch hub");
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
 
     let rss_before = current_rss_kb();
     let t_start = Instant::now();
@@ -692,8 +700,12 @@ fn typing_echo_latency_after_quiet_spell() {
     let scratch = ScratchDaemon::new("echo");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
-        .expect("open scratch hub");
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
 
     let ready_file = scratch.dir.join("echo-ready");
     let script = "stty raw -echo; printf 'READY:' && printf r > \"$1\"; exec cat";
@@ -789,8 +801,12 @@ fn resize_while_output_streams() {
     let scratch = ScratchDaemon::new("resize");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
-        .expect("open scratch hub");
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
 
     let script = "i=1; while [ $i -le 80 ]; do \
                   printf 'RESIZE-STREAM-%03d-0123456789ABCDEF\\r\\n' \"$i\"; \
@@ -845,8 +861,12 @@ fn scrollback_view_out_and_back_to_live() {
     let scratch = ScratchDaemon::new("scroll");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
-        .expect("open scratch hub");
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
 
     let done_file = scratch.dir.join("scroll-done");
     let script =
@@ -932,8 +952,12 @@ fn surface_title_pwd_modes_bell_sync2026_selection_and_exit() {
     let scratch = ScratchDaemon::new("surface");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
-        .expect("open scratch hub");
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
 
     let sub_gate = scratch.dir.join("sub-ready");
     let setup_done = scratch.dir.join("setup-done");
@@ -1102,8 +1126,12 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
     let scratch = ScratchDaemon::new("restart");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
-        .expect("open scratch hub");
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
 
     let r1 = scratch.dir.join("r1");
     let r2 = scratch.dir.join("r2");
@@ -1221,8 +1249,12 @@ fn primary_grow_resize_pulls_scrollback_coalesced_and_burst_settles() {
     let scratch = ScratchDaemon::new("grow");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
-        .expect("open scratch hub");
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
 
     // 1. Finding T2 repro (`out/wall-port/vt-diff-2026-11-26.md`):
     //    30 numbered lines on 80x24 under `sleep 60` (pushing lines 1..=7 into scrollback),
@@ -1422,8 +1454,12 @@ fn key_after_large_paste_stays_in_order() {
     let scratch = ScratchDaemon::new("bigpaste");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
-        .expect("open scratch hub");
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Taken),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
 
     let ready_flag = scratch.dir.join("ready");
     let out_file = scratch.dir.join("captured");
@@ -1520,7 +1556,7 @@ fn foreign_stage_transient_take_never_steals_owner_and_releases_on_blur() {
         &scratch.target(),
         HubOptions {
             client_name: "stage-default".into(),
-            ..HubOptions::default()
+            ..HubOptions::new(term_session::PublishPace::Taken)
         },
         wake_home.waker(),
     )
@@ -1529,7 +1565,7 @@ fn foreign_stage_transient_take_never_steals_owner_and_releases_on_blur() {
         &scratch.target(),
         HubOptions {
             client_name: "stage-isolated".into(),
-            ..HubOptions::default()
+            ..HubOptions::new(term_session::PublishPace::Taken)
         },
         wake_foreign.waker(),
     )

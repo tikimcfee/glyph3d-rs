@@ -329,7 +329,7 @@ fn open_hub(sock: &Path, mode: SubscribeMode, wake: &Arc<WakeSignal>) -> Session
         HubOptions {
             client_name: "cells-test".into(),
             subscribe_mode: mode,
-            ..HubOptions::default()
+            ..HubOptions::new(term_session::PublishPace::Taken)
         },
         wake.waker(),
     )

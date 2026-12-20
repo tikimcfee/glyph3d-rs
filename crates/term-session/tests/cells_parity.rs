@@ -277,7 +277,7 @@ fn connect_pair(
             client_name: "parity-raw".into(),
             theme: theme.clone(),
             subscribe_mode: SubscribeMode::Raw,
-            ..HubOptions::default()
+            ..HubOptions::new(term_session::PublishPace::Taken)
         },
         gate.callback(),
     )
@@ -292,7 +292,7 @@ fn connect_pair(
             client_name: "parity-cells".into(),
             theme,
             subscribe_mode: SubscribeMode::Cells,
-            ..HubOptions::default()
+            ..HubOptions::new(term_session::PublishPace::Taken)
         },
         gate.callback(),
     )
