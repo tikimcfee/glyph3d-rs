@@ -119,9 +119,10 @@ pub(super) const ATLAS_REBUILD_UNDER_SCENE_EVERY: std::time::Duration =
     std::time::Duration::from_secs(60);
 
 /// How many turns of the loop in a row Stage asks for a frame on the glyph atlas's behalf
-/// without one being drawn (every output hidden or covered) before it stops asking. A rebuild
-/// comes due by frames drawn, so asking on would wake the loop at the display's rate for
-/// nothing until a window is shown again. A frame drawn for any reason starts the asking again.
+/// without one being drawn (every output hidden or covered) before it stops asking. A due
+/// rebuild runs at the start of a drawn frame, so asking on when no output is drawing would wake
+/// the loop at the display's rate for nothing until a window is shown again. A frame drawn for
+/// any reason starts the asking again.
 pub(super) const ATLAS_TICKS_WITHOUT_FRAME: u32 = 120;
 
 /// What follows a replaced glyph atlas: the parts of [`StageApp`] that hold slot numbers of
@@ -257,7 +258,7 @@ impl StageApp {
         let due = self
             .compositor
             .as_ref()
-            .is_some_and(glyph_compose::StageCompositor::atlas_rebuild_due);
+            .is_some_and(|c| c.atlas_rebuild_due_at(now));
         let held = due && !self.atlas_rebuild_allowed(now);
         if held && !self.atlas_rebuild_held {
             log::warn!(
@@ -278,12 +279,20 @@ impl StageApp {
         &mut self,
         gpu_override: Option<&glyph_gpu::gpu::GpuContext>,
     ) -> bool {
+        self.rebuild_full_atlas_for_new_scene_at(gpu_override, Instant::now())
+    }
+
+    pub(super) fn rebuild_full_atlas_for_new_scene_at(
+        &mut self,
+        gpu_override: Option<&glyph_gpu::gpu::GpuContext>,
+        now: Instant,
+    ) -> bool {
         let (Some(gpu), Some(compositor)) =
             (gpu_override.or(self.gpu.as_ref()), self.compositor.as_mut())
         else {
             return false;
         };
-        if !compositor.rebuild_full_atlas_now(gpu) {
+        if !compositor.rebuild_full_atlas_now_at(gpu, now) {
             return false;
         }
         Self::after_atlas_replaced(
@@ -298,20 +307,26 @@ impl StageApp {
         );
         // The scene about to open counts: if it fills the atlas itself, that is not rebuilt
         // again straight away.
-        self.atlas_replaced_under_scene_at = Some(Instant::now());
+        self.atlas_replaced_under_scene_at = Some(now);
         true
     }
 
-    /// Whether frames should be kept coming for a glyph atlas rebuild that is on its way
-    /// ([`glyph_compose::StageCompositor::atlas_rebuild_pending`]). Asked once each turn of
-    /// the loop. Not while an open repo scene makes the rebuild wait
-    /// ([`Self::atlas_rebuild_deadline`] wakes the loop when that ends), and not once
+    /// Whether frames should be kept coming for a glyph atlas rebuild that is due now
+    /// ([`glyph_compose::StageCompositor::atlas_rebuild_pending`] and
+    /// [`glyph_compose::StageCompositor::atlas_rebuild_due_at`]). Asked once each turn of the
+    /// loop. Not while [`glyph_compose::ATLAS_REBUILD_MIN_INTERVAL`] or an open repo scene
+    /// ([`ATLAS_REBUILD_UNDER_SCENE_EVERY`]) makes the rebuild wait
+    /// ([`Self::atlas_rebuild_deadline`] wakes the loop via `ControlFlow::WaitUntil` when that
+    /// cooldown ends without spinning at display refresh), and not once
     /// [`ATLAS_TICKS_WITHOUT_FRAME`] turns have asked without a frame being drawn.
     pub(super) fn atlas_rebuild_wants_frames(&mut self, now: Instant) -> bool {
         let Some(compositor) = self.compositor.as_ref() else {
             return false;
         };
-        if !(compositor.atlas_rebuild_pending() && self.atlas_rebuild_allowed(now)) {
+        if !(compositor.atlas_rebuild_pending()
+            && compositor.atlas_rebuild_due_at(now)
+            && self.atlas_rebuild_allowed(now))
+        {
             self.atlas_ticks_without_frame = 0;
             return false;
         }
@@ -325,19 +340,24 @@ impl StageApp {
         self.atlas_ticks_without_frame <= ATLAS_TICKS_WITHOUT_FRAME
     }
 
-    /// When a rebuild that is waiting for [`ATLAS_REBUILD_UNDER_SCENE_EVERY`] to pass may go
-    /// ahead, for the event loop to wake then: nothing else would draw a frame on a still
-    /// screen. `None` when no rebuild is waiting on it.
+    /// When a pending rebuild ([`glyph_compose::StageCompositor::atlas_rebuild_pending`]) that is
+    /// currently waiting on [`glyph_compose::ATLAS_REBUILD_MIN_INTERVAL`] or
+    /// [`ATLAS_REBUILD_UNDER_SCENE_EVERY`] may go ahead, for the event loop to wake then via
+    /// `ControlFlow::WaitUntil`: nothing else would draw a frame on a still screen. `None` when
+    /// no rebuild is pending or when both cooldowns have elapsed (so it is due and allowed now).
     pub(super) fn atlas_rebuild_deadline(&self, now: Instant) -> Option<Instant> {
-        let pending = self
-            .compositor
-            .as_ref()
-            .is_some_and(glyph_compose::StageCompositor::atlas_rebuild_pending);
-        if !pending || self.atlas_rebuild_allowed(now) {
+        let compositor = self.compositor.as_ref()?;
+        if !compositor.atlas_rebuild_pending() {
             return None;
         }
-        self.atlas_replaced_under_scene_at
-            .map(|at| at + ATLAS_REBUILD_UNDER_SCENE_EVERY)
+        let comp_deadline = compositor.atlas_rebuild_deadline(now);
+        let scene_deadline = (!self.atlas_rebuild_allowed(now))
+            .then(|| {
+                self.atlas_replaced_under_scene_at
+                    .map(|at| at + ATLAS_REBUILD_UNDER_SCENE_EVERY)
+            })
+            .flatten();
+        [comp_deadline, scene_deadline].into_iter().flatten().max()
     }
 
     /// Sync `live_config.compose` text rendering settings into `StageCompositor`, and rebuild
@@ -349,7 +369,10 @@ impl StageApp {
     /// this frame and reloads open `Scene3DProvider` (`+Repo`) windows against the fresh shared
     /// atlas so no 3D scene retains stale slot indices.
     pub(super) fn sync_text_render_config(&mut self) -> bool {
-        let now = Instant::now();
+        self.sync_text_render_config_at(Instant::now())
+    }
+
+    pub(super) fn sync_text_render_config_at(&mut self, now: Instant) -> bool {
         let Some(want_bits) = self.text_render_sync_due(now) else {
             return false;
         };
@@ -362,6 +385,7 @@ impl StageApp {
             compositor,
             &self.live_config.compose,
             rebuild,
+            now,
             AtlasFollowers {
                 world_field: &mut self.world_field,
                 providers: &mut self.providers,
@@ -388,7 +412,15 @@ impl StageApp {
         &mut self,
         gpu: &glyph_gpu::gpu::GpuContext,
     ) -> bool {
-        let now = Instant::now();
+        self.sync_text_render_config_with_gpu_at(gpu, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(super) fn sync_text_render_config_with_gpu_at(
+        &mut self,
+        gpu: &glyph_gpu::gpu::GpuContext,
+        now: Instant,
+    ) -> bool {
         let Some(want_bits) = self.text_render_sync_due(now) else {
             return false;
         };
@@ -401,6 +433,7 @@ impl StageApp {
             compositor,
             &self.live_config.compose,
             rebuild,
+            now,
             AtlasFollowers {
                 world_field: &mut self.world_field,
                 providers: &mut self.providers,
@@ -416,6 +449,7 @@ impl StageApp {
         compositor: &mut glyph_compose::StageCompositor,
         compose_cfg: &crate::live_config::ComposeConfig,
         rebuild_full_atlas: bool,
+        now: Instant,
         followers: AtlasFollowers<'_>,
     ) -> bool {
         let cfg = glyph_compose::batch::TextRenderConfig {
@@ -432,7 +466,7 @@ impl StageApp {
         // A full atlas that is due its rebuild gets it here, where what follows a replaced
         // atlas follows it (`text_render_sync_due` has when it must wait).
         if rebuild_full_atlas {
-            compositor.rebuild_full_atlas(gpu);
+            compositor.rebuild_full_atlas_at(gpu, now);
         }
         let gen_after = compositor
             .shared_atlas()
@@ -492,13 +526,13 @@ impl StageApp {
         }
     }
 
-    pub(super) fn render_offscreen_providers(&mut self) -> bool {
+    pub(super) fn render_offscreen_providers(&mut self, now: Instant) -> bool {
         // Avoid accumulating unresolved `GpuProfiler` timestamp queries when every output is
         // minimized (`0x0`) or occluded and `render_output` skips presenting (`end_frame()`).
         if !self.screens.any_renderable_output() {
             return false;
         }
-        let atlas_reloaded = self.sync_text_render_config();
+        let atlas_reloaded = self.sync_text_render_config_at(now);
         if atlas_reloaded {
             self.screens.mark_redraw_all();
         }

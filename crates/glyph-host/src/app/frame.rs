@@ -952,12 +952,15 @@ impl StageApp {
                 }
             }
 
-            // A glyph atlas that ran out of room is rebuilt at the start of a frame, and a
-            // still screen draws none: frames are kept coming until it is (bounded by
-            // `ATLAS_TICKS_WITHOUT_FRAME` when all outputs are occluded or 0x0).
+            // A glyph atlas that ran out of room is rebuilt at the start of a frame once due
+            // and allowed; while waiting on `ATLAS_REBUILD_MIN_INTERVAL` or
+            // `ATLAS_REBUILD_UNDER_SCENE_EVERY`, `atlas_rebuild_deadline` sleeps cleanly via
+            // `ControlFlow::WaitUntil` instead of spinning. Once due, frames are requested until
+            // the rebuild runs (bounded by `ATLAS_TICKS_WITHOUT_FRAME` when all outputs are
+            // occluded or 0x0).
             let atlas_pending = self.atlas_rebuild_wants_frames(now);
             let animating = self.step_animations(anim_dt) || atlas_pending;
-            let offscreen_rendered = self.render_offscreen_providers();
+            let offscreen_rendered = self.render_offscreen_providers(now);
             // Flush immediate outbox commands and any already-completed GPU buffer releases.
             self.flush_provider_outboxes();
             self.flush_completed_gpu_releases();
