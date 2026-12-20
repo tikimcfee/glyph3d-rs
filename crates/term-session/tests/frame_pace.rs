@@ -26,7 +26,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use term_session::{PublishPace, Role, SessionHub, SubscribeMode, TerminalSession};
-use termd_client::cells::{cells_flags, encode_cells, CellsFrame, CellsHeader, WireCursorShape};
+use termd_client::cells::{cells_flags, encode_cells, CellsFrame};
 use termd_client::frame::{self, RepaintHead};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -310,26 +310,15 @@ fn a_frame_that_is_not_handed_over_now_is_granted_at_once() {
     assert_eq!(rig.session.row_text(0), "ready");
 }
 
-/// The answer to a request for scrollback is not one of the frames the daemon waits to be
-/// granted, and a raw subscription has no grants at all.
+/// A raw subscription has no grants: its screens are paced by room alone. (That the answer to
+/// a request for scrollback owes none either is a unit test of the worker, where "none was
+/// sent" does not race with the worker's next turn:
+/// `a_grant_is_owed_for_a_screen_frame_and_not_for_a_view_reply`.)
 #[test]
-fn a_view_reply_owes_no_grant_and_a_raw_session_never_grants() {
-    let mut rig = Rig::cells("credit-view", PublishPace::Frames);
-    rig.session.frame_presented();
-    rig.next_is_a_grant();
-    let mut view = frame_with(1, 1, (80, 24), &[(0, "old lines".into())]);
-    view.header.flags = cells_flags::FULL | cells_flags::VIEW;
-    view.header.cursor_flags =
-        CellsHeader::pack_cursor_flags(false, false, false, WireCursorShape::Block, false);
-    rig.send_frame(view);
-    rig.shows("old lines");
-    rig.session.frame_presented();
-    assert_eq!(rig.granted(), [] as [u32; 0]);
-    drop(rig);
-
+fn a_raw_session_is_paced_by_room_and_never_grants() {
     let mut rig = Rig::new("credit-raw", SubscribeMode::Raw, PublishPace::Frames);
     rig.mock.state(rig.handle);
-    for (seq, text) in [(4, "raw one"), (8, "raw two")] {
+    let repaint = |rig: &Rig, seq: u64, text: &str| {
         let head = RepaintHead {
             seq,
             cols: 80,
@@ -338,9 +327,25 @@ fn a_view_reply_owes_no_grant_and_a_raw_session_never_grants() {
         };
         rig.mock
             .send(&frame::encode_repaint(rig.handle, head, text.as_bytes()));
-        rig.shows(text);
-        rig.session.frame_presented();
-    }
+    };
+    repaint(&rig, 4, "raw one");
+    rig.shows("raw one");
+    // Output while the first screen is out: it waits for the frame, as a cells screen does.
+    rig.mock
+        .send(&frame::encode_output(rig.handle, 10, b"\r\nmore"));
+    rig.until(
+        "parked for the consumer",
+        TerminalSession::waiting_for_frame,
+    );
+    assert!(!rig.session.pump());
+    assert_eq!(rig.session.row_text(1), "");
+    rig.session.frame_presented();
+    let (wake, session) = (&rig.wake, &mut rig.session);
+    assert!(wake.wait_until(WAIT, || {
+        session.pump();
+        session.row_text(1) == "more"
+    }));
+    rig.session.frame_presented();
     assert_eq!(rig.granted(), [] as [u32; 0]);
     let _ = rig.hub.stop();
 }

@@ -2337,6 +2337,98 @@ mod tests {
         assert!(slot.screen.generation > before.generation);
     }
 
+    /// The payload of a screen frame whose first row starts with `ch`.
+    fn cells_payload(frame_id: u64, flags: u32, ch: char) -> Vec<u8> {
+        use termd_client::cells::{
+            cells_flags, encode_cells_payload, CellsFrame, CellsHeader, WireCell, WireCursorShape,
+            WireRow, WireStyle, CELLS_FORMAT_VER,
+        };
+        let view = flags & cells_flags::VIEW != 0;
+        encode_cells_payload(&CellsFrame {
+            header: CellsHeader {
+                seq: frame_id,
+                frame_id,
+                cols: 80,
+                rows: 24,
+                flags,
+                cursor_col: 0,
+                cursor_row: 0,
+                cursor_flags: CellsHeader::pack_cursor_flags(
+                    !view,
+                    false,
+                    false,
+                    WireCursorShape::Block,
+                    false,
+                ),
+                format_ver: CELLS_FORMAT_VER,
+                dirty_row_count: 1,
+            },
+            scroll: None,
+            colors: None,
+            styles: vec![WireStyle::DEFAULT],
+            rows: vec![WireRow {
+                row_y: 0,
+                flags: 0,
+                cells: vec![WireCell {
+                    content: u32::from(ch),
+                    style_idx: 0,
+                    width: 1,
+                }],
+            }],
+            clusters: Vec::new(),
+            hyperlinks: None,
+        })
+        .expect("a valid frame")
+    }
+
+    /// Every screen frame the daemon sends uses up the subscription's credit, so the worker
+    /// owes a grant for each, whatever it makes of the frame: except the answer to a request
+    /// for scrollback, which the daemon does not count. Nothing stays owed on a subscription
+    /// that is gone: one that went raw, or one the connection dropped (it is put back with a
+    /// grant of the daemon's own).
+    #[test]
+    fn a_grant_is_owed_for_a_screen_frame_and_not_for_a_view_reply() {
+        use termd_client::cells::cells_flags;
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+        assert!(!worker.credit_owed);
+
+        // The answer to a scrollback request, with nothing owed before it.
+        worker.on_cells(&cells_payload(
+            1,
+            cells_flags::FULL | cells_flags::VIEW,
+            'v',
+        ));
+        assert!(worker.cells_active);
+        assert!(!worker.credit_owed, "a view reply left the credit alone");
+
+        worker.on_cells(&cells_payload(1, cells_flags::FULL, 'a'));
+        assert!(worker.credit_owed);
+        // A view reply does not settle what a frame before it owes.
+        worker.on_cells(&cells_payload(
+            1,
+            cells_flags::FULL | cells_flags::VIEW,
+            'v',
+        ));
+        assert!(worker.credit_owed);
+
+        // A frame nothing can be made of was still sent.
+        worker.credit_owed = false;
+        worker.on_cells(b"not a frame");
+        assert!(worker.credit_owed);
+
+        // The subscription went raw (a reconnect to an older daemon): no grants there.
+        worker.on_repaint(80, 24, false, b"raw");
+        assert!(!worker.cells_active);
+        assert!(!worker.credit_owed);
+
+        // The connection dropped.
+        worker.on_cells(&cells_payload(1, cells_flags::FULL, 'b'));
+        assert!(worker.credit_owed);
+        worker.on_reconnecting();
+        assert!(!worker.credit_owed);
+    }
+
     /// A changed screen takes the consumer's room; a publication that leaves the screen as it
     /// was takes none, so nothing has to give it back.
     #[test]
