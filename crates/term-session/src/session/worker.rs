@@ -1082,9 +1082,11 @@ impl SessionWorker {
             self.credit_owed = owed_before;
         }
         if frame.header.uses_sync() {
-            // The daemon has seen this program open a synchronized update. (It holds an open
-            // update itself, so a frame that says `SYNC_ACTIVE` is rare now; this is how the
-            // session knows to keep back a screen such a program has just emptied.)
+            // A program opened a synchronized update since the last frame. (The daemon holds
+            // an open update itself, so a frame that says `SYNC_ACTIVE` is rare now; this is
+            // how the session knows to keep back a screen such a program has just emptied.)
+            // Remembered until a kept-back screen times out: the daemon says it once for each
+            // update, not on every frame.
             self.uses_sync_frames = true;
         }
         let full = frame.header.is_full();
@@ -2543,9 +2545,14 @@ mod tests {
         assert!(!worker.unsuspend_screen_due);
     }
 
-    /// A daemon that holds an open synchronized update itself says so of the program on every
-    /// frame (`USES_SYNC`); the session then keeps back a screen such a program has just
-    /// emptied, as it did when it saw the updates open itself.
+    /// A daemon that holds an open synchronized update itself never shows the session one, so
+    /// it says so on the first frame after each update a program opens (`USES_SYNC`). The
+    /// session remembers it across the frames that follow without the flag, and keeps back a
+    /// screen such a program has just emptied, as it did when it saw the updates open itself.
+    /// When a kept-back screen times out the program is taken not to work that way any more,
+    /// and only another flagged frame says otherwise: the daemon sets the flag per update and
+    /// not for the terminal's life, or a shell's `clear` after such a program would lag for
+    /// good.
     #[test]
     fn a_program_the_daemon_says_uses_synchronized_updates_gets_the_clear_hold() {
         use termd_client::cells::cells_flags;
@@ -2561,13 +2568,15 @@ mod tests {
         assert_eq!(worker.decide(now, false), PublishDecision::PublishNow);
         worker.coalescer.record_published();
 
-        // The same from a program the daemon has seen open an update.
+        // A program opens an update: the frame after it says so. Its next write empties the
+        // screen outside any update (a frame without the flag), and the redraw comes in an
+        // update of its own.
         worker.on_cells(&cells_payload(3, cells_flags::USES_SYNC, 'b'));
         assert!(worker.uses_sync_frames);
         worker.coalescer.record_published();
-        worker.on_cells(&cells_payload(4, cells_flags::USES_SYNC, ' '));
+        worker.on_cells(&cells_payload(4, 0, ' '));
         assert!(
-            worker.clear_awaits_frame,
+            worker.uses_sync_frames && worker.clear_awaits_frame,
             "the emptied screen waits for the redraw"
         );
         assert!(matches!(
@@ -2577,6 +2586,31 @@ mod tests {
         worker.on_cells(&cells_payload(5, cells_flags::USES_SYNC, 'c'));
         assert!(!worker.clear_awaits_frame);
         assert_eq!(worker.decide(now, false), PublishDecision::PublishNow);
+        worker.coalescer.record_published();
+
+        // The program is gone and a shell empties the screen: kept back once, until the bound,
+        // which also ends the belief that updates are in use here.
+        worker.on_cells(&cells_payload(6, 0, ' '));
+        assert!(worker.clear_awaits_frame);
+        release_clear_hold_on_safety_timeout(
+            false,
+            &mut worker.uses_sync_frames,
+            &mut worker.clear_awaits_frame,
+        );
+        worker.coalescer.record_published();
+        // Plain frames leave it ended: the next emptied screen is shown as it comes.
+        worker.on_cells(&cells_payload(7, 0, 'd'));
+        worker.coalescer.record_published();
+        worker.on_cells(&cells_payload(8, 0, ' '));
+        assert!(
+            !worker.uses_sync_frames && !worker.clear_awaits_frame,
+            "a frame without the flag brought the hold back"
+        );
+        assert_eq!(worker.decide(now, false), PublishDecision::PublishNow);
+        worker.coalescer.record_published();
+        // Until a program opens an update again.
+        worker.on_cells(&cells_payload(9, cells_flags::USES_SYNC, 'e'));
+        assert!(worker.uses_sync_frames);
     }
 
     /// A changed screen takes the consumer's room; a publication that leaves the screen as it
