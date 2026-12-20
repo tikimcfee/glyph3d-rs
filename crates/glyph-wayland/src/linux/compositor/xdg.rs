@@ -398,8 +398,8 @@ impl Compositor {
         // A submenu's coordinates are relative to its immediate parent's geometry.
         for positioner in chain.into_iter().rev() {
             let rect = positioner.solve(bounds);
-            bounds.x -= rect.x;
-            bounds.y -= rect.y;
+            bounds.x = bounds.x.saturating_sub(rect.x);
+            bounds.y = bounds.y.saturating_sub(rect.y);
         }
         bounds
     }

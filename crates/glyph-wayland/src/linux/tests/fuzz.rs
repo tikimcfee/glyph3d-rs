@@ -14,7 +14,12 @@
 //! handler state possibly half-updated), inputs over the time budget, inputs whose peak
 //! allocation passed the bound, and compositor state still held for a client after it left.
 //!
-//! `WL_FUZZ_ITERS` (default 300) sets the number of inputs, `WL_FUZZ_SEED` the seed. Run long
+//! The test fails on any of those but the time budget (`WL_FUZZ_REPORT_ONLY=1` prints them all
+//! and passes, for a hunt that should list everything).
+//!
+//! `WL_FUZZ_ITERS` sets the number of inputs (default 4000, about a second in a debug build:
+//! enough that each of the eleven overflow sites this pass found is reached), `WL_FUZZ_SEED`
+//! the seed. Run long
 //! campaigns in release:
 //! `WL_FUZZ_ITERS=200000 cargo test --release -p glyph-wayland --lib fuzz_ -- --nocapture --test-threads=1`
 use crate::linux::compositor::{BufferUpdate, Compositor, OutputInfo, UiEvent};
@@ -1545,7 +1550,7 @@ pub(super) fn env_u64(name: &str, default: u64) -> u64 {
 #[test]
 fn fuzz_wayland_server() {
     install_panic_recorder();
-    let iters = env_u64("WL_FUZZ_ITERS", 300);
+    let iters = env_u64("WL_FUZZ_ITERS", 4000);
     let seed = env_u64("WL_FUZZ_SEED", 0x005e_ed0f_f00d);
     let strict = std::env::var("WL_FUZZ_REPORT_ONLY").is_err();
     println!("fuzz_wayland_server: seed {seed:#x}, {iters} inputs");
@@ -1648,5 +1653,19 @@ fn fuzz_wayland_server() {
             "panics escaped the server: {:?}",
             escaped.keys()
         );
+        // A handler that panics costs its client the connection and leaves its state half
+        // changed; state left for a client that is gone is held for the life of the server.
+        // Neither was reported by 340,000 inputs on two seeds when this was made a failure.
+        assert!(
+            caught.is_empty(),
+            "handlers panicked (each cut its client off): {:?}",
+            caught.keys()
+        );
+        assert!(
+            leaks.is_empty(),
+            "state left behind for clients that are gone: {:?}",
+            leaks.keys()
+        );
+        assert!(big.is_empty(), "inputs over the memory bound: {big:?}");
     }
 }

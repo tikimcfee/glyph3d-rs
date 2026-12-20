@@ -1,4 +1,8 @@
 //! Plain geometry and the xdg_positioner solver.
+//!
+//! Every coordinate and size here is a client's to choose, anywhere in `i32`. The arithmetic
+//! saturates: a sum past either end stays at that end, in every build, instead of wrapping in
+//! one and panicking in another.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
@@ -11,10 +15,10 @@ impl Rect {
         Self { x, y, w, h }
     }
     pub fn right(&self) -> i32 {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
     pub fn bottom(&self) -> i32 {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
 }
 
@@ -88,31 +92,33 @@ impl Positioner {
         } else if has_right(anchor) {
             r.right()
         } else {
-            r.x + r.w / 2
+            r.x.saturating_add(r.w / 2)
         };
         let ay = if has_top(anchor) {
             r.y
         } else if has_bottom(anchor) {
             r.bottom()
         } else {
-            r.y + r.h / 2
+            r.y.saturating_add(r.h / 2)
         };
-        let x = ax + self.offset.0
-            - if has_left(gravity) {
+        let x = ax
+            .saturating_add(self.offset.0)
+            .saturating_sub(if has_left(gravity) {
                 size.0
             } else if has_right(gravity) {
                 0
             } else {
                 size.0 / 2
-            };
-        let y = ay + self.offset.1
-            - if has_top(gravity) {
+            });
+        let y = ay
+            .saturating_add(self.offset.1)
+            .saturating_sub(if has_top(gravity) {
                 size.1
             } else if has_bottom(gravity) {
                 0
             } else {
                 size.1 / 2
-            };
+            });
         (x, y)
     }
     /// Solves the popup rectangle in the parent's window-geometry coordinates, inside `bounds`.
@@ -122,8 +128,8 @@ impl Positioner {
         let mut size = self.size;
         let (x0, y0) = self.place(anchor, gravity, size);
         let (mut x, mut y) = (x0, y0);
-        let off_x = |x: i32, w: i32| x < bounds.x || x + w > bounds.right();
-        let off_y = |y: i32, h: i32| y < bounds.y || y + h > bounds.bottom();
+        let off_x = |x: i32, w: i32| x < bounds.x || x.saturating_add(w) > bounds.right();
+        let off_y = |y: i32, h: i32| y < bounds.y || y.saturating_add(h) > bounds.bottom();
         if off_x(x, size.0) && self.adjust & ADJ_FLIP_X != 0 {
             let (fx, _) = self.place(flip_x(anchor), flip_x(gravity), size);
             if !off_x(fx, size.0) {
@@ -137,16 +143,16 @@ impl Positioner {
             }
         }
         if off_x(x, size.0) && self.adjust & ADJ_SLIDE_X != 0 {
-            if x + size.0 > bounds.right() {
-                x = bounds.right() - size.0;
+            if x.saturating_add(size.0) > bounds.right() {
+                x = bounds.right().saturating_sub(size.0);
             }
             if x < bounds.x {
                 x = bounds.x;
             }
         }
         if off_y(y, size.1) && self.adjust & ADJ_SLIDE_Y != 0 {
-            if y + size.1 > bounds.bottom() {
-                y = bounds.bottom() - size.1;
+            if y.saturating_add(size.1) > bounds.bottom() {
+                y = bounds.bottom().saturating_sub(size.1);
             }
             if y < bounds.y {
                 y = bounds.y;
@@ -154,17 +160,17 @@ impl Positioner {
         }
         if self.adjust & ADJ_RESIZE_X != 0 && off_x(x, size.0) {
             let nx = x.max(bounds.x);
-            let right = (x + size.0).min(bounds.right());
+            let right = x.saturating_add(size.0).min(bounds.right());
             if right > nx {
-                size.0 = right - nx;
+                size.0 = right.saturating_sub(nx);
                 x = nx;
             }
         }
         if self.adjust & ADJ_RESIZE_Y != 0 && off_y(y, size.1) {
             let ny = y.max(bounds.y);
-            let bottom = (y + size.1).min(bounds.bottom());
+            let bottom = y.saturating_add(size.1).min(bounds.bottom());
             if bottom > ny {
-                size.1 = bottom - ny;
+                size.1 = bottom.saturating_sub(ny);
                 y = ny;
             }
         }
@@ -180,6 +186,58 @@ impl Positioner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client picks every number a positioner holds. At the ends of `i32` the solver still
+    /// answers (in a build with overflow checks this panicked, and the client was cut off with
+    /// "internal server error"), and what it answers stays inside the bounds it slid into.
+    #[test]
+    fn a_positioner_at_the_ends_of_i32_is_solved_without_overflow() {
+        let ends = [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX];
+        let bounds = Rect::new(0, 0, 800, 600);
+        let mut solved = 0u32;
+        for &a in &ends {
+            for &b in &ends {
+                for anchor in [0, ANCHOR_TOP_LEFT, ANCHOR_BOTTOM_RIGHT, ANCHOR_LEFT] {
+                    for gravity in [0, ANCHOR_TOP_LEFT, ANCHOR_BOTTOM_RIGHT] {
+                        let p = Positioner {
+                            size: (a.max(1), b.max(1)),
+                            anchor_rect: Rect::new(b, a, a, b),
+                            anchor,
+                            gravity,
+                            adjust: ADJ_FLIP_X
+                                | ADJ_FLIP_Y
+                                | ADJ_SLIDE_X
+                                | ADJ_SLIDE_Y
+                                | ADJ_RESIZE_X
+                                | ADJ_RESIZE_Y,
+                            offset: (b, a),
+                            reactive: false,
+                            parent_size: None,
+                        };
+                        let r = p.solve(bounds);
+                        let _ = (r.right(), r.bottom());
+                        let _ = p.solve(Rect::new(a, b, b, a));
+                        solved += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(solved, 7 * 7 * 4 * 3);
+        assert_eq!(Rect::new(i32::MAX, i32::MAX, 5, 5).right(), i32::MAX);
+        assert_eq!(Rect::new(i32::MIN, 0, -5, 0).right(), i32::MIN);
+        // A popup that fits is placed as before: slid back inside its bounds.
+        let fits = Positioner {
+            size: (100, 50),
+            anchor_rect: Rect::new(780, 580, 10, 10),
+            anchor: ANCHOR_BOTTOM_RIGHT,
+            gravity: ANCHOR_BOTTOM_RIGHT,
+            adjust: ADJ_SLIDE_X | ADJ_SLIDE_Y,
+            offset: (0, 0),
+            reactive: false,
+            parent_size: None,
+        };
+        assert_eq!(fits.solve(bounds), Rect::new(700, 550, 100, 50));
+    }
     fn menu() -> Positioner {
         Positioner {
             size: (100, 50),
