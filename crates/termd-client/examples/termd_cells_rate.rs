@@ -17,13 +17,21 @@
 //! namespace is used as it is, which is how one started with its own flags is measured.
 //! `RATE_MODE=raw` subscribes for the program's bytes instead and counts `OUTPUT` frames.
 //!
-//! Measured with it on 2026-12-19 (a Linux workstation, `sh -c 'while :; do seq 1 10000; done'`
-//! on 160x48): 3,075 frames a second before the daemon paced them, 233 after
-//! (`--cells-interval-ms 4`).
+//! A 1.14 daemon sends a cells subscriber its next screen frame only when it has been granted
+//! one (`CREDIT`). This tool grants as soon as a frame arrives, which measures the most the
+//! daemon will send a subscriber that shows everything at once; `RATE_GRANT_HZ=60` grants on
+//! that beat instead, as a display of that rate does through `term-session`.
+//!
+//! Measured with it (a Linux workstation, `sh -c 'while :; do seq 1 10000; done'` on 160x48):
+//! 3,075 frames a second from a 1.13 daemon (2026-12-19), which sent a frame for every wake
+//! of the terminal's thread whoever was reading. From a 1.14 daemon on 2026-12-20, on a
+//! machine busy with other work (the 1.13 daemon gave 684 that day): 801 granted at once, and
+//! 60, 120 and 238 on beats of 60, 120 and 240 Hz, with a ninth of the wire bytes at 60.
 
 use std::time::{Duration, Instant};
 use termd_client::{
     cells, subscribe_cells, subscribe_raw, Create, Event, Role, Subscribe, Target, Termd,
+    WelcomeExt,
 };
 
 const FORBIDDEN_NAMESPACES: [&str; 3] = ["wall", "agents", "default"];
@@ -157,10 +165,26 @@ fn main() {
         .and_then(|doc| doc.get("daemon")?.get("brain")?.get("pid")?.as_u64())
         .map(|pid| pid as u32);
 
+    // A daemon that paces cells (1.14) waits to be granted each screen frame: at once, or on
+    // the beat of a display (`RATE_GRANT_HZ`).
+    let paced = !raw && client.welcome().paces_cells();
+    let beat = std::env::var("RATE_GRANT_HZ")
+        .ok()
+        .and_then(|hz| hz.parse::<f64>().ok())
+        .filter(|hz| *hz > 0.0)
+        .map(|hz| Duration::from_secs_f64(1.0 / hz));
+    let grant = || {
+        if paced {
+            let _ = client.credit(&[sub.handle]);
+        }
+    };
+
     // Let the program start and the first whole screen pass before counting.
     let warm_until = Instant::now() + Duration::from_millis(500);
     while let Some(left) = warm_until.checked_duration_since(Instant::now()) {
-        let _ = client.events().recv_timeout(left);
+        if let Ok(Event::Cells { .. }) = client.events().recv_timeout(left) {
+            grant();
+        }
     }
 
     let ticks_before = daemon_pid.and_then(process_ticks);
@@ -168,9 +192,36 @@ fn main() {
     let window = Duration::from_secs_f64(seconds);
     let mut counts = Counts::default();
     let mut other_events = 0u64;
+    let mut grants = 0u64;
+    // On a beat: whether a frame arrived since the last grant, and when the next beat is.
+    let mut owed = false;
+    let mut next_beat = started;
     while let Some(left) = window.checked_sub(started.elapsed()) {
-        match client.events().recv_timeout(left) {
-            Ok(Event::Cells { handle, payload }) if handle == sub.handle => counts.add(&payload),
+        let wait = match beat {
+            Some(every) => {
+                let now = Instant::now();
+                if now >= next_beat {
+                    if std::mem::take(&mut owed) {
+                        grant();
+                        grants += 1;
+                    }
+                    next_beat += every;
+                    continue;
+                }
+                left.min(next_beat - now)
+            }
+            None => left,
+        };
+        match client.events().recv_timeout(wait) {
+            Ok(Event::Cells { handle, payload }) if handle == sub.handle => {
+                counts.add(&payload);
+                if beat.is_some() {
+                    owed = true;
+                } else {
+                    grant();
+                    grants += 1;
+                }
+            }
             Ok(Event::Output { handle, seq, bytes }) if handle == sub.handle => {
                 counts.frames += 1;
                 counts.wire_bytes += bytes.len() as u64;
@@ -178,6 +229,7 @@ fn main() {
                 counts.last_seq = counts.last_seq.max(seq + bytes.len() as u64);
             }
             Ok(_) => other_events += 1,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if beat.is_some() => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -203,6 +255,9 @@ fn main() {
         "{}",
         serde_json::json!({
             "mode": if raw { "raw" } else { "cells" },
+            "daemon_proto": client.welcome().proto,
+            "grants": if paced { Some(grants) } else { None },
+            "grant_hz": beat.map(|every| (1.0 / every.as_secs_f64()).round()),
             "seconds": (elapsed * 1000.0).round() / 1000.0,
             "pid": created.pid,
             "frames": counts.frames,
