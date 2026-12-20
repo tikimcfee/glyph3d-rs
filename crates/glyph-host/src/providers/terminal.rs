@@ -691,8 +691,9 @@ pub struct TerminalProvider {
     pending_clipboard_writes: Vec<ClipboardWrite>,
     unregistered: bool,
     registered_emitted: bool,
-    /// Set by [`SurfaceProvider::poll`] when `session.pump()` consumed a screen, mode, or
-    /// fill-delta publication from a live session (which may have spent the session's `room`).
+    /// Set by [`SurfaceProvider::poll`] whenever `session.pump()` consumed any news from a live
+    /// session (which may have spent the session's `room`, even across an A -> B -> A state
+    /// roundtrip that leaves the visible screen unchanged).
     took_session_news: bool,
     #[cfg(test)]
     pending_test_meta: Option<(Option<String>, Option<bool>)>,
@@ -1269,8 +1270,8 @@ impl TerminalProvider {
         }
     }
 
-    /// Whether the last [`SurfaceProvider::poll`] consumed a screen, mode, or fill-delta
-    /// publication from a live session (which may have spent `room`). Drains the flag.
+    /// Whether the last [`SurfaceProvider::poll`] consumed any news from a live session
+    /// (`session.pump() == true`, which may have spent `room`). Drains the flag.
     pub fn take_session_screen_news(&mut self) -> bool {
         std::mem::take(&mut self.took_session_news)
     }
@@ -1971,9 +1972,6 @@ impl SurfaceProvider for TerminalProvider {
         let mut ended = false;
         match &mut self.backend {
             TerminalBackend::Live(session) => {
-                let prev_screen_id = session.screen().screen_id;
-                let prev_screen_gen = session.screen().generation;
-                let prev_modes = session.modes();
                 let pumped = session.pump();
                 while let Some(write) = session.take_clipboard_write() {
                     if self.config.osc52_clipboard {
@@ -2040,11 +2038,7 @@ impl SurfaceProvider for TerminalProvider {
                 let scrollback_offset = session.scrollback().offset;
                 let alt_screen = session.modes().alt_screen;
                 let gen = session.screen().generation;
-                self.took_session_news = pumped
-                    && (gen != prev_screen_gen
-                        || session.screen().screen_id != prev_screen_id
-                        || session.modes() != prev_modes
-                        || fill_delta.is_some());
+                self.took_session_news = pumped;
                 if !kept && lost.is_none() {
                     if alt_screen != self.last_alt_screen {
                         self.last_alt_screen = alt_screen;

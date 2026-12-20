@@ -75,6 +75,10 @@ struct WakeSignal {
 }
 
 impl WakeSignal {
+    fn seq(&self) -> u64 {
+        *self.seq.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn waker(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
         let w = Arc::clone(self);
         Arc::new(move || {
@@ -287,6 +291,10 @@ impl MockTermd114 {
     }
 
     fn send_state(&mut self, handle: u32, bracketed_paste: bool) {
+        self.send_state_with_title(handle, bracketed_paste, "t");
+    }
+
+    fn send_state_with_title(&mut self, handle: u32, bracketed_paste: bool, title: &str) {
         let ver = self.next_state_ver.entry(handle).or_insert(0);
         *ver += 1;
         let ev = serde_json::json!({
@@ -304,7 +312,7 @@ impl MockTermd114 {
                 "app_cursor": false,
                 "focus": false,
             },
-            "title": "t",
+            "title": title,
             "pwd": "/tmp",
             "owner": null,
             "last_writer": null,
@@ -471,6 +479,27 @@ fn term_grants(app: &StageApp, sid: SurfaceId) -> u64 {
         Some(HostProvider::Terminal(t)) => t.session_stats().map_or(0, |s| s.grants),
         _ => 0,
     }
+}
+
+fn term_publishes(app: &StageApp, sid: SurfaceId) -> u64 {
+    match app.providers.get(&sid) {
+        Some(HostProvider::Terminal(t)) => t.session_stats().map_or(0, |s| s.publishes),
+        _ => 0,
+    }
+}
+
+fn wait_publishes_at_least(app: &StageApp, sid: SurfaceId, target: u64, what: &str) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if term_publishes(app, sid) >= target {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!(
+        "timed out waiting for {what}: publishes={} < {target}",
+        term_publishes(app, sid)
+    );
 }
 
 fn term_handle(app: &StageApp, sid: SurfaceId) -> u32 {
@@ -987,6 +1016,313 @@ fn shown_terminal_no_damage_grants_immediately_and_metadata_does_not_prematurely
     assert_eq!(term_row0(&app, sid_h), "h1");
     assert!(term_waiting(&app, sid_h));
     assert_eq!(mock.credits_before_marker(&app, sid_h), Vec::<u32>::new());
+}
+
+#[test]
+fn shown_terminal_aba_state_roundtrip_grants_and_does_not_deadlock() {
+    let scratch = ShortScratch::new("aba");
+    let dir = private_dir("aba");
+    let wake = Arc::new(WakeSignal::default());
+    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    app.live_config.anim.enabled = false;
+
+    let out_a = *app.wm.outputs.keys().next().expect("output A");
+    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
+    app.install_output_hud_layers(out_a);
+    app.screens.register_test_output(out_a, (1280, 800));
+
+    let sock = scratch.sock();
+    let pending = MockTermd114::start(sock.clone(), &["shown"]);
+    let group = Target::Socket(sock);
+    app.terms.local = group.clone();
+    app.terms.dir.watch(&group);
+
+    let (_win_s, sid_s) = open_mock_terminal_on(
+        &mut app,
+        &group,
+        ws_a1,
+        "shown",
+        SplitPlacement::Default,
+        true,
+    );
+    // Clear label so program title drives `meta.title` (matching normal interactive shells).
+    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
+        let _ = t.set_label("");
+    }
+
+    let mut mock = pending.connected();
+    let mut clock = Instant::now();
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "attach shown",
+        |a| matches!(a.providers.get(&sid_s), Some(HostProvider::Terminal(t)) if t.is_live()),
+    );
+    let hs = term_handle(&app, sid_s);
+
+    // Initial state A: `bracketed_paste: true`, `title: "zsh"`, screen "s1".
+    mock.send_state_with_title(hs, true, "zsh");
+    mock.send_cells_row0(hs, "s1");
+    tick_until(&mut app, &wake, &mut clock, "initial s1 + state A", |a| {
+        term_row0(a, sid_s) == "s1"
+            && a.providers[&sid_s]
+                .as_provider()
+                .cell_screen()
+                .is_some_and(|s| s.title == "zsh")
+            && matches!(
+                a.providers.get(&sid_s),
+                Some(HostProvider::Terminal(t))
+                    if t.live_modes_for_test().is_some_and(|m| m.bracketed_paste)
+            )
+    });
+    // Present once so `room == FREE` and `needs_redraw(out_a) == false`.
+    app.present_output_for_test(out_a);
+    let _ = mock.credits_before_marker(&app, sid_s);
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
+    assert!(!app.screens.needs_redraw(out_a));
+    assert!(!term_waiting(&app, sid_s));
+
+    let run_aba_roundtrip = |mock: &mut MockTermd114,
+                             app: &StageApp,
+                             b_paste: bool,
+                             b_title: &str,
+                             a_paste: bool,
+                             a_title: &str,
+                             tag: &str| {
+        let pubs0 = term_publishes(app, sid_s);
+        let wake0 = wake.seq();
+        // Event 1 (A -> B): `finish_cells_screen` sees change, stores `room = SPENT`, publishes,
+        // sets `has_news = true`, and invokes wake.
+        mock.send_state_with_title(hs, b_paste, b_title);
+        assert!(
+            wake.wait_until(WAIT, || wake.seq() > wake0
+                && term_publishes(app, sid_s) > pubs0),
+            "timed out waiting for {tag} Event 1 (A -> B) publish"
+        );
+        // Event 2 (B -> A) before `tick_frame()`: `!dirty_screen` returns `PublishNow`, reverts
+        // `slot.screen` & `slot.meta` back to A while keeping `room == SPENT` and bumping
+        // `meta_gen` + `publishes`.
+        let pubs1 = term_publishes(app, sid_s);
+        mock.send_state_with_title(hs, a_paste, a_title);
+        wait_publishes_at_least(app, sid_s, pubs1 + 1, &format!("{tag} Event 2 (B -> A)"));
+    };
+
+    let assert_cells_not_stalled = |mock: &mut MockTermd114,
+                                    app: &mut StageApp,
+                                    clock: &mut Instant,
+                                    waits0: u64,
+                                    text: &str,
+                                    tag: &str| {
+        let pubs_before = term_publishes(app, sid_s);
+        mock.send_cells_row0(hs, text);
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline
+            && term_publishes(app, sid_s) == pubs_before
+            && term_room_waits(app, sid_s) == waits0
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+                term_room_waits(app, sid_s),
+                waits0,
+                "{tag}: A -> B -> A state roundtrip must not leave room SPENT and stall next CELLS frame (waiting={}, row0={:?})",
+                term_waiting(app, sid_s),
+                term_row0(app, sid_s),
+            );
+        assert!(
+            !term_waiting(app, sid_s),
+            "{tag}: terminal must not park waiting_for_frame after A -> B -> A roundtrip"
+        );
+        tick_until(app, &wake, clock, &format!("{tag} delivers {text}"), |a| {
+            term_row0(a, sid_s) == text
+        });
+        assert!(app.screens.needs_redraw(out_a));
+    };
+
+    // Case 1: Mode A -> B -> A roundtrip (`bracketed_paste: true -> false -> true`) before
+    // `tick_frame()` leaves gen/screen_id/modes/fill_delta unchanged; `poll()` sees `pumped ==
+    // true`, grants `frame_presented()`, and the next real CELLS frame delivers without stalling.
+    let (gen0, id0, modes0, frames0, waits0) = {
+        let scr = app.providers[&sid_s]
+            .as_provider()
+            .cell_screen()
+            .expect("screen");
+        let modes = match app.providers.get(&sid_s) {
+            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
+            _ => None,
+        };
+        (
+            scr.generation,
+            scr.screen_id,
+            modes,
+            term_cells_frames(&app, sid_s),
+            term_room_waits(&app, sid_s),
+        )
+    };
+    run_aba_roundtrip(&mut mock, &app, false, "zsh", true, "zsh", "mode-aba");
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
+    {
+        let scr = app.providers[&sid_s]
+            .as_provider()
+            .cell_screen()
+            .expect("screen");
+        assert_eq!(scr.generation, gen0, "mode A->B->A keeps screen generation");
+        assert_eq!(scr.screen_id, id0, "mode A->B->A keeps screen_id");
+        let modes = match app.providers.get(&sid_s) {
+            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
+            _ => None,
+        };
+        assert_eq!(modes, modes0, "mode A->B->A keeps modes unchanged");
+        assert_eq!(
+            term_cells_frames(&app, sid_s),
+            frames0,
+            "mode A->B->A involves no CELLS frame (fill_delta == None)"
+        );
+        assert!(
+            !app.screens.needs_redraw(out_a),
+            "mode A->B->A must not mark Output A dirty"
+        );
+    }
+    assert_cells_not_stalled(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        waits0,
+        "after-mode-aba",
+        "mode-aba",
+    );
+
+    // Present to return to `room == FREE`, `needs_redraw == false`.
+    app.present_output_for_test(out_a);
+    let _ = mock.credits_before_marker(&app, sid_s);
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
+    assert!(!app.screens.needs_redraw(out_a));
+    assert!(!term_waiting(&app, sid_s));
+
+    // Case 2: Title A -> B -> A roundtrip (`"zsh" -> "ls" -> "zsh"`) before `tick_frame()`.
+    let (gen1, id1, modes1, frames1, waits1) = {
+        let scr = app.providers[&sid_s]
+            .as_provider()
+            .cell_screen()
+            .expect("screen");
+        let modes = match app.providers.get(&sid_s) {
+            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
+            _ => None,
+        };
+        (
+            scr.generation,
+            scr.screen_id,
+            modes,
+            term_cells_frames(&app, sid_s),
+            term_room_waits(&app, sid_s),
+        )
+    };
+    run_aba_roundtrip(&mut mock, &app, true, "ls", true, "zsh", "title-aba");
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
+    {
+        let scr = app.providers[&sid_s]
+            .as_provider()
+            .cell_screen()
+            .expect("screen");
+        assert_eq!(
+            scr.generation, gen1,
+            "title A->B->A keeps screen generation"
+        );
+        assert_eq!(scr.screen_id, id1, "title A->B->A keeps screen_id");
+        assert_eq!(scr.title, "zsh", "title A->B->A returns to zsh");
+        let modes = match app.providers.get(&sid_s) {
+            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
+            _ => None,
+        };
+        assert_eq!(modes, modes1, "title A->B->A keeps modes unchanged");
+        assert_eq!(
+            term_cells_frames(&app, sid_s),
+            frames1,
+            "title A->B->A involves no CELLS frame (fill_delta == None)"
+        );
+        assert!(
+            !app.screens.needs_redraw(out_a),
+            "title A->B->A must not mark Output A dirty"
+        );
+    }
+    assert_cells_not_stalled(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        waits1,
+        "after-title-aba",
+        "title-aba",
+    );
+
+    // Case 3: Direct `poll_providers_with_news` check confirming `poll()` reports
+    // `took_session_news == true` (from `pumped == true`) despite unchanged gen/screen_id/modes/
+    // fill_delta and zero damage.
+    app.present_output_for_test(out_a);
+    let _ = mock.credits_before_marker(&app, sid_s);
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
+    assert!(!app.screens.needs_redraw(out_a));
+    let (gen2, id2, modes2, frames2, waits2) = {
+        let scr = app.providers[&sid_s]
+            .as_provider()
+            .cell_screen()
+            .expect("screen");
+        let modes = match app.providers.get(&sid_s) {
+            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
+            _ => None,
+        };
+        (
+            scr.generation,
+            scr.screen_id,
+            modes,
+            term_cells_frames(&app, sid_s),
+            term_room_waits(&app, sid_s),
+        )
+    };
+    run_aba_roundtrip(
+        &mut mock,
+        &app,
+        false,
+        "zsh",
+        true,
+        "zsh",
+        "direct-poll-aba",
+    );
+    let (damaged, polled_news) = app.poll_providers_with_news(0.0);
+    assert!(!damaged, "A->B->A roundtrip must emit no damage");
+    {
+        let scr = app.providers[&sid_s]
+            .as_provider()
+            .cell_screen()
+            .expect("screen");
+        assert_eq!(scr.generation, gen2);
+        assert_eq!(scr.screen_id, id2);
+        let modes = match app.providers.get(&sid_s) {
+            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
+            _ => None,
+        };
+        assert_eq!(modes, modes2);
+        assert_eq!(term_cells_frames(&app, sid_s), frames2);
+    }
+    assert_eq!(
+        polled_news,
+        vec![sid_s],
+        "poll() must report took_session_news = true whenever session.pump() returns true"
+    );
+    app.grant_shown_terminals_without_present(&polled_news);
+    assert_cells_not_stalled(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        waits2,
+        "after-direct-poll-aba",
+        "direct-poll-aba",
+    );
 }
 
 #[test]

@@ -165,7 +165,7 @@ impl StageApp {
 
     /// Pump and poll EVERY provider (never gating out any session when woken). Returns
     /// `(any_changed, polled_term_news)` where `polled_term_news` lists live terminal surfaces
-    /// whose `poll()` consumed a screen, mode, or fill-delta publication from `term-session`.
+    /// whose `poll()` took any news from `term-session` (`session.pump() == true`).
     pub(super) fn poll_providers_with_news(&mut self, dt_secs: f32) -> (bool, Vec<SurfaceId>) {
         let mut any_changed = false;
         let mut messages = Vec::new();
@@ -295,10 +295,11 @@ impl StageApp {
     }
 
     /// Grant `frame_presented()` at once for any shown terminal on a renderable output whose
-    /// live session delivered screen/mode news on this tick without scheduling a redraw/present
-    /// (for example: mode-only `EVENT state`, unchanged screen fill, or frozen `"Closing."` /
-    /// reconnecting view). Hidden terminals (inactive workspace/tab) and terminals on occluded
-    /// or `0x0` outputs receive NOTHING so they remain at 0 Hz until revealed.
+    /// live session delivered news on this tick without scheduling a redraw/present (for
+    /// example: mode-only or A -> B -> A roundtrip `EVENT state`, unchanged screen fill, or
+    /// frozen `"Closing."` / reconnecting view). Hidden terminals (inactive workspace/tab) and
+    /// terminals on occluded or `0x0` outputs receive NOTHING so they remain at 0 Hz until
+    /// revealed.
     pub(super) fn grant_shown_terminals_without_present(&mut self, candidates: &[SurfaceId]) {
         for &sid in candidates {
             let Some(out_id) = self.shown_output_of_surface(sid) else {
