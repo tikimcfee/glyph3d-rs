@@ -28,6 +28,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -959,6 +960,34 @@ fn empty_placeholder_font_atlas() -> FontAtlas {
         .expect("minimal embedded SFNT placeholder always parses")
 }
 
+/// How tall Stage lets the shared glyph atlas's curve texture grow before the atlas counts as
+/// full and is rebuilt from what is on screen: 8192 rows, the height a device is asked for on
+/// Vulkan and Metal, and so what the atlas could reach before it had a budget. That is 128 MiB
+/// of video memory and as much of this process's, and room for some 60,000 glyphs, two thirds
+/// of every glyph in every face of the bundled fonts (measured: 91,883 slots take 12,286
+/// rows). A device with a lower limit of its own is full sooner.
+pub const ATLAS_MAX_ROWS: u32 = 8192;
+
+/// The fewest frames between two rebuilds of a full glyph atlas
+/// ([`StageCompositor::rebuild_full_atlas`]): about ten seconds of one display that redraws
+/// every frame, and no time at all of one that is idle (frames are drawn for events, not on a
+/// clock). Counted in glyph syncs, of which each output's frame and each capture is one, so
+/// with several outputs it is fewer frames of each.
+pub const ATLAS_REBUILD_MIN_FRAMES: u32 = 600;
+
+/// An atlas found full again within this many glyph syncs of its rebuild was filled by what is
+/// on screen alone (each output's frame is one sync): rebuilding it again would change
+/// nothing, so nobody is asked to keep drawing for it.
+const ATLAS_REFILLED_AT_ONCE_SYNCS: u32 = 4;
+
+/// How many rebuilds in a row a host is asked to keep drawing frames for
+/// ([`StageCompositor::atlas_rebuild_pending`]). A rebuild that leaves the atlas with room for
+/// [`ATLAS_REBUILD_MIN_FRAMES`] syncs starts the count again. Past this many, something keeps
+/// filling the atlas that more frames do not cure (output that never stops, a screen across
+/// several outputs that cannot fit, a font that no longer loads): it is still rebuilt when
+/// due, with the frames that events bring.
+const ATLAS_REBUILDS_FORCED: u8 = 8;
+
 /// Multi-output 3D `wgpu` compositor sharing one [`GpuContext`], one [`DerivedPipelines`] cache,
 /// and one [`SharedGlyphAtlas`] across 1..N outputs and peer 3D hosts.
 pub struct StageCompositor {
@@ -980,6 +1009,24 @@ pub struct StageCompositor {
     shared_atlas: Arc<Mutex<SharedGlyphAtlas>>,
     /// High-water `font_atlas.slot_count()` recorded for `ComposeStats::glyph_texels_uploaded`.
     last_synced_slots: u32,
+    /// The shared atlas had no room for the glyphs of the last frame synced
+    /// ([`glyph_text::SharedGlyphAtlas::is_full`]).
+    atlas_full: bool,
+    /// Frames rendered since the atlas was last loaded or replaced (saturating).
+    frames_since_atlas_reload: u32,
+    /// The atlas was full again straight after its last rebuild
+    /// ([`ATLAS_REFILLED_AT_ONCE_SYNCS`]).
+    atlas_refilled_at_once: bool,
+    /// Rebuilds tried since the atlas last had room for a whole wait
+    /// ([`ATLAS_REBUILDS_FORCED`]; saturating).
+    atlas_rebuilds_in_a_row: u8,
+    /// The terminal rows cached so far may hold slots that never reached the GPU (those of
+    /// the frame that filled the atlas): dropped before the next frame is planned.
+    terminal_rows_stale: bool,
+    /// Someone else has the shared atlas ([`Self::shared_atlas`], or it came from outside) and
+    /// may hold slot numbers of it: rebuilding a full one is then theirs to do
+    /// ([`Self::rebuild_full_atlas`]).
+    atlas_handed_out: AtomicBool,
     draw_bgl: wgpu::BindGroupLayout,
     quad_bgl: wgpu::BindGroupLayout,
     shapes_layout: wgpu::PipelineLayout,
@@ -1092,13 +1139,15 @@ impl StageCompositor {
         shared_atlas: Arc<Mutex<SharedGlyphAtlas>>,
         family: FamilyId,
     ) -> Self {
-        Self::init_inner(
+        let mut compositor = Self::init_inner(
             gpu,
             target_format,
             shared_pipelines,
             shared_atlas,
             Some(family),
-        )
+        );
+        *compositor.atlas_handed_out.get_mut() = true;
+        compositor
     }
 
     fn init_inner(
@@ -1108,6 +1157,7 @@ impl StageCompositor {
         shared_atlas: Arc<Mutex<SharedGlyphAtlas>>,
         family_opt: Option<FamilyId>,
     ) -> Self {
+        lock_or_recover(&shared_atlas).set_max_rows(ATLAS_MAX_ROWS);
         let device = &gpu.device;
         let footprint = gpu.profile.glyph_footprint();
         let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
@@ -1232,6 +1282,12 @@ impl StageCompositor {
             shared_pipelines,
             shared_atlas,
             last_synced_slots,
+            atlas_full: false,
+            frames_since_atlas_reload: u32::MAX,
+            atlas_refilled_at_once: false,
+            atlas_rebuilds_in_a_row: 0,
+            terminal_rows_stale: false,
+            atlas_handed_out: AtomicBool::new(false),
             draw_bgl,
             quad_bgl,
             shapes_layout,
@@ -1290,8 +1346,19 @@ impl StageCompositor {
     }
 
     /// The shared GPU glyph + sparse colour-emoji atlas (`@group(1)`).
+    ///
+    /// Whoever takes it can resolve glyphs through it and keep their slot numbers, which this
+    /// compositor has no way to void. So from the first call on, a full atlas is no longer
+    /// rebuilt by the compositor on its own: the caller does it, at the start of a frame
+    /// ([`Self::rebuild_full_atlas`]), and has its own holders resolve again.
     #[must_use]
     pub fn shared_atlas(&self) -> &Arc<Mutex<SharedGlyphAtlas>> {
+        if !self.atlas_handed_out.swap(true, Ordering::Relaxed) {
+            log::info!(
+                "glyph-compose: the glyph atlas was handed out; its holder rebuilds it when it \
+                 fills"
+            );
+        }
         &self.shared_atlas
     }
 
@@ -1482,57 +1549,152 @@ impl StageCompositor {
         }
         if weight_changed {
             self.text_config.font_weight = next.font_weight;
-            if let Some(active_fam) = self.font_metrics.as_ref().map(|m| m.family) {
-                let (existing_emoji, prev_family_name) = {
-                    let shared = self.lock_atlas();
-                    let name = shared
-                        .font_atlas()
-                        .family_ids()
-                        .into_iter()
-                        .find(|&id| shared.font_atlas().family_id(id) == Some(active_fam))
-                        .map(str::to_owned);
-                    (shared.emoji_source().cloned(), name)
+            self.reload_font_atlas(gpu, next.font_weight);
+        }
+    }
+
+    /// Loads the active family again at `font_weight` and puts the fresh atlas in the shared
+    /// one's place, keeping the family and the emoji source. Every slot number handed out
+    /// before is void afterwards: this compositor forgets its own (terminal rows, the coverage
+    /// cache), and the caller sees the shared atlas's generation move and has everything else
+    /// that holds slots resolve again. Returns whether the atlas was replaced.
+    fn reload_font_atlas(&mut self, gpu: &GpuContext, font_weight: f32) -> bool {
+        let Some(active_fam) = self.font_metrics.as_ref().map(|m| m.family) else {
+            return false;
+        };
+        let (existing_emoji, prev_family_name) = {
+            let shared = self.lock_atlas();
+            let name = shared
+                .font_atlas()
+                .family_ids()
+                .into_iter()
+                .find(|&id| shared.font_atlas().family_id(id) == Some(active_fam))
+                .map(str::to_owned);
+            (shared.emoji_source().cloned(), name)
+        };
+        match load_stage_font_with_family_weight_and_emoji(
+            None,
+            prev_family_name.as_deref(),
+            font_weight,
+            existing_emoji,
+        ) {
+            Ok(fresh) => {
+                let (fresh_atlas, fresh_family, _emoji) = fresh.into_parts();
+                let (new_metrics, synced_slots) = {
+                    let pipelines = lock_or_recover(&self.shared_pipelines);
+                    let mut shared = lock_or_recover(&self.shared_atlas);
+                    shared.replace_font_atlas(
+                        &gpu.device,
+                        &gpu.queue,
+                        pipelines.layouts(),
+                        fresh_atlas,
+                    );
+                    let m = StageFontMetrics::from_atlas(
+                        shared.font_atlas(),
+                        fresh_family,
+                        shared.emoji_source().cloned(),
+                    );
+                    (m, shared.font_atlas().slot_count())
                 };
-                match load_stage_font_with_family_weight_and_emoji(
-                    None,
-                    prev_family_name.as_deref(),
-                    next.font_weight,
-                    existing_emoji,
-                ) {
-                    Ok(fresh) => {
-                        let (fresh_atlas, fresh_family, _emoji) = fresh.into_parts();
-                        let (new_metrics, synced_slots) = {
-                            let pipelines = lock_or_recover(&self.shared_pipelines);
-                            let mut shared = lock_or_recover(&self.shared_atlas);
-                            shared.replace_font_atlas(
-                                &gpu.device,
-                                &gpu.queue,
-                                pipelines.layouts(),
-                                fresh_atlas,
-                            );
-                            let m = StageFontMetrics::from_atlas(
-                                shared.font_atlas(),
-                                fresh_family,
-                                shared.emoji_source().cloned(),
-                            );
-                            (m, shared.font_atlas().slot_count())
-                        };
-                        self.last_synced_slots = synced_slots;
-                        self.font_metrics = Some(new_metrics);
-                        self.terminals.clear();
-                        if let Some(cache) = self.glyph_cache.as_mut() {
-                            cache.atlas.clear();
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "glyph-compose: font reload at wght={} failed ({e}); keeping previous font",
-                            next.font_weight
-                        );
-                    }
+                self.last_synced_slots = synced_slots;
+                self.font_metrics = Some(new_metrics);
+                self.terminals.clear();
+                if let Some(cache) = self.glyph_cache.as_mut() {
+                    cache.atlas.clear();
                 }
+                self.atlas_full = false;
+                self.atlas_refilled_at_once = false;
+                self.terminal_rows_stale = false;
+                self.frames_since_atlas_reload = 0;
+                true
+            }
+            Err(e) => {
+                log::warn!(
+                    "glyph-compose: font reload at wght={font_weight} failed ({e}); keeping \
+                     previous font"
+                );
+                false
             }
         }
+    }
+
+    /// What every frame does first about the glyph atlas.
+    fn begin_frame_atlas(&mut self, gpu: &GpuContext) {
+        // An atlas nobody else has is rebuilt here when it has run out of room: every slot
+        // number there is belongs to this compositor, which resolves again as it plans the
+        // frame. One that was handed out is its holder's to rebuild.
+        if !self.atlas_handed_out.load(Ordering::Relaxed) {
+            self.rebuild_full_atlas(gpu);
+        }
+        // The terminal rows cached before the atlas froze were encoded with slots the freeze
+        // has since withdrawn.
+        if std::mem::take(&mut self.terminal_rows_stale) {
+            self.terminals.clear();
+        }
+    }
+
+    /// Whether the shared glyph atlas has run out of room and it is time to rebuild it
+    /// ([`Self::rebuild_full_atlas`] would). Costs nothing: read from what the last frame's
+    /// glyph sync found.
+    #[must_use]
+    pub fn atlas_rebuild_due(&self) -> bool {
+        self.atlas_full && self.frames_since_atlas_reload >= ATLAS_REBUILD_MIN_FRAMES
+    }
+
+    /// Whether the host should keep drawing frames for the atlas's sake: it is full, so glyphs
+    /// are missing from what is shown, and a rebuild will put them back once it is due
+    /// ([`Self::atlas_rebuild_due`], at the start of a frame). Frames are drawn for events, and
+    /// a screen that fills the atlas and then sits still would otherwise wait for one. `false`
+    /// when the last rebuild was filled again at once (the screen itself does not fit), and
+    /// after `ATLAS_REBUILDS_FORCED` rebuilds in a row with no room for a whole wait between
+    /// them: drawing more frames for either would only burn them.
+    #[must_use]
+    pub fn atlas_rebuild_pending(&self) -> bool {
+        self.atlas_full
+            && !self.atlas_refilled_at_once
+            && self.atlas_rebuilds_in_a_row < ATLAS_REBUILDS_FORCED
+    }
+
+    /// Gets the shared glyph atlas its room back when it has run out
+    /// ([`glyph_text::SharedGlyphAtlas::is_full`]): loads the font again and replaces the atlas,
+    /// as a font weight change does, so only what is drawn from now on takes room. Until then
+    /// a full atlas draws what it already held, a cluster new to it as its first letter, and
+    /// a glyph new to it not at all.
+    ///
+    /// Not more often than every [`ATLAS_REBUILD_MIN_FRAMES`] frames: a single screen can hold
+    /// more distinct clusters than the device has rows for, and rebuilding for it every frame
+    /// would stall every window for nothing. Returns whether the atlas was replaced.
+    ///
+    /// The compositor calls this itself at the start of each frame for as long as nobody else
+    /// has the atlas. A host that took it ([`Self::shared_atlas`]) calls it instead, at the
+    /// start of a frame, and then does what it does after a font weight change (the shared
+    /// atlas's generation has moved).
+    pub fn rebuild_full_atlas(&mut self, gpu: &GpuContext) -> bool {
+        if !self.atlas_rebuild_due() {
+            return false;
+        }
+        log::warn!(
+            "glyph-compose: the glyph atlas is full; rebuilding it from the glyphs now on screen"
+        );
+        // Counted from this attempt even if the font does not load, so a failure is not retried
+        // at every frame.
+        self.frames_since_atlas_reload = 0;
+        self.atlas_rebuilds_in_a_row = self.atlas_rebuilds_in_a_row.saturating_add(1);
+        self.reload_font_atlas(gpu, self.text_config.font_weight)
+    }
+
+    /// [`Self::rebuild_full_atlas`] without the wait between two rebuilds, for a host about to
+    /// let something resolve a great many glyphs at once (a repo scene as it loads): against a
+    /// full atlas it would get none of them. Returns whether the atlas was replaced.
+    pub fn rebuild_full_atlas_now(&mut self, gpu: &GpuContext) -> bool {
+        // Asked of the atlas itself: another holder's sync may have filled it since this
+        // compositor last drew a frame.
+        if !self.lock_atlas().is_full() {
+            return false;
+        }
+        self.atlas_full = true;
+        self.frames_since_atlas_reload = u32::MAX;
+        self.rebuild_full_atlas(gpu)
     }
 
     /// Whether the GPU adapter supports the shared coverage cache required by
@@ -2212,6 +2374,7 @@ impl StageCompositor {
         if passes.is_empty() {
             return;
         }
+        self.begin_frame_atlas(gpu);
         self.render_index += 1;
         let mut batch_stats = ComposeStats::default();
         let mut batch_sync = SyncStats::default();
@@ -2624,6 +2787,7 @@ impl StageCompositor {
         preserve_state: bool,
         preserve_background: bool,
     ) {
+        self.begin_frame_atlas(gpu);
         let saved_stats = preserve_state.then_some(self.stats);
         let saved_sync = preserve_state.then(|| self.last_terminal_sync_stats.clone());
         let saved_uploads = preserve_state.then_some((
@@ -3468,8 +3632,22 @@ impl StageCompositor {
             let cur_slots = shared.font_atlas().slot_count();
             let _rebound = shared.sync(&gpu.device, &gpu.queue, pipelines.layouts());
             let new_curves = shared.banded().curve_texel_count();
+            // Out of room, and frozen with it: the atlas hands out nothing new until it is
+            // rebuilt (`rebuild_full_atlas`), and nothing of the frames that filled it that
+            // did not fit. Rows encoded in those frames may hold such slots.
+            if shared.is_full() {
+                if !self.atlas_full {
+                    self.atlas_refilled_at_once =
+                        self.frames_since_atlas_reload < ATLAS_REFILLED_AT_ONCE_SYNCS;
+                    self.terminal_rows_stale = true;
+                }
+                self.atlas_full = true;
+            } else if self.frames_since_atlas_reload >= ATLAS_REBUILD_MIN_FRAMES {
+                self.atlas_rebuilds_in_a_row = 0;
+            }
             (cur_slots, new_curves.saturating_sub(prev_curves))
         };
+        self.frames_since_atlas_reload = self.frames_since_atlas_reload.saturating_add(1);
         let added_slots = cur_slots.saturating_sub(self.last_synced_slots);
         self.last_synced_slots = cur_slots;
         let uploaded = u64::from(added_slots) + u64::from(added_curves);

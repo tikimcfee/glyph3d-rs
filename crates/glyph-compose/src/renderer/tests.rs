@@ -4503,6 +4503,9 @@ fn gpu_shared_atlas_constructor_shares_single_atlas_and_stays_under_10_mib() {
         Arc::clone(&shared_atlas),
         family,
     );
+    // An atlas that came from outside is its owner's to rebuild when it fills, from the start.
+    assert!(comp_a.atlas_handed_out.load(Ordering::Relaxed));
+    assert!(comp_b.atlas_handed_out.load(Ordering::Relaxed));
     assert!(Arc::ptr_eq(comp_a.shared_atlas(), comp_b.shared_atlas()));
     assert!(Arc::ptr_eq(
         comp_a.shared_pipelines(),
@@ -5463,6 +5466,541 @@ fn gpu_render_batch_splits_duplicate_terminal_window_id_without_corruption() {
         blue_in_b > 50 && red_in_b == 0,
         "pass B must stay blue: red={red_in_b} blue={blue_in_b}"
     );
+}
+
+/// A screen of letters under stacks of combining marks, every stack new, fills the shared glyph
+/// atlas; so does a program that prints them for long enough. Text already resolved keeps
+/// drawing, new stacks come out as their letters, no texture the device would refuse is asked
+/// for, and the atlas gets its room back when the compositor rebuilds it: at once the first
+/// time, then not before `ATLAS_REBUILD_MIN_FRAMES` frames have passed. A terminal drawn before
+/// a rebuild draws the same after it.
+#[test]
+fn gpu_a_full_glyph_atlas_keeps_drawing_and_is_rebuilt_from_what_is_on_screen() {
+    use term_cells::CLUSTER_BASE;
+
+    const HW: u32 = 320;
+    const HH: u32 = 80;
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    // A budget this test can fill in a few frames: 16 rows of curves.
+    comp.shared_atlas().lock().unwrap().set_max_rows(16);
+
+    // Lit pixels of one line of HUD text.
+    let render = |comp: &mut StageCompositor, text: &str, font_px: f32| -> usize {
+        let mut list = UiDrawList::new(HW as f32, HH as f32);
+        list.texts.push(UiText {
+            pos: [8.0, 8.0],
+            text: text.to_owned(),
+            color: [1.0, 1.0, 1.0, 1.0],
+            font_px,
+            max_width: None,
+            z: 0.1,
+        });
+        let layers = [HudLayerDraw {
+            layer_id: LayerSurfaceId(440),
+            rect: Rect2D::new(0.0, 0.0, HW as f32, HH as f32),
+            draw_list: &list,
+        }];
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: StageCamera {
+                target: Vec3::new(HW as f32 / 2.0, -(HH as f32) / 2.0, 0.0),
+                ..StageCamera::default()
+            },
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            windows: &[],
+            hud_layers: &layers,
+            drag_hint: None,
+            glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+        };
+        let rgba = comp.render_to_rgba(&gpu, HW, HH, &frame);
+        rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 96).count()
+    };
+    // A terminal window, as the pixels it draws.
+    let sc = scene();
+    let screen = terminal_screen();
+    let draw_terminal = |comp: &mut StageCompositor, id: u64, screen: &Screen| -> Vec<u8> {
+        let windows = [WindowDraw {
+            id: WindowId(id),
+            transform: sc.term,
+            bounds: TERM_BOUNDS,
+            clip: Some(ClipBox::from_slab(sc.term, TERM_BOUNDS)),
+            focused: true,
+            urgent: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen,
+                cell_size: CELL,
+                cursor_visible: false,
+                selection: None,
+            },
+            overlays: &[],
+            glyph_mode: None,
+        }];
+        let frame = ComposeFrame {
+            output_id: OutputId(2),
+            camera: ortho_camera(),
+            clear_color: CLEAR,
+            windows: &windows,
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, W, H, &frame)
+    };
+    let terminal = |comp: &mut StageCompositor| draw_terminal(comp, 441, &screen);
+    let lit = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 96).count();
+    let marks: Vec<char> = (0x0300u32..0x0370).filter_map(char::from_u32).collect();
+    // `count` letters, each under a stack of twelve marks that spells its number.
+    let stacks = |from: usize, count: usize| -> String {
+        let m = marks.len();
+        let mut s = String::new();
+        for n in from..from + count {
+            s.push('a');
+            for digit in [n % m, (n / m) % m] {
+                s.push(marks[digit]);
+            }
+            for k in 0..10 {
+                s.push(marks[(k * 7 + 3) % m]);
+            }
+        }
+        s
+    };
+    // Draws new stacks, forty to a frame, until the atlas is full: how many it drew.
+    let fill = |comp: &mut StageCompositor, from: usize| -> usize {
+        let mut drawn = 0usize;
+        while !comp.shared_atlas().lock().unwrap().is_full() {
+            assert!(drawn < 20_000, "{drawn} stacks fit in 16 rows of curves");
+            let _ = render(comp, &stacks(from + drawn, 40), 12.0);
+            drawn += 40;
+        }
+        drawn
+    };
+    let idle_frames = |comp: &mut StageCompositor| {
+        for _ in 0..ATLAS_REBUILD_MIN_FRAMES {
+            let _ = render(comp, "x", 12.0);
+        }
+    };
+
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let plain = render(&mut comp, "HELLO", 40.0);
+    assert!(plain > 400, "plain text drew {plain} lit pixels");
+    // The bare letter is drawn before the atlas fills, as letters on a real screen are: a
+    // glyph first asked for once it is full has no room either, and draws nothing.
+    let bare = render(&mut comp, "a", 40.0);
+    assert!(bare > 40, "a bare letter drew {bare} lit pixels");
+    let terminal_before = terminal(&mut comp);
+    assert!(!comp.atlas_rebuild_due());
+
+    let first_stack = render(&mut comp, &stacks(0, 1), 40.0);
+    assert!(
+        first_stack > bare,
+        "a stack with room drew {first_stack} lit pixels, its letter alone {bare}"
+    );
+    let drawn = fill(&mut comp, 1);
+    assert!(
+        comp.atlas_rebuild_pending(),
+        "nobody is asked to draw the frame that would rebuild it"
+    );
+    let generation = comp.shared_atlas().lock().unwrap().generation();
+    {
+        // Frozen from the first slot that did not fit: of the forty stacks that filled it,
+        // some are on the GPU and the rest are not.
+        let shared = comp.shared_atlas().lock().unwrap();
+        let from = shared.font_atlas().frozen_from();
+        assert_eq!(from, Some(shared.uploaded_slots()));
+        assert!(from.is_some_and(|from| from < shared.font_atlas().slot_count()));
+    }
+    // Full: what was resolved before still draws, marks and all.
+    assert_eq!(render(&mut comp, "HELLO", 40.0), plain);
+    assert_eq!(terminal(&mut comp), terminal_before);
+    assert_eq!(render(&mut comp, "a", 40.0), bare);
+    assert_eq!(render(&mut comp, &stacks(0, 1), 40.0), first_stack);
+    // A glyph first asked for now has no room: it draws nothing (not somebody else's curves).
+    assert_eq!(render(&mut comp, "\u{0416}", 40.0), 0);
+    // A stack first asked for now draws as its letter. So does the last of the stacks that
+    // filled the atlas, which has a slot the GPU never got: nobody is handed it again.
+    let frozen_stack = render(&mut comp, &stacks(1_000_000, 1), 40.0);
+    assert_eq!(
+        frozen_stack, bare,
+        "a stack new to a full atlas is not its bare letter"
+    );
+    let filling_stack = render(&mut comp, &stacks(drawn, 1), 40.0);
+    assert_eq!(
+        filling_stack, bare,
+        "a stack of the frame that filled the atlas drew {filling_stack} lit pixels, its \
+         letter {bare}"
+    );
+    assert_eq!(comp.shared_atlas().lock().unwrap().generation(), generation);
+
+    // Rebuilt: room again, the same stack has its marks, and the terminal draws as it did
+    // (from slots resolved anew: the old numbers mean other glyphs now).
+    assert!(comp.atlas_rebuild_due());
+    assert!(comp.rebuild_full_atlas(&gpu));
+    {
+        let shared = comp.shared_atlas().lock().unwrap();
+        assert!(!shared.is_full() && shared.font_atlas().frozen_from().is_none());
+        assert!(
+            shared.generation() > generation,
+            "nobody is told the slots are void"
+        );
+    }
+    assert!(!comp.atlas_rebuild_pending());
+    let marked = render(&mut comp, &stacks(1_000_000, 1), 40.0);
+    assert!(
+        marked > bare,
+        "the rebuilt atlas drew {marked} pixels, the bare letter {bare}"
+    );
+    assert_eq!(render(&mut comp, "HELLO", 40.0), plain);
+    assert_eq!(terminal(&mut comp), terminal_before);
+    assert!(
+        render(&mut comp, "\u{0416}", 40.0) > 40,
+        "and a new glyph has room"
+    );
+
+    // With room, nothing is due however many frames pass.
+    idle_frames(&mut comp);
+    assert!(!comp.atlas_rebuild_due() && !comp.rebuild_full_atlas(&gpu));
+
+    // A terminal whose new stacks fill the atlas (thirty of them, after thirty others; about
+    // forty-seven fit). That frame encodes its rows with slots the GPU never gets, and a
+    // terminal's rows are kept from frame to frame: these are encoded again in the next,
+    // where each such stack is its letter.
+    let mut stack_screen = Screen::new(20, 6);
+    stack_screen.default_bg = rgb(0x10, 0x14, 0x1c);
+    stack_screen.row_mut(1)[0] = Cell {
+        content: 'a' as u32,
+        fg: rgb(255, 255, 255),
+        ..Cell::BLANK
+    };
+    stack_screen.cursor.visible = false;
+    let letter_alone = lit(&draw_terminal(&mut comp, 442, &stack_screen));
+    assert!(letter_alone > 10, "one letter lit {letter_alone} pixels");
+    let _ = render(&mut comp, &stacks(6_000_000, 30), 12.0);
+    assert!(!comp.shared_atlas().lock().unwrap().is_full());
+    for row in [0, 2] {
+        for col in 0..15 {
+            let index = stack_screen.clusters.len();
+            stack_screen.clusters.push(stacks(5_000_000 + index, 1));
+            stack_screen.row_mut(row)[col] = Cell {
+                content: CLUSTER_BASE + index as u32,
+                fg: rgb(255, 255, 255),
+                ..Cell::BLANK
+            };
+        }
+        stack_screen.touch_row(row);
+    }
+    let filling = lit(&draw_terminal(&mut comp, 442, &stack_screen));
+    assert!(
+        comp.shared_atlas().lock().unwrap().is_full(),
+        "sixty stacks fit in 16 rows of curves"
+    );
+    let after = lit(&draw_terminal(&mut comp, 442, &stack_screen));
+    assert!(
+        after > filling,
+        "the rows of the frame that filled the atlas were kept as they were encoded: \
+         {filling} lit pixels then, {after} a frame later"
+    );
+    assert_eq!(
+        lit(&draw_terminal(&mut comp, 442, &stack_screen)),
+        after,
+        "and it is steady from then on"
+    );
+    idle_frames(&mut comp);
+    assert!(comp.rebuild_full_atlas(&gpu));
+    let rebuilt = lit(&draw_terminal(&mut comp, 442, &stack_screen));
+    assert!(
+        rebuilt > after,
+        "rebuilt, the stacks have their marks back: {after} lit pixels before, {rebuilt} after"
+    );
+    assert!(!comp.shared_atlas().lock().unwrap().is_full());
+
+    // Full again, long after the last rebuild: rebuilt at once. Full again straight after
+    // that: not rebuilt at every frame, only once enough of them have passed.
+    idle_frames(&mut comp);
+    fill(&mut comp, 2_000_000);
+    assert!(comp.rebuild_full_atlas(&gpu));
+    fill(&mut comp, 3_000_000);
+    assert!(!comp.atlas_rebuild_due() && !comp.rebuild_full_atlas(&gpu));
+    idle_frames(&mut comp);
+    assert!(comp.atlas_rebuild_due() && comp.rebuild_full_atlas(&gpu));
+    assert_eq!(terminal(&mut comp), terminal_before);
+    // A host that cannot wait (it is about to load a repo scene) has it rebuilt at once, if
+    // it is full.
+    assert!(!comp.rebuild_full_atlas_now(&gpu), "an atlas with room");
+    fill(&mut comp, 3_500_000);
+    assert!(!comp.atlas_rebuild_due());
+    assert!(comp.rebuild_full_atlas_now(&gpu));
+    assert!(!comp.shared_atlas().lock().unwrap().is_full());
+    assert_eq!(terminal(&mut comp), terminal_before);
+
+    // One frame that alone holds more stacks than there is room for: full again at once.
+    // Drawing more frames would not help it, so none is asked for; it is still rebuilt once
+    // enough frames have come by for other reasons.
+    let _ = render(&mut comp, &stacks(4_000_000, 2_000), 12.0);
+    assert!(comp.shared_atlas().lock().unwrap().is_full());
+    assert!(
+        !comp.atlas_rebuild_pending(),
+        "frames are asked for on behalf of a screen that cannot fit"
+    );
+    assert!(!comp.atlas_rebuild_due());
+    idle_frames(&mut comp);
+    assert!(comp.atlas_rebuild_due() && comp.rebuild_full_atlas(&gpu));
+    assert_eq!(terminal(&mut comp), terminal_before);
+
+    // The atlas filled by someone else's sync since this compositor last drew (a scene's own
+    // renderer): asked to rebuild it now, the compositor looks at the atlas, not at what it
+    // remembers of it.
+    {
+        let family = comp.active_family().expect("the active family");
+        let pipelines = comp.shared_pipelines().lock().unwrap();
+        let mut shared = comp.shared_atlas().lock().unwrap();
+        let mut n = 8_000_000;
+        while !shared.is_full() {
+            let _ =
+                shared
+                    .font_atlas_mut()
+                    .cluster(family, glyph_font::Face::Regular, &stacks(n, 1));
+            let _ = shared.sync(&gpu.device, &gpu.queue, pipelines.layouts());
+            n += 1;
+        }
+    }
+    assert!(!comp.atlas_rebuild_due() && !comp.atlas_rebuild_pending());
+    assert!(comp.rebuild_full_atlas_now(&gpu));
+    assert!(!comp.shared_atlas().lock().unwrap().is_full());
+
+    // Something that fills the atlas again inside every wait (output that never stops, a font
+    // that no longer loads): a host is asked to keep drawing for eight rebuilds in a row and
+    // then no more, though the atlas is still rebuilt. Room for a whole wait starts the count
+    // again.
+    idle_frames(&mut comp);
+    let refill = |comp: &mut StageCompositor, from: usize| {
+        // Not at once: a few frames first, as a screen that fits would draw.
+        for _ in 0..ATLAS_REFILLED_AT_ONCE_SYNCS {
+            let _ = render(comp, "x", 12.0);
+        }
+        fill(comp, from);
+    };
+    for round in 0..usize::from(ATLAS_REBUILDS_FORCED) {
+        refill(&mut comp, 9_000_000 + 10_000 * round);
+        assert!(comp.atlas_rebuild_pending(), "rebuild {round} in a row");
+        assert!(comp.rebuild_full_atlas_now(&gpu));
+    }
+    refill(&mut comp, 9_500_000);
+    assert!(
+        !comp.atlas_rebuild_pending(),
+        "frames are asked for without end"
+    );
+    assert!(comp.rebuild_full_atlas_now(&gpu));
+    idle_frames(&mut comp);
+    refill(&mut comp, 9_600_000);
+    assert!(comp.atlas_rebuild_pending());
+
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "the device refused something: {error:?}");
+}
+
+/// A host that draws in batches from the coverage cache and never takes the atlas, as the
+/// tablet's does. Full, the atlas is rebuilt by the compositor itself as the next frame
+/// begins, and no more often than a rebuild is due; while it is full, the frame after the one
+/// that filled it draws a letter where that one drew nothing.
+#[test]
+fn gpu_a_compositor_that_kept_its_atlas_rebuilds_it_as_a_frame_begins() {
+    use term_cells::CLUSTER_BASE;
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    if !comp.supports_glyph_cache() {
+        eprintln!("skipping: this adapter has no format for the coverage cache");
+        return;
+    }
+    comp.set_glyph_mode(GlyphRenderMode::CachedAtlas);
+    // Stage's budget is on from the start. This test swaps it for one it can fill in a few
+    // frames: 16 rows of curves (about 47 stacks).
+    assert_eq!(comp.lock_atlas().max_rows(), ATLAS_MAX_ROWS);
+    comp.lock_atlas().set_max_rows(16);
+
+    let color = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("kept atlas target"),
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&Default::default());
+    let depth_view = glyph_gpu::create_depth(&gpu.device, STAGE_DEPTH_FORMAT, W, H);
+    let sc = scene();
+    // One batch of one pass: a line of HUD text, over a terminal if there is one. The lit
+    // pixels it drew.
+    let frame = |comp: &mut StageCompositor, text: &str, font_px: f32, screen: Option<&Screen>| {
+        let mut list = UiDrawList::new(W as f32, H as f32);
+        list.texts.push(UiText {
+            pos: [8.0, 300.0],
+            text: text.to_owned(),
+            color: [1.0, 1.0, 1.0, 1.0],
+            font_px,
+            max_width: None,
+            z: 0.1,
+        });
+        let layers = [HudLayerDraw {
+            layer_id: LayerSurfaceId(450),
+            rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),
+            draw_list: &list,
+        }];
+        let windows: Vec<WindowDraw<'_>> = screen
+            .map(|screen| WindowDraw {
+                id: WindowId(451),
+                transform: sc.term,
+                bounds: TERM_BOUNDS,
+                clip: Some(ClipBox::from_slab(sc.term, TERM_BOUNDS)),
+                focused: true,
+                urgent: false,
+                kill_arm_progress: 0.0,
+                opacity: 1.0,
+                title_bar: None,
+                content: WindowContent::Terminal {
+                    screen,
+                    cell_size: CELL,
+                    cursor_visible: false,
+                    selection: None,
+                },
+                overlays: &[],
+                glyph_mode: None,
+            })
+            .into_iter()
+            .collect();
+        let compose = ComposeFrame {
+            output_id: OutputId(1),
+            camera: ortho_camera(),
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            windows: &windows,
+            hud_layers: &layers,
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        let target = StageTarget {
+            color_view: &color_view,
+            depth_view: &depth_view,
+            color_format: OFFSCREEN_FORMAT,
+            width: W,
+            height: H,
+            scale_factor: 1.0,
+        };
+        comp.render_batch(&gpu, &[StageBatchPass::new(target, compose)]);
+        let rgba = read_pixels(&gpu, &color).expect("read the frame back");
+        rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 96).count()
+    };
+    let marks: Vec<char> = (0x0300u32..0x0370).filter_map(char::from_u32).collect();
+    // `count` letters, each under a stack of twelve marks that spells its number.
+    let stacks = |from: usize, count: usize| -> String {
+        let m = marks.len();
+        let mut s = String::new();
+        for n in from..from + count {
+            s.push('a');
+            for digit in [n % m, (n / m) % m] {
+                s.push(marks[digit]);
+            }
+            for k in 0..10 {
+                s.push(marks[(k * 7 + 3) % m]);
+            }
+        }
+        s
+    };
+    let full = |comp: &StageCompositor| comp.lock_atlas().is_full();
+
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let bare = frame(&mut comp, "a", 40.0, None);
+    assert!(bare > 40, "a bare letter drew {bare} lit pixels");
+    let marked = frame(&mut comp, &stacks(0, 1), 40.0, None);
+    assert!(
+        marked > bare,
+        "a stack drew {marked} lit pixels, its letter {bare}"
+    );
+
+    // Full. The next frame begins by rebuilding the atlas, so a stack nobody has drawn before
+    // has its marks at once, and what was drawn before draws as it did.
+    let mut drawn = 1;
+    while !full(&comp) {
+        assert!(drawn < 20_000, "{drawn} stacks fit in 16 rows of curves");
+        let _ = frame(&mut comp, &stacks(drawn, 40), 12.0, None);
+        drawn += 40;
+    }
+    let generation = comp.lock_atlas().generation();
+    assert!(comp.atlas_rebuild_pending());
+    let fresh = frame(&mut comp, &stacks(1_000_000, 1), 40.0, None);
+    assert!(
+        fresh > bare,
+        "a new stack drew {fresh} lit pixels in the frame after the atlas filled, its letter \
+         {bare}: the atlas was not rebuilt"
+    );
+    assert!(!full(&comp) && comp.lock_atlas().generation() > generation);
+    assert!(!comp.atlas_rebuild_pending());
+    assert_eq!(frame(&mut comp, "a", 40.0, None), bare);
+    assert_eq!(frame(&mut comp, &stacks(0, 1), 40.0, None), marked);
+
+    // Full again straight away, by a terminal's rows this time (thirty stacks after thirty
+    // others). No rebuild is due yet, so the atlas stays full for now: the frame that filled
+    // it drew nothing for the stacks that did not fit, and the next draws their letters.
+    let mut screen = Screen::new(20, 6);
+    screen.default_bg = rgb(0x10, 0x14, 0x1c);
+    screen.row_mut(1)[0] = Cell {
+        content: 'a' as u32,
+        fg: rgb(255, 255, 255),
+        ..Cell::BLANK
+    };
+    screen.cursor.visible = false;
+    let _ = frame(&mut comp, &stacks(6_000_000, 30), 12.0, Some(&screen));
+    assert!(!full(&comp));
+    for row in [0, 2] {
+        for col in 0..15 {
+            let index = screen.clusters.len();
+            screen.clusters.push(stacks(5_000_000 + index, 1));
+            screen.row_mut(row)[col] = Cell {
+                content: CLUSTER_BASE + index as u32,
+                fg: rgb(255, 255, 255),
+                ..Cell::BLANK
+            };
+        }
+        screen.touch_row(row);
+    }
+    let filling = frame(&mut comp, "", 12.0, Some(&screen));
+    assert!(full(&comp), "sixty stacks fit in 16 rows of curves");
+    let after = frame(&mut comp, "", 12.0, Some(&screen));
+    assert!(
+        after > filling,
+        "the rows of the frame that filled the atlas were kept as they were encoded: \
+         {filling} lit pixels then, {after} a frame later"
+    );
+    assert!(full(&comp), "the atlas is rebuilt at every frame");
+    assert_eq!(
+        frame(&mut comp, &stacks(3_000_000, 1), 40.0, None),
+        bare,
+        "a stack new to a full atlas is not its bare letter"
+    );
+
+    // Enough frames later it is rebuilt, unasked, and the terminal's stacks have their marks.
+    for _ in 0..ATLAS_REBUILD_MIN_FRAMES {
+        let _ = frame(&mut comp, "x", 12.0, None);
+    }
+    assert!(!full(&comp), "a full atlas was left as it was");
+    let rebuilt = frame(&mut comp, "", 12.0, Some(&screen));
+    assert!(
+        rebuilt > after,
+        "rebuilt, the stacks have their marks back: {after} lit pixels before, {rebuilt} after"
+    );
+    assert!(!full(&comp));
+
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "the device refused something: {error:?}");
 }
 
 #[test]
