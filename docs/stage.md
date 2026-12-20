@@ -191,12 +191,16 @@ A terminal that is not shown, or whose output is occluded or has no size, is tol
 keeps the one screen it handed over and its daemon sends no more until it is drawn again. The
 first frame after it is revealed may show that last screen; the fresh one follows.
 
-So is a terminal on an output whose surface could not be acquired. After a bounded number of
-tries (`MAX_ACQUIRE_TIMEOUT_RETRIES`, `MAX_ACQUIRE_RECONFIGURE_RETRIES`) the output is held
-(`OutputDrawState::acquire_held`): nothing asks it to redraw, and nothing is granted for it.
-It is tried once more, after its surface is configured again, on an event that can have
-changed things: a resize or a scale change, an un-occlude, a key, click, wheel or focus on
-that window, a redraw the OS asks for. A frame that presents ends the hold.
+So is a terminal on an output whose surface could not be acquired. An acquire that times out
+(the GPU or the compositor did not come back within a second) is simply tried again: the
+output stays due, nothing is granted meanwhile, and the wait itself paces the attempts. A
+surface that is lost or outdated beyond `MAX_ACQUIRE_RECONFIGURE_RETRIES` reconfigurations, a
+validation error, or a swapchain that says it is occluded puts the output on hold
+(`OutputDrawState::acquire_hold`; logged, and shown by `stagectl tree` as `acquire_held` with
+its cause): nothing asks it to redraw, and nothing is granted for it. It is tried once more
+on an event that can have changed things: a resize or a scale change, an un-occlude, a key,
+click, wheel or focus on that window, a redraw the OS asks for. A frame that presents ends
+the hold.
 `stagectl tree` shows a terminal's `publishes`, `cells_frames`, `room_waits` and `grants`.
 
 `crates/term-session/src/coalesce.rs` and `session/worker.rs` (`settle_credit`) hold the rule,
