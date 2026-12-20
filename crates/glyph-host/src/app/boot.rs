@@ -54,6 +54,8 @@ impl StageApp {
         self.start_fleet_bridge();
         self.init_palette_and_clipboard(event_loop);
         self.start_watchers();
+        self.wm
+            .set_titlebar_height(self.live_config.theme.titlebar_height);
         self.sync_text_render_config();
         self.sync_macos_option_as_alt();
         let preloaded_state = self.reopen_saved_terminals();
@@ -491,10 +493,9 @@ impl StageApp {
                 let saved_px = self.pane_font_sizes.get(&key).copied();
                 let _ = term.set_font_size_override(saved_px, None);
                 if let Some(&win_id) = self.wm.surface_window.get(&sid) {
-                    if let Some(win) = self.wm.windows.get_mut(&win_id) {
-                        win.constraints =
-                            glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;
-                    }
+                    let fresh_constraints =
+                        glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;
+                    self.wm.set_window_constraints(win_id, fresh_constraints);
                 }
             }
         }

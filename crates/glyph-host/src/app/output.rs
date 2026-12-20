@@ -184,6 +184,7 @@ impl StageApp {
     pub(super) fn forget_output(&mut self, closed: OutputId) {
         self.outputs.remove(&closed);
         self.metrics.remove_output(closed);
+        let dock_was_resizing = self.dock.is_resizing();
         let (_, dock_committed) = self.dock.clear_output(closed);
         if dock_committed {
             self.commit_dock_config();
@@ -194,7 +195,10 @@ impl StageApp {
         if self.alt_orbit_drag.is_some_and(|(o, _)| o == closed) {
             self.alt_orbit_drag = None;
         }
-        self.drag.cancel();
+        let _ = self.cancel_window_drag();
+        if dock_was_resizing {
+            self.flush_live_drag_resizes();
+        }
         self.settings.on_blur();
         self.guide.on_blur();
         self.wm.dispatch(WmAction::RemoveOutput(closed));

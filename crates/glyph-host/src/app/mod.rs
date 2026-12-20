@@ -313,13 +313,14 @@ impl StageApp {
     }
 
     #[cfg(test)]
-    pub(super) fn with_pace(
+    pub(super) fn with_hub_options(
         opts: StageOptions,
         wake: Arc<dyn Fn() + Send + Sync>,
         launcher: AppLauncher,
-        pace: term_session::PublishPace,
+        options: term_session::HubOptions,
     ) -> Self {
-        let terms = terminals::StageTerminals::with_pace(&opts.termd_ns, Arc::clone(&wake), pace);
+        let terms =
+            terminals::StageTerminals::with_hub_options(&opts.termd_ns, Arc::clone(&wake), options);
         Self::with_terminals(opts, wake, launcher, terms)
     }
 
@@ -348,6 +349,9 @@ impl StageApp {
             initial_plugin: opts.ui_plugin.clone(),
         });
         let (repo_load_tx, repo_load_rx) = mpsc::channel();
+        let live_config = StageLiveConfig::default();
+        let mut wm = WmState::new();
+        wm.set_titlebar_height(live_config.theme.titlebar_height);
         Self {
             opts,
             wake,
@@ -359,7 +363,7 @@ impl StageApp {
             pending_paste_reqs: HashMap::new(),
             next_clipboard_req_id: 1,
             screens: ScreenSet::new(),
-            wm: WmState::new(),
+            wm,
             animator: WindowAnimator::new(),
             drag: DragController::new(),
             dock: DockController::default(),
@@ -369,7 +373,7 @@ impl StageApp {
             pane_font_sizes: BTreeMap::new(),
             config_path,
             isolated_config_seed,
-            live_config: StageLiveConfig::default(),
+            live_config,
             config_gen: 0,
             shader_gen: 0,
             shader_errors: BTreeMap::new(),

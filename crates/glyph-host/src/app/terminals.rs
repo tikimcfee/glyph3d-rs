@@ -101,6 +101,16 @@ impl StageTerminals {
             client_name: crate::TERMD_CLIENT_NAME.to_owned(),
             ..HubOptions::new(pace)
         };
+        Self::with_hub_options(namespace, wake, options)
+    }
+
+    pub(super) fn with_hub_options(
+        namespace: &str,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        options: HubOptions,
+    ) -> Self {
+        #[cfg(test)]
+        let pace = options.pace;
         Self {
             dir: TerminalDirectory::new(options, wake),
             local: Target::namespace(namespace),

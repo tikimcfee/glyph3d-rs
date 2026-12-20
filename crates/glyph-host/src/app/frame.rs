@@ -313,13 +313,15 @@ impl StageApp {
                                 if let Some(u) = urgent {
                                     win.flags.urgent = u;
                                 }
-                                if let Some(c) = constraints {
-                                    win.constraints = c;
-                                }
                                 (tc, uc, cc)
                             } else {
                                 (false, false, false)
                             };
+                        if constraints_changed {
+                            if let Some(c) = constraints {
+                                self.wm.set_window_constraints(win_id, c);
+                            }
+                        }
                         if title_changed || urgent_changed || constraints_changed {
                             any_changed |= self.mark_outputs_for_window_meta(
                                 win_id,
@@ -444,11 +446,24 @@ impl StageApp {
     }
 
     pub(super) fn is_live_resizing_window(&self, win_id: WindowId) -> bool {
-        if self.dock.is_resizing() {
-            return true;
+        self.dock.is_resizing() || self.wm.is_window_resizing(win_id)
+    }
+
+    /// Cancel any active or pending window drag/resize in both [`DragController`] and [`WmState`],
+    /// draining the resulting `ConfigureWindow { resizing: false }` effects and flushing any
+    /// throttled live-drag PTY resizes immediately. Returns `true` if a drag was active.
+    pub(super) fn cancel_window_drag(&mut self) -> bool {
+        let was_active = self.drag.is_active();
+        let was_resizing = self.drag.is_resizing();
+        self.drag.cancel();
+        let wm_cancelled = self.wm.cancel_resize_drag();
+        if wm_cancelled {
+            self.drain_wm_effects();
         }
-        let ws = self.wm.window_workspace.get(&win_id).copied();
-        self.drag.is_resizing_window(win_id, ws)
+        if was_resizing || wm_cancelled {
+            self.flush_live_drag_resizes();
+        }
+        was_active || wm_cancelled
     }
 
     /// Synchronize each terminal provider's `size_easing` gate (A2) with `WindowAnimator`:
@@ -586,6 +601,9 @@ impl StageApp {
         let _ = self.kill_arm.cancel_target(&kill_target);
         self.pointer_router.clear_window(window);
         self.drag.clear_window(window);
+        if self.drag.is_resizing() && !self.wm.has_active_resize_drag() {
+            self.drag.cancel();
+        }
         self.animator.forget(window);
         self.window_titlebars.remove(&window);
         self.titlebar_cache.remove(&window);

@@ -186,6 +186,7 @@ impl StageApp {
                     for wm_action in ev.actions {
                         self.dispatch_wm_action(wm_action);
                     }
+                    self.drain_wm_effects();
                     self.set_output_cursor(output_id, ev.cursor.to_winit_cursor());
                 }
             }

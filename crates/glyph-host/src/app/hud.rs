@@ -598,16 +598,20 @@ impl StageApp {
         ) {
             let _ = self.kill_arm.cancel();
         }
-        if self.drag.is_active() {
-            self.drag.cancel();
+        if self.cancel_window_drag() {
             self.set_output_cursor(output_id, CursorIcon::Default);
         }
+        let dock_was_resizing = self.dock.is_resizing();
         let (dock_was_active, dock_committed) = self.dock.clear_interaction();
         if dock_was_active {
             self.set_output_cursor(output_id, CursorIcon::Default);
         }
         if dock_committed {
             self.commit_dock_config();
+            self.drain_wm_effects();
+        }
+        if dock_was_resizing {
+            self.flush_live_drag_resizes();
         }
         self.settings.on_blur();
         self.guide.on_blur();

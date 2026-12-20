@@ -544,9 +544,9 @@ impl StageApp {
                     .cell_height
                     .clamp(MIN_TERMINAL_CELL_HEIGHT, MAX_TERMINAL_CELL_HEIGHT)
                     .round();
-                // For floating terminals, defer `send_size` until after `wm.relayout_all()` re-
-                // clamps outer bounds to the new `(step_x, step_y)` so we send 1 exact resize and
-                // never delay-pop outer bounds on a later unrelated click!
+                // For floating terminals, defer `send_size` until after
+                // `wm.set_window_constraints` re-clamps outer bounds to the new `(step_x, step_y)`
+                // so we send 1 exact resize and never delay-pop outer bounds on a later click!
                 let send_immediately = !is_floating;
                 if send_immediately {
                     term.set_font_aspect(font_aspect);
@@ -590,16 +590,17 @@ impl StageApp {
                 let fallback_name = term.id().to_owned();
                 let had_pending_zoom_debounce = term.has_pending_zoom_resize();
 
-                let mut floating_constraints_changed = false;
-                if let Some(win) = self.wm.windows.get_mut(&win_id) {
-                    if win.constraints != fresh_constraints {
-                        win.constraints = fresh_constraints;
-                        floating_constraints_changed = is_floating;
-                    }
+                let constraints_changed = self
+                    .wm
+                    .windows
+                    .get(&win_id)
+                    .is_some_and(|w| w.constraints != fresh_constraints);
+                let floating_constraints_changed = constraints_changed && is_floating;
+                if constraints_changed {
+                    self.wm.set_window_constraints(win_id, fresh_constraints);
                 }
                 if !matches!(action, ZoomAction::Get) && is_floating {
                     if floating_constraints_changed {
-                        self.wm.relayout_all();
                         let mode = if had_pending_zoom_debounce {
                             super::frame::ConfigureResizeMode::ScaleDefer
                         } else {
@@ -1130,23 +1131,20 @@ impl StageApp {
     fn toggle_settings(&mut self, output_id: OutputId) {
         if !self.settings.is_open() {
             let _ = self.kill_arm.cancel();
-            let mut ended_resize = false;
-            if self.drag.is_active() {
-                ended_resize |= self.drag.is_resizing();
-                self.drag.cancel();
+            if self.cancel_window_drag() {
                 self.set_output_cursor(output_id, CursorIcon::Default);
             }
             if self.dock.is_dragging() {
-                ended_resize |= self.dock.is_resizing();
+                let dock_was_resizing = self.dock.is_resizing();
                 let (_, dock_committed) = self.dock.clear_interaction();
                 if dock_committed {
                     self.commit_dock_config();
                     self.drain_wm_effects();
                 }
+                if dock_was_resizing {
+                    self.flush_live_drag_resizes();
+                }
                 self.set_output_cursor(output_id, CursorIcon::Default);
-            }
-            if ended_resize {
-                self.flush_live_drag_resizes();
             }
             if self.palette.is_open() {
                 self.palette.close();
@@ -1162,23 +1160,20 @@ impl StageApp {
     fn toggle_guide(&mut self, output_id: OutputId) {
         if !self.guide.is_open() {
             let _ = self.kill_arm.cancel();
-            let mut ended_resize = false;
-            if self.drag.is_active() {
-                ended_resize |= self.drag.is_resizing();
-                self.drag.cancel();
+            if self.cancel_window_drag() {
                 self.set_output_cursor(output_id, CursorIcon::Default);
             }
             if self.dock.is_dragging() {
-                ended_resize |= self.dock.is_resizing();
+                let dock_was_resizing = self.dock.is_resizing();
                 let (_, dock_committed) = self.dock.clear_interaction();
                 if dock_committed {
                     self.commit_dock_config();
                     self.drain_wm_effects();
                 }
+                if dock_was_resizing {
+                    self.flush_live_drag_resizes();
+                }
                 self.set_output_cursor(output_id, CursorIcon::Default);
-            }
-            if ended_resize {
-                self.flush_live_drag_resizes();
             }
             if self.palette.is_open() {
                 self.palette.close();
@@ -1383,14 +1378,14 @@ impl StageApp {
             self.pointer_output = None;
         }
         self.alt_orbit_drag = None;
-        let ended_resize = self.drag.is_resizing() || self.dock.is_resizing();
-        self.drag.cancel();
+        let dock_was_resizing = self.dock.is_resizing();
+        let _ = self.cancel_window_drag();
         let (_, dock_committed) = self.dock.clear_interaction();
         if dock_committed {
             self.commit_dock_config();
             self.drain_wm_effects();
         }
-        if ended_resize {
+        if dock_was_resizing {
             self.flush_live_drag_resizes();
         }
         if self.kill_arm.cancel() {
@@ -1726,11 +1721,7 @@ impl StageApp {
                 self.screens.mark_redraw_all();
             }
             KeyRoute::CancelWindowDrag => {
-                let was_resizing = self.drag.is_resizing();
-                self.drag.cancel();
-                if was_resizing {
-                    self.flush_live_drag_resizes();
-                }
+                let _ = self.cancel_window_drag();
                 self.set_output_cursor(output_id, CursorIcon::Default);
                 self.screens.mark_redraw_all();
             }

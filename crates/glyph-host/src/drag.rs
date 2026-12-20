@@ -490,9 +490,12 @@ fn compute_resized_rect(
         .get(&window)
         .map(|w| w.constraints)
         .unwrap_or_default();
+    let chrome = wm.titlebar_height().max(0.0);
 
     let min_w = constraints.min_width.max(FLOAT_MIN_WIDTH).min(out_max_w);
-    let min_h = constraints.min_height.max(FLOAT_MIN_HEIGHT).min(out_max_h);
+    let min_h = (constraints.min_height + chrome)
+        .max(FLOAT_MIN_HEIGHT)
+        .min(out_max_h);
     let max_w = constraints
         .max_width
         .unwrap_or(out_max_w)
@@ -500,6 +503,7 @@ fn compute_resized_rect(
         .max(min_w);
     let max_h = constraints
         .max_height
+        .map(|mh| mh + chrome)
         .unwrap_or(out_max_h)
         .min(out_max_h)
         .max(min_h);
@@ -510,6 +514,7 @@ fn compute_resized_rect(
     } else {
         max_h
     };
+    let h_cap = if edge.has_north() { max_north_h } else { max_h };
     let raw_w = if edge.has_east() {
         (start_rect.width + delta.x).clamp(min_w, max_w)
     } else if edge.has_west() {
@@ -525,7 +530,19 @@ fn compute_resized_rect(
         start_rect.height
     };
 
-    let (clamped_w, clamped_h) = constraints.clamp_size(raw_w, raw_h);
+    let (clamped_w, mut clamped_h) = constraints.clamp_size_with_chrome_inset(raw_w, raw_h, chrome);
+    if clamped_h < FLOAT_MIN_HEIGHT {
+        if let Some(sy) = constraints.step_y.filter(|&s| s.is_finite() && s > 0.0) {
+            let needed_content = (FLOAT_MIN_HEIGHT - chrome).max(constraints.min_height);
+            let snapped_up = (needed_content / sy).ceil() * sy;
+            let within_max = constraints
+                .max_height
+                .is_none_or(|mh| snapped_up <= mh.max(constraints.min_height));
+            if within_max && snapped_up + chrome <= h_cap {
+                clamped_h = snapped_up + chrome;
+            }
+        }
+    }
     let final_w = if edge.has_east() || edge.has_west() {
         clamped_w.clamp(FLOAT_MIN_WIDTH.min(max_w), max_w)
     } else {
@@ -606,20 +623,6 @@ impl DragController {
                 | DragState::ResizeColumnSeam { .. }
                 | DragState::ResizeStackSeam { .. }
         )
-    }
-
-    /// Whether `win` (on `workspace`) is currently being resized directly by an active drag.
-    #[must_use]
-    pub fn is_resizing_window(&self, win: WindowId, workspace: Option<WorkspaceId>) -> bool {
-        match self.state {
-            DragState::ResizeFloating { window, .. } => window == win,
-            DragState::ResizeColumnSeam { workspace: ws, .. }
-            | DragState::ResizeStackSeam { workspace: ws, .. } => workspace == Some(ws),
-            DragState::Idle
-            | DragState::PendingTileDrag { .. }
-            | DragState::TileReorder { .. }
-            | DragState::MoveFloating { .. } => false,
-        }
     }
 
     /// The drop-target rectangle (world, Y down) while a tiled window is being reordered, on the
@@ -932,7 +935,10 @@ impl DragController {
                             start_rect,
                         };
                         return DragEvent {
-                            actions: vec![WmAction::RaiseFloating(win_id)],
+                            actions: vec![
+                                WmAction::RaiseFloating(win_id),
+                                WmAction::BeginResizeFloating(win_id),
+                            ],
                             consumed: true,
                             cursor: edge.cursor_hint(),
                         };
@@ -974,7 +980,10 @@ impl DragController {
                             start_rect,
                         };
                         return DragEvent {
-                            actions: vec![WmAction::RaiseFloating(win_id)],
+                            actions: vec![
+                                WmAction::RaiseFloating(win_id),
+                                WmAction::BeginResizeFloating(win_id),
+                            ],
                             consumed: true,
                             cursor: edge.cursor_hint(),
                         };
@@ -1016,7 +1025,7 @@ impl DragController {
                     at: now,
                     screen_px,
                 });
-                match gutter.orientation {
+                let begin_action = match gutter.orientation {
                     GutterOrientation::Vertical => {
                         let mid_x = gutter.rect.x + gutter.rect.width * 0.5;
                         self.state = DragState::ResizeColumnSeam {
@@ -1027,6 +1036,9 @@ impl DragController {
                             grab_offset_x: local_px.x - mid_x,
                             start_screen_px: screen_px,
                         };
+                        WmAction::BeginResizeColumnSeam {
+                            left_col: gutter.col,
+                        }
                     }
                     GutterOrientation::Horizontal => {
                         if let Some(top_idx) = gutter.row {
@@ -1040,13 +1052,17 @@ impl DragController {
                                 grab_offset_y: local_px.y - mid_y,
                                 start_screen_px: screen_px,
                             };
+                            WmAction::BeginResizeStackSeam {
+                                col: gutter.col,
+                                top_idx,
+                            }
                         } else {
                             return DragEvent::default();
                         }
                     }
-                }
+                };
                 return DragEvent {
-                    actions: Vec::new(),
+                    actions: vec![begin_action],
                     consumed: true,
                     cursor,
                 };
@@ -1196,7 +1212,10 @@ impl DragController {
             start_rect,
         };
         DragEvent {
-            actions: vec![WmAction::RaiseFloating(win_id)],
+            actions: vec![
+                WmAction::RaiseFloating(win_id),
+                WmAction::BeginResizeFloating(win_id),
+            ],
             consumed: true,
             cursor: edge.cursor_hint(),
         }
@@ -1336,7 +1355,11 @@ impl DragController {
             } => {
                 if !wm.is_floating_window(window) {
                     self.state = DragState::Idle;
-                    return DragEvent::default();
+                    return DragEvent {
+                        actions: vec![WmAction::EndResizeDrag],
+                        consumed: false,
+                        cursor: DragCursorHint::Default,
+                    };
                 }
                 if output != output_id {
                     return DragEvent {
@@ -1404,7 +1427,11 @@ impl DragController {
                     .flatten()
                 else {
                     self.state = DragState::Idle;
-                    return DragEvent::default();
+                    return DragEvent {
+                        actions: vec![WmAction::EndResizeDrag],
+                        consumed: false,
+                        cursor: DragCursorHint::Default,
+                    };
                 };
                 let Some((_, local_px)) =
                     screen_to_output_local(wm, output_id, screen_px, viewport, camera)
@@ -1462,7 +1489,11 @@ impl DragController {
                     .flatten()
                 else {
                     self.state = DragState::Idle;
-                    return DragEvent::default();
+                    return DragEvent {
+                        actions: vec![WmAction::EndResizeDrag],
+                        consumed: false,
+                        cursor: DragCursorHint::Default,
+                    };
                 };
                 let Some((_, local_px)) =
                     screen_to_output_local(wm, output_id, screen_px, viewport, camera)
@@ -1561,8 +1592,22 @@ impl DragController {
             }
             DragState::MoveFloating {
                 button: drag_btn, ..
+            } => {
+                if button != drag_btn {
+                    return DragEvent {
+                        actions: Vec::new(),
+                        consumed: false,
+                        cursor: self.current_cursor(),
+                    };
+                }
+                self.state = DragState::Idle;
+                DragEvent {
+                    actions: Vec::new(),
+                    consumed: true,
+                    cursor: DragCursorHint::Default,
+                }
             }
-            | DragState::ResizeFloating {
+            DragState::ResizeFloating {
                 button: drag_btn, ..
             }
             | DragState::ResizeColumnSeam {
@@ -1580,7 +1625,7 @@ impl DragController {
                 }
                 self.state = DragState::Idle;
                 DragEvent {
-                    actions: Vec::new(),
+                    actions: vec![WmAction::EndResizeDrag],
                     consumed: true,
                     cursor: DragCursorHint::Default,
                 }
@@ -1912,7 +1957,15 @@ mod tests {
             );
             assert!(ev_p.consumed);
             assert_eq!(ev_p.cursor, want_cursor);
-            assert_eq!(ev_p.actions, vec![WmAction::RaiseFloating(w2)]);
+            assert_eq!(
+                ev_p.actions,
+                vec![
+                    WmAction::RaiseFloating(w2),
+                    WmAction::BeginResizeFloating(w2),
+                ]
+            );
+            apply(&mut wm, &ev_p);
+            assert!(wm.windows[&w2].flags.resizing);
 
             let ev_m = drag.on_mouse_move(out_id, grab_pt + delta, VP, &cam, &wm);
             apply(&mut wm, &ev_m);
@@ -1959,7 +2012,10 @@ mod tests {
                 }
             }
 
-            drag.on_mouse_release(out_id, grab_pt, VP, &cam, &wm, MouseButton::Left);
+            let ev_rel = drag.on_mouse_release(out_id, grab_pt, VP, &cam, &wm, MouseButton::Left);
+            assert_eq!(ev_rel.actions, vec![WmAction::EndResizeDrag]);
+            apply(&mut wm, &ev_rel);
+            assert!(!wm.windows[&w2].flags.resizing);
             assert!(!drag.is_active());
         }
     }
@@ -2290,6 +2346,16 @@ mod tests {
         );
         assert!(ev_p.consumed);
         assert_eq!(ev_p.cursor, DragCursorHint::ColResize);
+        assert_eq!(
+            ev_p.actions,
+            vec![WmAction::BeginResizeColumnSeam {
+                left_col: v_gutter.col
+            }]
+        );
+        apply(&mut wm, &ev_p);
+        assert!(wm.windows[&w1].flags.resizing);
+        assert!(wm.windows[&w2].flags.resizing);
+        assert!(wm.windows[&w3].flags.resizing);
         assert_eq!(drag.direct_snap_workspace(), Some(ws_id));
 
         let ev_m = drag.on_mouse_move(out_id, v_mid + Vec2::new(180.0, 0.0), VP, &cam, &wm);
@@ -2309,6 +2375,11 @@ mod tests {
             MouseButton::Left,
         );
         assert!(ev_r.consumed);
+        assert_eq!(ev_r.actions, vec![WmAction::EndResizeDrag]);
+        apply(&mut wm, &ev_r);
+        assert!(!wm.windows[&w1].flags.resizing);
+        assert!(!wm.windows[&w2].flags.resizing);
+        assert!(!wm.windows[&w3].flags.resizing);
         assert!(!drag.is_active());
         assert_eq!(drag.direct_snap_workspace(), None);
 
@@ -2340,11 +2411,22 @@ mod tests {
             t1,
         );
         assert!(ev_hp.consumed && ev_hp.cursor == DragCursorHint::RowResize);
+        assert_eq!(
+            ev_hp.actions,
+            vec![WmAction::BeginResizeStackSeam {
+                col: h_gutter2.col,
+                top_idx: h_gutter2.row.unwrap(),
+            }]
+        );
+        apply(&mut wm, &ev_hp);
+        assert!(!wm.windows[&w1].flags.resizing);
+        assert!(wm.windows[&w2].flags.resizing);
+        assert!(wm.windows[&w3].flags.resizing);
         let ev_hm = drag.on_mouse_move(out_id, h_mid2 + Vec2::new(0.0, 110.0), VP, &cam, &wm);
         apply(&mut wm, &ev_hm);
         close(wm.windows[&w2].bounds.height, h2_before + 110.0);
         close(wm.windows[&w3].bounds.height, h3_before - 110.0);
-        let _ = drag.on_mouse_release(
+        let ev_hr = drag.on_mouse_release(
             out_id,
             h_mid2 + Vec2::new(0.0, 110.0),
             VP,
@@ -2352,6 +2434,10 @@ mod tests {
             &wm,
             MouseButton::Left,
         );
+        assert_eq!(ev_hr.actions, vec![WmAction::EndResizeDrag]);
+        apply(&mut wm, &ev_hr);
+        assert!(!wm.windows[&w2].flags.resizing);
+        assert!(!wm.windows[&w3].flags.resizing);
 
         // 4. Double-click on the moved vertical gutter dispatches EqualizeSplits and restores 50/50!
         let v_gutter2 = wm
@@ -2378,8 +2464,17 @@ mod tests {
             StageModKey::Super,
             t2,
         );
-        assert!(ev_c1.consumed && ev_c1.actions.is_empty());
-        let _ = drag.on_mouse_release(out_id, v_mid2, VP, &cam, &wm, MouseButton::Left);
+        assert!(ev_c1.consumed);
+        assert_eq!(
+            ev_c1.actions,
+            vec![WmAction::BeginResizeColumnSeam {
+                left_col: v_gutter2.col
+            }]
+        );
+        apply(&mut wm, &ev_c1);
+        let ev_c1_rel = drag.on_mouse_release(out_id, v_mid2, VP, &cam, &wm, MouseButton::Left);
+        assert_eq!(ev_c1_rel.actions, vec![WmAction::EndResizeDrag]);
+        apply(&mut wm, &ev_c1_rel);
 
         let ev_c2 = drag.on_mouse_press_at(
             out_id,

@@ -108,12 +108,12 @@ fn with_captured_tracing<R>(f: impl FnOnce(&SharedLogBuf) -> R) -> R {
     tracing::subscriber::with_default(subscriber, || f(&buf))
 }
 
-const WAIT: Duration = Duration::from_secs(10);
+pub(super) const WAIT: Duration = Duration::from_secs(10);
 
-struct ShortScratch(PathBuf);
+pub(super) struct ShortScratch(PathBuf);
 
 impl ShortScratch {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = PathBuf::from(format!("/tmp/g3d-s2-{tag}-{}-{n}", std::process::id()));
@@ -126,7 +126,7 @@ impl ShortScratch {
         Self(dir)
     }
 
-    fn sock(&self) -> PathBuf {
+    pub(super) fn sock(&self) -> PathBuf {
         self.0.join("termd.sock")
     }
 }
@@ -138,7 +138,7 @@ impl Drop for ShortScratch {
 }
 
 #[derive(Default)]
-struct WakeSignal {
+pub(super) struct WakeSignal {
     seq: Mutex<u64>,
     cv: Condvar,
 }
@@ -148,7 +148,7 @@ impl WakeSignal {
         *self.seq.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn waker(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+    pub(super) fn waker(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
         let w = Arc::clone(self);
         Arc::new(move || {
             *w.seq.lock().unwrap_or_else(|e| e.into_inner()) += 1;
@@ -156,7 +156,7 @@ impl WakeSignal {
         })
     }
 
-    fn wait_until(&self, limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    pub(super) fn wait_until(&self, limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + limit;
         let mut seen = *self.seq.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -188,23 +188,25 @@ enum ClientFrame {
 }
 
 /// Scripted protocol 1.14 mock `g3d-termd` supporting `terminals_follow`, `cells` subscribe,
-/// `EVENT state`, `EVENT bell`, `CELLS` frames, and recording every `CREDIT` / `INPUT` frame.
-struct MockTermd114 {
+/// `EVENT state`, `EVENT bell`, `CELLS` frames, and recording every `CREDIT` / `INPUT` / `resize`.
+pub(super) struct MockTermd114 {
     writer: Arc<Mutex<UnixStream>>,
     sent: mpsc::Receiver<ClientFrame>,
+    resizes: mpsc::Receiver<(u32, u16, u16)>,
     next_frame_id: HashMap<u32, u64>,
     next_seq: HashMap<u32, u64>,
     next_state_ver: HashMap<u32, u64>,
     marker: u8,
 }
 
-struct MockPending {
+pub(super) struct MockPending {
     writer_rx: mpsc::Receiver<Arc<Mutex<UnixStream>>>,
     sent_rx: mpsc::Receiver<ClientFrame>,
+    resize_rx: mpsc::Receiver<(u32, u16, u16)>,
 }
 
 impl MockPending {
-    fn connected(self) -> MockTermd114 {
+    pub(super) fn connected(self) -> MockTermd114 {
         let writer = self
             .writer_rx
             .recv_timeout(WAIT)
@@ -212,6 +214,7 @@ impl MockPending {
         MockTermd114 {
             writer,
             sent: self.sent_rx,
+            resizes: self.resize_rx,
             next_frame_id: HashMap::new(),
             next_seq: HashMap::new(),
             next_state_ver: HashMap::new(),
@@ -261,10 +264,29 @@ fn mock_welcome() -> Welcome {
 
 impl MockTermd114 {
     fn start(sock: PathBuf, term_ids: &[&str]) -> MockPending {
+        Self::start_with_opts(sock, term_ids, "attach", (80, 24))
+    }
+
+    pub(super) fn start_owned(
+        sock: PathBuf,
+        term_ids: &[&str],
+        initial_size: (u16, u16),
+    ) -> MockPending {
+        Self::start_with_opts(sock, term_ids, "own", initial_size)
+    }
+
+    fn start_with_opts(
+        sock: PathBuf,
+        term_ids: &[&str],
+        subscribe_role: &'static str,
+        initial_size: (u16, u16),
+    ) -> MockPending {
         let listener = UnixListener::bind(&sock).expect("bind mock 1.14 socket");
         let ids: Vec<String> = term_ids.iter().map(|s| (*s).to_owned()).collect();
         let (writer_tx, writer_rx) = mpsc::channel();
         let (sent_tx, sent_rx) = mpsc::channel();
+        let (resize_tx, resize_rx) = mpsc::channel();
+        let (init_cols, init_rows) = initial_size;
         thread::spawn(move || {
             let Ok((mut s, _)) = listener.accept() else {
                 return;
@@ -308,8 +330,8 @@ impl MockTermd114 {
                                             "pid": 100 + idx,
                                             "argv": ["sh"],
                                             "cwd": "/tmp",
-                                            "cols": 80,
-                                            "rows": 24,
+                                            "cols": init_cols,
+                                            "rows": init_rows,
                                             "title": id,
                                             "label": "",
                                             "alt": false,
@@ -325,13 +347,29 @@ impl MockTermd114 {
                                 let h = next_handle.fetch_add(1, Ordering::Relaxed);
                                 serde_json::json!({
                                     "handle": h,
-                                    "role": "attach",
+                                    "role": subscribe_role,
                                     "seq": 0,
-                                    "cols": 80,
-                                    "rows": 24,
+                                    "cols": init_cols,
+                                    "rows": init_rows,
                                     "generation": 1,
                                     "created_at": 5,
                                 })
+                            }
+                            Some("resize") => {
+                                if let (Some(h), Some(c), Some(r)) =
+                                    (v["handle"].as_u64(), v["cols"].as_u64(), v["rows"].as_u64())
+                                {
+                                    let _ = resize_tx.send((h as u32, c as u16, r as u16));
+                                }
+                                serde_json::json!({})
+                            }
+                            Some("take") => {
+                                if let (Some(h), Some(c), Some(r)) =
+                                    (v["handle"].as_u64(), v["cols"].as_u64(), v["rows"].as_u64())
+                                {
+                                    let _ = resize_tx.send((h as u32, c as u16, r as u16));
+                                }
+                                serde_json::json!({ "role": "own" })
                             }
                             _ => serde_json::json!({}),
                         };
@@ -350,7 +388,11 @@ impl MockTermd114 {
                 }
             }
         });
-        MockPending { writer_rx, sent_rx }
+        MockPending {
+            writer_rx,
+            sent_rx,
+            resize_rx,
+        }
     }
 
     fn send_bytes(&self, bytes: &[u8]) {
@@ -366,6 +408,22 @@ impl MockTermd114 {
     }
 
     fn send_state_with_title(&mut self, handle: u32, bracketed_paste: bool, title: &str) {
+        self.send_state_full(handle, 80, 24, "attach", bracketed_paste, title);
+    }
+
+    pub(super) fn send_state_sized(&mut self, handle: u32, cols: u16, rows: u16, role: &str) {
+        self.send_state_full(handle, cols, rows, role, false, "t");
+    }
+
+    fn send_state_full(
+        &mut self,
+        handle: u32,
+        cols: u16,
+        rows: u16,
+        role: &str,
+        bracketed_paste: bool,
+        title: &str,
+    ) {
         let ver = self.next_state_ver.entry(handle).or_insert(0);
         *ver += 1;
         let ev = serde_json::json!({
@@ -373,8 +431,8 @@ impl MockTermd114 {
             "ver": *ver,
             "generation": 1,
             "created_at": 5,
-            "cols": 80,
-            "rows": 24,
+            "cols": cols,
+            "rows": rows,
             "modes": {
                 "alt": false,
                 "mouse": false,
@@ -389,7 +447,7 @@ impl MockTermd114 {
             "last_writer": null,
             "you": {
                 "conn": 7,
-                "role": "attach",
+                "role": role,
                 "transient": false,
                 "lease": null,
                 "suspended": false,
@@ -431,7 +489,14 @@ impl MockTermd114 {
         self.send_cells_row0_with_flags(handle, seq_val, 1, flags, text);
     }
 
-    fn send_cells_sized_row0(&mut self, handle: u32, cols: u16, rows: u16, full: bool, text: &str) {
+    pub(super) fn send_cells_sized_row0(
+        &mut self,
+        handle: u32,
+        cols: u16,
+        rows: u16,
+        full: bool,
+        text: &str,
+    ) {
         let fid = self.next_frame_id.entry(handle).or_insert(0);
         if full {
             *fid = 1;
@@ -542,16 +607,36 @@ impl MockTermd114 {
         }
     }
 
-    fn expect_credit_for(&self, handle: u32) {
+    pub(super) fn expect_credit_for(&self, handle: u32) {
         let got = self
             .sent
             .recv_timeout(WAIT)
             .expect("expected CREDIT from Stage");
         assert_eq!(got, ClientFrame::Credit(handle, Some(1)));
     }
+
+    pub(super) fn try_recv_credit(&self) -> Option<u32> {
+        match self.sent.try_recv().ok()? {
+            ClientFrame::Credit(h, add) => {
+                assert_eq!(add, Some(1), "each CREDIT frame grants 1");
+                Some(h)
+            }
+            ClientFrame::Input(_, _) => None,
+        }
+    }
+
+    pub(super) fn next_resize(&self) -> (u32, u16, u16) {
+        self.resizes
+            .recv_timeout(WAIT)
+            .expect("expected resize request from Stage")
+    }
+
+    pub(super) fn try_next_resize(&self) -> Option<(u32, u16, u16)> {
+        self.resizes.try_recv().ok()
+    }
 }
 
-fn term_row0(app: &StageApp, sid: SurfaceId) -> String {
+pub(super) fn term_row0(app: &StageApp, sid: SurfaceId) -> String {
     let screen = app.providers[&sid]
         .as_provider()
         .cell_screen()
@@ -634,7 +719,7 @@ fn wait_publishes_at_least(app: &StageApp, sid: SurfaceId, target: u64, what: &s
     );
 }
 
-fn term_handle(app: &StageApp, sid: SurfaceId) -> u32 {
+pub(super) fn term_handle(app: &StageApp, sid: SurfaceId) -> u32 {
     match app.providers.get(&sid) {
         Some(HostProvider::Terminal(t)) => t.live_handle_for_test().expect("live handle"),
         _ => panic!("not a live terminal"),
@@ -715,7 +800,7 @@ fn assert_still_parked(
     );
 }
 
-fn tick_until(
+pub(super) fn tick_until(
     app: &mut StageApp,
     wake: &WakeSignal,
     clock: &mut Instant,
@@ -732,7 +817,7 @@ fn tick_until(
     );
 }
 
-fn open_mock_terminal_on(
+pub(super) fn open_mock_terminal_on(
     app: &mut StageApp,
     group: &Target,
     ws: WorkspaceId,

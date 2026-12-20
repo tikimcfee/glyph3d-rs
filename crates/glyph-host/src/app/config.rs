@@ -195,7 +195,7 @@ impl StageApp {
         // `terminal.cell_height` together sends 1 resize instead of 2!
         let font_aspect = self.compositor_font_aspect();
         let mut cell_resized_terminals: Vec<SurfaceId> = Vec::new();
-        let mut floating_constraints_changed = false;
+        let mut updated_constraints: Vec<(WindowId, glyph_wm::SizeConstraints)> = Vec::new();
         for (&sid, provider) in &mut self.providers {
             if let HostProvider::Terminal(term) = provider {
                 let aspect_changed = term.set_font_aspect_deferred_resize(font_aspect, now);
@@ -206,18 +206,18 @@ impl StageApp {
                 let fresh_constraints =
                     glyph_port::SurfaceProvider::meta(term.as_ref()).constraints;
                 if let Some(&win_id) = self.wm.surface_window.get(&sid) {
-                    if let Some(win) = self.wm.windows.get_mut(&win_id) {
-                        if win.constraints != fresh_constraints {
-                            win.constraints = fresh_constraints;
-                            if self.wm.is_floating_window(win_id) {
-                                floating_constraints_changed = true;
-                            }
-                        }
-                    }
+                    updated_constraints.push((win_id, fresh_constraints));
                 }
             }
         }
         self.live_config = next.clone();
+        // Sync WM titlebar height BEFORE constraints & relayout so floating terminals snap
+        // content height (`outer_h - titlebar_height`) to exact multiples of `step_y`.
+        let wm_tb_changed = (self.wm.titlebar_height() - next.theme.titlebar_height).abs() > 1e-4;
+        self.wm.set_titlebar_height(next.theme.titlebar_height);
+        for (win_id, fresh_constraints) in updated_constraints {
+            self.wm.set_window_constraints(win_id, fresh_constraints);
+        }
         self.wm.apply_config(next.wm.clone());
         self.animator.set_config(next.anim.clone());
         self.screens
@@ -229,10 +229,8 @@ impl StageApp {
         if compose_3d_changed {
             self.clear_user_orbits();
         }
-        if titlebar_height_changed {
+        if titlebar_height_changed && !wm_tb_changed {
             self.wm.force_reconfigure_all();
-        } else if floating_constraints_changed {
-            self.wm.relayout_all();
         }
         if let Some(comp) = self.compositor.as_mut() {
             comp.set_theme(next.theme.clone());

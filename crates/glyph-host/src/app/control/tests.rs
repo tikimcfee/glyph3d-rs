@@ -51,6 +51,20 @@ pub(in crate::app) fn test_app_with_pace(
     wake: Arc<dyn Fn() + Send + Sync>,
     pace: term_session::PublishPace,
 ) -> StageApp {
+    let options = term_session::HubOptions {
+        client_name: crate::TERMD_CLIENT_NAME.to_owned(),
+        ..term_session::HubOptions::new(pace)
+    };
+    test_app_with_hub_options(dir, wake, options)
+}
+
+/// [`test_app_waking`] with explicit [`term_session::HubOptions`] (for deterministic custom
+/// `CoalescePolicy` in zero-sleep live `MockTermd114` tests).
+pub(in crate::app) fn test_app_with_hub_options(
+    dir: &Path,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    options: term_session::HubOptions,
+) -> StageApp {
     let opts = StageOptions {
         termd_ns: "control-test".to_owned(),
         state_path: Some(dir.join("state.json")),
@@ -58,7 +72,7 @@ pub(in crate::app) fn test_app_with_pace(
         ..StageOptions::default()
     };
     let launcher = AppLauncher::with_dirs(dir.join("apps.json"), Vec::<PathBuf>::new());
-    let mut app = StageApp::with_pace(opts, wake, launcher, pace);
+    let mut app = StageApp::with_hub_options(opts, wake, launcher, options);
     app.terms.local = Target::bus_stream(dir.join("no-bus.sock"), "nowhere", "control-test");
     app.wm.add_output("test", (1280.0, 800.0), 1.0);
     app
