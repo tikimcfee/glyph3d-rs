@@ -444,6 +444,12 @@ pub type RepoLoadStageHook = Arc<dyn Fn(&str) + Send + Sync>;
 struct ActiveRepoLoad {
     load_id: u64,
     cancel: Arc<AtomicBool>,
+}
+
+/// What a background load needs from the host. A [`Scene3DProvider`] keeps it for as long as
+/// its window lives, so the scene can be loaded again off the frame's thread when the glyph
+/// atlas it was laid out against is replaced.
+struct RepoLoader {
     limits: RepoWalkLimits,
     tx: mpsc::Sender<RepoLoadCompletion>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -717,6 +723,14 @@ pub struct Scene3DProvider {
     ready_title: String,
     meta: SurfaceMeta,
     active_load: Option<ActiveRepoLoad>,
+    /// How this scene is loaded in the background (`None` for a scene built in place, which
+    /// only tests make).
+    loader: Option<RepoLoader>,
+    /// The id of the last background load started (each load's is one more).
+    last_load_id: u64,
+    /// Where the camera was when a ready scene was dropped to be loaded again: put back when
+    /// that load finishes.
+    reload_pose: Option<([f32; 3], f32, f32)>,
     runtime: MainThreadOnly<SceneGpuRuntime>,
     desired_px: (u32, u32),
     rendered_px: (u32, u32),
@@ -817,6 +831,9 @@ impl Scene3DProvider {
             ready_title: dir_label,
             meta,
             active_load: None,
+            loader: None,
+            last_load_id: 0,
+            reload_pose: None,
             runtime: MainThreadOnly::new(SceneGpuRuntime {
                 ready: Some(ReadyScene {
                     scene,
@@ -895,12 +912,16 @@ impl Scene3DProvider {
             active_load: Some(ActiveRepoLoad {
                 load_id: 1,
                 cancel: Arc::new(AtomicBool::new(false)),
+            }),
+            loader: Some(RepoLoader {
                 limits,
                 tx,
                 wake,
                 #[cfg(test)]
                 on_stage: None,
             }),
+            last_load_id: 1,
+            reload_pose: None,
             runtime: MainThreadOnly::new(SceneGpuRuntime {
                 ready: None,
                 shared_pipelines: Some(shared_pipelines),
@@ -927,7 +948,7 @@ impl Scene3DProvider {
 
     /// Launch the background walk + HyperLayout worker thread for this loading provider.
     pub fn start_async_load(&self, home: SlotHome) {
-        let Some(active) = self.active_load.as_ref() else {
+        let (Some(active), Some(loader)) = (self.active_load.as_ref(), self.loader.as_ref()) else {
             return;
         };
         let Some(shared_atlas) = self.runtime.get().shared_atlas.as_ref() else {
@@ -940,12 +961,12 @@ impl Scene3DProvider {
             self.canon_dir.clone(),
             home,
             Arc::clone(shared_atlas),
-            active.limits,
+            loader.limits,
             Arc::clone(&active.cancel),
-            active.tx.clone(),
-            Arc::clone(&active.wake),
+            loader.tx.clone(),
+            Arc::clone(&loader.wake),
             #[cfg(test)]
-            active.on_stage.clone(),
+            loader.on_stage.clone(),
         );
     }
 
@@ -953,8 +974,8 @@ impl Scene3DProvider {
     /// and `"after_walk"` (used for deterministic barrier-based tests with zero sleeps).
     #[cfg(test)]
     pub fn set_test_load_stage_hook(&mut self, hook: RepoLoadStageHook) {
-        if let Some(active) = self.active_load.as_mut() {
-            active.on_stage = Some(hook);
+        if let Some(loader) = self.loader.as_mut() {
+            loader.on_stage = Some(hook);
         }
     }
 
@@ -1012,8 +1033,12 @@ impl Scene3DProvider {
         let h = self.desired_px.1.clamp(MIN_SCENE_PX, max_dim);
         let shared_pipelines = Arc::clone(compositor.shared_pipelines());
         let shared_atlas = Arc::clone(compositor.shared_atlas());
-        let (scene, renderer) =
+        let (mut scene, renderer) =
             build_scene_from_staged_payload(gpu, payload, w, h, &shared_pipelines, &shared_atlas);
+        // A scene loaded again looks from where the one it replaces did.
+        if let Some((eye, yaw, pitch)) = self.reload_pose.take() {
+            scene.set_cam_pose(eye, yaw, pitch);
+        }
         let target = OffscreenTarget::new(gpu, w, h);
         compositor.register_texture(self.texture_id, target.compositor_view());
 
@@ -1055,6 +1080,14 @@ impl Scene3DProvider {
         self.runtime.get().shared_pipelines.as_ref()
     }
 
+    /// Whether the window is showing the picture a scene drew before it was dropped to be
+    /// loaded again: no scene now, and its texture still with the compositor.
+    #[cfg(test)]
+    #[must_use]
+    pub fn shows_its_last_picture(&self) -> bool {
+        self.texture_registered && self.runtime.get().ready.is_none()
+    }
+
     /// Current 3D fly camera pose `(eye, yaw, pitch)` in radians, if supported by the scene.
     #[cfg(test)]
     #[must_use]
@@ -1075,9 +1108,18 @@ impl Scene3DProvider {
         }
     }
 
-    /// Rebuild the underlying 3D scene and shared [`SceneRenderer`] against `compositor`'s
-    /// refreshed [`SharedGlyphAtlas`] (for example after `set_text_render_config` invoked
-    /// `SharedGlyphAtlas::replace_font_atlas`), preserving camera pose and viewport dimensions.
+    /// Has the scene laid out again against `compositor`'s shared glyph atlas, after that was
+    /// replaced (a font weight change, or a rebuild of a full one): every slot number the
+    /// scene holds is void.
+    ///
+    /// Off the frame's thread: any load in flight is cancelled, a ready scene is dropped with
+    /// its renderer, and a new background load starts, as when the window was opened. Until it
+    /// finishes the window shows the picture the scene last drew (the compositor holds that
+    /// texture), and the new scene looks from where the old one did. Walking and laying out a
+    /// repository takes as long as opening it did, and a rebuild can follow a program's output
+    /// every few seconds: the frame's thread is not the place for it.
+    ///
+    /// A scene built in place (only tests make one) has no loader, and is built again in place.
     pub fn reload_for_shared_atlas(
         &mut self,
         gpu: &GpuContext,
@@ -1086,25 +1128,31 @@ impl Scene3DProvider {
         let shared_pipelines = Arc::clone(compositor.shared_pipelines());
         let shared_atlas = Arc::clone(compositor.shared_atlas());
 
-        // If this window is still loading in the background, cancel the stale worker and launch
-        // a replacement load against the refreshed shared atlas so no stale slot indices land.
-        if let Some(prev) = self.active_load.take() {
-            prev.cancel.store(true, Ordering::Release);
-            let next_load_id = prev.load_id.wrapping_add(1).max(1);
-            let cancel = Arc::new(AtomicBool::new(false));
+        if self.loader.is_some() {
+            if let Some(prev) = self.active_load.take() {
+                prev.cancel.store(true, Ordering::Release);
+            }
+            // Keys and a drag held now are let go: with no scene, input is not looked at, and
+            // their release would be missed (a camera flying on, or turning with no button
+            // down, once the new scene is there).
+            self.release_all_fly_keys();
+            self.drag_button = None;
+            self.drag_origin = None;
+            self.dragged = false;
             {
                 let rt = self.runtime.get_mut();
+                // No scene here means one is already being loaded again: the pose kept then
+                // still stands.
+                if let Some(pose) = rt.ready.take().and_then(|ready| ready.scene.cam_pose()) {
+                    self.reload_pose = Some(pose);
+                }
                 rt.shared_pipelines = Some(shared_pipelines);
                 rt.shared_atlas = Some(shared_atlas);
             }
+            self.last_load_id = self.last_load_id.wrapping_add(1).max(1);
             self.active_load = Some(ActiveRepoLoad {
-                load_id: next_load_id,
-                cancel,
-                limits: prev.limits,
-                tx: prev.tx,
-                wake: prev.wake,
-                #[cfg(test)]
-                on_stage: prev.on_stage,
+                load_id: self.last_load_id,
+                cancel: Arc::new(AtomicBool::new(false)),
             });
             self.start_async_load(SlotHome::of(gpu));
             return Ok(());
@@ -1548,6 +1596,9 @@ mod tests {
                     takes_key_focus: true,
                 },
                 active_load: None,
+                loader: None,
+                last_load_id: 0,
+                reload_pose: None,
                 runtime: MainThreadOnly::new(SceneGpuRuntime {
                     ready: Some(ReadyScene {
                         scene,

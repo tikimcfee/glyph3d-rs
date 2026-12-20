@@ -4086,6 +4086,150 @@ mod tests {
         assert!(!atlas().is_full());
     }
 
+    /// A ready repo scene is not laid out again on the frame's thread when the glyph atlas is
+    /// replaced. It is loaded again in the background, the window shows what the scene last
+    /// drew until that is done, and the new scene looks from where the old one did.
+    #[test]
+    fn gpu_a_ready_repo_scene_is_loaded_again_in_the_background_when_the_atlas_is_replaced() {
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let dir = private_dir("repo-reload-background");
+        let repo_dir = make_sample_repo(&dir.0, "background-repo");
+        let (mut app, wake_rx) = test_gpu_app_with_wake(&dir.0, &gpu);
+
+        // The second load (the first one after the atlas is replaced) stops at its first step
+        // until released, so the test can look at the window while it is under way.
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let entered_pair = mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(entered_pair.0));
+        let release_pair = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_pair.1));
+        let stage_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |stage| {
+            if stage == "before_walk" && attempt.fetch_add(1, Ordering::AcqRel) == 1 {
+                let _ = entered_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(Duration::from_secs(60));
+            }
+        });
+        let (win_id, sid) = app
+            .spawn_repo_scene_with_gpu(
+                &gpu,
+                repo_dir,
+                None,
+                STAGE_REPO_WALK_LIMITS,
+                Some(stage_hook),
+            )
+            .expect("spawn loading window");
+        wake_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the first load completed");
+        assert!(app.drain_pending_repo_loads_with_gpu(&gpu));
+        let pose = ([12.0, 34.0, 56.0], 0.4, -0.2);
+        {
+            let Some(HostProvider::Scene3D(scene3d)) = app.providers.get_mut(&sid) else {
+                panic!("expected a Scene3D provider");
+            };
+            assert!(!scene3d.is_loading());
+            scene3d.set_cam_pose(pose.0, pose.1, pose.2);
+            let compositor = app.compositor.as_mut().expect("the compositor");
+            assert!(scene3d.render_if_needed(&gpu, compositor, 0.0));
+            assert!(!scene3d.shows_its_last_picture());
+            // A key that flies the camera goes down, and stays down.
+            glyph_port::SurfaceProvider::handle_message(
+                scene3d.as_mut(),
+                glyph_port::CompositorMessage::Input {
+                    surface: sid,
+                    event: glyph_port::SurfaceInput::Key {
+                        key: "w".to_owned(),
+                        code: Some("KeyW".to_owned()),
+                        text: Some("w".to_owned()),
+                        pressed: true,
+                        repeat: false,
+                        mods: glyph_port::Modifiers::default(),
+                    },
+                },
+            );
+            assert!(scene3d.is_animating());
+        }
+
+        // The atlas is replaced (a weight change replaces it as a rebuild does). The call is
+        // back while the scene's new load is still at its first step, on its own thread.
+        app.live_config.compose.font_weight = 700.0;
+        assert!(app.sync_text_render_config_with_gpu(&gpu));
+        assert!(
+            matches!(app.providers.get(&sid), Some(HostProvider::Scene3D(s)) if s.is_loading()),
+            "the scene was laid out again on the frame's thread"
+        );
+        entered_pair
+            .1
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the scene's new load began on its worker");
+        {
+            let Some(HostProvider::Scene3D(scene3d)) = app.providers.get(&sid) else {
+                panic!("expected a Scene3D provider");
+            };
+            assert!(
+                scene3d.shows_its_last_picture(),
+                "the window lost its picture while the scene loads again"
+            );
+            assert!(scene3d.matches_active_load(2));
+        }
+        assert_eq!(
+            app.wm.windows.get(&win_id).expect("window").title,
+            "3D: background-repo",
+            "a scene loading again is titled as a new one"
+        );
+        assert!(
+            !app.drain_pending_repo_loads_with_gpu(&gpu),
+            "nothing has finished"
+        );
+
+        // Replaced once more while that load is under way: the load is dropped for a newer
+        // one, and where the camera was is not forgotten.
+        app.live_config.compose.font_weight = 520.0;
+        assert!(app.sync_text_render_config_with_gpu(&gpu));
+        {
+            let Some(HostProvider::Scene3D(scene3d)) = app.providers.get(&sid) else {
+                panic!("expected a Scene3D provider");
+            };
+            // What the dropped load may still send is not taken for the newer one's.
+            assert!(scene3d.matches_active_load(3) && !scene3d.matches_active_load(2));
+        }
+        release_pair.0.send(()).expect("release the dropped load");
+        wake_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the newest load completed");
+        assert!(app.drain_pending_repo_loads_with_gpu(&gpu));
+        let Some(HostProvider::Scene3D(scene3d)) = app.providers.get(&sid) else {
+            panic!("expected a Scene3D provider");
+        };
+        assert!(!scene3d.is_loading() && !scene3d.shows_its_last_picture());
+        let (eye, yaw, pitch) = scene3d.cam_pose().expect("the new scene's camera");
+        assert_eq!(eye, pose.0);
+        assert!((yaw - pose.1).abs() < 1e-5 && (pitch - pose.2).abs() < 1e-5);
+        assert_eq!(
+            app.wm.windows.get(&win_id).expect("window").title,
+            "3D: background-repo"
+        );
+        // The key that was down when the old scene went is not down for the new one: its
+        // release, with no scene to give it to, would have been missed. One frame, and the
+        // scene is still.
+        let Some(HostProvider::Scene3D(scene3d)) = app.providers.get_mut(&sid) else {
+            panic!("expected a Scene3D provider");
+        };
+        let compositor = app.compositor.as_mut().expect("the compositor");
+        assert!(scene3d.render_if_needed(&gpu, compositor, 0.1));
+        assert!(
+            !scene3d.is_animating(),
+            "a key held when the scene was dropped is held for ever"
+        );
+        assert_eq!(scene3d.cam_pose().map(|pose| pose.0), Some(pose.0));
+    }
+
     #[test]
     fn gpu_async_repo_load_restarts_cleanly_on_shared_atlas_reload() {
         let gpu = glyph_gpu::gpu::test_device::context();
