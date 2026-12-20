@@ -1,14 +1,17 @@
 //! Native Fleet Spawn Modal controller: state machine, keyboard/cursor editing, mouse hit-testing,
-//! smart host/CWD/namespace defaults, and submit validation.
+//! **Harness → Model (chips + free-text input + remembered recents) → Effort** selection, smart
+//! host/CWD/namespace defaults, and submit validation.
 //!
 //! Renders purely via [`glyph_ui::build_spawn_modal`] so `glyph-ui` stays zero-dependency (`serde`
 //! + `serde_json`).
 
+use std::collections::BTreeMap;
+
 use glam::Vec2;
 use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
-    build_spawn_modal, SpawnField, SpawnHostChoice, SpawnModalModel, SpawnMode, SpawnModelChoice,
-    ThemeTokens, UiDrawList, DEFAULT_PICK_KINDS,
+    build_spawn_modal, SpawnField, SpawnHarnessChoice, SpawnHostChoice, SpawnModalModel, SpawnMode,
+    SpawnModelChoice, ThemeTokens, UiDrawList, DEFAULT_EFFORT_LEVELS, DEFAULT_PICK_KINDS,
 };
 use glyph_wm::Rect2D;
 use winit::keyboard::KeyCode;
@@ -16,8 +19,11 @@ use winit::window::CursorIcon;
 
 use crate::fleet_bridge::FleetHostInfo;
 use crate::fleet_spawn::{
-    build_agent_spawn_cmd, AgentModelSelection, AgentSpawnRequest, BuiltAgentSpawnCmd, RosterEntry,
+    build_agent_spawn_cmd, AgentModelSelection, AgentSpawnRequest, BuiltAgentSpawnCmd,
     RosterSnapshot,
+};
+use crate::state_store::{
+    record_recent_spawn_model, sanitize_recent_spawn_models, SavedSpawnChoice,
 };
 
 /// Validated submission emitted when the user submits [`SpawnMode::Shell`].
@@ -48,11 +54,25 @@ pub struct SpawnModalWindow {
     focused_field: SpawnField,
     hosts: Vec<FleetHostInfo>,
     selected_host: usize,
+    /// Ordered harness choices currently projected for `selected_host`.
+    harnesses: Vec<SpawnHarnessChoice>,
+    selected_harness: Option<usize>,
+    custom_harness_active: bool,
+    custom_harness: String,
+    custom_harness_cursor: usize,
+    auto_pick_active: bool,
     pick_kinds: Vec<String>,
     selected_pick: Option<String>,
-    /// Live or fallback model entries currently displayed for `selected_host`.
-    entries: Vec<RosterEntry>,
-    selected_model: Option<usize>,
+    /// Deduplicated model chips currently projected for `(selected_host, active_harness)`.
+    models: Vec<SpawnModelChoice>,
+    model_input: String,
+    model_cursor: usize,
+    model_user_edited: bool,
+    selected_effort: Option<String>,
+    /// Persisted per-harness MRU models (mirrored to/from `state.json`).
+    recent_models: BTreeMap<String, Vec<String>>,
+    /// Persisted last-submitted explicit agent harness/model/effort choice.
+    last_choice: Option<SavedSpawnChoice>,
     roster_loading: bool,
     roster_error: Option<String>,
     name: String,
@@ -64,6 +84,7 @@ pub struct SpawnModalWindow {
     local_default_cwd: String,
     local_cwd_chips: Vec<String>,
     trust_workspace: bool,
+    skip_permissions: bool,
     namespace: String,
     namespace_cursor: usize,
     namespace_user_edited: bool,
@@ -85,10 +106,21 @@ impl SpawnModalWindow {
             focused_field: SpawnField::Name,
             hosts: Vec::new(),
             selected_host: 0,
+            harnesses: Vec::new(),
+            selected_harness: None,
+            custom_harness_active: false,
+            custom_harness: String::new(),
+            custom_harness_cursor: 0,
+            auto_pick_active: false,
             pick_kinds: DEFAULT_PICK_KINDS.iter().map(|s| (*s).to_owned()).collect(),
             selected_pick: None,
-            entries: Vec::new(),
-            selected_model: None,
+            models: Vec::new(),
+            model_input: String::new(),
+            model_cursor: 0,
+            model_user_edited: false,
+            selected_effort: None,
+            recent_models: BTreeMap::new(),
+            last_choice: None,
             roster_loading: false,
             roster_error: None,
             name: String::new(),
@@ -100,6 +132,7 @@ impl SpawnModalWindow {
             local_default_cwd: "~/dev".to_owned(),
             local_cwd_chips: Vec::new(),
             trust_workspace: true,
+            skip_permissions: true,
             namespace: "default".to_owned(),
             namespace_cursor: "default".chars().count(),
             namespace_user_edited: false,
@@ -126,6 +159,45 @@ impl SpawnModalWindow {
     #[must_use]
     pub fn selected_host_name(&self) -> Option<&str> {
         self.hosts.get(self.selected_host).map(|h| h.name.as_str())
+    }
+
+    /// Restore persisted recent models and last explicit spawn choice loaded from `state.json`.
+    pub fn set_saved_state(
+        &mut self,
+        recent_models: BTreeMap<String, Vec<String>>,
+        last_choice: Option<SavedSpawnChoice>,
+    ) {
+        self.recent_models = sanitize_recent_spawn_models(recent_models);
+        self.last_choice = last_choice.and_then(|c| {
+            let harness = c.harness.trim();
+            if harness.is_empty() {
+                None
+            } else {
+                let effort = c
+                    .effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+                    .map(str::to_ascii_lowercase);
+                Some(SavedSpawnChoice {
+                    harness: harness.to_owned(),
+                    model: c.model.trim().to_owned(),
+                    effort,
+                })
+            }
+        });
+    }
+
+    /// Persisted per-harness MRU models to serialize into `state.json`.
+    #[must_use]
+    pub const fn recent_models(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.recent_models
+    }
+
+    /// Persisted last-submitted explicit agent choice to serialize into `state.json`.
+    #[must_use]
+    pub const fn last_choice(&self) -> Option<&SavedSpawnChoice> {
+        self.last_choice.as_ref()
     }
 
     pub fn close(&mut self) {
@@ -191,13 +263,22 @@ impl SpawnModalWindow {
         self.command.clear();
         self.command_cursor = 0;
         self.trust_workspace = true;
+        self.skip_permissions = true;
+        self.auto_pick_active = false;
+        self.custom_harness_active = false;
+        self.custom_harness.clear();
+        self.custom_harness_cursor = 0;
+        self.selected_harness = None;
         self.selected_pick = None;
-        self.selected_model = None;
+        self.model_input.clear();
+        self.model_cursor = 0;
+        self.model_user_edited = false;
+        self.selected_effort = None;
         self.error = None;
         self.submitting = false;
 
         self.apply_host_defaults();
-        self.sync_roster_for_selected_host(roster, roster_loading, roster_error);
+        self.init_harness_and_model_for_open(roster, roster_loading, roster_error);
     }
 
     /// Refresh host list and roster entries while open (e.g., when background roster fetch returns).
@@ -224,7 +305,7 @@ impl SpawnModalWindow {
                 self.selected_host = 0;
             }
         }
-        self.sync_roster_for_selected_host(roster, roster_loading, roster_error);
+        self.refresh_roster_for_selected_host(roster, roster_loading, roster_error);
     }
 
     fn selected_host_info(&self) -> Option<&FleetHostInfo> {
@@ -233,6 +314,16 @@ impl SpawnModalWindow {
 
     fn selected_host_is_local(&self) -> bool {
         self.selected_host_info().is_none_or(|h| h.is_local)
+    }
+
+    fn active_harness_name(&self) -> &str {
+        if self.custom_harness_active {
+            self.custom_harness.trim()
+        } else {
+            self.selected_harness
+                .and_then(|idx| self.harnesses.get(idx))
+                .map_or("", |h| h.backend.as_str())
+        }
     }
 
     fn apply_host_defaults(&mut self) {
@@ -294,73 +385,122 @@ impl SpawnModalWindow {
         chips
     }
 
-    fn sync_roster_for_selected_host(
+    fn init_harness_and_model_for_open(
         &mut self,
         roster: &RosterSnapshot,
         roster_loading: bool,
         roster_error: Option<String>,
     ) {
         self.roster_loading = roster_loading;
+        self.roster_error = roster_error;
         let host_name = self.selected_host_name().unwrap_or("").to_owned();
-        let live_entries = roster.entries_for_host(&host_name);
-        let prev_key = self
-            .selected_model
-            .and_then(|idx| self.entries.get(idx))
-            .map(|e| (e.harness.clone(), e.model.clone(), e.effort.clone()));
+        self.harnesses = roster.harnesses_for_host(&host_name, &self.recent_models);
 
-        if !live_entries.is_empty() {
-            self.entries = live_entries.to_vec();
-            self.roster_error = roster_error;
-        } else if roster_loading {
-            self.entries.clear();
-            self.roster_error = None;
+        if let Some(saved) = self.last_choice.clone() {
+            if let Some(idx) = self
+                .harnesses
+                .iter()
+                .position(|h| h.backend.eq_ignore_ascii_case(&saved.harness))
+            {
+                self.selected_harness = Some(idx);
+                self.custom_harness_active = false;
+            } else {
+                self.selected_harness = None;
+                self.custom_harness_active = true;
+                self.custom_harness = saved.harness.clone();
+                self.custom_harness_cursor = self.custom_harness.chars().count();
+            }
+            self.models =
+                roster.models_for_harness(&host_name, &saved.harness, &self.recent_models);
+            self.model_input = saved.model;
+            self.model_cursor = self.model_input.chars().count();
+            self.selected_effort = saved.effort;
+            return;
+        }
+
+        self.selected_harness = self
+            .harnesses
+            .iter()
+            .position(|h| h.available)
+            .or_else(|| (!self.harnesses.is_empty()).then_some(0));
+        let active_harness = self.active_harness_name().to_owned();
+        self.models = roster.models_for_harness(&host_name, &active_harness, &self.recent_models);
+        self.select_default_model_for_active_harness();
+    }
+
+    fn refresh_roster_for_selected_host(
+        &mut self,
+        roster: &RosterSnapshot,
+        roster_loading: bool,
+        roster_error: Option<String>,
+    ) {
+        self.roster_loading = roster_loading;
+        self.roster_error = roster_error;
+        let prev_harness = self.active_harness_name().to_owned();
+        let host_name = self.selected_host_name().unwrap_or("").to_owned();
+        self.harnesses = roster.harnesses_for_host(&host_name, &self.recent_models);
+
+        if !self.custom_harness_active {
+            self.selected_harness = if !prev_harness.is_empty() {
+                self.harnesses
+                    .iter()
+                    .position(|h| h.backend.eq_ignore_ascii_case(&prev_harness))
+            } else {
+                None
+            }
+            .or_else(|| self.harnesses.iter().position(|h| h.available))
+            .or_else(|| (!self.harnesses.is_empty()).then_some(0));
+        }
+
+        let active_harness = self.active_harness_name().to_owned();
+        self.models = roster.models_for_harness(&host_name, &active_harness, &self.recent_models);
+
+        // When a fresh modal opened while the roster was still loading, auto-seed the first usable
+        // model once roster entries arrive unless the user already typed or had a saved choice.
+        if !self.auto_pick_active
+            && !self.model_user_edited
+            && self.model_input.trim().is_empty()
+            && self.last_choice.is_none()
+        {
+            self.select_default_model_for_active_harness();
+        }
+    }
+
+    fn select_default_model_for_active_harness(&mut self) {
+        let active_harness = self.active_harness_name();
+        if let Some(saved) = self
+            .last_choice
+            .as_ref()
+            .filter(|s| s.harness.eq_ignore_ascii_case(active_harness))
+            .cloned()
+        {
+            self.model_input = saved.model;
+            self.model_cursor = self.model_input.chars().count();
+            self.selected_effort = saved.effort;
+            return;
+        }
+        if let Some(choice) = self
+            .models
+            .iter()
+            .skip(1)
+            .find(|m| m.available && !m.is_recent)
+            .or_else(|| self.models.iter().skip(1).find(|m| m.available))
+            .cloned()
+        {
+            self.model_input = choice.model;
+            self.model_cursor = self.model_input.chars().count();
+            self.selected_effort = choice.default_effort;
         } else {
-            // Fallback backend defaults so hosts with empty rosters stay 1-click spawnable.
-            self.entries = vec![
-                RosterEntry {
-                    key: "claude".to_owned(),
-                    harness: "claude".to_owned(),
-                    model: String::new(),
-                    effort: None,
-                    tasks: Vec::new(),
-                    speed: String::new(),
-                    cost: String::new(),
-                    enabled: true,
-                    available: true,
-                    unavailable: None,
-                },
-                RosterEntry {
-                    key: "agy".to_owned(),
-                    harness: "agy".to_owned(),
-                    model: String::new(),
-                    effort: None,
-                    tasks: Vec::new(),
-                    speed: String::new(),
-                    cost: String::new(),
-                    enabled: true,
-                    available: true,
-                    unavailable: None,
-                },
-            ];
-            self.roster_error = roster_error
-                .or_else(|| Some("No host roster entries — showing default backends".to_owned()));
+            self.model_input.clear();
+            self.model_cursor = 0;
+            self.selected_effort = None;
         }
+    }
 
-        if self.selected_pick.is_none() {
-            if let Some((b, m, e)) = prev_key {
-                self.selected_model = self
-                    .entries
-                    .iter()
-                    .position(|x| x.harness == b && x.model == m && x.effort == e);
-            }
-            if self.selected_model.is_none() {
-                self.selected_model = self
-                    .entries
-                    .iter()
-                    .position(RosterEntry::is_usable)
-                    .or_else(|| (!self.entries.is_empty()).then_some(0));
-            }
-        }
+    fn current_models(&self, roster: &RosterSnapshot) -> Vec<SpawnModelChoice> {
+        let host_name = self.selected_host_name().unwrap_or("");
+        let active_harness = self.active_harness_name();
+        roster.models_for_harness(host_name, active_harness, &self.recent_models)
     }
 
     /// Build the pure `glyph-ui` view model from current state.
@@ -376,18 +516,48 @@ impl SpawnModalWindow {
                 roster_count: roster.usable_count_for_host(&h.name),
             })
             .collect();
-        let models: Vec<SpawnModelChoice> =
-            self.entries.iter().map(RosterEntry::to_ui_choice).collect();
+        let host_name = self.selected_host_name().unwrap_or("");
+        let harnesses = if self.harnesses.is_empty() {
+            roster.harnesses_for_host(host_name, &self.recent_models)
+        } else {
+            self.harnesses.clone()
+        };
+        let models = self.current_models(roster);
+        let trimmed_model = self.model_input.trim();
+        let selected_model = if trimmed_model.is_empty() {
+            models
+                .first()
+                .is_some_and(|m| m.model.is_empty())
+                .then_some(0)
+        } else {
+            models
+                .iter()
+                .position(|m| !m.model.is_empty() && m.model.eq_ignore_ascii_case(trimmed_model))
+        };
         let cwd_chips = self.cwd_chips_for_current();
         SpawnModalModel {
             mode: self.mode,
             focused_field: self.focused_field,
             hosts,
             selected_host: self.selected_host,
+            harnesses,
+            selected_harness: if self.custom_harness_active || self.auto_pick_active {
+                None
+            } else {
+                self.selected_harness
+            },
+            custom_harness_active: self.custom_harness_active,
+            custom_harness: self.custom_harness.clone(),
+            custom_harness_cursor: Some(self.custom_harness_cursor),
+            auto_pick_active: self.auto_pick_active,
             pick_kinds: self.pick_kinds.clone(),
             selected_pick: self.selected_pick.clone(),
             models,
-            selected_model: self.selected_model,
+            selected_model,
+            model_input: self.model_input.clone(),
+            model_cursor: Some(self.model_cursor),
+            model_placeholder: "harness default — or type any model id".to_owned(),
+            selected_effort: self.selected_effort.clone(),
             roster_loading: self.roster_loading,
             roster_error: self.roster_error.clone(),
             name: self.name.clone(),
@@ -397,6 +567,7 @@ impl SpawnModalWindow {
             cwd_cursor: Some(self.cwd_cursor),
             cwd_chips,
             trust_workspace: self.trust_workspace,
+            skip_permissions: self.skip_permissions,
             namespace: self.namespace.clone(),
             namespace_cursor: Some(self.namespace_cursor),
             namespace_chips: self.namespace_chips_for_selected_host(),
@@ -416,6 +587,7 @@ impl SpawnModalWindow {
         roster: &RosterSnapshot,
     ) -> (Rect2D, UiDrawList) {
         let model = self.model(roster);
+        self.models = model.models.clone();
         let dl = build_spawn_modal(&model, viewport, theme);
         self.last_draw = Some(dl.clone());
         self.last_viewport = viewport;
@@ -427,6 +599,8 @@ impl SpawnModalWindow {
     pub fn active_text(&self) -> &str {
         match self.focused_field {
             SpawnField::Name => &self.name,
+            SpawnField::Backend => &self.custom_harness,
+            SpawnField::Model => &self.model_input,
             SpawnField::Cwd => &self.cwd,
             SpawnField::Namespace => &self.namespace,
             SpawnField::Command => &self.command,
@@ -442,11 +616,7 @@ impl SpawnModalWindow {
         let (buf, cursor) = self.active_field_mut();
         buf.clear();
         *cursor = 0;
-        if field == SpawnField::Cwd {
-            self.cwd_user_edited = true;
-        } else if field == SpawnField::Namespace {
-            self.namespace_user_edited = true;
-        }
+        self.note_field_edited(field);
         self.error = None;
         SpawnModalOutcome::Redraw
     }
@@ -468,29 +638,53 @@ impl SpawnModalWindow {
         let byte_idx = char_to_byte_idx(buf, *cursor);
         buf.insert_str(byte_idx, &clean);
         *cursor += clean.chars().count();
-        if field == SpawnField::Cwd {
-            self.cwd_user_edited = true;
-        } else if field == SpawnField::Namespace {
-            self.namespace_user_edited = true;
-        }
+        self.note_field_edited(field);
         self.error = None;
         SpawnModalOutcome::Redraw
+    }
+
+    fn note_field_edited(&mut self, field: SpawnField) {
+        match field {
+            SpawnField::Cwd => self.cwd_user_edited = true,
+            SpawnField::Namespace => self.namespace_user_edited = true,
+            SpawnField::Model => self.model_user_edited = true,
+            SpawnField::Name | SpawnField::Backend | SpawnField::Command => {}
+        }
     }
 
     fn active_field_mut(&mut self) -> (&mut String, &mut usize) {
         match self.focused_field {
             SpawnField::Name => (&mut self.name, &mut self.name_cursor),
+            SpawnField::Backend => (&mut self.custom_harness, &mut self.custom_harness_cursor),
+            SpawnField::Model => (&mut self.model_input, &mut self.model_cursor),
             SpawnField::Cwd => (&mut self.cwd, &mut self.cwd_cursor),
             SpawnField::Namespace => (&mut self.namespace, &mut self.namespace_cursor),
             SpawnField::Command => (&mut self.command, &mut self.command_cursor),
         }
     }
 
+    fn visible_field_order(&self) -> Vec<SpawnField> {
+        match self.mode {
+            SpawnMode::Agent => {
+                let mut order = Vec::with_capacity(4);
+                order.push(SpawnField::Name);
+                if self.custom_harness_active && !self.auto_pick_active {
+                    order.push(SpawnField::Backend);
+                }
+                if !self.auto_pick_active {
+                    order.push(SpawnField::Model);
+                }
+                order.push(SpawnField::Cwd);
+                order
+            }
+            SpawnMode::Shell => {
+                vec![SpawnField::Namespace, SpawnField::Cwd, SpawnField::Command]
+            }
+        }
+    }
+
     fn cycle_field(&mut self, backward: bool) {
-        let order: &[SpawnField] = match self.mode {
-            SpawnMode::Agent => &[SpawnField::Name, SpawnField::Cwd],
-            SpawnMode::Shell => &[SpawnField::Namespace, SpawnField::Cwd, SpawnField::Command],
-        };
+        let order = self.visible_field_order();
         let pos = order
             .iter()
             .position(|&f| f == self.focused_field)
@@ -556,11 +750,7 @@ impl SpawnModalWindow {
                     let start = char_to_byte_idx(buf, *cursor - 1);
                     buf.drain(start..end);
                     *cursor -= 1;
-                    if field == SpawnField::Cwd {
-                        self.cwd_user_edited = true;
-                    } else if field == SpawnField::Namespace {
-                        self.namespace_user_edited = true;
-                    }
+                    self.note_field_edited(field);
                     self.error = None;
                 }
                 return SpawnModalOutcome::Redraw;
@@ -573,11 +763,7 @@ impl SpawnModalWindow {
                     let start = char_to_byte_idx(buf, *cursor);
                     let end = char_to_byte_idx(buf, *cursor + 1);
                     buf.drain(start..end);
-                    if field == SpawnField::Cwd {
-                        self.cwd_user_edited = true;
-                    } else if field == SpawnField::Namespace {
-                        self.namespace_user_edited = true;
-                    }
+                    self.note_field_edited(field);
                     self.error = None;
                 }
                 return SpawnModalOutcome::Redraw;
@@ -667,6 +853,16 @@ impl SpawnModalWindow {
                 self.name_cursor = self.name.chars().count();
                 return SpawnModalOutcome::Redraw;
             }
+            "spawn:field:backend" => {
+                self.focused_field = SpawnField::Backend;
+                self.custom_harness_cursor = self.custom_harness.chars().count();
+                return SpawnModalOutcome::Redraw;
+            }
+            "spawn:field:model" => {
+                self.focused_field = SpawnField::Model;
+                self.model_cursor = self.model_input.chars().count();
+                return SpawnModalOutcome::Redraw;
+            }
             "spawn:field:cwd" => {
                 self.focused_field = SpawnField::Cwd;
                 self.cwd_cursor = self.cwd.chars().count();
@@ -682,9 +878,38 @@ impl SpawnModalWindow {
                 self.command_cursor = self.command.chars().count();
                 return SpawnModalOutcome::Redraw;
             }
+            "spawn:harness:custom" => {
+                self.custom_harness_active = true;
+                self.auto_pick_active = false;
+                self.selected_harness = None;
+                self.focused_field = SpawnField::Backend;
+                self.custom_harness_cursor = self.custom_harness.chars().count();
+                self.models = self.current_models(roster);
+                self.error = None;
+                return SpawnModalOutcome::Redraw;
+            }
+            "spawn:harness:auto" => {
+                self.auto_pick_active = true;
+                self.custom_harness_active = false;
+                if self.selected_pick.is_none() {
+                    self.selected_pick = Some("feature".to_owned());
+                }
+                if matches!(self.focused_field, SpawnField::Backend | SpawnField::Model) {
+                    self.focused_field = SpawnField::Name;
+                }
+                self.error = None;
+                return SpawnModalOutcome::Redraw;
+            }
             "spawn:toggle_trust" => {
                 if self.selected_host_is_local() {
                     self.trust_workspace = !self.trust_workspace;
+                    self.error = None;
+                }
+                return SpawnModalOutcome::Redraw;
+            }
+            "spawn:toggle_skip_perms" => {
+                if self.selected_host_is_local() {
+                    self.skip_permissions = !self.skip_permissions;
                     self.error = None;
                 }
                 return SpawnModalOutcome::Redraw;
@@ -703,10 +928,9 @@ impl SpawnModalWindow {
             if let Ok(idx) = rest.parse::<usize>() {
                 if idx < self.hosts.len() && idx != self.selected_host {
                     self.selected_host = idx;
-                    self.selected_model = None;
                     self.error = None;
                     self.apply_host_defaults();
-                    self.sync_roster_for_selected_host(
+                    self.refresh_roster_for_selected_host(
                         roster,
                         self.roster_loading,
                         self.roster_error.clone(),
@@ -715,20 +939,30 @@ impl SpawnModalWindow {
             }
             return SpawnModalOutcome::Redraw;
         }
+        if let Some(rest) = hit_id.strip_prefix("spawn:harness:") {
+            if let Ok(idx) = rest.parse::<usize>() {
+                if idx < self.harnesses.len() {
+                    self.selected_harness = Some(idx);
+                    self.custom_harness_active = false;
+                    self.auto_pick_active = false;
+                    if self.focused_field == SpawnField::Backend {
+                        self.focused_field = SpawnField::Name;
+                    }
+                    self.models = self.current_models(roster);
+                    self.model_user_edited = false;
+                    self.select_default_model_for_active_harness();
+                    self.error = None;
+                }
+            }
+            return SpawnModalOutcome::Redraw;
+        }
         if let Some(kind) = hit_id.strip_prefix("spawn:pick:") {
             if !kind.is_empty() {
-                if self.selected_pick.as_deref() == Some(kind) {
-                    self.selected_pick = None;
-                    if self.selected_model.is_none() {
-                        self.selected_model = self
-                            .entries
-                            .iter()
-                            .position(RosterEntry::is_usable)
-                            .or_else(|| (!self.entries.is_empty()).then_some(0));
-                    }
-                } else {
-                    self.selected_pick = Some(kind.to_owned());
-                    self.selected_model = None;
+                self.auto_pick_active = true;
+                self.custom_harness_active = false;
+                self.selected_pick = Some(kind.to_owned());
+                if matches!(self.focused_field, SpawnField::Backend | SpawnField::Model) {
+                    self.focused_field = SpawnField::Name;
                 }
                 self.error = None;
             }
@@ -736,11 +970,32 @@ impl SpawnModalWindow {
         }
         if let Some(rest) = hit_id.strip_prefix("spawn:model:") {
             if let Ok(idx) = rest.parse::<usize>() {
-                if idx < self.entries.len() {
-                    self.selected_model = Some(idx);
-                    self.selected_pick = None;
+                let models = self.current_models(roster);
+                if let Some(choice) = models.get(idx).cloned() {
+                    self.models = models;
+                    self.auto_pick_active = false;
+                    self.model_input = choice.model;
+                    self.model_cursor = self.model_input.chars().count();
+                    self.model_user_edited = true;
+                    self.selected_effort = choice.default_effort;
                     self.error = None;
                 }
+            }
+            return SpawnModalOutcome::Redraw;
+        }
+        if let Some(level) = hit_id.strip_prefix("spawn:effort:") {
+            let trimmed = level.trim();
+            if trimmed.eq_ignore_ascii_case("default") {
+                self.selected_effort = None;
+                self.model_user_edited = true;
+                self.error = None;
+            } else if DEFAULT_EFFORT_LEVELS
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(trimmed))
+            {
+                self.selected_effort = Some(trimmed.to_ascii_lowercase());
+                self.model_user_edited = true;
+                self.error = None;
             }
             return SpawnModalOutcome::Redraw;
         }
@@ -773,6 +1028,30 @@ impl SpawnModalWindow {
         SpawnModalOutcome::Redraw
     }
 
+    fn record_submitted_choice(
+        &mut self,
+        harness: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        let harness = harness.trim();
+        if harness.is_empty() {
+            return;
+        }
+        let model_str = model.map(str::trim).unwrap_or("");
+        if !model_str.is_empty() {
+            record_recent_spawn_model(&mut self.recent_models, harness, model_str);
+        }
+        self.last_choice = Some(SavedSpawnChoice {
+            harness: harness.to_owned(),
+            model: model_str.to_owned(),
+            effort: effort
+                .map(str::trim)
+                .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+                .map(str::to_ascii_lowercase),
+        });
+    }
+
     fn submit(&mut self) -> SpawnModalOutcome {
         let Some(host_info) = self.selected_host_info().cloned() else {
             self.error = Some("No host selected".to_owned());
@@ -790,29 +1069,42 @@ impl SpawnModalWindow {
                 } else {
                     self.name.trim().to_owned()
                 };
-                let selection = if let Some(kind) = self.selected_pick.clone() {
+                let selection = if self.auto_pick_active {
+                    let kind = self
+                        .selected_pick
+                        .clone()
+                        .unwrap_or_else(|| "feature".to_owned());
                     AgentModelSelection::Pick(kind)
-                } else if let Some(entry) =
-                    self.selected_model.and_then(|idx| self.entries.get(idx))
-                {
-                    if !entry.is_usable() {
-                        let reason = entry.unavailable.as_deref().unwrap_or("unavailable");
-                        self.error = Some(format!(
-                            "Model '{}' is unavailable ({reason})",
-                            entry.to_ui_choice().label
-                        ));
-                        return SpawnModalOutcome::Redraw;
-                    }
-                    AgentModelSelection::Explicit {
-                        backend: entry.harness.clone(),
-                        model: (!entry.model.is_empty()).then(|| entry.model.clone()),
-                        effort: entry.effort.clone(),
-                    }
                 } else {
+                    let backend = if self.custom_harness_active {
+                        let b = self.custom_harness.trim().to_owned();
+                        if b.is_empty() {
+                            self.error = Some(
+                                "Enter a harness/backend name (e.g. claude, agy, codex)".to_owned(),
+                            );
+                            return SpawnModalOutcome::Redraw;
+                        }
+                        b
+                    } else {
+                        self.selected_harness
+                            .and_then(|idx| self.harnesses.get(idx))
+                            .map(|h| h.backend.clone())
+                            .unwrap_or_else(|| "claude".to_owned())
+                    };
+                    let model = {
+                        let t = self.model_input.trim();
+                        (!t.is_empty()).then(|| t.to_owned())
+                    };
+                    let effort = self
+                        .selected_effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+                        .map(str::to_owned);
                     AgentModelSelection::Explicit {
-                        backend: "claude".to_owned(),
-                        model: None,
-                        effort: None,
+                        backend,
+                        model,
+                        effort,
                     }
                 };
                 let cwd = {
@@ -823,12 +1115,25 @@ impl SpawnModalWindow {
                     name: raw_name,
                     host: Some(host_info.name),
                     is_local: host_info.is_local,
-                    selection,
+                    selection: selection.clone(),
                     cwd,
                     trust_workspace: host_info.is_local && self.trust_workspace,
+                    skip_permissions: host_info.is_local && self.skip_permissions,
                 };
                 match build_agent_spawn_cmd(&req) {
                     Ok(built) => {
+                        if let AgentModelSelection::Explicit {
+                            backend,
+                            model,
+                            effort,
+                        } = &selection
+                        {
+                            self.record_submitted_choice(
+                                backend,
+                                model.as_deref(),
+                                effort.as_deref(),
+                            );
+                        }
                         self.close();
                         SpawnModalOutcome::SubmitAgent(built)
                     }
@@ -1023,15 +1328,16 @@ mod tests {
                 {
                   "host": "workstation",
                   "entries": [
-                    {"key":"claude/opus@high","harness":"claude","model":"opus","effort":"high","speed":"med","cost":"high","enabled":true,"available":true},
-                    {"key":"agy/flash@low","harness":"agy","model":"flash","effort":"low","speed":"fast","cost":"low","enabled":true,"available":true}
+                    {"key":"claude/claude-opus-5-5","harness":"claude","model":"claude-opus-5-5","enabled":true,"available":true},
+                    {"key":"claude/claude-sonnet-5-5","harness":"claude","model":"claude-sonnet-5-5","enabled":true,"available":true},
+                    {"key":"agy/gemini-4-neon@high","harness":"agy","model":"gemini-4-neon","effort":"high","enabled":true,"available":true},
+                    {"key":"agy/gemini-4-neon@xhigh","harness":"agy","model":"gemini-4-neon","effort":"xhigh","enabled":true,"available":true},
+                    {"key":"agy/gemini-4-carbon@high","harness":"agy","model":"gemini-4-carbon","effort":"high","enabled":false,"available":false,"unavailable":"disabled"}
                   ]
                 },
                 {
                   "host": "laptop",
-                  "entries": [
-                    {"key":"claude/sonnet@high","harness":"claude","model":"sonnet","effort":"high","speed":"fast","cost":"med","enabled":true,"available":true}
-                  ]
+                  "entries": []
                 }
               ]
             }"#,
@@ -1040,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_mode_keyboard_editing_pick_and_local_vs_remote_submit() {
+    fn harness_model_effort_and_both_local_toggles_work_end_to_end() {
         let dir = std::env::temp_dir();
         let roster = sample_roster();
         let mut modal = SpawnModalWindow::new();
@@ -1059,28 +1365,191 @@ mod tests {
         assert!(modal.is_open());
         assert_eq!(modal.selected_host_name(), Some("workstation"));
 
-        // Typing into Name field + Backspace + Tab to Cwd.
+        let initial = modal.model(&roster);
+        assert!(initial.trust_workspace);
+        assert!(initial.skip_permissions);
+        assert!(!initial.auto_pick_active);
+        assert_eq!(initial.harnesses[0].backend, "claude");
+        assert_eq!(initial.harnesses[1].backend, "agy");
+        assert_eq!(initial.model_input, "claude-opus-5-5");
+
+        // Typing into Name field + Tab cycles Name -> Model -> Cwd.
         modal.handle_key_event(None, Some("dev-worker"), Modifiers::default());
         assert_eq!(modal.active_text(), "dev-worker");
         modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
+        assert_eq!(modal.focused_field, SpawnField::Model);
+        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
+        assert_eq!(modal.focused_field, SpawnField::Cwd);
         assert_eq!(modal.active_text(), dir.display().to_string());
 
-        // Select second roster model and submit locally -> includes --trust-workspace!
-        modal.apply_hit_id("spawn:model:1", &roster);
-        let out = modal.apply_hit_id("spawn:submit", &roster);
-        let SpawnModalOutcome::SubmitAgent(built) = out else {
-            panic!("expected SubmitAgent, got {out:?}");
+        // Switch harness to `agy` (index 1) -> deduplicated models, pre-fills `gemini-4-neon` + `high`.
+        modal.apply_hit_id("spawn:harness:1", &roster);
+        let agy_m = modal.model(&roster);
+        assert_eq!(agy_m.selected_harness, Some(1));
+        assert_eq!(agy_m.model_input, "gemini-4-neon");
+        assert_eq!(agy_m.selected_effort.as_deref(), Some("high"));
+        assert_eq!(agy_m.selected_model, Some(1));
+        // Override effort to `xhigh` and submit locally -> includes BOTH `--trust-workspace` and `--skip-permissions`!
+        modal.apply_hit_id("spawn:effort:xhigh", &roster);
+        let SpawnModalOutcome::SubmitAgent(built) = modal.apply_hit_id("spawn:submit", &roster)
+        else {
+            panic!("expected SubmitAgent");
         };
         assert_eq!(built.name, "dev-worker");
         assert!(built.is_local);
         assert!(built.argv.contains(&"--trust-workspace".to_owned()));
+        assert!(built.argv.contains(&"--skip-permissions".to_owned()));
         assert!(built.argv.windows(2).any(|w| w == ["--backend", "agy"]));
-        assert!(built.argv.windows(2).any(|w| w == ["--model", "flash"]));
-        assert!(built.argv.windows(2).any(|w| w == ["--effort", "low"]));
+        assert!(built
+            .argv
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-4-neon"]));
+        assert!(built.argv.windows(2).any(|w| w == ["--effort", "xhigh"]));
         assert!(!modal.is_open());
 
-        // Re-open, switch to remote host `laptop`, choose `--pick feature`, leave name blank ->
-        // uses placeholder, omits `--trust-workspace`, sets `--host laptop` and `--cwd ~`!
+        // Re-opening remembers last choice (`agy` / `gemini-4-neon` / `xhigh`), and toggling off
+        // `--skip-permissions` omits only that flag while keeping `--trust-workspace`!
+        modal.open(
+            SpawnMode::Agent,
+            None,
+            sample_hosts(),
+            &roster,
+            false,
+            None,
+            dir.display().to_string(),
+            vec![],
+            "default".into(),
+            "glyph-2".into(),
+        );
+        let reopened = modal.model(&roster);
+        assert_eq!(reopened.selected_harness, Some(1));
+        assert_eq!(reopened.model_input, "gemini-4-neon");
+        assert_eq!(reopened.selected_effort.as_deref(), Some("xhigh"));
+        modal.apply_hit_id("spawn:toggle_skip_perms", &roster);
+        let SpawnModalOutcome::SubmitAgent(built_safe) =
+            modal.apply_hit_id("spawn:submit", &roster)
+        else {
+            panic!("expected SubmitAgent");
+        };
+        assert!(built_safe.argv.contains(&"--trust-workspace".to_owned()));
+        assert!(!built_safe.argv.contains(&"--skip-permissions".to_owned()));
+    }
+
+    #[test]
+    fn custom_model_and_custom_harness_submit_and_persist_in_recents() {
+        let dir = std::env::temp_dir();
+        let roster = sample_roster();
+        let mut modal = SpawnModalWindow::new();
+
+        // 1. Type a brand-new custom model `gemini-4-helium` under `agy`.
+        modal.open(
+            SpawnMode::Agent,
+            None,
+            sample_hosts(),
+            &roster,
+            false,
+            None,
+            dir.display().to_string(),
+            vec![],
+            "default".into(),
+            "helium-1".into(),
+        );
+        modal.apply_hit_id("spawn:harness:1", &roster);
+        modal.apply_hit_id("spawn:field:model", &roster);
+        modal.clear_active_field();
+        modal.insert_text("gemini-4-helium");
+        modal.apply_hit_id("spawn:effort:max", &roster);
+        let m = modal.model(&roster);
+        assert_eq!(m.selected_model, None);
+        assert_eq!(m.model_input, "gemini-4-helium");
+        let SpawnModalOutcome::SubmitAgent(built) = modal.apply_hit_id("spawn:submit", &roster)
+        else {
+            panic!("expected SubmitAgent");
+        };
+        assert!(built.argv.windows(2).any(|w| w == ["--backend", "agy"]));
+        assert!(built
+            .argv
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-4-helium"]));
+        assert!(built.argv.windows(2).any(|w| w == ["--effort", "max"]));
+        assert_eq!(
+            modal.recent_models().get("agy").map(Vec::as_slice),
+            Some(&["gemini-4-helium".to_owned()][..])
+        );
+
+        // 2. Click `+ custom` harness, type `codex`, Tab to Model, type `gpt-5.4`, pick `high`, submit!
+        modal.open(
+            SpawnMode::Agent,
+            None,
+            sample_hosts(),
+            &roster,
+            false,
+            None,
+            dir.display().to_string(),
+            vec![],
+            "default".into(),
+            "codex-1".into(),
+        );
+        modal.apply_hit_id("spawn:harness:custom", &roster);
+        assert_eq!(modal.focused_field, SpawnField::Backend);
+        modal.insert_text("codex");
+        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
+        assert_eq!(modal.focused_field, SpawnField::Model);
+        modal.clear_active_field();
+        modal.insert_text("gpt-5.4");
+        modal.apply_hit_id("spawn:effort:high", &roster);
+        let SpawnModalOutcome::SubmitAgent(codex_cmd) = modal.apply_hit_id("spawn:submit", &roster)
+        else {
+            panic!("expected custom harness SubmitAgent");
+        };
+        assert!(codex_cmd
+            .argv
+            .windows(2)
+            .any(|w| w == ["--backend", "codex"]));
+        assert!(codex_cmd
+            .argv
+            .windows(2)
+            .any(|w| w == ["--model", "gpt-5.4"]));
+        assert!(codex_cmd.argv.windows(2).any(|w| w == ["--effort", "high"]));
+        assert_eq!(
+            modal.last_choice(),
+            Some(&SavedSpawnChoice {
+                harness: "codex".to_owned(),
+                model: "gpt-5.4".to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+
+        // Re-opening now surfaces `codex` as a harness pill and `gpt-5.4` as a recent chip!
+        modal.open(
+            SpawnMode::Agent,
+            None,
+            sample_hosts(),
+            &roster,
+            false,
+            None,
+            dir.display().to_string(),
+            vec![],
+            "default".into(),
+            "codex-2".into(),
+        );
+        let re = modal.model(&roster);
+        assert!(re.harnesses.iter().any(|h| h.backend == "codex"));
+        assert!(!re.custom_harness_active);
+        assert_eq!(re.model_input, "gpt-5.4");
+        assert!(re
+            .models
+            .iter()
+            .any(|c| c.model == "gpt-5.4" && c.is_recent));
+    }
+
+    #[test]
+    fn auto_pick_and_remote_omit_local_security_flags_and_reject_offline_host() {
+        let dir = std::env::temp_dir();
+        let roster = sample_roster();
+        let mut modal = SpawnModalWindow::new();
+
+        // Remote host `laptop` + Auto (--pick feature) omits both `--trust-workspace` and `--skip-permissions`.
         modal.open(
             SpawnMode::Agent,
             None,
@@ -1094,17 +1563,21 @@ mod tests {
             "glyph-2".into(),
         );
         modal.apply_hit_id("spawn:host:1", &roster);
-        modal.apply_hit_id("spawn:pick:feature", &roster);
-        let out = modal.handle_key_event(Some(KeyCode::Enter), None, Modifiers::default());
-        let SpawnModalOutcome::SubmitAgent(built) = out else {
-            panic!("expected remote SubmitAgent, got {out:?}");
+        modal.apply_hit_id("spawn:harness:auto", &roster);
+        assert!(modal.model(&roster).auto_pick_active);
+        modal.apply_hit_id("spawn:pick:review", &roster);
+        let SpawnModalOutcome::SubmitAgent(built) =
+            modal.handle_key_event(Some(KeyCode::Enter), None, Modifiers::default())
+        else {
+            panic!("expected remote SubmitAgent");
         };
         assert_eq!(built.name, "glyph-2");
         assert!(!built.is_local);
         assert!(built.argv.windows(2).any(|w| w == ["--host", "laptop"]));
-        assert!(built.argv.windows(2).any(|w| w == ["--pick", "feature"]));
+        assert!(built.argv.windows(2).any(|w| w == ["--pick", "review"]));
         assert!(built.argv.windows(2).any(|w| w == ["--cwd", "~"]));
         assert!(!built.argv.contains(&"--trust-workspace".to_owned()));
+        assert!(!built.argv.contains(&"--skip-permissions".to_owned()));
 
         // Selecting offline host rejects cleanly with inline error and keeps modal open.
         modal.open(
@@ -1130,6 +1603,42 @@ mod tests {
     }
 
     #[test]
+    fn disabled_roster_model_remains_clickable_and_spawnable() {
+        let dir = std::env::temp_dir();
+        let roster = sample_roster();
+        let mut modal = SpawnModalWindow::new();
+        modal.open(
+            SpawnMode::Agent,
+            None,
+            sample_hosts(),
+            &roster,
+            false,
+            None,
+            dir.display().to_string(),
+            vec![],
+            "default".into(),
+            "carbon-1".into(),
+        );
+        modal.apply_hit_id("spawn:harness:1", &roster);
+        let m = modal.model(&roster);
+        let carbon_idx = m
+            .models
+            .iter()
+            .position(|c| c.model == "gemini-4-carbon")
+            .expect("disabled model present");
+        assert!(!m.models[carbon_idx].available);
+        modal.apply_hit_id(&format!("spawn:model:{carbon_idx}"), &roster);
+        let SpawnModalOutcome::SubmitAgent(built) = modal.apply_hit_id("spawn:submit", &roster)
+        else {
+            panic!("disabled roster model must still be spawnable when explicitly selected");
+        };
+        assert!(built
+            .argv
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-4-carbon"]));
+    }
+
+    #[test]
     fn shell_mode_picks_remote_namespace_cwd_and_command() {
         let roster = sample_roster();
         let mut modal = SpawnModalWindow::new();
@@ -1145,14 +1654,11 @@ mod tests {
             "default".into(),
             "agent-1".into(),
         );
-        // Remote host `laptop` serves ["agents", "work"] -> smart default picks non-agents `"work"`.
-        // Remote Shell mode leaves `cwd` blank (remote `$HOME`) with no `"~"` chip.
         let m = modal.model(&roster);
         assert_eq!(m.namespace, "work");
         assert_eq!(m.cwd, "");
         assert!(m.cwd_chips.is_empty());
 
-        // Tab -> Cwd -> Command, type a quoted command, submit!
         modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
         modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
         modal.insert_text("bash -lc \"echo hi\"");
@@ -1179,7 +1685,6 @@ mod tests {
         let roster = sample_roster();
         let mut modal = SpawnModalWindow::new();
 
-        // 1. Switching remote Agent <-> Shell updates unedited cwd (`"~"` <-> `""`) & chips.
         modal.open(
             SpawnMode::Agent,
             Some("laptop"),
@@ -1205,7 +1710,6 @@ mod tests {
         assert_eq!(modal.model(&roster).cwd, "~");
         assert_eq!(modal.model(&roster).cwd_chips, vec!["~"]);
 
-        // 2. Typing bare `"~"` in remote Shell mode normalizes to `cwd: None` (remote `$HOME`).
         modal.apply_hit_id("spawn:mode:shell", &roster);
         modal.apply_hit_id("spawn:field:cwd", &roster);
         modal.insert_text("~");
@@ -1216,7 +1720,6 @@ mod tests {
         };
         assert_eq!(shell_tilde.cwd, None);
 
-        // 3. Typing an absolute remote `/srv/work` submits `Some("/srv/work")`.
         modal.open(
             SpawnMode::Shell,
             Some("laptop"),
@@ -1237,7 +1740,6 @@ mod tests {
         };
         assert_eq!(shell_abs.cwd.as_deref(), Some("/srv/work"));
 
-        // 4. Typing `"~/sub"`, `"~other"`, or relative path stays open with an inline error.
         for bad in ["~/sub", "~other", "rel/dir", "/srv/../etc"] {
             modal.open(
                 SpawnMode::Shell,

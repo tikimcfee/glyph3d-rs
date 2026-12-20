@@ -516,6 +516,7 @@ impl StageApp {
             }
             SpawnModalOutcome::SubmitAgent(built) => {
                 self.sync_macos_option_as_alt();
+                self.mark_state_dirty();
                 self.spawn_fleet_agent_into_viewport(built);
                 self.drain_wm_effects();
                 self.screens.mark_redraw_all();

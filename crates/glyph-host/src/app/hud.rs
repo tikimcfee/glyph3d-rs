@@ -2265,6 +2265,7 @@ impl StageApp {
                 },
                 cwd: validated.cwd.as_ref().map(|p| p.display().to_string()),
                 trust_workspace: false,
+                skip_permissions: false,
             }) {
                 Ok(cmd) => cmd,
                 Err(err) => {

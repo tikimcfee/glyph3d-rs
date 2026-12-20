@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use glyph_ui::SpawnModelChoice;
+use glyph_ui::{SpawnHarnessChoice, SpawnModelChoice};
 use glyph_wm::SurfaceId;
 use serde::Deserialize;
 use term_session::Target;
@@ -323,6 +323,8 @@ pub struct AgentSpawnRequest {
     pub cwd: Option<String>,
     /// Honored ONLY when `is_local == true` (bus remote spawn forbids `--trust-workspace`).
     pub trust_workspace: bool,
+    /// Honored ONLY when `is_local == true` (bus remote spawn forbids `--skip-permissions`).
+    pub skip_permissions: bool,
 }
 
 /// Built, validated `agent` CLI invocation ready to execute off-thread.
@@ -409,6 +411,9 @@ pub fn build_agent_spawn_cmd(req: &AgentSpawnRequest) -> Result<BuiltAgentSpawnC
 
     if req.is_local && req.trust_workspace {
         argv.push("--trust-workspace".to_owned());
+    }
+    if req.is_local && req.skip_permissions {
+        argv.push("--skip-permissions".to_owned());
     }
 
     Ok(BuiltAgentSpawnCmd {
@@ -556,28 +561,10 @@ impl RosterEntry {
     pub const fn is_usable(&self) -> bool {
         self.enabled && self.available
     }
-
-    /// Convert into a `glyph_ui::SpawnModelChoice` chip model.
-    #[must_use]
-    pub fn to_ui_choice(&self) -> SpawnModelChoice {
-        let label = match self.effort.as_deref().filter(|e| !e.is_empty()) {
-            Some(effort) if !self.model.is_empty() => {
-                format!("{}/{}@{effort}", self.harness, self.model)
-            }
-            _ if !self.model.is_empty() => format!("{}/{}", self.harness, self.model),
-            _ if !self.key.is_empty() => self.key.clone(),
-            _ => self.harness.clone(),
-        };
-        SpawnModelChoice {
-            backend: self.harness.clone(),
-            model: self.model.clone(),
-            label,
-            speed: self.speed.clone(),
-            cost: self.cost.clone(),
-            available: self.is_usable(),
-        }
-    }
 }
+
+/// Built-in harnesses always offered in the Spawn Modal even before any roster arrives.
+const BUILTIN_HARNESSES: [&str; 2] = ["claude", "agy"];
 
 /// Parsed roster grouped by host name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -599,6 +586,198 @@ impl RosterSnapshot {
             .iter()
             .filter(|e| e.is_usable())
             .count()
+    }
+
+    /// Build the ordered, deduplicated list of harness choices for `host`.
+    ///
+    /// Order:
+    /// 1. Harnesses present in `host`'s roster (preserving usable-first order)
+    /// 2. Harnesses present on peer hosts' rosters (so hosts with empty rosters still surface
+    ///    known fleet harnesses)
+    /// 3. Built-in defaults (`claude`, `agy`)
+    /// 4. Any non-empty custom harnesses remembered in `recent_models`
+    #[must_use]
+    pub fn harnesses_for_host(
+        &self,
+        host: &str,
+        recent_models: &BTreeMap<String, Vec<String>>,
+    ) -> Vec<SpawnHarnessChoice> {
+        let mut ordered: Vec<String> = Vec::new();
+        let mut seen_lower: HashSet<String> = HashSet::new();
+        let mut push_harness = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if seen_lower.insert(lower) {
+                ordered.push(trimmed.to_owned());
+            }
+        };
+
+        let host_entries = self.entries_for_host(host);
+        for e in host_entries {
+            push_harness(&e.harness);
+        }
+        for (peer_host, entries) in &self.by_host {
+            if peer_host == host {
+                continue;
+            }
+            for e in entries {
+                push_harness(&e.harness);
+            }
+        }
+        for builtin in BUILTIN_HARNESSES {
+            push_harness(builtin);
+        }
+        for harness in recent_models.keys() {
+            push_harness(harness);
+        }
+
+        ordered
+            .into_iter()
+            .map(|backend| {
+                let mut has_host_entry = false;
+                let mut host_any_usable = false;
+                for e in host_entries {
+                    if e.harness.eq_ignore_ascii_case(&backend) {
+                        has_host_entry = true;
+                        if e.is_usable() {
+                            host_any_usable = true;
+                        }
+                    }
+                }
+                let models = self.models_for_harness(host, &backend, recent_models);
+                let model_count = models.iter().filter(|m| !m.model.is_empty()).count();
+                SpawnHarnessChoice {
+                    label: backend.clone(),
+                    backend,
+                    model_count,
+                    available: if has_host_entry {
+                        host_any_usable
+                    } else {
+                        true
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Build the deduplicated model chips for `(host, harness)`:
+    /// 1. Leading `"default"` chip (`model == ""`)
+    /// 2. Deduplicated models for `harness` from `host`'s roster (collapsing multi-effort entries
+    ///    such as `gemini-4-neon@high` + `@xhigh` into one chip, keeping `available = any(usable)`
+    ///    and `default_effort = first usable entry's effort` or first entry's effort)
+    /// 3. If `host` has no roster entries for `harness`, falls back to deduplicated models seen for
+    ///    `harness` on peer hosts
+    /// 4. Remembered custom/recent models for `harness` from `recent_models` not already listed
+    #[must_use]
+    pub fn models_for_harness(
+        &self,
+        host: &str,
+        harness: &str,
+        recent_models: &BTreeMap<String, Vec<String>>,
+    ) -> Vec<SpawnModelChoice> {
+        let mut out = vec![SpawnModelChoice {
+            model: String::new(),
+            label: "default".to_owned(),
+            default_effort: None,
+            available: true,
+            is_recent: false,
+        }];
+        let harness = harness.trim();
+        if harness.is_empty() {
+            return out;
+        }
+
+        struct ModelAgg {
+            model: String,
+            available: bool,
+            usable_effort: Option<String>,
+            first_effort: Option<String>,
+        }
+
+        let mut aggs: Vec<ModelAgg> = Vec::new();
+        let push_entry = |aggs: &mut Vec<ModelAgg>, e: &RosterEntry| {
+            if !e.harness.eq_ignore_ascii_case(harness) {
+                return;
+            }
+            let m = e.model.trim();
+            if m.is_empty() {
+                return;
+            }
+            let usable = e.is_usable();
+            let eff = e
+                .effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(existing) = aggs.iter_mut().find(|a| a.model.eq_ignore_ascii_case(m)) {
+                existing.available |= usable;
+                if usable && existing.usable_effort.is_none() && eff.is_some() {
+                    existing.usable_effort = eff;
+                } else if existing.first_effort.is_none() && eff.is_some() {
+                    existing.first_effort = eff;
+                }
+            } else {
+                aggs.push(ModelAgg {
+                    model: m.to_owned(),
+                    available: usable,
+                    usable_effort: if usable { eff.clone() } else { None },
+                    first_effort: eff,
+                });
+            }
+        };
+
+        for e in self.entries_for_host(host) {
+            push_entry(&mut aggs, e);
+        }
+        if aggs.is_empty() {
+            for (peer_host, entries) in &self.by_host {
+                if peer_host == host {
+                    continue;
+                }
+                for e in entries {
+                    push_entry(&mut aggs, e);
+                }
+            }
+        }
+
+        // Keep usable models ahead of unavailable ones while preserving relative roster order.
+        aggs.sort_by_key(|a| !a.available);
+        for agg in aggs {
+            out.push(SpawnModelChoice {
+                label: agg.model.clone(),
+                model: agg.model,
+                default_effort: agg.usable_effort.or(agg.first_effort),
+                available: agg.available,
+                is_recent: false,
+            });
+        }
+
+        for (recent_harness, recent_list) in recent_models {
+            if !recent_harness.eq_ignore_ascii_case(harness) {
+                continue;
+            }
+            for raw_model in recent_list {
+                let m = raw_model.trim();
+                if m.is_empty() {
+                    continue;
+                }
+                if !out[1..].iter().any(|c| c.model.eq_ignore_ascii_case(m)) {
+                    out.push(SpawnModelChoice {
+                        label: m.to_owned(),
+                        model: m.to_owned(),
+                        default_effort: None,
+                        available: true,
+                        is_recent: true,
+                    });
+                }
+            }
+        }
+
+        out
     }
 }
 
@@ -1049,12 +1228,77 @@ mod tests {
         assert!(ws[0].is_usable());
         assert_eq!(ws[0].harness, "claude");
         assert_eq!(ws[0].effort.as_deref(), Some("xhigh"));
-        assert_eq!(ws[0].to_ui_choice().label, "claude/opus@xhigh");
-        assert!(ws[0].to_ui_choice().available);
         assert!(!ws[1].is_usable());
-        assert!(!ws[1].to_ui_choice().available);
         assert_eq!(snap.usable_count_for_host("workstation"), 1);
         assert_eq!(snap.usable_count_for_host("laptop"), 0);
+    }
+
+    #[test]
+    fn roster_projection_deduplicates_efforts_falls_back_to_peers_and_appends_recents() {
+        let raw = r#"{
+          "hosts": [
+            {
+              "host": "workstation",
+              "entries": [
+                {"key":"agy/gemini-4-carbon@high","harness":"agy","model":"gemini-4-carbon","effort":"high","enabled":false,"available":false,"unavailable":"disabled"},
+                {"key":"agy/gemini-4-neon@high","harness":"agy","model":"gemini-4-neon","effort":"high","enabled":true,"available":true},
+                {"key":"agy/gemini-4-neon@xhigh","harness":"agy","model":"gemini-4-neon","effort":"xhigh","enabled":true,"available":true},
+                {"key":"claude/claude-opus-5-5","harness":"claude","model":"claude-opus-5-5","enabled":true,"available":true},
+                {"key":"claude/claude-sonnet-5-5","harness":"claude","model":"claude-sonnet-5-5","enabled":true,"available":true}
+              ]
+            },
+            {
+              "host": "laptop",
+              "entries": []
+            }
+          ]
+        }"#;
+        let snap = parse_roster_json(raw).expect("parse roster");
+        let mut recents = BTreeMap::new();
+        recents.insert(
+            "agy".to_owned(),
+            vec!["gemini-4-helium".to_owned(), "gemini-4-neon".to_owned()],
+        );
+        recents.insert("codex".to_owned(), vec!["gpt-5.4".to_owned()]);
+
+        // Local host surfaces roster harnesses + recent custom harness `codex`.
+        let harnesses = snap.harnesses_for_host("workstation", &recents);
+        let names: Vec<&str> = harnesses.iter().map(|h| h.backend.as_str()).collect();
+        assert_eq!(names, vec!["agy", "claude", "codex"]);
+        assert_eq!(harnesses[0].model_count, 3); // neon, carbon, helium (deduped!)
+        assert!(harnesses[0].available);
+        assert_eq!(harnesses[1].model_count, 2);
+        assert_eq!(harnesses[2].model_count, 1);
+
+        // `agy` collapses `@high` + `@xhigh` into ONE `gemini-4-neon` chip with default_effort="high",
+        // preserves disabled `gemini-4-carbon` as clickable (`available: false`), and appends recent
+        // `gemini-4-helium` without duplicating `gemini-4-neon`.
+        let agy_models = snap.models_for_harness("workstation", "agy", &recents);
+        let model_ids: Vec<&str> = agy_models.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(
+            model_ids,
+            vec!["", "gemini-4-neon", "gemini-4-carbon", "gemini-4-helium"]
+        );
+        assert_eq!(agy_models[0].label, "default");
+        assert_eq!(agy_models[1].default_effort.as_deref(), Some("high"));
+        assert!(agy_models[1].available);
+        assert!(!agy_models[1].is_recent);
+        assert!(!agy_models[2].available);
+        assert_eq!(agy_models[2].default_effort.as_deref(), Some("high"));
+        assert!(agy_models[3].is_recent);
+        assert!(agy_models[3].available);
+
+        // Empty-roster peer `laptop` falls back to workstation's models + recents!
+        let laptop_harnesses = snap.harnesses_for_host("laptop", &recents);
+        assert!(laptop_harnesses.iter().any(|h| h.backend == "claude"));
+        assert!(laptop_harnesses.iter().any(|h| h.backend == "agy"));
+        assert!(laptop_harnesses.iter().any(|h| h.backend == "codex"));
+        let laptop_claude = snap.models_for_harness("laptop", "claude", &recents);
+        let laptop_claude_ids: Vec<&str> = laptop_claude.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(
+            laptop_claude_ids,
+            vec!["", "claude-opus-5-5", "claude-sonnet-5-5"]
+        );
     }
 
     #[test]
@@ -1071,17 +1315,26 @@ mod tests {
             },
             cwd: Some(dir.display().to_string()),
             trust_workspace: true,
+            skip_permissions: true,
         };
         let built = build_agent_spawn_cmd(&local_req).expect("local explicit");
         assert!(built.argv.contains(&"--trust-workspace".to_owned()));
+        assert!(built.argv.contains(&"--skip-permissions".to_owned()));
         assert!(!built.argv.contains(&"--host".to_owned()));
         assert!(built.argv.contains(&"--backend".to_owned()));
         assert!(built.argv.contains(&"--model".to_owned()));
         assert!(built.argv.contains(&"--effort".to_owned()));
         assert!(built.local_cwd.is_some());
 
-        // Remote spawn MUST omit `--trust-workspace` even if `trust_workspace: true`, and accept `~/...`
-        // without requiring it to exist locally!
+        // Local spawn with `skip_permissions: false` omits `--skip-permissions`.
+        let mut local_safe = local_req;
+        local_safe.skip_permissions = false;
+        let built_safe = build_agent_spawn_cmd(&local_safe).expect("local safe");
+        assert!(built_safe.argv.contains(&"--trust-workspace".to_owned()));
+        assert!(!built_safe.argv.contains(&"--skip-permissions".to_owned()));
+
+        // Remote spawn MUST omit BOTH `--trust-workspace` and `--skip-permissions` even if both
+        // flags are `true`, and accept `~/...` without requiring it to exist locally!
         let remote_req = AgentSpawnRequest {
             name: "mac-worker".into(),
             host: Some("laptop".into()),
@@ -1089,11 +1342,17 @@ mod tests {
             selection: AgentModelSelection::Pick("feature".into()),
             cwd: Some("~/projects/app".into()),
             trust_workspace: true,
+            skip_permissions: true,
         };
         let remote = build_agent_spawn_cmd(&remote_req).expect("remote pick");
         assert!(
             !remote.argv.contains(&"--trust-workspace".to_owned()),
             "remote spawn must never emit --trust-workspace: {:?}",
+            remote.argv
+        );
+        assert!(
+            !remote.argv.contains(&"--skip-permissions".to_owned()),
+            "remote spawn must never emit --skip-permissions: {:?}",
             remote.argv
         );
         assert!(remote.argv.windows(2).any(|w| w == ["--host", "laptop"]));
@@ -1167,6 +1426,7 @@ mod tests {
             selection: AgentModelSelection::Pick("edit".into()),
             cwd: None,
             trust_workspace: true,
+            skip_permissions: false,
         })
         .unwrap();
         let err = mgr

@@ -1517,6 +1517,7 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
         selection: AgentModelSelection::Pick("feature".into()),
         cwd: None,
         trust_workspace: true,
+        skip_permissions: true,
     })
     .unwrap();
     let count_before = app.wm.windows.len();

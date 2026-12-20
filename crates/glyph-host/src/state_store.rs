@@ -54,6 +54,85 @@ impl std::fmt::Display for LoadStateError {
 
 impl std::error::Error for LoadStateError {}
 
+/// Maximum remembered custom/recent models kept per harness in [`StageStateFile::recent_spawn_models`].
+pub const MAX_RECENT_SPAWN_MODELS_PER_HARNESS: usize = 8;
+
+/// Maximum distinct harnesses tracked in [`StageStateFile::recent_spawn_models`].
+pub const MAX_RECENT_SPAWN_HARNESSES: usize = 12;
+
+/// Persisted last-used agent harness/model/effort choice for Stage's Fleet Spawn Modal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSpawnChoice {
+    pub harness: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// Record `(harness, model)` at the head of `recent` in MRU order, enforcing the
+/// [`MAX_RECENT_SPAWN_MODELS_PER_HARNESS`] and [`MAX_RECENT_SPAWN_HARNESSES`] caps.
+pub fn record_recent_spawn_model(
+    recent: &mut BTreeMap<String, Vec<String>>,
+    harness: &str,
+    model: &str,
+) {
+    let harness = harness.trim();
+    let model = model.trim();
+    if harness.is_empty() || model.is_empty() {
+        return;
+    }
+    if !recent.contains_key(harness) && recent.len() >= MAX_RECENT_SPAWN_HARNESSES {
+        let evict_key = recent
+            .keys()
+            .find(|k| !matches!(k.as_str(), "claude" | "agy"))
+            .or_else(|| recent.keys().next_back())
+            .cloned();
+        if let Some(key) = evict_key {
+            recent.remove(&key);
+        }
+    }
+    let list = recent.entry(harness.to_owned()).or_default();
+    list.retain(|m| !m.eq_ignore_ascii_case(model));
+    list.insert(0, model.to_owned());
+    list.truncate(MAX_RECENT_SPAWN_MODELS_PER_HARNESS);
+}
+
+/// Normalize loaded `recent_spawn_models` (trimming blanks, deduplicating, and applying caps).
+#[must_use]
+pub fn sanitize_recent_spawn_models(
+    raw: BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (raw_harness, raw_models) in raw {
+        let harness = raw_harness.trim();
+        if harness.is_empty() {
+            continue;
+        }
+        if !out.contains_key(harness) && out.len() >= MAX_RECENT_SPAWN_HARNESSES {
+            continue;
+        }
+        let mut dedup = Vec::new();
+        for m in raw_models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty()
+                && !dedup
+                    .iter()
+                    .any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+            {
+                dedup.push(trimmed.to_owned());
+                if dedup.len() >= MAX_RECENT_SPAWN_MODELS_PER_HARNESS {
+                    break;
+                }
+            }
+        }
+        if !dedup.is_empty() {
+            out.insert(harness.to_owned(), dedup);
+        }
+    }
+    out
+}
+
 /// Persistent Stage WM + provider session state written to disk as v1 JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StageStateFile {
@@ -80,6 +159,13 @@ pub struct StageStateFile {
     /// `"term:<group>/<termd_id>"` for terminals, `"viewer"` for File Viewer, `"guide"` for Guide.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pane_font_sizes: BTreeMap<String, f32>,
+    /// Most-recently-used custom/recent spawn models per harness (capped at 8 models/harness,
+    /// 12 harnesses).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recent_spawn_models: BTreeMap<String, Vec<String>>,
+    /// Last submitted explicit agent harness/model/effort choice in the Fleet Spawn Modal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_spawn_choice: Option<SavedSpawnChoice>,
 }
 
 impl StageStateFile {
@@ -96,6 +182,8 @@ impl StageStateFile {
             recent_palette_commands: Vec::new(),
             known_terminals: None,
             pane_font_sizes: BTreeMap::new(),
+            recent_spawn_models: BTreeMap::new(),
+            last_spawn_choice: None,
         }
     }
 
@@ -857,5 +945,57 @@ mod tests {
         );
         assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_choice_and_recent_models_roundtrip_and_respect_caps() {
+        let mut state = sample_state();
+        for idx in 0..10 {
+            record_recent_spawn_model(&mut state.recent_spawn_models, "agy", &format!("m-{idx}"));
+        }
+        // MRU order: newest first, capped at MAX_RECENT_SPAWN_MODELS_PER_HARNESS (8).
+        assert_eq!(
+            state.recent_spawn_models["agy"].len(),
+            MAX_RECENT_SPAWN_MODELS_PER_HARNESS
+        );
+        assert_eq!(state.recent_spawn_models["agy"][0], "m-9");
+        // Re-recording an existing model promotes it to index 0 without duplicating.
+        record_recent_spawn_model(&mut state.recent_spawn_models, "agy", "m-5");
+        assert_eq!(state.recent_spawn_models["agy"][0], "m-5");
+        assert_eq!(
+            state.recent_spawn_models["agy"].len(),
+            MAX_RECENT_SPAWN_MODELS_PER_HARNESS
+        );
+
+        // Harness cap: adding 15 harnesses never exceeds MAX_RECENT_SPAWN_HARNESSES (12).
+        for idx in 0..15 {
+            record_recent_spawn_model(
+                &mut state.recent_spawn_models,
+                &format!("custom-{idx}"),
+                "v1",
+            );
+        }
+        assert!(state.recent_spawn_models.len() <= MAX_RECENT_SPAWN_HARNESSES);
+        assert!(state.recent_spawn_models.contains_key("agy"));
+
+        state.last_spawn_choice = Some(SavedSpawnChoice {
+            harness: "codex".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            effort: Some("high".to_owned()),
+        });
+
+        let json = serde_json::to_string(&state).expect("serialize state");
+        let parsed: StageStateFile = serde_json::from_str(&json).expect("deserialize state");
+        assert_eq!(parsed.last_spawn_choice, state.last_spawn_choice);
+        assert_eq!(parsed.recent_spawn_models, state.recent_spawn_models);
+
+        // Legacy JSON missing both fields deserializes cleanly to empty/None.
+        let mut raw: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let obj = raw.as_object_mut().unwrap();
+        obj.remove("recent_spawn_models");
+        obj.remove("last_spawn_choice");
+        let legacy: StageStateFile = serde_json::from_value(raw).expect("legacy JSON");
+        assert!(legacy.recent_spawn_models.is_empty());
+        assert_eq!(legacy.last_spawn_choice, None);
     }
 }

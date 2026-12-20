@@ -564,6 +564,8 @@ impl StageApp {
         self.dock.set_collapsed_machines(saved.dock_machine_folds);
         self.palette
             .set_recent_labels(saved.recent_palette_commands);
+        self.spawn_modal
+            .set_saved_state(saved.recent_spawn_models, saved.last_spawn_choice);
     }
 
     pub(super) fn build_stage_state(&self) -> StageStateFile {
@@ -609,6 +611,8 @@ impl StageApp {
         state.dock_machine_folds = self.dock.collapsed_machines().clone();
         state.recent_palette_commands = self.palette.recent_labels().to_vec();
         state.pane_font_sizes = self.pane_font_sizes.clone();
+        state.recent_spawn_models = self.spawn_modal.recent_models().clone();
+        state.last_spawn_choice = self.spawn_modal.last_choice().cloned();
         state
     }
 
@@ -1043,5 +1047,38 @@ mod tests {
         let fresh = restarted();
         assert_eq!(machine_header(&fresh).machine, Some(false));
         assert_eq!(group_header(&fresh).group, Some(false));
+    }
+
+    #[test]
+    fn spawn_modal_choice_and_recent_models_survive_a_restart() {
+        let dir = private_dir("spawn-persist");
+        let mut app = test_app(&dir.0);
+        app.booted = true;
+        let roster = crate::fleet_spawn::RosterSnapshot::default();
+        app.open_spawn_modal(glyph_ui::SpawnMode::Agent, None);
+        app.spawn_modal
+            .apply_hit_id("spawn:harness:custom", &roster);
+        app.spawn_modal.insert_text("codex");
+        app.spawn_modal.apply_hit_id("spawn:field:model", &roster);
+        app.spawn_modal.clear_active_field();
+        app.spawn_modal.insert_text("gpt-5.4");
+        app.spawn_modal.apply_hit_id("spawn:effort:high", &roster);
+        let outcome = app.spawn_modal.apply_hit_id("spawn:submit", &roster);
+        assert!(matches!(
+            outcome,
+            crate::spawn_modal::SpawnModalOutcome::SubmitAgent(_)
+        ));
+        app.mark_state_dirty();
+        assert!(app.write_stage_state());
+
+        let mut app2 = test_app(&dir.0);
+        let saved = app2.load_persisted_state_for_boot().expect("saved state");
+        app2.apply_persisted_state(OutputId(1), saved);
+        app2.open_spawn_modal(glyph_ui::SpawnMode::Agent, None);
+        let m = app2.spawn_modal.model(&roster);
+        assert!(m.harnesses.iter().any(|h| h.backend == "codex"));
+        assert_eq!(m.model_input, "gpt-5.4");
+        assert_eq!(m.selected_effort.as_deref(), Some("high"));
+        assert!(m.models.iter().any(|c| c.model == "gpt-5.4" && c.is_recent));
     }
 }
