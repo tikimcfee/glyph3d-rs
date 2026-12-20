@@ -1166,7 +1166,14 @@ impl Terminal {
         let count = count.max(1).min(right + 1 - x);
         let row = s.row_mut(y);
         row.dirty = true;
-        row.split_wide_at(x, &pen);
+        // The cursor inside a wide character cuts it; on its first half the whole character
+        // shifts with the rest of the row.
+        if row
+            .cell(x)
+            .is_some_and(|c| c.content == CellContent::WideTail)
+        {
+            row.split_wide_at(x, &pen);
+        }
         row.split_wide_at(right, &pen);
         // Make sure storage covers the margin span, then shift.
         row.cell_mut(right);
@@ -1177,8 +1184,8 @@ impl Terminal {
         for col in x..x + count {
             row.cells[col] = blank.clone();
         }
-        // A wide char split across the right margin can't survive.
-        row.split_wide_at(right, &pen);
+        // A wide character whose second half was shifted past the right margin can't survive.
+        // One that ends on the margin is whole and stays.
         if row
             .cell(right)
             .map(|c| c.content.is_wide_head())
@@ -1203,7 +1210,11 @@ impl Terminal {
         let row = s.row_mut(y);
         row.dirty = true;
         row.split_wide_at(x, &pen);
-        row.split_wide_at(right, &pen);
+        // A wide character that starts on the right margin has its second half outside the
+        // span, where it would stay behind. One that ends on the margin shifts left whole.
+        if row.cell(right).is_some_and(|c| c.content.is_wide_head()) {
+            row.split_wide_at(right, &pen);
+        }
         row.cell_mut(right);
         for col in x..=right {
             if col + count <= right {

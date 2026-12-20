@@ -80,7 +80,9 @@ pub fn parse_color_spec(spec: &str) -> Option<Rgb> {
 
     if let Some(hex) = spec.strip_prefix('#') {
         let n = hex.len();
-        if n % 3 != 0 || n == 0 || n > 12 {
+        // Hex digits only: the channels below are cut by byte, and a program may put any text
+        // here (`#€` is three bytes, and sliced one byte in).
+        if n % 3 != 0 || n == 0 || n > 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let d = n / 3;

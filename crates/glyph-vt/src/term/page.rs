@@ -207,7 +207,10 @@ impl Row {
                     }
                 }
                 CellContent::WideTail if col > 0 => {
+                    // Both halves go: a tail left behind has no head, and a caller that then
+                    // shifts the row (ICH, DCH) would carry it somewhere else.
                     self.cells[col - 1] = Cell::blank_with_bg(style);
+                    self.cells[col] = Cell::blank_with_bg(style);
                     self.dirty = true;
                 }
                 _ => {}
@@ -244,10 +247,11 @@ mod tests {
             content: CellContent::WideTail,
             ..Default::default()
         };
-        // Overwriting the tail blanks the head.
+        // Cutting at the tail takes the whole character: a tail left without its head is what
+        // ICH and DCH then shifted somewhere else (2026-12-19, `tests/fuzz_regressions.rs`).
         row.split_wide_at(1, &Style::default());
         assert_eq!(row.cells[0].content, CellContent::Empty);
-        assert_eq!(row.cells[1].content, CellContent::WideTail);
+        assert_eq!(row.cells[1].content, CellContent::Empty);
     }
 
     #[test]

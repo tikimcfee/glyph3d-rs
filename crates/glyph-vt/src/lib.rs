@@ -29,7 +29,8 @@ use term_cells::{
 /// Upper bound on distinct multi-codepoint grapheme clusters interned per
 /// [`Vt`] instance (matching `core/cellClusters.js`'s `CLUSTER_LIMIT_DEFAULT`).
 /// Past this limit a cluster degrades gracefully to its base scalar rather than
-/// growing `Screen::clusters` without bound.
+/// growing `Screen::clusters` without bound, until the next [`Vt::fill`], which
+/// starts the table again from the clusters then on screen.
 const CLUSTER_LIMIT: usize = 65_536;
 
 /// Host-facing side-channel events produced by the terminal stream.
@@ -405,6 +406,16 @@ impl Vt {
                 self.last_delta_has_rewrites = false;
             }
             return false;
+        }
+
+        // A full cluster table starts again from what is on screen now: every row is converted
+        // again below, which interns the clusters still shown and leaves a row whose cells come
+        // out the same untouched. Without this a terminal that had shown `CLUSTER_LIMIT` distinct
+        // clusters over its life drew every new one as its first scalar for good.
+        if self.clusters.len() >= CLUSTER_LIMIT {
+            self.clusters.clear();
+            self.cluster_ids.clear();
+            self.terminal.all_rows_dirty = true;
         }
 
         let mut any_changed = false;
