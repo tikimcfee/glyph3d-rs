@@ -3988,12 +3988,13 @@ fn live_1_14_daemon_end_to_end_frame_credit_pacing() {
 }
 
 #[test]
-fn fullscreen_jump_displays_immediately_and_keeps_frame_credit_pacing_flowing() {
+fn fullscreen_smooth_animation_displays_frame0_reflow_and_keeps_frame_credit_pacing_flowing() {
     let scratch = ShortScratch::new("fs-pace");
     let dir = private_dir("fs-pace");
     let wake = Arc::new(WakeSignal::default());
     let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
-    // Animations ON: 2D Ortho fullscreen still jumps in 1 frame with zero staging!
+    // Animations ON: 2D Ortho fullscreen eases bounds smoothly while sending the final target
+    // PTY resize on Frame 0 and displaying the resized screen immediately with zero staging!
     app.live_config.anim.enabled = true;
     app.animator.set_config(app.live_config.anim.clone());
     let out_a = *app.wm.outputs.keys().next().expect("output A");
@@ -4047,10 +4048,13 @@ fn fullscreen_jump_displays_immediately_and_keeps_frame_credit_pacing_flowing() 
     // Present initial frame so session starts with full room/credit.
     app.present_output_for_test(out_a);
 
-    // Toggle fullscreen at t = 0: 2D Ortho slab jumps to exact 1600x1000 in 1 frame with
-    // fullscreen == true immediately and zero staging delay!
+    // Toggle fullscreen at t = 0: final target `(fs_cols, fs_rows)` is requested on Frame 0,
+    // `fullscreen` flips immediately, and 2D Ortho slab bounds ease smoothly (not snapped!).
+    let tiled_w = app.wm.windows[&win_a].bounds.width;
     app.wm.dispatch(WmAction::ToggleFullscreen);
     app.drain_wm_effects();
+    let target_w = app.wm.windows[&win_a].bounds.width;
+    assert!(target_w > tiled_w + 10.0);
     let (fs_cols, fs_rows) = match app.providers.get(&sid_a) {
         Some(HostProvider::Terminal(t)) => t.desired_cells(),
         _ => panic!("missing terminal"),
@@ -4063,11 +4067,25 @@ fn fullscreen_jump_displays_immediately_and_keeps_frame_credit_pacing_flowing() 
         "fullscreen flag must flip immediately on Frame 0"
     );
     assert_eq!(
-        fs_win.bounds, app.wm.windows[&win_a].bounds,
-        "2D Ortho fullscreen bounds must jump straight to final layout in 1 frame"
+        fs_win.bounds.width, tiled_w,
+        "Frame 0 prepare_base_windows must not prematurely snap animated 2D Ortho bounds"
     );
 
-    // Daemon delivers resized FULL(fs_cols, fs_rows) -> displays IMMEDIATELY with zero staging!
+    // First animation tick eases bounds strictly between tiled width and fullscreen target width.
+    clock += Duration::from_millis(16);
+    let _ = app.tick_frame(clock);
+    let mid_w = app
+        .animator
+        .visual_window(&app.wm.windows[&win_a])
+        .bounds
+        .width;
+    assert!(
+        mid_w > tiled_w && mid_w < target_w,
+        "2D Ortho fullscreen bounds must ease smoothly (mid={mid_w}, tiled={tiled_w}, target={target_w})"
+    );
+
+    // Daemon delivers resized FULL(fs_cols, fs_rows) -> displays IMMEDIATELY with zero staging
+    // even while the 2D Ortho slab is still smoothly easing!
     mock.send_cells_sized_row0(h, fs_cols, fs_rows, true, "sigwinch-1");
     tick_until(
         &mut app,
@@ -4095,5 +4113,18 @@ fn fullscreen_jump_displays_immediately_and_keeps_frame_credit_pacing_flowing() 
         term_row0(&app, sid_a),
         "sigwinch-final",
         "follow-up TUI redraw must display immediately on the next tick"
+    );
+
+    // Converges cleanly to final fullscreen bounds.
+    for _ in 0..180 {
+        clock += Duration::from_millis(16);
+        let (flow, _) = app.tick_frame(clock);
+        if flow == ControlFlow::Wait {
+            break;
+        }
+    }
+    assert_eq!(
+        app.animator.visual_window(&app.wm.windows[&win_a]).bounds,
+        app.wm.windows[&win_a].bounds
     );
 }

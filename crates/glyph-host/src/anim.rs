@@ -4,10 +4,7 @@
 use std::collections::HashMap;
 
 use glam::Vec3;
-use glyph_wm::{
-    Bounds3D, CameraProjection, ClipBox, OutputId, Transform3D, Window, WindowId, WmState,
-    WorkspaceId,
-};
+use glyph_wm::{Bounds3D, ClipBox, OutputId, Transform3D, Window, WindowId, WmState, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::screens::CAMERA_LERP_RATE;
@@ -171,9 +168,8 @@ impl WindowAnimator {
     }
 
     /// Immediately snap every live window on `output` to its authoritative `(pose, bounds,
-    /// opacity)` so 2D Ortho layouts and OS window resizes track the swapchain 1:1 with zero
-    /// rubber-banding. Leaves windows on other outputs untouched. Returns `true` if any window
-    /// moved.
+    /// opacity)` so OS window resizes track the swapchain 1:1 with zero rubber-banding. Leaves
+    /// windows on other outputs untouched. Returns `true` if any window moved.
     pub fn snap_output(&mut self, wm: &WmState, output: OutputId) -> bool {
         let frame = self.frame;
         let mut changed = false;
@@ -215,18 +211,14 @@ impl WindowAnimator {
         self.entries.remove(&id);
     }
 
-    /// Synchronize with `wm`, step window animations by `dt_secs`, and prune closed windows.
+    /// Synchronize with `wm`, step all window animations by `dt_secs`, snap `direct_drag_window`
+    /// 1:1 with zero lag, and prune closed windows.
     ///
-    /// - **2D Ortho layout changes** (`wm.projection == Ortho` and `!output.overview`) jump
-    ///   `pose`, `bounds`, `clip_bounds`, and `opacity` straight to their authoritative WM end
-    ///   state in 1 frame (fullscreen/maximize, pane swap, split/close, equalize, presets,
-    ///   sidebar/dock toggle, live drag, floating zoom re-clamp, OS resize) with zero lingering
-    ///   rubber-band frames (`animating == false`, while reporting `moved_outputs` so the frame
-    ///   draws immediately). Smooth `StageCamera` panning (workspace switches, strip scrolling)
-    ///   and Overview / 3D Perspective pose transitions remain animated.
-    /// - **Overview / 3D Perspective** (`output.overview` or `wm.projection == Perspective`)
-    ///   eases window `pose`, `bounds`, `clip_bounds`, and `opacity` smoothly while snapping
-    ///   `direct_drag_window` 1:1 with zero lag.
+    /// Programmatic layout transitions (column moves, swaps, splits, fullscreen, full-width,
+    /// presets, tab switches, floating transitions) ease `pose`, `bounds`, `clip_bounds`, and
+    /// `opacity` smoothly across 2D Ortho, Overview, and 3D Perspective while `direct_drag_window`
+    /// snaps straight to its target with zero rubber-band lag (and OS window resizes snap via
+    /// [`Self::snap_output`]).
     ///
     /// Returns `(animating, moved_outputs)` where `moved_outputs` lists each unique [`OutputId`]
     /// that currently shows a window whose animated pose, bounds, or opacity changed on this tick.
@@ -264,14 +256,10 @@ impl WindowAnimator {
                 .get(&id)
                 .and_then(|ws| wm.workspaces.get(ws))
                 .map(|ws| ws.output);
-            let in_overview_or_3d = wm.projection == CameraProjection::Perspective
-                || win_output
-                    .is_some_and(|out_id| wm.outputs.get(&out_id).is_some_and(|o| o.overview));
-            let snap_instant = is_direct || !in_overview_or_3d;
             let target_clip = target_clip_bounds(win);
 
             let entry = self.entries.entry(id).or_insert_with(|| {
-                if snap_instant || !win.visible {
+                if is_direct || !win.visible {
                     WindowAnimState {
                         pose: win.pose,
                         bounds: win.bounds,
@@ -305,14 +293,13 @@ impl WindowAnimator {
                 continue;
             }
 
-            // Tab reveal transition: in Overview/3D start at a subtle cross-fade opacity without
-            // flying in from Z; in 2D Ortho jump straight to the revealed tab in 1 frame.
+            // Tab reveal transition: start at a subtle cross-fade opacity without flying in from Z.
             if !entry.was_visible {
                 entry.was_visible = true;
                 entry.pose = win.pose;
                 entry.bounds = win.bounds;
                 entry.clip_bounds = target_clip;
-                if snap_instant {
+                if is_direct {
                     entry.opacity = win.opacity;
                 } else {
                     entry.opacity = (win.opacity * tab_reveal).min(win.opacity);
@@ -320,9 +307,9 @@ impl WindowAnimator {
             }
 
             let mut win_moved = false;
-            if snap_instant {
-                // 2D Ortho layout changes and direct manipulation snap straight to the known end
-                // state in 1 frame (sanitizing non-finite targets so NaN never latches or corrupts).
+            if is_direct {
+                // Direct pointer manipulation snaps 1:1 with zero rubber-band lag (sanitizing
+                // non-finite targets so NaN never latches or corrupts).
                 win_moved |= snap_vec3(&mut entry.pose.translation, win.pose.translation);
                 win_moved |= snap_quat(&mut entry.pose.rotation, win.pose.rotation);
                 win_moved |= snap_scalar(&mut entry.pose.scale, win.pose.scale);
@@ -393,7 +380,7 @@ impl WindowAnimator {
             }
 
             if win_moved {
-                if !snap_instant {
+                if !is_direct {
                     animating = true;
                 }
                 if wm.window_shown(id) {
@@ -414,9 +401,8 @@ impl WindowAnimator {
     /// Synchronize with `wm`, step all window animations by `dt_secs`, snap `direct_drag_window`
     /// with zero lag, and prune closed windows.
     ///
-    /// Returns `true` while any visible Overview / 3D Perspective window still has active easing
-    /// so the host keeps display-paced ticks until settled and sleeps at 0% CPU afterwards.
-    /// 2D Ortho layouts snap in 1 frame and return `false`.
+    /// Returns `true` while any visible window still has active easing so the host keeps
+    /// display-paced ticks until settled and sleeps at 0% CPU afterwards.
     #[cfg(test)]
     pub fn sync_and_step(
         &mut self,
@@ -579,7 +565,7 @@ fn step_quat(cur: &mut glam::Quat, target: glam::Quat, alpha: f32, snap_rad: f32
 
 #[cfg(test)]
 mod tests {
-    use glyph_wm::{Direction, SurfaceId, WindowSpec, WmAction};
+    use glyph_wm::{CameraProjection, Direction, SurfaceId, WindowSpec, WmAction};
 
     use super::*;
 
@@ -820,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn ortho_2d_layout_changes_jump_in_one_frame_while_overview_eases_and_snap_output_isolates() {
+    fn ortho_2d_layout_changes_ease_smoothly_while_direct_drag_and_snap_output_snap() {
         let (mut wm, w1, w2) = test_wm();
         let (out2, ws2) = wm.add_output("out-2", (1200.0, 800.0), 1.0);
         let mut spec3 = WindowSpec::new(SurfaceId(3), "w3", "term");
@@ -831,16 +817,44 @@ mod tests {
         let mut anim = WindowAnimator::new();
         anim.snap_all(&wm);
 
-        // 1. In 2D Ortho (`!overview && Ortho`), pane swap jumps pose & bounds in 1 frame with
-        //    `animating == false` and marks `out1` dirty in `moved_outputs`.
+        let settle = |anim: &mut WindowAnimator, wm: &WmState| {
+            let mut settled = false;
+            for _ in 0..180 {
+                if !anim.sync_and_step(wm, 1.0 / 60.0, None) {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "animator must converge and settle to idle");
+        };
+
+        // 1. In 2D Ortho (`!overview && Ortho`), pane swap glides smoothly over ticks and settles.
+        let old_w2_x = wm.windows[&w2].pose.translation.x;
         wm.dispatch(WmAction::FocusWindow(w2));
         wm.dispatch(WmAction::MoveDir(Direction::Left));
+        let new_w2_x = wm.windows[&w2].pose.translation.x;
+        assert!(new_w2_x < old_w2_x);
         let (still_anim, moved) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
         assert!(
-            !still_anim,
-            "2D Ortho pane swap must settle in 1 frame with zero lingering animation ticks"
+            still_anim,
+            "2D Ortho pane swap must ease smoothly over ticks"
         );
         assert_eq!(moved, vec![out1]);
+        let mid_w2 = anim.visual_window(&wm.windows[&w2]);
+        assert!(
+            mid_w2.transform.translation.x < old_w2_x && mid_w2.transform.translation.x > new_w2_x,
+            "mid x={} should lie strictly between {} and {}",
+            mid_w2.transform.translation.x,
+            new_w2_x,
+            old_w2_x
+        );
+        let mid_center = mid_w2.transform.transform_point(Vec3::new(
+            mid_w2.bounds.width * 0.5,
+            -mid_w2.bounds.height * 0.5,
+            0.0,
+        ));
+        assert!(mid_w2.clip.expect("clip").contains_world(mid_center));
+        settle(&mut anim, &wm);
         assert_eq!(
             anim.visual_window(&wm.windows[&w1]).transform,
             wm.windows[&w1].pose
@@ -850,60 +864,104 @@ mod tests {
             wm.windows[&w2].pose
         );
 
-        // 2. Fullscreen enter & exit jump bounds, pose, and clip in 1 frame.
+        // 2. Fullscreen enter & exit ease smoothly with animated ClipBox::from_slab, then settle.
         wm.dispatch(WmAction::FocusWindow(w1));
+        let tiled_w1 = wm.windows[&w1].bounds.width;
         wm.dispatch(WmAction::ToggleFullscreen);
+        let fs_w1 = wm.windows[&w1].bounds.width;
+        assert!(fs_w1 > tiled_w1 + 10.0);
         let (still_fs, moved_fs) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
-        assert!(!still_fs);
+        assert!(still_fs, "2D Ortho fullscreen enter must ease smoothly");
         assert_eq!(moved_fs, vec![out1]);
-        let v_fs = anim.visual_window(&wm.windows[&w1]);
-        assert_eq!(v_fs.bounds, wm.windows[&w1].bounds);
-        assert_eq!(v_fs.transform, wm.windows[&w1].pose);
-        assert_eq!(v_fs.clip, wm.windows[&w1].clip);
+        let mid_fs = anim.visual_window(&wm.windows[&w1]);
+        assert!(
+            mid_fs.bounds.width > tiled_w1 && mid_fs.bounds.width < fs_w1,
+            "fullscreen mid width={} must lie strictly between {} and {}",
+            mid_fs.bounds.width,
+            tiled_w1,
+            fs_w1
+        );
+        assert_eq!(
+            mid_fs.clip,
+            Some(ClipBox::from_slab(mid_fs.transform, mid_fs.bounds))
+        );
+        settle(&mut anim, &wm);
+        let settled_fs = anim.visual_window(&wm.windows[&w1]);
+        assert_eq!(settled_fs.bounds, wm.windows[&w1].bounds);
+        assert_eq!(settled_fs.transform, wm.windows[&w1].pose);
+        assert_eq!(settled_fs.clip, wm.windows[&w1].clip);
 
         wm.dispatch(WmAction::ToggleFullscreen);
         let (still_exit, moved_exit) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
-        assert!(!still_exit);
+        assert!(still_exit, "2D Ortho fullscreen exit must ease smoothly");
         assert_eq!(moved_exit, vec![out1]);
+        let mid_exit = anim.visual_window(&wm.windows[&w1]);
+        assert!(mid_exit.bounds.width < fs_w1 && mid_exit.bounds.width > tiled_w1);
+        settle(&mut anim, &wm);
         assert_eq!(
             anim.visual_window(&wm.windows[&w1]).bounds,
             wm.windows[&w1].bounds
         );
 
-        // 3. Opening/splitting and closing a pane in 2D Ortho jump immediately in 1 frame.
-        let w4 = wm
-            .open_window(WindowSpec::new(SurfaceId(4), "w4", "term"))
-            .unwrap();
-        let (still_open, _) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
-        assert!(!still_open);
-        assert_eq!(
-            anim.visual_window(&wm.windows[&w4]).transform,
-            wm.windows[&w4].pose
-        );
-        assert_eq!(anim.visual_window(&wm.windows[&w4]).opacity, 1.0);
-        wm.dispatch(WmAction::CloseWindow(w4));
-        let (still_close, _) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
-        assert!(!still_close);
-        assert_eq!(
-            anim.visual_window(&wm.windows[&w1]).bounds,
-            wm.windows[&w1].bounds
-        );
+        // 3. Full-width toggle in 2D Ortho eases smoothly to target width and settles.
+        wm.dispatch(WmAction::ToggleFullWidth);
+        let fw_w1 = wm.windows[&w1].bounds.width;
+        assert!(fw_w1 > tiled_w1 + 10.0);
+        let (still_fw, _) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
+        assert!(still_fw, "2D Ortho ToggleFullWidth must ease smoothly");
+        let mid_fw = anim.visual_window(&wm.windows[&w1]).bounds.width;
+        assert!(mid_fw > tiled_w1 && mid_fw < fw_w1);
+        settle(&mut anim, &wm);
+        wm.dispatch(WmAction::ToggleFullWidth);
+        settle(&mut anim, &wm);
 
-        // 4. Overview mode on out2 preserves smooth easing, and snap_output(out1) leaves out2 alone.
-        wm.dispatch(WmAction::FocusWindow(w3));
-        wm.dispatch(WmAction::ToggleOverview);
-        assert!(wm.outputs[&out2].overview && !wm.outputs[&out1].overview);
+        // 4. Direct pointer drag in 2D Ortho snaps the dragged window immediately with zero lag
+        //    while another window's programmatic layout transition still eases smoothly.
+        wm.dispatch(WmAction::FocusWindow(w2));
+        wm.dispatch(WmAction::ToggleFloating);
+        anim.snap_all(&wm);
+        wm.dispatch(WmAction::MoveFloating {
+            window: w2,
+            x: 340.0,
+            y: 220.0,
+        });
+        wm.dispatch(WmAction::FocusWindow(w1));
         wm.dispatch(WmAction::CycleWidthPreset { forward: true });
-        let (overview_anim, overview_moved) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
+        let (still_drag, _) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, Some(w2));
         assert!(
-            overview_anim,
-            "Overview window resize must still ease smoothly"
+            still_drag,
+            "neighboring programmatic preset change must ease while w2 drags"
         );
-        assert_eq!(overview_moved, vec![out2]);
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w2]).transform,
+            wm.windows[&w2].pose,
+            "direct pointer drag in 2D Ortho must snap immediately with zero lag"
+        );
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w2]).bounds,
+            wm.windows[&w2].bounds
+        );
+        assert!(
+            (anim.visual_window(&wm.windows[&w1]).bounds.width - wm.windows[&w1].bounds.width)
+                .abs()
+                > 1.0
+        );
+
+        // 5. OS resize (`snap_output(out1)`) snaps easing windows on out1 immediately while
+        //    leaving easing 2D Ortho windows on out2 untouched.
+        wm.dispatch(WmAction::FocusWindow(w3));
+        wm.dispatch(WmAction::CycleWidthPreset { forward: true });
+        let (out2_anim, _) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
+        assert!(out2_anim);
         let mid_w3 = anim.visual_window(&wm.windows[&w3]).bounds.width;
         assert!((mid_w3 - wm.windows[&w3].bounds.width).abs() > 1.0);
 
-        let _ = anim.snap_output(&wm, out1);
+        assert!(anim.snap_output(&wm, out1));
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w1]).bounds,
+            wm.windows[&w1].bounds,
+            "snap_output(out1) must snap out1 immediately"
+        );
         assert_eq!(
             anim.visual_window(&wm.windows[&w3]).bounds.width,
             mid_w3,

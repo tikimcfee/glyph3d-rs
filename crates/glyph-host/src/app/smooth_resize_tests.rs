@@ -1,7 +1,7 @@
-//! Zero-sleep deterministic tests covering instant live terminal resizing, 1-frame 2D Ortho
-//! layout transitions, instant live font zoom, sticky override auto-clearing, focused
-//! `Role::Attach` font-size ownership, and zero-delay structural guarantees in `glyph-host`
-//! (Task t518).
+//! Zero-sleep deterministic tests covering instant live terminal resizing, smooth 2D Ortho
+//! window layout animations with frame-0 target-size PTY reflow, instant live font zoom, sticky
+//! override auto-clearing, focused `Role::Attach` font-size ownership, and zero-delay structural
+//! guarantees in `glyph-host`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -140,6 +140,8 @@ fn instant_live_drag_sends_immediate_pty_resizes_with_zero_timers() {
         SplitPlacement::Default,
         true,
     );
+    app.animator.snap_all(&app.wm);
+    app.sync_and_snap_camera(out_id);
 
     // 1. 10 live drag steps across cell boundaries emit 10 immediate PTY resizes at t = 0 ms
     //    with ZERO timers, ZERO staging, and ControlFlow::Wait!
@@ -293,9 +295,9 @@ fn instant_live_drag_sends_immediate_pty_resizes_with_zero_timers() {
 }
 
 #[test]
-fn ortho_2d_known_end_state_layout_changes_jump_in_one_frame_while_overview_3d_and_camera_animate()
-{
-    let dir = private_dir("ortho-1frame-jump");
+fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_drag_and_os_resize_snap(
+) {
+    let dir = private_dir("ortho-smooth-anim");
     let (mut app, out_id, ws_id) = setup_stage_with_output(&dir.0, (1600.0, 1000.0), true);
     let mut cfg = app.live_config.clone();
     cfg.dock.collapsed = true;
@@ -330,58 +332,100 @@ fn ortho_2d_known_end_state_layout_changes_jump_in_one_frame_while_overview_3d_a
     }
 
     let mut clock = Instant::now();
-    let assert_all_snapped = |app: &StageApp, wins: &[WindowId], label: &str| {
+    let assert_all_settled = |app: &StageApp, wins: &[WindowId], label: &str| {
         for &w in wins {
             let win = &app.wm.windows[&w];
             let vis = app.animator.visual_window(win);
             assert_eq!(
                 vis.bounds, win.bounds,
-                "{label}: bounds must jump in 1 frame for {w:?}"
+                "{label}: bounds must converge for {w:?}"
             );
             assert_eq!(
                 vis.transform, win.pose,
-                "{label}: pose must jump in 1 frame for {w:?}"
+                "{label}: pose must converge for {w:?}"
             );
-            assert_eq!(
-                vis.clip, win.clip,
-                "{label}: clip must match final target in 1 frame for {w:?}"
-            );
+            assert_eq!(vis.clip, win.clip, "{label}: clip must converge for {w:?}");
         }
     };
+    let tick_until_settled = |app: &mut StageApp, clock: &mut Instant, label: &str| {
+        let mut settled = false;
+        for _ in 0..240 {
+            *clock += Duration::from_millis(16);
+            let (flow, _) = app.tick_frame(*clock);
+            if flow == ControlFlow::Wait {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "{label}: animation must converge to ControlFlow::Wait"
+        );
+    };
 
-    // 1. Toggle fullscreen enter & exit -> jumps bounds/pose/titlebar in 1 frame with ZERO
-    //    lingering WindowAnimator ticks and sends PTY resize at t = 0!
+    // 1. Toggle fullscreen enter & exit -> fires ConfigureWindow / PTY Op::Resize ONCE on Frame 0
+    //    with the final target `(cols, rows)` and flips `fullscreen` on Frame 0, while smoothly
+    //    easing visual bounds/pose/clip over ticks without `prepare_base_windows` snapping early!
+    let tiled_w = app.wm.windows[&win_a].bounds.width;
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    let fs_w = app.wm.windows[&win_a].bounds.width;
+    assert!(fs_w > tiled_w + 10.0);
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
+        let target = t.desired_cells();
+        assert_eq!(
+            t.take_mock_resizes_for_test(),
+            vec![(target.0, target.1, None)],
+            "fullscreen enter must send ONE final target PTY resize on Frame 0"
+        );
+    }
+    let prep_f0 = app.prepare_base_windows(out_id);
+    let p_f0 = prep_f0.iter().find(|p| p.id == win_a).unwrap();
+    assert!(
+        p_f0.fullscreen,
+        "fullscreen flag flips immediately on Frame 0"
+    );
+    assert_eq!(
+        p_f0.bounds.width, tiled_w,
+        "prepare_base_windows must not snap 2D Ortho bounds before animation ticks"
+    );
+
+    clock += Duration::from_millis(16);
+    let (flow_fs, _) = app.tick_frame(clock);
+    assert!(
+        matches!(flow_fs, ControlFlow::WaitUntil(_)),
+        "2D Ortho fullscreen enter must animate smoothly over ticks, got {flow_fs:?}"
+    );
+    let mid_fs = app.animator.visual_window(&app.wm.windows[&win_a]);
+    assert!(
+        mid_fs.bounds.width > tiled_w && mid_fs.bounds.width < fs_w,
+        "fullscreen enter mid width={} must be strictly between {} and {}",
+        mid_fs.bounds.width,
+        tiled_w,
+        fs_w
+    );
+    assert_eq!(
+        mid_fs.clip,
+        Some(ClipBox::from_slab(mid_fs.transform, mid_fs.bounds))
+    );
+    tick_until_settled(&mut app, &mut clock, "fullscreen enter");
+    assert_all_settled(&app, &[win_a], "fullscreen enter");
+
     app.wm.dispatch(WmAction::ToggleFullscreen);
     app.drain_wm_effects();
     if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
         let target = t.desired_cells();
         assert_eq!(
             t.take_mock_resizes_for_test(),
-            vec![(target.0, target.1, None)]
+            vec![(target.0, target.1, None)],
+            "fullscreen exit must send ONE final target PTY resize on Frame 0"
         );
     }
     clock += Duration::from_millis(16);
-    let (flow_fs, _) = app.tick_frame(clock);
-    assert_eq!(
-        flow_fs,
-        ControlFlow::Wait,
-        "2D Ortho fullscreen must settle in 1 frame (no lingering animation ticks)"
-    );
-    assert_all_snapped(&app, &[win_a], "fullscreen enter");
-    assert!(
-        app.prepare_base_windows(out_id)
-            .iter()
-            .find(|p| p.id == win_a)
-            .unwrap()
-            .fullscreen
-    );
-
-    app.wm.dispatch(WmAction::ToggleFullscreen);
-    app.drain_wm_effects();
-    clock += Duration::from_millis(16);
     let (flow_exit, _) = app.tick_frame(clock);
-    assert_eq!(flow_exit, ControlFlow::Wait);
-    assert_all_snapped(&app, &[win_a, win_b], "fullscreen exit");
+    assert!(matches!(flow_exit, ControlFlow::WaitUntil(_)));
+    let mid_exit = app.animator.visual_window(&app.wm.windows[&win_a]);
+    assert!(mid_exit.bounds.width < fs_w && mid_exit.bounds.width > tiled_w);
     assert!(
         !app.prepare_base_windows(out_id)
             .iter()
@@ -389,19 +433,61 @@ fn ortho_2d_known_end_state_layout_changes_jump_in_one_frame_while_overview_3d_a
             .unwrap()
             .fullscreen
     );
+    tick_until_settled(&mut app, &mut clock, "fullscreen exit");
+    assert_all_settled(&app, &[win_a, win_b], "fullscreen exit");
 
-    // 2. Pane swap (`MoveDir`) -> jumps both panes straight to swapped poses in 1 frame.
+    // 2. Full-width toggle (`ToggleFullWidth`) -> Frame 0 PTY resize + smooth bounds easing.
+    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    app.wm.dispatch(WmAction::ToggleFullWidth);
+    app.drain_wm_effects();
+    let fw_w = app.wm.windows[&win_a].bounds.width;
+    assert!(fw_w > tiled_w + 10.0);
+    if let HostProvider::Terminal(t) = app.providers.get_mut(&sid_a).unwrap() {
+        let target = t.desired_cells();
+        assert_eq!(
+            t.take_mock_resizes_for_test(),
+            vec![(target.0, target.1, None)],
+            "ToggleFullWidth must send ONE final target PTY resize on Frame 0"
+        );
+    }
+    clock += Duration::from_millis(16);
+    let (flow_fw, _) = app.tick_frame(clock);
+    assert!(matches!(flow_fw, ControlFlow::WaitUntil(_)));
+    let mid_fw = app
+        .animator
+        .visual_window(&app.wm.windows[&win_a])
+        .bounds
+        .width;
+    assert!(mid_fw > tiled_w && mid_fw < fw_w);
+    tick_until_settled(&mut app, &mut clock, "ToggleFullWidth enter");
+    assert_all_settled(&app, &[win_a, win_b], "ToggleFullWidth enter");
+
+    app.wm.dispatch(WmAction::ToggleFullWidth);
+    app.drain_wm_effects();
+    let _ = app.wm.snap_views();
+    tick_until_settled(&mut app, &mut clock, "ToggleFullWidth exit");
+    app.sync_and_snap_camera(out_id);
+
+    // 3. Pane swap (`MoveDir`) -> animates swapped X poses smoothly over ticks.
     let old_a_x = app.wm.windows[&win_a].pose.translation.x;
     app.wm.dispatch(WmAction::MoveDir(Direction::Right));
     app.drain_wm_effects();
-    assert_ne!(app.wm.windows[&win_a].pose.translation.x, old_a_x);
+    let new_a_x = app.wm.windows[&win_a].pose.translation.x;
+    assert!(new_a_x > old_a_x + 10.0);
     clock += Duration::from_millis(16);
     let (flow_swap, _) = app.tick_frame(clock);
-    assert_eq!(flow_swap, ControlFlow::Wait);
-    assert_all_snapped(&app, &[win_a, win_b], "pane swap");
+    assert!(matches!(flow_swap, ControlFlow::WaitUntil(_)));
+    let mid_a_x = app
+        .animator
+        .visual_window(&app.wm.windows[&win_a])
+        .transform
+        .translation
+        .x;
+    assert!(mid_a_x > old_a_x && mid_a_x < new_a_x);
+    tick_until_settled(&mut app, &mut clock, "pane swap");
+    assert_all_settled(&app, &[win_a, win_b], "pane swap");
 
-    // 3. Split open & close -> jumps layout straight to exact bounds in 1 frame (even when
-    //    `prepare_base_windows` renders BEFORE `tick_frame`!).
+    // 4. Split open & close + width preset + equalize + sidebar toggle all animate smoothly.
     let (win_c, _sid_c) = open_mock_terminal(
         &mut app,
         ws_id,
@@ -410,40 +496,37 @@ fn ortho_2d_known_end_state_layout_changes_jump_in_one_frame_while_overview_3d_a
         SplitPlacement::Horizontal,
         true,
     );
-    let prep_split = app.prepare_base_windows(out_id);
-    for &w in &[win_a, win_b, win_c] {
-        let p = prep_split.iter().find(|p| p.id == w).unwrap();
-        assert_eq!(p.bounds, app.wm.windows[&w].bounds);
-        assert_eq!(p.transform, app.wm.windows[&w].pose);
-    }
     clock += Duration::from_millis(16);
     let (flow_split, _) = app.tick_frame(clock);
-    assert_eq!(flow_split, ControlFlow::Wait);
+    assert!(matches!(flow_split, ControlFlow::WaitUntil(_)));
+    tick_until_settled(&mut app, &mut clock, "pane split");
+    assert_all_settled(&app, &[win_a, win_b, win_c], "pane split");
 
     app.wm.dispatch(WmAction::CloseWindow(win_c));
     app.drain_wm_effects();
     clock += Duration::from_millis(16);
     let (flow_close, _) = app.tick_frame(clock);
-    assert_eq!(flow_close, ControlFlow::Wait);
-    assert_all_snapped(&app, &[win_a, win_b], "pane close");
+    assert!(matches!(flow_close, ControlFlow::WaitUntil(_)));
+    tick_until_settled(&mut app, &mut clock, "pane close");
+    assert_all_settled(&app, &[win_a, win_b], "pane close");
 
-    // 4. Width preset (50% -> 33%, fitting within viewport), equalize, and sidebar/dock toggle ->
-    //    all jump WindowAnimator bounds & pose in 1 frame with zero lingering ticks!
     app.wm.dispatch(WmAction::FocusWindow(win_a));
     app.wm
         .dispatch(WmAction::CycleWidthPreset { forward: false });
     app.drain_wm_effects();
     clock += Duration::from_millis(16);
     let (flow_preset, _) = app.tick_frame(clock);
-    assert_eq!(flow_preset, ControlFlow::Wait);
-    assert_all_snapped(&app, &[win_a, win_b], "width preset");
+    assert!(matches!(flow_preset, ControlFlow::WaitUntil(_)));
+    tick_until_settled(&mut app, &mut clock, "width preset");
+    assert_all_settled(&app, &[win_a, win_b], "width preset");
 
     app.wm.dispatch(WmAction::EqualizeSplits);
     app.drain_wm_effects();
     clock += Duration::from_millis(16);
     let (flow_eq, _) = app.tick_frame(clock);
-    assert_eq!(flow_eq, ControlFlow::Wait);
-    assert_all_snapped(&app, &[win_a, win_b], "equalize splits");
+    assert!(matches!(flow_eq, ControlFlow::WaitUntil(_)));
+    tick_until_settled(&mut app, &mut clock, "equalize splits");
+    assert_all_settled(&app, &[win_a, win_b], "equalize splits");
 
     let w_before_dock = app.wm.windows[&win_a].bounds.width;
     app.dock.toggle_collapsed();
@@ -452,10 +535,28 @@ fn ortho_2d_known_end_state_layout_changes_jump_in_one_frame_while_overview_3d_a
     assert!(app.wm.windows[&win_a].bounds.width < w_before_dock);
     clock += Duration::from_millis(16);
     let (flow_dock, _) = app.tick_frame(clock);
-    assert_eq!(flow_dock, ControlFlow::Wait);
-    assert_all_snapped(&app, &[win_a, win_b], "sidebar toggle");
+    assert!(matches!(flow_dock, ControlFlow::WaitUntil(_)));
+    let mid_dock = app
+        .animator
+        .visual_window(&app.wm.windows[&win_a])
+        .bounds
+        .width;
+    assert!(mid_dock < w_before_dock && mid_dock > app.wm.windows[&win_a].bounds.width);
+    tick_until_settled(&mut app, &mut clock, "sidebar toggle");
+    assert_all_settled(&app, &[win_a, win_b], "sidebar toggle");
 
-    // 5. Smooth StageCamera panning IS preserved for workspace switches & strip scrolling!
+    // 5. OS window resize STILL snaps immediately via `snap_output` with ZERO animation lag!
+    app.on_output_resized_for_test(out_id, (1200, 800), None);
+    assert_all_settled(&app, &[win_a, win_b], "OS window resize immediate snap");
+    clock += Duration::from_millis(16);
+    let (flow_os, _) = app.tick_frame(clock);
+    assert_eq!(
+        flow_os,
+        ControlFlow::Wait,
+        "OS window resize must settle immediately with zero lingering animation ticks"
+    );
+
+    // 6. Smooth StageCamera panning IS preserved for workspace switches & strip scrolling!
     let (win_s3, _) = open_mock_terminal(
         &mut app,
         ws_id,
@@ -468,6 +569,7 @@ fn ortho_2d_known_end_state_layout_changes_jump_in_one_frame_while_overview_3d_a
     app.wm.dispatch(WmAction::ToggleFullWidth);
     app.drain_wm_effects();
     let _ = app.wm.snap_views();
+    app.animator.snap_all(&app.wm);
     app.sync_and_snap_camera(out_id);
     let (cam_before_strip, _) = app
         .screens
