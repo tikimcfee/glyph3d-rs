@@ -6,9 +6,9 @@ use super::{
     cell_modes_to_wire_modes, cells_screen_modes, clear_opens_frame, clear_screen_cells,
     current_text_weight, daemon_repaints_after_grow, daemon_speaks_1_11, epoch_now_ms,
     feed_vt_slice, merge_wire_modes_for_proto, push_clipboard_write,
-    release_clear_hold_on_safety_timeout, room, step_cells_clear_hold, sync_screen_into,
-    wire_modes_to_cell_modes, AsyncCmd, CachedLease, ClipboardWrite, ExitInfo, PendingFillDelta,
-    ScreenFillDelta, ScrollbackState, SessionShared, StateCursor, TakeRefusal,
+    release_clear_hold_on_safety_timeout, room, screen_needs_sync, step_cells_clear_hold,
+    sync_screen_into, wire_modes_to_cell_modes, AsyncCmd, CachedLease, ClipboardWrite, ExitInfo,
+    PendingFillDelta, ScreenFillDelta, ScrollbackState, SessionShared, StateCursor, TakeRefusal,
 };
 use crate::cells::{Applied, CellsState, CellsStep};
 use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
@@ -1566,12 +1566,6 @@ impl SessionWorker {
             }
             self.follow_screen_title();
         }
-        // A changed screen takes the consumer's room, and says so before the consumer can see
-        // the screen: its "used it" (`TerminalSession::frame_presented`) for this screen then
-        // always comes after, and is not overwritten by this.
-        if publish_screen && screen_changed {
-            self.shared.room.store(room::SPENT, Ordering::Release);
-        }
         if !self.state_events_active && (self.synth_dirty || (publish_screen && screen_changed)) {
             self.synthesize_state();
         }
@@ -1765,6 +1759,14 @@ impl SessionWorker {
             }
             if meta_changed {
                 self.working_screen.generation = self.working_screen.generation.saturating_add(1);
+            }
+            // A screen that its reader will see as changed takes the consumer's room (the
+            // reader's own test: everything but the modes, which no frame draws). It says so
+            // here, with the slot held, before the consumer can see the screen: its "used it"
+            // (`TerminalSession::frame_presented`) for this screen then always comes after,
+            // and is not overwritten by this.
+            if screen_needs_sync(&self.working_screen, &self.osc_title, &slot.screen) {
+                self.shared.room.store(room::SPENT, Ordering::Release);
             }
             copied = sync_screen_into(&self.working_screen, &self.osc_title, &mut slot.screen);
             if self.fill_scratch.has_fill {
@@ -2434,6 +2436,13 @@ mod tests {
         let shared = dummy_shared();
         let mut worker = live_worker(&shared, Role::Own);
         assert_eq!(shared.room.load(Ordering::Acquire), room::FREE);
+        let used = || shared.room.store(room::FREE, Ordering::Release);
+
+        // The first screen of a terminal is a change from the empty one it replaces (its
+        // colours and its cursor, with not a byte of output yet).
+        worker.publish(false, false, true);
+        assert_eq!(shared.room.load(Ordering::Acquire), room::SPENT);
+        used();
 
         worker.bell_delta += 1;
         worker.publish(false, false, true);
@@ -2441,6 +2450,21 @@ mod tests {
             shared.room.load(Ordering::Acquire),
             room::FREE,
             "a bell with the screen unchanged"
+        );
+
+        // The terminal's state says a mode changed, and nothing else did: the published
+        // screen carries the mode, and no frame draws a mode.
+        let modes = shared.published.lock().unwrap().screen.modes;
+        worker.state_modes = Some(WireModes {
+            bracketed_paste: !modes.bracketed_paste,
+            ..cell_modes_to_wire_modes(modes, false)
+        });
+        worker.publish(false, true, true);
+        assert_ne!(shared.published.lock().unwrap().screen.modes, modes);
+        assert_eq!(
+            shared.room.load(Ordering::Acquire),
+            room::FREE,
+            "a mode alone"
         );
 
         worker.panel_visible = false;
