@@ -6058,6 +6058,33 @@ fn gpu_rle_terminal_fills_and_selection_dirty_gate_and_pixel_parity() {
         "text edit must change rendered glyph pixels"
     );
 
+    // A bar cursor draws over the cells and changes no row, so moving it changes the cursor's
+    // instance alone: that one instance is rewritten in place, and the frame is the one a
+    // compositor that never saw the old cursor draws from a whole upload.
+    screen.cursor.shape = CursorShape::Bar;
+    screen.generation += 1;
+    let px3 = render(&mut comp, &screen);
+    screen.cursor.col += 7;
+    screen.cursor.row += 2;
+    screen.generation += 1;
+    let px4 = render(&mut comp, &screen);
+    assert_eq!(
+        comp.last_terminal_fills_upload_bytes(),
+        std::mem::size_of::<ShapeInstance>() as u64,
+        "a cursor move re-uploaded more than the cursor"
+    );
+    assert!(
+        differing_pixels(&px3, &px4) > 5,
+        "the cursor did not move on screen"
+    );
+    let mut fresh = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let px4_whole = render(&mut fresh, &screen);
+    assert_eq!(
+        differing_pixels(&px4, &px4_whole),
+        0,
+        "the cursor written in place is not the frame a whole upload draws"
+    );
+
     // Changing a cell's background colour triggers a `fills_buf` re-upload and updates pixels.
     screen.row_mut(0)[15].bg = rgb(40, 210, 90);
     screen.touch_row(0);

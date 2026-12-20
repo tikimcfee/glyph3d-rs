@@ -274,6 +274,9 @@ pub(super) struct TermCache {
     /// Last uploaded panel/cursor hard rects for dirty-gating `fills_buf` uploads.
     last_panel_shape: Option<ShapeInstance>,
     last_cursor_shape: Option<Option<ShapeInstance>>,
+    /// Where the cursor's instance sits in the last whole `fills_buf` upload (`None`: it held no
+    /// cursor), so a cursor that alone moved is rewritten in place.
+    cursor_slot: Option<u32>,
     fills_dirty: bool,
     /// Unified `DerivedField` (`rows * cols` fixed grid in `AnalyticSlug`, or compacted sparse
     /// overflow slots `0..field_non_blank` in `CachedAtlas`).
@@ -342,6 +345,7 @@ impl TermCache {
             fills_count: 0,
             last_panel_shape: None,
             last_cursor_shape: None,
+            cursor_slot: None,
             fills_dirty: true,
             field,
             field_gpu,
@@ -629,7 +633,20 @@ impl TermCache {
         } = scratch;
 
         let mut fills_bytes_uploaded = 0u64;
-        if need_fills_upload {
+        // The cursor alone moved or changed (a cursor key in an editor, a blink): its one
+        // instance is rewritten where it sits. Rebuilding the buffer for it re-uploaded every
+        // background span of the terminal, 150 KB for a full-screen TUI with coloured cells.
+        let cursor_in_place = match (self.cursor_slot, cursor_shape.as_ref()) {
+            (Some(slot), Some(cursor)) if !self.fills_dirty && !panel_changed && cursor_changed => {
+                let raw = bytemuck::bytes_of(cursor);
+                queue.write_buffer(&self.fills_buf.buf, u64::from(slot) * raw.len() as u64, raw);
+                fills_bytes_uploaded = raw.len() as u64;
+                self.last_cursor_shape = Some(cursor_shape);
+                true
+            }
+            _ => false,
+        };
+        if need_fills_upload && !cursor_in_place {
             fills.clear();
             // Strictly back-to-front hard-rect order:
             // TERM_PANEL (0.0) -> TERM_FILL (0.02) -> TERM_CURSOR (0.03) -> TERM_LINES (0.035).
@@ -638,6 +655,7 @@ impl TermCache {
             for row in &self.rows {
                 fills.extend_from_slice(&row.fills);
             }
+            self.cursor_slot = cursor_shape.is_some().then_some(fills.len() as u32);
             if let Some(cursor) = cursor_shape {
                 fills.push(cursor);
             }
