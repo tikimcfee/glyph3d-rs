@@ -21,7 +21,7 @@ use term_session::{
     Capture, CaptureFormat, ConnectOptions, DaemonState, HubOptions, Key, KeyAction, Role,
     SessionHub, SpawnOptions, TakeOptions, Target, TerminalSession, View,
 };
-use termd_client::Termd;
+use termd_client::{Termd, WelcomeExt};
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -810,6 +810,150 @@ fn typing_echo_latency_key_after_key() {
         p50_ms < 30.0,
         "median echo latency {p50_ms:.3} ms exceeded threshold"
     );
+}
+
+/// Against a real daemon: a terminal that is hidden is sent nothing however much its program
+/// writes; shown again it is current at once (the daemon's whole screen is a boundary), and
+/// its screens are paced by presented frames again from there.
+///
+/// The program writes one line each time the test asks through a fifo, so nothing here
+/// depends on a clock.
+#[test]
+fn hidden_then_shown_again_is_current_and_paced() {
+    let scratch = ScratchDaemon::new("hide");
+    let wake = Arc::new(WakeSignal::default());
+    scratch.start();
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions::new(term_session::PublishPace::Frames),
+        wake.waker(),
+    )
+    .expect("open scratch hub");
+    if !hub.welcome().paces_cells() {
+        println!(
+            "SKIP hide and reveal: g3d-termd {:?} does not stream cells by credit (protocol \
+             1.14); set G3D_TERMD_BIN to one that does",
+            hub.welcome().proto
+        );
+        return;
+    }
+
+    let fifo = scratch.dir.join("say.fifo");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo")
+        .success());
+    let mut say = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .expect("open the fifo");
+    let said = scratch.dir.join("said");
+    let typed = scratch.dir.join("typed");
+    // Each line read from the fifo is printed, then its number is written to `said`. On the
+    // side, the first line typed into the terminal is answered by the file `typed`.
+    let script = format!(
+        "exec 3<&0; ( IFS= read -r _ <&3; : > '{typed}' ) & \
+         n=0; while read -r line < '{fifo}'; do printf '%s\\r\\n' \"$line\"; n=$((n + 1)); \
+         printf '%s' \"$n\" > '{said}.tmp'; mv '{said}.tmp' '{said}'; done",
+        fifo = fifo.display(),
+        said = said.display(),
+        typed = typed.display(),
+    );
+    let mut session = hub
+        .spawn(&SpawnOptions {
+            id: "hide1".into(),
+            argv: Some(vec!["/bin/sh".into(), "-c".into(), script]),
+            cols: 80,
+            rows: 24,
+            env_base: Some(base_env()),
+            ..SpawnOptions::shell("hide1", 80, 24)
+        })
+        .expect("spawn hide1");
+    let mut seen = wake.current();
+    let mut lines = 0u32;
+    let mut say_line = |text: &str| {
+        writeln!(say, "{text}").expect("ask for a line");
+        lines += 1;
+        let want = lines.to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::read_to_string(&said).ok().as_deref() != Some(want.as_str()) {
+            assert!(
+                Instant::now() < deadline,
+                "the program never wrote {text:?}"
+            );
+            std::thread::yield_now();
+        }
+    };
+    let on_screen = |s: &TerminalSession, text: &str| screen_lines(s).iter().any(|l| l == text);
+
+    // Shown: each line arrives, and the frame that shows it brings the next.
+    for text in ["one", "two"] {
+        say_line(text);
+        assert!(
+            wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+                session.pump();
+                on_screen(&session, text)
+            }),
+            "{text:?} never reached the shown terminal"
+        );
+        session.frame_presented();
+    }
+
+    // Hidden: once the daemon has suspended it, nothing is sent whatever the program writes.
+    // The suspend and a typed line go out on the same connection in that order, so when the
+    // program has read the line the daemon had suspended the terminal before.
+    session.set_visible(false);
+    session.send_input(b"typed\n".to_vec());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !typed.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the typed line never reached the program"
+        );
+        std::thread::yield_now();
+    }
+    session.pump();
+    let when_hidden = session.stats();
+    for text in ["three", "four", "five"] {
+        say_line(text);
+    }
+    session.pump();
+    assert!(!on_screen(&session, "five"));
+    let stats = session.stats();
+    assert_eq!(
+        (stats.cells_frames, stats.grants),
+        (when_hidden.cells_frames, when_hidden.grants),
+        "a hidden terminal was sent screens, or granted them"
+    );
+
+    // Shown again: current at once, with no frame presented in between.
+    session.set_visible(true);
+    assert!(
+        wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+            session.pump();
+            on_screen(&session, "five")
+        }),
+        "the terminal was not current after it was shown again: {:?}",
+        screen_lines(&session)
+    );
+    assert!(on_screen(&session, "three") && on_screen(&session, "four"));
+    session.frame_presented();
+
+    // And paced from there as before.
+    for text in ["six", "seven"] {
+        say_line(text);
+        assert!(
+            wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+                session.pump();
+                on_screen(&session, text)
+            }),
+            "{text:?} never reached the terminal after it was shown again"
+        );
+        session.frame_presented();
+    }
+    let _ = hub.kill("hide1");
 }
 
 #[test]
