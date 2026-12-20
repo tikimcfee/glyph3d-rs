@@ -538,11 +538,25 @@ fn cells_vs_raw_parity_rich_vt_features_theme_scroll_view_and_resize() {
             (raw.screen().cols, raw.screen().rows) == (nc, nr)
                 && (cells.screen().cols, cells.screen().rows) == (nc, nr)
         }));
+        let marker = format!("RESIZED_{nc}x{nr}");
         write_and_sync(
             &mut fifo_fd,
             &mut raw,
             &mut cells,
-            format!("\r\nRESIZED_{nc}x{nr}").as_bytes(),
+            format!("\r\n{marker}").as_bytes(),
+        );
+        // On a primary grow (`40x10 -> 60x16`), `g3d-termd` emits an async scrollback-pull
+        // `REPAINT` to `raw` whose byte count can satisfy `wait_both_bytes` while `raw` is
+        // still holding `marker` in its post-resize redraw window; wait until both screens
+        // actually show `marker` before comparing cell-for-cell.
+        assert!(
+            gate.wait_for(Duration::from_secs(10), || {
+                raw.pump();
+                cells.pump();
+                raw.text(0, 0, nc - 1, nr - 1).contains(&marker)
+                    && cells.text(0, 0, nc - 1, nr - 1).contains(&marker)
+            }),
+            "Phase 7 (resize {nc}x{nr}): timed out waiting for {marker:?} on both screens"
         );
         // Compare cells, wrapped, cursor, modes, title, colors, links!
         let dr = diff_screens_strict(raw.screen(), cells.screen(), true, true);

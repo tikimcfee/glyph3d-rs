@@ -163,6 +163,26 @@ impl Coalescer {
         }
     }
 
+    /// Arms (or extends) the post-resize redraw hold window without marking the screen dirty or
+    /// clearing an already-held output timestamp. Used when our session requests a resize before
+    /// the daemon's resized screen arrives, and when `EVENT state` confirms that size in `cells`
+    /// mode (where the `CELLS (FULL)` frame is what actually changes the grid).
+    pub(crate) fn arm_resize_hold(&mut self, now: Instant) {
+        if !self.policy.resize_redraw_quiet.is_zero() {
+            self.resize_hold_until = Some(now + self.policy.resize_redraw_max);
+        }
+    }
+
+    /// End of the currently armed post-resize redraw hold, if any.
+    pub(crate) fn resize_hold_until(&self) -> Option<Instant> {
+        self.resize_hold_until
+    }
+
+    /// Whether a post-resize redraw hold window is currently active at `now`.
+    pub(crate) fn resize_hold_active(&self, now: Instant) -> bool {
+        self.resize_hold_until.is_some_and(|until| now < until)
+    }
+
     /// The screen changed for a reason that is not output and not a boundary (the terminal is
     /// shown again): it is handed over when there is room, like output.
     pub fn mark_screen_dirty(&mut self) {
@@ -708,5 +728,50 @@ mod tests {
             c.poll(past_quiet, false, true, || false),
             PublishDecision::PublishNow
         );
+    }
+
+    #[test]
+    fn arm_resize_hold_extends_window_without_marking_dirty_or_wiping_held_output() {
+        let policy = CoalescePolicy::default();
+        let quiet = policy.resize_redraw_quiet;
+        let mut c = Coalescer::new(policy);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        // Arming alone does not mark the screen dirty.
+        c.arm_resize_hold(t0);
+        assert!(c.resize_hold_active(t0));
+        assert_eq!(c.resize_hold_until(), Some(t0 + policy.resize_redraw_max));
+        assert_eq!(c.poll(t0, false, true, || false), PublishDecision::Idle);
+
+        // Output enters the quiet hold; extending the hold must NOT wipe `held_output_at`.
+        c.note_output(ms(5));
+        assert_eq!(
+            c.poll(ms(5), false, true, || false),
+            PublishDecision::WaitUntil(ms(5) + quiet)
+        );
+        c.arm_resize_hold(ms(8));
+        assert_eq!(
+            c.resize_hold_until(),
+            Some(ms(8) + policy.resize_redraw_max)
+        );
+        assert_eq!(
+            c.poll(ms(8), false, true, || false),
+            PublishDecision::WaitUntil(ms(5) + quiet),
+            "extending resize hold must keep already-held output inside its quiet window"
+        );
+        assert_eq!(
+            c.poll(ms(5) + quiet, false, true, || false),
+            PublishDecision::PublishNow
+        );
+
+        // Zero `resize_redraw_quiet` disables `arm_resize_hold`.
+        let mut disabled = Coalescer::new(CoalescePolicy {
+            resize_redraw_quiet: Duration::ZERO,
+            ..policy
+        });
+        disabled.arm_resize_hold(t0);
+        assert!(!disabled.resize_hold_active(t0));
+        assert_eq!(disabled.resize_hold_until(), None);
     }
 }

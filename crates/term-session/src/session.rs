@@ -16,7 +16,7 @@ use crate::screen_text;
 use glyph_vt::{Theme, Vt};
 use local_sock::sync::Locked;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::PoisonError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -458,6 +458,16 @@ impl Room {
     }
 }
 
+pub(crate) fn pack_size(cols: u16, rows: u16) -> u32 {
+    (u32::from(cols) << 16) | u32::from(rows)
+}
+
+pub(crate) fn unpack_size(packed: u32) -> Option<(u16, u16)> {
+    let cols = (packed >> 16) as u16;
+    let rows = packed as u16;
+    (cols > 0 && rows > 0).then_some((cols, rows))
+}
+
 pub(crate) struct SessionShared {
     published: Mutex<PublishedSlot>,
     has_news: AtomicBool,
@@ -473,6 +483,8 @@ pub(crate) struct SessionShared {
     pub(crate) inbox_overflows: AtomicU64,
     room_waits: AtomicU64,
     grants: AtomicU64,
+    working_size: AtomicU32,
+    requested_size: AtomicU32,
     resize_asked: AtomicBool,
     pending_live: AtomicBool,
     panel_visible: AtomicBool,
@@ -482,6 +494,26 @@ pub(crate) struct SessionShared {
     /// does, the session leaves that lease alone: no release when the panel or window is
     /// hidden, and no recall after a reconnect (the caller asks again if it still wants it).
     caller_lease: AtomicBool,
+}
+
+impl SessionShared {
+    /// Records that this session asked `g3d-termd` to resize to `(cols, rows)`.
+    ///
+    /// A same-size request (e.g. `attach()`'s `send_take_and_resize_with` at the terminal's
+    /// current dimensions) leaves `resize_asked` clear unless a different target was already
+    /// queued and not yet consumed by the worker.
+    pub(crate) fn note_resize_request(&self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let target = pack_size(cols, rows);
+        let cur = self.working_size.load(Ordering::Acquire);
+        let prev_req = self.requested_size.load(Ordering::Acquire);
+        if target != cur || (prev_req != 0 && prev_req != target) {
+            self.requested_size.store(target, Ordering::Release);
+            self.resize_asked.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Non-blocking fire-and-forget commands dispatched from UI callbacks onto the hub's IO worker.
@@ -884,6 +916,8 @@ impl TerminalSession {
             inbox_overflows: AtomicU64::new(0),
             room_waits: AtomicU64::new(0),
             grants: AtomicU64::new(0),
+            working_size: AtomicU32::new(pack_size(cols, rows)),
+            requested_size: AtomicU32::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(panel_visible),
@@ -1305,15 +1339,15 @@ impl TerminalSession {
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
         self.shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
-        self.shared.resize_asked.store(true, Ordering::Release);
+        self.shared.note_resize_request(cols, rows);
         self.hub.termd_handle().resize(self.handle, cols, rows)
     }
 
     /// Sends `take` synchronously; the reply reports success/refusal only and NEVER mutates
     /// `TerminalView` (the authoritative `EVENT state` updates `TerminalView` on the worker).
     pub fn take(&mut self, opts: &TakeOptions) -> Result<TakeReply, Error> {
-        if opts.size.is_some() {
-            self.shared.resize_asked.store(true, Ordering::Release);
+        if let Some((cols, rows)) = opts.size {
+            self.shared.note_resize_request(cols, rows);
         }
         if opts.transient && !opts.recall {
             self.shared.caller_lease.store(true, Ordering::Release);
@@ -1470,7 +1504,7 @@ impl TerminalSession {
         if !self.accepts_input() {
             return;
         }
-        self.shared.resize_asked.store(true, Ordering::Release);
+        self.shared.note_resize_request(cols, rows);
         self.hub.send_async(AsyncCmd::Resize {
             handle: self.handle,
             id: self.id.clone(),
@@ -2486,6 +2520,8 @@ mod tests {
             inbox_overflows: AtomicU64::new(0),
             room_waits: AtomicU64::new(0),
             grants: AtomicU64::new(0),
+            working_size: AtomicU32::new(pack_size(80, 24)),
+            requested_size: AtomicU32::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(true),
