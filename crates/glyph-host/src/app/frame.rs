@@ -173,7 +173,7 @@ impl StageApp {
         for (&sid, provider) in &mut self.providers {
             messages.extend(provider.as_provider_mut().poll(dt_secs));
             if let HostProvider::Terminal(term) = provider {
-                if term.take_session_screen_news() {
+                if term.take_session_news() {
                     polled_term_news.push(sid);
                 }
             }
@@ -296,10 +296,10 @@ impl StageApp {
 
     /// Grant `frame_presented()` at once for any shown terminal on a renderable output whose
     /// live session delivered news on this tick without scheduling a redraw/present (for
-    /// example: mode-only or A -> B -> A roundtrip `EVENT state`, unchanged screen fill, or
-    /// frozen `"Closing."` / reconnecting view). Hidden terminals (inactive workspace/tab) and
-    /// terminals on occluded or `0x0` outputs receive NOTHING so they remain at 0 Hz until
-    /// revealed.
+    /// example: a frozen `"Closing."` / reconnecting view consuming live `CELLS` frames without
+    /// committing, or a scrollback `VIEW` A -> B -> A roundtrip leaving the visible screen
+    /// unchanged). Hidden terminals (inactive workspace/tab) and terminals on occluded or `0x0`
+    /// outputs receive NOTHING so they remain at 0 Hz until revealed.
     pub(super) fn grant_shown_terminals_without_present(&mut self, candidates: &[SurfaceId]) {
         for &sid in candidates {
             let Some(out_id) = self.shown_output_of_surface(sid) else {
@@ -1784,8 +1784,6 @@ mod pacing_tests {
 
     #[test]
     fn early_returns_clear_needs_redraw_and_keep_defer_paced_anim_unpoisoned() {
-        use crate::app::render::AcquireOutcome;
-
         let dir = crate::app::control::tests::private_dir("defer-paced-anim");
         let (mut app, out_a, _ws_a1, out_b, _ws_b1) = two_output_app(&dir.0);
         let t0 = Instant::now();
@@ -1798,11 +1796,13 @@ mod pacing_tests {
         app.next_anim_frame_at = Some(due);
         app.last_anim_tick = t0;
 
-        // 1. Output B receives a Timeout acquire failure while marked dirty -> must clear
-        //    `needs_redraw(out_b)` so `defer_paced_anim` sleeps cleanly to `due`.
+        // 1. Output B receives a non-retrying acquire failure (`Validation`) while marked dirty
+        //    -> must clear `needs_redraw(out_b)` so `defer_paced_anim` sleeps cleanly to `due`.
         app.screens.mark_redraw(out_b);
         assert!(app.screens.needs_redraw(out_b));
-        let rec = app.handle_surface_acquire_failure(out_b, AcquireOutcome::Skip);
+        let rec = app
+            .render_output_acquire_failure_for_test(out_b, wgpu::CurrentSurfaceTexture::Validation)
+            .expect("renderable output runs forward pass");
         assert!(!rec.reconfigure && !rec.request_redraw);
         assert!(!app.screens.any_needs_redraw());
 

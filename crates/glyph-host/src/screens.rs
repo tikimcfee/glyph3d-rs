@@ -47,8 +47,12 @@ pub struct OutputDrawState {
     pub inner_size: (u32, u32),
     pub redraw_requests: u64,
     /// Consecutive `CurrentSurfaceTexture::Timeout` results since the last successful present,
-    /// resize, reconfigure, or un-occlude. Bounds transient timeout retries without spinning.
+    /// non-zero resize, or un-occlude. Bounds transient timeout retries without spinning.
     pub consecutive_acquire_timeouts: u8,
+    /// Consecutive `CurrentSurfaceTexture::{Lost, Outdated}` reconfigure retries since the last
+    /// successful present, non-zero resize, or un-occlude. Bounds lost-surface retries so an
+    /// unrecoverable surface cannot spin at 100% CPU.
+    pub consecutive_acquire_reconfigures: u8,
 }
 
 impl OutputDrawState {
@@ -60,7 +64,15 @@ impl OutputDrawState {
             inner_size,
             redraw_requests: 0,
             consecutive_acquire_timeouts: 0,
+            consecutive_acquire_reconfigures: 0,
         }
+    }
+
+    /// Reset all bounded swapchain acquire retry counters (called on successful present,
+    /// non-zero resize, or un-occlude — never on another failed acquire).
+    pub fn reset_acquire_retries(&mut self) {
+        self.consecutive_acquire_timeouts = 0;
+        self.consecutive_acquire_reconfigures = 0;
     }
 
     /// Whether this output is visible and non-zero, so it can acquire and present frames.
@@ -90,7 +102,7 @@ impl OutputDrawState {
             self.needs_redraw = false;
             false
         } else {
-            self.consecutive_acquire_timeouts = 0;
+            self.reset_acquire_retries();
             self.mark_redraw()
         }
     }
@@ -101,10 +113,10 @@ impl OutputDrawState {
     }
 
     /// Record a completed `present()` on this output: clears `needs_redraw` and resets
-    /// `consecutive_acquire_timeouts` so future transient timeouts get a fresh bounded retry.
+    /// bounded acquire retry counters so future transient failures get a fresh retry budget.
     pub fn note_presented(&mut self) {
         self.needs_redraw = false;
-        self.consecutive_acquire_timeouts = 0;
+        self.reset_acquire_retries();
     }
 }
 
@@ -326,7 +338,7 @@ impl ScreenSet {
         let logical = screen.logical_size;
         let scale = screen.scale_factor;
         if let Some(state) = self.draw_states.get_mut(&output_id) {
-            state.consecutive_acquire_timeouts = 0;
+            state.reset_acquire_retries();
         }
         self.mark_redraw(output_id);
         Some((output_id, logical, scale))
@@ -528,6 +540,8 @@ impl ScreenSet {
             state.inner_size = inner_size;
             if inner_size.0 == 0 || inner_size.1 == 0 {
                 state.clear_redraw();
+            } else {
+                state.reset_acquire_retries();
             }
         }
     }

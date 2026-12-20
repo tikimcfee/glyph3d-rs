@@ -1263,7 +1263,7 @@ impl TerminalProvider {
 
     /// Tell the underlying live session that its latest screen was presented in a frame (or
     /// that its news was taken on a shown renderable output with nothing to present). No-op
-    /// while waiting.
+    /// while the provider backend is `Waiting` (unattached).
     pub fn frame_presented(&self) {
         if let TerminalBackend::Live(session) = &self.backend {
             session.frame_presented();
@@ -1272,7 +1272,7 @@ impl TerminalProvider {
 
     /// Whether the last [`SurfaceProvider::poll`] consumed any news from a live session
     /// (`session.pump() == true`, which may have spent `room`). Drains the flag.
-    pub fn take_session_screen_news(&mut self) -> bool {
+    pub fn take_session_news(&mut self) -> bool {
         std::mem::take(&mut self.took_session_news)
     }
 
@@ -1312,16 +1312,6 @@ impl TerminalProvider {
     pub fn live_handle_for_test(&self) -> Option<u32> {
         match &self.backend {
             TerminalBackend::Live(session) => Some(session.handle()),
-            TerminalBackend::Waiting { .. } | TerminalBackend::Mock { .. } => None,
-        }
-    }
-
-    /// Current modes reported by the underlying live session, when attached.
-    #[cfg(test)]
-    #[must_use]
-    pub fn live_modes_for_test(&self) -> Option<term_cells::Modes> {
-        match &self.backend {
-            TerminalBackend::Live(session) => Some(session.modes()),
             TerminalBackend::Waiting { .. } | TerminalBackend::Mock { .. } => None,
         }
     }

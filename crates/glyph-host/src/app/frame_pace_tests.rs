@@ -2,13 +2,16 @@
 //! - `PublishPace::Frames` for live `StageApp`, `PublishPace::Taken` for headless `test_app`.
 //! - Per-prepared grant in `render_output` / `finish_presented_output` (only terminals drawn
 //!   on the presented output receive `frame_presented()`).
-//! - Shown-but-no-present grant (mode-only `EVENT state`, frozen `"Closing."` view) without
-//!   prematurely granting while a prior screen awaits present, and never granting for hidden or
-//!   occluded terminals.
+//! - Shown-but-no-present grant (frozen `"Closing."` view consuming live `CELLS` frames without
+//!   committing, scrollback `VIEW` A -> B -> A roundtrip leaving the visible screen unchanged)
+//!   without prematurely granting while a prior screen awaits present, and never granting for
+//!   hidden or occluded terminals.
 //! - Hidden / occluded / `0x0` terminals hold at 0 Hz, then draw stale-then-fresh on reveal.
 //! - Capture (`capture_output_png`) counts as a presented frame ONLY for terminals it drew.
-//! - Bounded acquire `Timeout` retry (1 retry when renderable, stops on persistent timeout,
-//!   never retries when occluded or `0x0`).
+//! - Failed swapchain acquire handling through the shared snapshot + `finish_failed_acquire` path:
+//!   bounded `Timeout` and `Lost`/`Outdated` retries, immediate give-up on `Validation`, granting
+//!   `prepared` terminals when giving up on a renderable output (never stranding), and staying at
+//!   0 Hz without granting on `wgpu::CurrentSurfaceTexture::Occluded` or while occluded / `0x0`.
 //! - Live `g3d-termd` 1.14 end-to-end credit pacing through `StageApp` -> `TerminalProvider`.
 
 use std::collections::HashMap;
@@ -34,7 +37,7 @@ use termd_client::{
 };
 
 use super::control::tests::{private_dir, test_app_waking, test_app_with_pace};
-use super::render::{AcquireOutcome, AcquireRecovery};
+use super::render::{AcquireRecovery, MAX_ACQUIRE_RECONFIGURE_RETRIES};
 use super::*;
 use crate::launcher::AppLauncher;
 use crate::StageOptions;
@@ -124,6 +127,7 @@ struct MockTermd114 {
     writer: Arc<Mutex<UnixStream>>,
     sent: mpsc::Receiver<ClientFrame>,
     next_frame_id: HashMap<u32, u64>,
+    next_seq: HashMap<u32, u64>,
     next_state_ver: HashMap<u32, u64>,
     marker: u8,
 }
@@ -143,6 +147,7 @@ impl MockPending {
             writer,
             sent: self.sent_rx,
             next_frame_id: HashMap::new(),
+            next_seq: HashMap::new(),
             next_state_ver: HashMap::new(),
             marker: 0,
         }
@@ -339,17 +344,46 @@ impl MockTermd114 {
         let fid = self.next_frame_id.entry(handle).or_insert(0);
         *fid += 1;
         let frame_id = *fid;
+        let seq = self.next_seq.entry(handle).or_insert(0);
+        *seq += 1;
+        let seq_val = *seq;
+        let flags = if frame_id == 1 { cells_flags::FULL } else { 0 };
+        self.send_cells_row0_with_flags(handle, seq_val, frame_id, flags, text);
+    }
+
+    fn send_cells_full_row0(&mut self, handle: u32, text: &str, view: bool) {
+        let fid = self.next_frame_id.entry(handle).or_insert(0);
+        *fid = 1;
+        let seq = self.next_seq.entry(handle).or_insert(0);
+        *seq += 1;
+        let seq_val = *seq;
+        let flags = if view {
+            cells_flags::FULL | cells_flags::VIEW
+        } else {
+            cells_flags::FULL
+        };
+        self.send_cells_row0_with_flags(handle, seq_val, 1, flags, text);
+    }
+
+    fn send_cells_row0_with_flags(
+        &self,
+        handle: u32,
+        seq: u64,
+        frame_id: u64,
+        flags: u32,
+        text: &str,
+    ) {
         let frame = CellsFrame {
             header: CellsHeader {
-                seq: frame_id,
+                seq,
                 frame_id,
                 cols: 80,
                 rows: 24,
-                flags: if frame_id == 1 { cells_flags::FULL } else { 0 },
+                flags,
                 cursor_col: 0,
                 cursor_row: 0,
                 cursor_flags: CellsHeader::pack_cursor_flags(
-                    true,
+                    (flags & cells_flags::VIEW) == 0,
                     false,
                     false,
                     WireCursorShape::Block,
@@ -534,6 +568,50 @@ fn send_frame_that_waits(mock: &mut MockTermd114, app: &StageApp, sid: SurfaceId
         waits0,
         term_room_waits(app, sid),
         term_waiting(app, sid),
+    );
+}
+
+/// Synchronize with `sid`'s worker via a metadata-only bell barrier, tick `StageApp`, and prove
+/// that `sid` is STILL parked on `expected_row0` with zero new grants and its queued next screen
+/// never released. Catches BOTH a premature `frame_presented()` that unlocks a parked screen
+/// without emitting wire `CREDIT` AND one that emits `CREDIT`.
+fn assert_still_parked(
+    mock: &mut MockTermd114,
+    app: &mut StageApp,
+    clock: &mut Instant,
+    sid: SurfaceId,
+    expected_row0: &str,
+    expected_grants: u64,
+    tag: &str,
+) {
+    assert!(
+        term_waiting(app, sid),
+        "{tag}: terminal must remain waiting_for_frame before barrier"
+    );
+    let h = term_handle(app, sid);
+    let pubs0 = term_publishes(app, sid);
+    let waits0 = term_room_waits(app, sid);
+    mock.send_bell(h);
+    wait_publishes_at_least(app, sid, pubs0 + 1, &format!("{tag} bell barrier"));
+    *clock += Duration::from_millis(1);
+    let _ = app.tick_frame(*clock);
+    assert_eq!(
+        term_row0(app, sid),
+        expected_row0,
+        "{tag}: parked screen must NOT have been released"
+    );
+    assert!(
+        term_waiting(app, sid),
+        "{tag}: terminal must remain waiting_for_frame after barrier + tick"
+    );
+    assert_eq!(
+        term_grants(app, sid),
+        expected_grants,
+        "{tag}: terminal must receive zero grants while parked"
+    );
+    assert!(
+        term_room_waits(app, sid) >= waits0,
+        "{tag}: room_waits must not regress"
     );
 }
 
@@ -800,6 +878,9 @@ fn per_prepared_present_grants_only_terminals_drawn_on_that_output() {
     for &s in &all_sids {
         send_frame_that_waits(&mut mock, &app, s, "s2");
     }
+    let grants_b0 = term_grants(&app, sid_b);
+    let grants_tab0 = term_grants(&app, sid_tab);
+    let grants_ws2_0 = term_grants(&app, sid_ws2);
     assert_eq!(mock.credits_before_marker(&app, sid_a), Vec::<u32>::new());
 
     // Present ONLY Output A -> ONLY `term_a` unlocks "s2" and later receives CREDIT!
@@ -808,17 +889,67 @@ fn per_prepared_present_grants_only_terminals_drawn_on_that_output() {
     tick_until(&mut app, &wake, &mut clock, "term_a shows s2", |a| {
         term_row0(a, sid_a) == "s2"
     });
-    // Output B, inactive tab, and inactive workspace remain untouched and parked.
-    assert_eq!(term_row0(&app, sid_b), "s1");
-    assert_eq!(term_row0(&app, sid_tab), "s1");
-    assert_eq!(term_row0(&app, sid_ws2), "s1");
-    assert!(term_waiting(&app, sid_b));
-    assert!(term_waiting(&app, sid_tab));
-    assert!(term_waiting(&app, sid_ws2));
+    // Output B, inactive tab, and inactive workspace remain untouched and parked (verified across
+    // a worker barrier so a premature grant that unlocked "s2" without emitting wire CREDIT would
+    // be caught deterministically).
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_b,
+        "s1",
+        grants_b0,
+        "after Output A present #1 (Output B)",
+    );
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_tab,
+        "s1",
+        grants_tab0,
+        "after Output A present #1 (inactive tab)",
+    );
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_ws2,
+        "s1",
+        grants_ws2_0,
+        "after Output A present #1 (inactive workspace)",
+    );
 
     // Present Output A again to show "s2" -> wire CREDIT goes ONLY to `ha`!
     app.present_output_for_test(out_a);
     mock.expect_credit_for(ha);
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_b,
+        "s1",
+        grants_b0,
+        "after Output A present #2 (Output B)",
+    );
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_tab,
+        "s1",
+        grants_tab0,
+        "after Output A present #2 (inactive tab)",
+    );
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_ws2,
+        "s1",
+        grants_ws2_0,
+        "after Output A present #2 (inactive workspace)",
+    );
     assert_eq!(
         mock.credits_before_marker(&app, sid_b),
         Vec::<u32>::new(),
@@ -833,10 +964,24 @@ fn per_prepared_present_grants_only_terminals_drawn_on_that_output() {
     });
     app.present_output_for_test(out_b);
     mock.expect_credit_for(hb);
-    assert_eq!(term_row0(&app, sid_tab), "s1");
-    assert_eq!(term_row0(&app, sid_ws2), "s1");
-    assert!(term_waiting(&app, sid_tab));
-    assert!(term_waiting(&app, sid_ws2));
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_tab,
+        "s1",
+        grants_tab0,
+        "after Output B present (inactive tab)",
+    );
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_ws2,
+        "s1",
+        grants_ws2_0,
+        "after Output B present (inactive workspace)",
+    );
     assert_eq!(
         mock.credits_before_marker(&app, sid_ws2),
         Vec::<u32>::new(),
@@ -906,46 +1051,143 @@ fn shown_terminal_no_damage_grants_immediately_and_metadata_does_not_prematurely
     mock.expect_credit_for(hs);
     assert!(!app.screens.needs_redraw(out_a));
 
-    // Case A: Mode-only `EVENT state` (bracketed_paste: true) while `room == FREE` on shown
-    // terminal: `term-session`'s `finish_cells_screen` spends `room`, while `ping_pong_sync_screen`
-    // keeps `screen.generation` unchanged so `TerminalProvider::poll` emits NO Commit and NO redraw.
-    // `grant_shown_terminals_without_present` must grant `frame_presented()` immediately so the
-    // very next screen ("s2") is NOT stalled!
-    mock.send_state(hs, true);
-    tick_until(&mut app, &wake, &mut clock, "mode flip taken", |a| {
-        matches!(a.providers.get(&sid_s), Some(HostProvider::Terminal(t)) if t
-            .live_modes_for_test()
-            .is_some_and(|m| m.bracketed_paste))
+    // Case A: Frozen `"Closing."` view (`kept == true`) on a shown terminal receives real `CELLS`
+    // frames that genuinely take `room` (`screen_needs_sync == true` on cell content) while
+    // `TerminalProvider::poll` keeps showing `"Closing."` and emits NO Commit and NO redraw.
+    // `grant_shown_terminals_without_present` must grant immediately so the stream does not stall
+    // and canceling the close restores the latest live screen cleanly.
+    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
+        t.set_closing(true);
+    }
+    tick_until(&mut app, &wake, &mut clock, "Closing. overlay", |a| {
+        term_all_text(a, sid_s).contains("Closing.")
     });
+    app.present_output_for_test(out_a);
+    assert!(!app.screens.needs_redraw(out_a));
+
+    let waits_a0 = term_room_waits(&app, sid_s);
+    let pubs_a0 = term_publishes(&app, sid_s);
+    mock.send_cells_row0(hs, "while-closing-1");
+    wait_publishes_at_least(&app, sid_s, pubs_a0 + 1, "while-closing-1 published");
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
     assert!(
         !app.screens.needs_redraw(out_a),
-        "mode-only EVENT state must not mark Output A dirty"
+        "kept Closing. view must emit no Commit on live CELLS"
     );
-    assert!(
-        !term_waiting(&app, sid_s),
-        "shown-but-no-present grant must return room immediately after mode-only EVENT state"
+    assert!(term_all_text(&app, sid_s).contains("Closing."));
+    mock.expect_credit_for(hs);
+    assert_eq!(
+        term_grants(&app, sid_h),
+        0,
+        "hidden terminal must receive zero grants"
     );
-    // Run one more wake-driven tick after mode flip settles, then send "s2": WITHOUT the
-    // shown-no-present grant, "s2" would park at `waiting_for_frame() == true` forever!
-    mock.send_cells_row0(hs, "s2");
+
+    // Send a SECOND live `CELLS` frame while still `kept`: WITHOUT
+    // `grant_shown_terminals_without_present`, "while-closing-1" left `room == SPENT` and this
+    // second frame would park at `WaitRoom` forever!
+    let pubs_a1 = term_publishes(&app, sid_s);
+    mock.send_cells_row0(hs, "while-closing-2");
+    let deadline_a2 = Instant::now() + WAIT;
+    while Instant::now() < deadline_a2
+        && term_publishes(&app, sid_s) == pubs_a1
+        && term_room_waits(&app, sid_s) == waits_a0
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        term_room_waits(&app, sid_s),
+        waits_a0,
+        "second CELLS frame under frozen Closing. view must not park at WaitRoom"
+    );
+    assert!(term_publishes(&app, sid_s) > pubs_a1);
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
+    assert!(!app.screens.needs_redraw(out_a));
+    mock.expect_credit_for(hs);
+    assert_eq!(
+        term_grants(&app, sid_h),
+        0,
+        "hidden terminal must still receive zero grants"
+    );
+
+    // Cancel close: window immediately adopts the live screen ("while-closing-2").
+    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
+        t.set_closing(false);
+    }
     tick_until(
         &mut app,
         &wake,
         &mut clock,
-        "s2 must not stall after mode-only EVENT state",
+        "cancel close restores while-closing-2",
+        |a| term_row0(a, sid_s) == "while-closing-2",
+    );
+    app.present_output_for_test(out_a);
+    assert!(!app.screens.needs_redraw(out_a));
+
+    // Case B: Scrollback `VIEW` A -> B -> A roundtrip (enter scrollback `FULL | VIEW` hiding the
+    // cursor, then exit scrollback `FULL` restoring visible cursor with identical cells before
+    // `tick_frame()`): genuinely spends `room` via visual cursor visibility change while leaving
+    // the visible `front_screen` unchanged (`fresh == false`, zero Commit, `!needs_redraw(out_a)`).
+    // `grant_shown_terminals_without_present` must return room so "s2" delivers without stalling!
+    let waits_b0 = term_room_waits(&app, sid_s);
+    let pubs_b0 = term_publishes(&app, sid_s);
+    mock.send_cells_full_row0(hs, "while-closing-2", true);
+    wait_publishes_at_least(&app, sid_s, pubs_b0 + 1, "scrollback FULL|VIEW published");
+    let pubs_b1 = term_publishes(&app, sid_s);
+    mock.send_cells_full_row0(hs, "while-closing-2", false);
+    wait_publishes_at_least(&app, sid_s, pubs_b1 + 1, "live FULL return published");
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
+    assert!(
+        !app.screens.needs_redraw(out_a),
+        "unchanged scrollback VIEW A->B->A roundtrip must not mark Output A dirty"
+    );
+    mock.expect_credit_for(hs);
+    assert_eq!(
+        term_grants(&app, sid_h),
+        0,
+        "hidden terminal must receive zero grants during shown terminal's VIEW roundtrip"
+    );
+    let grants_before_s2 = term_grants(&app, sid_s);
+    let pubs_s2 = term_publishes(&app, sid_s);
+    mock.send_cells_row0(hs, "s2");
+    let deadline_s2 = Instant::now() + WAIT;
+    while Instant::now() < deadline_s2
+        && term_publishes(&app, sid_s) == pubs_s2
+        && term_room_waits(&app, sid_s) == waits_b0
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        term_room_waits(&app, sid_s),
+        waits_b0,
+        "s2 must not park at WaitRoom after shown no-damage scrollback VIEW roundtrip"
+    );
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "s2 arrives after scrollback VIEW roundtrip",
         |a| term_row0(a, sid_s) == "s2",
     );
     assert!(app.screens.needs_redraw(out_a));
 
     // Case C: While "s2" is pending present (`needs_redraw(out_a) == true`), "s3" arrives and
-    // parks. A bell + mode flip arrives BEFORE Output A presents "s2": Stage MUST NOT prematurely
-    // grant `frame_presented()` while Output A still owes a present for "s2"!
-    // Drain any `WaitUntil` credit from "s2" (arriving with room == FREE inside the post-attach
-    // resize hold) so we verify zero credits are emitted once room is SPENT.
-    let _ = mock.credits_before_marker(&app, sid_s);
+    // parks. A bell + state event land BEFORE Output A presents "s2": wait until both publications
+    // actually arrive, then tick twice (with a worker barrier between ticks) and prove Stage MUST
+    // NOT prematurely release "s3" or grant while Output A still owes a present!
     send_frame_that_waits(&mut mock, &app, sid_s, "s3");
+    for _ in grants_before_s2..term_grants(&app, sid_s) {
+        mock.expect_credit_for(hs);
+    }
+    let grants_c0 = term_grants(&app, sid_s);
+    let pubs_c0 = term_publishes(&app, sid_s);
     mock.send_bell(hs);
-    mock.send_state(hs, false);
+    wait_publishes_at_least(&app, sid_s, pubs_c0 + 1, "Case C bell published");
+    let pubs_c1 = term_publishes(&app, sid_s);
+    mock.send_state(hs, true);
+    wait_publishes_at_least(&app, sid_s, pubs_c1 + 1, "Case C state published");
     clock += Duration::from_millis(1);
     let _ = app.tick_frame(clock);
     assert!(
@@ -955,71 +1197,58 @@ fn shown_terminal_no_damage_grants_immediately_and_metadata_does_not_prematurely
     assert_eq!(
         term_row0(&app, sid_s),
         "s2",
-        "bell/mode while present is pending must NOT prematurely release s3"
+        "bell/state while present is pending must NOT prematurely release s3"
     );
-    assert!(term_waiting(&app, sid_s));
-    assert_eq!(
-        mock.credits_before_marker(&app, sid_s),
-        Vec::<u32>::new(),
-        "bell/mode while present is pending must not grant wire CREDIT"
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_s,
+        "s2",
+        grants_c0,
+        "Case C (present pending on Output A)",
     );
 
     // Presenting Output A now draws "s2" and unlocks "s3".
+    let grants_before_s3_present = term_grants(&app, sid_s);
     app.present_output_for_test(out_a);
     tick_until(&mut app, &wake, &mut clock, "s3 after present", |a| {
         term_row0(a, sid_s) == "s3"
     });
     app.present_output_for_test(out_a);
-    let credits_after_s3 = mock.credits_before_marker(&app, sid_s);
-    assert!(
-        credits_after_s3.contains(&hs) && !credits_after_s3.contains(&hh),
-        "present of Output A must grant CREDIT only to shown terminal {hs}, got {credits_after_s3:?}"
+    mock.expect_credit_for(hs);
+    assert!(term_grants(&app, sid_s) > grants_before_s3_present);
+    assert_eq!(
+        term_grants(&app, sid_h),
+        0,
+        "present of Output A must never grant to hidden terminal {hh}"
     );
 
-    // Case B: Frozen `"Closing."` view on a shown terminal takes a screen update without
-    // committing (`kept == true`): `grant_shown_terminals_without_present` grants immediately so
-    // the session never stalls (and refusing the kill restores the live screen cleanly).
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
-        t.set_closing(true);
-    }
-    tick_until(&mut app, &wake, &mut clock, "Closing. overlay", |a| {
-        term_all_text(a, sid_s).contains("Closing.")
-    });
-    app.present_output_for_test(out_a);
-    assert!(!app.screens.needs_redraw(out_a));
-    mock.send_cells_row0(hs, "while-closing");
-    // Session took "while-closing" while `kept == true`; no redraw was scheduled, yet wire
-    // CREDIT must arrive immediately via the shown-no-present grant!
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "while-closing drained by worker",
-        |a| term_cells_frames(a, sid_s) >= 4,
-    );
-    assert!(
-        !app.screens.needs_redraw(out_a),
-        "kept Closing. view emits no new Commit"
-    );
-    let credits_closing = mock.credits_before_marker(&app, sid_s);
-    assert!(
-        credits_closing.contains(&hs) && !credits_closing.contains(&hh),
-        "shown frozen Closing. view must grant CREDIT to {hs} (never {hh}), got {credits_closing:?}"
-    );
-    assert!(!term_waiting(&app, sid_s));
-
-    // Case D: Hidden terminal receiving a mode-only `EVENT state` must NOT receive a grant!
+    // Case D: Hidden terminal on an inactive workspace receiving a state event (wait until the
+    // state publication lands BEFORE ticking, then tick twice across a worker barrier) must NOT
+    // release "h2" or receive any grant!
     send_frame_that_waits(&mut mock, &app, sid_h, "h2");
+    let grants_d0 = term_grants(&app, sid_h);
+    let pubs_d0 = term_publishes(&app, sid_h);
     mock.send_state(hh, true);
+    wait_publishes_at_least(&app, sid_h, pubs_d0 + 1, "Case D hidden state published");
     clock += Duration::from_millis(1);
     let _ = app.tick_frame(clock);
     assert_eq!(term_row0(&app, sid_h), "h1");
-    assert!(term_waiting(&app, sid_h));
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_h,
+        "h1",
+        grants_d0,
+        "Case D (hidden terminal on inactive workspace)",
+    );
     assert_eq!(mock.credits_before_marker(&app, sid_h), Vec::<u32>::new());
 }
 
 #[test]
-fn shown_terminal_aba_state_roundtrip_grants_and_does_not_deadlock() {
+fn shown_terminal_no_damage_screen_roundtrip_grants_and_does_not_deadlock() {
     let scratch = ShortScratch::new("aba");
     let dir = private_dir("aba");
     let wake = Arc::new(WakeSignal::default());
@@ -1045,10 +1274,6 @@ fn shown_terminal_aba_state_roundtrip_grants_and_does_not_deadlock() {
         SplitPlacement::Default,
         true,
     );
-    // Clear label so program title drives `meta.title` (matching normal interactive shells).
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
-        let _ = t.set_label("");
-    }
 
     let mut mock = pending.connected();
     let mut clock = Instant::now();
@@ -1061,54 +1286,43 @@ fn shown_terminal_aba_state_roundtrip_grants_and_does_not_deadlock() {
     );
     let hs = term_handle(&app, sid_s);
 
-    // Initial state A: `bracketed_paste: true`, `title: "zsh"`, screen "s1".
-    mock.send_state_with_title(hs, true, "zsh");
+    mock.send_state(hs, false);
     mock.send_cells_row0(hs, "s1");
-    tick_until(&mut app, &wake, &mut clock, "initial s1 + state A", |a| {
+    tick_until(&mut app, &wake, &mut clock, "initial s1", |a| {
         term_row0(a, sid_s) == "s1"
-            && a.providers[&sid_s]
-                .as_provider()
-                .cell_screen()
-                .is_some_and(|s| s.title == "zsh")
-            && matches!(
-                a.providers.get(&sid_s),
-                Some(HostProvider::Terminal(t))
-                    if t.live_modes_for_test().is_some_and(|m| m.bracketed_paste)
-            )
     });
     // Present once so `room == FREE` and `needs_redraw(out_a) == false`.
     app.present_output_for_test(out_a);
-    let _ = mock.credits_before_marker(&app, sid_s);
+    mock.expect_credit_for(hs);
     clock += Duration::from_millis(1);
     let _ = app.tick_frame(clock);
     assert!(!app.screens.needs_redraw(out_a));
     assert!(!term_waiting(&app, sid_s));
 
-    let run_aba_roundtrip = |mock: &mut MockTermd114,
-                             app: &StageApp,
-                             b_paste: bool,
-                             b_title: &str,
-                             a_paste: bool,
-                             a_title: &str,
-                             tag: &str| {
-        let pubs0 = term_publishes(app, sid_s);
-        let wake0 = wake.seq();
-        // Event 1 (A -> B): `finish_cells_screen` sees change, stores `room = SPENT`, publishes,
-        // sets `has_news = true`, and invokes wake.
-        mock.send_state_with_title(hs, b_paste, b_title);
-        assert!(
-            wake.wait_until(WAIT, || wake.seq() > wake0
-                && term_publishes(app, sid_s) > pubs0),
-            "timed out waiting for {tag} Event 1 (A -> B) publish"
-        );
-        // Event 2 (B -> A) before `tick_frame()`: `!dirty_screen` returns `PublishNow`, reverts
-        // `slot.screen` & `slot.meta` back to A while keeping `room == SPENT` and bumping
-        // `meta_gen` + `publishes`.
-        let pubs1 = term_publishes(app, sid_s);
-        mock.send_state_with_title(hs, a_paste, a_title);
-        wait_publishes_at_least(app, sid_s, pubs1 + 1, &format!("{tag} Event 2 (B -> A)"));
-    };
+    // Runs a real scrollback `VIEW` A -> B -> A roundtrip (`FULL | VIEW` hides cursor -> spends
+    // `room` on real visual screen content; `FULL` returns to live view -> `mark_immediate`
+    // restores cursor visible with identical cells while keeping `room == SPENT` and setting
+    // `credit_owed == true`) BEFORE `tick_frame()` runs. Zero reliance on mode or title!
+    let run_scrollback_view_aba =
+        |mock: &mut MockTermd114, app: &StageApp, text: &str, tag: &str| {
+            let pubs0 = term_publishes(app, sid_s);
+            let wake0 = wake.seq();
+            mock.send_cells_full_row0(hs, text, true);
+            assert!(
+                wake.wait_until(WAIT, || wake.seq() > wake0
+                    && term_publishes(app, sid_s) > pubs0),
+                "timed out waiting for {tag} Event 1 (FULL|VIEW) publish"
+            );
+            let pubs1 = term_publishes(app, sid_s);
+            mock.send_cells_full_row0(hs, text, false);
+            wait_publishes_at_least(app, sid_s, pubs1 + 1, &format!("{tag} Event 2 (live FULL)"));
+        };
 
+    // Note (T3): Do NOT assert `!term_waiting()` immediately after `publishes` bumps — once the
+    // new CELLS frame publishes, `room` is `SPENT` and the worker transitions `SPENT -> WAITING`
+    // microseconds later inside `settle_credit() -> park_for_room()`. `room_waits == waits0` plus
+    // `publishes > pubs_before` and `tick_until(..., term_row0 == text)` deterministically prove
+    // the frame published immediately without stalling at `WaitRoom`.
     let assert_cells_not_stalled = |mock: &mut MockTermd114,
                                     app: &mut StageApp,
                                     clock: &mut Instant,
@@ -1125,15 +1339,15 @@ fn shown_terminal_aba_state_roundtrip_grants_and_does_not_deadlock() {
             std::thread::yield_now();
         }
         assert_eq!(
-                term_room_waits(app, sid_s),
-                waits0,
-                "{tag}: A -> B -> A state roundtrip must not leave room SPENT and stall next CELLS frame (waiting={}, row0={:?})",
-                term_waiting(app, sid_s),
-                term_row0(app, sid_s),
-            );
+            term_room_waits(app, sid_s),
+            waits0,
+            "{tag}: no-damage screen roundtrip must not leave room SPENT and stall next CELLS frame (waiting={}, row0={:?})",
+            term_waiting(app, sid_s),
+            term_row0(app, sid_s),
+        );
         assert!(
-            !term_waiting(app, sid_s),
-            "{tag}: terminal must not park waiting_for_frame after A -> B -> A roundtrip"
+            term_publishes(app, sid_s) > pubs_before,
+            "{tag}: next CELLS frame must publish immediately without waiting for room"
         );
         tick_until(app, &wake, clock, &format!("{tag} delivers {text}"), |a| {
             term_row0(a, sid_s) == text
@@ -1141,27 +1355,23 @@ fn shown_terminal_aba_state_roundtrip_grants_and_does_not_deadlock() {
         assert!(app.screens.needs_redraw(out_a));
     };
 
-    // Case 1: Mode A -> B -> A roundtrip (`bracketed_paste: true -> false -> true`) before
-    // `tick_frame()` leaves gen/screen_id/modes/fill_delta unchanged; `poll()` sees `pumped ==
-    // true`, grants `frame_presented()`, and the next real CELLS frame delivers without stalling.
-    let (gen0, id0, modes0, frames0, waits0) = {
+    // Case 1: Scrollback `VIEW` A -> B -> A roundtrip (`cursor.visible: true -> false -> true`,
+    // identical cells) before `tick_frame()` leaves gen/screen_id/cursor unchanged and emits no
+    // Commit; `grant_shown_terminals_without_present` grants immediately so the next live CELLS
+    // frame delivers with zero `room_waits`.
+    let (gen0, id0, cursor0, waits0) = {
         let scr = app.providers[&sid_s]
             .as_provider()
             .cell_screen()
             .expect("screen");
-        let modes = match app.providers.get(&sid_s) {
-            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
-            _ => None,
-        };
         (
             scr.generation,
             scr.screen_id,
-            modes,
-            term_cells_frames(&app, sid_s),
+            scr.cursor,
             term_room_waits(&app, sid_s),
         )
     };
-    run_aba_roundtrip(&mut mock, &app, false, "zsh", true, "zsh", "mode-aba");
+    run_scrollback_view_aba(&mut mock, &app, "s1", "scrollback-aba");
     clock += Duration::from_millis(1);
     let _ = app.tick_frame(clock);
     {
@@ -1169,132 +1379,124 @@ fn shown_terminal_aba_state_roundtrip_grants_and_does_not_deadlock() {
             .as_provider()
             .cell_screen()
             .expect("screen");
-        assert_eq!(scr.generation, gen0, "mode A->B->A keeps screen generation");
-        assert_eq!(scr.screen_id, id0, "mode A->B->A keeps screen_id");
-        let modes = match app.providers.get(&sid_s) {
-            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
-            _ => None,
-        };
-        assert_eq!(modes, modes0, "mode A->B->A keeps modes unchanged");
         assert_eq!(
-            term_cells_frames(&app, sid_s),
-            frames0,
-            "mode A->B->A involves no CELLS frame (fill_delta == None)"
+            scr.generation, gen0,
+            "scrollback VIEW A->B->A keeps screen generation"
+        );
+        assert_eq!(
+            scr.screen_id, id0,
+            "scrollback VIEW A->B->A keeps screen_id"
+        );
+        assert_eq!(
+            scr.cursor, cursor0,
+            "scrollback VIEW A->B->A restores cursor"
         );
         assert!(
             !app.screens.needs_redraw(out_a),
-            "mode A->B->A must not mark Output A dirty"
+            "scrollback VIEW A->B->A must not mark Output A dirty"
         );
     }
+    mock.expect_credit_for(hs);
     assert_cells_not_stalled(
         &mut mock,
         &mut app,
         &mut clock,
         waits0,
-        "after-mode-aba",
-        "mode-aba",
+        "after-scrollback-aba",
+        "scrollback-aba",
     );
 
     // Present to return to `room == FREE`, `needs_redraw == false`.
     app.present_output_for_test(out_a);
-    let _ = mock.credits_before_marker(&app, sid_s);
+    mock.expect_credit_for(hs);
     clock += Duration::from_millis(1);
     let _ = app.tick_frame(clock);
     assert!(!app.screens.needs_redraw(out_a));
-    assert!(!term_waiting(&app, sid_s));
 
-    // Case 2: Title A -> B -> A roundtrip (`"zsh" -> "ls" -> "zsh"`) before `tick_frame()`.
-    let (gen1, id1, modes1, frames1, waits1) = {
-        let scr = app.providers[&sid_s]
-            .as_provider()
-            .cell_screen()
-            .expect("screen");
-        let modes = match app.providers.get(&sid_s) {
-            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
-            _ => None,
-        };
-        (
-            scr.generation,
-            scr.screen_id,
-            modes,
-            term_cells_frames(&app, sid_s),
+    // Case 2: Frozen `"Closing."` (`kept == true`) multi-frame CELLS stream: two back-to-back
+    // cell updates arrive while `kept == true` (zero Commit / `!needs_redraw(out_a)`). Without
+    // `grant_shown_terminals_without_present`, the second frame stalls at `WaitRoom`!
+    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
+        t.set_closing(true);
+    }
+    tick_until(&mut app, &wake, &mut clock, "Closing. overlay", |a| {
+        term_all_text(a, sid_s).contains("Closing.")
+    });
+    app.present_output_for_test(out_a);
+    assert!(!app.screens.needs_redraw(out_a));
+
+    let waits1 = term_room_waits(&app, sid_s);
+    for (idx, text) in ["closing-mid", "closing-final"].iter().enumerate() {
+        let pubs_before = term_publishes(&app, sid_s);
+        mock.send_cells_row0(hs, text);
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline
+            && term_publishes(&app, sid_s) == pubs_before
+            && term_room_waits(&app, sid_s) == waits1
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
             term_room_waits(&app, sid_s),
-        )
-    };
-    run_aba_roundtrip(&mut mock, &app, true, "ls", true, "zsh", "title-aba");
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    {
-        let scr = app.providers[&sid_s]
-            .as_provider()
-            .cell_screen()
-            .expect("screen");
-        assert_eq!(
-            scr.generation, gen1,
-            "title A->B->A keeps screen generation"
+            waits1,
+            "closing-stream frame {idx} ({text}) must not park at WaitRoom"
         );
-        assert_eq!(scr.screen_id, id1, "title A->B->A keeps screen_id");
-        assert_eq!(scr.title, "zsh", "title A->B->A returns to zsh");
-        let modes = match app.providers.get(&sid_s) {
-            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
-            _ => None,
-        };
-        assert_eq!(modes, modes1, "title A->B->A keeps modes unchanged");
-        assert_eq!(
-            term_cells_frames(&app, sid_s),
-            frames1,
-            "title A->B->A involves no CELLS frame (fill_delta == None)"
-        );
+        assert!(term_publishes(&app, sid_s) > pubs_before);
+        clock += Duration::from_millis(1);
+        let _ = app.tick_frame(clock);
         assert!(
             !app.screens.needs_redraw(out_a),
-            "title A->B->A must not mark Output A dirty"
+            "kept Closing. view must not mark Output A dirty"
         );
+        mock.expect_credit_for(hs);
     }
+    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
+        t.set_closing(false);
+    }
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "cancel close shows closing-final",
+        |a| term_row0(a, sid_s) == "closing-final",
+    );
+    app.present_output_for_test(out_a);
+    assert!(!app.screens.needs_redraw(out_a));
     assert_cells_not_stalled(
         &mut mock,
         &mut app,
         &mut clock,
         waits1,
-        "after-title-aba",
-        "title-aba",
+        "after-closing-stream",
+        "closing-stream",
     );
 
-    // Case 3: Direct `poll_providers_with_news` check confirming `poll()` reports
-    // `took_session_news == true` (from `pumped == true`) despite unchanged gen/screen_id/modes/
-    // fill_delta and zero damage.
+    // Case 3: Direct `poll_providers_with_news` + `grant_shown_terminals_without_present` check
+    // on the scrollback `VIEW` A -> B -> A roundtrip confirming `poll()` reports
+    // `polled_news == vec![sid_s]` despite unchanged gen/screen_id/cursor and zero damage.
     app.present_output_for_test(out_a);
-    let _ = mock.credits_before_marker(&app, sid_s);
+    mock.expect_credit_for(hs);
     clock += Duration::from_millis(1);
     let _ = app.tick_frame(clock);
     assert!(!app.screens.needs_redraw(out_a));
-    let (gen2, id2, modes2, frames2, waits2) = {
+    let (gen2, id2, cursor2, waits2) = {
         let scr = app.providers[&sid_s]
             .as_provider()
             .cell_screen()
             .expect("screen");
-        let modes = match app.providers.get(&sid_s) {
-            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
-            _ => None,
-        };
         (
             scr.generation,
             scr.screen_id,
-            modes,
-            term_cells_frames(&app, sid_s),
+            scr.cursor,
             term_room_waits(&app, sid_s),
         )
     };
-    run_aba_roundtrip(
-        &mut mock,
-        &app,
-        false,
-        "zsh",
-        true,
-        "zsh",
-        "direct-poll-aba",
-    );
+    run_scrollback_view_aba(&mut mock, &app, "after-closing-stream", "direct-poll-aba");
     let (damaged, polled_news) = app.poll_providers_with_news(0.0);
-    assert!(!damaged, "A->B->A roundtrip must emit no damage");
+    assert!(
+        !damaged,
+        "scrollback VIEW A->B->A roundtrip must emit no damage"
+    );
     {
         let scr = app.providers[&sid_s]
             .as_provider()
@@ -1302,19 +1504,15 @@ fn shown_terminal_aba_state_roundtrip_grants_and_does_not_deadlock() {
             .expect("screen");
         assert_eq!(scr.generation, gen2);
         assert_eq!(scr.screen_id, id2);
-        let modes = match app.providers.get(&sid_s) {
-            Some(HostProvider::Terminal(t)) => t.live_modes_for_test(),
-            _ => None,
-        };
-        assert_eq!(modes, modes2);
-        assert_eq!(term_cells_frames(&app, sid_s), frames2);
+        assert_eq!(scr.cursor, cursor2);
     }
     assert_eq!(
         polled_news,
         vec![sid_s],
-        "poll() must report took_session_news = true whenever session.pump() returns true"
+        "poll() must report take_session_news() == true whenever session.pump() returns true"
     );
     app.grant_shown_terminals_without_present(&polled_news);
+    mock.expect_credit_for(hs);
     assert_cells_not_stalled(
         &mut mock,
         &mut app,
@@ -1540,6 +1738,8 @@ fn gpu_capture_output_png_grants_only_captured_output_terminals() {
     for s in all {
         send_frame_that_waits(&mut mock, &app, s, "c2");
     }
+    let grants_b0 = term_grants(&app, sid_b);
+    let grants_h0 = term_grants(&app, sid_h);
 
     // Capture ONLY Output A: PNG is written, ONLY `cap-a` unlocks "c2", while `cap-b` and
     // `cap-hidden` remain parked at "c1"!
@@ -1557,16 +1757,48 @@ fn gpu_capture_output_png_grants_only_captured_output_terminals() {
         "cap-a unlocks after capture",
         |a| term_row0(a, sid_a) == "c2",
     );
-    assert_eq!(term_row0(&app, sid_b), "c1");
-    assert_eq!(term_row0(&app, sid_h), "c1");
-    assert!(term_waiting(&app, sid_b));
-    assert!(term_waiting(&app, sid_h));
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_b,
+        "c1",
+        grants_b0,
+        "after Output A capture #1 (Output B)",
+    );
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_h,
+        "c1",
+        grants_h0,
+        "after Output A capture #1 (hidden workspace)",
+    );
 
     // A second capture of Output A shows "c2" and grants wire CREDIT ONLY to `ha`.
     let shot2 = dir.0.join("out-a-2.png");
     app.capture_output_png_with_gpu(&gpu, Some(out_a), shot2.to_str().unwrap())
         .expect("second capture succeeds");
     mock.expect_credit_for(ha);
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_b,
+        "c1",
+        grants_b0,
+        "after Output A capture #2 (Output B)",
+    );
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid_h,
+        "c1",
+        grants_h0,
+        "after Output A capture #2 (hidden workspace)",
+    );
     assert_eq!(
         mock.credits_before_marker(&app, sid_b),
         Vec::<u32>::new(),
@@ -1612,15 +1844,18 @@ fn acquire_timeout_retries_once_without_stalling_shown_terminal_and_stops_on_per
     });
     send_frame_that_waits(&mut mock, &app, sid, "s2");
 
-    // 1. Transient 1st `Timeout` on renderable output schedules ONE bounded retry redraw without
-    //    prematurely granting `frame_presented()`.
+    // 1. Transient 1st `Timeout` through the shared snapshot + `finish_failed_acquire` path
+    //    schedules ONE bounded retry redraw without prematurely granting `frame_presented()`.
     let req0 = app.screens.redraw_requests(out_a);
-    let first = app.handle_surface_acquire_failure(out_a, AcquireOutcome::Timeout);
+    let first = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+        .expect("renderable output runs forward pass");
     assert_eq!(
         first,
         AcquireRecovery {
             reconfigure: false,
             request_redraw: true,
+            grant_prepared: false,
         }
     );
     assert!(app.screens.needs_redraw(out_a));
@@ -1643,46 +1878,178 @@ fn acquire_timeout_retries_once_without_stalling_shown_terminal_and_stops_on_per
         term_row0(a, sid) == "s2"
     });
 
-    // 3. Persistent consecutive Timeouts: 1st retries once, 2nd clears needs_redraw and stops
-    //    spinning so `defer_paced_anim` is never poisoned.
-    let retry1 = app.handle_surface_acquire_failure(out_a, AcquireOutcome::Timeout);
+    // 3. Persistent consecutive Timeouts: 1st retries once without granting, 2nd clears
+    //    needs_redraw (stops spinning) AND grants `prepared` terminals so "s3" is NOT stranded!
+    let retry1 = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+        .expect("renderable output runs forward pass");
     assert_eq!(
         retry1,
         AcquireRecovery {
             reconfigure: false,
             request_redraw: true,
+            grant_prepared: false,
         }
     );
     let req_after_1 = app.screens.redraw_requests(out_a);
-    let retry2 = app.handle_surface_acquire_failure(out_a, AcquireOutcome::Timeout);
+    let retry2 = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
+        .expect("renderable output runs forward pass");
     assert_eq!(
         retry2,
         AcquireRecovery {
             reconfigure: false,
             request_redraw: false,
+            grant_prepared: true,
         }
     );
     assert!(!app.screens.needs_redraw(out_a));
     assert_eq!(app.screens.redraw_requests(out_a), req_after_1);
+    mock.send_cells_row0(h, "s3");
+    tick_until(&mut app, &wake, &mut clock, "s3", |a| {
+        term_row0(a, sid) == "s3"
+    });
+    assert!(app.screens.needs_redraw(out_a));
 
-    // 4. Timeout while occluded or 0x0 never retries.
-    app.on_output_occluded(out_a, false);
-    app.on_output_occluded(out_a, true);
+    // 4. `Validation` gives up immediately without spinning AND grants `prepared` terminals so
+    //    parked "s4" is never stranded.
+    let _ = mock.credits_before_marker(&app, sid);
+    send_frame_that_waits(&mut mock, &app, sid, "s4");
+    let req_before_val = app.screens.redraw_requests(out_a);
+    let val = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
+        .expect("renderable output runs forward pass");
     assert_eq!(
-        app.handle_surface_acquire_failure(out_a, AcquireOutcome::Timeout),
+        val,
         AcquireRecovery {
             reconfigure: false,
             request_redraw: false,
+            grant_prepared: true,
         }
+    );
+    assert!(!app.screens.needs_redraw(out_a));
+    assert_eq!(app.screens.redraw_requests(out_a), req_before_val);
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "s4 unlocks after Validation give-up",
+        |a| term_row0(a, sid) == "s4",
+    );
+    assert!(app.screens.needs_redraw(out_a));
+
+    // 5. Exhausted `Lost` (`Reconfigure`): bounded to `MAX_ACQUIRE_RECONFIGURE_RETRIES` retries
+    //    without granting, then gives up, clears `needs_redraw`, and grants `prepared` so parked
+    //    "s5" is never stranded; a subsequent present resets both retry counters to 0.
+    let _ = mock.credits_before_marker(&app, sid);
+    send_frame_that_waits(&mut mock, &app, sid, "s5");
+    for attempt in 0..MAX_ACQUIRE_RECONFIGURE_RETRIES {
+        let rec = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Lost)
+            .expect("renderable output runs forward pass");
+        assert_eq!(
+            rec,
+            AcquireRecovery {
+                reconfigure: true,
+                request_redraw: true,
+                grant_prepared: false,
+            },
+            "Lost retry {attempt} must reconfigure and retry without granting"
+        );
+        assert!(app.screens.needs_redraw(out_a));
+        assert!(term_waiting(&app, sid));
+    }
+    let req_before_lost_stop = app.screens.redraw_requests(out_a);
+    let lost_stop = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Lost)
+        .expect("renderable output runs forward pass");
+    assert_eq!(
+        lost_stop,
+        AcquireRecovery {
+            reconfigure: false,
+            request_redraw: false,
+            grant_prepared: true,
+        }
+    );
+    assert!(!app.screens.needs_redraw(out_a));
+    assert_eq!(app.screens.redraw_requests(out_a), req_before_lost_stop);
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "s5 unlocks after exhausted Lost give-up",
+        |a| term_row0(a, sid) == "s5",
+    );
+    app.present_output_for_test(out_a);
+    {
+        let st = app.screens.draw_state_mut(out_a).unwrap();
+        assert_eq!(st.consecutive_acquire_timeouts, 0);
+        assert_eq!(st.consecutive_acquire_reconfigures, 0);
+    }
+
+    // 6. `wgpu::CurrentSurfaceTexture::Occluded` clears `needs_redraw` and does NOT grant
+    //    `prepared` — the terminal stays parked at 0 Hz until `WindowEvent::Occluded(false)` +
+    //    present.
+    let _ = mock.credits_before_marker(&app, sid);
+    mock.send_cells_row0(h, "s6-shown");
+    tick_until(&mut app, &wake, &mut clock, "s6-shown", |a| {
+        term_row0(a, sid) == "s6-shown"
+    });
+    let _ = mock.credits_before_marker(&app, sid);
+    send_frame_that_waits(&mut mock, &app, sid, "s6-parked");
+    let grants_occ = term_grants(&app, sid);
+    let req_before_occ = app.screens.redraw_requests(out_a);
+    let occ = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Occluded)
+        .expect("renderable output runs forward pass before wgpu reports Occluded");
+    assert_eq!(
+        occ,
+        AcquireRecovery {
+            reconfigure: false,
+            request_redraw: false,
+            grant_prepared: false,
+        }
+    );
+    assert!(!app.screens.needs_redraw(out_a));
+    assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
+    assert!(
+        term_waiting(&app, sid),
+        "wgpu Occluded must NOT grant prepared terminals"
+    );
+    assert_eq!(term_grants(&app, sid), grants_occ);
+    app.on_output_occluded(out_a, true);
+    assert_still_parked(
+        &mut mock,
+        &mut app,
+        &mut clock,
+        sid,
+        "s6-shown",
+        grants_occ,
+        "wgpu Occluded holds at 0 Hz until Occluded(false)",
+    );
+    app.on_output_occluded(out_a, false);
+    assert!(app.screens.needs_redraw(out_a));
+    app.present_output_for_test(out_a);
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "s6-parked unlocks after Occluded(false) + present",
+        |a| term_row0(a, sid) == "s6-parked",
+    );
+
+    // 7. Preflight while occluded or 0x0 short-circuits before snapshot/acquire (returns None,
+    //    never retries, never grants).
+    app.on_output_occluded(out_a, true);
+    assert_eq!(
+        app.render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout),
+        None
     );
     app.on_output_occluded(out_a, false);
     app.screens.set_test_inner_size(out_a, (0, 0));
     assert_eq!(
-        app.handle_surface_acquire_failure(out_a, AcquireOutcome::Timeout),
-        AcquireRecovery {
-            reconfigure: false,
-            request_redraw: false,
-        }
+        app.render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout),
+        None
     );
 }
 
