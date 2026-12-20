@@ -28,6 +28,8 @@ use termd_client::{
     WriterInfo,
 };
 
+#[cfg(test)]
+mod fuzz_sync;
 mod worker;
 use worker::{SessionWorker, WorkerStart};
 
