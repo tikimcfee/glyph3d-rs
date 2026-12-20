@@ -159,14 +159,20 @@ the display that shows them:
   frame loop: a test, a tool). Output that arrives meanwhile is merged into the session's own
   copy and goes over as one screen. After a quiet spell there is room, so the echo of a key
   waits for nothing.
-- What is not screen content (a bell, the title, the terminal's state, a clipboard write, the
-  end of the program) is never held, and takes no room.
+- What is not screen content (a bell, the title, a mode, the terminal's state, a clipboard
+  write, the end of the program) is never held, and takes no room.
 - The same rule crosses the socket (`mode: cells`, protocol 1.14): `g3d-termd` sends a
   subscriber its next screen frame only when the subscriber has granted it one (`CREDIT`). The
   session grants when everything it was sent has been shown, so the daemon reads the terminal
-  as late as it can, and a terminal nobody draws costs nothing on either side. A frame the
-  session holds back (inside a synchronized update, after a resize) or does not draw is
-  granted at once. A daemon older than 1.14 is subscribed `raw`: bytes, parsed here.
+  as late as it can, and a terminal nobody draws costs nothing on either side: one that is not
+  shown grants nothing. A frame the session holds back although there is room for it (after a
+  resize, or a screen kept back for its redraw) is granted at once, because the hold has to
+  see what follows to end. A daemon older than 1.14 is subscribed `raw`: bytes, parsed here.
+- A synchronized update (DEC 2026) is held by the daemon, for a second at most, so the session
+  is sent whole updates. What the session still keeps back is a screen such a program has
+  just emptied, until the redraw arrives: the daemon says on the first frame after an update
+  that the program opened one (`USES_SYNC`), and a kept-back screen that times out ends the
+  belief until the next.
 - The host is woken (`wake`) for the first news it has not taken, not for each publication,
   so it must `pump` every session it holds when woken.
 
@@ -177,13 +183,20 @@ used in three places and nowhere else:
   (`finish_presented_output`, `grant_presented_terminals`: the `prepared` set, so not a
   terminal on another output, in a workspace that is not shown, or in a tab behind another);
 - after a capture (`stagectl shot`), for the terminals it drew;
-- at the end of a loop turn, for a shown terminal whose news was taken and for whose output
-  no frame is coming (`grant_shown_terminals_without_present`: a bell, a mode, a screen that
-  changed back).
+- at the end of a loop turn, for a shown terminal whose screen was taken and for whose output
+  no frame is coming (`grant_shown_terminals_without_present`: a screen that changed back to
+  what is drawn, a window that shows "Closing." or a reconnect notice while frames arrive).
 
 A terminal that is not shown, or whose output is occluded or has no size, is told nothing: it
 keeps the one screen it handed over and its daemon sends no more until it is drawn again. The
 first frame after it is revealed may show that last screen; the fresh one follows.
+
+So is a terminal on an output whose surface could not be acquired. After a bounded number of
+tries (`MAX_ACQUIRE_TIMEOUT_RETRIES`, `MAX_ACQUIRE_RECONFIGURE_RETRIES`) the output is held
+(`OutputDrawState::acquire_held`): nothing asks it to redraw, and nothing is granted for it.
+It is tried once more, after its surface is configured again, on an event that can have
+changed things: a resize or a scale change, an un-occlude, a key, click, wheel or focus on
+that window, a redraw the OS asks for. A frame that presents ends the hold.
 `stagectl tree` shows a terminal's `publishes`, `cells_frames`, `room_waits` and `grants`.
 
 `crates/term-session/src/coalesce.rs` and `session/worker.rs` (`settle_credit`) hold the rule,
