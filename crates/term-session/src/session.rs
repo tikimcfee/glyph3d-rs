@@ -475,25 +475,83 @@ pub(crate) enum AsyncCmd {
     Barrier {
         done: std::sync::mpsc::SyncSender<()>,
     },
-    /// Grants the daemon its next screen frame on each of these cells subscriptions. Never
-    /// queued as such: [`AsyncCmdQueue::push_credit`] collects the handles, and
-    /// [`AsyncCmdQueue::pop`] hands them over together, ahead of the queued commands.
-    Credit {
-        handles: Vec<u32>,
-    },
 }
 
 struct AsyncQueueState {
     cmds: VecDeque<AsyncCmd>,
-    /// Handles with a grant to send ([`AsyncCmd::Credit`]), each once.
-    credits: Vec<u32>,
     closed: bool,
 }
 
+/// Grants of screen frames (`CREDIT`) waiting to be written: one per handle, all written
+/// together by a thread of their own ([`run_grant_worker`]).
+///
+/// Not the hub's command queue: its thread waits for the daemon's answer to each request, and
+/// a request the daemon is slow to answer (a resize of a terminal with a long history, a
+/// daemon that has stopped answering) would hold back every terminal's next screen with it.
+/// The grant thread waits for no answer.
+pub(crate) struct GrantQueue {
+    state: Mutex<GrantState>,
+    cv: Condvar,
+}
+
+struct GrantState {
+    handles: Vec<u32>,
+    closed: bool,
+}
+
+impl GrantQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(GrantState {
+                handles: Vec::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// A grant for `handle` is to be sent. One per handle is kept: a second before the first
+    /// has gone says nothing more (the daemon holds one grant at most).
+    pub(crate) fn push(&self, handle: u32) {
+        let mut guard = self.state.locked();
+        if guard.closed {
+            return;
+        }
+        if !guard.handles.contains(&handle) {
+            guard.handles.push(handle);
+            self.cv.notify_one();
+        }
+    }
+
+    /// Waits for grants and takes them all. `None` once the queue is closed.
+    pub(crate) fn take(&self) -> Option<Vec<u32>> {
+        let mut guard = self.state.locked();
+        while guard.handles.is_empty() && !guard.closed {
+            guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+        (!guard.closed).then(|| std::mem::take(&mut guard.handles))
+    }
+
+    pub(crate) fn close(&self) {
+        let mut guard = self.state.locked();
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Writes the hub's grants as they come, the pending ones in one write. A grant that could
+/// not be written is not kept: the connection is going down, and the subscriptions it puts
+/// back start with a grant each.
+pub(crate) fn run_grant_worker(termd: TermdHandle, queue: Arc<GrantQueue>) {
+    while let Some(handles) = queue.take() {
+        if let Err(e) = termd.credit(&handles) {
+            log::debug!("{} screen grant(s) were not sent: {e}", handles.len());
+        }
+    }
+}
+
 /// Outbound async command queue preserving FIFO ordering while coalescing queued `Resize` and
-/// `Viewport` and deduplicating queued `Repaint` per handle. Grants of screen frames
-/// ([`Self::push_credit`]) are not in that order: they go out ahead of what is queued, all in
-/// one write.
+/// `Viewport` and deduplicating queued `Repaint` per handle.
 pub(crate) struct AsyncCmdQueue {
     state: Mutex<AsyncQueueState>,
     cv: Condvar,
@@ -504,23 +562,9 @@ impl AsyncCmdQueue {
         Self {
             state: Mutex::new(AsyncQueueState {
                 cmds: VecDeque::with_capacity(32),
-                credits: Vec::new(),
                 closed: false,
             }),
             cv: Condvar::new(),
-        }
-    }
-
-    /// A grant for `handle` is to be sent. One per handle is kept: a second before the first
-    /// has gone says nothing more (the daemon holds one grant at most).
-    pub(crate) fn push_credit(&self, handle: u32) {
-        let mut guard = self.state.locked();
-        if guard.closed {
-            return;
-        }
-        if !guard.credits.contains(&handle) {
-            guard.credits.push(handle);
-            self.cv.notify_one();
         }
     }
 
@@ -609,13 +653,8 @@ impl AsyncCmdQueue {
 
     pub(crate) fn pop(&self) -> Option<AsyncCmd> {
         let mut guard = self.state.locked();
-        while guard.cmds.is_empty() && guard.credits.is_empty() && !guard.closed {
+        while guard.cmds.is_empty() && !guard.closed {
             guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
-        }
-        if !guard.credits.is_empty() && !guard.closed {
-            return Some(AsyncCmd::Credit {
-                handles: std::mem::take(&mut guard.credits),
-            });
         }
         guard.cmds.pop_front()
     }
@@ -1926,13 +1965,6 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
 
     while let Some(cmd) = queue.pop() {
         match cmd {
-            AsyncCmd::Credit { handles } => {
-                // A grant that could not be written is not kept: the connection is going
-                // down, and the subscriptions it puts back start with a grant each.
-                if let Err(e) = termd.credit(&handles) {
-                    log::debug!("{} screen grant(s) were not sent: {e}", handles.len());
-                }
-            }
             AsyncCmd::Key { handle, .. }
             | AsyncCmd::Mouse { handle, .. }
             | AsyncCmd::Input { handle, .. } => {
@@ -2631,30 +2663,110 @@ mod tests {
         ));
     }
 
-    /// Grants of screen frames go out ahead of the commands queued before them, all in one
-    /// command, each handle once; and none once the queue is closed.
+    /// Grants are taken all together, each handle once, and none once the queue is closed.
     #[test]
-    fn grants_go_out_together_ahead_of_what_is_queued() {
-        let q = AsyncCmdQueue::new();
-        q.push(AsyncCmd::Kill { id: "a".into() });
-        q.push_credit(4);
-        q.push(AsyncCmd::Kill { id: "b".into() });
-        q.push_credit(9);
-        q.push_credit(4);
-        let Some(AsyncCmd::Credit { handles }) = q.pop() else {
-            panic!("the grants come first");
-        };
-        assert_eq!(handles, [4, 9]);
-        assert!(matches!(q.pop(), Some(AsyncCmd::Kill { id }) if id == "a"));
+    fn grants_are_taken_together_each_handle_once() {
+        let q = GrantQueue::new();
+        q.push(4);
+        q.push(9);
+        q.push(4);
+        assert_eq!(q.take(), Some(vec![4, 9]));
         // Granted again after the first went out: that is a new grant.
-        q.push_credit(4);
-        assert!(matches!(q.pop(), Some(AsyncCmd::Credit { handles }) if handles == [4]));
-        assert!(matches!(q.pop(), Some(AsyncCmd::Kill { id }) if id == "b"));
+        q.push(4);
+        assert_eq!(q.take(), Some(vec![4]));
 
-        q.push_credit(7);
+        q.push(7);
         q.close();
-        q.push_credit(8);
-        assert!(q.pop().is_none(), "a closed queue sends no grant");
+        q.push(8);
+        assert_eq!(q.take(), None, "a closed queue hands out no grant");
+    }
+
+    /// A request the daemon does not answer holds the hub's command thread, and no grant:
+    /// the grant thread writes while the other waits.
+    #[test]
+    fn a_grant_does_not_wait_behind_an_unanswered_request() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use termd_client::frame::{self, ty, FrameDecoder};
+
+        let dir = std::env::temp_dir().join(format!("g3d-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("termd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<(u8, u32)>();
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            let mut next = |s: &mut std::os::unix::net::UnixStream| loop {
+                if let Some(f) = dec.next_frame().unwrap() {
+                    return Some(f);
+                }
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => dec.feed(&buf[..n]),
+                }
+            };
+            let _hello = next(&mut s).unwrap();
+            let welcome = serde_json::json!({
+                "proto": [1, 14], "daemon": "g3d-termd/mock", "engine": "mock",
+                "features": ["raw", "cells"], "max_frame": 16 << 20, "conn": 7
+            });
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+                .unwrap();
+            // The request is read and left unanswered until the test says so.
+            let mut pending = None;
+            while let Some(f) = next(&mut s) {
+                let _ = seen_tx.send((f.ty, f.stream));
+                if f.ty == ty::REQUEST {
+                    pending =
+                        Some(serde_json::from_slice::<serde_json::Value>(&f.payload).unwrap());
+                }
+                if f.ty == ty::CREDIT {
+                    answer_rx.recv().unwrap();
+                    let v = pending.take().unwrap();
+                    let body = serde_json::json!({"req": v["req"], "ok": true});
+                    s.write_all(&frame::encode_json(ty::REPLY, 0, &body))
+                        .unwrap();
+                }
+            }
+        });
+
+        let termd = termd_client::Termd::connect(
+            &termd_client::Target::socket(sock),
+            "grant-ut",
+            Box::new(|| {}),
+        )
+        .unwrap();
+        let cmds = Arc::new(AsyncCmdQueue::new());
+        let grants = Arc::new(GrantQueue::new());
+        let cmd_thread = {
+            let (termd, cmds) = (termd.handle(), Arc::clone(&cmds));
+            thread::spawn(move || run_async_cmd_worker(termd, cmds))
+        };
+        let grant_thread = {
+            let (termd, grants) = (termd.handle(), Arc::clone(&grants));
+            thread::spawn(move || run_grant_worker(termd, grants))
+        };
+
+        // The command thread sends a request and waits for its answer.
+        cmds.push(AsyncCmd::Kill { id: "slow".into() });
+        let wait = std::time::Duration::from_secs(10);
+        assert_eq!(seen_rx.recv_timeout(wait).unwrap().0, ty::REQUEST);
+        // A grant is written all the same.
+        grants.push(3);
+        assert_eq!(seen_rx.recv_timeout(wait).unwrap(), (ty::CREDIT, 3));
+
+        answer_tx.send(()).unwrap();
+        cmds.close();
+        grants.close();
+        cmd_thread.join().unwrap();
+        grant_thread.join().unwrap();
+        drop(termd);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A grow repaint (which nobody waits on) and a gap's repaint (whose asker must hear of a

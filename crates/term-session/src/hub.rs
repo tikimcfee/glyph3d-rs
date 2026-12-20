@@ -4,7 +4,10 @@
 use crate::coalesce::{CoalescePolicy, PublishPace};
 use crate::conn::PanelConnState;
 use crate::inbox::{Backlog, SessionInbox};
-use crate::session::{run_async_cmd_worker, AsyncCmd, AsyncCmdQueue, CachedLease, TerminalSession};
+use crate::session::{
+    run_async_cmd_worker, run_grant_worker, AsyncCmd, AsyncCmdQueue, CachedLease, GrantQueue,
+    TerminalSession,
+};
 use glyph_vt::Theme;
 use local_sock::sync::Locked;
 use std::collections::{BTreeMap, HashMap};
@@ -201,6 +204,9 @@ pub(crate) struct HubInner {
     daemon: Mutex<DaemonTracking>,
     async_queue: Arc<AsyncCmdQueue>,
     async_worker: Mutex<Option<JoinHandle<()>>>,
+    /// Grants of screen frames, and the thread that writes them ([`GrantQueue`]).
+    grants: Arc<GrantQueue>,
+    grant_worker: Mutex<Option<JoinHandle<()>>>,
     router_thread: Mutex<Option<JoinHandle<()>>>,
     #[cfg(all(test, target_os = "linux"))]
     router_tid: std::sync::atomic::AtomicU64,
@@ -216,6 +222,7 @@ impl Drop for HubInner {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
         self.async_queue.close();
+        self.grants.close();
         {
             let table = self.routing.locked();
             for inbox in table.inboxes.values() {
@@ -223,17 +230,8 @@ impl Drop for HubInner {
             }
         }
         self.termd_handle.close();
-        {
-            let mut router = self.router_thread.locked();
-            if let Some(join) = router.take() {
-                if join.thread().id() != thread::current().id() {
-                    let _ = join.join();
-                }
-            }
-        }
-        {
-            let mut worker = self.async_worker.locked();
-            if let Some(join) = worker.take() {
+        for thread in [&self.router_thread, &self.async_worker, &self.grant_worker] {
+            if let Some(join) = thread.locked().take() {
                 if join.thread().id() != thread::current().id() {
                     let _ = join.join();
                 }
@@ -325,11 +323,11 @@ impl HubInner {
         self.async_queue.push(cmd);
     }
 
-    /// Grants the daemon its next screen frame on `handle`, a cells subscription: sent by the
-    /// hub's async worker ahead of what is queued, with the other grants pending, in one write.
-    /// Only a session's worker calls this (`SessionWorker::settle_credit`).
+    /// Grants the daemon its next screen frame on `handle`, a cells subscription: written by
+    /// the hub's grant thread, with the other grants pending, in one write. Only a session's
+    /// worker calls this (`SessionWorker::settle_credit`).
     pub(crate) fn send_credit(&self, handle: u32) {
-        self.async_queue.push_credit(handle);
+        self.grants.push(handle);
     }
 
     /// Returns once the async worker has sent every command queued before this call and termd
@@ -395,6 +393,14 @@ impl SessionHub {
             .name("term-session-io".into())
             .spawn(move || run_async_cmd_worker(cmd_termd, worker_queue))
             .map_err(Error::Io)?;
+        let grants = Arc::new(GrantQueue::new());
+        let grant_worker = {
+            let (termd, grants) = (termd_handle.clone(), Arc::clone(&grants));
+            thread::Builder::new()
+                .name("term-session-grant".into())
+                .spawn(move || run_grant_worker(termd, grants))
+                .map_err(Error::Io)?
+        };
 
         let inner = Arc::new(HubInner {
             termd_handle,
@@ -412,6 +418,8 @@ impl SessionHub {
             }),
             async_queue,
             async_worker: Mutex::new(Some(async_worker)),
+            grants,
+            grant_worker: Mutex::new(Some(grant_worker)),
             router_thread: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             router_tid: std::sync::atomic::AtomicU64::new(0),
@@ -441,6 +449,7 @@ impl SessionHub {
     pub(crate) fn shutdown(&self) {
         self.inner.closing.store(true, Ordering::Release);
         self.inner.async_queue.close();
+        self.inner.grants.close();
         {
             let table = self.inner.routing.locked();
             for inbox in table.inboxes.values() {

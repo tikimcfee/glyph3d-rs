@@ -14,15 +14,14 @@
 //!
 //! No sleeps and no clock in any rule here. A wait is for a state the session reports
 //! (`waiting_for_frame`, its counters, what `pump` shows) or for a frame the mock daemon read,
-//! with a deadline that only a failure reaches. "Nothing was sent" is read after a marker: an
-//! `INPUT` frame the session sends through the same queue as its grants, which go out ahead
-//! of what is queued, so a grant made before the marker was read by the daemon before it.
+//! with a deadline that only a failure reaches. "No grant was sent" is the session's own count
+//! of grants standing still once its thread is parked, with the daemon having read exactly as
+//! many `CREDIT` frames as that count.
 
 #[path = "support/mock_hub.rs"]
 mod mock_hub;
 
 use mock_hub::*;
-use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use term_session::{PublishPace, Role, SessionHub, SubscribeMode, TerminalSession};
@@ -40,7 +39,8 @@ struct Rig {
     session: TerminalSession,
     handle: u32,
     next_frame: u64,
-    marker: u8,
+    /// `CREDIT` frames the daemon has read so far.
+    grants_read: u64,
 }
 
 impl Rig {
@@ -62,7 +62,7 @@ impl Rig {
             session,
             handle,
             next_frame: 1,
-            marker: 0,
+            grants_read: 0,
         }
     }
 
@@ -131,36 +131,25 @@ impl Rig {
         self.until("a screen waits for room", |s| s.stats().room_waits > waits);
     }
 
-    /// What the daemon read from the session before a marker sent now: the grants made up to
-    /// here, in order.
-    fn granted(&mut self) -> Vec<u32> {
-        self.marker += 1;
-        self.session.send_input(vec![b'#', self.marker]);
-        grants_before_marker(&self.mock.sent, self.handle, self.marker)
+    /// How many grants the session made since this was last asked, each one read by the
+    /// daemon as a `CREDIT` of one on this terminal's handle. Ask once the session's thread
+    /// has settled (parked, or shown to have published): its count then stands still.
+    fn granted(&mut self) -> u64 {
+        let counted = self.session.stats().grants;
+        let before = self.grants_read;
+        while self.grants_read < counted {
+            self.next_is_a_grant();
+        }
+        self.grants_read - before
     }
 
     /// Waits for the next thing the daemon reads from the session, which must be one grant.
-    fn next_is_a_grant(&self) {
+    fn next_is_a_grant(&mut self) {
         assert_eq!(
             self.mock.sent.recv_timeout(WAIT).expect("a grant"),
             Sent::Credit(self.handle, Some(1))
         );
-    }
-}
-
-fn grants_before_marker(sent: &Receiver<Sent>, handle: u32, marker: u8) -> Vec<u32> {
-    let mut grants = Vec::new();
-    loop {
-        match sent.recv_timeout(WAIT).expect("the marker") {
-            Sent::Credit(h, add) => {
-                assert_eq!(add, Some(1), "a grant is for one frame");
-                grants.push(h);
-            }
-            Sent::Input(h, bytes) => {
-                assert_eq!((h, bytes), (handle, vec![b'#', marker]));
-                return grants;
-            }
-        }
+        self.grants_read += 1;
     }
 }
 
@@ -248,13 +237,13 @@ fn what_is_not_screen_content_does_not_wait_for_room() {
 fn the_daemon_is_granted_a_frame_when_the_last_was_shown() {
     let mut rig = Rig::cells("credit", PublishPace::Frames);
     rig.parked();
-    assert_eq!(rig.granted(), [] as [u32; 0], "taken is not shown");
+    assert_eq!(rig.granted(), 0, "taken is not shown");
 
     rig.session.frame_presented();
     rig.next_is_a_grant();
     // One grant for it, and presenting again with nothing owed grants nothing.
     rig.session.frame_presented();
-    assert_eq!(rig.granted(), [] as [u32; 0]);
+    assert_eq!(rig.granted(), 0);
 
     // A frame arrives while the screen of another is still out (a daemon sends a whole screen
     // without waiting for a grant when it must: after a resize, a repaint, a resync). The
@@ -265,20 +254,16 @@ fn the_daemon_is_granted_a_frame_when_the_last_was_shown() {
     rig.frame_that_waits("three");
     assert_eq!(
         rig.granted(),
-        [] as [u32; 0],
+        0,
         "a screen waiting for room asks for nothing"
     );
     rig.session.frame_presented();
     rig.shows("three");
     rig.parked();
-    assert_eq!(rig.granted(), [] as [u32; 0], "a screen was still waiting");
+    assert_eq!(rig.granted(), 0, "a screen was still waiting");
     rig.session.frame_presented();
     rig.next_is_a_grant();
-    assert_eq!(
-        rig.granted(),
-        [] as [u32; 0],
-        "one grant for the two frames"
-    );
+    assert_eq!(rig.granted(), 0, "one grant for the two frames");
     let stats = rig.session.stats();
     assert_eq!((stats.cells_frames, stats.grants), (3, 2));
 }
@@ -292,7 +277,7 @@ fn a_consumer_with_no_frames_grants_by_taking() {
     rig.frame("two");
     rig.shows("two");
     rig.next_is_a_grant();
-    assert_eq!(rig.granted(), [] as [u32; 0]);
+    assert_eq!(rig.granted(), 0);
 }
 
 /// A terminal that is not shown gets no frame that would say its screen was used, and a held
@@ -315,7 +300,7 @@ fn a_frame_that_is_not_handed_over_now_is_granted_at_once() {
     // now: hiding it grants at once, and so does a frame that arrives while it is hidden.
     let mut rig = Rig::cells("credit-hidden", PublishPace::Frames);
     rig.parked();
-    assert_eq!(rig.granted(), [] as [u32; 0]);
+    assert_eq!(rig.granted(), 0);
     rig.session.set_visible(false);
     rig.next_is_a_grant();
     rig.frame("unseen");
@@ -360,6 +345,6 @@ fn a_raw_session_is_paced_by_room_and_never_grants() {
         session.row_text(1) == "more"
     }));
     rig.session.frame_presented();
-    assert_eq!(rig.granted(), [] as [u32; 0]);
+    assert_eq!(rig.granted(), 0);
     let _ = rig.hub.stop();
 }
