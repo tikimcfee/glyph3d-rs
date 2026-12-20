@@ -69,6 +69,17 @@ fn untouched_controls_show_the_cli_defaults() {
         } => assert_eq!(default, 10.0),
         other => panic!("{other:?}"),
     }
+    match l.view(Control::ZWrapSpacing) {
+        View::Dial {
+            value: Some(v),
+            default,
+            ..
+        } => {
+            assert_eq!(v, glyph_layout::repo::DEFAULT_Z_WRAP_SPACING);
+            assert_eq!(default, glyph_layout::repo::DEFAULT_Z_WRAP_SPACING);
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -133,13 +144,13 @@ fn choices_cycle_both_ways_and_dials_clamp() {
 
     l.focus = Control::ZWrapSpacing;
     l.step(1);
-    assert_eq!(l.cfg.z_wrap_spacing, Some(0.2));
+    assert_eq!(l.cfg.z_wrap_spacing, Some(0.55));
     for _ in 0..100 {
         l.step(1);
     }
     assert_eq!(
         l.cfg.z_wrap_spacing,
-        Some(5.2),
+        Some(5.55),
         "no ceiling (it was 2.0 until 2026-10-24)"
     );
     for _ in 0..200 {

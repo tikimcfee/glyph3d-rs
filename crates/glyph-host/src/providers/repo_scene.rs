@@ -153,7 +153,6 @@ pub fn format_stage_walk_error(err: RepoWalkError) -> String {
 pub fn default_stage_repo_params() -> RepoParams {
     RepoParams {
         wrap_mode: WrapMode::Back,
-        z_wrap_spacing: 0.0,
         cluster_mode: ClusterMode::Leader,
         tab_width: TabWidth::new(4).unwrap_or(TabWidth::ONE_CELL),
         layout_mode: RepoLayoutMode::Shelf,
@@ -466,6 +465,21 @@ fn default_loading_title(repo_dir: &Path) -> String {
     )
 }
 
+fn stage_repo_scene_choice(repo_dir: &Path) -> SceneChoice {
+    let params = default_stage_repo_params();
+    SceneChoice::Repo {
+        dir: repo_dir.to_path_buf(),
+        strategy: Strategy::Hyper,
+        focus: None,
+        wrap_mode: params.wrap_mode,
+        z_wrap_spacing: params.z_wrap_spacing,
+        cluster_mode: params.cluster_mode,
+        tab_width: params.tab_width,
+        layout_mode: params.layout_mode,
+        emoji_sheet: glyph_text::default_emoji_sheet(),
+    }
+}
+
 fn build_repo_scene_and_renderer_from_prefetched(
     gpu: &GpuContext,
     repo_dir: &Path,
@@ -475,17 +489,7 @@ fn build_repo_scene_and_renderer_from_prefetched(
     shared_pipelines: &Arc<Mutex<DerivedPipelines>>,
     shared_atlas: &Arc<Mutex<SharedGlyphAtlas>>,
 ) -> Result<BuiltScene, String> {
-    let choice = SceneChoice::Repo {
-        dir: repo_dir.to_path_buf(),
-        strategy: Strategy::Hyper,
-        focus: None,
-        wrap_mode: WrapMode::Back,
-        z_wrap_spacing: 0.0,
-        cluster_mode: ClusterMode::Leader,
-        tab_width: TabWidth::new(4).unwrap_or(TabWidth::ONE_CELL),
-        layout_mode: RepoLayoutMode::Shelf,
-        emoji_sheet: glyph_text::default_emoji_sheet(),
-    };
+    let choice = stage_repo_scene_choice(repo_dir);
 
     let load = SceneLoad::of(gpu)
         .with_shared(Arc::clone(shared_pipelines), Arc::clone(shared_atlas))
@@ -2098,5 +2102,90 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<StagedRepoPayload>();
         assert_send::<RepoLoadCompletion>();
+    }
+
+    #[test]
+    fn stage_repo_defaults_inherit_z_wrap_spacing_and_step_long_lines_in_negative_z() {
+        let params = default_stage_repo_params();
+        assert_eq!(params.z_wrap_spacing, RepoParams::default().z_wrap_spacing);
+        assert_eq!(params.z_wrap_spacing, 0.5);
+
+        // `build_repo_scene_and_renderer_from_prefetched`'s SceneChoice must stay in lockstep
+        // with `default_stage_repo_params()`.
+        let choice = stage_repo_scene_choice(Path::new("/tmp/stage-repo-choice"));
+        match choice {
+            SceneChoice::Repo {
+                wrap_mode,
+                z_wrap_spacing,
+                cluster_mode,
+                tab_width,
+                layout_mode,
+                ..
+            } => {
+                assert_eq!(wrap_mode, params.wrap_mode);
+                assert_eq!(z_wrap_spacing, params.z_wrap_spacing);
+                assert_eq!(cluster_mode, params.cluster_mode);
+                assert_eq!(tab_width, params.tab_width);
+                assert_eq!(layout_mode, params.layout_mode);
+            }
+            other => panic!("expected SceneChoice::Repo, got {other:?}"),
+        }
+
+        // Lay out a repo with a short line (<=100 cols), a 150-col line (2 wrap segments), and
+        // a 250-col line (3 wrap segments) using Stage's default params and verify negative-Z
+        // stepping by -0.5 per wrap segment (`CELL_HEIGHT_WORLD == 1.0`).
+        let tmp = TempTree::new("z-wrap-step");
+        let repo = tmp.path.join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        std::fs::write(repo.join("short.rs"), format!("{}\n", "a".repeat(50)))
+            .expect("write short.rs");
+        std::fs::write(repo.join("wrap1.rs"), format!("{}\n", "b".repeat(150)))
+            .expect("write wrap1.rs");
+        std::fs::write(repo.join("wrap2.rs"), format!("{}\n", "c".repeat(250)))
+            .expect("write wrap2.rs");
+
+        let loaded = glyph_engine::repo::try_load_repo_with_limits(
+            &repo,
+            &params,
+            Strategy::Hyper,
+            STAGE_REPO_WALK_LIMITS,
+        )
+        .expect("load wrapped test repo");
+
+        let expected_step = glyph_text::text::CELL_HEIGHT_WORLD * params.z_wrap_spacing as f32;
+        assert!((expected_step - 0.5).abs() < 1e-6);
+
+        let file_named = |name: &str| {
+            loaded
+                .files
+                .iter()
+                .find(|f| f.rel_path == name)
+                .unwrap_or_else(|| panic!("missing file view {name}"))
+        };
+
+        let short = file_named("short.rs");
+        assert_eq!(short.item.z_step, f64::from(expected_step));
+        assert_eq!(short.ink.min[2], 0.0);
+        assert_eq!(short.ink.max[2], 0.0);
+
+        let wrap1 = file_named("wrap1.rs");
+        assert!(wrap1.ink.min[2] < 0.0, "150-col line must step into -Z");
+        assert!(
+            (wrap1.ink.min[2] - (-expected_step)).abs() < 1e-6,
+            "150-col line (2 segments) expected ink.min[2] = {}, got {}",
+            -expected_step,
+            wrap1.ink.min[2]
+        );
+        assert_eq!(wrap1.ink.max[2], 0.0);
+
+        let wrap2 = file_named("wrap2.rs");
+        assert!(wrap2.ink.min[2] < 0.0, "250-col line must step into -Z");
+        assert!(
+            (wrap2.ink.min[2] - (-2.0 * expected_step)).abs() < 1e-6,
+            "250-col line (3 segments) expected ink.min[2] = {}, got {}",
+            -2.0 * expected_step,
+            wrap2.ink.min[2]
+        );
+        assert_eq!(wrap2.ink.max[2], 0.0);
     }
 }

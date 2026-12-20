@@ -66,7 +66,7 @@ pub use walk::{
 pub mod params;
 pub use params::{
     dir_tint, dir_tints, extension_tint, file_item_params, layout_shelf, FileView, RepoLayoutMode,
-    RepoParams,
+    RepoParams, DEFAULT_Z_WRAP_SPACING,
 };
 
 pub mod rederive;

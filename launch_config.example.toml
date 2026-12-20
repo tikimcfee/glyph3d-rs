@@ -53,8 +53,8 @@ greeking = true
 # Wrap layout mode: "back" (a wrap steps back in depth) or "down" (a wrap is a new row)
 wrap_mode = "back"
 
-# Z-step spacing between wrapped columns in units of em cell height (default: 0.15)
-z_wrap_spacing = 0.15
+# Z-step spacing between wrapped columns in units of em cell height (default: 0.5)
+z_wrap_spacing = 0.5
 
 # Sequence clustering mode: "cluster" (full grapheme cluster resolution) or "leader"
 cluster_mode = "cluster"

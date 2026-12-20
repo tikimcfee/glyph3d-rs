@@ -105,7 +105,7 @@ pub struct Cli {
     /// taken under — same standing as --wrap-mode.
     // allow_negative_numbers so a negative REACHES the parser and is refused
     // with the flag named — otherwise clap eats "-0.1" as an unknown flag.
-    #[arg(long, value_name = "F", default_value_t = 0.15, allow_negative_numbers = true, value_parser = parse_z_wrap_spacing, help_heading = HEADING_SCENE_SETTINGS)]
+    #[arg(long, value_name = "F", default_value_t = glyph_layout::repo::DEFAULT_Z_WRAP_SPACING, allow_negative_numbers = true, value_parser = parse_z_wrap_spacing, help_heading = HEADING_SCENE_SETTINGS)]
     pub z_wrap_spacing: f64,
     /// Whether the sequence pass resolves codepoint clusters to single glyphs
     /// on a repo load (and on --render-file): `cluster` (the default, since

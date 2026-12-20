@@ -40,7 +40,11 @@ fn defaults_match_old_parser() {
     // Same standing as wrap_mode: the wrap staircase's pitch moves the
     // same baselines (repo-wide renders the staircase), so the CLI layer
     // pins the default too, not only RepoParams::default (repo.rs).
-    assert_eq!(cli.z_wrap_spacing, 0.15);
+    assert_eq!(
+        cli.z_wrap_spacing,
+        glyph_layout::repo::DEFAULT_Z_WRAP_SPACING
+    );
+    assert_eq!(cli.z_wrap_spacing, 0.5);
     // The sequence pass: cluster is the default (since 2026-09-22); leader
     // is the reachable other spelling, and the emoji view pins it by hand.
     assert_eq!(cli.cluster_mode, fold::ClusterMode::Cluster);

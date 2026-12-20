@@ -4,6 +4,10 @@ use crate::scene_data::GroupRow;
 use crate::text;
 use glyph_scene_data::layout_types::ItemParams;
 
+/// Default intra-line wrap Z-step pitch, as a multiple of `CELL_HEIGHT_WORLD`
+/// (`RepoParams::z_wrap_spacing`, CLI `--z-wrap-spacing`, and Stage `+Repo`).
+pub const DEFAULT_Z_WRAP_SPACING: f64 = 0.5;
+
 /// All layout dials for the repo field in one struct.
 #[derive(Clone, Copy, Debug)]
 pub struct RepoParams {
@@ -28,9 +32,9 @@ pub struct RepoParams {
     pub grid_aspect: f32,
     /// THE WRAP STAIRCASE. Z step per intra-line wrap segment, as a multiple
     /// of the em cell height — the web's `zWrapSpacing`
-    /// (`workers/builders/index.js`, default 0.15), and `ItemParams::z_step`
-    /// is this times `CELL_HEIGHT_WORLD`, exactly as `CodeGrid.js:1365`
-    /// computes it.
+    /// (`workers/builders/index.js`, historically 0.15; default [`DEFAULT_Z_WRAP_SPACING`] = 0.5),
+    /// and `ItemParams::z_step` is this times `CELL_HEIGHT_WORLD`, exactly as
+    /// `CodeGrid.js:1365` computes it.
     ///
     /// WHY IT IS A DIAL AND NOT A CONSTANT. This is three-dimensional word
     /// wrap: when a single logical line runs past `wrap_cols`, the fold rolls
@@ -127,7 +131,7 @@ impl Default for RepoParams {
             gap_x: 2.5,
             gap_y: 6.0,
             grid_aspect: 1.6,
-            z_wrap_spacing: 0.15,
+            z_wrap_spacing: DEFAULT_Z_WRAP_SPACING,
             wrap_mode: crate::fold::WrapMode::Back,
             cluster_mode: crate::fold::ClusterMode::Leader,
             tab_width: crate::config::settings().layout.tab_width(),
@@ -358,7 +362,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(file_item_params(&p, 10_000, 100).z_step, 0.0);
-        // The default pins the web's zWrapSpacing (the baselines render it).
-        assert_eq!(RepoParams::default().z_wrap_spacing, 0.15);
+        // The canonical default is shared across RepoParams, CLI, and Stage +Repo.
+        assert_eq!(RepoParams::default().z_wrap_spacing, DEFAULT_Z_WRAP_SPACING);
+        assert_eq!(RepoParams::default().z_wrap_spacing, 0.5);
     }
 }
