@@ -366,19 +366,53 @@ impl BandedSlugBuffer {
     /// Encode `slot_range` from `atlas` into the banded buffers, growing backing rows by powers of
     /// two as needed, and return exact [`BandedDirty`] spans for incremental GPU upload.
     pub fn sync_slots(&mut self, atlas: &FontAtlas, slot_range: Range<u32>) -> BandedDirty {
-        if slot_range.is_empty() {
-            return BandedDirty {
-                curves: TextureDirty {
-                    texel_range: None,
-                    generation: self.curve_gen,
-                    grew: false,
+        self.sync_slots_within(atlas, slot_range, u32::MAX).0
+    }
+
+    /// [`Self::sync_slots`] for buffers that may not pass `max_rows` rows each (a device's
+    /// largest texture, or a budget below it). Encoding stops before the first slot whose
+    /// curves would not fit, and the second value returned is that slot: the end of
+    /// `slot_range` when everything fit.
+    ///
+    /// Neither buffer grows past `max_rows` rows, however many slots are asked for. The slots
+    /// from the stop on keep the blank entry a slot starts with, inside the glyphmap as far as
+    /// that reaches, so they draw nothing. The curves texture holds whole slots only.
+    pub fn sync_slots_within(
+        &mut self,
+        atlas: &FontAtlas,
+        slot_range: Range<u32>,
+        max_rows: u32,
+    ) -> (BandedDirty, u32) {
+        let max_rows = max_rows.max(1);
+        let cap_texels = u64::from(TEXTURE_WIDTH) * u64::from(max_rows);
+        // Rows to hold `need` texels: doubled from `rows`, and never past `max_rows`.
+        let grown = |rows: u32, need: u64| -> u32 {
+            let mut rows = rows.max(1);
+            while u64::from(TEXTURE_WIDTH) * u64::from(rows) < need && rows < max_rows {
+                rows = rows.saturating_mul(2).min(max_rows);
+            }
+            rows
+        };
+        // A slot past the last entry the glyphmap may hold is not encoded either.
+        let slot_end = u64::from(slot_range.end)
+            .min(cap_texels.max(u64::from(TEXTURE_WIDTH) * u64::from(self.map_rows)))
+            as u32;
+        if slot_range.start >= slot_end {
+            return (
+                BandedDirty {
+                    curves: TextureDirty {
+                        texel_range: None,
+                        generation: self.curve_gen,
+                        grew: false,
+                    },
+                    glyphmap: TextureDirty {
+                        texel_range: None,
+                        generation: self.map_gen,
+                        grew: false,
+                    },
                 },
-                glyphmap: TextureDirty {
-                    texel_range: None,
-                    generation: self.map_gen,
-                    grew: false,
-                },
-            };
+                slot_range.start.min(slot_range.end),
+            );
         }
 
         let raw_curves = atlas.curve_texture().data;
@@ -386,16 +420,13 @@ impl BandedSlugBuffer {
         let mut curve_grew = false;
         let mut map_grew = false;
 
-        let need_map_texels = slot_range.end as usize;
-        let cur_map_cap = (TEXTURE_WIDTH as usize) * (self.map_rows as usize);
-        if need_map_texels > cur_map_cap {
-            let mut next_rows = self.map_rows.max(1);
-            while (TEXTURE_WIDTH as usize) * (next_rows as usize) < need_map_texels {
-                next_rows *= 2;
-            }
-            self.map_rows = next_rows;
+        // The glyphmap covers every slot it can, encoded below or not: one that is not reads
+        // as blank from inside the texture, which every backend agrees on.
+        let map_rows = grown(self.map_rows, u64::from(slot_end));
+        if map_rows > self.map_rows {
+            self.map_rows = map_rows;
             self.map_data.resize(
-                (TEXTURE_WIDTH as usize) * (next_rows as usize) * (U32S_PER_TEXEL as usize),
+                (TEXTURE_WIDTH as usize) * (map_rows as usize) * (U32S_PER_TEXEL as usize),
                 0,
             );
             self.map_gen += 1;
@@ -411,7 +442,8 @@ impl BandedSlugBuffer {
             2.0 * default_metrics.aspect
         };
 
-        for slot in slot_range.clone() {
+        let mut stop = slot_end;
+        for slot in slot_range.start..slot_end {
             let entry = atlas.map_entry(slot);
             let [curve_start, curve_count, mode, arg] = entry;
             let mut advance_em = atlas.slot_advance_em(slot);
@@ -422,66 +454,70 @@ impl BandedSlugBuffer {
                     advance_em = default_bitmap_adv;
                 }
             }
-            let mapped = if (mode == GLYPH_MODE_OUTLINE || mode == GLYPH_MODE_SPRITE)
-                && curve_count > 0
-            {
-                let (bbox_u32, n_texels_usize) = self.scratch.prepare(
-                    raw_curves,
-                    curve_start,
-                    curve_count,
-                    mode == GLYPH_MODE_SPRITE,
-                );
-                let n_texels = n_texels_usize as u32;
-                let n_words = n_texels_usize * (U32S_PER_TEXEL as usize);
-                let base_texel = self.curve_texels;
-                let end_texel = base_texel + n_texels;
-                let cur_curve_cap = TEXTURE_WIDTH * self.curve_rows;
-                if end_texel > cur_curve_cap {
-                    let mut next_rows = self.curve_rows.max(1);
-                    while TEXTURE_WIDTH * next_rows < end_texel {
-                        next_rows *= 2;
-                    }
-                    self.curve_rows = next_rows;
-                    self.curve_data.resize(
-                        (TEXTURE_WIDTH as usize) * (next_rows as usize) * (U32S_PER_TEXEL as usize),
-                        0,
+            let mapped =
+                if (mode == GLYPH_MODE_OUTLINE || mode == GLYPH_MODE_SPRITE) && curve_count > 0 {
+                    let (bbox_u32, n_texels_usize) = self.scratch.prepare(
+                        raw_curves,
+                        curve_start,
+                        curve_count,
+                        mode == GLYPH_MODE_SPRITE,
                     );
-                    self.curve_gen += 1;
-                    curve_grew = true;
-                }
-                let dst_word = (base_texel as usize) * (U32S_PER_TEXEL as usize);
-                self.scratch
-                    .write_into(&mut self.curve_data[dst_word..dst_word + n_words]);
-                self.curve_texels = end_texel;
-                let capped_count = curve_count.min(MAX_BANDED_CURVES);
-                let extra = if mode == GLYPH_MODE_OUTLINE {
-                    bbox_u32
+                    let n_words = n_texels_usize * (U32S_PER_TEXEL as usize);
+                    let base_texel = self.curve_texels;
+                    let end_texel = u64::from(base_texel) + n_texels_usize as u64;
+                    if end_texel > cap_texels {
+                        stop = slot;
+                        break;
+                    }
+                    let end_texel = end_texel as u32;
+                    let curve_rows = grown(self.curve_rows, u64::from(end_texel));
+                    if curve_rows > self.curve_rows {
+                        self.curve_rows = curve_rows;
+                        self.curve_data.resize(
+                            (TEXTURE_WIDTH as usize)
+                                * (curve_rows as usize)
+                                * (U32S_PER_TEXEL as usize),
+                            0,
+                        );
+                        self.curve_gen += 1;
+                        curve_grew = true;
+                    }
+                    let dst_word = (base_texel as usize) * (U32S_PER_TEXEL as usize);
+                    self.scratch
+                        .write_into(&mut self.curve_data[dst_word..dst_word + n_words]);
+                    self.curve_texels = end_texel;
+                    let capped_count = curve_count.min(MAX_BANDED_CURVES);
+                    let extra = if mode == GLYPH_MODE_OUTLINE {
+                        bbox_u32
+                    } else {
+                        arg
+                    };
+                    pack_banded_glyphmap_texel(base_texel, capped_count, mode, advance_em, extra)
+                } else if slot == BLANK_SLOT {
+                    [0, 0, 0, 0]
                 } else {
-                    arg
+                    pack_banded_glyphmap_texel(0, 0, mode, advance_em, arg)
                 };
-                pack_banded_glyphmap_texel(base_texel, capped_count, mode, advance_em, extra)
-            } else if slot == BLANK_SLOT {
-                [0, 0, 0, 0]
-            } else {
-                pack_banded_glyphmap_texel(0, 0, mode, advance_em, arg)
-            };
             let dst = (slot as usize) * (U32S_PER_TEXEL as usize);
             self.map_data[dst..dst + 4].copy_from_slice(&mapped);
         }
 
         let curve_hi = self.curve_texels;
-        BandedDirty {
-            curves: TextureDirty {
-                texel_range: (curve_hi > curve_lo).then_some(curve_lo..curve_hi),
-                generation: self.curve_gen,
-                grew: curve_grew,
+        (
+            BandedDirty {
+                curves: TextureDirty {
+                    texel_range: (curve_hi > curve_lo).then_some(curve_lo..curve_hi),
+                    generation: self.curve_gen,
+                    grew: curve_grew,
+                },
+                glyphmap: TextureDirty {
+                    texel_range: (stop > slot_range.start).then_some(slot_range.start..stop),
+                    generation: self.map_gen,
+                    grew: map_grew,
+                },
             },
-            glyphmap: TextureDirty {
-                texel_range: Some(slot_range),
-                generation: self.map_gen,
-                grew: map_grew,
-            },
-        }
+            stop,
+        )
     }
 }
 
@@ -709,6 +745,136 @@ mod tests {
             entry[3], expected_cell,
             "bitmap extra must hold emoji cell/sparse idx"
         );
+    }
+
+    #[test]
+    fn a_bounded_sync_stops_before_the_first_slot_that_does_not_fit() {
+        const ROWS: u32 = 3;
+        let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let specs = crate::default_font_chain_lazy(&fonts_dir, crate::MONASPACE_NEON_FAMILY);
+        let mut atlas = FontAtlas::load(&specs).expect("load bundled font chain");
+        let fam = atlas.default_family();
+        for cp in (0x21u32..0x7f).chain(0xa1..0x180).chain(0x391..0x3ca) {
+            let _ = atlas.glyph_u32(fam, crate::Face::Regular, cp);
+        }
+        let n = atlas.slot_count();
+
+        // Everything, with no bound: what the bounded buffer is held against.
+        let mut whole = BandedSlugBuffer::new(1, 1);
+        let _ = whole.sync_slots(&atlas, 0..n);
+        assert!(
+            whole.curve_texture().height > 2 * ROWS,
+            "{n} slots took {} rows: too few to bound",
+            whole.curve_texture().height
+        );
+
+        let mut bounded = BandedSlugBuffer::new(1, 1);
+        let (dirty, stop) = bounded.sync_slots_within(&atlas, 0..n, ROWS);
+        assert!(0 < stop && stop < n, "stopped at {stop} of {n}");
+        assert_eq!(bounded.curve_texture().height, ROWS);
+        assert!(bounded.curve_texel_count() <= ROWS * TEXTURE_WIDTH);
+        assert_eq!(dirty.glyphmap.texel_range, Some(0..stop));
+        assert_eq!(
+            dirty.curves.texel_range,
+            Some(0..bounded.curve_texel_count())
+        );
+
+        // What fit is what the unbounded buffer holds for the same slots, word for word.
+        for slot in 0..stop {
+            assert_eq!(
+                bounded.map_entry(slot),
+                whole.map_entry(slot),
+                "slot {slot}"
+            );
+        }
+        let used = bounded.curve_texel_count() as usize * U32S_PER_TEXEL as usize;
+        assert!(bounded.curve_texture().data[..used] == whole.curve_texture().data[..used]);
+        // It stopped no sooner than it had to: the slot it stopped at would have begun where
+        // the bounded buffer ends, and ended past the last row.
+        let at_stop = whole.map_entry(stop);
+        assert!(banded_curve_count(at_stop) > 0);
+        assert_eq!(at_stop[0], bounded.curve_texel_count());
+        let its_end = (stop + 1..n)
+            .map(|slot| whole.map_entry(slot))
+            .find(|entry| banded_curve_count(*entry) > 0)
+            .map_or(whole.curve_texel_count(), |entry| entry[0]);
+        assert!(its_end > ROWS * TEXTURE_WIDTH);
+
+        // From the stop on: blank entries, inside the glyphmap.
+        assert!(bounded.glyphmap_texture().height * TEXTURE_WIDTH >= n);
+        for slot in stop..n {
+            assert_eq!(bounded.map_entry(slot), [0; 4], "slot {slot}");
+        }
+
+        // Asked again, it stops at the same slot and changes nothing.
+        let texels = bounded.curve_texel_count();
+        let (dirty, again) = bounded.sync_slots_within(&atlas, stop..n, ROWS);
+        assert_eq!(again, stop);
+        assert!(!dirty.is_dirty() && !dirty.curves.grew && !dirty.glyphmap.grew);
+        assert_eq!(bounded.curve_texture().height, ROWS);
+        assert_eq!(bounded.curve_texel_count(), texels);
+
+        // Given room, the rest follows, and the two buffers are the same.
+        let (_, end) = bounded.sync_slots_within(&atlas, stop..n, u32::MAX);
+        assert_eq!(end, n);
+        assert_eq!(bounded.curve_texel_count(), whole.curve_texel_count());
+        for slot in 0..n {
+            assert_eq!(
+                bounded.map_entry(slot),
+                whole.map_entry(slot),
+                "slot {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bounded_sync_holds_the_glyphmap_to_its_rows_too() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let specs = crate::default_font_chain_lazy(&root.join("assets/fonts"), "cousine");
+        let emoji =
+            crate::EmojiSheetIndex::load(&root.join("assets/atlas/emoji-sheet.bin")).expect("g3es");
+        let mut atlas = FontAtlas::load(&specs)
+            .expect("load font chain")
+            .with_emoji_source(emoji);
+        let fam = atlas.default_family();
+        // Colour emoji: slots with a map entry and no curves, more than one glyphmap row of them.
+        for cp in 0x1f300u32..0x1fb00 {
+            let _ = atlas.glyph_u32(fam, crate::Face::Regular, cp);
+        }
+        let n = atlas.slot_count();
+        assert!(
+            n > TEXTURE_WIDTH + 8,
+            "{n} slots: not past one glyphmap row"
+        );
+
+        let mut banded = BandedSlugBuffer::new(1, 1);
+        let (dirty, stop) = banded.sync_slots_within(&atlas, 0..n, 1);
+        assert_eq!(stop, TEXTURE_WIDTH, "the first slot past the one row");
+        assert_eq!(banded.glyphmap_texture().height, 1);
+        assert_eq!(dirty.glyphmap.texel_range, Some(0..TEXTURE_WIDTH));
+        assert!(!dirty.glyphmap.grew);
+        let last = banded.map_entry(TEXTURE_WIDTH - 1);
+        assert_eq!(banded_mode(last), GLYPH_MODE_BITMAP);
+        assert_eq!(banded.map_entry(TEXTURE_WIDTH), [0; 4]);
+
+        // The slots past the row are asked for again, and refused again.
+        let (dirty, again) = banded.sync_slots_within(&atlas, stop..n, 1);
+        assert_eq!(again, stop);
+        assert!(!dirty.is_dirty());
+        assert_eq!(banded.glyphmap_texture().height, 1);
+
+        // A glyphmap that already has more rows than the limit keeps them, and takes the
+        // slots they hold: the limit is on growing.
+        assert!(
+            n <= 2 * TEXTURE_WIDTH,
+            "{n} slots: more than two glyphmap rows"
+        );
+        let mut roomy = BandedSlugBuffer::new(1, 2);
+        let (dirty, stop) = roomy.sync_slots_within(&atlas, 0..n, 1);
+        assert_eq!(stop, n);
+        assert_eq!(roomy.glyphmap_texture().height, 2);
+        assert!(!dirty.glyphmap.grew);
+        assert_eq!(banded_mode(roomy.map_entry(n - 1)), GLYPH_MODE_BITMAP);
     }
 
     #[test]
