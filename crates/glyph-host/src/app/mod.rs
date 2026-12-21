@@ -132,6 +132,10 @@ pub(super) const VIEWER_ZOOM_KEY: &str = "viewer";
 pub(super) const GUIDE_ZOOM_KEY: &str = "guide";
 
 /// Top-level `glyph-host` multi-output compositor application.
+/// Default horizontal space (logical px) reserved for native macOS window traffic lights,
+/// including a 4px cushion past the content border so controls sit cleanly inside the frame.
+pub(super) const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
+
 pub struct StageApp {
     opts: StageOptions,
     /// Wakes the event loop from another thread (`HostUserEvent::Wake` in `run_stage_app`).

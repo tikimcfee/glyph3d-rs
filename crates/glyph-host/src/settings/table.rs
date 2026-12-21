@@ -1151,6 +1151,26 @@ impl Setting {
         SETTINGS.iter().filter(move |s| s.tab == tab)
     }
 
+    /// Return the current color value if this setting is `Kind::Color`.
+    #[must_use]
+    pub fn color_value(&self, cfg: &Cfg) -> Option<Color> {
+        match self.kind {
+            Kind::Color { get, .. } => Some(get(cfg)),
+            _ => None,
+        }
+    }
+
+    /// Update this setting if it is `Kind::Color`, returning `true` when applied.
+    pub fn set_color(&self, cfg: &mut Cfg, color: Color) -> bool {
+        match self.kind {
+            Kind::Color { set, .. } => {
+                set(cfg, color);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn value(&self, cfg: &Cfg) -> Value {
         match self.kind {
             Kind::Bool { get, .. } => Value::Bool(get(cfg)),

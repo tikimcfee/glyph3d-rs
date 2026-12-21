@@ -30,6 +30,43 @@ const SUBHEADER_H: f32 = 22.0;
 const SUBHEADER_TOP_GAP: f32 = 10.0;
 const KEYBIND_ROW_H: f32 = 48.0;
 const PROPERTY_ROW_H: f32 = 52.0;
+const COLOR_PICKER_H: f32 = 122.0;
+
+fn hsv_to_rgb_ui(h_deg: f32, s: f32, v: f32) -> [f32; 3] {
+    let h_deg = if h_deg.is_finite() { h_deg } else { 0.0 };
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let s = if s.is_finite() {
+        s.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let v = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let c = v * s;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r + m, g + m, b + m]
+}
+
+fn parse_hex6_rgb(hex: &str) -> [f32; 3] {
+    let b = hex.as_bytes();
+    if b.len() != 6 {
+        return [0.5, 0.5, 0.5];
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(128) as f32 / 255.0;
+    [byte(0), byte(2), byte(4)]
+}
 const ROW_GAP: f32 = 6.0;
 const ROW_PAD: f32 = 10.0;
 const RESET_W: f32 = 42.0;
@@ -155,6 +192,15 @@ pub enum SettingsStatusTone {
     Error,
 }
 
+/// Active inline HSV+A color picker expanded beneath one color property row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingsColorPickerModel {
+    pub key: String,
+    pub rgba: [f32; 4],
+    /// `[hue_deg (0..=360), sat (0..=1), val (0..=1)]`.
+    pub hsv: [f32; 3],
+}
+
 /// Complete view model rendered by [`build_settings`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingsModel {
@@ -164,6 +210,9 @@ pub struct SettingsModel {
     #[serde(default)]
     pub search: SettingsSearchModel,
     pub pane: SettingsPaneContent,
+    /// Optional expanded inline color picker for one `SettingsPropertyValue::Color` row.
+    #[serde(default)]
+    pub color_picker: Option<SettingsColorPickerModel>,
     /// Vertical pixel scroll offset inside the right-pane viewport (`0.0..=max_scroll_px`).
     #[serde(default)]
     pub scroll_px: f32,
@@ -251,12 +300,18 @@ fn layout_pane_entries(model: &SettingsModel) -> (Vec<LayoutSpan>, f32) {
                 return (spans, 0.0);
             }
             let mut last_section = "";
+            let picker_key = model.color_picker.as_ref().map(|p| p.key.as_str());
             for (idx, row) in rows.iter().enumerate() {
                 if grouped && row.section.trim() != last_section {
                     last_section = row.section.trim();
                     push_subheader(&mut spans, &mut y, last_section);
                 }
-                let y1 = y + PROPERTY_ROW_H;
+                let extra_h = if picker_key == Some(row.key.as_str()) {
+                    COLOR_PICKER_H
+                } else {
+                    0.0
+                };
+                let y1 = y + PROPERTY_ROW_H + extra_h;
                 spans.push(LayoutSpan {
                     entry: LayoutEntry::Row(idx),
                     y0: y,
@@ -269,10 +324,17 @@ fn layout_pane_entries(model: &SettingsModel) -> (Vec<LayoutSpan>, f32) {
             if rows.is_empty() {
                 return (spans, 0.0);
             }
+            let picker_key = model.color_picker.as_ref().map(|p| p.key.as_str());
             for (idx, item) in rows.iter().enumerate() {
                 let row_h = match item {
                     SettingsSearchItem::Keybind(_) => KEYBIND_ROW_H,
-                    SettingsSearchItem::Property { .. } => PROPERTY_ROW_H,
+                    SettingsSearchItem::Property { row, .. } => {
+                        if picker_key == Some(row.key.as_str()) {
+                            PROPERTY_ROW_H + COLOR_PICKER_H
+                        } else {
+                            PROPERTY_ROW_H
+                        }
+                    }
                 };
                 let y1 = y + row_h;
                 spans.push(LayoutSpan {
@@ -834,12 +896,15 @@ impl Painter<'_> {
                         self.keybind_row(rect, &rows[*idx], !grouped);
                     }
                     SettingsPaneContent::Properties { rows } => {
-                        self.property_row(rect, &rows[*idx], "");
+                        let row = &rows[*idx];
+                        let picker = model.color_picker.as_ref().filter(|p| p.key == row.key);
+                        self.property_row(rect, row, "", picker);
                     }
                     SettingsPaneContent::SearchResults { rows, .. } => match &rows[*idx] {
                         SettingsSearchItem::Keybind(row) => self.keybind_row(rect, row, true),
                         SettingsSearchItem::Property { category, row } => {
-                            self.property_row(rect, row, category);
+                            let picker = model.color_picker.as_ref().filter(|p| p.key == row.key);
+                            self.property_row(rect, row, category, picker);
                         }
                     },
                 },
@@ -1279,12 +1344,18 @@ impl Painter<'_> {
     }
 
     /// One property: label and description on the left, its control and reset on the right.
-    fn property_row(&mut self, rect: [f32; 4], row: &SettingsPropertyRow, category: &str) {
+    fn property_row(
+        &mut self,
+        rect: [f32; 4],
+        row: &SettingsPropertyRow,
+        category: &str,
+        picker: Option<&SettingsColorPickerModel>,
+    ) {
         let t = self.theme;
         let (editing, has_error) = row.value.edit_state();
         let (fill, outline) = if has_error {
             (t.border_urgent.with_alpha(0.12), (t.border_urgent, 1.5))
-        } else if editing {
+        } else if editing || picker.is_some() {
             (t.bg_selected.with_alpha(0.45), (t.border_focused, 1.5))
         } else {
             (
@@ -1294,9 +1365,14 @@ impl Painter<'_> {
         };
         self.outlined(rect, fill, outline, t.radius_sm, 0.1);
 
+        let head_h = if picker.is_some() {
+            PROPERTY_ROW_H.min(rect[3])
+        } else {
+            rect[3]
+        };
         let w = 166.0_f32.min((rect[2] * 0.42).max(96.0));
-        let h = 26.0_f32.min(rect[3] - 12.0);
-        let y = rect[1] + (rect[3] - h) * 0.5;
+        let h = 26.0_f32.min(head_h - 12.0);
+        let y = rect[1] + (head_h - h) * 0.5;
         let reset_x = rect[0] + rect[2] - ROW_PAD - RESET_W;
         let x = reset_x - 6.0 - w;
         if row.modified {
@@ -1307,6 +1383,153 @@ impl Painter<'_> {
         let left_w = (x - rect[0] - ROW_PAD - 10.0).max(0.0);
         if left_w > 24.0 {
             self.property_label([rect[0] + ROW_PAD, rect[1]], left_w, row, category);
+        }
+        if let Some(p) = picker {
+            self.color_picker_tray([rect[0], rect[1] + head_h, rect[2], rect[3] - head_h], p);
+        }
+    }
+
+    /// Inline HSV+A sliders and curated preset swatches expanded below a color property row.
+    fn color_picker_tray(&mut self, area: [f32; 4], picker: &SettingsColorPickerModel) {
+        if area[3] < 40.0 || area[2] < 120.0 {
+            return;
+        }
+        let t = self.theme;
+        let x0 = area[0] + ROW_PAD;
+        let w = (area[2] - ROW_PAD * 2.0).max(40.0);
+        // Subtle hairline divider between header and picker tray.
+        if let Some(sep) = self.clip([x0, area[1], w, 1.0]) {
+            self.flat(sep, t.border_subtle.with_alpha(0.45), 0.0, 0.14);
+        }
+        let [h_deg, sat, val] = picker.hsv;
+        let alpha = clean_color(picker.rgba)[3];
+        let label_w = 18.0;
+        let readout_w = 40.0;
+        let track_x = x0 + label_w;
+        let track_w = (w - label_w - readout_w - 8.0).max(24.0);
+        let row_h = 18.0;
+        let slider_gap = 4.0;
+        let mut y = area[1] + 8.0;
+        let channels: [(char, &str, f32, String, usize); 4] = [
+            (
+                'h',
+                "H",
+                (h_deg / 360.0).clamp(0.0, 1.0),
+                format!("{:.0}°", h_deg.round()),
+                18,
+            ),
+            (
+                's',
+                "S",
+                sat.clamp(0.0, 1.0),
+                format!("{:.0}%", (sat * 100.0).round()),
+                12,
+            ),
+            (
+                'v',
+                "V",
+                val.clamp(0.0, 1.0),
+                format!("{:.0}%", (val * 100.0).round()),
+                12,
+            ),
+            (
+                'a',
+                "A",
+                alpha.clamp(0.0, 1.0),
+                format!("{:.0}%", (alpha * 100.0).round()),
+                10,
+            ),
+        ];
+        for (ch, lbl, frac, readout, segs) in channels {
+            let track = [track_x, y + 3.0, track_w, row_h - 6.0];
+            self.text(
+                [x0, text_y_centered([x0, y, label_w, row_h], self.tiny_px)],
+                lbl,
+                t.text_muted,
+                self.tiny_px,
+                label_w,
+                0.18,
+            );
+            let seg_w = track_w / segs as f32;
+            for i in 0..segs {
+                let u = (i as f32 + 0.5) / segs as f32;
+                let rgb = match ch {
+                    'h' => hsv_to_rgb_ui(u * 360.0, 0.85, 0.92),
+                    's' => hsv_to_rgb_ui(h_deg, u, val.max(0.25)),
+                    'v' => hsv_to_rgb_ui(h_deg, sat, u),
+                    _ => {
+                        let base = hsv_to_rgb_ui(h_deg, sat, val);
+                        let bg = 0.14 * (1.0 - u);
+                        [base[0] * u + bg, base[1] * u + bg, base[2] * u + bg]
+                    }
+                };
+                if let Some(sr) =
+                    self.clip([track_x + i as f32 * seg_w, track[1], seg_w + 0.5, track[3]])
+                {
+                    self.flat(sr, Color([rgb[0], rgb[1], rgb[2], 1.0]), 0.0, 0.15);
+                }
+            }
+            self.outlined(
+                track,
+                Color([0.0; 4]),
+                (t.border_subtle.with_alpha(0.7), 1.0),
+                2.0,
+                0.16,
+            );
+            // Knob indicator.
+            let kx = (track_x + frac * track_w - 2.5).clamp(track_x, track_x + track_w - 5.0);
+            if let Some(knob) = self.clip([kx, track[1] - 2.0, 5.0, track[3] + 4.0]) {
+                self.outlined(
+                    knob,
+                    t.text_primary,
+                    (t.bg_bar.with_alpha(1.0), 1.0),
+                    2.0,
+                    0.22,
+                );
+            }
+            self.hit(
+                format!("settings:color:{}:{ch}", picker.key),
+                [track_x, y, track_w, row_h],
+            );
+            self.text(
+                [
+                    track_x + track_w + 6.0,
+                    text_y_centered([0.0, y, readout_w, row_h], self.tiny_px),
+                ],
+                readout,
+                t.text_muted,
+                self.tiny_px,
+                readout_w,
+                0.18,
+            );
+            y += row_h + slider_gap;
+        }
+        // Quick preset swatches row (1 tap to test backgrounds & accents).
+        const SWATCHES: [&str; 10] = [
+            "0d1017", "111827", "18181b", "1c1917", "0f1f1a", "1e1b2e", "e8edf7", "75b3f2",
+            "f57057", "f2b046",
+        ];
+        let sw_y = y + 4.0;
+        let sw_h = 18.0;
+        let sw_gap = 6.0;
+        let sw_w =
+            ((w - sw_gap * (SWATCHES.len() as f32 - 1.0)) / SWATCHES.len() as f32).clamp(8.0, 28.0);
+        for (i, hex) in SWATCHES.iter().enumerate() {
+            let sx = x0 + i as f32 * (sw_w + sw_gap);
+            if sx + sw_w > x0 + w + 0.5 {
+                break;
+            }
+            let rgb = parse_hex6_rgb(hex);
+            if let Some(rect) = self.clip([sx, sw_y, sw_w, sw_h]) {
+                self.outlined(
+                    rect,
+                    Color([rgb[0], rgb[1], rgb[2], 1.0]),
+                    (t.border_subtle.with_alpha(0.8), 1.0),
+                    3.0,
+                    0.16,
+                );
+                self.hit(format!("settings:color:{}:swatch:{hex}", picker.key), rect);
+            }
         }
     }
 
@@ -1364,7 +1587,7 @@ impl Painter<'_> {
                 if let Some(swatch) = self.clip([x, y, SWATCH_W, h]) {
                     let fill = Color(clean_color(*rgba));
                     self.outlined(swatch, fill, (t.border_subtle, 1.25), t.radius_sm, 0.16);
-                    self.hit(id("edit"), swatch);
+                    self.hit(id("picker"), swatch);
                 }
                 let value = format!("{hex}{}", if editing { "|" } else { "" });
                 let hex_w = (w - SWATCH_W - 6.0).max(40.0);
@@ -1516,6 +1739,7 @@ mod tests {
                     },
                 ],
             },
+            color_picker: None,
             scroll_px: 0.0,
             dirty: true,
             status_text: "Unsaved changes".to_owned(),
@@ -1628,6 +1852,7 @@ mod tests {
             active_subtitle: "Palette and theme colors".to_owned(),
             search: SettingsSearchModel::default(),
             pane: SettingsPaneContent::Properties { rows },
+            color_picker: None,
             scroll_px: 0.0,
             dirty: false,
             status_text: "Saved to stage.json".to_owned(),
@@ -1668,6 +1893,7 @@ mod tests {
             active_subtitle: "Dock and behavior".to_owned(),
             search: SettingsSearchModel::default(),
             pane: SettingsPaneContent::Properties { rows: Vec::new() },
+            color_picker: None,
             scroll_px: 0.0,
             dirty: false,
             status_text: "Config: stage.json".to_owned(),
@@ -1750,6 +1976,7 @@ mod tests {
                     },
                 ],
             },
+            color_picker: None,
             scroll_px: 0.0,
             dirty: false,
             status_text: "Config: stage.json".to_owned(),
@@ -1833,6 +2060,7 @@ mod tests {
             active_subtitle: "Grouped properties".to_owned(),
             search: SettingsSearchModel::default(),
             pane: SettingsPaneContent::Properties { rows },
+            color_picker: None,
             scroll_px: 0.0,
             dirty: false,
             status_text: String::new(),

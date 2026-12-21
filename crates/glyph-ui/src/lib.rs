@@ -75,10 +75,10 @@ pub use scroll::{
     SCROLLBAR_GUTTER_PX, SCROLLBAR_WIDTH_PX, SCROLL_SNAP_EPSILON_PX,
 };
 pub use settings::{
-    build_settings, settings_list_metrics, SettingsKeybindRow, SettingsListMetrics, SettingsModel,
-    SettingsPaneContent, SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel,
-    SettingsSearchItem, SettingsSearchModel, SettingsStatusTone, SettingsTabItem,
-    SETTINGS_DEFAULT_SIZE,
+    build_settings, settings_list_metrics, SettingsColorPickerModel, SettingsKeybindRow,
+    SettingsListMetrics, SettingsModel, SettingsPaneContent, SettingsPropertyRow,
+    SettingsPropertyValue, SettingsRecorderModel, SettingsSearchItem, SettingsSearchModel,
+    SettingsStatusTone, SettingsTabItem, SETTINGS_DEFAULT_SIZE,
 };
 pub use spawn_modal::{
     build_spawn_modal, SpawnField, SpawnHarnessChoice, SpawnHostChoice, SpawnModalModel, SpawnMode,

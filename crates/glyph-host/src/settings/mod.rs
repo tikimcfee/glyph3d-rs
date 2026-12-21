@@ -193,6 +193,58 @@ pub enum SettingsOutcome {
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
 const SETTINGS_WHEEL_STEP_PX: f32 = 58.0;
 
+pub(super) fn rgb_to_hsv(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let unit = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let (r, g, b) = (unit(r), unit(g), unit(b));
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if (max - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() <= 1e-6 {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if max <= 1e-6 { 0.0 } else { d / max };
+    [h, s, max]
+}
+
+pub(super) fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> [f32; 3] {
+    let h_deg = if h_deg.is_finite() { h_deg } else { 0.0 };
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let s = if s.is_finite() {
+        s.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let v = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let c = v * s;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r + m, g + m, b + m]
+}
+
 /// Pure, headless-testable state machine for the native floating two-pane Settings window.
 #[derive(Clone, Debug)]
 pub struct SettingsWindow {
@@ -208,6 +260,8 @@ pub struct SettingsWindow {
     search_scope_all: bool,
     recorder: Option<LiveKeyRecorder>,
     editing: Option<TextEditState>,
+    color_picker: Option<(String, [f32; 3])>,
+    dragging_color: Option<(String, char, [f32; 4])>,
     dirty: bool,
     status_text: String,
     status_tone: SettingsStatusTone,
@@ -237,6 +291,8 @@ impl SettingsWindow {
             search_scope_all: true,
             recorder: None,
             editing: None,
+            color_picker: None,
+            dragging_color: None,
             dirty: false,
             status_text: String::new(),
             status_tone: SettingsStatusTone::Muted,
@@ -412,6 +468,8 @@ impl SettingsWindow {
             self.scroll.reset();
             self.recorder = None;
             self.editing = None;
+            self.color_picker = None;
+            self.dragging_color = None;
         }
     }
 
@@ -427,6 +485,8 @@ impl SettingsWindow {
         self.last_metrics = SettingsListMetrics::default();
         self.recorder = None;
         self.editing = None;
+        self.color_picker = None;
+        self.dragging_color = None;
         self.last_draw = None;
     }
 
@@ -445,6 +505,8 @@ impl SettingsWindow {
         self.last_metrics = SettingsListMetrics::default();
         self.recorder = None;
         self.editing = None;
+        self.color_picker = None;
+        self.dragging_color = None;
         self.last_draw = None;
     }
 
@@ -462,6 +524,7 @@ impl SettingsWindow {
     pub fn on_blur(&mut self) -> bool {
         let mut changed = false;
         self.drag_offset = None;
+        self.dragging_color = None;
         self.captured_buttons.clear();
         if self.search_focused {
             self.search_focused = false;

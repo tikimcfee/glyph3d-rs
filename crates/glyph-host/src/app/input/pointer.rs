@@ -154,6 +154,14 @@ impl StageApp {
         let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
             return false;
         };
+        if let Some(outcome) = self
+            .settings
+            .handle_color_drag(pt, viewport, &self.live_config)
+        {
+            self.leave_hover();
+            self.apply_settings_outcome(outcome);
+            return true;
+        }
         let (consumed, cursor, redraw) = self.settings.handle_mouse_move(pt, viewport);
         if !consumed {
             return false;

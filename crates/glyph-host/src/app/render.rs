@@ -17,7 +17,7 @@ use term_cells::Screen;
 use super::links::rgba_f32_to_u32;
 use super::templates::consume_probe_redraw_gate;
 use super::terminals::local_terminal_badge_with_view;
-use super::StageApp;
+use super::{StageApp, MACOS_TRAFFIC_LIGHT_INSET_PX};
 use crate::input::HudHitRegion;
 use crate::live_config::reject_symlink_leaf;
 use crate::metrics::FramePhases;
@@ -1022,8 +1022,12 @@ impl StageApp {
                     let screen_x = vw * 0.5 + (anim.transform.translation.x - target.x) * zoom;
                     let screen_y = vh * 0.5 - (anim.transform.translation.y - target.y) * zoom;
                     let screen_w = anim.bounds.width * zoom;
-                    if screen_y < 36.0 && screen_x < 72.0 && screen_x + screen_w > 0.0 {
-                        (72.0_f32 - screen_x).clamp(0.0, 72.0)
+                    if screen_y < 36.0
+                        && screen_x < MACOS_TRAFFIC_LIGHT_INSET_PX
+                        && screen_x + screen_w > 0.0
+                    {
+                        (MACOS_TRAFFIC_LIGHT_INSET_PX - screen_x)
+                            .clamp(0.0, MACOS_TRAFFIC_LIGHT_INSET_PX)
                     } else {
                         0.0
                     }

@@ -396,6 +396,15 @@ impl SettingsWindow {
             )
         };
 
+        let color_picker = self.color_picker.as_ref().and_then(|(key, hsv)| {
+            let rgba = Setting::find(key)?.color_value(cfg)?.0;
+            Some(glyph_ui::SettingsColorPickerModel {
+                key: key.clone(),
+                rgba,
+                hsv: *hsv,
+            })
+        });
+
         SettingsModel {
             tabs,
             active_title,
@@ -408,6 +417,7 @@ impl SettingsWindow {
                 total_count: total_searchable,
             },
             pane,
+            color_picker,
             scroll_px: self.scroll.offset_px(),
             dirty: self.dirty,
             status_text,

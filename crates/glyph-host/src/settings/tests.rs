@@ -2110,3 +2110,108 @@ fn gpu_scrolled_settings_dock_and_guide_render_clipped_with_scrollbars() {
     assert_eq!(g_dl.clips.len(), 2);
     render_hud(&mut comp, "guide-scrolled", 920, 480, g_rect, &g_dl);
 }
+
+#[test]
+fn color_picker_toggles_drags_hsv_and_applies_preset_swatch_live() {
+    // Round-trip sanity check for rgb_to_hsv <-> hsv_to_rgb.
+    for rgb in [
+        [0.46, 0.70, 0.95],
+        [0.96, 0.44, 0.34],
+        [0.05, 0.06, 0.09],
+        [0.91, 0.93, 0.97],
+    ] {
+        let [h, s, v] = super::rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+        let back = super::hsv_to_rgb(h, s, v);
+        for i in 0..3 {
+            assert!(
+                (rgb[i] - back[i]).abs() < 1e-3,
+                "hsv round-trip mismatch {rgb:?} -> {back:?}"
+            );
+        }
+    }
+
+    let viewport = (1280.0, 820.0);
+    let mut cfg = StageLiveConfig::default();
+    let reg = KeybindRegistry::default_for(StageModKey::default());
+    let theme = ThemeTokens::dark();
+    let mut win = SettingsWindow::new();
+    win.open_tab(SettingsTab::Colors);
+
+    // Click swatch to open inline HSV+A picker.
+    let (consumed, out) = click_hit(
+        &mut win,
+        "settings:prop:picker:theme.accent",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    assert!(consumed);
+    assert_eq!(out, SettingsOutcome::Redraw);
+    let (rect, dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+    validate_draw_list(&dl).expect("expanded color picker draw list valid");
+    for ch in ['h', 's', 'v', 'a'] {
+        assert!(dl
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == format!("settings:color:theme.accent:{ch}")));
+    }
+
+    // Drag hue slider to midpoint (~180°).
+    let h_hb = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "settings:color:theme.accent:h")
+        .unwrap();
+    let press_pt = Vec2::new(
+        rect.x + h_hb.rect[0] + h_hb.rect[2] * 0.5,
+        rect.y + h_hb.rect[1] + h_hb.rect[3] * 0.5,
+    );
+    let (consumed, out) = win.handle_mouse_press(
+        press_pt,
+        viewport,
+        MouseButton::Left,
+        Modifiers::default(),
+        &cfg,
+        &reg,
+        &theme,
+        None,
+    );
+    assert!(consumed);
+    if let SettingsOutcome::ApplyConfig { next, persist, .. } = out {
+        assert!(!persist);
+        cfg = *next;
+    } else {
+        panic!("expected ApplyConfig from hue press, got {out:?}");
+    }
+    let drag_pt = Vec2::new(rect.x + h_hb.rect[0] + h_hb.rect[2] * 0.1, press_pt.y);
+    let drag_out = win
+        .handle_color_drag(drag_pt, viewport, &cfg)
+        .expect("drag should update color");
+    if let SettingsOutcome::ApplyConfig { next, persist, .. } = drag_out {
+        assert!(!persist);
+        assert_ne!(next.theme.accent, cfg.theme.accent);
+        cfg = *next;
+    } else {
+        panic!("expected ApplyConfig from hue drag");
+    }
+    assert!(win.handle_mouse_release(MouseButton::Left));
+
+    // Click preset swatch (coral #f57057).
+    let (consumed, out) = click_hit(
+        &mut win,
+        "settings:color:theme.accent:swatch:f57057",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    assert!(consumed);
+    if let SettingsOutcome::ApplyConfig { next, persist, .. } = out {
+        assert!(!persist);
+        assert!((next.theme.accent.0[0] - (0xf5 as f32 / 255.0)).abs() < 1e-3);
+        assert!((next.theme.accent.0[3] - cfg.theme.accent.0[3]).abs() < 1e-3);
+    } else {
+        panic!("expected ApplyConfig from preset swatch");
+    }
+}

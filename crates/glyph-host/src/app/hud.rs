@@ -1200,7 +1200,7 @@ impl StageApp {
             traffic_light_inset: if cfg!(target_os = "macos")
                 && dock_cfg.side == glyph_ui::DockSide::Left
             {
-                72.0
+                MACOS_TRAFFIC_LIGHT_INSET_PX
             } else {
                 0.0
             },

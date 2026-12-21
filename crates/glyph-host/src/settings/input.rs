@@ -253,6 +253,7 @@ impl SettingsWindow {
         match ed.prop.apply_text(&mut next, &ed.buffer) {
             Ok(()) => {
                 self.editing = None;
+                self.sync_color_picker_hsv(&next);
                 self.dirty = true;
                 self.set_status(
                     format!("Updated {} (click Save to persist)", ed.prop.label),
@@ -406,9 +407,164 @@ impl SettingsWindow {
         self.handle_search_hit(hit, cfg)
             .or_else(|| self.handle_tab_hit(hit))
             .or_else(|| self.handle_keybind_hit(hit, mods, cfg, keybinds))
+            .or_else(|| self.handle_color_hit(hit, pt, rect, cfg))
             .or_else(|| self.handle_property_hit(hit, cfg, keybinds))
             .or_else(|| self.handle_footer_hit(hit, cfg))
             .unwrap_or(SettingsOutcome::Ignored)
+    }
+
+    fn handle_color_hit(
+        &mut self,
+        hit: &str,
+        pt: Vec2,
+        win_rect: Rect2D,
+        cfg: &StageLiveConfig,
+    ) -> Option<SettingsOutcome> {
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:picker:") {
+            let prop = Setting::find(prop_key)?;
+            let rgba = prop.color_value(cfg)?.0;
+            self.recorder = None;
+            self.editing = None;
+            self.dragging_color = None;
+            if self
+                .color_picker
+                .as_ref()
+                .is_some_and(|(k, _)| k == prop_key)
+            {
+                self.color_picker = None;
+            } else {
+                let hsv = super::rgb_to_hsv(rgba[0], rgba[1], rgba[2]);
+                self.color_picker = Some((prop_key.to_owned(), hsv));
+            }
+            return Some(SettingsOutcome::Redraw);
+        }
+        let rest = hit.strip_prefix("settings:color:")?;
+        if let Some((prop_key, hex)) = rest.split_once(":swatch:") {
+            let prop = Setting::find(prop_key)?;
+            let prev = prop.color_value(cfg)?.0;
+            if hex.len() != 6 {
+                return Some(SettingsOutcome::Ignored);
+            }
+            let b = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+            let (Some(r), Some(g), Some(bl)) = (b(0), b(2), b(4)) else {
+                return Some(SettingsOutcome::Ignored);
+            };
+            let rgb = [r as f32 / 255.0, g as f32 / 255.0, bl as f32 / 255.0];
+            let mut next = cfg.clone();
+            prop.set_color(
+                &mut next,
+                glyph_ui::Color([rgb[0], rgb[1], rgb[2], prev[3]]),
+            );
+            self.color_picker = Some((
+                prop_key.to_owned(),
+                super::rgb_to_hsv(rgb[0], rgb[1], rgb[2]),
+            ));
+            self.editing = None;
+            self.recorder = None;
+            self.dirty = true;
+            self.set_status(
+                format!("Updated {} (click Save to persist)", prop.label),
+                SettingsStatusTone::Muted,
+            );
+            return Some(SettingsOutcome::ApplyConfig {
+                next: Box::new(next),
+                persist: false,
+                clear_cli_wm_mod: false,
+            });
+        }
+        let (prop_key, ch_str) = rest.rsplit_once(':')?;
+        let ch = match ch_str {
+            "h" => 'h',
+            "s" => 's',
+            "v" => 'v',
+            "a" => 'a',
+            _ => return Some(SettingsOutcome::Ignored),
+        };
+        let local_rect = self
+            .last_draw
+            .as_ref()?
+            .hit_boxes
+            .iter()
+            .rev()
+            .find(|hb| hb.id == hit)?
+            .rect;
+        let screen_rect = [
+            win_rect.x + local_rect[0],
+            win_rect.y + local_rect[1],
+            local_rect[2],
+            local_rect[3],
+        ];
+        self.dragging_color = Some((prop_key.to_owned(), ch, screen_rect));
+        self.apply_color_slider(prop_key, ch, screen_rect, pt.x, cfg)
+    }
+
+    fn sync_color_picker_hsv(&mut self, cfg: &StageLiveConfig) {
+        if let Some((key, hsv)) = self.color_picker.as_mut() {
+            if let Some(rgba) = Setting::find(key).and_then(|s| s.color_value(cfg)) {
+                *hsv = super::rgb_to_hsv(rgba.0[0], rgba.0[1], rgba.0[2]);
+            }
+        }
+    }
+
+    fn apply_color_slider(
+        &mut self,
+        prop_key: &str,
+        ch: char,
+        slider_rect: [f32; 4],
+        mouse_x: f32,
+        cfg: &StageLiveConfig,
+    ) -> Option<SettingsOutcome> {
+        let prop = Setting::find(prop_key)?;
+        let prev = prop.color_value(cfg)?.0;
+        let t = if slider_rect[2] > 1.0 {
+            ((mouse_x - slider_rect[0]) / slider_rect[2]).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut hsv = self
+            .color_picker
+            .as_ref()
+            .filter(|(k, _)| k == prop_key)
+            .map_or_else(|| super::rgb_to_hsv(prev[0], prev[1], prev[2]), |(_, h)| *h);
+        let mut alpha = prev[3];
+        match ch {
+            'h' => hsv[0] = t * 360.0,
+            's' => hsv[1] = t,
+            'v' => hsv[2] = t,
+            'a' => alpha = t,
+            _ => return None,
+        }
+        let rgb = super::hsv_to_rgb(hsv[0], hsv[1], hsv[2]);
+        self.color_picker = Some((prop_key.to_owned(), hsv));
+        self.editing = None;
+        self.recorder = None;
+        let mut next = cfg.clone();
+        prop.set_color(&mut next, glyph_ui::Color([rgb[0], rgb[1], rgb[2], alpha]));
+        self.dirty = true;
+        self.set_status(
+            format!("Updated {} (click Save to persist)", prop.label),
+            SettingsStatusTone::Muted,
+        );
+        Some(SettingsOutcome::ApplyConfig {
+            next: Box::new(next),
+            persist: false,
+            clear_cli_wm_mod: false,
+        })
+    }
+
+    /// Continue an active color picker slider drag, returning an immediate live config update.
+    pub fn handle_color_drag(
+        &mut self,
+        pt: Vec2,
+        _viewport: (f32, f32),
+        cfg: &StageLiveConfig,
+    ) -> Option<SettingsOutcome> {
+        if !self.open {
+            self.dragging_color = None;
+            return None;
+        }
+        let (prop_key, ch, slider_rect) = self.dragging_color.clone()?;
+        self.apply_color_slider(&prop_key, ch, slider_rect, pt.x, cfg)
     }
 
     /// The search field: focus, clear, widen to all tabs.
@@ -620,6 +776,7 @@ impl SettingsWindow {
                 let mut next = cfg.clone();
                 let defaults = StageLiveConfig::default();
                 prop.reset(&mut next, &defaults);
+                self.sync_color_picker_hsv(&next);
                 self.dirty = true;
                 self.set_status(
                     format!("Reset {} to default", prop.label),
@@ -651,6 +808,7 @@ impl SettingsWindow {
                     }
                 }
             }
+            self.sync_color_picker_hsv(&next);
             self.dirty = true;
             self.set_status(
                 format!(
@@ -666,15 +824,17 @@ impl SettingsWindow {
             });
         }
         if hit == "settings:reset_all" {
+            let next = StageLiveConfig::default();
             self.recorder = None;
             self.editing = None;
+            self.sync_color_picker_hsv(&next);
             self.dirty = true;
             self.set_status(
                 "Reset all settings & keybindings to defaults (click Save to persist)",
                 SettingsStatusTone::Muted,
             );
             return Some(SettingsOutcome::ApplyConfig {
-                next: Box::new(StageLiveConfig::default()),
+                next: Box::new(next),
                 persist: false,
                 clear_cli_wm_mod: true,
             });
@@ -691,6 +851,7 @@ impl SettingsWindow {
                     return Some(SettingsOutcome::Redraw);
                 }
                 self.editing = None;
+                self.sync_color_picker_hsv(&to_save);
             }
             return Some(SettingsOutcome::ApplyConfig {
                 next: Box::new(to_save),
@@ -715,6 +876,7 @@ impl SettingsWindow {
         self.editing = None;
         let mut next = cfg.clone();
         if prop.cycle(&table::view(cfg, active_wm_mod), &mut next, forward) {
+            self.sync_color_picker_hsv(&next);
             self.dirty = true;
             self.set_status(
                 format!("Updated {} (click Save to persist)", prop.label),
@@ -815,6 +977,9 @@ impl SettingsWindow {
             consumed = true;
         }
         if button == MouseButton::Left && self.drag_offset.take().is_some() {
+            consumed = true;
+        }
+        if button == MouseButton::Left && self.dragging_color.take().is_some() {
             consumed = true;
         }
         if !self.open && self.captured_buttons.is_empty() {
