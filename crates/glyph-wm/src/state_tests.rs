@@ -3461,3 +3461,43 @@ fn clamp_size_with_chrome_inset_is_idempotent_across_fractional_chrome_and_steps
         );
     }
 }
+
+#[test]
+fn tick_output_advances_only_target_output_and_emits_no_cross_output_damage() {
+    let mut s = WmState::new();
+    let (out_a, ws_a) = s.add_output("fast", (800.0, 600.0), 1.0);
+    let (out_b, ws_b) = s.add_output("slow", (800.0, 600.0), 1.0);
+
+    let mut spec_a = WindowSpec::new(SurfaceId(1), "a1", "term");
+    spec_a.workspace = Some(ws_a);
+    let _wa1 = s.open_window(spec_a).unwrap();
+    let mut spec_b = WindowSpec::new(SurfaceId(2), "b1", "term");
+    spec_b.workspace = Some(ws_b);
+    let _wb1 = s.open_window(spec_b).unwrap();
+    s.workspaces.get_mut(&ws_a).unwrap().target_view_offset = 400.0;
+    s.workspaces.get_mut(&ws_b).unwrap().target_view_offset = 400.0;
+    let _ = s.drain_effects();
+
+    assert!(s.has_pending_view_animation(out_a));
+    assert!(s.has_pending_view_animation(out_b));
+
+    assert!(s.tick_output(out_a, 1.0 / 240.0));
+    assert!(s.workspaces[&ws_a].view_offset > 0.0);
+    assert_eq!(
+        s.workspaces[&ws_b].view_offset, 0.0,
+        "tick_output(out_a) must not advance out_b's workspace view_offset"
+    );
+    let effects = s.drain_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, WmEffect::Damage { output } if *output == out_a)),
+        "tick_output(out_a) must damage out_a"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, WmEffect::Damage { output } if *output == out_b)),
+        "tick_output(out_a) must NOT emit Damage for sibling out_b"
+    );
+}

@@ -4071,9 +4071,11 @@ fn fullscreen_smooth_animation_displays_frame0_reflow_and_keeps_frame_credit_pac
         "Frame 0 prepare_base_windows must not prematurely snap animated 2D Ortho bounds"
     );
 
-    // First animation tick eases bounds strictly between tiled width and fullscreen target width.
+    // First render frame eases bounds strictly between tiled width and fullscreen target width
+    // (animations step at render time rather than in `AboutToWait`).
     clock += Duration::from_millis(16);
     let _ = app.tick_frame(clock);
+    assert!(app.present_output_at_for_test(out_a, clock).is_some());
     let mid_w = app
         .animator
         .visual_window(&app.wm.windows[&win_a])
@@ -4115,11 +4117,13 @@ fn fullscreen_smooth_animation_displays_frame0_reflow_and_keeps_frame_credit_pac
         "follow-up TUI redraw must display immediately on the next tick"
     );
 
-    // Converges cleanly to final fullscreen bounds.
+    // Converges cleanly to final fullscreen bounds across render-time animation frames.
     for _ in 0..180 {
-        clock += Duration::from_millis(16);
+        clock += Duration::from_millis(17);
         let (flow, _) = app.tick_frame(clock);
-        if flow == ControlFlow::Wait {
+        if app.screens.needs_redraw(out_a) && !app.screens.is_redraw_deferred(out_a) {
+            let _ = app.present_output_at_for_test(out_a, clock);
+        } else if flow == ControlFlow::Wait {
             break;
         }
     }

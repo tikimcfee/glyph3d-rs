@@ -23,6 +23,9 @@ mod links;
 pub mod live;
 mod live_config;
 mod logging;
+#[cfg(target_os = "macos")]
+mod macos_display_link;
+mod output_sync;
 
 #[doc(hidden)]
 pub use guide::docs::{

@@ -699,6 +699,29 @@ impl DockController {
             .set_bounds(bounds.content_height, bounds.viewport_height);
     }
 
+    /// Whether any dock list scroll ease is currently animating.
+    #[must_use]
+    pub fn is_scroll_animating(&self) -> bool {
+        self.surface_scroll.is_animating()
+            || self.hidden_scroll.is_animating()
+            || self.app_scroll.is_animating()
+    }
+
+    /// Start a deterministic discrete-wheel smooth scroll ease on `hidden_scroll` (`GROUPS` list)
+    /// for unit tests.
+    #[cfg(test)]
+    pub fn start_hidden_scroll_ease_for_test(
+        &mut self,
+        content_height: f32,
+        viewport_height: f32,
+        lines: f32,
+        now: std::time::Instant,
+    ) {
+        self.hidden_scroll
+            .set_bounds(content_height, viewport_height);
+        let _ = self.hidden_scroll.on_line_delta(lines, now);
+    }
+
     /// Advance all active dock scroll eases by `dt_secs`, returning `(moved, still_animating)`.
     pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {
         let (m1, a1) = self.surface_scroll.step_with_change(dt_secs);

@@ -347,12 +347,22 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
             assert_eq!(vis.clip, win.clip, "{label}: clip must converge for {w:?}");
         }
     };
+    let step_render_frame = |app: &mut StageApp, clock: &mut Instant| -> ControlFlow {
+        *clock = match app.screens.next_slot(out_id) {
+            Some(slot) if slot > *clock => slot,
+            _ => *clock + Duration::from_micros(16_667),
+        };
+        let _ = app.tick_frame(*clock);
+        if app.screens.needs_redraw(out_id) && !app.screens.is_redraw_deferred(out_id) {
+            let _ = app.present_output_at_for_test(out_id, *clock);
+        }
+        app.tick_frame(*clock).0
+    };
     let tick_until_settled = |app: &mut StageApp, clock: &mut Instant, label: &str| {
         let mut settled = false;
         for _ in 0..240 {
-            *clock += Duration::from_millis(16);
-            let (flow, _) = app.tick_frame(*clock);
-            if flow == ControlFlow::Wait {
+            let flow = step_render_frame(app, clock);
+            if flow == ControlFlow::Wait && !app.screens.needs_redraw(out_id) {
                 settled = true;
                 break;
             }
@@ -365,7 +375,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
 
     // 1. Toggle fullscreen enter & exit -> fires ConfigureWindow / PTY Op::Resize ONCE on Frame 0
     //    with the final target `(cols, rows)` and flips `fullscreen` on Frame 0, while smoothly
-    //    easing visual bounds/pose/clip over ticks without `prepare_base_windows` snapping early!
+    //    easing visual bounds/pose/clip over render frames without `prepare_base_windows` snapping early!
     let tiled_w = app.wm.windows[&win_a].bounds.width;
     app.wm.dispatch(WmAction::ToggleFullscreen);
     app.drain_wm_effects();
@@ -390,8 +400,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
         "prepare_base_windows must not snap 2D Ortho bounds before animation ticks"
     );
 
-    clock += Duration::from_millis(16);
-    let (flow_fs, _) = app.tick_frame(clock);
+    let flow_fs = step_render_frame(&mut app, &mut clock);
     assert!(
         matches!(flow_fs, ControlFlow::WaitUntil(_)),
         "2D Ortho fullscreen enter must animate smoothly over ticks, got {flow_fs:?}"
@@ -421,8 +430,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
             "fullscreen exit must send ONE final target PTY resize on Frame 0"
         );
     }
-    clock += Duration::from_millis(16);
-    let (flow_exit, _) = app.tick_frame(clock);
+    let flow_exit = step_render_frame(&mut app, &mut clock);
     assert!(matches!(flow_exit, ControlFlow::WaitUntil(_)));
     let mid_exit = app.animator.visual_window(&app.wm.windows[&win_a]);
     assert!(mid_exit.bounds.width < fs_w && mid_exit.bounds.width > tiled_w);
@@ -450,8 +458,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
             "ToggleFullWidth must send ONE final target PTY resize on Frame 0"
         );
     }
-    clock += Duration::from_millis(16);
-    let (flow_fw, _) = app.tick_frame(clock);
+    let flow_fw = step_render_frame(&mut app, &mut clock);
     assert!(matches!(flow_fw, ControlFlow::WaitUntil(_)));
     let mid_fw = app
         .animator
@@ -474,8 +481,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
     app.drain_wm_effects();
     let new_a_x = app.wm.windows[&win_a].pose.translation.x;
     assert!(new_a_x > old_a_x + 10.0);
-    clock += Duration::from_millis(16);
-    let (flow_swap, _) = app.tick_frame(clock);
+    let flow_swap = step_render_frame(&mut app, &mut clock);
     assert!(matches!(flow_swap, ControlFlow::WaitUntil(_)));
     let mid_a_x = app
         .animator
@@ -496,16 +502,14 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
         SplitPlacement::Horizontal,
         true,
     );
-    clock += Duration::from_millis(16);
-    let (flow_split, _) = app.tick_frame(clock);
+    let flow_split = step_render_frame(&mut app, &mut clock);
     assert!(matches!(flow_split, ControlFlow::WaitUntil(_)));
     tick_until_settled(&mut app, &mut clock, "pane split");
     assert_all_settled(&app, &[win_a, win_b, win_c], "pane split");
 
     app.wm.dispatch(WmAction::CloseWindow(win_c));
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let (flow_close, _) = app.tick_frame(clock);
+    let flow_close = step_render_frame(&mut app, &mut clock);
     assert!(matches!(flow_close, ControlFlow::WaitUntil(_)));
     tick_until_settled(&mut app, &mut clock, "pane close");
     assert_all_settled(&app, &[win_a, win_b], "pane close");
@@ -514,16 +518,14 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
     app.wm
         .dispatch(WmAction::CycleWidthPreset { forward: false });
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let (flow_preset, _) = app.tick_frame(clock);
+    let flow_preset = step_render_frame(&mut app, &mut clock);
     assert!(matches!(flow_preset, ControlFlow::WaitUntil(_)));
     tick_until_settled(&mut app, &mut clock, "width preset");
     assert_all_settled(&app, &[win_a, win_b], "width preset");
 
     app.wm.dispatch(WmAction::EqualizeSplits);
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let (flow_eq, _) = app.tick_frame(clock);
+    let flow_eq = step_render_frame(&mut app, &mut clock);
     assert!(matches!(flow_eq, ControlFlow::WaitUntil(_)));
     tick_until_settled(&mut app, &mut clock, "equalize splits");
     assert_all_settled(&app, &[win_a, win_b], "equalize splits");
@@ -533,8 +535,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
     app.sync_dock_layers_all();
     app.drain_wm_effects();
     assert!(app.wm.windows[&win_a].bounds.width < w_before_dock);
-    clock += Duration::from_millis(16);
-    let (flow_dock, _) = app.tick_frame(clock);
+    let flow_dock = step_render_frame(&mut app, &mut clock);
     assert!(matches!(flow_dock, ControlFlow::WaitUntil(_)));
     let mid_dock = app
         .animator
@@ -577,8 +578,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
         .expect("camera before strip");
     app.wm.dispatch(WmAction::FocusWindow(win_s3));
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let (flow_strip, _) = app.tick_frame(clock);
+    let flow_strip = step_render_frame(&mut app, &mut clock);
     assert!(
         matches!(flow_strip, ControlFlow::WaitUntil(_)),
         "strip scroll camera pan must remain smoothly animated, got {flow_strip:?}"
@@ -606,8 +606,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
     let (cam_before_ws, _) = app.screens.test_camera(out_id).expect("camera before ws");
     app.wm.dispatch(WmAction::SwitchWorkspace(ws2));
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let (flow_ws, _) = app.tick_frame(clock);
+    let flow_ws = step_render_frame(&mut app, &mut clock);
     assert!(
         matches!(flow_ws, ControlFlow::WaitUntil(_)),
         "workspace switch camera pan must remain smoothly animated, got {flow_ws:?}"
@@ -628,8 +627,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
     app.sync_and_snap_camera(out_id);
     app.wm.dispatch(WmAction::ToggleOverview);
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let (flow_ov, _) = app.tick_frame(clock);
+    let flow_ov = step_render_frame(&mut app, &mut clock);
     assert!(
         matches!(flow_ov, ControlFlow::WaitUntil(_)),
         "Overview camera zoom must animate smoothly"
@@ -648,8 +646,7 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
     app.wm
         .dispatch(WmAction::CycleWidthPreset { forward: true });
     app.drain_wm_effects();
-    clock += Duration::from_millis(16);
-    let (flow_3d, _) = app.tick_frame(clock);
+    let flow_3d = step_render_frame(&mut app, &mut clock);
     assert!(
         matches!(flow_3d, ControlFlow::WaitUntil(_)),
         "3D Perspective pose/bounds transition must keep easing smoothly"

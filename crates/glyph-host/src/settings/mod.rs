@@ -301,6 +301,12 @@ impl SettingsWindow {
     }
 
     /// Advance discrete/keyboard scroll ease by `dt_secs`, returning `(moved, still_animating)`.
+    /// Whether the settings scroll ease is currently animating.
+    #[must_use]
+    pub fn is_scroll_animating(&self) -> bool {
+        self.open && self.scroll.is_animating()
+    }
+
     pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {
         if !self.open {
             return (false, false);

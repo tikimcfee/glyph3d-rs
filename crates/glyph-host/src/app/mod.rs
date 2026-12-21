@@ -107,12 +107,26 @@ use self::config::resolve_stage_paths_from_env;
 use self::templates::RegisteredProbe;
 use self::terminals::collect_local_agent_palette_jumps;
 
-/// User events waking the `winit` event loop from background threads (zero polling).
+/// User events waking the `winit` event loop from background threads or display VSync callbacks
+/// (zero polling).
 #[derive(Debug)]
 pub enum HostUserEvent {
     Wake,
     /// SIGTERM, SIGINT or SIGHUP arrived: save and exit.
     Exit,
+    /// Per-output hardware VSync tick (macOS 14+ `CADisplayLink`).
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            dead_code,
+            reason = "constructed by macOS CADisplayLink callback and cross-platform VSync tests"
+        )
+    )]
+    Vsync {
+        output_id: OutputId,
+        timestamp: f64,
+        duration: f64,
+    },
 }
 
 /// Destination for an asynchronous host clipboard read queued by [`HostClipboard::request_read_target`].
@@ -215,10 +229,10 @@ pub struct StageApp {
     last_providers_phase_ms: f64,
     prev_control_flow_poll: bool,
     had_window_event: bool,
-    /// Next paced animation wakeup deadline (capped to display refresh, never uncapped `Poll`).
-    next_anim_frame_at: Option<Instant>,
-    /// Timestamp of the last animation step so paced ticks advance with exact elapsed `dt`.
-    last_anim_tick: Instant,
+    /// Monotonic timestamp of the last shared/global UI animation step (dock / overlay scroll)
+    /// so mixed-rate multi-output renders advance shared animations once per elapsed interval
+    /// with zero double-stepping.
+    last_global_anim_step: Option<Instant>,
     /// Last synced `TextRenderConfig` bits (`[gamma, softness, font_weight]`) to skip redundant
     /// `shared_atlas` mutex locks when compose text config has not changed.
     last_text_render_cfg: Option<[u32; 3]>,
@@ -416,8 +430,7 @@ impl StageApp {
             last_providers_phase_ms: 0.0,
             prev_control_flow_poll: false,
             had_window_event: false,
-            next_anim_frame_at: None,
-            last_anim_tick: now,
+            last_global_anim_step: None,
             last_text_render_cfg: None,
             last_font_family: None,
             atlas_rebuild_held: false,
@@ -640,10 +653,22 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostUserEvent) {
         // A wake ticks in `about_to_wait`, which `winit` always invokes right after `user_event`
-        // (ticking here too would run two full ticks and 2x-count `wake_hz`). A termination
-        // signal takes the normal exit path, where `exiting` saves the layout.
-        if let HostUserEvent::Exit = event {
-            event_loop.exit();
+        // (ticking here too would run two full ticks and 2x-count `wake_hz`). Hardware VSync
+        // updates cached refresh duration and requests a redraw so `RedrawRequested` fires on the
+        // very next line of `winit`'s `cleared()` in the same turn. A termination signal takes the
+        // normal exit path, where `exiting` saves the layout.
+        match event {
+            HostUserEvent::Wake => {}
+            HostUserEvent::Exit => event_loop.exit(),
+            HostUserEvent::Vsync {
+                output_id,
+                timestamp,
+                duration,
+            } => {
+                if self.booted {
+                    self.handle_output_vsync(output_id, timestamp, duration);
+                }
+            }
         }
     }
 
@@ -679,6 +704,7 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
         log::warn!("glyph-host: cannot watch termination signals: {err}");
     }
     let mut app = StageApp::new(opts, wake, AppLauncher::with_default_path());
+    app.screens.set_event_loop_proxy(event_loop.create_proxy());
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("winit event loop error: {e}"))?;

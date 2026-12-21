@@ -326,6 +326,12 @@ impl GuideWindow {
 
     /// Advance body and TOC sidebar smooth-scroll animations by `dt_secs`.
     /// Returns `(moved, still_animating)`.
+    /// Whether body or TOC sidebar smooth scroll is currently animating.
+    #[must_use]
+    pub fn is_scroll_animating(&self) -> bool {
+        self.open && (self.scroll.is_animating() || self.sidebar_scroll.is_animating())
+    }
+
     pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {
         let (m1, a1) = self.scroll.step_with_change(dt_secs);
         let (m2, a2) = self.sidebar_scroll.step_with_change(dt_secs);

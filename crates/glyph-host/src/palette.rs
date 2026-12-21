@@ -753,6 +753,12 @@ impl CommandPalette {
         self.scroll.on_line_delta(lines_down, now)
     }
 
+    /// Whether the palette scroll ease is currently animating.
+    #[must_use]
+    pub fn is_scroll_animating(&self) -> bool {
+        self.open && self.scroll.is_animating()
+    }
+
     /// Advance discrete/keyboard scroll ease by `dt_secs`, returning `(moved, still_animating)`.
     /// `moved` is `true` even on the final snapping frame so hosts always paint the settled offset.
     pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {

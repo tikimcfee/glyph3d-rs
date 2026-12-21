@@ -516,6 +516,14 @@ impl FileViewerWindow {
         self.last_draw = None;
     }
 
+    /// Whether body or TOC sidebar smooth scroll is currently animating.
+    #[must_use]
+    pub fn is_scroll_animating(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|doc| doc.scroll.is_animating() || doc.sidebar_scroll.is_animating())
+    }
+
     /// Advance body and TOC sidebar smooth-scroll animations by `dt_secs`.
     /// Returns `(moved, still_animating)`.
     pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {

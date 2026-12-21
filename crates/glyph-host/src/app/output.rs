@@ -107,6 +107,9 @@ pub(super) struct OutputState {
     pub(super) probe_redraw_pending: bool,
     pub(super) scene_dump: Option<SceneDump>,
     pub(super) last_frame_at: Option<Instant>,
+    /// Monotonic timestamp of the last render-time per-output animation step on this output
+    /// (`None` when idle so the opening frame of a new animation seeds cleanly with <= 1 refresh).
+    pub(super) last_anim_step: Option<Instant>,
     /// The last frame here came straight after another (no idle wait between).
     pub(super) continuous_frame: bool,
     pub(super) cursor: Option<CursorIcon>,
@@ -133,6 +136,7 @@ impl OutputState {
             probe_redraw_pending: false,
             scene_dump: None,
             last_frame_at: None,
+            last_anim_step: None,
             continuous_frame: false,
             cursor: None,
             dock_scroll_bounds: DockListScrollBounds::default(),
@@ -226,6 +230,7 @@ mod tests {
             probe_redraw_pending: true,
             scene_dump: None,
             last_frame_at: Some(Instant::now()),
+            last_anim_step: None,
             continuous_frame: true,
             cursor: Some(CursorIcon::Grab),
             dock_scroll_bounds: DockListScrollBounds {

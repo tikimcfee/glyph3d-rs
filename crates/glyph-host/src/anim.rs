@@ -211,6 +211,119 @@ impl WindowAnimator {
         self.entries.remove(&id);
     }
 
+    /// Whether any currently shown window on `output` has an unsettled pose, bounds, clip, or
+    /// opacity animation (or needs an initial spawn / tab-reveal step).
+    #[must_use]
+    pub fn has_pending_for_output(
+        &self,
+        wm: &WmState,
+        output: OutputId,
+        direct_drag_window: Option<WindowId>,
+    ) -> bool {
+        if !self.config.enabled {
+            return false;
+        }
+        for (&id, win) in &wm.windows {
+            if !wm.window_shown(id) {
+                continue;
+            }
+            let on_output = wm
+                .window_workspace
+                .get(&id)
+                .and_then(|ws| wm.workspaces.get(ws))
+                .is_some_and(|ws| ws.output == output);
+            if !on_output {
+                continue;
+            }
+            let target_clip = target_clip_bounds(win);
+            let Some(entry) = self.entries.get(&id) else {
+                if direct_drag_window != Some(id) {
+                    return true;
+                }
+                continue;
+            };
+            if !entry.was_visible {
+                return true;
+            }
+            if vec3_pending(entry.pose.translation, win.pose.translation)
+                || quat_pending(entry.pose.rotation, win.pose.rotation)
+                || scalar_pending(entry.pose.scale, win.pose.scale)
+                || scalar_pending(entry.bounds.width, win.bounds.width)
+                || scalar_pending(entry.bounds.height, win.bounds.height)
+                || scalar_pending(entry.bounds.depth, win.bounds.depth)
+                || scalar_pending(entry.clip_bounds.width, target_clip.width)
+                || scalar_pending(entry.clip_bounds.height, target_clip.height)
+                || scalar_pending(entry.clip_bounds.depth, target_clip.depth)
+                || scalar_pending(entry.opacity, win.opacity)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Synchronize and step window animations belonging ONLY to `output` by `dt_secs`, leaving
+    /// windows on all other outputs completely untouched (for render-time mixed-rate stepping).
+    /// Prunes entries for windows that no longer exist in `wm`.
+    ///
+    /// Returns `true` if any visible window on `output` moved under non-direct easing.
+    pub fn sync_and_step_output(
+        &mut self,
+        wm: &WmState,
+        output: OutputId,
+        dt_secs: f32,
+        direct_drag_window: Option<WindowId>,
+    ) -> bool {
+        if !self.config.enabled {
+            self.snap_output(wm, output);
+            self.entries.retain(|id, _| wm.windows.contains_key(id));
+            return false;
+        }
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.min(0.1)
+        } else {
+            0.0
+        };
+        let alpha_pose = 1.0 - (-self.config.pose_ease_rate * dt).exp();
+        let alpha_opacity = 1.0 - (-self.config.opacity_ease_rate * dt).exp();
+        let geom_snap = self.config.geom_snap_px;
+        let spawn_y = self.config.spawn_y_offset;
+        let spawn_z = self.config.spawn_z_offset;
+        let tab_reveal = self.config.tab_reveal_opacity;
+        let frame = self.frame;
+
+        let params = StepParams {
+            frame,
+            alpha_pose,
+            alpha_opacity,
+            geom_snap,
+            spawn_y,
+            spawn_z,
+            tab_reveal,
+        };
+
+        let mut animating = false;
+        for (&id, win) in &wm.windows {
+            let on_output = wm
+                .window_workspace
+                .get(&id)
+                .and_then(|ws| wm.workspaces.get(ws))
+                .is_some_and(|ws| ws.output == output);
+            if !on_output {
+                continue;
+            }
+            let is_direct = direct_drag_window == Some(id);
+            let shown = wm.window_shown(id);
+            let win_moved =
+                step_one_window(&mut self.entries, id, win, is_direct || !shown, params);
+            if win_moved && !is_direct && shown {
+                animating = true;
+            }
+        }
+        self.entries.retain(|id, _| wm.windows.contains_key(id));
+        animating
+    }
+
     /// Synchronize with `wm`, step all window animations by `dt_secs`, snap `direct_drag_window`
     /// 1:1 with zero lag, and prune closed windows.
     ///
@@ -222,6 +335,7 @@ impl WindowAnimator {
     ///
     /// Returns `(animating, moved_outputs)` where `moved_outputs` lists each unique [`OutputId`]
     /// that currently shows a window whose animated pose, bounds, or opacity changed on this tick.
+    #[cfg(test)]
     pub fn sync_and_step_outputs(
         &mut self,
         wm: &WmState,
@@ -239,12 +353,15 @@ impl WindowAnimator {
         } else {
             0.0
         };
-        let alpha_pose = 1.0 - (-self.config.pose_ease_rate * dt).exp();
-        let alpha_opacity = 1.0 - (-self.config.opacity_ease_rate * dt).exp();
-        let geom_snap = self.config.geom_snap_px;
-        let spawn_y = self.config.spawn_y_offset;
-        let spawn_z = self.config.spawn_z_offset;
-        let tab_reveal = self.config.tab_reveal_opacity;
+        let params = StepParams {
+            frame,
+            alpha_pose: 1.0 - (-self.config.pose_ease_rate * dt).exp(),
+            alpha_opacity: 1.0 - (-self.config.opacity_ease_rate * dt).exp(),
+            geom_snap: self.config.geom_snap_px,
+            spawn_y: self.config.spawn_y_offset,
+            spawn_z: self.config.spawn_z_offset,
+            tab_reveal: self.config.tab_reveal_opacity,
+        };
 
         let mut animating = false;
         let mut moved_outputs = Vec::new();
@@ -256,129 +373,7 @@ impl WindowAnimator {
                 .get(&id)
                 .and_then(|ws| wm.workspaces.get(ws))
                 .map(|ws| ws.output);
-            let target_clip = target_clip_bounds(win);
-
-            let entry = self.entries.entry(id).or_insert_with(|| {
-                if is_direct || !win.visible {
-                    WindowAnimState {
-                        pose: win.pose,
-                        bounds: win.bounds,
-                        clip_bounds: target_clip,
-                        opacity: win.opacity,
-                        was_visible: win.visible,
-                        last_seen_frame: frame,
-                    }
-                } else {
-                    let mut spawn_pose = win.pose;
-                    spawn_pose.translation += Vec3::new(0.0, spawn_y, spawn_z);
-                    WindowAnimState {
-                        pose: spawn_pose,
-                        bounds: win.bounds,
-                        clip_bounds: target_clip,
-                        opacity: 0.0,
-                        was_visible: true,
-                        last_seen_frame: frame,
-                    }
-                }
-            });
-            entry.last_seen_frame = frame;
-
-            // Hidden windows (inactive tabs) track WM state silently without waking the loop.
-            if !win.visible {
-                entry.pose = win.pose;
-                entry.bounds = win.bounds;
-                entry.clip_bounds = target_clip;
-                entry.opacity = win.opacity;
-                entry.was_visible = false;
-                continue;
-            }
-
-            // Tab reveal transition: start at a subtle cross-fade opacity without flying in from Z.
-            if !entry.was_visible {
-                entry.was_visible = true;
-                entry.pose = win.pose;
-                entry.bounds = win.bounds;
-                entry.clip_bounds = target_clip;
-                if is_direct {
-                    entry.opacity = win.opacity;
-                } else {
-                    entry.opacity = (win.opacity * tab_reveal).min(win.opacity);
-                }
-            }
-
-            let mut win_moved = false;
-            if is_direct {
-                // Direct pointer manipulation snaps 1:1 with zero rubber-band lag (sanitizing
-                // non-finite targets so NaN never latches or corrupts).
-                win_moved |= snap_vec3(&mut entry.pose.translation, win.pose.translation);
-                win_moved |= snap_quat(&mut entry.pose.rotation, win.pose.rotation);
-                win_moved |= snap_scalar(&mut entry.pose.scale, win.pose.scale);
-                win_moved |= snap_scalar(&mut entry.bounds.width, win.bounds.width);
-                win_moved |= snap_scalar(&mut entry.bounds.height, win.bounds.height);
-                win_moved |= snap_scalar(&mut entry.bounds.depth, win.bounds.depth);
-                win_moved |= snap_scalar(&mut entry.clip_bounds.width, target_clip.width);
-                win_moved |= snap_scalar(&mut entry.clip_bounds.height, target_clip.height);
-                win_moved |= snap_scalar(&mut entry.clip_bounds.depth, target_clip.depth);
-                win_moved |= snap_scalar(&mut entry.opacity, win.opacity);
-            } else {
-                win_moved |= step_vec3(
-                    &mut entry.pose.translation,
-                    win.pose.translation,
-                    alpha_pose,
-                    geom_snap,
-                );
-                win_moved |= step_quat(
-                    &mut entry.pose.rotation,
-                    win.pose.rotation,
-                    alpha_pose,
-                    ROTATION_SNAP_RAD,
-                );
-                win_moved |= step_scalar(
-                    &mut entry.pose.scale,
-                    win.pose.scale,
-                    alpha_pose,
-                    SCALE_SNAP,
-                );
-                win_moved |= step_scalar(
-                    &mut entry.bounds.width,
-                    win.bounds.width,
-                    alpha_pose,
-                    geom_snap,
-                );
-                win_moved |= step_scalar(
-                    &mut entry.bounds.height,
-                    win.bounds.height,
-                    alpha_pose,
-                    geom_snap,
-                );
-                win_moved |= step_scalar(
-                    &mut entry.bounds.depth,
-                    win.bounds.depth,
-                    alpha_pose,
-                    geom_snap,
-                );
-                win_moved |= step_scalar(
-                    &mut entry.clip_bounds.width,
-                    target_clip.width,
-                    alpha_pose,
-                    geom_snap,
-                );
-                win_moved |= step_scalar(
-                    &mut entry.clip_bounds.height,
-                    target_clip.height,
-                    alpha_pose,
-                    geom_snap,
-                );
-                win_moved |= step_scalar(
-                    &mut entry.clip_bounds.depth,
-                    target_clip.depth,
-                    alpha_pose,
-                    geom_snap,
-                );
-                win_moved |=
-                    step_scalar(&mut entry.opacity, win.opacity, alpha_opacity, OPACITY_SNAP);
-            }
-
+            let win_moved = step_one_window(&mut self.entries, id, win, is_direct, params);
             if win_moved {
                 if !is_direct {
                     animating = true;
@@ -441,6 +436,162 @@ impl WindowAnimator {
             opacity: entry.opacity,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct StepParams {
+    frame: u64,
+    alpha_pose: f32,
+    alpha_opacity: f32,
+    geom_snap: f32,
+    spawn_y: f32,
+    spawn_z: f32,
+    tab_reveal: f32,
+}
+
+fn step_one_window(
+    entries: &mut HashMap<WindowId, WindowAnimState>,
+    id: WindowId,
+    win: &Window,
+    snap_directly: bool,
+    p: StepParams,
+) -> bool {
+    let target_clip = target_clip_bounds(win);
+    let entry = entries.entry(id).or_insert_with(|| {
+        if snap_directly || !win.visible {
+            WindowAnimState {
+                pose: win.pose,
+                bounds: win.bounds,
+                clip_bounds: target_clip,
+                opacity: win.opacity,
+                was_visible: win.visible,
+                last_seen_frame: p.frame,
+            }
+        } else {
+            let mut spawn_pose = win.pose;
+            spawn_pose.translation += Vec3::new(0.0, p.spawn_y, p.spawn_z);
+            WindowAnimState {
+                pose: spawn_pose,
+                bounds: win.bounds,
+                clip_bounds: target_clip,
+                opacity: 0.0,
+                was_visible: true,
+                last_seen_frame: p.frame,
+            }
+        }
+    });
+    entry.last_seen_frame = p.frame;
+
+    // Hidden windows (inactive tabs) track WM state silently without waking the loop.
+    if !win.visible {
+        entry.pose = win.pose;
+        entry.bounds = win.bounds;
+        entry.clip_bounds = target_clip;
+        entry.opacity = win.opacity;
+        entry.was_visible = false;
+        return false;
+    }
+
+    // Tab reveal transition: start at a subtle cross-fade opacity without flying in from Z.
+    if !entry.was_visible {
+        entry.was_visible = true;
+        entry.pose = win.pose;
+        entry.bounds = win.bounds;
+        entry.clip_bounds = target_clip;
+        if snap_directly {
+            entry.opacity = win.opacity;
+        } else {
+            entry.opacity = (win.opacity * p.tab_reveal).min(win.opacity);
+        }
+    }
+
+    let mut win_moved = false;
+    if snap_directly {
+        win_moved |= snap_vec3(&mut entry.pose.translation, win.pose.translation);
+        win_moved |= snap_quat(&mut entry.pose.rotation, win.pose.rotation);
+        win_moved |= snap_scalar(&mut entry.pose.scale, win.pose.scale);
+        win_moved |= snap_scalar(&mut entry.bounds.width, win.bounds.width);
+        win_moved |= snap_scalar(&mut entry.bounds.height, win.bounds.height);
+        win_moved |= snap_scalar(&mut entry.bounds.depth, win.bounds.depth);
+        win_moved |= snap_scalar(&mut entry.clip_bounds.width, target_clip.width);
+        win_moved |= snap_scalar(&mut entry.clip_bounds.height, target_clip.height);
+        win_moved |= snap_scalar(&mut entry.clip_bounds.depth, target_clip.depth);
+        win_moved |= snap_scalar(&mut entry.opacity, win.opacity);
+    } else {
+        win_moved |= step_vec3(
+            &mut entry.pose.translation,
+            win.pose.translation,
+            p.alpha_pose,
+            p.geom_snap,
+        );
+        win_moved |= step_quat(
+            &mut entry.pose.rotation,
+            win.pose.rotation,
+            p.alpha_pose,
+            ROTATION_SNAP_RAD,
+        );
+        win_moved |= step_scalar(
+            &mut entry.pose.scale,
+            win.pose.scale,
+            p.alpha_pose,
+            SCALE_SNAP,
+        );
+        win_moved |= step_scalar(
+            &mut entry.bounds.width,
+            win.bounds.width,
+            p.alpha_pose,
+            p.geom_snap,
+        );
+        win_moved |= step_scalar(
+            &mut entry.bounds.height,
+            win.bounds.height,
+            p.alpha_pose,
+            p.geom_snap,
+        );
+        win_moved |= step_scalar(
+            &mut entry.bounds.depth,
+            win.bounds.depth,
+            p.alpha_pose,
+            p.geom_snap,
+        );
+        win_moved |= step_scalar(
+            &mut entry.clip_bounds.width,
+            target_clip.width,
+            p.alpha_pose,
+            p.geom_snap,
+        );
+        win_moved |= step_scalar(
+            &mut entry.clip_bounds.height,
+            target_clip.height,
+            p.alpha_pose,
+            p.geom_snap,
+        );
+        win_moved |= step_scalar(
+            &mut entry.clip_bounds.depth,
+            target_clip.depth,
+            p.alpha_pose,
+            p.geom_snap,
+        );
+        win_moved |= step_scalar(
+            &mut entry.opacity,
+            win.opacity,
+            p.alpha_opacity,
+            OPACITY_SNAP,
+        );
+    }
+    win_moved
+}
+
+fn scalar_pending(cur: f32, target: f32) -> bool {
+    target.is_finite() && (!cur.is_finite() || cur != target)
+}
+
+fn vec3_pending(cur: Vec3, target: Vec3) -> bool {
+    target.is_finite() && (!cur.is_finite() || cur != target)
+}
+
+fn quat_pending(cur: glam::Quat, target: glam::Quat) -> bool {
+    target.is_finite() && (!cur.is_finite() || cur != target)
 }
 
 fn snap_scalar(cur: &mut f32, target: f32) -> bool {
@@ -967,5 +1118,52 @@ mod tests {
             mid_w3,
             "snap_output(out1) must not disturb easing windows on out2 ({out2:?})"
         );
+    }
+
+    #[test]
+    fn sync_and_step_output_isolates_sibling_outputs_and_preserves_their_entries() {
+        let mut wm = WmState::new();
+        let (out1, ws1) = wm.add_output("out-fast", (1280.0, 800.0), 1.0);
+        let (out2, ws2) = wm.add_output("out-slow", (1280.0, 800.0), 1.0);
+
+        let open_on = |wm: &mut WmState, ws: WorkspaceId, sid: u64, title: &str| {
+            let mut spec = WindowSpec::new(SurfaceId(sid), title, "term");
+            spec.workspace = Some(ws);
+            wm.open_window(spec).unwrap()
+        };
+        let w1 = open_on(&mut wm, ws1, 1, "a1");
+        let _w1b = open_on(&mut wm, ws1, 2, "a2");
+        let w2 = open_on(&mut wm, ws2, 3, "b1");
+        let _w2b = open_on(&mut wm, ws2, 4, "b2");
+
+        let mut anim = WindowAnimator::new();
+        anim.snap_all(&wm);
+        assert!(!anim.has_pending_for_output(&wm, out1, None));
+        assert!(!anim.has_pending_for_output(&wm, out2, None));
+
+        // Trigger layout transitions on BOTH outputs.
+        wm.dispatch(WmAction::FocusWindow(w1));
+        wm.dispatch(WmAction::ToggleFullscreen);
+        wm.dispatch(WmAction::FocusWindow(w2));
+        wm.dispatch(WmAction::ToggleFullscreen);
+        assert!(anim.has_pending_for_output(&wm, out1, None));
+        assert!(anim.has_pending_for_output(&wm, out2, None));
+
+        let w1_before = anim.visual_window(&wm.windows[&w1]).bounds.width;
+        let w2_before = anim.visual_window(&wm.windows[&w2]).bounds.width;
+
+        // Stepping ONLY out1 advances w1 and leaves w2's entry completely untouched (and not pruned!).
+        assert!(anim.sync_and_step_output(&wm, out1, 1.0 / 240.0, None));
+        assert!(anim.visual_window(&wm.windows[&w1]).bounds.width > w1_before);
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w2]).bounds.width,
+            w2_before,
+            "stepping out1 must not step or prune out2's animated window"
+        );
+        assert!(anim.has_pending_for_output(&wm, out2, None));
+
+        // Now stepping out2 advances w2 by its own 60 Hz dt.
+        assert!(anim.sync_and_step_output(&wm, out2, 1.0 / 60.0, None));
+        assert!(anim.visual_window(&wm.windows[&w2]).bounds.width > w2_before);
     }
 }

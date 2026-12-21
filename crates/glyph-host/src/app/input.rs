@@ -1203,6 +1203,9 @@ impl StageApp {
     pub(super) fn on_output_occluded(&mut self, output_id: OutputId, occluded: bool) {
         self.screens.set_occluded(output_id, occluded);
         if occluded {
+            if let Some(out) = self.outputs.get_mut(&output_id) {
+                out.last_anim_step = None;
+            }
             self.clear_pending_latencies_for_output(output_id);
         }
     }

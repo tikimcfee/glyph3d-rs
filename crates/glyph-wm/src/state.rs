@@ -2555,6 +2555,25 @@ impl WmState {
     /// Ease every workspace's view offset toward its target by `dt_secs`, re-placing the windows
     /// that scrolled (no configures: sizes are unchanged). Whether any view is still moving.
     pub fn tick(&mut self, dt_secs: f32) -> bool {
+        self.tick_workspaces(None, dt_secs)
+    }
+
+    /// Ease only `output`'s workspaces' view offsets toward their targets by `dt_secs`, re-placing
+    /// scrolled windows on `output` alone so mixed-rate multi-output hosts never wake or double-step
+    /// sibling outputs. Returns whether any workspace on `output` is still moving.
+    pub fn tick_output(&mut self, output: OutputId, dt_secs: f32) -> bool {
+        self.tick_workspaces(Some(output), dt_secs)
+    }
+
+    /// Whether any workspace owned by `output` currently has an unsettled `view_offset` animation.
+    #[must_use]
+    pub fn has_pending_view_animation(&self, output: OutputId) -> bool {
+        self.workspaces
+            .values()
+            .any(|ws| ws.output == output && (ws.target_view_offset - ws.view_offset) != 0.0)
+    }
+
+    fn tick_workspaces(&mut self, filter_output: Option<OutputId>, dt_secs: f32) -> bool {
         let ease = if self.view_ease_rate.is_finite() && self.view_ease_rate > 0.0 {
             self.view_ease_rate
         } else {
@@ -2572,6 +2591,9 @@ impl WmState {
         let mut moved_overflow = Vec::new();
         let mut animating = false;
         for ws in self.workspaces.values_mut() {
+            if filter_output.is_some_and(|out| ws.output != out) {
+                continue;
+            }
             let diff = ws.target_view_offset - ws.view_offset;
             if diff == 0.0 {
                 continue;

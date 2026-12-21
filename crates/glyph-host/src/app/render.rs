@@ -316,7 +316,7 @@ pub(super) fn handle_acquire_failure(
     }
     match outcome {
         AcquireOutcome::Lost | AcquireOutcome::Outdated => {
-            state.next_slot = None;
+            state.sync.clear_phase_anchors();
             let cause = match outcome {
                 AcquireOutcome::Lost => AcquireHoldCause::Lost,
                 AcquireOutcome::Outdated => AcquireHoldCause::Outdated,
@@ -347,7 +347,7 @@ pub(super) fn handle_acquire_failure(
             }
         }
         AcquireOutcome::Timeout => {
-            state.next_slot = None;
+            state.sync.clear_phase_anchors();
             state.consecutive_acquire_timeouts =
                 state.consecutive_acquire_timeouts.saturating_add(1);
             let count = state.consecutive_acquire_timeouts;
@@ -1303,6 +1303,10 @@ impl StageApp {
             log_acquire_event(output_id, ev);
         }
         if preflight.is_none() {
+            self.screens.sync_output_display_link(output_id);
+            if let Some(out) = self.outputs.get_mut(&output_id) {
+                out.last_anim_step = None;
+            }
             self.clear_pending_latencies_for_output(output_id);
         }
         preflight
@@ -1358,7 +1362,11 @@ impl StageApp {
         for ev in logs {
             log_acquire_event(output_id, ev);
         }
+        self.screens.sync_output_display_link(output_id);
         if !self.screens.is_output_renderable(output_id) {
+            if let Some(out) = self.outputs.get_mut(&output_id) {
+                out.last_anim_step = None;
+            }
             self.clear_pending_latencies_for_output(output_id);
         }
         if recovery.reconfigure {
@@ -1372,10 +1380,17 @@ impl StageApp {
         recovery
     }
 
-    /// Shared preflight + presentation forward pass prelude executed by `render_output` and
-    /// headless present / acquire-failure test entry points.
-    fn prepare_output_frame(&mut self, output_id: OutputId) -> Option<PreparedOutputFrame> {
+    /// Shared preflight + render-time animation step + presentation forward pass prelude executed
+    /// by `render_output` and headless present / acquire-failure test entry points.
+    fn prepare_output_frame(
+        &mut self,
+        output_id: OutputId,
+        render_now: Instant,
+    ) -> Option<PreparedOutputFrame> {
         let preflight = self.render_output_preflight(output_id)?;
+        // Step animated poses right before drawing `output_id` (real VSync-to-VSync `dt`, never
+        // `AboutToWait` `dt ≈ 1 ms` right after the previous present).
+        self.step_animations_for_output(output_id, render_now);
         let hud_t0 = Instant::now();
         self.sync_text_render_config();
         let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(output_id);
@@ -1407,6 +1422,7 @@ impl StageApp {
     }
 
     pub(super) fn render_output(&mut self, output_id: OutputId) {
+        let render_now = Instant::now();
         let Some(PreparedOutputFrame {
             prepared,
             world_active,
@@ -1414,7 +1430,7 @@ impl StageApp {
             elapsed,
             hud_build_ms,
             reconfigure_before_acquire,
-        }) = self.prepare_output_frame(output_id)
+        }) = self.prepare_output_frame(output_id, render_now)
         else {
             return;
         };
@@ -1442,12 +1458,10 @@ impl StageApp {
             }
         };
         let acquire_end = Instant::now();
-        let acquire_ms = acquire_end
-            .saturating_duration_since(acquire_t0)
-            .as_secs_f64()
-            * 1000.0;
+        let acquire_duration = acquire_end.saturating_duration_since(acquire_t0);
+        let acquire_ms = acquire_duration.as_secs_f64() * 1000.0;
         self.screens
-            .note_output_acquire_completed(output_id, acquire_end);
+            .note_output_acquire_completed(output_id, acquire_end, acquire_duration);
 
         let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
@@ -1517,6 +1531,7 @@ impl StageApp {
         let present_ms = present_t0.elapsed().as_secs_f64() * 1000.0;
         self.finish_presented_output(
             output_id,
+            Instant::now(),
             &prepared,
             dump,
             hud_build_ms,
@@ -1558,9 +1573,10 @@ impl StageApp {
     }
 
     /// Complete post-present bookkeeping for `output_id` after `gpu.queue.present(frame_tex)`:
-    /// clears `needs_redraw` (and resets bounded acquire-timeout retries), grants
-    /// `frame_presented()` ONLY to terminals in `prepared`, flushes GPU releases, records frame
-    /// metrics/probes, and completes Wayland frame callbacks for `prepared`.
+    /// runs [`OutputSyncState::on_presented`] (Wayland animation re-arm, DisplayLink `last_present_t`
+    /// / unpause, or TimerPaced animation slot defer), resets bounded acquire-timeout retries,
+    /// grants `frame_presented()` ONLY to terminals in `prepared`, flushes GPU releases, records
+    /// frame metrics/probes, and completes Wayland frame callbacks for `prepared`.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal post-present bookkeeping taking the phase timings collected in render_output"
@@ -1568,6 +1584,7 @@ impl StageApp {
     pub(super) fn finish_presented_output(
         &mut self,
         output_id: OutputId,
+        presented_at: Instant,
         prepared: &[PreparedWindow],
         dump: Option<glyph_compose::SceneDump>,
         hud_build_ms: f64,
@@ -1575,8 +1592,17 @@ impl StageApp {
         compose_ms: f64,
         present_ms: f64,
     ) {
-        let presented_at = Instant::now();
-        self.screens.note_output_presented(output_id);
+        let still_animating = self.output_has_pending_animation(output_id, presented_at);
+        if !still_animating {
+            if let Some(out) = self.outputs.get_mut(&output_id) {
+                out.last_anim_step = None;
+            }
+        }
+        if !self.dock.is_scroll_animating() {
+            self.last_global_anim_step = None;
+        }
+        self.screens
+            .note_output_presented_at(output_id, presented_at, still_animating);
         self.grant_presented_terminals(prepared, presented_at, true);
         self.clear_pending_latencies_for_hidden_on_output(output_id);
 
@@ -1584,7 +1610,7 @@ impl StageApp {
         self.flush_completed_gpu_releases();
         let gpu_release_ms = rel_t0.elapsed().as_secs_f64() * 1000.0;
 
-        let frame_now = Instant::now();
+        let frame_now = presented_at;
         let (prev_frame_at, was_continuous) = match self.outputs.get_mut(&output_id) {
             Some(out) => {
                 if dump.is_some() {
@@ -1592,7 +1618,7 @@ impl StageApp {
                 }
                 let was = (out.last_frame_at, out.continuous_frame);
                 out.last_frame_at = Some(frame_now);
-                out.continuous_frame = self.prev_control_flow_poll;
+                out.continuous_frame = still_animating;
                 was
             }
             None => (None, false),
@@ -1643,33 +1669,46 @@ impl StageApp {
         }
     }
 
-    /// Headless test entry point executing the exact production preflight, forward pass,
-    /// pre-acquire recovery reconfigure, acquire-slot anchoring, and post-present grant/bookkeeping
-    /// path for `output_id` without a live OS swapchain.
+    /// Headless test entry point executing the exact production preflight, render-time animation
+    /// step, forward pass, pre-acquire recovery reconfigure, acquire-slot anchoring, and
+    /// post-present grant/bookkeeping path for `output_id` without a live OS swapchain.
     #[cfg(test)]
     pub(super) fn present_output_for_test(&mut self, output_id: OutputId) -> Option<Vec<WindowId>> {
         self.present_output_at_for_test(output_id, Instant::now())
     }
 
-    /// Like [`Self::present_output_for_test`], anchoring `next_slot` at an explicit `acquire_end`
-    /// instant for deterministic zero-sleep frame-pacer tests.
+    /// Like [`Self::present_output_for_test`], anchoring `next_slot` and render-time animation
+    /// stepping at an explicit `acquire_end` instant for deterministic zero-sleep tests.
     #[cfg(test)]
     pub(super) fn present_output_at_for_test(
         &mut self,
         output_id: OutputId,
         acquire_end: Instant,
     ) -> Option<Vec<WindowId>> {
-        let frame = self.prepare_output_frame(output_id)?;
+        self.present_output_with_acquire_for_test(output_id, acquire_end, std::time::Duration::ZERO)
+    }
+
+    /// Like [`Self::present_output_at_for_test`], with an explicit `acquire_duration` to test
+    /// `TimerPaced`'s `acquire_ms > 0.25 * refresh` VSync phase-snap threshold deterministically.
+    #[cfg(test)]
+    pub(super) fn present_output_with_acquire_for_test(
+        &mut self,
+        output_id: OutputId,
+        acquire_end: Instant,
+        acquire_duration: std::time::Duration,
+    ) -> Option<Vec<WindowId>> {
+        let frame = self.prepare_output_frame(output_id, acquire_end)?;
         self.apply_pre_acquire_reconfigure(output_id, frame.reconfigure_before_acquire);
         self.screens
-            .note_output_acquire_completed(output_id, acquire_end);
+            .note_output_acquire_completed(output_id, acquire_end, acquire_duration);
         let drawn: Vec<WindowId> = frame.prepared.iter().map(|pw| pw.id).collect();
         self.finish_presented_output(
             output_id,
+            acquire_end,
             &frame.prepared,
             None,
             frame.hud_build_ms,
-            0.0,
+            acquire_duration.as_secs_f64() * 1000.0,
             0.0,
             0.0,
         );
@@ -1685,7 +1724,7 @@ impl StageApp {
         output_id: OutputId,
         acquired: wgpu::CurrentSurfaceTexture,
     ) -> Option<AcquireRecovery> {
-        let frame = self.prepare_output_frame(output_id)?;
+        let frame = self.prepare_output_frame(output_id, Instant::now())?;
         self.apply_pre_acquire_reconfigure(output_id, frame.reconfigure_before_acquire);
         let outcome = classify_surface_acquire(acquired)
             .expect_err("render_output_acquire_failure_for_test expects a failed acquire outcome");
@@ -1701,7 +1740,7 @@ impl StageApp {
         acquired: wgpu::CurrentSurfaceTexture,
         mid_acquire: impl FnOnce(&mut Self),
     ) -> Option<AcquireRecovery> {
-        let frame = self.prepare_output_frame(output_id)?;
+        let frame = self.prepare_output_frame(output_id, Instant::now())?;
         self.apply_pre_acquire_reconfigure(output_id, frame.reconfigure_before_acquire);
         mid_acquire(self);
         let outcome = classify_surface_acquire(acquired).expect_err(
@@ -2404,8 +2443,8 @@ mod tests {
         logs.clear();
         let _ = handle_acquire_failure(&mut state, AcquireOutcome::Lost, &mut logs);
         let _ = handle_acquire_failure(&mut state, AcquireOutcome::Timeout, &mut logs);
-        let (redraw, occ_events) = state.set_occluded(false);
-        assert!(redraw);
+        let (eff, occ_events) = state.set_occluded(false);
+        assert!(eff.request_redraw);
         assert_eq!(
             occ_events.into_iter().flatten().collect::<Vec<_>>(),
             vec![AcquireLogEvent::TimeoutRunEnded {
@@ -2443,16 +2482,16 @@ mod tests {
         // R4: `on_resized(..., already_reconfigured = true)` skips pre-acquire reconfigure,
         // while `already_reconfigured = false` preserves it for Lost/Outdated/Validation only.
         let _ = state.enter_acquire_hold(AcquireHoldCause::Outdated);
-        let (redraw, _) = state.on_resized((1400, 900), false, true);
-        assert!(redraw);
+        let (eff, _) = state.on_resized((1400, 900), false, true);
+        assert!(eff.request_redraw);
         assert!(!state.reconfigure_before_retry);
         let _ = state.enter_acquire_hold(AcquireHoldCause::Outdated);
-        let (redraw, _) = state.on_resized((1400, 900), true, false);
-        assert!(redraw);
+        let (eff, _) = state.on_resized((1400, 900), true, false);
+        assert!(eff.request_redraw);
         assert!(state.reconfigure_before_retry);
         let _ = state.enter_acquire_hold(AcquireHoldCause::Occluded);
-        let (redraw, _) = state.on_resized((1400, 900), true, false);
-        assert!(redraw);
+        let (eff, _) = state.on_resized((1400, 900), true, false);
+        assert!(eff.request_redraw);
         assert!(!state.reconfigure_before_retry);
     }
 
