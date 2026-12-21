@@ -279,6 +279,18 @@ impl StageApp {
                     {
                         any_changed = true;
                     }
+                    // Clear terminal latency stamps for hidden or non-renderable outputs so a
+                    // screen arriving while hidden/occluded never spikes `cells_to_present` when
+                    // revealed later.
+                    let is_shown_renderable = self
+                        .shown_output_of_surface(surface)
+                        .is_some_and(|out_id| self.screens.is_output_renderable(out_id));
+                    if !is_shown_renderable {
+                        if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&surface)
+                        {
+                            term.clear_pending_latencies();
+                        }
+                    }
                 }
                 SurfaceMessage::UpdateMeta {
                     surface,

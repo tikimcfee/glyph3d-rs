@@ -1990,6 +1990,61 @@ fn format_inspect_human(val: &serde_json::Value) -> String {
         f("render_ms_max").unwrap_or(0.0),
         f("render_ms_avg").unwrap_or(0.0),
     ));
+    let has_pacing = u("overpaced").is_some()
+        || u("acquire_blocked").is_some()
+        || u("gated").is_some()
+        || val.get("dt_burst").is_some();
+    if has_pacing {
+        let dt_burst_part = match val.get("dt_burst").and_then(serde_json::Value::as_object) {
+            Some(dt) => {
+                let df = |k: &str| dt.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                format!(
+                    "  dt_burst(p50={:.2} p95={:.2} max={:.2} ms)",
+                    df("p50_ms"),
+                    df("p95_ms"),
+                    df("max_ms"),
+                )
+            }
+            None => String::new(),
+        };
+        out.push_str(&format!(
+            "  pacing:     overpaced={}  acquire_blocked={}  gated={}{dt_burst_part}\n",
+            u("overpaced").unwrap_or(0),
+            u("acquire_blocked").unwrap_or(0),
+            u("gated").unwrap_or(0),
+        ));
+    }
+    let fmt_latency = |key: &str| {
+        val.get(key)
+            .and_then(serde_json::Value::as_object)
+            .map(|obj| {
+                let lf = |k: &str| {
+                    obj.get(k)
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0)
+                };
+                let n = obj
+                    .get("sample_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                format!(
+                    "{key}(p50={:.2} p95={:.2} max={:.2} n={n})",
+                    lf("p50_ms"),
+                    lf("p95_ms"),
+                    lf("max_ms"),
+                )
+            })
+    };
+    let lat_parts: Vec<String> = ["key_to_present", "cells_to_present"]
+        .into_iter()
+        .filter_map(fmt_latency)
+        .collect();
+    if !lat_parts.is_empty() {
+        out.push_str(&format!(
+            "  queue ms:   {}  [to queue.present]\n",
+            lat_parts.join("  ")
+        ));
+    }
     let cpu_part = match f("process_cpu_ms") {
         Some(ms) => format!("  cpu={ms:.1} ms"),
         None => String::new(),
@@ -4037,6 +4092,37 @@ mod tests {
         assert!(
             rendered.contains("1 buffered (latest [error/repo] repo refused)"),
             "{rendered}"
+        );
+        // Legacy JSON without pacing/latency fields omits pacing & queue ms lines cleanly.
+        assert!(!rendered.contains("pacing:"), "{rendered}");
+        assert!(!rendered.contains("queue ms:"), "{rendered}");
+
+        // Current JSON with pacing & latency fields renders both cleanly with queue.present basis.
+        let mut with_pacing = val;
+        with_pacing["overpaced"] = serde_json::json!(3);
+        with_pacing["acquire_blocked"] = serde_json::json!(2);
+        with_pacing["gated"] = serde_json::json!(7);
+        with_pacing["dt_burst"] = serde_json::json!({
+            "p50_ms": 16.67, "p95_ms": 17.20, "max_ms": 18.50, "avg_ms": 16.80
+        });
+        with_pacing["key_to_present"] = serde_json::json!({
+            "p50_ms": 4.20, "p95_ms": 8.10, "max_ms": 10.50, "sample_count": 32
+        });
+        with_pacing["cells_to_present"] = serde_json::json!({
+            "p50_ms": 1.20, "p95_ms": 2.40, "max_ms": 3.10, "sample_count": 64
+        });
+        let rendered_pacing = format_inspect_human(&with_pacing);
+        assert!(
+            rendered_pacing.contains(
+                "pacing:     overpaced=3  acquire_blocked=2  gated=7  dt_burst(p50=16.67 p95=17.20 max=18.50 ms)"
+            ),
+            "{rendered_pacing}"
+        );
+        assert!(
+            rendered_pacing.contains(
+                "queue ms:   key_to_present(p50=4.20 p95=8.10 max=10.50 n=32)  cells_to_present(p50=1.20 p95=2.40 max=3.10 n=64)  [to queue.present]"
+            ),
+            "{rendered_pacing}"
         );
     }
 

@@ -863,8 +863,9 @@ impl StageApp {
             },
         )?;
         let bytes = write_png_atomic(&path, width, height, rgba)?;
-        // A capture counts as a presented frame for the terminals it drew.
-        self.grant_presented_terminals(&prepared);
+        // A capture counts as a presented frame for the terminals it drew (without recording
+        // PNG-encode time into swapchain queue-present latency rings).
+        self.grant_presented_terminals(&prepared, Instant::now(), false);
         Ok(serde_json::json!({
             "output_id": target_out.0,
             "path": path.display().to_string(),
@@ -1452,15 +1453,33 @@ impl StageApp {
         );
     }
 
-    /// Grant `frame_presented()` to every live terminal drawn in `prepared`. Never grants for
-    /// terminals outside `prepared`.
-    pub(super) fn grant_presented_terminals(&self, prepared: &[PreparedWindow]) {
+    /// Grant `frame_presented()` to every live terminal drawn in `prepared` and (when
+    /// `record_latencies` is `true`, i.e. a swapchain present rather than a PNG capture) record
+    /// terminal `key_to_present` / `cells_to_present` queue-present latencies into
+    /// [`StageMetrics`]. Never grants for terminals outside `prepared`.
+    pub(super) fn grant_presented_terminals(
+        &mut self,
+        prepared: &[PreparedWindow],
+        presented_at: Instant,
+        record_latencies: bool,
+    ) {
         for pw in prepared {
             let Some(sid) = self.wm.windows.get(&pw.id).map(|w| w.surface) else {
                 continue;
             };
-            if let Some(HostProvider::Terminal(term)) = self.providers.get(&sid) {
+            if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
                 term.frame_presented();
+                if record_latencies {
+                    let (key_ms, cells_ms) = term.take_presented_latencies(presented_at);
+                    if let Some(ms) = key_ms {
+                        self.metrics.record_key_to_present_ms(ms);
+                    }
+                    if let Some(ms) = cells_ms {
+                        self.metrics.record_cells_to_present_ms(ms);
+                    }
+                } else {
+                    term.clear_pending_latencies();
+                }
             }
         }
     }
@@ -1483,8 +1502,9 @@ impl StageApp {
         compose_ms: f64,
         present_ms: f64,
     ) {
+        let presented_at = Instant::now();
         self.screens.note_output_presented(output_id);
-        self.grant_presented_terminals(prepared);
+        self.grant_presented_terminals(prepared, presented_at, true);
 
         let rel_t0 = Instant::now();
         self.flush_completed_gpu_releases();
@@ -1506,6 +1526,15 @@ impl StageApp {
         let dt_ms = prev_frame_at.map_or(0.0, |prev| {
             frame_now.saturating_duration_since(prev).as_secs_f64() * 1000.0
         });
+        let refresh_ms = self
+            .screens
+            .get(output_id)
+            .and_then(|s| s.window.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|&mhz| mhz > 0)
+            .map_or(0.0, |mhz| {
+                1_000_000.0 / f64::from(mhz.clamp(30_000, 360_000))
+            });
         let phases = FramePhases {
             tick_ms: std::mem::take(&mut self.last_tick_phase_ms),
             providers_ms: std::mem::take(&mut self.last_providers_phase_ms),
@@ -1516,6 +1545,7 @@ impl StageApp {
             gpu_release_ms,
             dt_ms,
             after_idle: !was_continuous,
+            refresh_ms,
         };
         self.metrics
             .record_output_frame_phases(output_id, frame_now, phases);

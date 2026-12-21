@@ -714,9 +714,22 @@ pub struct TerminalProvider {
     /// session (which may have spent the session's `room`, even across an A -> B -> A state
     /// roundtrip that leaves the visible screen unchanged).
     took_session_news: bool,
+    /// Earliest unanswered non-modifier key press/repeat, paste, or input timestamp on this
+    /// terminal (not overwritten while active, so bursts measure from the earliest key).
+    pending_key_at: Option<Instant>,
+    /// True once a fresh `CELLS` commit arrived after `pending_key_at` (within
+    /// [`MAX_PENDING_LATENCY_AGE`]), so `key_to_present` records only real key->echo->present
+    /// cycles rather than unrelated presents or swallowed keys.
+    pending_key_echoed: bool,
+    /// Earliest unpresented fresh `CELLS` commit timestamp on this terminal.
+    pending_cells_at: Option<Instant>,
     #[cfg(test)]
     pending_test_meta: Option<(Option<String>, Option<bool>)>,
 }
+
+/// Upper bound on how long an unanswered key or unpresented commit stays eligible for
+/// `key_to_present` / `cells_to_present` latency attribution before expiring as stale.
+const MAX_PENDING_LATENCY_AGE: Duration = Duration::from_secs(5);
 
 /// What a terminal's title bar shows: its shared label, else the program's title.
 fn shown_title<'a>(label: &'a str, program_title: &'a str) -> &'a str {
@@ -848,6 +861,9 @@ impl TerminalProvider {
             unregistered: false,
             registered_emitted: false,
             took_session_news: false,
+            pending_key_at: None,
+            pending_key_echoed: false,
+            pending_cells_at: None,
             #[cfg(test)]
             pending_test_meta: None,
         }
@@ -940,6 +956,7 @@ impl TerminalProvider {
         };
         self.pointer_capture = PointerCapture::None;
         self.last_mouse_cell = None;
+        self.clear_pending_latencies();
         self.clear_selection();
         let trigger = if self.focused {
             AttachResizeTrigger::ExplicitFocus
@@ -967,6 +984,7 @@ impl TerminalProvider {
         self.displayed_scrollback_offset = 0;
         self.pending_scrollback_shift = false;
         self.last_alt_screen = false;
+        self.clear_pending_latencies();
     }
 
     /// Termd was asked to kill this terminal (`true`): the last screen stays and says so. It
@@ -1412,30 +1430,129 @@ impl TerminalProvider {
         }
     }
 
-    fn send_wire_key(&mut self, wire_key: Key) {
-        match &mut self.backend {
-            TerminalBackend::Live(session) => session.send_key(wire_key),
-            TerminalBackend::Waiting { .. } => {}
-            #[cfg(test)]
-            TerminalBackend::Mock { sent, .. } => sent.push(MockSent::Key(wire_key)),
+    fn stamp_pending_key(&mut self, now: Instant) {
+        let replace = self
+            .pending_key_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) > MAX_PENDING_LATENCY_AGE);
+        if replace {
+            self.pending_key_at = Some(now);
+            self.pending_key_echoed = false;
         }
     }
 
-    fn send_wire_input(&mut self, bytes: Vec<u8>) {
-        match &mut self.backend {
-            TerminalBackend::Live(session) => session.send_input(bytes),
-            TerminalBackend::Waiting { .. } => {}
-            #[cfg(test)]
-            TerminalBackend::Mock { sent, .. } => sent.push(MockSent::Input(bytes)),
+    fn note_fresh_cells_at(&mut self, now: Instant) {
+        let replace_cells = self
+            .pending_cells_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) > MAX_PENDING_LATENCY_AGE);
+        if replace_cells {
+            self.pending_cells_at = Some(now);
+        }
+        if let Some(key_at) = self.pending_key_at {
+            if now.saturating_duration_since(key_at) <= MAX_PENDING_LATENCY_AGE {
+                self.pending_key_echoed = true;
+            } else {
+                self.pending_key_at = None;
+                self.pending_key_echoed = false;
+            }
         }
     }
 
-    fn send_wire_paste(&mut self, text: String) {
-        match &mut self.backend {
-            TerminalBackend::Live(session) => session.send_paste(text),
-            TerminalBackend::Waiting { .. } => {}
+    /// Clear any pending key/cells latency timestamps (called on disconnect, capture, or when a
+    /// commit lands on a hidden or non-renderable output).
+    pub fn clear_pending_latencies(&mut self) {
+        self.pending_key_at = None;
+        self.pending_key_echoed = false;
+        self.pending_cells_at = None;
+    }
+
+    /// Consume and return `(key_to_present_ms, cells_to_present_ms)` as of `now` (immediately
+    /// after `gpu.queue.present()`).
+    ///
+    /// - `cells_to_present_ms` measures from the first unpresented fresh `CELLS` commit to `now`
+    ///   (dropped if older than [`MAX_PENDING_LATENCY_AGE`]).
+    /// - `key_to_present_ms` is recorded ONLY when a fresh `CELLS` commit arrived after the
+    ///   earliest unanswered key (`pending_key_echoed == true`) and within
+    ///   [`MAX_PENDING_LATENCY_AGE`], preventing unrelated redraws (such as a selection clear
+    ///   before echo) or swallowed keys from polluting the ring.
+    pub fn take_presented_latencies(&mut self, now: Instant) -> (Option<f64>, Option<f64>) {
+        let cells_ms = self
+            .pending_cells_at
+            .take()
+            .filter(|&at| now.saturating_duration_since(at) <= MAX_PENDING_LATENCY_AGE)
+            .map(|at| now.saturating_duration_since(at).as_secs_f64() * 1000.0);
+        let key_ms = if self.pending_key_echoed {
+            self.pending_key_echoed = false;
+            self.pending_key_at
+                .take()
+                .filter(|&at| now.saturating_duration_since(at) <= MAX_PENDING_LATENCY_AGE)
+                .map(|at| now.saturating_duration_since(at).as_secs_f64() * 1000.0)
+        } else {
+            if self
+                .pending_key_at
+                .is_some_and(|at| now.saturating_duration_since(at) > MAX_PENDING_LATENCY_AGE)
+            {
+                self.pending_key_at = None;
+            }
+            None
+        };
+        (key_ms, cells_ms)
+    }
+
+    fn send_wire_key(&mut self, wire_key: Key, now: Instant) {
+        let stamp =
+            wire_key.action != Some(KeyAction::Release) && !is_modifier_key_name(&wire_key.key);
+        let sent = match &mut self.backend {
+            TerminalBackend::Live(session) => {
+                session.send_key(wire_key);
+                true
+            }
+            TerminalBackend::Waiting { .. } => false,
             #[cfg(test)]
-            TerminalBackend::Mock { sent, .. } => sent.push(MockSent::Paste(text)),
+            TerminalBackend::Mock { sent, .. } => {
+                sent.push(MockSent::Key(wire_key));
+                true
+            }
+        };
+        if sent && stamp {
+            self.stamp_pending_key(now);
+        }
+    }
+
+    fn send_wire_input(&mut self, bytes: Vec<u8>, now: Instant) {
+        let stamp = !bytes.is_empty();
+        let sent = match &mut self.backend {
+            TerminalBackend::Live(session) => {
+                session.send_input(bytes);
+                true
+            }
+            TerminalBackend::Waiting { .. } => false,
+            #[cfg(test)]
+            TerminalBackend::Mock { sent, .. } => {
+                sent.push(MockSent::Input(bytes));
+                true
+            }
+        };
+        if sent && stamp {
+            self.stamp_pending_key(now);
+        }
+    }
+
+    fn send_wire_paste(&mut self, text: String, now: Instant) {
+        let stamp = !text.is_empty();
+        let sent = match &mut self.backend {
+            TerminalBackend::Live(session) => {
+                session.send_paste(text);
+                true
+            }
+            TerminalBackend::Waiting { .. } => false,
+            #[cfg(test)]
+            TerminalBackend::Mock { sent, .. } => {
+                sent.push(MockSent::Paste(text));
+                true
+            }
+        };
+        if sent && stamp {
+            self.stamp_pending_key(now);
         }
     }
 
@@ -1797,7 +1914,7 @@ impl TerminalProvider {
                         {
                             self.clear_selection();
                         }
-                        self.send_wire_input(bytes.to_vec());
+                        self.send_wire_input(bytes.to_vec(), now);
                     }
                     MacosLegacyKeyAction::Forward => {
                         if pressed
@@ -1829,7 +1946,7 @@ impl TerminalProvider {
                             action: Some(action),
                             option_as_alt: self.active_option_as_alt,
                         };
-                        self.send_wire_key(wire_key);
+                        self.send_wire_key(wire_key, now);
                     }
                 }
             }
@@ -1840,7 +1957,7 @@ impl TerminalProvider {
                 if self.config.selection_clear_on_typing {
                     self.clear_selection();
                 }
-                self.send_wire_paste(text);
+                self.send_wire_paste(text, now);
             }
             SurfaceInput::PointerButton {
                 button,
@@ -2309,6 +2426,9 @@ impl SurfaceProvider for TerminalProvider {
             let alt = scr.modes.alt_screen;
             self.apply_displayed_screen(Arc::new(scr), gen, 0, alt, None);
             fresh = true;
+        }
+        if fresh && !kept && lost.is_none() {
+            self.note_fresh_cells_at(Instant::now());
         }
         // A lost connection shows its kept screen, saying why, on this same tick.
         if let Some(why) = &lost {
@@ -4563,5 +4683,86 @@ mod tests {
                 .any(|m| matches!(m, SurfaceMessage::Commit { .. })),
             "Reconnecting zoom must emit Commit even while kept==true"
         );
+    }
+
+    #[test]
+    fn key_and_cells_present_latency_stamps_first_unanswered_and_drops_stale() {
+        let t0 = Instant::now();
+        let mut term = TerminalProvider::mock_for_stage_test(
+            SurfaceId(201),
+            Target::namespace("test"),
+            "lat-term".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+
+        let key_ev = |key: &str, code: &str, pressed: bool| SurfaceInput::Key {
+            key: key.to_owned(),
+            code: Some(code.to_owned()),
+            text: pressed.then(|| key.to_owned()),
+            pressed,
+            repeat: false,
+            mods: Modifiers::default(),
+        };
+
+        // Bare modifier press and key release must NOT stamp pending_key_at.
+        term.handle_input_at(key_ev("Shift", "ShiftLeft", true), t0, false);
+        term.handle_input_at(
+            key_ev("a", "KeyA", false),
+            t0 + Duration::from_millis(1),
+            false,
+        );
+        term.note_fresh_cells_at(t0 + Duration::from_millis(5));
+        let (k, c) = term.take_presented_latencies(t0 + Duration::from_millis(9));
+        assert_eq!(k, None, "modifier/release must not stamp key_to_present");
+        assert!((c.unwrap() - 4.0).abs() < 1e-6);
+
+        // Key burst: press 'a' at t0+10ms, press 'b' at t0+12ms -> earliest key (t0+10ms) wins.
+        let t_key1 = t0 + Duration::from_millis(10);
+        let t_key2 = t0 + Duration::from_millis(12);
+        term.handle_input_at(key_ev("a", "KeyA", true), t_key1, false);
+        term.handle_input_at(key_ev("b", "KeyB", true), t_key2, false);
+
+        // An unrelated present BEFORE any echo arrives must NOT emit or wipe pending_key_at.
+        assert_eq!(
+            term.take_presented_latencies(t0 + Duration::from_millis(13)),
+            (None, None)
+        );
+
+        // First fresh CELLS commit at t0+16ms, second at t0+19ms -> first cells stamp (16ms) wins.
+        term.note_fresh_cells_at(t0 + Duration::from_millis(16));
+        term.note_fresh_cells_at(t0 + Duration::from_millis(19));
+
+        // Present at t0+26ms: key_to_present = 26 - 10 = 16ms, cells_to_present = 26 - 16 = 10ms.
+        let (key_ms, cells_ms) = term.take_presented_latencies(t0 + Duration::from_millis(26));
+        assert!((key_ms.unwrap() - 16.0).abs() < 1e-6);
+        assert!((cells_ms.unwrap() - 10.0).abs() < 1e-6);
+
+        // Subsequent present with no new input/cells returns (None, None).
+        assert_eq!(
+            term.take_presented_latencies(t0 + Duration::from_millis(42)),
+            (None, None)
+        );
+
+        // Swallowed key that never echoes (> 5s stale) must NOT pollute a later unrelated commit.
+        let t_swallowed = t0 + Duration::from_millis(50);
+        term.handle_input_at(key_ev("Escape", "Escape", true), t_swallowed, false);
+        let t_later_cells = t_swallowed + Duration::from_secs(6);
+        term.note_fresh_cells_at(t_later_cells);
+        let (stale_key, later_cells) =
+            term.take_presented_latencies(t_later_cells + Duration::from_millis(3));
+        assert_eq!(stale_key, None, "stale unanswered key must expire cleanly");
+        assert!((later_cells.unwrap() - 3.0).abs() < 1e-6);
+
+        // Paste also stamps pending_key_at.
+        let t_paste = t_later_cells + Duration::from_millis(10);
+        term.handle_input_at(SurfaceInput::Paste("hello".into()), t_paste, false);
+        term.note_fresh_cells_at(t_paste + Duration::from_millis(2));
+        let (paste_key, paste_cells) =
+            term.take_presented_latencies(t_paste + Duration::from_millis(7));
+        assert!((paste_key.unwrap() - 7.0).abs() < 1e-6);
+        assert!((paste_cells.unwrap() - 5.0).abs() < 1e-6);
     }
 }

@@ -24,6 +24,17 @@ pub const SAMPLE_CAPACITY: usize = 512;
 /// Bounded ring-buffer capacity for recent [`StageDiagnosticEvent`] entries exposed via `Inspect`.
 pub const DIAGNOSTIC_EVENT_CAPACITY: usize = 64;
 
+/// Bounded ring-buffer capacity for `key_to_present` and `cells_to_present` latency samples.
+pub const LATENCY_CAPACITY: usize = 64;
+
+/// Default output refresh interval in milliseconds (60 Hz) when a [`FramePhases`] sample does not
+/// carry an explicit positive `refresh_ms`.
+pub const DEFAULT_REFRESH_MS: f64 = 1000.0 / 60.0;
+
+/// Human-readable basis label explaining that `key_to_present` and `cells_to_present` measure to
+/// `gpu.queue.present()` submission (queue/present time), not physical display scanout.
+pub const LATENCY_BASIS_QUEUE_PRESENT: &str = "queue.present (not scanout)";
+
 /// Maximum displayed character count for a transient dock/HUD notice pill before ellipsis truncation.
 const MAX_TRANSIENT_NOTICE_CHARS: usize = 28;
 
@@ -81,6 +92,16 @@ pub struct PhaseStats {
     pub avg_ms: f64,
 }
 
+/// Queue/present latency percentiles (milliseconds, measured to `gpu.queue.present()`, NOT
+/// physical display scanout) across a rolling [`LATENCY_CAPACITY`]-sample ring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LatencyStats {
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub sample_count: usize,
+}
+
 /// Seven-phase per-frame timing breakdown (milliseconds) plus inter-frame `dt_ms`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FramePhases {
@@ -96,9 +117,23 @@ pub struct FramePhases {
     /// continuous `ControlFlow::Poll` pacing, so `dt_ms` reflects an idle gap rather than jank.
     #[serde(default)]
     pub after_idle: bool,
+    /// Target refresh interval (milliseconds) of the output that rendered this frame; `0.0` falls
+    /// back to [`DEFAULT_REFRESH_MS`] (60 Hz).
+    #[serde(default)]
+    pub refresh_ms: f64,
 }
 
 impl FramePhases {
+    /// Output refresh interval in milliseconds used for burst/overpace/acquire-block thresholds.
+    #[must_use]
+    pub fn effective_refresh_ms(&self) -> f64 {
+        if self.refresh_ms.is_finite() && self.refresh_ms > 0.0 {
+            self.refresh_ms
+        } else {
+            DEFAULT_REFRESH_MS
+        }
+    }
+
     /// Sum of the 6 CPU-work phases, **excluding** swapchain `acquire_ms` so vsync wait does not
     /// inflate active CPU frame cost.
     #[must_use]
@@ -130,6 +165,7 @@ impl FramePhases {
             gpu_release_ms: clean_ms(self.gpu_release_ms),
             dt_ms: clean_ms(self.dt_ms),
             after_idle: self.after_idle,
+            refresh_ms: clean_ms(self.refresh_ms),
         }
     }
 
@@ -173,6 +209,30 @@ pub struct SampleFramesPayload {
     pub cpu_work: PhaseStats,
     pub wall_time: PhaseStats,
     pub dt: PhaseStats,
+    /// Burst inter-frame delta percentiles over frames with `0 < dt_ms <= 2.0 * refresh_ms`,
+    /// including event-driven `after_idle` streaming and typing bursts.
+    #[serde(default)]
+    pub dt_burst: PhaseStats,
+    /// Count of frames with `0 < dt_ms < 0.5 * refresh_ms` (2+ presents inside one refresh).
+    #[serde(default)]
+    pub overpaced: u64,
+    /// Count of frames whose swapchain `acquire_ms` exceeded `0.25 * refresh_ms`.
+    #[serde(default)]
+    pub acquire_blocked: u64,
+    /// Count of event-driven redraws deferred by the per-output frame limiter.
+    #[serde(default)]
+    pub gated: u64,
+    /// Key/paste/input to `gpu.queue.present()` latency (ms, queue/present time — not scanout).
+    #[serde(default)]
+    pub key_to_present: LatencyStats,
+    /// First unpresented terminal `CELLS` commit to `gpu.queue.present()` latency (ms,
+    /// queue/present time — not scanout).
+    #[serde(default)]
+    pub cells_to_present: LatencyStats,
+    /// Basis note clarifying that `key_to_present` and `cells_to_present` stop at
+    /// `gpu.queue.present()` submission rather than physical glass scanout.
+    #[serde(default)]
+    pub latency_basis: String,
     pub worst_frame: Option<WorstFrame>,
     pub reset: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -426,6 +486,25 @@ pub struct InspectSnapshot {
     pub last_error: Option<String>,
     #[serde(default)]
     pub recent_events: Vec<StageDiagnosticEvent>,
+    /// Burst inter-frame delta percentiles (`0 < dt_ms <= 2.0 * refresh_ms`).
+    #[serde(default)]
+    pub dt_burst: PhaseStats,
+    /// Frames with `0 < dt_ms < 0.5 * refresh_ms` (2+ presents inside one refresh).
+    #[serde(default)]
+    pub overpaced: u64,
+    /// Frames whose swapchain `acquire_ms` exceeded `0.25 * refresh_ms`.
+    #[serde(default)]
+    pub acquire_blocked: u64,
+    /// Event-driven redraws deferred by the per-output frame limiter.
+    #[serde(default)]
+    pub gated: u64,
+    /// Key/paste/input to `gpu.queue.present()` latency (ms, queue/present time — not scanout).
+    #[serde(default)]
+    pub key_to_present: LatencyStats,
+    /// First unpresented terminal `CELLS` commit to `gpu.queue.present()` latency (ms,
+    /// queue/present time — not scanout).
+    #[serde(default)]
+    pub cells_to_present: LatencyStats,
 }
 
 /// Lightweight, lock-free main-thread runtime telemetry tracker for `glyph-host`.
@@ -441,6 +520,11 @@ pub struct StageMetrics {
     phase_samples: VecDeque<FrameSample>,
     phase_seq: u64,
     jank20_count: u64,
+    overpaced_count: u64,
+    acquire_blocked_count: u64,
+    gated_count: u64,
+    key_to_present_samples: VecDeque<f64>,
+    cells_to_present_samples: VecDeque<f64>,
     worst_frame: Option<WorstFrame>,
     total_frames: u64,
 }
@@ -472,6 +556,11 @@ impl StageMetrics {
             phase_samples: VecDeque::with_capacity(SAMPLE_CAPACITY),
             phase_seq: 0,
             jank20_count: 0,
+            overpaced_count: 0,
+            acquire_blocked_count: 0,
+            gated_count: 0,
+            key_to_present_samples: VecDeque::with_capacity(LATENCY_CAPACITY),
+            cells_to_present_samples: VecDeque::with_capacity(LATENCY_CAPACITY),
             worst_frame: None,
             total_frames: 0,
         }
@@ -517,6 +606,13 @@ impl StageMetrics {
         if is_jank {
             self.jank20_count = self.jank20_count.saturating_add(1);
         }
+        let refresh_ms = clean.effective_refresh_ms();
+        if clean.dt_ms > 0.0 && clean.dt_ms < 0.5 * refresh_ms {
+            self.overpaced_count = self.overpaced_count.saturating_add(1);
+        }
+        if clean.acquire_ms > 0.25 * refresh_ms {
+            self.acquire_blocked_count = self.acquire_blocked_count.saturating_add(1);
+        }
         let is_new_worst = self
             .worst_frame
             .is_none_or(|prev| cpu_work_ms > prev.cpu_work_ms);
@@ -527,6 +623,50 @@ impl StageMetrics {
                 phases: clean,
             });
         }
+    }
+
+    /// Record one event-driven redraw deferred by the per-output frame limiter.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired to per-output frame pacer in Commit 3")
+    )]
+    pub fn record_gated_redraw(&mut self) {
+        self.gated_count = self.gated_count.saturating_add(1);
+    }
+
+    /// Record `count` event-driven redraws deferred by the per-output frame limiter.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired to per-output frame pacer in Commit 3")
+    )]
+    pub fn record_gated_redraws(&mut self, count: u64) {
+        self.gated_count = self.gated_count.saturating_add(count);
+    }
+
+    /// Record one terminal key/paste/input to `gpu.queue.present()` latency sample (milliseconds).
+    /// Non-finite and negative values are ignored.
+    pub fn record_key_to_present_ms(&mut self, ms: f64) {
+        push_latency_sample(&mut self.key_to_present_samples, ms);
+    }
+
+    /// Record one first-unpresented `CELLS` commit to `gpu.queue.present()` latency sample
+    /// (milliseconds). Non-finite and negative values are ignored.
+    pub fn record_cells_to_present_ms(&mut self, ms: f64) {
+        push_latency_sample(&mut self.cells_to_present_samples, ms);
+    }
+
+    /// Rolling percentiles (`p50`/`p95`/`max`) over the last [`LATENCY_CAPACITY`] key-to-present
+    /// samples (queue/present time, not display scanout).
+    #[must_use]
+    pub fn key_to_present_stats(&self) -> LatencyStats {
+        compute_latency_stats(&self.key_to_present_samples)
+    }
+
+    /// Rolling percentiles (`p50`/`p95`/`max`) over the last [`LATENCY_CAPACITY`] cells-to-present
+    /// samples (queue/present time, not display scanout).
+    #[must_use]
+    pub fn cells_to_present_stats(&self) -> LatencyStats {
+        compute_latency_stats(&self.cells_to_present_samples)
     }
 
     /// Record a full 7-phase frame rendered on `output_id` in one call, updating per-output FPS,
@@ -672,11 +812,29 @@ impl StageMetrics {
         (cpu, wall, dt)
     }
 
+    /// Compute burst inter-frame delta percentiles over frames with
+    /// `0 < dt_ms <= 2.0 * output_refresh_ms` (including event-driven `after_idle` bursts).
+    #[must_use]
+    pub fn dt_burst_stats(&self) -> PhaseStats {
+        let mut scratch: Vec<f64> = self
+            .phase_samples
+            .iter()
+            .filter(|s| {
+                s.phases.dt_ms > 0.0 && s.phases.dt_ms <= 2.0 * s.phases.effective_refresh_ms()
+            })
+            .map(|s| s.phases.dt_ms)
+            .collect();
+        compute_phase_stats(&mut scratch)
+    }
+
     /// Dump (and optionally clear) the rolling 7-phase frame sample ring for
     /// `ControlCommand::SampleFrames`.
     pub fn sample_frames(&mut self, reset: bool, include_raw: bool) -> SampleFramesPayload {
         let phases = self.phase_stats();
         let (cpu_work, wall_time, dt) = self.aggregate_phase_stats();
+        let dt_burst = self.dt_burst_stats();
+        let key_to_present = self.key_to_present_stats();
+        let cells_to_present = self.cells_to_present_stats();
         let raw = include_raw.then(|| self.phase_samples.iter().copied().collect());
         let payload = SampleFramesPayload {
             total_frames: self.total_frames,
@@ -687,6 +845,13 @@ impl StageMetrics {
             cpu_work,
             wall_time,
             dt,
+            dt_burst,
+            overpaced: self.overpaced_count,
+            acquire_blocked: self.acquire_blocked_count,
+            gated: self.gated_count,
+            key_to_present,
+            cells_to_present,
+            latency_basis: LATENCY_BASIS_QUEUE_PRESENT.to_owned(),
             worst_frame: self.worst_frame,
             reset,
             raw,
@@ -695,6 +860,11 @@ impl StageMetrics {
             self.phase_samples.clear();
             self.worst_frame = None;
             self.jank20_count = 0;
+            self.overpaced_count = 0;
+            self.acquire_blocked_count = 0;
+            self.gated_count = 0;
+            self.key_to_present_samples.clear();
+            self.cells_to_present_samples.clear();
         }
         payload
     }
@@ -766,6 +936,12 @@ impl StageMetrics {
             live_dir: telemetry.live_dir,
             last_error: telemetry.last_error,
             recent_events: telemetry.recent_events,
+            dt_burst: self.dt_burst_stats(),
+            overpaced: self.overpaced_count,
+            acquire_blocked: self.acquire_blocked_count,
+            gated: self.gated_count,
+            key_to_present: self.key_to_present_stats(),
+            cells_to_present: self.cells_to_present_stats(),
         }
     }
 
@@ -907,6 +1083,31 @@ fn compute_phase_stats(values: &mut [f64]) -> PhaseStats {
         p95_ms: nearest_rank_percentile(values, 95, 100),
         max_ms: values[len - 1],
         avg_ms: sum / (len as f64),
+    }
+}
+
+fn push_latency_sample(ring: &mut VecDeque<f64>, ms: f64) {
+    if !ms.is_finite() || ms < 0.0 {
+        return;
+    }
+    if ring.len() >= LATENCY_CAPACITY {
+        ring.pop_front();
+    }
+    ring.push_back(ms);
+}
+
+fn compute_latency_stats(ring: &VecDeque<f64>) -> LatencyStats {
+    if ring.is_empty() {
+        return LatencyStats::default();
+    }
+    let mut values: Vec<f64> = ring.iter().copied().collect();
+    values.sort_by(f64::total_cmp);
+    let len = values.len();
+    LatencyStats {
+        p50_ms: nearest_rank_percentile(&values, 50, 100),
+        p95_ms: nearest_rank_percentile(&values, 95, 100),
+        max_ms: values[len - 1],
+        sample_count: len,
     }
 }
 
@@ -1432,6 +1633,7 @@ mod tests {
                 gpu_release_ms: f * 0.1,
                 dt_ms: if i > 97 { 25.0 } else { 16.0 },
                 after_idle: false,
+                refresh_ms: 0.0,
             };
             // Verify cpu_work_ms excludes acquire_ms while wall_ms includes it.
             assert!((phases.cpu_work_ms() - f).abs() < 1e-9);
@@ -1502,6 +1704,7 @@ mod tests {
                 gpu_release_ms: 0.1,
                 dt_ms: 16.0,
                 after_idle: false,
+                refresh_ms: 0.0,
             });
         }
         assert_eq!(metrics.phase_sample_count(), SAMPLE_CAPACITY);
@@ -1536,6 +1739,7 @@ mod tests {
             gpu_release_ms: 0.0,
             dt_ms: 500.0,
             after_idle: true,
+            refresh_ms: 0.0,
         });
         assert_eq!(metrics.jank20_count(), 0);
         // Continuous 16 ms frame contributes to dt percentiles.
@@ -1591,6 +1795,7 @@ mod tests {
                     gpu_release_ms: 0.1,
                     dt_ms: if i == 5 { 24.0 } else { 16.0 },
                     after_idle: false,
+                    refresh_ms: 0.0,
                 },
             );
             t += Duration::from_millis(16);
@@ -1839,10 +2044,177 @@ mod tests {
         obj.remove("log_path");
         obj.remove("last_error");
         obj.remove("recent_events");
+        obj.remove("dt_burst");
+        obj.remove("overpaced");
+        obj.remove("acquire_blocked");
+        obj.remove("gated");
+        obj.remove("key_to_present");
+        obj.remove("cells_to_present");
         let legacy: InspectSnapshot =
             serde_json::from_value(json).expect("legacy InspectSnapshot JSON must deserialize");
         assert_eq!(legacy.log_path, None);
         assert_eq!(legacy.last_error, None);
         assert!(legacy.recent_events.is_empty());
+        assert_eq!(legacy.overpaced, 0);
+        assert_eq!(legacy.acquire_blocked, 0);
+        assert_eq!(legacy.gated, 0);
+        assert_eq!(legacy.dt_burst, PhaseStats::default());
+        assert_eq!(legacy.key_to_present, LatencyStats::default());
+        assert_eq!(legacy.cells_to_present, LatencyStats::default());
+    }
+
+    #[test]
+    fn pacing_telemetry_tracks_dt_burst_overpaced_acquire_blocked_gated_and_reset() {
+        let mut metrics = StageMetrics::new();
+        let r60 = 1000.0 / 60.0;
+        let r120 = 1000.0 / 120.0;
+
+        // 1. First frame (dt_ms == 0.0): excluded from dt_burst and NOT overpaced.
+        metrics.record_frame_phases(FramePhases {
+            compose_ms: 1.0,
+            acquire_ms: 0.2,
+            dt_ms: 0.0,
+            after_idle: true,
+            refresh_ms: r60,
+            ..FramePhases::default()
+        });
+        // 2. Idle wake after 500 ms pause: excluded from dt_burst (> 2*r60), not jank (wall <= 20).
+        metrics.record_frame_phases(FramePhases {
+            compose_ms: 1.0,
+            acquire_ms: 0.2,
+            dt_ms: 500.0,
+            after_idle: true,
+            refresh_ms: r60,
+            ..FramePhases::default()
+        });
+        // 3. Normal event-driven streaming frame on 60 Hz: included in dt_burst even with after_idle=true.
+        metrics.record_frame_phases(FramePhases {
+            compose_ms: 1.5,
+            acquire_ms: 0.3,
+            dt_ms: 16.6,
+            after_idle: true,
+            refresh_ms: r60,
+            ..FramePhases::default()
+        });
+        // 4. Overpaced double-present + blocked acquire (0.56 ms < 8.33 ms, 25.7 ms > 4.17 ms).
+        //    Also wall_ms = 26.7 > 20 -> keeps after_idle jank20 semantics intact!
+        metrics.record_frame_phases(FramePhases {
+            compose_ms: 1.0,
+            acquire_ms: 25.7,
+            dt_ms: 0.56,
+            after_idle: true,
+            refresh_ms: r60,
+            ..FramePhases::default()
+        });
+        // 5. 120 Hz output: dt=6.0 ms (>= 4.17 ms -> NOT overpaced, <= 16.67 ms -> IN dt_burst),
+        //    acquire=3.0 ms (> 2.08 ms -> acquire_blocked).
+        metrics.record_frame_phases(FramePhases {
+            compose_ms: 1.0,
+            acquire_ms: 3.0,
+            dt_ms: 6.0,
+            after_idle: true,
+            refresh_ms: r120,
+            ..FramePhases::default()
+        });
+        // 6. 120 Hz overpaced frame: dt=3.0 ms (< 4.17 ms -> overpaced), acquire=0.2 ms (not blocked).
+        metrics.record_frame_phases(FramePhases {
+            compose_ms: 1.0,
+            acquire_ms: 0.2,
+            dt_ms: 3.0,
+            after_idle: true,
+            refresh_ms: r120,
+            ..FramePhases::default()
+        });
+        // 7. 120 Hz 20 ms gap (> 2 * 8.33 = 16.67 ms): excluded from dt_burst.
+        metrics.record_frame_phases(FramePhases {
+            compose_ms: 1.0,
+            acquire_ms: 0.2,
+            dt_ms: 20.0,
+            after_idle: true,
+            refresh_ms: r120,
+            ..FramePhases::default()
+        });
+
+        metrics.record_gated_redraw();
+        metrics.record_gated_redraws(3);
+
+        // dt_burst samples sorted: [0.56, 3.0, 6.0, 16.6] (n=4 -> p50 idx 1 = 3.0, p95/max = 16.6).
+        let dump = metrics.sample_frames(false, false);
+        assert_eq!(dump.jank20_count, 1, "after_idle wall_ms jank preserved");
+        assert_eq!(dump.overpaced, 2, "0.56ms@60Hz + 3.0ms@120Hz");
+        assert_eq!(dump.acquire_blocked, 2, "25.7ms@60Hz + 3.0ms@120Hz");
+        assert_eq!(dump.gated, 4);
+        assert!((dump.dt_burst.p50_ms - 3.0).abs() < 1e-9);
+        assert!((dump.dt_burst.p95_ms - 16.6).abs() < 1e-9);
+        assert!((dump.dt_burst.max_ms - 16.6).abs() < 1e-9);
+        assert_eq!(
+            dump.dt,
+            PhaseStats::default(),
+            "all frames had after_idle=true"
+        );
+        assert_eq!(dump.latency_basis, LATENCY_BASIS_QUEUE_PRESENT);
+
+        // InspectSnapshot carries the same counters & percentiles.
+        let snap = metrics.snapshot(InspectInputs::default());
+        assert_eq!(snap.overpaced, 2);
+        assert_eq!(snap.acquire_blocked, 2);
+        assert_eq!(snap.gated, 4);
+        assert_eq!(snap.dt_burst, dump.dt_burst);
+
+        // sample_frames(reset=true, ...) returns the pre-reset counts and clears them.
+        let cleared = metrics.sample_frames(true, false);
+        assert_eq!(cleared.overpaced, 2);
+        assert_eq!(cleared.acquire_blocked, 2);
+        assert_eq!(cleared.gated, 4);
+        let after = metrics.sample_frames(false, false);
+        assert_eq!(after.overpaced, 0);
+        assert_eq!(after.acquire_blocked, 0);
+        assert_eq!(after.gated, 0);
+        assert_eq!(after.dt_burst, PhaseStats::default());
+    }
+
+    #[test]
+    fn latency_rings_compute_percentiles_cap_at_64_and_ignore_invalid() {
+        let mut metrics = StageMetrics::new();
+        assert_eq!(metrics.key_to_present_stats(), LatencyStats::default());
+        assert_eq!(metrics.cells_to_present_stats(), LatencyStats::default());
+
+        // Invalid values are ignored.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5] {
+            metrics.record_key_to_present_ms(bad);
+            metrics.record_cells_to_present_ms(bad);
+        }
+        assert_eq!(metrics.key_to_present_stats().sample_count, 0);
+        assert_eq!(metrics.cells_to_present_stats().sample_count, 0);
+
+        // Push 80 samples (1..=80): ring keeps the newest 64 (17..=80).
+        for i in 1..=80u32 {
+            metrics.record_key_to_present_ms(f64::from(i));
+            metrics.record_cells_to_present_ms(f64::from(i) * 0.5);
+        }
+        let key = metrics.key_to_present_stats();
+        assert_eq!(key.sample_count, LATENCY_CAPACITY);
+        // Sorted 17..=80 (64 items): rank 50% = 32 -> idx 31 -> 17+31 = 48;
+        // rank 95% = ceil(64*95/100) = 61 -> idx 60 -> 17+60 = 77; max = 80.
+        assert!((key.p50_ms - 48.0).abs() < 1e-9);
+        assert!((key.p95_ms - 77.0).abs() < 1e-9);
+        assert!((key.max_ms - 80.0).abs() < 1e-9);
+
+        let cells = metrics.cells_to_present_stats();
+        assert_eq!(cells.sample_count, LATENCY_CAPACITY);
+        assert!((cells.p50_ms - 24.0).abs() < 1e-9);
+        assert!((cells.p95_ms - 38.5).abs() < 1e-9);
+        assert!((cells.max_ms - 40.0).abs() < 1e-9);
+
+        // Exposed in both SampleFramesPayload and InspectSnapshot, cleared on reset.
+        let snap = metrics.snapshot(InspectInputs::default());
+        assert_eq!(snap.key_to_present, key);
+        assert_eq!(snap.cells_to_present, cells);
+
+        let dump = metrics.sample_frames(true, false);
+        assert_eq!(dump.key_to_present, key);
+        assert_eq!(dump.cells_to_present, cells);
+        assert_eq!(metrics.key_to_present_stats(), LatencyStats::default());
+        assert_eq!(metrics.cells_to_present_stats(), LatencyStats::default());
     }
 }
