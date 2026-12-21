@@ -253,7 +253,7 @@ fn post_resize_repaint_and_open_sync_frame_never_publish_mid_frame() {
                 ..CoalescePolicy::default()
             },
             subscribe_mode: SubscribeMode::Raw,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         Arc::new(|| {}),
     )
@@ -462,7 +462,7 @@ fn clear_after_sync_program_exits_drops_hold_at_safety_timeout_without_lagging_l
                 ..CoalescePolicy::default()
             },
             subscribe_mode: SubscribeMode::Raw,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         wake_cb,
     )
@@ -704,7 +704,7 @@ fn slow_open_sync_frame_past_safety_timeout_preserves_uses_sync_frames() {
                 ..CoalescePolicy::default()
             },
             subscribe_mode: SubscribeMode::Raw,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         Arc::new(|| {}),
     )

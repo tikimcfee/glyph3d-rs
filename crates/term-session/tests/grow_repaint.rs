@@ -240,7 +240,7 @@ fn drag(proto: [u32; 2], after: AfterSize) -> (usize, usize) {
         &Target::socket(mock.socket()),
         HubOptions {
             subscribe_mode: SubscribeMode::Raw,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         Arc::new(|| {}),
     )

@@ -33,9 +33,6 @@ use termd_client::Event;
 /// stays the single writer of `TerminalView` and ownership recovery state.
 #[derive(Clone, Debug)]
 pub(crate) enum WorkerControl {
-    /// The consumer has room for a screen again, and the worker was parked waiting for it
-    /// (`TerminalSession::frame_presented`). Carries nothing: it is there to end the wait.
-    Room,
     /// The panel was shown or hidden (`TerminalSession::set_visible`). When `awaiting_unsuspend` is
     /// true, pre-hide state is stale and must not trigger recall, durable reclaim, or resize until
     /// a post-unsuspend `EVENT state` with `you.suspended == false` arrives.
@@ -95,6 +92,10 @@ fn content_of(event: &Event) -> Content {
     }
 }
 
+fn is_live_cells(event: &Event) -> bool {
+    matches!(event, Event::Cells { payload, .. } if !termd_client::cells_payload_is_view(payload))
+}
+
 /// One terminal's unread events, in order, under the bound the module docs describe.
 #[derive(Default)]
 pub(crate) struct Backlog {
@@ -114,6 +115,10 @@ pub(crate) struct Backlog {
     thinned_to: usize,
     /// Screen content was dropped ahead of whatever content is queued now or comes next.
     gap: bool,
+    /// Number of non-`VIEW` `Event::Cells` frames dropped before reaching `SessionWorker`,
+    /// drained alongside events so the worker replenishes the daemon's IO sliding window without
+    /// leaking credits across inbox overflow.
+    dropped_live_cells: u32,
     /// How often the others were thinned, for a test of how often they are.
     #[cfg(test)]
     thinnings: usize,
@@ -136,6 +141,9 @@ impl Backlog {
                     // The reader is a whole bound behind: nothing queued is worth its catching
                     // up on, and this piece follows what is dropped.
                     self.drop_content();
+                    if is_live_cells(&event) {
+                        self.dropped_live_cells = self.dropped_live_cells.saturating_add(1);
+                    }
                     self.gap = true;
                     return;
                 }
@@ -196,6 +204,14 @@ impl Backlog {
     }
 
     fn drop_content(&mut self) {
+        let dropped_cells = self
+            .items
+            .iter()
+            .filter(|event| is_live_cells(event))
+            .count();
+        self.dropped_live_cells = self
+            .dropped_live_cells
+            .saturating_add(u32::try_from(dropped_cells).unwrap_or(u32::MAX));
         self.items
             .retain(|event| content_of(event) == Content::None);
         self.content_bytes = 0;
@@ -273,13 +289,15 @@ impl Backlog {
     }
 
     /// Puts `earlier` ahead of what this backlog holds (what a hub kept for the terminal before
-    /// this inbox existed), with its gap.
+    /// this inbox existed), with its gap and dropped-cells count.
     fn adopt(&mut self, mut earlier: Backlog) {
         let later_gap = self.gap;
+        let later_dropped = self.dropped_live_cells;
         while let Some(event) = self.pop_front() {
             earlier.push_unbounded(event);
         }
         earlier.gap |= later_gap;
+        earlier.dropped_live_cells = earlier.dropped_live_cells.saturating_add(later_dropped);
         *self = earlier;
     }
 }
@@ -300,6 +318,9 @@ pub(crate) struct Drained {
     /// one handed over. Read in the same critical section as the events, so none of them can
     /// be taken for a continuation of what the thread applied before.
     pub(crate) gap: bool,
+    /// Count of non-`VIEW` `Event::Cells` frames dropped by the inbox since the last drain,
+    /// so the worker can replenish the daemon's IO sliding window without leaking credits.
+    pub(crate) dropped_live_cells: u32,
 }
 
 pub(crate) struct SessionInbox {
@@ -377,6 +398,7 @@ impl SessionInbox {
     pub(crate) fn drain_batch(&self, out: &mut Vec<Event>, budget_bytes: usize) -> Drained {
         let mut guard = self.state.locked();
         let gap = std::mem::take(&mut guard.backlog.gap);
+        let dropped_live_cells = std::mem::take(&mut guard.backlog.dropped_live_cells);
         let mut taken_bytes = 0usize;
         while let Some(front) = guard.backlog.items.front() {
             let weight = event_byte_weight(front);
@@ -394,7 +416,11 @@ impl SessionInbox {
             || !guard.backlog.is_empty()
             || guard.pending_theme.is_some()
             || !guard.controls.is_empty();
-        Drained { alive, gap }
+        Drained {
+            alive,
+            gap,
+            dropped_live_cells,
+        }
     }
 
     /// Queues a live [`Theme`] update for the session worker thread.
@@ -442,6 +468,7 @@ impl SessionInbox {
             && guard.pending_theme.is_none()
             && guard.controls.is_empty()
             && !guard.backlog.gap
+            && guard.backlog.dropped_live_cells == 0
             && !guard.closed
         {
             match deadline {
@@ -728,6 +755,65 @@ mod tests {
         assert!(inbox.push(heavy(cells(false, 40))));
         let (got, gap) = drained(&inbox);
         assert!(got.is_empty() && gap, "{} event(s) left", got.len());
+    }
+
+    #[test]
+    fn dropped_live_cells_counts_non_view_frames_dropped_on_overflow_and_full_replace() {
+        let heavy_live = |full: bool, id: u64| match cells(full, id) {
+            Event::Cells {
+                handle,
+                mut payload,
+            } => {
+                payload.resize(3000, 0);
+                Event::Cells { handle, payload }
+            }
+            other => other,
+        };
+        let heavy_view = || {
+            let frame = CellsFrame {
+                header: CellsHeader {
+                    seq: 1,
+                    frame_id: 1,
+                    cols: 80,
+                    rows: 24,
+                    flags: cells_flags::FULL | cells_flags::VIEW,
+                    cursor_col: 0,
+                    cursor_row: 0,
+                    cursor_flags: 0,
+                    format_ver: CELLS_FORMAT_VER,
+                    dirty_row_count: 0,
+                },
+                scroll: None,
+                colors: None,
+                styles: vec![WireStyle::DEFAULT],
+                rows: Vec::new(),
+                clusters: Vec::new(),
+                hyperlinks: None,
+            };
+            let mut payload = encode_cells_payload(&frame).expect("valid view frame");
+            payload.resize(3000, 0);
+            Event::Cells { handle: 1, payload }
+        };
+
+        let inbox = SessionInbox::new(4096);
+        assert!(inbox.push(heavy_view()));
+        assert!(inbox.push(heavy_live(false, 2)));
+        // Incoming live FULL overflows 4096 -> drops queued VIEW (not counted) and live delta (counted: 1).
+        assert!(inbox.push(heavy_live(true, 1)));
+        let mut out = Vec::new();
+        let d1 = inbox.drain_batch(&mut out, usize::MAX);
+        assert!(!d1.gap);
+        assert_eq!(d1.dropped_live_cells, 1);
+        assert_eq!(out.len(), 1);
+
+        // Two overflowing live deltas: both the queued one and the incoming one are counted (2).
+        assert!(inbox.push(heavy_live(false, 3)));
+        assert!(inbox.push(heavy_live(false, 4)));
+        out.clear();
+        let d2 = inbox.drain_batch(&mut out, usize::MAX);
+        assert!(d2.gap);
+        assert_eq!(d2.dropped_live_cells, 2);
+        assert!(out.is_empty());
     }
 
     /// Output that follows a whole screen closely does not cost the terminal that screen; only

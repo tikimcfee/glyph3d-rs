@@ -90,15 +90,23 @@ impl Wake {
 
 pub fn welcome() -> Welcome {
     Welcome {
-        proto: [1, 14],
+        proto: [1, 15],
         daemon: "g3d-termd/mock".into(),
         engine: "mock".into(),
         ns: Some("mock".into()),
         pid: Some(std::process::id()),
-        features: ["raw", "view", "status", "state_table", "cells", "suspend"]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
+        features: [
+            "raw",
+            "view",
+            "status",
+            "state_table",
+            "cells",
+            "suspend",
+            "pace",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect(),
         max_frame: 16 << 20,
         instance: Some("i".into()),
         generation: Some(1),
@@ -107,13 +115,17 @@ pub fn welcome() -> Welcome {
     }
 }
 
-/// What the client sent that is not a request, in the order the daemon read it.
+/// What the client sent that is not a normal subscribe/view reply, in the order the daemon read it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Sent {
     /// A `CREDIT` frame: the handle, and the count it carried (`None` if malformed).
     Credit(u32, Option<u16>),
     /// An `INPUT` frame: the handle and the bytes.
     Input(u32, Vec<u8>),
+    /// An `Op::SetPace` request: `(handle, all, hz)`.
+    SetPace(Option<u32>, Option<bool>, u16),
+    /// An `Op::Suspend` request: `(handle, all, suspended)`.
+    Suspend(Option<u32>, Option<bool>, bool),
 }
 
 /// A daemon that gives each `subscribe` the next handle (1, 2, ...) at 80x24; a subscribe for
@@ -206,6 +218,22 @@ impl Mock {
                     }
                     // Back to the live screen: at the bottom, ten rows of history.
                     Some("view") => serde_json::json!({"offset": 0, "max": 10}),
+                    Some("set_pace") => {
+                        let _ = sent_tx.send(Sent::SetPace(
+                            v["handle"].as_u64().map(|h| h as u32),
+                            v["all"].as_bool(),
+                            v["hz"].as_u64().unwrap_or(0) as u16,
+                        ));
+                        serde_json::json!({})
+                    }
+                    Some("suspend") => {
+                        let _ = sent_tx.send(Sent::Suspend(
+                            v["handle"].as_u64().map(|h| h as u32),
+                            v["all"].as_bool(),
+                            v["suspended"].as_bool().unwrap_or(false),
+                        ));
+                        serde_json::json!({})
+                    }
                     _ => serde_json::json!({}),
                 };
                 body["req"] = v["req"].clone();
@@ -300,22 +328,15 @@ pub fn frame_with(
 }
 
 pub fn hub(sock: PathBuf, wake: &Arc<Wake>, request_timeout: Duration) -> SessionHub {
-    hub_with(
-        sock,
-        wake,
-        request_timeout,
-        SubscribeMode::Cells,
-        term_session::PublishPace::Taken,
-    )
+    hub_with(sock, wake, request_timeout, SubscribeMode::Cells)
 }
 
-/// A hub on the mock whose sessions subscribe in `mode` and are paced by `pace`.
+/// A hub on the mock whose sessions subscribe in `mode`.
 pub fn hub_with(
     sock: PathBuf,
     wake: &Arc<Wake>,
     request_timeout: Duration,
     mode: SubscribeMode,
-    pace: term_session::PublishPace,
 ) -> SessionHub {
     SessionHub::connect_with(
         &Target::socket(sock),
@@ -326,7 +347,7 @@ pub fn hub_with(
                 request_timeout,
                 ..ConnectOptions::default()
             },
-            ..HubOptions::new(pace)
+            ..HubOptions::default()
         },
         wake.waker(),
     )

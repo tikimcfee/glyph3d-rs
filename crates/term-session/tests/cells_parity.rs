@@ -277,14 +277,14 @@ fn connect_pair(
             client_name: "parity-raw".into(),
             theme: theme.clone(),
             subscribe_mode: SubscribeMode::Raw,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         gate.callback(),
     )
     .expect("open raw hub");
     if !raw_hub.welcome().paces_cells() {
         eprintln!(
-            "SKIP cells_parity: g3d-termd {:?} does not stream cells by credit (protocol 1.14); \
+            "SKIP cells_parity: g3d-termd {:?} does not support protocol 1.15 paced cells; \
              set G3D_TERMD_BIN to one that does",
             raw_hub.welcome().proto
         );
@@ -296,7 +296,7 @@ fn connect_pair(
             client_name: "parity-cells".into(),
             theme,
             subscribe_mode: SubscribeMode::Cells,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         gate.callback(),
     )
@@ -801,7 +801,8 @@ fn two_cells_viewers_at_different_paces_end_with_the_same_screen() {
             client_name: "parity-cells-slow".into(),
             theme: Theme::default(),
             subscribe_mode: SubscribeMode::Cells,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            pace_hz: 5,
+            ..HubOptions::default()
         },
         gate.callback(),
     )
@@ -854,7 +855,7 @@ fn two_cells_viewers_at_different_paces_end_with_the_same_screen() {
             ready_file.exists() && raw.stats().published_bytes > 0
         }));
         let mut fast = fast_hub
-            .attach_with_role(&id, Role::Watch, None, 0)
+            .attach_with_role_and_pace(&id, Role::Watch, None, 0, Some(1000))
             .expect("attach the fast viewer");
         let mut slow = slow_hub
             .attach_with_role(&id, Role::Watch, None, 0)

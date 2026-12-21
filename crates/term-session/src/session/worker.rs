@@ -6,9 +6,9 @@ use super::{
     cell_modes_to_wire_modes, cells_screen_modes, clear_opens_frame, clear_screen_cells,
     current_text_weight, daemon_repaints_after_grow, daemon_speaks_1_11, epoch_now_ms,
     feed_vt_slice, merge_wire_modes_for_proto, push_clipboard_write,
-    release_clear_hold_on_safety_timeout, room, screen_needs_sync, step_cells_clear_hold,
-    sync_screen_into, wire_modes_to_cell_modes, AsyncCmd, CachedLease, ClipboardWrite, ExitInfo,
-    PendingFillDelta, ScreenFillDelta, ScrollbackState, SessionShared, StateCursor, TakeRefusal,
+    release_clear_hold_on_safety_timeout, step_cells_clear_hold, sync_screen_into,
+    wire_modes_to_cell_modes, AsyncCmd, CachedLease, ClipboardWrite, ExitInfo, PendingFillDelta,
+    ScreenFillDelta, ScrollbackState, SessionShared, StateCursor, TakeRefusal,
 };
 use crate::cells::{Applied, CellsState, CellsStep};
 use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
@@ -101,7 +101,7 @@ pub(super) struct SessionWorker {
     vt_errors_since_publish: u64,
     parsed_in_batch: u64,
 
-    /// The subscription is in `mode: "cells"` (protocol 1.14), fixed for the life of the session.
+    /// The subscription is in `mode: "cells"` (protocol 1.15), fixed for the life of the session.
     cells_active: bool,
     cells_state: CellsState,
     cells_fill: PendingFillDelta,
@@ -111,10 +111,6 @@ pub(super) struct SessionWorker {
 
     // When to publish.
     coalescer: Coalescer,
-    /// The daemon sent a screen frame since it was last granted one (`CREDIT`): it sends no
-    /// other for this terminal until it is granted again ([`Self::settle_credit`]). Cells
-    /// sessions only.
-    credit_owed: bool,
     /// The terminal was shown again and its daemon is about to unsuspend it: the whole screen
     /// that follows is a boundary (handed over at once), as the one after a subscribe is.
     unsuspend_screen_due: bool,
@@ -203,7 +199,6 @@ impl SessionWorker {
             gap: Gap::default(),
             theme: start.theme,
             coalescer: Coalescer::new(start.policy),
-            credit_owed: false,
             unsuspend_screen_due: false,
             policy: start.policy,
             meta_dirty: false,
@@ -289,20 +284,6 @@ impl SessionWorker {
                     self.publish(sync_active, proto_1_11, false);
                     self.coalescer.record_meta_published();
                 }
-                PublishDecision::WaitRoom => {
-                    if !alive {
-                        if !self.publish_suppressed() {
-                            self.publish(sync_active, proto_1_11, true);
-                        }
-                        return;
-                    }
-                    // Parked until the consumer has used the last screen. A grant owed to the
-                    // daemon waits with this screen: it goes when this one has been used.
-                    if self.park_for_room() {
-                        self.shared.room_waits.fetch_add(1, Ordering::Relaxed);
-                        let _ = self.inbox.wait_for_activity(self.grow_repaint_due);
-                    }
-                }
                 PublishDecision::WaitUntil(deadline) => {
                     if !alive {
                         if !self.publish_suppressed() {
@@ -310,19 +291,12 @@ impl SessionWorker {
                         }
                         return;
                     }
-                    // A hold has to see what the program sends next to know when it is over.
-                    self.grant_credit();
                     let wake_at = self.grow_repaint_due.map_or(deadline, |g| deadline.min(g));
                     let _ = self.inbox.wait_for_activity(Some(wake_at));
                 }
                 PublishDecision::Idle => {
                     if !alive || self.closed {
                         return;
-                    }
-                    if self.settle_credit() && !self.park_for_room() {
-                        // The consumer used the screen while this turn looked: the next turn
-                        // grants.
-                        continue;
                     }
                     if !self.inbox.wait_for_activity(self.grow_repaint_due) {
                         return;
@@ -332,50 +306,17 @@ impl SessionWorker {
         }
     }
 
-    /// Says that this thread is about to wait for the consumer to use the screen that is out
-    /// (so [`TerminalSession::frame_presented`] wakes it). `false` when the consumer has used
-    /// it meanwhile and there is nothing to wait for.
-    ///
-    /// [`TerminalSession::frame_presented`]: super::TerminalSession::frame_presented
-    fn park_for_room(&self) -> bool {
-        self.shared.room.park()
-    }
-
-    /// With nothing left to hand over: grants the daemon its next screen frame if one is owed
-    /// and everything it sent has been shown. Returns whether a grant is still owed and waits
-    /// for the consumer to use the screen that is out.
-    ///
-    /// The grant goes when the client has shown what it was sent, not when it took it in: the
-    /// daemon then reads the terminal as late as it can for the next frame, and one screen
-    /// crosses the socket for each one shown.
-    fn settle_credit(&mut self) -> bool {
-        if !self.credit_owed || !self.visible() {
-            return false;
-        }
-        if self.shared.room.state() != room::FREE {
-            return true;
-        }
-        self.grant_credit();
-        false
-    }
-
-    /// Sends the grant that is owed, if one is and the terminal is shown.
-    ///
-    /// A terminal that is not shown grants nothing, whatever it takes in: nothing more is sent
-    /// for it, by a daemon that suspends it and by one that does not. The grant stays owed and
-    /// goes when it is shown again and its screen has been used (or the daemon, unsuspending
-    /// it, starts it afresh).
-    fn grant_credit(&mut self) {
-        if !self.visible() || !std::mem::take(&mut self.credit_owed) {
+    /// Replenishes the daemon's IO sliding window (`CREDIT`, protocol 1.15) by `count` frames via
+    /// the hub's dedicated `"term-session-ack"` thread.
+    fn ack_cells(&self, count: u32) {
+        if count == 0 {
             return;
         }
-        debug_assert!(
-            self.cells_active,
-            "credit is only granted on Mode::Cells subscriptions"
-        );
+        self.shared
+            .window_acks
+            .fetch_add(u64::from(count), Ordering::Relaxed);
         if let Some(hub) = self.hub_weak.upgrade() {
-            self.shared.grants.fetch_add(1, Ordering::Relaxed);
-            hub.send_credit(self.handle);
+            hub.send_ack(self.handle, count);
         }
     }
 
@@ -413,7 +354,6 @@ impl SessionWorker {
             return self.coalescer.poll_unshown();
         }
         let live = !self.closed && self.exit_info.is_none() && self.conn_state.is_live();
-        let has_room = self.shared.room.state() == room::FREE;
         // Asked only inside the hold a resize started: a screen the program has cleared and
         // not yet repainted (under two fifths of the text it had) is not shown.
         let text_at_resize = self.text_at_resize;
@@ -425,7 +365,6 @@ impl SessionWorker {
         self.coalescer.poll(
             now,
             (sync_active || self.clear_awaits_frame) && live,
-            has_room,
             blank_since_resize,
         )
     }
@@ -452,8 +391,6 @@ impl SessionWorker {
                     panel_visible,
                     awaiting_unsuspend,
                 } => self.on_visibility(panel_visible, awaiting_unsuspend),
-                // Room is read from the shared flag at the next decision.
-                WorkerControl::Room => {}
                 WorkerControl::ClearOwnershipOnRelease => {
                     // Applied after draining any pre-release `Event::State` already queued in
                     // `inbox` so an in-flight pre-release state cannot re-populate a released lease.
@@ -591,6 +528,11 @@ impl SessionWorker {
         let drained = self
             .inbox
             .drain_batch(batch, self.policy.feed_quantum_bytes);
+        if drained.dropped_live_cells > 0 {
+            // Replenish the daemon's IO sliding window for any live non-`VIEW` `CELLS` frames
+            // dropped by inbox overflow before they reached `on_cells_at`.
+            self.ack_cells(drained.dropped_live_cells);
+        }
         if drained.gap {
             // Before the batch is applied: its screen content was queued after the gap.
             self.on_gap();
@@ -1058,9 +1000,13 @@ impl SessionWorker {
     }
 
     fn on_cells_at(&mut self, payload: &[u8], now: Instant) {
-        // By sending this frame the daemon used up the subscription's credit, whatever is
-        // made of the frame here: it sends no other until it is granted again.
-        let owed_before = std::mem::replace(&mut self.credit_owed, true);
+        // Protocol 1.15 IO sliding-window conservation: unconditionally ack every non-`VIEW`
+        // `CELLS` frame BEFORE any early return (`!may_paint()`, gap-wait dropped deltas, decode
+        // failures) so skipped frames never leak `cells_window`. `VIEW` replies leave the daemon's
+        // window untouched and must never be acked.
+        if !termd_client::cells_payload_is_view(payload) {
+            self.ack_cells(1);
+        }
         if !self.may_paint() {
             return;
         }
@@ -1076,10 +1022,6 @@ impl SessionWorker {
             Ok(frame) => frame,
             Err(step) => return self.on_cells_refused(step),
         };
-        if frame.header.is_view() {
-            // The answer to a request for scrollback: it left the credit as it was.
-            self.credit_owed = owed_before;
-        }
         let frame_uses_sync = frame.header.uses_sync();
         if frame_uses_sync {
             // A program opened a synchronized update since the last frame. (The daemon holds
@@ -1262,7 +1204,6 @@ impl SessionWorker {
         self.deferred_unsuspend_resize = None;
         self.pending_live = None;
         self.shared.pending_live.store(false, Ordering::Release);
-        self.credit_owed = false;
         self.awaiting_unsuspend_state = false;
         self.saw_unsuspended_state_while_hidden = false;
         self.shared
@@ -1320,8 +1261,6 @@ impl SessionWorker {
         self.deferred_unsuspend_resize = None;
         self.pending_live = None;
         self.shared.pending_live.store(false, Ordering::Release);
-        // The subscription is put back with a grant of the daemon's own.
-        self.credit_owed = false;
         self.saw_state_this_conn = false;
         self.saw_unsuspended_state_while_hidden = false;
         self.recall_sent_for_conn = false;
@@ -1360,7 +1299,6 @@ impl SessionWorker {
         self.deferred_unsuspend_resize = None;
         self.pending_live = None;
         self.shared.pending_live.store(false, Ordering::Release);
-        self.credit_owed = false;
         self.awaiting_unsuspend_state = false;
         self.saw_unsuspended_state_while_hidden = false;
         self.shared
@@ -1798,14 +1736,6 @@ impl SessionWorker {
             }
             if meta_changed {
                 self.working_screen.generation = self.working_screen.generation.saturating_add(1);
-            }
-            // A screen that its reader will see as changed takes the consumer's room (the
-            // reader's own test: what a frame draws, so not the modes and not the title). It
-            // says so here, with the slot held, and numbers the screen, before the consumer
-            // can see it: the consumer's "used it" (`TerminalSession::frame_presented`) counts
-            // only for the screen it took, so room is never returned for one it has not.
-            if screen_needs_sync(&self.working_screen, &slot.screen) {
-                self.shared.room.take();
             }
             copied = sync_screen_into(&self.working_screen, &self.osc_title, &mut slot.screen);
             if self.fill_scratch.has_fill {
@@ -2330,10 +2260,10 @@ mod tests {
         assert!(!shared.has_news.load(Ordering::Acquire));
     }
 
-    /// A publication without a screen (the consumer has no room for one) hands over what is
-    /// not screen content and leaves the published screen exactly as it is: its rows, its
-    /// generation, and the modes it carries. The modes go in the metadata, where the reader
-    /// takes them from.
+    /// A publication without a screen (e.g. metadata arriving while the screen is held) hands
+    /// over what is not screen content and leaves the published screen exactly as it is: its
+    /// rows, its generation, and the modes it carries. The modes go in the metadata, where the
+    /// reader takes them from.
     #[test]
     fn a_publication_without_a_screen_leaves_the_published_screen_as_it_is() {
         let shared = dummy_shared();
@@ -2343,7 +2273,6 @@ mod tests {
         let before = shared.published.lock().unwrap().screen.clone();
         assert_eq!(before.row(0)[0].content, u32::from('f'));
         assert!(!before.modes.bracketed_paste);
-        assert_eq!(shared.room.state(), room::SPENT);
 
         // More output, a bell, and the terminal's state says bracketed paste is on.
         worker.vt.feed(b"\r\nsecond");
@@ -2362,13 +2291,8 @@ mod tests {
         assert_eq!(slot.screen.modes, before.modes);
         assert_eq!(slot.screen.row(1)[0].content, before.row(1)[0].content);
         drop(slot);
-        assert_eq!(
-            shared.room.state(),
-            room::SPENT,
-            "it took no room and gave none back"
-        );
 
-        // With room again, the screen follows, the mode with it.
+        // When the screen publishes, the mode goes with it.
         worker.publish(false, true, true);
         let slot = shared.published.lock().unwrap();
         assert_eq!(slot.screen.row(1)[0].content, u32::from('s'));
@@ -2420,96 +2344,62 @@ mod tests {
         .expect("a valid frame")
     }
 
-    /// Every screen frame the daemon sends uses up the subscription's credit, so the worker
-    /// owes a grant for each, whatever it makes of the frame: except the answer to a request
-    /// for scrollback, which the daemon does not count. Nothing stays owed once the connection
-    /// drops (on reconnect it is put back with a grant of the daemon's own; on disconnect it is
-    /// over).
+    /// Protocol 1.15 IO sliding-window conservation: every non-`VIEW` `CELLS` frame is
+    /// unconditionally acked (including malformed frames, gap-wait dropped deltas, and frames
+    /// arriving while `!may_paint()`), while `VIEW` replies are never acked.
     #[test]
-    fn a_grant_is_owed_for_a_screen_frame_and_not_for_a_view_reply() {
+    fn every_non_view_cells_frame_acks_even_when_skipped_and_view_never_acks() {
         use termd_client::cells::cells_flags;
         let shared = dummy_shared();
         let mut worker = live_worker(&shared, Role::Own);
-        assert!(!worker.credit_owed);
+        let acks = || shared.window_acks.load(Ordering::Relaxed);
+        assert_eq!(acks(), 0);
 
-        // The answer to a scrollback request, with nothing owed before it.
+        // Scrollback VIEW reply never acks.
         worker.on_cells(&cells_payload(
             1,
             cells_flags::FULL | cells_flags::VIEW,
             'v',
         ));
         assert!(worker.cells_active);
-        assert!(!worker.credit_owed, "a view reply left the credit alone");
+        assert_eq!(acks(), 0, "VIEW reply must never ack");
 
+        // Live FULL frame acks 1.
         worker.on_cells(&cells_payload(1, cells_flags::FULL, 'a'));
-        assert!(worker.credit_owed);
-        // A view reply does not settle what a frame before it owes.
+        assert_eq!(acks(), 1);
+
+        // Trailing VIEW reply still does not ack.
         worker.on_cells(&cells_payload(
             1,
             cells_flags::FULL | cells_flags::VIEW,
             'v',
         ));
-        assert!(worker.credit_owed);
+        assert_eq!(acks(), 1);
 
-        // A frame nothing can be made of was still sent.
-        worker.credit_owed = false;
+        // Malformed non-VIEW frame still acks 1 so window cannot leak.
         worker.on_cells(b"not a frame");
-        assert!(worker.credit_owed);
+        assert_eq!(acks(), 2);
 
-        // The connection dropped recoverably.
+        // Gap-wait dropped delta (awaiting resync FULL) STILL acks 1!
+        worker.on_gap();
+        worker.on_cells(&cells_payload(2, 0, 'd'));
+        assert_eq!(acks(), 3, "gap-wait dropped delta must still ack");
+
+        // Frames arriving while `!may_paint()` (mid-reconnect): non-VIEW acks, VIEW does not.
         worker.on_reconnecting();
-        assert!(!worker.credit_owed);
-
-        // The connection ended permanently.
-        worker.on_reconnected(Some("inst".to_owned()), Some(2));
-        worker.on_cells(&cells_payload(1, cells_flags::FULL, 'b'));
-        assert!(worker.credit_owed);
-        worker.on_disconnected(None, "older daemon".to_owned());
-        assert!(!worker.credit_owed);
-    }
-
-    /// A terminal that is not shown grants nothing and waits for no room; shown, it grants
-    /// when the room is back.
-    #[test]
-    fn a_hidden_terminal_keeps_its_grant_owed() {
-        let shared = dummy_shared();
-        let mut worker = live_worker(&shared, Role::Own);
-        worker.cells_active = true;
-        worker.credit_owed = true;
-
-        worker.panel_visible = false;
-        shared.room.set_state(room::SPENT);
-        assert!(!worker.settle_credit(), "hidden: nothing to wait for");
-        worker.grant_credit();
-        assert!(worker.credit_owed, "hidden: and nothing granted");
-        shared.room.set_state(room::FREE);
-        assert!(!worker.settle_credit());
-        assert!(worker.credit_owed, "not with room either");
-
-        // A screen that was waiting for room when it was hidden waits for no room now (none
-        // is handed over for a hidden terminal).
-        worker.coalescer.note_output(Instant::now());
-        shared.room.set_state(room::SPENT);
+        assert!(!worker.may_paint());
+        worker.on_cells(&cells_payload(3, 0, 'x'));
         assert_eq!(
-            worker.decide(Instant::now(), false),
-            PublishDecision::PublishNow
+            acks(),
+            4,
+            "non-VIEW frame skipped at !may_paint() must still ack"
         );
-        worker.panel_visible = true;
-        assert_eq!(
-            worker.decide(Instant::now(), false),
-            PublishDecision::WaitRoom
-        );
-        worker.coalescer.record_published();
-
-        shared.room.set_state(room::SPENT);
-        assert!(
-            worker.settle_credit(),
-            "shown: owed until the screen is used"
-        );
-        assert!(worker.credit_owed);
-        shared.room.set_state(room::FREE);
-        assert!(!worker.settle_credit());
-        assert!(!worker.credit_owed, "shown, with room: granted");
+        worker.on_cells(&cells_payload(
+            1,
+            cells_flags::FULL | cells_flags::VIEW,
+            'v',
+        ));
+        assert_eq!(acks(), 4, "VIEW frame during !may_paint() must not ack");
     }
 
     /// A hold is for a screen that is shown. Hidden while one is open, a terminal publishes
@@ -2626,66 +2516,46 @@ mod tests {
         assert!(worker.uses_sync_frames);
     }
 
-    /// A changed screen takes the consumer's room; a publication that leaves the screen as it
-    /// was takes none, so nothing has to give it back.
+    /// Latest-wins mailbox: repeated publishes overwrite the published slot immediately without
+    /// waiting for the consumer, while a hidden terminal holds its screen out of the slot until
+    /// shown again.
     #[test]
-    fn only_a_changed_screen_takes_the_consumers_room() {
+    fn latest_wins_publishes_overwrite_slot_and_hidden_holds_screen_until_shown() {
         let shared = dummy_shared();
         let mut worker = live_worker(&shared, Role::Own);
-        assert_eq!(shared.room.state(), room::FREE);
-        let used = || shared.room.set_state(room::FREE);
 
-        // The first screen of a terminal is a change from the empty one it replaces (its
-        // colours and its cursor, with not a byte of output yet).
+        worker.vt.feed(b"first");
         worker.publish(false, false, true);
-        assert_eq!(shared.room.state(), room::SPENT);
-        used();
-
-        worker.bell_delta += 1;
-        worker.publish(false, false, true);
+        let gen1 = shared.published.lock().unwrap().screen.generation;
         assert_eq!(
-            shared.room.state(),
-            room::FREE,
-            "a bell with the screen unchanged"
+            screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
+            "first"
         );
 
-        // The terminal's state says a mode changed, and nothing else did: the published
-        // screen carries the mode, and no frame draws a mode.
-        let modes = shared.published.lock().unwrap().screen.modes;
-        worker.state_modes = Some(WireModes {
-            bracketed_paste: !modes.bracketed_paste,
-            ..cell_modes_to_wire_modes(modes, false)
-        });
-        worker.publish(false, true, true);
-        assert_ne!(shared.published.lock().unwrap().screen.modes, modes);
-        assert_eq!(shared.room.state(), room::FREE, "a mode alone");
-
-        // A new title, and nothing else.
-        worker.osc_title = "a new title".into();
-        worker.meta_dirty = true;
-        worker.publish(false, true, true);
+        // Second publish overwrites the slot immediately with no consumer ack.
+        worker.vt.feed(b"\x1b[2J\x1b[Hsecond");
+        worker.publish(false, false, true);
+        let gen2 = shared.published.lock().unwrap().screen.generation;
+        assert!(gen2 > gen1);
         assert_eq!(
-            shared.published.lock().unwrap().meta.osc_title,
-            "a new title"
+            screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
+            "second"
         );
-        assert_eq!(shared.room.state(), room::FREE, "a title alone");
-        assert_eq!(shared.room.seq(), 1);
 
+        // Hidden terminal leaves the published slot untouched until shown again.
         worker.panel_visible = false;
-        worker.vt.feed(b"unseen");
+        worker.vt.feed(b"\x1b[2J\x1b[Hunseen");
         worker.publish(false, false, true);
         assert_eq!(
-            shared.room.state(),
-            room::FREE,
-            "a terminal that is not shown hands over no screen"
+            screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
+            "second"
         );
 
         worker.panel_visible = true;
         worker.publish(false, false, true);
-        assert_eq!(shared.room.state(), room::SPENT);
         assert_eq!(
-            shared.published.lock().unwrap().screen.row(0)[0].content,
-            u32::from('u')
+            screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
+            "unseen"
         );
     }
 
@@ -2992,8 +2862,6 @@ mod tests {
         assert_eq!(worker.decide(t0, false), PublishDecision::PublishNow);
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
-        worker.credit_owed = false;
 
         for step in 1u16..=8 {
             let t = ms(u64::from(step) * 10);
@@ -3014,30 +2882,16 @@ mod tests {
                 "drag step {step} ({cols}x24) at +{}ms must publish immediately, not freeze behind quiet hold",
                 step * 10
             );
-            let seq_before = shared.room.seq();
             worker.publish(false, true, true);
             worker.coalescer.record_published();
-            assert_eq!(shared.room.seq(), seq_before + 1);
-            assert_eq!(shared.room.state(), room::SPENT);
-            assert!(worker.credit_owed);
-            assert!(
-                worker.settle_credit(),
-                "zero wire CREDIT while frame is unpresented"
-            );
             let slot = shared.published.lock().unwrap();
             assert_eq!((slot.screen.cols, slot.screen.rows), (cols, 24));
             assert_eq!(screen_text::row_text(&slot.screen, 0), label);
             assert!(slot.pending_delta.delta.resized);
             drop(slot);
 
-            // Consumer presents frame -> room FREE -> wire CREDIT granted.
-            shared.room.set_state(room::FREE);
-            assert!(!worker.settle_credit());
-            assert!(!worker.credit_owed);
-
-            // Even if a non-lifecycle TUI delta arrives 5 ms later and enters the quiet hold
-            // (granting wire CREDIT), the next drag resize 5 ms after that (< 20 ms quiet!)
-            // still publishes immediately without freezing!
+            // Even if a non-lifecycle TUI delta arrives 5 ms later and enters the quiet hold,
+            // the next drag resize 5 ms after that (< 20 ms quiet!) still publishes immediately!
             let t_delta = t + Duration::from_millis(5);
             worker.on_cells_at(
                 &cells_payload_sized(2, 0, cols, 24, "tui-mid-drag"),
@@ -3047,8 +2901,6 @@ mod tests {
                 worker.decide(t_delta, false),
                 PublishDecision::WaitUntil(t_delta + quiet)
             );
-            worker.grant_credit();
-            assert!(!worker.credit_owed);
         }
     }
 
@@ -3068,8 +2920,6 @@ mod tests {
         worker.on_cells_at(&cells_payload_sized(1, cells_flags::FULL, 80, 24, "$ "), t0);
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        let seq0 = shared.room.seq();
-        shared.room.set_state(room::FREE);
 
         worker.coalescer.note_resize(ms(1));
         worker.on_state_at(state_event_sized(2, 100, 30), ms(2));
@@ -3084,14 +2934,13 @@ mod tests {
         );
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        assert_eq!(shared.room.seq(), seq0 + 1);
         let slot = shared.published.lock().unwrap();
         assert_eq!((slot.screen.cols, slot.screen.rows), (100, 30));
         assert_eq!(screen_text::row_text(&slot.screen, 0), "$");
         assert!(slot.pending_delta.delta.resized);
     }
 
-    /// After an immediate resized `CELLS (FULL)` publishes and room returns, `blank_since_resize`,
+    /// After an immediate resized `CELLS (FULL)` publishes, `blank_since_resize`,
     /// `SYNC_ACTIVE` (`?2026h`), and `USES_SYNC` clear-holds all remain intact for subsequent
     /// post-resize redraws.
     #[test]
@@ -3113,7 +2962,6 @@ mod tests {
         );
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
 
         // Subcase 1: Resized FULL publishes immediately; subsequent blank clear from TUI stays
         // held past `resize_redraw_quiet` via `blank_since_resize` until repaint or max cap.
@@ -3128,7 +2976,6 @@ mod tests {
         assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishNow);
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
 
         // TUI clears screen at +5 ms (same-size FULL -> non-lifecycle -> enters resize hold).
         worker.on_cells_at(
@@ -3154,7 +3001,6 @@ mod tests {
             screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
             repainted
         );
-        shared.room.set_state(room::FREE);
 
         // Subcase 2: Post-resize `SYNC_ACTIVE` (`?2026h`) delta stays held past both `quiet`
         // AND `resize_redraw_max` until the sync frame closes, and `USES_SYNC` clear-hold works.
@@ -3167,7 +3013,6 @@ mod tests {
         assert_eq!(worker.decide(t1, false), PublishDecision::PublishNow);
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
 
         worker.on_cells_at(
             &cells_payload_sized(2, cells_flags::SYNC_ACTIVE, 120, 36, "half-sync-frame"),
@@ -3191,10 +3036,8 @@ mod tests {
         );
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
 
         // Blank clear after `USES_SYNC` engages `clear_awaits_frame` until next non-empty redraw.
-        // Same-size `FULL` with empty rows clears the whole screen and is non-lifecycle.
         let t_clear = past_max + Duration::from_millis(10);
         worker.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 120, 36, ""),
@@ -3216,80 +3059,10 @@ mod tests {
         );
     }
 
-    /// Preserves the `ec807ff6` invariant: while `!has_room`, resized non-lifecycle output
-    /// (both a post-resize delta and a same-size `FULL`) NEVER publishes and NEVER enters
-    /// `WaitUntil` (which would grant wire `CREDIT`), even after `resize_redraw_quiet` and
-    /// `resize_redraw_max` expire.
-    #[test]
-    fn post_resize_non_lifecycle_output_without_room_respects_waitroom() {
-        use std::time::Duration;
-        use termd_client::cells::cells_flags;
-
-        let shared = dummy_shared();
-        let mut worker = live_cells_worker(&shared);
-        let quiet = worker.policy.resize_redraw_quiet;
-        let t0 = Instant::now();
-        let ms = |n: u64| t0 + Duration::from_millis(n);
-
-        // Resized FULL publishes immediately and SPENDS room (`!has_room`).
-        worker.on_state_at(state_event_sized(1, 80, 24), t0);
-        worker.on_cells_at(&cells_payload_sized(1, cells_flags::FULL, 80, 24, "v1"), t0);
-        worker.publish(false, true, true);
-        worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
-
-        worker.on_state_at(state_event_sized(2, 100, 30), ms(2));
-        worker.on_cells_at(
-            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "resized-v1"),
-            ms(2),
-        );
-        assert_eq!(worker.decide(ms(2), false), PublishDecision::PublishNow);
-        worker.publish(false, true, true);
-        worker.coalescer.record_published();
-        assert_eq!(shared.room.state(), room::SPENT);
-        let seq0 = shared.room.seq();
-
-        // While `!has_room`, a post-resize non-lifecycle delta arrives -> MUST return WaitRoom
-        // (never WaitUntil, never PublishNow), even past `quiet` and `resize_redraw_max`.
-        worker.on_cells_at(
-            &cells_payload_sized(2, 0, 100, 30, "post-resize-delta"),
-            ms(4),
-        );
-        assert!(worker.credit_owed);
-        assert_eq!(worker.decide(ms(4), false), PublishDecision::WaitRoom);
-        assert_eq!(
-            worker.decide(ms(4) + quiet, false),
-            PublishDecision::WaitRoom
-        );
-        assert_eq!(
-            worker.decide(ms(500), false),
-            PublishDecision::WaitRoom,
-            "expired resize hold must still wait for room"
-        );
-        assert!(worker.credit_owed, "zero wire CREDIT while !has_room");
-        assert_eq!(shared.room.seq(), seq0);
-        assert_eq!(
-            screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
-            "resized-v1"
-        );
-
-        // Same-size FULL while `!has_room` is also non-lifecycle -> still WaitRoom.
-        worker.on_cells_at(
-            &cells_payload_sized(1, cells_flags::FULL, 100, 30, "same-size-full"),
-            ms(510),
-        );
-        assert_eq!(worker.decide(ms(510), false), PublishDecision::WaitRoom);
-        assert_eq!(shared.room.seq(), seq0);
-
-        // Once room returns (past the resize hold), publishes immediately.
-        shared.room.set_state(room::FREE);
-        assert_eq!(worker.decide(ms(511), false), PublishDecision::PublishNow);
-    }
-
     /// Initial subscribe, external and requested resizes, unsuspend, and scrollback exit all
-    /// remain immediate lifecycle boundaries (`PublishNow` even while `!has_room`).
+    /// remain immediate lifecycle boundaries (`PublishNow` even inside a resize hold).
     #[test]
-    fn lifecycle_boundaries_stay_immediate_even_without_room() {
+    fn lifecycle_boundaries_stay_immediate() {
         use std::time::Duration;
         use termd_client::cells::cells_flags;
 
@@ -3298,9 +3071,8 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
 
-        // 1. Initial subscribe FULL publishes immediately even if `!has_room` and resize_asked.
+        // 1. Initial subscribe FULL publishes immediately even if resize_asked.
         worker.coalescer.note_resize(t0);
-        shared.room.set_state(room::SPENT);
         worker.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 80, 24, "initial-sub"),
             ms(1),
@@ -3313,7 +3085,7 @@ mod tests {
         worker.publish(false, true, true);
         worker.coalescer.record_published();
 
-        // 2. Unrequested external resize publishes immediately even while `!has_room`.
+        // 2. Unrequested external resize publishes immediately.
         let shared2 = dummy_shared();
         let mut worker2 = live_cells_worker(&shared2);
         worker2.on_state_at(state_event_sized(1, 80, 24), t0);
@@ -3323,7 +3095,6 @@ mod tests {
         );
         worker2.publish(false, true, true);
         worker2.coalescer.record_published();
-        assert_eq!(shared2.room.state(), room::SPENT);
 
         worker2.on_state_at(state_event_sized(2, 110, 32), ms(5));
         worker2.on_cells_at(
@@ -3338,11 +3109,10 @@ mod tests {
         worker2.publish(false, true, true);
         worker2.coalescer.record_published();
 
-        // 3. Unsuspend FULL publishes immediately even while `!has_room`.
+        // 3. Unsuspend FULL publishes immediately.
         worker2.on_visibility(false, false);
         worker2.on_visibility(true, true);
         worker2.coalescer.record_published();
-        shared2.room.set_state(room::SPENT);
         worker2.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 120, 34, "unsuspended"),
             ms(10),
@@ -3371,7 +3141,6 @@ mod tests {
         worker2.coalescer.record_published();
         assert!(worker2.viewing_scrollback);
 
-        shared2.room.set_state(room::SPENT);
         worker2.on_state_at(state_event_sized(3, 130, 36), ms(17));
         worker2.on_cells_at(
             &cells_payload_sized(1, cells_flags::FULL, 130, 36, "back-live"),
@@ -3405,7 +3174,6 @@ mod tests {
         );
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
 
         worker.coalescer.note_resize(ms(1));
         worker.on_cells_at(
@@ -3419,13 +3187,12 @@ mod tests {
             screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
             "resized-first"
         );
-        assert_eq!(shared.room.state(), room::SPENT);
 
-        // Trailing EVENT state(100, 30) publishes metadata without touching the screen or waiting.
+        // Trailing EVENT state(100, 30) adopts the size and updates metadata cleanly without stalling.
         worker.on_state_at(state_event_sized(2, 100, 30), ms(3));
-        assert_eq!(worker.decide(ms(3), false), PublishDecision::PublishMeta);
-        worker.publish(false, true, false);
-        worker.coalescer.record_meta_published();
+        assert_eq!(worker.decide(ms(3), false), PublishDecision::PublishNow);
+        worker.publish(false, true, true);
+        worker.coalescer.record_published();
         let slot = shared.published.lock().unwrap();
         assert_eq!((slot.screen.cols, slot.screen.rows), (100, 30));
         assert_eq!(
@@ -3437,8 +3204,8 @@ mod tests {
     /// Inside `resize_hold_until`, a completed atomic DEC 2026 `CELLS` redraw (`USES_SYNC` with
     /// `!SYNC_ACTIVE`, or the closing edge `prev_sync && !next_sync`) skips the 20 ms
     /// `resize_redraw_quiet` stall and publishes at once, while mid-sync (`SYNC_ACTIVE`),
-    /// blank/cleared screens (`blank_since_resize` / `clear_awaits_frame`), non-sync frames, and
-    /// `!has_room` keep their existing hold rules.
+    /// blank/cleared screens (`blank_since_resize` / `clear_awaits_frame`), and non-sync frames
+    /// keep their existing hold rules.
     #[test]
     fn post_resize_completed_atomic_sync_cells_skips_quiet_hold_while_guards_remain() {
         use std::time::Duration;
@@ -3459,7 +3226,6 @@ mod tests {
         );
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
 
         // Resize at +1 ms arms `resize_hold_until = ms(1) + 300 ms`; resized FULL publishes at once.
         worker.coalescer.note_resize(ms(1));
@@ -3473,7 +3239,6 @@ mod tests {
         assert_eq!(worker.decide(ms(1), false), PublishDecision::PublishNow);
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
         let cap = ms(1) + policy.resize_redraw_max;
 
         // (a1) Single-burst completed atomic DEC 2026 redraw (`USES_SYNC`, `!SYNC_ACTIVE`,
@@ -3495,7 +3260,6 @@ mod tests {
             screen_text::row_text(&shared.published.lock().unwrap().screen, 0),
             full_b
         );
-        shared.room.set_state(room::FREE);
 
         // (a2) Multiple rapid completed atomic DEC 2026 frames inside the 300 ms window all
         //      publish immediately at 0 ms delay.
@@ -3512,7 +3276,6 @@ mod tests {
             );
             worker.publish(false, true, true);
             worker.coalescer.record_published();
-            shared.room.set_state(room::FREE);
         }
 
         // (a3) Multi-frame DEC 2026: mid-sync (`SYNC_ACTIVE = 1`) at +50 ms MUST stay held, and
@@ -3545,7 +3308,6 @@ mod tests {
         );
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
 
         // (b1) Blank / mostly-cleared atomic DEC 2026 frame (< 40% text, so `blank_since_resize`
         //      is true while `has_visible_text` is still true) MUST stay held until `cap`.
@@ -3583,7 +3345,6 @@ mod tests {
         );
         worker.publish(false, true, true);
         worker.coalescer.record_published();
-        shared.room.set_state(room::FREE);
 
         // (b2) Plain non-sync delta (`flags = 0`, `!prev_sync`) inside `resize_hold_until` STILL
         //      obeys the 20 ms `resize_redraw_quiet` hold (even when `uses_sync_frames` was
@@ -3603,25 +3364,7 @@ mod tests {
         worker.publish(false, true, true);
         worker.coalescer.record_published();
 
-        // (b3) With room SPENT (`!has_room`), a completed atomic DEC 2026 redraw MUST park in
-        //      `WaitRoom` and publish immediately once room returns.
-        assert_eq!(shared.room.state(), room::SPENT);
-        let full_g = "G".repeat(60);
-        worker.on_cells_at(
-            &cells_payload_sized(4, cells_flags::USES_SYNC, 100, 30, &full_g),
-            ms(140),
-        );
-        assert_eq!(
-            worker.decide(ms(140), worker.sync_active()),
-            PublishDecision::WaitRoom
-        );
-        shared.room.set_state(room::FREE);
-        assert_eq!(
-            worker.decide(ms(142), worker.sync_active()),
-            PublishDecision::PublishNow
-        );
-
-        // (b4) Fresh non-sync worker (`!uses_sync_frames`): plain post-resize delta waits 20 ms.
+        // (b3) Fresh non-sync worker (`!uses_sync_frames`): plain post-resize delta waits 20 ms.
         let shared2 = dummy_shared();
         let mut plain_worker = live_cells_worker(&shared2);
         plain_worker.on_state_at(state_event_sized(1, 80, 24), t0);
@@ -3631,7 +3374,6 @@ mod tests {
         );
         plain_worker.publish(false, true, true);
         plain_worker.coalescer.record_published();
-        shared2.room.set_state(room::FREE);
 
         plain_worker.coalescer.note_resize(ms(1));
         plain_worker.text_at_resize = plain_worker.text_weight();
@@ -3642,7 +3384,6 @@ mod tests {
         );
         plain_worker.publish(false, true, true);
         plain_worker.coalescer.record_published();
-        shared2.room.set_state(room::FREE);
 
         plain_worker.on_cells_at(&cells_payload_sized(2, 0, 100, 30, &full_b), ms(5));
         assert!(!plain_worker.uses_sync_frames);

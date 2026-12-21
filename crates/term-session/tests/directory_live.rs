@@ -141,7 +141,7 @@ fn directory() -> (TerminalDirectory, Receiver<()>) {
     let dir = TerminalDirectory::new(
         HubOptions {
             client_name: "directory-test".into(),
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         Arc::new(move || {
             let _ = tx.lock().unwrap().send(());
@@ -315,7 +315,7 @@ fn a_daemon_that_fails_to_start_ends_the_spawn_with_its_error() {
                 termd_bin: Some(bin),
                 ..ConnectOptions::default()
             },
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         Arc::new(move || {
             let _ = tx.lock().unwrap().send(());
@@ -445,7 +445,7 @@ fn dropping_the_directory_does_not_wait_for_a_stuck_dial() {
     let (alive_tx, alive_rx) = mpsc::channel::<()>();
     let alive_tx = Mutex::new(alive_tx);
     let dir = TerminalDirectory::new(
-        HubOptions::new(term_session::PublishPace::Taken),
+        HubOptions::default(),
         Arc::new(move || {
             let _ = alive_tx.lock().unwrap().send(());
         }),

@@ -1,4 +1,4 @@
-//! Live terminal sessions over `g3d-termd` (protocol 1.14 for `cells`; explicit `raw` via [`SubscribeMode::Raw`]).
+//! Live terminal sessions over `g3d-termd` (protocol 1.15 for `cells`; explicit `raw` via [`SubscribeMode::Raw`]).
 //!
 //! Joins [`termd_client`] (Unix socket / `stream.sock` transport, reader thread, pipelined
 //! reconnect), [`glyph_vt`] (pure-Rust Ghostty VT emulator producing [`term_cells::Screen`]
@@ -25,7 +25,7 @@ pub use capture::{
     estimate_vt_line_cols, hash_scrollback, parse_vt_capture, w3c_code_for_char, ParsedScrollback,
 };
 pub use coalesce::{
-    CoalescePolicy, PublishPace, DEFAULT_FEED_QUANTUM_BYTES, DEFAULT_GROW_REPAINT_SETTLE,
+    CoalescePolicy, DEFAULT_FEED_QUANTUM_BYTES, DEFAULT_GROW_REPAINT_SETTLE,
     DEFAULT_INBOX_MAX_BYTES, DEFAULT_SYNC_TIMEOUT,
 };
 pub use conn::{PanelConnState, PanelExitInfo};
@@ -44,7 +44,8 @@ pub use termd_client::{
     code, sanitize_label, subscribe_cells, subscribe_raw, BusDialError, Capture, CaptureFormat,
     CaptureReply, Colors, ConnectOptions, EndedInfo, Error, Flow, IfExists, Key, KeyAction, Mode,
     Modes as WireModes, Mouse, MouseAction, MouseButton, OptionAsAlt, OwnerInfo, ReleaseReply,
-    Role, SetLabel, SetLabelReply, Size, StateEvent, StateReason, StateYou, Subscribe,
+    Role, SetLabel, SetLabelReply, SetPace, Size, StateEvent, StateReason, StateYou, Subscribe,
     SubscribeExt, Suspend, SyncReply, TakeOptions, TakeReply, Target, TermInfo, View, ViewReply,
-    Welcome, WelcomeExt, WireError, WriterInfo, MAX_LABEL_BYTES,
+    Welcome, WelcomeExt, WireError, WriterInfo, CELLS_WINDOW_MAX, DEFAULT_PACE_HZ, MAX_LABEL_BYTES,
+    MAX_PACE_HZ, MIN_PACE_HZ,
 };

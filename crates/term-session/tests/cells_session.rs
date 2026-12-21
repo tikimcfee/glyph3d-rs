@@ -1,9 +1,9 @@
-//! `CELLS` sessions (the frames of protocol 1.11, streamed by credit since 1.14) against a
-//! scripted mock `g3d-termd`: `cells` negotiation and refusal of daemons older than 1.14 (while
+//! `CELLS` sessions (protocol 1.15 leading-edge `pace_hz` + IO sliding-window `CREDIT`) against
+//! a scripted mock `g3d-termd`: `cells` negotiation and refusal of daemons older than 1.15 (while
 //! explicit `SubscribeMode::Raw` stays raw), `FULL` / delta / `HAS_SCROLL` / `VIEW` unpacking
 //! into the published `Screen`, 1.11 `EVENT state` modes, 0-RTT theme switches, `frame_id` gap
 //! and malformed-frame resync (exactly one `Op::Repaint`), `bytes_parsed` from `seq`, and fatal
-//! disconnect when a `cells` reconnect lands on a daemon older than 1.14.
+//! disconnect when a `cells` reconnect lands on a daemon older than 1.15.
 //!
 //! No sleeps: every wait is on the hub's wake signal or a channel. Sockets live in short
 //! private `/tmp/g3d-cs-*` directories removed on drop.
@@ -21,9 +21,8 @@ use std::time::{Duration, Instant};
 
 use term_cells::{rgb, MouseFormat, MouseTracking};
 use term_session::{
-    code, CoalescePolicy, DaemonState, HubOptions, OwnerInfo, PanelConnState, PublishPace, Role,
-    SessionHub, SpawnOptions, SubscribeMode, TakeOptions, Target, TerminalSession, Theme, View,
-    Welcome,
+    code, CoalescePolicy, DaemonState, HubOptions, OwnerInfo, PanelConnState, Role, SessionHub,
+    SpawnOptions, SubscribeMode, TakeOptions, Target, TerminalSession, Theme, View, Welcome,
 };
 use termd_client::cells::{
     cells_flags, encode_cells, CellsFrame, CellsHeader, ColorSpec, ScrollShift, WireCell,
@@ -122,6 +121,9 @@ fn welcome(proto: [u32; 2], cells: bool, instance: &str, generation: u64) -> Wel
     .collect();
     if cells {
         features.push("cells".into());
+        if proto >= [1, 15] {
+            features.push("pace".into());
+        }
     }
     Welcome {
         proto,
@@ -181,10 +183,9 @@ impl Mock {
                 let _ = w_tx.send(Arc::clone(&writer));
                 while let Some(f) = read_frame(&mut s, &mut dec) {
                     if f.ty == ty::CREDIT {
-                        if w.proto < [1, 14] {
+                        if w.proto < [1, 15] {
                             credits_on_old_bg.fetch_add(1, Ordering::Relaxed);
-                            // What a daemon older than 1.14 does with a frame type it does not
-                            // know: an error, and the connection is over.
+                            // What an older daemon does with an unexpected protocol 1.15 credit.
                             let err = serde_json::json!({
                                 "code": "bad_frame", "message": "unknown frame type 0x04"
                             });
@@ -383,7 +384,7 @@ fn open_hub(sock: &Path, mode: SubscribeMode, wake: &Arc<WakeSignal>) -> Session
         HubOptions {
             client_name: "cells-test".into(),
             subscribe_mode: mode,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         wake.waker(),
     )
@@ -407,7 +408,7 @@ fn cells_session_unpacks_frames_resolves_themes_locally_and_resyncs_once() {
     let scratch = ScratchDir::new("main");
     let mock = Mock::start(
         scratch.socket(),
-        vec![welcome([1, 14], true, "i", 1)],
+        vec![welcome([1, 15], true, "i", 1)],
         10,
         3,
     );
@@ -604,7 +605,7 @@ fn cells_session_unpacks_frames_resolves_themes_locally_and_resyncs_once() {
 #[test]
 fn sync_active_holds_display_and_single_burst_redraw_releases_clear_hold() {
     let scratch = ScratchDir::new("sync");
-    let mock = Mock::start(scratch.socket(), vec![welcome([1, 14], true, "i", 1)], 8, 2);
+    let mock = Mock::start(scratch.socket(), vec![welcome([1, 15], true, "i", 1)], 8, 2);
     let wake = Arc::new(WakeSignal::default());
     let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
     let w = mock.writer();
@@ -694,7 +695,7 @@ fn hidden_cursor_position_hidden_panel_kitty_clear_and_lag_resync_work_end_to_en
     let scratch = ScratchDir::new("hidden-kitty-lag");
     let mock = Mock::start(
         scratch.socket(),
-        vec![welcome([1, 14], true, "i", 1)],
+        vec![welcome([1, 15], true, "i", 1)],
         12,
         4,
     );
@@ -782,13 +783,13 @@ fn hidden_cursor_position_hidden_panel_kitty_clear_and_lag_resync_work_end_to_en
 }
 
 #[test]
-fn auto_and_cells_refuse_a_daemon_older_than_1_14_without_subscribing() {
+fn auto_and_cells_refuse_a_daemon_older_than_1_15_without_subscribing() {
     let wake = Arc::new(WakeSignal::default());
     // Neither `SubscribeMode::Auto` nor `SubscribeMode::Cells` falls back to raw against a
-    // daemon older than 1.14 (with no cells at 1.10, or unpaced cells at 1.13). Both fail
-    // locally naming 1.14 and the upgrade before sending `subscribe` or `create`.
+    // daemon older than 1.15 (1.10 without cells, 1.13 unpaced cells, or 1.14 credit-only).
+    // Both fail locally naming 1.15 and the upgrade before sending `subscribe` or `create`.
     for mode in [SubscribeMode::Auto, SubscribeMode::Cells] {
-        for (proto, has_cells) in [([1, 10], false), ([1, 13], true)] {
+        for (proto, has_cells) in [([1, 10], false), ([1, 13], true), ([1, 14], true)] {
             let scratch = ScratchDir::new("refuse");
             let mock = Mock::start(
                 scratch.socket(),
@@ -802,20 +803,20 @@ fn auto_and_cells_refuse_a_daemon_older_than_1_14_without_subscribing() {
             let attach_err = hub
                 .attach_with_role("t1", Role::Attach, None, 50)
                 .err()
-                .expect("attach to < 1.14 must fail")
+                .expect("attach to < 1.15 must fail")
                 .to_string();
             assert!(
-                attach_err.contains("1.14") && attach_err.contains("upgrade"),
+                attach_err.contains("1.15") && attach_err.contains("upgrade"),
                 "{mode:?} {proto:?} attach: {attach_err}"
             );
 
             let spawn_err = hub
                 .spawn(&SpawnOptions::shell("t2", 8, 2))
                 .err()
-                .expect("spawn on < 1.14 must fail")
+                .expect("spawn on < 1.15 must fail")
                 .to_string();
             assert!(
-                spawn_err.contains("1.14") && spawn_err.contains("upgrade"),
+                spawn_err.contains("1.15") && spawn_err.contains("upgrade"),
                 "{mode:?} {proto:?} spawn: {spawn_err}"
             );
 
@@ -837,11 +838,16 @@ fn auto_and_cells_refuse_a_daemon_older_than_1_14_without_subscribing() {
 }
 
 #[test]
-fn explicit_raw_mode_subscribes_raw_on_both_older_and_1_14_daemons() {
+fn explicit_raw_mode_subscribes_raw_on_both_older_and_1_15_daemons() {
     let wake = Arc::new(WakeSignal::default());
-    // Explicit `SubscribeMode::Raw` works on both older (`1.10`, `1.13`) and `1.14` daemons,
+    // Explicit `SubscribeMode::Raw` works on older (`1.10`, `1.13`, `1.14`) and `1.15` daemons,
     // keeping `history_rows` and parsing VT locally.
-    for (proto, has_cells) in [([1, 10], false), ([1, 13], true), ([1, 14], true)] {
+    for (proto, has_cells) in [
+        ([1, 10], false),
+        ([1, 13], true),
+        ([1, 14], true),
+        ([1, 15], true),
+    ] {
         let scratch = ScratchDir::new("explicit-raw");
         let mock = Mock::start(
             scratch.socket(),
@@ -880,10 +886,10 @@ fn explicit_raw_mode_subscribes_raw_on_both_older_and_1_14_daemons() {
         drop(mock);
     }
 
-    // Spawn on 1.14 honors both `SubscribeMode::Raw` and `SubscribeMode::Cells`.
+    // Spawn on 1.15 honors both `SubscribeMode::Raw` and `SubscribeMode::Cells`.
     for (mode, want) in [(SubscribeMode::Raw, "raw"), (SubscribeMode::Cells, "cells")] {
         let scratch = ScratchDir::new("modes");
-        let mock = Mock::start(scratch.socket(), vec![welcome([1, 14], true, "i", 1)], 8, 2);
+        let mock = Mock::start(scratch.socket(), vec![welcome([1, 15], true, "i", 1)], 8, 2);
         let hub = open_hub(&scratch.socket(), mode, &wake);
         let w = mock.writer();
         let session = hub.spawn(&SpawnOptions::shell("t9", 8, 2)).expect("spawn");
@@ -897,15 +903,15 @@ fn explicit_raw_mode_subscribes_raw_on_both_older_and_1_14_daemons() {
 }
 
 #[test]
-fn a_cells_reconnect_to_a_daemon_older_than_1_14_loses_the_session_with_upgrade_error() {
+fn a_cells_reconnect_to_a_daemon_older_than_1_15_loses_the_session_with_upgrade_error() {
     let scratch = ScratchDir::new("down-err");
-    // The older daemon has cells, and sends them without being granted them: reconnect must
-    // fail fatally naming 1.14 and the upgrade rather than downgrading to raw.
+    // Reconnecting a `cells` handle onto a 1.14 daemon must fail fatally naming 1.15 and the
+    // upgrade rather than downgrading to raw.
     let mock = Mock::start(
         scratch.socket(),
         vec![
-            welcome([1, 14], true, "inst", 1),
-            welcome([1, 13], true, "inst", 2),
+            welcome([1, 15], true, "inst", 1),
+            welcome([1, 14], true, "inst", 2),
         ],
         8,
         2,
@@ -933,7 +939,7 @@ fn a_cells_reconnect_to_a_daemon_older_than_1_14_loses_the_session_with_upgrade_
         session.row_text(0) == "before"
     }));
 
-    // The 1.14 daemon goes away; the reconnect lands on a 1.13 daemon.
+    // The 1.15 daemon goes away; the reconnect lands on a 1.14 daemon.
     w1.lock().unwrap().shutdown(Shutdown::Both).unwrap();
     let _w2 = mock.writer();
     assert!(wake.wait_until(|| {
@@ -943,8 +949,8 @@ fn a_cells_reconnect_to_a_daemon_older_than_1_14_loses_the_session_with_upgrade_
     match session.conn_state() {
         PanelConnState::Lost { detail } => {
             assert!(
-                detail.contains("1.14") && detail.contains("upgrade"),
-                "expected 1.14 upgrade error in PanelConnState::Lost, got: {detail}"
+                detail.contains("1.15") && detail.contains("upgrade"),
+                "expected 1.15 upgrade error in PanelConnState::Lost, got: {detail}"
             );
         }
         other => panic!("expected PanelConnState::Lost, got {other:?}"),
@@ -952,8 +958,8 @@ fn a_cells_reconnect_to_a_daemon_older_than_1_14_loses_the_session_with_upgrade_
     match hub.daemon_state() {
         DaemonState::Gone { message, .. } => {
             assert!(
-                message.contains("1.14") && message.contains("upgrade"),
-                "expected 1.14 upgrade error in DaemonState::Gone, got: {message}"
+                message.contains("1.15") && message.contains("upgrade"),
+                "expected 1.15 upgrade error in DaemonState::Gone, got: {message}"
             );
         }
         other => panic!("expected DaemonState::Gone, got {other:?}"),
@@ -968,23 +974,23 @@ fn a_cells_reconnect_to_a_daemon_older_than_1_14_loses_the_session_with_upgrade_
     drop(mock);
     assert!(
         leftover_reqs.is_empty(),
-        "no subscribe or other request may reach the < 1.14 daemon: {leftover_reqs:?}"
+        "no subscribe or other request may reach the < 1.15 daemon: {leftover_reqs:?}"
     );
     assert_eq!(
         credits_on_old.load(Ordering::Relaxed),
         0,
-        "no CREDIT frame may reach the < 1.14 daemon"
+        "no CREDIT frame may reach the < 1.15 daemon"
     );
 }
 
 #[test]
-fn a_raw_reconnect_to_a_daemon_older_than_1_14_stays_live_in_raw_mode() {
+fn a_raw_reconnect_to_a_daemon_older_than_1_15_stays_live_in_raw_mode() {
     let scratch = ScratchDir::new("raw-down-ok");
     let mock = Mock::start(
         scratch.socket(),
         vec![
-            welcome([1, 14], true, "inst", 1),
-            welcome([1, 13], true, "inst", 2),
+            welcome([1, 15], true, "inst", 1),
+            welcome([1, 14], true, "inst", 2),
         ],
         8,
         2,
@@ -1049,7 +1055,7 @@ fn cells_mode_delivers_event_clipboard_writes_and_clears() {
     let scratch = ScratchDir::new("cells-clip");
     let mock = Mock::start(
         scratch.socket(),
-        vec![welcome([1, 14], true, "inst", 1)],
+        vec![welcome([1, 15], true, "inst", 1)],
         12,
         2,
     );
@@ -1125,38 +1131,38 @@ fn cells_mode_delivers_event_clipboard_writes_and_clears() {
     w.lock().unwrap().shutdown(Shutdown::Both).ok();
 }
 
-fn open_frames_hub(sock: &Path, coalesce: CoalescePolicy, wake: &Arc<WakeSignal>) -> SessionHub {
+fn open_cells_hub_with(
+    sock: &Path,
+    coalesce: CoalescePolicy,
+    wake: &Arc<WakeSignal>,
+) -> SessionHub {
     SessionHub::connect_with(
         &Target::socket(sock.to_path_buf()),
         HubOptions {
             client_name: "cells-resize-test".into(),
             subscribe_mode: SubscribeMode::Cells,
             coalesce,
-            ..HubOptions::new(PublishPace::Frames)
+            ..HubOptions::default()
         },
         wake.waker(),
     )
-    .expect("connect frames hub")
+    .expect("connect cells hub")
 }
 
-/// End-to-end live-drag test under `PublishPace::Frames`: 8 consecutive resizes publish
-/// resized `CELLS (FULL)` screens immediately with ZERO quiet-window stall (even with a long
-/// `resize_redraw_quiet = 1 s`), while staying strictly paced 1-screen-per-presented-frame
-/// (zero wire `CREDIT` until `frame_presented()`, exactly 1 wire `CREDIT` after).
+/// End-to-end live-drag test: 8 consecutive resizes publish resized `CELLS (FULL)` screens
+/// immediately with ZERO quiet-window stall (even with a huge `resize_redraw_quiet = 2 s`) and
+/// immediately replenish the daemon's IO sliding window with one wire `CREDIT` per frame.
 #[test]
-fn continuous_live_drag_reflows_every_step_immediately_paced_one_per_presented_frame() {
+fn continuous_live_drag_reflows_every_step_immediately() {
     let scratch = ScratchDir::new("rsz-live-drag");
     let mock = Mock::start(
         scratch.socket(),
-        vec![welcome([1, 14], true, "inst", 1)],
+        vec![welcome([1, 15], true, "inst", 1)],
         10,
         3,
     );
     let wake = Arc::new(WakeSignal::default());
-    // Deliberately huge `resize_redraw_quiet` / `resize_redraw_max`: if resized `CELLS (FULL)`
-    // were ever held behind the quiet window again, 8 consecutive steps would take >= 8 s
-    // (or freeze completely) instead of completing instantaneously!
-    let hub = open_frames_hub(
+    let hub = open_cells_hub_with(
         &scratch.socket(),
         CoalescePolicy {
             resize_redraw_quiet: Duration::from_secs(2),
@@ -1179,14 +1185,12 @@ fn continuous_live_drag_reflows_every_step_immediately_paced_one_per_presented_f
         session.pump();
         session.row_text(0) == "init"
     }));
-    session.frame_presented();
     assert_eq!(mock.credits.recv_timeout(WAIT).expect("initial CREDIT"), 1);
 
     let drag_start = Instant::now();
     for step in 1u16..=8 {
         let cols = 10 + step;
         let label = format!("drag-{step}");
-        let grants_before = session.stats().grants;
 
         session.send_resize(cols, 3);
         let (rsz_req, _) = mock.next_op("resize");
@@ -1214,30 +1218,7 @@ fn continuous_live_drag_reflows_every_step_immediately_paced_one_per_presented_f
             .take_fill_delta()
             .expect("resized drag step must emit fill delta");
         assert!(delta.resized, "drag step {step} must report resized = true");
-
-        // Strictly paced 1-screen-per-presented-frame: parks with ZERO wire CREDIT until
-        // `frame_presented()` returns room.
-        let deadline = Instant::now() + WAIT;
-        while !session.waiting_for_frame() {
-            assert!(
-                Instant::now() < deadline,
-                "step {step}: worker never parked waiting for frame_presented()"
-            );
-            std::thread::yield_now();
-        }
-        assert_eq!(session.stats().grants, grants_before);
-        assert!(
-            mock.credits.try_recv().is_err(),
-            "step {step}: ZERO wire CREDIT may be sent before frame_presented()"
-        );
-
-        session.frame_presented();
-        assert_eq!(
-            mock.credits
-                .recv_timeout(WAIT)
-                .expect("CREDIT after present"),
-            1
-        );
+        assert_eq!(mock.credits.recv_timeout(WAIT).expect("CREDIT for step"), 1);
     }
     assert!(
         drag_start.elapsed() < Duration::from_secs(1),
@@ -1250,133 +1231,19 @@ fn continuous_live_drag_reflows_every_step_immediately_paced_one_per_presented_f
     w.lock().unwrap().shutdown(Shutdown::Both).ok();
 }
 
-/// Preserves the `ec807ff6` invariant end-to-end: after a resized `CELLS (FULL)` publishes
-/// immediately and spends room (`!has_room`), subsequent non-lifecycle output (a post-resize
-/// delta) neither publishes nor grants wire `CREDIT` until `frame_presented()` returns room.
-#[test]
-fn post_resize_non_lifecycle_delta_without_room_waits_for_frame_with_zero_credit() {
-    let scratch = ScratchDir::new("rsz-no-room");
-    let mock = Mock::start(
-        scratch.socket(),
-        vec![welcome([1, 14], true, "inst", 1)],
-        10,
-        3,
-    );
-    let wake = Arc::new(WakeSignal::default());
-    let hub = open_frames_hub(
-        &scratch.socket(),
-        CoalescePolicy {
-            resize_redraw_quiet: Duration::from_millis(5),
-            resize_redraw_max: Duration::from_millis(50),
-            ..CoalescePolicy::default()
-        },
-        &wake,
-    );
-    let w = mock.writer();
-    let mut session = hub.attach_with_role("t1", Role::Own, None, 0).unwrap();
-    let _ = mock.next_op("subscribe");
-    let st = WireStyle::DEFAULT;
-
-    send_state(&w, 1, 10, 3, plain_modes());
-    send_cells(
-        &w,
-        &cells_frame(10, 1, cells_flags::FULL, (10, 3), &[(0, "v1")], st),
-    );
-    assert!(wake.wait_until(|| {
-        session.pump();
-        session.row_text(0) == "v1"
-    }));
-    session.frame_presented();
-    assert_eq!(mock.credits.recv_timeout(WAIT).expect("initial CREDIT"), 1);
-
-    // Resized FULL publishes immediately and SPENDS room (`!has_room`).
-    session.send_resize(16, 5);
-    let _ = mock.next_op("resize");
-    send_state(&w, 2, 16, 5, plain_modes());
-    send_cells(
-        &w,
-        &cells_frame(20, 1, cells_flags::FULL, (16, 5), &[(0, "resized")], st),
-    );
-    assert!(wake.wait_until(|| {
-        session.pump();
-        (session.screen().cols, session.screen().rows) == (16, 5)
-            && session.row_text(0) == "resized"
-    }));
-    let gen_resized = session.screen().generation;
-    let deadline = Instant::now() + WAIT;
-    while !session.waiting_for_frame() {
-        assert!(Instant::now() < deadline, "never parked after resized FULL");
-        std::thread::yield_now();
-    }
-    let grants_after_resize = session.stats().grants;
-
-    // Do NOT call `frame_presented()`: room stays SPENT (`!has_room`).
-    // A post-resize non-lifecycle delta arrives alongside a bell barrier -> must park in
-    // `WaitRoom`, NOT publish, and grant ZERO wire CREDIT.
-    let waits0 = session.stats().room_waits;
-    send_cells(
-        &w,
-        &cells_frame(30, 2, 0, (16, 5), &[(0, "delta-held")], st),
-    );
-    send(
-        &w,
-        &frame::encode_json(ty::EVENT, 1, &serde_json::json!({"ev": "bell"})),
-    );
-    assert!(wake.wait_until(|| {
-        session.pump();
-        assert_ne!(
-            session.row_text(0),
-            "delta-held",
-            "non-lifecycle delta must NOT publish while !has_room"
-        );
-        session.stats().cells_frames >= 3
-            && session.stats().room_waits > waits0
-            && session.take_bell() >= 1
-    }));
-    assert_eq!(session.row_text(0), "resized");
-    assert_eq!(session.screen().generation, gen_resized);
-    assert!(session.waiting_for_frame());
-    assert_eq!(session.stats().grants, grants_after_resize);
-    assert!(
-        mock.credits.try_recv().is_err(),
-        "ZERO wire CREDIT may be sent while !has_room"
-    );
-
-    // Presenting the resized screen returns room -> delta publishes and wire CREDIT flows.
-    session.frame_presented();
-    assert!(wake.wait_until(|| {
-        session.pump();
-        session.row_text(0) == "delta-held"
-    }));
-    assert!(session.screen().generation > gen_resized);
-    session.frame_presented();
-    assert_eq!(
-        mock.credits
-            .recv_timeout(WAIT)
-            .expect("CREDIT after present"),
-        1
-    );
-
-    drop(session);
-    let _ = hub.stop();
-    w.lock().unwrap().shutdown(Shutdown::Both).ok();
-}
-
 /// Unrequested external resize, initial subscribe `FULL`, unsuspend `FULL`, and scrollback
-/// exit `FULL` all remain immediate lifecycle boundaries — verified deterministically with
-/// `PublishPace::Frames` and `!has_room` (zero `frame_presented()` calls, so any non-lifecycle
-/// frame would park in `WaitRoom` forever).
+/// exit `FULL` all remain immediate lifecycle boundaries.
 #[test]
 fn unrequested_external_resize_subscribe_unsuspend_and_scrollback_exit_stay_immediate() {
     let scratch = ScratchDir::new("rsz-boundaries");
     let mock = Mock::start(
         scratch.socket(),
-        vec![welcome([1, 14], true, "inst", 1)],
+        vec![welcome([1, 15], true, "inst", 1)],
         10,
         3,
     );
     let wake = Arc::new(WakeSignal::default());
-    let hub = open_frames_hub(&scratch.socket(), CoalescePolicy::default(), &wake);
+    let hub = open_cells_hub_with(&scratch.socket(), CoalescePolicy::default(), &wake);
     let w = mock.writer();
     let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
     let _ = mock.next_op("subscribe");
@@ -1461,13 +1328,13 @@ fn async_resize_take_non_own_role_surfaces_take_refusal_and_skips_resize() {
     let scratch = ScratchDir::new("rsz-refusal-role");
     let mock = Mock::start_with_take_reply(
         scratch.socket(),
-        vec![welcome([1, 14], true, "inst", 1)],
+        vec![welcome([1, 15], true, "inst", 1)],
         10,
         3,
         Some(serde_json::json!({ "ok": true, "role": "attach" })),
     );
     let wake = Arc::new(WakeSignal::default());
-    let hub = open_frames_hub(&scratch.socket(), CoalescePolicy::default(), &wake);
+    let hub = open_cells_hub_with(&scratch.socket(), CoalescePolicy::default(), &wake);
     let w = mock.writer();
     let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
     let _ = mock.next_op("subscribe");
@@ -1536,7 +1403,7 @@ fn async_resize_take_owned_error_surfaces_take_refusal_and_skips_resize() {
     let scratch = ScratchDir::new("rsz-refusal-err");
     let mock = Mock::start_with_take_reply(
         scratch.socket(),
-        vec![welcome([1, 14], true, "inst", 1)],
+        vec![welcome([1, 15], true, "inst", 1)],
         10,
         3,
         Some(serde_json::json!({
@@ -1549,7 +1416,7 @@ fn async_resize_take_owned_error_surfaces_take_refusal_and_skips_resize() {
         })),
     );
     let wake = Arc::new(WakeSignal::default());
-    let hub = open_frames_hub(&scratch.socket(), CoalescePolicy::default(), &wake);
+    let hub = open_cells_hub_with(&scratch.socket(), CoalescePolicy::default(), &wake);
     let w = mock.writer();
     let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
     let _ = mock.next_op("subscribe");

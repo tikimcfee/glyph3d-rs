@@ -194,7 +194,7 @@ fn blocked_paste_on_one_terminal_does_not_block_other_terminals_or_kill() {
         &Target::socket(scratch.socket()),
         HubOptions {
             subscribe_mode: SubscribeMode::Raw,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         Arc::new(|| {}),
     )

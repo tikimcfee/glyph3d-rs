@@ -16,7 +16,7 @@ use crate::screen_text;
 use glyph_vt::{Theme, Vt};
 use local_sock::sync::Locked;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::PoisonError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -25,7 +25,7 @@ use term_cells::{Cell, Modes, MouseFormat, MouseTracking, Screen};
 use termd_client::{
     code, Error, Key, Modes as WireModes, Mouse, OwnerInfo, ReleaseReply, Role, StateEvent,
     Suspend, SyncReply, TakeOptions, TakeReply, TermdHandle, View, ViewReply, WelcomeExt,
-    WriterInfo,
+    WriterInfo, MAX_PACE_HZ, MIN_PACE_HZ,
 };
 
 #[cfg(test)]
@@ -132,13 +132,12 @@ pub struct SessionStats {
     /// Times the session thread fell so far behind its stream that the hub dropped the unread
     /// screen content and the screen was asked for whole again.
     pub inbox_overflows: u64,
-    /// Times the session thread parked with a screen it could not hand over yet, the consumer
-    /// not having used the last one (`TerminalSession::frame_presented`). It parks again each
-    /// time something else wakes it while that screen still waits, so this counts parkings,
-    /// not screens. It stands still for a terminal whose output its display keeps up with.
-    pub room_waits: u64,
-    /// Screen frames granted to the daemon (`CREDIT`, cells subscriptions only).
-    pub grants: u64,
+    /// Protocol 1.15 IO sliding-window acks sent to the daemon (`CREDIT`, cells subscriptions
+    /// only): total live non-`VIEW` `CELLS` frames acknowledged.
+    pub window_acks: u64,
+    /// Active leading-edge `pace_hz` configured for this session (`1..=1000` for `Mode::Cells`,
+    /// `0` for `Mode::Raw`).
+    pub pace_hz: u16,
 }
 
 /// Accumulated per-fill delta across all [`Vt::fill`] runs between two window
@@ -352,116 +351,9 @@ struct PublishedSlot {
     pending_clipboard_writes: VecDeque<ClipboardWrite>,
 }
 
-/// The states of a session's room for a screen ([`Room`]).
-///
-/// The worker hands over a changed screen only from `FREE`, and marks it `SPENT` before the
-/// consumer can see that screen. Before it parks with something that waits for the consumer
-/// (another screen to hand over, or a grant it owes the daemon), it moves `SPENT` to `WAITING`.
-/// The consumer's side ([`TerminalSession::frame_presented`]) moves it back to `FREE` and wakes
-/// the worker if it was `WAITING`.
-pub(crate) mod room {
-    pub(crate) const FREE: u8 = 0;
-    pub(crate) const SPENT: u8 = 1;
-    pub(crate) const WAITING: u8 = 2;
-}
-
-/// Whether a session's consumer has room for a screen, and which screen took it: one word,
-/// so that "room back for the screen I took" is a single compare-and-swap.
-///
-/// The low two bits are the state ([`room`]); the rest is the number of the last screen that
-/// took room. Only the worker changes the number, as it hands that screen over with the slot
-/// held. The consumer only moves the state, and only while the number is the one it took: a
-/// frame that showed an older screen returns nothing, whatever the two threads' timing.
-pub(crate) struct Room(AtomicU64);
-
-impl Room {
-    const STATE: u64 = 0b11;
-
-    pub(crate) fn new() -> Self {
-        Self(AtomicU64::new(u64::from(room::FREE)))
-    }
-
-    pub(crate) fn state(&self) -> u8 {
-        (self.0.load(Ordering::Acquire) & Self::STATE) as u8
-    }
-
-    /// The number of the last screen that took room.
-    pub(crate) fn seq(&self) -> u64 {
-        self.0.load(Ordering::Acquire) >> 2
-    }
-
-    /// The worker, with the slot held: a changed screen is handed over. It takes the room and
-    /// the next number.
-    pub(crate) fn take(&self) {
-        // Only this thread changes the number, so a plain store cannot lose one; a consumer
-        // returning room for the screen before this one at the same moment either lands
-        // first and is overwritten, or finds the number changed.
-        let seq = self.seq();
-        self.0.store(
-            (seq.wrapping_add(1) << 2) | u64::from(room::SPENT),
-            Ordering::Release,
-        );
-    }
-
-    /// The worker, about to wait for the consumer to use the screen that is out. `false` when
-    /// there is room: nothing to wait for.
-    pub(crate) fn park(&self) -> bool {
-        let mut cur = self.0.load(Ordering::Acquire);
-        loop {
-            match (cur & Self::STATE) as u8 {
-                room::FREE => return false,
-                room::WAITING => return true,
-                _ => {
-                    let parked = (cur & !Self::STATE) | u64::from(room::WAITING);
-                    match self.0.compare_exchange_weak(
-                        cur,
-                        parked,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => return true,
-                        Err(now) => cur = now,
-                    }
-                }
-            }
-        }
-    }
-
-    /// The consumer: the screen numbered `taken` was used. Returns whether the worker was
-    /// parked and is to be woken. Does nothing when a newer screen has been handed over since
-    /// (its room is not this caller's to return), or when the room is free already.
-    pub(crate) fn give_back(&self, taken: u64) -> bool {
-        let mut cur = self.0.load(Ordering::Acquire);
-        loop {
-            let state = (cur & Self::STATE) as u8;
-            if cur >> 2 != taken || state == room::FREE {
-                return false;
-            }
-            let free = (cur & !Self::STATE) | u64::from(room::FREE);
-            match self
-                .0
-                .compare_exchange_weak(cur, free, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return state == room::WAITING,
-                Err(now) => cur = now,
-            }
-        }
-    }
-
-    /// Puts the room in `state`, the number as it is: for tests that stand in for the consumer
-    /// or the worker.
-    #[cfg(test)]
-    pub(crate) fn set_state(&self, state: u8) {
-        let cur = self.0.load(Ordering::Acquire);
-        self.0
-            .store((cur & !Self::STATE) | u64::from(state), Ordering::Release);
-    }
-}
-
 pub(crate) struct SessionShared {
     published: Mutex<PublishedSlot>,
     has_news: AtomicBool,
-    pub(crate) room: Room,
     bytes_parsed: AtomicU64,
     published_bytes: AtomicU64,
     publishes: AtomicU64,
@@ -471,8 +363,8 @@ pub(crate) struct SessionShared {
     cells_frames: AtomicU64,
     cells_wire_bytes: AtomicU64,
     pub(crate) inbox_overflows: AtomicU64,
-    room_waits: AtomicU64,
-    grants: AtomicU64,
+    window_acks: AtomicU64,
+    pace_hz: AtomicU16,
     resize_asked: AtomicBool,
     pending_live: AtomicBool,
     panel_visible: AtomicBool,
@@ -557,6 +449,11 @@ pub(crate) enum AsyncCmd {
     Suspend {
         req: Suspend,
     },
+    SetPace {
+        handle: u32,
+        id: String,
+        hz: u16,
+    },
     Kill {
         id: String,
     },
@@ -574,54 +471,75 @@ struct AsyncQueueState {
     closed: bool,
 }
 
-/// Grants of screen frames (`CREDIT`) waiting to be written: one per handle, all written
-/// together by a thread of their own ([`run_grant_worker`]).
+/// IO sliding-window acks (`CREDIT`, protocol 1.15) waiting to be written: accumulated per
+/// handle (saturating on add, never deduplicated to 1) and flushed in one socket write by a
+/// dedicated thread ([`run_ack_worker`], `"term-session-ack"`).
 ///
-/// Not the hub's command queue: its thread waits for the daemon's answer to each request, and
-/// a request the daemon is slow to answer (a resize of a terminal with a long history, a
-/// daemon that has stopped answering) would hold back every terminal's next screen with it.
-/// The grant thread waits for no answer.
-pub(crate) struct GrantQueue {
-    state: Mutex<GrantState>,
+/// Separate from [`AsyncCmdQueue`]: the command thread blocks on request replies (e.g. a heavy
+/// resize or stalled daemon RPC), which must never hold back IO window replenishment.
+pub(crate) struct AckQueue {
+    state: Mutex<AckState>,
     cv: Condvar,
 }
 
-struct GrantState {
-    handles: Vec<u32>,
+struct AckState {
+    order: Vec<u32>,
+    counts: HashMap<u32, u32>,
     closed: bool,
 }
 
-impl GrantQueue {
+impl AckQueue {
     pub(crate) fn new() -> Self {
         Self {
-            state: Mutex::new(GrantState {
-                handles: Vec::new(),
+            state: Mutex::new(AckState {
+                order: Vec::new(),
+                counts: HashMap::new(),
                 closed: false,
             }),
             cv: Condvar::new(),
         }
     }
 
-    /// A grant for `handle` is to be sent. One per handle is kept: a second before the first
-    /// has gone says nothing more (the daemon holds one grant at most).
-    pub(crate) fn push(&self, handle: u32) {
+    /// Accumulates `count` IO-window acks for `handle` (`count == 0` is ignored).
+    pub(crate) fn push(&self, handle: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
         let mut guard = self.state.locked();
         if guard.closed {
             return;
         }
-        if !guard.handles.contains(&handle) {
-            guard.handles.push(handle);
+        let was_empty = guard.order.is_empty();
+        match guard.counts.entry(handle) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                *e.get_mut() = e.get().saturating_add(count);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(count);
+                guard.order.push(handle);
+            }
+        }
+        if was_empty {
             self.cv.notify_one();
         }
     }
 
-    /// Waits for grants and takes them all. `None` once the queue is closed.
-    pub(crate) fn take(&self) -> Option<Vec<u32>> {
+    /// Waits for pending acks and takes them all as `(handle, count)` pairs. `None` once closed.
+    pub(crate) fn take(&self) -> Option<Vec<(u32, u32)>> {
         let mut guard = self.state.locked();
-        while guard.handles.is_empty() && !guard.closed {
+        while guard.order.is_empty() && !guard.closed {
             guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
-        (!guard.closed).then(|| std::mem::take(&mut guard.handles))
+        if guard.closed {
+            return None;
+        }
+        let order = std::mem::take(&mut guard.order);
+        let mut counts = std::mem::take(&mut guard.counts);
+        let out = order
+            .into_iter()
+            .filter_map(|h| counts.remove(&h).filter(|&c| c > 0).map(|c| (h, c)))
+            .collect();
+        Some(out)
     }
 
     pub(crate) fn close(&self) {
@@ -631,14 +549,13 @@ impl GrantQueue {
     }
 }
 
-/// Writes the hub's grants as they come, the pending ones in one write. A grant that could
-/// not be written is not kept: the connection is going down, and the subscriptions it puts
-/// back start with a grant each.
-pub(crate) fn run_grant_worker(termd: TermdHandle, queue: Arc<GrantQueue>) {
-    while let Some(handles) = queue.take() {
-        let grants: Vec<(u32, u32)> = handles.iter().map(|&h| (h, 1)).collect();
-        if let Err(e) = termd.credit(&grants) {
-            log::debug!("{} screen grant(s) were not sent: {e}", handles.len());
+/// Writes the hub's accumulated IO-window acks as they arrive, all pending handles in one write.
+/// An ack that could not be written is not kept: the connection is going down, and re-subscribed
+/// handles start with a fresh daemon window.
+pub(crate) fn run_ack_worker(termd: TermdHandle, queue: Arc<AckQueue>) {
+    while let Some(acks) = queue.take() {
+        if let Err(e) = termd.credit(&acks) {
+            log::debug!("{} CELLS window ack(s) were not sent: {e}", acks.len());
         }
     }
 }
@@ -738,6 +655,21 @@ impl AsyncCmdQueue {
                     }
                 }
             }
+            AsyncCmd::SetPace { handle, hz, .. } => {
+                for existing in &mut guard.cmds {
+                    if let AsyncCmd::SetPace {
+                        handle: h,
+                        hz: existing_hz,
+                        ..
+                    } = existing
+                    {
+                        if h == handle {
+                            *existing_hz = *hz;
+                            return;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         guard.cmds.push_back(cmd);
@@ -779,8 +711,6 @@ pub struct TerminalSession {
     display_title: String,
     seen_bells: u64,
     seen_meta_gen: u64,
-    /// The number of the screen this side last took from the slot ([`Room::seq`]).
-    taken_seq: AtomicU64,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -819,6 +749,7 @@ impl TerminalSession {
         panel_visible: bool,
         state_events: bool,
         cells_mode: bool,
+        initial_pace_hz: u16,
         theme: Theme,
         policy: CoalescePolicy,
         inbox: Arc<SessionInbox>,
@@ -873,7 +804,6 @@ impl TerminalSession {
                 pending_clipboard_writes: VecDeque::new(),
             }),
             has_news: AtomicBool::new(false),
-            room: Room::new(),
             bytes_parsed: AtomicU64::new(0),
             published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
@@ -883,8 +813,8 @@ impl TerminalSession {
             cells_frames: AtomicU64::new(0),
             cells_wire_bytes: AtomicU64::new(0),
             inbox_overflows: AtomicU64::new(0),
-            room_waits: AtomicU64::new(0),
-            grants: AtomicU64::new(0),
+            window_acks: AtomicU64::new(0),
+            pace_hz: AtomicU16::new(if cells_mode { initial_pace_hz } else { 0 }),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(panel_visible),
@@ -955,7 +885,6 @@ impl TerminalSession {
             meta: initial_meta,
             seen_bells: 0,
             seen_meta_gen: 0,
-            taken_seq: AtomicU64::new(0),
             worker: Some(worker),
         })
     }
@@ -1067,36 +996,34 @@ impl TerminalSession {
         self.shared.panel_visible.load(Ordering::Acquire)
     }
 
-    /// The host drew this terminal's screen in a frame it presented, or took its news and
-    /// will present nothing for it though the terminal is shown: the session may hand over its
-    /// next screen. For hosts whose hub paces by [`crate::PublishPace::Frames`]; under
-    /// [`crate::PublishPace::Taken`], [`Self::pump`] calls it.
-    ///
-    /// Room comes back for the screen this side last took ([`Self::pump`]). If the session
-    /// has handed over a newer one since (at a boundary it does so without room: a whole
-    /// screen from the daemon, the end of the program), the frame that was presented did not
-    /// draw it, and this returns nothing: the host was woken for that screen, takes it, and
-    /// says so again once it has shown it.
-    ///
-    /// One compare-and-swap, and a wake of the session's thread only if it was parked:
-    /// harmless to call for a session that waits for nothing, and calling it twice is calling
-    /// it once.
-    pub fn frame_presented(&self) {
-        if self
-            .shared
-            .room
-            .give_back(self.taken_seq.load(Ordering::Relaxed))
-        {
-            self.inbox.push_control(WorkerControl::Room);
-        }
+    /// Active leading-edge `pace_hz` configured for this session (`1..=1000` for `Mode::Cells`,
+    /// `0` for `Mode::Raw`).
+    #[must_use]
+    pub fn pace_hz(&self) -> u16 {
+        self.shared.pace_hz.load(Ordering::Acquire)
     }
 
-    /// Whether the session's thread is parked until [`Self::frame_presented`] is called: it
-    /// has a screen it may not hand over yet, or the daemon is waiting to be told that the
-    /// last one was shown before it sends another.
-    #[must_use]
-    pub fn waiting_for_frame(&self) -> bool {
-        self.shared.room.state() == room::WAITING
+    /// Updates this session's leading-edge `pace_hz` cap on `g3d-termd` (`Op::SetPace`, protocol
+    /// 1.15), clamped to `1..=1000` Hz. Non-blocking: queued onto the hub's async IO worker with
+    /// per-handle coalescing.
+    pub fn set_pace_hz(&self, hz: u16) {
+        let clamped = hz.clamp(MIN_PACE_HZ, MAX_PACE_HZ);
+        if self.shared.pace_hz.load(Ordering::Acquire) == 0 {
+            // Raw subscription: no daemon pace bucket.
+            return;
+        }
+        self.shared.pace_hz.store(clamped, Ordering::Release);
+        if self.meta.closed || self.meta.conn_state.is_ended() {
+            return;
+        }
+        if !self.hub.termd_handle().welcome().has_feature("pace") {
+            return;
+        }
+        self.hub.send_async(AsyncCmd::SetPace {
+            handle: self.handle,
+            id: self.id.clone(),
+            hz: clamped,
+        });
     }
 
     /// Marks this panel visible or hidden, and sends termd the matching per-handle suspend.
@@ -1183,8 +1110,8 @@ impl TerminalSession {
             cells_frames: self.shared.cells_frames.load(Ordering::Relaxed),
             cells_wire_bytes: self.shared.cells_wire_bytes.load(Ordering::Relaxed),
             inbox_overflows: self.shared.inbox_overflows.load(Ordering::Relaxed),
-            room_waits: self.shared.room_waits.load(Ordering::Relaxed),
-            grants: self.shared.grants.load(Ordering::Relaxed),
+            window_acks: self.shared.window_acks.load(Ordering::Relaxed),
+            pace_hz: self.shared.pace_hz.load(Ordering::Acquire),
         }
     }
 
@@ -1196,9 +1123,6 @@ impl TerminalSession {
             return false;
         }
         let mut guard = self.shared.published.locked();
-        // Which screen this is: the one room will be returned for.
-        self.taken_seq
-            .store(self.shared.room.seq(), Ordering::Relaxed);
         let meta_changed = guard.meta.meta_gen != self.seen_meta_gen;
         let screen_changed = ping_pong_sync_screen(
             &guard.screen,
@@ -1234,10 +1158,6 @@ impl TerminalSession {
         let has_refusals = !refusals.is_empty();
         if has_refusals {
             self.last_take_refusals.extend(refusals);
-        }
-        // A consumer with no frame loop has used a screen by taking it: the one it just took.
-        if self.hub.pace() == crate::PublishPace::Taken {
-            self.frame_presented();
         }
         let has_fill_delta = fill_delta.is_some();
         if let Some(next) = fill_delta {
@@ -2334,6 +2254,13 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                     }
                 }
             }
+            AsyncCmd::SetPace { handle, id, hz } => {
+                if let Err(e) = termd.set_pace(handle, hz) {
+                    if !matches!(e, Error::Disconnected { .. }) {
+                        log::debug!("terminal {id}: set_pace({hz}) was refused: {e}");
+                    }
+                }
+            }
             AsyncCmd::Kill { id } => {
                 if let Err(e) = termd.kill(&id) {
                     log::warn!("terminal {id}: kill was refused: {e}");
@@ -2501,7 +2428,6 @@ mod tests {
                 pending_clipboard_writes: VecDeque::new(),
             }),
             has_news: AtomicBool::new(false),
-            room: Room::new(),
             bytes_parsed: AtomicU64::new(0),
             published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
@@ -2511,8 +2437,8 @@ mod tests {
             cells_frames: AtomicU64::new(0),
             cells_wire_bytes: AtomicU64::new(0),
             inbox_overflows: AtomicU64::new(0),
-            room_waits: AtomicU64::new(0),
-            grants: AtomicU64::new(0),
+            window_acks: AtomicU64::new(0),
+            pace_hz: AtomicU16::new(60),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             panel_visible: AtomicBool::new(true),
@@ -2803,35 +2729,68 @@ mod tests {
         ));
     }
 
-    /// Grants are taken all together, each handle once, and none once the queue is closed.
+    /// Accumulating IO `AckQueue`: multiple acks for the same handle accumulate exact counts
+    /// (never deduplicating to 1), preserve handle insertion order, saturate safely, and return
+    /// `None` once closed.
     #[test]
-    fn grants_are_taken_together_each_handle_once() {
-        let q = GrantQueue::new();
-        q.push(4);
-        q.push(9);
-        q.push(4);
-        assert_eq!(q.take(), Some(vec![4, 9]));
-        // Granted again after the first went out: that is a new grant.
-        q.push(4);
-        assert_eq!(q.take(), Some(vec![4]));
+    fn ack_queue_accumulates_exact_counts_per_handle() {
+        let q = AckQueue::new();
+        q.push(4, 1);
+        q.push(9, 1);
+        q.push(4, 2);
+        q.push(5, 0);
+        q.push(9, 1);
+        assert_eq!(q.take(), Some(vec![(4, 3), (9, 2)]));
 
-        q.push(7);
+        // New batch after flush starts fresh and saturates cleanly.
+        q.push(4, u32::MAX);
+        q.push(4, 5);
+        assert_eq!(q.take(), Some(vec![(4, u32::MAX)]));
+
+        q.push(7, 1);
         q.close();
-        q.push(8);
-        assert_eq!(q.take(), None, "a closed queue hands out no grant");
+        q.push(8, 1);
+        assert_eq!(q.take(), None, "a closed queue hands out no acks");
     }
 
-    /// A request the daemon does not answer holds the hub's command thread, and no grant:
-    /// the grant thread writes while the other waits.
+    /// `AsyncCmdQueue` coalesces queued `SetPace` commands per handle to the latest `hz`.
     #[test]
-    fn a_grant_does_not_wait_behind_an_unanswered_request() {
+    fn async_cmd_queue_coalesces_set_pace_per_handle() {
+        let q = AsyncCmdQueue::new();
+        q.push(AsyncCmd::SetPace {
+            handle: 1,
+            id: "t1".into(),
+            hz: 60,
+        });
+        q.push(AsyncCmd::SetPace {
+            handle: 2,
+            id: "t2".into(),
+            hz: 120,
+        });
+        q.push(AsyncCmd::SetPace {
+            handle: 1,
+            id: "t1".into(),
+            hz: 240,
+        });
+        q.close();
+        let mut got = Vec::new();
+        while let Some(cmd) = q.pop() {
+            if let AsyncCmd::SetPace { handle, hz, .. } = cmd {
+                got.push((handle, hz));
+            }
+        }
+        assert_eq!(got, vec![(1, 240), (2, 120)]);
+    }
+
+    /// A request the daemon does not answer holds the hub's command thread, and no IO window ack:
+    /// the dedicated `"term-session-ack"` thread writes accumulated `CREDIT(handle, count)` while
+    /// the command thread waits.
+    #[test]
+    fn an_ack_does_not_wait_behind_an_unanswered_request() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         use termd_client::frame::{self, ty, FrameDecoder};
 
-        // A short path under /tmp (a socket path has about 100 bytes, and a temporary
-        // directory can be longer than that), for this user only (the client refuses a
-        // socket directory others can write to), removed when the test ends either way.
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
@@ -2839,7 +2798,7 @@ mod tests {
             }
         }
         let scratch = Scratch(std::path::PathBuf::from(format!(
-            "/tmp/g3d-grant-{}",
+            "/tmp/g3d-ack-{}",
             std::process::id()
         )));
         let dir = &scratch.0;
@@ -2850,7 +2809,7 @@ mod tests {
         }
         let sock = dir.join("termd.sock");
         let listener = UnixListener::bind(&sock).unwrap();
-        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<(u8, u32)>();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<(u8, u32, Option<u16>)>();
         let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
@@ -2867,15 +2826,17 @@ mod tests {
             };
             let _hello = next(&mut s).unwrap();
             let welcome = serde_json::json!({
-                "proto": [1, 14], "daemon": "g3d-termd/mock", "engine": "mock",
-                "features": ["raw", "cells"], "max_frame": 16 << 20, "conn": 7
+                "proto": [1, 15], "daemon": "g3d-termd/mock", "engine": "mock",
+                "features": ["raw", "cells", "pace"], "max_frame": 16 << 20, "conn": 7
             });
             s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
                 .unwrap();
-            // The request is read and left unanswered until the test says so.
             let mut pending = None;
             while let Some(f) = next(&mut s) {
-                let _ = seen_tx.send((f.ty, f.stream));
+                let credit = (f.ty == ty::CREDIT)
+                    .then(|| frame::parse_credit(&f.payload))
+                    .flatten();
+                let _ = seen_tx.send((f.ty, f.stream, credit));
                 if f.ty == ty::REQUEST {
                     pending =
                         Some(serde_json::from_slice::<serde_json::Value>(&f.payload).unwrap());
@@ -2892,73 +2853,39 @@ mod tests {
 
         let termd = termd_client::Termd::connect(
             &termd_client::Target::socket(sock),
-            "grant-ut",
+            "ack-ut",
             Box::new(|| {}),
         )
         .unwrap();
         let cmds = Arc::new(AsyncCmdQueue::new());
-        let grants = Arc::new(GrantQueue::new());
+        let acks = Arc::new(AckQueue::new());
         let cmd_thread = {
             let (termd, cmds) = (termd.handle(), Arc::clone(&cmds));
             thread::spawn(move || run_async_cmd_worker(termd, cmds))
         };
-        let grant_thread = {
-            let (termd, grants) = (termd.handle(), Arc::clone(&grants));
-            thread::spawn(move || run_grant_worker(termd, grants))
+        let ack_thread = {
+            let (termd, acks) = (termd.handle(), Arc::clone(&acks));
+            thread::spawn(move || run_ack_worker(termd, acks))
         };
 
         // The command thread sends a request and waits for its answer.
         cmds.push(AsyncCmd::Kill { id: "slow".into() });
         let wait = std::time::Duration::from_secs(10);
         assert_eq!(seen_rx.recv_timeout(wait).unwrap().0, ty::REQUEST);
-        // A grant is written all the same.
-        grants.push(3);
-        assert_eq!(seen_rx.recv_timeout(wait).unwrap(), (ty::CREDIT, 3));
+        // An IO window ack of count 3 is written all the same on the separate ack thread.
+        acks.push(3, 3);
+        assert_eq!(
+            seen_rx.recv_timeout(wait).unwrap(),
+            (ty::CREDIT, 3, Some(3))
+        );
 
         answer_tx.send(()).unwrap();
         cmds.close();
-        grants.close();
+        acks.close();
         cmd_thread.join().unwrap();
-        grant_thread.join().unwrap();
+        ack_thread.join().unwrap();
         drop(termd);
         server.join().unwrap();
-    }
-
-    /// Room is one word with the number of the screen that took it: the consumer returns it
-    /// only for the screen it took, the worker parks only while it is taken.
-    #[test]
-    fn room_comes_back_only_for_the_screen_that_took_it() {
-        let r = Room::new();
-        assert_eq!((r.state(), r.seq()), (room::FREE, 0));
-        assert!(!r.park(), "with room there is nothing to wait for");
-        assert!(
-            !r.give_back(0),
-            "free already: nothing to return, nobody to wake"
-        );
-
-        r.take();
-        assert_eq!((r.state(), r.seq()), (room::SPENT, 1));
-        assert!(!r.give_back(0), "an older screen's frame returns nothing");
-        assert_eq!(r.state(), room::SPENT);
-        assert!(!r.give_back(1), "returned; the worker was not parked");
-        assert_eq!((r.state(), r.seq()), (room::FREE, 1));
-
-        r.take();
-        assert!(r.park());
-        assert!(r.park(), "parked already");
-        assert_eq!((r.state(), r.seq()), (room::WAITING, 2));
-        // A second screen at a boundary, handed over while the first was still out.
-        r.take();
-        assert_eq!((r.state(), r.seq()), (room::SPENT, 3));
-        assert!(r.park());
-        assert!(
-            !r.give_back(2),
-            "the frame that showed screen 2 does not return 3's room"
-        );
-        assert_eq!(r.state(), room::WAITING);
-        assert!(r.give_back(3), "the worker was parked: wake it");
-        assert_eq!((r.state(), r.seq()), (room::FREE, 3));
-        assert!(!r.give_back(3), "twice is once");
     }
 
     /// A grow repaint (which nobody waits on) and a gap's repaint (whose asker must hear of a
@@ -3442,8 +3369,8 @@ mod tests {
             };
             let _hello = next(&mut s).unwrap();
             let welcome = serde_json::json!({
-                "proto": [1, 14], "daemon": "g3d-termd/mock", "engine": "mock",
-                "features": ["raw", "cells", "take_if_vacant", "transient_take"],
+                "proto": [1, 15], "daemon": "g3d-termd/mock", "engine": "mock",
+                "features": ["raw", "cells", "pace", "take_if_vacant", "transient_take"],
                 "max_frame": 16 << 20, "conn": 7
             });
             s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))

@@ -389,12 +389,8 @@ fn flood_single_terminal_and_key_during_flood() {
 
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
 
     let rss_before = current_rss_kb();
     let t_start = Instant::now();
@@ -623,12 +619,8 @@ fn flood_fourteen_terminals_concurrently() {
 
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
 
     let rss_before = current_rss_kb();
     let t_start = Instant::now();
@@ -715,12 +707,8 @@ fn typing_echo_latency_key_after_key() {
     let scratch = ScratchDaemon::new("echo");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
 
     let ready_file = scratch.dir.join("echo-ready");
     let script = "stty raw -echo; printf 'READY:' && printf r > \"$1\"; exec cat";
@@ -822,16 +810,12 @@ fn hidden_then_shown_again_is_current_and_paced() {
     let scratch = ScratchDaemon::new("hide");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Frames),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
     if !hub.welcome().paces_cells() {
         println!(
-            "SKIP hide and reveal: g3d-termd {:?} does not stream cells by credit (protocol \
-             1.14); set G3D_TERMD_BIN to one that does",
+            "SKIP hide and reveal: g3d-termd {:?} does not support protocol 1.15 paced cells; \
+             set G3D_TERMD_BIN to one that does",
             hub.welcome().proto
         );
         return;
@@ -887,7 +871,7 @@ fn hidden_then_shown_again_is_current_and_paced() {
     };
     let on_screen = |s: &TerminalSession, text: &str| screen_lines(s).iter().any(|l| l == text);
 
-    // Shown: each line arrives, and the frame that shows it brings the next.
+    // Shown: each line arrives and is immediately acked on the IO sliding window.
     for text in ["one", "two"] {
         say_line(text);
         assert!(
@@ -897,12 +881,11 @@ fn hidden_then_shown_again_is_current_and_paced() {
             }),
             "{text:?} never reached the shown terminal"
         );
-        session.frame_presented();
     }
 
-    // Hidden: once the daemon has suspended it, nothing is sent whatever the program writes.
-    // The suspend and a typed line go out on the same connection in that order, so when the
-    // program has read the line the daemon had suspended the terminal before.
+    // Hidden: once the daemon has suspended it (Op::Suspend), 0 Hz — nothing is sent whatever
+    // the program writes. The suspend and a typed line go out on the same connection in that
+    // order, so when the program has read the line the daemon had suspended the terminal before.
     session.set_visible(false);
     session.send_input(b"typed\n".to_vec());
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -922,12 +905,12 @@ fn hidden_then_shown_again_is_current_and_paced() {
     assert!(!on_screen(&session, "five"));
     let stats = session.stats();
     assert_eq!(
-        (stats.cells_frames, stats.grants),
-        (when_hidden.cells_frames, when_hidden.grants),
-        "a hidden terminal was sent screens, or granted them"
+        (stats.cells_frames, stats.window_acks),
+        (when_hidden.cells_frames, when_hidden.window_acks),
+        "a hidden (suspended) terminal must receive 0 frames and send 0 acks"
     );
 
-    // Shown again: current at once, with no frame presented in between.
+    // Shown again: unsuspend delivers a fresh FULL immediately.
     session.set_visible(true);
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
@@ -938,9 +921,8 @@ fn hidden_then_shown_again_is_current_and_paced() {
         screen_lines(&session)
     );
     assert!(on_screen(&session, "three") && on_screen(&session, "four"));
-    session.frame_presented();
 
-    // And paced from there as before.
+    // And live updates continue smoothly from there.
     for text in ["six", "seven"] {
         say_line(text);
         assert!(
@@ -950,9 +932,75 @@ fn hidden_then_shown_again_is_current_and_paced() {
             }),
             "{text:?} never reached the terminal after it was shown again"
         );
-        session.frame_presented();
     }
     let _ = hub.kill("hide1");
+}
+
+/// Against a real protocol 1.15 `g3d-termd`: `set_pace_hz` paces continuous output cleanly
+/// across `CELLS_WINDOW_MAX = 3` (IO sliding-window acks keep frames flowing without starvation),
+/// `set_visible(false)` stops delivery (`0 Hz`), and `set_visible(true)` delivers a fresh `FULL`.
+#[test]
+fn live_1_15_set_pace_hz_paces_continuous_output_without_starvation() {
+    let scratch = ScratchDaemon::new("pace");
+    let wake = Arc::new(WakeSignal::default());
+    scratch.start();
+    let hub = SessionHub::connect_with(
+        &scratch.target(),
+        HubOptions {
+            pace_hz: 30,
+            ..HubOptions::default()
+        },
+        wake.waker(),
+    )
+    .expect("open scratch hub");
+    if !hub.welcome().paces_cells() {
+        println!(
+            "SKIP live_1_15_set_pace_hz: g3d-termd {:?} < 1.15",
+            hub.welcome().proto
+        );
+        return;
+    }
+
+    let script = "i=0; while :; do i=$((i + 1)); printf 'TICK-%06d\\r\\n' \"$i\"; done";
+    let mut session = hub
+        .spawn(&SpawnOptions {
+            id: "pace1".into(),
+            argv: Some(vec!["/bin/sh".into(), "-c".into(), script.into()]),
+            cols: 80,
+            rows: 12,
+            env_base: Some(base_env()),
+            ..SpawnOptions::shell("pace1", 80, 12)
+        })
+        .expect("spawn pace1");
+    assert_eq!(session.pace_hz(), 30);
+
+    let mut seen = wake.current();
+    // Wait until well past the initial window (W = 3) at 30 Hz — proves IO AckQueue replenishes
+    // the daemon window cleanly without stalling!
+    assert!(
+        wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+            session.pump();
+            session.stats().cells_frames >= 8 && session.stats().window_acks >= 8
+        }),
+        "expected >= 8 paced CELLS frames and acks at 30 Hz, got {:?}",
+        session.stats()
+    );
+
+    // Raise pace to 120 Hz via `set_pace_hz` and confirm continuous flow continues smoothly.
+    session.set_pace_hz(120);
+    assert_eq!(session.pace_hz(), 120);
+    let after_raise_target = session.stats().cells_frames + 8;
+    assert!(
+        wait_for(&wake, &mut seen, Duration::from_secs(10), || {
+            session.pump();
+            session.stats().cells_frames >= after_raise_target
+                && session.stats().window_acks >= after_raise_target
+        }),
+        "expected >= {after_raise_target} frames after set_pace_hz(120), got {:?}",
+        session.stats()
+    );
+
+    let _ = hub.kill("pace1");
 }
 
 /// Against a real daemon: a program that uses synchronized updates and clears the screen in
@@ -966,16 +1014,12 @@ fn a_clear_before_a_synchronized_redraw_is_not_shown() {
     let scratch = ScratchDaemon::new("clr");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
     if !hub.welcome().paces_cells() {
         println!(
-            "SKIP clear before a synchronized redraw: g3d-termd {:?} does not stream cells by \
-             credit (protocol 1.14); set G3D_TERMD_BIN to one that does",
+            "SKIP clear before a synchronized redraw: g3d-termd {:?} does not support protocol \
+             1.15 paced cells; set G3D_TERMD_BIN to one that does",
             hub.welcome().proto
         );
         return;
@@ -1097,12 +1141,8 @@ fn resize_while_output_streams() {
     let scratch = ScratchDaemon::new("resize");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
 
     let script = "i=1; while [ $i -le 80 ]; do \
                   printf 'RESIZE-STREAM-%03d-0123456789ABCDEF\\r\\n' \"$i\"; \
@@ -1157,12 +1197,8 @@ fn scrollback_view_out_and_back_to_live() {
     let scratch = ScratchDaemon::new("scroll");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
 
     let done_file = scratch.dir.join("scroll-done");
     let script =
@@ -1248,12 +1284,8 @@ fn surface_title_pwd_modes_bell_sync2026_selection_and_exit() {
     let scratch = ScratchDaemon::new("surface");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
 
     let sub_gate = scratch.dir.join("sub-ready");
     let setup_done = scratch.dir.join("setup-done");
@@ -1430,12 +1462,8 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
     let scratch = ScratchDaemon::new("restart");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
 
     let r1 = scratch.dir.join("r1");
     let r2 = scratch.dir.join("r2");
@@ -1553,12 +1581,8 @@ fn primary_grow_resize_pulls_scrollback_coalesced_and_burst_settles() {
     let scratch = ScratchDaemon::new("grow");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
 
     // 1. Finding T2 repro (`out/wall-port/vt-diff-2026-11-26.md`):
     //    30 numbered lines on 80x24 under `sleep 60` (pushing lines 1..=7 into scrollback),
@@ -1758,12 +1782,8 @@ fn key_after_large_paste_stays_in_order() {
     let scratch = ScratchDaemon::new("bigpaste");
     let wake = Arc::new(WakeSignal::default());
     scratch.start();
-    let hub = SessionHub::connect_with(
-        &scratch.target(),
-        HubOptions::new(term_session::PublishPace::Taken),
-        wake.waker(),
-    )
-    .expect("open scratch hub");
+    let hub = SessionHub::connect_with(&scratch.target(), HubOptions::default(), wake.waker())
+        .expect("open scratch hub");
 
     let ready_flag = scratch.dir.join("ready");
     let out_file = scratch.dir.join("captured");
@@ -1860,7 +1880,7 @@ fn foreign_stage_transient_take_never_steals_owner_and_releases_on_blur() {
         &scratch.target(),
         HubOptions {
             client_name: "stage-default".into(),
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         wake_home.waker(),
     )
@@ -1869,7 +1889,7 @@ fn foreign_stage_transient_take_never_steals_owner_and_releases_on_blur() {
         &scratch.target(),
         HubOptions {
             client_name: "stage-isolated".into(),
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         wake_foreign.waker(),
     )

@@ -387,7 +387,7 @@ fn roundtrip_29(mode: SubscribeMode) {
         &scratch.target(),
         HubOptions {
             subscribe_mode: mode,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         wake_sig.waker(),
     )
@@ -396,7 +396,7 @@ fn roundtrip_29(mode: SubscribeMode) {
     if cells && !hub.welcome().paces_cells() {
         println!(
             "SKIP cells round trip: g3d-termd {:?} does not stream cells by credit (protocol \
-             1.14); set G3D_TERMD_BIN to one that does",
+             1.15); set G3D_TERMD_BIN to one that does",
             hub.welcome().proto
         );
         return;
@@ -406,7 +406,7 @@ fn roundtrip_29(mode: SubscribeMode) {
         HubOptions {
             client_name: "vt-conf-late".into(),
             subscribe_mode: mode,
-            ..HubOptions::new(term_session::PublishPace::Taken)
+            ..HubOptions::default()
         },
         wake_sig.waker(),
     )

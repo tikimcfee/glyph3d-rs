@@ -171,7 +171,7 @@ enum Job {
 /// A job that ends in a [`TerminalSession`].
 enum SessionJob {
     Spawn(Box<SpawnOptions>),
-    Attach(String),
+    Attach { id: String, pace_hz: Option<u16> },
 }
 
 /// What a job produced, for [`TerminalDirectory::take_done`] or
@@ -347,7 +347,19 @@ impl TerminalDirectory {
     /// Subscribes to terminal `id` in `target` as `attach`, or `watch` when another client owns
     /// it or it is read-only.
     pub fn attach(&self, target: &Target, id: &str) -> Ticket {
-        self.request(target, Job::Session(SessionJob::Attach(id.to_owned())))
+        self.attach_with_pace(target, id, None)
+    }
+
+    /// Subscribes to terminal `id` in `target` with an optional initial `pace_hz` override for
+    /// `Mode::Cells` (`None` uses [`HubOptions::pace_hz`]).
+    pub fn attach_with_pace(&self, target: &Target, id: &str, pace_hz: Option<u16>) -> Ticket {
+        self.request(
+            target,
+            Job::Session(SessionJob::Attach {
+                id: id.to_owned(),
+                pace_hz,
+            }),
+        )
     }
 
     /// Captures a terminal's screen (and history) as text, off the caller's thread; the reply
@@ -1205,13 +1217,15 @@ fn run_session_job(
         SessionJob::Spawn(opts) => hub
             .spawn(&opts)
             .map_err(|err| format!("spawn {:?} in {}: {err}", opts.id, label(key))),
-        SessionJob::Attach(id) => match hub.attach_with_role(&id, Role::Attach, None, 0) {
-            Err(Error::Wire(we)) if matches!(we.code.as_str(), "owned" | "read_only") => {
-                hub.attach_with_role(&id, Role::Watch, None, 0)
+        SessionJob::Attach { id, pace_hz } => {
+            match hub.attach_with_role_and_pace(&id, Role::Attach, None, 0, pace_hz) {
+                Err(Error::Wire(we)) if matches!(we.code.as_str(), "owned" | "read_only") => {
+                    hub.attach_with_role_and_pace(&id, Role::Watch, None, 0, pace_hz)
+                }
+                other => other,
             }
-            other => other,
+            .map_err(|err| format!("attach {id:?} in {}: {err}", label(key)))
         }
-        .map_err(|err| format!("attach {id:?} in {}: {err}", label(key))),
     }
 }
 
@@ -1227,7 +1241,7 @@ mod request_tests {
         let (tx, wakes) = mpsc::channel();
         let tx = Mutex::new(tx);
         let dir = TerminalDirectory::new(
-            HubOptions::new(crate::PublishPace::Taken),
+            HubOptions::default(),
             Arc::new(move || {
                 let _ = tx.lock().unwrap().send(());
             }),
@@ -1259,7 +1273,7 @@ mod release_tests {
     use super::*;
 
     fn directory() -> TerminalDirectory {
-        TerminalDirectory::new(HubOptions::new(crate::PublishPace::Taken), Arc::new(|| {}))
+        TerminalDirectory::new(HubOptions::default(), Arc::new(|| {}))
     }
 
     /// A released group leaves at once when discovery does not list it, and only once
@@ -1299,7 +1313,7 @@ mod generation_tests {
 
     fn shared() -> Shared {
         Shared {
-            options: HubOptions::new(crate::PublishPace::Taken),
+            options: HubOptions::default(),
             wake: Arc::new(|| {}),
             state: Mutex::new(State::default()),
             changed: Condvar::new(),

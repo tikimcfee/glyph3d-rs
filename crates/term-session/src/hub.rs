@@ -1,11 +1,11 @@
 //! Namespace connection hub: owns `termd-client`, routes per-terminal frames onto dedicated
 //! session threads, tracks daemon restarts/disconnects, and spawns/adopts/kills terminals.
 
-use crate::coalesce::{CoalescePolicy, PublishPace};
+use crate::coalesce::CoalescePolicy;
 use crate::conn::PanelConnState;
 use crate::inbox::{Backlog, SessionInbox};
 use crate::session::{
-    run_async_cmd_worker, run_grant_worker, AsyncCmd, AsyncCmdQueue, CachedLease, GrantQueue,
+    run_ack_worker, run_async_cmd_worker, AckQueue, AsyncCmd, AsyncCmdQueue, CachedLease,
     TerminalSession,
 };
 use glyph_vt::Theme;
@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 use termd_client::{
     subscribe_raw, Colors, ConnectOptions, Create, Error, Event, IfExists, Mode, Role, Subscribe,
     Subscription, Suspend, Target, TermInfo, Termd, TermdHandle, Welcome, WelcomeExt,
+    DEFAULT_PACE_HZ, MAX_PACE_HZ, MIN_PACE_HZ,
 };
 
 /// Current lifecycle state of the underlying `g3d-termd` connection.
@@ -46,21 +47,21 @@ pub enum DaemonState {
 /// Which `subscribe.mode` a [`SessionHub`] asks for on the terminals it shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SubscribeMode {
-    /// `cells` (`CELLS` frames paced by client credit, no local VT parse); requires a daemon
-    /// advertising [`WelcomeExt::paces_cells`] (feature `cells` at protocol 1.14 or newer), and
-    /// fails with an error before anything is asked of an older daemon.
+    /// `cells` (protocol 1.15 leading-edge `pace_hz` + IO sliding-window `CREDIT`, no local VT
+    /// parse); requires a daemon advertising [`WelcomeExt::paces_cells`] (feature `cells` at
+    /// protocol 1.15 or newer), and fails with an error before anything is asked of an older
+    /// daemon.
     #[default]
     Auto,
     /// Always `raw`: `g3d-termd` sends PTY bytes and the session parses them with `glyph-vt`
     /// (for differential parity tests and explicit raw consumers).
     Raw,
-    /// Always `cells`; with a daemon that does not stream them by credit the subscribe is an
-    /// error here, before anything is asked of the daemon.
+    /// Always `cells`; with a daemon older than protocol 1.15 the subscribe is an error here,
+    /// before anything is asked of the daemon.
     Cells,
 }
 
-/// Configuration for [`SessionHub::connect_with`]. Made with [`HubOptions::new`]: there is no
-/// default, because nothing can guess a consumer's [`PublishPace`].
+/// Configuration for [`SessionHub::connect_with`].
 #[derive(Clone, Debug)]
 pub struct HubOptions {
     pub client_name: String,
@@ -68,20 +69,21 @@ pub struct HubOptions {
     pub theme: Theme,
     pub coalesce: CoalescePolicy,
     pub subscribe_mode: SubscribeMode,
-    /// Who tells this hub's sessions that a screen they handed over has been used.
-    pub pace: PublishPace,
+    /// Default leading-edge `pace_hz` passed on `Mode::Cells` `Subscribe` (`1..=1000`, default
+    /// `60`). Individual spawns/attaches may override it and live sessions may update it via
+    /// [`TerminalSession::set_pace_hz`].
+    pub pace_hz: u16,
 }
 
-impl HubOptions {
-    /// The options of a consumer that paces its sessions by `pace`, everything else as usual.
-    pub fn new(pace: PublishPace) -> Self {
+impl Default for HubOptions {
+    fn default() -> Self {
         Self {
             client_name: "term-session".into(),
             connect: ConnectOptions::default(),
             theme: Theme::default(),
             coalesce: CoalescePolicy::default(),
             subscribe_mode: SubscribeMode::default(),
-            pace,
+            pace_hz: DEFAULT_PACE_HZ,
         }
     }
 }
@@ -100,6 +102,8 @@ pub struct SpawnOptions {
     pub scrollback_bytes: Option<u64>,
     pub colors: Option<Colors>,
     pub cell_px: Option<[u32; 2]>,
+    /// Optional initial `pace_hz` override for `Mode::Cells` (`None` uses [`HubOptions::pace_hz`]).
+    pub pace_hz: Option<u16>,
 }
 
 impl SpawnOptions {
@@ -117,6 +121,7 @@ impl SpawnOptions {
             scrollback_bytes: None,
             colors: None,
             cell_px: None,
+            pace_hz: None,
         }
     }
 }
@@ -206,9 +211,10 @@ pub(crate) struct HubInner {
     daemon: Mutex<DaemonTracking>,
     async_queue: Arc<AsyncCmdQueue>,
     async_worker: Mutex<Option<JoinHandle<()>>>,
-    /// Grants of screen frames, and the thread that writes them ([`GrantQueue`]).
-    grants: Arc<GrantQueue>,
-    grant_worker: Mutex<Option<JoinHandle<()>>>,
+    /// Accumulating IO sliding-window acks (`CREDIT`), and the dedicated thread that writes them
+    /// ([`AckQueue`]).
+    acks: Arc<AckQueue>,
+    ack_worker: Mutex<Option<JoinHandle<()>>>,
     router_thread: Mutex<Option<JoinHandle<()>>>,
     #[cfg(all(test, target_os = "linux"))]
     router_tid: std::sync::atomic::AtomicU64,
@@ -222,7 +228,7 @@ impl Drop for HubInner {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
         self.async_queue.close();
-        self.grants.close();
+        self.acks.close();
         {
             let table = self.routing.locked();
             for inbox in table.inboxes.values() {
@@ -230,7 +236,7 @@ impl Drop for HubInner {
             }
         }
         self.termd_handle.close();
-        for thread in [&self.router_thread, &self.async_worker, &self.grant_worker] {
+        for thread in [&self.router_thread, &self.async_worker, &self.ack_worker] {
             if let Some(join) = thread.locked().take() {
                 if join.thread().id() != thread::current().id() {
                     let _ = join.join();
@@ -241,23 +247,18 @@ impl Drop for HubInner {
 }
 
 impl HubInner {
-    /// Who tells this hub's sessions that a screen they handed over has been used.
-    pub(crate) fn pace(&self) -> PublishPace {
-        self.options.pace
-    }
-
     /// The one cells-vs-raw check for every subscribe this hub sends
     /// ([`SessionHub::spawn`] and every attach path through `prepare_subscribe`).
     ///
     /// A `raw` request becomes `cells` under [`SubscribeMode::Auto`] and
     /// [`SubscribeMode::Cells`]; `history_rows` is dropped from a `cells` request (the daemon
-    /// ignores it; scrollback comes from `Op::View`). [`SubscribeMode::Raw`] leaves a raw
+    /// ignores it; scrollback comes from `Op::View`) and `pace_hz` is populated (clamped
+    /// `1..=1000`, defaulting to [`HubOptions::pace_hz`]). [`SubscribeMode::Raw`] leaves a raw
     /// request raw.
     ///
-    /// Any `cells` request against a daemon that does not stream cells by credit
-    /// ([`WelcomeExt::paces_cells`]: feature `cells` at protocol 1.14 or newer) is an error
-    /// before anything is asked of the daemon: a cells session grants the daemon each screen
-    /// frame, and an older daemon ends the connection over a frame it does not know.
+    /// Any `cells` request against a daemon that does not support protocol 1.15 paced cells
+    /// ([`WelcomeExt::paces_cells`]: feature `cells` at protocol 1.15 or newer) is an error
+    /// before anything is asked of the daemon.
     pub(crate) fn negotiate_mode(
         &self,
         req: &mut Subscribe,
@@ -272,12 +273,19 @@ impl HubInner {
         if req.mode == Mode::Cells {
             if !welcome.paces_cells() {
                 return Err(Error::Protocol(format!(
-                    "g3d-termd {:?} ({}) does not stream cells by credit (feature \"cells\" at \
-                     protocol 1.14): upgrade it, or subscribe raw",
+                    "g3d-termd {:?} ({}) does not support protocol 1.15 paced cells (feature \
+                     \"cells\" at protocol 1.15): upgrade it, or subscribe raw",
                     welcome.proto, welcome.daemon
                 )));
             }
             req.history_rows = None;
+            let hz = req
+                .pace_hz
+                .unwrap_or(self.options.pace_hz)
+                .clamp(MIN_PACE_HZ, MAX_PACE_HZ);
+            req.pace_hz = Some(hz);
+        } else {
+            req.pace_hz = None;
         }
         Ok(())
     }
@@ -306,11 +314,10 @@ impl HubInner {
         self.async_queue.push(cmd);
     }
 
-    /// Grants the daemon its next screen frame on `handle`, a cells subscription: written by
-    /// the hub's grant thread, with the other grants pending, in one write. Only a session's
-    /// worker calls this (`SessionWorker::grant_credit`).
-    pub(crate) fn send_credit(&self, handle: u32) {
-        self.grants.push(handle);
+    /// Accumulates `count` IO sliding-window acks (`CREDIT`) for `handle`, written on the
+    /// dedicated `"term-session-ack"` thread.
+    pub(crate) fn send_ack(&self, handle: u32, count: u32) {
+        self.acks.push(handle, count);
     }
 
     /// Returns once the async worker has sent every command queued before this call and termd
@@ -376,12 +383,12 @@ impl SessionHub {
             .name("term-session-io".into())
             .spawn(move || run_async_cmd_worker(cmd_termd, worker_queue))
             .map_err(Error::Io)?;
-        let grants = Arc::new(GrantQueue::new());
-        let grant_worker = {
-            let (termd, grants) = (termd_handle.clone(), Arc::clone(&grants));
+        let acks = Arc::new(AckQueue::new());
+        let ack_worker = {
+            let (termd, acks) = (termd_handle.clone(), Arc::clone(&acks));
             thread::Builder::new()
-                .name("term-session-grant".into())
-                .spawn(move || run_grant_worker(termd, grants))
+                .name("term-session-ack".into())
+                .spawn(move || run_ack_worker(termd, acks))
                 .map_err(Error::Io)?
         };
 
@@ -401,8 +408,8 @@ impl SessionHub {
             }),
             async_queue,
             async_worker: Mutex::new(Some(async_worker)),
-            grants,
-            grant_worker: Mutex::new(Some(grant_worker)),
+            acks,
+            ack_worker: Mutex::new(Some(ack_worker)),
             router_thread: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             router_tid: std::sync::atomic::AtomicU64::new(0),
@@ -431,7 +438,7 @@ impl SessionHub {
     pub(crate) fn shutdown(&self) {
         self.inner.closing.store(true, Ordering::Release);
         self.inner.async_queue.close();
-        self.inner.grants.close();
+        self.inner.acks.close();
         {
             let table = self.inner.routing.locked();
             for inbox in table.inboxes.values() {
@@ -469,10 +476,24 @@ impl SessionHub {
         size: Option<(u16, u16)>,
         history_rows: u32,
     ) -> Result<TerminalSession, Error> {
+        self.attach_with_role_and_pace(id, role, size, history_rows, None)
+    }
+
+    /// Subscribes to existing terminal `id` with an optional initial `pace_hz` override for
+    /// `Mode::Cells` (`None` uses [`HubOptions::pace_hz`]).
+    pub fn attach_with_role_and_pace(
+        &self,
+        id: &str,
+        role: Role,
+        size: Option<(u16, u16)>,
+        history_rows: u32,
+        pace_hz: Option<u16>,
+    ) -> Result<TerminalSession, Error> {
         let opts = Subscribe {
             history_rows: (history_rows > 0).then_some(history_rows),
             cols: size.map(|pair| pair.0),
             rows: size.map(|pair| pair.1),
+            pace_hz,
             ..subscribe_raw(id, role)
         };
         let effective = self.prepare_subscribe(&opts)?;
@@ -481,7 +502,15 @@ impl SessionHub {
         let sub = self.inner.termd_handle().subscribe_with(&effective)?;
         let state_events = effective.state_events.unwrap_or(false);
         let cells = effective.mode == Mode::Cells;
-        self.start_subscribed_session(&effective.id, sub, state_events, cells, pending)
+        let initial_pace_hz = effective.pace_hz.unwrap_or(0);
+        self.start_subscribed_session(
+            &effective.id,
+            sub,
+            state_events,
+            cells,
+            initial_pace_hz,
+            pending,
+        )
     }
 
     fn prepare_subscribe(&self, opts: &Subscribe) -> Result<Subscribe, Error> {
@@ -500,13 +529,14 @@ impl SessionHub {
         sub: Subscription,
         state_events: bool,
         cells: bool,
+        initial_pace_hz: u16,
         pending: PendingSubscribeGuard<'_>,
     ) -> Result<TerminalSession, Error> {
         let inbox = Arc::new(SessionInbox::new(
             self.inner.options.coalesce.inbox_max_bytes,
         ));
         pending.finish(sub.handle, Arc::clone(&inbox));
-        self.spawn_session_with_inbox(id, sub, state_events, cells, inbox)
+        self.spawn_session_with_inbox(id, sub, state_events, cells, initial_pace_hz, inbox)
     }
 
     fn spawn_session_with_inbox(
@@ -515,6 +545,7 @@ impl SessionHub {
         sub: Subscription,
         state_events: bool,
         cells: bool,
+        initial_pace_hz: u16,
         inbox: Arc<SessionInbox>,
     ) -> Result<TerminalSession, Error> {
         let welcome = self.inner.termd_handle().welcome();
@@ -553,6 +584,7 @@ impl SessionHub {
             true, // panel_visible
             state_events,
             cells,
+            initial_pace_hz,
             self.inner.current_theme(),
             self.inner.options.coalesce,
             inbox,
@@ -588,17 +620,26 @@ impl SessionHub {
         let state_events = welcome.has_feature("state_table");
         let mut sub_req = Subscribe {
             state_events: state_events.then_some(true),
+            pace_hz: opts.pace_hz,
             ..subscribe_raw(&opts.id, Role::Own)
         };
         self.inner.negotiate_mode(&mut sub_req, &welcome)?;
         let cells = sub_req.mode == Mode::Cells;
+        let initial_pace_hz = sub_req.pace_hz.unwrap_or(0);
         self.inner.after_queued();
         let pending = self.inner.begin_subscribe_n(1);
         let (created, sub) = self
             .inner
             .termd_handle()
             .create_and_subscribe(&create_req, &sub_req)?;
-        self.start_subscribed_session(&created.id, sub, state_events, cells, pending)
+        self.start_subscribed_session(
+            &created.id,
+            sub,
+            state_events,
+            cells,
+            initial_pace_hz,
+            pending,
+        )
     }
 
     /// Queues a single connection-wide `Op::Suspend { handle: None, all: Some(true), suspended }`
@@ -975,7 +1016,7 @@ mod tests {
             &target,
             HubOptions {
                 subscribe_mode: SubscribeMode::Raw,
-                ..HubOptions::new(crate::PublishPace::Taken)
+                ..HubOptions::default()
             },
             Arc::new(move || {
                 let _ = wake_tx.locked().send(());
@@ -1090,9 +1131,7 @@ mod tests {
             "t2's output behind the slow terminal's flood",
             |s| shown(s).contains("CHARLIE"),
         );
-        let bound = HubOptions::new(crate::PublishPace::Taken)
-            .coalesce
-            .inbox_max_bytes;
+        let bound = HubOptions::default().coalesce.inbox_max_bytes;
         let queued = t1.inbox_for_test().queued_bytes();
         assert!(
             queued <= bound,
@@ -1371,12 +1410,8 @@ mod tests {
         });
 
         let target = Target::socket(&sock_path);
-        let hub1 = SessionHub::connect_with(
-            &target,
-            HubOptions::new(crate::PublishPace::Taken),
-            Arc::new(|| {}),
-        )
-        .expect("connect hub1");
+        let hub1 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
+            .expect("connect hub1");
         hub1.client().ping().expect("ping hub1");
 
         #[cfg(target_os = "linux")]
@@ -1426,12 +1461,8 @@ mod tests {
         drop(hub1);
         assert_eq!(eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
 
-        let hub2 = SessionHub::connect_with(
-            &target,
-            HubOptions::new(crate::PublishPace::Taken),
-            Arc::new(|| {}),
-        )
-        .expect("connect hub2");
+        let hub2 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
+            .expect("connect hub2");
         hub2.client().ping().expect("ping hub2");
         hub2.shutdown();
         assert_eq!(eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
@@ -1444,7 +1475,7 @@ mod tests {
             &target,
             HubOptions {
                 subscribe_mode: SubscribeMode::Raw,
-                ..HubOptions::new(crate::PublishPace::Taken)
+                ..HubOptions::default()
             },
             Arc::new(|| {}),
         )
