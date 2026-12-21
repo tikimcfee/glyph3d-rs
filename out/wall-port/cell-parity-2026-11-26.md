@@ -65,7 +65,8 @@ Both fixes are pinned by Metal GPU pixel test `wall::renderer::tests::gpu_shade_
 
 ## Reference `1.0×` captures saved beside this report
 
-- `out/wall-port/parity-2026-11-26/zsh-prompt-z1.0.png`
+- `zsh-prompt-z1.0.png` was removed on 2026-12-21: it was a capture of a live prompt, and a
+  tracked image shows no machine's name any more than tracked text does.
 - `out/wall-port/parity-2026-11-26/vim-rust-z1.0.png`
 - `out/wall-port/parity-2026-11-26/top-live-z1.0.png`
 - `out/wall-port/parity-2026-11-26/git-diff-z1.0.png`
