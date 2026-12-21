@@ -233,8 +233,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   `glyph_schema.mjs`, generated from the schema.
 - `tools/` — check scripts, generators, `bench_hyper.py` performance harness,
   repro helpers, `tools/vt-diff.sh` (differential VT corpus check comparing
-  `glyph-vt` against reference emulators) and `tools/stage-install.sh` (Stage's
-  installer). `g3d-termd` comes from its own repository, g3d-termd.
+  `glyph-vt` against reference emulators). Stage's installer is
+  `cargo glyph install`. `g3d-termd` comes from its own repository, g3d-termd.
 - `.agents/` — agent house rules (`rules/rust-engineering.md`), the operational testing skill
   (`skills/glyph-engine-testing/SKILL.md`), and the definition engine's
   answering skill (`skills/definition-engine/SKILL.md`, 2026-10-31).
@@ -247,8 +247,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   (moved there 2026-10-10).
 - `research/` — background surveys and GPU architecture studies.
 - `experiments/` — its own workspace, outside every gate: the Zed-integration
-  spikes and `gpu-direction/` (the GPU-layout research behind the deleted visible mode;
-  some of its scripts still name the retired CubeCL engine).
+  spikes and `gpu-direction/` (the GPU-layout research behind the deleted visible mode).
 - `config/defaults.toml` — every named, tunable value (colours, spacings, LOD
   thresholds), compiled in; `launch_config.toml` `[section]`s override it.
 - `.claude/worktrees/` — untracked. `.claude/skills/` is tracked: links into

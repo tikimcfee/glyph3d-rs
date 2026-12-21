@@ -11,6 +11,10 @@ description = "Versioned SurfacePort and ControlPort protocol contracts decoupli
 name = "stagectl"
 path = "src/bin/stagectl.rs"
 
+[[bin]]
+name = "g3d-stage"
+path = "src/bin/g3d-stage.rs"
+
 [dependencies]
 glyph-wm = { path = "../glyph-wm" }
 local-sock = { path = "../local-sock" }

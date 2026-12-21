@@ -12,11 +12,11 @@ This is the contributor architecture guide to Stage; each file's `//!` header ho
 ```sh
 cargo run --release -p glyph-host --bin glyph3d-stage            # open Stage (-- --help)
 cargo run --release -p glyph-port --bin stagectl -- ping          # talk to it (--socket S / --group G)
-tools/stage-install.sh   # build and install glyph3d-stage, stagectl, g3d-stage
-tools/stage-install.sh --uninstall
+cargo glyph install      # build and install glyph3d-stage, stagectl, g3d-stage
+cargo glyph install --uninstall
 ```
 
-The installer writes to `~/.local` (`G3D_PREFIX` overrides) and swaps each file in atomically,
+The installer writes to `~/.local` (`--prefix` overrides) and swaps each file in atomically,
 so a running Stage keeps its binary. It builds the `dist` profile (`Cargo.toml`: one codegen
 unit a crate and thin LTO, about a minute after an edit) through `cargo glyph dist`, the build
 for a Stage that runs all day and the one a release ships: no path into the build machine is

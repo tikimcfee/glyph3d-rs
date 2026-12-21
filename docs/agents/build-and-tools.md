@@ -66,8 +66,8 @@ may change how the build is made, never what it computes: it lands with a
 full `cargo glyph test` green on that host, every golden byte-equal, and says
 what it measured.
 
-**The install profile** (2026-12-19). `[profile.dist]` is what `tools/stage-install.sh` and
-`tools/stage-macos-bundle.sh` build: `release` with `incremental = false`,
+**The install profile** (2026-12-19). `[profile.dist]` is what `cargo glyph install` and
+`cargo glyph bundle` build: `release` with `incremental = false`,
 `codegen-units = 1` and `lto = "thin"`. The release profile's 256 incremental units and
 `lto = "off"` are what make an edit rebuild in 2 s, and they are also why nothing is inlined
 across a unit. Measured on the Linux workstation, both built from one tree and run alternately
@@ -81,7 +81,7 @@ is the build: 77 s cold and about a minute after a one-file edit (glyph-host is 
 `dist`: the checks and `cargo glyph` run `release`, so a change is still tested as it was.
 
 **How a dist build is made** (2026-12-21). Through `cargo glyph dist` (`glyph/src/dist.rs`),
-which the install script, the macOS bundler and `cargo glyph release` all run, so that a Stage
+whose build `cargo glyph install`, `cargo glyph bundle` and `cargo glyph release` all run, so that a Stage
 that leaves the machine that built it does not name that machine. Three things do it, and the
 build is checked afterwards: `--remap-path-prefix` for the home directory, cargo's home and the
 checkout (the panic locations of registry and git dependencies are absolute paths), and for

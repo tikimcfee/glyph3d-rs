@@ -88,7 +88,7 @@ clap is fully contained in main.rs: Cli derive (182-247), op-stream interleave (
 5. **Web entry** `src/web.rs` (wasm32-only): `#[wasm_bindgen(start)]` → panic hook + console_log → parse `web_sys::Url` query (scene, cull, zoom) → `wasm_bindgen_futures::spawn_local(async { let ctx = gpu::init(None).await; let event_loop = EventLoop::new(); let window attrs with_canvas(existing <canvas id="glyph3d">); surface; let scene = build_scene(ctx, format, &choice_from_params, CameraMode::Fly, true); windowed::run_app_web(...) via EventLoopExtWebSys::spawn_app })`. windowed.rs: extract App::new(ctx, choice, cull, ops) so both native run() and web spawn share it; cfg the `run_app` vs `spawn_app` line.
 6. **HTML shell**: ~30-line index.html (full-viewport canvas + wasm-bindgen JS glue), the app owns the canvas.
 7. **Repo mode on web (phase 2)**: JS supplies a file manifest (paths + fetch URLs) or a zipped corpus; walk_repo becomes "walk manifest", rederive_records reads from an in-memory HashMap<String, Vec<u8>> instead of fs — swap repo.rs:639's read for a lookup behind a `ContentSource` trait. Offscreen mode + GLYPH_* debug dumps stay native-only (`#[cfg]`).
-8. **Gates**: keep native `cargo build/test` green at every step; add `cargo check --target wasm32-unknown-unknown --no-default-features` to tools/check-all.sh.
+8. **Gates**: keep native `cargo build/test` green at every step; add `cargo check --target wasm32-unknown-unknown --no-default-features` to cargo glyph test.
 
 ## (c) Picking deep-dive (2026-09-01 follow-up: "does no engine mean no picking?")
 

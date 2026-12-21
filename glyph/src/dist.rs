@@ -27,7 +27,7 @@
 //! build: a dist build takes its flags from here and from files, not from a shell.
 //!
 //! `cargo build --profile dist` by hand still works and still leaves the paths in: it is this
-//! command that the install script, the macOS bundler and `cargo glyph release` run. Flags that
+//! command's build that `cargo glyph install`, `bundle` and `release` run. Flags that
 //! differ rebuild the whole profile, which is the other reason to have one door.
 
 use crate::paths::root as workspace_root;
@@ -36,13 +36,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-/// What a dist build makes when no `--bin` names one: Stage and its control client.
-pub const DIST_BINS: [&str; 2] = ["glyph3d-stage", "stagectl"];
+/// What a dist build makes when no `--bin` names one: Stage, its control client and its
+/// launcher.
+pub const DIST_BINS: [&str; 3] = ["glyph3d-stage", "stagectl", "g3d-stage"];
 
 /// CLI flags for `cargo glyph dist`.
 #[derive(Args, Debug, Clone)]
 pub struct DistArgs {
-    /// Binary to build; repeat for several (default: glyph3d-stage and stagectl).
+    /// Binary to build; repeat for several (default: glyph3d-stage, stagectl and g3d-stage).
     #[arg(long = "bin", value_name = "NAME", conflicts_with = "check")]
     pub bins: Vec<String>,
     /// Build nothing: read these files and exit 1 if one names this machine's home

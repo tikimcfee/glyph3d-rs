@@ -27,12 +27,15 @@
 mod artifacts;
 mod bounded;
 mod build_env;
+mod bundle;
 mod dist;
 mod floor;
 mod gates;
 mod golden;
+mod install;
 mod manifest;
 mod paths;
+mod payload;
 mod private_names;
 mod products;
 mod relax;
@@ -147,6 +150,11 @@ enum Cmd {
     /// Build Stage in the dist profile, the one an install and a release run, with no path
     /// into this machine left in it; `--check FILE...` only reads files for such paths.
     Dist(crate::dist::DistArgs),
+    /// Build and install Stage for this user (dist profile; `--fast` for the edit loop's);
+    /// `--uninstall` removes it.
+    Install(crate::install::InstallArgs),
+    /// macOS: make `Glyph3D Stage.app`, and a disk image of it with `--dmg`.
+    Bundle(crate::bundle::BundleArgs),
     /// Write the third-party notices of the Stage built on this host: every crate linked into
     /// it, with the licence it is used under (cargo-about; `about.toml`, `about.hbs`).
     Notices(crate::thirdparty::NoticesArgs),
@@ -462,6 +470,8 @@ fn main() -> ExitCode {
         Cmd::Wt { cmd } => return crate::worktree::run_wt(cmd),
         Cmd::Release(args) => return crate::release::run_release(args),
         Cmd::Dist(args) => return crate::dist::run_dist(args),
+        Cmd::Install(args) => return crate::install::run_install(&args),
+        Cmd::Bundle(args) => return crate::bundle::run_bundle(&args),
         Cmd::Notices(args) => return crate::thirdparty::run_notices(args),
         Cmd::Audit => return crate::thirdparty::run_audit(),
         _ => {}
@@ -590,6 +600,8 @@ fn main() -> ExitCode {
         | Cmd::PrivateNames { .. }
         | Cmd::Release(_)
         | Cmd::Dist(_)
+        | Cmd::Install(_)
+        | Cmd::Bundle(_)
         | Cmd::Notices(_)
         | Cmd::Audit => {
             unreachable!()
@@ -846,6 +858,16 @@ mod tests {
     #[test]
     fn notices_and_audit_parse() {
         let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.cmd);
+        let Ok(Cmd::Bundle(plain)) = parse(&["glyph", "bundle", "--sign", "-", "--dmg"]) else {
+            panic!("`bundle --dmg` needs no path, and `-` is an identity");
+        };
+        assert_eq!((plain.sign.as_str(), plain.dmg), ("-", Some(None)));
+        let Ok(Cmd::Bundle(named)) = parse(&["glyph", "bundle", "--dmg", "a b.dmg"]) else {
+            panic!("`bundle --dmg` takes a path");
+        };
+        assert_eq!(named.dmg, Some(Some(PathBuf::from("a b.dmg"))));
+        assert!(parse(&["glyph", "install", "--uninstall", "--fast"]).is_err());
+        assert!(parse(&["glyph", "install", "--uninstall", "--prefix", "/p"]).is_ok());
         let Ok(Cmd::Notices(default)) = parse(&["glyph", "notices"]) else {
             panic!("`notices` is a subcommand");
         };

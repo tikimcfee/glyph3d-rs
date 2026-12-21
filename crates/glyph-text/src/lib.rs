@@ -40,7 +40,7 @@ pub use trie_snapshot::{
 ///   test): the tree it was compiled in, `<this crate>/../..`.
 /// - A `cargo glyph dist` build (`--cfg glyph_dist`): no path is compiled in. An install made
 ///   from a checkout names it in the `tree` line of the `BUILD` stamp beside its resources
-///   (`tools/stage-install.sh` writes it), and that line is the answer; a binary still where
+///   (`cargo glyph install` writes it), and that line is the answer; a binary still where
 ///   cargo put it, `<checkout>/target/<profile>/`, belongs to that checkout. A portable
 ///   release is neither, so there is no checkout and this is `None`.
 pub fn checkout_root() -> Option<PathBuf> {

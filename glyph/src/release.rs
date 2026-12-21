@@ -5,6 +5,7 @@
 //! Pass `--apply` to execute.
 
 use crate::paths::root as workspace_root;
+use crate::payload::{self, PublicUmask, Termd};
 use crate::private_names::run_private_names;
 use clap::Args;
 use serde::Serialize;
@@ -256,17 +257,6 @@ fn commits_since(repo: &Path, prev_tag: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn detect_termd_version(termd_bin: Option<&Path>) -> Option<String> {
-    let bin = termd_bin?;
-    let out = Command::new(bin).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next()?.trim();
-    (!line.is_empty()).then(|| line.to_owned())
-}
-
 /// POSIX single-quote a string safely for remote SSH shell invocations.
 fn sh_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -293,16 +283,6 @@ fn sh_quote_remote_path(s: &str) -> String {
     }
 }
 
-fn absolutize(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
-    }
-}
-
 fn build_plan(repo: &Path, args: &ReleaseArgs, host_os: &str) -> Result<ReleasePlan, String> {
     let (version, tag) = normalize_version(&args.version)?;
     if args.skip_linux && args.skip_macos {
@@ -316,7 +296,7 @@ fn build_plan(repo: &Path, args: &ReleaseArgs, host_os: &str) -> Result<ReleaseP
     let out_dir = args
         .out
         .as_deref()
-        .map(absolutize)
+        .map(payload::absolutize)
         .unwrap_or_else(|| repo.join("target/release-dist").join(&tag));
 
     let linux_archive = (!args.skip_linux && host_os == "linux")
@@ -388,111 +368,20 @@ fn build_plan(repo: &Path, args: &ReleaseArgs, host_os: &str) -> Result<ReleaseP
     })
 }
 
-fn chmod_exec(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(path, perms)
-            .map_err(|e| format!("failed to chmod 0755 {}: {e}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
-fn find_sibling_g3d(termd_bin: &Path) -> Option<PathBuf> {
-    let direct = termd_bin.parent().map(|p| p.join("g3d"));
-    if let Some(p) = direct.filter(|p| p.is_file()) {
-        return Some(p);
-    }
-    let canon = fs::canonicalize(termd_bin).ok()?;
-    canon
-        .parent()
-        .map(|p| p.join("g3d"))
-        .filter(|p| p.is_file())
-}
-
-/// The atlas files Stage reads at run time, the ones `tools/stage-install.sh` and the macOS
-/// bundler copy. Named one by one, because a copy of the whole directory ships whatever a
-/// build once left there: a checkout that ran before the full-sheet mip cache was retired
-/// still holds one (`emoji-sheet.cache`, git-ignored, 379 MB where it was measured).
-const ATLAS_FILES: [&str; 5] = [
-    "emoji-sheet.bin",
-    "curves.bin",
-    "glyphmap.bin",
-    "glyphs.bin",
-    "codepoints.bin",
-];
-
-/// Whether a file of `assets/fonts/` is one Stage ships: a font, or a font's licence.
-fn is_font_asset(name: &str) -> bool {
-    name.ends_with(".ttf") || name.ends_with(".txt")
-}
-
-/// Copies [`ATLAS_FILES`] and the fonts with their licences into `share_dir`, and nothing else
-/// those directories hold.
-fn copy_runtime_assets(repo: &Path, share_dir: &Path) -> Result<(), String> {
-    let copy = |src: PathBuf, dst: PathBuf| {
-        fs::copy(&src, &dst)
-            .map(|_| ())
-            .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))
-    };
-    let (atlas, fonts) = (share_dir.join("atlas"), share_dir.join("fonts"));
-    for dir in [&atlas, &fonts] {
-        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    }
-    for name in ATLAS_FILES {
-        copy(repo.join("assets/atlas").join(name), atlas.join(name))?;
-    }
-    let fonts_src = repo.join("assets/fonts");
-    let entries =
-        fs::read_dir(&fonts_src).map_err(|e| format!("read_dir {}: {e}", fonts_src.display()))?;
-    let mut copied = 0;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read_dir entry {}: {e}", fonts_src.display()))?;
-        let name = entry.file_name();
-        if entry.path().is_file() && name.to_str().is_some_and(is_font_asset) {
-            copy(entry.path(), fonts.join(&name))?;
-            copied += 1;
-        }
-    }
-    if copied == 0 {
-        return Err(format!("no font assets found in {}", fonts_src.display()));
-    }
-    Ok(())
-}
-
-/// The licence of the colour-emoji font `assets/atlas/emoji-sheet.bin` is baked from.
-const EMOJI_FONT_LICENCE: &str = "tools/vendor/third-party/noto-emoji/LICENSE.txt";
-
-/// Refuses `g3d-termd` and `g3d` binaries that name this machine. They come from their own
-/// repository, so nothing here can rebuild them: the error says what does.
-fn refuse_machine_paths(repo: &Path, bundled: &[PathBuf]) -> Result<(), String> {
-    let paths = crate::dist::machine_paths(crate::dist::home_dir().as_deref(), repo);
-    crate::dist::check_files(bundled, &paths).map_err(|found| {
-        format!(
-            "{found}\nthe g3d-termd binaries to bundle name this machine: `make` in g3d-termd's \
-             repository builds them without (--termd-bin PATH if that build is not the installed one)"
-        )
-    })
-}
-
 fn stage_linux_tarball(
     repo: &Path,
     plan: &ReleasePlan,
-    termd_bin: Option<&Path>,
-    without_termd: bool,
-) -> Result<(PathBuf, Option<String>), String> {
+    termd: Option<&Termd>,
+) -> Result<PathBuf, String> {
     let archive_name = plan
         .linux_archive
         .as_deref()
         .ok_or_else(|| "internal error: no linux archive name".to_owned())?;
-    let bins: Vec<String> = crate::dist::DIST_BINS
-        .iter()
-        .map(|&b| b.to_owned())
-        .collect();
-    crate::dist::build(repo, &bins)?;
+    let _umask = PublicUmask::set();
+    if let Some(termd) = termd {
+        termd.check_portable(repo)?;
+    }
+    let built = payload::stage_binaries(repo, "dist", true)?;
 
     let stage_root = plan.out_dir.join(".stage-linux");
     if stage_root.exists() {
@@ -501,100 +390,36 @@ fn stage_linux_tarball(
     }
     let bin_dir = stage_root.join("bin");
     let share_dir = stage_root.join("share/glyph3d");
-    fs::create_dir_all(&bin_dir)
-        .map_err(|e| format!("failed to create {}: {e}", bin_dir.display()))?;
-    fs::create_dir_all(&share_dir)
-        .map_err(|e| format!("failed to create {}: {e}", share_dir.display()))?;
-
-    let dist_dir = repo.join("target/dist");
     for bin in crate::dist::DIST_BINS {
-        let src = dist_dir.join(bin);
-        let dst = bin_dir.join(bin);
-        fs::copy(&src, &dst)
-            .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
-        chmod_exec(&dst)?;
+        payload::install_file(&built.join(bin), &bin_dir.join(bin), 0o755)?;
     }
-
-    let resolved_termd = termd_bin.map(absolutize).or_else(|| {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".local/bin/g3d-termd"))
-            .filter(|p| p.is_file())
-    });
-    let termd_version = if let Some(ref tb) = resolved_termd {
-        if !tb.is_file() {
-            return Err(format!("g3d-termd binary not found: {}", tb.display()));
-        }
-        let dst_termd = bin_dir.join("g3d-termd");
-        fs::copy(tb, &dst_termd).map_err(|e| format!("failed to copy {}: {e}", tb.display()))?;
-        chmod_exec(&dst_termd)?;
-        let mut bundled = vec![dst_termd];
-        if let Some(sibling_g3d) = find_sibling_g3d(tb) {
-            let dst_g3d = bin_dir.join("g3d");
-            fs::copy(&sibling_g3d, &dst_g3d)
-                .map_err(|e| format!("failed to copy {}: {e}", sibling_g3d.display()))?;
-            chmod_exec(&dst_g3d)?;
-            bundled.push(dst_g3d);
-        }
-        refuse_machine_paths(repo, &bundled)?;
-        // Their notices, written by their repository for the build bundled here.
-        let termd_notices = crate::thirdparty::termd_notices_beside(tb).ok_or_else(|| {
-            format!(
-                "no {} beside {}: `make notices` in g3d-termd's repository writes it",
-                crate::thirdparty::TERMD_NOTICES_FILE,
-                tb.display()
-            )
-        })?;
-        let bundled_notices = share_dir.join(crate::thirdparty::TERMD_NOTICES_FILE);
-        fs::copy(&termd_notices, &bundled_notices)
-            .map_err(|e| format!("failed to copy {}: {e}", termd_notices.display()))?;
-        crate::thirdparty::make_readable(&bundled_notices)?;
-        detect_termd_version(Some(tb))
-    } else if without_termd {
-        None
-    } else {
-        return Err("g3d-termd not found; pass --termd-bin <PATH> or --without-termd".to_owned());
-    };
-
-    copy_runtime_assets(repo, &share_dir)?;
-    // The emoji sheet is baked from this font: its licence travels with the sheet.
-    let emoji_licence = repo.join(EMOJI_FONT_LICENCE);
-    fs::copy(
-        &emoji_licence,
-        share_dir.join("atlas/NotoColorEmoji-LICENSE.txt"),
-    )
-    .map_err(|e| format!("failed to copy {}: {e}", emoji_licence.display()))?;
-    // The crates linked into the two programs, with the licences they are used under.
+    payload::install_assets(repo, &share_dir)?;
+    if let Some(termd) = termd {
+        termd.install(&bin_dir, &share_dir)?;
+    }
+    // The crates linked into the programs, with the licences they are used under.
     let notices = share_dir.join(crate::thirdparty::NOTICES_FILE);
     let listed = crate::thirdparty::write_notices(repo, &notices)?;
     println!("ok    {listed} crates listed in {}", notices.display());
-    let guide = repo.join("docs/stage-guide.md");
-    if guide.is_file() {
-        fs::copy(&guide, share_dir.join("stage-guide.md"))
-            .map_err(|e| format!("failed to copy stage-guide.md: {e}"))?;
-    }
     let stamp = format_portable_build_stamp(
         &plan.version,
         &plan.commit,
         "dist",
-        termd_version.as_deref(),
+        termd.and_then(Termd::version).as_deref(),
     );
-    fs::write(share_dir.join("BUILD"), stamp)
-        .map_err(|e| format!("failed to write portable BUILD stamp: {e}"))?;
+    payload::install_text(&stamp, &share_dir.join("BUILD"), 0o644)?;
 
     let archive_path = plan.out_dir.join(archive_name);
-    let tar_status = Command::new("tar")
-        .args(["--numeric-owner", "--owner=0", "--group=0", "-czf"])
-        .arg(&archive_path)
-        .args(["-C"])
-        .arg(&stage_root)
-        .arg(".")
-        .status()
-        .map_err(|e| format!("failed to run tar: {e}"))?;
+    let packed = payload::run(
+        Command::new("tar")
+            .args(["--numeric-owner", "--owner=0", "--group=0", "-czf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&stage_root)
+            .arg("."),
+    );
     let _ = fs::remove_dir_all(&stage_root);
-    if !tar_status.success() {
-        return Err(format!("tar failed creating {}", archive_path.display()));
-    }
-    Ok((archive_path, termd_version))
+    packed.map(|()| archive_path)
 }
 
 fn prepare_macos_dmg(
@@ -613,7 +438,7 @@ fn prepare_macos_dmg(
             let src = args
                 .mac_dmg
                 .as_deref()
-                .map(absolutize)
+                .map(payload::absolutize)
                 .ok_or_else(|| "missing --mac-dmg path".to_owned())?;
             fs::copy(&src, &dst).map_err(|e| {
                 format!("failed to copy {} -> {}: {e}", src.display(), dst.display())
@@ -626,35 +451,25 @@ fn prepare_macos_dmg(
             Ok(dst)
         }
         "local-macos" => {
-            let mut cmd = Command::new("tools/stage-macos-bundle.sh");
-            cmd.current_dir(repo)
-                .args([
-                    "--portable",
-                    "--dmg",
-                    "--version",
-                    &plan.version,
-                    "--sign",
-                    &args.sign,
-                ])
-                .arg("--out")
-                .arg(&plan.out_dir);
-            if let Some(ref prof) = args.notarize {
-                cmd.args(["--notarize", prof]);
-            }
-            if let Some(ref tb) = args.termd_bin {
-                cmd.arg("--termd-bin").arg(absolutize(tb));
-            } else if args.without_termd {
-                cmd.arg("--without-termd");
-            }
-            let status = cmd
-                .status()
-                .map_err(|e| format!("failed to run tools/stage-macos-bundle.sh: {e}"))?;
-            if !status.success() {
-                return Err(
-                    "macOS bundle/sign/notarize failed (ensure login keychain is unlocked in an Aqua session)"
-                        .to_owned(),
-                );
-            }
+            crate::bundle::bundle(
+                repo,
+                &crate::bundle::BundleArgs {
+                    profile: "dist".to_owned(),
+                    no_build: false,
+                    termd_bin: args.termd_bin.clone(),
+                    without_termd: args.without_termd,
+                    icon: None,
+                    out: Some(plan.out_dir.clone()),
+                    sign: args.sign.clone(),
+                    dmg: Some(Some(dst.clone())),
+                    notarize: args.notarize.clone(),
+                    portable: true,
+                    version: Some(plan.version.clone()),
+                },
+            )
+            .map_err(|e| {
+                format!("{e}\n(signing needs the login keychain unlocked, in an Aqua session)")
+            })?;
             if !dst.is_file() {
                 return Err(format!("expected dmg not produced: {}", dst.display()));
             }
@@ -666,8 +481,10 @@ fn prepare_macos_dmg(
                 .as_deref()
                 .ok_or_else(|| "missing --mac-host".to_owned())?;
             let remote_repo = args.mac_repo.as_deref().unwrap_or("~/localdev/glyph3d-rs");
+            // An ssh command gets no login shell's PATH.
             let mut remote_cmd = format!(
-                "cd {} && tools/stage-macos-bundle.sh --portable --dmg --version {} --sign {}",
+                "cd {} && export PATH=\"/opt/homebrew/bin:$HOME/.cargo/bin:$PATH\" && \
+                 cargo glyph bundle --portable --dmg --version {} --sign {}",
                 sh_quote_remote_path(remote_repo),
                 sh_quote(&plan.version),
                 sh_quote(&args.sign),
@@ -774,7 +591,7 @@ fn execute_release(repo: &Path, args: &ReleaseArgs, plan: &ReleasePlan) -> Resul
             let p = args
                 .mac_dmg
                 .as_deref()
-                .map(absolutize)
+                .map(payload::absolutize)
                 .ok_or_else(|| "missing --mac-dmg path".to_owned())?;
             if !p.is_file() {
                 return Err(format!("prebuilt macOS dmg not found: {}", p.display()));
@@ -805,11 +622,15 @@ fn execute_release(repo: &Path, args: &ReleaseArgs, plan: &ReleasePlan) -> Resul
 
     let mut asset_paths: Vec<PathBuf> = Vec::new();
     let mut asset_names: Vec<String> = Vec::new();
-    let mut termd_version: Option<String> = None;
+    // Packed by this host: into the tarball, or into the app a Mac makes here.
+    let packs_termd = plan.linux_archive.is_some() || plan.macos_mode == "local-macos";
+    let termd = if packs_termd && !args.without_termd {
+        Some(Termd::find(args.termd_bin.as_deref())?)
+    } else {
+        None
+    };
     if plan.linux_archive.is_some() {
-        let (p, tv) =
-            stage_linux_tarball(repo, plan, args.termd_bin.as_deref(), args.without_termd)?;
-        termd_version = tv;
+        let p = stage_linux_tarball(repo, plan, termd.as_ref())?;
         asset_names.push(
             p.file_name()
                 .unwrap_or_default()
@@ -843,9 +664,6 @@ fn execute_release(repo: &Path, args: &ReleaseArgs, plan: &ReleasePlan) -> Resul
     fs::write(&sums_path, format_sha256sums(&sums))
         .map_err(|e| format!("failed to write {}: {e}", sums_path.display()))?;
 
-    if termd_version.is_none() {
-        termd_version = detect_termd_version(args.termd_bin.as_deref());
-    }
     let commits = commits_since(repo, plan.prev_tag.as_deref());
     let notes_path = plan.out_dir.join("RELEASE_NOTES.md");
     fs::write(
@@ -854,7 +672,7 @@ fn execute_release(repo: &Path, args: &ReleaseArgs, plan: &ReleasePlan) -> Resul
             &plan.tag,
             plan.prev_tag.as_deref(),
             &commits,
-            termd_version.as_deref(),
+            termd.as_ref().and_then(Termd::version).as_deref(),
             &asset_names,
         ),
     )
@@ -982,41 +800,6 @@ mod tests {
             hex,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-    }
-
-    /// The tarball's asset list names files this tree has, and leaves the derived cache and the
-    /// atlas's own documentation out.
-    #[test]
-    fn runtime_assets_are_the_tracked_atlas_bins_and_the_fonts_with_licences() {
-        let root = workspace_root();
-        for name in ATLAS_FILES {
-            assert!(root.join("assets/atlas").join(name).is_file(), "{name}");
-        }
-        assert!(root.join(EMOJI_FONT_LICENCE).is_file());
-        assert!(is_font_asset("Cousine-Regular.ttf") && is_font_asset("Cousine-LICENSE.txt"));
-        assert!(!is_font_asset("emoji-sheet.cache") && !is_font_asset("notes.md"));
-
-        let out = std::env::temp_dir().join(format!("glyph-release-assets-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&out);
-        copy_runtime_assets(&root, &out).expect("copy");
-        let names = |dir: &str| -> Vec<String> {
-            let mut v: Vec<String> = fs::read_dir(out.join(dir))
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            v.sort();
-            v
-        };
-        let mut atlas: Vec<String> = ATLAS_FILES.iter().map(|&n| n.to_owned()).collect();
-        atlas.sort();
-        assert_eq!(names("atlas"), atlas);
-        let fonts = names("fonts");
-        assert!(fonts.iter().all(|n| is_font_asset(n)), "{fonts:?}");
-        assert!(
-            fonts.contains(&"Cousine-Regular.ttf".to_owned()),
-            "{fonts:?}"
-        );
-        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]
