@@ -293,6 +293,10 @@ pub struct DockSidebarModel {
     /// Active `GROUPS` sort pill label (`"Host"`, `"Active"`, or `"Name"`; defaults to `"Host"`).
     #[serde(default)]
     pub group_sort_label: String,
+    /// Horizontal space (logical px from the left edge of the dock) reserved in the header for
+    /// native macOS window traffic lights when `side == DockSide::Left` (`0.0` elsewhere).
+    #[serde(default)]
+    pub traffic_light_inset: f32,
 }
 
 /// Build the expanded movable left/right Stage dock sidebar surface.

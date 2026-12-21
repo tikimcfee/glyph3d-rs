@@ -6,6 +6,7 @@ use crate::draw::{
     approx_text_width, clean_color, clip_to_bounds, join_prefix_str, join_prefix_u64,
     join_u64_suffix,
 };
+use crate::layout::clean_non_neg;
 use crate::theme::Color;
 
 const BUTTON_GAP: f32 = 5.0;
@@ -30,6 +31,17 @@ impl Painter<'_> {
         if h < 12.0 || self.w < 24.0 {
             return;
         }
+        let max_right = self.x + self.w;
+        let left_edge = match self.model.side {
+            DockSide::Left => clean_non_neg(self.model.traffic_light_inset).max(self.x),
+            DockSide::Right => self.x,
+        };
+        let hx = left_edge.min(max_right);
+        let hw = (max_right - hx).max(0.0);
+        if hw < 24.0 {
+            self.y += h + SECTION_GAP;
+            return;
+        }
         let t = self.theme;
         let style = if self.model.moving {
             BoxStyle {
@@ -42,7 +54,7 @@ impl Painter<'_> {
         } else {
             BoxStyle::flat(t.bg_panel.with_alpha(0.60), t.radius_sm, 0.08)
         };
-        if let Some(r) = self.boxed([self.x, self.y, self.w, h], style) {
+        if let Some(r) = self.boxed([hx, self.y, hw, h], style) {
             self.hit("dock:drag_move", r);
             self.header_contents(r);
         }
@@ -78,8 +90,18 @@ impl Painter<'_> {
 
     fn header_title(&mut self, r: [f32; 4], title_w: f32) {
         let output = &self.model.output_name;
+        let integrated = self.model.side == DockSide::Left
+            && clean_non_neg(self.model.traffic_light_inset) > 0.0;
         let (title, color) = if self.model.moving {
             ("MOVE L / R".to_owned(), self.theme.accent)
+        } else if integrated {
+            if !output.is_empty() && title_w >= 82.0 {
+                (join_prefix_str("STAGE ", output), self.theme.text_primary)
+            } else if !output.is_empty() && title_w >= 46.0 {
+                (output.clone(), self.theme.text_primary)
+            } else {
+                ("STAGE".to_owned(), self.theme.text_primary)
+            }
         } else if !output.is_empty() && title_w >= 90.0 {
             (
                 join_prefix_str(":: STAGE ", output),

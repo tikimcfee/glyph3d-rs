@@ -1128,3 +1128,52 @@ fn dock_group_headers_emit_spawn_group_plus_pill_for_local_and_remote_groups() {
         .iter()
         .any(|h| h.id == "dock:stop_group:idle@remote-peer"));
 }
+
+#[test]
+fn traffic_light_inset_shifts_left_dock_header_and_ignores_right_dock() {
+    let theme = ThemeTokens::dark();
+    let mut left_model = sample_model(DockSide::Left);
+    left_model.traffic_light_inset = 72.0;
+    left_model.output_name = "output-1".to_owned();
+    let dl = build_dock_sidebar(&left_model, (240.0, 900.0), &theme);
+    validate_draw_list(&dl).expect("left dock with traffic light inset valid");
+
+    let grip = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:drag_move")
+        .expect("missing dock:drag_move");
+    assert!(
+        grip.rect[0] >= 72.0,
+        "header grip should start clear of traffic lights, got {}",
+        grip.rect[0]
+    );
+    // Traffic-light zone left of the header must remain free of dock hit boxes for native window controls/drag.
+    assert_eq!(dl.hit_test(20.0, grip.rect[1] + grip.rect[3] * 0.5), None);
+    for id in ["dock:flip_side", "dock:toggle_collapse"] {
+        let hb = dl.hit_boxes.iter().find(|h| h.id == id).unwrap();
+        let (cx, cy) = center_of(hb.rect);
+        assert_eq!(dl.hit_test(cx, cy), Some(id));
+    }
+    assert!(
+        dl.texts.iter().any(|t| t.text == "STAGE output-1"),
+        "integrated left dock header should coalesce title to 'STAGE output-1', got {:?}",
+        dl.texts.iter().map(|t| &t.text).take(5).collect::<Vec<_>>()
+    );
+
+    let mut right_model = sample_model(DockSide::Right);
+    right_model.traffic_light_inset = 72.0;
+    right_model.output_name = "output-1".to_owned();
+    let right_dl = build_dock_sidebar(&right_model, (240.0, 900.0), &theme);
+    validate_draw_list(&right_dl).expect("right dock valid");
+    let right_grip = right_dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:drag_move")
+        .expect("missing right dock:drag_move");
+    assert!(
+        right_grip.rect[0] < 24.0,
+        "right dock should ignore traffic_light_inset, got {}",
+        right_grip.rect[0]
+    );
+}
