@@ -2177,10 +2177,17 @@ impl WmState {
         let Some(output) = self.output_of(ws_id) else {
             return;
         };
+        let focused = self
+            .seat
+            .keyboard_focus
+            .filter(|&f| !self.is_floating_window(f));
         let input = self.layout_input(output);
         let Some(ws) = self.workspaces.get_mut(&ws_id) else {
             return;
         };
+        if let Some(id) = focused {
+            ws.layout.focus_window(id);
+        }
         if edit(ws, input) {
             let focus_fx = if !self
                 .seat
@@ -2313,9 +2320,16 @@ impl WmState {
                 return;
             }
         }
+        let focused_tiled = self
+            .seat
+            .keyboard_focus
+            .filter(|&f| !self.is_floating_window(f));
         let Some(ws) = self.workspaces.get_mut(&ws_id) else {
             return;
         };
+        if let Some(id) = focused_tiled {
+            ws.layout.focus_window(id);
+        }
         match ws.layout.focus_dir(dir) {
             FocusResult::Moved(id) => {
                 let focus_fx = self.update_focus_state(Some(id));

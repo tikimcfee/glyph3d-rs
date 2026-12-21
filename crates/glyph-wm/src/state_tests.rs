@@ -3501,3 +3501,48 @@ fn tick_output_advances_only_target_output_and_emits_no_cross_output_damage() {
         "tick_output(out_a) must NOT emit Damage for sibling out_b"
     );
 }
+
+#[test]
+fn focus_dir_and_consume_or_expel_sync_layout_active_to_seat_focus() {
+    let mut s = WmState::new();
+    let (_out, ws) = s.add_output("main", (1200.0, 800.0), 1.0);
+    let mut spec = |id: u64, title: &str| {
+        let mut sp = WindowSpec::new(SurfaceId(id), title, "term");
+        sp.workspace = Some(ws);
+        s.open_window(sp).unwrap()
+    };
+    let a = spec(1, "a");
+    let b = spec(2, "b");
+    let c = spec(3, "c");
+
+    // Sequence: stack c onto b (PivotWindow Left), move focus up/down, move left.
+    s.dispatch(WmAction::PivotWindow { dir: Side::Left });
+    assert_eq!(s.seat.keyboard_focus, Some(c));
+    s.dispatch(WmAction::FocusDir(Direction::Up));
+    assert_eq!(s.seat.keyboard_focus, Some(b));
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(s.seat.keyboard_focus, Some(c));
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.seat.keyboard_focus, Some(a));
+
+    // Simulate a stale layout.active pointing at `a` while seat.keyboard_focus is on `c`.
+    // focus_dir and with_focused_layout must navigate from seat.keyboard_focus (`c`), not `a`.
+    let _ = s.update_focus_state(Some(c));
+    s.workspaces.get_mut(&ws).unwrap().layout.focus_window(a);
+    s.dispatch(WmAction::FocusDir(Direction::Up));
+    assert_eq!(
+        s.seat.keyboard_focus,
+        Some(b),
+        "FocusDir(Up) from focused `c` must move up to `b`, not stay stuck on stale `a`"
+    );
+
+    // Again force stale layout.active = `a` while focused on `b`, then expel right: `b` moves,
+    // not `a`.
+    s.workspaces.get_mut(&ws).unwrap().layout.focus_window(a);
+    s.dispatch(WmAction::ConsumeOrExpel(Side::Right));
+    assert_eq!(s.seat.keyboard_focus, Some(b));
+    assert_eq!(s.workspaces[&ws].layout.active_window(), Some(b));
+    // `[a | c | b]`: moving Left from `b` lands on `c`.
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.seat.keyboard_focus, Some(c));
+}
