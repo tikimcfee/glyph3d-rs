@@ -41,7 +41,7 @@ g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "fb687f5fcf94
 # lint arrives in the same commit as all of its fixes, never as a standing
 # warning. Not the cast lints: they fight the f32/u32 index maths everywhere.
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)", "cfg(glyph_dist)"] }
 
 [workspace.lints.clippy]
 # Every #[allow] says why, in the attribute where rustc carries it (2026-10-11).

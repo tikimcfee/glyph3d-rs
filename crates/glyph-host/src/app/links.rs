@@ -741,11 +741,10 @@ fn default_guide_base_dir() -> Option<PathBuf> {
             return Some(cwd);
         }
     }
-    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..");
-    if manifest_root.join("docs/stage-guide.md").is_file() {
-        return Some(manifest_root);
+    if let Some(checkout) = glyph_text::checkout_root() {
+        if checkout.join("docs/stage-guide.md").is_file() {
+            return Some(checkout);
+        }
     }
     std::env::current_dir().ok()
 }

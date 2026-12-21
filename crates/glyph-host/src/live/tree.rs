@@ -208,7 +208,8 @@ fn resolve_source(root: &std::path::Path, path: &str) -> Result<std::path::PathB
 /// so sandboxed guests can display Stage's own running source without filesystem access.
 pub(crate) fn read_tree_source(rel_path: &str) -> Result<String, String> {
     const MAX_TREE_READ_BYTES: u64 = 512 * 1024;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = glyph_text::checkout_root()
+        .ok_or_else(|| format!("{rel_path}: this build has no source tree to read"))?;
     let file = resolve_source(&root, rel_path)?;
     let meta = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     if meta.len() > MAX_TREE_READ_BYTES {
@@ -495,9 +496,10 @@ mod session {
         watcher: Option<local_sock::PathWatcher>,
     }
 
-    /// The tree this Stage was compiled from: Relax compiled this crate at its place in it.
+    /// The tree this Stage was compiled from: Relax compiled it in place, and a build made in
+    /// its checkout always has one ([`glyph_text::checkout_root`]).
     fn source_root() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+        glyph_text::checkout_root().expect("a Stage under Relax runs from its checkout")
     }
 
     /// Reads what Relax appended to its log and folds it into the session; returns the new
