@@ -591,7 +591,7 @@ enum PointerCapture {
 
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
-enum MockSent {
+pub(crate) enum MockSent {
     Key(Key),
     Input(Vec<u8>),
     Paste(String),
@@ -1307,6 +1307,14 @@ impl TerminalProvider {
             pending_screens: std::collections::VecDeque::new(),
         };
         term
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_mock_sent_for_test(&mut self) -> Vec<MockSent> {
+        let TerminalBackend::Mock { sent, .. } = &mut self.backend else {
+            return Vec::new();
+        };
+        std::mem::take(sent)
     }
 
     #[cfg(test)]
