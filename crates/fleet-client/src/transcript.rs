@@ -117,8 +117,11 @@ pub struct ChatEntry {
 /// Formats an RFC 3339 timestamp into local `HH:MM` (falling back to the `T` time prefix).
 #[must_use]
 pub fn short_time(ts: &str) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
-        return dt.with_timezone(&chrono::Local).format("%H:%M").to_string();
+    if let Ok(parsed) = ts.parse::<jiff::Timestamp>() {
+        return parsed
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%H:%M")
+            .to_string();
     }
     if let Some((_, rest)) = ts.split_once('T') {
         return rest.chars().take(5).collect();

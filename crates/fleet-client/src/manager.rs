@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use agent_manager_core::{agents, sessions, SessionState, View};
-use chrono::Utc;
+use jiff::Timestamp;
 
 /// Active tab of the Agent Manager view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -506,7 +506,7 @@ impl ManagerState {
         let lines = sessions::lines(view, &filter, &order);
         let totals = sessions::totals(view, &lines);
         let summary = totals.text();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         const MAX_SESSION_ROWS: usize = 120;
         let mut rows = Vec::with_capacity(lines.len().min(MAX_SESSION_ROWS) + 2);

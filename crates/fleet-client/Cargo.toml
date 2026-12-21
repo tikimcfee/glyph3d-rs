@@ -14,7 +14,7 @@ test-support = []
 agent-manager-core = { workspace = true }
 agent-wire = { workspace = true }
 local-sock = { path = "../local-sock" }
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+jiff = "1.0"
 log = "0.4"
 serde_json = "1"
 

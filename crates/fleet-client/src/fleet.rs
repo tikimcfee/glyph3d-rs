@@ -467,7 +467,7 @@ impl<B: BusPort> Worker<B> {
     }
 
     fn complete(&mut self, pending: Pending, result: Result<String, String>) {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let eff = match pending {
             Pending::Full(read) => self.model.full_read_done(&read, parse_view(result), now),
             Pending::Host(read) => self.model.host_read_done(&read, parse_view(result), now),

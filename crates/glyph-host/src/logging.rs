@@ -204,7 +204,7 @@ pub fn format_panic_report_parts(
 /// Format a [`PanicHookInfo`] + captured [`Backtrace`] into a persistent plain-text crash report.
 #[must_use]
 pub fn format_panic_report(info: &PanicHookInfo<'_>, backtrace: &Backtrace) -> String {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     let pid = std::process::id();
     let thread = std::thread::current();
     let thread_name = thread.name().unwrap_or("<unnamed>");
