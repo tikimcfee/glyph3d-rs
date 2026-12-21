@@ -26,6 +26,46 @@ pub const CAMERA_ANGLE_EPS: f32 = 1e-3;
 /// virtual compositors): 60 Hz (`16_667 µs`), avoiding 2 frames/refresh on unknown 60 Hz monitors.
 pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
 
+/// Minimum allowed swapchain `desired_maximum_frame_latency`.
+pub const MIN_FRAME_LATENCY: u32 = 1;
+/// Maximum allowed swapchain `desired_maximum_frame_latency`.
+pub const MAX_FRAME_LATENCY: u32 = 3;
+
+/// Clamp a configured `frame_latency` into `1..=3`.
+#[must_use]
+pub const fn clamp_frame_latency(frame_latency: u32) -> u32 {
+    if frame_latency < MIN_FRAME_LATENCY {
+        MIN_FRAME_LATENCY
+    } else if frame_latency > MAX_FRAME_LATENCY {
+        MAX_FRAME_LATENCY
+    } else {
+        frame_latency
+    }
+}
+
+/// Build a hardware-vsynced `Fifo` [`wgpu::SurfaceConfiguration`] with
+/// `desired_maximum_frame_latency` clamped to `1..=3`.
+#[must_use]
+pub fn build_surface_config(
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    frame_latency: u32,
+) -> wgpu::SurfaceConfiguration {
+    wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        width: width.max(1),
+        height: height.max(1),
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: clamp_frame_latency(frame_latency),
+        alpha_mode,
+        view_formats: vec![],
+    }
+}
+
 /// Pacing slack subtracted from an output's refresh interval (`min(interval / 10, 1 ms)`) so
 /// event-driven redraws wake just ahead of VSync without slipping past the next refresh.
 #[must_use]
@@ -656,6 +696,7 @@ pub struct ScreenSet {
     by_window: HashMap<WinitWindowId, OutputId>,
     preferred_format: Option<wgpu::TextureFormat>,
     camera_lerp_rate: f32,
+    frame_latency: u32,
     /// Scoped tick timestamp active during `StageApp::tick_frame(now)` so all paced
     /// `mark_redraw` calls inside a tick share `now` deterministically without extra syscalls.
     tick_now: Option<Instant>,
@@ -680,12 +721,41 @@ impl ScreenSet {
             by_window: HashMap::new(),
             preferred_format: None,
             camera_lerp_rate: CAMERA_LERP_RATE,
+            frame_latency: clamp_frame_latency(glyph_config::settings().gpu.frame_latency()),
             tick_now: None,
             #[cfg(test)]
             test_cameras: HashMap::new(),
             #[cfg(target_os = "macos")]
             macos_option_as_alt: MacosOptionAsAlt::Both,
         }
+    }
+
+    /// Active clamped swapchain `desired_maximum_frame_latency` (`1..=3`) applied to open and
+    /// newly created outputs.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn frame_latency(&self) -> u32 {
+        self.frame_latency
+    }
+
+    /// Update `desired_maximum_frame_latency` (`1..=3`) for future and live outputs, reconfiguring
+    /// every open swapchain surface when the value actually changes. Returns `true` when changed.
+    pub fn set_frame_latency(&mut self, gpu: Option<&GpuContext>, frame_latency: u32) -> bool {
+        let clamped = clamp_frame_latency(frame_latency);
+        if self.frame_latency == clamped {
+            return false;
+        }
+        self.frame_latency = clamped;
+        for (output_id, screen) in &mut self.screens {
+            screen.config.desired_maximum_frame_latency = clamped;
+            if let Some(gpu) = gpu {
+                screen.surface.configure(&gpu.device, &screen.config);
+            }
+            if let Some(state) = self.draw_states.get_mut(output_id) {
+                state.next_slot = None;
+            }
+        }
+        true
     }
 
     /// Override the clock read by [`Self::mark_redraw`] / [`Self::mark_redraw_all`] for the
@@ -754,26 +824,18 @@ impl ScreenSet {
             self.preferred_format = Some(format);
         }
 
-        // Always use hardware-vsynced `Fifo` (guaranteed on every wgpu backend) so animations
-        // never spin uncapped at thousands of FPS on Wayland/Vulkan `Mailbox` surfaces.
-        let present_mode = wgpu::PresentMode::Fifo;
-
         let phys = window.inner_size();
         let width = phys.width.max(1);
         let height = phys.height.max(1);
         let scale_factor = (window.scale_factor() as f32).max(0.25);
 
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        let config = build_surface_config(
             format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
-            present_mode,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-        };
+            caps.alpha_modes[0],
+            self.frame_latency,
+        );
         surface.configure(&gpu.device, &config);
 
         let depth_view = glyph_gpu::create_depth(&gpu.device, STAGE_DEPTH_FORMAT, width, height);
@@ -1930,5 +1992,35 @@ mod tests {
         assert_eq!(wl.mark_redraw_at(t5), RedrawSchedule::Request);
         assert_eq!(wl.redraw_requests, 1);
         assert_eq!(wl.gated_redraws, 0);
+    }
+
+    #[test]
+    fn surface_config_uses_clamped_frame_latency_and_screen_set_tracks_updates() {
+        for (input, expected) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 3), (99, 3)] {
+            let cfg = build_surface_config(
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                1280,
+                800,
+                wgpu::CompositeAlphaMode::Opaque,
+                input,
+            );
+            assert_eq!(cfg.present_mode, wgpu::PresentMode::Fifo);
+            assert_eq!(
+                cfg.desired_maximum_frame_latency, expected,
+                "frame_latency={input} should clamp to {expected}"
+            );
+        }
+
+        let mut screens = ScreenSet::new();
+        assert_eq!(screens.frame_latency(), 2);
+        assert!(!screens.set_frame_latency(None, 2));
+        assert!(screens.set_frame_latency(None, 1));
+        assert_eq!(screens.frame_latency(), 1);
+        assert!(
+            !screens.set_frame_latency(None, 0),
+            "0 clamps to 1 (unchanged)"
+        );
+        assert!(screens.set_frame_latency(None, 5));
+        assert_eq!(screens.frame_latency(), 3);
     }
 }

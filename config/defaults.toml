@@ -396,3 +396,8 @@ region_picked_edge_opacity = 0.9
 # a whole test binary (build.toml [settings] process_timeout_secs).
 # 1..=86400. Moves no pixel: it bounds a wait, never what is drawn.
 wait_timeout_secs = 60
+# Maximum frames queued in the swapchain (wgpu SurfaceConfiguration
+# desired_maximum_frame_latency). 1..=3; default 2. Lower values (1) cap FIFO
+# queue depth and interactive latency; higher values (2..=3) give more headroom
+# before swapchain acquire stalls. Moves no pixel.
+frame_latency = 2

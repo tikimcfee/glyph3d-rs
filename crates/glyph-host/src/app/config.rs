@@ -221,6 +221,9 @@ impl StageApp {
         self.animator.set_config(next.anim.clone());
         self.screens
             .set_camera_lerp_rate(next.anim.camera_lerp_rate)?;
+        let _ = self
+            .screens
+            .set_frame_latency(self.gpu.as_ref(), next.compose.frame_latency);
         self.dock.set_config(next.dock.clone());
         if dock_changed {
             self.sync_dock_layers_all();

@@ -64,7 +64,8 @@ fn full_file() -> Value {
             "fit_all_min_zoom": 0.2,
             "text_gamma": 1.3,
             "text_softness": 1.25,
-            "font_weight": 480.0
+            "font_weight": 480.0,
+            "frame_latency": 1
         },
         "dock": {
             "side": "right",
@@ -156,6 +157,7 @@ fn full_expected() -> StageLiveConfig {
     k.text_gamma = 1.3;
     k.text_softness = 1.25;
     k.font_weight = 480.0;
+    k.frame_latency = 1;
     let d = &mut c.dock;
     d.side = glyph_ui::DockSide::Right;
     d.width = 300.0;
@@ -572,5 +574,23 @@ fn colour_channels_keep_the_accepted_limits() {
             color_field(&mut c, key)[2] = v;
             assert!(c.validate().is_err(), "{key} channel {v} validated");
         }
+    }
+}
+
+#[test]
+fn compose_frame_latency_accepts_1_to_3_and_rejects_out_of_range_or_non_int() {
+    assert_eq!(StageLiveConfig::default().compose.frame_latency, 2);
+    for ok in [1u32, 2, 3] {
+        let cfg = load(&one_key("compose.frame_latency", json!(ok)))
+            .unwrap_or_else(|e| panic!("compose.frame_latency = {ok} refused: {e}"));
+        assert_eq!(cfg.compose.frame_latency, ok);
+    }
+    for bad in [json!(0), json!(4), json!(-1), json!(1.5), json!("2")] {
+        let err = load(&one_key("compose.frame_latency", bad.clone()))
+            .expect_err(&format!("compose.frame_latency = {bad} must fail"));
+        assert!(
+            err.contains("frame_latency"),
+            "error should name frame_latency for {bad}: {err}"
+        );
     }
 }

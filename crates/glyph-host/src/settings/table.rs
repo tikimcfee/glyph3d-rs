@@ -1043,6 +1043,19 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, v| c.anim.tab_reveal_opacity = v,
         },
     },
+    // Behavior & Dock — Rendering & Pacing
+    Setting {
+        key: "compose.frame_latency",
+        label: "Swapchain Frame Latency",
+        description: "Maximum frames queued in the GPU swapchain (1 = lowest latency, 2 = default, 3 = max headroom)",
+        tab: Behavior,
+        section: "Rendering & Pacing",
+        kind: Kind::Float {
+            range: range(1.0, 3.0, 1.0, ""),
+            get: |c| c.compose.frame_latency as f32,
+            set: |c, v| c.compose.frame_latency = v.round().max(0.0) as u32,
+        },
+    },
 ];
 
 /// A setting value as the window and validation compare it.

@@ -391,6 +391,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `anim.spawn_z_offset` | Window Spawn Z Offset | `-18u` | `-100000..=100000u` (UI `-200..=200u`) | Starting Z offset for newly opened window fly-in |
 | Behavior & Dock | `anim.spawn_y_offset` | Window Spawn Y Offset | `-12px` | `-100000..=100000px` (UI `-200..=200px`) | Starting Y offset for newly opened window fly-in |
 | Behavior & Dock | `anim.tab_reveal_opacity` | Tab Reveal Start Opacity | `0.55` | `0..=1` | Initial opacity (0..1) when switching to a hidden tab |
+| Behavior & Dock | `compose.frame_latency` | Swapchain Frame Latency | `2` | `1..=3` | Maximum frames queued in the GPU swapchain (1 = lowest latency, 2 = default, 3 = max headroom) |
 <!-- END:stage-settings -->
 
 ## stagectl Reference

@@ -12,6 +12,7 @@ glyph-live-api = { path = "../glyph-live-api" }
 glyph-ui = { path = "../glyph-ui" }
 glyph-compose = { path = "../glyph-compose" }
 glyph-wayland = { path = "../glyph-wayland" }
+glyph-config = { path = "../glyph-config" }
 glyph-gpu = { path = "../glyph-gpu" }
 glyph-field-derived = { path = "../glyph-field-derived" }
 glyph-layout = { path = "../glyph-layout" }

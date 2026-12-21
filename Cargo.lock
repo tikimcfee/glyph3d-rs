@@ -1963,6 +1963,7 @@ dependencies = [
  "fleet-client",
  "glam",
  "glyph-compose",
+ "glyph-config",
  "glyph-engine",
  "glyph-field-derived",
  "glyph-gpu",

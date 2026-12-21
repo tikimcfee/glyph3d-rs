@@ -37,6 +37,10 @@ pub const DEFAULT_TEXT_GAMMA: f32 = glyph_compose::batch::DEFAULT_TEXT_GAMMA;
 pub const DEFAULT_TEXT_SOFTNESS: f32 = glyph_compose::batch::DEFAULT_TEXT_SOFTNESS;
 /// Default Monaspace Neon optical weight (`wght` axis in `[200, 800]`).
 pub const DEFAULT_FONT_WEIGHT: f32 = glyph_compose::fonts::DEFAULT_STAGE_FONT_WEIGHT;
+/// Minimum allowed `compose.frame_latency` (`wgpu::SurfaceConfiguration::desired_maximum_frame_latency`).
+pub const MIN_FRAME_LATENCY: u32 = crate::screens::MIN_FRAME_LATENCY;
+/// Maximum allowed `compose.frame_latency`.
+pub const MAX_FRAME_LATENCY: u32 = crate::screens::MAX_FRAME_LATENCY;
 /// Default terminal logical cell height (`20.0 px` line pitch on `9.0 px` cells).
 pub const DEFAULT_TERMINAL_CELL_HEIGHT: f32 = crate::providers::terminal::DEFAULT_CELL_SIZE.1;
 /// Minimum configurable terminal cell height in logical pixels.
@@ -57,6 +61,28 @@ pub const MAX_WATCHED_FILE_BYTES: u64 = 1024 * 1024;
 
 fn deserialize_rgba<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f32; 4], D::Error> {
     Color::deserialize(deserializer).map(|c| c.0)
+}
+
+fn deserialize_frame_latency<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                u32::try_from(u).map_err(|_| {
+                    serde::de::Error::custom(format!(
+                        "compose.frame_latency must be an integer in {MIN_FRAME_LATENCY}..={MAX_FRAME_LATENCY} (got {u})"
+                    ))
+                })
+            } else {
+                Err(serde::de::Error::custom(format!(
+                    "compose.frame_latency must be an integer in {MIN_FRAME_LATENCY}..={MAX_FRAME_LATENCY} (got {n})"
+                )))
+            }
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "compose.frame_latency must be an integer in {MIN_FRAME_LATENCY}..={MAX_FRAME_LATENCY} (got {other})"
+        ))),
+    }
 }
 
 /// Live-patchable compositor presentation and camera framing settings.
@@ -85,6 +111,10 @@ pub struct ComposeConfig {
     pub text_softness: f32,
     /// Variable-font optical weight (`wght` axis for Monaspace Neon, `[200.0, 800.0]`).
     pub font_weight: f32,
+    /// Desired maximum swapchain frame latency passed to `wgpu::SurfaceConfiguration`
+    /// (`1..=3`, defaulting to `glyph_config::settings().gpu.frame_latency()`, i.e. `2`).
+    #[serde(deserialize_with = "deserialize_frame_latency")]
+    pub frame_latency: u32,
 }
 
 impl Default for ComposeConfig {
@@ -100,6 +130,7 @@ impl Default for ComposeConfig {
             text_gamma: DEFAULT_TEXT_GAMMA,
             text_softness: DEFAULT_TEXT_SOFTNESS,
             font_weight: DEFAULT_FONT_WEIGHT,
+            frame_latency: glyph_config::settings().gpu.frame_latency(),
         }
     }
 }

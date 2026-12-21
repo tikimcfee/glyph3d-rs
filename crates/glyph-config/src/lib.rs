@@ -484,6 +484,10 @@ pub struct GpuSettings {
     /// before it panics naming the wait (`glyph_field::wait_for`).
     /// 1..=86400.
     pub wait_timeout_secs: u32,
+    /// Desired maximum swapchain frame latency passed to
+    /// `wgpu::SurfaceConfiguration::desired_maximum_frame_latency`. `1..=3`,
+    /// default `2`.
+    pub frame_latency: u32,
 }
 
 impl GpuSettings {
@@ -491,6 +495,12 @@ impl GpuSettings {
     /// `glyph_field::wait_for` and `glyph_field::map_read`.
     pub fn wait_limit(&self) -> std::time::Duration {
         std::time::Duration::from_secs(u64::from(self.wait_timeout_secs))
+    }
+
+    /// `frame_latency` clamped to `1..=3` for `wgpu::SurfaceConfiguration`.
+    #[must_use]
+    pub fn frame_latency(&self) -> u32 {
+        self.frame_latency.clamp(1, 3)
     }
 }
 
@@ -520,6 +530,9 @@ impl Settings {
         }
         if !(1..=86_400).contains(&s.gpu.wait_timeout_secs) {
             return Err("[gpu] wait_timeout_secs must be 1..=86400".into());
+        }
+        if !(1..=3).contains(&s.gpu.frame_latency) {
+            return Err("[gpu] frame_latency must be 1..=3".into());
         }
         glyph_text::fold::TabWidth::new(s.layout.tab_width_cells)
             .map_err(|e| format!("[layout] tab_width_cells: {e}"))?;
@@ -894,6 +907,26 @@ mod tests {
             let err = Settings::with_overrides(over)
                 .expect_err("an out-of-range wait limit must be refused");
             assert!(err.contains("wait_timeout_secs"), "{err}");
+        }
+    }
+
+    #[test]
+    fn gpu_frame_latency_overrides_and_refuses_out_of_range() {
+        assert_eq!(Settings::defaults().unwrap().gpu.frame_latency(), 2);
+        for ok in [1u32, 2, 3] {
+            let over: toml::Table =
+                toml::from_str(&format!("[gpu]\nframe_latency = {ok}\n")).unwrap();
+            assert_eq!(
+                Settings::with_overrides(over).unwrap().gpu.frame_latency(),
+                ok
+            );
+        }
+        for bad in ["0", "4"] {
+            let over: toml::Table =
+                toml::from_str(&format!("[gpu]\nframe_latency = {bad}\n")).unwrap();
+            let err = Settings::with_overrides(over)
+                .expect_err("out-of-range frame_latency must be refused");
+            assert!(err.contains("frame_latency"), "{err}");
         }
     }
 
