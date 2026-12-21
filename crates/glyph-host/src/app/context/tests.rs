@@ -6,7 +6,7 @@ use std::time::Instant;
 use glam::Vec2;
 use glyph_port::{ControlCommand, ControlRequest, MouseButton};
 use glyph_wm::{LayerSurfaceId, OutputId, SplitPlacement, SurfaceId, WindowId};
-use term_session::{NsState, Snapshot, Target, TermInfo};
+use term_session::{NsState, Snapshot, TermInfo};
 
 use crate::app::control::tests::{private_dir, test_app};
 use crate::app::hud::OutputHudIds;
@@ -377,6 +377,7 @@ mod live {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use term_session::Target;
     use termd_client::{find_termd, ConnectOptions, Create, Termd, WelcomeExt};
 
     use super::*;

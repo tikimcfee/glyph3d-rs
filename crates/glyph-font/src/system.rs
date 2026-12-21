@@ -562,7 +562,7 @@ impl CollectionFallbackCache {
     /// Load a specific `(path, face_index)` known to be a candidate (e.g. from Linux
     /// fontconfig's coverage index), sharing cached bytes and `CmapCache` across lookups
     /// and across distinct faces within the same `.ttc`/`.otc` collection.
-    #[cfg(any(not(any(target_os = "macos", target_os = "android")), test))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn load_specific_face(
         &mut self,
         path: &Path,
