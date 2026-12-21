@@ -166,7 +166,7 @@
 # landed batch with `cargo glyph floor --raise` (git log has each raise).
 # 2569 -> 1460 on purpose (2026-12-15): the wall exit deleted the wall crates and their
 # tests; 1460 is `cargo test --workspace -- --list` less the ignored, counted not run.
-test_floor = 2262
+test_floor = 2275
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
