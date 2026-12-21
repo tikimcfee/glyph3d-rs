@@ -80,6 +80,27 @@ is the build: 77 s cold and about a minute after a one-file edit (glyph-host is 
 `--fast` installs the release build for a Stage that is only being tried. Nothing else builds
 `dist`: the checks and `cargo glyph` run `release`, so a change is still tested as it was.
 
+**How a dist build is made** (2026-12-21). Through `cargo glyph dist` (`glyph/src/dist.rs`),
+which the install script, the macOS bundler and `cargo glyph release` all run, so that a Stage
+that leaves the machine that built it does not name that machine. Three things do it, and the
+build is checked afterwards: `--remap-path-prefix` for the home directory, cargo's home and the
+checkout (the panic locations of registry and git dependencies are absolute paths);
+`--cfg glyph_dist`, under which `glyph_text::checkout_root` compiles no path in and reads the
+checkout from the `tree` line of an install's `BUILD` stamp instead, so an install made from a
+checkout still finds it and a portable release has none; and the profile's
+`strip = "debuginfo"`, since on macOS the debug map names every object file under `target/`.
+Then each binary is read back and the build fails if the home directory or the checkout is
+still in it. Measured on the macOS laptop, one `glyph3d-stage` before and after: 610 strings
+naming the home directory to 0, 136 object-file entries in the debug map to 0, 23.2 to 21.7
+MB; the build was 2 min 28 s cold and 1 min 39 s after an edit to `glyph-text`. The flags are
+the same for every dist build, so an install and a release share `target/dist`; `cargo build
+--profile dist` by hand uses others, rebuilds the profile, and leaves the paths in. A dist
+backtrace names functions and not lines; a panic's own message still gives its line.
+`cargo glyph dist --check FILE...` reads any file for the same paths without building. It
+looks for the home directory, and for the checkout only when that is not under the home (the
+home then finds it); its count is occurrences, 910 in the binary that had the 610 `strings`
+lines above.
+
 **The dependency graph is declared in `build.toml`** (artifact, input globs,
 build command, class) and executed by `glyph` (`glyph/src/`: `manifest.rs` the
 types, `gates.rs`, `golden.rs`, `relax.rs`, `products.rs`, `main.rs` the CLI). The baseline PNGs are class **golden**: verified,
@@ -98,6 +119,10 @@ cargo glyph test --relax   the inner tier under makepad's relax JIT, nothing
 cargo glyph run --demo     build if stale, then launch the renderer; arguments
                            pass through, and none prints help (--launcher
                            opens its terminal launcher)
+cargo glyph dist           build Stage as an install and a release run it, with
+                           no path into this machine left in it (§ Build)
+cargo glyph release        build, checksum, tag and publish a signed GitHub
+                           Release; a dry run until --apply
 ```
 
 `run` executes in YOUR directory, so a file argument means what it says relative

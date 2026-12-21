@@ -18,8 +18,10 @@ tools/stage-install.sh --uninstall
 
 The installer writes to `~/.local` (`G3D_PREFIX` overrides) and swaps each file in atomically,
 so a running Stage keeps its binary. It builds the `dist` profile (`Cargo.toml`: one codegen
-unit a crate and thin LTO, about a minute after an edit), the build for a Stage that runs all
-day; `--fast` builds the edit loop's `release` profile instead, in seconds, for a Stage that is
+unit a crate and thin LTO, about a minute after an edit) through `cargo glyph dist`, the build
+for a Stage that runs all day and the one a release ships: no path into the build machine is
+compiled in, and the installed `BUILD` stamp's `tree` line is how that Stage finds its checkout
+(`glyph_text::checkout_root`); `--fast` builds the edit loop's `release` profile instead, in seconds, for a Stage that is
 only being tried. `g3d-stage` launches the installed Stage; `--fg` runs it
 in the foreground, `--installed` prints what is installed, its profile included. `g3d-termd` and `g3d` come from
 their own repository and must be on `PATH`.

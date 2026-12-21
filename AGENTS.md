@@ -186,6 +186,11 @@ The full map, with each crate's history and contracts, is
   or it can share a fault with what it checks.
 - **glyph3d-js is read-only history**, the JS oracle this engine was ported
   from. Edits there are invisible to every check here.
+- **Nothing that ships names the machine that built it.** Runtime code asks
+  `glyph_text::checkout_root()` for the checkout; `env!("CARGO_MANIFEST_DIR")` is for
+  tests. `cargo glyph dist` is how a dist build is made, and it fails a Stage that still
+  holds the home directory or the checkout (`docs/agents/build-and-tools.md` § Build). A
+  tracked image is read by no check: look at a capture before committing it.
 - **Names, not numbers.** Lettered stages (A–L) and numbered checks are history;
   `Stage 0`–`4` binds to two lists. Name the thing, and date it
   (`C28, 2026-10-10`). `docs/agents/fences-and-vocabulary.md` § Vocabulary.

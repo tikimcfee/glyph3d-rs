@@ -226,9 +226,23 @@ EOF
     exit 0
 fi
 
+# A Stage on Linux finds its assets and its BUILD stamp at <its directory>/../share/glyph3d
+# (glyph_text::installed_resource_dirs_for), and a dist build has no other place to look.
+if [[ "${BIN_DIR%/}" != "${PREFIX%/}/bin" ]]; then
+    echo "error: on Linux the programs install into \$G3D_PREFIX/bin (${PREFIX%/}/bin), where they find" >&2
+    echo "       ../share/glyph3d; G3D_BIN_DIR ($BIN_DIR) places the macOS shims. Set G3D_PREFIX instead." >&2
+    exit 1
+fi
+
 if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "==> Building the $PROFILE profile (${BINS[*]})..."
-    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --profile "$PROFILE" -p glyph-host -p glyph-port "${BINS[@]/#/--bin=}")
+    if [[ "$PROFILE" == dist ]]; then
+        # The one way a dist build is made (glyph/src/dist.rs); the same flags every time, so an
+        # install and a release share what target/dist holds.
+        (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo glyph dist "${BINS[@]/#/--bin=}")
+    else
+        (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --profile "$PROFILE" -p glyph-host -p glyph-port "${BINS[@]/#/--bin=}")
+    fi
 fi
 
 for req in "${BINS[@]}"; do

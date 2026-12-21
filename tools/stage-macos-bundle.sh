@@ -16,7 +16,9 @@
 #                               falls back to "-" ad-hoc; never auto-picks "Apple Distribution")
 #   --dmg [OUT_PATH]            Also pack a compressed UDZO .dmg (default: <out>/Glyph3D-Stage-<ver>-<arch>.dmg)
 #   --notarize <PROFILE>        Notarize + staple .app (and .dmg if --dmg) via notarytool keychain profile
-#   --portable                  Omit local checkout `tree <path>` line from Contents/Resources/BUILD
+#   --portable                  A bundle that leaves this machine: no `tree <path>` line in
+#                               Contents/Resources/BUILD, and refuse binaries that name this
+#                               machine's home directory or this checkout
 #   --version <VER>             Override CFBundleShortVersionString / CFBundleVersion
 #   -h, --help                  Show this help text
 #
@@ -34,6 +36,7 @@
 #     Contents/Resources/stage-guide.md
 #     Contents/Resources/BUILD
 #     Contents/Resources/atlas/{curves,glyphmap,glyphs,codepoints,emoji-sheet}.bin
+#     Contents/Resources/atlas/NotoColorEmoji-LICENSE.txt
 #     Contents/Resources/fonts/*.{ttf,txt}
 #   glyph3d-stage.png           (512x512 icon preview PNG)
 
@@ -282,7 +285,12 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
     (
         cd "$REPO_ROOT"
         unset CARGO_TARGET_DIR
-        cargo build --profile "$PROFILE" -p glyph-host -p glyph-port --bin glyph3d-stage --bin stagectl
+        if [[ "$PROFILE" == dist ]]; then
+            # The one way a dist build is made: no path into this machine is left in it.
+            cargo glyph dist
+        else
+            cargo build --profile "$PROFILE" -p glyph-host -p glyph-port --bin glyph3d-stage --bin stagectl
+        fi
     )
 fi
 
@@ -363,6 +371,13 @@ RESOURCES_DIR="$CONTENTS/Resources"
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/glyph3d-stage-bundle.XXXXXX")"
 trap 'rm -rf "$WORK_TMP"' EXIT
 
+if [[ "$PORTABLE" -eq 1 ]]; then
+    # Whatever built them (--no-build takes what is there), a bundle that leaves this machine
+    # does not name it. Checked before the last bundle is removed, so a failure leaves that one.
+    echo "==> Checking that glyph3d-stage and stagectl name no path into this machine..."
+    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo glyph dist --check "$STAGE_BIN" "$STAGECTL_BIN")
+fi
+
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/atlas" "$RESOURCES_DIR/fonts"
 
@@ -378,6 +393,18 @@ if [[ -n "$G3D_BIN" ]]; then
     echo "    bundling sibling g3d from $G3D_BIN"
     install -m 0755 "$G3D_BIN" "$MACOS_DIR/g3d"
 fi
+if [[ "$PORTABLE" -eq 1 && -n "$TERMD_BIN" ]]; then
+    # g3d-termd and g3d are built in their own repository, so this is a warning: nothing here
+    # can rebuild them.
+    termd_bundled=("$MACOS_DIR/g3d-termd")
+    if [[ -n "$G3D_BIN" ]]; then
+        termd_bundled+=("$MACOS_DIR/g3d")
+    fi
+    if ! termd_paths="$(cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo glyph dist --check "${termd_bundled[@]}" 2>&1)"; then
+        echo "warning: the bundled g3d-termd binaries did not pass the machine-path check (their own repository builds them):" >&2
+        printf '%s\n' "$termd_paths" | sed -e 's/^FAIL  //' -e 's/^/         /' >&2
+    fi
+fi
 
 echo "==> Staging runtime resources (atlas, fonts, guide, BUILD) into $RESOURCES_DIR..."
 for atlas_file in curves.bin glyphmap.bin glyphs.bin codepoints.bin emoji-sheet.bin; do
@@ -388,6 +415,9 @@ for atlas_file in curves.bin glyphmap.bin glyphs.bin codepoints.bin emoji-sheet.
     fi
     install -m 0644 "$src" "$RESOURCES_DIR/atlas/$atlas_file"
 done
+# The emoji sheet is baked from this font: its licence travels with the sheet.
+install -m 0644 "$REPO_ROOT/tools/vendor/third-party/noto-emoji/LICENSE.txt" \
+    "$RESOURCES_DIR/atlas/NotoColorEmoji-LICENSE.txt"
 
 font_count=0
 shopt -s nullglob
@@ -412,7 +442,15 @@ STAMP="$STAMP $(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || e
 if [[ "$PORTABLE" -eq 1 ]]; then
     printf '%s\nprofile %s\n' "$STAMP" "$PROFILE" > "$RESOURCES_DIR/BUILD"
 else
+    # `tree` is how a dist build finds the checkout it was made in (glyph_text::checkout_root).
     printf '%s\ntree %s\nprofile %s\n' "$STAMP" "$REPO_ROOT" "$PROFILE" > "$RESOURCES_DIR/BUILD"
+fi
+if [[ -n "$TERMD_BIN" ]]; then
+    # Which g3d-termd is inside: it is copied from this machine, not built from this tree.
+    termd_version="$("$TERMD_BIN" --version 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$termd_version" ]]; then
+        printf 'termd %s\n' "$termd_version" >> "$RESOURCES_DIR/BUILD"
+    fi
 fi
 chmod 0644 "$RESOURCES_DIR/BUILD"
 

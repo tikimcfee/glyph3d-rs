@@ -77,11 +77,21 @@ lto = "off"
 # where release takes 2 s, which is why this is a profile of its own. Without the
 # LTO the parser and the worker measured within a few percent of these and the
 # binary was 170 MB; with sixteen units and no LTO the parser reached 280 MB/s.
+#
+# No debug info, and what the standard library brings is stripped (2026-12-21): a dist binary
+# leaves the machine that built it, and on macOS the debug map names every object file by its
+# absolute path under target/. Symbol names stay, so a backtrace still names its functions; it
+# no longer gives lines, and a panic's own message still does. `cargo glyph dist` is how a dist
+# build is made: it adds the flags that keep the rest of this machine's paths out
+# (glyph/src/dist.rs), and those flags are not this profile's to set (profile rustflags are
+# unstable), so `cargo build --profile dist` by hand builds a Stage that still names them.
 [profile.dist]
 inherits = "release"
 incremental = false
 codegen-units = 1
 lto = "thin"
+debug = false
+strip = "debuginfo"
 
 [profile.dev]
 # Test and debug builds (2026-12-05, measured on the Linux host for the t40

@@ -387,24 +387,6 @@ fn build_plan(repo: &Path, args: &ReleaseArgs, host_os: &str) -> Result<ReleaseP
     })
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("failed to create directory {}: {e}", dst.display()))?;
-    for entry in fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))? {
-        let entry = entry.map_err(|e| format!("read_dir entry {}: {e}", src.display()))?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else {
-            fs::copy(&from, &to).map_err(|e| {
-                format!("failed to copy {} -> {}: {e}", from.display(), to.display())
-            })?;
-        }
-    }
-    Ok(())
-}
-
 fn chmod_exec(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -430,6 +412,71 @@ fn find_sibling_g3d(termd_bin: &Path) -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
+/// The atlas files Stage reads at run time, the ones `tools/stage-install.sh` and the macOS
+/// bundler copy. Named one by one, because a copy of the whole directory ships whatever a
+/// build once left there: a checkout that ran before the full-sheet mip cache was retired
+/// still holds one (`emoji-sheet.cache`, git-ignored, 379 MB where it was measured).
+const ATLAS_FILES: [&str; 5] = [
+    "emoji-sheet.bin",
+    "curves.bin",
+    "glyphmap.bin",
+    "glyphs.bin",
+    "codepoints.bin",
+];
+
+/// Whether a file of `assets/fonts/` is one Stage ships: a font, or a font's licence.
+fn is_font_asset(name: &str) -> bool {
+    name.ends_with(".ttf") || name.ends_with(".txt")
+}
+
+/// Copies [`ATLAS_FILES`] and the fonts with their licences into `share_dir`, and nothing else
+/// those directories hold.
+fn copy_runtime_assets(repo: &Path, share_dir: &Path) -> Result<(), String> {
+    let copy = |src: PathBuf, dst: PathBuf| {
+        fs::copy(&src, &dst)
+            .map(|_| ())
+            .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))
+    };
+    let (atlas, fonts) = (share_dir.join("atlas"), share_dir.join("fonts"));
+    for dir in [&atlas, &fonts] {
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    }
+    for name in ATLAS_FILES {
+        copy(repo.join("assets/atlas").join(name), atlas.join(name))?;
+    }
+    let fonts_src = repo.join("assets/fonts");
+    let entries =
+        fs::read_dir(&fonts_src).map_err(|e| format!("read_dir {}: {e}", fonts_src.display()))?;
+    let mut copied = 0;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry {}: {e}", fonts_src.display()))?;
+        let name = entry.file_name();
+        if entry.path().is_file() && name.to_str().is_some_and(is_font_asset) {
+            copy(entry.path(), fonts.join(&name))?;
+            copied += 1;
+        }
+    }
+    if copied == 0 {
+        return Err(format!("no font assets found in {}", fonts_src.display()));
+    }
+    Ok(())
+}
+
+/// The licence of the colour-emoji font `assets/atlas/emoji-sheet.bin` is baked from.
+const EMOJI_FONT_LICENCE: &str = "tools/vendor/third-party/noto-emoji/LICENSE.txt";
+
+/// Says so when a binary this tree did not build names this machine. `g3d-termd` and `g3d`
+/// come from their own repository, which makes its own release builds: a warning, not a
+/// refusal, since nothing here can rebuild them.
+fn warn_of_machine_paths(repo: &Path, bundled: &[PathBuf]) {
+    let paths = crate::dist::machine_paths(crate::dist::home_dir().as_deref(), repo);
+    if let Err(found) = crate::dist::check_files(bundled, &paths) {
+        for line in found.lines() {
+            eprintln!("WARN  bundled from another repository: {line}");
+        }
+    }
+}
+
 fn stage_linux_tarball(
     repo: &Path,
     plan: &ReleasePlan,
@@ -440,30 +487,11 @@ fn stage_linux_tarball(
         .linux_archive
         .as_deref()
         .ok_or_else(|| "internal error: no linux archive name".to_owned())?;
-    let status = Command::new("cargo")
-        .env_remove("CARGO_TARGET_DIR")
-        .args([
-            "build",
-            "--profile",
-            "dist",
-            "-p",
-            "glyph-host",
-            "-p",
-            "glyph-port",
-            "--bin",
-            "glyph3d-stage",
-            "--bin",
-            "stagectl",
-        ])
-        .current_dir(repo)
-        .status()
-        .map_err(|e| format!("failed to run cargo build --profile dist: {e}"))?;
-    if !status.success() {
-        return Err(
-            "cargo build --profile dist -p glyph-host -p glyph-port --bin glyph3d-stage --bin stagectl failed"
-                .to_owned(),
-        );
-    }
+    let bins: Vec<String> = crate::dist::DIST_BINS
+        .iter()
+        .map(|&b| b.to_owned())
+        .collect();
+    crate::dist::build(repo, &bins)?;
 
     let stage_root = plan.out_dir.join(".stage-linux");
     if stage_root.exists() {
@@ -478,7 +506,7 @@ fn stage_linux_tarball(
         .map_err(|e| format!("failed to create {}: {e}", share_dir.display()))?;
 
     let dist_dir = repo.join("target/dist");
-    for bin in ["glyph3d-stage", "stagectl"] {
+    for bin in crate::dist::DIST_BINS {
         let src = dist_dir.join(bin);
         let dst = bin_dir.join(bin);
         fs::copy(&src, &dst)
@@ -498,12 +526,15 @@ fn stage_linux_tarball(
         let dst_termd = bin_dir.join("g3d-termd");
         fs::copy(tb, &dst_termd).map_err(|e| format!("failed to copy {}: {e}", tb.display()))?;
         chmod_exec(&dst_termd)?;
+        let mut bundled = vec![dst_termd];
         if let Some(sibling_g3d) = find_sibling_g3d(tb) {
             let dst_g3d = bin_dir.join("g3d");
             fs::copy(&sibling_g3d, &dst_g3d)
                 .map_err(|e| format!("failed to copy {}: {e}", sibling_g3d.display()))?;
             chmod_exec(&dst_g3d)?;
+            bundled.push(dst_g3d);
         }
+        warn_of_machine_paths(repo, &bundled);
         detect_termd_version(Some(tb))
     } else if without_termd {
         None
@@ -511,12 +542,14 @@ fn stage_linux_tarball(
         return Err("g3d-termd not found; pass --termd-bin <PATH> or --without-termd".to_owned());
     };
 
-    for (src_rel, dst_rel) in [("assets/atlas", "atlas"), ("assets/fonts", "fonts")] {
-        let src = repo.join(src_rel);
-        if src.is_dir() {
-            copy_dir_recursive(&src, &share_dir.join(dst_rel))?;
-        }
-    }
+    copy_runtime_assets(repo, &share_dir)?;
+    // The emoji sheet is baked from this font: its licence travels with the sheet.
+    let emoji_licence = repo.join(EMOJI_FONT_LICENCE);
+    fs::copy(
+        &emoji_licence,
+        share_dir.join("atlas/NotoColorEmoji-LICENSE.txt"),
+    )
+    .map_err(|e| format!("failed to copy {}: {e}", emoji_licence.display()))?;
     let guide = repo.join("docs/stage-guide.md");
     if guide.is_file() {
         fs::copy(&guide, share_dir.join("stage-guide.md"))
@@ -568,6 +601,11 @@ fn prepare_macos_dmg(
             fs::copy(&src, &dst).map_err(|e| {
                 format!("failed to copy {} -> {}: {e}", src.display(), dst.display())
             })?;
+            // A dmg is compressed, so its programs cannot be read for machine paths from here.
+            println!(
+                "WARN  prebuilt dmg not checked for machine paths: {} (the bundler checks what it builds with --portable)",
+                src.display()
+            );
             Ok(dst)
         }
         "local-macos" => {
@@ -925,6 +963,41 @@ mod tests {
             hex,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    /// The tarball's asset list names files this tree has, and leaves the derived cache and the
+    /// atlas's own documentation out.
+    #[test]
+    fn runtime_assets_are_the_tracked_atlas_bins_and_the_fonts_with_licences() {
+        let root = workspace_root();
+        for name in ATLAS_FILES {
+            assert!(root.join("assets/atlas").join(name).is_file(), "{name}");
+        }
+        assert!(root.join(EMOJI_FONT_LICENCE).is_file());
+        assert!(is_font_asset("Cousine-Regular.ttf") && is_font_asset("Cousine-LICENSE.txt"));
+        assert!(!is_font_asset("emoji-sheet.cache") && !is_font_asset("notes.md"));
+
+        let out = std::env::temp_dir().join(format!("glyph-release-assets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        copy_runtime_assets(&root, &out).expect("copy");
+        let names = |dir: &str| -> Vec<String> {
+            let mut v: Vec<String> = fs::read_dir(out.join(dir))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let mut atlas: Vec<String> = ATLAS_FILES.iter().map(|&n| n.to_owned()).collect();
+        atlas.sort();
+        assert_eq!(names("atlas"), atlas);
+        let fonts = names("fonts");
+        assert!(fonts.iter().all(|n| is_font_asset(n)), "{fonts:?}");
+        assert!(
+            fonts.contains(&"Cousine-Regular.ttf".to_owned()),
+            "{fonts:?}"
+        );
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]

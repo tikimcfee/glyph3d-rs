@@ -27,6 +27,7 @@
 mod artifacts;
 mod bounded;
 mod build_env;
+mod dist;
 mod floor;
 mod gates;
 mod golden;
@@ -142,6 +143,9 @@ enum Cmd {
     },
     /// Build, checksum, tag, and publish a local signed GitHub Release (dry-run by default).
     Release(crate::release::ReleaseArgs),
+    /// Build Stage in the dist profile, the one an install and a release run, with no path
+    /// into this machine left in it; `--check FILE...` only reads files for such paths.
+    Dist(crate::dist::DistArgs),
 }
 
 /// `run`: the renderer, current, in YOUR directory. Until C27 (2026-10-10)
@@ -450,6 +454,7 @@ fn main() -> ExitCode {
         }
         Cmd::Wt { cmd } => return crate::worktree::run_wt(cmd),
         Cmd::Release(args) => return crate::release::run_release(args),
+        Cmd::Dist(args) => return crate::dist::run_dist(args),
         _ => {}
     }
     if let Err(msg) = check_cargo_target_dir() {
@@ -572,7 +577,9 @@ fn main() -> ExitCode {
             }
             true
         }
-        Cmd::Wt { .. } | Cmd::PrivateNames { .. } | Cmd::Release(_) => unreachable!(),
+        Cmd::Wt { .. } | Cmd::PrivateNames { .. } | Cmd::Release(_) | Cmd::Dist(_) => {
+            unreachable!()
+        }
     };
     if ok {
         ExitCode::SUCCESS
@@ -800,5 +807,25 @@ mod tests {
             "--json"
         ])
         .is_ok());
+    }
+
+    /// `dist` builds or checks, never both, and `--check` needs something to read.
+    #[test]
+    fn dist_builds_or_checks() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.cmd);
+        let Ok(Cmd::Dist(build)) = parse(&["glyph", "dist"]) else {
+            panic!("`glyph dist` alone builds");
+        };
+        assert!(build.bins.is_empty() && build.check.is_empty());
+        let Ok(Cmd::Dist(one)) = parse(&["glyph", "dist", "--bin=stagectl"]) else {
+            panic!("`--bin` names a binary");
+        };
+        assert_eq!(one.bins, ["stagectl"]);
+        let Ok(Cmd::Dist(check)) = parse(&["glyph", "dist", "--check", "a", "b c"]) else {
+            panic!("`--check` takes files");
+        };
+        assert_eq!(check.check, [PathBuf::from("a"), PathBuf::from("b c")]);
+        assert!(parse(&["glyph", "dist", "--check"]).is_err());
+        assert!(parse(&["glyph", "dist", "--bin", "stagectl", "--check", "a"]).is_err());
     }
 }
