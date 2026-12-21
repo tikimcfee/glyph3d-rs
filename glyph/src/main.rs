@@ -35,6 +35,7 @@ mod paths;
 mod private_names;
 mod products;
 mod relax;
+mod release;
 mod schedule;
 mod test_build;
 mod worktree;
@@ -139,6 +140,8 @@ enum Cmd {
         #[arg(long)]
         patterns: Option<PathBuf>,
     },
+    /// Build, checksum, tag, and publish a local signed GitHub Release (dry-run by default).
+    Release(crate::release::ReleaseArgs),
 }
 
 /// `run`: the renderer, current, in YOUR directory. Until C27 (2026-10-10)
@@ -446,6 +449,7 @@ fn main() -> ExitCode {
             return crate::private_names::run_private_names(root, patterns);
         }
         Cmd::Wt { cmd } => return crate::worktree::run_wt(cmd),
+        Cmd::Release(args) => return crate::release::run_release(args),
         _ => {}
     }
     if let Err(msg) = check_cargo_target_dir() {
@@ -568,7 +572,7 @@ fn main() -> ExitCode {
             }
             true
         }
-        Cmd::Wt { .. } | Cmd::PrivateNames { .. } => unreachable!(),
+        Cmd::Wt { .. } | Cmd::PrivateNames { .. } | Cmd::Release(_) => unreachable!(),
     };
     if ok {
         ExitCode::SUCCESS
@@ -786,5 +790,15 @@ mod tests {
         assert!(Cli::try_parse_from(["glyph", "wt", "seed-refresh"]).is_ok());
         assert!(Cli::try_parse_from(["glyph", "private-names", "--root", "/tmp/r"]).is_ok());
         assert!(Cli::try_parse_from(["glyph", "check-private-names"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "glyph",
+            "release",
+            "--version",
+            "v0.1.0",
+            "--notarize",
+            "glyph-notary",
+            "--json"
+        ])
+        .is_ok());
     }
 }
