@@ -352,7 +352,7 @@ impl StageApp {
                         (local.clone(), true, "connecting to g3d-termd".to_owned())
                     } else {
                         let target = Target::namespace(ns.as_str());
-                        self.terms.dir.watch(&target);
+                        self.terms.dir.watch_and_start(&target);
                         (target, false, "connecting to g3d-termd".to_owned())
                     };
                     let _ = self.open_terminal_window(

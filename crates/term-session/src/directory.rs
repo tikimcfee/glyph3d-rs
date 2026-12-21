@@ -923,7 +923,7 @@ fn watch(shared: &Arc<Shared>, key: &Target, pin: bool, start: bool) {
         }
         if let Some(place) = st.places.get_mut(key) {
             place.pinned |= pin;
-            if start && !place.start_wanted {
+            if start && place.hub.is_none() && !place.start_wanted {
                 place.start_wanted = true;
                 if let Some(nudge) = &place.nudge {
                     nudge.trigger();
@@ -1399,8 +1399,10 @@ mod generation_tests {
         assert!(!sh.lock().places[&local].start_wanted);
 
         // Remote BusStream targets never ask to start a local daemon.
+        // Seed the place directly (no controller thread) so begin_attempt cannot race the assert.
         let remote = Target::bus_stream("/nonexistent/stream.sock", "peer", "agents");
         let dir = TerminalDirectory::new(HubOptions::default(), Arc::new(|| {}));
+        place_at(&dir.shared, &remote);
         dir.watch_and_start(&remote);
         assert!(!dir.shared.lock().places[&remote].start_wanted);
     }
