@@ -119,9 +119,9 @@ Foundation, either version 3 of the License, or (at your option) any later
 version. It comes with no warranty. `LICENSE` is the full text.
 
 In plain words (a summary; the licence text is what binds): make what you want
-with it, and what you make stays open. Pass a build on, or run a changed version
-for other people over a network, and they are owed your source under these same
-terms. No closed binaries.
+from it, and what you make from it stays open. Pass a build on, or run a changed
+version for other people over a network, and they are owed your source under
+these same terms. No closed binaries.
 
 Code from other projects keeps its own licence. A release lists the crates
 linked into it, each with its licence text, in the `THIRD-PARTY-NOTICES.txt` it
