@@ -455,15 +455,13 @@ fn flood_single_terminal_and_key_during_flood() {
         last_non_empty_line(&session),
         stats.bytes_parsed
     );
-    // A screen is handed over only when the consumer has room for one, and this consumer
-    // makes room by taking (`PublishPace::Taken`): one screen per `pump()` at most, however
-    // fast the flood, plus the first, plus a handful that wait for no room (the lifecycle
-    // boundaries `Repaint`, `Role`, `Exit`, `Closed`, and what is not screen content). No
-    // clock is in this bound.
+    // Protocol 1.15 token-bucket pacing (default 60 Hz, burst 3.0) bounds `CELLS` frame rate
+    // during a flood, and each publish wakes this loop so `pump()` drains it without runaway
+    // publishes (plus the initial screen and lifecycle/metadata publishes).
     let max_publishes = pump_calls + 1 + 16;
     assert!(
         stats.publishes <= max_publishes,
-        "screens were handed over that nobody had room for: {} publishes for {pump_calls} \
+        "runaway publishes during 1-terminal flood: {} publishes for {pump_calls} \
          pumps in {:.3}s ({pub_per_s:.1} pub/s)",
         stats.publishes,
         elapsed.as_secs_f64()

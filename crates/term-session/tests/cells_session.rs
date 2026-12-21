@@ -1260,7 +1260,7 @@ fn unrequested_external_resize_subscribe_unsuspend_and_scrollback_exit_stay_imme
         session.pump();
         session.row_text(0) == "init"
     }));
-    // Deliberately do NOT call `frame_presented()` -> `!has_room` for every step below!
+    // Latest-wins mailbox publishes every lifecycle FULL directly without GPU-present gating.
 
     // 2. Unrequested external resize (EVENT state + FULL at 14x5): publishes immediately.
     send_state(&w, 2, 14, 5, plain_modes());
@@ -1274,7 +1274,7 @@ fn unrequested_external_resize_subscribe_unsuspend_and_scrollback_exit_stay_imme
             && session.row_text(0) == "external"
     }));
 
-    // 3. Unsuspend FULL: publishes immediately even while `!has_room`.
+    // 3. Unsuspend FULL: publishes immediately.
     session.set_visible(false);
     let _ = mock.next_op("suspend");
     session.set_visible(true);

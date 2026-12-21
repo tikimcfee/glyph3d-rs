@@ -1522,8 +1522,8 @@ impl SessionWorker {
     }
 
     /// Publishes what changed since the last publish, and wakes the reader if anything did.
-    /// Hands the consumer what changed. `with_screen: false` leaves the screen out of it (the
-    /// consumer has no room for one): only what is not screen content goes.
+    /// `with_screen: false` leaves the screen out of it (used for [`PublishDecision::PublishMeta`]
+    /// while screen publishing is held): only non-screen metadata goes.
     fn publish(&mut self, sync_active: bool, daemon_proto_1_11: bool, with_screen: bool) {
         self.fill_scratch.has_fill = false;
         let parsed_snapshot = self.shared.bytes_parsed.load(Ordering::Relaxed);
@@ -2840,8 +2840,8 @@ mod tests {
 
     /// Continuous live drag: 8 consecutive resizes arriving 10 ms apart (`< resize_redraw_quiet`
     /// = 20 ms), even with intervening TUI deltas at +5 ms, must publish EVERY resized
-    /// `CELLS (FULL)` immediately without freezing behind the 20 ms / 300 ms hold, while staying
-    /// cleanly paced 1-screen-per-presented-frame under `PublishPace::Frames` + wire `CREDIT`.
+    /// `CELLS (FULL)` immediately without freezing behind the 20 ms / 300 ms hold, while
+    /// non-lifecycle mid-drag TUI deltas still wait for `resize_redraw_quiet`.
     #[test]
     fn continuous_live_drag_publishes_every_resized_full_immediately_without_freezing() {
         use std::time::Duration;

@@ -36,6 +36,13 @@ pub const DISPLAY_LINK_LATE_ARRIVAL_GUARD_SECS: f64 = 0.0015;
 pub enum OutputSyncMode {
     /// Linux Wayland: compositor `pre_present_notify()` / `wl_surface.frame` paces both events
     /// and animations per output (`ControlFlow::Wait`).
+    #[cfg_attr(
+        all(target_os = "macos", not(test)),
+        expect(
+            dead_code,
+            reason = "constructed on Linux Wayland and cross-platform sync tests"
+        )
+    )]
     WaylandFrame,
     /// macOS 14+ `CADisplayLink` bound to the output's `NSWindow` (`ControlFlow::Wait`).
     DisplayLink,
@@ -405,6 +412,7 @@ impl OutputSyncState {
             OutputSyncMode::DisplayLink => {
                 self.dl_last_present_t = Some(media_now);
                 self.dl_animating = output_animating;
+                self.dl_dirty = false;
                 self.redraw_deferred = false;
                 if output_animating && self.dl_state == DisplayLinkState::Idle {
                     self.dl_state = DisplayLinkState::Active;
@@ -416,7 +424,7 @@ impl OutputSyncState {
                         false,
                     )
                 } else {
-                    (SyncEffect::default(), self.dl_dirty)
+                    (SyncEffect::default(), false)
                 }
             }
             OutputSyncMode::TimerPaced => {
@@ -752,6 +760,66 @@ mod tests {
         let (eff, _) = sync.on_vsync(1.008333, 1.0 / 120.0, true, true, false);
         assert!(eff.request_redraw);
         assert!((sync.refresh_interval.as_secs_f64() - (1.0 / 120.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn display_link_unsolicited_present_while_dl_dirty_clears_dirty_and_preserves_in_flight_invariant(
+    ) {
+        let t0 = Instant::now();
+        let mut sync = OutputSyncState::new(OutputSyncMode::DisplayLink, INTERVAL_60);
+
+        // Frame 0 immediate at t = 1.000 s, presented at t = 1.002 s.
+        let (sched0, eff0) = sync.on_mark_redraw(t0, 1.000, false);
+        assert_eq!(sched0, RedrawSchedule::Request);
+        assert!(eff0.request_redraw);
+        let (_, needs0) = sync.on_presented(t0, 1.002, false);
+        assert!(!needs0);
+
+        // Burst commit #2 at t = 1.005 s -> Active, dl_dirty = true, redraw_deferred = true.
+        let (sched1, eff1) = sync.on_mark_redraw(t0, 1.005, false);
+        assert_eq!(sched1, RedrawSchedule::DeferredDisplayLink);
+        assert_eq!(eff1.display_link_paused, Some(false));
+        assert_eq!(sync.dl_state, DisplayLinkState::Active);
+        assert!(sync.dl_dirty);
+        assert!(sync.redraw_deferred);
+
+        // Unsolicited OS RedrawRequested (expose/space-switch) presents at t = 1.008 s before D_1:
+        // must clear dl_dirty and return next_needs = false so `already_in_flight` stays false
+        // and D_1 does not paint the already-presented state a second time.
+        let (post_eff, next_needs) = sync.on_presented(t0, 1.008, false);
+        assert_eq!(post_eff, SyncEffect::default());
+        assert!(!next_needs);
+        assert!(!sync.dl_dirty);
+        assert!(!sync.redraw_deferred);
+        assert_eq!(sync.dl_last_present_t, Some(1.008));
+        let already_in_flight = next_needs && !sync.redraw_deferred;
+        assert!(
+            !already_in_flight,
+            "unsolicited present while dl_dirty must not leave needs_redraw && !redraw_deferred"
+        );
+
+        // Case A: no further damage before D_1 at 1.01667 s -> pauses DisplayLink (0 Hz), no extra draw.
+        let mut sync_idle = sync;
+        let (vsync_idle, needs_idle) =
+            sync_idle.on_vsync(1.01667, 1.0 / 60.0, true, false, next_needs);
+        assert!(!vsync_idle.request_redraw);
+        assert_eq!(vsync_idle.display_link_paused, Some(true));
+        assert!(!needs_idle);
+        assert_eq!(sync_idle.dl_state, DisplayLinkState::Idle);
+
+        // Case B: commit #3 arrives at t = 1.010 s after the unsolicited present -> must NOT Skip,
+        // must mark dl_dirty = true so D_1 at 1.01667 s (> 1.008 + 0.0015) draws commit #3.
+        let (sched3, eff3) = sync.on_mark_redraw(t0, 1.010, already_in_flight);
+        assert_eq!(sched3, RedrawSchedule::DeferredDisplayLink);
+        assert_eq!(eff3, SyncEffect::default());
+        assert!(sync.dl_dirty);
+        assert!(sync.redraw_deferred);
+
+        let (vsync_draw, needs_draw) = sync.on_vsync(1.01667, 1.0 / 60.0, true, false, true);
+        assert!(vsync_draw.request_redraw);
+        assert_eq!(vsync_draw.display_link_paused, None);
+        assert!(needs_draw);
+        assert!(!sync.dl_dirty);
     }
 
     #[test]
