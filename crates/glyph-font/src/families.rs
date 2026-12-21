@@ -268,12 +268,15 @@ fn probe_wght_range(source: &FontSource, face_index: u32) -> Option<(f32, f32)> 
         }
         FontSource::Bytes(b) => b,
     };
-    let face = ttf_parser::Face::parse(bytes, face_index).ok()?;
-    let wght_tag = ttf_parser::Tag::from_bytes(b"wght");
-    face.variation_axes()
-        .into_iter()
-        .find(|a| a.tag == wght_tag)
-        .map(|a| (a.min_value, a.max_value))
+    use skrifa::MetadataProvider;
+    let face = skrifa::FontRef::from_index(bytes, face_index).ok()?;
+    let wght_tag = skrifa::Tag::new(b"wght");
+    let range = face
+        .axes()
+        .iter()
+        .find(|a| a.tag() == wght_tag)
+        .map(|a| (a.min_value(), a.max_value()));
+    range
 }
 
 /// Build a Monaspace variable-font family spec (`wght` 400/700, `slnt` 0/-11, `line_gap: false`),

@@ -801,11 +801,12 @@ fn clusters_nfc_composites_mark_placement_and_stacking() {
         Arc::from(std::fs::read(assets_fonts_dir().join("Cousine-Regular.ttf")).unwrap());
     let d_bytes: Arc<[u8]> =
         Arc::from(std::fs::read(assets_fonts_dir().join("DejaVuSans.ttf")).unwrap());
-    let c_face = ttf_parser::Face::parse(&c_bytes, 0).unwrap();
-    let d_face = ttf_parser::Face::parse(&d_bytes, 0).unwrap();
+    use skrifa::MetadataProvider;
+    let c_face = skrifa::FontRef::from_index(&c_bytes, 0).unwrap();
+    let d_face = skrifa::FontRef::from_index(&d_bytes, 0).unwrap();
     let dejavu_only_mark = (0x0300u32..=0x036Fu32).find_map(|cp| {
         let ch = char::from_u32(cp)?;
-        (c_face.glyph_index(ch).is_none() && d_face.glyph_index(ch).is_some()).then_some(ch)
+        (c_face.charmap().map(ch).is_none() && d_face.charmap().map(ch).is_some()).then_some(ch)
     });
     if let Some(mark) = dejavu_only_mark {
         let mut two = FontAtlas::load(&[

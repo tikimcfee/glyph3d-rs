@@ -1,7 +1,9 @@
 //! Cell and line metrics of a font family, matching `core/cellMetrics.js`,
 //! `shaping/fontTables.js`, and `shaping/FontChain.js`.
 
-use ttf_parser::Face;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, MetadataProvider};
 
 use crate::encode::{compute_bbox, OutlineCollector};
 use crate::sprites::SpriteMetrics;
@@ -24,11 +26,12 @@ pub struct FontExtents {
 }
 
 impl FontExtents {
-    /// Read horizontal extents from a parsed `ttf_parser::Face` (`hhea` table).
-    pub fn from_face(face: &Face<'_>, include_line_gap: bool) -> Self {
-        let asc = face.ascender() as f64;
-        let desc = face.descender() as f64;
-        let gap = face.line_gap() as f64;
+    /// Read horizontal extents from a parsed `skrifa::FontRef`, honoring
+    /// `OS/2.USE_TYPO_METRICS` when set and falling back to `hhea` (matching
+    /// FreeType / HarfBuzz / `ttf-parser`).
+    pub fn from_face(face: &FontRef<'_>, include_line_gap: bool) -> Self {
+        let m = face.metrics(Size::unscaled(), LocationRef::default());
+        let (asc, desc, gap) = (m.ascent as f64, m.descent as f64, m.leading as f64);
         if include_line_gap && gap > 0.0 {
             let half = gap * 0.5;
             Self {
@@ -90,15 +93,15 @@ pub struct RawLineMetrics {
 
 impl RawLineMetrics {
     /// Read raw line metrics from `post` and `OS/2` tables.
-    pub fn from_face(face: &Face<'_>) -> Option<Self> {
-        let ul = face.underline_metrics()?;
-        let st = face.strikeout_metrics();
+    pub fn from_face(face: &FontRef<'_>) -> Option<Self> {
+        let post = face.post().ok()?;
+        let os2 = face.os2().ok();
         Some(Self {
-            underline_top_fu: ul.position,
-            underline_thickness_fu: ul.thickness,
-            strikeout_top_fu: st.map(|m| m.position),
-            strikeout_size_fu: st.map(|m| m.thickness),
-            x_height_fu: face.x_height(),
+            underline_top_fu: post.underline_position().to_i16(),
+            underline_thickness_fu: post.underline_thickness().to_i16(),
+            strikeout_top_fu: os2.as_ref().map(|t| t.y_strikeout_position()),
+            strikeout_size_fu: os2.as_ref().map(|t| t.y_strikeout_size()),
+            x_height_fu: os2.as_ref().and_then(|t| t.sx_height()),
         })
     }
 }
@@ -174,23 +177,26 @@ pub struct FamilyMetrics {
 
 impl FamilyMetrics {
     /// Extract a family's metrics from its primary font face.
-    pub fn from_face(face: &Face<'_>, include_line_gap: bool) -> Self {
-        Self::from_face_scaled(face, include_line_gap, 1.0)
+    pub fn from_face(face: &FontRef<'_>, include_line_gap: bool) -> Self {
+        Self::from_face_scaled(face, LocationRef::default(), include_line_gap, 1.0)
     }
 
     /// Extract a family's metrics from its primary font face with a vertical line-height multiplier.
     pub fn from_face_scaled(
-        face: &Face<'_>,
+        face: &FontRef<'_>,
+        location: LocationRef<'_>,
         include_line_gap: bool,
         line_height_scale: f64,
     ) -> Self {
-        let upem = face.units_per_em();
+        let upem = face.head().map(|h| h.units_per_em()).unwrap_or(0);
         let extents =
             FontExtents::from_face(face, include_line_gap).with_line_height(line_height_scale);
+        let glyph_metrics = face.glyph_metrics(Size::unscaled(), location);
         let advance_fu = face
-            .glyph_index('M')
-            .and_then(|gid| face.glyph_hor_advance(gid))
-            .map(|adv| adv as i32)
+            .charmap()
+            .map('M')
+            .and_then(|gid| glyph_metrics.advance_width(gid))
+            .map(|adv| adv.round() as i32)
             .unwrap_or_else(|| ((upem as f64) * 0.6).round() as i32);
         let em = extents.em_height();
         let aspect_f64 = if em > 0.0 {
@@ -200,7 +206,7 @@ impl FamilyMetrics {
         };
         let raw_lines = RawLineMetrics::from_face(face);
         let lines = raw_lines.and_then(|raw| LineMetrics::compute(raw, extents));
-        let sprites = compute_sprite_metrics(face, advance_fu, extents, raw_lines);
+        let sprites = compute_sprite_metrics(face, location, advance_fu, extents, raw_lines);
         Self {
             upem,
             advance_fu,
@@ -220,12 +226,21 @@ impl FamilyMetrics {
 
 /// Measure a horizontal box-drawing glyph's stroke thickness (`max_y - min_y` of its control hull),
 /// matching `FontChain.spriteMetrics()`.
-fn box_stroke_thickness_fu(face: &Face<'_>, ch: char) -> f64 {
-    let Some(gid) = face.glyph_index(ch) else {
+fn box_stroke_thickness_fu(face: &FontRef<'_>, location: LocationRef<'_>, ch: char) -> f64 {
+    let Some(gid) = face.charmap().map(ch) else {
+        return 0.0;
+    };
+    let Some(outline) = face.outline_glyphs().get(gid) else {
         return 0.0;
     };
     let mut collector = OutlineCollector::new(1.0);
-    if face.outline_glyph(gid, &mut collector).is_none() {
+    if outline
+        .draw(
+            skrifa::outline::DrawSettings::unhinted(Size::unscaled(), location),
+            &mut collector,
+        )
+        .is_err()
+    {
         return 0.0;
     }
     let (curves, _) = collector.into_curves();
@@ -240,14 +255,15 @@ fn box_stroke_thickness_fu(face: &Face<'_>, ch: char) -> f64 {
 /// light is the thickness of `─` (else `post.underlineThickness`, else 5% of em);
 /// heavy is the thickness of `━` (else twice light).
 pub fn compute_sprite_metrics(
-    face: &Face<'_>,
+    face: &FontRef<'_>,
+    location: LocationRef<'_>,
     advance_fu: i32,
     extents: FontExtents,
     raw_lines: Option<RawLineMetrics>,
 ) -> SpriteMetrics {
     let em = extents.em_height().max(1.0);
     let aspect = (advance_fu as f64 / em).max(0.1);
-    let light_from_box = box_stroke_thickness_fu(face, '─');
+    let light_from_box = box_stroke_thickness_fu(face, location, '─');
     let light_fu = if light_from_box > 0.0 {
         light_from_box
     } else if let Some(ul) = raw_lines.filter(|r| r.underline_thickness_fu > 0) {
@@ -255,7 +271,7 @@ pub fn compute_sprite_metrics(
     } else {
         em * 0.05
     };
-    let heavy_from_box = box_stroke_thickness_fu(face, '━');
+    let heavy_from_box = box_stroke_thickness_fu(face, location, '━');
     let heavy_fu = if heavy_from_box > 0.0 {
         heavy_from_box
     } else {

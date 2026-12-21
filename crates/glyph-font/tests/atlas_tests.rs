@@ -25,7 +25,10 @@ use glyph_font::{
     FontError, FontSource, FontSpec, TexelRect, Variation, DEFAULT_FONT_FAMILY,
     MONASPACE_ARGON_FAMILY, MONASPACE_NEON_FAMILY,
 };
-use ttf_parser::{Face as TtfFace, OutlineBuilder};
+use skrifa::instance::LocationRef;
+use skrifa::outline::OutlinePen;
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -206,10 +209,10 @@ fn oracle_cousine_matches_baked_atlas() {
     // Check Meslo and DejaVu extents against glyphs.bin too.
     for (idx, file) in [(1, "MesloLGS-NF-Mono.ttf"), (2, "DejaVuSans.ttf")] {
         let bytes = std::fs::read(assets_fonts_dir().join(file)).expect("read fallback font");
-        let face = TtfFace::parse(&bytes, 0).expect("parse fallback font");
+        let face = FontRef::from_index(&bytes, 0).expect("parse fallback font");
         let ext = FontExtents::from_face(&face, false);
         assert_eq!(
-            face.units_per_em() as u32,
+            face.head().expect("head table").units_per_em() as u32,
             baked.fonts[idx].upem,
             "{file} upem"
         );
@@ -366,9 +369,9 @@ fn oracle_all_baked_outline_glyphs_across_three_fonts() {
         .iter()
         .map(|p| std::fs::read(p).unwrap_or_else(|e| panic!("read {}: {e}", p.display())))
         .collect();
-    let faces: Vec<TtfFace<'_>> = font_bytes
+    let faces: Vec<FontRef<'_>> = font_bytes
         .iter()
-        .map(|b| TtfFace::parse(b, 0).expect("parse baked oracle font"))
+        .map(|b| FontRef::from_index(b, 0).expect("parse baked oracle font"))
         .collect();
     let extents: Vec<FontExtents> = faces
         .iter()
@@ -397,8 +400,8 @@ fn oracle_all_baked_outline_glyphs_across_three_fonts() {
         }
         checked += 1;
         let fi = meta.font_idx as usize;
-        let gid = ttf_parser::GlyphId(meta.gid as u16);
-        let encoded = encode_glyph(&faces[fi], gid, extents[fi]);
+        let gid = GlyphId::new(meta.gid);
+        let encoded = encode_glyph(&faces[fi], LocationRef::default(), gid, extents[fi]);
         let baked_curves = baked.slot_curves(slot as u32);
 
         if encoded.curves.len() != baked_curves.len() {
@@ -417,7 +420,7 @@ fn oracle_all_baked_outline_glyphs_across_three_fonts() {
         }
 
         // Case A: identical curve multiset (TrueType contour starting on an off-curve point;
-        // HarfBuzz and ttf-parser start the closed loop at different implied on-curve midpoints).
+        // HarfBuzz and skrifa start the closed loop at different implied on-curve midpoints).
         let mut rt_sorted = encoded.curves.clone();
         let mut bk_sorted = baked_curves.clone();
         rt_sorted.sort_by_key(sort_key);
@@ -432,7 +435,15 @@ fn oracle_all_baked_outline_glyphs_across_three_fonts() {
         // (1 fu on 12 Meslo and 1 DejaVu glyphs whose hmtx.lsb and glyf.xMin differ by 1 fu).
         // Verify that shifting raw X by +1.0 fu makes every curve bit-identical (as a multiset).
         let mut collector = OutlineCollector::new(1.0);
-        faces[fi].outline_glyph(gid, &mut collector);
+        if let Some(outline) = faces[fi].outline_glyphs().get(gid) {
+            let _ = outline.draw(
+                skrifa::outline::DrawSettings::unhinted(
+                    skrifa::instance::Size::unscaled(),
+                    LocationRef::default(),
+                ),
+                &mut collector,
+            );
+        }
         let (mut raw_shifted, had_cubics) = collector.into_curves();
         for c in &mut raw_shifted {
             c.p0x += 1.0;
@@ -446,7 +457,11 @@ fn oracle_all_baked_outline_glyphs_across_three_fonts() {
             lsb_one_fu_shift_exact += 1;
             by_font_lsb_shift[fi] += 1;
         } else {
-            let gname = faces[fi].glyph_name(gid).unwrap_or("?");
+            let gname = faces[fi]
+                .glyph_names()
+                .get(gid)
+                .map(|n| n.as_str().to_owned())
+                .unwrap_or_else(|| "?".to_owned());
             unexplained_diffs.push(format!(
                 "slot={slot} font={fi} gid={} ({gname}): unexplained geometry diff",
                 meta.gid
@@ -870,7 +885,7 @@ fn cell_and_line_metrics_and_snap_dimension() {
 
     // Verify include_line_gap grows vertical em by line_gap (half above, half below).
     let neon_bytes = std::fs::read(assets_fonts_dir().join("MonaspaceNeonVar.ttf")).unwrap();
-    let face = TtfFace::parse(&neon_bytes, 0).unwrap();
+    let face = FontRef::from_index(&neon_bytes, 0).unwrap();
     let e0 = FontExtents::from_face(&face, false);
     let e1 = FontExtents::from_face(&face, true);
     assert!(e0.line_gap > 0.0);
@@ -1006,8 +1021,13 @@ fn cubic_to_quadratic_conversion_is_accurate_and_renders_closed_circle() {
     assert_eq!(pack_u16(unpack_u16(12345) as f64), 12345);
     // Smoke-check encode_glyph directly on Cousine 'A'.
     let bytes = std::fs::read(assets_fonts_dir().join("Cousine-Regular.ttf")).unwrap();
-    let face = TtfFace::parse(&bytes, 0).unwrap();
-    let gid = face.glyph_index('A').unwrap();
-    let a = encode_glyph(&face, gid, FontExtents::from_face(&face, false));
+    let face = FontRef::from_index(&bytes, 0).unwrap();
+    let gid = face.charmap().map('A').unwrap();
+    let a = encode_glyph(
+        &face,
+        LocationRef::default(),
+        gid,
+        FontExtents::from_face(&face, false),
+    );
     assert_eq!(a.curves.len(), 14);
 }

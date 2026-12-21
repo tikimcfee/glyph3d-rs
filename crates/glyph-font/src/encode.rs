@@ -1,6 +1,6 @@
 //! Font outline extraction and Slug quadratic-curve encoding.
 //!
-//! Converts a `ttf_parser::Face`'s glyph outline into packed quadratic Bézier curves
+//! Converts a `skrifa::FontRef`'s glyph outline into packed quadratic Bézier curves
 //! normalised to the glyph's own cell (`x` over `[0, advance]`, `y` over `[descender, ascender]`,
 //! y up), matching `assets/atlas/FORMAT.md` and `slugData.js`.
 //!
@@ -13,7 +13,76 @@
 //!   so CFF curves are reversed to match TrueType winding — compatible with both signed
 //!   (`clamp(cov, 0, 1)`) and unsigned (`abs(cov)`) Slug fragment shaders.
 
-use ttf_parser::{Face, GlyphId, OutlineBuilder};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+
+/// Integer ink bounding box of an extracted glyph outline in font units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlyphRect {
+    pub x_min: i16,
+    pub y_min: i16,
+    pub x_max: i16,
+    pub y_max: i16,
+}
+
+fn tight_curve_rect(curves: &[Curve]) -> Option<GlyphRect> {
+    if curves.is_empty() {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut include = |x: f64, y: f64| {
+        if x < min_x {
+            min_x = x;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+    };
+    let quad_extrema = |p0: f64, p1: f64, p2: f64| -> Option<f64> {
+        let denom = p0 - 2.0 * p1 + p2;
+        if denom.abs() <= 1e-12 {
+            return None;
+        }
+        let t = (p0 - p1) / denom;
+        if (0.0..1.0).contains(&t) {
+            let u = 1.0 - t;
+            Some(u * u * p0 + 2.0 * u * t * p1 + t * t * p2)
+        } else {
+            None
+        }
+    };
+    for c in curves {
+        include(c.p0x, c.p0y);
+        include(c.p2x, c.p2y);
+        if let Some(ex) = quad_extrema(c.p0x, c.p1x, c.p2x) {
+            include(ex, c.p0y);
+        }
+        if let Some(ey) = quad_extrema(c.p0y, c.p1y, c.p2y) {
+            include(c.p0x, ey);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+    let clamp_i16 = |v: f64| v.clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+    Some(GlyphRect {
+        x_min: clamp_i16(min_x.floor()),
+        y_min: clamp_i16(min_y.floor()),
+        x_max: clamp_i16(max_x.ceil()),
+        y_max: clamp_i16(max_y.ceil()),
+    })
+}
 
 use crate::constants::{pack_u16, U32S_PER_CURVE};
 use crate::metrics::FontExtents;
@@ -111,7 +180,7 @@ const MAX_CUBIC_SPLIT_DEPTH: u32 = 6;
 /// while keeping curve counts compact (typically 2 or 4 quadratics per cubic).
 const CUBIC_TOLERANCE_EM: f64 = 1.0 / 4096.0;
 
-/// Collects `ttf_parser` outline callbacks directly into raw font-unit quadratic curves.
+/// Collects `skrifa::outline::OutlinePen` callbacks directly into raw font-unit quadratic curves.
 pub struct OutlineCollector {
     curves: Vec<Curve>,
     current_x: f64,
@@ -211,7 +280,7 @@ impl OutlineCollector {
     }
 }
 
-impl OutlineBuilder for OutlineCollector {
+impl OutlinePen for OutlineCollector {
     fn move_to(&mut self, x: f32, y: f32) {
         let (x, y) = (x as f64, y as f64);
         self.start_x = x;
@@ -280,39 +349,61 @@ impl OutlineBuilder for OutlineCollector {
 /// Returns true when the face uses CFF/CFF2 outlines (which use CCW outer winding,
 /// the opposite of TrueType `glyf`'s CW outer winding).
 #[inline]
-pub fn is_cff_face(face: &Face<'_>) -> bool {
-    face.tables().cff.is_some() || face.tables().cff2.is_some()
+pub fn is_cff_face(face: &FontRef<'_>) -> bool {
+    face.cff().is_ok() || face.cff2().is_ok()
 }
 
 /// Extract raw font-unit quadratic curves for `glyph_id` (reversing CFF CCW winding to match CW),
-/// along with its tight ink bounding box returned by `ttf_parser::Face::outline_glyph`.
+/// along with its tight ink bounding box.
 pub fn extract_raw_curves(
-    face: &Face<'_>,
+    face: &FontRef<'_>,
+    location: LocationRef<'_>,
     glyph_id: GlyphId,
     extents: FontExtents,
-) -> (Vec<Curve>, Option<ttf_parser::Rect>, bool) {
+) -> (Vec<Curve>, Option<GlyphRect>, bool) {
+    let Some(outline) = face.outline_glyphs().get(glyph_id) else {
+        return (Vec::new(), None, false);
+    };
     let y_range = extents.em_height();
     let cubic_tolerance = (y_range.abs().max(1.0)) * CUBIC_TOLERANCE_EM;
     let mut collector = OutlineCollector::new(cubic_tolerance);
-    let rect = face.outline_glyph(glyph_id, &mut collector);
-    let Some(rect) = rect else {
+    if outline
+        .draw(
+            DrawSettings::unhinted(Size::unscaled(), location),
+            &mut collector,
+        )
+        .is_err()
+    {
         return (Vec::new(), None, false);
-    };
+    }
     let (mut raw_curves, had_cubics) = collector.into_curves();
+    let rect = tight_curve_rect(&raw_curves);
+    if rect.is_none() {
+        return (Vec::new(), None, false);
+    }
     if is_cff_face(face) && !raw_curves.is_empty() {
         reverse_curves(&mut raw_curves);
     }
-    (raw_curves, Some(rect), had_cubics)
+    (raw_curves, rect, had_cubics)
 }
 
-/// Encode a single glyph from a `ttf_parser::Face` into packed Slug curves normalised to its cell.
+/// Encode a single glyph from a `skrifa::FontRef` into packed Slug curves normalised to its cell.
 ///
 /// `extents` must be the vertical extents of `face` (already including line-gap adjustment if
 /// enabled on that font). X is normalised by the glyph's own horizontal advance; Y is normalised
 /// by `[extents.descender, extents.ascender]` with y up.
-pub fn encode_glyph(face: &Face<'_>, glyph_id: GlyphId, extents: FontExtents) -> EncodedGlyph {
-    let advance_fu = face.glyph_hor_advance(glyph_id).unwrap_or(0) as i32;
-    let (raw_curves, _rect, had_cubics) = extract_raw_curves(face, glyph_id, extents);
+pub fn encode_glyph(
+    face: &FontRef<'_>,
+    location: LocationRef<'_>,
+    glyph_id: GlyphId,
+    extents: FontExtents,
+) -> EncodedGlyph {
+    let advance_fu = face
+        .glyph_metrics(Size::unscaled(), location)
+        .advance_width(glyph_id)
+        .unwrap_or(0.0)
+        .round() as i32;
+    let (raw_curves, _rect, had_cubics) = extract_raw_curves(face, location, glyph_id, extents);
     encode_raw_curves(&raw_curves, advance_fu, extents, had_cubics)
 }
 

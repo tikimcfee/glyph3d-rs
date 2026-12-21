@@ -13,7 +13,7 @@ term-cells = ["dep:term-cells"]
 [dependencies]
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 term-cells = { path = "../term-cells", optional = true }
-ttf-parser = "0.25"
+skrifa = "0.44"
 
 [lints]
 workspace = true

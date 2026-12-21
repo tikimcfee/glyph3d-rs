@@ -12,7 +12,7 @@
 //!      `/System/Library/Fonts/Supplemental`.
 //!    - **Linux:** `$XDG_DATA_HOME/fonts` (or `~/.local/share/fonts`), `~/.fonts`,
 //!      `/usr/local/share/fonts`, `/usr/share/fonts`.
-//!      Every `.ttf`, `.otf`, `.ttc`, and `.otc` file is inspected via `ttf-parser` across
+//!      Every `.ttf`, `.otf`, `.ttc`, and `.otc` file is inspected via `skrifa` across
 //!      all collection face indices, reading both Unicode (`platform 0/3`) and Macintosh Roman
 //!      (`platform 1, encoding 0`) `name` table entries (required on macOS for `Menlo.ttc`,
 //!      `Monaco.ttf`, and `Courier.ttc`).
@@ -29,7 +29,10 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 use std::time::{Duration, Instant};
 
-use ttf_parser::{name_id, Face as TtfFace, PlatformId, Tag};
+use skrifa::attribute::Style;
+use skrifa::raw::{tables::name::NameRecord, FileRef, FontData, Offset, TableProvider};
+use skrifa::string::StringId;
+use skrifa::{FontRef, MetadataProvider, Tag};
 
 use crate::atlas::{CmapCache, FontError};
 use crate::families::{
@@ -122,16 +125,33 @@ fn collect_font_files(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Decode a `name` record string from either Unicode (`to_string()`) or Macintosh Roman
-/// (`PlatformId::Macintosh`, encoding `0`, ASCII/Latin subset).
-fn decode_name_record(rec: &ttf_parser::name::Name<'_>) -> Option<String> {
-    if rec.is_unicode() {
-        return rec.to_string();
+/// Return the number of font faces in a `.ttf`/`.otf`/`.ttc`/`.otc` byte buffer.
+fn fonts_in_collection(bytes: &[u8]) -> u32 {
+    match FileRef::new(bytes) {
+        Ok(FileRef::Collection(col)) => col.len(),
+        Ok(FileRef::Font(_)) | Err(_) => 1,
     }
-    if rec.platform_id == PlatformId::Macintosh && rec.encoding_id == 0 {
+}
+
+/// Decode a `name` record string from either Unicode (UTF-16BE / platform 0 or 3) or
+/// Macintosh Roman (platform 1, encoding 0, ASCII/Latin subset).
+fn decode_name_record(rec: &NameRecord, string_data: FontData<'_>) -> Option<String> {
+    let platform = rec.platform_id();
+    let encoding = rec.encoding_id();
+    // Platform 0 = Unicode, Platform 3 = Windows (encoding 1/10 = Unicode).
+    let is_unicode = platform == 0 || (platform == 3 && matches!(encoding, 0 | 1 | 10));
+    if is_unicode {
+        let name_str = rec.string(string_data).ok()?;
+        let s: String = name_str.chars().collect();
+        return Some(s);
+    }
+    if platform == 1 && encoding == 0 {
+        let start = rec.string_offset().non_null().unwrap_or(0);
+        let end = start + rec.length() as usize;
+        let bytes = string_data.as_bytes().get(start..end)?;
         // ASCII bytes match MacRoman verbatim; ignore non-ASCII control/legacy bytes cleanly.
-        if rec.name.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
-            return std::str::from_utf8(rec.name).ok().map(str::to_owned);
+        if bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+            return std::str::from_utf8(bytes).ok().map(str::to_owned);
         }
     }
     None
@@ -141,13 +161,14 @@ fn scan_file_into(path: &Path, by_key: &mut HashMap<String, Vec<ScannedFace>>) {
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
-    let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+    let count = fonts_in_collection(&bytes);
     for face_index in 0..count {
-        let Ok(face) = TtfFace::parse(&bytes, face_index) else {
+        let Ok(face) = FontRef::from_index(&bytes, face_index) else {
             continue;
         };
+        let upem = face.head().map(|h| h.units_per_em()).unwrap_or(0);
         // Skip bitmap-only / empty-outline fonts (e.g. Apple Color Emoji) that cannot draw Slug text.
-        if face.units_per_em() == 0 {
+        if upem == 0 {
             continue;
         }
         let mut typographic: Option<String> = None;
@@ -155,37 +176,42 @@ fn scan_file_into(path: &Path, by_key: &mut HashMap<String, Vec<ScannedFace>>) {
         let mut subfamily: Option<String> = None;
         let mut keys: Vec<String> = Vec::new();
 
-        for rec in face.names() {
-            let Some(s) = decode_name_record(&rec) else {
-                continue;
-            };
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match rec.name_id {
-                name_id::TYPOGRAPHIC_FAMILY => {
-                    if typographic.is_none() {
-                        typographic = Some(trimmed.to_owned());
-                    }
-                    let k = normalize_family_key(trimmed);
-                    if !k.is_empty() && !keys.contains(&k) {
-                        keys.push(k);
-                    }
+        if let Ok(name_table) = face.name() {
+            let string_data = name_table.string_data();
+            for rec in name_table.name_record() {
+                let Some(s) = decode_name_record(rec, string_data) else {
+                    continue;
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-                name_id::FAMILY => {
-                    if family.is_none() {
-                        family = Some(trimmed.to_owned());
+                match rec.name_id() {
+                    StringId::TYPOGRAPHIC_FAMILY_NAME => {
+                        if typographic.is_none() {
+                            typographic = Some(trimmed.to_owned());
+                        }
+                        let k = normalize_family_key(trimmed);
+                        if !k.is_empty() && !keys.contains(&k) {
+                            keys.push(k);
+                        }
                     }
-                    let k = normalize_family_key(trimmed);
-                    if !k.is_empty() && !keys.contains(&k) {
-                        keys.push(k);
+                    StringId::FAMILY_NAME => {
+                        if family.is_none() {
+                            family = Some(trimmed.to_owned());
+                        }
+                        let k = normalize_family_key(trimmed);
+                        if !k.is_empty() && !keys.contains(&k) {
+                            keys.push(k);
+                        }
                     }
+                    StringId::SUBFAMILY_NAME | StringId::TYPOGRAPHIC_SUBFAMILY_NAME
+                        if subfamily.is_none() =>
+                    {
+                        subfamily = Some(trimmed.to_owned());
+                    }
+                    _ => {}
                 }
-                name_id::SUBFAMILY | name_id::TYPOGRAPHIC_SUBFAMILY if subfamily.is_none() => {
-                    subfamily = Some(trimmed.to_owned());
-                }
-                _ => {}
             }
         }
         if keys.is_empty() {
@@ -199,20 +225,21 @@ fn scan_file_into(path: &Path, by_key: &mut HashMap<String, Vec<ScannedFace>>) {
         });
 
         let sub_lower = subfamily.as_deref().unwrap_or("").to_ascii_lowercase();
-        let weight = face.weight().to_number();
-        let italic = face.is_italic()
-            || face.is_oblique()
+        let attrs = face.attributes();
+        let weight = attrs.weight.value().round().clamp(1.0, 1000.0) as u16;
+        let italic = matches!(attrs.style, Style::Italic | Style::Oblique(_))
             || sub_lower.contains("italic")
             || sub_lower.contains("oblique");
 
         let mut wght_range = None;
         let mut slnt_range = None;
-        if face.is_variable() {
-            for axis in face.variation_axes() {
-                if axis.tag == Tag::from_bytes(b"wght") {
-                    wght_range = Some((axis.min_value, axis.max_value));
-                } else if axis.tag == Tag::from_bytes(b"slnt") {
-                    slnt_range = Some((axis.min_value, axis.max_value));
+        let axes = face.axes();
+        if !axes.is_empty() {
+            for axis in axes.iter() {
+                if axis.tag() == Tag::new(b"wght") {
+                    wght_range = Some((axis.min_value(), axis.max_value()));
+                } else if axis.tag() == Tag::new(b"slnt") {
+                    slnt_range = Some((axis.min_value(), axis.max_value()));
                 }
             }
         }
@@ -344,25 +371,28 @@ fn run_cmd_stdout_with_timeout(program: &str, args: &[&str], timeout: Duration) 
     }
 }
 
-fn extract_face_display_name(face: &TtfFace<'_>, path: &Path) -> String {
+fn extract_face_display_name(face: &FontRef<'_>, path: &Path) -> String {
     let mut typographic: Option<String> = None;
     let mut family: Option<String> = None;
-    for rec in face.names() {
-        let Some(s) = decode_name_record(&rec) else {
-            continue;
-        };
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match rec.name_id {
-            name_id::TYPOGRAPHIC_FAMILY if typographic.is_none() => {
-                typographic = Some(trimmed.to_owned());
+    if let Ok(name_table) = face.name() {
+        let string_data = name_table.string_data();
+        for rec in name_table.name_record() {
+            let Some(s) = decode_name_record(rec, string_data) else {
+                continue;
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            name_id::FAMILY if family.is_none() => {
-                family = Some(trimmed.to_owned());
+            match rec.name_id() {
+                StringId::TYPOGRAPHIC_FAMILY_NAME if typographic.is_none() => {
+                    typographic = Some(trimmed.to_owned());
+                }
+                StringId::FAMILY_NAME if family.is_none() => {
+                    family = Some(trimmed.to_owned());
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     typographic.or(family).unwrap_or_else(|| {
@@ -423,18 +453,22 @@ impl CollectionFallbackCache {
 
     #[cfg(any(target_os = "macos", target_os = "android", test))]
     fn parse_collection_faces(path: &Path, bytes: &[u8]) -> Vec<CachedFallbackFace> {
-        let count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
-        let cmap_tag = Tag::from_bytes(b"cmap");
+        let count = fonts_in_collection(bytes);
+        let cmap_tag = Tag::new(b"cmap");
         let mut candidates: Vec<(u32, u32, String)> = Vec::new();
         for face_index in 0..count {
-            let Ok(face) = TtfFace::parse(bytes, face_index) else {
+            let Ok(face) = FontRef::from_index(bytes, face_index) else {
                 continue;
             };
-            if face.units_per_em() == 0 {
+            let upem = face.head().map(|h| h.units_per_em()).unwrap_or(0);
+            if upem == 0 {
                 continue;
             }
-            let italic_penalty = u32::from(face.is_italic() || face.is_oblique()) * 1000;
-            let weight_dist = (i32::from(face.weight().to_number()) - 400).unsigned_abs();
+            let attrs = face.attributes();
+            let italic_penalty =
+                u32::from(matches!(attrs.style, Style::Italic | Style::Oblique(_))) * 1000;
+            let weight = attrs.weight.value().round() as i32;
+            let weight_dist = (weight - 400).unsigned_abs();
             let rank = italic_penalty + weight_dist;
             candidates.push((rank, face_index, extract_face_display_name(&face, path)));
         }
@@ -447,10 +481,10 @@ impl CollectionFallbackCache {
         let mut seen_cmap_slices: Vec<&[u8]> = Vec::new();
         let mut faces = Vec::new();
         for (_, face_index, name) in candidates {
-            let Ok(face) = TtfFace::parse(bytes, face_index) else {
+            let Ok(face) = FontRef::from_index(bytes, face_index) else {
                 continue;
             };
-            let raw_cmap = face.raw_face().table(cmap_tag);
+            let raw_cmap = face.table_data(cmap_tag).map(|d| d.as_bytes());
             if let Some(raw) = raw_cmap {
                 if seen_cmap_slices.iter().any(|&prev| {
                     prev.as_ptr() == raw.as_ptr() && prev.len() == raw.len() || prev == raw
@@ -597,8 +631,8 @@ impl CollectionFallbackCache {
                 Some(b) => b,
                 None => Self::read_file_bytes(&self.disk_reads, path)?,
             };
-            let face = TtfFace::parse(&bytes, face_index).ok()?;
-            if face.units_per_em() == 0 {
+            let face = FontRef::from_index(&bytes, face_index).ok()?;
+            if face.head().map(|h| h.units_per_em()).unwrap_or(0) == 0 {
                 return None;
             }
             let cmap = Arc::new(CmapCache::from_face(&face));
@@ -625,10 +659,10 @@ impl CollectionFallbackCache {
             self.files.insert(path.to_path_buf(), None);
             return None;
         };
-        let Ok(face) = TtfFace::parse(&bytes, face_index) else {
+        let Ok(face) = FontRef::from_index(&bytes, face_index) else {
             return None;
         };
-        if face.units_per_em() == 0 {
+        if face.head().map(|h| h.units_per_em()).unwrap_or(0) == 0 {
             return None;
         }
         let cmap = Arc::new(CmapCache::from_face(&face));

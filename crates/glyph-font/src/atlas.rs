@@ -17,16 +17,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
+use skrifa::instance::{Location, LocationRef, Size};
+use skrifa::raw::{ReadError, TableProvider};
+use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 #[cfg(feature = "term-cells")]
 use term_cells::{attrs, Cell, Screen, CLUSTER_BASE};
-use ttf_parser::{cmap::Format as CmapFormat, Face as TtfFace, GlyphId, PlatformId, Rect, Tag};
 
 use crate::buffer::{DirtyUpdate, SlugBuffer, TextureBacking};
 use crate::constants::{BLANK_SLOT, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE};
 use crate::emoji::EmojiSource;
 use crate::encode::{
     encode_composite_part_curves, encode_glyph, extract_raw_curves, CompositePart, Curve,
-    PackedCurve,
+    GlyphRect, PackedCurve,
 };
 use crate::families::{FaceSpec, FontSource, FontSpec, Variation};
 use crate::fast_hash::{FxHashMap, FxHashSet};
@@ -154,11 +156,8 @@ pub enum FontError {
         name: String,
         source: std::io::Error,
     },
-    /// Failed to parse font bytes with `ttf-parser`.
-    Parse {
-        name: String,
-        error: ttf_parser::FaceParsingError,
-    },
+    /// Failed to parse font bytes with `skrifa`.
+    Parse { name: String, error: ReadError },
     /// A face specified neither a file/bytes source nor variation axes.
     EmptyFaceSpec { name: String },
     /// Requested variation axis does not exist on the font (or the font is not variable).
@@ -262,43 +261,12 @@ pub enum SlotKind<'a> {
 }
 
 /// Compact, immutable codepoint → glyph-id table extracted once from a font's Unicode `cmap`
-/// subtables so fallback probes and cache misses never re-parse `ttf_parser::Face`.
+/// subtable so fallback probes and cache misses never re-parse `skrifa::FontRef`.
 #[derive(Clone, Debug)]
 struct CmapRange {
     start: u32,
     end: u32,
     start_gid: u16,
-}
-
-/// Select the single highest-priority Unicode `cmap` subtable of `face`
-/// (preferring Format 12/13 full-repertoire over Format 4 BMP, and Windows over Unicode)
-/// so large multi-platform fonts (especially CJK `.ttc` collections) are scanned once rather
-/// than iterating duplicate Platform 0 + Platform 3 subtables.
-fn best_unicode_cmap_subtable<'a>(face: &TtfFace<'a>) -> Option<ttf_parser::cmap::Subtable<'a>> {
-    let cmap = face.tables().cmap?;
-    cmap.subtables
-        .into_iter()
-        .filter(|st| {
-            st.is_unicode()
-                && !matches!(
-                    st.format,
-                    CmapFormat::UnicodeVariationSequences(_) | CmapFormat::MixedCoverage
-                )
-        })
-        .max_by_key(|st| {
-            let format_rank: u8 = match st.format {
-                CmapFormat::SegmentedCoverage(_) => 4,
-                CmapFormat::ManyToOneRangeMappings(_) => 3,
-                CmapFormat::SegmentMappingToDeltaValues(_) => 2,
-                _ => 1,
-            };
-            let platform_rank: u8 = match st.platform_id {
-                PlatformId::Windows => 2,
-                PlatformId::Unicode => 1,
-                _ => 0,
-            };
-            (format_rank, platform_rank)
-        })
 }
 
 #[derive(Clone, Debug)]
@@ -310,26 +278,24 @@ pub(crate) struct CmapCache {
 }
 
 impl CmapCache {
-    pub(crate) fn from_face(face: &TtfFace<'_>) -> Self {
+    pub(crate) fn from_face(face: &FontRef<'_>) -> Self {
         let mut ascii = [0u16; 128];
         let mut non_ascii: Vec<(u32, u16)> = Vec::new();
-        if let Some(subtable) = best_unicode_cmap_subtable(face) {
-            subtable.codepoints(|cp| {
-                if char::from_u32(cp).is_none() {
-                    return;
-                }
-                let Some(gid) = subtable.glyph_index(cp) else {
-                    return;
-                };
-                if gid.0 == 0 {
-                    return;
-                }
-                if cp < 128 {
-                    ascii[cp as usize] = gid.0;
-                } else {
-                    non_ascii.push((cp, gid.0));
-                }
-            });
+        for (cp, gid) in face.charmap().mappings() {
+            if char::from_u32(cp).is_none() {
+                continue;
+            }
+            let Ok(gid16) = u16::try_from(gid.to_u32()) else {
+                continue;
+            };
+            if gid16 == 0 {
+                continue;
+            }
+            if cp < 128 {
+                ascii[cp as usize] = gid16;
+            } else {
+                non_ascii.push((cp, gid16));
+            }
         }
         non_ascii.sort_unstable();
         non_ascii.dedup();
@@ -377,8 +343,8 @@ struct LoadedFont {
     name: String,
     bytes: Arc<[u8]>,
     face_index: u32,
-    /// Pre-validated `(Tag, value)` variation coordinates (applied without reallocating `Vec`/`String`).
-    variation_tags: Vec<(Tag, f32)>,
+    /// Pre-validated normalized variation location (empty for default/static fonts).
+    location: Location,
     /// Cached Unicode `cmap` lookup table (shared via `Arc` across variable instances of one file).
     cmap: Arc<CmapCache>,
     upem: u16,
@@ -395,17 +361,18 @@ impl LoadedFont {
         self.cmap.get(cp)
     }
 
-    /// Re-parse `self.bytes` and apply the already-validated variation coordinates with zero heap
-    /// allocations (used only when encoding a new outline glyph or reading family metrics).
+    /// Re-parse `self.bytes` as a `skrifa::FontRef` with zero heap allocations
+    /// (used only when encoding a new outline glyph or reading family metrics).
     #[inline]
-    fn parse_face(&self) -> Option<TtfFace<'_>> {
+    fn parse_face(&self) -> Option<FontRef<'_>> {
         #[cfg(test)]
         self.parse_calls.fetch_add(1, Ordering::Relaxed);
-        let mut face = TtfFace::parse(&self.bytes, self.face_index).ok()?;
-        for &(tag, value) in &self.variation_tags {
-            face.set_variation(tag, value);
-        }
-        Some(face)
+        FontRef::from_index(&self.bytes, self.face_index).ok()
+    }
+
+    #[inline]
+    fn location(&self) -> LocationRef<'_> {
+        LocationRef::from(&self.location)
     }
 }
 
@@ -634,7 +601,12 @@ impl FontAtlas {
                 let face = font
                     .parse_face()
                     .expect("already-validated font bytes must re-parse");
-                let m = FamilyMetrics::from_face_scaled(&face, include_gap, line_height_scale);
+                let m = FamilyMetrics::from_face_scaled(
+                    &face,
+                    font.location(),
+                    include_gap,
+                    line_height_scale,
+                );
                 let _ = metrics_cell.set(m);
             }
             Ok(Family {
@@ -908,6 +880,7 @@ impl FontAtlas {
                 .expect("already-validated font bytes must re-parse");
             let m = FamilyMetrics::from_face_scaled(
                 &face,
+                font.location(),
                 spec.include_line_gap,
                 spec.line_height_scale,
             );
@@ -1049,7 +1022,12 @@ impl FontAtlas {
             let face = font
                 .parse_face()
                 .expect("already-validated font bytes must re-parse");
-            FamilyMetrics::from_face_scaled(&face, fam.include_line_gap, fam.line_height_scale)
+            FamilyMetrics::from_face_scaled(
+                &face,
+                font.location(),
+                fam.include_line_gap,
+                fam.line_height_scale,
+            )
         })
     }
 
@@ -1483,8 +1461,9 @@ impl FontAtlas {
             .parse_face()
             .expect("already-validated font bytes must re-parse");
         let base_adv = base_face_parsed
-            .glyph_hor_advance(GlyphId(base_gid))
-            .map(|a| a as i32)
+            .glyph_metrics(Size::unscaled(), base_font.location())
+            .advance_width(GlyphId::new(u32::from(base_gid)))
+            .map(|a| a.round() as i32)
             .filter(|&a| a > 0)
             .unwrap_or_else(|| self.family_metrics(family).advance_fu);
         let base_upem = base_font.upem as f64;
@@ -1497,11 +1476,15 @@ impl FontAtlas {
             offset_y_fu: i32,
             units_per_cell: i32,
             raw_curves: Vec<Curve>,
-            ink_rect: Option<Rect>,
+            ink_rect: Option<GlyphRect>,
         }
 
-        let (base_curves, base_rect, _) =
-            extract_raw_curves(&base_face_parsed, GlyphId(base_gid), base_extents);
+        let (base_curves, base_rect, _) = extract_raw_curves(
+            &base_face_parsed,
+            base_font.location(),
+            GlyphId::new(u32::from(base_gid)),
+            base_extents,
+        );
         let mut drafts = vec![DraftPart {
             font_index: base_font_idx,
             glyph_id: base_gid,
@@ -1537,7 +1520,12 @@ impl FontAtlas {
             };
 
             let (m_curves, m_rect, _) = if m_font_idx == base_font_idx {
-                extract_raw_curves(&base_face_parsed, GlyphId(m_gid), base_extents)
+                extract_raw_curves(
+                    &base_face_parsed,
+                    base_font.location(),
+                    GlyphId::new(u32::from(m_gid)),
+                    base_extents,
+                )
             } else {
                 let m_font = self
                     .ensure_font(m_font_idx)
@@ -1545,7 +1533,12 @@ impl FontAtlas {
                 let mf = m_font
                     .parse_face()
                     .expect("already-validated font bytes must re-parse");
-                extract_raw_curves(&mf, GlyphId(m_gid), m_font.extents)
+                extract_raw_curves(
+                    &mf,
+                    m_font.location(),
+                    GlyphId::new(u32::from(m_gid)),
+                    m_font.extents,
+                )
             };
 
             drafts.push(DraftPart {
@@ -1856,7 +1849,12 @@ impl FontAtlas {
         let face = font
             .parse_face()
             .expect("already-validated font bytes must re-parse");
-        let encoded = encode_glyph(&face, GlyphId(gid), font.extents);
+        let encoded = encode_glyph(
+            &face,
+            font.location(),
+            GlyphId::new(u32::from(gid)),
+            font.extents,
+        );
         let em = font.extents.em_height();
         let adv = if encoded.advance_fu > 0 && em > 0.0 {
             (encoded.advance_fu as f64 / em) as f32
@@ -2092,9 +2090,13 @@ impl FontAtlas {
     pub fn describe_slot(&self, slot: Slot) -> Option<SlotInfo> {
         let &(font_idx, gid) = self.slot_sources.get(&slot)?;
         let font = self.ensure_font(font_idx)?;
-        let glyph_name = TtfFace::parse(&font.bytes, font.face_index)
+        let glyph_name = FontRef::from_index(&font.bytes, font.face_index)
             .ok()
-            .and_then(|f| f.glyph_name(GlyphId(gid)).map(str::to_owned));
+            .and_then(|f| {
+                f.glyph_names()
+                    .get(GlyphId::new(u32::from(gid)))
+                    .map(|n| n.as_str().to_owned())
+            });
         Some(SlotInfo {
             font_index: font_idx,
             font_name: font.name.clone(),
@@ -2200,8 +2202,8 @@ fn build_loaded_font(
     instance_of: Option<usize>,
     shared_cmap: Option<Arc<CmapCache>>,
 ) -> Result<LoadedFont, FontError> {
-    let (face, variation_tags) = parse_and_vary(&name, &bytes, face_index, variations)?;
-    let upem = face.units_per_em();
+    let (face, location) = parse_and_vary(&name, &bytes, face_index, variations)?;
+    let upem = face.head().map(|h| h.units_per_em()).unwrap_or(0);
     let extents =
         FontExtents::from_face(&face, include_line_gap).with_line_height(line_height_scale);
     let cmap = shared_cmap.unwrap_or_else(|| Arc::new(CmapCache::from_face(&face)));
@@ -2209,7 +2211,7 @@ fn build_loaded_font(
         name,
         bytes,
         face_index,
-        variation_tags,
+        location,
         cmap,
         upem,
         extents,
@@ -2224,42 +2226,46 @@ fn parse_and_vary<'a>(
     bytes: &'a [u8],
     face_index: u32,
     variations: &[Variation],
-) -> Result<(TtfFace<'a>, Vec<(Tag, f32)>), FontError> {
-    let mut face = TtfFace::parse(bytes, face_index).map_err(|error| FontError::Parse {
+) -> Result<(FontRef<'a>, Location), FontError> {
+    let face = FontRef::from_index(bytes, face_index).map_err(|error| FontError::Parse {
         name: name.to_owned(),
         error,
     })?;
-    let mut validated = Vec::with_capacity(variations.len());
-    if !variations.is_empty() {
-        let axes: Vec<_> = face.variation_axes().into_iter().collect();
+    let mut validated: Vec<(Tag, f32)> = Vec::with_capacity(variations.len());
+    let location = if !variations.is_empty() {
+        let axes = face.axes();
         for var in variations {
-            let tag = Tag::from_bytes(&var.tag);
+            let tag = Tag::new(&var.tag);
             let tag_str = String::from_utf8_lossy(&var.tag).into_owned();
             let axis =
                 axes.iter()
-                    .find(|a| a.tag == tag)
+                    .find(|a| a.tag() == tag)
                     .ok_or_else(|| FontError::UnknownAxis {
                         name: name.to_owned(),
                         tag: tag_str.clone(),
                         available: axes
                             .iter()
-                            .map(|a| String::from_utf8_lossy(&a.tag.to_bytes()).into_owned())
+                            .map(|a| String::from_utf8_lossy(&a.tag().to_be_bytes()).into_owned())
                             .collect(),
                     })?;
-            if !var.value.is_finite() || var.value < axis.min_value || var.value > axis.max_value {
+            let min = axis.min_value();
+            let max = axis.max_value();
+            if !var.value.is_finite() || var.value < min || var.value > max {
                 return Err(FontError::AxisOutOfRange {
                     name: name.to_owned(),
                     tag: tag_str,
                     value: var.value,
-                    min: axis.min_value,
-                    max: axis.max_value,
+                    min,
+                    max,
                 });
             }
-            face.set_variation(tag, var.value);
             validated.push((tag, var.value));
         }
-    }
-    Ok((face, validated))
+        axes.location(validated.iter().copied())
+    } else {
+        Location::default()
+    };
+    Ok((face, location))
 }
 
 #[cfg(test)]
@@ -2516,7 +2522,7 @@ mod tests {
     }
 
     #[test]
-    fn loaded_font_cmap_cache_matches_ttf_parser_and_skips_reparse_on_fallback_misses() {
+    fn loaded_font_cmap_cache_matches_skrifa_and_skips_reparse_on_fallback_misses() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("crates/")
@@ -2527,17 +2533,18 @@ mod tests {
 
         // Exhaustive parity check across the entire BMP (0..=0xFFFF), the emoji/symbol planes
         // (0x1F000..=0x1FFFF), all mapped cmap codepoints, and out-of-range/surrogate edges:
-        // cached CmapCache must match fresh TtfFace::parse().glyph_index 100%.
+        // cached CmapCache must match fresh FontRef::from_index().charmap().map() 100%.
         for font_idx in 0..atlas.font_count() {
             let Some(loaded) = atlas.ensure_font(font_idx) else {
                 continue;
             };
             let raw_face =
-                TtfFace::parse(&loaded.bytes, loaded.face_index).expect("parse raw face");
+                FontRef::from_index(&loaded.bytes, loaded.face_index).expect("parse raw face");
+            let charmap = raw_face.charmap();
             let check = |cp: u32| {
                 let expected = char::from_u32(cp)
-                    .and_then(|ch| raw_face.glyph_index(ch))
-                    .map(|g| g.0)
+                    .and_then(|ch| charmap.map(ch))
+                    .and_then(|g| u16::try_from(g.to_u32()).ok())
                     .filter(|&g| g != 0);
                 assert_eq!(
                     loaded.glyph_id(cp),
@@ -2553,19 +2560,15 @@ mod tests {
             {
                 check(cp);
             }
-            // Also verify every single codepoint present in any cmap subtable of this font.
-            if let Some(cmap) = raw_face.tables().cmap {
-                for subtable in cmap.subtables {
-                    if subtable.is_unicode() {
-                        subtable.codepoints(check);
-                    }
-                }
+            // Also verify every single codepoint present in the charmap of this font.
+            for (cp, _) in charmap.mappings() {
+                check(cp);
             }
         }
 
         // Snapshot parse_calls across all loaded fonts, then probe hundreds of uncovered
         // private-use / unassigned codepoints (fallback misses) + repeated glyph_id queries:
-        // parse_calls must stay 100% unchanged (ZERO TtfFace::parse calls on miss probes).
+        // parse_calls must stay 100% unchanged (ZERO FontRef::from_index calls on miss probes).
         let parses_before: Vec<usize> = (0..atlas.font_count())
             .map(|i| {
                 atlas
@@ -2596,7 +2599,7 @@ mod tests {
             .collect();
         assert_eq!(
             parses_before, parses_after,
-            "fallback probes and cmap misses must not re-parse ttf_parser::Face"
+            "fallback probes and cmap misses must not re-parse skrifa::FontRef"
         );
     }
 

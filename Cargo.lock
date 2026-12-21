@@ -1932,8 +1932,8 @@ name = "glyph-font"
 version = "0.1.0"
 dependencies = [
  "icu_normalizer",
+ "skrifa",
  "term-cells",
- "ttf-parser",
 ]
 
 [[package]]
