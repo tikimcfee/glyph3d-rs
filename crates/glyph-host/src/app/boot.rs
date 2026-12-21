@@ -374,12 +374,17 @@ impl StageApp {
                 _ => false,
             })
         });
+        let has_saved_local = saved_termd_ids.as_ref().is_some_and(|s| !s.is_empty());
         self.terms.boot = Some(BootPending {
             saved: saved_termd_ids,
             shell_decided: false,
             saved_elsewhere,
         });
-        self.terms.dir.watch(&local);
+        if has_saved_local {
+            self.terms.dir.watch_and_start(&local);
+        } else {
+            self.terms.dir.watch(&local);
+        }
         self.terms.dir.watch_local_groups(None);
         preloaded_state
     }

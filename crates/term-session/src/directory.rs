@@ -217,7 +217,14 @@ impl TerminalDirectory {
 
     /// Starts following `target` (idempotent). Never starts a daemon.
     pub fn watch(&self, target: &Target) {
-        watch(&self.shared, target, true);
+        watch(&self.shared, target, true, false);
+    }
+
+    /// Starts following `target` (idempotent) and asks its controller to start a local daemon
+    /// once if it is not running yet. Remote (`BusStream`) targets are only watched.
+    pub fn watch_and_start(&self, target: &Target) {
+        let start = target.bus_stream_target().is_none();
+        watch(&self.shared, target, true, start);
     }
 
     /// Lists every local group (idempotent): scans the termd socket directory now, then follows
@@ -262,7 +269,7 @@ impl TerminalDirectory {
                     return;
                 };
                 for target in &found {
-                    watch(&shared, target, false);
+                    watch(&shared, target, false, false);
                 }
                 shared.discovered(&found, |k| {
                     matches!(k, Target::Namespace(_) | Target::NamespaceIn { .. })
@@ -287,7 +294,7 @@ impl TerminalDirectory {
             .map(|ns| Target::bus_stream(socket, host, ns))
             .collect();
         for target in &found {
-            watch(&self.shared, target, false);
+            watch(&self.shared, target, false, false);
         }
         let host = host.to_ascii_lowercase();
         self.shared.discovered(&found, |k| {
@@ -906,8 +913,9 @@ fn sorted(mut terms: Vec<TermInfo>) -> Vec<TermInfo> {
 }
 
 /// Watches `key` unless it already is; `pin` marks it asked for by name ([`Place::pinned`]),
-/// under the same lock, so discovery cannot drop it in between.
-fn watch(shared: &Arc<Shared>, key: &Target, pin: bool) {
+/// and `start` asks its controller to start a local daemon if it is not running yet, all
+/// under the same lock so discovery cannot drop it in between.
+fn watch(shared: &Arc<Shared>, key: &Target, pin: bool, start: bool) {
     let changed = {
         let mut st = shared.lock();
         if st.closed {
@@ -915,6 +923,12 @@ fn watch(shared: &Arc<Shared>, key: &Target, pin: bool) {
         }
         if let Some(place) = st.places.get_mut(key) {
             place.pinned |= pin;
+            if start && !place.start_wanted {
+                place.start_wanted = true;
+                if let Some(nudge) = &place.nudge {
+                    nudge.trigger();
+                }
+            }
             return;
         }
         st.next_generation += 1;
@@ -922,6 +936,7 @@ fn watch(shared: &Arc<Shared>, key: &Target, pin: bool) {
         let mut place = Place {
             generation,
             pinned: pin,
+            start_wanted: start,
             ..Place::default()
         };
         let state = match key.resolve_socket() {
@@ -1368,5 +1383,25 @@ mod generation_tests {
         assert_eq!(state(&sh, &key), Some(NsState::Connecting));
         assert!(sh.go_down(&key, new, &err, None));
         assert!(matches!(state(&sh, &key), Some(NsState::Down(_))));
+    }
+
+    #[test]
+    fn watch_and_start_requests_start_for_local_and_updates_existing_place() {
+        let sh = Arc::new(shared());
+        let local = Target::Socket("/nonexistent/g3d-watch-start.sock".into());
+        let gen = place_at(&sh, &local);
+        assert!(!sh.lock().places[&local].start_wanted);
+        watch(&sh, &local, true, true);
+        assert!(sh.lock().places[&local].pinned);
+        assert!(sh.lock().places[&local].start_wanted);
+        assert_eq!(sh.begin_attempt(&local, gen), Some((1, true)));
+        // Consumed by begin_attempt.
+        assert!(!sh.lock().places[&local].start_wanted);
+
+        // Remote BusStream targets never ask to start a local daemon.
+        let remote = Target::bus_stream("/nonexistent/stream.sock", "peer", "agents");
+        let dir = TerminalDirectory::new(HubOptions::default(), Arc::new(|| {}));
+        dir.watch_and_start(&remote);
+        assert!(!dir.shared.lock().places[&remote].start_wanted);
     }
 }
