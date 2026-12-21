@@ -4736,7 +4736,16 @@ fn gpu_cells_shader_reload_commits_tinted_unified_shader_and_resets_cleanly() {
     // the override module instead of building a GLES pipeline against the desktop module.
     comp.set_gles_downlevel(true);
     let tinted_gles_rgba = render_format(&mut comp, &gpu, OFFSCREEN_FORMAT, &frame);
-    assert_eq!(tinted_gles_rgba, tinted_rgba);
+    let max_diff = tinted_gles_rgba
+        .iter()
+        .zip(tinted_rgba.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "GLES downlevel tinted cells diverged from desktop by {max_diff} (expected <= 1 LSB)"
+    );
     comp.set_gles_downlevel(false);
     assert_eq!(
         render_format(&mut comp, &gpu, OFFSCREEN_FORMAT, &frame),

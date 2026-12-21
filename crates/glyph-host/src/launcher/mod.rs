@@ -1637,65 +1637,68 @@ NoDisplay=true
 
         // 2. Verify `Path=` from a scanned `.desktop` entry becomes the child's working directory
         //    and a `*-electron` wrapper receives `<UPPER_SNAKE>_OZONE_PLATFORM=wayland`.
-        let wrapper_bin = root.join("demo-app-electron");
-        fs::write(
-            &wrapper_bin,
-            "#!/bin/sh\nprintf 'CWD=%s\\nOZONE=%s\\nARGS=%s\\n' \"$PWD\" \"${DEMO_APP_ELECTRON_OZONE_PLATFORM:-UNSET}\" \"$*\"\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(
-            apps_dir.join("demo.desktop"),
-            format!(
-                "[Desktop Entry]\nType=Application\nName=Demo\nExec={}\nPath={}\n",
-                wrapper_bin.display(),
-                work_dir.display()
-            ),
-        )
-        .unwrap();
-        let loaded = launcher.refresh(true).to_vec();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].working_dir, Some(work_dir.clone()));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let wrapper_bin = root.join("demo-app-electron");
+            fs::write(
+                &wrapper_bin,
+                "#!/bin/sh\nprintf 'CWD=%s\\nOZONE=%s\\nARGS=%s\\n' \"$PWD\" \"${DEMO_APP_ELECTRON_OZONE_PLATFORM:-UNSET}\" \"$*\"\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&wrapper_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(
+                apps_dir.join("demo.desktop"),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName=Demo\nExec={}\nPath={}\n",
+                    wrapper_bin.display(),
+                    work_dir.display()
+                ),
+            )
+            .unwrap();
+            let loaded = launcher.refresh(true).to_vec();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].working_dir, Some(work_dir.clone()));
 
-        let demo_info = launcher
-            .spawn_isolated_wayland_app(&loaded[0].exec, "glyph-stage-test", None)
-            .expect("spawn demo-app-electron");
-        // SAFETY: `libc::siginfo_t` is a C POD struct whose all-zero representation is valid.
-        let mut siginfo2: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        loop {
-            // SAFETY: valid `siginfo_t` pointer and tracked child PID owned by this process.
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    demo_info.pid as libc::id_t,
-                    &mut siginfo2,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if rc == 0 {
-                break;
+            let demo_info = launcher
+                .spawn_isolated_wayland_app(&loaded[0].exec, "glyph-stage-test", None)
+                .expect("spawn demo-app-electron");
+            // SAFETY: `libc::siginfo_t` is a C POD struct whose all-zero representation is valid.
+            let mut siginfo2: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            loop {
+                // SAFETY: valid `siginfo_t` pointer and tracked child PID owned by this process.
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        demo_info.pid as libc::id_t,
+                        &mut siginfo2,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                assert_eq!(
+                    io::Error::last_os_error().kind(),
+                    io::ErrorKind::Interrupted,
+                    "waitid failed"
+                );
             }
-            assert_eq!(
-                io::Error::last_os_error().kind(),
-                io::ErrorKind::Interrupted,
-                "waitid failed"
+            let demo_exited = launcher.reap();
+            assert_eq!(demo_exited.len(), 1);
+            let demo_tail = demo_exited[0]
+                .stderr_tail
+                .as_deref()
+                .expect("demo log tail");
+            assert!(
+                demo_tail.contains(&format!("CWD={}", work_dir.display())),
+                "{demo_tail:?}"
+            );
+            assert!(demo_tail.contains("OZONE=wayland"), "{demo_tail:?}");
+            assert!(
+                demo_tail.contains("--ozone-platform=wayland"),
+                "{demo_tail:?}"
             );
         }
-        let demo_exited = launcher.reap();
-        assert_eq!(demo_exited.len(), 1);
-        let demo_tail = demo_exited[0]
-            .stderr_tail
-            .as_deref()
-            .expect("demo log tail");
-        assert!(
-            demo_tail.contains(&format!("CWD={}", work_dir.display())),
-            "{demo_tail:?}"
-        );
-        assert!(demo_tail.contains("OZONE=wayland"), "{demo_tail:?}");
-        assert!(
-            demo_tail.contains("--ozone-platform=wayland"),
-            "{demo_tail:?}"
-        );
 
         // 3. Verify `read_log_tail` caps output cleanly on >2 KiB logs.
         let big_log = app_log_dir.join("big-tail-test.log");

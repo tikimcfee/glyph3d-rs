@@ -1642,8 +1642,14 @@ mod fuzz {
 
     /// Whether the server ended `c`: end of stream, with nothing sent first.
     fn ended(c: &mut UnixStream) -> bool {
-        c.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .expect("timeout");
+        // On macOS, setting SO_RCVTIMEO on a UnixStream whose peer has already closed returns
+        // EINVAL (InvalidInput).
+        if let Err(e) = c.set_read_timeout(Some(std::time::Duration::from_secs(10))) {
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                return true;
+            }
+            panic!("timeout: {e:?}");
+        }
         let mut byte = [0u8; 1];
         matches!(c.read(&mut byte), Ok(0))
     }

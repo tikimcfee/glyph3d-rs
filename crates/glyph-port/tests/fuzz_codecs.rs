@@ -598,8 +598,12 @@ fn fuzz_remote_stream_client() {
         let addr = format!("unix:{}", path.display());
         let client = RemoteStreamClient::connect_background(&addr, Arc::new(|| {})).unwrap();
         let (mut s, _) = l.accept().unwrap();
-        let _ = s.write_all(&bytes);
-        drop(s);
+        // Write on a separate thread so a large packet stream cannot deadlock against macOS's
+        // 8 KiB Unix socket buffer while the client reads and writes Acks concurrently.
+        let writer = std::thread::spawn(move || {
+            let _ = s.write_all(&bytes);
+            drop(s);
+        });
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut done = false;
         while Instant::now() < deadline && !done {
@@ -639,6 +643,7 @@ fn fuzz_remote_stream_client() {
             "input {i}: client neither closed nor reported Closed within 5 s"
         );
         drop(client);
+        let _ = writer.join();
         let p = OTHER_THREAD_PANICS.lock().unwrap();
         assert!(
             p.len() == panics_before,

@@ -66,9 +66,16 @@ fn key_chord_supports_all_modifiers_and_roundtrips_display_and_json() {
         ),
     ];
 
+    let sup = KeyChord::super_label_for_macos(cfg!(target_os = "macos"));
     for (chord, expected) in cases {
-        assert_eq!(chord.format_display(), expected);
-        assert_eq!(KeyChord::parse(expected).expect("parse display"), chord);
+        let display_expected = expected.replace("Super", sup);
+        assert_eq!(chord.format_display(), display_expected);
+        assert_eq!(chord.format_canonical(), expected);
+        assert_eq!(
+            KeyChord::parse(&display_expected).expect("parse display"),
+            chord
+        );
+        assert_eq!(KeyChord::parse(expected).expect("parse canonical"), chord);
         let json = serde_json::to_string(&chord).expect("serialize");
         let parsed: KeyChord = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, chord);
@@ -220,14 +227,21 @@ fn live_key_recorder_tracks_held_modifiers_and_key_live_then_commits_on_release(
         shift: true,
         super_key: true,
     }));
-    assert_eq!(rec.live_preview(), "Ctrl + Alt + Shift + Super + ...");
+    let sup = KeyChord::super_label_for_macos(cfg!(target_os = "macos"));
+    assert_eq!(
+        rec.live_preview(),
+        format!("Ctrl + Alt + Shift + {sup} + ...")
+    );
 
     // Press D while all 4 modifiers are held -> displayed live before release!
     assert_eq!(
         rec.on_key_event(Some(KeyCode::KeyD), &Key::Character("d".into()), true),
         RecorderStep::Changed
     );
-    assert_eq!(rec.live_preview(), "Ctrl + Alt + Shift + Super + D");
+    assert_eq!(
+        rec.live_preview(),
+        format!("Ctrl + Alt + Shift + {sup} + D")
+    );
     assert_eq!(rec.display_key_label().as_deref(), Some("D"));
 
     // Release Super BEFORE releasing D -> still commits the full 4-modifier chord!

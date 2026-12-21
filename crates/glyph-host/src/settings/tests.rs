@@ -153,8 +153,9 @@ fn keybindings_recording_shows_live_keys_commits_and_resets_and_blur_cancels() {
     else {
         panic!("expected active recorder");
     };
+    let sup = KeyChord::super_label_for_macos(cfg!(target_os = "macos"));
     assert!(rec_m.ctrl_held && rec_m.alt_held && rec_m.super_held && !rec_m.shift_held);
-    assert_eq!(rec_m.live_preview, "Ctrl + Alt + Super + ...");
+    assert_eq!(rec_m.live_preview, format!("Ctrl + Alt + {sup} + ..."));
 
     // Press H -> live preview includes H, draw list validates cleanly.
     assert_eq!(
@@ -191,7 +192,7 @@ fn keybindings_recording_shows_live_keys_commits_and_resets_and_blur_cancels() {
     assert!(!win.is_recording());
     assert_eq!(
         reg.display_for(KeybindAction::FocusLeft),
-        "Ctrl+Alt+Super+H"
+        format!("Ctrl+Alt+{sup}+H")
     );
 
     // Reset FocusLeft restores default.

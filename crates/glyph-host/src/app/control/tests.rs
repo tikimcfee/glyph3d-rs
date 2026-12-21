@@ -158,15 +158,20 @@ fn remote_commands_open_a_window_or_fail_without_one() {
 fn spawn_and_kill_app_fail_without_wayland_or_a_tracked_pid() {
     let dir = private_dir("ctl-app");
     let mut app = test_app(&dir.0);
-    let (resp, mutated) = send(
-        &mut app,
-        ControlCommand::SpawnApp {
-            argv: vec!["true".to_owned()],
-            title: None,
-        },
-    );
-    assert!(!resp.ok && !mutated);
-    assert!(app.diagnostics.last_error().is_some());
+    // On macOS, launch_wayland_app falls back to native app spawning without a nested Wayland
+    // compositor; on Linux/other platforms it fails cleanly when Wayland is down.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (resp, mutated) = send(
+            &mut app,
+            ControlCommand::SpawnApp {
+                argv: vec!["true".to_owned()],
+                title: None,
+            },
+        );
+        assert!(!resp.ok && !mutated);
+        assert!(app.diagnostics.last_error().is_some());
+    }
     let (resp, mutated) = send(&mut app, ControlCommand::KillApp { pid: u32::MAX });
     assert!(!resp.ok && !mutated);
 }

@@ -4802,8 +4802,8 @@ mod tests {
 
         use glyph_port::{decode_request, WmEvent, CONTROL_VERSION};
 
-        let dir = std::env::temp_dir().join(format!(
-            "stagectl-tour-test-{}-{}",
+        let dir = PathBuf::from("/tmp").join(format!(
+            "g3d-tour-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

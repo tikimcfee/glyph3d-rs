@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -650,19 +650,69 @@ impl RemoteEventQueue {
     }
 }
 
+/// Bounded, event-driven outbound packet queue with explicit close wake so the writer thread
+/// always exits promptly when either the reader loop finishes or the client is dropped (even if
+/// the queue is full).
+#[derive(Default)]
+struct OutboundQueue {
+    items: VecDeque<RemotePacket>,
+    closed: bool,
+}
+
+fn push_outbound(queue: &(Mutex<OutboundQueue>, Condvar), packet: RemotePacket) -> bool {
+    let mut q = queue
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if q.closed || q.items.len() >= OUTBOUND_QUEUE_CAP {
+        return false;
+    }
+    q.items.push_back(packet);
+    queue.1.notify_one();
+    true
+}
+
+fn close_outbound(queue: &(Mutex<OutboundQueue>, Condvar)) {
+    let mut q = queue
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    q.closed = true;
+    queue.1.notify_all();
+}
+
+fn pop_outbound(queue: &(Mutex<OutboundQueue>, Condvar)) -> Option<RemotePacket> {
+    let mut q = queue
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(packet) = q.items.pop_front() {
+            return Some(packet);
+        }
+        if q.closed {
+            return None;
+        }
+        q = queue
+            .1
+            .wait(q)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 /// Host-side client for a framed remote pixel stream over TCP (`host:port`) or Unix socket
 /// (`unix:/path` or `/path`).
 ///
 /// Decodes incoming `Raw` and `Rle4` frames on a background thread into a latest-frame-wins
 /// coalescing mailbox and routes outbound `Configure` / `Input` / `Close` / `Ack` packets over
-/// a bounded channel.
+/// a bounded queue.
 pub struct RemoteStreamClient {
     addr: String,
     transport_ctl: Arc<Mutex<Option<RemoteTransport>>>,
     shutdown: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     events: Arc<(Mutex<RemoteEventQueue>, Condvar)>,
-    outbound_tx: Option<mpsc::SyncSender<RemotePacket>>,
+    outbound: Arc<(Mutex<OutboundQueue>, Condvar)>,
     reader_thread: Option<JoinHandle<()>>,
     writer_thread: Option<JoinHandle<()>>,
 }
@@ -681,13 +731,13 @@ impl RemoteStreamClient {
         let shutdown = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         let events = Arc::new((Mutex::new(RemoteEventQueue::default()), Condvar::new()));
-        let (outbound_tx, outbound_rx) = mpsc::sync_channel::<RemotePacket>(OUTBOUND_QUEUE_CAP);
+        let outbound = Arc::new((Mutex::new(OutboundQueue::default()), Condvar::new()));
 
         let transport_bg = Arc::clone(&transport_ctl);
         let shutdown_bg = Arc::clone(&shutdown);
         let closed_bg = Arc::clone(&closed);
         let events_bg = Arc::clone(&events);
-        let outbound_r = outbound_tx.clone();
+        let outbound_bg = Arc::clone(&outbound);
         let addr_bg = addr_owned.clone();
 
         let reader_thread = thread::Builder::new()
@@ -744,10 +794,11 @@ impl RemoteStreamClient {
 
                 let shutdown_w = Arc::clone(&shutdown_bg);
                 let closed_w = Arc::clone(&closed_bg);
+                let outbound_w = Arc::clone(&outbound_bg);
                 let writer_join = thread::Builder::new()
                     .name("glyph-port-remote-writer".to_owned())
                     .spawn(move || {
-                        while let Ok(packet) = outbound_rx.recv() {
+                        while let Some(packet) = pop_outbound(&outbound_w) {
                             if shutdown_w.load(Ordering::Acquire) {
                                 break;
                             }
@@ -769,9 +820,10 @@ impl RemoteStreamClient {
                     shutdown_bg,
                     closed_bg,
                     events_bg,
-                    outbound_r,
+                    Arc::clone(&outbound_bg),
                     wake,
                 );
+                close_outbound(&outbound_bg);
                 if let Some(j) = writer_join {
                     let _ = j.join();
                 }
@@ -784,7 +836,7 @@ impl RemoteStreamClient {
             shutdown,
             closed,
             events,
-            outbound_tx: Some(outbound_tx),
+            outbound,
             reader_thread: Some(reader_thread),
             writer_thread: None,
         })
@@ -837,9 +889,7 @@ impl RemoteStreamClient {
 
     /// Queue any [`RemotePacket`] for non-blocking delivery to the remote peer.
     pub fn send(&self, packet: RemotePacket) -> bool {
-        self.outbound_tx
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(packet).is_ok())
+        push_outbound(&self.outbound, packet)
     }
 
     /// Ask the remote producer to resize its stream to `width x height`.
@@ -862,7 +912,7 @@ impl Drop for RemoteStreamClient {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.closed.store(true, Ordering::Release);
-        drop(self.outbound_tx.take());
+        close_outbound(&self.outbound);
         let connected = if let Ok(guard) = self.transport_ctl.lock() {
             if let Some(t) = guard.as_ref() {
                 let _ = t.shutdown(Shutdown::Both);
@@ -951,7 +1001,7 @@ fn reader_loop(
     shutdown: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     events: Arc<(Mutex<RemoteEventQueue>, Condvar)>,
-    outbound_tx: mpsc::SyncSender<RemotePacket>,
+    outbound: Arc<(Mutex<OutboundQueue>, Condvar)>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut reader = ShutdownReader {
@@ -983,7 +1033,7 @@ fn reader_loop(
             }) => {
                 match decode_remote_frame(width, height, format, premultiplied, encoding, payload) {
                     Ok(frame) => {
-                        let _ = outbound_tx.try_send(RemotePacket::Ack { serial });
+                        let _ = push_outbound(&outbound, RemotePacket::Ack { serial });
                         push_remote_event(
                             &events,
                             RemoteStreamEvent::Frame { serial, frame },
@@ -994,7 +1044,7 @@ fn reader_loop(
                 }
             }
             Ok(RemotePacket::Ping { nonce }) => {
-                let _ = outbound_tx.try_send(RemotePacket::Pong { nonce });
+                let _ = push_outbound(&outbound, RemotePacket::Pong { nonce });
             }
             Ok(RemotePacket::Pong { nonce }) => {
                 push_remote_event(&events, RemoteStreamEvent::Pong { nonce }, &*wake);
@@ -1035,6 +1085,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::mpsc;
 
     use crate::surface::{ContentKind, Modifiers, MouseButton};
 
