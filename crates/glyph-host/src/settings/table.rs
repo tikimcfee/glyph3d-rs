@@ -213,6 +213,7 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, i| {
                 if let Ok(bundle) = resolve_theme_bundle(THEME_PRESET_NAMES[i]) {
                     let scope = c.theme_apply_scope;
+                    // Advance the label so cycling works in every scope; apply_to isolates colors.
                     c.theme_preset = Some(bundle.name.to_owned());
                     bundle.apply_to(c, scope);
                 }
@@ -221,6 +222,14 @@ pub static SETTINGS: &[Setting] = &[
             reset: Some(|c, d| {
                 c.theme_preset.clone_from(&d.theme_preset);
                 copy_theme_colors(&mut c.theme, &d.theme);
+                c.compose.clear_color = d.compose.clear_color;
+                c.compose.floor_grid_color = d.compose.floor_grid_color;
+                c.terminal.override_colors = d.terminal.override_colors;
+                c.terminal.bg_color = d.terminal.bg_color;
+                c.terminal.fg_color = d.terminal.fg_color;
+                c.terminal.cursor_color = d.terminal.cursor_color;
+                c.terminal.selection_bg = d.terminal.selection_bg;
+                c.terminal.selection_fg = d.terminal.selection_fg;
             }),
         },
     },
@@ -1277,6 +1286,7 @@ fn baseline(cfg: &Cfg, defaults: &Cfg) -> Cfg {
         base.theme = bundle.theme;
         base.compose.clear_color = bundle.clear_color;
         base.compose.floor_grid_color = bundle.floor_grid_color;
+        base.terminal.override_colors = true;
         base.terminal.bg_color = bundle.terminal_bg;
         base.terminal.fg_color = bundle.terminal_fg;
         base.terminal.cursor_color = bundle.terminal_cursor;

@@ -641,9 +641,10 @@ impl StageConfigPatch {
     pub fn apply_to(&self, base: &StageLiveConfig) -> Result<StageLiveConfig, String> {
         let mut tree = config_tree(base)?;
         if let Some(name) = &self.theme_preset {
-            let (canon, tokens) = resolve_theme_preset(name)?;
-            tree["theme_preset"] = Value::from(canon);
-            tree["theme"] = serde_json::to_value(tokens).map_err(|e| e.to_string())?;
+            let bundle = resolve_theme_bundle(name)?;
+            let mut patched = base.clone();
+            bundle.apply_to(&mut patched, ThemeApplyScope::All);
+            tree = config_tree(&patched)?;
         }
         for (key, value) in &self.fields {
             merge_json(&mut tree[key.as_str()], value);
@@ -1716,5 +1717,25 @@ mod tests {
         assert_eq!(all.terminal.cursor_color, nord.terminal_cursor);
         assert_eq!(all.terminal.selection_bg, nord.terminal_selection_bg);
         assert_eq!(all.terminal.selection_fg, nord.terminal_selection_fg);
+    }
+
+    #[test]
+    fn patch_theme_preset_applies_full_bundle_and_respects_overrides() {
+        let base = StageLiveConfig::default();
+        let val = serde_json::json!({
+            "theme_preset": "nord",
+            "terminal": { "bg_color": [0.1, 0.2, 0.3, 1.0] }
+        });
+        let patch = StageConfigPatch::from_json_value(val).expect("parse");
+        let next = patch.apply_to(&base).expect("apply");
+        let nord = resolve_theme_bundle("nord").expect("nord");
+        assert_eq!(next.theme_preset.as_deref(), Some("nord"));
+        assert_eq!(next.theme, nord.theme);
+        assert_eq!(next.compose.clear_color, nord.clear_color);
+        assert_eq!(next.compose.floor_grid_color, nord.floor_grid_color);
+        assert!(next.terminal.override_colors);
+        assert_eq!(next.terminal.bg_color, [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(next.terminal.fg_color, nord.terminal_fg);
+        assert_eq!(next.terminal.cursor_color, nord.terminal_cursor);
     }
 }

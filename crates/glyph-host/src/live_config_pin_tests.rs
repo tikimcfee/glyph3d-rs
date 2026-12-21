@@ -102,11 +102,10 @@ fn hex(s: &str) -> Color {
 
 /// What [`full_file`] must load as, built field by field.
 fn full_expected() -> StageLiveConfig {
-    let mut c = StageLiveConfig {
-        theme_preset: Some("warm".to_owned()),
-        theme: ThemeTokens::warm(),
-        ..StageLiveConfig::default()
-    };
+    let mut c = StageLiveConfig::default();
+    resolve_theme_bundle("warm")
+        .unwrap()
+        .apply_to(&mut c, ThemeApplyScope::All);
     let t = &mut c.theme;
     t.bg_bar = hex("#101112");
     t.bg_panel = Color::rgba(0.1, 0.2, 0.3, 0.9);
