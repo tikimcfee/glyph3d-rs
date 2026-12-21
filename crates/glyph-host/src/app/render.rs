@@ -206,7 +206,8 @@ pub(super) struct AcquireRecovery {
 pub(super) struct OutputRenderPreflight {
     /// Whether `render_output` must reconfigure the swapchain surface *before* calling
     /// `get_current_texture()` (recovery retry after an acquire give-up on `Lost`, `Outdated`, or
-    /// `Validation`, unless `ScreenSet::resize` already reconfigured the surface).
+    /// `Validation`, or a deferred swapchain config update such as `frame_latency` applied while
+    /// non-renderable, unless `ScreenSet::resize` already reconfigured the surface).
     pub(super) reconfigure_before_acquire: bool,
 }
 
@@ -257,7 +258,8 @@ pub(super) fn begin_output_render(
     if let Some(ev) = state.arm_os_redraw_recovery_retry() {
         logs.push(ev);
     }
-    let reconfigure_before_acquire = std::mem::take(&mut state.reconfigure_before_retry);
+    let reconfigure_before_acquire = std::mem::take(&mut state.reconfigure_before_retry)
+        | std::mem::take(&mut state.reconfigure_pending);
     Some(OutputRenderPreflight {
         reconfigure_before_acquire,
     })
@@ -1243,6 +1245,9 @@ impl StageApp {
         for ev in logs {
             log_acquire_event(output_id, ev);
         }
+        if preflight.is_none() {
+            self.clear_pending_latencies_for_output(output_id);
+        }
         preflight
     }
 
@@ -1295,6 +1300,9 @@ impl StageApp {
         };
         for ev in logs {
             log_acquire_event(output_id, ev);
+        }
+        if !self.screens.is_output_renderable(output_id) {
+            self.clear_pending_latencies_for_output(output_id);
         }
         if recovery.reconfigure {
             self.reconfigure_output_surface(output_id);
@@ -1513,6 +1521,7 @@ impl StageApp {
         let presented_at = Instant::now();
         self.screens.note_output_presented(output_id);
         self.grant_presented_terminals(prepared, presented_at, true);
+        self.clear_pending_latencies_for_hidden_on_output(output_id);
 
         let rel_t0 = Instant::now();
         self.flush_completed_gpu_releases();
@@ -2388,5 +2397,129 @@ mod tests {
         let (redraw, _) = state.on_resized((1400, 900), true, false);
         assert!(redraw);
         assert!(!state.reconfigure_before_retry);
+    }
+
+    #[test]
+    fn deferred_frame_latency_reconfigures_in_begin_output_render_and_clears_on_resize() {
+        let dir = ScratchDir::new("deferred-frame-latency");
+        let mut app = crate::app::control::tests::test_app(&dir.0);
+        let out_a = *app.wm.outputs.keys().next().expect("output A");
+        app.screens.register_test_output(out_a, (1280, 800));
+        let t0 = Instant::now();
+        app.screens
+            .set_test_output_pacing(out_a, true, std::time::Duration::from_micros(16_667));
+        assert!(app.present_output_at_for_test(out_a, t0).is_some());
+        assert!(app.screens.next_slot(out_a).is_some());
+        assert!(!app.screens.is_reconfigure_pending(out_a));
+
+        // 1. Occluded output: `set_frame_latency` clears `next_slot` and latches
+        //    `reconfigure_pending`; `begin_output_render` while occluded skips and preserves it;
+        //    un-occluding + presenting consumes it right before acquire (exactly once).
+        app.on_output_occluded(out_a, true);
+        assert!(app.screens.set_frame_latency(None, 1));
+        assert_eq!(app.screens.next_slot(out_a), None);
+        assert!(app.screens.is_reconfigure_pending(out_a));
+        assert_eq!(app.render_output_preflight(out_a), None);
+        assert!(
+            app.screens.is_reconfigure_pending(out_a),
+            "non-renderable preflight must preserve reconfigure_pending"
+        );
+
+        let reconf_before = app.screens.pre_acquire_reconfigures(out_a);
+        app.on_output_occluded(out_a, false);
+        assert!(app.screens.is_reconfigure_pending(out_a));
+        assert!(app.present_output_at_for_test(out_a, t0).is_some());
+        assert_eq!(
+            app.screens.pre_acquire_reconfigures(out_a),
+            reconf_before + 1,
+            "begin_output_render must consume reconfigure_pending before acquire"
+        );
+        assert!(!app.screens.is_reconfigure_pending(out_a));
+        // Next present must NOT reconfigure again.
+        assert!(app.present_output_at_for_test(out_a, t0).is_some());
+        assert_eq!(
+            app.screens.pre_acquire_reconfigures(out_a),
+            reconf_before + 1
+        );
+
+        // 2. `0x0` output: `set_frame_latency` latches `reconfigure_pending`, and a non-zero
+        //    resize (`ScreenSet::resize`, `already_reconfigured = true`) clears it without a
+        //    redundant second reconfigure in `begin_output_render`.
+        app.on_output_resized_for_test(out_a, (0, 0), None);
+        assert!(app.screens.set_frame_latency(None, 3));
+        assert!(app.screens.is_reconfigure_pending(out_a));
+        assert_eq!(app.render_output_preflight(out_a), None);
+        assert!(app.screens.is_reconfigure_pending(out_a));
+
+        let reconf_before_resize = app.screens.pre_acquire_reconfigures(out_a);
+        app.on_output_resized_for_test(out_a, (1280, 800), None);
+        assert!(
+            !app.screens.is_reconfigure_pending(out_a),
+            "non-zero resize must clear reconfigure_pending"
+        );
+        assert!(app.present_output_at_for_test(out_a, t0).is_some());
+        assert_eq!(
+            app.screens.pre_acquire_reconfigures(out_a),
+            reconf_before_resize,
+            "already-reconfigured resize must not trigger a second pre-acquire reconfigure"
+        );
+
+        // 3. `0x0` output restored WITHOUT a resize event (live size returns non-zero before
+        //    `RedrawRequested`): `begin_output_render` consumes `reconfigure_pending`.
+        app.screens.set_test_inner_size(out_a, (0, 0));
+        assert!(app.screens.set_frame_latency(None, 1));
+        assert!(app.screens.is_reconfigure_pending(out_a));
+        app.screens.set_test_inner_size(out_a, (1280, 800));
+        let reconf_before_direct = app.screens.pre_acquire_reconfigures(out_a);
+        assert!(app.present_output_at_for_test(out_a, t0).is_some());
+        assert_eq!(
+            app.screens.pre_acquire_reconfigures(out_a),
+            reconf_before_direct + 1
+        );
+        assert!(!app.screens.is_reconfigure_pending(out_a));
+
+        // 4. `acquire_hold = Some(AcquireHoldCause::Occluded)`: `reconfigure_before_retry` is
+        //    `false` per R4, but a deferred `set_frame_latency` latches `reconfigure_pending`,
+        //    survives `AcquireHoldCause::Occluded` recovery retries, and reconfigures right
+        //    before `get_current_texture()` in `begin_output_render`.
+        let _ = app
+            .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Occluded)
+            .expect("enters Occluded acquire hold");
+        assert_eq!(
+            app.screens.acquire_hold_cause(out_a),
+            Some(AcquireHoldCause::Occluded)
+        );
+        assert!(app.screens.set_frame_latency(None, 2));
+        assert!(app.screens.is_reconfigure_pending(out_a));
+
+        // Un-occlude arms an Occluded recovery retry (`reconfigure_before_retry == false`),
+        // preserving `reconfigure_pending == true` until `begin_output_render` runs.
+        let reconf_before_held = app.screens.pre_acquire_reconfigures(out_a);
+        app.on_output_occluded(out_a, false);
+        assert!(app.screens.is_reconfigure_pending(out_a));
+        let mut logs = Vec::new();
+        let preflight = begin_output_render(
+            app.screens.draw_state_mut(out_a).expect("draw state"),
+            &mut logs,
+        )
+        .expect("renderable retry runs");
+        assert!(
+            preflight.reconfigure_before_acquire,
+            "Occluded hold recovery must still apply deferred frame_latency reconfigure"
+        );
+        assert!(!app.screens.is_reconfigure_pending(out_a));
+        // Confirm full `present_output_at_for_test` path increments `pre_acquire_reconfigures`
+        // when triggered directly by OS redraw out of `AcquireHoldCause::Occluded`.
+        let _ = app.screens.draw_state_mut(out_a).map(|st| {
+            let _ = st.enter_acquire_hold(AcquireHoldCause::Occluded);
+        });
+        assert!(app.screens.set_frame_latency(None, 3));
+        assert!(app.screens.is_reconfigure_pending(out_a));
+        assert!(app.present_output_at_for_test(out_a, t0).is_some());
+        assert_eq!(
+            app.screens.pre_acquire_reconfigures(out_a),
+            reconf_before_held + 1
+        );
+        assert!(!app.screens.is_reconfigure_pending(out_a));
     }
 }

@@ -82,8 +82,9 @@ pub enum RedrawSchedule {
     /// Output is renderable and paced with `now < slot`: `needs_redraw` stays `true`, OS
     /// `request_redraw()` is deferred until `slot`.
     Gated(Instant),
-    /// Output is occluded, `0x0`, or `acquire_held`: `needs_redraw` is cleared and no redraw is
-    /// requested.
+    /// No new OS `request_redraw()` is needed: either the output is occluded, `0x0`, or
+    /// `acquire_held` (with `needs_redraw` cleared), or an unpaced redraw is already in flight
+    /// and this event-driven mark coalesced into it without deferring.
     Skip,
 }
 
@@ -236,6 +237,12 @@ pub struct OutputDrawState {
     /// recover on the first recovery retry, while skipping redundant reconfigures for `Occluded`
     /// or after `ScreenSet::resize` already reconfigured the surface).
     pub reconfigure_before_retry: bool,
+    /// True when a deferred swapchain configuration change (such as `desired_maximum_frame_latency`
+    /// updated while this output was `0x0`, occluded, or in `acquire_hold`) must be applied right
+    /// before `get_current_texture()` once the output becomes renderable again. Preserved across
+    /// `AcquireHoldCause::Occluded` recovery retries, cleared on `ScreenSet::resize` (which
+    /// already reconfigures), and consumed in `begin_output_render`.
+    pub reconfigure_pending: bool,
     /// Number of pre-acquire recovery reconfigures executed on this output.
     pub pre_acquire_reconfigures: u64,
     /// Cached display refresh interval for this output (refreshed on open, resize, scale change,
@@ -278,6 +285,7 @@ impl OutputDrawState {
             acquire_retry_once: false,
             acquire_retry_cause: None,
             reconfigure_before_retry: false,
+            reconfigure_pending: false,
             pre_acquire_reconfigures: 0,
             refresh_interval,
             pacing_enabled,
@@ -369,6 +377,9 @@ impl OutputDrawState {
         self.acquire_retry_cause = Some(cause);
         self.reconfigure_before_retry =
             !already_reconfigured && cause.needs_reconfigure_before_retry();
+        if already_reconfigured {
+            self.reconfigure_pending = false;
+        }
         self.next_slot = None;
         let redraw = self.mark_redraw_unpaced();
         (redraw, Some(AcquireLogEvent::HoldLeft { cause, trigger }))
@@ -403,13 +414,46 @@ impl OutputDrawState {
         }
     }
 
+    /// Apply a live swapchain configuration update (such as `desired_maximum_frame_latency`):
+    /// syncs `inner_size` from `live_size` and clears `next_slot` unconditionally.
+    ///
+    /// Returns `true` when the caller may call `surface.configure` immediately (GPU present,
+    /// output renderable, and both `live_size` and `config_size` non-zero), clearing
+    /// `reconfigure_pending`; otherwise latches `reconfigure_pending = true` so
+    /// `ScreenSet::resize` or `begin_output_render` applies the update once renderable again.
+    pub fn apply_surface_config_update(
+        &mut self,
+        live_size: (u32, u32),
+        config_size: (u32, u32),
+        has_gpu: bool,
+    ) -> bool {
+        self.inner_size = live_size;
+        self.next_slot = None;
+        let can_configure = has_gpu
+            && self.is_renderable()
+            && live_size.0 > 0
+            && live_size.1 > 0
+            && config_size.0 > 0
+            && config_size.1 > 0;
+        if can_configure {
+            self.reconfigure_pending = false;
+            true
+        } else {
+            self.reconfigure_pending = true;
+            false
+        }
+    }
+
     /// Schedule an event-driven redraw at `now`.
     ///
     /// - Occluded, `0x0`, or acquire-held outputs return [`RedrawSchedule::Skip`] and clear
     ///   `needs_redraw`.
-    /// - Paced outputs with `now < next_slot` latch `needs_redraw = true` and
-    ///   `redraw_deferred = true` (unless an unpaced OS redraw is already pending), suppress OS
-    ///   `request_redraw()`, increment `gated_redraws`, and return [`RedrawSchedule::Gated`].
+    /// - Paced outputs with `now < next_slot`:
+    ///   - When an unpaced redraw is already in flight (`needs_redraw && !redraw_deferred`),
+    ///     coalesces into it and returns [`RedrawSchedule::Skip`] without deferring or
+    ///     incrementing `gated_redraws`.
+    ///   - Otherwise latches `needs_redraw = true` and `redraw_deferred = true`, suppresses OS
+    ///     `request_redraw()`, increments `gated_redraws`, and returns [`RedrawSchedule::Gated`].
     /// - Otherwise sets `needs_redraw = true`, clears `redraw_deferred`, increments
     ///   `redraw_requests`, and returns [`RedrawSchedule::Request`].
     pub fn mark_redraw_at(&mut self, now: Instant) -> RedrawSchedule {
@@ -421,11 +465,11 @@ impl OutputDrawState {
         if self.pacing_enabled {
             if let Some(slot) = self.next_slot {
                 if now < slot {
-                    let already_requested = self.needs_redraw && !self.redraw_deferred;
-                    self.needs_redraw = true;
-                    if !already_requested {
-                        self.redraw_deferred = true;
+                    if self.needs_redraw && !self.redraw_deferred {
+                        return RedrawSchedule::Skip;
                     }
+                    self.needs_redraw = true;
+                    self.redraw_deferred = true;
                     self.gated_redraws = self.gated_redraws.saturating_add(1);
                     return RedrawSchedule::Gated(slot);
                 }
@@ -538,6 +582,9 @@ impl OutputDrawState {
                 self.redraw_deferred = false;
             }
             return (false, events);
+        }
+        if already_reconfigured {
+            self.reconfigure_pending = false;
         }
         if self.acquire_hold.is_some() {
             let (redraw, ev) = self.request_acquire_recovery_retry(trigger, already_reconfigured);
@@ -738,8 +785,14 @@ impl ScreenSet {
         self.frame_latency
     }
 
-    /// Update `desired_maximum_frame_latency` (`1..=3`) for future and live outputs, reconfiguring
-    /// every open swapchain surface when the value actually changes. Returns `true` when changed.
+    /// Update `desired_maximum_frame_latency` (`1..=3`) for future and live outputs.
+    ///
+    /// Always updates `screen.config.desired_maximum_frame_latency` and clears `state.next_slot`.
+    /// Calls `screen.surface.configure` only on renderable outputs whose live `window.inner_size()`
+    /// and `screen.config` dimensions are both non-zero; skipped outputs (`0x0`/minimized,
+    /// occluded, or `acquire_hold`) latch `reconfigure_pending` on their [`OutputDrawState`] so
+    /// `ScreenSet::resize` or `begin_output_render` reconfigures the swapchain once renderable
+    /// again. Returns `true` when the clamped value changed.
     pub fn set_frame_latency(&mut self, gpu: Option<&GpuContext>, frame_latency: u32) -> bool {
         let clamped = clamp_frame_latency(frame_latency);
         if self.frame_latency == clamped {
@@ -748,11 +801,26 @@ impl ScreenSet {
         self.frame_latency = clamped;
         for (output_id, screen) in &mut self.screens {
             screen.config.desired_maximum_frame_latency = clamped;
-            if let Some(gpu) = gpu {
-                screen.surface.configure(&gpu.device, &screen.config);
+            let live_size = screen.window.inner_size();
+            let config_size = (screen.config.width, screen.config.height);
+            let configure_now = self.draw_states.get_mut(output_id).is_some_and(|state| {
+                state.apply_surface_config_update(
+                    (live_size.width, live_size.height),
+                    config_size,
+                    gpu.is_some(),
+                )
+            });
+            if configure_now {
+                if let Some(gpu) = gpu {
+                    screen.surface.configure(&gpu.device, &screen.config);
+                }
             }
-            if let Some(state) = self.draw_states.get_mut(output_id) {
-                state.next_slot = None;
+        }
+        #[cfg(test)]
+        for (output_id, state) in &mut self.draw_states {
+            if !self.screens.contains_key(output_id) {
+                let size = state.inner_size;
+                let _ = state.apply_surface_config_update(size, size, gpu.is_some());
             }
         }
         true
@@ -1393,6 +1461,14 @@ impl ScreenSet {
         self.draw_states.get(&output_id).and_then(|s| s.next_slot)
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_reconfigure_pending(&self, output_id: OutputId) -> bool {
+        self.draw_states
+            .get(&output_id)
+            .is_some_and(|s| s.reconfigure_pending)
+    }
+
     /// Opt a headless test output into real `target_camera` / `camera` tracking so OS-resize
     /// camera snap tests exercise the production `sync_output_camera_target` + `snap_camera` path.
     #[cfg(test)]
@@ -1969,6 +2045,19 @@ mod tests {
         assert_eq!(st.deferred_redraw_deadline(), None);
         assert!(t1 + Duration::from_millis(5) < slot1);
 
+        // Event mark while an unpaced redraw is already in flight coalesces cleanly:
+        // returns Skip without deferring or incrementing gated_redraws.
+        let gated_before_coalesce = st.gated_redraws;
+        let req_before_coalesce = st.redraw_requests;
+        assert_eq!(
+            st.mark_redraw_at(t1 + Duration::from_millis(5)),
+            RedrawSchedule::Skip
+        );
+        assert!(st.needs_redraw && !st.redraw_deferred);
+        assert_eq!(st.gated_redraws, gated_before_coalesce);
+        assert_eq!(st.redraw_requests, req_before_coalesce);
+        assert_eq!(st.deferred_redraw_deadline(), None);
+
         // Occluding a deferred output clears needs_redraw, redraw_deferred, and next_slot.
         let t2 = slot1 + Duration::from_millis(2);
         st.note_acquire_completed_at(t2);
@@ -2022,5 +2111,105 @@ mod tests {
         );
         assert!(screens.set_frame_latency(None, 5));
         assert_eq!(screens.frame_latency(), 3);
+    }
+
+    #[test]
+    fn surface_config_update_defers_non_renderable_outputs_and_clears_on_resize() {
+        let t0 = Instant::now();
+        let interval = Duration::from_micros(16_667);
+
+        // 1. Renderable output with non-zero live & config sizes configures immediately.
+        let mut live = OutputDrawState::new_with_pacing((1280, 800), interval, true);
+        live.note_acquire_completed_at(t0);
+        live.reconfigure_pending = true;
+        assert!(live.apply_surface_config_update((1280, 800), (1280, 800), true));
+        assert_eq!(live.next_slot, None);
+        assert!(!live.reconfigure_pending);
+
+        // 2. Minimized (`0x0`) live window with stale non-zero `screen.config` MUST defer,
+        //    sync `inner_size` to `(0, 0)`, clear `next_slot`, and latch `reconfigure_pending`.
+        let mut minimized = OutputDrawState::new_with_pacing((1280, 800), interval, true);
+        minimized.note_acquire_completed_at(t0);
+        assert!(!minimized.apply_surface_config_update((0, 0), (1280, 800), true));
+        assert_eq!(minimized.inner_size, (0, 0));
+        assert_eq!(minimized.next_slot, None);
+        assert!(minimized.reconfigure_pending);
+
+        // Another 0x0 resize keeps `reconfigure_pending` latched.
+        let (redraw_zero, _) = minimized.on_resized((0, 0), false, false);
+        assert!(!redraw_zero);
+        assert!(minimized.reconfigure_pending);
+
+        // Non-zero `ScreenSet::resize` (`already_reconfigured = true`) clears `reconfigure_pending`.
+        let (redraw_restore, _) = minimized.on_resized((1280, 800), false, true);
+        assert!(redraw_restore);
+        assert!(!minimized.reconfigure_pending);
+
+        // 3. Stale `0x0` config dimensions with non-zero live size also defer safely.
+        let mut zero_cfg = OutputDrawState::new_with_pacing((1280, 800), interval, true);
+        zero_cfg.note_acquire_completed_at(t0);
+        assert!(!zero_cfg.apply_surface_config_update((1280, 800), (0, 0), true));
+        assert_eq!(zero_cfg.next_slot, None);
+        assert!(zero_cfg.reconfigure_pending);
+
+        // 4. Occluded output MUST NOT configure live; preserves `reconfigure_pending` through
+        //    un-occlude until `begin_output_render` or `ScreenSet::resize` consumes it.
+        let mut occ = OutputDrawState::new_with_pacing((1280, 800), interval, true);
+        occ.note_acquire_completed_at(t0);
+        let _ = occ.set_occluded(true);
+        assert!(!occ.apply_surface_config_update((1280, 800), (1280, 800), true));
+        assert_eq!(occ.next_slot, None);
+        assert!(occ.reconfigure_pending);
+        let (redraw_unocc, _) = occ.set_occluded(false);
+        assert!(redraw_unocc);
+        assert!(
+            occ.reconfigure_pending,
+            "un-occluding must preserve reconfigure_pending for begin_output_render"
+        );
+
+        // 5. `acquire_hold = Some(AcquireHoldCause::Occluded)` MUST NOT configure live, and
+        //    `reconfigure_pending` must survive `AcquireHoldCause::Occluded` recovery retries
+        //    (both `request_acquire_recovery_retry` and `arm_os_redraw_recovery_retry` + mid-retry
+        //    re-hold), while clearing on `on_resized(..., already_reconfigured = true)`.
+        let mut held = OutputDrawState::new_with_pacing((1280, 800), interval, true);
+        held.note_acquire_completed_at(t0);
+        let _ = held.enter_acquire_hold(AcquireHoldCause::Occluded);
+        assert!(!held.reconfigure_before_retry);
+        assert!(!held.apply_surface_config_update((1280, 800), (1280, 800), true));
+        assert_eq!(held.next_slot, None);
+        assert!(held.reconfigure_pending);
+
+        // Recovery retry via un-occlude / input does NOT clear `reconfigure_pending`.
+        let (retry_redraw, _) = held.request_acquire_recovery_retry("input", false);
+        assert!(retry_redraw);
+        assert!(!held.reconfigure_before_retry);
+        assert!(
+            held.reconfigure_pending,
+            "AcquireHoldCause::Occluded recovery retry must preserve reconfigure_pending"
+        );
+
+        // Mid-retry occlusion re-enters `AcquireHoldCause::Occluded` preserving `reconfigure_pending`.
+        let _ = held.set_occluded(true);
+        assert_eq!(held.acquire_hold, Some(AcquireHoldCause::Occluded));
+        assert!(held.reconfigure_pending);
+        let _ = held.set_occluded(false);
+        assert!(held.acquire_retry_once);
+        assert!(held.reconfigure_pending);
+
+        // OS-redraw recovery from `AcquireHoldCause::Occluded` also preserves `reconfigure_pending`.
+        let _ = held.enter_acquire_hold(AcquireHoldCause::Occluded);
+        assert!(held.arm_os_redraw_recovery_retry().is_some());
+        assert!(!held.reconfigure_before_retry);
+        assert!(held.reconfigure_pending);
+
+        // Re-entering hold and resizing with `already_reconfigured = true` clears `reconfigure_pending`.
+        let _ = held.enter_acquire_hold(AcquireHoldCause::Occluded);
+        let (resize_redraw, _) = held.on_resized((1440, 900), false, true);
+        assert!(resize_redraw);
+        assert!(!held.reconfigure_before_retry);
+        assert!(
+            !held.reconfigure_pending,
+            "ScreenSet::resize already reconfigured the surface and must clear reconfigure_pending"
+        );
     }
 }

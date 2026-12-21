@@ -1202,6 +1202,9 @@ impl StageApp {
 
     pub(super) fn on_output_occluded(&mut self, output_id: OutputId, occluded: bool) {
         self.screens.set_occluded(output_id, occluded);
+        if occluded {
+            self.clear_pending_latencies_for_output(output_id);
+        }
     }
 
     /// If `input` is discrete user activity targeting `output_id` and that output is currently
@@ -1455,6 +1458,11 @@ impl StageApp {
         size: PhysicalSize<u32>,
         scale_factor: Option<f64>,
     ) {
+        if size.width == 0 || size.height == 0 {
+            if let Some(out_id) = self.screens.output_for_window(window_id) {
+                self.clear_pending_latencies_for_output(out_id);
+            }
+        }
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
@@ -1543,6 +1551,7 @@ impl StageApp {
             already_reconfigured,
         );
         if size.0 == 0 || size.1 == 0 {
+            self.clear_pending_latencies_for_output(output_id);
             return;
         }
         let scale = scale_factor

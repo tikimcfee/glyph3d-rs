@@ -91,6 +91,45 @@ impl StageApp {
         self.output_of_window(win_id)
     }
 
+    /// Clear pending `key_to_present` / `cells_to_present` latency stamps on every terminal
+    /// belonging to `output_id` (called when `output_id` becomes occluded, resizes to `0x0`, or
+    /// enters acquire-hold so a commit that landed before hiding never records hidden duration
+    /// upon reveal).
+    pub(super) fn clear_pending_latencies_for_output(&mut self, output_id: OutputId) {
+        let sids: Vec<SurfaceId> = self
+            .wm
+            .windows
+            .iter()
+            .filter(|(&win_id, _)| self.output_of_window(win_id) == Some(output_id))
+            .map(|(_, win)| win.surface)
+            .collect();
+        for sid in sids {
+            if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
+                term.clear_pending_latencies();
+            }
+        }
+    }
+
+    /// Clear pending `key_to_present` / `cells_to_present` latency stamps on every terminal on
+    /// `output_id` that is currently hidden (`!WmState::window_shown`, e.g. after switching
+    /// workspaces, leaving Overview/Perspective, or switching away from a tab).
+    pub(super) fn clear_pending_latencies_for_hidden_on_output(&mut self, output_id: OutputId) {
+        let sids: Vec<SurfaceId> = self
+            .wm
+            .windows
+            .iter()
+            .filter(|(&win_id, _)| {
+                self.output_of_window(win_id) == Some(output_id) && !self.wm.window_shown(win_id)
+            })
+            .map(|(_, win)| win.surface)
+            .collect();
+        for sid in sids {
+            if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
+                term.clear_pending_latencies();
+            }
+        }
+    }
+
     /// Mark `surface`'s owning output for redraw iff its window is currently shown there
     /// (`WmState::window_shown`). Returns `true` when a renderable output was marked dirty.
     pub(super) fn mark_surface_output_if_shown(&mut self, surface: SurfaceId) -> bool {
@@ -416,6 +455,7 @@ impl StageApp {
                     self.focus_changed(previous, current)
                 }
                 WmEffect::WorkspaceChanged { output, workspace } => {
+                    self.clear_pending_latencies_for_hidden_on_output(output);
                     if let Some(ctrl) = &self.control_server {
                         ctrl.broadcast_event(&WmEvent::WorkspaceChanged { output, workspace });
                     }
@@ -531,7 +571,13 @@ impl StageApp {
         let ring = self.frame_ring.as_ref();
         if let Some(prev_win) = previous {
             if let Some(prev_sid) = self.wm.windows.get(&prev_win).map(|w| w.surface) {
+                let prev_hidden = !self.wm.window_shown(prev_win);
                 if let Some(p) = self.providers.get_mut(&prev_sid) {
+                    if prev_hidden {
+                        if let HostProvider::Terminal(term) = p {
+                            term.clear_pending_latencies();
+                        }
+                    }
                     p.as_provider_mut()
                         .handle_message(CompositorMessage::Focus {
                             surface: prev_sid,
@@ -589,6 +635,10 @@ impl StageApp {
             }
             CameraProjection::Ortho => {
                 self.clear_user_orbits();
+                let all_outputs: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
+                for out_id in all_outputs {
+                    self.clear_pending_latencies_for_hidden_on_output(out_id);
+                }
                 for out_id in &output_ids {
                     self.sync_camera_for_output(*out_id);
                     self.screens.mark_redraw(*out_id);
@@ -601,6 +651,9 @@ impl StageApp {
     }
 
     fn overview_changed(&mut self, output: OutputId, overview: bool) {
+        if !overview {
+            self.clear_pending_latencies_for_hidden_on_output(output);
+        }
         self.sync_camera_for_output(output);
         if let Some(ctrl) = &self.control_server {
             ctrl.broadcast_event(&WmEvent::OverviewChanged { output, overview });
@@ -2265,5 +2318,177 @@ mod pacing_tests {
         assert_eq!(flow_m2, ControlFlow::Wait);
         assert_eq!(app.screens.redraw_requests(out_a), req_a_m + 1);
         assert_eq!(app.screens.redraw_requests(out_b), req_b_m + 1);
+    }
+
+    #[test]
+    fn pending_terminal_latencies_clear_on_occlusion_zero_size_and_workspace_hide() {
+        use crate::providers::terminal::DEFAULT_CELL_SIZE;
+        use glyph_port::{Modifiers, SurfaceInput};
+        use term_cells::Screen;
+        use term_session::Role;
+
+        let dir = crate::app::control::tests::private_dir("hide-clears-latencies");
+        let (mut app, out_a, ws_a1, out_b, ws_b1) = two_output_app(&dir.0);
+        let ws_a2 = app
+            .wm
+            .create_workspace(out_a, "ws-a2")
+            .expect("second workspace on out_a");
+
+        let interval_60 = Duration::from_micros(16_667);
+        app.screens.set_test_output_pacing(out_a, true, interval_60);
+        app.screens
+            .set_test_output_pacing(out_b, false, interval_60);
+
+        let sid_a = app.alloc_surface_id();
+        let mock_a = TerminalProvider::mock_for_stage_test(
+            sid_a,
+            app.terms.local.clone(),
+            "lat-mock-a".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+        app.register_provider_window_split(
+            HostProvider::Terminal(Box::new(mock_a)),
+            Some(ws_a1),
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("register mock terminal A");
+
+        let sid_b = app.alloc_surface_id();
+        let mock_b = TerminalProvider::mock_for_stage_test(
+            sid_b,
+            app.terms.local.clone(),
+            "lat-mock-b".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+        app.register_provider_window_split(
+            HostProvider::Terminal(Box::new(mock_b)),
+            Some(ws_b1),
+            SplitPlacement::Default,
+            false,
+        )
+        .expect("register mock terminal B");
+
+        let mut next_gen = 100u64;
+        let mut send_key_and_commit =
+            |app: &mut StageApp, sid: SurfaceId, ch: char, now: Instant| {
+                next_gen += 1;
+                let key_input = SurfaceInput::Key {
+                    key: ch.to_string(),
+                    code: Some("KeyA".to_owned()),
+                    text: Some(ch.to_string()),
+                    pressed: true,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                };
+                app.route_surface_events(vec![(sid, key_input)]);
+                let mut scr = Screen::new(80, 24);
+                scr.generation = next_gen;
+                scr.row_mut(0)[0].content = u32::from(ch);
+                if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid) {
+                    t.push_mock_screen_for_test(scr);
+                }
+                let _ = app.tick_frame(now);
+            };
+
+        let mut t = Instant::now();
+        settle_and_clear_redraws(&mut app, out_a, out_b, t);
+
+        // Positive control: commit on gated out_a that presents without hiding records 1 sample
+        // for both `key_to_present` and `cells_to_present`.
+        assert!(app.present_output_at_for_test(out_a, t).is_some());
+        t += Duration::from_millis(5);
+        send_key_and_commit(&mut app, sid_a, 'a', t);
+        assert!(app.screens.is_redraw_deferred(out_a));
+        t += Duration::from_millis(20);
+        let _ = app.tick_frame(t);
+        assert!(app.present_output_at_for_test(out_a, t).is_some());
+        let snap0 = app.metrics.sample_frames(false, false);
+        assert_eq!(snap0.key_to_present.sample_count, 1);
+        assert_eq!(snap0.cells_to_present.sample_count, 1);
+
+        // 1. Occlusion before present: gated commit on out_a + live commit on out_b.
+        //    Occluding out_a clears out_a's latencies (0 recorded on reveal) while leaving out_b
+        //    untouched (1 recorded on out_b present).
+        t += Duration::from_millis(5);
+        send_key_and_commit(&mut app, sid_a, 'b', t);
+        send_key_and_commit(&mut app, sid_b, 'z', t);
+        assert!(app.screens.is_redraw_deferred(out_a));
+        app.on_output_occluded(out_a, true);
+        app.on_output_occluded(out_a, false);
+        t += Duration::from_millis(20);
+        assert!(app.present_output_at_for_test(out_a, t).is_some());
+        let snap1 = app.metrics.sample_frames(false, false);
+        assert_eq!(
+            snap1.key_to_present.sample_count, 1,
+            "commit followed by occlusion before present must not record key_to_present on reveal"
+        );
+        assert_eq!(
+            snap1.cells_to_present.sample_count, 1,
+            "commit followed by occlusion before present must not record cells_to_present on reveal"
+        );
+        assert!(app.present_output_at_for_test(out_b, t).is_some());
+        let snap1b = app.metrics.sample_frames(false, false);
+        assert_eq!(
+            snap1b.key_to_present.sample_count, 2,
+            "occluding out_a must not clear unrelated out_b latencies"
+        );
+        assert_eq!(snap1b.cells_to_present.sample_count, 2);
+
+        // 2. Resize to `0x0` before present: gated commit on out_a cleared on 0x0 resize so
+        //    restoring non-zero size and presenting records 0 samples.
+        t += Duration::from_millis(5);
+        send_key_and_commit(&mut app, sid_a, 'c', t);
+        assert!(app.screens.is_redraw_deferred(out_a));
+        app.on_output_resized_for_test(out_a, (0, 0), None);
+        app.on_output_resized_for_test(out_a, (1280, 800), None);
+        t += Duration::from_millis(20);
+        assert!(app.present_output_at_for_test(out_a, t).is_some());
+        let snap2 = app.metrics.sample_frames(false, false);
+        assert_eq!(
+            snap2.key_to_present.sample_count, 2,
+            "commit followed by 0x0 resize before present must not record key_to_present on restore"
+        );
+        assert_eq!(
+            snap2.cells_to_present.sample_count, 2,
+            "commit followed by 0x0 resize before present must not record cells_to_present on restore"
+        );
+
+        // 3. Workspace switch (hiding ws_a1) before present: switching ws_a1 -> ws_a2 clears
+        //    ws_a1's terminal latencies so switching back and presenting records 0 samples.
+        t += Duration::from_millis(5);
+        send_key_and_commit(&mut app, sid_a, 'd', t);
+        assert!(app.screens.is_redraw_deferred(out_a));
+        app.wm.dispatch(WmAction::SwitchWorkspace(ws_a2));
+        app.drain_wm_effects();
+        app.wm.dispatch(WmAction::SwitchWorkspace(ws_a1));
+        app.drain_wm_effects();
+        t += Duration::from_millis(20);
+        assert!(app.present_output_at_for_test(out_a, t).is_some());
+        let snap3 = app.metrics.sample_frames(false, false);
+        assert_eq!(
+            snap3.key_to_present.sample_count, 2,
+            "commit followed by workspace hide before present must not record key_to_present on reveal"
+        );
+        assert_eq!(
+            snap3.cells_to_present.sample_count, 2,
+            "commit followed by workspace hide before present must not record cells_to_present on reveal"
+        );
+
+        // 4. Fresh key + commit AFTER reveal records cleanly again.
+        t += Duration::from_millis(5);
+        send_key_and_commit(&mut app, sid_a, 'e', t);
+        t += Duration::from_millis(20);
+        let _ = app.tick_frame(t);
+        assert!(app.present_output_at_for_test(out_a, t).is_some());
+        let snap4 = app.metrics.sample_frames(false, false);
+        assert_eq!(snap4.key_to_present.sample_count, 3);
+        assert_eq!(snap4.cells_to_present.sample_count, 3);
     }
 }

@@ -719,8 +719,8 @@ pub struct TerminalProvider {
     /// terminal (not overwritten while active, so bursts measure from the earliest key).
     pending_key_at: Option<Instant>,
     /// True once a fresh `CELLS` commit arrived after `pending_key_at` (within
-    /// [`MAX_PENDING_LATENCY_AGE`]), so `key_to_present` records only real key->echo->present
-    /// cycles rather than unrelated presents or swallowed keys.
+    /// [`MAX_UNANSWERED_KEY_AGE`]), so `key_to_present` records only real key->echo->present
+    /// cycles rather than unrelated presents or silent/swallowed keys.
     pending_key_echoed: bool,
     /// Earliest unpresented fresh `CELLS` commit timestamp on this terminal.
     pending_cells_at: Option<Instant>,
@@ -728,8 +728,14 @@ pub struct TerminalProvider {
     pending_test_meta: Option<(Option<String>, Option<bool>)>,
 }
 
-/// Upper bound on how long an unanswered key or unpresented commit stays eligible for
-/// `key_to_present` / `cells_to_present` latency attribution before expiring as stale.
+/// Upper bound on how long an unanswered (not-yet-echoed) key waits for a `CELLS` echo before
+/// expiring as a silent / non-echoing key (e.g. `Escape`, `Backspace` on an empty prompt,
+/// `ArrowDown` at EOF), so it cannot taint a later real keypress or unrelated background output.
+const MAX_UNANSWERED_KEY_AGE: Duration = Duration::from_millis(500);
+
+/// Upper bound on how long an already-echoed key or unpresented `CELLS` commit stays eligible for
+/// `key_to_present` / `cells_to_present` latency attribution before expiring as stale (capturing
+/// genuine long Stage render stalls once an echo has arrived).
 const MAX_PENDING_LATENCY_AGE: Duration = Duration::from_secs(5);
 
 /// What a terminal's title bar shows: its shared label, else the program's title.
@@ -1452,9 +1458,14 @@ impl TerminalProvider {
     }
 
     fn stamp_pending_key(&mut self, now: Instant) {
+        let max_age = if self.pending_key_echoed {
+            MAX_PENDING_LATENCY_AGE
+        } else {
+            MAX_UNANSWERED_KEY_AGE
+        };
         let replace = self
             .pending_key_at
-            .is_none_or(|prev| now.saturating_duration_since(prev) > MAX_PENDING_LATENCY_AGE);
+            .is_none_or(|prev| now.saturating_duration_since(prev) > max_age);
         if replace {
             self.pending_key_at = Some(now);
             self.pending_key_echoed = false;
@@ -1469,7 +1480,12 @@ impl TerminalProvider {
             self.pending_cells_at = Some(now);
         }
         if let Some(key_at) = self.pending_key_at {
-            if now.saturating_duration_since(key_at) <= MAX_PENDING_LATENCY_AGE {
+            let max_age = if self.pending_key_echoed {
+                MAX_PENDING_LATENCY_AGE
+            } else {
+                MAX_UNANSWERED_KEY_AGE
+            };
+            if now.saturating_duration_since(key_at) <= max_age {
                 self.pending_key_echoed = true;
             } else {
                 self.pending_key_at = None;
@@ -1479,7 +1495,7 @@ impl TerminalProvider {
     }
 
     /// Clear any pending key/cells latency timestamps (called on disconnect, capture, or when a
-    /// commit lands on a hidden or non-renderable output).
+    /// commit lands on or transitions onto a hidden or non-renderable output).
     pub fn clear_pending_latencies(&mut self) {
         self.pending_key_at = None;
         self.pending_key_echoed = false;
@@ -1492,9 +1508,9 @@ impl TerminalProvider {
     /// - `cells_to_present_ms` measures from the first unpresented fresh `CELLS` commit to `now`
     ///   (dropped if older than [`MAX_PENDING_LATENCY_AGE`]).
     /// - `key_to_present_ms` is recorded ONLY when a fresh `CELLS` commit arrived after the
-    ///   earliest unanswered key (`pending_key_echoed == true`) and within
-    ///   [`MAX_PENDING_LATENCY_AGE`], preventing unrelated redraws (such as a selection clear
-    ///   before echo) or swallowed keys from polluting the ring.
+    ///   earliest unanswered key within [`MAX_UNANSWERED_KEY_AGE`] (`pending_key_echoed == true`)
+    ///   and presented within [`MAX_PENDING_LATENCY_AGE`], preventing silent keys or unrelated
+    ///   redraws from polluting the ring while still capturing long Stage render stalls.
     pub fn take_presented_latencies(&mut self, now: Instant) -> (Option<f64>, Option<f64>) {
         let cells_ms = self
             .pending_cells_at
@@ -1510,7 +1526,7 @@ impl TerminalProvider {
         } else {
             if self
                 .pending_key_at
-                .is_some_and(|at| now.saturating_duration_since(at) > MAX_PENDING_LATENCY_AGE)
+                .is_some_and(|at| now.saturating_duration_since(at) > MAX_UNANSWERED_KEY_AGE)
             {
                 self.pending_key_at = None;
             }
@@ -4794,5 +4810,76 @@ mod tests {
             term.take_presented_latencies(t_paste + Duration::from_millis(7));
         assert!((paste_key.unwrap() - 7.0).abs() < 1e-6);
         assert!((paste_cells.unwrap() - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn silent_key_expires_after_500ms_without_tainting_later_key_or_output_while_echoed_stall_keeps_5s_cap(
+    ) {
+        let t0 = Instant::now();
+        let mut term = TerminalProvider::mock_for_stage_test(
+            SurfaceId(202),
+            Target::namespace("test"),
+            "silent-key-term".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+
+        let key_ev = |key: &str, code: &str| SurfaceInput::Key {
+            key: key.to_owned(),
+            code: Some(code.to_owned()),
+            text: (key.len() == 1).then(|| key.to_owned()),
+            pressed: true,
+            repeat: false,
+            mods: Modifiers::default(),
+        };
+
+        // (a) Silent key (Escape) followed by a real echoing key ('a') after 600 ms must measure
+        //     from the second key (10 ms), NOT +600 ms (610 ms).
+        term.handle_input_at(key_ev("Escape", "Escape"), t0, false);
+        let t_real_key = t0 + Duration::from_millis(600);
+        term.handle_input_at(key_ev("a", "KeyA"), t_real_key, false);
+        term.note_fresh_cells_at(t_real_key + Duration::from_millis(4));
+        let (key_ms, cells_ms) =
+            term.take_presented_latencies(t_real_key + Duration::from_millis(10));
+        assert!(
+            (key_ms.expect("real echoing key must record") - 10.0).abs() < 1e-6,
+            "silent key 600 ms earlier must not inflate key_to_present (got {key_ms:?})"
+        );
+        assert!((cells_ms.unwrap() - 6.0).abs() < 1e-6);
+
+        // (b) Silent key (Backspace on empty prompt) followed by unrelated background CELLS
+        //     after 600 ms must NOT attribute that output to the silent key.
+        let t1 = t_real_key + Duration::from_millis(50);
+        term.handle_input_at(key_ev("Backspace", "Backspace"), t1, false);
+        let t_bg_cells = t1 + Duration::from_millis(600);
+        term.note_fresh_cells_at(t_bg_cells);
+        let (bg_key_ms, bg_cells_ms) =
+            term.take_presented_latencies(t_bg_cells + Duration::from_millis(5));
+        assert_eq!(
+            bg_key_ms, None,
+            "unrelated background output 600 ms after silent key must not record key_to_present"
+        );
+        assert!((bg_cells_ms.unwrap() - 5.0).abs() < 1e-6);
+
+        // (c) Once `pending_key_echoed == true`, the 5 s cap still holds so genuine long Stage
+        //     render stalls (e.g. 1200 ms, even with another CELLS/key arriving mid-stall) are
+        //     accurately measured instead of expiring at 500 ms.
+        let t2 = t_bg_cells + Duration::from_millis(50);
+        term.handle_input_at(key_ev("x", "KeyX"), t2, false);
+        term.note_fresh_cells_at(t2 + Duration::from_millis(10));
+        // Second CELLS at +700 ms and second key at +800 ms during a Stage render stall must NOT
+        // wipe or reset the already-echoed pending key.
+        term.note_fresh_cells_at(t2 + Duration::from_millis(700));
+        term.handle_input_at(key_ev("y", "KeyY"), t2 + Duration::from_millis(800), false);
+        let (stall_key_ms, stall_cells_ms) =
+            term.take_presented_latencies(t2 + Duration::from_millis(1200));
+        assert!(
+            (stall_key_ms.expect("echoed render stall must stay under 5 s cap") - 1200.0).abs()
+                < 1e-6,
+            "expected 1200 ms echoed stall, got {stall_key_ms:?}"
+        );
+        assert!((stall_cells_ms.unwrap() - 1190.0).abs() < 1e-6);
     }
 }
