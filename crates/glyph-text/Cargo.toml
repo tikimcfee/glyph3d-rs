@@ -2,6 +2,7 @@
 name = "glyph-text"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Text metrics, layout fold, codepoint trie, Slug/emoji atlas, and float-texture tables."
 
 [features]

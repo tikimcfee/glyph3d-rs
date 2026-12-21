@@ -2,6 +2,7 @@
 name = "glyph-scene-data"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Plain scene, layout, view, and seam data records shared across the glyph3d engine crates."
 
 [dependencies]

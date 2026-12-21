@@ -2,6 +2,7 @@
 name = "glyph-live-api"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Pure-Rust guest contract for Stage live modules: portable Host<T> capabilities, HUD canvas, 3D pose overrides, and bounded interactive effects."
 
 [dependencies]

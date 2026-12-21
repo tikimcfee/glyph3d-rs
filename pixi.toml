@@ -32,8 +32,11 @@ gen-emoji-sheet = "python tools/gen_emoji_sheet.py"
 # PATH under `pixi run`, see [activation.env]) so they leave nothing in
 # ~/.cargo/bin. naga-cli is pinned to the naga in Cargo.lock: a shader that
 # validates under another naga proves nothing about the one that ships.
+# cargo-about writes a release's third-party notices and cargo-deny audits the
+# dependency graph (`cargo glyph notices`, `cargo glyph audit`); cargo-about's
+# binary is behind its `cli` feature, hence its own line.
 # Re-running is cheap; cargo skips a crate already at its version.
-setup = { cmd = "cargo install --locked --root .pixi/cargo-tools naga-cli@30.0.1 && echo 'setup: rust-analyzer is per host, not here: rustup component add rust-analyzer (or brew install rust-analyzer)'" }
+setup = { cmd = "cargo install --locked --root .pixi/cargo-tools naga-cli@30.0.1 && cargo install --locked --root .pixi/cargo-tools cargo-deny@0.22.3 && cargo install --locked --root .pixi/cargo-tools cargo-about@0.9.3 --features cli && echo 'setup: rust-analyzer is per host, not here: rustup component add rust-analyzer (or brew install rust-analyzer)'" }
 
 # A fast manual test loop. Never the gate: cargo-test counts `test result`
 # lines against test_floor, which nextest does not print, and nextest skips

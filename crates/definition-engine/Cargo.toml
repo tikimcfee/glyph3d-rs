@@ -2,6 +2,7 @@
 name = "definition-engine"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "The definition engine's core: definition-runs (a passage, words selected in it, their expansions, and the stack of substitution diffs), their file store, and the layer categorization of a tree. UI-free; the defn CLI and the renderers read the same store."
 
 # Slice 1 (2026-10-31) of the note `definition-engine-root`. The store

@@ -2,6 +2,7 @@
 name = "local-sock"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Hardened local Unix-domain socket and OS filesystem watch primitives: peer-UID verification, fd-based private directory checks, advisory locks, (dev, ino)-guarded bind/unlink, self-pipes, EMFILE-safe poll accept loops, and zero-polling inotify/kqueue watchers."
 
 [target.'cfg(unix)'.dependencies]

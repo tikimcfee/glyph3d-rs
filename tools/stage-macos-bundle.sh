@@ -17,8 +17,10 @@
 #   --dmg [OUT_PATH]            Also pack a compressed UDZO .dmg (default: <out>/Glyph3D-Stage-<ver>-<arch>.dmg)
 #   --notarize <PROFILE>        Notarize + staple .app (and .dmg if --dmg) via notarytool keychain profile
 #   --portable                  A bundle that leaves this machine: no `tree <path>` line in
-#                               Contents/Resources/BUILD, and refuse binaries that name this
-#                               machine's home directory or this checkout
+#                               Contents/Resources/BUILD, refuse binaries that name this
+#                               machine's home directory or this checkout (g3d-termd and g3d
+#                               too: `make` in their repository builds them without), and carry
+#                               the third-party notices, theirs from `make notices` there
 #   --version <VER>             Override CFBundleShortVersionString / CFBundleVersion
 #   -h, --help                  Show this help text
 #
@@ -37,10 +39,14 @@
 #     Contents/Resources/BUILD
 #     Contents/Resources/atlas/{curves,glyphmap,glyphs,codepoints,emoji-sheet}.bin
 #     Contents/Resources/atlas/NotoColorEmoji-LICENSE.txt
+#     Contents/Resources/THIRD-PARTY-NOTICES.txt         (--portable: licences of the linked crates)
+#     Contents/Resources/g3d-termd-THIRD-PARTY-NOTICES.txt  (g3d-termd's and g3d's, when found beside them)
 #     Contents/Resources/fonts/*.{ttf,txt}
 #   glyph3d-stage.png           (512x512 icon preview PNG)
 
 set -euo pipefail
+# What a bundle holds is readable by whoever receives it, whatever umask this shell came with.
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DO_BUILD=1
@@ -236,6 +242,8 @@ fi
 # Discover g3d-termd (and optional sibling g3d) before spending time compiling.
 TERMD_BIN=""
 G3D_BIN=""
+TERMD_NOTICES=""
+TERMD_NOTICES_NAME="g3d-termd-THIRD-PARTY-NOTICES.txt"
 if [[ "$WITHOUT_TERMD" -eq 0 ]]; then
     if [[ -n "$TERMD_BIN_ARG" ]]; then
         if [[ ! -x "$TERMD_BIN_ARG" || -d "$TERMD_BIN_ARG" ]]; then
@@ -271,6 +279,9 @@ if [[ "$WITHOUT_TERMD" -eq 0 ]]; then
         exit 1
     fi
 
+    # Absolute from here on: the checks below run from the repository's root, not the caller's
+    # directory.
+    TERMD_BIN="$(cd "$(dirname "$TERMD_BIN")" && pwd)/$(basename "$TERMD_BIN")"
     TERMD_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$TERMD_BIN")"
     for g3d_cand in "$(dirname "$TERMD_BIN")/g3d" "$(dirname "$TERMD_REAL")/g3d"; do
         if [[ -x "$g3d_cand" && ! -d "$g3d_cand" ]]; then
@@ -278,6 +289,34 @@ if [[ "$WITHOUT_TERMD" -eq 0 ]]; then
             break
         fi
     done
+    # The notices `make notices` writes beside the binaries in g3d-termd's repository.
+    for notices_cand in "$(dirname "$TERMD_BIN")/$TERMD_NOTICES_NAME" "$(dirname "$TERMD_REAL")/$TERMD_NOTICES_NAME"; do
+        if [[ -f "$notices_cand" ]]; then
+            TERMD_NOTICES="$notices_cand"
+            break
+        fi
+    done
+
+    if [[ "$PORTABLE" -eq 1 ]]; then
+        # g3d-termd and g3d are built in their own repository: nothing here can rebuild them,
+        # so say what does, and say it before the build.
+        termd_bundled=("$TERMD_BIN")
+        if [[ -n "$G3D_BIN" ]]; then
+            termd_bundled+=("$G3D_BIN")
+        fi
+        echo "==> Checking that the g3d-termd binaries to bundle name no path into this machine..."
+        if ! (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo glyph dist --check "${termd_bundled[@]}"); then
+            echo "error: the g3d-termd binaries to bundle did not pass (above). \`make\` in g3d-termd's repository" >&2
+            echo "       builds them without machine paths; then bundle that build (--termd-bin PATH if it is not" >&2
+            echo "       the installed one)." >&2
+            exit 1
+        fi
+        if [[ -z "$TERMD_NOTICES" ]]; then
+            echo "error: no $TERMD_NOTICES_NAME beside $TERMD_BIN:" >&2
+            echo "       \`make notices\` in g3d-termd's repository writes it, for the build it has just made." >&2
+            exit 1
+        fi
+    fi
 fi
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
@@ -393,18 +432,6 @@ if [[ -n "$G3D_BIN" ]]; then
     echo "    bundling sibling g3d from $G3D_BIN"
     install -m 0755 "$G3D_BIN" "$MACOS_DIR/g3d"
 fi
-if [[ "$PORTABLE" -eq 1 && -n "$TERMD_BIN" ]]; then
-    # g3d-termd and g3d are built in their own repository, so this is a warning: nothing here
-    # can rebuild them.
-    termd_bundled=("$MACOS_DIR/g3d-termd")
-    if [[ -n "$G3D_BIN" ]]; then
-        termd_bundled+=("$MACOS_DIR/g3d")
-    fi
-    if ! termd_paths="$(cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo glyph dist --check "${termd_bundled[@]}" 2>&1)"; then
-        echo "warning: the bundled g3d-termd binaries did not pass the machine-path check (their own repository builds them):" >&2
-        printf '%s\n' "$termd_paths" | sed -e 's/^FAIL  //' -e 's/^/         /' >&2
-    fi
-fi
 
 echo "==> Staging runtime resources (atlas, fonts, guide, BUILD) into $RESOURCES_DIR..."
 for atlas_file in curves.bin glyphmap.bin glyphs.bin codepoints.bin emoji-sheet.bin; do
@@ -415,6 +442,18 @@ for atlas_file in curves.bin glyphmap.bin glyphs.bin codepoints.bin emoji-sheet.
     fi
     install -m 0644 "$src" "$RESOURCES_DIR/atlas/$atlas_file"
 done
+if [[ "$PORTABLE" -eq 1 ]]; then
+    # A bundle that leaves this machine carries the licences of the crates linked into it
+    # (cargo-about, which `pixi run setup` builds; glyph/src/thirdparty.rs).
+    echo "==> Writing the third-party notices..."
+    notices_dir="$(cd "$RESOURCES_DIR" && pwd)"
+    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo glyph notices --out "$notices_dir/THIRD-PARTY-NOTICES.txt")
+fi
+if [[ -n "$TERMD_NOTICES" ]]; then
+    # g3d-termd's and g3d's own, written by their repository for the build bundled here.
+    install -m 0644 "$TERMD_NOTICES" "$RESOURCES_DIR/$TERMD_NOTICES_NAME"
+fi
+
 # The emoji sheet is baked from this font: its licence travels with the sheet.
 install -m 0644 "$REPO_ROOT/tools/vendor/third-party/noto-emoji/LICENSE.txt" \
     "$RESOURCES_DIR/atlas/NotoColorEmoji-LICENSE.txt"

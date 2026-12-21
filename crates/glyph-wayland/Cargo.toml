@@ -2,6 +2,7 @@
 name = "glyph-wayland"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Self-contained pure-Rust nested Linux Wayland compositor server and XKB v1 keymap generator (zero libwayland, zero libxkbcommon)."
 
 [lints]

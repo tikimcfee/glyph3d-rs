@@ -2,6 +2,7 @@
 name = "glyph-compose"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Multi-output 3D-by-default wgpu compositor: ortho/perspective camera, oriented 3D clip volumes, Slug terminals, native UI, textured slabs, and depth-isolated HUD layers."
 
 [features]

@@ -338,6 +338,7 @@ fn build_plan(repo: &Path, args: &ReleaseArgs, host_os: &str) -> Result<ReleaseP
     let mut steps = vec![
         "verify clean git tree (unless --allow-dirty)".to_owned(),
         "run cargo glyph private-names scan".to_owned(),
+        "run cargo glyph audit (advisories, licences, sources)".to_owned(),
         "verify gh auth status".to_owned(),
     ];
     if let Some(ref name) = linux_archive {
@@ -465,16 +466,16 @@ fn copy_runtime_assets(repo: &Path, share_dir: &Path) -> Result<(), String> {
 /// The licence of the colour-emoji font `assets/atlas/emoji-sheet.bin` is baked from.
 const EMOJI_FONT_LICENCE: &str = "tools/vendor/third-party/noto-emoji/LICENSE.txt";
 
-/// Says so when a binary this tree did not build names this machine. `g3d-termd` and `g3d`
-/// come from their own repository, which makes its own release builds: a warning, not a
-/// refusal, since nothing here can rebuild them.
-fn warn_of_machine_paths(repo: &Path, bundled: &[PathBuf]) {
+/// Refuses `g3d-termd` and `g3d` binaries that name this machine. They come from their own
+/// repository, so nothing here can rebuild them: the error says what does.
+fn refuse_machine_paths(repo: &Path, bundled: &[PathBuf]) -> Result<(), String> {
     let paths = crate::dist::machine_paths(crate::dist::home_dir().as_deref(), repo);
-    if let Err(found) = crate::dist::check_files(bundled, &paths) {
-        for line in found.lines() {
-            eprintln!("WARN  bundled from another repository: {line}");
-        }
-    }
+    crate::dist::check_files(bundled, &paths).map_err(|found| {
+        format!(
+            "{found}\nthe g3d-termd binaries to bundle name this machine: `make` in g3d-termd's \
+             repository builds them without (--termd-bin PATH if that build is not the installed one)"
+        )
+    })
 }
 
 fn stage_linux_tarball(
@@ -534,7 +535,19 @@ fn stage_linux_tarball(
             chmod_exec(&dst_g3d)?;
             bundled.push(dst_g3d);
         }
-        warn_of_machine_paths(repo, &bundled);
+        refuse_machine_paths(repo, &bundled)?;
+        // Their notices, written by their repository for the build bundled here.
+        let termd_notices = crate::thirdparty::termd_notices_beside(tb).ok_or_else(|| {
+            format!(
+                "no {} beside {}: `make notices` in g3d-termd's repository writes it",
+                crate::thirdparty::TERMD_NOTICES_FILE,
+                tb.display()
+            )
+        })?;
+        let bundled_notices = share_dir.join(crate::thirdparty::TERMD_NOTICES_FILE);
+        fs::copy(&termd_notices, &bundled_notices)
+            .map_err(|e| format!("failed to copy {}: {e}", termd_notices.display()))?;
+        crate::thirdparty::make_readable(&bundled_notices)?;
         detect_termd_version(Some(tb))
     } else if without_termd {
         None
@@ -550,6 +563,10 @@ fn stage_linux_tarball(
         share_dir.join("atlas/NotoColorEmoji-LICENSE.txt"),
     )
     .map_err(|e| format!("failed to copy {}: {e}", emoji_licence.display()))?;
+    // The crates linked into the two programs, with the licences they are used under.
+    let notices = share_dir.join(crate::thirdparty::NOTICES_FILE);
+    let listed = crate::thirdparty::write_notices(repo, &notices)?;
+    println!("ok    {listed} crates listed in {}", notices.display());
     let guide = repo.join("docs/stage-guide.md");
     if guide.is_file() {
         fs::copy(&guide, share_dir.join("stage-guide.md"))
@@ -739,6 +756,8 @@ fn execute_release(repo: &Path, args: &ReleaseArgs, plan: &ReleasePlan) -> Resul
     if run_private_names(Some(repo.to_path_buf()), None) != ExitCode::SUCCESS {
         return Err("private-names scan failed; refusing to publish release".to_owned());
     }
+    crate::thirdparty::audit(repo)
+        .map_err(|e| format!("{e}\ndependency audit failed; refusing to publish release"))?;
     let gh_ok = Command::new("gh")
         .args(["auth", "status"])
         .status()

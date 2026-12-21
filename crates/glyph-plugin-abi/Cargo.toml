@@ -2,6 +2,7 @@
 name = "glyph-plugin-abi"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Zero-dependency C-ABI and unified byte-slice plugin contract shared by Tier-2 cdylib and future Tier-3 WASM Stage plugins."
 
 [lints]

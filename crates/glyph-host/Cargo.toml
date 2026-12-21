@@ -2,6 +2,7 @@
 name = "glyph-host"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Thin cross-platform OS display host (winit + wgpu) wiring glyph-wm, glyph-port, glyph-ui, and glyph-compose with live terminal and 3D Repo providers."
 
 [dependencies]

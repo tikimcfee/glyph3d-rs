@@ -1,0 +1,49 @@
+# What `cargo glyph audit` holds the dependency graph to (cargo-deny; glyph/src/thirdparty.rs).
+# `cargo glyph release` runs it before it builds anything.
+
+[graph]
+# The two platforms a release is built for.
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+all-features = false
+
+[advisories]
+# A yanked version is a warning unless this says otherwise.
+yanked = "deny"
+# An entry here is a decision: the advisory's id, and why it does not stop a release.
+ignore = []
+
+[licenses]
+# Licences whose code may be linked into Stage and shipped with it. The last two are font
+# licences: egui's built-in fonts, in the renderer's debug panels (glyph3d-native, not shipped).
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "Unlicense",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# This workspace's own crates (`publish = false`).
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[sources.allow-org]
+# The two sibling repositories this workspace pins by revision.
+github = ["tikimcfee"]

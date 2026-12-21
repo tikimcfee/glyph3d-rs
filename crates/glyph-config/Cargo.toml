@@ -2,6 +2,7 @@
 name = "glyph-config"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Renderer, layout, library, GPU, and wall settings schema, defaults.toml, and runtime override hook."
 
 [features]

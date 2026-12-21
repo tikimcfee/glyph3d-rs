@@ -105,6 +105,29 @@ looks for the home directory, and for the checkout only when that is not under t
 home then finds it); its count is occurrences, 910 in the binary that had the 610 `strings`
 lines above.
 
+**What a release owes its dependencies** (2026-12-21, `glyph/src/thirdparty.rs`). Two tools,
+both built by `pixi run setup`. `cargo glyph notices` runs cargo-about (`about.toml`,
+`about.hbs`) and writes `THIRD-PARTY-NOTICES.txt`: each crate linked into `glyph3d-stage`
+(whose graph holds `stagectl`'s) for this host's platform, with the text of the licence it is
+used under, 263 crates on macOS arm64. It is offline and locked (`--frozen`), fails on a crate
+whose licence is not in `about.toml` or cannot be found, and refuses a result that lists
+nothing. Where a crate packages no licence file cargo-about can read (27 of them), its entry is
+the licence's standard text with the crate's name and repository, not its own copyright line.
+`cargo glyph audit` runs cargo-deny against `deny.toml`: advisories, yanked versions
+(`yanked = "deny"`; a warning by default), the licence list, the source list. It fetches the
+advisory database, so its answer changes without a commit here; that is why it is no gate of
+the battery, and why `cargo glyph release` runs it before it builds anything. An advisory that
+does not stop a release is an entry in `deny.toml`'s `ignore` with its reason. Both tools tell
+this workspace's crates from third parties by `publish = false`, which a test holds every
+manifest to.
+
+`g3d-termd` and `g3d` are built in their own repository from their own lock file, so neither
+tool here reads their graph. `make` there builds them without machine paths, `make notices`
+writes `g3d-termd-THIRD-PARTY-NOTICES.txt` beside them (their crates, and the native code
+libghostty-vt links), and `make audit` holds their graph to that repository's `deny.toml`. A
+release carries both notices files: the macOS bundler with `--portable` and the Linux tarball
+refuse `g3d-termd` binaries that name this machine, and refuse to go without their notices.
+
 **The dependency graph is declared in `build.toml`** (artifact, input globs,
 build command, class) and executed by `glyph` (`glyph/src/`: `manifest.rs` the
 types, `gates.rs`, `golden.rs`, `relax.rs`, `products.rs`, `main.rs` the CLI). The baseline PNGs are class **golden**: verified,
@@ -127,6 +150,10 @@ cargo glyph dist           build Stage as an install and a release run it, with
                            no path into this machine left in it (§ Build)
 cargo glyph release        build, checksum, tag and publish a signed GitHub
                            Release; a dry run until --apply
+cargo glyph notices        write the third-party notices of the Stage built
+                           here (cargo-about; --out FILE)
+cargo glyph audit          advisories, licences and sources of the dependency
+                           graph against deny.toml (cargo-deny; needs network)
 ```
 
 `run` executes in YOUR directory, so a file argument means what it says relative
@@ -316,7 +343,8 @@ several GPU suites at once on a GPU shared with other work fail with out-of-memo
 earlier agents' picks that no gate used). `pixi install` brings up what
 conda-forge carries: fontTools (the emoji-sheet gate runs in this env),
 ast-grep, difftastic, nextest, samply. `pixi run setup` builds the cargo-only
-tools into `.pixi/cargo-tools`: naga-cli pinned to `Cargo.lock`'s naga
+tools into `.pixi/cargo-tools`: cargo-about and cargo-deny, which `cargo glyph notices` and
+`cargo glyph audit` look for there before PATH, and naga-cli pinned to `Cargo.lock`'s naga
 (cargo-modules, the orphans gate's tool until 2026-10-26, went when the gate
 began reading rustc's dep-info). Under `pixi run` both sets are on PATH. **Rust and
 rust-analyzer stay per host**, so rust-analyzer matches the host's rustc

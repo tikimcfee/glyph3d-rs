@@ -39,6 +39,7 @@ mod relax;
 mod release;
 mod schedule;
 mod test_build;
+mod thirdparty;
 mod worktree;
 
 use clap::{Parser, Subcommand};
@@ -146,6 +147,12 @@ enum Cmd {
     /// Build Stage in the dist profile, the one an install and a release run, with no path
     /// into this machine left in it; `--check FILE...` only reads files for such paths.
     Dist(crate::dist::DistArgs),
+    /// Write the third-party notices of the Stage built on this host: every crate linked into
+    /// it, with the licence it is used under (cargo-about; `about.toml`, `about.hbs`).
+    Notices(crate::thirdparty::NoticesArgs),
+    /// Hold the dependency graph to `deny.toml`: advisories, licences, sources (cargo-deny;
+    /// fetches the advisory database).
+    Audit,
 }
 
 /// `run`: the renderer, current, in YOUR directory. Until C27 (2026-10-10)
@@ -455,6 +462,8 @@ fn main() -> ExitCode {
         Cmd::Wt { cmd } => return crate::worktree::run_wt(cmd),
         Cmd::Release(args) => return crate::release::run_release(args),
         Cmd::Dist(args) => return crate::dist::run_dist(args),
+        Cmd::Notices(args) => return crate::thirdparty::run_notices(args),
+        Cmd::Audit => return crate::thirdparty::run_audit(),
         _ => {}
     }
     if let Err(msg) = check_cargo_target_dir() {
@@ -577,7 +586,12 @@ fn main() -> ExitCode {
             }
             true
         }
-        Cmd::Wt { .. } | Cmd::PrivateNames { .. } | Cmd::Release(_) | Cmd::Dist(_) => {
+        Cmd::Wt { .. }
+        | Cmd::PrivateNames { .. }
+        | Cmd::Release(_)
+        | Cmd::Dist(_)
+        | Cmd::Notices(_)
+        | Cmd::Audit => {
             unreachable!()
         }
     };
@@ -827,5 +841,20 @@ mod tests {
         assert_eq!(check.check, [PathBuf::from("a"), PathBuf::from("b c")]);
         assert!(parse(&["glyph", "dist", "--check"]).is_err());
         assert!(parse(&["glyph", "dist", "--bin", "stagectl", "--check", "a"]).is_err());
+    }
+
+    #[test]
+    fn notices_and_audit_parse() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.cmd);
+        let Ok(Cmd::Notices(default)) = parse(&["glyph", "notices"]) else {
+            panic!("`notices` is a subcommand");
+        };
+        assert_eq!(default.out, None);
+        let Ok(Cmd::Notices(to)) = parse(&["glyph", "notices", "--out", "a b/n.txt"]) else {
+            panic!("`notices --out` takes a file");
+        };
+        assert_eq!(to.out, Some(PathBuf::from("a b/n.txt")));
+        assert!(matches!(parse(&["glyph", "audit"]), Ok(Cmd::Audit)));
+        assert!(parse(&["glyph", "audit", "extra"]).is_err());
     }
 }
