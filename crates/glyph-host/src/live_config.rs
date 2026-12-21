@@ -162,16 +162,249 @@ impl Default for ComposeConfig {
     }
 }
 
-/// Resolve a named theme preset (`"dark"`, `"high_contrast"`, `"warm"`).
-pub fn resolve_theme_preset(name: &str) -> Result<(&'static str, ThemeTokens), String> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "dark" => Ok(("dark", ThemeTokens::dark())),
-        "high_contrast" => Ok(("high_contrast", ThemeTokens::high_contrast())),
-        "warm" => Ok(("warm", ThemeTokens::warm())),
-        other => Err(format!(
-            "unknown theme_preset '{other}' (expected 'dark', 'high_contrast', or 'warm')"
-        )),
+/// Which subset of theme properties a `theme_preset` selection applies in Settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeApplyScope {
+    /// Apply UI & chrome surfaces, canvas/floor grid, borders, text/accent, and terminal colors.
+    #[default]
+    All,
+    /// Apply only UI surface backgrounds (`bg_*`), `compose.clear_color`, and `compose.floor_grid_color`.
+    UiChrome,
+    /// Apply only borders (`border_*`), text (`text_*`), and `theme.accent`.
+    BordersAccent,
+    /// Apply only `terminal.override_colors = true` and terminal color tokens.
+    TerminalColors,
+}
+
+/// Complete Stage theme preset bundle: UI tokens, canvas/floor grid, and terminal palette.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StageThemeBundle {
+    pub name: &'static str,
+    pub theme: ThemeTokens,
+    pub clear_color: [f32; 4],
+    pub floor_grid_color: [f32; 4],
+    pub terminal_bg: [f32; 4],
+    pub terminal_fg: [f32; 4],
+    pub terminal_cursor: [f32; 4],
+    pub terminal_selection_bg: [f32; 4],
+    pub terminal_selection_fg: [f32; 4],
+}
+
+impl StageThemeBundle {
+    /// Apply this bundle onto `cfg` restricted to `scope`.
+    pub fn apply_to(&self, cfg: &mut StageLiveConfig, scope: ThemeApplyScope) {
+        match scope {
+            ThemeApplyScope::All => {
+                cfg.theme_preset = Some(self.name.to_owned());
+                cfg.theme = self.theme.clone();
+                cfg.compose.clear_color = self.clear_color;
+                cfg.compose.floor_grid_color = self.floor_grid_color;
+                cfg.terminal.override_colors = true;
+                cfg.terminal.bg_color = self.terminal_bg;
+                cfg.terminal.fg_color = self.terminal_fg;
+                cfg.terminal.cursor_color = self.terminal_cursor;
+                cfg.terminal.selection_bg = self.terminal_selection_bg;
+                cfg.terminal.selection_fg = self.terminal_selection_fg;
+            }
+            ThemeApplyScope::UiChrome => {
+                cfg.theme.bg_bar = self.theme.bg_bar;
+                cfg.theme.bg_panel = self.theme.bg_panel;
+                cfg.theme.bg_raised = self.theme.bg_raised;
+                cfg.theme.bg_selected = self.theme.bg_selected;
+                cfg.theme.bg_scrim = self.theme.bg_scrim;
+                cfg.compose.clear_color = self.clear_color;
+                cfg.compose.floor_grid_color = self.floor_grid_color;
+            }
+            ThemeApplyScope::BordersAccent => {
+                cfg.theme.border_subtle = self.theme.border_subtle;
+                cfg.theme.border_focused = self.theme.border_focused;
+                cfg.theme.border_urgent = self.theme.border_urgent;
+                cfg.theme.text_primary = self.theme.text_primary;
+                cfg.theme.text_muted = self.theme.text_muted;
+                cfg.theme.accent = self.theme.accent;
+            }
+            ThemeApplyScope::TerminalColors => {
+                cfg.terminal.override_colors = true;
+                cfg.terminal.bg_color = self.terminal_bg;
+                cfg.terminal.fg_color = self.terminal_fg;
+                cfg.terminal.cursor_color = self.terminal_cursor;
+                cfg.terminal.selection_bg = self.terminal_selection_bg;
+                cfg.terminal.selection_fg = self.terminal_selection_fg;
+            }
+        }
     }
+}
+
+/// Canonical list of built-in Stage theme preset names in Settings order.
+pub const THEME_PRESET_NAMES: [&str; 12] = [
+    "dark",
+    "high_contrast",
+    "warm",
+    "catppuccin_mocha",
+    "tokyo_night",
+    "gruvbox_dark",
+    "nord",
+    "dracula",
+    "solarized_dark",
+    "kanagawa",
+    "one_dark",
+    "rose_pine",
+];
+
+fn rgb(hex: u32, a: f32) -> [f32; 4] {
+    Color::rgb_hex(hex, a).0
+}
+
+/// Resolve a named theme preset into its full [`StageThemeBundle`].
+pub fn resolve_theme_bundle(name: &str) -> Result<StageThemeBundle, String> {
+    let key = name.trim().to_ascii_lowercase();
+    let bundle = match key.as_str() {
+        "dark" => StageThemeBundle {
+            name: "dark",
+            theme: ThemeTokens::dark(),
+            clear_color: DEFAULT_CLEAR_COLOR,
+            floor_grid_color: DEFAULT_FLOOR_GRID_COLOR,
+            terminal_bg: DEFAULT_TERMINAL_BG_COLOR,
+            terminal_fg: DEFAULT_TERMINAL_FG_COLOR,
+            terminal_cursor: DEFAULT_TERMINAL_CURSOR_COLOR,
+            terminal_selection_bg: DEFAULT_TERMINAL_SELECTION_BG,
+            terminal_selection_fg: DEFAULT_TERMINAL_SELECTION_FG,
+        },
+        "high_contrast" => StageThemeBundle {
+            name: "high_contrast",
+            theme: ThemeTokens::high_contrast(),
+            clear_color: [0.01, 0.01, 0.02, 1.0],
+            floor_grid_color: [0.48, 0.52, 0.62, 0.6],
+            terminal_bg: [0.02, 0.02, 0.03, 1.0],
+            terminal_fg: [1.0, 1.0, 1.0, 1.0],
+            terminal_cursor: [0.35, 0.88, 1.0, 1.0],
+            terminal_selection_bg: [0.14, 0.30, 0.56, 1.0],
+            terminal_selection_fg: [1.0, 1.0, 1.0, 1.0],
+        },
+        "warm" => StageThemeBundle {
+            name: "warm",
+            theme: ThemeTokens::warm(),
+            clear_color: [0.07, 0.06, 0.05, 1.0],
+            floor_grid_color: [0.35, 0.31, 0.27, 0.5],
+            terminal_bg: [0.09, 0.08, 0.07, 1.0],
+            terminal_fg: [0.96, 0.93, 0.88, 1.0],
+            terminal_cursor: [0.95, 0.70, 0.38, 1.0],
+            terminal_selection_bg: [0.38, 0.27, 0.18, 0.98],
+            terminal_selection_fg: [0.96, 0.93, 0.88, 1.0],
+        },
+        "catppuccin_mocha" => StageThemeBundle {
+            name: "catppuccin_mocha",
+            theme: ThemeTokens::catppuccin_mocha(),
+            clear_color: rgb(0x11111b, 1.0),
+            floor_grid_color: rgb(0x45475a, 0.5),
+            terminal_bg: rgb(0x1e1e2e, 1.0),
+            terminal_fg: rgb(0xcdd6f4, 1.0),
+            terminal_cursor: rgb(0xf5e0dc, 1.0),
+            terminal_selection_bg: rgb(0x45475a, 0.95),
+            terminal_selection_fg: rgb(0xcdd6f4, 1.0),
+        },
+        "tokyo_night" => StageThemeBundle {
+            name: "tokyo_night",
+            theme: ThemeTokens::tokyo_night(),
+            clear_color: rgb(0x16161e, 1.0),
+            floor_grid_color: rgb(0x3b4261, 0.5),
+            terminal_bg: rgb(0x1a1b26, 1.0),
+            terminal_fg: rgb(0xc0caf5, 1.0),
+            terminal_cursor: rgb(0xc0caf5, 1.0),
+            terminal_selection_bg: rgb(0x283457, 0.95),
+            terminal_selection_fg: rgb(0xc0caf5, 1.0),
+        },
+        "gruvbox_dark" => StageThemeBundle {
+            name: "gruvbox_dark",
+            theme: ThemeTokens::gruvbox_dark(),
+            clear_color: rgb(0x1d2021, 1.0),
+            floor_grid_color: rgb(0x504945, 0.5),
+            terminal_bg: rgb(0x282828, 1.0),
+            terminal_fg: rgb(0xebdbb2, 1.0),
+            terminal_cursor: rgb(0xfabd2f, 1.0),
+            terminal_selection_bg: rgb(0x504945, 0.95),
+            terminal_selection_fg: rgb(0xebdbb2, 1.0),
+        },
+        "nord" => StageThemeBundle {
+            name: "nord",
+            theme: ThemeTokens::nord(),
+            clear_color: rgb(0x242933, 1.0),
+            floor_grid_color: rgb(0x4c566a, 0.5),
+            terminal_bg: rgb(0x2e3440, 1.0),
+            terminal_fg: rgb(0xd8dee9, 1.0),
+            terminal_cursor: rgb(0x88c0d0, 1.0),
+            terminal_selection_bg: rgb(0x434c5e, 0.95),
+            terminal_selection_fg: rgb(0xeceff4, 1.0),
+        },
+        "dracula" => StageThemeBundle {
+            name: "dracula",
+            theme: ThemeTokens::dracula(),
+            clear_color: rgb(0x1e1f29, 1.0),
+            floor_grid_color: rgb(0x44475a, 0.5),
+            terminal_bg: rgb(0x282a36, 1.0),
+            terminal_fg: rgb(0xf8f8f2, 1.0),
+            terminal_cursor: rgb(0xf8f8f2, 1.0),
+            terminal_selection_bg: rgb(0x44475a, 0.95),
+            terminal_selection_fg: rgb(0xf8f8f2, 1.0),
+        },
+        "solarized_dark" => StageThemeBundle {
+            name: "solarized_dark",
+            theme: ThemeTokens::solarized_dark(),
+            clear_color: rgb(0x00212b, 1.0),
+            floor_grid_color: rgb(0x586e75, 0.5),
+            terminal_bg: rgb(0x002b36, 1.0),
+            terminal_fg: rgb(0x839496, 1.0),
+            terminal_cursor: rgb(0x93a1a1, 1.0),
+            terminal_selection_bg: rgb(0x073642, 0.95),
+            terminal_selection_fg: rgb(0x93a1a1, 1.0),
+        },
+        "kanagawa" => StageThemeBundle {
+            name: "kanagawa",
+            theme: ThemeTokens::kanagawa(),
+            clear_color: rgb(0x16161d, 1.0),
+            floor_grid_color: rgb(0x54546d, 0.5),
+            terminal_bg: rgb(0x1f1f28, 1.0),
+            terminal_fg: rgb(0xdcd7ba, 1.0),
+            terminal_cursor: rgb(0xc8c093, 1.0),
+            terminal_selection_bg: rgb(0x2d4f67, 0.95),
+            terminal_selection_fg: rgb(0xdcd7ba, 1.0),
+        },
+        "one_dark" => StageThemeBundle {
+            name: "one_dark",
+            theme: ThemeTokens::one_dark(),
+            clear_color: rgb(0x1e222a, 1.0),
+            floor_grid_color: rgb(0x4b5263, 0.5),
+            terminal_bg: rgb(0x282c34, 1.0),
+            terminal_fg: rgb(0xabb2bf, 1.0),
+            terminal_cursor: rgb(0x528bff, 1.0),
+            terminal_selection_bg: rgb(0x3e4451, 0.95),
+            terminal_selection_fg: rgb(0xabb2bf, 1.0),
+        },
+        "rose_pine" => StageThemeBundle {
+            name: "rose_pine",
+            theme: ThemeTokens::rose_pine(),
+            clear_color: rgb(0x14121d, 1.0),
+            floor_grid_color: rgb(0x403d52, 0.5),
+            terminal_bg: rgb(0x191724, 1.0),
+            terminal_fg: rgb(0xe0def4, 1.0),
+            terminal_cursor: rgb(0xc4a7e7, 1.0),
+            terminal_selection_bg: rgb(0x403d52, 0.95),
+            terminal_selection_fg: rgb(0xe0def4, 1.0),
+        },
+        other => {
+            return Err(format!(
+                "unknown theme_preset '{other}' (expected one of: {})",
+                THEME_PRESET_NAMES.join(", ")
+            ));
+        }
+    };
+    Ok(bundle)
+}
+
+/// Resolve a named theme preset to its canonical name and [`ThemeTokens`].
+pub fn resolve_theme_preset(name: &str) -> Result<(&'static str, ThemeTokens), String> {
+    resolve_theme_bundle(name).map(|b| (b.name, b.theme))
 }
 
 /// How macOS Option (`⌥`) behaves in focused Stage terminals.
@@ -281,6 +514,8 @@ impl Default for ViewerConfig {
 #[serde(default)]
 pub struct StageLiveConfig {
     pub theme_preset: Option<String>,
+    #[serde(default)]
+    pub theme_apply_scope: ThemeApplyScope,
     pub theme: ThemeTokens,
     pub wm: WmConfig,
     pub anim: AnimConfig,
@@ -297,6 +532,7 @@ impl Default for StageLiveConfig {
     fn default() -> Self {
         Self {
             theme_preset: Some("dark".to_owned()),
+            theme_apply_scope: ThemeApplyScope::default(),
             theme: ThemeTokens::dark(),
             wm: WmConfig::default(),
             anim: AnimConfig::default(),
@@ -1385,5 +1621,100 @@ mod tests {
                 "expected validation failure for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn all_theme_presets_validate_and_apply_scopes_isolate_fields() {
+        assert_eq!(THEME_PRESET_NAMES.len(), 12);
+        let base = StageLiveConfig::default();
+
+        // Legacy JSON without theme_apply_scope defaults to All.
+        let legacy: StageLiveConfig = serde_json::from_str(r#"{"theme_preset":"dark"}"#)
+            .expect("legacy json without theme_apply_scope");
+        assert_eq!(legacy.theme_apply_scope, ThemeApplyScope::All);
+
+        for name in THEME_PRESET_NAMES {
+            let bundle = resolve_theme_bundle(name).expect("bundle resolves");
+            assert_eq!(bundle.name, name);
+            let (canon, tokens) = resolve_theme_preset(name).expect("preset resolves");
+            assert_eq!(canon, name);
+            assert_eq!(tokens, bundle.theme);
+
+            for scope in [
+                ThemeApplyScope::All,
+                ThemeApplyScope::UiChrome,
+                ThemeApplyScope::BordersAccent,
+                ThemeApplyScope::TerminalColors,
+            ] {
+                let mut cfg = base.clone();
+                bundle.apply_to(&mut cfg, scope);
+                cfg.validate()
+                    .unwrap_or_else(|e| panic!("{name} / {scope:?} failed validate: {e}"));
+            }
+        }
+
+        let nord = resolve_theme_bundle("nord").unwrap();
+
+        // UiChrome mutates only bg_*, clear_color, floor_grid_color.
+        let mut ui = base.clone();
+        nord.apply_to(&mut ui, ThemeApplyScope::UiChrome);
+        assert_eq!(ui.theme.bg_bar, nord.theme.bg_bar);
+        assert_eq!(ui.theme.bg_panel, nord.theme.bg_panel);
+        assert_eq!(ui.theme.bg_raised, nord.theme.bg_raised);
+        assert_eq!(ui.theme.bg_selected, nord.theme.bg_selected);
+        assert_eq!(ui.theme.bg_scrim, nord.theme.bg_scrim);
+        assert_eq!(ui.compose.clear_color, nord.clear_color);
+        assert_eq!(ui.compose.floor_grid_color, nord.floor_grid_color);
+        assert_eq!(ui.theme.border_subtle, base.theme.border_subtle);
+        assert_eq!(ui.theme.border_focused, base.theme.border_focused);
+        assert_eq!(ui.theme.border_urgent, base.theme.border_urgent);
+        assert_eq!(ui.theme.text_primary, base.theme.text_primary);
+        assert_eq!(ui.theme.text_muted, base.theme.text_muted);
+        assert_eq!(ui.theme.accent, base.theme.accent);
+        assert_eq!(ui.terminal, base.terminal);
+
+        // BordersAccent mutates only border_*, text_*, accent.
+        let mut ba = base.clone();
+        nord.apply_to(&mut ba, ThemeApplyScope::BordersAccent);
+        assert_eq!(ba.theme.border_subtle, nord.theme.border_subtle);
+        assert_eq!(ba.theme.border_focused, nord.theme.border_focused);
+        assert_eq!(ba.theme.border_urgent, nord.theme.border_urgent);
+        assert_eq!(ba.theme.text_primary, nord.theme.text_primary);
+        assert_eq!(ba.theme.text_muted, nord.theme.text_muted);
+        assert_eq!(ba.theme.accent, nord.theme.accent);
+        assert_eq!(ba.theme.bg_bar, base.theme.bg_bar);
+        assert_eq!(ba.theme.bg_panel, base.theme.bg_panel);
+        assert_eq!(ba.theme.bg_raised, base.theme.bg_raised);
+        assert_eq!(ba.theme.bg_selected, base.theme.bg_selected);
+        assert_eq!(ba.theme.bg_scrim, base.theme.bg_scrim);
+        assert_eq!(ba.compose.clear_color, base.compose.clear_color);
+        assert_eq!(ba.compose.floor_grid_color, base.compose.floor_grid_color);
+        assert_eq!(ba.terminal, base.terminal);
+
+        // TerminalColors mutates only terminal.override_colors and terminal color fields.
+        let mut term = base.clone();
+        nord.apply_to(&mut term, ThemeApplyScope::TerminalColors);
+        assert!(term.terminal.override_colors);
+        assert_eq!(term.terminal.bg_color, nord.terminal_bg);
+        assert_eq!(term.terminal.fg_color, nord.terminal_fg);
+        assert_eq!(term.terminal.cursor_color, nord.terminal_cursor);
+        assert_eq!(term.terminal.selection_bg, nord.terminal_selection_bg);
+        assert_eq!(term.terminal.selection_fg, nord.terminal_selection_fg);
+        assert_eq!(term.theme, base.theme);
+        assert_eq!(term.compose, base.compose);
+
+        // All updates all three groups and theme_preset.
+        let mut all = base.clone();
+        nord.apply_to(&mut all, ThemeApplyScope::All);
+        assert_eq!(all.theme_preset.as_deref(), Some("nord"));
+        assert_eq!(all.theme, nord.theme);
+        assert_eq!(all.compose.clear_color, nord.clear_color);
+        assert_eq!(all.compose.floor_grid_color, nord.floor_grid_color);
+        assert!(all.terminal.override_colors);
+        assert_eq!(all.terminal.bg_color, nord.terminal_bg);
+        assert_eq!(all.terminal.fg_color, nord.terminal_fg);
+        assert_eq!(all.terminal.cursor_color, nord.terminal_cursor);
+        assert_eq!(all.terminal.selection_bg, nord.terminal_selection_bg);
+        assert_eq!(all.terminal.selection_fg, nord.terminal_selection_fg);
     }
 }

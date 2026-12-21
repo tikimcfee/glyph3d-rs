@@ -9,8 +9,9 @@ use glyph_wm::{Centering, NavigationMode};
 use super::SettingsTab::{self, Behavior, Colors, Fonts, Geometry};
 use crate::dock::{DockGroupSort, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
 use crate::live_config::{
-    resolve_theme_preset, MacosOptionAsAlt, StageLiveConfig as Cfg, MAX_TERMINAL_CELL_HEIGHT,
-    MAX_VIEWER_TEXT_SCALE, MIN_TERMINAL_CELL_HEIGHT, MIN_VIEWER_TEXT_SCALE, VIEWER_TEXT_SCALE_STEP,
+    resolve_theme_bundle, MacosOptionAsAlt, StageLiveConfig as Cfg, ThemeApplyScope,
+    MAX_TERMINAL_CELL_HEIGHT, MAX_VIEWER_TEXT_SCALE, MIN_TERMINAL_CELL_HEIGHT,
+    MIN_VIEWER_TEXT_SCALE, THEME_PRESET_NAMES, VIEWER_TEXT_SCALE_STEP,
 };
 use crate::providers::terminal::TERMINAL_ZOOM_STEP_PX;
 use crate::StageModKey;
@@ -113,7 +114,12 @@ pub struct Choice {
 /// The key of the primary-modifier setting, which also replaces a `--stage-mod` given at boot.
 pub const WM_MOD_KEY: &str = "keybinds.wm_mod";
 
-const THEME_PRESETS: [&str; 3] = ["dark", "high_contrast", "warm"];
+const THEME_APPLY_SCOPES: [ThemeApplyScope; 4] = [
+    ThemeApplyScope::All,
+    ThemeApplyScope::UiChrome,
+    ThemeApplyScope::BordersAccent,
+    ThemeApplyScope::TerminalColors,
+];
 const FONT_FAMILIES: [&str; 3] = ["monaspace-neon", "monaspace-argon", "cousine"];
 const CENTERINGS: [Centering; 3] = [Centering::Never, Centering::OnOverflow, Centering::Always];
 const MACOS_OPTION_MODES: [MacosOptionAsAlt; 4] = [
@@ -143,14 +149,14 @@ pub static SETTINGS: &[Setting] = &[
     Setting {
         key: "theme_preset",
         label: "Theme Preset",
-        description: "Built-in base color palette and sizing preset",
+        description: "Built-in base color palette applied according to Theme Apply Scope",
         tab: Colors,
         section: "Theme & Canvas",
         kind: Kind::Enum {
             choices: &[
                 Choice {
                     label: "Dark",
-                    search: "Dark",
+                    search: "Dark dark",
                 },
                 Choice {
                     label: "High Contrast",
@@ -158,17 +164,57 @@ pub static SETTINGS: &[Setting] = &[
                 },
                 Choice {
                     label: "Warm",
-                    search: "Warm",
+                    search: "Warm warm",
+                },
+                Choice {
+                    label: "Catppuccin Mocha",
+                    search: "Catppuccin Mocha catppuccin_mocha catppuccin mocha",
+                },
+                Choice {
+                    label: "Tokyo Night",
+                    search: "Tokyo Night tokyo_night tokyo night",
+                },
+                Choice {
+                    label: "Gruvbox Dark",
+                    search: "Gruvbox Dark gruvbox_dark gruvbox",
+                },
+                Choice {
+                    label: "Nord",
+                    search: "Nord nord",
+                },
+                Choice {
+                    label: "Dracula",
+                    search: "Dracula dracula",
+                },
+                Choice {
+                    label: "Solarized Dark",
+                    search: "Solarized Dark solarized_dark solarized",
+                },
+                Choice {
+                    label: "Kanagawa",
+                    search: "Kanagawa kanagawa",
+                },
+                Choice {
+                    label: "One Dark",
+                    search: "One Dark one_dark onedark",
+                },
+                Choice {
+                    label: "Rose Pine",
+                    search: "Rose Pine rose_pine rose pine",
                 },
             ],
             get: |c| {
                 let name = c.theme_preset.as_deref().unwrap_or("dark");
-                THEME_PRESETS.iter().position(|&p| p == name).unwrap_or(0)
+                THEME_PRESET_NAMES
+                    .iter()
+                    .position(|&p| p == name)
+                    .unwrap_or(0)
             },
             set: |c, i| {
-                if let Ok((name, tokens)) = resolve_theme_preset(THEME_PRESETS[i]) {
-                    c.theme_preset = Some(name.to_owned());
-                    c.theme = tokens;
+                if let Ok(bundle) = resolve_theme_bundle(THEME_PRESET_NAMES[i]) {
+                    let scope = c.theme_apply_scope;
+                    c.theme_preset = Some(bundle.name.to_owned());
+                    bundle.apply_to(c, scope);
                 }
             },
             // The preset's colors only: its sizes belong to the Fonts and Layout tabs.
@@ -176,6 +222,41 @@ pub static SETTINGS: &[Setting] = &[
                 c.theme_preset.clone_from(&d.theme_preset);
                 copy_theme_colors(&mut c.theme, &d.theme);
             }),
+        },
+    },
+    Setting {
+        key: "theme_apply_scope",
+        label: "Theme Apply Scope",
+        description: "Which color group changes when cycling Theme Preset",
+        tab: Colors,
+        section: "Theme & Canvas",
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "All",
+                    search: "All all",
+                },
+                Choice {
+                    label: "UI & Chrome",
+                    search: "UI & Chrome ui_chrome ui chrome surfaces",
+                },
+                Choice {
+                    label: "Borders & Accent",
+                    search: "Borders & Accent borders_accent border accent text",
+                },
+                Choice {
+                    label: "Terminal Colors",
+                    search: "Terminal Colors terminal_colors terminal",
+                },
+            ],
+            get: |c| {
+                THEME_APPLY_SCOPES
+                    .iter()
+                    .position(|&s| s == c.theme_apply_scope)
+                    .unwrap_or(0)
+            },
+            set: |c, i| c.theme_apply_scope = THEME_APPLY_SCOPES[i],
+            reset: None,
         },
     },
     Setting {
@@ -1192,8 +1273,15 @@ pub fn view(cfg: &Cfg, active_wm_mod: StageModKey) -> Cfg {
 /// does not mark each of its colors as changed).
 fn baseline(cfg: &Cfg, defaults: &Cfg) -> Cfg {
     let mut base = defaults.clone();
-    if let Some(Ok((_, tokens))) = cfg.theme_preset.as_deref().map(resolve_theme_preset) {
-        base.theme = tokens;
+    if let Some(Ok(bundle)) = cfg.theme_preset.as_deref().map(resolve_theme_bundle) {
+        base.theme = bundle.theme;
+        base.compose.clear_color = bundle.clear_color;
+        base.compose.floor_grid_color = bundle.floor_grid_color;
+        base.terminal.bg_color = bundle.terminal_bg;
+        base.terminal.fg_color = bundle.terminal_fg;
+        base.terminal.cursor_color = bundle.terminal_cursor;
+        base.terminal.selection_bg = bundle.terminal_selection_bg;
+        base.terminal.selection_fg = bundle.terminal_selection_fg;
     }
     base
 }
@@ -1520,7 +1608,7 @@ mod tests {
     #[test]
     fn table_covers_every_config_field_once() {
         let tree = serde_json::to_value(Cfg::default()).unwrap();
-        let mut leaves = vec!["theme_preset".to_owned()];
+        let mut leaves = vec!["theme_apply_scope".to_owned(), "theme_preset".to_owned()];
         for (section, body) in tree.as_object().unwrap() {
             if let Some(fields) = body.as_object().filter(|_| section != "keybinds") {
                 leaves.extend(fields.keys().map(|k| format!("{section}.{k}")));

@@ -2198,6 +2198,14 @@ fn color_picker_toggles_drags_hsv_and_applies_preset_swatch_live() {
     assert!(win.handle_mouse_release(MouseButton::Left));
 
     // Click preset swatch (coral #f57057).
+    scroll_to_hit(
+        &mut win,
+        "settings:color:theme.accent:swatch:f57057",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
     let (consumed, out) = click_hit(
         &mut win,
         "settings:color:theme.accent:swatch:f57057",

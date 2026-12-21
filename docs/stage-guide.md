@@ -327,7 +327,8 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 <!-- BEGIN:stage-settings -->
 | Tab | Key | Label | Default | Values / Range | Description |
 |---|---|---|---|---|---|
-| Colors & Theme | `theme_preset` | Theme Preset | `Dark` | `Dark` / `High Contrast` / `Warm` | Built-in base color palette and sizing preset |
+| Colors & Theme | `theme_preset` | Theme Preset | `Dark` | `Dark` / `High Contrast` / `Warm` / `Catppuccin Mocha` / `Tokyo Night` / `Gruvbox Dark` / `Nord` / `Dracula` / `Solarized Dark` / `Kanagawa` / `One Dark` / `Rose Pine` | Built-in base color palette applied according to Theme Apply Scope |
+| Colors & Theme | `theme_apply_scope` | Theme Apply Scope | `All` | `All` / `UI & Chrome` / `Borders & Accent` / `Terminal Colors` | Which color group changes when cycling Theme Preset |
 | Colors & Theme | `compose.clear_color` | Canvas Clear Color | `#0d0f17` | `#RRGGBB` / `#RRGGBBAA` | Background color cleared behind the 3D Stage |
 | Colors & Theme | `compose.floor_grid_color` | 3D Floor Grid Color | `#47526680` | `#RRGGBB` / `#RRGGBBAA` | Grid line color drawn on the floor in 3D Perspective mode |
 | Colors & Theme | `theme.accent` | Accent Color | `#75b3f2` | `#RRGGBB` / `#RRGGBBAA` | Primary accent highlight for active UI elements |

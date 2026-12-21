@@ -78,6 +78,16 @@ impl Color {
     pub const fn with_alpha(self, a: f32) -> Self {
         Self([self.0[0], self.0[1], self.0[2], a])
     }
+
+    #[must_use]
+    pub const fn rgb_hex(rgb: u32, a: f32) -> Self {
+        Self::rgba(
+            ((rgb >> 16) & 0xff) as f32 / 255.0,
+            ((rgb >> 8) & 0xff) as f32 / 255.0,
+            (rgb & 0xff) as f32 / 255.0,
+            a,
+        )
+    }
 }
 
 /// Complete theme token set used by all native `glyph-ui` surfaces.
@@ -180,6 +190,177 @@ impl ThemeTokens {
             font_px: 13.0,
         }
     }
+
+    /// Catppuccin Mocha preset.
+    #[must_use]
+    pub fn catppuccin_mocha() -> Self {
+        Self {
+            bg_bar: Color::rgb_hex(0x181825, 0.96),
+            bg_panel: Color::rgb_hex(0x1e1e2e, 0.96),
+            bg_raised: Color::rgb_hex(0x313244, 0.98),
+            bg_selected: Color::rgb_hex(0x45475a, 0.95),
+            bg_scrim: Color::rgb_hex(0x11111b, 0.68),
+            border_subtle: Color::rgb_hex(0x45475a, 0.55),
+            border_focused: Color::rgb_hex(0x89b4fa, 0.92),
+            border_urgent: Color::rgb_hex(0xf38ba8, 0.95),
+            text_primary: Color::rgb_hex(0xcdd6f4, 1.0),
+            text_muted: Color::rgb_hex(0xa6adc8, 1.0),
+            accent: Color::rgb_hex(0x89b4fa, 1.0),
+            ..Self::dark()
+        }
+    }
+
+    /// Tokyo Night preset.
+    #[must_use]
+    pub fn tokyo_night() -> Self {
+        Self {
+            bg_bar: Color::rgb_hex(0x16161e, 0.96),
+            bg_panel: Color::rgb_hex(0x1a1b26, 0.96),
+            bg_raised: Color::rgb_hex(0x292e42, 0.98),
+            bg_selected: Color::rgb_hex(0x283457, 0.95),
+            bg_scrim: Color::rgb_hex(0x0f0f14, 0.68),
+            border_subtle: Color::rgb_hex(0x3b4261, 0.55),
+            border_focused: Color::rgb_hex(0x7aa2f7, 0.92),
+            border_urgent: Color::rgb_hex(0xf7768e, 0.95),
+            text_primary: Color::rgb_hex(0xc0caf5, 1.0),
+            text_muted: Color::rgb_hex(0x787c99, 1.0),
+            accent: Color::rgb_hex(0x7aa2f7, 1.0),
+            ..Self::dark()
+        }
+    }
+
+    /// Gruvbox Dark preset.
+    #[must_use]
+    pub fn gruvbox_dark() -> Self {
+        Self {
+            bg_bar: Color::rgb_hex(0x1d2021, 0.96),
+            bg_panel: Color::rgb_hex(0x282828, 0.96),
+            bg_raised: Color::rgb_hex(0x3c3836, 0.98),
+            bg_selected: Color::rgb_hex(0x504945, 0.95),
+            bg_scrim: Color::rgb_hex(0x141617, 0.68),
+            border_subtle: Color::rgb_hex(0x504945, 0.60),
+            border_focused: Color::rgb_hex(0xfabd2f, 0.92),
+            border_urgent: Color::rgb_hex(0xfb4934, 0.95),
+            text_primary: Color::rgb_hex(0xebdbb2, 1.0),
+            text_muted: Color::rgb_hex(0xa89984, 1.0),
+            accent: Color::rgb_hex(0xfe8019, 1.0),
+            ..Self::dark()
+        }
+    }
+
+    /// Nord preset.
+    #[must_use]
+    pub fn nord() -> Self {
+        Self {
+            bg_bar: Color::rgb_hex(0x2e3440, 0.96),
+            bg_panel: Color::rgb_hex(0x3b4252, 0.96),
+            bg_raised: Color::rgb_hex(0x434c5e, 0.98),
+            bg_selected: Color::rgb_hex(0x4c566a, 0.95),
+            bg_scrim: Color::rgb_hex(0x242933, 0.68),
+            border_subtle: Color::rgb_hex(0x4c566a, 0.62),
+            border_focused: Color::rgb_hex(0x88c0d0, 0.92),
+            border_urgent: Color::rgb_hex(0xbf616a, 0.95),
+            text_primary: Color::rgb_hex(0xeceff4, 1.0),
+            text_muted: Color::rgb_hex(0xd8dee9, 0.78),
+            accent: Color::rgb_hex(0x88c0d0, 1.0),
+            ..Self::dark()
+        }
+    }
+
+    /// Dracula preset.
+    #[must_use]
+    pub fn dracula() -> Self {
+        Self {
+            bg_bar: Color::rgb_hex(0x1e1f29, 0.96),
+            bg_panel: Color::rgb_hex(0x282a36, 0.96),
+            bg_raised: Color::rgb_hex(0x343746, 0.98),
+            bg_selected: Color::rgb_hex(0x44475a, 0.95),
+            bg_scrim: Color::rgb_hex(0x14151b, 0.68),
+            border_subtle: Color::rgb_hex(0x44475a, 0.65),
+            border_focused: Color::rgb_hex(0xbd93f9, 0.92),
+            border_urgent: Color::rgb_hex(0xff5555, 0.95),
+            text_primary: Color::rgb_hex(0xf8f8f2, 1.0),
+            text_muted: Color::rgb_hex(0x9ca4c2, 1.0),
+            accent: Color::rgb_hex(0xbd93f9, 1.0),
+            ..Self::dark()
+        }
+    }
+
+    /// Solarized Dark preset.
+    #[must_use]
+    pub fn solarized_dark() -> Self {
+        Self {
+            bg_bar: Color::rgb_hex(0x00212b, 0.96),
+            bg_panel: Color::rgb_hex(0x002b36, 0.96),
+            bg_raised: Color::rgb_hex(0x073642, 0.98),
+            bg_selected: Color::rgb_hex(0x0d4756, 0.95),
+            bg_scrim: Color::rgb_hex(0x00171f, 0.70),
+            border_subtle: Color::rgb_hex(0x586e75, 0.55),
+            border_focused: Color::rgb_hex(0x268bd2, 0.92),
+            border_urgent: Color::rgb_hex(0xdc322f, 0.95),
+            text_primary: Color::rgb_hex(0x93a1a1, 1.0),
+            text_muted: Color::rgb_hex(0x657b83, 1.0),
+            accent: Color::rgb_hex(0x2aa198, 1.0),
+            ..Self::dark()
+        }
+    }
+
+    /// Kanagawa preset.
+    #[must_use]
+    pub fn kanagawa() -> Self {
+        Self {
+            bg_bar: Color::rgb_hex(0x16161d, 0.96),
+            bg_panel: Color::rgb_hex(0x1f1f28, 0.96),
+            bg_raised: Color::rgb_hex(0x2a2a37, 0.98),
+            bg_selected: Color::rgb_hex(0x2d4f67, 0.95),
+            bg_scrim: Color::rgb_hex(0x111118, 0.68),
+            border_subtle: Color::rgb_hex(0x54546d, 0.55),
+            border_focused: Color::rgb_hex(0x7e9cd8, 0.92),
+            border_urgent: Color::rgb_hex(0xff5d62, 0.95),
+            text_primary: Color::rgb_hex(0xdcd7ba, 1.0),
+            text_muted: Color::rgb_hex(0x938aa9, 1.0),
+            accent: Color::rgb_hex(0x7e9cd8, 1.0),
+            ..Self::dark()
+        }
+    }
+
+    /// One Dark preset.
+    #[must_use]
+    pub fn one_dark() -> Self {
+        Self {
+            bg_bar: Color::rgb_hex(0x1e222a, 0.96),
+            bg_panel: Color::rgb_hex(0x282c34, 0.96),
+            bg_raised: Color::rgb_hex(0x2c313c, 0.98),
+            bg_selected: Color::rgb_hex(0x3e4451, 0.95),
+            bg_scrim: Color::rgb_hex(0x16191f, 0.68),
+            border_subtle: Color::rgb_hex(0x4b5263, 0.58),
+            border_focused: Color::rgb_hex(0x61afef, 0.92),
+            border_urgent: Color::rgb_hex(0xe06c75, 0.95),
+            text_primary: Color::rgb_hex(0xabb2bf, 1.0),
+            text_muted: Color::rgb_hex(0x7f848e, 1.0),
+            accent: Color::rgb_hex(0x61afef, 1.0),
+            ..Self::dark()
+        }
+    }
+
+    /// Rose Pine preset.
+    #[must_use]
+    pub fn rose_pine() -> Self {
+        Self {
+            bg_bar: Color::rgb_hex(0x14121d, 0.96),
+            bg_panel: Color::rgb_hex(0x191724, 0.96),
+            bg_raised: Color::rgb_hex(0x1f1d2e, 0.98),
+            bg_selected: Color::rgb_hex(0x403d52, 0.95),
+            bg_scrim: Color::rgb_hex(0x0f0e16, 0.68),
+            border_subtle: Color::rgb_hex(0x403d52, 0.60),
+            border_focused: Color::rgb_hex(0xc4a7e7, 0.92),
+            border_urgent: Color::rgb_hex(0xeb6f92, 0.95),
+            text_primary: Color::rgb_hex(0xe0def4, 1.0),
+            text_muted: Color::rgb_hex(0x908caa, 1.0),
+            accent: Color::rgb_hex(0xc4a7e7, 1.0),
+            ..Self::dark()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,15 +387,28 @@ mod tests {
 
     #[test]
     fn presets_are_distinct_and_well_formed() {
-        let dark = ThemeTokens::dark();
-        let hc = ThemeTokens::high_contrast();
-        let warm = ThemeTokens::warm();
-        assert_eq!(ThemeTokens::default(), dark);
-        assert_ne!(dark, hc);
-        assert_ne!(dark, warm);
-        assert_ne!(hc, warm);
+        let all = [
+            ThemeTokens::dark(),
+            ThemeTokens::high_contrast(),
+            ThemeTokens::warm(),
+            ThemeTokens::catppuccin_mocha(),
+            ThemeTokens::tokyo_night(),
+            ThemeTokens::gruvbox_dark(),
+            ThemeTokens::nord(),
+            ThemeTokens::dracula(),
+            ThemeTokens::solarized_dark(),
+            ThemeTokens::kanagawa(),
+            ThemeTokens::one_dark(),
+            ThemeTokens::rose_pine(),
+        ];
+        assert_eq!(ThemeTokens::default(), all[0]);
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(all[i], all[j], "preset {i} and {j} must differ");
+            }
+        }
 
-        for theme in [&dark, &hc, &warm] {
+        for theme in &all {
             assert!(theme.titlebar_height > 0.0);
             assert!(theme.font_px > 0.0);
             for c in [
