@@ -311,11 +311,11 @@ rustc-built Stage compiles the rest, answers `live list` (not live, and the kept
 finds) and says "not live" to every other `live` command. The `cfg(relax)` code has one
 compiler: check it with `cargo glyph live --check`.
 
-`cargo glyph live --hidden PROGRAM` runs a program against a live Stage on a hidden display
-(the recipe under § Test, with the boot, the wait and the cleanup done); `--export REV` runs an
-export of a commit instead of the working tree, where every save by anyone is a live edit.
-`tools/live-demo/` is a scripted demonstration of all three ways, and `docs/stage-live.md` is
-the short guide to using them: a sample run, the guest contract, the limits.
+`cargo glyph live --run PROGRAM` runs a program against a private live Stage, with `--hidden` on
+a hidden display (the recipe under § Test, with the boot, the wait and the cleanup done);
+`--export REV` runs an export of a commit instead of the working tree, where every save by anyone is a live edit.
+`crates/glyph-host/examples/live_demo.rs` demonstrates all three ways, and
+`docs/stage-live.md` is the short guide to using them: a sample run, the guest contract, the limits.
 
 Measured 2026-12-17 on a Linux workstation (Vulkan): a warm start answers on the control socket
 in about 5 s, about 18 s after source changes; a saved edit to a drawing function is on screen
@@ -348,7 +348,7 @@ with every path private, then read pixels with `stagectl shot`:
 
 ```sh
 timeout 150 dbus-run-session kwin_wayland --virtual --width 1600 --height 1000 \
-  --no-lockscreen --socket hidden-1 --exit-with-session ./my-scenario.sh
+  --no-lockscreen --socket hidden-1 --exit-with-session ./my-program
 ```
 
 Inside the scenario: make a `0700` scratch directory `D`; set `G3D_TERMD_DIR`, `HOME`,

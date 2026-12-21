@@ -157,8 +157,8 @@ enum Cmd {
     /// its worktrees.
     GpuRun(crate::gpu_run::GpuRunArgs),
     /// Run Stage as a Relax live session: a saved edit to its source patches the running Stage,
-    /// and `stagectl live ...` loads programs into it. `--hidden PROGRAM` runs a program against
-    /// one on a hidden display; `--check` only checks the types.
+    /// and `stagectl live ...` loads programs into it. `--run PROGRAM` runs a program against
+    /// a private one; `--check` only checks the types.
     Live(crate::live::LiveArgs),
     /// Rebuild `glyph-ui-live` and reload it into a running Stage after every change to the
     /// UI's sources. The Stage must run with --stage-dev-plugins and allow target/PROFILE.

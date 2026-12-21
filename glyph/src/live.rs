@@ -3,10 +3,10 @@
 //! refuses it (`crates/glyph-host/src/live/tree.rs`), and `stagectl live ...` loads guest
 //! programs. Guide: `docs/stage-live.md`.
 //!
-//! In the foreground this process becomes Relax. `--hidden PROGRAM` instead starts a virtual
-//! KWin session, in which `cargo glyph live --session DIR` boots Stage with every path it writes
-//! under DIR, runs PROGRAM against it, and stops it; this process then ends the session's
-//! terminal daemon and removes DIR, however the session went.
+//! In the foreground this process becomes Relax. `--run PROGRAM` instead starts a session of its
+//! own, `cargo glyph live --session DIR`, which boots Stage with every path it writes under DIR,
+//! runs PROGRAM against it, and stops it; this process then ends the session's terminal daemon
+//! and removes DIR, however the session went. `--hidden` puts the session in a virtual KWin.
 //!
 //! `--export REV` runs a commit instead of the working tree. The export has one path per work
 //! directory, so Relax's cache stays warm, and is written holding the repository's GPU lock: a
@@ -50,27 +50,30 @@ pub(crate) struct LiveArgs {
     /// Turn on Relax's inspect endpoint (`relax inspect <pid> ...`).
     #[arg(long)]
     inspect: bool,
-    /// Linux: run PROGRAM against a live Stage in a virtual KWin session, holding the
-    /// repository's GPU lock. It gets STAGE_SOCKET, STAGE_PID, STAGE_NS, STAGE_SRC (the tree that
-    /// runs), STAGE_DIR (private, removed afterwards), STAGE_LOG, STAGE_RELAX, STAGECTL, and
-    /// RELAX_LIVE_LOG (Relax's verdicts, one JSON line per edit).
+    /// Run PROGRAM against a private live Stage, holding the repository's GPU lock, and exit as it
+    /// does. It gets STAGE_SOCKET, STAGE_PID, STAGE_NS, STAGE_SRC (the tree that runs), STAGE_DIR
+    /// (private, removed afterwards), STAGE_LOG, STAGE_RELAX, STAGECTL, and RELAX_LIVE_LOG
+    /// (Relax's verdicts, one JSON line per edit).
     #[arg(long, value_name = "PROGRAM", conflicts_with = "check")]
-    hidden: Option<PathBuf>,
-    /// With --hidden: end the session after this many seconds.
-    #[arg(long, value_name = "SECS", default_value_t = 600)]
+    run: Option<PathBuf>,
+    /// With --run, on Linux: on a virtual display (KWin's), not in a window.
+    #[arg(long, requires = "run")]
+    hidden: bool,
+    /// With --run: end the session after this many seconds.
+    #[arg(long, value_name = "SECS", default_value_t = 600, requires = "run")]
     timeout: u64,
     /// Only check the types (`relax check`): the one compiler that sees `cfg(relax)` code.
     #[arg(long)]
     check: bool,
-    /// The inside of a --hidden session.
+    /// The inside of a --run session.
     #[arg(long, value_name = "DIR", hide = true, exclusive = true)]
     session: Option<PathBuf>,
-    /// Arguments for Stage, in the foreground.
-    #[arg(last = true, value_name = "STAGE_ARGS")]
-    stage_args: Vec<OsString>,
+    /// Arguments for Stage, or for --run's PROGRAM.
+    #[arg(last = true)]
+    args: Vec<OsString>,
 }
 
-/// What `--hidden` tells the session it starts, in `plan.json` in the session's directory.
+/// What `--run` tells the session it starts, in `plan.json` in the session's directory.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Plan {
     relax: PathBuf,
@@ -79,6 +82,7 @@ struct Plan {
     ns: String,
     stagectl: PathBuf,
     program: PathBuf,
+    args: Vec<OsString>,
     inspect: bool,
 }
 
@@ -171,12 +175,9 @@ fn verdict_log(ns: &str) -> Result<PathBuf, String> {
 /// Stage's arguments in the foreground, after its group.
 fn foreground_args(args: &LiveArgs, ns: &str) -> Vec<OsString> {
     let isolated = OsString::from("--stage-isolated");
-    let adds = ns != "default" && !args.shared_config && !args.stage_args.contains(&isolated);
+    let adds = ns != "default" && !args.shared_config && !args.args.contains(&isolated);
     let isolated = adds.then_some(isolated);
-    isolated
-        .into_iter()
-        .chain(args.stage_args.clone())
-        .collect()
+    isolated.into_iter().chain(args.args.clone()).collect()
 }
 
 fn live(args: &LiveArgs) -> Result<ExitCode, String> {
@@ -196,7 +197,10 @@ fn live(args: &LiveArgs) -> Result<ExitCode, String> {
     let cache = work.join("rcache");
     fs::create_dir_all(&cache).map_err(failed("create", &cache))?;
     let cache = fs::canonicalize(&cache).map_err(failed("find", &cache))?;
-    let program = args.hidden.as_deref().map(hidden_program).transpose()?;
+    if args.hidden && !cfg!(target_os = "linux") {
+        return Err("--hidden needs Linux: its display is a virtual KWin".to_owned());
+    }
+    let program = args.run.as_deref().map(runnable).transpose()?;
     let stagectl = program.as_ref().map(|_| build_stagectl()).transpose()?;
 
     // Held until this process, and what it becomes or starts, is gone.
@@ -220,9 +224,10 @@ fn live(args: &LiveArgs) -> Result<ExitCode, String> {
             ns,
             stagectl,
             program,
+            args: args.args.clone(),
             inspect,
         };
-        return hidden(&plan, args.timeout);
+        return run(&plan, args.hidden, Duration::from_secs(args.timeout));
     }
     let mut cmd = if args.check {
         let mut cmd = Command::new(&relax);
@@ -245,11 +250,8 @@ fn live(args: &LiveArgs) -> Result<ExitCode, String> {
     Err(format!("cannot run {}: {}", relax.display(), cmd.exec()))
 }
 
-/// `--hidden`'s program, absolute, once it is one that can run here.
-fn hidden_program(program: &Path) -> Result<PathBuf, String> {
-    if !cfg!(target_os = "linux") {
-        return Err("--hidden needs Linux: it runs Stage in a virtual KWin session".to_owned());
-    }
+/// `--run`'s program, absolute, once it is one that can run here.
+fn runnable(program: &Path) -> Result<PathBuf, String> {
     let program = fs::canonicalize(program).map_err(failed("find", program))?;
     let runs = |m: fs::Metadata| m.is_file() && m.permissions().mode() & 0o111 != 0;
     if fs::metadata(&program).is_ok_and(runs) {
@@ -269,82 +271,105 @@ fn build_stagectl() -> Result<PathBuf, String> {
     Ok(root().join("target/debug/stagectl"))
 }
 
-/// The process a signal to this one is passed on to.
+/// The process group a signal to this process is passed on to; 0 for none.
 static SESSION: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn pass_on(_: libc::c_int) {
-    let pid = SESSION.load(Ordering::Relaxed);
-    if pid > 0 {
-        // SAFETY: kill is async-signal-safe, and `pid` is a child not yet waited for.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+    let group = SESSION.load(Ordering::Relaxed);
+    if group > 0 {
+        // SAFETY: kill is async-signal-safe, and `group` is led by a child not yet waited for.
+        unsafe { libc::kill(-group, libc::SIGTERM) };
     }
 }
 
-/// Runs `plan` in a virtual KWin session, and leaves nothing of it behind.
-fn hidden(plan: &Plan, timeout: u64) -> Result<ExitCode, String> {
+/// From here on this process outlives an interrupt or termination, to clean up after the
+/// processes that share it. Programs started from here get the default action back.
+fn outlive_signals() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: `pass_on` only loads an atomic and calls kill.
+        unsafe { libc::signal(signal, pass_on as *const () as libc::sighandler_t) };
+    }
+}
+
+/// Runs `plan` in a session of its own, and leaves nothing of it behind.
+fn run(plan: &Plan, hidden: bool, limit: Duration) -> Result<ExitCode, String> {
     // Short: it holds sockets, whose paths have a small limit.
     let dir = PathBuf::from(format!("/tmp/glyph-live-{}", std::process::id()));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
         .map_err(failed("create", &dir))?;
-    let done = hidden_in(&dir, plan, timeout);
-    // Started by Stage, and outlives it by design.
-    let _ = Command::new("g3d")
-        .env("G3D_TERMD_DIR", dir.join("termd"))
-        .args(["--ns", &plan.ns, "stop"])
-        .output();
+    let done = run_in(&dir, plan, hidden, limit);
+    stop_terminals(&dir.join("termd"), &plan.ns);
     fs::remove_dir_all(&dir).map_err(failed("remove", &dir))?;
     done
 }
 
-fn hidden_in(dir: &Path, plan: &Plan, timeout: u64) -> Result<ExitCode, String> {
-    let file = dir.join("plan.json");
-    let text = serde_json::to_vec(plan).map_err(|e| e.to_string())?;
-    fs::write(&file, text).map_err(failed("write", &file))?;
-    // KWin splits this as a command line.
-    let inside = format!(
-        "'{}' live --session {}",
-        self_exe().display(),
-        dir.display()
-    );
-    let mut cmd = Command::new("timeout");
-    cmd.arg(timeout.to_string())
-        .args(["dbus-run-session", "kwin_wayland", "--virtual"])
-        .args(["--width", "1600", "--height", "1000", "--no-lockscreen"])
-        .arg("--socket")
-        .arg(format!("glyph-live-{}", std::process::id()))
-        .args(["--exit-with-session", &inside]);
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: `pass_on` only loads an atomic and calls kill. Programs started from here get
-        // the default action back when they exec.
-        unsafe { libc::signal(signal, pass_on as *const () as libc::sighandler_t) };
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot run timeout: {e}"))?;
-    SESSION.store(child.id() as i32, Ordering::Relaxed);
-    let ended = child.wait();
-    SESSION.store(0, Ordering::Relaxed);
-    let ended = ended.map_err(|e| format!("lost the session: {e}"))?;
-    // The session's own word, since what KWin exits with is KWin's.
-    match fs::read_to_string(dir.join("exit"))
-        .ok()
-        .and_then(|code| code.parse::<u8>().ok())
-    {
-        Some(code) => Ok(ExitCode::from(code)),
-        None => Err(format!(
-            "the hidden session did not finish ({ended}; limit {timeout} s)"
-        )),
+/// Stops the terminal daemon Stage started, which outlives Stage by design, and waits for its
+/// exit: until then it writes to `dir`.
+fn stop_terminals(dir: &Path, ns: &str) {
+    let lock = fs::read_to_string(dir.join(format!("termd-{ns}.sock.lock")));
+    let pid = lock.ok().and_then(|pid| pid.trim().parse().ok());
+    let exit = pid.and_then(|pid| local_sock::ProcessExit::of(pid).ok());
+    let mut stop = Command::new("g3d");
+    let stop = stop.env("G3D_TERMD_DIR", dir).args(["--ns", ns, "stop"]);
+    let stopped = stop.output().is_ok_and(|out| out.status.success());
+    match exit {
+        Some(exit) if stopped => exit.wait(),
+        Some(_) => eprintln!(
+            "live: could not stop the terminal daemon in {}",
+            dir.display()
+        ),
+        None => {}
     }
 }
 
-/// The inside of a hidden session: boots Stage, runs the program, stops Stage, and leaves the
+fn run_in(dir: &Path, plan: &Plan, hidden: bool, limit: Duration) -> Result<ExitCode, String> {
+    let file = dir.join("plan.json");
+    let text = serde_json::to_vec(plan).map_err(|e| e.to_string())?;
+    fs::write(&file, text).map_err(failed("write", &file))?;
+    let me = self_exe();
+    let mut cmd = if hidden {
+        // KWin splits this as a command line.
+        let inside = format!("'{}' live --session {}", me.display(), dir.display());
+        let mut cmd = Command::new("dbus-run-session");
+        cmd.args(["kwin_wayland", "--virtual", "--no-lockscreen"])
+            .args(["--width", "1600", "--height", "1000", "--socket"])
+            .arg(format!("glyph-live-{}", std::process::id()))
+            .args(["--exit-with-session", &inside]);
+        cmd
+    } else {
+        let mut cmd = Command::new(me);
+        cmd.args(["live", "--session"]).arg(dir);
+        cmd
+    };
+    outlive_signals();
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot run {name}: {e}"))?;
+    let group = child.id() as libc::pid_t;
+    SESSION.store(group, Ordering::Relaxed);
+    let ended = end_within(&mut child, limit, -group);
+    SESSION.store(0, Ordering::Relaxed);
+    // The session's own word, since what KWin exits with is KWin's.
+    let code = fs::read_to_string(dir.join("exit")).ok();
+    match code.and_then(|code| code.parse::<u8>().ok()) {
+        Some(code) if ended => Ok(ExitCode::from(code)),
+        _ if ended => Err("the session ended before its program did".to_owned()),
+        _ => Err(format!("the session took over {} s", limit.as_secs())),
+    }
+}
+
+/// The inside of a session: boots Stage, runs the program, stops Stage, and leaves the
 /// program's exit code in `dir/exit`.
 fn session(dir: &Path) -> Result<ExitCode, String> {
     let file = dir.join("plan.json");
     let text = fs::read(&file).map_err(failed("read", &file))?;
     let plan: Plan = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    // Stage and the program get them too, and end by them.
+    outlive_signals();
     let code = run_plan(dir, &plan).unwrap_or_else(|e| {
         eprintln!("live: {e}");
         1
@@ -406,6 +431,7 @@ fn run_plan(dir: &Path, plan: &Plan) -> Result<u8, String> {
         .arg(&socket)
         .args(["--stage-wayland", "none"])
         .envs(env.iter().cloned())
+        .env_remove("GLYPH_STAGE_SOCKET")
         .stdout(out)
         .stderr(err)
         .spawn()
@@ -444,7 +470,9 @@ fn drive(
         plan.src.display()
     );
     let status = Command::new(&plan.program)
+        .args(&plan.args)
         .envs(env.iter().cloned())
+        .env_remove("GLYPH_STAGE_SOCKET")
         .env("STAGE_PID", stage.id().to_string())
         .status()
         .map_err(|e| format!("cannot run {}: {e}", plan.program.display()))?;
@@ -457,19 +485,28 @@ fn drive(
 /// Asks `child` to leave, and kills it when it has not within [`STOP_GRACE`].
 fn stop(child: &mut Child) {
     let pid = child.id() as libc::pid_t;
-    // SAFETY: `pid` is our child, not yet waited for.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    end_within(child, Duration::ZERO, pid);
+}
+
+/// Waits for `child`. Past `limit`, `target` (its pid, or its group's, negative) is told to end,
+/// and killed when `child` is still there [`STOP_GRACE`] later. Whether it ended by itself.
+fn end_within(child: &mut Child, limit: Duration, target: libc::pid_t) -> bool {
     std::thread::scope(|s| {
         let (told, hears) = mpsc::channel();
         s.spawn(move || {
             let _ = child.wait();
             let _ = told.send(());
         });
-        if hears.recv_timeout(STOP_GRACE).is_err() {
-            // SAFETY: still our child: the thread has not said it was reaped.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        for (patience, signal) in [(limit, libc::SIGTERM), (STOP_GRACE, libc::SIGKILL)] {
+            if hears.recv_timeout(patience).is_ok() {
+                return signal == libc::SIGTERM;
+            }
+            // SAFETY: still our child, or the group it leads: the thread has not said it was
+            // reaped.
+            unsafe { libc::kill(target, signal) };
         }
-    });
+        false
+    })
 }
 
 /// Entry point for `cargo glyph live`. Returns only when Stage did not take this process over.
@@ -599,9 +636,10 @@ mod tests {
             ns: "t".into(),
             stagectl: "/usr/bin/true".into(),
             program: program.into(),
+            args: vec!["one".into(), "a b".into()],
             inspect: true,
         };
-        let program = put("program", "#!/bin/sh\nkill -0 $STAGE_PID && [ -S $STAGE_SOCKET ] && [ $HOME = $STAGE_DIR/home ] && [ $MAKEPAD_REMOTE = 1 ] && exit 7\n");
+        let program = put("program", "#!/bin/sh\nkill -0 $STAGE_PID && [ -S $STAGE_SOCKET ] && [ $HOME = $STAGE_DIR/home ] && [ $MAKEPAD_REMOTE = 1 ] && [ \"$2\" = 'a b' ] && exit 7\n");
         let made = |name: &str| {
             let d = dir.join(name);
             fs::create_dir(&d).unwrap();

@@ -69,8 +69,8 @@ programs, or terminal ownership:
 
 The first start compiles Stage from source: about 20 s on a fast workstation (crates already
 downloaded). Later starts take about 6 s.
-`cargo glyph live --hidden PROGRAM` runs a program against a live Stage on a hidden virtual
-display. `tools/live-demo/run-demo.sh --mode os` runs the full hidden-display OS runtime proof.
+`cargo glyph live --run PROGRAM` runs a program against a private live Stage and stops it, with
+`--hidden` on a virtual display (Linux). The demonstration below is such a program.
 
 ## A resident program (`Host<LiveCtx>`)
 
@@ -270,15 +270,19 @@ Stage ships three clean, de-chromed reference resident programs:
   (`focus_terminal`), requests fleet spawns (`spawn_agent`), and fires 0-frame `send_message`
   IPC to `ipc_ledger`.
 
-Run the complete hidden-display proof (all migrated demo modules + 3D worlds, 7/7 adversarial
-containment, uncluttered 3D workspace, native Sidebar `Apps` tab hit boxes & visual states,
+Run the complete proof, in a window or with `--hidden` on Linux (all migrated demo modules
++ 3D worlds, 7/7 adversarial containment, uncluttered 3D workspace, native Sidebar `Apps` tab hit boxes & visual states,
 `disable`/`enable` 0-frame teardown & `32 deg` `Inst` state preservation, on-demand
 `os_launcher` terminal spawn/label + 0-frame IPC to headless `ipc_ledger`, `live eval`, and
 `live/state.json` persistence across reboot):
 
 ```sh
-tools/live-demo/run-demo.sh --mode os
+cargo build -p glyph-host --example live_demo
+cargo glyph live --export HEAD --run target/debug/examples/live_demo -- os
 ```
+
+`full` in place of `os` streams a program in, arranges in 3D and patches Stage's own source. Both
+leave their screenshots in `target/live-demo/`.
 
 ## A patch, and a save
 
