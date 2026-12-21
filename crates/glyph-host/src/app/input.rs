@@ -1208,6 +1208,7 @@ impl StageApp {
             }
             self.clear_pending_latencies_for_output(output_id);
         }
+        self.sync_terminal_visibility();
     }
 
     /// If `input` is discrete user activity targeting `output_id` and that output is currently
@@ -1221,7 +1222,11 @@ impl StageApp {
         if !input.triggers_retry() {
             return false;
         }
-        self.screens.note_output_input_activity(output_id)
+        let released = self.screens.note_output_input_activity(output_id);
+        if released {
+            self.sync_terminal_visibility();
+        }
+        released
     }
 
     pub(super) fn handle_window_event(
@@ -1270,6 +1275,7 @@ impl StageApp {
             }
             WindowEvent::Moved(_) => {
                 self.screens.refresh_output_rate(output_id);
+                self.sync_terminal_pace_hz();
             }
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
@@ -1472,6 +1478,8 @@ impl StageApp {
         let Some((out_id, logical_size, scale)) =
             self.screens.resize(gpu, window_id, size, scale_factor)
         else {
+            self.sync_terminal_visibility();
+            self.sync_terminal_pace_hz();
             return;
         };
         self.apply_output_resize_state(out_id, logical_size, scale, scale_factor.is_some());
@@ -1500,6 +1508,8 @@ impl StageApp {
             }
             self.wayland.set_output_scale(f64::from(scale));
             self.screens.mark_redraw(out_id);
+            self.sync_terminal_visibility();
+            self.sync_terminal_pace_hz();
             return;
         }
 
@@ -1555,6 +1565,7 @@ impl StageApp {
         );
         if size.0 == 0 || size.1 == 0 {
             self.clear_pending_latencies_for_output(output_id);
+            self.sync_terminal_visibility();
             return;
         }
         let scale = scale_factor

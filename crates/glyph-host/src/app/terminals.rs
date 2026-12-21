@@ -82,24 +82,13 @@ pub(super) struct StageTerminals {
     pub(super) folds: BTreeMap<String, bool>,
     /// One Stage per namespace: held for the process's life, released by the kernel on exit.
     pub(super) instance_lock: Option<local_sock::SocketLock>,
-    /// Screen publication pace configured on [`Self::dir`].
-    #[cfg(test)]
-    pace: term_session::PublishPace,
 }
 
 impl StageTerminals {
     pub(super) fn new(namespace: &str, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self::with_pace(namespace, wake, term_session::PublishPace::Frames)
-    }
-
-    pub(super) fn with_pace(
-        namespace: &str,
-        wake: Arc<dyn Fn() + Send + Sync>,
-        pace: term_session::PublishPace,
-    ) -> Self {
         let options = HubOptions {
             client_name: crate::TERMD_CLIENT_NAME.to_owned(),
-            ..HubOptions::new(pace)
+            ..HubOptions::default()
         };
         Self::with_hub_options(namespace, wake, options)
     }
@@ -109,8 +98,6 @@ impl StageTerminals {
         wake: Arc<dyn Fn() + Send + Sync>,
         options: HubOptions,
     ) -> Self {
-        #[cfg(test)]
-        let pace = options.pace;
         Self {
             dir: TerminalDirectory::new(options, wake),
             local: Target::namespace(namespace),
@@ -131,14 +118,7 @@ impl StageTerminals {
             unseen: HashSet::new(),
             held: HashSet::new(),
             instance_lock: None,
-            #[cfg(test)]
-            pace,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) const fn pace(&self) -> term_session::PublishPace {
-        self.pace
     }
 
     /// The target behind a dock group key ([`group_key`]).
@@ -331,12 +311,14 @@ impl StageApp {
         };
         let (win_id, sid) =
             opened.ok_or_else(|| "no active workspace available to host remote tty".to_owned())?;
+        let pace_hz = Some(self.pace_hz_for_surface(sid));
         let ticket = match spawn {
             Some(mut opts) => {
                 self.apply_predicted_spawn_cells(win_id, sid, &mut opts);
+                opts.pace_hz = pace_hz;
                 self.terms.dir.spawn(&target, opts)
             }
-            None => self.terms.dir.attach(&target, &id),
+            None => self.terms.dir.attach_with_pace(&target, &id, pace_hz),
         };
         self.terms.requests.insert(ticket, sid);
         if host_known_offline {
@@ -690,7 +672,9 @@ impl StageApp {
                                     if let Some(term) = self.terminal_mut(sid) {
                                         term.wait("attaching");
                                     }
-                                    let ticket = self.terms.dir.attach(&target, &term_id);
+                                    let pace_hz = Some(self.pace_hz_for_surface(sid));
+                                    let ticket =
+                                        self.terms.dir.attach_with_pace(&target, &term_id, pace_hz);
                                     self.terms.requests.insert(ticket, sid);
                                 }
                             }
@@ -704,7 +688,9 @@ impl StageApp {
                                     if let Some(term) = self.terminal_mut(sid) {
                                         term.wait("attaching (sign-in required)");
                                     }
-                                    let ticket = self.terms.dir.attach(&target, &term_id);
+                                    let pace_hz = Some(self.pace_hz_for_surface(sid));
+                                    let ticket =
+                                        self.terms.dir.attach_with_pace(&target, &term_id, pace_hz);
                                     self.terms.requests.insert(ticket, sid);
                                 }
                             }
@@ -796,7 +782,8 @@ impl StageApp {
         if let Some(label) = label {
             self.show_terminal_label(opened.1, &label);
         }
-        let ticket = self.terms.dir.attach(target, id);
+        let pace_hz = Some(self.pace_hz_for_surface(opened.1));
+        let ticket = self.terms.dir.attach_with_pace(target, id, pace_hz);
         self.terms.requests.insert(ticket, opened.1);
         Some(opened)
     }
@@ -1041,6 +1028,7 @@ impl StageApp {
             return Err(err);
         };
         self.apply_predicted_spawn_cells(win_id, sid, &mut opts);
+        opts.pace_hz = Some(self.pace_hz_for_surface(sid));
         let ticket = self.terms.dir.spawn(&target, opts);
         self.terms.requests.insert(ticket, sid);
         if is_local {
@@ -1671,31 +1659,41 @@ impl StageApp {
             self.terms.dir.release(target);
         }
         self.terms.held = held;
+        if attached_any {
+            self.sync_terminal_visibility();
+            self.sync_terminal_pace_hz();
+        }
         (changed, attached_any)
     }
 
     fn apply_terminal_step(&mut self, step: Step, version: u64) {
         match step {
             Step::Attach { surface } => {
-                let Some(HostProvider::Terminal(t)) = self.providers.get(&surface) else {
-                    return;
+                let (target, id) = match self.providers.get(&surface) {
+                    Some(HostProvider::Terminal(t)) => (t.target().clone(), t.id().to_owned()),
+                    _ => return,
                 };
-                let ticket = self.terms.dir.attach(t.target(), t.id());
+                let pace_hz = Some(self.pace_hz_for_surface(surface));
+                let ticket = self.terms.dir.attach_with_pace(&target, &id, pace_hz);
                 self.terms.requests.insert(ticket, surface);
                 self.terms.tried.insert(surface, version);
             }
             Step::Respawn { surface } => {
-                let Some(HostProvider::Terminal(t)) = self.providers.get(&surface) else {
-                    return;
+                let (target, id, mut opts) = match self.providers.get(&surface) {
+                    Some(HostProvider::Terminal(t)) => {
+                        let Some(opts) = t.spawn_options().cloned() else {
+                            return;
+                        };
+                        (t.target().clone(), t.id().to_owned(), opts)
+                    }
+                    _ => return,
                 };
-                let Some(opts) = t.spawn_options().cloned() else {
-                    return;
-                };
-                if *t.target() == self.terms.local {
+                if target == self.terms.local {
                     // Asked for again: if its window closes before termd lists it, it stays closed.
-                    self.terms.asked.insert(t.id().to_owned());
+                    self.terms.asked.insert(id);
                 }
-                let ticket = self.terms.dir.spawn(t.target(), opts);
+                opts.pace_hz = Some(self.pace_hz_for_surface(surface));
+                let ticket = self.terms.dir.spawn(&target, opts);
                 self.terms.requests.insert(ticket, surface);
                 self.terms.tried.insert(surface, version);
             }
@@ -3032,8 +3030,8 @@ mod tests {
                         ty::REQUEST => scripted_reply(&got.payload, &refuse),
                         ty::HELLO => {
                             let welcome = json!({
-                                "proto": [1, 14], "daemon": "g3d-termd/scripted", "engine": "none",
-                                "ns": "scripted", "features": ["raw", "cells", "view", "terminals_follow"],
+                                "proto": [1, 15], "daemon": "g3d-termd/scripted", "engine": "none",
+                                "ns": "scripted", "features": ["raw", "cells", "view", "suspend", "pace", "terminals_follow"],
                                 "max_frame": 16 << 20, "instance": "scripted", "generation": 1,
                             });
                             frame::encode_json(ty::WELCOME, 0, &welcome)

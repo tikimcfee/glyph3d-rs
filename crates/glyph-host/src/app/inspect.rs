@@ -408,8 +408,8 @@ impl StageApp {
                     "waiting": t.waiting_why(),
                     "publishes": stats.map_or(0, |s| s.publishes),
                     "cells_frames": stats.map_or(0, |s| s.cells_frames),
-                    "room_waits": stats.map_or(0, |s| s.room_waits),
-                    "grants": stats.map_or(0, |s| s.grants),
+                    "window_acks": stats.map_or(0, |s| s.window_acks),
+                    "pace_hz": stats.map_or(0, |s| s.pace_hz),
                 }))
             }
             _ => None,

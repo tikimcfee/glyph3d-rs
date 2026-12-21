@@ -91,6 +91,113 @@ impl StageApp {
         self.output_of_window(win_id)
     }
 
+    /// Convert a display refresh interval into a clamped Protocol `1.15` token-bucket rate
+    /// (`1..=1000` Hz, defaulting to `60` Hz for zero/non-finite intervals).
+    pub(super) fn pace_hz_for_interval(refresh_interval: Duration) -> u16 {
+        let secs = refresh_interval.as_secs_f64();
+        if !secs.is_finite() || secs <= 0.0 {
+            return term_session::DEFAULT_PACE_HZ;
+        }
+        (1.0 / secs).round().clamp(
+            f64::from(term_session::MIN_PACE_HZ),
+            f64::from(term_session::MAX_PACE_HZ),
+        ) as u16
+    }
+
+    /// Protocol `1.15` cell-pacing rate (`1..=1000` Hz) for `output_id`.
+    pub(super) fn output_pace_hz(&self, output_id: OutputId) -> u16 {
+        Self::pace_hz_for_interval(self.screens.output_refresh_interval(output_id))
+    }
+
+    /// Initial or target Protocol `1.15` cell-pacing rate (`1..=1000` Hz) for `surface`,
+    /// resolved from its owning output (falling back to the active output or `DEFAULT_PACE_HZ`).
+    pub(super) fn pace_hz_for_surface(&self, surface: SurfaceId) -> u16 {
+        let out_id = self
+            .wm
+            .surface_window
+            .get(&surface)
+            .copied()
+            .and_then(|wid| self.output_of_window(wid))
+            .or(self.wm.seat.active_output);
+        out_id.map_or(term_session::DEFAULT_PACE_HZ, |o| self.output_pace_hz(o))
+    }
+
+    /// Idempotently reconcile every live/mock terminal's visibility (`CompositorMessage::Visibility`
+    /// -> `TerminalSession::set_visible` -> `Op::Suspend`) with
+    /// `shown_output_of_surface(sid).is_some_and(|out| screens.is_output_renderable(out))`.
+    ///
+    /// Hidden terminals (inactive workspace/tab) and terminals on occluded, `0x0`, or
+    /// acquire-held outputs suspend cleanly at 0 Hz without touching durable ownership or PTY
+    /// size; revealing them unsuspends and requests an authoritative `CELLS FULL` refresh.
+    pub(super) fn sync_terminal_visibility(&mut self) {
+        let mut updates = Vec::new();
+        for (&sid, provider) in &self.providers {
+            let HostProvider::Terminal(term) = provider else {
+                continue;
+            };
+            if !term.accepts_session_sync() {
+                continue;
+            }
+            let shown_out = self
+                .wm
+                .surface_window
+                .get(&sid)
+                .copied()
+                .filter(|&wid| self.wm.window_shown(wid))
+                .and_then(|wid| self.wm.window_workspace.get(&wid))
+                .and_then(|ws_id| self.wm.workspaces.get(ws_id))
+                .map(|ws| ws.output);
+            let visible = shown_out.is_some_and(|out_id| self.screens.is_output_renderable(out_id));
+            if term.last_visible_sent() != Some(visible) {
+                updates.push((sid, visible));
+            }
+        }
+        for (sid, visible) in updates {
+            if let Some(provider) = self.providers.get_mut(&sid) {
+                provider
+                    .as_provider_mut()
+                    .handle_message(CompositorMessage::Visibility {
+                        surface: sid,
+                        visible,
+                    });
+            }
+        }
+    }
+
+    /// Idempotently reconcile every live/mock terminal's Protocol `1.15` token-bucket rate
+    /// (`Op::SetPace`) with its owning output's cached refresh rate (`1..=1000` Hz).
+    pub(super) fn sync_terminal_pace_hz(&mut self) {
+        let mut updates = Vec::new();
+        for (&sid, provider) in &self.providers {
+            let HostProvider::Terminal(term) = provider else {
+                continue;
+            };
+            if !term.accepts_session_sync() {
+                continue;
+            }
+            let Some(out_id) = self
+                .wm
+                .surface_window
+                .get(&sid)
+                .copied()
+                .and_then(|wid| self.wm.window_workspace.get(&wid))
+                .and_then(|ws_id| self.wm.workspaces.get(ws_id))
+                .map(|ws| ws.output)
+            else {
+                continue;
+            };
+            let hz = Self::pace_hz_for_interval(self.screens.output_refresh_interval(out_id));
+            if term.last_pace_hz_sent() != Some(hz) {
+                updates.push((sid, hz));
+            }
+        }
+        for (sid, hz) in updates {
+            if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
+                term.set_pace_hz(hz);
+            }
+        }
+    }
+
     /// Clear pending `key_to_present` / `cells_to_present` latency stamps on every terminal
     /// belonging to `output_id` (called when `output_id` becomes occluded, resizes to `0x0`, or
     /// enters acquire-hold so a commit that landed before hiding never records hidden duration
@@ -268,25 +375,13 @@ impl StageApp {
         marked_any
     }
 
-    #[cfg(test)]
+    /// Pump and poll EVERY provider (never gating out any session when woken). Returns `true`
+    /// when any surface state changed.
     pub(super) fn poll_providers(&mut self, dt_secs: f32) -> bool {
-        self.poll_providers_with_news(dt_secs).0
-    }
-
-    /// Pump and poll EVERY provider (never gating out any session when woken). Returns
-    /// `(any_changed, polled_term_news)` where `polled_term_news` lists live terminal surfaces
-    /// whose `poll()` took any news from `term-session` (`session.pump() == true`).
-    pub(super) fn poll_providers_with_news(&mut self, dt_secs: f32) -> (bool, Vec<SurfaceId>) {
         let mut any_changed = false;
         let mut messages = Vec::new();
-        let mut polled_term_news = Vec::new();
-        for (&sid, provider) in &mut self.providers {
+        for provider in self.providers.values_mut() {
             messages.extend(provider.as_provider_mut().poll(dt_secs));
-            if let HostProvider::Terminal(term) = provider {
-                if term.take_session_news() {
-                    polled_term_news.push(sid);
-                }
-            }
         }
 
         let mut unregistered = Vec::new();
@@ -415,28 +510,7 @@ impl StageApp {
             self.refresh_hovered_terminal_link_from_cursor();
         }
 
-        (any_changed, polled_term_news)
-    }
-
-    /// Grant `frame_presented()` at once for any shown terminal on a renderable output whose
-    /// live session delivered news on this tick without scheduling a redraw/present (for
-    /// example: a frozen `"Closing."` / reconnecting view consuming live `CELLS` frames without
-    /// committing, or a scrollback `VIEW` A -> B -> A roundtrip leaving the visible screen
-    /// unchanged). Hidden terminals (inactive workspace/tab) and terminals on occluded, `0x0`,
-    /// or acquire-held outputs receive NOTHING so they remain at 0 Hz until revealed or
-    /// recovered.
-    pub(super) fn grant_shown_terminals_without_present(&mut self, candidates: &[SurfaceId]) {
-        for &sid in candidates {
-            let Some(out_id) = self.shown_output_of_surface(sid) else {
-                continue;
-            };
-            if !self.screens.is_output_renderable(out_id) || self.screens.needs_redraw(out_id) {
-                continue;
-            }
-            if let Some(HostProvider::Terminal(term)) = self.providers.get(&sid) {
-                term.frame_presented();
-            }
-        }
+        any_changed
     }
 
     pub(super) fn drain_wm_effects(&mut self) {
@@ -488,6 +562,8 @@ impl StageApp {
                 }
             }
         }
+        self.sync_terminal_visibility();
+        self.sync_terminal_pace_hz();
     }
 
     /// Cancel any active or pending window drag/resize in both [`DragController`] and [`WmState`],
@@ -994,10 +1070,16 @@ impl StageApp {
         duration: f64,
         now: Instant,
     ) -> bool {
+        let prev_interval = self.screens.output_refresh_interval(output_id);
         self.sync_output_camera_target(output_id);
         let output_animating = self.output_has_pending_animation(output_id, now);
-        self.screens
-            .on_output_vsync(output_id, timestamp, duration, output_animating)
+        let requested =
+            self.screens
+                .on_output_vsync(output_id, timestamp, duration, output_animating);
+        if self.screens.output_refresh_interval(output_id) != prev_interval {
+            self.sync_terminal_pace_hz();
+        }
+        requested
     }
 
     /// Render-time animation step executed right before `render_output(output_id)` draws a frame.
@@ -1397,7 +1479,7 @@ impl StageApp {
         // Upload/import frames BEFORE `poll_providers` so failed GPU imports cancel their pending
         // commit/ack before `WmState` observes them.
         let _pixels_uploaded = self.upload_provider_pixels();
-        let (mut providers_damaged, mut polled_term_news) = self.poll_providers_with_news(dt);
+        let mut providers_damaged = self.poll_providers(dt);
         let fleet_spawn_dirty = self.drain_fleet_spawn_events();
         let repo_loads_dirty = self.drain_pending_repo_loads();
         self.drain_wm_effects();
@@ -1405,11 +1487,13 @@ impl StageApp {
         if attached_any {
             // Pump any newly-attached session on the same tick so pre-attach `has_news` is
             // cleared (no missed wake) and the first drawn frame shows its live screen.
-            let (attached_damaged, attached_news) = self.poll_providers_with_news(0.0);
-            providers_damaged |= attached_damaged;
-            polled_term_news.extend(attached_news);
+            providers_damaged |= self.poll_providers(0.0);
             self.drain_wm_effects();
         }
+        // Idempotent safety reconciliation for visibility (`Op::Suspend`) and per-output
+        // `pace_hz` (`Op::SetPace`): zero RPCs when unchanged.
+        self.sync_terminal_visibility();
+        self.sync_terminal_pace_hz();
 
         // Phase 1 & 2: Resident-program `on_tick` + deferred render-phase effects -> immediate
         // bounded micro-drain reconcile (cap = 3 passes).
@@ -1550,9 +1634,6 @@ impl StageApp {
             || kill_expired;
         if global_event_redraw {
             self.screens.mark_redraw_all();
-        }
-        if !polled_term_news.is_empty() {
-            self.grant_shown_terminals_without_present(&polled_term_news);
         }
         let released_gated = self.screens.release_due_redraws(now);
         let gated_now = self.screens.take_gated_redraws();
@@ -2332,13 +2413,14 @@ mod pacing_tests {
         )
         .expect("register mock terminal on out_b");
 
-        let grants_a = |app: &StageApp| match app.providers.get(&sid_a) {
-            Some(HostProvider::Terminal(t)) => t.mock_grants_for_test(),
+        let take_sent_a = |app: &mut StageApp| match app.providers.get_mut(&sid_a) {
+            Some(HostProvider::Terminal(t)) => t.take_mock_sent_for_test(),
             _ => panic!("missing mock terminal A"),
         };
 
         let t0 = Instant::now();
         settle_and_clear_redraws(&mut app, out_a, out_b, t0);
+        let _ = take_sent_a(&mut app);
 
         // 1. Present out_a (acquire at t0) -> event mark at t0 + 5 ms is Gated(t0 + refresh),
         //    needs_redraw == true, redraw_requests unchanged, gated incremented, and
@@ -2389,14 +2471,13 @@ mod pacing_tests {
         );
         assert!(!app.screens.is_redraw_deferred(out_a));
 
-        // 4 & 5. Mock terminal with news on a deferred output: grants == 0 while deferred,
-        //        grants == 1 after present; and occluding while deferred yields needs_redraw == false,
-        //        zero OS redraws, and zero grants!
+        // 4 & 5. Mock terminal with news on a deferred output: redraw waits until `slot2`,
+        //        and occluding while deferred yields `needs_redraw == false`, zero OS redraws,
+        //        and dispatches `Visibility(false)` (`Op::Suspend`) once!
         let t2 = t1 + Duration::from_millis(40);
         assert!(app.present_output_at_for_test(out_a, t2).is_some());
         let slot2 = t2 + interval_60;
         let req_a2 = app.screens.redraw_requests(out_a);
-        let grants_before = grants_a(&app);
 
         let mut scr_deferred = Screen::new(80, 24);
         scr_deferred.generation = 10;
@@ -2409,32 +2490,18 @@ mod pacing_tests {
         assert!(app.screens.needs_redraw(out_a));
         assert!(app.screens.is_redraw_deferred(out_a));
         assert_eq!(app.screens.redraw_requests(out_a), req_a2);
-        assert_eq!(
-            grants_a(&app),
-            grants_before,
-            "deferred output must hold terminal credits at 0 until present"
-        );
 
-        // Release at slot2 and present -> grants increments by exactly 1.
+        // Release at slot2 and present.
         let _ = app.tick_frame(slot2);
         assert_eq!(app.screens.redraw_requests(out_a), req_a2 + 1);
-        assert_eq!(
-            grants_a(&app),
-            grants_before,
-            "releasing redraw request still waits for actual present before granting"
-        );
         assert!(app.present_output_at_for_test(out_a, slot2).is_some());
-        assert_eq!(
-            grants_a(&app),
-            grants_before + 1,
-            "present must grant exactly 1 credit to drawn mock terminal"
-        );
 
-        // Scenario 4: Occlude while deferred -> needs_redraw == false, 0 OS redraws, 0 grants.
+        // Scenario 4: Occlude while deferred -> needs_redraw == false, 0 OS redraws, and
+        // `Visibility(false)` dispatched cleanly (idempotently).
         let t3 = slot2 + Duration::from_millis(40);
         assert!(app.present_output_at_for_test(out_a, t3).is_some());
         let req_a3 = app.screens.redraw_requests(out_a);
-        let grants_pre_occ = grants_a(&app);
+        let _ = take_sent_a(&mut app);
         let mut scr_occ = Screen::new(80, 24);
         scr_occ.generation = 11;
         scr_occ.row_mut(0)[0].content = u32::from('B');
@@ -2454,12 +2521,17 @@ mod pacing_tests {
             "occluded deferred output must issue 0 OS redraws"
         );
         assert_eq!(
-            grants_a(&app),
-            grants_pre_occ,
-            "occluded deferred output must issue 0 terminal grants"
+            take_sent_a(&mut app),
+            vec![crate::providers::terminal::MockSent::Visibility(false)],
+            "occluded deferred output must suspend terminal via Visibility(false) exactly once"
         );
-        // Un-occlude for scenario 7.
+        // Un-occlude for scenario 7 -> resumes via Visibility(true).
         app.on_output_occluded(out_a, false);
+        assert_eq!(
+            take_sent_a(&mut app),
+            vec![crate::providers::terminal::MockSent::Visibility(true)],
+            "un-occluding output must resume terminal via Visibility(true) exactly once"
+        );
         app.screens.clear_redraw(out_a);
 
         // 6. Compositor-paced (WaylandFrame) output out_b: event mark at t4 + 5 ms is NOT gated.

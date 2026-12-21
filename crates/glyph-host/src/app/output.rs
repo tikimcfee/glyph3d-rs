@@ -194,6 +194,8 @@ impl StageApp {
         self.settings.on_blur();
         self.guide.on_blur();
         self.wm.dispatch(WmAction::RemoveOutput(closed));
+        self.sync_terminal_visibility();
+        self.sync_terminal_pace_hz();
     }
 }
 

@@ -200,8 +200,8 @@ pub struct OutputDrawState {
     /// Cause of the current acquire hold (`Some(cause)` once swapchain acquire gives up on a
     /// non-transient cause: `Lost`/`Outdated` past the reconfigure bound, `Validation`, or
     /// `CurrentSurfaceTexture::Occluded`). While held, [`Self::is_renderable`] returns `false`
-    /// so commits and damage do not ask this output to redraw and its terminals receive no
-    /// grants, holding at 0 Hz until a recovery event arms a single retry.
+    /// so commits and damage do not ask this output to redraw and its terminals are suspended via
+    /// `Op::Suspend`, holding at 0 Hz until a recovery event arms a single retry.
     pub acquire_hold: Option<AcquireHoldCause>,
     /// True while a single recovery retry from [`Self::acquire_hold`] is armed or in flight.
     /// Ensures that if that retry still fails on a non-transient outcome (`Lost`, `Outdated`,
@@ -271,7 +271,7 @@ impl OutputDrawState {
     }
 
     /// Whether this output is visible, non-zero, and not held after an acquire give-up, so
-    /// damage may schedule redraws and terminals may settle credit on it.
+    /// damage may schedule redraws and terminals hosted here remain unsuspended.
     #[must_use]
     pub const fn is_renderable(&self) -> bool {
         !self.occluded
@@ -291,8 +291,9 @@ impl OutputDrawState {
     }
 
     /// Enter acquire-held state for `cause`: clears `needs_redraw` and any pending single-shot
-    /// retry, pauses any active `DisplayLink`, suppresses future redraws and terminal grants
-    /// (`is_renderable()` becomes `false`), and arms `reconfigure_before_retry` according to
+    /// retry, pauses any active `DisplayLink`, suppresses future redraws (`is_renderable()`
+    /// becomes `false`, causing `sync_terminal_visibility()` to suspend hosted terminals via
+    /// `Op::Suspend`), and arms `reconfigure_before_retry` according to
     /// [`AcquireHoldCause::needs_reconfigure_before_retry`]. Returns
     /// [`AcquireLogEvent::HoldEntered`] on `None -> Some(cause)`.
     pub fn enter_acquire_hold(&mut self, cause: AcquireHoldCause) -> Option<AcquireLogEvent> {

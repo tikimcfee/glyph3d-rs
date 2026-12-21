@@ -16,14 +16,14 @@ use glyph_wm::{
     SplitPlacement, SurfaceId, WindowConfigure, WindowId, WindowStateFlags, WmAction, WmEffect,
 };
 use term_cells::Screen;
-use term_session::{CoalescePolicy, HubOptions, PublishPace, Role, TakeOptions, Target};
+use term_session::{CoalescePolicy, HubOptions, Role, TakeOptions, Target};
 use winit::event_loop::ControlFlow;
 use winit::keyboard::KeyCode;
 
 use super::control::tests::{private_dir, test_app, test_app_with_hub_options};
 use super::frame::coalesce_and_order_wm_effects;
 use super::frame_pace_tests::{
-    open_mock_terminal_on, term_handle, term_row0, tick_until, MockTermd114, ShortScratch,
+    open_mock_terminal_on, term_handle, term_row0, tick_until, MockTermd115, ShortScratch,
     WakeSignal, WAIT,
 };
 use super::input::ZoomAction;
@@ -1425,9 +1425,8 @@ fn new_terminal_spawn_predicts_slot_cells_and_floating_zoom_relayouts_bounds() {
 
 /// Combined 3-crate end-to-end test (`term-session` + `glyph-wm` + `glyph-host`, zero sleeps):
 /// `Super + =` (including key repeat!) updates `cell_size` immediately and sends `RESIZE` on EVERY
-/// step with zero debounce timer; `MockTermd114` delivers resized `CELLS (FULL)` + follow-up TUI
-/// redraw and Stage displays both live while `PublishPace::Frames` grants wire `CREDIT` cleanly.
-/// Passes identically both on `cc31cd92` and after `term-session`'s requested-resize hold removal.
+/// step with zero debounce timer; `MockTermd115` delivers resized `CELLS (FULL)` + follow-up TUI
+/// redraw and Stage displays both live while IO `CREDIT` acks flow cleanly without GPU coupling.
 #[test]
 fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_termd() {
     let scratch = ShortScratch::new("e2e-zoom");
@@ -1440,7 +1439,7 @@ fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_te
             resize_redraw_max: Duration::ZERO,
             ..CoalescePolicy::default()
         },
-        ..HubOptions::new(PublishPace::Frames)
+        ..HubOptions::default()
     };
     let mut app = test_app_with_hub_options(&dir.0, wake.waker(), hub_opts);
     app.live_config.anim.enabled = false;
@@ -1475,7 +1474,7 @@ fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_te
         _ => panic!("missing terminal"),
     };
 
-    let pending = MockTermd114::start_owned(sock, &["z1"], (init_cols, init_rows));
+    let pending = MockTermd115::start_owned(sock, &["z1"], (init_cols, init_rows));
     app.terms.dir.watch(&group);
     let mut mock = pending.connected();
     let mut clock = Instant::now();
@@ -1493,7 +1492,7 @@ fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_te
         term_row0(a, sid) == "before-zoom"
     });
     assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
-    mock.expect_credit_for(handle);
+    mock.expect_credit_at_least(handle, 1);
     assert!(
         mock.try_next_resize().is_none(),
         "initial attach at matching slot size must send 0 resizes"
@@ -1547,7 +1546,7 @@ fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_te
         assert_eq!((scr.cols, scr.rows), (z2_c, z2_r));
     }
     assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
-    mock.expect_credit_for(handle);
+    mock.expect_credit_at_least(handle, 1);
 
     // Follow-up TUI redraw delta displays immediately on the next tick and earns CREDIT on present.
     mock.send_cells_sized_row0(handle, z2_c, z2_r, false, "tui-sigwinch");
@@ -1560,7 +1559,7 @@ fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_te
         "timed out waiting for follow-up TUI redraw"
     );
     assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
-    mock.expect_credit_for(handle);
+    mock.expect_credit_at_least(handle, 1);
 }
 
 /// Combined end-to-end split-seam and floating drag test (`DragController` -> `WmState` ->

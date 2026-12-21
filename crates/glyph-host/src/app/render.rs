@@ -162,39 +162,35 @@ pub(super) const MAX_ACQUIRE_RECONFIGURE_RETRIES: u8 = 2;
 pub(super) enum AcquireOutcome {
     /// Surface lost (`CurrentSurfaceTexture::Lost`): reconfigure and schedule at most
     /// [`MAX_ACQUIRE_RECONFIGURE_RETRIES`] bounded retry redraws while renderable, then enter
-    /// `acquire_hold = Some(AcquireHoldCause::Lost)` (0 Hz, no grants,
+    /// `acquire_hold = Some(AcquireHoldCause::Lost)` (0 Hz, terminals suspended via `Op::Suspend`,
     /// `reconfigure_before_retry = true`) if failures persist so a lost surface cannot spin the
     /// loop.
     Lost,
     /// Surface outdated (`CurrentSurfaceTexture::Outdated`): reconfigure and schedule at most
     /// [`MAX_ACQUIRE_RECONFIGURE_RETRIES`] bounded retry redraws while renderable, then enter
-    /// `acquire_hold = Some(AcquireHoldCause::Outdated)` (0 Hz, no grants,
-    /// `reconfigure_before_retry = true`) if failures persist so a stale surface cannot spin.
+    /// `acquire_hold = Some(AcquireHoldCause::Outdated)` (0 Hz, terminals suspended via
+    /// `Op::Suspend`, `reconfigure_before_retry = true`) if failures persist so a stale surface
+    /// cannot spin.
     Outdated,
     /// Swapchain acquire timed out (`CurrentSurfaceTexture::Timeout`): uses up no retry bound and
     /// NEVER enters `acquire_hold` (G1). On Vulkan/Metal a timeout means the GPU or compositor did
     /// not return a drawable within wgpu's 1 s wait, which passes by itself without sending an OS
-    /// event. Stage keeps the output due (`mark_redraw()`), grants nothing (terminals stay parked,
-    /// so NOT the R1 loop), and lets wgpu's 1 s acquire wait pace retries at ~0 CPU until the GPU
-    /// responds. Does not consume or reset `consecutive_acquire_reconfigures` or
-    /// `acquire_retry_once`.
+    /// event. Stage keeps the output due (`mark_redraw()`), and lets wgpu's 1 s acquire wait pace
+    /// retries at ~0 CPU until the GPU responds. Does not consume or reset
+    /// `consecutive_acquire_reconfigures` or `acquire_retry_once`.
     Timeout,
     /// Swapchain reported occluded (`CurrentSurfaceTexture::Occluded`): enter
-    /// `acquire_hold = Some(AcquireHoldCause::Occluded)` without spinning and do NOT grant
-    /// terminals (`reconfigure_before_retry = false`, R4) until `WindowEvent::Occluded(false)` or
-    /// another recovery event triggers a single retry.
+    /// `acquire_hold = Some(AcquireHoldCause::Occluded)` without spinning and suspend its
+    /// terminals via `Op::Suspend` (`reconfigure_before_retry = false`, R4) until
+    /// `WindowEvent::Occluded(false)` or another recovery event triggers a single retry.
     Occluded,
     /// Swapchain validation error (`CurrentSurfaceTexture::Validation`): immediately enter
-    /// `acquire_hold = Some(AcquireHoldCause::Validation)` (0 Hz, no grants,
-    /// `reconfigure_before_retry = true`) without spinning.
+    /// `acquire_hold = Some(AcquireHoldCause::Validation)` (0 Hz, terminals suspended via
+    /// `Op::Suspend`, `reconfigure_before_retry = true`) without spinning.
     Validation,
 }
 
 /// Recovery actions for a failed swapchain texture acquire.
-///
-/// Failed acquires NEVER grant `frame_presented()` to terminals: Stage grants terminals in only
-/// three places (`finish_presented_output`, `capture_output_png_inner`, and
-/// `grant_shown_terminals_without_present`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AcquireRecovery {
     pub(super) reconfigure: bool,
@@ -270,9 +266,9 @@ pub(super) fn begin_output_render(
 /// and whether to call `window.request_redraw()`.
 ///
 /// - `Timeout` (G1): on a renderable output, increments `consecutive_acquire_timeouts`, emits a
-///   doubling-count warning log, keeps the output due (`mark_redraw()`), and NEVER enters hold or
-///   grants terminals. On a non-renderable (`0x0`/occluded) output, ends any timeout run, clears
-///   `needs_redraw`, and returns `{ reconfigure: false, request_redraw: false }`.
+///   doubling-count warning log, keeps the output due (`mark_redraw()`), and NEVER enters hold.
+///   On a non-renderable (`0x0`/occluded) output, ends any timeout run, clears `needs_redraw`, and
+///   returns `{ reconfigure: false, request_redraw: false }`.
 /// - `Lost` / `Outdated`: reconfigures and retries up to [`MAX_ACQUIRE_RECONFIGURE_RETRIES`]
 ///   times (when not on `acquire_retry_once`), then enters `acquire_hold = Some(cause)` with
 ///   `reconfigure_before_retry = true`.
@@ -887,9 +883,9 @@ impl StageApp {
             },
         )?;
         let bytes = write_png_atomic(&path, width, height, rgba)?;
-        // A capture counts as a presented frame for the terminals it drew (without recording
-        // PNG-encode time into swapchain queue-present latency rings).
-        self.grant_presented_terminals(&prepared, Instant::now(), false);
+        // Clear pending latency stamps for the terminals drawn in this capture without recording
+        // PNG-encode time into swapchain queue-present latency rings.
+        self.record_presented_terminal_latencies(&prepared, Instant::now(), false);
         Ok(serde_json::json!({
             "output_id": target_out.0,
             "path": path.display().to_string(),
@@ -1299,6 +1295,7 @@ impl StageApp {
             .screens
             .draw_state_mut(output_id)
             .and_then(|state| begin_output_render(state, &mut logs));
+        let had_events = !logs.is_empty();
         for ev in logs {
             log_acquire_event(output_id, ev);
         }
@@ -1308,6 +1305,9 @@ impl StageApp {
                 out.last_anim_step = None;
             }
             self.clear_pending_latencies_for_output(output_id);
+            self.sync_terminal_visibility();
+        } else if had_events {
+            self.sync_terminal_visibility();
         }
         preflight
     }
@@ -1341,8 +1341,9 @@ impl StageApp {
 
     /// Complete a failed `get_current_texture()` for `output_id`: applies G1/R1/R2/R4/R5 retry
     /// and acquire-hold transitions onto `OutputDrawState`, logs observability events,
-    /// reconfigures or schedules a redraw when appropriate, and NEVER grants `frame_presented()`
-    /// to terminals. Shared by production `render_output` and headless tests.
+    /// reconfigures or schedules a redraw when appropriate, and suspends terminals via
+    /// `sync_terminal_visibility()` whenever `output_id` becomes non-renderable. Shared by
+    /// production `render_output` and headless tests.
     pub(super) fn finish_failed_acquire(
         &mut self,
         output_id: OutputId,
@@ -1369,6 +1370,7 @@ impl StageApp {
             }
             self.clear_pending_latencies_for_output(output_id);
         }
+        self.sync_terminal_visibility();
         if recovery.reconfigure {
             self.reconfigure_output_surface(output_id);
         }
@@ -1541,11 +1543,11 @@ impl StageApp {
         );
     }
 
-    /// Grant `frame_presented()` to every live terminal drawn in `prepared` and (when
-    /// `record_latencies` is `true`, i.e. a swapchain present rather than a PNG capture) record
-    /// terminal `key_to_present` / `cells_to_present` queue-present latencies into
-    /// [`StageMetrics`]. Never grants for terminals outside `prepared`.
-    pub(super) fn grant_presented_terminals(
+    /// Record terminal `key_to_present` / `cells_to_present` queue-present latencies into
+    /// [`StageMetrics`] for every terminal drawn in `prepared` (when `record_latencies` is `true`,
+    /// i.e. a swapchain present rather than a PNG capture), or clear pending latency stamps when
+    /// `record_latencies` is `false`.
+    pub(super) fn record_presented_terminal_latencies(
         &mut self,
         prepared: &[PreparedWindow],
         presented_at: Instant,
@@ -1556,7 +1558,6 @@ impl StageApp {
                 continue;
             };
             if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
-                term.frame_presented();
                 if record_latencies {
                     let (key_ms, cells_ms) = term.take_presented_latencies(presented_at);
                     if let Some(ms) = key_ms {
@@ -1575,8 +1576,9 @@ impl StageApp {
     /// Complete post-present bookkeeping for `output_id` after `gpu.queue.present(frame_tex)`:
     /// runs [`OutputSyncState::on_presented`] (Wayland animation re-arm, DisplayLink `last_present_t`
     /// / unpause, or TimerPaced animation slot defer), resets bounded acquire-timeout retries,
-    /// grants `frame_presented()` ONLY to terminals in `prepared`, flushes GPU releases, records
-    /// frame metrics/probes, and completes Wayland frame callbacks for `prepared`.
+    /// reconciles terminal visibility, records queue-present latencies for `prepared`, flushes
+    /// GPU releases, records frame metrics/probes, and completes Wayland frame callbacks for
+    /// `prepared`.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal post-present bookkeeping taking the phase timings collected in render_output"
@@ -1603,7 +1605,8 @@ impl StageApp {
         }
         self.screens
             .note_output_presented_at(output_id, presented_at, still_animating);
-        self.grant_presented_terminals(prepared, presented_at, true);
+        self.sync_terminal_visibility();
+        self.record_presented_terminal_latencies(prepared, presented_at, true);
         self.clear_pending_latencies_for_hidden_on_output(output_id);
 
         let rel_t0 = Instant::now();

@@ -132,9 +132,10 @@ terminal windows only).
    own thread.
 3. `term-session`: `directory.rs` keeps one `SessionHub` (`hub.rs`) per group and follows its
    terminal list. Each terminal has a worker in `session.rs`, which applies `CELLS` frames
-   (`cells.rs`) or, on a `raw` subscription, feeds bytes to `glyph-vt`. `coalesce.rs` decides
-   when a screen is handed over (§ One screen for each one shown). The result is an
-   `Arc<Screen>`.
+   (`cells.rs`) or, on a `raw` subscription, feeds bytes to `glyph-vt`. `coalesce.rs` publishes
+   the latest screen into a latest-wins mailbox while `AckQueue` replenishes the daemon's IO
+   sliding window on a dedicated non-blocking thread (§ Decoupled streaming, VSync, and
+   visibility). The result is an `Arc<Screen>`.
 4. `glyph-host/src/terminal_plan.rs` decides, from the directory snapshot, which windows open,
    wait, reattach or close. `app/terminals.rs` applies those steps.
 5. `providers/terminal.rs` (`TerminalProvider`) is the terminal window; `cell_screen()` hands
@@ -147,65 +148,53 @@ Keys go the other way: `app/input/route.rs` decides who gets a key; a terminal's
 encoded in `providers/terminal.rs` and written to termd. Remote terminals take the same path
 through the bus's `stream.sock` (`Target::BusStream`); there is no `ssh` fallback.
 
-### One screen for each one shown
+### Decoupled streaming, VSync, and visibility
 
-No rate is set anywhere between the program and the glass. What paces a terminal's screens is
-the display that shows them:
+Terminal ingestion and GPU presentation run on independent clocks so a busy pane or a slow
+swapchain never starves the other:
 
-- A session hands its host a screen only when the host has room for one. It has room at the
-  start, a changed screen takes it, and the host gives it back when it has used that screen:
-  by presenting a frame that drew it (`TerminalSession::frame_presented`, for a hub made with
-  `PublishPace::Frames`), or simply by taking it (`PublishPace::Taken`, for a consumer with no
-  frame loop: a test, a tool). Output that arrives meanwhile is merged into the session's own
-  copy and goes over as one screen. After a quiet spell there is room, so the echo of a key
-  waits for nothing.
-- What is not screen content (a bell, the title, a mode, the terminal's state, a clipboard
-  write, the end of the program) is never held, and takes no room.
-- The same rule crosses the socket (`mode: cells`, protocol 1.14): `g3d-termd` sends a
-  subscriber its next screen frame only when the subscriber has granted it one (`CREDIT`). The
-  session grants when everything it was sent has been shown, so the daemon reads the terminal
-  as late as it can, and a terminal nobody draws costs nothing on either side: one that is not
-  shown grants nothing. A frame the session holds back although there is room for it (after a
-  resize, or a screen kept back for its redraw) is granted at once, because the hold has to
-  see what follows to end. A daemon older than 1.14 is refused with an upgrade error unless
-  `raw` mode is requested explicitly.
-- A synchronized update (DEC 2026) is held by the daemon, for a second at most, so the session
-  is sent whole updates. What the session still keeps back is a screen such a program has
-  just emptied, until the redraw arrives: the daemon says on the first frame after an update
-  that the program opened one (`USES_SYNC`), and a kept-back screen that times out ends the
-  belief until the next.
-- The host is woken (`wake`) for the first news it has not taken, not for each publication,
-  so it must `pump` every session it holds when woken.
+- **Latest-wins mailbox (`term-session`):** `Coalescer` (`crates/term-session/src/coalesce.rs`)
+  publishes the latest resolved `Arc<Screen>` directly into `PublishedSlot` whenever unheld,
+  without waiting for `frame_presented()`. The only holds are visual flicker guards: a brief
+  `resize_redraw_quiet` after an unrequested resize (skipped immediately on `applied.fill.resized`
+  for live resize/drag reflow, and skipped immediately when a DEC 2026 synchronized update
+  finishes) and a bounded hold when a DEC 2026 program empties its screen before redrawing.
+  Metadata (bell, title, mode, state, clipboard write, close) is never held.
+- **Protocol 1.15 token-bucket pacing & IO sliding window (`termd-client`, `term-session`):**
+  `g3d-termd` (`>= [1, 15]`, refused with an upgrade error if older) paces `mode: cells`
+  output with a per-handle token bucket (`Subscribe.pace_hz` / `Op::SetPace`, `1..=1000` Hz,
+  burst `1`) and caps in-flight wire bytes with a small IO sliding window (`W = 3`, replenished
+  by `CREDIT(handle, count)`). `SessionWorker` unconditionally counts every non-`VIEW` `CELLS`
+  frame (including gap-wait or inbox-overflow drops, never `VIEW` frames) into an accumulating
+  per-handle `AckQueue` on its own `term-session-ack` thread (never sharing `AsyncCmdQueue`),
+  keeping the pipe full without touching the GPU loop.
+- **Per-output `pace_hz` (`glyph-host`):** `StageApp` computes each output's target Hz from its
+  cached refresh interval (`pace_hz_for_interval`), passes it on initial spawn/attach, and
+  idempotently reconciles `Op::SetPace` (`sync_terminal_pace_hz`) whenever a terminal moves
+  across outputs or an output's refresh rate changes (including `CADisplayLink` `duration`
+  updates and `WindowEvent::Moved`).
+- **Visibility gating (`Op::Suspend`, `glyph-host`):** `StageApp::sync_terminal_visibility()`
+  computes `shown_output_of_surface(sid).is_some_and(|out| screens.is_output_renderable(out))`
+  and idempotently dispatches `CompositorMessage::Visibility` -> `TerminalSession::set_visible`
+  -> `Op::Suspend` on every visibility transition (workspace/tab switch, window open/close/move,
+  overview/perspective, `WindowEvent::Occluded`, `0x0` resize, acquire-hold enter/leave, output
+  open/close). Hidden or non-renderable terminals suspend at 0 Hz on the daemon without
+  releasing durable ownership or resizing the PTY; revealing them unsuspends and receives an
+  authoritative `EVENT state` + forced `CELLS FULL`.
+- **Unified per-output `OutputSync` & render-time animation (`glyph-host`):** Every output
+  schedules presentation through its native `OutputSync` (`CADisplayLink` on macOS,
+  `WaylandFrame` on Wayland, `TimerPaced` fallback elsewhere), stepping per-output animations
+  right before `render_output(output_id)` using real VSync-to-VSync `dt`.
+- **Acquire failure & hold (`glyph-host`):** An acquire `Timeout` keeps the output due and
+  retries at wgpu's 1 s acquire wait without entering hold. Persistent `Lost`/`Outdated` beyond
+  `MAX_ACQUIRE_RECONFIGURE_RETRIES`, `Validation`, or swapchain `Occluded` enter
+  `OutputDrawState::acquire_hold` (logged and surfaced by `stagectl tree` as `acquire_held`
+  with `acquire_hold_cause`), suspending hosted terminals at 0 Hz until a single recovery retry
+  is triggered by resize, scale change, un-occlude, discrete window input, or an OS redraw.
+- `stagectl tree` reports a terminal's `publishes`, `cells_frames`, `window_acks`, and `pace_hz`.
 
-Stage is a `PublishPace::Frames` host (`StageTerminals::new`). It says a terminal's screen was
-used in three places and nowhere else:
-
-- after `present()`, for the terminals drawn in that output's frame
-  (`finish_presented_output`, `grant_presented_terminals`: the `prepared` set, so not a
-  terminal on another output, in a workspace that is not shown, or in a tab behind another);
-- after a capture (`stagectl shot`), for the terminals it drew;
-- at the end of a loop turn, for a shown terminal whose screen was taken and for whose output
-  no frame is coming (`grant_shown_terminals_without_present`: a screen that changed back to
-  what is drawn, a window that shows "Closing." or a reconnect notice while frames arrive).
-
-A terminal that is not shown, or whose output is occluded or has no size, is told nothing: it
-keeps the one screen it handed over and its daemon sends no more until it is drawn again. The
-first frame after it is revealed may show that last screen; the fresh one follows.
-
-So is a terminal on an output whose surface could not be acquired. An acquire that times out
-(the GPU or the compositor did not come back within a second) is simply tried again: the
-output stays due, nothing is granted meanwhile, and the wait itself paces the attempts. A
-surface that is lost or outdated beyond `MAX_ACQUIRE_RECONFIGURE_RETRIES` reconfigurations, a
-validation error, or a swapchain that says it is occluded puts the output on hold
-(`OutputDrawState::acquire_hold`; logged, and shown by `stagectl tree` as `acquire_held` with
-its cause): nothing asks it to redraw, and nothing is granted for it. It is tried once more
-on an event that can have changed things: a resize or a scale change, an un-occlude, a key,
-click, wheel or focus on that window, a redraw the OS asks for. A frame that presents ends
-the hold.
-`stagectl tree` shows a terminal's `publishes`, `cells_frames`, `room_waits` and `grants`.
-
-`crates/term-session/src/coalesce.rs` and `session/worker.rs` (`settle_credit`) hold the rule,
-`tests/frame_pace.rs` states it case by case; the host's side is
+`crates/term-session/src/coalesce.rs`, `session.rs` (`AckQueue`), and `session/worker.rs` hold
+the session contract (`crates/term-session/tests/frame_pace.rs`); the host's side is
 `crates/glyph-host/src/app/frame_pace_tests.rs`.
 
 ## The glyph atlas

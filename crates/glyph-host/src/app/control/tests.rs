@@ -38,28 +38,17 @@ pub(in crate::app) fn test_app(dir: &Path) -> StageApp {
     test_app_waking(dir, Arc::new(|| {}))
 }
 
-/// [`test_app`] with `wake` called whenever its terminals have news. Headless tests never
-/// present frames, so this defaults to [`term_session::PublishPace::Taken`]; use
-/// [`test_app_with_pace`] to opt into [`term_session::PublishPace::Frames`].
+/// [`test_app`] with `wake` called whenever its terminals have news.
 pub(in crate::app) fn test_app_waking(dir: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> StageApp {
-    test_app_with_pace(dir, wake, term_session::PublishPace::Taken)
-}
-
-/// [`test_app_waking`] with an explicit [`term_session::PublishPace`].
-pub(in crate::app) fn test_app_with_pace(
-    dir: &Path,
-    wake: Arc<dyn Fn() + Send + Sync>,
-    pace: term_session::PublishPace,
-) -> StageApp {
     let options = term_session::HubOptions {
         client_name: crate::TERMD_CLIENT_NAME.to_owned(),
-        ..term_session::HubOptions::new(pace)
+        ..term_session::HubOptions::default()
     };
     test_app_with_hub_options(dir, wake, options)
 }
 
 /// [`test_app_waking`] with explicit [`term_session::HubOptions`] (for deterministic custom
-/// `CoalescePolicy` in zero-sleep live `MockTermd114` tests).
+/// `CoalescePolicy` in zero-sleep live mock daemon tests).
 pub(in crate::app) fn test_app_with_hub_options(
     dir: &Path,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -74,7 +63,8 @@ pub(in crate::app) fn test_app_with_hub_options(
     let launcher = AppLauncher::with_dirs(dir.join("apps.json"), Vec::<PathBuf>::new());
     let mut app = StageApp::with_hub_options(opts, wake, launcher, options);
     app.terms.local = Target::bus_stream(dir.join("no-bus.sock"), "nowhere", "control-test");
-    app.wm.add_output("test", (1280.0, 800.0), 1.0);
+    let (out_id, _) = app.wm.add_output("test", (1280.0, 800.0), 1.0);
+    app.screens.register_test_output(out_id, (1280, 800));
     app
 }
 

@@ -599,6 +599,8 @@ pub(crate) enum MockSent {
     View(View),
     Resize(u16, u16),
     TakeAndResize(u16, u16, TakeOptions),
+    Visibility(bool),
+    SetPace(u16),
 }
 
 enum TerminalBackend {
@@ -618,7 +620,6 @@ enum TerminalBackend {
         sent: Vec<MockSent>,
         pending_refusal: bool,
         pending_screens: std::collections::VecDeque<Screen>,
-        grants: std::sync::atomic::AtomicU64,
     },
 }
 
@@ -711,10 +712,12 @@ pub struct TerminalProvider {
     pending_clipboard_writes: Vec<ClipboardWrite>,
     unregistered: bool,
     registered_emitted: bool,
-    /// Set by [`SurfaceProvider::poll`] whenever `session.pump()` consumed any news from a live
-    /// session (which may have spent the session's `room`, even across an A -> B -> A state
-    /// roundtrip that leaves the visible screen unchanged).
-    took_session_news: bool,
+    /// Last visibility state sent to the live backend (used by `StageApp::sync_terminal_visibility`
+    /// to keep `Op::Suspend` dispatch strictly idempotent).
+    last_visible_sent: Option<bool>,
+    /// Last `pace_hz` established on the live backend via `Subscribe.pace_hz` or `Op::SetPace`
+    /// (used by `StageApp::sync_terminal_pace_hz` to avoid duplicate RPCs).
+    last_pace_hz_sent: Option<u16>,
     /// Earliest unanswered non-modifier key press/repeat, paste, or input timestamp on this
     /// terminal (not overwritten while active, so bursts measure from the earliest key).
     pending_key_at: Option<Instant>,
@@ -867,7 +870,8 @@ impl TerminalProvider {
             pending_clipboard_writes: Vec::new(),
             unregistered: false,
             registered_emitted: false,
-            took_session_news: false,
+            last_visible_sent: None,
+            last_pace_hz_sent: None,
             pending_key_at: None,
             pending_key_echoed: false,
             pending_cells_at: None,
@@ -948,8 +952,12 @@ impl TerminalProvider {
         self.pending_scrollback_shift = false;
         self.last_alt_screen = session.modes().alt_screen;
         let initial_dims = (session.screen().cols, session.screen().rows);
+        let initial_pace_hz = session.pace_hz();
         let already_sized_owner = session.role() == Role::Own && initial_dims == self.desired_cells;
         self.backend = TerminalBackend::Live(Box::new(session));
+        // Fresh `SUBSCRIBE` starts unsuspended at `initial_pace_hz`.
+        self.last_visible_sent = Some(true);
+        self.last_pace_hz_sent = Some(initial_pace_hz);
         self.closing = false;
         self.kept_dirty = false;
         self.last_screen_gen = u64::MAX;
@@ -982,6 +990,8 @@ impl TerminalProvider {
         self.backend = TerminalBackend::Waiting {
             why: why.to_owned(),
         };
+        self.last_visible_sent = None;
+        self.last_pace_hz_sent = None;
         self.closing = false;
         self.cell_size_dirty = false;
         self.pending_font_size_resize = false;
@@ -1312,20 +1322,10 @@ impl TerminalProvider {
             sent: Vec::new(),
             pending_refusal: false,
             pending_screens: std::collections::VecDeque::new(),
-            grants: std::sync::atomic::AtomicU64::new(0),
         };
+        term.last_visible_sent = Some(true);
+        term.last_pace_hz_sent = Some(term_session::DEFAULT_PACE_HZ);
         term
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn mock_grants_for_test(&self) -> u64 {
-        match &self.backend {
-            TerminalBackend::Mock { grants, .. } => {
-                grants.load(std::sync::atomic::Ordering::Relaxed)
-            }
-            _ => 0,
-        }
     }
 
     #[cfg(test)]
@@ -1628,33 +1628,40 @@ impl TerminalProvider {
         matches!(self.backend, TerminalBackend::Live(_))
     }
 
-    /// Tell the underlying live session that its latest screen was presented in a frame (or
-    /// that its news was taken on a shown renderable output with nothing to present). No-op
-    /// while the provider backend is `Waiting` (unattached).
-    pub fn frame_presented(&self) {
-        match &self.backend {
-            TerminalBackend::Live(session) => session.frame_presented(),
+    /// Whether this provider currently has a session backend that accepts visibility (`Op::Suspend`)
+    /// and pace (`Op::SetPace`) synchronization.
+    #[must_use]
+    pub(crate) fn accepts_session_sync(&self) -> bool {
+        !matches!(self.backend, TerminalBackend::Waiting { .. })
+    }
+
+    /// Last visibility state dispatched to the current session backend (`None` while waiting).
+    #[must_use]
+    pub(crate) const fn last_visible_sent(&self) -> Option<bool> {
+        self.last_visible_sent
+    }
+
+    /// Last `pace_hz` known to be active on the current session backend (`None` while waiting).
+    #[must_use]
+    pub(crate) const fn last_pace_hz_sent(&self) -> Option<u16> {
+        self.last_pace_hz_sent
+    }
+
+    /// Update the daemon's token-bucket cell pacing rate (`Op::SetPace`, clamped `1..=1000` Hz)
+    /// for this terminal's owning output refresh rate.
+    pub fn set_pace_hz(&mut self, hz: u16) {
+        let hz = hz.clamp(term_session::MIN_PACE_HZ, term_session::MAX_PACE_HZ);
+        match &mut self.backend {
+            TerminalBackend::Live(session) => {
+                self.last_pace_hz_sent = Some(hz);
+                session.set_pace_hz(hz);
+            }
             TerminalBackend::Waiting { .. } => {}
             #[cfg(test)]
-            TerminalBackend::Mock { grants, .. } => {
-                grants.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TerminalBackend::Mock { sent, .. } => {
+                self.last_pace_hz_sent = Some(hz);
+                sent.push(MockSent::SetPace(hz));
             }
-        }
-    }
-
-    /// Whether the last [`SurfaceProvider::poll`] consumed any news from a live session
-    /// (`session.pump() == true`, which may have spent `room`). Drains the flag.
-    pub fn take_session_news(&mut self) -> bool {
-        std::mem::take(&mut self.took_session_news)
-    }
-
-    /// Whether the underlying live session is parked waiting for [`Self::frame_presented`].
-    #[cfg(test)]
-    #[must_use]
-    pub fn waiting_for_frame(&self) -> bool {
-        match &self.backend {
-            TerminalBackend::Live(session) => session.waiting_for_frame(),
-            TerminalBackend::Waiting { .. } | TerminalBackend::Mock { .. } => false,
         }
     }
 
@@ -2314,7 +2321,6 @@ impl SurfaceProvider for TerminalProvider {
     }
 
     fn poll(&mut self, _dt_secs: f32) -> Vec<SurfaceMessage> {
-        self.took_session_news = false;
         let mut out = Vec::new();
         if !self.registered_emitted {
             self.registered_emitted = true;
@@ -2334,7 +2340,7 @@ impl SurfaceProvider for TerminalProvider {
         let mut mock_screens: Vec<Screen> = Vec::new();
         match &mut self.backend {
             TerminalBackend::Live(session) => {
-                let pumped = session.pump();
+                let _ = session.pump();
                 while let Some(write) = session.take_clipboard_write() {
                     if self.config.osc52_clipboard {
                         self.pending_clipboard_writes.push(write);
@@ -2403,7 +2409,6 @@ impl SurfaceProvider for TerminalProvider {
                 let screen_id = session.screen().screen_id;
                 let screen_arc = (gen != self.last_screen_gen || screen_id != self.last_screen_id)
                     .then(|| Arc::clone(session.screen_arc()));
-                self.took_session_news = pumped;
                 if !kept && lost.is_none() {
                     live_update = Some(LivePollUpdate {
                         screen_arc,
@@ -2428,9 +2433,6 @@ impl SurfaceProvider for TerminalProvider {
                     self.last_sent_cells = (0, 0);
                 }
                 if !kept {
-                    if !pending_screens.is_empty() {
-                        self.took_session_news = true;
-                    }
                     mock_screens.extend(pending_screens.drain(..));
                 }
             }
@@ -2539,11 +2541,18 @@ impl SurfaceProvider for TerminalProvider {
                 };
                 self.send_size(trigger);
             }
-            CompositorMessage::Visibility { visible, .. } => {
-                if let TerminalBackend::Live(session) = &self.backend {
+            CompositorMessage::Visibility { visible, .. } => match &mut self.backend {
+                TerminalBackend::Live(session) => {
+                    self.last_visible_sent = Some(visible);
                     session.set_visible(visible);
                 }
-            }
+                TerminalBackend::Waiting { .. } => {}
+                #[cfg(test)]
+                TerminalBackend::Mock { sent, .. } => {
+                    self.last_visible_sent = Some(visible);
+                    sent.push(MockSent::Visibility(visible));
+                }
+            },
             CompositorMessage::Focus { focused, .. } => {
                 self.focused = focused;
                 if focused {
@@ -3446,8 +3455,9 @@ mod tests {
             sent: Vec::new(),
             pending_refusal: false,
             pending_screens: std::collections::VecDeque::new(),
-            grants: std::sync::atomic::AtomicU64::new(0),
         };
+        term.last_visible_sent = Some(true);
+        term.last_pace_hz_sent = Some(term_session::DEFAULT_PACE_HZ);
         term.focused = focused;
         term
     }

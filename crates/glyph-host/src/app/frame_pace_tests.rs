@@ -1,24 +1,26 @@
-//! Deterministic, zero-sleep tests for Stage S2 frame-credit grant wiring:
-//! - `PublishPace::Frames` for live `StageApp`, `PublishPace::Taken` for headless `test_app`.
-//! - Per-prepared grant in `render_output` / `finish_presented_output` (only terminals drawn
-//!   on the presented output receive `frame_presented()`).
-//! - Shown-but-no-present grant (frozen `"Closing."` view consuming live `CELLS` frames without
-//!   committing, scrollback `VIEW` A -> B -> A roundtrip leaving the visible screen unchanged)
-//!   without prematurely granting while a prior screen awaits present, and never granting for
-//!   hidden or occluded terminals.
-//! - Hidden / occluded / `0x0` terminals hold at 0 Hz, then draw stale-then-fresh on reveal.
-//! - Capture (`capture_output_png`) counts as a presented frame ONLY for terminals it drew.
+//! Deterministic, zero-sleep tests for Protocol `1.15` decoupled terminal streaming,
+//! idempotent visibility (`Op::Suspend`) and per-output `pace_hz` (`Op::SetPace`) synchronization,
+//! and swapchain acquire-hold / recovery / observability in `glyph-host`:
+//! - Latest-wins mailbox without GPU `frame_presented()` gating + accumulating IO `CREDIT` acks
+//!   + `stagectl tree` (`publishes`, `cells_frames`, `window_acks`, `pace_hz`).
+//! - Idempotent `sync_terminal_visibility()` (`Op::Suspend`) across workspace switch, tab switch,
+//!   `WindowEvent::Occluded`, `0x0` resize, and `acquire_hold` enter/leave (leaving durable
+//!   ownership and PTY size untouched; zero duplicate RPCs).
+//! - Per-output `pace_hz`: initial `Subscribe.pace_hz` on frame 0 and idempotent `Op::SetPace`
+//!   updates when moving a terminal across outputs (60 Hz <-> 240 Hz) or when an output's cached
+//!   refresh interval changes (including `CADisplayLink` `Vsync` duration updates).
+//! - GPU PNG capture (`capture_output_png`) without deadlocking or starving other outputs.
 //! - Failed swapchain acquire handling through the shared snapshot + `finish_failed_acquire` path:
-//!   - `Timeout` uses up no bound and NEVER enters `acquire_hold` (G1): keeps output due, grants
-//!     nothing (terminals stay parked, no R1 loop), logs at doubling counts (`1, 2, 4, 8, ...`)
-//!     and logs run end on recovery/transition (`R5`).
+//!   - `Timeout` uses up no bound and NEVER enters `acquire_hold` (G1): keeps output due, logs at
+//!     doubling counts (`1, 2, 4, 8, ...`), and logs run end on recovery/transition (`R5`).
 //!   - Non-transient failures (`Lost`/`Outdated` past `MAX_ACQUIRE_RECONFIGURE_RETRIES`,
 //!     `Validation`, and `CurrentSurfaceTexture::Occluded`) enter `acquire_hold = Some(cause)`
-//!     at 0 Hz with zero grants, logged with exact cause and surfaced in `stagectl tree` (`R5`),
-//!     and try once on resize, scale change, un-occlude, discrete window input, or OS redraw
-//!     (reconfiguring before acquire only for `Lost`/`Outdated`/`Validation` and skipping a
-//!     duplicate reconfigure after `ScreenSet::resize`, `R2` + `R4`).
-//!   - Live `g3d-termd` 1.14 end-to-end credit pacing through `StageApp` -> `TerminalProvider`.
+//!     at 0 Hz, suspend hosted terminals via `Op::Suspend`, log exact cause and expose it in
+//!     `stagectl tree` (`R5`), and try once on resize, scale change, un-occlude, discrete window
+//!     input, or OS redraw (reconfiguring before acquire only for `Lost`/`Outdated`/`Validation`
+//!     and skipping a duplicate reconfigure after `ScreenSet::resize`, `R2` + `R4`).
+//!   - Live `g3d-termd` 1.15 end-to-end streaming, suspend/reveal, and `set_pace_hz`.
+//!   - Smooth 2D Ortho fullscreen animation with Frame 0 reflow and decoupled IO acks.
 //!
 //! ### Known headless test coverage boundaries (Q4)
 //! Two production `wgpu::Surface` wiring lines require a real OS window + `wgpu::Surface` and are
@@ -41,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use glyph_compose::StageCompositor;
 use glyph_wm::{SplitPlacement, SurfaceId, WindowId, WmAction, WorkspaceId};
-use term_session::{PublishPace, Target};
+use term_session::Target;
 use termd_client::cells::{
     cells_flags, encode_cells, CellsFrame, CellsHeader, WireCell, WireCursorShape, WireRow,
     WireStyle, CELLS_FORMAT_VER,
@@ -51,12 +53,12 @@ use termd_client::{
     find_termd, Capture, CaptureFormat, ConnectOptions, Create, Termd, Welcome, WelcomeExt,
 };
 
-use super::control::tests::{private_dir, test_app_waking, test_app_with_pace};
+use super::control::tests::{private_dir, test_app_waking};
 use super::input::AcquireRetryInput;
 use super::render::{AcquireRecovery, MAX_ACQUIRE_RECONFIGURE_RETRIES};
 use super::*;
 use crate::launcher::AppLauncher;
-use crate::screens::AcquireHoldCause;
+use crate::screens::{AcquireHoldCause, OutputSyncMode};
 use crate::StageOptions;
 
 type AcquireFailFn = fn() -> wgpu::CurrentSurfaceTexture;
@@ -144,10 +146,6 @@ pub(super) struct WakeSignal {
 }
 
 impl WakeSignal {
-    fn seq(&self) -> u64 {
-        *self.seq.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     pub(super) fn waker(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
         let w = Arc::clone(self);
         Arc::new(move || {
@@ -181,17 +179,34 @@ impl WakeSignal {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ClientFrame {
-    Credit(u32, Option<u16>),
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClientCmd {
+    Subscribe {
+        handle: u32,
+        id: String,
+        pace_hz: Option<u16>,
+    },
+    Suspend {
+        handle: u32,
+        suspended: bool,
+    },
+    SetPace {
+        handle: Option<u32>,
+        all: Option<bool>,
+        hz: u16,
+    },
+    Release(u32),
     Input(u32, Vec<u8>),
 }
 
-/// Scripted protocol 1.14 mock `g3d-termd` supporting `terminals_follow`, `cells` subscribe,
-/// `EVENT state`, `EVENT bell`, `CELLS` frames, and recording every `CREDIT` / `INPUT` / `resize`.
-pub(super) struct MockTermd114 {
+/// Scripted Protocol `1.15` mock `g3d-termd` supporting `terminals_follow`, `cells` subscribe
+/// with `pace_hz`, `suspend`, `set_pace`, `EVENT state`, `EVENT bell`, `CELLS` frames, and
+/// recording wire `CREDIT` counts separately from FIFO `AsyncCmdQueue` RPCs (`ClientCmd`).
+pub(super) struct MockTermd115 {
     writer: Arc<Mutex<UnixStream>>,
-    sent: mpsc::Receiver<ClientFrame>,
+    credits: mpsc::Receiver<(u32, u16)>,
+    credit_buf: HashMap<u32, u32>,
+    cmds: mpsc::Receiver<ClientCmd>,
     resizes: mpsc::Receiver<(u32, u16, u16)>,
     next_frame_id: HashMap<u32, u64>,
     next_seq: HashMap<u32, u64>,
@@ -201,19 +216,22 @@ pub(super) struct MockTermd114 {
 
 pub(super) struct MockPending {
     writer_rx: mpsc::Receiver<Arc<Mutex<UnixStream>>>,
-    sent_rx: mpsc::Receiver<ClientFrame>,
+    credits_rx: mpsc::Receiver<(u32, u16)>,
+    cmds_rx: mpsc::Receiver<ClientCmd>,
     resize_rx: mpsc::Receiver<(u32, u16, u16)>,
 }
 
 impl MockPending {
-    pub(super) fn connected(self) -> MockTermd114 {
+    pub(super) fn connected(self) -> MockTermd115 {
         let writer = self
             .writer_rx
             .recv_timeout(WAIT)
-            .expect("Stage connects to mock 1.14 termd");
-        MockTermd114 {
+            .expect("Stage connects to mock 1.15 termd");
+        MockTermd115 {
             writer,
-            sent: self.sent_rx,
+            credits: self.credits_rx,
+            credit_buf: HashMap::new(),
+            cmds: self.cmds_rx,
             resizes: self.resize_rx,
             next_frame_id: HashMap::new(),
             next_seq: HashMap::new(),
@@ -238,7 +256,7 @@ fn read_wire_frame(s: &mut UnixStream, dec: &mut FrameDecoder) -> Option<frame::
 
 fn mock_welcome() -> Welcome {
     Welcome {
-        proto: [1, 14],
+        proto: [1, 15],
         daemon: "g3d-termd/mock".into(),
         engine: "mock".into(),
         ns: Some("mock".into()),
@@ -248,7 +266,9 @@ fn mock_welcome() -> Welcome {
             "view",
             "status",
             "state_table",
+            "suspend",
             "cells",
+            "pace",
             "terminals_follow",
         ]
         .iter()
@@ -262,7 +282,7 @@ fn mock_welcome() -> Welcome {
     }
 }
 
-impl MockTermd114 {
+impl MockTermd115 {
     fn start(sock: PathBuf, term_ids: &[&str]) -> MockPending {
         Self::start_with_opts(sock, term_ids, "attach", (80, 24))
     }
@@ -281,10 +301,11 @@ impl MockTermd114 {
         subscribe_role: &'static str,
         initial_size: (u16, u16),
     ) -> MockPending {
-        let listener = UnixListener::bind(&sock).expect("bind mock 1.14 socket");
+        let listener = UnixListener::bind(&sock).expect("bind mock 1.15 socket");
         let ids: Vec<String> = term_ids.iter().map(|s| (*s).to_owned()).collect();
         let (writer_tx, writer_rx) = mpsc::channel();
-        let (sent_tx, sent_rx) = mpsc::channel();
+        let (credits_tx, credits_rx) = mpsc::channel();
+        let (cmds_tx, cmds_rx) = mpsc::channel();
         let (resize_tx, resize_rx) = mpsc::channel();
         let (init_cols, init_rows) = initial_size;
         thread::spawn(move || {
@@ -306,13 +327,11 @@ impl MockTermd114 {
             while let Some(f) = read_wire_frame(&mut s, &mut dec) {
                 match f.ty {
                     ty::CREDIT => {
-                        let _ = sent_tx.send(ClientFrame::Credit(
-                            f.stream,
-                            frame::parse_credit(&f.payload),
-                        ));
+                        let add = frame::parse_credit(&f.payload).expect("valid CREDIT payload");
+                        let _ = credits_tx.send((f.stream, add));
                     }
                     ty::INPUT => {
-                        let _ = sent_tx.send(ClientFrame::Input(f.stream, f.payload));
+                        let _ = cmds_tx.send(ClientCmd::Input(f.stream, f.payload));
                     }
                     ty::REQUEST => {
                         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&f.payload) else {
@@ -345,6 +364,13 @@ impl MockTermd114 {
                             }
                             Some("subscribe") => {
                                 let h = next_handle.fetch_add(1, Ordering::Relaxed);
+                                let id = v["id"].as_str().unwrap_or("").to_owned();
+                                let pace_hz = v["pace_hz"].as_u64().map(|p| p as u16);
+                                let _ = cmds_tx.send(ClientCmd::Subscribe {
+                                    handle: h,
+                                    id,
+                                    pace_hz,
+                                });
                                 serde_json::json!({
                                     "handle": h,
                                     "role": subscribe_role,
@@ -354,6 +380,33 @@ impl MockTermd114 {
                                     "generation": 1,
                                     "created_at": 5,
                                 })
+                            }
+                            Some("suspend") => {
+                                if let (Some(h), Some(suspended)) =
+                                    (v["handle"].as_u64(), v["suspended"].as_bool())
+                                {
+                                    let _ = cmds_tx.send(ClientCmd::Suspend {
+                                        handle: h as u32,
+                                        suspended,
+                                    });
+                                }
+                                serde_json::json!({})
+                            }
+                            Some("set_pace") => {
+                                if let Some(hz) = v["hz"].as_u64() {
+                                    let _ = cmds_tx.send(ClientCmd::SetPace {
+                                        handle: v["handle"].as_u64().map(|h| h as u32),
+                                        all: v["all"].as_bool(),
+                                        hz: hz as u16,
+                                    });
+                                }
+                                serde_json::json!({})
+                            }
+                            Some("release") => {
+                                if let Some(h) = v["handle"].as_u64() {
+                                    let _ = cmds_tx.send(ClientCmd::Release(h as u32));
+                                }
+                                serde_json::json!({})
                             }
                             Some("resize") => {
                                 if let (Some(h), Some(c), Some(r)) =
@@ -390,7 +443,8 @@ impl MockTermd114 {
         });
         MockPending {
             writer_rx,
-            sent_rx,
+            credits_rx,
+            cmds_rx,
             resize_rx,
         }
     }
@@ -404,17 +458,17 @@ impl MockTermd114 {
     }
 
     fn send_state(&mut self, handle: u32, bracketed_paste: bool) {
-        self.send_state_with_title(handle, bracketed_paste, "t");
-    }
-
-    fn send_state_with_title(&mut self, handle: u32, bracketed_paste: bool, title: &str) {
-        self.send_state_full(handle, 80, 24, "attach", bracketed_paste, title);
+        self.send_state_full(handle, 80, 24, "attach", bracketed_paste, "t", false);
     }
 
     pub(super) fn send_state_sized(&mut self, handle: u32, cols: u16, rows: u16, role: &str) {
-        self.send_state_full(handle, cols, rows, role, false, "t");
+        self.send_state_full(handle, cols, rows, role, false, "t", false);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test EVENT state helper covering size, role, title, and suspended state"
+    )]
     fn send_state_full(
         &mut self,
         handle: u32,
@@ -423,6 +477,7 @@ impl MockTermd114 {
         role: &str,
         bracketed_paste: bool,
         title: &str,
+        suspended: bool,
     ) {
         let ver = self.next_state_ver.entry(handle).or_insert(0);
         *ver += 1;
@@ -450,18 +505,10 @@ impl MockTermd114 {
                 "role": role,
                 "transient": false,
                 "lease": null,
-                "suspended": false,
+                "suspended": suspended,
             }
         });
         self.send_bytes(&frame::encode_json(ty::EVENT, handle, &ev));
-    }
-
-    fn send_bell(&self, handle: u32) {
-        self.send_bytes(&frame::encode_json(
-            ty::EVENT,
-            handle,
-            &serde_json::json!({"ev": "bell"}),
-        ));
     }
 
     fn send_cells_row0(&mut self, handle: u32, text: &str) {
@@ -472,21 +519,7 @@ impl MockTermd114 {
         *seq += 1;
         let seq_val = *seq;
         let flags = if frame_id == 1 { cells_flags::FULL } else { 0 };
-        self.send_cells_row0_with_flags(handle, seq_val, frame_id, flags, text);
-    }
-
-    fn send_cells_full_row0(&mut self, handle: u32, text: &str, view: bool) {
-        let fid = self.next_frame_id.entry(handle).or_insert(0);
-        *fid = 1;
-        let seq = self.next_seq.entry(handle).or_insert(0);
-        *seq += 1;
-        let seq_val = *seq;
-        let flags = if view {
-            cells_flags::FULL | cells_flags::VIEW
-        } else {
-            cells_flags::FULL
-        };
-        self.send_cells_row0_with_flags(handle, seq_val, 1, flags, text);
+        self.send_cells_sized_row0_with_flags(handle, 80, 24, seq_val, frame_id, flags, text);
     }
 
     pub(super) fn send_cells_sized_row0(
@@ -509,17 +542,6 @@ impl MockTermd114 {
         let seq_val = *seq;
         let flags = if full { cells_flags::FULL } else { 0 };
         self.send_cells_sized_row0_with_flags(handle, cols, rows, seq_val, frame_id, flags, text);
-    }
-
-    fn send_cells_row0_with_flags(
-        &self,
-        handle: u32,
-        seq: u64,
-        frame_id: u64,
-        flags: u32,
-        text: &str,
-    ) {
-        self.send_cells_sized_row0_with_flags(handle, 80, 24, seq, frame_id, flags, text);
     }
 
     #[expect(
@@ -577,10 +599,9 @@ impl MockTermd114 {
         self.send_bytes(&encoded);
     }
 
-    /// Sends a deterministic `INPUT` ordering marker through `sid`'s live session (grants go out
-    /// ahead of queued commands in `AsyncCmdQueue`) and returns every `CREDIT` handle received
-    /// before that marker.
-    fn credits_before_marker(&mut self, app: &StageApp, sid: SurfaceId) -> Vec<u32> {
+    /// Sends a deterministic `INPUT` ordering barrier on `AsyncCmdQueue` via `sid` and returns
+    /// every `ClientCmd` received prior to that barrier.
+    fn cmds_before_barrier(&mut self, app: &StageApp, sid: SurfaceId) -> Vec<ClientCmd> {
         self.marker = self.marker.wrapping_add(1);
         let tag = self.marker;
         let Some(HostProvider::Terminal(term)) = app.providers.get(&sid) else {
@@ -588,31 +609,42 @@ impl MockTermd114 {
         };
         let handle = term.live_handle_for_test().expect("live terminal handle");
         term.send_input_for_test(vec![b'#', tag]);
-        let mut credits = Vec::new();
+        let mut out = Vec::new();
         loop {
             match self
-                .sent
+                .cmds
                 .recv_timeout(WAIT)
-                .expect("mock daemon receives marker INPUT")
+                .expect("mock daemon receives barrier INPUT")
             {
-                ClientFrame::Credit(h, add) => {
-                    assert_eq!(add, Some(1), "each CREDIT frame grants 1");
-                    credits.push(h);
+                ClientCmd::Input(h, bytes) if h == handle && bytes == vec![b'#', tag] => {
+                    return out;
                 }
-                ClientFrame::Input(h, bytes) if h == handle && bytes == vec![b'#', tag] => {
-                    return credits;
-                }
-                ClientFrame::Input(_, _) => {}
+                ClientCmd::Input(_, _) => {}
+                other => out.push(other),
             }
         }
     }
 
-    pub(super) fn expect_credit_for(&self, handle: u32) {
-        let got = self
-            .sent
-            .recv_timeout(WAIT)
-            .expect("expected CREDIT from Stage");
-        assert_eq!(got, ClientFrame::Credit(handle, Some(1)));
+    pub(super) fn expect_credit_at_least(&mut self, handle: u32, min_count: u32) -> u32 {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let buffered = self.credit_buf.get(&handle).copied().unwrap_or(0);
+            if buffered >= min_count {
+                self.credit_buf.insert(handle, buffered - min_count);
+                return buffered;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for CREDIT >= {min_count} on handle {handle} (buffered {buffered})"
+            );
+            let (h, add) = self
+                .credits
+                .recv_timeout(rem)
+                .expect("expected IO CREDIT from Stage");
+            assert!(add >= 1, "CREDIT add must be >= 1");
+            *self.credit_buf.entry(h).or_insert(0) += u32::from(add);
+        }
     }
 
     pub(super) fn next_resize(&self) -> (u32, u16, u16) {
@@ -660,13 +692,6 @@ fn term_all_text(app: &StageApp, sid: SurfaceId) -> String {
     out
 }
 
-fn term_waiting(app: &StageApp, sid: SurfaceId) -> bool {
-    match app.providers.get(&sid) {
-        Some(HostProvider::Terminal(t)) => t.waiting_for_frame(),
-        _ => false,
-    }
-}
-
 fn term_cells_frames(app: &StageApp, sid: SurfaceId) -> u64 {
     match app.providers.get(&sid) {
         Some(HostProvider::Terminal(t)) => t.session_stats().map_or(0, |s| s.cells_frames),
@@ -674,16 +699,16 @@ fn term_cells_frames(app: &StageApp, sid: SurfaceId) -> u64 {
     }
 }
 
-fn term_room_waits(app: &StageApp, sid: SurfaceId) -> u64 {
+fn term_window_acks(app: &StageApp, sid: SurfaceId) -> u64 {
     match app.providers.get(&sid) {
-        Some(HostProvider::Terminal(t)) => t.session_stats().map_or(0, |s| s.room_waits),
+        Some(HostProvider::Terminal(t)) => t.session_stats().map_or(0, |s| s.window_acks),
         _ => 0,
     }
 }
 
-fn term_grants(app: &StageApp, sid: SurfaceId) -> u64 {
+fn term_pace_hz(app: &StageApp, sid: SurfaceId) -> u16 {
     match app.providers.get(&sid) {
-        Some(HostProvider::Terminal(t)) => t.session_stats().map_or(0, |s| s.grants),
+        Some(HostProvider::Terminal(t)) => t.session_stats().map_or(0, |s| s.pace_hz),
         _ => 0,
     }
 }
@@ -714,80 +739,6 @@ pub(super) fn term_handle(app: &StageApp, sid: SurfaceId) -> u32 {
         Some(HostProvider::Terminal(t)) => t.live_handle_for_test().expect("live handle"),
         _ => panic!("not a live terminal"),
     }
-}
-
-/// Sends a screen frame while the previous screen is unpresented and waits deterministically
-/// until `SessionStats::room_waits` advances (proving the worker actually inspected this frame,
-/// decided `WaitRoom`, and parked without granting wire credit).
-fn send_frame_that_waits(mock: &mut MockTermd114, app: &StageApp, sid: SurfaceId, text: &str) {
-    let h = term_handle(app, sid);
-    let waits0 = term_room_waits(app, sid);
-    let frames0 = term_cells_frames(app, sid);
-    mock.send_cells_row0(h, text);
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline {
-        if term_cells_frames(app, sid) > frames0
-            && term_room_waits(app, sid) > waits0
-            && term_waiting(app, sid)
-        {
-            return;
-        }
-        std::thread::yield_now();
-    }
-    panic!(
-        "terminal {sid:?} never recorded room_wait for {text:?} (cells_frames={}->{}, room_waits={}->{}, waiting={})",
-        frames0,
-        term_cells_frames(app, sid),
-        waits0,
-        term_room_waits(app, sid),
-        term_waiting(app, sid),
-    );
-}
-
-/// Synchronize with `sid`'s worker via a metadata-only bell barrier, tick `StageApp`, and prove
-/// that `sid` is STILL parked on `expected_row0` with its queued next screen never released.
-///
-/// The `term_row0 == expected_row0` check after the barrier tick is what catches any premature
-/// `frame_presented()` (including one that unlocked the parked screen and re-spent room without
-/// emitting a wire `CREDIT`), while `expected_grants` checks that no wire grant was emitted.
-fn assert_still_parked(
-    mock: &mut MockTermd114,
-    app: &mut StageApp,
-    clock: &mut Instant,
-    sid: SurfaceId,
-    expected_row0: &str,
-    expected_grants: u64,
-    tag: &str,
-) {
-    assert!(
-        term_waiting(app, sid),
-        "{tag}: terminal must remain waiting_for_frame before barrier"
-    );
-    let h = term_handle(app, sid);
-    let pubs0 = term_publishes(app, sid);
-    let waits0 = term_room_waits(app, sid);
-    mock.send_bell(h);
-    wait_publishes_at_least(app, sid, pubs0 + 1, &format!("{tag} bell barrier"));
-    *clock += Duration::from_millis(1);
-    let _ = app.tick_frame(*clock);
-    assert_eq!(
-        term_row0(app, sid),
-        expected_row0,
-        "{tag}: parked screen must NOT have been released"
-    );
-    assert!(
-        term_waiting(app, sid),
-        "{tag}: terminal must remain waiting_for_frame after barrier + tick"
-    );
-    assert_eq!(
-        term_grants(app, sid),
-        expected_grants,
-        "{tag}: terminal must receive zero grants while parked"
-    );
-    assert!(
-        term_room_waits(app, sid) >= waits0,
-        "{tag}: room_waits must not regress"
-    );
 }
 
 pub(super) fn tick_until(
@@ -833,148 +784,95 @@ pub(super) fn open_mock_terminal_on(
             focus,
         )
         .expect("open terminal window");
-    let ticket = app.terms.dir.attach(group, id);
+    let pace_hz = Some(app.pace_hz_for_surface(sid));
+    let ticket = app.terms.dir.attach_with_pace(group, id, pace_hz);
     app.terms.requests.insert(ticket, sid);
     (win, sid)
 }
 
 #[test]
-fn live_stage_app_uses_frames_pace_while_test_app_uses_taken() {
-    let scratch = ShortScratch::new("pace");
-    let dir = private_dir("pace-check");
+fn stage_app_latest_wins_mailbox_and_tree_stats() {
+    let scratch = ShortScratch::new("mailbox");
+    let dir = private_dir("mailbox-tree");
 
-    // 1. Live `StageApp::new` builds its directory with `PublishPace::Frames`.
-    let wake_live = Arc::new(WakeSignal::default());
+    let wake = Arc::new(WakeSignal::default());
     let opts = StageOptions {
-        termd_ns: "live-pace".to_owned(),
+        termd_ns: "live-mailbox".to_owned(),
         state_path: Some(dir.0.join("live-state.json")),
         config_path: Some(dir.0.join("live-stage.json")),
         ..StageOptions::default()
     };
     let launcher = AppLauncher::with_dirs(dir.0.join("live-apps.json"), Vec::<PathBuf>::new());
-    let mut live_app = StageApp::new(opts, wake_live.waker(), launcher);
-    assert_eq!(live_app.terms.pace(), PublishPace::Frames);
-    live_app.live_config.anim.enabled = false;
-    let out_live = live_app.wm.add_output("live-out", (1280.0, 800.0), 1.0).0;
-    let ws_live = live_app.wm.outputs[&out_live].active_workspace;
-    live_app.install_output_hud_layers(out_live);
-    live_app.screens.register_test_output(out_live, (1280, 800));
+    let mut app = StageApp::new(opts, wake.waker(), launcher);
+    app.live_config.anim.enabled = false;
+    let out = app.wm.add_output("live-out", (1280.0, 800.0), 1.0).0;
+    let ws = app.wm.outputs[&out].active_workspace;
+    app.install_output_hud_layers(out);
+    app.screens.register_test_output(out, (1280, 800));
 
-    let sock_live = scratch.0.join("live.sock");
-    let pending_live = MockTermd114::start(sock_live.clone(), &["t1"]);
-    let group_live = Target::Socket(sock_live);
-    live_app.terms.local = group_live.clone();
-    live_app.terms.dir.watch(&group_live);
-    let (_win_live, sid_live) = open_mock_terminal_on(
-        &mut live_app,
-        &group_live,
-        ws_live,
-        "t1",
-        SplitPlacement::Default,
-        true,
-    );
-    let mut mock_live = pending_live.connected();
+    let sock = scratch.sock();
+    let pending = MockTermd115::start(sock.clone(), &["t1"]);
+    let group = Target::Socket(sock);
+    app.terms.local = group.clone();
+    app.terms.dir.watch(&group);
+    let (_win, sid) =
+        open_mock_terminal_on(&mut app, &group, ws, "t1", SplitPlacement::Default, true);
+    let mut mock = pending.connected();
     let mut clock = Instant::now();
     tick_until(
-        &mut live_app,
-        &wake_live,
+        &mut app,
+        &wake,
         &mut clock,
         "live attach",
-        |a| matches!(a.providers.get(&sid_live), Some(HostProvider::Terminal(t)) if t.is_live()),
+        |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
     );
-    let h_live = term_handle(&live_app, sid_live);
-    mock_live.send_state(h_live, false);
-    mock_live.send_cells_row0(h_live, "ready");
-    tick_until(&mut live_app, &wake_live, &mut clock, "live ready", |a| {
-        term_row0(a, sid_live) == "ready"
+    let h = term_handle(&app, sid);
+    mock.send_state(h, false);
+    mock.send_cells_row0(h, "one");
+    tick_until(&mut app, &wake, &mut clock, "frame one", |a| {
+        term_row0(a, sid) == "one"
     });
-    // Without presenting, a second screen parks behind `PublishPace::Frames`.
-    send_frame_that_waits(&mut mock_live, &live_app, sid_live, "two");
-    clock += Duration::from_millis(1);
-    let _ = live_app.tick_frame(clock);
-    assert_eq!(
-        term_row0(&live_app, sid_live),
-        "ready",
-        "live StageApp (PublishPace::Frames) must hold screen 2 until presented"
+    // Without calling `present()`, subsequent frames publish immediately via latest-wins mailbox
+    // and IO `CREDIT` acks flow automatically from `term-session-ack`!
+    mock.send_cells_row0(h, "two");
+    mock.send_cells_row0(h, "three");
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "frame three without present",
+        |a| term_row0(a, sid) == "three",
     );
-    assert_eq!(term_grants(&live_app, sid_live), 0);
-    assert_eq!(
-        mock_live.credits_before_marker(&live_app, sid_live),
-        Vec::<u32>::new(),
-        "live StageApp must not grant wire CREDIT before present()"
-    );
-    live_app.present_output_for_test(out_live);
-    tick_until(&mut live_app, &wake_live, &mut clock, "live two", |a| {
-        term_row0(a, sid_live) == "two"
-    });
-    // Also confirm `build_surface_tree` projects `room_waits` and `grants` cleanly.
-    live_app.present_output_for_test(out_live);
-    mock_live.expect_credit_for(h_live);
-    let tree = live_app.build_surface_tree();
+    mock.expect_credit_at_least(h, 3);
+    assert!(term_window_acks(&app, sid) >= 3);
+    assert_eq!(term_pace_hz(&app, sid), 60);
+
+    // `stagectl tree` exposes `window_acks` and `pace_hz` (and omits retired `room_waits`/`grants`).
+    let tree = app.build_surface_tree();
     let win_json = &tree["outputs"][0]["workspaces"][0]["windows"][0]["terminal"];
     assert!(
-        win_json["room_waits"].as_u64().unwrap_or(0) >= 1,
-        "tree terminal JSON must expose room_waits: {win_json}"
+        win_json["window_acks"].as_u64().unwrap_or(0) >= 3,
+        "tree terminal JSON must expose window_acks: {win_json}"
     );
-    assert!(
-        win_json["grants"].as_u64().unwrap_or(0) >= 1,
-        "tree terminal JSON must expose grants: {win_json}"
+    assert_eq!(
+        win_json["pace_hz"].as_u64(),
+        Some(60),
+        "tree terminal JSON must expose pace_hz: {win_json}"
     );
-
-    // 2. Headless `test_app_waking` defaults to `PublishPace::Taken`.
-    let wake_taken = Arc::new(WakeSignal::default());
-    let mut taken_app = test_app_waking(&dir.0, wake_taken.waker());
-    assert_eq!(taken_app.terms.pace(), PublishPace::Taken);
-    let out_taken = *taken_app.wm.outputs.keys().next().expect("test output");
-    let ws_taken = taken_app.wm.outputs[&out_taken].active_workspace;
-    let sock_taken = scratch.0.join("taken.sock");
-    let pending_taken = MockTermd114::start(sock_taken.clone(), &["t1"]);
-    let group_taken = Target::Socket(sock_taken);
-    taken_app.terms.local = group_taken.clone();
-    taken_app.terms.dir.watch(&group_taken);
-    let (_win_taken, sid_taken) = open_mock_terminal_on(
-        &mut taken_app,
-        &group_taken,
-        ws_taken,
-        "t1",
-        SplitPlacement::Default,
-        true,
-    );
-    let mut mock_taken = pending_taken.connected();
-    tick_until(
-        &mut taken_app,
-        &wake_taken,
-        &mut clock,
-        "taken attach",
-        |a| matches!(a.providers.get(&sid_taken), Some(HostProvider::Terminal(t)) if t.is_live()),
-    );
-    let h_taken = term_handle(&taken_app, sid_taken);
-    mock_taken.send_state(h_taken, false);
-    mock_taken.send_cells_row0(h_taken, "ready");
-    tick_until(
-        &mut taken_app,
-        &wake_taken,
-        &mut clock,
-        "taken ready",
-        |a| term_row0(a, sid_taken) == "ready",
-    );
-    mock_taken.expect_credit_for(h_taken);
-    mock_taken.send_cells_row0(h_taken, "two");
-    tick_until(&mut taken_app, &wake_taken, &mut clock, "taken two", |a| {
-        term_row0(a, sid_taken) == "two"
-    });
-    assert!(
-        !term_waiting(&taken_app, sid_taken),
-        "headless test_app (PublishPace::Taken) must advance without present()"
-    );
+    assert!(win_json.get("room_waits").is_none());
+    assert!(win_json.get("grants").is_none());
 }
 
+/// Counterfactual zero-sleep test for `sync_terminal_visibility()` (`Op::Suspend`):
+/// proves idempotent `Suspend(true)` / `Suspend(false)` dispatch across initial hidden attach,
+/// workspace switch, tab switch, `WindowEvent::Occluded`, `0x0` resize, and `acquire_hold`
+/// enter/leave, with zero duplicate RPCs and zero impact on durable ownership or PTY size.
 #[test]
-fn per_prepared_present_grants_only_terminals_drawn_on_that_output() {
-    let scratch = ShortScratch::new("per-prep");
-    let dir = private_dir("per-prep");
+fn sync_terminal_visibility_idempotently_suspends_and_resumes_across_all_transitions() {
+    let scratch = ShortScratch::new("vis-sync");
+    let dir = private_dir("vis-sync");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
 
     let out_a = *app.wm.outputs.keys().next().expect("output A");
@@ -990,216 +888,254 @@ fn per_prepared_present_grants_only_terminals_drawn_on_that_output() {
     app.screens.register_test_output(out_b, (1280, 800));
 
     let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["ta", "ttab", "tws2", "tb"]);
+    // Durable `Role::Own` verifies `set_visible(false)` never releases durable ownership or resizes.
+    let pending = MockTermd115::start_owned(sock.clone(), &["a1", "a2", "tab2", "b1"], (80, 24));
     let group = Target::Socket(sock);
     app.terms.local = group.clone();
     app.terms.dir.watch(&group);
 
-    let (win_a, sid_a) =
-        open_mock_terminal_on(&mut app, &group, ws_a1, "ta", SplitPlacement::Default, true);
-    let (win_tab, sid_tab) = open_mock_terminal_on(
+    let (win_a1, sid_a1) =
+        open_mock_terminal_on(&mut app, &group, ws_a1, "a1", SplitPlacement::Default, true);
+    let (win_tab2, sid_tab2) = open_mock_terminal_on(
         &mut app,
         &group,
         ws_a1,
-        "ttab",
-        SplitPlacement::Horizontal,
+        "tab2",
+        SplitPlacement::Vertical,
         false,
     );
-    app.wm.dispatch(WmAction::FocusWindow(win_a));
+    // Stack `tab2` into `a1`'s column and toggle tabbed so `a1` is visible and `tab2` is hidden!
+    app.wm.dispatch(WmAction::FocusWindow(win_tab2));
+    app.wm
+        .dispatch(WmAction::ConsumeOrExpel(glyph_wm::Side::Left));
     app.wm.dispatch(WmAction::ToggleTabbed);
-    assert!(app.wm.window_shown(win_a) && !app.wm.window_shown(win_tab));
+    app.wm.dispatch(WmAction::FocusWindow(win_a1));
+    app.drain_wm_effects();
+    assert!(app.wm.window_shown(win_a1));
+    assert!(!app.wm.window_shown(win_tab2));
 
-    let (win_ws2, sid_ws2) = open_mock_terminal_on(
+    let (win_a2, sid_a2) = open_mock_terminal_on(
         &mut app,
         &group,
         ws_a2,
-        "tws2",
+        "a2",
         SplitPlacement::Default,
         false,
     );
-    assert!(!app.wm.window_shown(win_ws2));
-
-    let (win_b, sid_b) = open_mock_terminal_on(
+    assert!(!app.wm.window_shown(win_a2));
+    let (win_b1, sid_b1) = open_mock_terminal_on(
         &mut app,
         &group,
         ws_b1,
-        "tb",
+        "b1",
         SplitPlacement::Default,
         false,
     );
-    assert!(app.wm.window_shown(win_b));
+    assert!(app.wm.window_shown(win_b1));
+    app.drain_wm_effects();
 
     let mut mock = pending.connected();
     let mut clock = Instant::now();
-    let all_sids = [sid_a, sid_tab, sid_ws2, sid_b];
+    let all = [sid_a1, sid_tab2, sid_a2, sid_b1];
     tick_until(&mut app, &wake, &mut clock, "all 4 attach", |a| {
-        all_sids
-            .iter()
+        all.iter()
             .all(|&s| matches!(a.providers.get(&s), Some(HostProvider::Terminal(t)) if t.is_live()))
     });
-    let handles: Vec<u32> = all_sids.iter().map(|&s| term_handle(&app, s)).collect();
-    let [ha, htab, hws2, hb] = [handles[0], handles[1], handles[2], handles[3]];
+    let h_a1 = term_handle(&app, sid_a1);
+    let h_tab2 = term_handle(&app, sid_tab2);
+    let h_a2 = term_handle(&app, sid_a2);
+    let h_b1 = term_handle(&app, sid_b1);
 
-    // Push frame 1 ("s1") to all 4 terminals and let Stage take them without presenting.
-    for &h in &handles {
-        mock.send_state(h, false);
-        mock.send_cells_row0(h, "s1");
+    // 1. Initial attach: already-hidden `tab2` & `a2` immediately received `Suspend(true)` ONCE,
+    //    while visible `a1` & `b1` received ZERO spurious `Suspend` RPCs and ZERO `Release`.
+    let initial_cmds = mock.cmds_before_barrier(&app, sid_b1);
+    let suspends = |cmds: &[ClientCmd]| -> Vec<(u32, bool)> {
+        cmds.iter()
+            .filter_map(|c| match *c {
+                ClientCmd::Suspend { handle, suspended } => Some((handle, suspended)),
+                _ => None,
+            })
+            .collect()
+    };
+    let init_s = suspends(&initial_cmds);
+    assert!(
+        init_s.contains(&(h_tab2, true)),
+        "hidden tab must suspend on attach: {init_s:?}"
+    );
+    assert!(
+        init_s.contains(&(h_a2, true)),
+        "hidden ws must suspend on attach: {init_s:?}"
+    );
+    assert!(
+        !init_s.iter().any(|(h, _)| *h == h_b1),
+        "visible terminal on Output B must not suspend on attach: {init_s:?}"
+    );
+    assert_eq!(
+        init_s.len(),
+        2,
+        "visible terminals must not send spurious Suspend: {init_s:?}"
+    );
+    assert!(
+        !initial_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCmd::Release(_))),
+        "hiding durable Role::Own terminals must never send Release: {initial_cmds:?}"
+    );
+    // Drain any initial attach resizes before checking hide transitions send 0 resizes.
+    while mock.try_next_resize().is_some() {}
+
+    // Repeated ticks & explicit calls are strictly idempotent (zero duplicate RPCs).
+    for _ in 0..3 {
+        clock += Duration::from_millis(1);
+        let _ = app.tick_frame(clock);
+        app.sync_terminal_visibility();
     }
-    tick_until(&mut app, &wake, &mut clock, "all 4 show s1", |a| {
-        all_sids.iter().all(|&s| term_row0(a, s) == "s1")
-    });
-
-    // Push frame 2 ("s2") to all 4 -> all 4 record a room_wait waiting for their output to present.
-    for &s in &all_sids {
-        send_frame_that_waits(&mut mock, &app, s, "s2");
-    }
-    let grants_b0 = term_grants(&app, sid_b);
-    let grants_tab0 = term_grants(&app, sid_tab);
-    let grants_ws2_0 = term_grants(&app, sid_ws2);
-    assert_eq!(mock.credits_before_marker(&app, sid_a), Vec::<u32>::new());
-
-    // Present ONLY Output A -> ONLY `term_a` unlocks "s2" and later receives CREDIT!
-    let drawn_a = app.present_output_for_test(out_a).expect("Output A drawn");
-    assert_eq!(drawn_a, vec![win_a]);
-    tick_until(&mut app, &wake, &mut clock, "term_a shows s2", |a| {
-        term_row0(a, sid_a) == "s2"
-    });
-    // Output B, inactive tab, and inactive workspace remain untouched and parked (verified across
-    // a worker barrier so a premature grant that unlocked "s2" without emitting wire CREDIT would
-    // be caught deterministically).
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_b,
-        "s1",
-        grants_b0,
-        "after Output A present #1 (Output B)",
-    );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_tab,
-        "s1",
-        grants_tab0,
-        "after Output A present #1 (inactive tab)",
-    );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_ws2,
-        "s1",
-        grants_ws2_0,
-        "after Output A present #1 (inactive workspace)",
+    assert!(
+        suspends(&mock.cmds_before_barrier(&app, sid_a1)).is_empty(),
+        "idempotent ticks must emit 0 duplicate Suspend RPCs"
     );
 
-    // Present Output A again to show "s2" -> wire CREDIT goes ONLY to `ha`!
+    // 2. Tab switch (`win_a1` -> `win_tab2`): suspends `a1`, unsuspends `tab2`, leaves `a2` & `b1` alone.
+    app.wm.dispatch(WmAction::FocusWindow(win_tab2));
+    app.drain_wm_effects();
+    let tab_cmds = mock.cmds_before_barrier(&app, sid_a1);
+    let tab_s = suspends(&tab_cmds);
+    assert!(
+        tab_s.contains(&(h_a1, true)),
+        "hidden tab a1 must suspend: {tab_s:?}"
+    );
+    assert!(
+        tab_s.contains(&(h_tab2, false)),
+        "active tab tab2 must unsuspend: {tab_s:?}"
+    );
+    assert_eq!(
+        tab_s.len(),
+        2,
+        "only the two flipping tabs may send Suspend: {tab_s:?}"
+    );
+    assert!(
+        !tab_cmds.iter().any(|c| matches!(c, ClientCmd::Release(_))),
+        "tab hide must not release durable ownership"
+    );
+    assert!(
+        mock.try_next_resize().is_none(),
+        "tab hide must not resize PTY"
+    );
+
+    // 3. Workspace switch (`ws_a1` -> `ws_a2`): suspends `tab2`, unsuspends `a2`, leaves `a1` & `b1` alone.
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws_a2));
+    app.drain_wm_effects();
+    let ws_cmds = mock.cmds_before_barrier(&app, sid_a2);
+    let ws_s = suspends(&ws_cmds);
+    assert!(
+        ws_s.contains(&(h_tab2, true)),
+        "leaving ws_a1 must suspend tab2: {ws_s:?}"
+    );
+    assert!(
+        ws_s.contains(&(h_a2, false)),
+        "entering ws_a2 must unsuspend a2: {ws_s:?}"
+    );
+    assert_eq!(
+        ws_s.len(),
+        2,
+        "Output B must be untouched on Output A workspace switch: {ws_s:?}"
+    );
+
+    // 4. `WindowEvent::Occluded(true)` on Output A -> suspends `a2` only (Output B untouched),
+    //    and redundant `Occluded(true)` emits 0 duplicates; `Occluded(false)` unsuspends `a2`.
+    app.on_output_occluded(out_a, true);
+    app.on_output_occluded(out_a, true);
+    assert_eq!(
+        suspends(&mock.cmds_before_barrier(&app, sid_a2)),
+        vec![(h_a2, true)]
+    );
+    app.on_output_occluded(out_a, false);
+    app.on_output_occluded(out_a, false);
+    assert_eq!(
+        suspends(&mock.cmds_before_barrier(&app, sid_a2)),
+        vec![(h_a2, false)]
+    );
+
+    // 5. `0x0` resize on Output A -> suspends `a2` only; restoring `(1280, 800)` unsuspends `a2`.
+    app.on_output_resized_for_test(out_a, (0, 0), None);
+    assert_eq!(
+        suspends(&mock.cmds_before_barrier(&app, sid_a2)),
+        vec![(h_a2, true)]
+    );
+    app.on_output_resized_for_test(out_a, (1280, 800), None);
+    assert_eq!(
+        suspends(&mock.cmds_before_barrier(&app, sid_a2)),
+        vec![(h_a2, false)]
+    );
+
+    // 6. Entering `acquire_hold` (`Validation`) on Output A -> suspends `a2`; recovering via
+    //    discrete input / present unsuspends `a2` once (idempotently).
+    let _ = app
+        .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
+        .expect("enter acquire_hold");
+    assert_eq!(
+        suspends(&mock.cmds_before_barrier(&app, sid_a2)),
+        vec![(h_a2, true)]
+    );
+    assert!(app.on_output_input_activity(out_a, AcquireRetryInput::FocusGained));
     app.present_output_for_test(out_a);
-    mock.expect_credit_for(ha);
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_b,
-        "s1",
-        grants_b0,
-        "after Output A present #2 (Output B)",
-    );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_tab,
-        "s1",
-        grants_tab0,
-        "after Output A present #2 (inactive tab)",
-    );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_ws2,
-        "s1",
-        grants_ws2_0,
-        "after Output A present #2 (inactive workspace)",
-    );
     assert_eq!(
-        mock.credits_before_marker(&app, sid_b),
-        Vec::<u32>::new(),
-        "presenting Output A must never grant CREDIT to Output B or hidden terminals"
-    );
-
-    // Now present Output B -> `term_b` unlocks "s2", hidden terminals STILL wait!
-    let drawn_b = app.present_output_for_test(out_b).expect("Output B drawn");
-    assert_eq!(drawn_b, vec![win_b]);
-    tick_until(&mut app, &wake, &mut clock, "term_b shows s2", |a| {
-        term_row0(a, sid_b) == "s2"
-    });
-    app.present_output_for_test(out_b);
-    mock.expect_credit_for(hb);
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_tab,
-        "s1",
-        grants_tab0,
-        "after Output B present (inactive tab)",
-    );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_ws2,
-        "s1",
-        grants_ws2_0,
-        "after Output B present (inactive workspace)",
-    );
-    assert_eq!(
-        mock.credits_before_marker(&app, sid_ws2),
-        Vec::<u32>::new(),
-        "inactive tab ({htab}) and inactive workspace ({hws2}) must stay at 0 Hz"
+        suspends(&mock.cmds_before_barrier(&app, sid_a2)),
+        vec![(h_a2, false)]
     );
 }
 
+/// Counterfactual zero-sleep test for per-output `pace_hz`:
+/// - `Subscribe.pace_hz` starts at each output's exact refresh rate on frame 0 (60 Hz vs 240 Hz)
+///   with zero redundant `Op::SetPace`.
+/// - Moving a terminal from a 60 Hz output to a 240 Hz output sends `Op::SetPace(240)` once.
+/// - Changing an output's cached refresh interval (including `CADisplayLink` `Vsync` duration
+///   updates) sends `Op::SetPace(120)` once, with zero duplicates on jitter rounding to 120 Hz.
 #[test]
-fn shown_terminal_no_damage_grants_immediately_and_metadata_does_not_prematurely_grant() {
-    let scratch = ShortScratch::new("no-dmg");
-    let dir = private_dir("no-dmg");
+fn per_output_pace_hz_subscribes_and_updates_on_move_and_refresh_change() {
+    let scratch = ShortScratch::new("pace-hz");
+    let dir = private_dir("pace-hz");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
 
-    let out_a = *app.wm.outputs.keys().next().expect("output A");
-    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
-    let ws_a2 = app
-        .wm
-        .create_workspace(out_a, "ws-a2")
-        .expect("hidden workspace A2");
-    app.install_output_hud_layers(out_a);
-    app.screens.register_test_output(out_a, (1280, 800));
+    let out_60 = *app.wm.outputs.keys().next().expect("output 60Hz");
+    let ws_60 = app.wm.outputs[&out_60].active_workspace;
+    let (out_240, ws_240) = app.wm.add_output("out-240", (1280.0, 800.0), 1.0);
+    app.install_output_hud_layers(out_60);
+    app.install_output_hud_layers(out_240);
+    app.screens.register_test_output(out_60, (1280, 800));
+    app.screens.register_test_output(out_240, (1280, 800));
+    app.screens.set_test_output_sync_mode(
+        out_60,
+        OutputSyncMode::TimerPaced,
+        Duration::from_micros(16_667), // 60 Hz
+    );
+    app.screens.set_test_output_sync_mode(
+        out_240,
+        OutputSyncMode::DisplayLink,
+        Duration::from_micros(4_167), // 240 Hz
+    );
 
     let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["shown", "hidden"]);
+    let pending = MockTermd115::start(sock.clone(), &["t60", "t240"]);
     let group = Target::Socket(sock);
     app.terms.local = group.clone();
     app.terms.dir.watch(&group);
 
-    let (_win_s, sid_s) = open_mock_terminal_on(
+    let (win_60, sid_60) = open_mock_terminal_on(
         &mut app,
         &group,
-        ws_a1,
-        "shown",
+        ws_60,
+        "t60",
         SplitPlacement::Default,
         true,
     );
-    let (_win_h, sid_h) = open_mock_terminal_on(
+    let (_win_240, sid_240) = open_mock_terminal_on(
         &mut app,
         &group,
-        ws_a2,
-        "hidden",
+        ws_240,
+        "t240",
         SplitPlacement::Default,
         false,
     );
@@ -1207,643 +1143,105 @@ fn shown_terminal_no_damage_grants_immediately_and_metadata_does_not_prematurely
     let mut mock = pending.connected();
     let mut clock = Instant::now();
     tick_until(&mut app, &wake, &mut clock, "both attach", |a| {
-        [sid_s, sid_h]
+        [sid_60, sid_240]
             .iter()
             .all(|&s| matches!(a.providers.get(&s), Some(HostProvider::Terminal(t)) if t.is_live()))
     });
-    let hs = term_handle(&app, sid_s);
-    let hh = term_handle(&app, sid_h);
+    let h60 = term_handle(&app, sid_60);
+    let h240 = term_handle(&app, sid_240);
 
-    mock.send_state(hs, false);
-    mock.send_cells_row0(hs, "s1");
-    mock.send_state(hh, false);
-    mock.send_cells_row0(hh, "h1");
-    tick_until(&mut app, &wake, &mut clock, "initial s1 + h1", |a| {
-        term_row0(a, sid_s) == "s1" && term_row0(a, sid_h) == "h1"
-    });
-    // Present Output A once -> `shown` has room == FREE and needs_redraw == false; `hidden` stays parked.
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(hs);
-    assert!(!app.screens.needs_redraw(out_a));
-
-    // Case A: Frozen `"Closing."` view (`kept == true`) on a shown terminal receives real `CELLS`
-    // frames that genuinely take `room` (`screen_needs_sync == true` on cell content) while
-    // `TerminalProvider::poll` keeps showing `"Closing."` and emits NO Commit and NO redraw.
-    // `grant_shown_terminals_without_present` must grant immediately so the stream does not stall
-    // and canceling the close restores the latest live screen cleanly.
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
-        t.set_closing(true);
-    }
-    tick_until(&mut app, &wake, &mut clock, "Closing. overlay", |a| {
-        term_all_text(a, sid_s).contains("Closing.")
-    });
-    app.present_output_for_test(out_a);
-    assert!(!app.screens.needs_redraw(out_a));
-
-    let waits_a0 = term_room_waits(&app, sid_s);
-    let pubs_a0 = term_publishes(&app, sid_s);
-    mock.send_cells_row0(hs, "while-closing-1");
-    wait_publishes_at_least(&app, sid_s, pubs_a0 + 1, "while-closing-1 published");
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert!(
-        !app.screens.needs_redraw(out_a),
-        "kept Closing. view must emit no Commit on live CELLS"
-    );
-    assert!(term_all_text(&app, sid_s).contains("Closing."));
-    mock.expect_credit_for(hs);
-    assert_eq!(
-        term_grants(&app, sid_h),
-        0,
-        "hidden terminal must receive zero grants"
-    );
-
-    // Send a SECOND live `CELLS` frame while still `kept`: WITHOUT
-    // `grant_shown_terminals_without_present`, "while-closing-1" left `room == SPENT` and this
-    // second frame would park at `WaitRoom` forever!
-    let pubs_a1 = term_publishes(&app, sid_s);
-    mock.send_cells_row0(hs, "while-closing-2");
-    let deadline_a2 = Instant::now() + WAIT;
-    while Instant::now() < deadline_a2
-        && term_publishes(&app, sid_s) == pubs_a1
-        && term_room_waits(&app, sid_s) == waits_a0
-    {
-        std::thread::yield_now();
-    }
-    assert_eq!(
-        term_room_waits(&app, sid_s),
-        waits_a0,
-        "second CELLS frame under frozen Closing. view must not park at WaitRoom"
-    );
-    assert!(term_publishes(&app, sid_s) > pubs_a1);
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert!(!app.screens.needs_redraw(out_a));
-    mock.expect_credit_for(hs);
-    assert_eq!(
-        term_grants(&app, sid_h),
-        0,
-        "hidden terminal must still receive zero grants"
-    );
-
-    // Cancel close: window immediately adopts the live screen ("while-closing-2").
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
-        t.set_closing(false);
-    }
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "cancel close restores while-closing-2",
-        |a| term_row0(a, sid_s) == "while-closing-2",
-    );
-    app.present_output_for_test(out_a);
-    assert!(!app.screens.needs_redraw(out_a));
-
-    // Case B: Scrollback `VIEW` A -> B -> A roundtrip (enter scrollback `FULL | VIEW` hiding the
-    // cursor, then exit scrollback `FULL` restoring visible cursor with identical cells before
-    // `tick_frame()`): genuinely spends `room` via visual cursor visibility change while leaving
-    // the visible `front_screen` unchanged (`fresh == false`, zero Commit, `!needs_redraw(out_a)`).
-    // `grant_shown_terminals_without_present` must return room so "s2" delivers without stalling!
-    let waits_b0 = term_room_waits(&app, sid_s);
-    let pubs_b0 = term_publishes(&app, sid_s);
-    mock.send_cells_full_row0(hs, "while-closing-2", true);
-    wait_publishes_at_least(&app, sid_s, pubs_b0 + 1, "scrollback FULL|VIEW published");
-    let pubs_b1 = term_publishes(&app, sid_s);
-    mock.send_cells_full_row0(hs, "while-closing-2", false);
-    wait_publishes_at_least(&app, sid_s, pubs_b1 + 1, "live FULL return published");
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert!(
-        !app.screens.needs_redraw(out_a),
-        "unchanged scrollback VIEW A->B->A roundtrip must not mark Output A dirty"
-    );
-    mock.expect_credit_for(hs);
-    assert_eq!(
-        term_grants(&app, sid_h),
-        0,
-        "hidden terminal must receive zero grants during shown terminal's VIEW roundtrip"
-    );
-    let grants_before_s2 = term_grants(&app, sid_s);
-    let pubs_s2 = term_publishes(&app, sid_s);
-    mock.send_cells_row0(hs, "s2");
-    let deadline_s2 = Instant::now() + WAIT;
-    while Instant::now() < deadline_s2
-        && term_publishes(&app, sid_s) == pubs_s2
-        && term_room_waits(&app, sid_s) == waits_b0
-    {
-        std::thread::yield_now();
-    }
-    assert_eq!(
-        term_room_waits(&app, sid_s),
-        waits_b0,
-        "s2 must not park at WaitRoom after shown no-damage scrollback VIEW roundtrip"
-    );
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "s2 arrives after scrollback VIEW roundtrip",
-        |a| term_row0(a, sid_s) == "s2",
-    );
-    assert!(app.screens.needs_redraw(out_a));
-
-    // Case C: While "s2" is pending present (`needs_redraw(out_a) == true`), "s3" arrives and
-    // parks. A bell + state event land BEFORE Output A presents "s2": wait until both publications
-    // actually arrive, then tick twice (with a worker barrier between ticks) and prove Stage MUST
-    // NOT prematurely release "s3" or grant while Output A still owes a present!
-    send_frame_that_waits(&mut mock, &app, sid_s, "s3");
-    for _ in grants_before_s2..term_grants(&app, sid_s) {
-        mock.expect_credit_for(hs);
-    }
-    let grants_c0 = term_grants(&app, sid_s);
-    let pubs_c0 = term_publishes(&app, sid_s);
-    mock.send_bell(hs);
-    wait_publishes_at_least(&app, sid_s, pubs_c0 + 1, "Case C bell published");
-    let pubs_c1 = term_publishes(&app, sid_s);
-    mock.send_state(hs, true);
-    wait_publishes_at_least(&app, sid_s, pubs_c1 + 1, "Case C state published");
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert!(
-        app.screens.needs_redraw(out_a),
-        "Output A still awaits present for s2"
-    );
-    assert_eq!(
-        term_row0(&app, sid_s),
-        "s2",
-        "bell/state while present is pending must NOT prematurely release s3"
-    );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_s,
-        "s2",
-        grants_c0,
-        "Case C (present pending on Output A)",
-    );
-
-    // Presenting Output A now draws "s2" and unlocks "s3".
-    let grants_before_s3_present = term_grants(&app, sid_s);
-    app.present_output_for_test(out_a);
-    tick_until(&mut app, &wake, &mut clock, "s3 after present", |a| {
-        term_row0(a, sid_s) == "s3"
-    });
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(hs);
-    assert!(term_grants(&app, sid_s) > grants_before_s3_present);
-    assert_eq!(
-        term_grants(&app, sid_h),
-        0,
-        "present of Output A must never grant to hidden terminal {hh}"
-    );
-
-    // Case D: Hidden terminal on an inactive workspace receiving a state event (wait until the
-    // state publication lands BEFORE ticking, then tick twice across a worker barrier) must NOT
-    // release "h2" or receive any grant!
-    send_frame_that_waits(&mut mock, &app, sid_h, "h2");
-    let grants_d0 = term_grants(&app, sid_h);
-    let pubs_d0 = term_publishes(&app, sid_h);
-    mock.send_state(hh, true);
-    wait_publishes_at_least(&app, sid_h, pubs_d0 + 1, "Case D hidden state published");
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert_eq!(term_row0(&app, sid_h), "h1");
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_h,
-        "h1",
-        grants_d0,
-        "Case D (hidden terminal on inactive workspace)",
-    );
-    assert_eq!(mock.credits_before_marker(&app, sid_h), Vec::<u32>::new());
-}
-
-#[test]
-fn shown_terminal_no_damage_screen_roundtrip_grants_and_does_not_deadlock() {
-    let scratch = ShortScratch::new("aba");
-    let dir = private_dir("aba");
-    let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
-    app.live_config.anim.enabled = false;
-
-    let out_a = *app.wm.outputs.keys().next().expect("output A");
-    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
-    app.install_output_hud_layers(out_a);
-    app.screens.register_test_output(out_a, (1280, 800));
-
-    let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["shown"]);
-    let group = Target::Socket(sock);
-    app.terms.local = group.clone();
-    app.terms.dir.watch(&group);
-
-    let (_win_s, sid_s) = open_mock_terminal_on(
-        &mut app,
-        &group,
-        ws_a1,
-        "shown",
-        SplitPlacement::Default,
-        true,
-    );
-
-    let mut mock = pending.connected();
-    let mut clock = Instant::now();
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "attach shown",
-        |a| matches!(a.providers.get(&sid_s), Some(HostProvider::Terminal(t)) if t.is_live()),
-    );
-    let hs = term_handle(&app, sid_s);
-
-    mock.send_state(hs, false);
-    mock.send_cells_row0(hs, "s1");
-    tick_until(&mut app, &wake, &mut clock, "initial s1", |a| {
-        term_row0(a, sid_s) == "s1"
-    });
-    // Present once so `room == FREE` and `needs_redraw(out_a) == false`.
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(hs);
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert!(!app.screens.needs_redraw(out_a));
-    assert!(!term_waiting(&app, sid_s));
-
-    // Runs a real scrollback `VIEW` A -> B -> A roundtrip (`FULL | VIEW` hides cursor -> spends
-    // `room` on real visual screen content; `FULL` returns to live view -> `mark_immediate`
-    // restores cursor visible with identical cells while keeping `room == SPENT` and setting
-    // `credit_owed == true`) BEFORE `tick_frame()` runs. Zero reliance on mode or title!
-    let run_scrollback_view_aba =
-        |mock: &mut MockTermd114, app: &StageApp, text: &str, tag: &str| {
-            let pubs0 = term_publishes(app, sid_s);
-            let wake0 = wake.seq();
-            mock.send_cells_full_row0(hs, text, true);
-            assert!(
-                wake.wait_until(WAIT, || wake.seq() > wake0
-                    && term_publishes(app, sid_s) > pubs0),
-                "timed out waiting for {tag} Event 1 (FULL|VIEW) publish"
-            );
-            let pubs1 = term_publishes(app, sid_s);
-            mock.send_cells_full_row0(hs, text, false);
-            wait_publishes_at_least(app, sid_s, pubs1 + 1, &format!("{tag} Event 2 (live FULL)"));
-        };
-
-    // Note (T3): Do NOT assert `!term_waiting()` immediately after `publishes` bumps — once the
-    // new CELLS frame publishes, `room` is `SPENT` and the worker transitions `SPENT -> WAITING`
-    // microseconds later inside `settle_credit() -> park_for_room()`. `room_waits == waits0` plus
-    // `publishes > pubs_before` and `tick_until(..., term_row0 == text)` deterministically prove
-    // the frame published immediately without stalling at `WaitRoom`.
-    let assert_cells_not_stalled = |mock: &mut MockTermd114,
-                                    app: &mut StageApp,
-                                    clock: &mut Instant,
-                                    waits0: u64,
-                                    text: &str,
-                                    tag: &str| {
-        let pubs_before = term_publishes(app, sid_s);
-        mock.send_cells_row0(hs, text);
-        let deadline = Instant::now() + WAIT;
-        while Instant::now() < deadline
-            && term_publishes(app, sid_s) == pubs_before
-            && term_room_waits(app, sid_s) == waits0
-        {
-            std::thread::yield_now();
+    // 1. Frame-0 Subscribe carries each output's exact `pace_hz` with ZERO redundant `Op::SetPace`.
+    let init_cmds = mock.cmds_before_barrier(&app, sid_240);
+    let mut sub_paces: HashMap<u32, Option<u16>> = HashMap::new();
+    let mut initial_set_paces = Vec::new();
+    for cmd in &init_cmds {
+        match cmd {
+            ClientCmd::Subscribe {
+                handle, pace_hz, ..
+            } => {
+                sub_paces.insert(*handle, *pace_hz);
+            }
+            ClientCmd::SetPace { handle, hz, .. } => {
+                initial_set_paces.push((*handle, *hz));
+            }
+            _ => {}
         }
-        assert_eq!(
-            term_room_waits(app, sid_s),
-            waits0,
-            "{tag}: no-damage screen roundtrip must not leave room SPENT and stall next CELLS frame (waiting={}, row0={:?})",
-            term_waiting(app, sid_s),
-            term_row0(app, sid_s),
-        );
-        assert!(
-            term_publishes(app, sid_s) > pubs_before,
-            "{tag}: next CELLS frame must publish immediately without waiting for room"
-        );
-        tick_until(app, &wake, clock, &format!("{tag} delivers {text}"), |a| {
-            term_row0(a, sid_s) == text
-        });
-        assert!(app.screens.needs_redraw(out_a));
+    }
+    assert_eq!(sub_paces.get(&h60), Some(&Some(60)));
+    assert_eq!(sub_paces.get(&h240), Some(&Some(240)));
+    assert!(
+        initial_set_paces.is_empty(),
+        "initial subscribe already carries output pace_hz; expected 0 SetPace RPCs, got {initial_set_paces:?}"
+    );
+    assert_eq!(term_pace_hz(&app, sid_60), 60);
+    assert_eq!(term_pace_hz(&app, sid_240), 240);
+
+    let set_paces = |cmds: &[ClientCmd]| -> Vec<(Option<u32>, u16)> {
+        cmds.iter()
+            .filter_map(|c| match *c {
+                ClientCmd::SetPace { handle, hz, .. } => Some((handle, hz)),
+                _ => None,
+            })
+            .collect()
     };
 
-    // Case 1: Scrollback `VIEW` A -> B -> A roundtrip (`cursor.visible: true -> false -> true`,
-    // identical cells) before `tick_frame()` leaves gen/screen_id/cursor unchanged and emits no
-    // Commit; `grant_shown_terminals_without_present` grants immediately so the next live CELLS
-    // frame delivers with zero `room_waits`.
-    let (gen0, id0, cursor0, waits0) = {
-        let scr = app.providers[&sid_s]
-            .as_provider()
-            .cell_screen()
-            .expect("screen");
-        (
-            scr.generation,
-            scr.screen_id,
-            scr.cursor,
-            term_room_waits(&app, sid_s),
-        )
-    };
-    run_scrollback_view_aba(&mut mock, &app, "s1", "scrollback-aba");
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    {
-        let scr = app.providers[&sid_s]
-            .as_provider()
-            .cell_screen()
-            .expect("screen");
-        assert_eq!(
-            scr.generation, gen0,
-            "scrollback VIEW A->B->A keeps screen generation"
-        );
-        assert_eq!(
-            scr.screen_id, id0,
-            "scrollback VIEW A->B->A keeps screen_id"
-        );
-        assert_eq!(
-            scr.cursor, cursor0,
-            "scrollback VIEW A->B->A restores cursor"
-        );
-        assert!(
-            !app.screens.needs_redraw(out_a),
-            "scrollback VIEW A->B->A must not mark Output A dirty"
-        );
-    }
-    mock.expect_credit_for(hs);
-    assert_cells_not_stalled(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        waits0,
-        "after-scrollback-aba",
-        "scrollback-aba",
-    );
-
-    // Present to return to `room == FREE`, `needs_redraw == false`.
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(hs);
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert!(!app.screens.needs_redraw(out_a));
-
-    // Case 2: Frozen `"Closing."` (`kept == true`) multi-frame CELLS stream: two back-to-back
-    // cell updates arrive while `kept == true` (zero Commit / `!needs_redraw(out_a)`). Without
-    // `grant_shown_terminals_without_present`, the second frame stalls at `WaitRoom`!
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
-        t.set_closing(true);
-    }
-    tick_until(&mut app, &wake, &mut clock, "Closing. overlay", |a| {
-        term_all_text(a, sid_s).contains("Closing.")
+    // 2. Move `win_60` from 60 Hz Output A to 240 Hz Output B -> emits `Op::SetPace(h60, 240)` ONCE.
+    app.wm.dispatch(WmAction::DropWindow {
+        window: win_60,
+        workspace: ws_240,
+        local_x: 100.0,
+        local_y: 100.0,
     });
-    app.present_output_for_test(out_a);
-    assert!(!app.screens.needs_redraw(out_a));
-
-    let waits1 = term_room_waits(&app, sid_s);
-    for (idx, text) in ["closing-mid", "closing-final"].iter().enumerate() {
-        let pubs_before = term_publishes(&app, sid_s);
-        mock.send_cells_row0(hs, text);
-        let deadline = Instant::now() + WAIT;
-        while Instant::now() < deadline
-            && term_publishes(&app, sid_s) == pubs_before
-            && term_room_waits(&app, sid_s) == waits1
-        {
-            std::thread::yield_now();
-        }
-        assert_eq!(
-            term_room_waits(&app, sid_s),
-            waits1,
-            "closing-stream frame {idx} ({text}) must not park at WaitRoom"
-        );
-        assert!(term_publishes(&app, sid_s) > pubs_before);
+    app.drain_wm_effects();
+    for _ in 0..3 {
         clock += Duration::from_millis(1);
         let _ = app.tick_frame(clock);
-        assert!(
-            !app.screens.needs_redraw(out_a),
-            "kept Closing. view must not mark Output A dirty"
-        );
-        mock.expect_credit_for(hs);
-    }
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_s) {
-        t.set_closing(false);
-    }
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "cancel close shows closing-final",
-        |a| term_row0(a, sid_s) == "closing-final",
-    );
-    app.present_output_for_test(out_a);
-    assert!(!app.screens.needs_redraw(out_a));
-    assert_cells_not_stalled(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        waits1,
-        "after-closing-stream",
-        "closing-stream",
-    );
-
-    // Case 3: Direct `poll_providers_with_news` + `grant_shown_terminals_without_present` check
-    // on the scrollback `VIEW` A -> B -> A roundtrip confirming `poll()` reports
-    // `polled_news == vec![sid_s]` despite unchanged gen/screen_id/cursor and zero damage.
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(hs);
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert!(!app.screens.needs_redraw(out_a));
-    let (gen2, id2, cursor2, waits2) = {
-        let scr = app.providers[&sid_s]
-            .as_provider()
-            .cell_screen()
-            .expect("screen");
-        (
-            scr.generation,
-            scr.screen_id,
-            scr.cursor,
-            term_room_waits(&app, sid_s),
-        )
-    };
-    run_scrollback_view_aba(&mut mock, &app, "after-closing-stream", "direct-poll-aba");
-    let (damaged, polled_news) = app.poll_providers_with_news(0.0);
-    assert!(
-        !damaged,
-        "scrollback VIEW A->B->A roundtrip must emit no damage"
-    );
-    {
-        let scr = app.providers[&sid_s]
-            .as_provider()
-            .cell_screen()
-            .expect("screen");
-        assert_eq!(scr.generation, gen2);
-        assert_eq!(scr.screen_id, id2);
-        assert_eq!(scr.cursor, cursor2);
     }
     assert_eq!(
-        polled_news,
-        vec![sid_s],
-        "poll() must report session news for sid_s so grant_shown_terminals_without_present can settle credit"
+        set_paces(&mock.cmds_before_barrier(&app, sid_60)),
+        vec![(Some(h60), 240)],
+        "moving terminal from 60 Hz to 240 Hz output must send SetPace(240) exactly once"
     );
-    app.grant_shown_terminals_without_present(&polled_news);
-    mock.expect_credit_for(hs);
-    assert_cells_not_stalled(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        waits2,
-        "after-direct-poll-aba",
-        "direct-poll-aba",
+    assert_eq!(term_pace_hz(&app, sid_60), 240);
+
+    // 3. `CADisplayLink` VSync duration update on Output B (240 Hz -> 120 Hz) updates BOTH
+    //    terminals hosted on Output B to `120 Hz` ONCE, and jitter still rounding to 120 Hz emits 0!
+    clock += Duration::from_millis(8);
+    let _ = app.handle_output_vsync_at(out_240, 1.0, 1.0 / 120.0, clock);
+    clock += Duration::from_millis(8);
+    // Tiny ProMotion jitter that still rounds to 120 Hz -> must send 0 extra RPCs.
+    let _ = app.handle_output_vsync_at(out_240, 1.0 + 1.0 / 120.0, 1.0 / 120.05, clock);
+    let vsync_paces = set_paces(&mock.cmds_before_barrier(&app, sid_240));
+    assert_eq!(
+        vsync_paces.len(),
+        2,
+        "both terminals on out_240 update once: {vsync_paces:?}"
     );
+    assert!(vsync_paces.contains(&(Some(h60), 120)));
+    assert!(vsync_paces.contains(&(Some(h240), 120)));
+    assert_eq!(term_pace_hz(&app, sid_60), 120);
+    assert_eq!(term_pace_hz(&app, sid_240), 120);
+
+    // Confirm `stagectl tree` reflects the updated 120 Hz pace.
+    let tree = app.build_surface_tree();
+    let out_b_json = tree["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"].as_u64() == Some(out_240.0))
+        .expect("out_240 in tree");
+    for w in out_b_json["workspaces"][0]["windows"].as_array().unwrap() {
+        assert_eq!(w["terminal"]["pace_hz"].as_u64(), Some(120));
+    }
 }
 
 #[test]
-fn hidden_and_occluded_terminals_hold_at_zero_hz_then_reveal_stale_then_fresh() {
-    let scratch = ShortScratch::new("reveal");
-    let dir = private_dir("reveal");
-    let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
-    app.live_config.anim.enabled = false;
-
-    let out_a = *app.wm.outputs.keys().next().expect("output A");
-    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
-    let ws_a2 = app
-        .wm
-        .create_workspace(out_a, "ws-a2")
-        .expect("hidden workspace A2");
-    app.install_output_hud_layers(out_a);
-    app.screens.register_test_output(out_a, (1280, 800));
-
-    let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["t-ws2"]);
-    let group = Target::Socket(sock);
-    app.terms.local = group.clone();
-    app.terms.dir.watch(&group);
-
-    let (win, sid) = open_mock_terminal_on(
-        &mut app,
-        &group,
-        ws_a2,
-        "t-ws2",
-        SplitPlacement::Default,
-        false,
-    );
-    assert!(!app.wm.window_shown(win));
-
-    let mut mock = pending.connected();
-    let mut clock = Instant::now();
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "attach hidden",
-        |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
-    );
-    let h = term_handle(&app, sid);
-    app.screens.clear_redraw(out_a);
-
-    // Path 1: Hidden on inactive workspace WS A2 -> holds at 0 Hz (0 redraws, 0 CREDIT).
-    let req_before = app.screens.redraw_requests(out_a);
-    mock.send_state(h, false);
-    mock.send_cells_row0(h, "ws-stale");
-    tick_until(&mut app, &wake, &mut clock, "ws-stale cached", |a| {
-        term_row0(a, sid) == "ws-stale"
-    });
-    send_frame_that_waits(&mut mock, &app, sid, "ws-fresh");
-    assert_eq!(app.screens.redraw_requests(out_a), req_before);
-    assert_eq!(mock.credits_before_marker(&app, sid), Vec::<u32>::new());
-
-    // Reveal via SwitchWorkspace: 1st present draws stale ("ws-stale") with zero waits and grants
-    // `frame_presented()`, immediately unlocking "ws-fresh".
-    app.wm.dispatch(WmAction::SwitchWorkspace(ws_a2));
-    app.drain_wm_effects();
-    assert!(app.wm.window_shown(win));
-    assert!(app.screens.needs_redraw(out_a));
-    assert_eq!(
-        term_row0(&app, sid),
-        "ws-stale",
-        "first reveal frame shows the stale screen with zero wait"
-    );
-    app.present_output_for_test(out_a);
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "ws-fresh unlocks immediately",
-        |a| term_row0(a, sid) == "ws-fresh",
-    );
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(h);
-
-    // Path 2: Occluded output -> holds at 0 Hz, un-occlude draws stale then unlocks fresh.
-    app.on_output_occluded(out_a, true);
-    let req_occ = app.screens.redraw_requests(out_a);
-    mock.send_cells_row0(h, "occ-stale");
-    tick_until(&mut app, &wake, &mut clock, "occ-stale cached", |a| {
-        term_row0(a, sid) == "occ-stale"
-    });
-    // Drain any `WaitUntil` credit from "occ-stale" if still inside the post-attach resize hold
-    // (when room was FREE); once room is SPENT on an occluded output, zero grants may go out.
-    let _ = mock.credits_before_marker(&app, sid);
-    send_frame_that_waits(&mut mock, &app, sid, "occ-fresh");
-    assert!(!app.screens.needs_redraw(out_a));
-    assert_eq!(app.screens.redraw_requests(out_a), req_occ);
-    assert_eq!(mock.credits_before_marker(&app, sid), Vec::<u32>::new());
-
-    app.on_output_occluded(out_a, false);
-    assert!(app.screens.needs_redraw(out_a));
-    assert_eq!(term_row0(&app, sid), "occ-stale");
-    app.present_output_for_test(out_a);
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "occ-fresh unlocks on un-occlude",
-        |a| term_row0(a, sid) == "occ-fresh",
-    );
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(h);
-
-    // Path 3: 0x0 minimized output -> holds at 0 Hz, resize out of 0x0 draws stale then fresh.
-    app.screens.set_test_inner_size(out_a, (0, 0));
-    app.screens.clear_redraw(out_a);
-    let req_zero = app.screens.redraw_requests(out_a);
-    mock.send_cells_row0(h, "zero-stale");
-    tick_until(&mut app, &wake, &mut clock, "zero-stale cached", |a| {
-        term_row0(a, sid) == "zero-stale"
-    });
-    let _ = mock.credits_before_marker(&app, sid);
-    send_frame_that_waits(&mut mock, &app, sid, "zero-fresh");
-    assert!(!app.screens.needs_redraw(out_a));
-    assert_eq!(app.screens.redraw_requests(out_a), req_zero);
-    assert_eq!(mock.credits_before_marker(&app, sid), Vec::<u32>::new());
-
-    app.screens.set_test_inner_size(out_a, (1280, 800));
-    app.screens.mark_redraw(out_a);
-    assert_eq!(term_row0(&app, sid), "zero-stale");
-    app.present_output_for_test(out_a);
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "zero-fresh unlocks after resize from 0x0",
-        |a| term_row0(a, sid) == "zero-fresh",
-    );
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(h);
-
-    // Keep ws_a1 referenced for clarity.
-    let _ = ws_a1;
-}
-
-#[test]
-fn gpu_capture_output_png_grants_only_captured_output_terminals() {
+fn gpu_capture_output_png_renders_without_deadlocking_other_outputs() {
     let gpu = glyph_gpu::gpu::test_device::context();
     let scratch = ShortScratch::new("capture");
-    let dir = private_dir("capture-grant");
+    let dir = private_dir("capture-shot");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
     let compositor = StageCompositor::new(&gpu, wgpu::TextureFormat::Bgra8UnormSrgb);
     app.shared_pipelines = Some(Arc::clone(compositor.shared_pipelines()));
@@ -1863,7 +1261,7 @@ fn gpu_capture_output_png_grants_only_captured_output_terminals() {
     app.screens.register_test_output(out_b, (640, 480));
 
     let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["cap-a", "cap-b", "cap-hidden"]);
+    let pending = MockTermd115::start(sock.clone(), &["cap-a", "cap-b", "cap-hidden"]);
     let group = Target::Socket(sock);
     app.terms.local = group.clone();
     app.terms.dir.watch(&group);
@@ -1907,17 +1305,12 @@ fn gpu_capture_output_png_grants_only_captured_output_terminals() {
         mock.send_state(h, false);
         mock.send_cells_row0(h, "c1");
     }
-    tick_until(&mut app, &wake, &mut clock, "all show c1", |a| {
-        all.iter().all(|&s| term_row0(a, s) == "c1")
+    tick_until(&mut app, &wake, &mut clock, "visible show c1", |a| {
+        term_row0(a, sid_a) == "c1" && term_row0(a, sid_b) == "c1"
     });
-    for s in all {
-        send_frame_that_waits(&mut mock, &app, s, "c2");
-    }
-    let grants_b0 = term_grants(&app, sid_b);
-    let grants_h0 = term_grants(&app, sid_h);
 
-    // Capture ONLY Output A: PNG is written, ONLY `cap-a` unlocks "c2", while `cap-b` and
-    // `cap-hidden` remain parked at "c1"!
+    // Capture Output A: PNG writes cleanly, and both Output A and Output B continue receiving
+    // frames without GPU-credit coupling or starvation.
     let shot_path = dir.0.join("out-a.png");
     let info = app
         .capture_output_png_with_gpu(&gpu, Some(out_a), shot_path.to_str().unwrap())
@@ -1925,68 +1318,21 @@ fn gpu_capture_output_png_grants_only_captured_output_terminals() {
     assert!(info["bytes"].as_u64().unwrap_or(0) > 8);
     assert!(shot_path.is_file());
 
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "cap-a unlocks after capture",
-        |a| term_row0(a, sid_a) == "c2",
-    );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_b,
-        "c1",
-        grants_b0,
-        "after Output A capture #1 (Output B)",
-    );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_h,
-        "c1",
-        grants_h0,
-        "after Output A capture #1 (hidden workspace)",
-    );
-
-    // A second capture of Output A shows "c2" and grants wire CREDIT ONLY to `ha`.
-    let shot2 = dir.0.join("out-a-2.png");
-    app.capture_output_png_with_gpu(&gpu, Some(out_a), shot2.to_str().unwrap())
-        .expect("second capture succeeds");
-    mock.expect_credit_for(ha);
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_b,
-        "c1",
-        grants_b0,
-        "after Output A capture #2 (Output B)",
-    );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid_h,
-        "c1",
-        grants_h0,
-        "after Output A capture #2 (hidden workspace)",
-    );
-    assert_eq!(
-        mock.credits_before_marker(&app, sid_b),
-        Vec::<u32>::new(),
-        "capturing Output A must never grant CREDIT to Output B or hidden workspaces"
-    );
+    mock.send_cells_row0(ha, "c2-a");
+    mock.send_cells_row0(hb, "c2-b");
+    tick_until(&mut app, &wake, &mut clock, "c2 on both outputs", |a| {
+        term_row0(a, sid_a) == "c2-a" && term_row0(a, sid_b) == "c2-b"
+    });
+    mock.expect_credit_at_least(ha, 2);
+    mock.expect_credit_at_least(hb, 2);
 }
 
 #[test]
-fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting() {
+fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_and_suspends_terminals() {
     let scratch = ShortScratch::new("acq-hold");
     let dir = private_dir("acq-hold");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
 
     let out_a = *app.wm.outputs.keys().next().expect("output A");
@@ -1995,7 +1341,7 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
     app.screens.register_test_output(out_a, (1280, 800));
 
     let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["t1", "t2"]);
+    let pending = MockTermd115::start(sock.clone(), &["t1", "t2"]);
     let group = Target::Socket(sock);
     app.terms.local = group.clone();
     app.terms.dir.watch(&group);
@@ -2026,9 +1372,18 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
     tick_until(&mut app, &wake, &mut clock, "initial s1 + b1", |a| {
         term_row0(a, sid1) == "s1" && term_row0(a, sid2) == "b1"
     });
-    send_frame_that_waits(&mut mock, &app, sid1, "s2");
+    let _ = mock.cmds_before_barrier(&app, sid1);
 
-    // 1. Transient 1st `Timeout` schedules ONE bounded retry redraw without granting.
+    let suspends = |cmds: &[ClientCmd]| -> Vec<(u32, bool)> {
+        cmds.iter()
+            .filter_map(|c| match *c {
+                ClientCmd::Suspend { handle, suspended } => Some((handle, suspended)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Transient 1st `Timeout` schedules ONE retry redraw without entering hold or suspending.
     let req0 = app.screens.redraw_requests(out_a);
     let first = app
         .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout)
@@ -2043,12 +1398,9 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
     assert!(app.screens.needs_redraw(out_a));
     assert!(!app.screens.is_acquire_held(out_a));
     assert_eq!(app.screens.redraw_requests(out_a), req0 + 1);
-    assert!(
-        term_waiting(&app, sid1),
-        "transient Timeout retry must wait for the retry present before granting"
-    );
+    assert!(suspends(&mock.cmds_before_barrier(&app, sid1)).is_empty());
 
-    // 2. Retry present succeeds -> delivers s1, resets timeout counter, unlocks s2 (and grants b1).
+    // 2. Retry present succeeds -> resets timeout counter.
     app.present_output_for_test(out_a);
     assert_eq!(
         app.screens
@@ -2057,133 +1409,50 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
             .consecutive_acquire_timeouts,
         0
     );
-    tick_until(&mut app, &wake, &mut clock, "s2 after retry present", |a| {
-        term_row0(a, sid1) == "s2"
-    });
-    let _ = mock.credits_before_marker(&app, sid1);
 
-    // Helper: once `out_a` is in `acquire_held`, push 3 `CELLS` frames on `sid1` (already parked
-    // on `expected_t1`) AND commit + park 3 `CELLS` frames on `sid2` (which starts with
-    // `room == FREE`, so frame 1 commits while held and frames 2..3 park), proving 0 redraw
-    // requests, `needs_redraw == false`, and 0 grants from Stage (no R1 loop!).
-    let assert_held_at_zero_hz = |mock: &mut MockTermd114,
-                                  app: &mut StageApp,
-                                  clock: &mut Instant,
-                                  expected_t1: &str,
-                                  tag: &str| {
-        assert!(
-            app.screens.is_acquire_held(out_a),
-            "{tag}: output must be acquire_held"
-        );
-        assert!(
-            !app.screens.is_output_renderable(out_a),
-            "{tag}: acquire_held output must report is_output_renderable == false"
-        );
-        assert!(
-            !app.screens.needs_redraw(out_a),
-            "{tag}: acquire_held output must clear needs_redraw"
-        );
-        let req_held = app.screens.redraw_requests(out_a);
-        let grants1_0 = term_grants(app, sid1);
-
-        // 3 frames on `sid1` (already parked on `expected_t1`): ZERO redraws, ZERO grants!
-        for idx in 1..=3 {
-            mock.send_cells_row0(h1, &format!("{tag}-t1-{idx}"));
-            *clock += Duration::from_millis(1);
-            let _ = app.tick_frame(*clock);
+    // Helper: once `out_a` is in `acquire_held`, both terminals are suspended via `Op::Suspend(true)`
+    // and held output issues 0 redraws across ticks.
+    let assert_held_at_zero_hz =
+        |mock: &mut MockTermd115, app: &mut StageApp, clock: &mut Instant, tag: &str| {
+            assert!(
+                app.screens.is_acquire_held(out_a),
+                "{tag}: output must be acquire_held"
+            );
+            assert!(
+                !app.screens.is_output_renderable(out_a),
+                "{tag}: acquire_held output must report is_output_renderable == false"
+            );
             assert!(
                 !app.screens.needs_redraw(out_a),
-                "{tag} t1 frame {idx}: held output must ignore terminal commits"
+                "{tag}: acquire_held output must clear needs_redraw"
             );
-            assert_eq!(
-                app.screens.redraw_requests(out_a),
-                req_held,
-                "{tag} t1 frame {idx}: held output must issue zero redraw requests"
+            let s = suspends(&mock.cmds_before_barrier(app, sid1));
+            assert!(
+                s.contains(&(h1, true)) && s.contains(&(h2, true)),
+                "{tag}: entering acquire_hold must suspend all hosted terminals: {s:?}"
             );
-        }
-        assert_still_parked(
-            mock,
-            app,
-            clock,
-            sid1,
-            expected_t1,
-            grants1_0,
-            &format!("{tag} (t1 stayed parked on held output across 3 frames)"),
-        );
-        assert_eq!(
-            term_grants(app, sid1),
-            grants1_0,
-            "{tag}: t1 must receive 0 grants while held"
-        );
-
-        // Now send 1 live commit on `sid2` (whose `room` was FREE) -> its Commit MUST NOT mark
-        // the held output dirty (`needs_redraw == false`, 0 redraw requests) and Stage MUST NOT
-        // grant it (`room` stays SPENT, so the next frames park at WaitRoom with 0 grants!).
-        let t2_commit = format!("{tag}-t2-1");
-        mock.send_cells_row0(h2, &t2_commit);
-        tick_until(app, &wake, clock, &format!("{tag} t2 commit"), |a| {
-            term_row0(a, sid2) == t2_commit
-        });
-        assert!(
-            !app.screens.needs_redraw(out_a),
-            "{tag}: live commit on t2 must NOT mark held output dirty"
-        );
-        assert_eq!(
-            app.screens.redraw_requests(out_a),
-            req_held,
-            "{tag}: live commit on t2 must issue 0 redraw requests on held output"
-        );
-        // Drain any WaitUntil credit from the initial attach resize hold before asserting 0 grants
-        // once `t2`'s room is SPENT on the held output.
-        let _ = mock.credits_before_marker(app, sid2);
-        let grants2_parked = term_grants(app, sid2);
-        send_frame_that_waits(mock, app, sid2, &format!("{tag}-t2-2"));
-        mock.send_cells_row0(h2, &format!("{tag}-t2-3"));
-        *clock += Duration::from_millis(1);
-        let _ = app.tick_frame(*clock);
-        assert_still_parked(
-            mock,
-            app,
-            clock,
-            sid2,
-            &t2_commit,
-            grants2_parked,
-            &format!("{tag} (t2 stayed parked after commit on held output)"),
-        );
-        assert_eq!(
-            term_grants(app, sid1),
-            grants1_0,
-            "{tag}: t1 must still have 0 grants while held"
-        );
-        assert_eq!(
-            term_grants(app, sid2),
-            grants2_parked,
-            "{tag}: t2 must receive 0 grants while held"
-        );
-        assert!(
-            !app.screens.needs_redraw(out_a),
-            "{tag}: held output must keep needs_redraw == false"
-        );
-        assert_eq!(
-            app.screens.redraw_requests(out_a),
-            req_held,
-            "{tag}: held output must issue 0 redraw requests across all frames"
-        );
-        assert_eq!(
-            mock.credits_before_marker(app, sid1),
-            Vec::<u32>::new(),
-            "{tag}: zero wire CREDIT on held output"
-        );
-    };
+            let req_held = app.screens.redraw_requests(out_a);
+            for idx in 1..=3 {
+                mock.send_cells_row0(h1, &format!("{tag}-t1-{idx}"));
+                *clock += Duration::from_millis(1);
+                let _ = app.tick_frame(*clock);
+                assert!(
+                    !app.screens.needs_redraw(out_a),
+                    "{tag} frame {idx}: held output must stay clean"
+                );
+                assert_eq!(
+                    app.screens.redraw_requests(out_a),
+                    req_held,
+                    "{tag} frame {idx}: held output must issue zero redraw requests"
+                );
+            }
+        };
 
     // 3. G1: 10 consecutive `Timeout`s on a renderable output NEVER enter `acquire_hold`, keep
-    //    `needs_redraw == true`, request a redraw on every timeout, grant 0 terminals (terminals
-    //    stay parked, so NOT the R1 loop), log warnings ONLY at doubling counts (1, 2, 4, 8), and
-    //    recover automatically on attempt 11's `present()` with ZERO clicks or external events!
-    send_frame_that_waits(&mut mock, &app, sid1, "s3-timeout");
+    //    `needs_redraw == true`, request a redraw on every timeout, log warnings ONLY at doubling
+    //    counts (1, 2, 4, 8), and recover automatically on attempt 11's `present()` with ZERO
+    //    clicks or external events!
     with_captured_tracing(|logs| {
-        let grants1_0 = term_grants(&app, sid1);
-        let grants2_0 = term_grants(&app, sid2);
         let req_before_timeouts = app.screens.redraw_requests(out_a);
         for attempt in 1..=10u32 {
             let rec = app
@@ -2216,17 +1485,6 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
                 attempt
             );
         }
-        // Terminals stay parked across all 10 timeouts (0 grants -> NOT the R1 spin loop).
-        assert_still_parked(
-            &mut mock,
-            &mut app,
-            &mut clock,
-            sid1,
-            "s2",
-            grants1_0,
-            "G1: t1 stayed parked across 10 consecutive Timeouts",
-        );
-        assert_eq!(term_grants(&app, sid2), grants2_0);
         // `stagectl tree` must report healthy (`acquire_held: false`, no cause) during timeouts.
         let tree_during_timeouts = app.build_surface_tree();
         assert_eq!(tree_during_timeouts["outputs"][0]["acquire_held"], false);
@@ -2252,8 +1510,8 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
         }
         assert!(!warn_log.contains("stage output entered acquire hold"));
 
-        // Attempt 11 presents cleanly with ZERO clicks or external events -> resets timeouts,
-        // logs `ended_by="presented"`, grants `prepared`, and unlocks `"s3-timeout"`!
+        // Attempt 11 presents cleanly with ZERO clicks or external events -> resets timeouts and
+        // logs `ended_by="presented"`.
         app.present_output_for_test(out_a);
         assert_eq!(
             app.screens
@@ -2270,24 +1528,8 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
             "R5: expected timeout run ended log for 10 timeouts presented; got:\n{end_log}"
         );
     });
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "s3-timeout unlocks after attempt 11 present with zero clicks",
-        |a| term_row0(a, sid1) == "s3-timeout",
-    );
-    app.present_output_for_test(out_a);
-    let _ = mock.credits_before_marker(&app, sid1);
-    let _ = mock.credits_before_marker(&app, sid2);
 
-    // 4. `Validation`: immediate `acquire_held`, NO grant, NO loop across 3 busy frames.
-    mock.send_cells_row0(h1, "s4-val");
-    tick_until(&mut app, &wake, &mut clock, "s4-val", |a| {
-        term_row0(a, sid1) == "s4-val"
-    });
-    let _ = mock.credits_before_marker(&app, sid1);
-    send_frame_that_waits(&mut mock, &app, sid1, "s4-parked");
+    // 4. `Validation`: immediate `acquire_held`, suspends terminals, NO loop across 3 busy frames.
     let req_before_val = app.screens.redraw_requests(out_a);
     let val = app
         .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
@@ -2300,37 +1542,20 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
         }
     );
     assert_eq!(app.screens.redraw_requests(out_a), req_before_val);
-    assert_held_at_zero_hz(&mut mock, &mut app, &mut clock, "s4-val", "validation");
+    assert_held_at_zero_hz(&mut mock, &mut app, &mut clock, "validation");
 
-    // Recover via present -> unlocks t1 & t2.
+    // Recover via present -> unsuspends both terminals.
     app.present_output_for_test(out_a);
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "t1 + t2 unlock after validation recovery",
-        |a| term_row0(a, sid1) == "validation-t1-3" && term_row0(a, sid2) == "validation-t2-3",
-    );
-    app.present_output_for_test(out_a);
-    let _ = mock.credits_before_marker(&app, sid1);
-    let _ = mock.credits_before_marker(&app, sid2);
+    let rec_s = suspends(&mock.cmds_before_barrier(&app, sid1));
+    assert!(rec_s.contains(&(h1, false)) && rec_s.contains(&(h2, false)));
 
-    // 5. Exhausted `Lost` AND exhausted `Outdated` (explicitly hitting `classify_surface_acquire`
-    //    on a renderable output!): bounded to `MAX_ACQUIRE_RECONFIGURE_RETRIES` retries, then enters
-    //    `acquire_held` with NO grant and NO loop across 3 busy frames.
+    // 5. Exhausted `Lost` AND exhausted `Outdated`: bounded to `MAX_ACQUIRE_RECONFIGURE_RETRIES`
+    //    retries, then enters `acquire_held`, suspends terminals, NO loop across 3 busy frames.
     let reconf_cases: [(&str, AcquireFailFn); 2] = [
         ("lost", || wgpu::CurrentSurfaceTexture::Lost),
         ("outdated", || wgpu::CurrentSurfaceTexture::Outdated),
     ];
     for (tag, mk_outcome) in reconf_cases {
-        let shown_text = format!("s5-{tag}-shown");
-        mock.send_cells_row0(h1, &shown_text);
-        tick_until(&mut app, &wake, &mut clock, &shown_text, |a| {
-            term_row0(a, sid1) == shown_text
-        });
-        let _ = mock.credits_before_marker(&app, sid1);
-        send_frame_that_waits(&mut mock, &app, sid1, &format!("s5-{tag}-parked"));
-
         for attempt in 0..MAX_ACQUIRE_RECONFIGURE_RETRIES {
             let rec = app
                 .render_output_acquire_failure_for_test(out_a, mk_outcome())
@@ -2341,11 +1566,10 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
                     reconfigure: true,
                     request_redraw: true,
                 },
-                "{tag} retry {attempt} must reconfigure and retry without granting"
+                "{tag} retry {attempt} must reconfigure and retry"
             );
             assert!(app.screens.needs_redraw(out_a));
             assert!(!app.screens.is_acquire_held(out_a));
-            assert!(term_waiting(&app, sid1));
         }
         let req_before_stop = app.screens.redraw_requests(out_a);
         let stopped = app
@@ -2359,34 +1583,20 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
             }
         );
         assert_eq!(app.screens.redraw_requests(out_a), req_before_stop);
-        assert_held_at_zero_hz(&mut mock, &mut app, &mut clock, &shown_text, tag);
+        assert_held_at_zero_hz(&mut mock, &mut app, &mut clock, tag);
 
-        // Recover via present -> unlocks t1 & t2 and resets retry counters.
         app.present_output_for_test(out_a);
-        let expected_after_t1 = format!("{tag}-t1-3");
-        let expected_after_t2 = format!("{tag}-t2-3");
-        tick_until(&mut app, &wake, &mut clock, &expected_after_t1, |a| {
-            term_row0(a, sid1) == expected_after_t1 && term_row0(a, sid2) == expected_after_t2
-        });
-        app.present_output_for_test(out_a);
-        let _ = mock.credits_before_marker(&app, sid1);
-        let _ = mock.credits_before_marker(&app, sid2);
+        let rs = suspends(&mock.cmds_before_barrier(&app, sid1));
+        assert!(rs.contains(&(h1, false)) && rs.contains(&(h2, false)));
         let st = app.screens.draw_state_mut(out_a).unwrap();
         assert!(!st.is_acquire_held() && !st.acquire_retry_once && !st.reconfigure_before_retry);
         assert_eq!(st.consecutive_acquire_timeouts, 0);
         assert_eq!(st.consecutive_acquire_reconfigures, 0);
     }
 
-    // 6. `wgpu::CurrentSurfaceTexture::Occluded` enters `acquire_held` with NO grant and stays at
-    //    0 Hz (even if `WindowEvent::Occluded(true)` arrives after it, and also under kept
-    //    `"Closing."` no-damage frames!) until `WindowEvent::Occluded(false)` + present.
-    mock.send_cells_row0(h1, "s6-shown");
-    tick_until(&mut app, &wake, &mut clock, "s6-shown", |a| {
-        term_row0(a, sid1) == "s6-shown"
-    });
-    let _ = mock.credits_before_marker(&app, sid1);
-    send_frame_that_waits(&mut mock, &app, sid1, "s6-parked");
-    let grants_occ = term_grants(&app, sid1);
+    // 6. `wgpu::CurrentSurfaceTexture::Occluded` enters `acquire_held`, suspends terminals, and
+    //    stays at 0 Hz (even if `WindowEvent::Occluded(true)` arrives after it) until
+    //    `WindowEvent::Occluded(false)` + present.
     let req_before_occ = app.screens.redraw_requests(out_a);
     let occ = app
         .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Occluded)
@@ -2401,75 +1611,22 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
     assert!(!app.screens.needs_redraw(out_a));
     assert!(app.screens.is_acquire_held(out_a));
     assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
-    assert_eq!(term_grants(&app, sid1), grants_occ);
+    let occ_s = suspends(&mock.cmds_before_barrier(&app, sid1));
+    assert!(occ_s.contains(&(h1, true)) && occ_s.contains(&(h2, true)));
 
-    // Even a kept `"Closing."` terminal with `room == FREE` on the held output receives 0 grants
-    // from `grant_shown_terminals_without_present`: after its first live frame publishes
-    // (`room: FREE -> SPENT`) and `tick_frame` runs with no damage, `room` MUST stay `SPENT`
-    // (proving Stage did not grant it), so a second frame parks at `WaitRoom` with 0 grants.
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid2) {
-        t.set_closing(true);
-    }
-    let pubs2_closing = term_publishes(&app, sid2);
-    mock.send_cells_row0(h2, "s6-closing-1");
-    wait_publishes_at_least(&app, sid2, pubs2_closing + 1, "s6-closing-1 published");
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
-    let _ = mock.credits_before_marker(&app, sid2);
-    let grants2_after_1 = term_grants(&app, sid2);
-    let pubs2_after_1 = term_publishes(&app, sid2);
-    let waits2_before_2 = term_room_waits(&app, sid2);
-    mock.send_cells_row0(h2, "s6-closing-2");
-    let deadline_c2 = Instant::now() + WAIT;
-    while Instant::now() < deadline_c2
-        && term_publishes(&app, sid2) == pubs2_after_1
-        && term_room_waits(&app, sid2) == waits2_before_2
-    {
-        std::thread::yield_now();
-    }
-    assert!(
-        term_room_waits(&app, sid2) > waits2_before_2,
-        "grant_shown_terminals_without_present must NOT free room on acquire_held output"
-    );
-    assert_eq!(
-        term_publishes(&app, sid2),
-        pubs2_after_1,
-        "second frame under kept Closing. view on acquire_held output must stay parked"
-    );
-    assert_eq!(
-        term_grants(&app, sid2),
-        grants2_after_1,
-        "grant_shown_terminals_without_present must grant 0 on acquire_held output"
-    );
-    assert_eq!(app.screens.redraw_requests(out_a), req_before_occ);
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid2) {
-        t.set_closing(false);
-    }
-
+    // Subsequent `WindowEvent::Occluded(true)` emits 0 duplicate suspends.
     app.on_output_occluded(out_a, true);
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid1,
-        "s6-shown",
-        grants_occ,
-        "wgpu Occluded holds at 0 Hz until Occluded(false)",
-    );
+    assert!(suspends(&mock.cmds_before_barrier(&app, sid1)).is_empty());
+
+    // Un-occlude -> marks redraw and unsuspends both terminals cleanly.
     app.on_output_occluded(out_a, false);
     assert!(app.screens.needs_redraw(out_a));
+    let unocc_s = suspends(&mock.cmds_before_barrier(&app, sid1));
+    assert!(unocc_s.contains(&(h1, false)) && unocc_s.contains(&(h2, false)));
     app.present_output_for_test(out_a);
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "s6-parked unlocks after Occluded(false) + present",
-        |a| term_row0(a, sid1) == "s6-parked",
-    );
 
     // 7. Preflight while occluded or 0x0 short-circuits before snapshot/acquire (returns None,
-    //    never retries, never grants).
+    //    never retries).
     app.on_output_occluded(out_a, true);
     assert_eq!(
         app.render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Timeout),
@@ -2485,45 +1642,17 @@ fn acquire_failure_give_up_holds_output_at_zero_hz_without_looping_or_granting()
 
 #[test]
 fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
-    let scratch = ShortScratch::new("acq-recov");
     let dir = private_dir("acq-recov");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
 
     let out_a = *app.wm.outputs.keys().next().expect("output A");
-    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
     let (out_b, _ws_b1) = app.wm.add_output("out-b", (1280.0, 800.0), 1.0);
     app.install_output_hud_layers(out_a);
     app.install_output_hud_layers(out_b);
     app.screens.register_test_output(out_a, (1280, 800));
     app.screens.register_test_output(out_b, (1280, 800));
-
-    let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["t1"]);
-    let group = Target::Socket(sock);
-    app.terms.local = group.clone();
-    app.terms.dir.watch(&group);
-    let (_, sid) =
-        open_mock_terminal_on(&mut app, &group, ws_a1, "t1", SplitPlacement::Default, true);
-
-    let mut mock = pending.connected();
-    let mut clock = Instant::now();
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "attach",
-        |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
-    );
-    let h = term_handle(&app, sid);
-    mock.send_state(h, false);
-    mock.send_cells_row0(h, "init");
-    tick_until(&mut app, &wake, &mut clock, "init", |a| {
-        term_row0(a, sid) == "init"
-    });
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(h);
 
     enum Trigger {
         Resized,
@@ -2559,16 +1688,7 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
         }),
     ];
 
-    for (idx, (name, trigger, expect_pre_reconf, fail_tex)) in triggers.into_iter().enumerate() {
-        let shown = format!("shown-{idx}");
-        let parked = format!("parked-{idx}");
-        mock.send_cells_row0(h, &shown);
-        tick_until(&mut app, &wake, &mut clock, &shown, |a| {
-            term_row0(a, sid) == shown
-        });
-        let _ = mock.credits_before_marker(&app, sid);
-        send_frame_that_waits(&mut mock, &app, sid, &parked);
-
+    for (name, trigger, expect_pre_reconf, fail_tex) in triggers {
         // Put `out_a` into `acquire_held` via exhausted `Outdated` (also covers the R2 scenario
         // where retries were exhausted on `Outdated` and recovery must reconfigure first).
         for _ in 0..MAX_ACQUIRE_RECONFIGURE_RETRIES {
@@ -2671,11 +1791,10 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
 
         // Subcase (i): Recovery retry STILL FAILS -> reconfigures BEFORE acquire for non-resize
         // triggers (R2) and avoids double-reconfigure after `ScreenSet::resize` (R4), tries
-        // strictly ONCE (no second retry!), immediately re-enters `acquire_hold`, and grants 0!
+        // strictly ONCE (no second retry!), and immediately re-enters `acquire_hold`.
         fire_trigger(&mut app, &trigger);
         let pre_reconf_fail = app.screens.pre_acquire_reconfigures(out_a);
         let expected_delta = u64::from(expect_pre_reconf);
-        let grants_before_fail = term_grants(&app, sid);
         let req_before_fail = app.screens.redraw_requests(out_a);
         let failed_retry = app
             .render_output_acquire_failure_for_test(out_a, fail_tex())
@@ -2696,18 +1815,8 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
         assert!(app.screens.is_acquire_held(out_a));
         assert!(!app.screens.needs_redraw(out_a));
         assert_eq!(app.screens.redraw_requests(out_a), req_before_fail);
-        assert_still_parked(
-            &mut mock,
-            &mut app,
-            &mut clock,
-            sid,
-            &shown,
-            grants_before_fail,
-            &format!("{name}: failed recovery retry grants 0"),
-        );
 
-        // Subcase (ii): Recovery retry SUCCEEDS -> `present()` resets all retry/hold state,
-        // grants `prepared`, and unlocks `parked` without stranding!
+        // Subcase (ii): Recovery retry SUCCEEDS -> `present()` resets all retry/hold state.
         fire_trigger(&mut app, &trigger);
         let pre_reconf_ok = app.screens.pre_acquire_reconfigures(out_a);
         app.present_output_for_test(out_a)
@@ -2725,20 +1834,9 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
             assert_eq!(st.consecutive_acquire_timeouts, 0);
             assert_eq!(st.consecutive_acquire_reconfigures, 0);
         }
-        tick_until(
-            &mut app,
-            &wake,
-            &mut clock,
-            &format!("{name}: {parked} unlocks after recovery present"),
-            |a| term_row0(a, sid) == parked,
-        );
-        app.present_output_for_test(out_a);
-        mock.expect_credit_for(h);
     }
 
-    // Also verify the remaining discrete window input triggers (MouseButton press, MouseWheel,
-    // FocusGained, non-empty ImeCommit, Touch Started) each release hold for a single
-    // reconfiguring retry on `out_a` alone.
+    // Remaining discrete window input triggers each release hold for a single reconfiguring retry.
     for input in [
         AcquireRetryInput::FocusGained,
         AcquireRetryInput::MouseButton { pressed: true },
@@ -2755,7 +1853,6 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
             app.on_output_input_activity(out_a, input),
             "{input:?} must arm recovery retry on held output"
         );
-        // Second input before RedrawRequested is a no-op (single-shot retry already armed).
         let req_armed = app.screens.redraw_requests(out_a);
         assert!(!app.on_output_input_activity(out_a, input));
         assert_eq!(app.screens.redraw_requests(out_a), req_armed);
@@ -2767,46 +1864,17 @@ fn held_output_recovery_retries_once_with_reconfigure_on_each_trigger() {
 }
 
 #[test]
-fn mid_acquire_non_renderable_transition_never_retries_reconfigures_or_grants() {
-    let scratch = ShortScratch::new("mid-acq");
+fn mid_acquire_non_renderable_transition_never_retries_or_reconfigures() {
     let dir = private_dir("mid-acq");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
 
     let out_a = *app.wm.outputs.keys().next().expect("output A");
-    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
     app.install_output_hud_layers(out_a);
     app.screens.register_test_output(out_a, (1280, 800));
 
-    let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["t1"]);
-    let group = Target::Socket(sock);
-    app.terms.local = group.clone();
-    app.terms.dir.watch(&group);
-    let (_, sid) =
-        open_mock_terminal_on(&mut app, &group, ws_a1, "t1", SplitPlacement::Default, true);
-
-    let mut mock = pending.connected();
-    let mut clock = Instant::now();
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "attach",
-        |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
-    );
-    let h = term_handle(&app, sid);
-    mock.send_state(h, false);
-    mock.send_cells_row0(h, "m1");
-    tick_until(&mut app, &wake, &mut clock, "m1", |a| {
-        term_row0(a, sid) == "m1"
-    });
-    send_frame_that_waits(&mut mock, &app, sid, "m2");
-
-    // 1. Mid-acquire minimize (`0x0`) between preflight and `finish_failed_acquire` while retry
-    //    counters are 0: even on 1st `Timeout`, 1st `Lost`, 1st `Outdated`, or `Validation`,
-    //    Stage MUST NOT reconfigure, MUST NOT request redraw, and MUST NOT grant!
+    // 1. Mid-acquire minimize (`0x0`) between preflight and `finish_failed_acquire`.
     let zero_cases: [(&str, AcquireFailFn); 4] = [
         ("timeout-0x0", || wgpu::CurrentSurfaceTexture::Timeout),
         ("lost-0x0", || wgpu::CurrentSurfaceTexture::Lost),
@@ -2816,7 +1884,6 @@ fn mid_acquire_non_renderable_transition_never_retries_reconfigures_or_grants() 
     for (tag, mk_tex) in zero_cases {
         app.screens.set_test_inner_size(out_a, (1280, 800));
         app.screens.mark_redraw(out_a);
-        let grants0 = term_grants(&app, sid);
         let req0 = app.screens.redraw_requests(out_a);
         let rec = app
             .render_output_acquire_failure_with_mid_transition_for_test(out_a, mk_tex(), |a| {
@@ -2833,11 +1900,9 @@ fn mid_acquire_non_renderable_transition_never_retries_reconfigures_or_grants() 
         );
         assert!(!app.screens.needs_redraw(out_a));
         assert_eq!(app.screens.redraw_requests(out_a), req0);
-        assert_still_parked(&mut mock, &mut app, &mut clock, sid, "m1", grants0, tag);
     }
 
-    // 2. Mid-acquire occlusion (`Occluded(true)`) between preflight and `finish_failed_acquire`:
-    //    same guarantee across `Timeout`, `Lost`, `Outdated`, and `Validation`.
+    // 2. Mid-acquire occlusion (`Occluded(true)`) between preflight and `finish_failed_acquire`.
     let occ_cases: [(&str, AcquireFailFn); 4] = [
         ("timeout-occ", || wgpu::CurrentSurfaceTexture::Timeout),
         ("lost-occ", || wgpu::CurrentSurfaceTexture::Lost),
@@ -2847,7 +1912,6 @@ fn mid_acquire_non_renderable_transition_never_retries_reconfigures_or_grants() 
     for (tag, mk_tex) in occ_cases {
         app.screens.set_test_inner_size(out_a, (1280, 800));
         app.on_output_occluded(out_a, false);
-        let grants0 = term_grants(&app, sid);
         let req0 = app.screens.redraw_requests(out_a);
         let rec = app
             .render_output_acquire_failure_with_mid_transition_for_test(out_a, mk_tex(), |a| {
@@ -2864,19 +1928,16 @@ fn mid_acquire_non_renderable_transition_never_retries_reconfigures_or_grants() 
         );
         assert!(!app.screens.needs_redraw(out_a));
         assert_eq!(app.screens.redraw_requests(out_a), req0);
-        assert_still_parked(&mut mock, &mut app, &mut clock, sid, "m1", grants0, tag);
     }
 
-    // 3. Mid-acquire occlusion during a single-shot recovery retry from `acquire_held`:
-    //    preserves `acquire_held = true` + `reconfigure_before_retry = true` so later un-occlude
-    //    still reconfigures before trying once.
+    // 3. Mid-acquire occlusion during a single-shot recovery retry preserves `acquire_held` and
+    //    `reconfigure_before_retry = true` so later un-occlude still reconfigures before trying once.
     app.on_output_occluded(out_a, false);
     let _ = app
         .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
         .expect("enter hold");
     assert!(app.screens.is_acquire_held(out_a));
     assert!(app.on_output_input_activity(out_a, AcquireRetryInput::FocusGained));
-    let grants_retry = term_grants(&app, sid);
     let rec_mid_retry = app
         .render_output_acquire_failure_with_mid_transition_for_test(
             out_a,
@@ -2897,15 +1958,6 @@ fn mid_acquire_non_renderable_transition_never_retries_reconfigures_or_grants() 
         app.screens.is_acquire_held(out_a),
         "mid-retry occlusion must preserve acquire_held so un-occlude still reconfigures"
     );
-    assert_still_parked(
-        &mut mock,
-        &mut app,
-        &mut clock,
-        sid,
-        "m1",
-        grants_retry,
-        "mid-retry occlusion grants 0",
-    );
     let pre_before_unocc = app.screens.pre_acquire_reconfigures(out_a);
     app.on_output_occluded(out_a, false);
     app.present_output_for_test(out_a)
@@ -2914,53 +1966,18 @@ fn mid_acquire_non_renderable_transition_never_retries_reconfigures_or_grants() 
         app.screens.pre_acquire_reconfigures(out_a),
         pre_before_unocc + 1
     );
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "m2 unlocks after un-occlude present",
-        |a| term_row0(a, sid) == "m2",
-    );
 }
 
 #[test]
 fn timeout_during_recovery_retry_retries_without_hold_and_preserves_retry_once() {
-    let scratch = ShortScratch::new("to-retry");
     let dir = private_dir("to-retry");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
 
     let out_a = *app.wm.outputs.keys().next().expect("output A");
-    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
     app.install_output_hud_layers(out_a);
     app.screens.register_test_output(out_a, (1280, 800));
-
-    let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["t1"]);
-    let group = Target::Socket(sock);
-    app.terms.local = group.clone();
-    app.terms.dir.watch(&group);
-    let (_, sid) =
-        open_mock_terminal_on(&mut app, &group, ws_a1, "t1", SplitPlacement::Default, true);
-
-    let mut mock = pending.connected();
-    let mut clock = Instant::now();
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "attach",
-        |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
-    );
-    let h = term_handle(&app, sid);
-    mock.send_state(h, false);
-    mock.send_cells_row0(h, "g1-shown");
-    tick_until(&mut app, &wake, &mut clock, "g1-shown", |a| {
-        term_row0(a, sid) == "g1-shown"
-    });
-    let _ = mock.credits_before_marker(&app, sid);
-    send_frame_that_waits(&mut mock, &app, sid, "g1-parked");
 
     // Exhaust `Outdated` retries to enter `acquire_hold = Some(AcquireHoldCause::Outdated)`.
     for _ in 0..MAX_ACQUIRE_RECONFIGURE_RETRIES {
@@ -2979,9 +1996,8 @@ fn timeout_during_recovery_retry_retries_without_hold_and_preserves_retry_once()
 
     // 1. Trigger recovery retry -> hit transient `Timeout` twice -> retries without entering hold
     //    and preserves `acquire_retry_once == true` -> then `Outdated` still sends it STRAIGHT
-    //    back into `acquire_hold = Some(AcquireHoldCause::Outdated)` with 0 grants!
+    //    back into `acquire_hold = Some(AcquireHoldCause::Outdated)`!
     with_captured_tracing(|logs| {
-        let grants0 = term_grants(&app, sid);
         let pre0 = app.screens.pre_acquire_reconfigures(out_a);
         assert!(app.on_output_input_activity(out_a, AcquireRetryInput::FocusGained));
         assert!(!app.screens.is_acquire_held(out_a));
@@ -3015,15 +2031,6 @@ fn timeout_during_recovery_retry_retries_without_hold_and_preserves_retry_once()
         }
         // Only the 1st recovery attempt ran the pre-acquire reconfigure; Timeout #2 did not.
         assert_eq!(app.screens.pre_acquire_reconfigures(out_a), pre0 + 1);
-        assert_still_parked(
-            &mut mock,
-            &mut app,
-            &mut clock,
-            sid,
-            "g1-shown",
-            grants0,
-            "Timeout during recovery retry grants 0",
-        );
 
         let req_before_outdated = app.screens.redraw_requests(out_a);
         let rec_outdated = app
@@ -3056,8 +2063,7 @@ fn timeout_during_recovery_retry_retries_without_hold_and_preserves_retry_once()
             "expected HoldEntered(outdated) log:\n{log_text}"
         );
 
-        // 2. Trigger recovery retry again -> hit `Timeout` twice -> then `present()` succeeds:
-        //    clears hold/retry/timeouts, logs `ended_by="presented"`, unlocks `"g1-parked"`!
+        // 2. Trigger recovery retry again -> hit `Timeout` twice -> then `present()` succeeds.
         assert!(app.on_output_input_activity(out_a, AcquireRetryInput::MouseWheel));
         for _ in 0..2 {
             let rec = app
@@ -3086,16 +2092,6 @@ fn timeout_during_recovery_retry_retries_without_hold_and_preserves_retry_once()
             "expected TimeoutRunEnded(presented) log:\n{ok_log}"
         );
     });
-
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "g1-parked unlocks after recovery present",
-        |a| term_row0(a, sid) == "g1-parked",
-    );
-    app.present_output_for_test(out_a);
-    mock.expect_credit_for(h);
 }
 
 /// Q4 Gap 4 counterfactual test: entering hold via `Validation` leaves
@@ -3104,42 +2100,14 @@ fn timeout_during_recovery_retry_retries_without_hold_and_preserves_retry_once()
 /// of immediately re-entering `acquire_hold`, making this test fail immediately.
 #[test]
 fn validation_hold_recovery_retry_failing_with_outdated_or_lost_reenters_hold_immediately() {
-    let scratch = ShortScratch::new("q4-gap4");
     let dir = private_dir("q4-gap4");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
 
     let out_a = *app.wm.outputs.keys().next().expect("output A");
-    let ws_a1 = app.wm.outputs[&out_a].active_workspace;
     app.install_output_hud_layers(out_a);
     app.screens.register_test_output(out_a, (1280, 800));
-
-    let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["t1"]);
-    let group = Target::Socket(sock);
-    app.terms.local = group.clone();
-    app.terms.dir.watch(&group);
-    let (_, sid) =
-        open_mock_terminal_on(&mut app, &group, ws_a1, "t1", SplitPlacement::Default, true);
-
-    let mut mock = pending.connected();
-    let mut clock = Instant::now();
-    tick_until(
-        &mut app,
-        &wake,
-        &mut clock,
-        "attach",
-        |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
-    );
-    let h = term_handle(&app, sid);
-    mock.send_state(h, false);
-    mock.send_cells_row0(h, "v1");
-    tick_until(&mut app, &wake, &mut clock, "v1", |a| {
-        term_row0(a, sid) == "v1"
-    });
-    let _ = mock.credits_before_marker(&app, sid);
-    send_frame_that_waits(&mut mock, &app, sid, "v2");
 
     let cases: [(&str, AcquireFailFn, AcquireHoldCause); 2] = [
         (
@@ -3155,7 +2123,6 @@ fn validation_hold_recovery_retry_failing_with_outdated_or_lost_reenters_hold_im
     ];
 
     for (tag, mk_fail, expected_cause) in cases {
-        // Start clean with `consecutive_acquire_reconfigures == 0`.
         app.screens.draw_state_mut(out_a).unwrap().note_presented();
         assert_eq!(
             app.screens
@@ -3165,7 +2132,6 @@ fn validation_hold_recovery_retry_failing_with_outdated_or_lost_reenters_hold_im
             0
         );
 
-        // Enter hold via `Validation` -> `consecutive_acquire_reconfigures` stays 0!
         let enter = app
             .render_output_acquire_failure_for_test(out_a, wgpu::CurrentSurfaceTexture::Validation)
             .expect("Validation enters hold");
@@ -3189,7 +2155,6 @@ fn validation_hold_recovery_retry_failing_with_outdated_or_lost_reenters_hold_im
             "{tag}: Validation hold must leave consecutive_acquire_reconfigures == 0"
         );
 
-        // Trigger a single recovery retry (`acquire_retry_once == true`).
         assert!(app.on_output_input_activity(out_a, AcquireRetryInput::FocusGained));
         assert!(
             app.screens
@@ -3198,10 +2163,7 @@ fn validation_hold_recovery_retry_failing_with_outdated_or_lost_reenters_hold_im
                 .acquire_retry_once
         );
         let req_before_fail = app.screens.redraw_requests(out_a);
-        let grants0 = term_grants(&app, sid);
 
-        // Fail that recovery retry with `Outdated` (or `Lost`) while
-        // `consecutive_acquire_reconfigures == 0` -> MUST go straight back to hold!
         let rec = app
             .render_output_acquire_failure_for_test(out_a, mk_fail())
             .expect("recovery retry runs forward pass");
@@ -3220,15 +2182,6 @@ fn validation_hold_recovery_retry_failing_with_outdated_or_lost_reenters_hold_im
         );
         assert!(!app.screens.needs_redraw(out_a));
         assert_eq!(app.screens.redraw_requests(out_a), req_before_fail);
-        assert_still_parked(
-            &mut mock,
-            &mut app,
-            &mut clock,
-            sid,
-            "v1",
-            grants0,
-            &format!("Q4 Gap 4 ({tag}): 0 grants"),
-        );
     }
 }
 
@@ -3245,7 +2198,7 @@ fn window_event_entry_wires_discrete_input_to_acquire_hold_recovery() {
 
     let dir = private_dir("q4-gap1");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
 
     let out_a = *app.wm.outputs.keys().next().expect("output A");
@@ -3310,8 +2263,6 @@ fn window_event_entry_wires_discrete_input_to_acquire_hold_recovery() {
         assert_eq!(app.screens.redraw_requests(out_a), req_held);
     }
 
-    // Discrete `WindowEvent`s routed through `handle_window_event_for_output` MUST call
-    // `on_output_input_activity`, release hold, schedule one redraw, and log `trigger="input"`.
     type WindowEventFn = fn() -> WindowEvent;
     let discrete_events: [(&str, WindowEventFn); 6] = [
         ("focused-true", || WindowEvent::Focused(true)),
@@ -3383,7 +2334,7 @@ fn window_event_entry_wires_discrete_input_to_acquire_hold_recovery() {
 fn acquire_hold_and_timeout_observability_logs_and_surface_tree() {
     let dir = private_dir("r5-obs");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
 
     let out_a = *app.wm.outputs.keys().next().expect("output A");
@@ -3403,7 +2354,6 @@ fn acquire_hold_and_timeout_observability_logs_and_surface_tree() {
             .expect("output entry in tree")
     };
 
-    // Healthy outputs start with `acquire_held: false` and no `acquire_hold_cause`.
     let tree0 = app.build_surface_tree();
     for id in [out_a, out_b] {
         let oj = find_output_json(&tree0, id);
@@ -3415,8 +2365,6 @@ fn acquire_hold_and_timeout_observability_logs_and_surface_tree() {
     }
 
     with_captured_tracing(|logs| {
-        // 1. All 4 hold causes report exact `cause` in logs AND `stagectl tree`, leaving `out_b`
-        //    healthy, and recover cleanly (with R4 skipping reconfigure for `Occluded`).
         let cause_cases: [(&str, u8, AcquireFailFn, bool); 4] = [
             (
                 "lost",
@@ -3474,7 +2422,6 @@ fn acquire_hold_and_timeout_observability_logs_and_surface_tree() {
             assert_eq!(ob["acquire_held"], false);
             assert!(ob.get("acquire_hold_cause").is_none());
 
-            // Recover via `unoccluded` -> check R4 (`Occluded` skips reconfigure) + R5 log + tree.
             let pre0 = app.screens.pre_acquire_reconfigures(out_a);
             app.on_output_occluded(out_a, false);
             let leave_log = logs.take();
@@ -3499,7 +2446,6 @@ fn acquire_hold_and_timeout_observability_logs_and_surface_tree() {
             assert!(oa_ok.get("acquire_hold_cause").is_none());
         }
 
-        // 2. All 5 recovery triggers log their exact `trigger` name on leaving hold.
         let trigger_names = ["resize", "scale_factor", "unoccluded", "input", "os_redraw"];
         for trigger in trigger_names {
             let _ = app
@@ -3531,8 +2477,6 @@ fn acquire_hold_and_timeout_observability_logs_and_surface_tree() {
             app.present_output_for_test(out_a);
         }
 
-        // 3. 16 consecutive `Timeout`s log WARN strictly at 1, 2, 4, 8, 16 (5 lines), then
-        //    present ends the run with `consecutive_timeouts=16 ended_by="presented"`.
         let _ = logs.take();
         for _ in 0..16 {
             let rec = app
@@ -3573,8 +2517,6 @@ fn acquire_hold_and_timeout_observability_logs_and_surface_tree() {
             "expected ended_by=\"presented\" log:\n{pres_log}"
         );
 
-        // 4. Timeout run ended by `Lost`, `Outdated`, `Validation`, `Occluded`, `0x0`, and
-        //    `WindowEvent::Occluded(true)`.
         type EndTimeoutFn = fn(&mut StageApp, OutputId);
         let end_cases: [(&str, EndTimeoutFn); 6] = [
             ("lost", |a, o| {
@@ -3607,7 +2549,6 @@ fn acquire_hold_and_timeout_observability_logs_and_surface_tree() {
             }),
         ];
         for (ended_by, end_fn) in end_cases {
-            // Reset output to clean visible non-zero state.
             app.on_output_occluded(out_a, false);
             app.screens.set_test_inner_size(out_a, (1280, 800));
             app.present_output_for_test(out_a);
@@ -3708,10 +2649,10 @@ fn wait_daemon_capture_contains(client: &Termd, id: &str, needle: &str) {
     let mut last = String::new();
     while Instant::now() < deadline {
         if let Ok(cap) = client.capture(&Capture {
-            id: id.to_owned(),
+            id: id.into(),
             format: Some(CaptureFormat::Plain),
-            history_rows: Some(0),
-            unwrap: Some(false),
+            history_rows: None,
+            unwrap: None,
         }) {
             if cap.text.contains(needle) {
                 return;
@@ -3724,22 +2665,22 @@ fn wait_daemon_capture_contains(client: &Termd, id: &str, needle: &str) {
 }
 
 #[test]
-fn live_1_14_daemon_end_to_end_frame_credit_pacing() {
+fn live_1_15_daemon_end_to_end_suspend_reveal_and_pace_hz() {
     let explicit_bin = std::env::var_os("G3D_TERMD_BIN").is_some_and(|v| !v.is_empty());
     if let Err(err) = find_termd() {
         assert!(
             !explicit_bin,
             "G3D_TERMD_BIN was set but find_termd failed: {err}"
         );
-        eprintln!("SKIP live 1.14 pacing test: no g3d-termd ({err})");
+        eprintln!("SKIP live 1.15 pacing test: no g3d-termd ({err})");
         return;
     }
 
-    let daemon = LiveScratchDaemon::new("pace");
+    let daemon = LiveScratchDaemon::new("pace15");
     let group = daemon.target();
     let client = Termd::connect_or_start_with(
         &group,
-        "s2-live-pace-driver",
+        "s2-live-pace15-driver",
         ConnectOptions::default(),
         Box::new(|| {}),
     )
@@ -3747,11 +2688,11 @@ fn live_1_14_daemon_end_to_end_frame_credit_pacing() {
     if !client.welcome().paces_cells() {
         assert!(
             !explicit_bin,
-            "G3D_TERMD_BIN daemon {:?} does not announce protocol 1.14 credit-paced cells",
+            "G3D_TERMD_BIN daemon {:?} does not announce protocol 1.15 paced cells",
             client.welcome().proto
         );
         eprintln!(
-            "SKIP live 1.14 pacing test: installed g3d-termd {:?} is older than protocol 1.14",
+            "SKIP live 1.15 pacing test: installed g3d-termd {:?} is older than protocol 1.15",
             client.welcome().proto
         );
         return;
@@ -3781,14 +2722,23 @@ fn live_1_14_daemon_end_to_end_frame_credit_pacing() {
         .subscribe("t1", termd_client::Role::Attach, None, 0)
         .expect("driver attach to write PTY input");
 
-    let scratch_cfg = private_dir("live-1-14");
+    let scratch_cfg = private_dir("live-1-15");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&scratch_cfg.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&scratch_cfg.0, wake.waker());
     app.live_config.anim.enabled = false;
     let out_a = *app.wm.outputs.keys().next().expect("output A");
     let ws_a1 = app.wm.outputs[&out_a].active_workspace;
+    let ws_a2 = app
+        .wm
+        .create_workspace(out_a, "ws-a2")
+        .expect("hidden workspace A2");
     app.install_output_hud_layers(out_a);
     app.screens.register_test_output(out_a, (1280, 800));
+    app.screens.set_test_output_sync_mode(
+        out_a,
+        OutputSyncMode::DisplayLink,
+        Duration::from_micros(16_667), // 60 Hz
+    );
 
     app.terms.local = group.clone();
     app.terms.dir.watch(&group);
@@ -3799,12 +2749,10 @@ fn live_1_14_daemon_end_to_end_frame_credit_pacing() {
         &mut app,
         &wake,
         &mut clock,
-        "live 1.14 attach",
+        "live 1.15 attach",
         |a| matches!(a.providers.get(&sid), Some(HostProvider::Terminal(t)) if t.is_live()),
     );
 
-    // Settle the initial subscribe + attach resize FULL so the terminal grid matches
-    // `desired_cells`, then present once so both session room and daemon credit are clean.
     let desired = match app.providers.get(&sid) {
         Some(HostProvider::Terminal(t)) => t.desired_cells(),
         _ => panic!("expected terminal"),
@@ -3822,164 +2770,87 @@ fn live_1_14_daemon_end_to_end_frame_credit_pacing() {
             term_cells_frames(a, sid) >= 1 && (scr.cols, scr.rows) == desired
         },
     );
-    // Present the settled initial/resized screen so `room == FREE` and daemon has `credit == 1`.
-    app.present_output_for_test(out_a);
+    assert_eq!(term_pace_hz(&app, sid), 60);
 
-    // Cycle 1: Send FRAME_ONE -> delivered to Stage (spending room).
-    client
-        .input(driver_sub.handle, b"FRAME_ONE\r\n")
-        .expect("write FRAME_ONE");
+    // 1. Decoupled streaming: multiple bursts arrive and render WITHOUT calling `present()`,
+    //    with `window_acks` advancing automatically and zero starvation!
+    for marker in ["DECOUPLED_1", "DECOUPLED_2", "DECOUPLED_3"] {
+        client
+            .input(driver_sub.handle, format!("{marker}\r\n").as_bytes())
+            .expect("write decoupled marker");
+        tick_until(&mut app, &wake, &mut clock, marker, |a| {
+            term_all_text(a, sid).contains(marker)
+        });
+    }
+    assert!(
+        term_window_acks(&app, sid) >= 2,
+        "IO window_acks must advance without GPU present()"
+    );
+
+    // 2. Occlusion suspends at 0 Hz via `Op::Suspend(true)` -> bursts written while occluded
+    //    do NOT disturb the cached screen, and un-occluding immediately delivers fresh FULL!
+    app.on_output_occluded(out_a, true);
+    for marker in ["OCC_BURST_1", "OCC_BURST_2", "OCC_BURST_3"] {
+        client
+            .input(driver_sub.handle, format!("{marker}\r\n").as_bytes())
+            .expect("write occluded burst");
+        wait_daemon_capture_contains(&client, "t1", marker);
+    }
+    clock += Duration::from_millis(1);
+    let _ = app.tick_frame(clock);
+    assert!(
+        !term_all_text(&app, sid).contains("OCC_BURST_3"),
+        "occluded terminal must keep stale cached screen until revealed"
+    );
+
+    app.on_output_occluded(out_a, false);
     tick_until(
         &mut app,
         &wake,
         &mut clock,
-        "FRAME_ONE delivered by 1.14 daemon",
-        |a| term_all_text(a, sid).contains("FRAME_ONE"),
-    );
-    let frames_after_one = term_cells_frames(&app, sid);
-    assert!(
-        frames_after_one >= 2,
-        "must be running in real protocol 1.14 CELLS mode (cells_frames={frames_after_one})"
+        "OCC_BURST_3 delivered after unsuspend FULL",
+        |a| term_all_text(a, sid).contains("OCC_BURST_3"),
     );
 
-    // WITHOUT presenting FRAME_ONE, send FRAME_TWO so `term-session` parks at `waiting_for_frame`
-    // (if `FRAME_ONE` fell inside the 300 ms attach resize hold with room == FREE, `FRAME_TWO` may
-    // cross the wire once and park in `term-session`, spending daemon credit -> 0). Then send
-    // FRAME_THREE..FRAME_SIX and prove ZERO extra wire CELLS frames arrive and NOTHING advances
-    // in Stage while `!has_room`!
-    client
-        .input(driver_sub.handle, b"FRAME_TWO\r\n")
-        .expect("write FRAME_TWO");
-    wait_daemon_capture_contains(&client, "t1", "FRAME_TWO");
-    // Wait until the worker is parked waiting for `frame_presented()` (zero sleep).
-    let park_deadline = Instant::now() + WAIT;
-    while Instant::now() < park_deadline && !term_waiting(&app, sid) {
-        std::thread::yield_now();
-    }
-    assert!(
-        term_waiting(&app, sid),
-        "session must park at waiting_for_frame() once FRAME_ONE is unpresented"
-    );
-    let frames_while_parked = term_cells_frames(&app, sid);
-    assert!(
-        !term_all_text(&app, sid).contains("FRAME_TWO"),
-        "Stage must keep showing FRAME_ONE until Output A presents it"
-    );
-
-    let grants_before_burst_1 = term_grants(&app, sid);
-    for marker in ["FRAME_THREE", "FRAME_FOUR", "FRAME_FIVE", "FRAME_SIX"] {
+    // 3. Workspace switch hides via `Op::Suspend(true)`, then returning delivers fresh FULL!
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws_a2));
+    app.drain_wm_effects();
+    for marker in ["WS_HIDDEN_1", "WS_HIDDEN_2"] {
         client
             .input(driver_sub.handle, format!("{marker}\r\n").as_bytes())
-            .expect("write burst marker");
+            .expect("write hidden workspace burst");
         wait_daemon_capture_contains(&client, "t1", marker);
     }
     clock += Duration::from_millis(1);
     let _ = app.tick_frame(clock);
     assert!(
-        !term_all_text(&app, sid).contains("FRAME_SIX"),
-        "real 1.14 daemon must hold FRAME_THREE..FRAME_SIX while Output A has not presented"
+        !term_all_text(&app, sid).contains("WS_HIDDEN_2"),
+        "inactive-workspace terminal must stay suspended until revealed"
     );
-    assert_eq!(
-        term_grants(&app, sid),
-        grants_before_burst_1,
-        "ZERO wire grants while waiting_for_frame()"
-    );
-    assert_eq!(
-        term_cells_frames(&app, sid),
-        frames_while_parked,
-        "ZERO extra CELLS frames may cross the wire across 4 bursts while waiting_for_frame()"
-    );
-
-    // Present Output A: grants `frame_presented()`, unlocking any parked frame and then sending
-    // wire `CREDIT` so real 1.14 `g3d-termd` flushes FRAME_THREE..FRAME_SIX coalesced into ONE
-    // CELLS frame!
-    let mut presents = 0u32;
-    while !term_all_text(&app, sid).contains("FRAME_SIX") {
-        assert!(
-            presents < 2,
-            "at most 2 presents (1 for parked frame if inside attach hold, 1 for wire CREDIT) must unlock FRAME_SIX"
-        );
-        app.present_output_for_test(out_a);
-        presents += 1;
-        let prev_text = term_all_text(&app, sid);
-        tick_until(
-            &mut app,
-            &wake,
-            &mut clock,
-            "present unlocks next screen from 1.14 daemon",
-            |a| term_all_text(a, sid) != prev_text,
-        );
-    }
-    let frames_after_six = term_cells_frames(&app, sid);
-    assert_eq!(
-        frames_after_six,
-        frames_while_parked + 1,
-        "FRAME_THREE..FRAME_SIX must arrive as exactly ONE coalesced CELLS frame from 1.14 daemon"
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws_a1));
+    app.drain_wm_effects();
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "WS_HIDDEN_2 delivered on workspace reveal",
+        |a| term_all_text(a, sid).contains("WS_HIDDEN_2"),
     );
 
-    // Cycle 2: Repeat without presenting FRAME_SIX -> park on BURST_B1, then 4 more bursts
-    // stay held with ZERO extra wire CELLS frames, and present unlocks all 4 in ONE coalesced
-    // CELLS frame!
+    // 4. Refresh rate change (`CADisplayLink` VSync 60 Hz -> 240 Hz) sends `Op::SetPace(240)`
+    //    and subsequent live output flows smoothly at 240 Hz!
+    clock += Duration::from_millis(4);
+    let _ = app.handle_output_vsync_at(out_a, 1.0, 1.0 / 240.0, clock);
+    assert_eq!(term_pace_hz(&app, sid), 240);
     client
-        .input(driver_sub.handle, b"BURST_B1\r\n")
-        .expect("write BURST_B1");
-    wait_daemon_capture_contains(&client, "t1", "BURST_B1");
-    let park2_deadline = Instant::now() + WAIT;
-    while Instant::now() < park2_deadline && !term_waiting(&app, sid) {
-        std::thread::yield_now();
-    }
-    assert!(
-        term_waiting(&app, sid),
-        "session must stay parked while FRAME_SIX is unpresented"
-    );
-    let frames_parked_2 = term_cells_frames(&app, sid);
-    assert!(
-        !term_all_text(&app, sid).contains("BURST_B1"),
-        "Stage must keep showing FRAME_SIX until presented"
-    );
-
-    let grants_before_burst_2 = term_grants(&app, sid);
-    for marker in ["BURST_B2", "BURST_B3", "BURST_B4", "BURST_B5"] {
-        client
-            .input(driver_sub.handle, format!("{marker}\r\n").as_bytes())
-            .expect("write cycle-2 marker");
-        wait_daemon_capture_contains(&client, "t1", marker);
-    }
-    clock += Duration::from_millis(1);
-    let _ = app.tick_frame(clock);
-    assert!(!term_all_text(&app, sid).contains("BURST_B5"));
-    assert_eq!(
-        term_grants(&app, sid),
-        grants_before_burst_2,
-        "ZERO wire grants in cycle 2 while waiting_for_frame()"
-    );
-    assert_eq!(
-        term_cells_frames(&app, sid),
-        frames_parked_2,
-        "ZERO wire CELLS frames in cycle 2 across 4 bursts while waiting_for_frame()"
-    );
-
-    let mut presents_2 = 0u32;
-    while !term_all_text(&app, sid).contains("BURST_B5") {
-        assert!(
-            presents_2 < 2,
-            "at most 2 presents must unlock BURST_B5 from 1.14 daemon"
-        );
-        app.present_output_for_test(out_a);
-        presents_2 += 1;
-        let prev_text = term_all_text(&app, sid);
-        tick_until(
-            &mut app,
-            &wake,
-            &mut clock,
-            "present unlocks cycle-2 screen from 1.14 daemon",
-            |a| term_all_text(a, sid) != prev_text,
-        );
-    }
-    assert_eq!(
-        term_cells_frames(&app, sid),
-        frames_parked_2 + 1,
-        "BURST_B2..BURST_B5 must coalesce into exactly ONE CELLS frame from 1.14 daemon"
+        .input(driver_sub.handle, b"AFTER_240HZ\r\n")
+        .expect("write AFTER_240HZ");
+    tick_until(
+        &mut app,
+        &wake,
+        &mut clock,
+        "AFTER_240HZ delivered at 240 Hz",
+        |a| term_all_text(a, sid).contains("AFTER_240HZ"),
     );
 
     drop(app);
@@ -3988,11 +2859,11 @@ fn live_1_14_daemon_end_to_end_frame_credit_pacing() {
 }
 
 #[test]
-fn fullscreen_smooth_animation_displays_frame0_reflow_and_keeps_frame_credit_pacing_flowing() {
+fn fullscreen_smooth_animation_displays_frame0_reflow_and_streams_cleanly() {
     let scratch = ShortScratch::new("fs-pace");
     let dir = private_dir("fs-pace");
     let wake = Arc::new(WakeSignal::default());
-    let mut app = test_app_with_pace(&dir.0, wake.waker(), PublishPace::Frames);
+    let mut app = test_app_waking(&dir.0, wake.waker());
     // Animations ON: 2D Ortho fullscreen eases bounds smoothly while sending the final target
     // PTY resize on Frame 0 and displaying the resized screen immediately with zero staging!
     app.live_config.anim.enabled = true;
@@ -4010,14 +2881,13 @@ fn fullscreen_smooth_animation_displays_frame0_reflow_and_keeps_frame_credit_pac
     app.drain_wm_effects();
 
     let sock = scratch.sock();
-    let pending = MockTermd114::start(sock.clone(), &["t1"]);
+    let pending = MockTermd115::start(sock.clone(), &["t1", "t2"]);
     let group = Target::Socket(sock);
     app.terms.local = group.clone();
     app.terms.dir.watch(&group);
 
     let (win_a, sid_a) =
         open_mock_terminal_on(&mut app, &group, ws_a, "t1", SplitPlacement::Default, true);
-    // Open a second sibling so win_a is half-width tiled before fullscreening.
     let (_win_b, _sid_b) = open_mock_terminal_on(
         &mut app,
         &group,
@@ -4045,7 +2915,6 @@ fn fullscreen_smooth_animation_displays_frame0_reflow_and_keeps_frame_credit_pac
     tick_until(&mut app, &wake, &mut clock, "initial tiled screen", |a| {
         term_row0(a, sid_a) == "tiled-old"
     });
-    // Present initial frame so session starts with full room/credit.
     app.present_output_for_test(out_a);
 
     // Toggle fullscreen at t = 0: final target `(fs_cols, fs_rows)` is requested on Frame 0,
@@ -4071,8 +2940,7 @@ fn fullscreen_smooth_animation_displays_frame0_reflow_and_keeps_frame_credit_pac
         "Frame 0 prepare_base_windows must not prematurely snap animated 2D Ortho bounds"
     );
 
-    // First render frame eases bounds strictly between tiled width and fullscreen target width
-    // (animations step at render time rather than in `AboutToWait`).
+    // First render frame eases bounds strictly between tiled width and fullscreen target width.
     clock += Duration::from_millis(16);
     let _ = app.tick_frame(clock);
     assert!(app.present_output_at_for_test(out_a, clock).is_some());
@@ -4088,6 +2956,7 @@ fn fullscreen_smooth_animation_displays_frame0_reflow_and_keeps_frame_credit_pac
 
     // Daemon delivers resized FULL(fs_cols, fs_rows) -> displays IMMEDIATELY with zero staging
     // even while the 2D Ortho slab is still smoothly easing!
+    let acks_before = term_window_acks(&app, sid_a);
     mock.send_cells_sized_row0(h, fs_cols, fs_rows, true, "sigwinch-1");
     tick_until(
         &mut app,
@@ -4099,17 +2968,15 @@ fn fullscreen_smooth_animation_displays_frame0_reflow_and_keeps_frame_credit_pac
     let scr1 = app.providers[&sid_a].as_provider().cell_screen().unwrap();
     assert_eq!((scr1.cols, scr1.rows), (fs_cols, fs_rows));
 
-    // Presenting grants frame_presented() -> wire CREDIT unblocks follow-up sigwinch-final!
-    let grants_before = term_grants(&app, sid_a);
-    app.present_output_for_test(out_a);
+    // Follow-up TUI redraw streams immediately via IO window acks without blocking on present.
     let pubs_before = term_publishes(&app, sid_a);
     mock.send_cells_sized_row0(h, fs_cols, fs_rows, false, "sigwinch-final");
     wait_publishes_at_least(&app, sid_a, pubs_before + 1, "sigwinch-final published");
     clock += Duration::from_millis(16);
     let _ = app.tick_frame(clock);
     assert!(
-        term_grants(&app, sid_a) > grants_before,
-        "presenting fullscreen frame must grant frame_presented()"
+        term_window_acks(&app, sid_a) >= acks_before + 2,
+        "IO window_acks must count both sigwinch-1 and sigwinch-final"
     );
     assert_eq!(
         term_row0(&app, sid_a),
