@@ -362,23 +362,4 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
             "symlink scan must never echo matched private text:\n{link_err}"
         );
     }
-
-    // 8. Wrapper script `tools/check-private-names.sh` honors `--root <target>` (scanning
-    //    the target repo rather than compile-time `CARGO_MANIFEST_DIR`).
-    let wrapper_out = run_bounded(
-        Command::new("bash")
-            .arg(repo_root().join("tools/check-private-names.sh"))
-            .arg("--root")
-            .arg(&repo.0)
-            .arg("--patterns")
-            .arg(&pat_file),
-        Duration::from_secs(60),
-    );
-    assert_eq!(
-        wrapper_out.status.code(),
-        Some(1),
-        "wrapper must scan target --root repo (not workspace root); stdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&wrapper_out.stdout),
-        String::from_utf8_lossy(&wrapper_out.stderr)
-    );
 }

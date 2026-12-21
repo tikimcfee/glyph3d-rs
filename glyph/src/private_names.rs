@@ -1,8 +1,7 @@
 //! Guard tracked text files against private host names, accounts, and non-generic home paths.
 //!
-//! Replaces `tools/check-private-names.sh` natively inside `glyph` while keeping `glyph3d-rs`
-//! standalone (no `agent` dependency) and preserving the exact output/exit-code contract tested
-//! by `glyph/tests/private_names.rs`:
+//! Lives in `glyph` so that `glyph3d-rs` stays standalone (no `agent` dependency). Its output and
+//! exit codes are a contract, tested by `glyph/tests/private_names.rs`:
 //!   - Never print matched private strings (only `<rel>:<line> (<kind>)` on stderr).
 //!   - Exit `0` when clean or when the optional default `~/.config/push-scan/patterns.txt` is absent.
 //!   - Exit `1` on any hit.

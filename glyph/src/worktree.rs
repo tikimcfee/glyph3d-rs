@@ -1,8 +1,7 @@
 //! Seeded copy-on-write worktree management (`cargo glyph wt start|clean|seed-refresh`).
 //!
-//! Replaces `tools/{wt-start.sh, wt-clean.sh, seed-refresh.sh}` and `perl -pi -e`
-//! fingerprint rewriting with native Rust while preserving `<repo>-<4char>` layout,
-//! in-tree `<worktree>/target/`, equal-length `.fingerprint`/`.d`/`build/*/output` path
+//! Clones a warm seed `target/` and rewrites cargo's fingerprints for the new path: `<repo>-<4char>`
+//! layout, in-tree `<worktree>/target/`, equal-length `.fingerprint`/`.d`/`build/*/output` path
 //! rewriting, mtime matching against `<repo>-seed`, and path-leak checks on seed builds.
 
 use std::collections::{BTreeSet, HashSet};

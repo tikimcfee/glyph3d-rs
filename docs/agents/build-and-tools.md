@@ -175,7 +175,7 @@ the other make cargo refuse to load its config at all (measured).
 scripts, or the binary's own check flags in place of a gate: the ordering
 between them is exactly what the tool exists to hold for you, and getting it
 wrong is how a stale binary once made a check test the previous build for a
-day. `tools/check-all.sh` still works; it is a thin door onto `cargo glyph test`.
+day.
 
 - **Scope is an argument, not a verb.** The scopes answer "I changed X, what
   should I run": `rust` (native/, crates/, glyph/), `render` (layout, shaders,
@@ -325,7 +325,7 @@ naive clone is wrong in three ways, measured:
    equal-length path keeps valid in cargo's binary dep-info: hence NAME's 4 characters, `seed`'s length.
 
 Then files equal to the seed's revision take the seed checkout's mtimes, and changed files are touched
-last. `tools/wt-start.sh` does all of it, after `tools/seed-refresh.sh` when the seed's recorded revision
+last. `cargo glyph wt start` does all of it, after `cargo glyph wt seed-refresh` when the seed's recorded revision
 (`../<repo>-seed/target/.seed-rev`) isn't `origin/main`: no timer, the first worktree after a landing
 pays the refresh. The clone is copy-on-write (btrfs/XFS reflink on Linux, clonefile on macOS APFS), so
 a 20 GB `target/` costs nothing until it is rebuilt. A naive clone without 2 and 3 is safe only while

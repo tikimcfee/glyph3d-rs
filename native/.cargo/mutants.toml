@@ -1,4 +1,4 @@
-# cargo-mutants config. ADVISORY ONLY — not a gate, not in check-all.sh, and
+# cargo-mutants config. ADVISORY ONLY — not a gate, not in `cargo glyph test`, and
 # the tool is not installed by default. Everything here is measured, 2026-09-06.
 #
 # HOW TO RUN IT, and the two ways it bites:

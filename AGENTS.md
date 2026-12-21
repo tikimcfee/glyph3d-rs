@@ -33,10 +33,10 @@ has produced false failures (E0460 on `glyph-font`). Seed a new worktree's
 cargo finds fresh keeps the paths it was built with (`env!("CARGO_MANIFEST_DIR")`
 and friends), so a test would read the other checkout's files.
 
-**Seeded worktrees (several builders on one host).** `tools/wt-start.sh NAME`
+**Seeded worktrees (several builders on one host).** `cargo glyph wt start NAME`
 (NAME: 4 of `[a-z0-9]`) makes `../<repo>-NAME` on branch `wt/NAME` with a warm
 `target/` cloned from the seed checkout `../<repo>-seed`, which it refreshes first
-whenever the seed lags `origin/main`. It handles every trap above; `tools/wt-clean.sh
+whenever the seed lags `origin/main`. It handles every trap above; `cargo glyph wt clean
 NAME` removes it. Run GPU-using suites through `tools/gpu-run.sh` (one at a time).
 Details: `docs/agents/build-and-tools.md` § Seeded worktrees.
 
