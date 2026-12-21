@@ -75,14 +75,16 @@ impl SharedLogBuf {
     }
 }
 
-struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+struct SharedLogWriter(Option<Arc<Mutex<Vec<u8>>>>);
 
 impl std::io::Write for SharedLogWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend_from_slice(buf);
+        if let Some(target) = &self.0 {
+            target
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+        }
         Ok(buf.len())
     }
 
@@ -91,23 +93,56 @@ impl std::io::Write for SharedLogWriter {
     }
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuf {
+thread_local! {
+    static CAPTURED_TRACING_BUF: std::cell::RefCell<Option<SharedLogBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ThreadLocalLogMakeWriter;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLocalLogMakeWriter {
     type Writer = SharedLogWriter;
 
     fn make_writer(&'a self) -> Self::Writer {
-        SharedLogWriter(Arc::clone(&self.0))
+        let target =
+            CAPTURED_TRACING_BUF.with(|slot| slot.borrow().as_ref().map(|b| Arc::clone(&b.0)));
+        SharedLogWriter(target)
     }
 }
 
+/// Capture `tracing` INFO+ events on the current thread into a private [`SharedLogBuf`].
+///
+/// Installs a single process-wide `tracing` subscriber once (routing output to a thread-local
+/// buffer) rather than calling `tracing::subscriber::with_default` per test: under parallel
+/// `cargo test`, concurrent thread-local `with_default` guards race on `tracing-core`'s
+/// `Dispatchers::has_just_one` callsite interest cache and can cache `Interest::never()` on a
+/// callsite first touched by a sibling test thread.
 fn with_captured_tracing<R>(f: impl FnOnce(&SharedLogBuf) -> R) -> R {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(ThreadLocalLogMakeWriter)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        // Rebuild after `GLOBAL_DISPATCH` is published so any callsite registered in the
+        // pre-install window cannot retain `Interest::never()`.
+        tracing::callsite::rebuild_interest_cache();
+    });
+    struct Guard(Option<SharedLogBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CAPTURED_TRACING_BUF.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
     let buf = SharedLogBuf::default();
-    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
-        .with_ansi(false)
-        .without_time()
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(buf.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, || f(&buf))
+    let prev = CAPTURED_TRACING_BUF.with(|slot| slot.borrow_mut().replace(buf.clone()));
+    let _guard = Guard(prev);
+    f(&buf)
 }
 
 pub(super) const WAIT: Duration = Duration::from_secs(10);
