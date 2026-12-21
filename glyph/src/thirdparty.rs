@@ -285,9 +285,10 @@ mod tests {
         assert!(make_readable(&file).is_err());
     }
 
-    /// Both tools tell this workspace's crates from third parties by `publish = false`.
+    /// Both tools tell this workspace's crates from third parties by `publish = false`, and
+    /// every one of them is under the workspace's licence.
     #[test]
-    fn every_workspace_crate_is_unpublished() {
+    fn every_workspace_crate_is_unpublished_and_under_the_workspace_licence() {
         let root = workspace_root();
         let mut manifests = vec![
             root.join("native/Cargo.toml"),
@@ -300,11 +301,25 @@ mod tests {
             }
         }
         assert!(manifests.len() > 20, "{}", manifests.len());
+        let workspace = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert!(
+            workspace
+                .lines()
+                .any(|line| line.trim() == "license = \"AGPL-3.0-or-later\""),
+            "the workspace manifest names no licence"
+        );
+        assert!(root.join("LICENSE").is_file());
         for manifest in manifests {
             let text = fs::read_to_string(&manifest).unwrap();
             assert!(
                 text.lines().any(|line| line.trim() == "publish = false"),
                 "{} has no `publish = false`",
+                manifest.display()
+            );
+            assert!(
+                text.lines()
+                    .any(|line| line.trim() == "license.workspace = true"),
+                "{} has no `license.workspace = true`",
                 manifest.display()
             );
         }

@@ -3,6 +3,7 @@ name = "glyph-library"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "3D library layout scheme (books, shelves, rolodex volumes, animated easing) over glyph-scene-graph."
 
 [dependencies]

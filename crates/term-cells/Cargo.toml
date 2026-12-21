@@ -3,6 +3,7 @@ name = "term-cells"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "A terminal's screen as plain data: the seam between an emulator and a cell renderer (the wall)."
 
 [dependencies]

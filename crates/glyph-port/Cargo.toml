@@ -3,6 +3,7 @@ name = "glyph-port"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 autobins = false
 description = "Versioned SurfacePort and ControlPort protocol contracts decoupling surface providers from the 3D window manager and compositor."
 

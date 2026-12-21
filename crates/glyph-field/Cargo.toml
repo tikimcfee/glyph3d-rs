@@ -3,6 +3,7 @@ name = "glyph-field"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "The glyph field's mode-neutral contract: the GlyphField trait every render mode implements, the field mode enum, and the records and GPU resources the modes share."
 
 # The contract crate owns no shader and no slot format. A render mode

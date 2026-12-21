@@ -3,6 +3,7 @@ name = "glyph-engine"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "The glyph engine: the 3D glyph scene, layout stacks, repository loads, relayout, text and agent-session staging, the op stream, the scene builders and the offscreen driver; no CLI, launch config or window."
 
 [features]

@@ -3,6 +3,7 @@ name = "glyph-ui-live"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "Opt-in dev-only hot-reloadable cdylib wrapping glyph-ui chrome builders behind glyph-plugin-abi."
 
 [lib]

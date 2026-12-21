@@ -20,6 +20,11 @@ members = ["native", "glyph", "crates/local-sock", "crates/fleet-client", "crate
 # sees Zed. See zed_integration_experiments/docs/seam.md.
 exclude = ["experiments"]
 
+[workspace.package]
+# One licence for every crate here (LICENSE; README.md § Licence). A member takes it with
+# `license.workspace = true`, which a test in glyph/src/thirdparty.rs holds each one to.
+license = "AGPL-3.0-or-later"
+
 [workspace.dependencies]
 # rmuxai, pinned by git rev: agent-wire (the zero-I/O fleet wire contract, serde + chrono
 # only: control.sock envelopes, fleet views, events, transcript pages) and

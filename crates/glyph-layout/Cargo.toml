@@ -3,6 +3,7 @@ name = "glyph-layout"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "Parallel text layout engine (HyperLayout), layout dispatch, repo walk/params/rederive, and fixture/hyper oracles."
 
 [features]

@@ -3,6 +3,7 @@ name = "glyph-wm"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "Pure-data 3D-by-default window manager core: outputs, workspaces, 3D window slabs, layer surfaces, seat/focus, and pluggable layout engines."
 
 [dependencies]

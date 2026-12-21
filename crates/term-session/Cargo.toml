@@ -3,6 +3,7 @@ name = "term-session"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "Live terminal sessions over g3d-termd: one emulator thread per terminal with frame-coalesced screen publishing."
 
 [dependencies]

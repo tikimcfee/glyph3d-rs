@@ -3,6 +3,7 @@ name = "glyph-font"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "Fonts loaded at run time and encoded to Slug curves in the engine's atlas format (the wall)."
 
 [features]

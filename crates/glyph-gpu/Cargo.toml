@@ -3,6 +3,7 @@ name = "glyph-gpu"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "Shared wgpu device initialization, hardware profiles, GPU/host memory budgets, depth targets, and serialized test-device lock."
 
 [features]

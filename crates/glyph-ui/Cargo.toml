@@ -3,6 +3,7 @@ name = "glyph-ui"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "Native zero-egui GPU UI toolkit: box/flex layout, deep-merge theme tokens, SDF shapes, Slug text draw IR, and compositor chrome surfaces."
 
 [dependencies]

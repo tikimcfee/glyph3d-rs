@@ -3,6 +3,7 @@ name = "agent-scene"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license.workspace = true
 description = "Agent Carrel & 3D spatial scene subsystem: rmuxai transcript event model, R(n) file revision engine, and Bevy ECS spatial scene graph."
 
 [dependencies]
