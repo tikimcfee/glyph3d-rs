@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glam::Vec3;
 use glyph_compose::{StageCamera, STAGE_DEPTH_FORMAT};
@@ -22,9 +22,30 @@ pub const CAMERA_LERP_RATE: f32 = 14.0;
 pub const CAMERA_POS_EPS: f32 = 0.25;
 /// Snap threshold for unit-scale camera angles and zoom (`zoom`, `yaw`, `pitch`, `fov_y`).
 pub const CAMERA_ANGLE_EPS: f32 = 1e-3;
-/// Fallback animation frame interval when a display reports no refresh rate (e.g. headless or
-/// virtual compositors): 120 Hz.
-pub const DEFAULT_ANIM_FRAME_INTERVAL: Duration = Duration::from_nanos(8_333_333);
+/// Fallback display refresh interval when a display reports no refresh rate (e.g. headless or
+/// virtual compositors): 60 Hz (`16_667 µs`), avoiding 2 frames/refresh on unknown 60 Hz monitors.
+pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// Pacing slack subtracted from an output's refresh interval (`min(interval / 10, 1 ms)`) so
+/// event-driven redraws wake just ahead of VSync without slipping past the next refresh.
+#[must_use]
+pub fn frame_pacing_slack(refresh_interval: Duration) -> Duration {
+    (refresh_interval / 10).min(Duration::from_millis(1))
+}
+
+/// Outcome of scheduling an event-driven redraw on an output at an explicit timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedrawSchedule {
+    /// Output is renderable and either unpaced or at/past `next_slot`: caller must invoke
+    /// `window.request_redraw()`.
+    Request,
+    /// Output is renderable and paced with `now < slot`: `needs_redraw` stays `true`, OS
+    /// `request_redraw()` is deferred until `slot`.
+    Gated(Instant),
+    /// Output is occluded, `0x0`, or `acquire_held`: `needs_redraw` is cleared and no redraw is
+    /// requested.
+    Skip,
+}
 
 /// Validate a live-configured camera convergence rate (must be finite and strictly positive).
 pub fn validate_camera_lerp_rate(rate: f32) -> Result<(), String> {
@@ -177,11 +198,35 @@ pub struct OutputDrawState {
     pub reconfigure_before_retry: bool,
     /// Number of pre-acquire recovery reconfigures executed on this output.
     pub pre_acquire_reconfigures: u64,
+    /// Cached display refresh interval for this output (refreshed on open, resize, scale change,
+    /// and window move; defaults to [`DEFAULT_REFRESH_INTERVAL`] = 60 Hz).
+    pub refresh_interval: Duration,
+    /// Whether Stage paces event-driven redraws on this output (`true` on macOS/X11 where winit's
+    /// `pre_present_notify()` does not pace `RedrawRequested`; `false` on Wayland).
+    pub pacing_enabled: bool,
+    /// Earliest instant at which the next event-driven redraw may call `window.request_redraw()`,
+    /// anchored right after `get_current_texture()` succeeds (`acquire_end + refresh - slack`).
+    pub next_slot: Option<Instant>,
+    /// True while `needs_redraw` is latched `true` and the OS `request_redraw()` was deferred
+    /// waiting for [`Self::next_slot`].
+    pub redraw_deferred: bool,
+    /// Count of event-driven redraw marks deferred on this output (drained into `StageMetrics`).
+    pub gated_redraws: u64,
 }
 
 impl OutputDrawState {
+    #[cfg(test)]
     #[must_use]
     pub const fn new(inner_size: (u32, u32)) -> Self {
+        Self::new_with_pacing(inner_size, DEFAULT_REFRESH_INTERVAL, false)
+    }
+
+    #[must_use]
+    pub const fn new_with_pacing(
+        inner_size: (u32, u32),
+        refresh_interval: Duration,
+        pacing_enabled: bool,
+    ) -> Self {
         Self {
             needs_redraw: inner_size.0 > 0 && inner_size.1 > 0,
             occluded: false,
@@ -194,6 +239,11 @@ impl OutputDrawState {
             acquire_retry_cause: None,
             reconfigure_before_retry: false,
             pre_acquire_reconfigures: 0,
+            refresh_interval,
+            pacing_enabled,
+            next_slot: None,
+            redraw_deferred: false,
+            gated_redraws: 0,
         }
     }
 
@@ -234,6 +284,8 @@ impl OutputDrawState {
         self.acquire_retry_cause = None;
         self.reconfigure_before_retry = cause.needs_reconfigure_before_retry();
         self.needs_redraw = false;
+        self.redraw_deferred = false;
+        self.next_slot = None;
         was_held
             .is_none()
             .then_some(AcquireLogEvent::HoldEntered { cause })
@@ -277,7 +329,8 @@ impl OutputDrawState {
         self.acquire_retry_cause = Some(cause);
         self.reconfigure_before_retry =
             !already_reconfigured && cause.needs_reconfigure_before_retry();
-        let redraw = self.mark_redraw();
+        self.next_slot = None;
+        let redraw = self.mark_redraw_unpaced();
         (redraw, Some(AcquireLogEvent::HoldLeft { cause, trigger }))
     }
 
@@ -288,23 +341,124 @@ impl OutputDrawState {
         self.acquire_retry_once = true;
         self.acquire_retry_cause = Some(cause);
         self.reconfigure_before_retry = cause.needs_reconfigure_before_retry();
+        self.next_slot = None;
+        self.redraw_deferred = false;
         Some(AcquireLogEvent::HoldLeft {
             cause,
             trigger: "os_redraw",
         })
     }
 
-    /// Mark this output dirty and report whether the OS window should receive `request_redraw()`.
-    /// Occluded, zero-sized, or acquire-held outputs are never scheduled so `needs_redraw`
-    /// cannot stay stuck `true` and poison `defer_paced_anim` or loop failing acquires.
-    pub fn mark_redraw(&mut self) -> bool {
+    /// Anchor `next_slot` right after `get_current_texture()` succeeds (`acquire_end`).
+    ///
+    /// When acquire was unblocked (`~0.1 ms`), `acquire_end ≈ render_start` (no compose-time phase
+    /// drift); when acquire blocked on VSync, `acquire_end` snaps cleanly onto the true VSync
+    /// phase so the next event-driven frame does not fire early and refill the FIFO.
+    pub fn note_acquire_completed_at(&mut self, acquire_end: Instant) {
+        if self.pacing_enabled {
+            let slack = frame_pacing_slack(self.refresh_interval);
+            self.next_slot = Some(acquire_end + self.refresh_interval.saturating_sub(slack));
+        } else {
+            self.next_slot = None;
+        }
+    }
+
+    /// Schedule an event-driven redraw at `now`.
+    ///
+    /// - Occluded, `0x0`, or acquire-held outputs return [`RedrawSchedule::Skip`] and clear
+    ///   `needs_redraw`.
+    /// - Paced outputs with `now < next_slot` latch `needs_redraw = true` and
+    ///   `redraw_deferred = true` (unless an unpaced OS redraw is already pending), suppress OS
+    ///   `request_redraw()`, increment `gated_redraws`, and return [`RedrawSchedule::Gated`].
+    /// - Otherwise sets `needs_redraw = true`, clears `redraw_deferred`, increments
+    ///   `redraw_requests`, and returns [`RedrawSchedule::Request`].
+    pub fn mark_redraw_at(&mut self, now: Instant) -> RedrawSchedule {
         if !self.is_renderable() {
             self.needs_redraw = false;
+            self.redraw_deferred = false;
+            return RedrawSchedule::Skip;
+        }
+        if self.pacing_enabled {
+            if let Some(slot) = self.next_slot {
+                if now < slot {
+                    let already_requested = self.needs_redraw && !self.redraw_deferred;
+                    self.needs_redraw = true;
+                    if !already_requested {
+                        self.redraw_deferred = true;
+                    }
+                    self.gated_redraws = self.gated_redraws.saturating_add(1);
+                    return RedrawSchedule::Gated(slot);
+                }
+            }
+        }
+        self.needs_redraw = true;
+        self.redraw_deferred = false;
+        self.redraw_requests = self.redraw_requests.wrapping_add(1);
+        RedrawSchedule::Request
+    }
+
+    /// Release a deferred event-driven redraw once `now` reaches `next_slot`, re-checking
+    /// renderability (occluded, `0x0`, acquire-held). Returns `true` when the caller must call
+    /// `window.request_redraw()`.
+    pub fn release_due_redraw_at(&mut self, now: Instant) -> bool {
+        if !self.is_renderable() {
+            self.needs_redraw = false;
+            self.redraw_deferred = false;
+            return false;
+        }
+        if !self.needs_redraw || !self.redraw_deferred {
+            return false;
+        }
+        if self.next_slot.is_some_and(|slot| now < slot) {
+            return false;
+        }
+        self.redraw_deferred = false;
+        self.redraw_requests = self.redraw_requests.wrapping_add(1);
+        true
+    }
+
+    /// Earliest remaining deadline for a deferred event-driven redraw on this output, if any.
+    #[must_use]
+    pub fn deferred_redraw_deadline(&self) -> Option<Instant> {
+        if self.is_renderable() && self.needs_redraw && self.redraw_deferred {
+            self.next_slot
+        } else {
+            None
+        }
+    }
+
+    /// Whether this output has an un-deferred redraw in flight or a deferred redraw already due
+    /// at `now`. Used by `defer_paced_anim` so a future-deferred output does not spin animations
+    /// on another output.
+    #[must_use]
+    pub fn has_active_or_due_redraw_at(&self, now: Instant) -> bool {
+        self.needs_redraw && (!self.redraw_deferred || self.next_slot.is_none_or(|s| now >= s))
+    }
+
+    /// Drain the count of event-driven redraws deferred on this output since the last drain.
+    pub fn take_gated_redraws(&mut self) -> u64 {
+        std::mem::take(&mut self.gated_redraws)
+    }
+
+    /// Unpaced redraw mark bypassing the event-driven frame pacer (used by animations,
+    /// unocclusion, resize/reconfigure, and acquire-failure retries so animations never drop a
+    /// refresh and recovery never stalls). Occluded, zero-sized, or acquire-held outputs are still
+    /// never scheduled.
+    pub fn mark_redraw_unpaced(&mut self) -> bool {
+        if !self.is_renderable() {
+            self.needs_redraw = false;
+            self.redraw_deferred = false;
             return false;
         }
         self.needs_redraw = true;
+        self.redraw_deferred = false;
         self.redraw_requests = self.redraw_requests.wrapping_add(1);
         true
+    }
+
+    /// Alias for [`Self::mark_redraw_unpaced`] (used directly by recovery and resize paths).
+    pub fn mark_redraw(&mut self) -> bool {
+        self.mark_redraw_unpaced()
     }
 
     /// Apply a physical resize or scale-factor change (`WindowEvent::Resized` /
@@ -331,6 +485,7 @@ impl OutputDrawState {
             "resize"
         };
         self.inner_size = inner_size;
+        self.next_slot = None;
         if inner_size.0 == 0 || inner_size.1 == 0 {
             if let Some(ev) = self.finish_timeout_run("zero_size") {
                 events[idx] = Some(ev);
@@ -340,6 +495,7 @@ impl OutputDrawState {
                 events[idx] = Some(ev);
             } else {
                 self.needs_redraw = false;
+                self.redraw_deferred = false;
             }
             return (false, events);
         }
@@ -367,6 +523,7 @@ impl OutputDrawState {
         let mut events = [None, None];
         let mut idx = 0;
         self.occluded = occluded;
+        self.next_slot = None;
         if occluded {
             if let Some(ev) = self.finish_timeout_run("window_occluded") {
                 events[idx] = Some(ev);
@@ -376,6 +533,7 @@ impl OutputDrawState {
                 events[idx] = Some(ev);
             } else {
                 self.needs_redraw = false;
+                self.redraw_deferred = false;
             }
             (false, events)
         } else if self.acquire_hold.is_some() {
@@ -393,14 +551,17 @@ impl OutputDrawState {
         }
     }
 
-    /// Clear `needs_redraw` (called on early returns from `render_output`).
+    /// Clear `needs_redraw` and any deferred redraw flag (called on early returns from
+    /// `render_output`).
     pub fn clear_redraw(&mut self) {
         self.needs_redraw = false;
+        self.redraw_deferred = false;
     }
 
-    /// Record a completed `present()` on this output: clears `needs_redraw`, ends any active
-    /// timeout run (`ended_by = "presented"`), exits any acquire hold / single-shot retry state,
-    /// and resets bounded acquire retry counters so future transient failures get a fresh budget.
+    /// Record a completed `present()` on this output: clears `needs_redraw` and any deferred
+    /// redraw flag, ends any active timeout run (`ended_by = "presented"`), exits any acquire
+    /// hold / single-shot retry state, and resets bounded acquire retry counters so future
+    /// transient failures get a fresh budget.
     pub fn note_presented(&mut self) -> [Option<AcquireLogEvent>; 2] {
         let mut events = [None, None];
         let mut idx = 0;
@@ -415,6 +576,7 @@ impl OutputDrawState {
             });
         }
         self.needs_redraw = false;
+        self.redraw_deferred = false;
         self.acquire_retry_once = false;
         self.acquire_retry_cause = None;
         self.reconfigure_before_retry = false;
@@ -431,6 +593,7 @@ pub struct OutputScreen {
     pub depth_view: wgpu::TextureView,
     pub scale_factor: f32,
     pub logical_size: (f32, f32),
+    pub refresh_interval: Duration,
     pub camera: StageCamera,
     pub target_camera: StageCamera,
     pub camera_lerp_rate: f32,
@@ -493,6 +656,9 @@ pub struct ScreenSet {
     by_window: HashMap<WinitWindowId, OutputId>,
     preferred_format: Option<wgpu::TextureFormat>,
     camera_lerp_rate: f32,
+    /// Scoped tick timestamp active during `StageApp::tick_frame(now)` so all paced
+    /// `mark_redraw` calls inside a tick share `now` deterministically without extra syscalls.
+    tick_now: Option<Instant>,
     #[cfg(test)]
     test_cameras: HashMap<OutputId, TestOutputCamera>,
     #[cfg(target_os = "macos")]
@@ -514,11 +680,22 @@ impl ScreenSet {
             by_window: HashMap::new(),
             preferred_format: None,
             camera_lerp_rate: CAMERA_LERP_RATE,
+            tick_now: None,
             #[cfg(test)]
             test_cameras: HashMap::new(),
             #[cfg(target_os = "macos")]
             macos_option_as_alt: MacosOptionAsAlt::Both,
         }
+    }
+
+    /// Override the clock read by [`Self::mark_redraw`] / [`Self::mark_redraw_all`] for the
+    /// duration of one `tick_frame(now)`.
+    pub fn set_tick_now(&mut self, now: Option<Instant>) {
+        self.tick_now = now;
+    }
+
+    fn current_now(&self) -> Instant {
+        self.tick_now.unwrap_or_else(Instant::now)
     }
 
     /// Surface color format shared across outputs (determined by the first created window).
@@ -601,6 +778,8 @@ impl ScreenSet {
 
         let depth_view = glyph_gpu::create_depth(&gpu.device, STAGE_DEPTH_FORMAT, width, height);
         let actual_logical = physical_to_logical((width, height), scale_factor);
+        let refresh_interval = query_window_refresh_interval(&window);
+        let pacing_enabled = window_needs_event_frame_pacing(&window);
         let win_id = window.id();
 
         let screen = OutputScreen {
@@ -610,6 +789,7 @@ impl ScreenSet {
             depth_view,
             scale_factor,
             logical_size: actual_logical,
+            refresh_interval,
             camera: initial_camera,
             target_camera: initial_camera,
             camera_lerp_rate: self.camera_lerp_rate,
@@ -617,8 +797,14 @@ impl ScreenSet {
 
         self.by_window.insert(win_id, output_id);
         self.screens.insert(output_id, screen);
-        self.draw_states
-            .insert(output_id, OutputDrawState::new((phys.width, phys.height)));
+        self.draw_states.insert(
+            output_id,
+            OutputDrawState::new_with_pacing(
+                (phys.width, phys.height),
+                refresh_interval,
+                pacing_enabled,
+            ),
+        );
 
         Ok((win_id, actual_logical, scale_factor, format))
     }
@@ -635,11 +821,19 @@ impl ScreenSet {
         scale_factor: Option<f64>,
     ) -> Option<(OutputId, (f32, f32), f32)> {
         let output_id = *self.by_window.get(&window_id)?;
-        let screen = self.screens.get_mut(&output_id)?;
-        let scale_changed = scale_factor.is_some();
-        if let Some(scale) = scale_factor {
-            screen.scale_factor = (scale as f32).max(0.25);
+        let refresh_interval = {
+            let screen = self.screens.get_mut(&output_id)?;
+            let refresh = query_window_refresh_interval(&screen.window);
+            screen.refresh_interval = refresh;
+            if let Some(scale) = scale_factor {
+                screen.scale_factor = (scale as f32).max(0.25);
+            }
+            refresh
+        };
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.refresh_interval = refresh_interval;
         }
+        let scale_changed = scale_factor.is_some();
         if new_size.width == 0 || new_size.height == 0 {
             self.note_output_resized(
                 output_id,
@@ -649,6 +843,7 @@ impl ScreenSet {
             );
             return None;
         }
+        let screen = self.screens.get_mut(&output_id)?;
         screen.reconfigure(gpu, new_size.width, new_size.height);
         let logical = screen.logical_size;
         let scale = screen.scale_factor;
@@ -661,6 +856,30 @@ impl ScreenSet {
             true,
         );
         Some((output_id, logical, scale))
+    }
+
+    /// Re-query `output_id`'s monitor refresh rate (called on `WindowEvent::Moved` when a window
+    /// may have moved onto a monitor with a different refresh rate).
+    pub fn refresh_output_rate(&mut self, output_id: OutputId) {
+        let Some(screen) = self.screens.get_mut(&output_id) else {
+            return;
+        };
+        let refresh = query_window_refresh_interval(&screen.window);
+        if screen.refresh_interval != refresh {
+            screen.refresh_interval = refresh;
+            if let Some(state) = self.draw_states.get_mut(&output_id) {
+                state.refresh_interval = refresh;
+                state.next_slot = None;
+            }
+        }
+    }
+
+    /// Cached display refresh interval for `output_id` (zero OS queries).
+    #[must_use]
+    pub fn output_refresh_interval(&self, output_id: OutputId) -> Duration {
+        self.draw_states
+            .get(&output_id)
+            .map_or(DEFAULT_REFRESH_INTERVAL, |s| s.refresh_interval)
     }
 
     /// Update `output_id`'s draw state for a resize or scale-factor change and call
@@ -798,23 +1017,112 @@ impl ScreenSet {
         }
     }
 
+    /// Schedule an event-driven redraw on `output_id` at the current clock (subject to per-output
+    /// frame pacing on macOS/X11).
     pub fn mark_redraw(&mut self, output_id: OutputId) {
+        let now = self.current_now();
+        let _ = self.mark_redraw_at(output_id, now);
+    }
+
+    /// Schedule an event-driven redraw on `output_id` at an explicit `now` timestamp.
+    pub fn mark_redraw_at(&mut self, output_id: OutputId, now: Instant) -> RedrawSchedule {
+        self.sync_inner_size(output_id);
+        let Some(state) = self.draw_states.get_mut(&output_id) else {
+            return RedrawSchedule::Skip;
+        };
+        let schedule = state.mark_redraw_at(now);
+        if schedule == RedrawSchedule::Request {
+            if let Some(screen) = self.screens.get(&output_id) {
+                screen.window.request_redraw();
+            }
+        }
+        schedule
+    }
+
+    /// Schedule an event-driven redraw on every open output (subject to per-output frame pacing).
+    pub fn mark_redraw_all(&mut self) {
+        let now = self.current_now();
+        let ids: Vec<OutputId> = self.draw_states.keys().copied().collect();
+        for id in ids {
+            let _ = self.mark_redraw_at(id, now);
+        }
+    }
+
+    /// Schedule an unpaced redraw on `output_id`, bypassing the event-driven frame pacer
+    /// (animations, unocclusion, resize/reconfigure, acquire retries).
+    pub fn mark_redraw_unpaced(&mut self, output_id: OutputId) {
         self.sync_inner_size(output_id);
         let Some(state) = self.draw_states.get_mut(&output_id) else {
             return;
         };
-        if state.mark_redraw() {
+        if state.mark_redraw_unpaced() {
             if let Some(screen) = self.screens.get(&output_id) {
                 screen.window.request_redraw();
             }
         }
     }
 
-    pub fn mark_redraw_all(&mut self) {
+    /// Schedule an unpaced redraw on every open output.
+    pub fn mark_redraw_all_unpaced(&mut self) {
         let ids: Vec<OutputId> = self.draw_states.keys().copied().collect();
         for id in ids {
-            self.mark_redraw(id);
+            self.mark_redraw_unpaced(id);
         }
+    }
+
+    /// Anchor `output_id`'s next event-driven pacing slot right after `get_current_texture()`
+    /// succeeded at `acquire_end`.
+    pub fn note_output_acquire_completed(&mut self, output_id: OutputId, acquire_end: Instant) {
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.note_acquire_completed_at(acquire_end);
+        }
+    }
+
+    /// Release any deferred event-driven redraws whose `next_slot <= now`, re-checking
+    /// renderability (occluded, `0x0`, acquire-held) and calling `window.request_redraw()`.
+    /// Returns `true` if at least one output was released.
+    pub fn release_due_redraws(&mut self, now: Instant) -> bool {
+        let ids: Vec<OutputId> = self.draw_states.keys().copied().collect();
+        let mut released_any = false;
+        for id in ids {
+            self.sync_inner_size(id);
+            let should_request = self
+                .draw_states
+                .get_mut(&id)
+                .is_some_and(|s| s.release_due_redraw_at(now));
+            if should_request {
+                if let Some(screen) = self.screens.get(&id) {
+                    screen.window.request_redraw();
+                }
+                released_any = true;
+            }
+        }
+        released_any
+    }
+
+    /// Earliest remaining pacing deadline across all deferred outputs, folded into `ControlFlow`.
+    #[must_use]
+    pub fn next_gated_redraw_deadline(&self) -> Option<Instant> {
+        self.draw_states
+            .values()
+            .filter_map(OutputDrawState::deferred_redraw_deadline)
+            .min()
+    }
+
+    /// Drain the total count of event-driven redraws deferred across all outputs since last drain.
+    pub fn take_gated_redraws(&mut self) -> u64 {
+        self.draw_states
+            .values_mut()
+            .map(OutputDrawState::take_gated_redraws)
+            .sum()
+    }
+
+    /// Whether any output has an un-deferred redraw in flight or a deferred redraw due at `now`.
+    #[must_use]
+    pub fn any_active_or_due_redraw_at(&self, now: Instant) -> bool {
+        self.draw_states
+            .values()
+            .any(|s| s.has_active_or_due_redraw_at(now))
     }
 
     /// Update per-output occlusion (`WindowEvent::Occluded`). Clears `needs_redraw` when
@@ -949,7 +1257,7 @@ impl ScreenSet {
         #[cfg(not(test))]
         let moved = screen_moved;
         if moved {
-            self.mark_redraw(output_id);
+            self.mark_redraw_unpaced(output_id);
         }
         moved
     }
@@ -971,7 +1279,7 @@ impl ScreenSet {
         #[cfg(not(test))]
         let moved = screen_moved;
         if moved {
-            self.mark_redraw(output_id);
+            self.mark_redraw_unpaced(output_id);
         }
         moved
     }
@@ -990,6 +1298,37 @@ impl ScreenSet {
     pub fn register_test_output(&mut self, output_id: OutputId, inner_size: (u32, u32)) {
         self.draw_states
             .insert(output_id, OutputDrawState::new(inner_size));
+    }
+
+    /// Configure event-driven frame pacing and cached refresh interval on a headless test output
+    /// so unit tests exercise the exact macOS/X11 pacer and multi-rate refresh logic on Linux.
+    #[cfg(test)]
+    pub fn set_test_output_pacing(
+        &mut self,
+        output_id: OutputId,
+        pacing_enabled: bool,
+        refresh_interval: Duration,
+    ) {
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.pacing_enabled = pacing_enabled;
+            state.refresh_interval = refresh_interval;
+            state.next_slot = None;
+            state.redraw_deferred = false;
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_redraw_deferred(&self, output_id: OutputId) -> bool {
+        self.draw_states
+            .get(&output_id)
+            .is_some_and(|s| s.redraw_deferred)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn next_slot(&self, output_id: OutputId) -> Option<Instant> {
+        self.draw_states.get(&output_id).and_then(|s| s.next_slot)
     }
 
     /// Opt a headless test output into real `target_camera` / `camera` tracking so OS-resize
@@ -1045,18 +1384,16 @@ impl ScreenSet {
         }
     }
 
-    /// Shortest display refresh interval across open outputs (`MonitorHandle::refresh_rate_millihertz`
-    /// clamped to 30–360 Hz; defaults to [`DEFAULT_ANIM_FRAME_INTERVAL`] = 120 Hz when unavailable).
+    /// Shortest cached display refresh interval across open outputs (`30–360 Hz`; defaults to
+    /// [`DEFAULT_REFRESH_INTERVAL`] = 60 Hz when no outputs are open or refresh rate is unknown).
+    /// Reads per-output cached intervals without querying `Window::current_monitor()` per wake.
     #[must_use]
     pub fn min_frame_interval(&self) -> Duration {
-        let max_mhz = self
-            .screens
+        self.draw_states
             .values()
-            .filter_map(|s| s.window.current_monitor())
-            .filter_map(|m| m.refresh_rate_millihertz())
-            .filter(|&mhz| mhz > 0)
-            .max();
-        frame_interval_from_millihertz(max_mhz)
+            .map(|s| s.refresh_interval)
+            .min()
+            .unwrap_or(DEFAULT_REFRESH_INTERVAL)
     }
 
     /// Update the smooth camera convergence rate on every live output (and future outputs).
@@ -1145,8 +1482,31 @@ pub fn snap_camera_to_target(cur: &mut StageCamera, target: &StageCamera) -> boo
     true
 }
 
+/// Query `window`'s current monitor refresh interval, clamped to 30–360 Hz (60 Hz fallback).
+fn query_window_refresh_interval(window: &Window) -> Duration {
+    let mhz = window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz());
+    frame_interval_from_millihertz(mhz)
+}
+
+/// Whether Stage must pace event-driven redraws on `window` itself because winit's
+/// `pre_present_notify()` does not hold `RedrawRequested` on this windowing backend.
+///
+/// - **Wayland**: `false` — winit paces `RedrawRequested` behind `wl_surface.frame` armed by
+///   `pre_present_notify()`.
+/// - **macOS (`AppKit`) and X11 (`Xlib`/`Xcb`)**: `true`.
+fn window_needs_event_frame_pacing(window: &Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::AppKit(_) | RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)) => true,
+        Ok(RawWindowHandle::Wayland(_)) => false,
+        _ => cfg!(target_os = "macos"),
+    }
+}
+
 /// Convert an optional monitor refresh rate in millihertz into a clamped frame interval
-/// (`30–360 Hz`, defaulting to 120 Hz when unavailable).
+/// (`30–360 Hz`, defaulting to [`DEFAULT_REFRESH_INTERVAL`] = 60 Hz when unavailable).
 #[must_use]
 pub(crate) fn frame_interval_from_millihertz(mhz: Option<u32>) -> Duration {
     match mhz.filter(|&v| v > 0) {
@@ -1154,7 +1514,7 @@ pub(crate) fn frame_interval_from_millihertz(mhz: Option<u32>) -> Duration {
             let clamped = u64::from(raw.clamp(30_000, 360_000));
             Duration::from_nanos(1_000_000_000_000 / clamped)
         }
-        None => DEFAULT_ANIM_FRAME_INTERVAL,
+        None => DEFAULT_REFRESH_INTERVAL,
     }
 }
 
@@ -1475,14 +1835,14 @@ mod tests {
     }
 
     #[test]
-    fn frame_interval_from_millihertz_clamps_and_defaults_to_120hz() {
+    fn frame_interval_from_millihertz_clamps_and_defaults_to_60hz() {
         assert_eq!(
             frame_interval_from_millihertz(None),
-            DEFAULT_ANIM_FRAME_INTERVAL
+            DEFAULT_REFRESH_INTERVAL
         );
         assert_eq!(
             frame_interval_from_millihertz(Some(0)),
-            DEFAULT_ANIM_FRAME_INTERVAL
+            DEFAULT_REFRESH_INTERVAL
         );
         assert_eq!(
             frame_interval_from_millihertz(Some(60_000)),
@@ -1501,5 +1861,74 @@ mod tests {
             frame_interval_from_millihertz(Some(1_000_000)),
             Duration::from_nanos(2_777_777)
         );
+    }
+
+    #[test]
+    fn output_draw_state_frame_pacer_gates_releases_and_respects_unpaced_and_occlusion() {
+        let t0 = Instant::now();
+        let interval_60 = Duration::from_micros(16_667);
+        let slack_60 = frame_pacing_slack(interval_60);
+        assert_eq!(slack_60, Duration::from_millis(1));
+        let expected_slot = t0 + interval_60 - slack_60;
+
+        let mut st = OutputDrawState::new_with_pacing((1280, 800), interval_60, true);
+        st.note_acquire_completed_at(t0);
+        let _ = st.note_presented();
+        assert_eq!(st.next_slot, Some(expected_slot));
+        assert!(!st.needs_redraw);
+        assert!(!st.redraw_deferred);
+
+        // Event mark at t0 + 5ms -> Gated(slot), needs_redraw=true, redraw_requests unchanged.
+        let t5 = t0 + Duration::from_millis(5);
+        assert_eq!(st.mark_redraw_at(t5), RedrawSchedule::Gated(expected_slot));
+        assert!(st.needs_redraw);
+        assert!(st.redraw_deferred);
+        assert_eq!(st.redraw_requests, 0);
+        assert_eq!(st.gated_redraws, 1);
+        assert_eq!(st.deferred_redraw_deadline(), Some(expected_slot));
+        assert!(!st.release_due_redraw_at(t5));
+
+        // Release at slot -> requests OS redraw once and clears deferred deadline.
+        assert!(st.release_due_redraw_at(expected_slot));
+        assert_eq!(st.redraw_requests, 1);
+        assert!(st.needs_redraw);
+        assert!(!st.redraw_deferred);
+        assert_eq!(st.deferred_redraw_deadline(), None);
+        assert!(!st.release_due_redraw_at(expected_slot));
+
+        // Unpaced animation mark at t0 + 5ms bypasses the gate immediately.
+        let t1 = expected_slot + Duration::from_millis(1);
+        st.note_acquire_completed_at(t1);
+        let _ = st.note_presented();
+        let slot1 = st.next_slot.expect("next slot");
+        assert!(st.mark_redraw_unpaced());
+        assert_eq!(st.redraw_requests, 2);
+        assert!(st.needs_redraw && !st.redraw_deferred);
+        assert_eq!(st.deferred_redraw_deadline(), None);
+        assert!(t1 + Duration::from_millis(5) < slot1);
+
+        // Occluding a deferred output clears needs_redraw, redraw_deferred, and next_slot.
+        let t2 = slot1 + Duration::from_millis(2);
+        st.note_acquire_completed_at(t2);
+        let _ = st.note_presented();
+        assert!(matches!(
+            st.mark_redraw_at(t2 + Duration::from_millis(5)),
+            RedrawSchedule::Gated(_)
+        ));
+        let (redraw, _) = st.set_occluded(true);
+        assert!(!redraw);
+        assert!(!st.needs_redraw && !st.redraw_deferred);
+        assert_eq!(st.next_slot, None);
+        assert_eq!(st.deferred_redraw_deadline(), None);
+        assert!(!st.release_due_redraw_at(t2 + Duration::from_secs(1)));
+
+        // Unpaced (Wayland) output never gates event marks.
+        let mut wl = OutputDrawState::new_with_pacing((1280, 800), interval_60, false);
+        wl.note_acquire_completed_at(t0);
+        let _ = wl.note_presented();
+        assert_eq!(wl.next_slot, None);
+        assert_eq!(wl.mark_redraw_at(t5), RedrawSchedule::Request);
+        assert_eq!(wl.redraw_requests, 1);
+        assert_eq!(wl.gated_redraws, 0);
     }
 }

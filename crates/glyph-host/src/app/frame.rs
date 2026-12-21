@@ -401,6 +401,10 @@ impl StageApp {
     }
 
     pub(super) fn drain_wm_effects(&mut self) {
+        self.drain_wm_effects_inner(false);
+    }
+
+    fn drain_wm_effects_inner(&mut self, unpaced: bool) {
         let effects = coalesce_and_order_wm_effects(self.wm.drain_effects());
         for effect in effects {
             match effect {
@@ -415,7 +419,11 @@ impl StageApp {
                     if let Some(ctrl) = &self.control_server {
                         ctrl.broadcast_event(&WmEvent::WorkspaceChanged { output, workspace });
                     }
-                    self.screens.mark_redraw(output);
+                    if unpaced {
+                        self.screens.mark_redraw_unpaced(output);
+                    } else {
+                        self.screens.mark_redraw(output);
+                    }
                 }
                 WmEffect::ProjectionChanged { output, projection } => {
                     self.projection_changed(output, projection)
@@ -425,10 +433,18 @@ impl StageApp {
                 }
                 WmEffect::WorkingAreaChanged { output, .. } => {
                     self.sync_camera_for_output(output);
-                    self.screens.mark_redraw(output);
+                    if unpaced {
+                        self.screens.mark_redraw_unpaced(output);
+                    } else {
+                        self.screens.mark_redraw(output);
+                    }
                 }
                 WmEffect::Damage { output } => {
-                    self.screens.mark_redraw(output);
+                    if unpaced {
+                        self.screens.mark_redraw_unpaced(output);
+                    } else {
+                        self.screens.mark_redraw(output);
+                    }
                 }
             }
         }
@@ -737,13 +753,13 @@ impl StageApp {
             // `WmState::tick` is the single owner of workspace `view_offset` easing and re-placement.
             let wm_moved = self.wm.tick(dt);
             if wm_moved {
-                self.drain_wm_effects();
+                self.drain_wm_effects_inner(true);
             }
             let (anim_moved, moved_outputs) =
                 self.animator
                     .sync_and_step_outputs(&self.wm, dt, self.drag.active_window());
             for out_id in moved_outputs {
-                self.screens.mark_redraw(out_id);
+                self.screens.mark_redraw_unpaced(out_id);
             }
             let mut step_anim = wm_moved | anim_moved;
             if let Some(ws_id) = self.drag.direct_snap_workspace().or_else(|| {
@@ -755,7 +771,7 @@ impl StageApp {
                 if self.animator.snap_workspace(&self.wm, ws_id) {
                     step_anim = true;
                     if let Some(ws) = self.wm.workspaces.get(&ws_id) {
-                        self.screens.mark_redraw(ws.output);
+                        self.screens.mark_redraw_unpaced(ws.output);
                     }
                 }
             }
@@ -849,7 +865,7 @@ impl StageApp {
                 }
             }
             if cue_redraw {
-                self.screens.mark_redraw(out_id);
+                self.screens.mark_redraw_unpaced(out_id);
             }
         }
 
@@ -861,7 +877,7 @@ impl StageApp {
             };
             if moved || still_animating {
                 if let Some(out_id) = self.active_overlay_output() {
-                    self.screens.mark_redraw(out_id);
+                    self.screens.mark_redraw_unpaced(out_id);
                 }
             }
             if still_animating {
@@ -876,7 +892,7 @@ impl StageApp {
             };
             if moved || still_animating {
                 if let Some(out_id) = self.active_overlay_output() {
-                    self.screens.mark_redraw(out_id);
+                    self.screens.mark_redraw_unpaced(out_id);
                 }
             }
             if still_animating {
@@ -891,7 +907,7 @@ impl StageApp {
             };
             if moved || still_animating {
                 if let Some(out_id) = self.active_overlay_output() {
-                    self.screens.mark_redraw(out_id);
+                    self.screens.mark_redraw_unpaced(out_id);
                 }
             }
             if still_animating {
@@ -906,7 +922,7 @@ impl StageApp {
             };
             if moved || still_animating {
                 if let Some(out_id) = self.active_overlay_output() {
-                    self.screens.mark_redraw(out_id);
+                    self.screens.mark_redraw_unpaced(out_id);
                 }
             }
             if still_animating {
@@ -920,7 +936,7 @@ impl StageApp {
                 (self.dock.snap_scroll(), false)
             };
             if moved || still_animating {
-                self.screens.mark_redraw_all();
+                self.screens.mark_redraw_all_unpaced();
             }
             if still_animating {
                 animating = true;
@@ -942,6 +958,13 @@ impl StageApp {
     /// Execute one per-frame tick at `now`, returning `(ControlFlow, should_exit)`.
     /// Separated from `ActiveEventLoop` so headless tests drive the exact production tick path.
     pub(super) fn tick_frame(&mut self, now: Instant) -> (ControlFlow, bool) {
+        self.screens.set_tick_now(Some(now));
+        let res = self.tick_frame_inner(now);
+        self.screens.set_tick_now(None);
+        res
+    }
+
+    fn tick_frame_inner(&mut self, now: Instant) -> (ControlFlow, bool) {
         if !self.prev_control_flow_poll {
             // We woke from an idle `Wait`/`WaitUntil` pause: mark the next frame on every output
             // as `after_idle` so the idle gap never counts as frame-pacing jank.
@@ -1070,7 +1093,7 @@ impl StageApp {
             || watchers_dirty
             || terminals_dirty
             || ctrl_mutated
-            || self.screens.any_needs_redraw();
+            || self.screens.any_active_or_due_redraw_at(now);
 
         // When an animation is already paced for a future display-refresh deadline and this
         // `about_to_wait` is solely the immediate post-`RedrawRequested` tail with no new input
@@ -1172,7 +1195,7 @@ impl StageApp {
             }
             let any_provider_animating = !animating_provider_outputs.is_empty();
             for out_id in animating_provider_outputs {
-                self.screens.mark_redraw(out_id);
+                self.screens.mark_redraw_unpaced(out_id);
             }
 
             let kill_expired = self.kill_arm.expire_if_due(now);
@@ -1208,28 +1231,36 @@ impl StageApp {
         // Only genuine global dirt marks every output. Provider commits, metadata updates,
         // pixel uploads, offscreen renders, provider animations, and per-output camera/window
         // animations have already marked their exact owning output(s) above.
-        let global_redraw_needed = if defer_paced_anim {
+        let global_anim_redraw =
+            !defer_paced_anim && (atlas_pending || self.live_wants_tick() || kill_arm_active);
+        let global_event_redraw = if defer_paced_anim {
             kill_expired
         } else {
             clipboard_reads_dirty
-                || atlas_pending
                 || fleet_dirty
                 || fleet_spawn_dirty
                 || watchers_dirty
                 || terminals_dirty
                 || live_phase_dirty
-                || self.live_wants_tick()
                 || kill_expired
-                || kill_arm_active
         };
-        if global_redraw_needed {
+        if global_anim_redraw {
+            self.screens.mark_redraw_all_unpaced();
+        } else if global_event_redraw {
             self.screens.mark_redraw_all();
         }
+        let global_redraw_needed = global_anim_redraw || global_event_redraw;
         if !polled_term_news.is_empty() {
             self.grant_shown_terminals_without_present(&polled_term_news);
         }
+        let released_gated = self.screens.release_due_redraws(now);
+        let gated_now = self.screens.take_gated_redraws();
+        if gated_now > 0 {
+            self.metrics.record_gated_redraws(gated_now);
+        }
 
         let any_redraw_scheduled = global_redraw_needed
+            || released_gated
             || self.screens.any_needs_redraw()
             || providers_damaged
             || offscreen_rendered
@@ -1271,6 +1302,7 @@ impl StageApp {
             self.autosave.next_deadline(),
             kill_arm_deadline,
             self.atlas_rebuild_deadline(now),
+            self.screens.next_gated_redraw_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1986,5 +2018,252 @@ mod pacing_tests {
         let (flow, _) = app.tick_frame(t0 + Duration::from_millis(6));
         assert_eq!(flow, ControlFlow::WaitUntil(due));
         assert_eq!(app.last_anim_tick, t0);
+    }
+
+    #[test]
+    fn event_driven_frame_pacer_gates_releases_preserves_credits_and_separates_outputs() {
+        use crate::providers::terminal::DEFAULT_CELL_SIZE;
+        use crate::screens::{frame_pacing_slack, RedrawSchedule};
+        use term_cells::Screen;
+        use term_session::Role;
+
+        let dir = crate::app::control::tests::private_dir("event-frame-pacer");
+        let (mut app, out_a, ws_a1, out_b, ws_b1) = two_output_app(&dir.0);
+
+        let interval_60 = Duration::from_micros(16_667);
+        let interval_120 = Duration::from_micros(8_333);
+        let slot_offset_60 = interval_60 - frame_pacing_slack(interval_60);
+        let slot_offset_120 = interval_120 - frame_pacing_slack(interval_120);
+
+        // Configure out_a as 60 Hz non-Wayland paced output and out_b as Wayland (unpaced) first.
+        app.screens.set_test_output_pacing(out_a, true, interval_60);
+        app.screens
+            .set_test_output_pacing(out_b, false, interval_60);
+
+        // Mount a Mock terminal on out_a to prove credit soundness across deferral & occlusion.
+        let sid_a = app.alloc_surface_id();
+        let mock_a = TerminalProvider::mock_for_stage_test(
+            sid_a,
+            app.terms.local.clone(),
+            "pacer-mock-a".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+        app.register_provider_window_split(
+            HostProvider::Terminal(Box::new(mock_a)),
+            Some(ws_a1),
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("register mock terminal on out_a");
+
+        // Mount a Mock terminal on out_b as well for multi-output refresh-rate testing.
+        let sid_b = app.alloc_surface_id();
+        let mock_b = TerminalProvider::mock_for_stage_test(
+            sid_b,
+            app.terms.local.clone(),
+            "pacer-mock-b".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+        app.register_provider_window_split(
+            HostProvider::Terminal(Box::new(mock_b)),
+            Some(ws_b1),
+            SplitPlacement::Default,
+            false,
+        )
+        .expect("register mock terminal on out_b");
+
+        let grants_a = |app: &StageApp| match app.providers.get(&sid_a) {
+            Some(HostProvider::Terminal(t)) => t.mock_grants_for_test(),
+            _ => panic!("missing mock terminal A"),
+        };
+
+        let t0 = Instant::now();
+        settle_and_clear_redraws(&mut app, out_a, out_b, t0);
+
+        // 1. Present out_a (acquire at t0) -> event mark at t0 + 5 ms is Gated(slot),
+        //    needs_redraw == true, redraw_requests unchanged, gated incremented, and
+        //    tick_frame(t0 + 5 ms) returns WaitUntil(slot).
+        assert!(app.present_output_at_for_test(out_a, t0).is_some());
+        let expected_slot = t0 + slot_offset_60;
+        assert_eq!(app.screens.next_slot(out_a), Some(expected_slot));
+        let req_a0 = app.screens.redraw_requests(out_a);
+        let t5 = t0 + Duration::from_millis(5);
+        assert_eq!(
+            app.screens.mark_redraw_at(out_a, t5),
+            RedrawSchedule::Gated(expected_slot)
+        );
+        assert!(app.screens.needs_redraw(out_a));
+        assert!(app.screens.is_redraw_deferred(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_a0);
+
+        let (flow_t5, _) = app.tick_frame(t5);
+        assert_eq!(
+            flow_t5,
+            ControlFlow::WaitUntil(expected_slot),
+            "tick_frame while gated must return WaitUntil(slot)"
+        );
+        assert_eq!(app.screens.redraw_requests(out_a), req_a0);
+        let frames_snap = app.metrics.sample_frames(false, false);
+        assert_eq!(frames_snap.gated, 1, "gated counter must increment");
+
+        // 2. tick_frame(slot): OS redraw_requests increments by 1 and deferred clears.
+        let (flow_slot, _) = app.tick_frame(expected_slot);
+        assert_eq!(flow_slot, ControlFlow::Wait);
+        assert_eq!(
+            app.screens.redraw_requests(out_a),
+            req_a0 + 1,
+            "reaching slot must release exactly one OS redraw"
+        );
+        assert!(app.screens.needs_redraw(out_a));
+        assert!(!app.screens.is_redraw_deferred(out_a));
+
+        // 3. Animation mark at t1 + 5 ms is NOT gated (requests immediately).
+        let t1 = expected_slot + Duration::from_millis(1);
+        assert!(app.present_output_at_for_test(out_a, t1).is_some());
+        let req_a1 = app.screens.redraw_requests(out_a);
+        app.screens.mark_redraw_unpaced(out_a);
+        assert_eq!(
+            app.screens.redraw_requests(out_a),
+            req_a1 + 1,
+            "animation/unpaced mark must bypass the frame gate"
+        );
+        assert!(!app.screens.is_redraw_deferred(out_a));
+
+        // 4 & 5. Mock terminal with news on a deferred output: grants == 0 while deferred,
+        //        grants == 1 after present; and occluding while deferred yields needs_redraw == false,
+        //        zero OS redraws, and zero grants!
+        let t2 = t1 + Duration::from_millis(20);
+        assert!(app.present_output_at_for_test(out_a, t2).is_some());
+        let slot2 = t2 + slot_offset_60;
+        let req_a2 = app.screens.redraw_requests(out_a);
+        let grants_before = grants_a(&app);
+
+        let mut scr_deferred = Screen::new(80, 24);
+        scr_deferred.generation = 10;
+        scr_deferred.row_mut(0)[0].content = u32::from('A');
+        if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_a) {
+            t.push_mock_screen_for_test(scr_deferred);
+        }
+        let (flow_news, _) = app.tick_frame(t2 + Duration::from_millis(5));
+        assert_eq!(flow_news, ControlFlow::WaitUntil(slot2));
+        assert!(app.screens.needs_redraw(out_a));
+        assert!(app.screens.is_redraw_deferred(out_a));
+        assert_eq!(app.screens.redraw_requests(out_a), req_a2);
+        assert_eq!(
+            grants_a(&app),
+            grants_before,
+            "deferred output must hold terminal credits at 0 until present"
+        );
+
+        // Release at slot2 and present -> grants increments by exactly 1.
+        let _ = app.tick_frame(slot2);
+        assert_eq!(app.screens.redraw_requests(out_a), req_a2 + 1);
+        assert_eq!(
+            grants_a(&app),
+            grants_before,
+            "releasing redraw request still waits for actual present before granting"
+        );
+        assert!(app.present_output_at_for_test(out_a, slot2).is_some());
+        assert_eq!(
+            grants_a(&app),
+            grants_before + 1,
+            "present must grant exactly 1 credit to drawn mock terminal"
+        );
+
+        // Scenario 4: Occlude while deferred -> needs_redraw == false, 0 OS redraws, 0 grants.
+        let t3 = slot2 + Duration::from_millis(20);
+        assert!(app.present_output_at_for_test(out_a, t3).is_some());
+        let req_a3 = app.screens.redraw_requests(out_a);
+        let grants_pre_occ = grants_a(&app);
+        let mut scr_occ = Screen::new(80, 24);
+        scr_occ.generation = 11;
+        scr_occ.row_mut(0)[0].content = u32::from('B');
+        if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_a) {
+            t.push_mock_screen_for_test(scr_occ);
+        }
+        let _ = app.tick_frame(t3 + Duration::from_millis(5));
+        assert!(app.screens.needs_redraw(out_a) && app.screens.is_redraw_deferred(out_a));
+        app.on_output_occluded(out_a, true);
+        assert!(!app.screens.needs_redraw(out_a));
+        assert!(!app.screens.is_redraw_deferred(out_a));
+        let (flow_occ, _) = app.tick_frame(t3 + Duration::from_millis(30));
+        assert_eq!(flow_occ, ControlFlow::Wait);
+        assert_eq!(
+            app.screens.redraw_requests(out_a),
+            req_a3,
+            "occluded deferred output must issue 0 OS redraws"
+        );
+        assert_eq!(
+            grants_a(&app),
+            grants_pre_occ,
+            "occluded deferred output must issue 0 terminal grants"
+        );
+        // Un-occlude for scenario 7.
+        app.on_output_occluded(out_a, false);
+        app.screens.clear_redraw(out_a);
+
+        // 6. Compositor-paced (Wayland) output out_b: event mark at t4 + 5 ms is NOT gated.
+        let t4 = t3 + Duration::from_millis(40);
+        assert!(app.present_output_at_for_test(out_b, t4).is_some());
+        let req_b0 = app.screens.redraw_requests(out_b);
+        assert_eq!(
+            app.screens
+                .mark_redraw_at(out_b, t4 + Duration::from_millis(5)),
+            RedrawSchedule::Request,
+            "compositor-paced (Wayland) output must NOT be gated"
+        );
+        assert_eq!(app.screens.redraw_requests(out_b), req_b0 + 1);
+        app.screens.clear_redraw(out_b);
+
+        // 7. Multi-output with different refresh intervals (out_a = 60 Hz, out_b = 120 Hz):
+        //    each output gates at its own cached interval, and min_frame_interval() uses 120 Hz.
+        app.screens.set_test_output_pacing(out_a, true, interval_60);
+        app.screens
+            .set_test_output_pacing(out_b, true, interval_120);
+        assert_eq!(app.screens.min_frame_interval(), interval_120);
+
+        let t5_multi = t4 + Duration::from_millis(30);
+        assert!(app.present_output_at_for_test(out_a, t5_multi).is_some());
+        assert!(app.present_output_at_for_test(out_b, t5_multi).is_some());
+        let slot_a = t5_multi + slot_offset_60;
+        let slot_b = t5_multi + slot_offset_120;
+        assert!(slot_b < slot_a);
+
+        let req_a_m = app.screens.redraw_requests(out_a);
+        let req_b_m = app.screens.redraw_requests(out_b);
+        assert_eq!(
+            app.screens
+                .mark_redraw_at(out_a, t5_multi + Duration::from_millis(5)),
+            RedrawSchedule::Gated(slot_a)
+        );
+        assert_eq!(
+            app.screens
+                .mark_redraw_at(out_b, t5_multi + Duration::from_millis(5)),
+            RedrawSchedule::Gated(slot_b)
+        );
+
+        // At t5_multi + 5 ms, WaitUntil picks the earliest slot (120 Hz out_b).
+        let (flow_m0, _) = app.tick_frame(t5_multi + Duration::from_millis(5));
+        assert_eq!(flow_m0, ControlFlow::WaitUntil(slot_b));
+        assert_eq!(app.screens.redraw_requests(out_a), req_a_m);
+        assert_eq!(app.screens.redraw_requests(out_b), req_b_m);
+
+        // At slot_b (~7.5 ms), ONLY 120 Hz out_b releases; 60 Hz out_a stays gated until slot_a!
+        let (flow_m1, _) = app.tick_frame(slot_b);
+        assert_eq!(flow_m1, ControlFlow::WaitUntil(slot_a));
+        assert_eq!(app.screens.redraw_requests(out_b), req_b_m + 1);
+        assert_eq!(app.screens.redraw_requests(out_a), req_a_m);
+
+        // At slot_a (~15.7 ms), 60 Hz out_a releases too!
+        let (flow_m2, _) = app.tick_frame(slot_a);
+        assert_eq!(flow_m2, ControlFlow::Wait);
+        assert_eq!(app.screens.redraw_requests(out_a), req_a_m + 1);
+        assert_eq!(app.screens.redraw_requests(out_b), req_b_m + 1);
     }
 }

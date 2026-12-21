@@ -140,14 +140,20 @@ impl StageApp {
                 false,
             ),
             ControlCommand::Inspect => self.inspect_reply(id),
-            ControlCommand::SampleFrames { reset, include_raw } => (
-                json_reply(
-                    id,
-                    "sample_frames",
-                    self.metrics.sample_frames(reset, include_raw),
-                ),
-                false,
-            ),
+            ControlCommand::SampleFrames { reset, include_raw } => {
+                let gated = self.screens.take_gated_redraws();
+                if gated > 0 {
+                    self.metrics.record_gated_redraws(gated);
+                }
+                (
+                    json_reply(
+                        id,
+                        "sample_frames",
+                        self.metrics.sample_frames(reset, include_raw),
+                    ),
+                    false,
+                )
+            }
             ControlCommand::SurfaceTree => {
                 (ControlResponse::ok(id, self.build_surface_tree()), false)
             }
@@ -363,6 +369,10 @@ impl StageApp {
 
     /// `Inspect` also re-evaluates probes; the flag is whether any of them changed.
     fn inspect_reply(&mut self, id: u64) -> (ControlResponse, bool) {
+        let gated = self.screens.take_gated_redraws();
+        if gated > 0 {
+            self.metrics.record_gated_redraws(gated);
+        }
         let probes_changed = self.evaluate_probes();
         let inputs = self.build_inspect_inputs();
         let telemetry = self.build_inspect_telemetry();

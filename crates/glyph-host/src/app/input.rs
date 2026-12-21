@@ -1262,6 +1262,9 @@ impl StageApp {
                     self.on_output_resized(wid, new_size, None);
                 }
             }
+            WindowEvent::Moved(_) => {
+                self.screens.refresh_output_rate(output_id);
+            }
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 mut inner_size_writer,

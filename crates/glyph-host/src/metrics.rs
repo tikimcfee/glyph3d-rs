@@ -625,20 +625,7 @@ impl StageMetrics {
         }
     }
 
-    /// Record one event-driven redraw deferred by the per-output frame limiter.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to per-output frame pacer in Commit 3")
-    )]
-    pub fn record_gated_redraw(&mut self) {
-        self.gated_count = self.gated_count.saturating_add(1);
-    }
-
     /// Record `count` event-driven redraws deferred by the per-output frame limiter.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to per-output frame pacer in Commit 3")
-    )]
     pub fn record_gated_redraws(&mut self, count: u64) {
         self.gated_count = self.gated_count.saturating_add(count);
     }
@@ -1329,6 +1316,11 @@ mod tests {
         /// Convenience wrapper recording a [`Duration`] in milliseconds into the render-time window.
         pub(crate) fn record_frame(&mut self, frame_duration: Duration) {
             self.record_render_ms(frame_duration.as_secs_f64() * 1000.0);
+        }
+
+        /// Record one event-driven redraw deferred by the per-output frame limiter.
+        pub(crate) fn record_gated_redraw(&mut self) {
+            self.record_gated_redraws(1);
         }
 
         /// Record a frame presentation timestamp for total frame count and rolling 1-second FPS.

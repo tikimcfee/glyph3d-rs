@@ -313,6 +313,7 @@ pub(super) fn handle_acquire_failure(
     }
     match outcome {
         AcquireOutcome::Lost | AcquireOutcome::Outdated => {
+            state.next_slot = None;
             let cause = match outcome {
                 AcquireOutcome::Lost => AcquireHoldCause::Lost,
                 AcquireOutcome::Outdated => AcquireHoldCause::Outdated,
@@ -343,6 +344,7 @@ pub(super) fn handle_acquire_failure(
             }
         }
         AcquireOutcome::Timeout => {
+            state.next_slot = None;
             state.consecutive_acquire_timeouts =
                 state.consecutive_acquire_timeouts.saturating_add(1);
             let count = state.consecutive_acquire_timeouts;
@@ -1374,7 +1376,13 @@ impl StageApp {
                 return;
             }
         };
-        let acquire_ms = acquire_t0.elapsed().as_secs_f64() * 1000.0;
+        let acquire_end = Instant::now();
+        let acquire_ms = acquire_end
+            .saturating_duration_since(acquire_t0)
+            .as_secs_f64()
+            * 1000.0;
+        self.screens
+            .note_output_acquire_completed(output_id, acquire_end);
 
         let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
@@ -1528,13 +1536,9 @@ impl StageApp {
         });
         let refresh_ms = self
             .screens
-            .get(output_id)
-            .and_then(|s| s.window.current_monitor())
-            .and_then(|m| m.refresh_rate_millihertz())
-            .filter(|&mhz| mhz > 0)
-            .map_or(0.0, |mhz| {
-                1_000_000.0 / f64::from(mhz.clamp(30_000, 360_000))
-            });
+            .output_refresh_interval(output_id)
+            .as_secs_f64()
+            * 1000.0;
         let phases = FramePhases {
             tick_ms: std::mem::take(&mut self.last_tick_phase_ms),
             providers_ms: std::mem::take(&mut self.last_providers_phase_ms),
@@ -1574,12 +1578,25 @@ impl StageApp {
     }
 
     /// Headless test entry point executing the exact production preflight, forward pass,
-    /// pre-acquire recovery reconfigure, and post-present grant/bookkeeping path for `output_id`
-    /// without a live OS swapchain.
+    /// pre-acquire recovery reconfigure, acquire-slot anchoring, and post-present grant/bookkeeping
+    /// path for `output_id` without a live OS swapchain.
     #[cfg(test)]
     pub(super) fn present_output_for_test(&mut self, output_id: OutputId) -> Option<Vec<WindowId>> {
+        self.present_output_at_for_test(output_id, Instant::now())
+    }
+
+    /// Like [`Self::present_output_for_test`], anchoring `next_slot` at an explicit `acquire_end`
+    /// instant for deterministic zero-sleep frame-pacer tests.
+    #[cfg(test)]
+    pub(super) fn present_output_at_for_test(
+        &mut self,
+        output_id: OutputId,
+        acquire_end: Instant,
+    ) -> Option<Vec<WindowId>> {
         let frame = self.prepare_output_frame(output_id)?;
         self.apply_pre_acquire_reconfigure(output_id, frame.reconfigure_before_acquire);
+        self.screens
+            .note_output_acquire_completed(output_id, acquire_end);
         let drawn: Vec<WindowId> = frame.prepared.iter().map(|pw| pw.id).collect();
         self.finish_presented_output(
             output_id,

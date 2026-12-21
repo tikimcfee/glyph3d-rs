@@ -618,6 +618,7 @@ enum TerminalBackend {
         sent: Vec<MockSent>,
         pending_refusal: bool,
         pending_screens: std::collections::VecDeque<Screen>,
+        grants: std::sync::atomic::AtomicU64,
     },
 }
 
@@ -1305,8 +1306,20 @@ impl TerminalProvider {
             sent: Vec::new(),
             pending_refusal: false,
             pending_screens: std::collections::VecDeque::new(),
+            grants: std::sync::atomic::AtomicU64::new(0),
         };
         term
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn mock_grants_for_test(&self) -> u64 {
+        match &self.backend {
+            TerminalBackend::Mock { grants, .. } => {
+                grants.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            _ => 0,
+        }
     }
 
     #[cfg(test)]
@@ -1603,8 +1616,13 @@ impl TerminalProvider {
     /// that its news was taken on a shown renderable output with nothing to present). No-op
     /// while the provider backend is `Waiting` (unattached).
     pub fn frame_presented(&self) {
-        if let TerminalBackend::Live(session) = &self.backend {
-            session.frame_presented();
+        match &self.backend {
+            TerminalBackend::Live(session) => session.frame_presented(),
+            TerminalBackend::Waiting { .. } => {}
+            #[cfg(test)]
+            TerminalBackend::Mock { grants, .. } => {
+                grants.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -2394,6 +2412,9 @@ impl SurfaceProvider for TerminalProvider {
                     self.last_sent_cells = (0, 0);
                 }
                 if !kept {
+                    if !pending_screens.is_empty() {
+                        self.took_session_news = true;
+                    }
                     mock_screens.extend(pending_screens.drain(..));
                 }
             }
@@ -3409,6 +3430,7 @@ mod tests {
             sent: Vec::new(),
             pending_refusal: false,
             pending_screens: std::collections::VecDeque::new(),
+            grants: std::sync::atomic::AtomicU64::new(0),
         };
         term.focused = focused;
         term
