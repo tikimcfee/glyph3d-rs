@@ -13,10 +13,12 @@
 //! times and each repetition is compared with the first, so a function that
 //! changes tier between calls and computes differently there is seen too.
 
+mod against;
+
 use std::fmt::Write as _;
 use std::hint::black_box as bb;
 use std::io::Write as _;
-
+use std::process::ExitCode;
 
 struct Rng(u64);
 impl Rng {
@@ -723,10 +725,32 @@ fn consts(o: &mut String) {
     let _ = writeln!(o, "const.rt => {:x?}", rt.map(f32::to_bits));
 }
 
-fn main() {
-    // RELAX_FIDELITY_REPS: more repetitions give relax's background tiers (O2, O3) time
-    // to install their builds while the battery is still running
-    let reps: usize = std::env::var("RELAX_FIDELITY_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => {
+            // RELAX_FIDELITY_REPS: more repetitions give relax's background tiers (O2, O3) time
+            // to install their builds while the battery is still running
+            let reps = std::env::var("RELAX_FIDELITY_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+            repeat_battery(reps);
+            ExitCode::SUCCESS
+        }
+        ["against", relax] => match against::run(relax) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("relax-fidelity: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!("usage: relax-fidelity                  run the battery and print each result's bits");
+            eprintln!("       relax-fidelity against RELAX    run it here and under RELAX's tiers, and compare");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn repeat_battery(reps: usize) {
     let mut first = String::new();
     let mut same = Vec::new();
     for rep in 0..reps {

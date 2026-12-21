@@ -11,14 +11,13 @@ workspace, outside every gate.
 ## Commands
 
 ```sh
-tools/relax-fidelity/run.sh       # float harness: rustc vs relax (warm, cold, SSE)
-tools/relax-fidelity/gates.sh     # the CPU check of hyper-oracle
-tools/relax-fidelity/goldens.sh   # every golden view, plain and under each equivalent
+# float harness, in this directory: rustc vs relax (warm, cold, SSE; the interpreter on aarch64)
+cargo run --release -- against ../../../makepad/target/release/relax
+# from the repository: the renderer's own checks under relax, golden views included
+cargo glyph test render --relax
 ```
 
-`gates.sh` and `goldens.sh` need `target/release/glyph3d-native` current
-(`cargo glyph build`). The scripts run `relax` from PATH, or the binary named
-in `$RELAX`. Relax runs the renderer as
+Relax runs the renderer as
 `relax run --quiet --allow-c glyph3d-native -- <args>`. `--allow-c` is needed
 because wayland-backend builds C. Its tests run as
 `relax test --quiet --allow-c <package> [--lib|--tests]`. The renderer's first
@@ -36,8 +35,8 @@ cold compile under relax takes about three minutes; later runs reuse
   every repetition is diffed against the first. Relax tiers code up while it
   runs (baseline, then O2, then O3), so a tier that computes differently shows
   up as a change between repetitions.
-- `compare.py` sorts differences into NaN-payload-only (both results NaN) and
-  value differences.
+- `src/against.rs` runs the configurations, one clean cache each, and sorts differences
+  into NaN-payload-only (both results NaN) and value differences.
 
 ## What was run, and the result
 
@@ -93,7 +92,7 @@ in every configuration: warm, cold cache with 16 repetitions, and
 | `sin cos tan sin_cos asin acos atan atan2 sinh cosh tanh exp exp2 exp_m1 ln log2 log10 ln_1p powf hypot`, f32 `cbrt` | identical (131k-input sweep and the specials) | both call the same glibc 2.44: rustc through the dynamic symbol, relax through `dlsym(RTLD_DEFAULT)` (relax core `libm.rs`, `compiler/src/os/proc.rs` `find`) |
 | f64 `cbrt` | **differs, 1 ulp**: 182 of the 355 battery inputs, and every 1024-input sweep chunk | rustc statically links compiler-builtins' `cbrt` (CORE-MATH, correctly rounded: `nm` shows a local `t cbrt`); relax dlsyms glibc's, which is not. E.g. `cbrt(2^-1074)`: rustc `0x2990000000000000` (exact), relax `0x298fffffffffffff`. glyph3d calls no `cbrt` |
 | 32-bit libm routing in general | **host-dependent** | rustc binaries carry compiler-builtins' `cbrt cbrtf ceil floor fma fmaf fmod round trunc rint`; relax takes those from the instruction or from the host's C library. On another libc or OS the list of differing functions can change |
-| aarch64 / macOS, relax's interpreter tier | **not covered** | the interpreter runs only on aarch64 (`codegen/src/interp.rs` `maybe_compile`). The arm64 backend and Apple's libm were not measured. Run `run.sh` on the M2 before trusting an M2 prove |
+| aarch64 / macOS, relax's interpreter tier | **f32 `sin_cos` differs, 1 ulp**; the rest as above, except that f64 `cbrt` agrees | measured 2026-12-21 (Apple M2, rustc 1.98.0, relax at makepad `c7aa0028d`), all four relax configurations alike. 47 of the battery's `sin_cos` results: rustc's equal its own `sin` and `cos`, relax's do not. The sweeps' values are identical. A camera computed with `sin_cos` can so differ in the last bit |
 
 ### Where glyph3d meets the differences
 
