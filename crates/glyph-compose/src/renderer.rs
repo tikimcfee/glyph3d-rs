@@ -1470,15 +1470,18 @@ impl StageCompositor {
     /// `"monaspace-neon"`, `"cousine"`, `"monaspace-argon"`), clearing cached terminal instances
     /// and coverage tiles so the next frame renders with the new family's glyphs and metrics.
     pub fn set_font_family(&mut self, name: &str) -> bool {
-        if self.font_metrics.is_none() {
+        let Some(current_family) = self.font_metrics.as_ref().map(|m| m.family) else {
             return false;
-        }
+        };
         let updated = {
             let shared = self.lock_atlas();
             let atlas = shared.font_atlas();
             let Some(id) = atlas.family_id(name) else {
                 return false;
             };
+            if id == current_family {
+                return false;
+            }
             StageFontMetrics::from_atlas(atlas, id, shared.emoji_source().cloned())
         };
         self.font_metrics = Some(updated);

@@ -44,6 +44,10 @@ pub struct TitleBarModel {
     /// Optional status pill rendered next to the close button: `(label, sRGB accent color)`.
     #[serde(default)]
     pub status_badge: Option<(String, [f32; 4])>,
+    /// Optional leading horizontal inset (logical px) shifting titlebar contents right to clear
+    /// native macOS window traffic lights when the dock is collapsed or on the right.
+    #[serde(default)]
+    pub leading_inset: f32,
 }
 
 /// One window entry inside a minimap workspace row.
@@ -788,17 +792,20 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
     let badge_font_px = (font_px - 2.0).max(8.0);
     let tab_font_px = (font_px - 1.0).max(8.0);
     let pad_x = 10.0_f32.min(w * 0.25);
+    let leading = clean_non_neg(model.leading_inset).min((w * 0.5).max(0.0));
     let pad_y = 3.0_f32.min(h * 0.25);
     let gap = 6.0_f32.min(w * 0.1);
+    let inner_x = pad_x + leading;
+    let inner_y = pad_y;
+    let inner_w = (w - pad_x * 2.0 - leading).max(0.0);
+    let inner_h = (h - pad_y * 2.0).max(0.0);
 
-    let close_sz = (h - pad_y * 2.0)
-        .clamp(0.0, 20.0)
-        .min((w - pad_x * 2.0).max(0.0));
-    let show_app_badge = !model.app_id.is_empty() && w >= 80.0;
+    let close_sz = (h - pad_y * 2.0).clamp(0.0, 20.0).min(inner_w);
+    let show_app_badge = !model.app_id.is_empty() && inner_w >= 60.0;
     let status_badge = model
         .status_badge
         .as_ref()
-        .filter(|(label, _)| !label.is_empty() && w >= 120.0);
+        .filter(|(label, _)| !label.is_empty() && inner_w >= 100.0);
     let has_tabs = model.tabs.len() > 1;
     let has_close = close_sz > 0.0;
 
@@ -869,7 +876,7 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
         };
         let inset_y = (h * 0.24).clamp(3.0, 6.0);
         let stripe_h = (h - inset_y * 2.0).max(2.0);
-        if let Some(stripe_rect) = clip_to_bounds([4.0, inset_y, 2.0, stripe_h], (w, h)) {
+        if let Some(stripe_rect) = clip_to_bounds([4.0 + leading, inset_y, 2.0, stripe_h], (w, h)) {
             dl.rects.push(UiRect {
                 rect: stripe_rect,
                 fill: stripe_color,
@@ -890,11 +897,6 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
     });
 
     // Direct 1D horizontal row layout matching `Flow::Row`, `Align::Center`, `Edges::xy(pad_x, pad_y)`.
-    let inner_x = pad_x;
-    let inner_y = pad_y;
-    let inner_w = (w - pad_x * 2.0).max(0.0);
-    let inner_h = (h - pad_y * 2.0).max(0.0);
-
     let (app_est_w, app_badge_w) = if show_app_badge {
         let est = approx_text_width(&model.app_id, badge_font_px);
         (est, (est + 12.0).clamp(24.0, (w * 0.28).max(24.0)))
@@ -1992,6 +1994,7 @@ mod tests {
             urgent: false,
             tabs: vec![],
             status_badge: None,
+            leading_inset: 0.0,
         };
         let dl = build_title_bar(&single, 520.0, &theme);
         assert_valid_draw_list(&dl);
@@ -2058,6 +2061,7 @@ mod tests {
                 (12, "shell-3".into(), false),
             ],
             status_badge: None,
+            leading_inset: 0.0,
         };
         let dl_tabs = build_title_bar(&tabbed, 640.0, &theme);
         assert_valid_draw_list(&dl_tabs);
@@ -2102,6 +2106,7 @@ mod tests {
             urgent: false,
             tabs: vec![],
             status_badge: Some(("RUN".into(), accent)),
+            leading_inset: 0.0,
         };
         let dl = build_title_bar(&model, 520.0, &theme);
         assert_valid_draw_list(&dl);
@@ -2147,6 +2152,7 @@ mod tests {
                 (12, "shell-3".into(), false),
             ],
             status_badge: Some(("WAIT".into(), wait_accent)),
+            leading_inset: 0.0,
         };
         for width in [640.0, 120.0] {
             let dl_tabs = build_title_bar(&tabbed, width, &theme);
@@ -2195,6 +2201,7 @@ mod tests {
             urgent: false,
             tabs: vec![],
             status_badge: None,
+            leading_inset: 0.0,
         };
         let with_badge = TitleBarModel {
             status_badge: Some(("RUN".into(), accent)),
@@ -2475,6 +2482,7 @@ mod tests {
             urgent: false,
             tabs: vec![(1, "A".into(), true), (2, "B".into(), false)],
             status_badge: None,
+            leading_inset: 0.0,
         };
         let minimap = MinimapModel {
             workspaces: vec![MinimapWorkspace {
@@ -2969,5 +2977,52 @@ mod tests {
         );
         assert!(zero.rects.is_empty() && zero.texts.is_empty());
         assert_eq!(zero.hit_boxes.len(), 2);
+    }
+
+    #[test]
+    fn title_bar_leading_inset_shifts_content_and_keeps_full_drag_bar() {
+        let theme = ThemeTokens::dark();
+        let base = TitleBarModel {
+            window_id: 7,
+            title: "user@host:~".to_owned(),
+            app_id: "glyph.terminal".to_owned(),
+            focused: true,
+            urgent: false,
+            tabs: vec![],
+            status_badge: None,
+            leading_inset: 0.0,
+        };
+        let shifted = TitleBarModel {
+            leading_inset: 72.0,
+            ..base.clone()
+        };
+        let dl_base = build_title_bar(&base, 520.0, &theme);
+        let dl_shifted = build_title_bar(&shifted, 520.0, &theme);
+        assert_valid_draw_list(&dl_shifted);
+
+        let base_title = dl_base
+            .texts
+            .iter()
+            .find(|t| t.text == "user@host:~")
+            .unwrap();
+        let shifted_title = dl_shifted
+            .texts
+            .iter()
+            .find(|t| t.text == "user@host:~")
+            .unwrap();
+        assert!(
+            (shifted_title.pos[0] - base_title.pos[0] - 72.0).abs() < 0.01,
+            "expected title shifted right by 72px ({} vs {})",
+            shifted_title.pos[0],
+            base_title.pos[0]
+        );
+        // Drag hit box still spans the full width starting at x = 0.
+        let drag = dl_shifted
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "titlebar:7")
+            .unwrap();
+        assert_eq!(drag.rect[0], 0.0);
+        assert_eq!(drag.rect[2], 520.0);
     }
 }

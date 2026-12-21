@@ -550,6 +550,7 @@ fn gpu_volumetric_depth_slab_with_clip_box_renders_content_and_title() {
             urgent: false,
             tabs: Vec::new(),
             status_badge: None,
+            leading_inset: 0.0,
         },
         bounds.width,
         &theme,

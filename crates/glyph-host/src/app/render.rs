@@ -83,6 +83,7 @@ struct TitleBarCacheKey {
     focused: bool,
     urgent: bool,
     width_bits: u32,
+    leading_inset_bits: u32,
     tabs: Vec<(u64, String, bool)>,
     fleet_gen: u64,
     config_gen: u64,
@@ -450,7 +451,7 @@ impl StageApp {
     /// With a scene open that is done at most once in [`ATLAS_REBUILD_UNDER_SCENE_EVERY`]; in
     /// between, the atlas stays full (what it held draws as ever, glyphs new to it wait), and
     /// the log says so once.
-    fn text_render_sync_due(&mut self, now: Instant) -> Option<[u32; 3]> {
+    fn text_render_sync_due(&mut self, now: Instant) -> Option<([u32; 3], bool)> {
         let want_bits = [
             self.live_config.compose.text_gamma.to_bits(),
             self.live_config.compose.text_softness.to_bits(),
@@ -470,7 +471,10 @@ impl StageApp {
             );
         }
         self.atlas_rebuild_held = held;
-        (self.last_text_render_cfg != Some(want_bits) || (due && !held)).then_some(want_bits)
+        let family_changed =
+            self.last_font_family.as_deref() != Some(self.live_config.compose.font_family.as_str());
+        (self.last_text_render_cfg != Some(want_bits) || family_changed || (due && !held))
+            .then_some((want_bits, family_changed))
     }
 
     /// Rebuilds a full glyph atlas at once, whatever is open, for a repo scene about to load:
@@ -574,7 +578,7 @@ impl StageApp {
     }
 
     pub(super) fn sync_text_render_config_at(&mut self, now: Instant) -> bool {
-        let Some(want_bits) = self.text_render_sync_due(now) else {
+        let Some((want_bits, family_changed)) = self.text_render_sync_due(now) else {
             return false;
         };
         let rebuild = self.atlas_rebuild_allowed(now);
@@ -585,6 +589,7 @@ impl StageApp {
             gpu,
             compositor,
             &self.live_config.compose,
+            family_changed,
             rebuild,
             now,
             AtlasFollowers {
@@ -602,6 +607,7 @@ impl StageApp {
     /// loaded again, and the next rebuild waits its minute). Returns `reloaded`.
     fn note_text_render_sync(&mut self, want_bits: [u32; 3], reloaded: bool, now: Instant) -> bool {
         self.last_text_render_cfg = Some(want_bits);
+        self.last_font_family = Some(self.live_config.compose.font_family.clone());
         if reloaded && repo_scene_open(&self.providers) {
             self.atlas_replaced_under_scene_at = Some(now);
         }
@@ -622,7 +628,7 @@ impl StageApp {
         gpu: &glyph_gpu::gpu::GpuContext,
         now: Instant,
     ) -> bool {
-        let Some(want_bits) = self.text_render_sync_due(now) else {
+        let Some((want_bits, family_changed)) = self.text_render_sync_due(now) else {
             return false;
         };
         let rebuild = self.atlas_rebuild_allowed(now);
@@ -633,6 +639,7 @@ impl StageApp {
             gpu,
             compositor,
             &self.live_config.compose,
+            family_changed,
             rebuild,
             now,
             AtlasFollowers {
@@ -649,6 +656,7 @@ impl StageApp {
         gpu: &glyph_gpu::gpu::GpuContext,
         compositor: &mut glyph_compose::StageCompositor,
         compose_cfg: &crate::live_config::ComposeConfig,
+        apply_family: bool,
         rebuild_full_atlas: bool,
         now: Instant,
         followers: AtlasFollowers<'_>,
@@ -663,6 +671,9 @@ impl StageApp {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .generation();
+        let wanted_family = compose_cfg.font_family.trim().to_ascii_lowercase();
+        let family_changed =
+            apply_family && !wanted_family.is_empty() && compositor.set_font_family(&wanted_family);
         compositor.set_text_render_config(gpu, cfg);
         // A full atlas that is due its rebuild gets it here, where what follows a replaced
         // atlas follows it (`text_render_sync_due` has when it must wait).
@@ -675,6 +686,15 @@ impl StageApp {
             .unwrap_or_else(|e| e.into_inner())
             .generation();
         if gen_after == gen_before {
+            if family_changed {
+                if let Some(fresh_aspect) = compositor.font().map(|f| f.aspect) {
+                    for provider in followers.providers.values_mut() {
+                        if let HostProvider::Terminal(term) = provider {
+                            term.set_font_aspect(fresh_aspect);
+                        }
+                    }
+                }
+            }
             return false;
         }
         Self::after_atlas_replaced(gpu, compositor, followers);
@@ -969,6 +989,16 @@ impl StageApp {
         let fleet_gen = self.fleet.generation();
         let config_gen = self.config_gen;
         let plugin_gen = self.ui_plugins.plugin_gen();
+        let dock_cfg = self.dock.config();
+        let dock_occludes_traffic_lights = cfg!(target_os = "macos")
+            && (dock_cfg.collapsed || dock_cfg.side != glyph_ui::DockSide::Left);
+        let flat_ortho_camera = self
+            .wm
+            .outputs
+            .get(&output_id)
+            .filter(|out| !out.overview && self.wm.projection == CameraProjection::Ortho)
+            .and_then(|_| self.screens.get(output_id))
+            .map(|s| (s.logical_size, s.camera.target, s.camera.zoom));
         let mut fleet_view: Option<crate::fleet_bridge::FleetView> = None;
         let mut prepared = Vec::with_capacity(win_ids.len());
         for win_id in win_ids {
@@ -984,6 +1014,26 @@ impl StageApp {
             let anim = self.animator.visual_window(win);
             let win_fullscreen = win.flags.fullscreen;
             let width_bits = anim.bounds.width.to_bits();
+            let leading_inset = if dock_occludes_traffic_lights {
+                if let Some(((vw, vh), target, zoom)) = flat_ortho_camera {
+                    // `anim.transform.translation` is the window's top-left corner in Stage world
+                    // space (+X right, +Y up). Project via the output's ortho camera so workspace
+                    // grid origins, output positions, RowSlide, and CameraPan all match.
+                    let screen_x = vw * 0.5 + (anim.transform.translation.x - target.x) * zoom;
+                    let screen_y = vh * 0.5 - (anim.transform.translation.y - target.y) * zoom;
+                    let screen_w = anim.bounds.width * zoom;
+                    if screen_y < 36.0 && screen_x < 72.0 && screen_x + screen_w > 0.0 {
+                        (72.0_f32 - screen_x).clamp(0.0, 72.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let leading_inset_bits = leading_inset.to_bits();
             let tab_ids = self.wm.tab_siblings(win_id);
 
             let cached_hit = self.titlebar_cache.get(&win_id).and_then(|cached| {
@@ -1005,6 +1055,7 @@ impl StageApp {
                     && k.focused == win_focused
                     && k.urgent == win_urgent
                     && k.width_bits == width_bits
+                    && k.leading_inset_bits == leading_inset_bits
                     && k.fleet_gen == fleet_gen
                     && k.config_gen == config_gen
                     && k.plugin_gen == plugin_gen
@@ -1038,6 +1089,7 @@ impl StageApp {
                     urgent: win_urgent,
                     tabs: tabs.clone(),
                     status_badge,
+                    leading_inset,
                 };
                 let dl = Arc::new(self.ui_plugins.build_title_bar(
                     &title_model,
@@ -1051,6 +1103,7 @@ impl StageApp {
                     focused: win_focused,
                     urgent: win_urgent,
                     width_bits,
+                    leading_inset_bits,
                     tabs,
                     fleet_gen,
                     config_gen,

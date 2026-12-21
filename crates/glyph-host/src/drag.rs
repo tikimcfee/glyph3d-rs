@@ -1748,6 +1748,7 @@ mod tests {
                 urgent: false,
                 tabs: vec![],
                 status_badge: None,
+                leading_inset: 0.0,
             },
             w1_bounds.width,
             &theme,

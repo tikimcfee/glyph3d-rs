@@ -658,6 +658,7 @@ fn smoke_test(backend: &dyn ByteSlicePlugin) -> Result<(), String> {
         urgent: false,
         tabs: vec![(1, "smoke tab".into(), true), (2, "other".into(), false)],
         status_badge: Some(("3".into(), [0.9, 0.5, 0.1, 1.0])),
+        leading_inset: 0.0,
     };
     let perf = PerfHudModel {
         fps: 60.0,

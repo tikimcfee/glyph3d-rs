@@ -1777,6 +1777,7 @@ fn fonts_tab_consolidates_all_font_and_text_settings_with_isolated_reset_and_smo
             "terminal.cell_height",
             "viewer.text_scale",
             "theme.font_px",
+            "compose.font_family",
             "compose.font_weight",
             "compose.text_gamma",
             "compose.text_softness",

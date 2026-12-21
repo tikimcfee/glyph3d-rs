@@ -114,6 +114,7 @@ pub struct Choice {
 pub const WM_MOD_KEY: &str = "keybinds.wm_mod";
 
 const THEME_PRESETS: [&str; 3] = ["dark", "high_contrast", "warm"];
+const FONT_FAMILIES: [&str; 3] = ["monaspace-neon", "monaspace-argon", "cousine"];
 const CENTERINGS: [Centering; 3] = [Centering::Never, Centering::OnOverflow, Centering::Always];
 const MACOS_OPTION_MODES: [MacosOptionAsAlt; 4] = [
     MacosOptionAsAlt::Both,
@@ -359,6 +360,39 @@ pub static SETTINGS: &[Setting] = &[
         },
     },
     // Fonts & Text — Text Rendering
+    Setting {
+        key: "compose.font_family",
+        label: "Font Family",
+        description: "Bundled monospace font family for terminals and UI",
+        tab: Fonts,
+        section: "Text Rendering",
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Monaspace Neon",
+                    search: "Monaspace Neon monaspace-neon neon",
+                },
+                Choice {
+                    label: "Monaspace Argon",
+                    search: "Monaspace Argon monaspace-argon argon",
+                },
+                Choice {
+                    label: "Cousine",
+                    search: "Cousine cousine",
+                },
+            ],
+            get: |c| {
+                FONT_FAMILIES
+                    .iter()
+                    .position(|&f| f.eq_ignore_ascii_case(c.compose.font_family.trim()))
+                    .unwrap_or(0)
+            },
+            set: |c, i| {
+                c.compose.font_family = FONT_FAMILIES[i].to_owned();
+            },
+            reset: None,
+        },
+    },
     Setting {
         key: "compose.font_weight",
         label: "Text Optical Weight",

@@ -288,6 +288,7 @@ mod tests {
             urgent: false,
             tabs: vec![(7, "shell".into(), true), (8, "build".into(), false)],
             status_badge: Some(("busy".into(), [0.2, 0.4, 0.6, 1.0])),
+            leading_inset: 0.0,
         }
     }
 

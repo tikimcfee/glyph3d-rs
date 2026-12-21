@@ -343,6 +343,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Fonts & Text | `terminal.cell_height` | Terminal Font Size | `20px` | `12..=48px` | Default terminal cell height in logical pixels (aspect-locked width; default 20px) |
 | Fonts & Text | `viewer.text_scale` | Viewer Text Scale | `1x` | `0.6..=3x` | Default content text scale multiplier for File Viewer and Guide (default 1x) |
 | Fonts & Text | `theme.font_px` | UI Font Size | `13px` | `>0..=1000px` (UI `8..=36px`) | Base font size for HUD bars, titlebars, and panels |
+| Fonts & Text | `compose.font_family` | Font Family | `Monaspace Neon` | `Monaspace Neon` / `Monaspace Argon` / `Cousine` | Bundled monospace font family for terminals and UI |
 | Fonts & Text | `compose.font_weight` | Text Optical Weight | `520` | `200..=800` | Monaspace Neon variable-font weight axis (200..800; default 520) |
 | Fonts & Text | `compose.text_gamma` | Text Perceptual Gamma | `0.75` | `0.5..=2.5` | Luminance-aware coverage gamma (1.0 = pure linear; default 0.75) |
 | Fonts & Text | `compose.text_softness` | Text AA Softness | `1.6x` | `0.8..=2x` | Slug reconstruction filter width scale (1.0 = crisp 1px; default 1.6x) |

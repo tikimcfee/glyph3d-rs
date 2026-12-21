@@ -218,6 +218,8 @@ pub struct StageApp {
     /// Last synced `TextRenderConfig` bits (`[gamma, softness, font_weight]`) to skip redundant
     /// `shared_atlas` mutex locks when compose text config has not changed.
     last_text_render_cfg: Option<[u32; 3]>,
+    /// Last synced `compose.font_family` name so family swaps trigger one atlas rebuild.
+    last_font_family: Option<String>,
     /// A full glyph atlas is due its rebuild and waiting, because it was replaced under an open
     /// repo scene too recently (said once in the log each time it starts).
     atlas_rebuild_held: bool,
@@ -413,6 +415,7 @@ impl StageApp {
             next_anim_frame_at: None,
             last_anim_tick: now,
             last_text_render_cfg: None,
+            last_font_family: None,
             atlas_rebuild_held: false,
             atlas_replaced_under_scene_at: None,
             atlas_syncs_seen: 0,

@@ -37,6 +37,12 @@ pub const DEFAULT_TEXT_GAMMA: f32 = glyph_compose::batch::DEFAULT_TEXT_GAMMA;
 pub const DEFAULT_TEXT_SOFTNESS: f32 = glyph_compose::batch::DEFAULT_TEXT_SOFTNESS;
 /// Default Monaspace Neon optical weight (`wght` axis in `[200, 800]`).
 pub const DEFAULT_FONT_WEIGHT: f32 = glyph_compose::fonts::DEFAULT_STAGE_FONT_WEIGHT;
+/// Default Stage primary monospace font family (bundled variable font).
+pub const DEFAULT_FONT_FAMILY: &str = "monaspace-neon";
+
+fn default_font_family() -> String {
+    DEFAULT_FONT_FAMILY.to_owned()
+}
 /// Minimum allowed `compose.frame_latency` (`wgpu::SurfaceConfiguration::desired_maximum_frame_latency`).
 pub const MIN_FRAME_LATENCY: u32 = crate::screens::MIN_FRAME_LATENCY;
 /// Maximum allowed `compose.frame_latency`.
@@ -111,6 +117,9 @@ pub struct ComposeConfig {
     pub text_softness: f32,
     /// Variable-font optical weight (`wght` axis for Monaspace Neon, `[200.0, 800.0]`).
     pub font_weight: f32,
+    /// Primary bundled font family (`"monaspace-neon"`, `"monaspace-argon"`, or `"cousine"`).
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
     /// Desired maximum swapchain frame latency passed to `wgpu::SurfaceConfiguration`
     /// (`1..=3`, defaulting to `glyph_config::settings().gpu.frame_latency()`, i.e. `2`).
     #[serde(deserialize_with = "deserialize_frame_latency")]
@@ -130,6 +139,7 @@ impl Default for ComposeConfig {
             text_gamma: DEFAULT_TEXT_GAMMA,
             text_softness: DEFAULT_TEXT_SOFTNESS,
             font_weight: DEFAULT_FONT_WEIGHT,
+            font_family: default_font_family(),
             frame_latency: glyph_config::settings().gpu.frame_latency(),
         }
     }
