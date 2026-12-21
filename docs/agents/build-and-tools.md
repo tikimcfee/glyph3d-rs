@@ -188,11 +188,10 @@ day.
   child `glyph gate`, their output printed in `build.toml` order as each
   finishes. A gate waits only for an earlier gate that provides an artifact
   it `needs`, and never beside a gate either one declares `apart_from`:
-  pixel-ab and pick-oracle are apart from cargo-test, whose GPU
+  pixel-ab is apart from cargo-test, whose GPU
   integration binaries were measured to slow a pixel-ab beside them from
-  7 s to 21 s, so overlapping them saved nothing; the two run beside each
-  other, and hyper-oracle, CPU-only since its Visible tier went, beside
-  everything (measured: no cost either way);
+  7 s to 21 s, so overlapping them saved nothing; hyper-oracle, CPU-only since its Visible tier went, runs
+  beside everything (measured: no cost either way);
   cargo's lock orders the cargo gates sharing `target/`. The run ends with a
   TIME line: wall, products, gate seconds summed, the slowest. Measured on
   the 32-core Linux host under sibling load, at the end of the branch that
@@ -207,8 +206,7 @@ day.
   read afterwards; one was lost before this existed.
 - **Every process a gate runs is bounded** (2026-11-01,
   `glyph/src/bounded.rs`): each test binary, each golden render, each
-  `kind = "cmd"` gate's command (pick-oracle, reference-port, hyper-oracle,
-  the corpus scripts) and each test target `test --relax` runs, by
+  `kind = "cmd"` gate's command (hyper-oracle, the corpus scripts) and each test target `test --relax` runs, by
   `build.toml [settings] process_timeout_secs` (600). Past it the process
   is killed with every process under it, the gate goes red naming it
   (`FAIL  <binary> timed out after N s`, then each test it never finished
@@ -270,7 +268,7 @@ day.
   420 s (401 s of it the release build, 18 s the gates), `--relax` 836 s,
   green, every metal-apple frame BYTE-EQUAL and every gate volume the
   native one's. relax pays a process boot and baseline-JIT speed per
-  renderer launch, and pick-oracle and pixel-ab launch many. The fast loop
+  renderer launch, and pixel-ab launches many. The fast loop
   under relax is one target or one test (`relax --allow-c test <pkg> --lib
   -- <filter>` from the package's directory: 4.5-30 s after an edit), one
   render (`relax --allow-c run glyph3d-native -- <args>`, 18 s warm).

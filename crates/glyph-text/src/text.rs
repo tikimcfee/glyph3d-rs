@@ -153,8 +153,7 @@ pub fn fu_to_world(fu: i32, em_height_fu: u32) -> f32 {
 /// `reference_layout` was written independently against the TSL kernel.
 /// `fold.rs` descends from the layout pipeline itself — it is the contract
 /// every backend is held to. The two do NOT share a parent
-/// (`--fixture-reference` holds this one to the corpus, `--fixture-fold` that
-/// one), so a diff between them can see a fault that one lineage carries and
+/// (`fixture::parity` in `glyph-layout` holds each to the corpus), so a diff between them can see a fault that one lineage carries and
 /// the other does not. Merge this into `fold.rs` and the pipeline is left
 /// checked only against itself — an oracle sharing a fault with its port,
 /// which is the one failure mode a diff cannot see.
@@ -342,7 +341,7 @@ pub fn fold_leaders(bytes: &[u8], wrap: i32, mode: crate::fold::WrapMode) -> Fol
         // Rows come from the ONE rule (`fold::wrap_row_of` / `rows_for_line`),
         // not from a second spelling of it here: this table is cross-checked
         // against the engine's own ROW lane bit-for-bit, so a copy of the
-        // formula that drifted would make the pick oracle agree with nothing.
+        // formula that drifted would make a pick's cross-check agree with nothing.
         let is_newline = cp == 0x0A;
         let wrap_row = crate::fold::wrap_row_of(col as i64, w as i64, is_newline, mode) as u32;
         leaders.push((id, cp));
@@ -445,7 +444,7 @@ mod tests {
     fn fold_leaders_agrees_with_the_fold_on_every_row_and_column() {
         let t = trie();
         let bytes: Vec<u8> = b"abcdefgh\nxyz\nABCDEFGHIJKL\n\nqq\nmnopqrst\n".to_vec();
-        // Both MODES, not just the default: the pick oracle and the fold have to
+        // Both MODES, not just the default: this fold and the pipeline have to
         // agree about WrapBack too, and a sweep that never left mode A would say
         // nothing about the branch the dial can select.
         for mode in [crate::fold::WrapMode::Down, crate::fold::WrapMode::Back] {

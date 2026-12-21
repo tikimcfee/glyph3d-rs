@@ -127,8 +127,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `layout` (`LayoutEngine` dispatch and layout contract surface), the
     self-contained `repo` modules (`walk`, `params`, `cull_blocks`, `rederive`,
     `Strategy`, `LoadStats`, `PrefetchedRepo`, `prefetch_repo`, `tile_views`,
-    `place_views`), `hyper_oracle` and `fixture` (the oracle tooling the
-    `reference-port` and `hyper-oracle` gates invoke through `native`'s CLI).
+    `place_views`), `hyper_oracle` and `fixture` (the `hyper-oracle` gate's
+    check, invoked through `native`'s CLI, and the recorded corpus's reader and tests).
     Callers import `glyph_layout` directly (while `glyph-engine`'s `repo.rs`
     holds the `RepoLoad`/`load_repo*`/`into_staged` orchestration alongside
     `LayoutController` and `StagedText`, and `native/src/lib.rs` re-exports

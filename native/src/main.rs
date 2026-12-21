@@ -22,7 +22,7 @@
 //! renderer lives in the library — `src/lib.rs`.
 
 use clap::CommandFactory;
-use glyph3d_native::cli::{parse_cli_from, Cli, CliCommand, FixtureTask};
+use glyph3d_native::cli::{parse_cli_from, Cli, CliCommand};
 #[cfg(feature = "wgpu")]
 use glyph3d_native::cli::{GpuInfoMode, RenderTarget};
 #[cfg(feature = "launcher")]
@@ -33,7 +33,7 @@ use glyph3d_native::windowed;
 use glyph_engine::{offscreen, EngineAtlas, Prefetch, SceneChoice};
 #[cfg(feature = "wgpu")]
 use glyph_gpu::gpu;
-use glyph_layout::{fixture, hyper_oracle};
+use glyph_layout::hyper_oracle;
 
 /// The log filter when neither `GLYPH_TRACE` nor `RUST_LOG` is set: this binary's info
 /// lines, wgpu's (hardware initialization diagnostics across machines) and naga's
@@ -132,14 +132,9 @@ fn main() {
                 GpuInfoMode::Profile => print!("{}", ctx.profile.render_text()),
             }
         }
-        CliCommand::Fixture(task) => match task {
-            FixtureTask::Reference(paths) => fixture::run_fixture_reference(&paths),
-            FixtureTask::Trie(paths) => fixture::run_fixture_trie(&paths),
-            FixtureTask::Fold(paths) => fixture::run_fixture_fold(&paths),
-            FixtureTask::HyperOracle(paths, mode, tab_width) => {
-                hyper_oracle::run_hyper_oracle_check(&paths, mode, tab_width)
-            }
-        },
+        CliCommand::HyperOracle(paths, mode, tab_width) => {
+            hyper_oracle::run_hyper_oracle_check(&paths, mode, tab_width)
+        }
         CliCommand::RepoScanOnly {
             dir,
             params,

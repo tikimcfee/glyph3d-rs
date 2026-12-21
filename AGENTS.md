@@ -181,9 +181,9 @@ The full map, with each crate's history and contracts, is
 - **Dependency pins** (wgpu 30, winit 0.30, glam 0.33, egui 0.36): no bump
   without its own pass, one dependency per commit, the full battery green before
   each lands.
-- **A checker stays in its own language.** Code that produces or checks an
-  answer (the Python pick oracle, the vendored JS corpus) is not ported to Rust,
-  or it can share a fault with what it checks.
+- **A checker shares no code with what it checks.** The expected answer is worked
+  out in the test, in Rust, from the standard library or the definition
+  (`crates/glyph-engine/tests/picks.rs`), or read from recorded data.
 - **glyph3d-js is read-only history**, the JS oracle this engine was ported
   from. Edits there are invisible to every check here.
 - **Nothing that ships names the machine that built it.** Runtime code asks

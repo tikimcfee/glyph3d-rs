@@ -722,8 +722,7 @@ fn gate_orphans() -> bool {
 }
 
 /// A `kind = "cmd"` gate: its command, bounded by `process_timeout_secs`
-/// (2026-11-01; pick-oracle, reference-port and hyper-oracle run the
-/// renderer).
+/// (2026-11-01; hyper-oracle runs the renderer).
 fn gate_cmd(g: &Gate, m: &Manifest) -> bool {
     let cmd = g.cmd.as_deref().unwrap_or_default();
     let limit = m.settings.process_timeout();
@@ -758,11 +757,8 @@ fn gate_cmd(g: &Gate, m: &Manifest) -> bool {
         None => good,
     };
     if passed {
-        // Surface the child's OWN result lines, not just its last one. The
-        // reference-port script reports six halves with their volumes — 17
-        // fixtures, 13568 trie entries, 1872012 lanes, 530 seed queries — and
-        // those counts ARE the claim that the check is not vacuous. Collapsing
-        // them to one line is the same loss a doc review caught earlier today.
+        // Surface the child's OWN result lines, not just its last one: the
+        // volumes they name ARE the claim that the check is not vacuous.
         // A child whose summary is its declared pass_line (hyper-oracle's
         // "hyper-oracle PASS: 6 corpora, ... records") surfaces those lines
         // too: without them the summary was the LAST line, which for
@@ -801,8 +797,7 @@ fn gate_cmd(g: &Gate, m: &Manifest) -> bool {
             println!("  {l}");
         }
         // Plus the tail, always. A child's summary line does not necessarily
-        // start with PASS/FAIL — check-pick-oracle.sh ends "PICK ORACLE CHECK:
-        // FAILURES" — and filtering to result-shaped lines alone dropped the
+        // start with PASS/FAIL, and filtering to result-shaped lines alone dropped the
         // one line that named the outcome.
         // Always a full tail. Shortening it when detail exists dropped
         // "conformance: 3 case(s) failed" — a marker that is neither PASS- nor

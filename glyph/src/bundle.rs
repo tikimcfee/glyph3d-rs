@@ -57,7 +57,7 @@ pub struct BundleArgs {
         allow_hyphen_values = true
     )]
     pub sign: String,
-    /// Also pack a disk image (default: <out>/Glyph3D-Stage-<version>-<arch>.dmg).
+    /// Also pack a disk image (default: `<out>/Glyph3D-Stage-<version>-<arch>.dmg`).
     #[arg(long, value_name = "PATH", num_args = 0..=1)]
     pub dmg: Option<Option<PathBuf>>,
     /// Notarize and staple the app (and the disk image) through this notarytool keychain

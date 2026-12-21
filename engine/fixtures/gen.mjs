@@ -6,7 +6,7 @@
  * self-contained little-endian binary: inputs (bytes, trie, item table) followed by
  * expected outputs (slots, ordinal map, misses, leaders, per-item + batch bounds).
  *
- * glyph3d-native --fixture-fold / --fixture-reference (native/src/fixture.rs)
+ * `glyph-layout`'s tests (crates/glyph-layout/src/fixture/parity.rs)
  * replay the inputs through the native port and diff bit-for-bit. Floats are
  * compared as bit patterns, not tolerances: the oracle is deterministic and the
  * port is required to reproduce its exact f32/f64 rounding discipline — a

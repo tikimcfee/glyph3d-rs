@@ -4,7 +4,7 @@
 //! `packages/glyph3d-core/src/compute/`; vendored as
 //! `engine/fixtures/inputs/glyphPipelineReference.js`). This file and the
 //! frozen fixture corpus — the oracle's own recorded output, replayed by
-//! `--fixture-fold` — are the contract: every backend is held to them. In the
+//! `glyph-layout`'s `fixture::parity` tests — are the contract: every backend is held to them. In the
 //! corners no fixture reaches (the out-of-range decode, the deleted per-glyph
 //! lineHeight fallback) this file's behaviour IS the settled rule.
 //!

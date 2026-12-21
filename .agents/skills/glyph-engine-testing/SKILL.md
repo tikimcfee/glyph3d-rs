@@ -15,7 +15,7 @@ false).
 
 | Intent | Command | What it does |
 | :--- | :--- | :--- |
-| Iterate | `cargo glyph test <scope>` | Brings the renderer up to date, then runs the gates for a scope: `rust` (build, no-UI check, clippy, doc, orphan modules, tests: no pixels), `render` (anything that moves a pixel: pixel-ab, picks, layout oracles), `corpus` (fixtures, generators, vendored inputs). The verdict line says how many gates ran. |
+| Iterate | `cargo glyph test <scope>` | Brings the renderer up to date, then runs the gates for a scope: `rust` (build, no-UI check, clippy, doc, orphan modules, tests: no pixels), `render` (anything that moves a pixel: pixel-ab, the layout oracle), `corpus` (fixtures, generators, vendored inputs). The verdict line says how many gates ran. |
 | After each change | `cargo glyph test --inner` | Every gate but the merge tier (warnings, clippy, rustdoc, no-default-features builds), which it names as skipped. Under a minute after a one-line edit on the Linux host. Not a landing run. |
 | Land | `cargo glyph test` | All gates. Red on any warning, failed test, test count under `test_floor`, or golden mismatch. |
 | Validate a commit | `cargo glyph test --frozen` | Asserts the renderer is already current instead of building it; staleness IS the finding. |
@@ -33,9 +33,6 @@ tool; re-baselining is a human act (`docs/agents/checks.md` § pixel-ab).
 
 ## 2. Checks worth knowing by name
 
-- `pick-oracle`: scripted picks and pixel-ray round trips against an
-  independent Python fold oracle (`alpha.rs`, `wide.txt`, `sub/deep.py`,
-  `long.md`, `text.rs`, `emoji-view.txt`).
 - `hyper-oracle`: HyperLayout, the production engine, held to the
   oracle-backed fold bit-for-bit (records, host and device Pass 2) over the
   fixture corpus, `g-pick-repo`, `g-cluster-repo` and the chunk-cut fixtures.

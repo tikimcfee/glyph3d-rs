@@ -8,7 +8,7 @@
 //! finishes, so a run reads the same as a serial one. A gate starts when
 //! every earlier gate that provides an artifact it `needs` has finished (the
 //! order `validate` holds the manifest to), and never beside a gate either
-//! one declares `apart_from` (a measured contention: the GPU gates beside
+//! one declares `apart_from` (a measured contention: the GPU gate beside
 //! cargo-test's GPU binaries). Nothing else is ordered here: cargo's lock
 //! orders the cargo gates that share `target/`.
 
@@ -206,17 +206,16 @@ mod tests {
                 .map(|&j| gates[j].name.as_str())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(named("reference-port"), ["committed-artifacts"]);
         assert_eq!(named("hyper-oracle"), ["committed-artifacts"]);
         assert!(named("pixel-ab").is_empty());
         assert!(named("cargo-test").is_empty());
     }
 
-    /// The measured contention, as declared: the GPU gates never beside
-    /// cargo-test, either way round, and beside each other freely;
+    /// The measured contention, as declared: the GPU gate never beside
+    /// cargo-test, either way round;
     /// hyper-oracle, CPU-only since the Visible tier went, beside anything.
     #[test]
-    fn the_gpu_gates_stay_apart_from_cargo_test_only() {
+    fn the_gpu_gate_stays_apart_from_cargo_test_only() {
         let m = load().expect("build.toml loads");
         let g = |name: &str| {
             m.gate
@@ -224,17 +223,9 @@ mod tests {
                 .find(|g| g.name == name)
                 .expect("a declared gate")
         };
-        for name in ["pixel-ab", "pick-oracle"] {
-            assert!(
-                !may_overlap(g(name), g("cargo-test")),
-                "{name} beside cargo-test"
-            );
-            assert!(
-                !may_overlap(g("cargo-test"), g(name)),
-                "cargo-test beside {name}"
-            );
-        }
-        assert!(may_overlap(g("pixel-ab"), g("pick-oracle")));
+        assert!(!may_overlap(g("pixel-ab"), g("cargo-test")));
+        assert!(!may_overlap(g("cargo-test"), g("pixel-ab")));
+        assert!(may_overlap(g("pixel-ab"), g("hyper-oracle")));
         assert!(may_overlap(g("hyper-oracle"), g("cargo-test")));
         assert!(may_overlap(g("cargo-test"), g("cargo-clippy")));
     }

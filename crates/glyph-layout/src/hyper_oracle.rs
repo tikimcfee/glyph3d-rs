@@ -9,7 +9,7 @@
 //! after HyperLayout landed, so they pin whatever it does.
 //!
 //! THE REFERENCE is `fold::run_pipeline`: the serial fold, its decode and its
-//! sequence pass (`resolve_clusters`), the form `--fixture-fold` holds
+//! sequence pass (`resolve_clusters`), the form `fixture::parity` holds
 //! BIT-EXACT to the oracle over all 26 `.pipe.bin` fixtures (cluster-keycap,
 //! the ASCII-led sequence class, among them). Its records are compacted into
 //! instances and placements by `layout::compact_records_into`, the seam's one
@@ -26,7 +26,7 @@
 //!   under test here, and the oracle never saw the atlas trie;
 //! - `fold::{rows_for_line, wrap_segment_of, wrap_row_of}`, which HyperLayout
 //!   borrows from the fold. Those are the REFERENCE's own functions, held to
-//!   the oracle by `--fixture-fold`; a fault in them reddens reference-port
+//!   the oracle by `fixture::parity`; a fault in them fails those tests
 //!   and stays invisible here (`phantom-row` is the measured example).
 //!
 //! What the sides do NOT share, and therefore what this sees: HyperLayout's

@@ -15,8 +15,13 @@ pub enum CliCommand {
     GenerateCompletion { shell: clap_complete::Shell },
     /// Inspect and print GPU device profile / key, then exit.
     GpuInfo(GpuInfoMode),
-    /// Reference port parity check over .pipe.bin fixtures.
-    Fixture(FixtureTask),
+    /// HyperLayout vs the oracle-backed fold; the mode and the tab width apply to directory and
+    /// text inputs (fixtures carry their own).
+    HyperOracle(
+        Vec<PathBuf>,
+        glyph_text::fold::ClusterMode,
+        glyph_text::fold::TabWidth,
+    ),
     /// Headless repo scan, layout, and statistics measurement without a GPU.
     RepoScanOnly {
         dir: PathBuf,
@@ -34,21 +39,6 @@ pub enum CliCommand {
 pub enum GpuInfoMode {
     Key,
     Profile,
-}
-
-/// Fixture parity tasks.
-#[derive(Debug, Clone)]
-pub enum FixtureTask {
-    Reference(Vec<PathBuf>),
-    Trie(Vec<PathBuf>),
-    Fold(Vec<PathBuf>),
-    /// HyperLayout vs the oracle-backed fold; the mode and the tab width
-    /// apply to directory and text inputs (fixtures carry their own).
-    HyperOracle(
-        Vec<PathBuf>,
-        glyph_text::fold::ClusterMode,
-        glyph_text::fold::TabWidth,
-    ),
 }
 
 /// Execution plan for rendering a scene.
@@ -105,22 +95,12 @@ impl Cli {
             return CliCommand::GpuInfo(GpuInfoMode::Profile);
         }
 
-        // Fixture parity tasks
-        if !self.fixture_reference.is_empty() {
-            return CliCommand::Fixture(FixtureTask::Reference(self.fixture_reference.clone()));
-        }
-        if !self.fixture_trie.is_empty() {
-            return CliCommand::Fixture(FixtureTask::Trie(self.fixture_trie.clone()));
-        }
-        if !self.fixture_fold.is_empty() {
-            return CliCommand::Fixture(FixtureTask::Fold(self.fixture_fold.clone()));
-        }
         if !self.hyper_oracle_check.is_empty() {
-            return CliCommand::Fixture(FixtureTask::HyperOracle(
+            return CliCommand::HyperOracle(
                 self.hyper_oracle_check.clone(),
                 self.cluster_mode,
                 self.resolved_tab_width(),
-            ));
+            );
         }
 
         if self.repo_scan_only {

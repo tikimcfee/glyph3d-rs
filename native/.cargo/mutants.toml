@@ -27,30 +27,9 @@
 #   the tree, and this repo has twice had `git add -A` commit things nobody
 #   intended.
 #
-# WHY THE EXCLUSIONS — the finding that decides how much this tool is worth:
-#
-#   cargo-mutants runs ONLY `cargo test`, and cargo test is not this repo's main
-#   verification surface. diff_full_fold / diff_scan / diff_bake are pub fns
-#   driven by the BINARY from tools/check-fixture-parity.sh; no #[test] calls
-#   them. So the whole 1.87M-lane bit-exact corpus is invisible to it.
-#
-#   Measured: `Slots::advance -> 0.0` in fold.rs is missed by all 85 tests and
-#   reddens reference-port on 17/17 fixtures. Same for `/ -> %` in bake.rs's
-#   prefix_at: cargo test green, --fixture-bake red with 42 disagreements.
-#   Survivors in the files below are COVERED CODE SEEN THROUGH THE WRONG LENS,
-#   not test gaps. Excluding them takes the run from ~3350 mutants (~9.3 h,
-#   serial, unparallelisable under --in-place) to ~270 (~45 min) and leaves a
-#   survivor list small enough to triage by hand.
 exclude_globs = [
-  # Covered by the --fixture-* and --repo-verify instruments, which cargo test
-  # never runs. Their gates were retired 2026-09-30 and nothing runs them now
-  # (AGENTS.md, "Retired"); re-gating them makes this exclusion honest again.
-  "src/fold.rs", "src/scan.rs", "src/bake.rs", "src/fixture.rs", "src/text.rs",
-  "src/glyph_trie.rs",
-  # Zero #[test] in these; only the four-view pixel A/B sees them.
-  # Measured 100% survival — pure noise.
-  "src/glyph_scene.rs", "src/windowed.rs", "src/offscreen.rs",
-  "src/scene.rs", "src/repo.rs", "src/atlas.rs",
+  # No #[test] in it; only the pixel A/B sees it. Measured 100% survival, pure noise.
+  "src/windowed.rs",
 ]
 
 # What is LEFT is the narrow slice where cargo test genuinely is the last line

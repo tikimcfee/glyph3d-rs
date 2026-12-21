@@ -105,7 +105,7 @@ The Rust-side pins stay — declared count in build.toml and hard pin in the
 test suite are two independent witnesses, not duplicate coverage. Blind to
 whether the oracle is *correct* — it proves reproducibility, not truth. And
 it only proves the corpus is what it was: whether the Rust layout still
-AGREES with the corpus is the job of the reference-port gate (below).
+AGREES with the corpus is cargo-test's job (`fixture::parity`, below).
 
 **atlas-verify** (`tools/verify_atlas.py`, gated 2026-10-11). The other half
 of what the atlas MEANS: the curve texture (header, width, two texels per
@@ -244,44 +244,28 @@ because the pin that keeps the fixture corpus from silently shrinking
 (`native/src/fixture.rs`, 26 pipe, worded "update deliberately") lives inside
 this check.
 
-**pick-oracle** (`tools/check-pick-oracle.sh`). Scripted picks and pixel-ray
-round trips from the native binary against an independent Python fold oracle.
-Red on any pick resolving to the wrong record. Since 2026-09-10 it also probes
-`native/fixtures/emoji-view.txt`: a row/col pick never sees a glyph's advance
-(col is a leader count on both sides), so the emoji probes are pixel-ray
-round trips on a double-advance cell and on the cell two leaders AFTER it —
-the place a mis-sized rect would put the ray in the wrong glyph. The oracle
-itself knows nothing of advances, which is why it is a witness here. One
-mechanical caution: under `set -euo pipefail` an oracle that exits nonzero
-inside a command substitution aborts the script mid-run. The wrapper still
-reports FAIL, but every check after the abort point silently did not run.
-Blind to pick paths outside the scripted set.
+Two gates of their own became tests in this check on 2026-12-21:
 
-**reference-port** (`tools/check-fixture-parity.sh`; re-gated 2026-10-09).
-The Rust layout forms against the JS oracle's recorded answers, three halves,
-with the volumes they clear — quote these when you change it, because a count
-that quietly drops is how this check would go vacuous without going red:
-`--fixture-trie` (26 fixtures, 23,552 trie entries rebuilt from bytes),
-`--fixture-fold` (the serial fold, 155,222 leaders, 1,874,328 per-byte lanes
-bit-exact) and `--fixture-reference` (text.rs over its domain: 4 fixtures,
-5,332 records). The script declares the corpus size (26) and refuses any
-other; the reference fails if nothing was in domain. Red on any lane that
-differs. (The scan form and the bake, `scan.rs`/`bake.rs`, held here until
-2026-10-26, were deleted: nothing shipped them; the scan was the retired GPU
-compute layout's dispatch structure.) `phantom-row` and `advance-zeroed` prove it reddens
-through the fold, `fixture-deleted` that a shrunken corpus is refused. Blind
-to the engines that SHIP — these are `fold.rs`/`text.rs` and the trie,
-not HyperLayout — to the atlas trie (each fixture carries its own
-synthetic one), and silently to the 22 fixtures outside text.rs's domain. The
-parse is checked only through the lanes computed from it: the second loader
-it was once diffed against (Mojo) is retired.
+- **Picks** (was `pick-oracle`): `crates/glyph-engine/tests/picks.rs`. Every cell of the small
+  files and a spread over `wide.txt`, by row and column in both wrap modes, and clicks through a
+  camera's ray on `alpha.rs`, `long.md` and `emoji-view.txt`, where a click on an emoji's right half
+  and on the character after it catch a cell of the wrong width. The expected character comes from
+  `str`'s lines and characters, and the pixel from a pinhole camera written in the test. Needs no
+  GPU. Blind to occlusion between wrapped depths, and to a scaled or moved file.
+- **The recorded corpus** (was `reference-port`): `fixture::parity` in `glyph-layout`. The JS
+  engine's answers over the 26 fixtures, with the volumes pinned in the tests: 23,552 trie entries
+  rebuilt from bytes, the serial fold's 1,874,328 per-byte lanes over 155,222 leaders bit-exact,
+  and `text.rs`'s independent fold over its domain (4 fixtures, 5,332 records). Blind to the engine
+  that SHIPS (these are `fold.rs`, `text.rs` and the trie, not HyperLayout: hyper-oracle's job), to
+  the atlas trie (each fixture carries its own synthetic one), and to the parse except through the
+  lanes computed from it.
 
 **hyper-oracle** (`--hyper-oracle-check`, `native/src/hyper_oracle.rs`; new
 2026-10-09; **green** since the C10/C13 fix the same day, and over the paged
 fixtures too since the C14 fix, dd6fe01). HyperLayout —
 the production layout engine — against an oracle-backed reference:
 `fold::run_pipeline` (decode, sequence pass, fold, paginate — the form
-reference-port holds bit-exact to the oracle), its records compacted by
+`fixture::parity` holds bit-exact to the oracle), its records compacted by
 `layout::compact_records_into` and diffed through `layout::diff_backends`
 plus a per-record tally that names the byte and both glyph ids. Four tiers:
 records (HyperLayout's recording path), host instances and placements (its
@@ -321,7 +305,7 @@ on the common path. What the two sides SHARE, and this therefore cannot see: the
 (`TrieTable::lookup`, `fu_to_world` — the fixtures' own tries are world-unit
 and HyperLayout resolves font units, so the oracle has never seen the atlas
 trie), and `fold::{rows_for_line, wrap_segment_of, wrap_row_of}`, which
-HyperLayout borrows from the reference (reference-port fences those:
+HyperLayout borrows from the reference (cargo-test's `fixture::parity` fences those:
 `phantom-row` reddens it and leaves this gate's count unmoved). Also blind to
 the device path past the emitter (the staging copy, buffer chunking), the
 Derived field's vertex-stage Y/Z, and the Pass 1 prefetch. Two paging

@@ -200,21 +200,9 @@ pub struct Cli {
         help_heading = HEADING_DEV_SWITCHES
     )]
     pub zoom: f32,
-    /// Fixture parity: lay each .pipe.bin with the CPU reference fold and diff
-    /// BIT-EXACT against the oracle's own expected lanes, then exit.
-    #[arg(long, value_name = "PATH", num_args = 1.., help_heading = HEADING_DEV_SWITCHES)]
-    pub fixture_reference: Vec<PathBuf>,
-    /// Trie rebuild: rebuild each .pipe.bin's trie from its own bytes with the
-    /// ported GlyphTrie and diff against the trie the oracle stored, then exit.
-    #[arg(long, value_name = "PATH", num_args = 1.., help_heading = HEADING_DEV_SWITCHES)]
-    pub fixture_trie: Vec<PathBuf>,
-    /// Full fold: run the ported serial fold over each .pipe.bin and compare
-    /// EVERY lane of EVERY byte plus boxes and the batch union, then exit.
-    #[arg(long, value_name = "PATH", num_args = 1.., help_heading = HEADING_DEV_SWITCHES)]
-    pub fixture_fold: Vec<PathBuf>,
     /// HyperLayout against the oracle-backed fold: lay each input out with the
-    /// production engine and with `fold.rs` (held to the JS oracle by
-    /// `--fixture-fold`), diff records, instances and placements bit-exact,
+    /// production engine and with `fold.rs` (held to the
+    /// recorded corpus by `glyph-layout`'s tests), diff records, instances and placements bit-exact,
     /// then exit. Inputs: `.pipe.bin` fixtures (their bytes and item params),
     /// directories (walked as `--load-repo` walks them, in `--cluster-mode`),
     /// or single text files.
@@ -323,8 +311,8 @@ pub struct RawOps {
 
 /// Whether this run looks for a personal `launch_config.toml` on its own.
 /// Only an interactive run does. Screenshot runs never do, and neither does
-/// any run that checks or measures (`--repo-scan-only`, the
-/// `--fixture-*` and `--hyper-oracle-check` instruments,
+/// any run that checks or measures (`--repo-scan-only`,
+/// `--hyper-oracle-check`,
 /// `--gpu-key` / `--gpu-profile`, `--generate`): every gate launches the
 /// binary as one of these, and a personal override (a color, a wrap mode, a
 /// field mode) must not reach what a gate compares. Until 2026-10-10 only
@@ -335,9 +323,6 @@ pub(crate) fn discovers_launch_config(cli: &Cli) -> bool {
         || cli.gpu_key
         || cli.gpu_profile
         || cli.generate.is_some()
-        || !cli.fixture_reference.is_empty()
-        || !cli.fixture_trie.is_empty()
-        || !cli.fixture_fold.is_empty()
         || !cli.hyper_oracle_check.is_empty();
     cli.screenshot.is_none() && !checks
 }

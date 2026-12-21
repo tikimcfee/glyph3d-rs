@@ -256,7 +256,7 @@ fn tab_width_parses_rides_along_and_refuses_what_cannot_lay_out() {
     };
     assert_eq!(tab_width.cells(), 2, "the flag reaches the file's recipe");
     let cli = parse(&["--hyper-oracle-check", "some/dir", "--tab-width", "3"]);
-    let CliCommand::Fixture(FixtureTask::HyperOracle(_, _, tab_width)) = cli.action() else {
+    let CliCommand::HyperOracle(_, _, tab_width) = cli.action() else {
         panic!("--hyper-oracle-check")
     };
     assert_eq!(tab_width.cells(), 3);
@@ -891,15 +891,10 @@ fn cli_action_dispatch_variants() {
         CliCommand::GpuInfo(GpuInfoMode::Profile)
     ));
 
-    // 3. Fixture
-    let cli = parse(&["--fixture-fold", "a.bin"]);
-    assert!(matches!(
-        cli.action(),
-        CliCommand::Fixture(FixtureTask::Fold(_))
-    ));
+    // 3. The layout check
     let cli = parse(&["--hyper-oracle-check", "a.pipe.bin", "some/dir"]);
     match cli.action() {
-        CliCommand::Fixture(FixtureTask::HyperOracle(paths, mode, tab_width)) => {
+        CliCommand::HyperOracle(paths, mode, tab_width) => {
             assert_eq!(paths.len(), 2);
             assert_eq!(
                 mode,
@@ -1025,9 +1020,6 @@ fn check_runs_never_discover_launch_config() {
             "--repo-scan-only",
         ][..],
         &["--load-repo", "r", "--repo-scan-only"],
-        &["--fixture-trie", "f"],
-        &["--fixture-fold", "f"],
-        &["--fixture-reference", "f"],
         &["--hyper-oracle-check", "f"],
         &["--gpu-key"],
         &["--gpu-profile"],

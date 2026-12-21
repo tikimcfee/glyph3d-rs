@@ -24,7 +24,7 @@ pub(crate) struct Settings {
     /// The longest any one process a gate runs may take, in seconds: each
     /// test binary (cargo-test, and each test target `test --relax` runs),
     /// each golden render (pixel-ab), each `kind = "cmd"` gate's
-    /// command (pick-oracle, reference-port, hyper-oracle, ...). Past it the
+    /// command (hyper-oracle, atlas-verify, ...). Past it the
     /// process is killed with everything under it and its gate goes red
     /// naming it (2026-11-01, `bounded.rs`). 1..=86400.
     pub(crate) process_timeout_secs: u32,

@@ -28,16 +28,13 @@ Hand-editing a generated file buys a failure on the next run. Regenerate instead
 (`python3 tools/gen_schema.py`,
 `node tools/export-atlas.mjs`; `pixi run gen-schema` is the first).
 
-**Which language a thing is written in is a correctness decision, not taste.**
-Code that produces or checks an ANSWER stays in its own language, deliberately:
-`tools/g_pick_oracle.py` computes a fold independently and adjudicates the Rust
-against it, and the vendored JS produces the corpus's expected values. Port
-either to Rust and it becomes a second Rust implementation that can share a
-fault with the thing it validates — the check would stay green and stop meaning
-anything. Machinery that merely RUNS things has no such claim on its language:
-the mutation harness edits a file, runs a check and matches a string, so it
-moved from Python into `glyph` without argument. Ask which one you are holding
-before you rewrite it.
+**A checker shares no code with what it checks.** Tests are Rust, beside the code they hold. What
+keeps one honest is where its expected answer comes from: worked out in the test from the standard
+library or from the definition (`crates/glyph-engine/tests/picks.rs` finds a cell's character with
+`str::lines` and `chars`, never the fold), or read from data recorded elsewhere (the JS engine's
+answers in `engine/fixtures/`). An expected value computed by the function under test, or by a
+helper the two share, stays green through any fault in it. (Until 2026-12-21 the rule was that a
+checker stays in its own language, with a Python fold for picks; the port it guarded is long done.)
 
 **The JS repo this engine was ported from (glyph3d-js) is read-only history.** It is
 the JS oracle this engine was ported from, now retired: `tools/vendor/ref` and

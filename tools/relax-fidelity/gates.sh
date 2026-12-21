@@ -23,9 +23,6 @@ HO=(native/fixtures/cubecl-fork native/fixtures/g-cluster-repo native/fixtures/o
 declare -A dir env args
 add() { dir[$1]=$2; env[$1]=$3; args[$1]=$4; names+=("$1"); }
 names=()
-add trie      . "" "--fixture-trie ${FIX[*]}"
-add fold      . "" "--fixture-fold ${FIX[*]}"
-add reference . "" "--fixture-reference ${FIX[*]}"
 add ho-leader . "" "--hyper-oracle-check ${HO[*]} --cluster-mode leader"
 add ho-strict . "GLYPH_HYPER_ORACLE_STRICT=1" "--hyper-oracle-check ${FIX[*]} ${HO[*]}"
 add ho-tab4   . "GLYPH_HYPER_ORACLE_STRICT=1" "--hyper-oracle-check native/fixtures/tab-stops native/fixtures/g-cluster-repo native/fixtures/g-pick-repo --tab-width 4"

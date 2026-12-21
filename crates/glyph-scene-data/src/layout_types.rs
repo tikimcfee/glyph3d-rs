@@ -1147,7 +1147,7 @@ mod tests {
     /// How this reduction relates to the ENGINE's per-item box, which is a
     /// different computation and deliberately not the same number.
     ///
-    /// `fold::bounds_range` (verified against the corpus by `--fixture-fold`)
+    /// `fold::bounds_range` (held to the corpus by `glyph-layout`'s `fixture::parity`)
     /// seeds at ±infinity and measures
     /// only what is there. `page` seeds at the ORIGIN, so it always contains
     /// (0,0,0) whether or not a glyph does. They therefore disagree by the seed
