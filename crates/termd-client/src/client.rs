@@ -22,9 +22,9 @@ use crate::frame::{self, ty, Frame, FrameDecoder};
 use crate::msg::{
     Capture, CaptureReply, Create, CreateReply, Empty, EndedInfo, Event as WireEvent, HandleOnly,
     Hello, Key, Kill, ListReply, Mode, Mouse, Op, OwnerInfo, Paste, Release, ReleaseReply,
-    RepaintOp, ReplyHead, Request, Resize, Role, SetLabel, SetLabelReply, Size, StateEvent,
-    StatusFollow, StatusFollowReply, Subscribe, SubscribeReply, Suspend, SyncReply, Take,
-    TakeReply, TermInfo, TerminalChange, TerminalsFollowReply, Upgrade, UpgradeReply,
+    RepaintOp, ReplyHead, Request, Resize, Role, SetLabel, SetLabelReply, SetPace, Size,
+    StateEvent, StatusFollow, StatusFollowReply, Subscribe, SubscribeReply, Suspend, SyncReply,
+    Take, TakeReply, TermInfo, TerminalChange, TerminalsFollowReply, Upgrade, UpgradeReply,
     View as WireView, ViewReply, Viewport, Welcome, WireError, WriterInfo, WrittenReply, PROTO,
 };
 use crate::paths::{self, Target};
@@ -71,9 +71,9 @@ pub trait WelcomeExt {
     fn has_feature(&self, feature: &str) -> bool;
 
     /// Whether this daemon streams screens (`Mode::Cells`) the way this client reads them:
-    /// feature `cells`, at protocol 1.14 or newer, where the daemon sends a subscriber its next
-    /// screen frame only when the subscriber has granted it one ([`TermdHandle::credit`]).
-    /// Subscribing or reconnecting a cells handle against an older daemon is an error.
+    /// feature `cells` at protocol 1.15 or newer (leading-edge `pace_hz` token bucket + IO
+    /// sliding-window [`TermdHandle::credit`]). Subscribing or reconnecting a cells handle
+    /// against an older daemon is an error.
     fn paces_cells(&self) -> bool;
 }
 
@@ -84,11 +84,11 @@ impl WelcomeExt for Welcome {
 
     fn paces_cells(&self) -> bool {
         self.has_feature("cells")
-            && (self.proto[0] > 1 || (self.proto[0] == 1 && self.proto[1] >= 14))
+            && (self.proto[0] > 1 || (self.proto[0] == 1 && self.proto[1] >= 15))
     }
 }
 
-/// Constructs a `Mode::Raw` [`Subscribe`] request with all 1.9/1.10 optional fields unset.
+/// Constructs a `Mode::Raw` [`Subscribe`] request with all 1.9/1.10/1.15 optional fields unset.
 pub fn subscribe_raw(id: impl Into<String>, role: Role) -> Subscribe {
     Subscribe {
         id: id.into(),
@@ -105,17 +105,21 @@ pub fn subscribe_raw(id: impl Into<String>, role: Role) -> Subscribe {
         state_events: None,
         suspended: None,
         last_created_at: None,
+        pace_hz: None,
     }
 }
 
-/// Constructs a protocol 1.11 `Mode::Cells` [`Subscribe`] request (feature `cells`): the daemon
-/// pushes binary `CELLS` frames ([`Event::Cells`]) instead of `OUTPUT`/`REPAINT`.
+/// Constructs a protocol 1.15 `Mode::Cells` [`Subscribe`] request (features `cells`, `pace`):
+/// the daemon pushes binary `CELLS` frames ([`Event::Cells`]) paced at `pace_hz` (`1..=1000`,
+/// daemon default `60` when `None`) over an IO sliding window replenished via
+/// [`TermdHandle::credit`].
 ///
 /// `history_rows` stays unset (the daemon ignores it for `cells`; scrollback is pulled with
 /// `Op::View`) and `flow` keeps the daemon's role-based default.
-pub fn subscribe_cells(id: impl Into<String>, role: Role) -> Subscribe {
+pub fn subscribe_cells(id: impl Into<String>, role: Role, pace_hz: Option<u16>) -> Subscribe {
     Subscribe {
         mode: Mode::Cells,
+        pace_hz,
         ..subscribe_raw(id, role)
     }
 }
@@ -124,8 +128,8 @@ pub fn subscribe_cells(id: impl Into<String>, role: Role) -> Subscribe {
 pub trait SubscribeExt {
     /// Builds a `Mode::Raw` [`Subscribe`] request with all optional fields unset.
     fn raw(id: impl Into<String>, role: Role) -> Subscribe;
-    /// Builds a `Mode::Cells` [`Subscribe`] request with all optional fields unset.
-    fn cells(id: impl Into<String>, role: Role) -> Subscribe;
+    /// Builds a `Mode::Cells` [`Subscribe`] request with optional `pace_hz`.
+    fn cells(id: impl Into<String>, role: Role, pace_hz: Option<u16>) -> Subscribe;
 }
 
 impl SubscribeExt for Subscribe {
@@ -133,8 +137,8 @@ impl SubscribeExt for Subscribe {
         subscribe_raw(id, role)
     }
 
-    fn cells(id: impl Into<String>, role: Role) -> Subscribe {
-        subscribe_cells(id, role)
+    fn cells(id: impl Into<String>, role: Role, pace_hz: Option<u16>) -> Subscribe {
+        subscribe_cells(id, role, pace_hz)
     }
 }
 
@@ -559,6 +563,8 @@ struct TrackedSub {
     /// (`is_suspended = handle_suspended || conn_suspended`).
     handle_suspended: bool,
     last_created_at: Option<u64>,
+    /// Leading-edge `pace_hz` requested for `Mode::Cells` (replayed across reconnects).
+    pace_hz: Option<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -601,6 +607,7 @@ enum PendingEffect {
         state_events: bool,
         suspended: bool,
         last_created_at: Option<u64>,
+        pace_hz: Option<u16>,
     },
     Unsubscribe {
         handle: u32,
@@ -613,6 +620,11 @@ enum PendingEffect {
         handle: Option<u32>,
         all: bool,
         suspended: bool,
+    },
+    SetPace {
+        handle: Option<u32>,
+        all: bool,
+        hz: u16,
     },
     StatusFollow {
         interval_ms: Option<u64>,
@@ -822,6 +834,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::Sync(_) => "sync",
         Op::Suspend(_) => "suspend",
         Op::SetLabel(_) => "set_label",
+        Op::SetPace(_) => "set_pace",
     }
 }
 
@@ -861,6 +874,9 @@ impl TermdHandle {
 
         let started = Instant::now();
         self.wait_until_writable()?;
+        if sub_opts.mode == Mode::Cells {
+            require_cells_1_15(&self.welcome())?;
+        }
         let mut burst = Burst::default();
         let create = Op::Create(create_opts.clone());
         let created = self.stage(&mut burst, create, PendingEffect::None)?;
@@ -901,9 +917,17 @@ impl TermdHandle {
         self.subscribe_with(&opts)
     }
 
-    /// Subscribes with explicit [`Mode`], [`Flow`](crate::Flow), and 1.9/1.10 options.
+    /// Subscribes with explicit [`Mode`], [`Flow`](crate::Flow), and 1.9/1.10/1.15 options.
+    ///
+    /// `Mode::Cells` requires a daemon advertising [`WelcomeExt::paces_cells`] (feature `cells`
+    /// at protocol `1.15` or newer); older daemons are refused with an upgrade error before any
+    /// request is written.
     pub fn subscribe_with(&self, opts: &Subscribe) -> Result<Subscription, Error> {
         paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
+        if opts.mode == Mode::Cells {
+            self.wait_until_writable()?;
+            require_cells_1_15(&self.welcome())?;
+        }
         self.request_with_effect(Op::Subscribe(opts.clone()), subscribe_pending_effect(opts))
     }
 
@@ -974,6 +998,44 @@ impl TermdHandle {
                 handle: req.handle,
                 all: req.all.unwrap_or(false),
                 suspended: req.suspended,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// (1.15, feature `pace`) Updates the leading-edge frame-rate cap (`1..=1000` Hz) for a
+    /// single `Mode::Cells` handle. Stored in the client's subscription table and replayed across
+    /// reconnects.
+    pub fn set_pace(&self, handle: u32, hz: u16) -> Result<(), Error> {
+        let _: Empty = self.request_with_effect(
+            Op::SetPace(SetPace {
+                handle: Some(handle),
+                all: None,
+                hz,
+            }),
+            PendingEffect::SetPace {
+                handle: Some(handle),
+                all: false,
+                hz,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// (1.15, feature `pace`) Updates the leading-edge frame-rate cap (`1..=1000` Hz) for every
+    /// currently subscribed handle on this connection (`all: true`). Stored on each tracked
+    /// handle and replayed across reconnects.
+    pub fn set_pace_all(&self, hz: u16) -> Result<(), Error> {
+        let _: Empty = self.request_with_effect(
+            Op::SetPace(SetPace {
+                handle: None,
+                all: Some(true),
+                hz,
+            }),
+            PendingEffect::SetPace {
+                handle: None,
+                all: true,
+                hz,
             },
         )?;
         Ok(())
@@ -1138,20 +1200,26 @@ impl TermdHandle {
         Ok(())
     }
 
-    /// Grants the daemon one more screen frame on each of `handles` (`CREDIT`, protocol 1.14):
-    /// the subscriber has shown what it was sent. One write for all of them, and no answer.
+    /// Replenishes the daemon's IO sliding window (`CREDIT`, protocol 1.15) by `count` frames for
+    /// each `(handle, count)` entry in `grants`. One write for all of them, and no answer.
     ///
-    /// While the connection is down the grants are dropped, not kept: a subscription that is
-    /// put back starts with a grant of the daemon's own. Only for the handles of `Mode::Cells`
-    /// subscriptions (protocol 1.14, [`WelcomeExt::paces_cells`]); a reconnect with a cells
-    /// handle refuses an older daemon before installing its writer, so no `CREDIT` can reach one.
-    pub fn credit(&self, handles: &[u32]) -> Result<(), Error> {
-        if handles.is_empty() || !self.is_writable() {
+    /// Entries with `count == 0` are skipped; counts larger than `u16::MAX` are chunked across
+    /// multiple `CREDIT` frames (`add >= 1`). While the connection is down the acks are dropped,
+    /// not kept: a re-subscribed handle starts with a fresh daemon window.
+    pub fn credit(&self, grants: &[(u32, u32)]) -> Result<(), Error> {
+        if grants.is_empty() || !self.is_writable() {
             return Ok(());
         }
-        let mut burst = Vec::with_capacity(handles.len() * (frame::HEADER_LEN + 2));
-        for &handle in handles {
-            burst.extend_from_slice(&frame::encode_credit(handle, 1));
+        let mut burst = Vec::with_capacity(grants.len() * (frame::HEADER_LEN + 2));
+        for &(handle, mut count) in grants {
+            while count > 0 {
+                let add = count.min(u32::from(u16::MAX)) as u16;
+                burst.extend_from_slice(&frame::encode_credit(handle, add));
+                count -= u32::from(add);
+            }
+        }
+        if burst.is_empty() {
+            return Ok(());
         }
         let mut writer_guard = self.shared.writer.locked();
         let Some(stream) = writer_guard.as_mut() else {
@@ -1499,6 +1567,17 @@ impl TermdHandle {
     }
 }
 
+fn require_cells_1_15(welcome: &Welcome) -> Result<(), Error> {
+    if welcome.paces_cells() {
+        return Ok(());
+    }
+    Err(Error::Protocol(format!(
+        "g3d-termd {:?} ({}) does not support protocol 1.15 paced cells (feature \"cells\" at \
+         protocol 1.15): upgrade it, or subscribe raw",
+        welcome.proto, welcome.daemon
+    )))
+}
+
 fn subscribe_pending_effect(opts: &Subscribe) -> PendingEffect {
     PendingEffect::Subscribe {
         id: opts.id.clone(),
@@ -1510,6 +1589,7 @@ fn subscribe_pending_effect(opts: &Subscribe) -> PendingEffect {
         state_events: opts.state_events.unwrap_or(false),
         suspended: opts.suspended.unwrap_or(false),
         last_created_at: opts.last_created_at,
+        pace_hz: opts.pace_hz,
     }
 }
 
@@ -2550,15 +2630,16 @@ impl<'a> Restore<'a> {
     /// The request that puts `tracked` back, in terms this daemon understands.
     ///
     /// A `Mode::Cells` handle is never downgraded to `Mode::Raw`: if the reconnected daemon does
-    /// not stream cells by credit ([`WelcomeExt::paces_cells`], protocol 1.14), the restore fails
+    /// not support protocol 1.15 paced cells ([`WelcomeExt::paces_cells`]), the restore fails
     /// fatally before any subscribe is written.
     fn resubscribe(&self, tracked: &TrackedSub) -> Result<Subscribe, DisconnectFatal> {
         if tracked.mode == Mode::Cells && !self.welcome.paces_cells() {
             return Err(DisconnectFatal::new(
                 None,
                 format!(
-                    "re-subscribe `{}` failed: g3d-termd {:?} ({}) does not stream cells by \
-                     credit (feature \"cells\" at protocol 1.14): upgrade it, or subscribe raw",
+                    "re-subscribe `{}` failed: g3d-termd {:?} ({}) does not support protocol \
+                     1.15 paced cells (feature \"cells\" at protocol 1.15): upgrade it, or \
+                     subscribe raw",
                     tracked.id, self.welcome.proto, self.welcome.daemon
                 ),
             ));
@@ -2591,6 +2672,7 @@ impl<'a> Restore<'a> {
             suspended: (tracked.handle_suspended && self.welcome.has_feature("suspend"))
                 .then_some(true),
             last_created_at: tracked.last_created_at,
+            pace_hz: tracked.pace_hz.filter(|_| tracked.mode == Mode::Cells),
         })
     }
 
@@ -2751,6 +2833,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
             state_events,
             suspended,
             last_created_at,
+            pace_hz,
         } => {
             if let Ok(payload) = outcome {
                 if let Ok(sub) = serde_json::from_slice::<Subscription>(payload) {
@@ -2768,6 +2851,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
                             state_events,
                             handle_suspended: suspended,
                             last_created_at: sub.created_at.or(last_created_at),
+                            pace_hz,
                         },
                     );
                 }
@@ -2799,6 +2883,20 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
                 } else if let Some(h) = handle {
                     if let Some(tracked) = table.by_handle.get_mut(&h) {
                         tracked.handle_suspended = suspended;
+                    }
+                }
+            }
+        }
+        PendingEffect::SetPace { handle, all, hz } => {
+            if outcome.is_ok() {
+                let mut table = shared.subs.locked();
+                if all {
+                    for tracked in table.by_handle.values_mut() {
+                        tracked.pace_hz = Some(hz);
+                    }
+                } else if let Some(h) = handle {
+                    if let Some(tracked) = table.by_handle.get_mut(&h) {
+                        tracked.pace_hz = Some(hz);
                     }
                 }
             }
@@ -3394,6 +3492,7 @@ mod tests {
     fn cells_welcome(instance: &str, generation: u64) -> Welcome {
         let mut w = mock_welcome(instance, generation, 16 << 20);
         w.features.push("cells".into());
+        w.features.push("pace".into());
         w
     }
 
@@ -3450,10 +3549,11 @@ mod tests {
 
     #[test]
     fn subscribe_cells_builds_a_cells_request_without_history_or_flow() {
-        let sub = <Subscribe as SubscribeExt>::cells("t1", Role::Attach);
+        let sub = <Subscribe as SubscribeExt>::cells("t1", Role::Attach, None);
         assert_eq!(sub.mode, Mode::Cells);
         assert_eq!(sub.history_rows, None);
         assert_eq!(sub.flow, None);
+        assert_eq!(sub.pace_hz, None);
         assert_eq!(
             sub,
             Subscribe {
@@ -3464,6 +3564,12 @@ mod tests {
         let json = serde_json::to_value(Op::Subscribe(sub)).unwrap();
         assert_eq!(json["mode"], "cells");
         assert!(json.get("history_rows").is_none(), "{json}");
+        assert!(json.get("pace_hz").is_none(), "{json}");
+
+        let paced = subscribe_cells("t1", Role::Own, Some(120));
+        assert_eq!(paced.pace_hz, Some(120));
+        let paced_json = serde_json::to_value(Op::Subscribe(paced)).unwrap();
+        assert_eq!(paced_json["pace_hz"], 120);
     }
 
     #[test]
@@ -3531,7 +3637,7 @@ mod tests {
         let client =
             Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
         let sub = client
-            .subscribe_with(&subscribe_cells("t1", Role::Attach))
+            .subscribe_with(&subscribe_cells("t1", Role::Attach, None))
             .unwrap();
         assert_eq!(sub.handle, 7);
         let recv = || {
@@ -3580,16 +3686,17 @@ mod tests {
         crate::cells::encode_cells_payload(frame).unwrap()
     }
 
-    /// A daemon streams cells as this client reads them from protocol 1.14, where it waits to
-    /// be granted each screen frame.
+    /// A daemon streams cells the way this client reads them from protocol 1.15, where it paces
+    /// frames by `pace_hz` over an IO sliding window replenished via `CREDIT`.
     #[test]
-    fn a_daemon_paces_cells_from_protocol_1_14() {
+    fn a_daemon_paces_cells_from_protocol_1_15() {
         for (proto, has_cells, paces) in [
             ([1, 10], false, false),
             ([1, 13], true, false),
-            ([1, 14], false, false),
-            ([1, 14], true, true),
+            ([1, 14], true, false),
+            ([1, 15], false, false),
             ([1, 15], true, true),
+            ([1, 16], true, true),
             ([2, 0], true, true),
         ] {
             let mut w = mock_welcome("i", 1, 16 << 20);
@@ -3602,10 +3709,10 @@ mod tests {
         }
     }
 
-    /// `credit` writes one `CREDIT` frame of one for each handle, in the order given, and
-    /// nothing for no handles.
+    /// `credit` writes one `CREDIT` frame per `(handle, count)` entry in order, skips zero
+    /// counts, and chunks counts above `u16::MAX`.
     #[test]
-    fn credit_grants_one_frame_to_each_handle() {
+    fn credit_sends_per_handle_counts_skips_zero_and_chunks_above_u16_max() {
         let scratch = ScratchDir::new("credit");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let server = thread::spawn(move || {
@@ -3615,7 +3722,6 @@ mod tests {
             s.write_all(&frame::encode_json(ty::WELCOME, 0, &cells_welcome("i", 1)))
                 .unwrap();
             let mut seen = Vec::new();
-            // Two grants, then the ping that says nothing else came before it.
             loop {
                 let f = read_raw_frame(&mut s, &mut dec).unwrap();
                 if f.ty == ty::CREDIT {
@@ -3633,13 +3739,24 @@ mod tests {
         let client =
             Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
         client.credit(&[]).unwrap();
-        client.credit(&[3, 9]).unwrap();
+        client.credit(&[(5, 0)]).unwrap();
+        client
+            .credit(&[(3, 2), (4, 0), (9, 3), (7, u32::from(u16::MAX) + 5)])
+            .unwrap();
         client.ping().unwrap();
-        assert_eq!(server.join().unwrap(), [(3, Some(1)), (9, Some(1))]);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                (3, Some(2)),
+                (9, Some(3)),
+                (7, Some(u16::MAX)),
+                (7, Some(5)),
+            ]
+        );
     }
 
-    /// `credit` writes `CREDIT` unconditionally on a writable connection (no pre-1.14 version
-    /// guard under the writer lock) and drops grants once the connection is closed.
+    /// `credit` writes `CREDIT` unconditionally on a writable connection (no version guard under
+    /// the writer lock) and drops grants once the connection is closed.
     #[test]
     fn credit_writes_without_daemon_version_guard_and_drops_when_closed() {
         let scratch = ScratchDir::new("credit-unconditional");
@@ -3649,7 +3766,7 @@ mod tests {
             let mut dec = FrameDecoder::default();
             let _ = read_raw_frame(&mut s, &mut dec).unwrap();
             let mut old = cells_welcome("i", 1);
-            old.proto = [1, 13];
+            old.proto = [1, 14];
             s.write_all(&frame::encode_json(ty::WELCOME, 0, &old))
                 .unwrap();
             let mut seen = Vec::new();
@@ -3669,17 +3786,258 @@ mod tests {
         let client =
             Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
         assert!(!client.welcome().paces_cells());
-        client.credit(&[3]).unwrap();
+        client.credit(&[(3, 1)]).unwrap();
         client.ping().unwrap();
         let handle = client.handle();
         drop(client);
         assert_eq!(
             server.join().unwrap(),
             [(3, Some(1))],
-            "credit must write directly without a pre-1.14 version guard"
+            "credit must write directly without a version guard"
         );
         // After close, grants are silently dropped as a no-op.
-        handle.credit(&[3]).unwrap();
+        handle.credit(&[(3, 1)]).unwrap();
+    }
+
+    /// Subscribing `Mode::Cells` against a daemon older than 1.15 fails immediately with a 1.15
+    /// upgrade error before writing anything to the socket (both `subscribe_with` and
+    /// `create_and_subscribe`).
+    #[test]
+    fn subscribe_cells_to_daemon_older_than_1_15_fails_with_upgrade_error() {
+        let scratch = ScratchDir::new("cells-sub-old");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s, &mut dec).unwrap();
+            let mut old = cells_welcome("i", 1);
+            old.proto = [1, 14];
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &old))
+                .unwrap();
+            let mut saw = Vec::new();
+            while let Some(f) = read_raw_frame(&mut s, &mut dec) {
+                saw.push(f.ty);
+            }
+            saw
+        });
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let err1 = client
+            .subscribe_with(&subscribe_cells("t1", Role::Attach, Some(60)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err1.contains("1.15") && err1.contains("upgrade"),
+            "subscribe_with error missing 1.15/upgrade: {err1}"
+        );
+        let err2 = client
+            .create_and_subscribe(
+                &Create {
+                    id: "t2".into(),
+                    ..Create::default()
+                },
+                &subscribe_cells("t2", Role::Own, Some(120)),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err2.contains("1.15") && err2.contains("upgrade"),
+            "create_and_subscribe error missing 1.15/upgrade: {err2}"
+        );
+        drop(client);
+        assert!(
+            server.join().unwrap().is_empty(),
+            "daemon older than 1.15 must receive zero frames for refused cells requests"
+        );
+    }
+
+    /// `set_pace` and `set_pace_all` send `Op::SetPace`, update tracked subscriptions, and
+    /// replay `pace_hz` on `Mode::Cells` handles across `ERROR restart` reconnects (while never
+    /// sending `pace_hz` for `Mode::Raw` handles).
+    #[test]
+    fn set_pace_and_set_pace_all_replay_pace_hz_across_reconnect() {
+        let scratch = ScratchDir::new("pace-reconn");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (r1_tx, r1_rx) = mpsc::channel::<()>();
+        let (r2_tx, r2_rx) = mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            // Generation 1: subscribe t1 (cells, 90 Hz), t2 (cells, default), t3 (raw).
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec1 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &cells_welcome("inst-pace", 1),
+            ))
+            .unwrap();
+
+            let f1 = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
+            assert_eq!(v1["op"], "subscribe");
+            assert_eq!(v1["mode"], "cells");
+            assert_eq!(v1["pace_hz"], 90);
+            reply_subscribe(&mut s1, &v1, 1);
+
+            let f2 = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let v2: serde_json::Value = serde_json::from_slice(&f2.payload).unwrap();
+            assert_eq!(v2["op"], "subscribe");
+            assert_eq!(v2["mode"], "cells");
+            assert!(v2.get("pace_hz").is_none());
+            reply_subscribe(&mut s1, &v2, 2);
+
+            let f3 = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let v3: serde_json::Value = serde_json::from_slice(&f3.payload).unwrap();
+            assert_eq!(v3["op"], "subscribe");
+            assert_eq!(v3["mode"], "raw");
+            reply_subscribe(&mut s1, &v3, 3);
+
+            // Receive set_pace(1, 120).
+            let sp = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let spv: serde_json::Value = serde_json::from_slice(&sp.payload).unwrap();
+            assert_eq!(spv["op"], "set_pace");
+            assert_eq!(spv["handle"], 1);
+            assert!(spv.get("all").is_none());
+            assert_eq!(spv["hz"], 120);
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": spv["req"], "ok": true}),
+            ))
+            .unwrap();
+
+            r1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "upgrade1"),
+            ))
+            .unwrap();
+            drop(s1);
+
+            // Generation 2: reconnect burst must replay pace_hz=120 on t1, none on t2, none on t3.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            s2.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &cells_welcome("inst-pace", 2),
+            ))
+            .unwrap();
+            let mut burst2 = Vec::new();
+            for _ in 0..3 {
+                let f = read_raw_frame(&mut s2, &mut dec2).unwrap();
+                burst2.push(serde_json::from_slice::<serde_json::Value>(&f.payload).unwrap());
+            }
+            let b2_t1 = burst2.iter().find(|v| v["id"] == "t1").unwrap();
+            let b2_t2 = burst2.iter().find(|v| v["id"] == "t2").unwrap();
+            let b2_t3 = burst2.iter().find(|v| v["id"] == "t3").unwrap();
+            assert_eq!(b2_t1["pace_hz"], 120, "t1 must replay updated pace_hz");
+            assert!(b2_t2.get("pace_hz").is_none(), "t2 stays default: {b2_t2}");
+            assert!(
+                b2_t3.get("pace_hz").is_none(),
+                "raw t3 has no pace_hz: {b2_t3}"
+            );
+            reply_subscribe(&mut s2, b2_t1, 1);
+            reply_subscribe(&mut s2, b2_t2, 2);
+            reply_subscribe(&mut s2, b2_t3, 3);
+
+            // Receive set_pace_all(240).
+            let spa = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let spav: serde_json::Value = serde_json::from_slice(&spa.payload).unwrap();
+            assert_eq!(spav["op"], "set_pace");
+            assert!(spav.get("handle").is_none());
+            assert_eq!(spav["all"], true);
+            assert_eq!(spav["hz"], 240);
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": spav["req"], "ok": true}),
+            ))
+            .unwrap();
+
+            r2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            s2.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "upgrade2"),
+            ))
+            .unwrap();
+            drop(s2);
+
+            // Generation 3: both cells handles replay pace_hz=240; raw handle stays without pace_hz.
+            let (mut s3, _) = listener.accept().unwrap();
+            let mut dec3 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s3, &mut dec3).unwrap();
+            s3.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &cells_welcome("inst-pace", 3),
+            ))
+            .unwrap();
+            let mut burst3 = Vec::new();
+            for _ in 0..3 {
+                let f = read_raw_frame(&mut s3, &mut dec3).unwrap();
+                burst3.push(serde_json::from_slice::<serde_json::Value>(&f.payload).unwrap());
+            }
+            let b3_t1 = burst3.iter().find(|v| v["id"] == "t1").unwrap();
+            let b3_t2 = burst3.iter().find(|v| v["id"] == "t2").unwrap();
+            let b3_t3 = burst3.iter().find(|v| v["id"] == "t3").unwrap();
+            assert_eq!(b3_t1["pace_hz"], 240, "t1 must replay set_pace_all");
+            assert_eq!(b3_t2["pace_hz"], 240, "t2 must replay set_pace_all");
+            assert!(b3_t3.get("pace_hz").is_none(), "raw t3 must omit pace_hz");
+            reply_subscribe(&mut s3, b3_t1, 1);
+            reply_subscribe(&mut s3, b3_t2, 2);
+            reply_subscribe(&mut s3, b3_t3, 3);
+            let _ = read_raw_frame(&mut s3, &mut dec3);
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let s1 = client
+            .subscribe_with(&subscribe_cells("t1", Role::Attach, Some(90)))
+            .unwrap();
+        let s2 = client
+            .subscribe_with(&subscribe_cells("t2", Role::Attach, None))
+            .unwrap();
+        let s3 = client
+            .subscribe_with(&subscribe_raw("t3", Role::Attach))
+            .unwrap();
+        assert_eq!((s1.handle, s2.handle, s3.handle), (1, 2, 3));
+
+        client.set_pace(s1.handle, 120).unwrap();
+        r1_tx.send(()).unwrap();
+        loop {
+            if let Event::Reconnected {
+                generation: Some(2),
+                ..
+            } = client
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+            {
+                break;
+            }
+        }
+
+        client.set_pace_all(240).unwrap();
+        r2_tx.send(()).unwrap();
+        loop {
+            if let Event::Reconnected {
+                generation: Some(3),
+                ..
+            } = client
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+            {
+                break;
+            }
+        }
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]
@@ -3689,14 +4047,16 @@ mod tests {
         reconnect_cells_refuses_older_daemon("cellsdown", no_cells);
     }
 
-    /// A daemon older than 1.14 that advertises `cells` sends them without being granted them;
-    /// reconnecting a `Mode::Cells` handle onto it must fail with a 1.14 upgrade error rather
-    /// than downgrading to `raw`, and must write neither `subscribe` nor `CREDIT` to it.
+    /// A daemon older than 1.15 that advertises `cells` (including 1.14) must be refused on
+    /// `Mode::Cells` reconnect with a 1.15 upgrade error rather than downgrading to `raw`, and
+    /// must receive neither `subscribe` nor `CREDIT`.
     #[test]
-    fn reconnect_of_cells_handle_to_a_daemon_older_than_1_14_fails_with_upgrade_error() {
-        let mut unpaced = cells_welcome("i", 2);
-        unpaced.proto = [1, 13];
-        reconnect_cells_refuses_older_daemon("cellsold", unpaced);
+    fn reconnect_of_cells_handle_to_a_daemon_older_than_1_15_fails_with_upgrade_error() {
+        for proto in [[1, 13], [1, 14]] {
+            let mut old = cells_welcome("i", 2);
+            old.proto = proto;
+            reconnect_cells_refuses_older_daemon(&format!("cellsold-{}", proto[1]), old);
+        }
     }
 
     fn reconnect_cells_refuses_older_daemon(tag: &str, old: Welcome) {
@@ -3739,7 +4099,7 @@ mod tests {
         let client =
             Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
         let sub = client
-            .subscribe_with(&subscribe_cells("t1", Role::Attach))
+            .subscribe_with(&subscribe_cells("t1", Role::Attach, Some(60)))
             .unwrap();
         assert_eq!(sub.handle, 3);
         drop_s1_tx.send(()).unwrap();
@@ -3757,23 +4117,23 @@ mod tests {
                     code: None,
                     message,
                 } => break message,
-                other => panic!("unexpected event on pre-1.14 cells reconnect: {other:?}"),
+                other => panic!("unexpected event on pre-1.15 cells reconnect: {other:?}"),
             }
         };
         assert!(saw_reconnecting);
         assert!(
-            disconnected_msg.contains("1.14")
+            disconnected_msg.contains("1.15")
                 && disconnected_msg.contains("upgrade")
                 && disconnected_msg.contains("t1"),
-            "missing 1.14/upgrade/id in disconnect message: {disconnected_msg}"
+            "missing 1.15/upgrade/id in disconnect message: {disconnected_msg}"
         );
-        // Any subsequent RPC surfaces the same 1.14 upgrade error; credit is a no-op.
+        // Any subsequent RPC surfaces the same 1.15 upgrade error; credit is a no-op.
         let ping_err = client.ping().unwrap_err().to_string();
         assert!(
-            ping_err.contains("1.14") && ping_err.contains("upgrade"),
+            ping_err.contains("1.15") && ping_err.contains("upgrade"),
             "ping error after disconnect: {ping_err}"
         );
-        client.credit(&[3]).unwrap();
+        client.credit(&[(3, 1)]).unwrap();
         drop(client);
         assert!(
             server.join().unwrap().is_empty(),
@@ -3781,20 +4141,20 @@ mod tests {
         );
     }
 
-    /// Explicit `Mode::Raw` subscriptions keep reconnecting cleanly across both older (`1.10`,
-    /// `1.13`) and `1.14` daemons.
+    /// Explicit `Mode::Raw` subscriptions keep reconnecting cleanly across older (`1.10`,
+    /// `1.13`, `1.14`) and `1.15` daemons.
     #[test]
-    fn reconnect_of_explicit_raw_handle_succeeds_on_older_and_1_14_daemons() {
+    fn reconnect_of_explicit_raw_handle_succeeds_on_older_and_1_15_daemons() {
         let scratch = ScratchDir::new("raw-reconn");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let (drop_tx, drop_rx) = mpsc::channel::<()>();
 
         let mut w_110 = mock_welcome("i", 2, 16 << 20);
         w_110.proto = [1, 10];
-        let mut w_113 = cells_welcome("i", 3);
-        w_113.proto = [1, 13];
-        let w_114 = cells_welcome("i", 4);
-        let welcomes = [cells_welcome("i", 1), w_110, w_113, w_114];
+        let mut w_114 = cells_welcome("i", 3);
+        w_114.proto = [1, 14];
+        let w_115 = cells_welcome("i", 4);
+        let welcomes = [cells_welcome("i", 1), w_110, w_114, w_115];
 
         let server = thread::spawn(move || {
             for (idx, w) in welcomes.into_iter().enumerate() {

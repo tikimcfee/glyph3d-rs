@@ -1733,3 +1733,91 @@ fn terminals_follow_snapshot_and_live_created_exited_closed_events() {
     follow.unfollow().unwrap();
     actor.kill("seed-1").unwrap();
 }
+
+#[test]
+fn cells_1_15_pace_hz_set_pace_and_windowed_credit_live() {
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
+    let scratch = ScratchDaemon::new("p115", bin);
+    let client = scratch.start_client(Box::new(|| {}));
+    if !client.welcome().paces_cells() {
+        eprintln!(
+            "SKIP cells_1_15_pace_hz_set_pace_and_windowed_credit_live: daemon proto {:?} < 1.15",
+            client.welcome().proto
+        );
+        return;
+    }
+    assert!(
+        client.welcome().has_feature("pace"),
+        "1.15 daemon must advertise feature `pace`: {:?}",
+        client.welcome().features
+    );
+
+    client
+        .create(&fast_create(
+            "t-pace",
+            60,
+            12,
+            vec![
+                "/bin/sh",
+                "-c",
+                "i=1; while [ $i -le 12 ]; do printf 'PACE-LINE-%02d\\n' $i; i=$((i+1)); done; sleep 10",
+            ],
+        ))
+        .unwrap();
+    let sub = client
+        .subscribe_with(&termd_client::subscribe_cells(
+            "t-pace",
+            Role::Own,
+            Some(120),
+        ))
+        .unwrap();
+
+    // Update pace per-handle and connection-wide; 0 Hz must be refused as bad_request.
+    client.set_pace(sub.handle, 60).unwrap();
+    client.set_pace_all(144).unwrap();
+    let zero_err = client.set_pace(sub.handle, 0).unwrap_err();
+    assert!(
+        zero_err.is_code(code::BAD_REQUEST),
+        "set_pace(0) must return bad_request, got {zero_err:?}"
+    );
+
+    // Drain CELLS frames and replenish the IO window via `credit(&[(handle, 1)])` until the
+    // final marker lands in the decoded screen.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_full = false;
+    let mut saw_final = false;
+    while !saw_final && Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match client.events().recv_timeout(rem) {
+            Ok(Event::Cells { handle, payload }) if handle == sub.handle => {
+                if !termd_client::cells_payload_is_view(&payload) {
+                    client.credit(&[(sub.handle, 1)]).unwrap();
+                }
+                let decoded = termd_client::cells::decode_cells(&payload).unwrap();
+                if decoded.header.is_full() {
+                    saw_full = true;
+                }
+                for row in &decoded.rows {
+                    let line: String = row
+                        .cells
+                        .iter()
+                        .filter_map(|c| char::from_u32(c.content))
+                        .collect();
+                    if line.contains("PACE-LINE-12") {
+                        saw_final = true;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => panic!("timed out waiting for PACE-LINE-12 CELLS frame: {err}"),
+        }
+    }
+    assert!(saw_full, "expected initial FULL CELLS frame");
+    assert!(
+        saw_final,
+        "expected PACE-LINE-12 after windowed CREDIT acks"
+    );
+    client.kill("t-pace").unwrap();
+}

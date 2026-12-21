@@ -17,10 +17,10 @@
 //! namespace is used as it is, which is how one started with its own flags is measured.
 //! `RATE_MODE=raw` subscribes for the program's bytes instead and counts `OUTPUT` frames.
 //!
-//! A 1.14 daemon sends a cells subscriber its next screen frame only when it has been granted
-//! one (`CREDIT`). This tool grants as soon as a frame arrives, which measures the most the
-//! daemon will send a subscriber that shows everything at once; `RATE_GRANT_HZ=60` grants on
-//! that beat instead, as a display of that rate does through `term-session`.
+//! A 1.15 daemon paces `mode: "cells"` with a per-subscription leading-edge token bucket
+//! (`pace_hz`, default 60 Hz; override with `RATE_PACE_HZ=120`) and an IO sliding window
+//! replenished by `CREDIT`. This tool immediately acks every non-`VIEW` `CELLS` frame as it
+//! arrives so the daemon's token bucket governs the delivered frame rate.
 //!
 //! Measured with it (a Linux workstation, `sh -c 'while :; do seq 1 10000; done'` on 160x48):
 //! 3,075 frames a second from a 1.13 daemon (2026-12-19), which sent a frame for every wake
@@ -30,8 +30,8 @@
 
 use std::time::{Duration, Instant};
 use termd_client::{
-    cells, subscribe_cells, subscribe_raw, Create, Event, Role, Subscribe, Target, Termd,
-    WelcomeExt,
+    cells, cells_payload_is_view, subscribe_cells, subscribe_raw, Create, Event, Role, Subscribe,
+    Target, Termd, WelcomeExt, DEFAULT_PACE_HZ, MAX_PACE_HZ, MIN_PACE_HZ,
 };
 
 const FORBIDDEN_NAMESPACES: [&str; 3] = ["wall", "agents", "default"];
@@ -144,6 +144,11 @@ fn main() {
             let _ = client.stop();
             std::process::exit(1);
         });
+    let pace_hz = std::env::var("RATE_PACE_HZ")
+        .or_else(|_| std::env::var("RATE_GRANT_HZ"))
+        .ok()
+        .and_then(|hz| hz.parse::<u16>().ok())
+        .map(|hz| hz.clamp(MIN_PACE_HZ, MAX_PACE_HZ));
     let sub = client
         .subscribe_with(&Subscribe {
             cols: Some(cols),
@@ -151,7 +156,7 @@ fn main() {
             ..if raw {
                 subscribe_raw(id, Role::Own)
             } else {
-                subscribe_cells(id, Role::Own)
+                subscribe_cells(id, Role::Own, pace_hz)
             }
         })
         .unwrap_or_else(|err| {
@@ -165,25 +170,23 @@ fn main() {
         .and_then(|doc| doc.get("daemon")?.get("brain")?.get("pid")?.as_u64())
         .map(|pid| pid as u32);
 
-    // A daemon that paces cells (1.14) waits to be granted each screen frame: at once, or on
-    // the beat of a display (`RATE_GRANT_HZ`).
+    // Protocol 1.15 paces frames via `Subscribe.pace_hz` and expects one IO `CREDIT` ack per
+    // non-`VIEW` `CELLS` frame received.
     let paced = !raw && client.welcome().paces_cells();
-    let beat = std::env::var("RATE_GRANT_HZ")
-        .ok()
-        .and_then(|hz| hz.parse::<f64>().ok())
-        .filter(|hz| *hz > 0.0)
-        .map(|hz| Duration::from_secs_f64(1.0 / hz));
-    let grant = || {
-        if paced {
-            let _ = client.credit(&[sub.handle]);
+    let ack = |payload: &[u8]| {
+        if paced && !cells_payload_is_view(payload) {
+            let _ = client.credit(&[(sub.handle, 1)]);
+            true
+        } else {
+            false
         }
     };
 
     // Let the program start and the first whole screen pass before counting.
     let warm_until = Instant::now() + Duration::from_millis(500);
     while let Some(left) = warm_until.checked_duration_since(Instant::now()) {
-        if let Ok(Event::Cells { .. }) = client.events().recv_timeout(left) {
-            grant();
+        if let Ok(Event::Cells { payload, .. }) = client.events().recv_timeout(left) {
+            let _ = ack(&payload);
         }
     }
 
@@ -192,35 +195,14 @@ fn main() {
     let window = Duration::from_secs_f64(seconds);
     let mut counts = Counts::default();
     let mut other_events = 0u64;
-    let mut grants = 0u64;
-    // On a beat: whether a frame arrived since the last grant, and when the next beat is.
-    let mut owed = false;
-    let mut next_beat = started;
+    let mut acks = 0u64;
     while let Some(left) = window.checked_sub(started.elapsed()) {
-        let wait = match beat {
-            Some(every) => {
-                let now = Instant::now();
-                if now >= next_beat {
-                    if std::mem::take(&mut owed) {
-                        grant();
-                        grants += 1;
-                    }
-                    next_beat += every;
-                    continue;
-                }
-                left.min(next_beat - now)
-            }
-            None => left,
-        };
-        match client.events().recv_timeout(wait) {
+        match client.events().recv_timeout(left) {
             Ok(Event::Cells { handle, payload }) if handle == sub.handle => {
-                counts.add(&payload);
-                if beat.is_some() {
-                    owed = true;
-                } else {
-                    grant();
-                    grants += 1;
+                if ack(&payload) {
+                    acks += 1;
                 }
+                counts.add(&payload);
             }
             Ok(Event::Output { handle, seq, bytes }) if handle == sub.handle => {
                 counts.frames += 1;
@@ -229,7 +211,6 @@ fn main() {
                 counts.last_seq = counts.last_seq.max(seq + bytes.len() as u64);
             }
             Ok(_) => other_events += 1,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if beat.is_some() => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -256,8 +237,8 @@ fn main() {
         serde_json::json!({
             "mode": if raw { "raw" } else { "cells" },
             "daemon_proto": client.welcome().proto,
-            "grants": if paced { Some(grants) } else { None },
-            "grant_hz": beat.map(|every| (1.0 / every.as_secs_f64()).round()),
+            "acks": if paced { Some(acks) } else { None },
+            "pace_hz": if paced { Some(pace_hz.unwrap_or(DEFAULT_PACE_HZ)) } else { None },
             "seconds": (elapsed * 1000.0).round() / 1000.0,
             "pid": created.pid,
             "frames": counts.frames,

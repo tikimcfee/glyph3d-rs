@@ -636,7 +636,8 @@ impl GrantQueue {
 /// back start with a grant each.
 pub(crate) fn run_grant_worker(termd: TermdHandle, queue: Arc<GrantQueue>) {
     while let Some(handles) = queue.take() {
-        if let Err(e) = termd.credit(&handles) {
+        let grants: Vec<(u32, u32)> = handles.iter().map(|&h| (h, 1)).collect();
+        if let Err(e) = termd.credit(&grants) {
             log::debug!("{} screen grant(s) were not sent: {e}", handles.len());
         }
     }
