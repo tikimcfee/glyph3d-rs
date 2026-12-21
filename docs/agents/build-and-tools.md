@@ -84,7 +84,11 @@ is the build: 77 s cold and about a minute after a one-file edit (glyph-host is 
 which the install script, the macOS bundler and `cargo glyph release` all run, so that a Stage
 that leaves the machine that built it does not name that machine. Three things do it, and the
 build is checked afterwards: `--remap-path-prefix` for the home directory, cargo's home and the
-checkout (the panic locations of registry and git dependencies are absolute paths);
+checkout (the panic locations of registry and git dependencies are absolute paths), and for
+the toolchain's own sources to `/rustc/<commit hash>`, which is how the prebuilt standard
+library already spells them (no private path, but generic code instantiated here otherwise reads
+as wherever this host unpacked `rust-src`: 64 such strings to 1, a search path Stage means to
+have);
 `--cfg glyph_dist`, under which `glyph_text::checkout_root` compiles no path in and reads the
 checkout from the `tree` line of an install's `BUILD` stamp instead, so an install made from a
 checkout still finds it and a portable release has none; and the profile's

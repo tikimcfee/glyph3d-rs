@@ -9,6 +9,11 @@
 //!   of them these (measured 2026-12-21, on the macOS laptop).
 //! - `--cfg glyph_dist` compiles `glyph_text::checkout_root`'s compile-time path out: the other
 //!   two.
+//! - The toolchain's own sources are remapped to `/rustc/<commit hash>`, which is how the
+//!   prebuilt standard library already spells them (84 strings in the same binary). The other
+//!   64 were of generic code instantiated here, and read as wherever this host's package manager
+//!   unpacked `rust-src`. Nothing reads that path at run time; this gives a release one spelling
+//!   for the standard library, the same from any host with the same toolchain.
 //! - The profile strips debug info, which on macOS is what names every object file by its
 //!   absolute path under `target/`.
 //!
@@ -46,17 +51,85 @@ pub struct DistArgs {
     pub check: Vec<PathBuf>,
 }
 
+/// The toolchain's standard-library sources and the name its own build gave them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toolchain {
+    /// `<sysroot>/lib/rustlib/src/rust`, where the `rust-src` component is unpacked.
+    pub sources: PathBuf,
+    /// What follows `/rustc/` in the paths the prebuilt standard library carries
+    /// ([`toolchain_id`]).
+    pub id: String,
+}
+
 /// The rustc flags of a dist build: the cfg, then one remap per path that would name this
-/// machine. rustc applies the LAST prefix that matches, so the widest path comes first.
-pub fn dist_rustflags(home: Option<&Path>, cargo_home: Option<&Path>, repo: &Path) -> Vec<String> {
+/// machine. rustc applies the LAST prefix that matches, so the widest path comes first, and
+/// the toolchain's sources (under the home with rustup) after the home.
+pub fn dist_rustflags(
+    home: Option<&Path>,
+    cargo_home: Option<&Path>,
+    toolchain: Option<&Toolchain>,
+    repo: &Path,
+) -> Vec<String> {
     let mut flags = vec!["--cfg".to_owned(), "glyph_dist".to_owned()];
-    let remaps = [(home, "~"), (cargo_home, "~/.cargo"), (Some(repo), ".")];
+    let rustc_dir = toolchain.map(|t| format!("/rustc/{}", t.id));
+    let remaps = [
+        (home, "~"),
+        (cargo_home, "~/.cargo"),
+        (
+            toolchain.map(|t| t.sources.as_path()),
+            rustc_dir.as_deref().unwrap_or_default(),
+        ),
+        (Some(repo), "."),
+    ];
     for (from, to) in remaps {
         if let Some(from) = from.filter(|p| is_nameable(p)) {
             flags.push(format!("--remap-path-prefix={}={to}", from.display()));
         }
     }
     flags
+}
+
+/// One `name: value` line of `rustc -vV`'s output (`release`, `host`).
+pub fn rustc_field<'a>(version_verbose: &'a str, name: &str) -> Option<&'a str> {
+    version_verbose
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// The directory under `/rustc/` that a toolchain's own build remapped its sources to: its
+/// commit hash, or its release when it was built without one (`commit-hash: unknown`), which is
+/// the choice rustc's build makes. Read from `rustc -vV`.
+pub fn toolchain_id(version_verbose: &str) -> Option<&str> {
+    rustc_field(version_verbose, "commit-hash")
+        .filter(|hash| *hash != "unknown")
+        .or_else(|| rustc_field(version_verbose, "release"))
+}
+
+/// What the `rustc` a build in `repo` runs says of itself (`rustc -vV`).
+pub fn rustc_verbose(repo: &Path) -> Option<String> {
+    rustc_says(repo, &["-vV"])
+}
+
+fn rustc_says(repo: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("rustc")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What the `rustc` a build here runs calls its sources; `None` when it cannot be asked or has
+/// no `rust-src` (nothing is remapped then, and nothing needs to be).
+fn toolchain(repo: &Path) -> Option<Toolchain> {
+    let sysroot = rustc_says(repo, &["--print", "sysroot"])?;
+    let sources = PathBuf::from(sysroot.trim()).join("lib/rustlib/src/rust");
+    let id = toolchain_id(&rustc_verbose(repo)?)?.to_owned();
+    sources.is_dir().then_some(Toolchain { sources, id })
 }
 
 /// Whether `path` is one worth remapping or searching for: absolute, and not the root, which
@@ -139,7 +212,12 @@ fn env_path(name: &str) -> Option<PathBuf> {
 /// [`machine_paths`]. Returns where they are.
 pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
     let home = home_dir();
-    let flags = dist_rustflags(home.as_deref(), env_path("CARGO_HOME").as_deref(), repo);
+    let flags = dist_rustflags(
+        home.as_deref(),
+        env_path("CARGO_HOME").as_deref(),
+        toolchain(repo).as_ref(),
+        repo,
+    );
     let mut cmd = Command::new("cargo");
     cmd.current_dir(repo)
         .env_remove("CARGO_TARGET_DIR")
@@ -215,9 +293,15 @@ mod tests {
 
     #[test]
     fn rustflags_carry_the_cfg_and_remap_widest_first() {
+        // A rustup toolchain: its sources are under the home, so their remap must come after.
+        let toolchain = Toolchain {
+            sources: PathBuf::from("/home/user/.rustup/toolchains/stable/lib/rustlib/src/rust"),
+            id: "abcdef1234".to_owned(),
+        };
         let flags = dist_rustflags(
             Some(Path::new("/home/user")),
             Some(Path::new("/opt/cargo")),
+            Some(&toolchain),
             Path::new("/home/user/src/glyph3d"),
         );
         assert_eq!(
@@ -227,14 +311,36 @@ mod tests {
                 "glyph_dist",
                 "--remap-path-prefix=/home/user=~",
                 "--remap-path-prefix=/opt/cargo=~/.cargo",
+                "--remap-path-prefix=/home/user/.rustup/toolchains/stable/lib/rustlib/src/rust=/rustc/abcdef1234",
                 "--remap-path-prefix=/home/user/src/glyph3d=.",
             ]
         );
-        // No home, and nothing remaps the root or a relative path: every path starts with `/`.
+        // No home, no toolchain sources, and nothing remaps the root or a relative path: every
+        // path starts with `/`.
         assert_eq!(
-            dist_rustflags(None, Some(Path::new("/")), Path::new("checkout")),
+            dist_rustflags(None, Some(Path::new("/")), None, Path::new("checkout")),
             ["--cfg", "glyph_dist"]
         );
+    }
+
+    #[test]
+    fn fields_are_read_from_rustc_verbose_version() {
+        let text = "rustc 1.98.0 (abcdef123 2026-11-20)\nbinary: rustc\ncommit-hash: abcdef1234\nhost: aarch64-apple-darwin\nrelease: 1.98.0\nLLVM version: 21.1\n";
+        assert_eq!(rustc_field(text, "release"), Some("1.98.0"));
+        assert_eq!(rustc_field(text, "host"), Some("aarch64-apple-darwin"));
+        // A name is the whole key: `host` is not `host-something`, and an empty value is none.
+        assert_eq!(rustc_field("hostile: x\n", "host"), None);
+        assert_eq!(rustc_field("rustc 1.98.0\nrelease: \n", "release"), None);
+        assert_eq!(rustc_field("no such line", "release"), None);
+        // The sources' own name: the commit hash, and the release for a toolchain built
+        // without one.
+        assert_eq!(toolchain_id(text), Some("abcdef1234"));
+        assert_eq!(
+            toolchain_id("commit-hash: unknown\nrelease: 1.98.0\n"),
+            Some("1.98.0")
+        );
+        assert_eq!(toolchain_id("release: 1.98.0\n"), Some("1.98.0"));
+        assert_eq!(toolchain_id("binary: rustc\n"), None);
     }
 
     #[test]
