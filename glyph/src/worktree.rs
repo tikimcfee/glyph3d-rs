@@ -82,6 +82,11 @@ impl RepoLayout {
     }
 }
 
+/// The main checkout's directory name, which every worktree of this repository shares.
+pub(crate) fn repo_name() -> Result<String, String> {
+    RepoLayout::discover().map(|layout| layout.repo)
+}
+
 /// Validates a seeded worktree short name (`^[a-z0-9]{4}$` and not `"seed"`).
 pub(crate) fn validate_wt_name(name: &str) -> Result<(), String> {
     let valid = name.len() == 4

@@ -32,6 +32,7 @@ mod dist;
 mod floor;
 mod gates;
 mod golden;
+mod gpu_run;
 mod install;
 mod manifest;
 mod paths;
@@ -150,6 +151,9 @@ enum Cmd {
     /// Build Stage in the dist profile, the one an install and a release run, with no path
     /// into this machine left in it; `--check FILE...` only reads files for such paths.
     Dist(crate::dist::DistArgs),
+    /// Run a command holding this repository's GPU lock: one GPU-using suite at a time across
+    /// its worktrees.
+    GpuRun(crate::gpu_run::GpuRunArgs),
     /// Build and install Stage for this user (dist profile; `--fast` for the edit loop's);
     /// `--uninstall` removes it.
     Install(crate::install::InstallArgs),
@@ -470,6 +474,7 @@ fn main() -> ExitCode {
         Cmd::Wt { cmd } => return crate::worktree::run_wt(cmd),
         Cmd::Release(args) => return crate::release::run_release(args),
         Cmd::Dist(args) => return crate::dist::run_dist(args),
+        Cmd::GpuRun(args) => return crate::gpu_run::run_gpu_run(&args),
         Cmd::Install(args) => return crate::install::run_install(&args),
         Cmd::Bundle(args) => return crate::bundle::run_bundle(&args),
         Cmd::Notices(args) => return crate::thirdparty::run_notices(args),
@@ -600,6 +605,7 @@ fn main() -> ExitCode {
         | Cmd::PrivateNames { .. }
         | Cmd::Release(_)
         | Cmd::Dist(_)
+        | Cmd::GpuRun(_)
         | Cmd::Install(_)
         | Cmd::Bundle(_)
         | Cmd::Notices(_)
@@ -866,6 +872,8 @@ mod tests {
             panic!("`bundle --dmg` takes a path");
         };
         assert_eq!(named.dmg, Some(Some(PathBuf::from("a b.dmg"))));
+        assert!(parse(&["glyph", "gpu-run", "cargo", "glyph", "test", "--inner"]).is_ok());
+        assert!(parse(&["glyph", "gpu-run"]).is_err());
         assert!(parse(&["glyph", "install", "--uninstall", "--fast"]).is_err());
         assert!(parse(&["glyph", "install", "--uninstall", "--prefix", "/p"]).is_ok());
         let Ok(Cmd::Notices(default)) = parse(&["glyph", "notices"]) else {

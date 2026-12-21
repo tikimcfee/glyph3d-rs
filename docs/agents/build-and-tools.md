@@ -333,7 +333,7 @@ every workspace crate rebuilds once anyway (new mtimes everywhere); pinning mtim
 
 Measured on a 32-core host with the seed current: a new worktree in about 6 s; its first clippy 3.6 s,
 `cargo glyph build` 25 s (the path-baking units rebuild); a one-line edit in a leaf crate then costs
-about 1-2 s of clippy. `tools/gpu-run.sh CMD` takes a per-repository lock (`flock`, Linux), because
+about 1-2 s of clippy. `cargo glyph gpu-run CMD` takes a per-repository lock, because
 several GPU suites at once on a GPU shared with other work fail with out-of-memory.
 
 ## Tools, and how to read and edit code with them

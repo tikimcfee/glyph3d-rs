@@ -37,7 +37,7 @@ and friends), so a test would read the other checkout's files.
 (NAME: 4 of `[a-z0-9]`) makes `../<repo>-NAME` on branch `wt/NAME` with a warm
 `target/` cloned from the seed checkout `../<repo>-seed`, which it refreshes first
 whenever the seed lags `origin/main`. It handles every trap above; `cargo glyph wt clean
-NAME` removes it. Run GPU-using suites through `tools/gpu-run.sh` (one at a time).
+NAME` removes it. Run GPU-using suites through `cargo glyph gpu-run CMD` (one at a time).
 Details: `docs/agents/build-and-tools.md` § Seeded worktrees.
 
 **Exploring is cheap; landing is the gate.** Your branch and your worktree are

@@ -2,7 +2,7 @@
 # Outer hidden-KWin launcher for the Live-Stage Lab end-to-end demo.
 # Delegates to `tools/stage-relax.sh --export REV --work DIR --hidden ...` so every run
 # shares the warm Relax cache at a stable export path (`rsync --checksum`) and holds
-# `tools/gpu-run.sh` cleanly.
+# the GPU lock (`cargo glyph gpu-run`).
 set -euo pipefail
 
 REPO="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

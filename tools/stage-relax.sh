@@ -182,7 +182,7 @@ if [ -n "$EXPORT_REV" ] && [ -z "$HIDDEN" ]; then
     if [ -z "${STAGE_RELAX_LOCKED:-}" ]; then
         # (the export and what runs from it both happen holding the lock)
         cd "$ROOT"
-        STAGE_RELAX_LOCKED=1 exec tools/gpu-run.sh "$ROOT/tools/stage-relax.sh" "${ORIG_ARGS[@]}"
+        STAGE_RELAX_LOCKED=1 exec cargo glyph gpu-run "$ROOT/tools/stage-relax.sh" "${ORIG_ARGS[@]}"
     fi
     SRC="$(export_tree "$EXPORT_REV" "$WORK")" || fail "the export of '$EXPORT_REV' failed"
     [ -f "$SRC/Cargo.toml" ] || fail "the export at '$SRC' is not a source tree"
@@ -210,7 +210,7 @@ if [ -n "$HIDDEN" ]; then
     export SR_EXPORT="$EXPORT_REV" SR_WORK="$WORK"
     export SR_INSPECT="$INSPECT" SR_SCRIPT="$HIDDEN" SR_STAGECTL="$CTL"
     cd "$ROOT"
-    exec tools/gpu-run.sh timeout "$TIMEOUT" dbus-run-session kwin_wayland --virtual \
+    exec cargo glyph gpu-run timeout "$TIMEOUT" dbus-run-session kwin_wayland --virtual \
         --width 1600 --height 1000 --no-lockscreen --socket "stage-relax-$$" --exit-with-session \
         "$ROOT/tools/stage-relax.sh"
 fi
