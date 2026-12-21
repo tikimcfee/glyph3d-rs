@@ -1783,11 +1783,12 @@ mod tests {
             Some("settings:close")
         );
         // Live preview text and all 4 modifier pill labels are rendered.
+        let on_macos = cfg!(target_os = "macos");
         for needle in [
             "Ctrl",
             "Alt",
             "Shift",
-            "Super",
+            super_pill_label(on_macos),
             "Ctrl + Alt + Shift + Super + D",
         ] {
             assert!(
