@@ -35,10 +35,10 @@ license = "AGPL-3.0-or-later"
 #   [patch."https://github.com/tikimcfee/rmuxai"]
 #   agent-manager-core = { path = "../rmuxai/crates/agent-manager-core" }
 #   agent-wire = { path = "../rmuxai/crates/agent-wire" }
-agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "a95fb879a05ce7cc34a3990f915883cd78e5515f" }
-agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "a95fb879a05ce7cc34a3990f915883cd78e5515f" }
+agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "09e38b02b72b8fb4a6f192dfb69b088679b07d77" }
+agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "09e38b02b72b8fb4a6f192dfb69b088679b07d77" }
 # Canonical g3d-termd wire protocol 1.15 crate (zero I/O, serde-only; g3d-termd main fb687f5).
-g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "fb687f5fcf940e9297241592fc8205ff72572b1b" }
+g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "e2a04bc953488dd43376dd96da326d8b35cd6d48" }
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning
