@@ -43,7 +43,8 @@ cargo run --release -p termd-client --example termd_record -- \
 #    `DISABLE_TELEMETRY=1`, `DISABLE_AUTOUPDATER=1` — exercises CHA `CSI G`, 24-bit RGB
 #    inline diff preview, Kitty keyboard `CSI < u` / `CSI > 5 u`, APC graphics query,
 #    DECRQM, and box-drawing rules without touching any live backend):
-./tools/vt-diff.sh --record-claude-tui native/fixtures/wall-replay/claude-tui.vt
+cargo run --release -p termd-client --example vt_diff -- \
+  --record-claude-tui native/fixtures/wall-replay/claude-tui.vt
 
 # 6-10. Wall default-size (100x30) visual parity captures (`out/wall-port/cell-parity-2026-11-26.md`):
 # - `zsh-prompt.vt`: Oh My Zsh `agnoster` powerline prompt with git status segments + `ls --color`

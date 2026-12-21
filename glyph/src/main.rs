@@ -34,9 +34,11 @@ mod gates;
 mod golden;
 mod gpu_run;
 mod install;
+mod live;
 mod manifest;
 mod paths;
 mod payload;
+mod plugin_watch;
 mod private_names;
 mod products;
 mod relax;
@@ -154,6 +156,13 @@ enum Cmd {
     /// Run a command holding this repository's GPU lock: one GPU-using suite at a time across
     /// its worktrees.
     GpuRun(crate::gpu_run::GpuRunArgs),
+    /// Run Stage as a Relax live session: a saved edit to its source patches the running Stage,
+    /// and `stagectl live ...` loads programs into it. `--hidden PROGRAM` runs a program against
+    /// one on a hidden display; `--check` only checks the types.
+    Live(crate::live::LiveArgs),
+    /// Rebuild `glyph-ui-live` and reload it into a running Stage after every change to the
+    /// UI's sources. The Stage must run with --stage-dev-plugins and allow target/PROFILE.
+    PluginWatch(crate::plugin_watch::PluginWatchArgs),
     /// Build and install Stage for this user (dist profile; `--fast` for the edit loop's);
     /// `--uninstall` removes it.
     Install(crate::install::InstallArgs),
@@ -475,6 +484,8 @@ fn main() -> ExitCode {
         Cmd::Release(args) => return crate::release::run_release(args),
         Cmd::Dist(args) => return crate::dist::run_dist(args),
         Cmd::GpuRun(args) => return crate::gpu_run::run_gpu_run(&args),
+        Cmd::Live(args) => return crate::live::run_live(&args),
+        Cmd::PluginWatch(args) => return crate::plugin_watch::run_plugin_watch(&args),
         Cmd::Install(args) => return crate::install::run_install(&args),
         Cmd::Bundle(args) => return crate::bundle::run_bundle(&args),
         Cmd::Notices(args) => return crate::thirdparty::run_notices(args),
@@ -606,6 +617,8 @@ fn main() -> ExitCode {
         | Cmd::Release(_)
         | Cmd::Dist(_)
         | Cmd::GpuRun(_)
+        | Cmd::Live(_)
+        | Cmd::PluginWatch(_)
         | Cmd::Install(_)
         | Cmd::Bundle(_)
         | Cmd::Notices(_)

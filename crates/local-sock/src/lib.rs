@@ -12,6 +12,8 @@ pub mod fs_watch;
 #[cfg(unix)]
 pub mod pipe;
 #[cfg(unix)]
+pub mod ready;
+#[cfg(unix)]
 pub mod server;
 pub mod sync;
 
@@ -28,6 +30,8 @@ pub use fs_watch::PathWatcher;
 pub use fs_watch::{SocketWatcher, WatchEvent, WatchWake};
 #[cfg(unix)]
 pub use pipe::{drain_fd, signal_fd, SelfPipe};
+#[cfg(unix)]
+pub use ready::{accepts_before_exit, ProcessExit};
 #[cfg(unix)]
 pub use server::{
     is_fatal_listener_error, is_transient_peer_accept_error, lock_file_path, run_accept_loop,

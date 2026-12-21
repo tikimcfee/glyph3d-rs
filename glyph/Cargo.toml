@@ -16,7 +16,7 @@ license.workspace = true
 # Standard tools rather than hand-rolled equivalents: clap for the CLI surface,
 # serde+toml for the manifest, glob for input expansion, sha2 for the
 # content-hash stamps that tell a product from a stale one.
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 glob = "0.3"
@@ -30,6 +30,7 @@ serde_json = "1"
 # kill(2): `bounded.rs` ends a timed-out process and everything under it,
 # and aborts the bottom ones for a core's stacks first. Already in the lock.
 libc = "0.2"
+local-sock = { path = "../crates/local-sock" }
 # Tracked private-name scan and seed-refresh path-leak scan. Already in the lock.
 regex = "1"
 

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Outer hidden-KWin launcher for the Live-Stage Lab end-to-end demo.
-# Delegates to `tools/stage-relax.sh --export REV --work DIR --hidden ...` so every run
-# shares the warm Relax cache at a stable export path (`rsync --checksum`) and holds
-# the GPU lock (`cargo glyph gpu-run`).
+# Delegates to `cargo glyph live --export REV --work DIR --hidden ...` so every run
+# shares the warm Relax cache at a stable export path and holds the
+# GPU lock.
 set -euo pipefail
 
 REPO="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MODE="full"
 REV="HEAD"
 WORKING_TREE=0
-WORK="${STAGE_RELAX_WORK:-}"
+WORK=""
 OUT_DIR=""
 TIMEOUT=600
 
@@ -64,7 +64,8 @@ if [ "$WORKING_TREE" -eq 0 ]; then
     ARGS+=(--export "$REV")
 fi
 
-exec "$REPO/tools/stage-relax.sh" \
+cd "$REPO"
+exec cargo glyph live \
     "${ARGS[@]}" \
     --inspect \
     --timeout "$TIMEOUT" \

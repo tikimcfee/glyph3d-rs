@@ -1817,6 +1817,7 @@ dependencies = [
  "clap",
  "glob",
  "libc",
+ "local-sock",
  "png",
  "regex",
  "serde",
@@ -4470,6 +4471,7 @@ dependencies = [
 name = "termd-client"
 version = "0.1.0"
 dependencies = [
+ "ctrlc",
  "g3d-wire",
  "glyph-vt",
  "local-sock",

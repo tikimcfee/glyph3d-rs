@@ -711,7 +711,7 @@ and the union is not:
   three-field agreement and nothing more.
 - **The terminal crates have no golden view** (`term-cells`, `termd-client`,
   `glyph-vt`, `glyph-font`, `term-session`): their unit tests run inside
-  `cargo-test`, and `tools/vt-diff.sh` runs outside `build.toml`.
+  `cargo-test`, and `termd-client`'s `vt_diff` example runs outside `build.toml`.
 - **PROVENANCE.md's prose is generated but only partially validated.** The
   fixture count is READ FROM build.toml at generation time — the generator
   refuses to write an unverifiable number — but the rest of the prose is

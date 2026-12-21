@@ -3194,7 +3194,7 @@ pub fn hud(h: Host<LiveCtx>) {
             assert!(dock_dl
                 .texts
                 .iter()
-                .any(|t| t.text == "Launch via stage-relax.sh for live apps"));
+                .any(|t| t.text == "Launch with cargo glyph live for live apps"));
         }
 
         // SurfaceTree includes `active_tab: "apps"` on the dock layer.

@@ -59,7 +59,7 @@ impl StageApp {
                 // Keep watching synchronized when `--stage-ui-plugin` was configured: retarget on
                 // explicit `path` reload, or re-arm after a prior `ResetPlugin`. Leave explicit
                 // `--stage-plugin-dir` push mode (where `opts.ui_plugin` is `None`) unwatched so
-                // `stage-live-watch.sh` never double-loads two generations per edit.
+                // `cargo glyph plugin-watch` never double-loads two generations per edit.
                 let should_watch = (path.is_some() && self.plugin_watcher.is_some())
                     || (self.opts.ui_plugin.is_some() && self.plugin_watcher.is_none());
                 if should_watch {

@@ -1,6 +1,6 @@
 //! Stage's own source as the live system.
 //!
-//! When Stage runs as a Relax live session (`tools/stage-relax.sh`), Relax watches Stage's
+//! When Stage runs as a Relax live session (`cargo glyph live`), Relax watches Stage's
 //! source files and applies each saved edit as one all-or-nothing transaction: it type-checks
 //! and borrow-checks the change against the running program, then installs it, refuses it, or
 //! asks for a restart when it cannot land in place. This file is Stage's side of that:

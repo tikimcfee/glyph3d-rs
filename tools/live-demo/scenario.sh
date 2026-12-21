@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Inner virtual-KWin scenario invoked by `tools/stage-relax.sh --hidden`.
+# Inner virtual-KWin scenario invoked by `cargo glyph live --hidden`.
 # Uses STAGE_SOCKET, STAGE_PID, STAGE_NS, STAGE_SRC, STAGE_DIR, STAGE_LOG, STAGECTL,
-# RELAX_LIVE_LOG, and SR_RELAX provided by `tools/stage-relax.sh`.
+# RELAX_LIVE_LOG, and STAGE_RELAX provided by it.
 set -euo pipefail
 
 MODE="${DEMO_MODE:-full}"
@@ -102,7 +102,7 @@ reboot_stage() {
     rm -f "$STAGE_SOCKET"
     local t0 t1 ok=0
     t0="$(now_ms)"
-    (cd "$STAGE_SRC" && exec "$SR_RELAX" run --allow-c glyph-host -- \
+    (cd "$STAGE_SRC" && exec "$STAGE_RELAX" run --allow-c glyph-host -- \
         --stage-ns "$STAGE_NS" --stage-socket "$STAGE_SOCKET" --stage-wayland none) >"$log" 2>&1 &
     CUR_PID=$!
     for _ in $(seq 1 1200); do

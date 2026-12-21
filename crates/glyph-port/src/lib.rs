@@ -4,6 +4,8 @@
 //! 3D scenes, nested Wayland apps, `FrameRing` producers and the remote pixel stream
 //! ([`remote`]). The `stagectl` binary speaks [`control`]. Guide: `docs/stage.md`.
 
+#[cfg(unix)]
+pub mod client;
 pub mod control;
 pub mod frame_ring;
 pub mod gpu_handle;

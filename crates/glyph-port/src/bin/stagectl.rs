@@ -11,14 +11,11 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-#[cfg(unix)]
-use std::time::Duration;
 
 #[cfg(unix)]
-use std::io::BufRead;
-
+pub(crate) use glyph_port::client::{read_bounded_line, send_one_request, CONTROL_IO_TIMEOUT};
 #[cfg(unix)]
-use glyph_port::control::{MAX_CONTROL_LINE_BYTES, MAX_CONTROL_RESPONSE_BYTES};
+use glyph_port::control::MAX_CONTROL_LINE_BYTES;
 use glyph_port::{
     decode_response, default_control_socket, encode_line, ContentZoomOp, ContentZoomTarget,
     ControlCommand, ControlRequest, ControlResponse, DebugOverlayPatch, ShaderSource, SplitDir,
@@ -26,10 +23,6 @@ use glyph_port::{
 };
 use glyph_wm::{CameraProjection, Direction, OutputId, Side, WindowId, WmAction, WorkspaceId};
 
-/// Socket read/write timeout for non-watch request-response commands (exceeds the server's 10 s
-/// reply bound so slow legitimate replies finish while hung/stopped peers fail promptly).
-#[cfg(unix)]
-pub(crate) const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum inline WGSL file size accepted for `shader reload --inline` (leaves JSON envelope room
 /// under the 1 MiB server request cap).
 const MAX_INLINE_SHADER_BYTES: u64 = 960 * 1024;
@@ -2506,82 +2499,6 @@ fn format_removed(noun: &str, id: &str, result: &serde_json::Value) -> String {
     } else {
         format!("{noun} '{id}' removed")
     }
-}
-
-#[cfg(unix)]
-pub(crate) fn read_bounded_line<R: io::BufRead>(reader: &mut R) -> Result<Option<String>, String> {
-    let mut buf = Vec::new();
-    let n = reader
-        .by_ref()
-        .take((MAX_CONTROL_RESPONSE_BYTES + 1) as u64)
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| format!("reading control socket: {e}"))?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.len() > MAX_CONTROL_RESPONSE_BYTES {
-        return Err(format!(
-            "control reply exceeded {MAX_CONTROL_RESPONSE_BYTES}-byte limit"
-        ));
-    }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|e| format!("invalid UTF-8 on control socket: {e}"))
-}
-
-/// Send one synchronous `ControlRequest` over `socket` with peer-UID verification and return its
-/// decoded `ControlResponse`.
-#[cfg(unix)]
-pub(crate) fn send_one_request(
-    socket: &Path,
-    cmd: ControlCommand,
-) -> Result<ControlResponse, String> {
-    use std::io::BufReader;
-    use std::os::unix::net::UnixStream;
-
-    let expected_uid = local_sock::current_euid();
-    local_sock::check_socket_parent(socket, expected_uid)
-        .map_err(|e| format!("refusing control socket {}: {e}", socket.display()))?;
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| format!("failed connecting to {}: {e}", socket.display()))?;
-    local_sock::verify_peer_uid(&stream, expected_uid)
-        .map_err(|e| format!("refusing control socket peer {}: {e}", socket.display()))?;
-    let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
-    let read_stream = stream
-        .try_clone()
-        .map_err(|e| format!("failed cloning control socket: {e}"))?;
-    let _ = read_stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT));
-    let mut reader = BufReader::new(read_stream);
-
-    let req = ControlRequest {
-        id: 1,
-        command: cmd,
-    };
-    let line = encode_line(&req).map_err(|e| format!("failed encoding control request: {e}"))?;
-    if line.len() > MAX_CONTROL_LINE_BYTES {
-        return Err(format!(
-            "encoded control request ({} bytes) exceeds {MAX_CONTROL_LINE_BYTES}-byte limit",
-            line.len()
-        ));
-    }
-    stream
-        .write_all(line.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("failed sending control request: {e}"))?;
-    let first_line = read_bounded_line(&mut reader)?
-        .ok_or_else(|| "control socket closed before replying".to_owned())?;
-    let resp =
-        decode_response(&first_line).map_err(|e| format!("invalid control response: {e}"))?;
-    if !resp.ok {
-        return Err(resp.error.unwrap_or_else(|| "request failed".to_owned()));
-    }
-    if resp.id != req.id {
-        return Err(format!(
-            "control response id mismatch (expected {}, got {})",
-            req.id, resp.id
-        ));
-    }
-    Ok(resp)
 }
 
 #[cfg(unix)]

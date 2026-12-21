@@ -1,4 +1,4 @@
-//! Live Stage: what Stage does when it runs as a Relax live session (`tools/stage-relax.sh`),
+//! Live Stage: what Stage does when it runs as a Relax live session (`cargo glyph live`),
 //! where source text handed to the running process becomes the running process.
 //!
 //! - [`runtime`]: guest modules, each a sandboxed `std::relax::Module` (`stagectl live load`).

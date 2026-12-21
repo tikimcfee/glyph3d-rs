@@ -220,7 +220,7 @@ stagectl watch
 
 ### Automated Verification & Benchmarking
 
-- Run `tools/stage-perf.sh` to boot an isolated Stage instance and collect frame-timing metrics through `stagectl`.
+- Run `cargo test -p glyph-host --test stage_perf -- --ignored --nocapture` to boot an isolated Stage (it opens a window) and print its frame timings.
 - For headless visual verification on Linux, run Stage inside a virtual Wayland session (`kwin_wayland --virtual ...`) with private `0700` `HOME`, `XDG_*`, `G3D_TERMD_DIR`, and `GLYPH_NO_FLEET=1`, then drive checks with `stagectl shot`, `stagectl --json tree`, and `stagectl --json inspect`.
 
 ## Companion: TinyTab

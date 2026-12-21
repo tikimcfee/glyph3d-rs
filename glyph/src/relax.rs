@@ -26,7 +26,7 @@ use crate::paths::root;
 /// under `.claude/worktrees/` finds the same one). Never `relax` on PATH
 /// (2026-12-04): relax runs from its build directory. Always absolute, since
 /// `relax_test` runs it from each package's directory.
-fn relax_bin() -> Result<PathBuf, String> {
+pub(crate) fn relax_bin() -> Result<PathBuf, String> {
     static BIN: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     BIN.get_or_init(find_relax).clone()
 }

@@ -1353,6 +1353,18 @@ impl TermdHandle {
         reply.map(|_| ())
     }
 
+    /// [`Self::stop`], returning once the daemon has exited: it writes its log until then, so
+    /// its directory can be removed only after.
+    pub fn stop_and_wait(&self) -> Result<(), Error> {
+        let holder = self.welcome().holder.as_ref().map(|holder| holder.pid);
+        let exit = holder.and_then(|pid| local_sock::ProcessExit::of(pid).ok());
+        self.stop()?;
+        if let Some(exit) = exit {
+            exit.wait();
+        }
+        Ok(())
+    }
+
     /// Starts an in-place daemon brain upgrade (or holder + brain with `holder = true`).
     pub fn upgrade(&self, binary: Option<&Path>, holder: bool) -> Result<u64, Error> {
         let reply: UpgradeReply = self.request(Op::Upgrade(Upgrade {

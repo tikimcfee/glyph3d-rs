@@ -31,14 +31,14 @@ is the verdict.
 
 ```sh
 cargo build -p glyph-port --bin stagectl     # the control client, as usual
-tools/stage-relax.sh --ns play               # an isolated live Stage, in the foreground
+cargo glyph live --ns play                   # an isolated live Stage, in the foreground
 
 # in a second terminal:
 live() { target/debug/stagectl --group play live "$@"; }
 live list                                    # live: yes (isolated)
 ```
 
-Foreground `tools/stage-relax.sh` automatically enables `--stage-isolated` whenever `--ns` is not
+Foreground `cargo glyph live` automatically enables `--stage-isolated` whenever `--ns` is not
 `default` (pass `--shared-config` to opt out), sets a private per-namespace/per-PID `RELAX_LIVE_LOG`
 under `$XDG_RUNTIME_DIR/glyph-stage/` so `live patch` works out of the box, and unsets any
 inherited `GLYPH_STAGE_SOCKET`.
@@ -69,7 +69,7 @@ programs, or terminal ownership:
 
 The first start compiles Stage from source: about 20 s on a fast workstation (crates already
 downloaded). Later starts take about 6 s.
-`tools/stage-relax.sh --hidden SCRIPT` runs a script against a live Stage on a hidden virtual
+`cargo glyph live --hidden PROGRAM` runs a program against a live Stage on a hidden virtual
 display. `tools/live-demo/run-demo.sh --mode os` runs the full hidden-display OS runtime proof.
 
 ## A resident program (`Host<LiveCtx>`)

@@ -232,9 +232,9 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   (26 `.pipe.bin`, their generator and vendored inputs), and
   `glyph_schema.mjs`, generated from the schema.
 - `tools/` — check scripts, generators, `bench_hyper.py` performance harness,
-  repro helpers, `tools/vt-diff.sh` (differential VT corpus check comparing
-  `glyph-vt` against reference emulators). Stage's installer is
-  `cargo glyph install`. `g3d-termd` comes from its own repository, g3d-termd.
+  repro helpers. The differential VT corpus check, `glyph-vt` against the daemon's
+  emulator, is `cargo run --release -p termd-client --example vt_diff`. Stage's
+  installer is `cargo glyph install`. `g3d-termd` comes from its own repository, g3d-termd.
 - `.agents/` — agent house rules (`rules/rust-engineering.md`), the operational testing skill
   (`skills/glyph-engine-testing/SKILL.md`), and the definition engine's
   answering skill (`skills/definition-engine/SKILL.md`, 2026-10-31).

@@ -152,8 +152,8 @@ The full map, with each crate's history and contracts, is
     `glyph-ui-live`, `glyph-live-api` and `glyph-host` (`glyph3d-stage`).
     `docs/stage.md` is their one guide: what each owns, the arrows between
     them, and what each must not depend on. None of them depends on `egui`.
-- `tools/`: check scripts, generators and the VT differential harness
-  (`vt-diff.sh`). Stage's installer is `cargo glyph install`.
+- `tools/`: check scripts and generators (Python and JS; tools of our own are Rust, not
+  shell). Stage's installer is `cargo glyph install`.
 - `engine/`: the conformance corpus recorded from the JS oracle.
 - `assets/atlas/`: prebaked glyph geometry (`FORMAT.md`). `schema/`: the layout
   source of truth (vendored, hash-pinned). `config/defaults.toml`: every named,

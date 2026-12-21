@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::live::store::ProgramStateOverride;
 
 /// Canonical error returned by mutating runtime calls when Stage was not started under Relax.
-pub const NOT_LIVE_ERROR: &str = "this Stage is not live: start it with tools/stage-relax.sh";
+pub const NOT_LIVE_ERROR: &str = "this Stage is not live: start it with cargo glyph live";
 
 /// Per-call instruction fuel budget for standard hooks (`on_event`, `on_tick`, `on_command`,
 /// `arrange`, `hud`, `eval`).

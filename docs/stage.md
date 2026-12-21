@@ -257,7 +257,7 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
 - **Hot-reload UI plugins.** A `cdylib` built against `glyph-plugin-abi` replaces Stage's chrome
   drawing while Stage runs, and rolls back on any error. Loader: `glyph-host/src/plugin/`;
   app side: `app/plugins.rs`; the plugin: `crates/glyph-ui-live`; the loop:
-  `tools/stage-live-watch.sh`. Off unless Stage gets `--stage-dev-plugins` with
+  `cargo glyph plugin-watch`. Off unless Stage gets `--stage-dev-plugins` with
   `--stage-plugin-dir` or `--stage-ui-plugin`; no environment variable turns it on.
 - **Templates and probes.** JSON cards drawn over Stage (`UiTemplate`) and alert rules over live
   `Inspect` data (`ProbeRule`), both in `crates/glyph-ui/src/template.rs`. App side:
@@ -272,7 +272,7 @@ reaches the GPU, so a bad edit leaves the running pipelines alone.
 
 ## Stage as a live session
 
-`tools/stage-relax.sh` runs Stage under makepad's `relax` JIT instead of as a rustc binary
+`cargo glyph live` runs Stage under makepad's `relax` JIT instead of as a rustc binary
 (`relax run --allow-c glyph-host`; `relax` is `$GLYPH_RELAX`, else the one built in the makepad
 checkout beside this repository). Stage's source is then the running program, and source text
 changes it while it runs, three ways:
@@ -309,9 +309,9 @@ The commands are `glyph-port/src/live.rs`, their dispatch `glyph-host/src/app/li
 Everything that names `std::relax` sits behind `cfg(relax)`, which only Relax sets. A
 rustc-built Stage compiles the rest, answers `live list` (not live, and the kept files it
 finds) and says "not live" to every other `live` command. The `cfg(relax)` code has one
-compiler: check it with `tools/stage-relax.sh --check`.
+compiler: check it with `cargo glyph live --check`.
 
-`tools/stage-relax.sh --hidden SCRIPT` runs a script against a live Stage on a hidden display
+`cargo glyph live --hidden PROGRAM` runs a program against a live Stage on a hidden display
 (the recipe under § Test, with the boot, the wait and the cleanup done); `--export REV` runs an
 export of a commit instead of the working tree, where every save by anyone is a live edit.
 `tools/live-demo/` is a scripted demonstration of all three ways, and `docs/stage-live.md` is
@@ -335,7 +335,7 @@ just before it, in the same process.
 
 ```sh
 cargo nextest run -p glyph-host -p term-session -p fleet-client
-tools/stage-perf.sh                                  # a private Stage, timed through stagectl
+cargo test -p glyph-host --test stage_perf -- --ignored --nocapture   # a private Stage, timed
 ```
 
 - Tests that start `g3d-termd` use a private `G3D_TERMD_DIR` under `/tmp` and stop it by PID.

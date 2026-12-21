@@ -6,7 +6,10 @@
 //! Safety rules (`out/WALL-PLAN-2026-11-26.md`):
 //! - Refuses namespaces `wall`, `agents`, `default`, and `rs-wall`.
 //! - Requires an isolated `/tmp/g3d-vt-*` `G3D_TERMD_DIR` (`0700`, socket < 100 B).
-//! - Stops the scratch daemon and cleans up any scratch `tmux` server on drop.
+//! - Stops the scratch daemon and cleans up any scratch `tmux` server at the end, and on
+//!   Ctrl-C or a termination signal.
+//!
+//! Run it with `cargo run --release -p termd-client --example vt_diff`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -111,6 +114,7 @@ fn locate_termd_bin(override_bin: Option<&Path>) -> PathBuf {
     find_termd().expect("locate g3d-termd binary")
 }
 
+#[derive(Clone)]
 struct ScratchHarness {
     dir: PathBuf,
     ns: String,
@@ -172,8 +176,8 @@ impl ScratchHarness {
     }
 }
 
-impl Drop for ScratchHarness {
-    fn drop(&mut self) {
+impl ScratchHarness {
+    fn clean_up(&self) {
         if Path::new("/opt/homebrew/bin/tmux").is_file() {
             let _ = Command::new("/opt/homebrew/bin/tmux")
                 .args(["-L", &self.tmux_label, "kill-server"])
@@ -188,11 +192,17 @@ impl Drop for ScratchHarness {
         if let Ok(cleaner) =
             Termd::connect_with(&self.target(), "vt-diff-stop", opts, Box::new(|| {}))
         {
-            let _ = cleaner.stop();
+            let _ = cleaner.stop_and_wait();
         }
         if self.owns_dir {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+}
+
+impl Drop for ScratchHarness {
+    fn drop(&mut self) {
+        self.clean_up();
     }
 }
 
@@ -1673,6 +1683,13 @@ fn matches_filter(name: &str, only: Option<&str>) -> bool {
 fn main() {
     let cfg = parse_args();
     let harness = ScratchHarness::new(&cfg);
+    // A signal ends the process without a drop.
+    let on_signal = std::mem::ManuallyDrop::new(harness.clone());
+    ctrlc::set_handler(move || {
+        on_signal.clean_up();
+        std::process::exit(130);
+    })
+    .expect("install the signal handler");
     let client = harness.connect_or_start("vt-diff");
     let welcome = client.welcome();
 

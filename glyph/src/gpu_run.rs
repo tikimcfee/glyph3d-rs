@@ -65,6 +65,18 @@ fn inherit(file: &File) -> Result<(), String> {
     Ok(())
 }
 
+/// Holds this repository's GPU lock until the returned file, and every program started
+/// meanwhile, is gone. `what` is named while waiting for it.
+pub(crate) fn hold(what: &str) -> Result<File, String> {
+    let repo = crate::worktree::repo_name()?;
+    let path = lock_path(&repo, std::env::var_os("XDG_RUNTIME_DIR"));
+    let file = lock(&path, || {
+        eprintln!("gpu-run: waiting for {} ({what})", path.display());
+    })?;
+    inherit(&file)?;
+    Ok(file)
+}
+
 /// Entry point for `cargo glyph gpu-run`. Returns only when the command could not be started.
 pub(crate) fn run_gpu_run(args: &GpuRunArgs) -> ExitCode {
     let shown = args
@@ -73,12 +85,7 @@ pub(crate) fn run_gpu_run(args: &GpuRunArgs) -> ExitCode {
         .map(|a| a.to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ");
-    let started = crate::worktree::repo_name().and_then(|repo| {
-        let path = lock_path(&repo, std::env::var_os("XDG_RUNTIME_DIR"));
-        let file = lock(&path, || {
-            eprintln!("gpu-run: waiting for {} ({shown})", path.display());
-        })?;
-        inherit(&file)?;
+    let started = hold(&shown).and_then(|_lock| {
         let (program, rest) = args.command.split_first().ok_or("no command")?;
         let e = Command::new(program).args(rest).exec();
         Err::<(), _>(format!("cannot run {}: {e}", program.to_string_lossy()))

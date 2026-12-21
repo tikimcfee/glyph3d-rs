@@ -776,7 +776,7 @@ fn dock_apps_tab_empty_static_build_and_boot_errors_validate() {
     assert!(dl_static
         .texts
         .iter()
-        .any(|t| t.text == "Launch via stage-relax.sh for live apps"));
+        .any(|t| t.text == "Launch with cargo glyph live for live apps"));
 
     // 2. Live build with 0 apps loaded + boot errors.
     let mut live_empty = sample_model(DockSide::Left);
