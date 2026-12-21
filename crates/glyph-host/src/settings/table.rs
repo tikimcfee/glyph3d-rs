@@ -190,6 +190,17 @@ pub static SETTINGS: &[Setting] = &[
         },
     },
     Setting {
+        key: "compose.floor_grid_color",
+        label: "3D Floor Grid Color",
+        description: "Grid line color drawn on the floor in 3D Perspective mode",
+        tab: Colors,
+        section: "Theme & Canvas",
+        kind: Kind::Color {
+            get: |c| Color(c.compose.floor_grid_color),
+            set: |c, v| c.compose.floor_grid_color = v.0,
+        },
+    },
+    Setting {
         key: "theme.accent",
         label: "Accent Color",
         description: "Primary accent highlight for active UI elements",
@@ -310,6 +321,73 @@ pub static SETTINGS: &[Setting] = &[
         kind: Kind::Color {
             get: |c| c.theme.text_muted,
             set: |c, v| c.theme.text_muted = v,
+        },
+    },
+    // Colors & Theme — Terminal Colors
+    Setting {
+        key: "terminal.override_colors",
+        label: "Override Terminal Colors",
+        description: "Use custom Stage terminal colors instead of daemon defaults",
+        tab: Colors,
+        section: "Terminal Colors",
+        kind: Kind::Bool {
+            get: |c| c.terminal.override_colors,
+            set: |c, v| c.terminal.override_colors = v,
+        },
+    },
+    Setting {
+        key: "terminal.bg_color",
+        label: "Terminal Background",
+        description: "Terminal slab and default cell background color",
+        tab: Colors,
+        section: "Terminal Colors",
+        kind: Kind::Color {
+            get: |c| Color(c.terminal.bg_color),
+            set: |c, v| c.terminal.bg_color = v.0,
+        },
+    },
+    Setting {
+        key: "terminal.fg_color",
+        label: "Terminal Foreground",
+        description: "Default terminal text color (leaves explicit ANSI colors intact)",
+        tab: Colors,
+        section: "Terminal Colors",
+        kind: Kind::Color {
+            get: |c| Color(c.terminal.fg_color),
+            set: |c, v| c.terminal.fg_color = v.0,
+        },
+    },
+    Setting {
+        key: "terminal.cursor_color",
+        label: "Terminal Cursor",
+        description: "Color of the active terminal cursor",
+        tab: Colors,
+        section: "Terminal Colors",
+        kind: Kind::Color {
+            get: |c| Color(c.terminal.cursor_color),
+            set: |c, v| c.terminal.cursor_color = v.0,
+        },
+    },
+    Setting {
+        key: "terminal.selection_bg",
+        label: "Selection Background",
+        description: "Highlight fill behind selected terminal text",
+        tab: Colors,
+        section: "Terminal Colors",
+        kind: Kind::Color {
+            get: |c| Color(c.terminal.selection_bg),
+            set: |c, v| c.terminal.selection_bg = v.0,
+        },
+    },
+    Setting {
+        key: "terminal.selection_fg",
+        label: "Selection Foreground",
+        description: "Text color inside active terminal selection",
+        tab: Colors,
+        section: "Terminal Colors",
+        kind: Kind::Color {
+            get: |c| Color(c.terminal.selection_fg),
+            set: |c, v| c.terminal.selection_fg = v.0,
         },
     },
     // Fonts & Text — Font Sizes

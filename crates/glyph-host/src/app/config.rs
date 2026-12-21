@@ -237,6 +237,7 @@ impl StageApp {
         if let Some(comp) = self.compositor.as_mut() {
             comp.set_theme(next.theme.clone());
             comp.set_floor_grid(next.compose.floor_grid);
+            comp.set_floor_grid_color(next.compose.floor_grid_color);
         }
         if clear_cli_wm_mod {
             self.wm_mod_cli_override = None;

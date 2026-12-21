@@ -1130,38 +1130,47 @@ impl StageApp {
                 .windows
                 .get(&win_id)
                 .map_or_else(String::new, |w| w.title.clone());
-            let (raw_screen, selection, texture, src_rect, overlays) = match self
-                .providers
-                .get(&win_surface)
-            {
-                Some(slot) => {
-                    let s = slot.as_provider().cell_screen().zip(slot.cell_size());
-                    let sel = match slot {
-                        HostProvider::Terminal(term) => {
-                            term.selection_bounds().map(|b| CellSelection {
-                                start_row: b.start_row,
-                                start_col: b.start_col,
-                                end_row: b.end_row,
-                                end_col: b.end_col,
-                                block: b.block,
-                                bg: rgba_f32_to_u32(self.live_config.theme.bg_selected.0),
-                                fg: Some(rgba_f32_to_u32(self.live_config.theme.text_primary.0)),
-                            })
-                        }
-                        _ => None,
-                    };
-                    let t = slot.as_provider().external_texture();
-                    let sr = slot.as_provider().texture_src_rect();
-                    let o = slot.overlays();
-                    (s, sel, t, sr, o)
-                }
-                None => (None, None, None, None, Vec::new()),
-            };
+            let (raw_screen, selection, texture, src_rect, overlays) =
+                match self.providers.get(&win_surface) {
+                    Some(slot) => {
+                        let s = slot.as_provider().cell_screen().zip(slot.cell_size());
+                        let sel = match slot {
+                            HostProvider::Terminal(term) => {
+                                let (sel_bg, sel_fg) = if self.live_config.terminal.override_colors
+                                {
+                                    (
+                                        rgba_f32_to_u32(self.live_config.terminal.selection_bg),
+                                        rgba_f32_to_u32(self.live_config.terminal.selection_fg),
+                                    )
+                                } else {
+                                    (
+                                        rgba_f32_to_u32(self.live_config.theme.bg_selected.0),
+                                        rgba_f32_to_u32(self.live_config.theme.text_primary.0),
+                                    )
+                                };
+                                term.selection_bounds().map(|b| CellSelection {
+                                    start_row: b.start_row,
+                                    start_col: b.start_col,
+                                    end_row: b.end_row,
+                                    end_col: b.end_col,
+                                    block: b.block,
+                                    bg: sel_bg,
+                                    fg: Some(sel_fg),
+                                })
+                            }
+                            _ => None,
+                        };
+                        let t = slot.as_provider().external_texture();
+                        let sr = slot.as_provider().texture_src_rect();
+                        let o = slot.overlays();
+                        (s, sel, t, sr, o)
+                    }
+                    None => (None, None, None, None, Vec::new()),
+                };
             let screen = raw_screen.map(|(scr, cell_size)| {
-                (
-                    self.screen_with_hovered_link(win_id, win_surface, &scr),
-                    cell_size,
-                )
+                let hovered = self.screen_with_hovered_link(win_id, win_surface, &scr);
+                let colored = apply_terminal_color_overrides(&hovered, &self.live_config.terminal);
+                (colored, cell_size)
             });
             let kill_arm_progress = self
                 .kill_arm
@@ -1769,6 +1778,109 @@ fn apply_live_pose_override(pw: &mut PreparedWindow, ov: PoseOverride) {
     pw.transform.scale = finite(ov.scale, pw.transform.scale).clamp(0.05, 8.0);
     pw.opacity = finite(ov.opacity, pw.opacity).clamp(0.0, 1.0);
     pw.clip = Some(ClipBox::from_slab(pw.transform, pw.bounds));
+}
+
+/// Apply optional Stage terminal color overrides to a [`Screen`], remapping only cells whose
+/// foreground/background match the daemon's defaults so explicit ANSI/truecolor highlights stay
+/// untouched. Returns a cloned `Arc` with zero allocation when `cfg.override_colors` is `false`.
+pub(super) fn apply_terminal_color_overrides(
+    screen: &Arc<Screen>,
+    cfg: &crate::live_config::TerminalConfig,
+) -> Arc<Screen> {
+    if !cfg.override_colors {
+        return Arc::clone(screen);
+    }
+    let old_bg_rgb = screen.default_bg & 0x00FF_FFFF;
+    let old_fg_rgb = screen.default_fg & 0x00FF_FFFF;
+    let new_bg = rgba_f32_to_u32(cfg.bg_color) | 0xFF00_0000;
+    let new_fg = rgba_f32_to_u32(cfg.fg_color) | 0xFF00_0000;
+    let new_cursor = rgba_f32_to_u32(cfg.cursor_color);
+
+    let mut cloned = (**screen).clone();
+    cloned.default_bg = new_bg;
+    cloned.default_fg = new_fg;
+    cloned.cursor_color = new_cursor;
+    for cell in &mut cloned.cells {
+        let inverse = (cell.attrs & term_cells::attrs::INVERSE) != 0;
+        let bg_match = if inverse { old_fg_rgb } else { old_bg_rgb };
+        let bg_repl = if inverse { new_fg } else { new_bg };
+        let fg_match = if inverse { old_bg_rgb } else { old_fg_rgb };
+        let fg_repl = if inverse { new_bg } else { new_fg };
+        if (cell.bg & 0x00FF_FFFF) == bg_match && (cell.bg >> 24) != 0 {
+            cell.bg = bg_repl;
+        }
+        if (cell.fg & 0x00FF_FFFF) == fg_match && (cell.fg >> 24) != 0 {
+            cell.fg = fg_repl;
+        }
+    }
+    // Fold override values deterministically into `generation` AND every `row_gen` entry so
+    // unchanged frames preserve incremental updates while live Color Picker drags (including
+    // fg-only edits) force a full row rebuild immediately.
+    let tag = ((u64::from(new_bg) << 32)
+        ^ u64::from(new_fg)
+        ^ u64::from(new_cursor).rotate_left(17)
+        ^ 0x9E37_79B9_7F4A_7C15)
+        .max(1);
+    cloned.generation = cloned.generation.wrapping_add(tag);
+    for rg in &mut cloned.row_gen {
+        *rg = rg.wrapping_add(tag);
+    }
+    Arc::new(cloned)
+}
+
+#[cfg(test)]
+mod terminal_color_tests {
+    use super::*;
+    use term_cells::Cell;
+
+    #[test]
+    fn terminal_color_overrides_noop_when_disabled_and_preserve_explicit_colors() {
+        let mut s = Screen::new(4, 1);
+        s.default_bg = 0xFF10_141C;
+        s.default_fg = 0xFFE0_E4EC;
+        s.cursor_color = 0xFFFF_FFFF;
+        s.cells[0] = Cell {
+            fg: s.default_fg,
+            bg: s.default_bg,
+            ..Cell::default()
+        };
+        s.cells[1] = Cell {
+            fg: 0xFFFF_5555,
+            bg: 0xFF22_3344,
+            ..Cell::default()
+        };
+        s.cells[2] = Cell {
+            fg: s.default_bg,
+            bg: s.default_fg,
+            attrs: term_cells::attrs::INVERSE,
+            ..Cell::default()
+        };
+        let orig_row_gen = s.row_gen[0];
+        let arc = Arc::new(s);
+        let mut cfg = crate::live_config::TerminalConfig::default();
+
+        // Disabled: exact same Arc pointer, zero clone.
+        let same = apply_terminal_color_overrides(&arc, &cfg);
+        assert!(Arc::ptr_eq(&arc, &same));
+
+        // Enabled: default and INVERSE cells follow override; explicit ANSI/truecolor stay intact.
+        cfg.override_colors = true;
+        cfg.bg_color = [0.2, 0.1, 0.3, 1.0];
+        cfg.fg_color = [0.9, 0.8, 0.7, 1.0];
+        cfg.cursor_color = [0.1, 0.9, 0.2, 1.0];
+        let out = apply_terminal_color_overrides(&arc, &cfg);
+        assert_eq!(out.default_bg, rgba_f32_to_u32(cfg.bg_color) | 0xFF00_0000);
+        assert_eq!(out.default_fg, rgba_f32_to_u32(cfg.fg_color) | 0xFF00_0000);
+        assert_eq!(out.cursor_color, rgba_f32_to_u32(cfg.cursor_color));
+        assert_eq!(out.cells[0].bg, out.default_bg);
+        assert_eq!(out.cells[0].fg, out.default_fg);
+        assert_eq!(out.cells[1].fg, 0xFFFF_5555);
+        assert_eq!(out.cells[1].bg, 0xFF22_3344);
+        assert_eq!(out.cells[2].fg, out.default_bg);
+        assert_eq!(out.cells[2].bg, out.default_fg);
+        assert_ne!(out.generation, arc.generation);
+        assert_ne!(out.row_gen[0], orig_row_gen);
+    }
 }
 
 #[cfg(test)]

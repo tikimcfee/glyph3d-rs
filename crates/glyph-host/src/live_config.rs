@@ -35,6 +35,19 @@ pub const DEFAULT_FIT_ALL_MIN_ZOOM: f32 = 0.18;
 pub const DEFAULT_TEXT_GAMMA: f32 = glyph_compose::batch::DEFAULT_TEXT_GAMMA;
 /// Default Slug reconstruction filter width multiplier (`1.0` = 1 px box; `1.6` = smooth AA).
 pub const DEFAULT_TEXT_SOFTNESS: f32 = glyph_compose::batch::DEFAULT_TEXT_SOFTNESS;
+/// Default Stage 3D perspective floor grid color (`[r, g, b, a]`).
+pub const DEFAULT_FLOOR_GRID_COLOR: [f32; 4] = [0.28, 0.32, 0.40, 0.5];
+/// Default terminal background color when `terminal.override_colors` is enabled.
+pub const DEFAULT_TERMINAL_BG_COLOR: [f32; 4] = [0.04, 0.05, 0.07, 1.0];
+/// Default terminal foreground color when `terminal.override_colors` is enabled.
+pub const DEFAULT_TERMINAL_FG_COLOR: [f32; 4] = [0.91, 0.93, 0.97, 1.0];
+/// Default terminal cursor color when `terminal.override_colors` is enabled.
+pub const DEFAULT_TERMINAL_CURSOR_COLOR: [f32; 4] = [0.46, 0.70, 0.95, 1.0];
+/// Default terminal selection background color when `terminal.override_colors` is enabled.
+pub const DEFAULT_TERMINAL_SELECTION_BG: [f32; 4] = [0.18, 0.25, 0.37, 0.92];
+/// Default terminal selection foreground color when `terminal.override_colors` is enabled.
+pub const DEFAULT_TERMINAL_SELECTION_FG: [f32; 4] = [0.91, 0.93, 0.97, 1.0];
+
 /// Default Monaspace Neon optical weight (`wght` axis in `[200, 800]`).
 pub const DEFAULT_FONT_WEIGHT: f32 = glyph_compose::fonts::DEFAULT_STAGE_FONT_WEIGHT;
 /// Default Stage primary monospace font family (bundled variable font).
@@ -101,6 +114,9 @@ pub struct ComposeConfig {
     pub clear_color: [f32; 4],
     /// Whether the perspective-mode 3D floor grid is drawn.
     pub floor_grid: bool,
+    /// Color of the perspective-mode 3D floor grid (`[r, g, b, a]` in `0.0..=1.0`).
+    #[serde(deserialize_with = "deserialize_rgba")]
+    pub floor_grid_color: [f32; 4],
     /// Default 3D Perspective landing yaw in degrees (`[-75.0, 75.0]`; positive = eye right, looking left).
     pub perspective_yaw_deg: f32,
     /// Default 3D Perspective landing pitch in degrees (`[-75.0, 75.0]`; negative = eye above, looking down).
@@ -131,6 +147,7 @@ impl Default for ComposeConfig {
         Self {
             clear_color: DEFAULT_CLEAR_COLOR,
             floor_grid: true,
+            floor_grid_color: DEFAULT_FLOOR_GRID_COLOR,
             perspective_yaw_deg: DEFAULT_PERSPECTIVE_YAW_DEG,
             perspective_pitch_deg: DEFAULT_PERSPECTIVE_PITCH_DEG,
             perspective_rows: DEFAULT_PERSPECTIVE_ROWS,
@@ -186,6 +203,24 @@ pub struct TerminalConfig {
     pub osc52_clipboard: bool,
     /// Terminal logical cell height / font pitch in logical pixels (`[12.0, 48.0]`).
     pub cell_height: f32,
+    /// When `true`, apply custom Stage terminal background/foreground/cursor/selection colors
+    /// instead of the daemon's defaults (leaving explicit app/syntax colors untouched).
+    pub override_colors: bool,
+    /// Custom terminal background slab and default cell background color.
+    #[serde(deserialize_with = "deserialize_rgba")]
+    pub bg_color: [f32; 4],
+    /// Custom terminal default foreground text color.
+    #[serde(deserialize_with = "deserialize_rgba")]
+    pub fg_color: [f32; 4],
+    /// Custom terminal cursor color.
+    #[serde(deserialize_with = "deserialize_rgba")]
+    pub cursor_color: [f32; 4],
+    /// Custom terminal selection highlight background color.
+    #[serde(deserialize_with = "deserialize_rgba")]
+    pub selection_bg: [f32; 4],
+    /// Custom terminal selection highlight foreground text color.
+    #[serde(deserialize_with = "deserialize_rgba")]
+    pub selection_fg: [f32; 4],
 }
 
 impl Default for TerminalConfig {
@@ -196,6 +231,12 @@ impl Default for TerminalConfig {
             copy_on_select: !cfg!(target_os = "macos"),
             osc52_clipboard: true,
             cell_height: DEFAULT_TERMINAL_CELL_HEIGHT,
+            override_colors: false,
+            bg_color: DEFAULT_TERMINAL_BG_COLOR,
+            fg_color: DEFAULT_TERMINAL_FG_COLOR,
+            cursor_color: DEFAULT_TERMINAL_CURSOR_COLOR,
+            selection_bg: DEFAULT_TERMINAL_SELECTION_BG,
+            selection_fg: DEFAULT_TERMINAL_SELECTION_FG,
         }
     }
 }

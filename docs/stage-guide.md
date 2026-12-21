@@ -329,6 +329,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 |---|---|---|---|---|---|
 | Colors & Theme | `theme_preset` | Theme Preset | `Dark` | `Dark` / `High Contrast` / `Warm` | Built-in base color palette and sizing preset |
 | Colors & Theme | `compose.clear_color` | Canvas Clear Color | `#0d0f17` | `#RRGGBB` / `#RRGGBBAA` | Background color cleared behind the 3D Stage |
+| Colors & Theme | `compose.floor_grid_color` | 3D Floor Grid Color | `#47526680` | `#RRGGBB` / `#RRGGBBAA` | Grid line color drawn on the floor in 3D Perspective mode |
 | Colors & Theme | `theme.accent` | Accent Color | `#75b3f2` | `#RRGGBB` / `#RRGGBBAA` | Primary accent highlight for active UI elements |
 | Colors & Theme | `theme.bg_bar` | Bar Background | `#13161df2` | `#RRGGBB` / `#RRGGBBAA` | Background fill for sidebar, rail, and footer chrome |
 | Colors & Theme | `theme.bg_panel` | Panel Background | `#1b1e28f5` | `#RRGGBB` / `#RRGGBBAA` | Base fill for floating cards, menus, and window panels |
@@ -340,6 +341,12 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Colors & Theme | `theme.border_urgent` | Urgent Border | `#f57057f2` | `#RRGGBB` / `#RRGGBBAA` | Alert border for urgent badges, warnings, and errors |
 | Colors & Theme | `theme.text_primary` | Primary Text | `#e8edf7` | `#RRGGBB` / `#RRGGBBAA` | Main foreground color for labels and titles |
 | Colors & Theme | `theme.text_muted` | Muted Text | `#94a1b8` | `#RRGGBB` / `#RRGGBBAA` | Secondary foreground color for hints and descriptions |
+| Colors & Theme | `terminal.override_colors` | Override Terminal Colors | `false` | `true` / `false` | Use custom Stage terminal colors instead of daemon defaults |
+| Colors & Theme | `terminal.bg_color` | Terminal Background | `#0a0d12` | `#RRGGBB` / `#RRGGBBAA` | Terminal slab and default cell background color |
+| Colors & Theme | `terminal.fg_color` | Terminal Foreground | `#e8edf7` | `#RRGGBB` / `#RRGGBBAA` | Default terminal text color (leaves explicit ANSI colors intact) |
+| Colors & Theme | `terminal.cursor_color` | Terminal Cursor | `#75b3f2` | `#RRGGBB` / `#RRGGBBAA` | Color of the active terminal cursor |
+| Colors & Theme | `terminal.selection_bg` | Selection Background | `#2e405eeb` | `#RRGGBB` / `#RRGGBBAA` | Highlight fill behind selected terminal text |
+| Colors & Theme | `terminal.selection_fg` | Selection Foreground | `#e8edf7` | `#RRGGBB` / `#RRGGBBAA` | Text color inside active terminal selection |
 | Fonts & Text | `terminal.cell_height` | Terminal Font Size | `20px` | `12..=48px` | Default terminal cell height in logical pixels (aspect-locked width; default 20px) |
 | Fonts & Text | `viewer.text_scale` | Viewer Text Scale | `1x` | `0.6..=3x` | Default content text scale multiplier for File Viewer and Guide (default 1x) |
 | Fonts & Text | `theme.font_px` | UI Font Size | `13px` | `>0..=1000px` (UI `8..=36px`) | Base font size for HUD bars, titlebars, and panels |

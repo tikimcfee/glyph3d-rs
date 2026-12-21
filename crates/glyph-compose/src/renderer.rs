@@ -997,6 +997,7 @@ pub struct StageCompositor {
     owned_textures: HashMap<u64, OwnedTexture>,
     theme: ThemeTokens,
     floor_grid: bool,
+    floor_grid_color: [f32; 4],
     glyph_mode: GlyphRenderMode,
     text_config: TextRenderConfig,
     debug_overlay: DebugOverlayFlags,
@@ -1280,6 +1281,7 @@ impl StageCompositor {
             owned_textures: HashMap::new(),
             theme: ThemeTokens::default(),
             floor_grid: true,
+            floor_grid_color: [0.28, 0.32, 0.40, 0.5],
             glyph_mode: GlyphRenderMode::default(),
             text_config,
             debug_overlay: DebugOverlayFlags::default(),
@@ -1511,6 +1513,17 @@ impl StageCompositor {
     #[must_use]
     pub const fn floor_grid(&self) -> bool {
         self.floor_grid
+    }
+
+    /// Set the RGBA color used for the perspective-mode 3D floor grid.
+    pub fn set_floor_grid_color(&mut self, color: [f32; 4]) {
+        self.floor_grid_color = color;
+    }
+
+    /// Current RGBA color used for the perspective-mode 3D floor grid.
+    #[must_use]
+    pub const fn floor_grid_color(&self) -> [f32; 4] {
+        self.floor_grid_color
     }
 
     /// Default [`GlyphRenderMode`] used when [`ComposeFrame::glyph_mode`] and
@@ -3358,14 +3371,9 @@ impl StageCompositor {
                 0.0,
                 target_srgb,
             ));
-            let accent = self.theme.border_subtle.0;
+            let grid_color = self.floor_grid_color;
             if let Some(c) = plan.shapes(d, |out| {
-                out.push(floor_grid(
-                    6000.0,
-                    100.0,
-                    2.0,
-                    [accent[0], accent[1], accent[2], 0.5],
-                ));
+                out.push(floor_grid(6000.0, 100.0, 2.0, grid_color));
             }) {
                 plan.world.push(c);
             }
