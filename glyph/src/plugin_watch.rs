@@ -169,7 +169,7 @@ fn succeeds(cmd: &mut Command, what: &str) -> Result<(), String> {
     }
 }
 
-fn on_path(program: &str) -> bool {
+pub(crate) fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
@@ -256,8 +256,17 @@ mod tests {
     use super::*;
     use crate::payload::Scratch;
 
-    /// Runs `change` once a wait can only be woken, and returns the sources if that ended it.
-    fn ended_by(mut sources: Sources, change: impl FnOnce()) -> Option<Sources> {
+    /// Runs `change` once a wait can only be woken, and returns the sources if that ended it. An
+    /// event that comes takes as long as it needs on a busy machine.
+    fn ended_by(sources: Sources, change: impl FnOnce()) -> Option<Sources> {
+        ended_within(std::time::Duration::from_secs(20), sources, change)
+    }
+
+    fn ended_within(
+        limit: std::time::Duration,
+        mut sources: Sources,
+        change: impl FnOnce(),
+    ) -> Option<Sources> {
         let (told, hears) = mpsc::channel();
         let (blocks, blocked) = mpsc::channel();
         std::thread::spawn(move || {
@@ -270,7 +279,7 @@ mod tests {
         });
         blocked.recv().unwrap();
         change();
-        hears.recv_timeout(std::time::Duration::from_secs(1)).ok()
+        hears.recv_timeout(limit).ok()
     }
 
     #[test]
@@ -301,6 +310,7 @@ mod tests {
             write("notes.txt", "x");
             write(".lib.rs.swp.rs", "x");
         };
-        assert!(ended_by(sources(), unrelated).is_none());
+        let short = std::time::Duration::from_secs(1);
+        assert!(ended_within(short, sources(), unrelated).is_none());
     }
 }

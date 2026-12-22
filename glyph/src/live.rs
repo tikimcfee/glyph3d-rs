@@ -186,7 +186,8 @@ fn live(args: &LiveArgs) -> Result<ExitCode, String> {
     }
     let relax = relax_bin()?;
     let work = match &args.work {
-        Some(work) => work.clone(),
+        // git runs in it, and is given paths under it.
+        Some(work) => crate::payload::absolutize(work),
         None => std::env::var_os("XDG_CACHE_HOME")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
@@ -201,6 +202,9 @@ fn live(args: &LiveArgs) -> Result<ExitCode, String> {
         return Err("--hidden needs Linux: its display is a virtual KWin".to_owned());
     }
     let program = args.run.as_deref().map(runnable).transpose()?;
+    if program.is_some() && !crate::plugin_watch::on_path("g3d") {
+        return Err("--run needs g3d on PATH, to stop the session's terminals".to_owned());
+    }
     let stagectl = program.as_ref().map(|_| build_stagectl()).transpose()?;
 
     // Held until this process, and what it becomes or starts, is gone.
@@ -300,9 +304,39 @@ fn run(plan: &Plan, hidden: bool, limit: Duration) -> Result<ExitCode, String> {
         .create(&dir)
         .map_err(failed("create", &dir))?;
     let done = run_in(&dir, plan, hidden, limit);
+    session_gone(&dir);
     stop_terminals(&dir.join("termd"), &plan.ns);
     fs::remove_dir_all(&dir).map_err(failed("remove", &dir))?;
     done
+}
+
+/// Waits until the session in `dir` is over. With `--hidden` it isn't our child: a signal ends
+/// `dbus-run-session` at once, while the session still stops Stage, which writes to `dir`.
+fn session_gone(dir: &Path) {
+    // Its last act, after which its pid may be another process's.
+    if dir.join("exit").exists() {
+        return;
+    }
+    let pid = fs::read_to_string(dir.join("session.pid")).ok();
+    let Some(pid) = pid.and_then(|pid| pid.parse::<libc::pid_t>().ok()) else {
+        return;
+    };
+    let Ok(exit) = local_sock::ProcessExit::of(pid as u32) else {
+        return;
+    };
+    std::thread::scope(|s| {
+        let (told, hears) = mpsc::channel();
+        s.spawn(move || {
+            exit.wait();
+            let _ = told.send(());
+        });
+        // It gives Stage one grace itself.
+        if hears.recv_timeout(STOP_GRACE * 2).is_err() {
+            eprintln!("live: the session did not end; killing it");
+            // SAFETY: a plain syscall, on a process the thread has not seen exit.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    });
 }
 
 /// Stops the terminal daemon Stage started, which outlives Stage by design, and waits for its
@@ -365,6 +399,8 @@ fn run_in(dir: &Path, plan: &Plan, hidden: bool, limit: Duration) -> Result<Exit
 /// The inside of a session: boots Stage, runs the program, stops Stage, and leaves the
 /// program's exit code in `dir/exit`.
 fn session(dir: &Path) -> Result<ExitCode, String> {
+    let pid = dir.join("session.pid");
+    fs::write(&pid, std::process::id().to_string()).map_err(failed("write", &pid))?;
     let file = dir.join("plan.json");
     let text = fs::read(&file).map_err(failed("read", &file))?;
     let plan: Plan = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
@@ -615,6 +651,36 @@ mod tests {
 
     /// A stand-in Relax serves the socket; the program sees it, and its exit code comes back.
     #[test]
+    fn a_session_that_is_not_the_child_is_waited_for_until_it_is_over() {
+        let dir = Scratch::new("live-gone");
+        // It never got as far as saying who it is.
+        session_gone(&dir.0);
+
+        // `cat` runs until its stdin closes.
+        let mut cat = Command::new("cat");
+        let mut cat = cat.stdin(std::process::Stdio::piped()).spawn().unwrap();
+        fs::write(dir.0.join("session.pid"), cat.id().to_string()).unwrap();
+        std::thread::scope(|s| {
+            let (told, hears) = mpsc::channel();
+            let dir = &dir.0;
+            s.spawn(move || {
+                session_gone(dir);
+                let _ = told.send(());
+            });
+            let early = hears.recv_timeout(Duration::from_millis(300));
+            assert!(early.is_err(), "returned while the session ran");
+            drop(cat.stdin.take());
+            hears.recv_timeout(STOP_GRACE).unwrap();
+        });
+
+        // A session that left its exit code is over, whoever has its pid now.
+        fs::write(dir.0.join("session.pid"), std::process::id().to_string()).unwrap();
+        fs::write(dir.0.join("exit"), "0").unwrap();
+        session_gone(&dir.0);
+        cat.wait().unwrap();
+    }
+
+    #[test]
     fn a_session_runs_its_program_against_stage_and_stops_it() {
         let dir = PathBuf::from(format!("/tmp/glyph-live-test-{}", std::process::id()));
         fs::create_dir_all(dir.join("src")).unwrap();
@@ -624,10 +690,11 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             path
         };
-        // The test serves the socket itself; the stand-in only lives until it is told to stop.
+        // The test serves the socket itself; the stand-in says it runs, to its log and then to the
+        // program, and lives until it is told to stop.
         let relax = put(
             "relax",
-            "#!/bin/sh\necho started \"$@\"\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n",
+            "#!/bin/sh\ntrap 'exit 0' TERM\necho started \"$@\"\necho up >$STAGE_DIR/started\nwhile :; do sleep 1; done\n",
         );
         let plan = |program: &Path, relax: &Path| Plan {
             relax: relax.into(),
@@ -639,13 +706,14 @@ mod tests {
             args: vec!["one".into(), "a b".into()],
             inspect: true,
         };
-        let program = put("program", "#!/bin/sh\nkill -0 $STAGE_PID && [ -S $STAGE_SOCKET ] && [ $HOME = $STAGE_DIR/home ] && [ $MAKEPAD_REMOTE = 1 ] && [ \"$2\" = 'a b' ] && exit 7\n");
+        let program = put("program", "#!/bin/sh\nread _ <$STAGE_DIR/started\nkill -0 $STAGE_PID && [ -S $STAGE_SOCKET ] && [ $HOME = $STAGE_DIR/home ] && [ $MAKEPAD_REMOTE = 1 ] && [ \"$2\" = 'a b' ] && exit 7\n");
         let made = |name: &str| {
             let d = dir.join(name);
             fs::create_dir(&d).unwrap();
             d
         };
         let up = made("up");
+        succeeds(Command::new("mkfifo").arg(up.join("started"))).unwrap();
         let _server = std::os::unix::net::UnixListener::bind(up.join("c.sock")).unwrap();
         assert_eq!(run_plan(&up, &plan(&program, &relax)), Ok(7));
         let log = fs::read_to_string(up.join("stage.log")).unwrap();
