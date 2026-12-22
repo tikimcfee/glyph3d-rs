@@ -10,6 +10,9 @@ use std::time::Duration;
 use glyph_wm::{SurfaceId, WindowId};
 
 use super::StageApp;
+use crate::media::{
+    create_media_decoder, CodecId, RemoteMediaProvider, CUSTOM_FLEET_DEMO_CODEC_ID,
+};
 use crate::providers::{HostProvider, RemoteStreamProvider};
 
 /// Maximum `data.sock` open reply line accepted (`4 KiB`).
@@ -111,6 +114,86 @@ pub fn dial_data_socket(
     Ok(stream)
 }
 
+/// Dial `<bus_dir>/data.sock` in `paired_control = true` mode (`latest_wins` or `datagram`) and
+/// receive a split `(ctrl_fd, data_fd)` `UnixStream` pair via cross-platform `SCM_RIGHTS`
+/// (`local_sock::recv_split_pair`), working identically on both Linux and macOS (`I12`).
+pub fn dial_data_socket_split(
+    socket_path: &Path,
+    host: &str,
+    capability: &str,
+    mode: &str,
+) -> Result<(UnixStream, UnixStream), String> {
+    let host = host.trim();
+    let capability = capability.trim();
+    let mode = mode.trim();
+    if host.is_empty() || capability.is_empty() || mode.is_empty() {
+        return Err(
+            "data.sock split open requires non-empty host, capability, and mode".to_owned(),
+        );
+    }
+    let uid = local_sock::current_euid();
+    local_sock::check_socket_parent(socket_path, uid)
+        .map_err(|e| format!("{}: {e}", socket_path.display()))?;
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+        format!(
+            "failed connecting to data.sock {}: {e}",
+            socket_path.display()
+        )
+    })?;
+    if let Err(e) = local_sock::verify_peer_uid(&stream, uid) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err(format!(
+            "data.sock {} peer UID verification failed: {e}",
+            socket_path.display()
+        ));
+    }
+    let _ = stream.set_read_timeout(Some(DATA_SOCK_HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DATA_SOCK_HANDSHAKE_TIMEOUT));
+
+    let req = serde_json::json!({
+        "op": "open",
+        "host": host,
+        "capability": capability,
+        "mode": mode,
+        "paired_control": true,
+    });
+    let mut line =
+        serde_json::to_vec(&req).map_err(|e| format!("encode data.sock split open: {e}"))?;
+    line.push(b'\n');
+    stream
+        .write_all(&line)
+        .map_err(|e| format!("writing data.sock split open request: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("flushing data.sock split open request: {e}"))?;
+
+    let mut reply_buf = vec![0u8; MAX_DATA_SOCK_REPLY_BYTES];
+    let (n, ctrl_fd, data_fd) = local_sock::recv_split_pair(&stream, &mut reply_buf)
+        .map_err(|e| format!("receiving data.sock split (ctrl_fd, data_fd): {e}"))?;
+    let reply_slice = reply_buf[..n]
+        .split(|&b| b == b'\n')
+        .next()
+        .unwrap_or(&reply_buf[..n]);
+    let reply: serde_json::Value = serde_json::from_slice(reply_slice)
+        .map_err(|e| format!("invalid data.sock split reply JSON: {e}"))?;
+    if !reply
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        let code = reply
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("error");
+        let msg = reply
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("data.sock split open refused");
+        return Err(format!("data.sock split open failed ({code}): {msg}"));
+    }
+    Ok((ctrl_fd, data_fd))
+}
+
 impl StageApp {
     fn active_output_scale_factor(&self) -> f32 {
         self.wm
@@ -125,6 +208,35 @@ impl StageApp {
         addr: &str,
         title: Option<String>,
     ) -> Result<(WindowId, SurfaceId), String> {
+        if let Some(rest) = addr.trim().strip_prefix("scene://") {
+            let (host, capability) = rest
+                .split_once('/')
+                .filter(|(h, c)| !h.is_empty() && !c.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "remote scene: invalid scene:// target {addr:?}; \
+                         expected scene://<host>/<capability>"
+                    )
+                })?;
+            return self.connect_remote_scene_via_data_socket(host, capability);
+        }
+        if let Some(rest) = addr.trim().strip_prefix("media://") {
+            let (host, capability) = rest
+                .split_once('/')
+                .filter(|(h, c)| !h.is_empty() && !c.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "remote media: invalid media:// target {addr:?}; \
+                         expected media://<host>/<capability>"
+                    )
+                })?;
+            return self.connect_remote_media_via_data_socket(
+                host,
+                capability,
+                CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID),
+                title,
+            );
+        }
         if let Some(rest) = addr.trim().strip_prefix("data://") {
             let (host, capability) = rest
                 .split_once('/')
@@ -174,5 +286,68 @@ impl StageApp {
         provider.set_scale_factor(self.active_output_scale_factor());
         self.register_provider_window(HostProvider::RemoteStream(Box::new(provider)), None)
             .ok_or_else(|| "no active workspace available to host remote stream".to_owned())
+    }
+
+    /// Open a remote per-GOP video surface over `<bus_dir>/data.sock` in split `(ctrl_fd, data_fd)`
+    /// `latest_wins` mode via cross-platform `SCM_RIGHTS` (`dial_data_socket_split`).
+    pub(super) fn connect_remote_media_via_data_socket(
+        &mut self,
+        host: &str,
+        capability: &str,
+        codec_id: CodecId,
+        title: Option<String>,
+    ) -> Result<(WindowId, SurfaceId), String> {
+        let sock = self
+            .fleet
+            .data_socket()
+            .ok_or_else(|| "fleet bus did not advertise data_socket".to_owned())?;
+        let (ctrl_fd, data_fd) = dial_data_socket_split(&sock, host, capability, "latest_wins")?;
+        let sid = self.alloc_surface_id();
+        let tex_id = self.alloc_texture_id();
+        let label = format!("media:{host}/{capability}");
+        let decoder = create_media_decoder(codec_id);
+        let provider = RemoteMediaProvider::from_split_streams(
+            sid,
+            tex_id,
+            ctrl_fd,
+            data_fd,
+            decoder,
+            label,
+            title,
+            self.make_wake_fn(),
+        )?;
+        self.register_provider_window(HostProvider::RemoteMedia(Box::new(provider)), None)
+            .ok_or_else(|| "no active workspace available to host remote media stream".to_owned())
+    }
+
+    /// Attach a Profile 3A [`crate::remote_scene::RemoteSceneBridge`] dialed over `<bus_dir>/data.sock`
+    /// (`datagram` + `paired_control`) to the focused `Scene3DProvider` surface so authoritative
+    /// camera poses and 3D transforms replicate locally at native refresh rate.
+    pub(super) fn connect_remote_scene_via_data_socket(
+        &mut self,
+        host: &str,
+        capability: &str,
+    ) -> Result<(WindowId, SurfaceId), String> {
+        let Some(win_id) = self.wm.seat.keyboard_focus else {
+            return Err("remote scene: no focused 3D scene window".to_owned());
+        };
+        let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+            return Err("remote scene: focused window has no surface".to_owned());
+        };
+        if !matches!(self.providers.get(&sid), Some(HostProvider::Scene3D(_))) {
+            return Err("remote scene: focused window is not a 3D scene".to_owned());
+        }
+        let sock = self
+            .fleet
+            .data_socket()
+            .ok_or_else(|| "fleet bus did not advertise data_socket".to_owned())?;
+        let (ctrl_fd, data_fd) = dial_data_socket_split(&sock, host, capability, "datagram")?;
+        let bridge = crate::remote_scene::RemoteSceneBridge::from_split_streams(
+            ctrl_fd,
+            data_fd,
+            self.make_wake_fn(),
+        )?;
+        self.remote_scenes.insert(sid, bridge);
+        Ok((win_id, sid))
     }
 }

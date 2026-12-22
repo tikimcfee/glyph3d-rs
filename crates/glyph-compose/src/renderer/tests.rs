@@ -8421,3 +8421,269 @@ fn upload_pixel_batch_atomic_rects_srgb_parity_and_imported_rejection() {
         "FULL_FRAME replacing imported texture must render green",
     );
 }
+
+/// Independent ITU-R BT.709 RGB -> NV12 (Y, Cb, Cr) forward encoder for GPU shader verification.
+fn rgb_to_bt709_ycbcr(rgb: [u8; 3], full_range: bool) -> (u8, u8, u8) {
+    let r = f64::from(rgb[0]) / 255.0;
+    let g = f64::from(rgb[1]) / 255.0;
+    let b = f64::from(rgb[2]) / 255.0;
+    let y_f = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let cb_f = (b - y_f) / 1.8556;
+    let cr_f = (r - y_f) / 1.5748;
+    let (y, cb, cr) = if full_range {
+        (255.0 * y_f, 128.0 + 255.0 * cb_f, 128.0 + 255.0 * cr_f)
+    } else {
+        (
+            16.0 + 219.0 * y_f,
+            128.0 + 224.0 * cb_f,
+            128.0 + 224.0 * cr_f,
+        )
+    };
+    (
+        y.round().clamp(0.0, 255.0) as u8,
+        cb.round().clamp(0.0, 255.0) as u8,
+        cr.round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn build_nv12_quadrants(
+    w: u32,
+    h: u32,
+    colors: [[u8; 3]; 4],
+    full_range: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut y_plane = vec![0u8; (w * h) as usize];
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    let mut uv_plane = vec![0u8; (uv_w * uv_h * 2) as usize];
+    let quad_of = |x: u32, y: u32| -> usize {
+        let right = usize::from(x >= w / 2);
+        let bottom = usize::from(y >= h / 2);
+        bottom * 2 + right
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let (yv, _, _) = rgb_to_bt709_ycbcr(colors[quad_of(x, y)], full_range);
+            y_plane[(y * w + x) as usize] = yv;
+        }
+    }
+    for cy in 0..uv_h {
+        for cx in 0..uv_w {
+            let (_, cb, cr) = rgb_to_bt709_ycbcr(colors[quad_of(cx * 2, cy * 2)], full_range);
+            let idx = ((cy * uv_w + cx) * 2) as usize;
+            uv_plane[idx] = cb;
+            uv_plane[idx + 1] = cr;
+        }
+    }
+    (y_plane, uv_plane)
+}
+
+/// Phase 3a — `stage_quad_nv12.wgsl` 2-plane `R8Unorm` + `Rg8Unorm` GPU render pixel-readback test:
+/// Verifies both BT.709 limited/video range and BT.709 full range via `upload_nv12_frame`,
+/// external zero-copy plane views via `register_nv12_planes`, exact `memory_stats` accounting,
+/// and odd-dimension rejection.
+#[test]
+fn stage_quad_nv12_bt709_limited_full_and_external_planes_render_accurately() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let cam = ortho_camera();
+    let slab = Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0));
+    let bounds = Bounds3D::flat(200.0, 200.0);
+
+    let draw_nv12 = |comp: &mut StageCompositor, id: u64, size: (u32, u32)| {
+        render_one(
+            comp,
+            &gpu,
+            WindowDraw {
+                id: WindowId(id),
+                transform: slab,
+                bounds,
+                clip: None,
+                focused: false,
+                urgent: false,
+                kill_arm_progress: 0.0,
+                opacity: 1.0,
+                title_bar: None,
+                content: WindowContent::Texture {
+                    texture_id: id,
+                    size_px: size,
+                    expect_px: size,
+                    premultiplied: false,
+                    src_rect: None,
+                },
+                overlays: &[],
+                glyph_mode: None,
+            },
+        )
+    };
+
+    // Odd dimensions must be rejected cleanly.
+    assert!(!comp.upload_nv12_frame(
+        &gpu,
+        920,
+        63,
+        64,
+        &[0u8; 63 * 64],
+        63,
+        &[128u8; 64 * 32],
+        64,
+        Nv12ColorRange::Limited,
+    ));
+
+    let (tlx, tly) = slab_px(&cam, slab, Vec2::new(40.0, 40.0));
+    let (trx, try_) = slab_px(&cam, slab, Vec2::new(160.0, 40.0));
+    let (blx, bly) = slab_px(&cam, slab, Vec2::new(40.0, 160.0));
+    let (brx, bry) = slab_px(&cam, slab, Vec2::new(160.0, 160.0));
+
+    // 1. BT.709 Limited range (video standard): Red, Green, Blue, White.
+    let limited_colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+    let (y_lim, uv_lim) = build_nv12_quadrants(64, 64, limited_colors, false);
+    assert!(comp.upload_nv12_frame(
+        &gpu,
+        920,
+        64,
+        64,
+        &y_lim,
+        64,
+        &uv_lim,
+        64,
+        Nv12ColorRange::Limited,
+    ));
+    let mem = comp.gpu_memory_stats();
+    assert_eq!(
+        mem.owned_texture_bytes,
+        64 * 64 + 32 * 32 * 2,
+        "NV12 memory accounting should be Y (W*H) + UV (W/2 * H/2 * 2): {mem:?}"
+    );
+    let buf_lim = draw_nv12(&mut comp, 920, (64, 64));
+    assert_rgb(pixel(&buf_lim, tlx, tly), [255, 0, 0], "NV12 limited red");
+    assert_rgb(
+        pixel(&buf_lim, trx, try_),
+        [0, 255, 0],
+        "NV12 limited green",
+    );
+    assert_rgb(pixel(&buf_lim, blx, bly), [0, 0, 255], "NV12 limited blue");
+    assert_rgb(
+        pixel(&buf_lim, brx, bry),
+        [255, 255, 255],
+        "NV12 limited white",
+    );
+
+    // 2. BT.709 Full range (PC range): Yellow, Cyan, Magenta, Mid-Gray.
+    let full_colors = [[255, 255, 0], [0, 255, 255], [255, 0, 255], [128, 128, 128]];
+    let (y_full, uv_full) = build_nv12_quadrants(64, 64, full_colors, true);
+    assert!(comp.upload_nv12_frame(
+        &gpu,
+        920,
+        64,
+        64,
+        &y_full,
+        64,
+        &uv_full,
+        64,
+        Nv12ColorRange::Full,
+    ));
+    let buf_full = draw_nv12(&mut comp, 920, (64, 64));
+    assert_rgb(
+        pixel(&buf_full, tlx, tly),
+        [255, 255, 0],
+        "NV12 full yellow",
+    );
+    assert_rgb(pixel(&buf_full, trx, try_), [0, 255, 255], "NV12 full cyan");
+    assert_rgb(
+        pixel(&buf_full, blx, bly),
+        [255, 0, 255],
+        "NV12 full magenta",
+    );
+    assert_rgb(
+        pixel(&buf_full, brx, bry),
+        [128, 128, 128],
+        "NV12 full mid-gray",
+    );
+
+    // 3. External 2-plane registration (`register_nv12_planes`, matching Vulkan NV12 Plane0/Plane1
+    //    or macOS IOSurface plane views): Black, Orange, Teal, White.
+    let ext_colors = [[0, 0, 0], [240, 120, 20], [20, 180, 160], [255, 255, 255]];
+    let (y_ext, uv_ext) = build_nv12_quadrants(64, 64, ext_colors, false);
+    let y_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ext nv12 y"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let uv_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ext nv12 uv"),
+        size: wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &y_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &y_ext,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(64),
+            rows_per_image: Some(64),
+        },
+        wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+    );
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &uv_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &uv_ext,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(64),
+            rows_per_image: Some(32),
+        },
+        wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+    );
+    comp.register_nv12_planes(
+        921,
+        y_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        uv_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        Nv12ColorRange::Limited,
+    );
+    let buf_ext = draw_nv12(&mut comp, 921, (64, 64));
+    assert_rgb(pixel(&buf_ext, tlx, tly), [0, 0, 0], "ext NV12 black");
+    assert_rgb(
+        pixel(&buf_ext, trx, try_),
+        [240, 120, 20],
+        "ext NV12 orange",
+    );
+    assert_rgb(pixel(&buf_ext, blx, bly), [20, 180, 160], "ext NV12 teal");
+    assert_rgb(pixel(&buf_ext, brx, bry), [255, 255, 255], "ext NV12 white");
+}

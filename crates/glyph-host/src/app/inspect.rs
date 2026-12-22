@@ -380,6 +380,7 @@ impl StageApp {
             Some(HostProvider::Wayland(_)) => "wayland",
             Some(HostProvider::ExternalRing(_)) => "external_ring",
             Some(HostProvider::RemoteStream(_)) => "remote_stream",
+            Some(HostProvider::RemoteMedia(_)) => "remote_media",
             None => "none",
         };
         let texture = provider.and_then(|p| {

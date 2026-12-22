@@ -1107,7 +1107,6 @@ impl Scene3DProvider {
     }
 
     /// Pin the 3D fly camera pose `(eye, yaw, pitch)` in radians and mark the surface dirty.
-    #[cfg(test)]
     pub fn set_cam_pose(&mut self, eye: [f32; 3], yaw: f32, pitch: f32) {
         if let Some(ready) = self.runtime.get_mut().ready.as_mut() {
             ready.scene.set_cam_pose(eye, yaw, pitch);

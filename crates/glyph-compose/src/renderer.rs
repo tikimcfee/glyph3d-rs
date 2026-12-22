@@ -59,7 +59,8 @@ use crate::fonts::{load_stage_font, load_stage_font_with_family_weight_and_emoji
 use crate::frame::{ComposeFrame, GlyphRenderMode};
 use crate::gpu_import;
 use crate::shaders::{
-    GLYPH_FIELD_DERIVED_WGSL, STAGE_CELLS_CACHED_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL,
+    GLYPH_FIELD_DERIVED_WGSL, STAGE_CELLS_CACHED_WGSL, STAGE_QUAD_NV12_WGSL, STAGE_QUAD_WGSL,
+    STAGE_SHAPES_WGSL,
 };
 
 mod debug;
@@ -70,7 +71,7 @@ mod window;
 
 use pipelines::{
     PipeKey, PipeKind, PipeMode, PipelineFactory, Pipelines, CACHED_KEY, NORMAL_SET,
-    OVERDRAW_CACHED_KEY, OVERDRAW_SET, OVERLAY_KEY,
+    NV12_NORMAL_SET, NV12_OVERDRAW_KEY, OVERDRAW_CACHED_KEY, OVERDRAW_SET, OVERLAY_KEY,
 };
 use terminal::{CellScratch, TermCache};
 use window::{PlanPass, WindowBatchScratch};
@@ -148,6 +149,16 @@ pub enum TextureEncoding {
     Linear,
     /// A non-sRGB format holding sRGB-encoded values (decoded after sampling).
     SrgbValues,
+}
+
+/// ITU-R BT.709 Y'CbCr sample range for 2-plane NV12 (`R8Unorm` Y + `Rg8Unorm` UV) frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Nv12ColorRange {
+    /// Video/limited range (`Y` in `[16..235]`, `Cb/Cr` in `[16..240]`, default for HW decoders).
+    #[default]
+    Limited,
+    /// Full/PC range (`Y`, `Cb`, `Cr` in `[0..255]`, chroma centered at `128`).
+    Full,
 }
 
 /// What the last [`StageCompositor::render`] did (for tests, HUD diagnostics and perf logs).
@@ -716,20 +727,79 @@ pub(super) struct UiTextRun<'a> {
     pub z: f32,
 }
 
+pub(super) enum RegisteredViews {
+    Single(wgpu::TextureView),
+    Nv12 {
+        y_view: wgpu::TextureView,
+        uv_view: wgpu::TextureView,
+        range: Nv12ColorRange,
+    },
+}
+
 struct RegisteredTexture {
-    view: wgpu::TextureView,
+    views: RegisteredViews,
     encoding: TextureEncoding,
     force_opaque: bool,
     bind_group: Option<wgpu::BindGroup>,
 }
 
+impl RegisteredTexture {
+    const fn is_nv12(&self) -> bool {
+        matches!(self.views, RegisteredViews::Nv12 { .. })
+    }
+}
+
+enum OwnedTextureBacking {
+    Single {
+        texture: wgpu::Texture,
+        format: wgpu::TextureFormat,
+    },
+    Nv12 {
+        y_texture: wgpu::Texture,
+        uv_texture: wgpu::Texture,
+    },
+}
+
 struct OwnedTexture {
-    texture: wgpu::Texture,
+    backing: OwnedTextureBacking,
     width: u32,
     height: u32,
-    format: wgpu::TextureFormat,
-    /// Aliases a producer's memory (`import_gpu_surface`): never a CPU upload target.
+    /// Aliases a producer's memory (`import_gpu_surface` / `import_iosurface_nv12`): never a CPU upload target.
     imported: bool,
+}
+
+impl OwnedTexture {
+    fn single_texture(&self) -> Option<&wgpu::Texture> {
+        match &self.backing {
+            OwnedTextureBacking::Single { texture, .. } => Some(texture),
+            OwnedTextureBacking::Nv12 { .. } => None,
+        }
+    }
+
+    fn single_format(&self) -> Option<wgpu::TextureFormat> {
+        match &self.backing {
+            OwnedTextureBacking::Single { format, .. } => Some(*format),
+            OwnedTextureBacking::Nv12 { .. } => None,
+        }
+    }
+
+    fn is_nv12(&self) -> bool {
+        matches!(self.backing, OwnedTextureBacking::Nv12 { .. })
+    }
+
+    fn byte_size(&self) -> u64 {
+        match &self.backing {
+            OwnedTextureBacking::Single { format, .. } => {
+                let bpp = u64::from(format.block_copy_size(None).unwrap_or(4));
+                u64::from(self.width) * u64::from(self.height) * bpp
+            }
+            OwnedTextureBacking::Nv12 { .. } => {
+                let y = u64::from(self.width) * u64::from(self.height);
+                let uv = u64::from(self.width / 2) * u64::from(self.height / 2) * 2;
+                y + uv
+            }
+        }
+    }
 }
 
 /// One recorded draw in a pass.
@@ -1035,11 +1105,14 @@ pub struct StageCompositor {
     atlas_handed_out: AtomicBool,
     draw_bgl: wgpu::BindGroupLayout,
     quad_bgl: wgpu::BindGroupLayout,
+    quad_nv12_bgl: wgpu::BindGroupLayout,
     shapes_layout: wgpu::PipelineLayout,
     quad_layout: wgpu::PipelineLayout,
+    quad_nv12_layout: wgpu::PipelineLayout,
     shapes_module: wgpu::ShaderModule,
     cells_cached_module: wgpu::ShaderModule,
     quad_module: wgpu::ShaderModule,
+    quad_nv12_module: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, Pipelines>,
     /// Hot-reloaded override for `StageShaderKind::Cells` (`None` uses `shared_pipelines`).
     cells_override: Option<CellsOverride>,
@@ -1201,6 +1274,37 @@ impl StageCompositor {
                 },
             ],
         });
+        let quad_nv12_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glyph-compose quad nv12 bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let layout = |label: &str, bgls: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -1210,6 +1314,10 @@ impl StageCompositor {
         };
         let shapes_layout = layout("glyph-compose shapes pl", &[Some(&draw_bgl)]);
         let quad_layout = layout("glyph-compose quad pl", &[Some(&draw_bgl), Some(&quad_bgl)]);
+        let quad_nv12_layout = layout(
+            "glyph-compose quad nv12 pl",
+            &[Some(&draw_bgl), Some(&quad_nv12_bgl)],
+        );
         let module = |label: &str, src: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -1219,6 +1327,7 @@ impl StageCompositor {
         let shapes_module = module("stage_shapes.wgsl", STAGE_SHAPES_WGSL);
         let cells_cached_module = module("stage_cells_cached.wgsl", STAGE_CELLS_CACHED_WGSL);
         let quad_module = module("stage_quad.wgsl", STAGE_QUAD_WGSL);
+        let quad_nv12_module = module("stage_quad_nv12.wgsl", STAGE_QUAD_NV12_WGSL);
         let (pipeline_cache, pipeline_cache_path) =
             match pipelines::open_pipeline_cache(device, &gpu.adapter) {
                 Some((cache, path)) => (Some(cache), Some(path)),
@@ -1299,11 +1408,14 @@ impl StageCompositor {
             atlas_handed_out: AtomicBool::new(false),
             draw_bgl,
             quad_bgl,
+            quad_nv12_bgl,
             shapes_layout,
             quad_layout,
+            quad_nv12_layout,
             shapes_module,
             cells_cached_module,
             quad_module,
+            quad_nv12_module,
             pipelines: HashMap::new(),
             cells_override: None,
             pipeline_cache,
@@ -2075,12 +2187,251 @@ impl StageCompositor {
         self.textures.insert(
             id,
             RegisteredTexture {
-                view,
+                views: RegisteredViews::Single(view),
                 encoding,
                 force_opaque: false,
                 bind_group: None,
             },
         );
+    }
+
+    /// Register or replace a 2-plane NV12 texture (`R8Unorm` Y plane + `Rg8Unorm` UV plane)
+    /// backed by external views (e.g. Vulkan `TextureAspect::Plane0`/`Plane1` views or macOS
+    /// `IOSurface` plane textures) without requiring `TextureFormat::NV12`.
+    pub fn register_nv12_planes(
+        &mut self,
+        id: u64,
+        y_view: wgpu::TextureView,
+        uv_view: wgpu::TextureView,
+        range: Nv12ColorRange,
+    ) {
+        self.owned_textures.remove(&id);
+        self.textures.insert(
+            id,
+            RegisteredTexture {
+                views: RegisteredViews::Nv12 {
+                    y_view,
+                    uv_view,
+                    range,
+                },
+                encoding: TextureEncoding::SrgbValues,
+                force_opaque: true,
+                bind_group: None,
+            },
+        );
+    }
+
+    /// Upload a CPU 2-plane NV12 frame (`R8Unorm` full-res luma `y_plane` + `Rg8Unorm` half-res
+    /// interleaved chroma `uv_plane`) into owned GPU textures registered under `id`.
+    ///
+    /// Works identically on Metal and Vulkan without `TextureFormat::NV12`. Dimensions must be
+    /// non-zero, even, and within the device texture limit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes explicit Y and UV plane slices, strides, dimensions, and BT.709 range"
+    )]
+    pub fn upload_nv12_frame(
+        &mut self,
+        gpu: &GpuContext,
+        id: u64,
+        width: u32,
+        height: u32,
+        y_plane: &[u8],
+        y_stride: u32,
+        uv_plane: &[u8],
+        uv_stride: u32,
+        range: Nv12ColorRange,
+    ) -> bool {
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+        if width < 2
+            || height < 2
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+            || width > max_dim
+            || height > max_dim
+        {
+            return false;
+        }
+        let uv_w = width / 2;
+        let uv_h = height / 2;
+        if y_stride < width || uv_stride < width {
+            return false;
+        }
+        let Some(y_needed) = (y_stride as usize).checked_mul(height as usize) else {
+            return false;
+        };
+        let Some(uv_needed) = (uv_stride as usize).checked_mul(uv_h as usize) else {
+            return false;
+        };
+        if y_plane.len() < y_needed || uv_plane.len() < uv_needed {
+            return false;
+        }
+
+        let needs_alloc = self
+            .owned_textures
+            .get(&id)
+            .is_none_or(|o| o.imported || !o.is_nv12() || o.width != width || o.height != height);
+        if needs_alloc {
+            let y_texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("glyph-compose NV12 Y plane (R8Unorm)"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let uv_texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("glyph-compose NV12 UV plane (Rg8Unorm)"),
+                size: wgpu::Extent3d {
+                    width: uv_w,
+                    height: uv_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let uv_view = uv_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.owned_textures.insert(
+                id,
+                OwnedTexture {
+                    backing: OwnedTextureBacking::Nv12 {
+                        y_texture,
+                        uv_texture,
+                    },
+                    width,
+                    height,
+                    imported: false,
+                },
+            );
+            self.textures.insert(
+                id,
+                RegisteredTexture {
+                    views: RegisteredViews::Nv12 {
+                        y_view,
+                        uv_view,
+                        range,
+                    },
+                    encoding: TextureEncoding::SrgbValues,
+                    force_opaque: true,
+                    bind_group: None,
+                },
+            );
+        } else if let Some(reg) = self.textures.get_mut(&id) {
+            if let RegisteredViews::Nv12 {
+                range: cur_range, ..
+            } = &mut reg.views
+            {
+                *cur_range = range;
+            }
+        }
+
+        let Some(OwnedTexture {
+            backing:
+                OwnedTextureBacking::Nv12 {
+                    y_texture,
+                    uv_texture,
+                },
+            ..
+        }) = self.owned_textures.get(&id)
+        else {
+            return false;
+        };
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: y_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &y_plane[..y_needed],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(y_stride),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: uv_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &uv_plane[..uv_needed],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(uv_stride),
+                rows_per_image: Some(uv_h),
+            },
+            wgpu::Extent3d {
+                width: uv_w,
+                height: uv_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
+    }
+
+    /// Import a 2-plane NV12 macOS `IOSurface` (plane 0 `R8Unorm` + plane 1 `Rg8Unorm`) zero-copy
+    /// and register it under `id` for rendering via `stage_quad_nv12.wgsl`.
+    pub fn import_iosurface_nv12(
+        &mut self,
+        gpu: &GpuContext,
+        id: u64,
+        iosurface_id: u32,
+        width: u32,
+        height: u32,
+        range: Nv12ColorRange,
+    ) -> Result<(), String> {
+        let imported = gpu_import::import_iosurface_nv12(gpu, iosurface_id, width, height)?;
+        let y_view = imported
+            .y_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let uv_view = imported
+            .uv_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.owned_textures.insert(
+            id,
+            OwnedTexture {
+                backing: OwnedTextureBacking::Nv12 {
+                    y_texture: imported.y_texture,
+                    uv_texture: imported.uv_texture,
+                },
+                width: imported.width,
+                height: imported.height,
+                imported: true,
+            },
+        );
+        self.textures.insert(
+            id,
+            RegisteredTexture {
+                views: RegisteredViews::Nv12 {
+                    y_view,
+                    uv_view,
+                    range,
+                },
+                encoding: TextureEncoding::SrgbValues,
+                force_opaque: true,
+                bind_group: None,
+            },
+        );
+        Ok(())
     }
 
     /// Map a [`glyph_port::PixelFormat`] + `premultiplied` flag to its `(wgpu::TextureFormat,
@@ -2166,7 +2517,10 @@ impl StageCompositor {
         let (format, encoding, force_opaque) =
             Self::pixel_format_to_wgpu(frame.format, frame.premultiplied);
         let needs_alloc = self.owned_textures.get(&id).is_none_or(|o| {
-            o.imported || o.width != frame.width || o.height != frame.height || o.format != format
+            o.imported
+                || o.width != frame.width
+                || o.height != frame.height
+                || o.single_format() != Some(format)
         });
         if needs_alloc {
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -2187,17 +2541,16 @@ impl StageCompositor {
             self.owned_textures.insert(
                 id,
                 OwnedTexture {
-                    texture,
+                    backing: OwnedTextureBacking::Single { texture, format },
                     width: frame.width,
                     height: frame.height,
-                    format,
                     imported: false,
                 },
             );
             self.textures.insert(
                 id,
                 RegisteredTexture {
-                    view,
+                    views: RegisteredViews::Single(view),
                     encoding,
                     force_opaque,
                     bind_group: None,
@@ -2208,10 +2561,14 @@ impl StageCompositor {
             reg.force_opaque = force_opaque;
         }
 
-        if let Some(owned) = self.owned_textures.get(&id) {
+        if let Some(texture) = self
+            .owned_textures
+            .get(&id)
+            .and_then(OwnedTexture::single_texture)
+        {
             gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &owned.texture,
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -2298,14 +2655,14 @@ impl StageCompositor {
             if owned.imported
                 || owned.width != batch.width
                 || owned.height != batch.height
-                || owned.format != format
+                || owned.single_format() != Some(format)
             {
                 return false;
             }
             let Some(reg) = self.textures.get(&id) else {
                 return false;
             };
-            if reg.encoding != encoding || reg.force_opaque != force_opaque {
+            if reg.is_nv12() || reg.encoding != encoding || reg.force_opaque != force_opaque {
                 return false;
             }
         } else {
@@ -2313,7 +2670,7 @@ impl StageCompositor {
                 o.imported
                     || o.width != batch.width
                     || o.height != batch.height
-                    || o.format != format
+                    || o.single_format() != Some(format)
             });
             if needs_alloc {
                 let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -2334,17 +2691,16 @@ impl StageCompositor {
                 self.owned_textures.insert(
                     id,
                     OwnedTexture {
-                        texture,
+                        backing: OwnedTextureBacking::Single { texture, format },
                         width: batch.width,
                         height: batch.height,
-                        format,
                         imported: false,
                     },
                 );
                 self.textures.insert(
                     id,
                     RegisteredTexture {
-                        view,
+                        views: RegisteredViews::Single(view),
                         encoding,
                         force_opaque,
                         bind_group: None,
@@ -2356,11 +2712,15 @@ impl StageCompositor {
             }
         }
 
-        let Some(owned) = self.owned_textures.get(&id) else {
+        let Some(texture) = self
+            .owned_textures
+            .get(&id)
+            .and_then(OwnedTexture::single_texture)
+        else {
             return false;
         };
         for rect in &batch.rects {
-            Self::upload_pixel_rect(gpu, &owned.texture, rect);
+            Self::upload_pixel_rect(gpu, texture, rect);
         }
         true
     }
@@ -2389,17 +2749,19 @@ impl StageCompositor {
         self.owned_textures.insert(
             id,
             OwnedTexture {
-                texture: imported.texture,
+                backing: OwnedTextureBacking::Single {
+                    texture: imported.texture,
+                    format: imported.format,
+                },
                 width: imported.width,
                 height: imported.height,
-                format: imported.format,
                 imported: true,
             },
         );
         self.textures.insert(
             id,
             RegisteredTexture {
-                view,
+                views: RegisteredViews::Single(view),
                 encoding: imported.encoding,
                 force_opaque: imported.force_opaque,
                 bind_group: None,
@@ -2425,6 +2787,7 @@ impl StageCompositor {
             cache: self.pipeline_cache.as_ref(),
             shapes_layout: &self.shapes_layout,
             quad_layout: &self.quad_layout,
+            quad_nv12_layout: &self.quad_nv12_layout,
         }
     }
 
@@ -2432,6 +2795,7 @@ impl StageCompositor {
         match kind {
             PipeKind::Shapes => &self.shapes_module,
             PipeKind::Quad => &self.quad_module,
+            PipeKind::QuadNv12 => &self.quad_nv12_module,
             PipeKind::CellsCached => &self.cells_cached_module,
         }
     }
@@ -2488,6 +2852,7 @@ impl StageCompositor {
                             cache: self.pipeline_cache.as_ref(),
                             shapes_layout: &self.shapes_layout,
                             quad_layout: &self.quad_layout,
+                            quad_nv12_layout: &self.quad_nv12_layout,
                         };
                         let pipe = {
                             let shared = lock_or_recover(&self.shared_pipelines);
@@ -2531,6 +2896,7 @@ impl StageCompositor {
                     cache: self.pipeline_cache.as_ref(),
                     shapes_layout: &self.shapes_layout,
                     quad_layout: &self.quad_layout,
+                    quad_nv12_layout: &self.quad_nv12_layout,
                 };
                 let shared = lock_or_recover(&self.shared_pipelines);
                 let pipe = factory.build_derived_override(shared.layouts(), module, targets);
@@ -2730,6 +3096,12 @@ impl StageCompositor {
         }
         if outlines {
             self.ensure_keys(&gpu.device, target.color_format, &[OVERLAY_KEY]);
+        }
+        if self.textures.values().any(RegisteredTexture::is_nv12) {
+            self.ensure_keys(&gpu.device, target.color_format, &NV12_NORMAL_SET);
+            if overdraw {
+                self.ensure_keys(&gpu.device, target.color_format, &[NV12_OVERDRAW_KEY]);
+            }
         }
         let frame_default_mode = frame.glyph_mode.unwrap_or(self.glyph_mode);
         let wants_cache = frame_default_mode == GlyphRenderMode::CachedAtlas
@@ -4422,24 +4794,48 @@ impl StageCompositor {
     }
 
     fn prepare_textures(&mut self, device: &wgpu::Device, plan: &Plan) {
-        for cmd in &plan.world {
+        for cmd in plan.world.iter().chain(&plan.popups) {
             if let Cmd::Quad { texture, .. } | Cmd::PopupQuad { texture, .. } = cmd {
                 if let Some(t) = self.textures.get_mut(texture) {
                     if t.bind_group.is_none() {
-                        t.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("glyph-compose slab texture bg"),
-                            layout: &self.quad_bgl,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(&t.view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                                },
-                            ],
-                        }));
+                        t.bind_group = Some(match &t.views {
+                            RegisteredViews::Single(view) => {
+                                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("glyph-compose slab texture bg"),
+                                    layout: &self.quad_bgl,
+                                    entries: &[
+                                        wgpu::BindGroupEntry {
+                                            binding: 0,
+                                            resource: wgpu::BindingResource::TextureView(view),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 1,
+                                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                        },
+                                    ],
+                                })
+                            }
+                            RegisteredViews::Nv12 {
+                                y_view, uv_view, ..
+                            } => device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("glyph-compose slab nv12 texture bg"),
+                                layout: &self.quad_nv12_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(y_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::TextureView(uv_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                    },
+                                ],
+                            }),
+                        });
                     }
                 }
             }
@@ -4473,6 +4869,8 @@ impl StageCompositor {
         let cells_cached_pipe = pipes.0.get(&PipeKey::new(PipeKind::CellsCached, mode));
         let quad_pipe = pipes.get(PipeKind::Quad, mode);
         let popup_pipe = pipes.get(PipeKind::Quad, popup_mode);
+        let quad_nv12_pipe = pipes.0.get(&PipeKey::new(PipeKind::QuadNv12, mode));
+        let popup_nv12_pipe = pipes.0.get(&PipeKey::new(PipeKind::QuadNv12, popup_mode));
         let overlay_pipe = pipes.0.get(&OVERLAY_KEY);
 
         let shared_pipes = self.lock_pipelines();
@@ -4533,6 +4931,8 @@ impl StageCompositor {
             CellsCached,
             Quad,
             PopupQuad,
+            QuadNv12,
+            PopupQuadNv12,
             Overlay,
         }
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4765,14 +5165,20 @@ impl StageCompositor {
                     pass.draw(0..6, 0..t.cached_count);
                 }
                 Cmd::Quad { draw, texture } => {
-                    let Some(bg) = self
-                        .textures
-                        .get(texture)
-                        .and_then(|t| t.bind_group.as_ref())
-                    else {
+                    let Some(tex) = self.textures.get(texture) else {
                         continue;
                     };
-                    bind_pipe!(ActivePipe::Quad, quad_pipe);
+                    let Some(bg) = tex.bind_group.as_ref() else {
+                        continue;
+                    };
+                    if tex.is_nv12() {
+                        let Some(p) = quad_nv12_pipe else {
+                            continue;
+                        };
+                        bind_pipe!(ActivePipe::QuadNv12, p);
+                    } else {
+                        bind_pipe!(ActivePipe::Quad, quad_pipe);
+                    }
                     let off = offset(*draw);
                     if active_g0 != ActiveG0::Draw(off) {
                         pass.set_bind_group(0, &slot.draw_bind_group, &[off]);
@@ -4785,14 +5191,20 @@ impl StageCompositor {
                     pass.draw(0..6, 0..1);
                 }
                 Cmd::PopupQuad { draw, texture } => {
-                    let Some(bg) = self
-                        .textures
-                        .get(texture)
-                        .and_then(|t| t.bind_group.as_ref())
-                    else {
+                    let Some(tex) = self.textures.get(texture) else {
                         continue;
                     };
-                    bind_pipe!(ActivePipe::PopupQuad, popup_pipe);
+                    let Some(bg) = tex.bind_group.as_ref() else {
+                        continue;
+                    };
+                    if tex.is_nv12() {
+                        let Some(p) = popup_nv12_pipe else {
+                            continue;
+                        };
+                        bind_pipe!(ActivePipe::PopupQuadNv12, p);
+                    } else {
+                        bind_pipe!(ActivePipe::PopupQuad, popup_pipe);
+                    }
                     let off = offset(*draw);
                     if active_g0 != ActiveG0::Draw(off) {
                         pass.set_bind_group(0, &slot.draw_bind_group, &[off]);

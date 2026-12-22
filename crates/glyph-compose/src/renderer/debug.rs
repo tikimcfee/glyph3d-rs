@@ -294,8 +294,7 @@ impl StageCompositor {
             if t.imported {
                 s.imported_texture_count += 1;
             } else {
-                let bpp = u64::from(t.format.block_copy_size(None).unwrap_or(4));
-                s.owned_texture_bytes += u64::from(t.width) * u64::from(t.height) * bpp;
+                s.owned_texture_bytes += t.byte_size();
                 s.owned_texture_count += 1;
             }
         }

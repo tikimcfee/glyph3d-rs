@@ -401,54 +401,17 @@ impl StageApp {
 
     pub(super) fn collect_retired_buffers(&mut self) {
         for provider in self.providers.values_mut() {
-            self.pending_gpu_releases
-                .extend(provider.take_retired_buffers());
+            self.gpu_retirer.extend(provider.take_retired_gpu_tokens());
         }
     }
 
-    /// Attach all retired DMA-BUF buffers to `gpu.queue.on_submitted_work_done` so clients never
-    /// receive `BufferDone` while a previously submitted GPU render pass is still sampling them.
+    /// Attach all retired GPU tokens (Wayland DMA-BUFs and hardware media `SurfaceLease` pools)
+    /// to `gpu.queue.on_submitted_work_done` so producers never recycle a surface while a
+    /// previously submitted GPU render pass is still sampling it.
     pub(super) fn schedule_pending_gpu_releases(&mut self) {
-        if self.pending_gpu_releases.is_empty() {
-            return;
-        }
-        let batch = std::mem::take(&mut self.pending_gpu_releases);
-        if let Some(gpu) = self.gpu.as_ref() {
-            let completed = Arc::clone(&self.completed_gpu_releases);
-            let in_flight = Arc::clone(&self.in_flight_gpu_callbacks);
-            let wake = self.make_wake_fn();
-            in_flight.fetch_add(1, Ordering::AcqRel);
-            gpu.queue.on_submitted_work_done(move || {
-                if let Ok(mut q) = completed.lock() {
-                    q.extend(batch);
-                }
-                in_flight.fetch_sub(1, Ordering::AcqRel);
-                wake();
-            });
-        } else {
-            for (surface, buffer_id, commit_id) in batch {
-                self.wayland
-                    .send(glyph_wayland::WaylandCommand::BufferDone {
-                        surface,
-                        buffer_id,
-                        commit_id,
-                    });
-            }
-        }
-    }
-
-    /// Poll completed GPU submissions and emit deferred `WaylandCommand::BufferDone` releases.
-    pub(super) fn flush_completed_gpu_releases(&mut self) -> bool {
-        if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
-            if let Some(gpu) = self.gpu.as_ref() {
-                let _ = gpu.device.poll(wgpu::PollType::Poll);
-            }
-        }
-        let ready = match self.completed_gpu_releases.lock() {
-            Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
-            _ => return false,
-        };
-        for (surface, buffer_id, commit_id) in ready {
+        let wake = self.make_wake_fn();
+        let immediate = self.gpu_retirer.schedule(self.gpu.as_ref(), wake);
+        for (surface, buffer_id, commit_id) in immediate {
             self.wayland
                 .send(glyph_wayland::WaylandCommand::BufferDone {
                     surface,
@@ -456,7 +419,49 @@ impl StageApp {
                     commit_id,
                 });
         }
-        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn schedule_pending_gpu_releases_with(&mut self, gpu: &GpuContext) {
+        let wake = self.make_wake_fn();
+        let immediate = self.gpu_retirer.schedule(Some(gpu), wake);
+        for (surface, buffer_id, commit_id) in immediate {
+            self.wayland
+                .send(glyph_wayland::WaylandCommand::BufferDone {
+                    surface,
+                    buffer_id,
+                    commit_id,
+                });
+        }
+    }
+
+    /// Poll completed GPU submissions, dropping finished `SurfaceLease` tokens (returning pool
+    /// slots) and emitting deferred `WaylandCommand::BufferDone` releases.
+    pub(super) fn flush_completed_gpu_releases(&mut self) -> bool {
+        let (flushed, ready_wayland) = self.gpu_retirer.flush(self.gpu.as_ref());
+        for (surface, buffer_id, commit_id) in ready_wayland {
+            self.wayland
+                .send(glyph_wayland::WaylandCommand::BufferDone {
+                    surface,
+                    buffer_id,
+                    commit_id,
+                });
+        }
+        flushed
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_completed_gpu_releases_with(&mut self, gpu: &GpuContext) -> bool {
+        let (flushed, ready_wayland) = self.gpu_retirer.flush(Some(gpu));
+        for (surface, buffer_id, commit_id) in ready_wayland {
+            self.wayland
+                .send(glyph_wayland::WaylandCommand::BufferDone {
+                    surface,
+                    buffer_id,
+                    commit_id,
+                });
+        }
+        flushed
     }
 
     pub(super) fn active_popup_hit_regions(&self, output_id: OutputId) -> Vec<PopupHitRegion> {

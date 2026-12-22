@@ -28,6 +28,10 @@ pub const FLAG_CLIP: u32 = 1;
 pub const FLAG_TARGET_SRGB: u32 = 2;
 /// Shader flag bit (`stage_quad.wgsl`): the texture stores sRGB-encoded values in a non-sRGB format.
 pub const FLAG_TEXTURE_SRGB_VALUES: u32 = 4;
+/// Shader flag bit (`stage_quad_nv12.wgsl`): NV12 planes use BT.709 full range (`[0..255]`)
+/// instead of video/limited range (`[16..235]` / `[16..240]`). Shares bit 2 with
+/// [`FLAG_TEXTURE_SRGB_VALUES`] since NV12 uses its own pipeline.
+pub const FLAG_NV12_FULL_RANGE: u32 = FLAG_TEXTURE_SRGB_VALUES;
 /// Shader flag bit (`stage_quad.wgsl`): sampled texture RGB is already premultiplied by alpha.
 pub const FLAG_PREMULTIPLIED: u32 = 8;
 /// Shader flag bit (`stage_quad.wgsl`): force sampled alpha to `1.0` (e.g. Wayland `XRGB8888`).

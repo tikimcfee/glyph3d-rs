@@ -279,6 +279,7 @@ pub fn provider_kind_badge(provider: Option<&HostProvider>, app_id: &str) -> Str
         Some(HostProvider::Wayland(_)) => "APP".to_owned(),
         Some(HostProvider::ExternalRing(_)) => "RING".to_owned(),
         Some(HostProvider::RemoteStream(_)) => "STRM".to_owned(),
+        Some(HostProvider::RemoteMedia(_)) => "VID".to_owned(),
         None => {
             let clean: String = app_id
                 .chars()

@@ -24,6 +24,8 @@ pub mod shaders {
     pub const STAGE_SHAPES_WGSL: &str = include_str!("../shaders/stage_shapes.wgsl");
     /// 3D textured window slab with `expect_px` top-left resize anchoring.
     pub const STAGE_QUAD_WGSL: &str = include_str!("../shaders/stage_quad.wgsl");
+    /// 2-plane NV12 (`R8Unorm` Y + `Rg8Unorm` UV) BT.709 textured window slab.
+    pub const STAGE_QUAD_NV12_WGSL: &str = include_str!("../shaders/stage_quad_nv12.wgsl");
     /// Fast 1-sample cached-glyph shader sampling the Slug-baked `R8Unorm` coverage atlas.
     pub const STAGE_CELLS_CACHED_WGSL: &str = include_str!("../shaders/stage_cells_cached.wgsl");
     /// Unified 4×4 banded Slug, cell-sprite, and sparse colour-emoji glyph-field shader.
@@ -66,6 +68,15 @@ pub mod shaders {
         }
 
         #[test]
+        fn stage_quad_nv12_wgsl_validates() {
+            validate("stage_quad_nv12.wgsl", super::STAGE_QUAD_NV12_WGSL);
+            assert_eq!(
+                entry_points(super::STAGE_QUAD_NV12_WGSL),
+                ["vs_quad_nv12", "fs_quad_nv12"]
+            );
+        }
+
+        #[test]
         fn unified_glyph_field_wgsl_validates() {
             validate("glyph_field_derived.wgsl", super::GLYPH_FIELD_DERIVED_WGSL);
             assert_eq!(
@@ -99,6 +110,7 @@ pub mod shaders {
             let shapes = fields(super::STAGE_SHAPES_WGSL);
             assert_eq!(shapes.len(), 8, "{shapes:?}");
             assert_eq!(shapes, fields(super::STAGE_QUAD_WGSL));
+            assert_eq!(shapes, fields(super::STAGE_QUAD_NV12_WGSL));
             assert_eq!(shapes, fields(super::STAGE_CELLS_CACHED_WGSL));
             // Pin Rust-side field offsets to match WGSL struct Draw.
             use crate::batch::DrawUniform;
@@ -223,7 +235,7 @@ pub use frame::{
 };
 #[cfg(feature = "wgpu")]
 pub use renderer::{
-    ComposeStats, GpuMemoryStats, SceneDrawSlot, SceneDump, ShaderReloadReport, StageBatchPass,
-    StageCompositor, StageTarget, TextureEncoding, ATLAS_MAX_ROWS, ATLAS_REBUILD_MIN_INTERVAL,
-    OFFSCREEN_FORMAT, STAGE_DEPTH_FORMAT,
+    ComposeStats, GpuMemoryStats, Nv12ColorRange, SceneDrawSlot, SceneDump, ShaderReloadReport,
+    StageBatchPass, StageCompositor, StageTarget, TextureEncoding, ATLAS_MAX_ROWS,
+    ATLAS_REBUILD_MIN_INTERVAL, OFFSCREEN_FORMAT, STAGE_DEPTH_FORMAT,
 };

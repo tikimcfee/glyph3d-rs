@@ -15,6 +15,8 @@ mod input;
 mod inspect;
 mod links;
 mod live;
+#[cfg(test)]
+mod media_tests;
 mod output;
 mod plugins;
 mod remote_stream;
@@ -30,7 +32,7 @@ mod world;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -217,6 +219,8 @@ pub struct StageApp {
     env_profile_enabled: bool,
     terms: terminals::StageTerminals,
     providers: HashMap<SurfaceId, HostProvider>,
+    /// Profile 3A authoritative 3D state bridges paired with local `Scene3DProvider` surfaces.
+    remote_scenes: HashMap<SurfaceId, crate::remote_scene::RemoteSceneBridge>,
     /// Event-driven completion channel for off-UI-thread `+Repo` loads (paired with `self.wake`).
     repo_load_tx: mpsc::Sender<crate::providers::repo_scene::RepoLoadCompletion>,
     repo_load_rx: mpsc::Receiver<crate::providers::repo_scene::RepoLoadCompletion>,
@@ -259,12 +263,9 @@ pub struct StageApp {
     pointer_router: PointerRouter,
     wayland: WaylandManager,
     wayland_cursors: HashMap<glyph_wayland::ClientId, CursorIcon>,
-    /// Previously displayed DMA-BUFs waiting to be attached to `queue.on_submitted_work_done`.
-    pending_gpu_releases: Vec<(glyph_wayland::SurfaceKey, u32, u64)>,
-    /// DMA-BUFs whose GPU submission has completed, ready to send `WaylandCommand::BufferDone`.
-    completed_gpu_releases: Arc<Mutex<Vec<(glyph_wayland::SurfaceKey, u32, u64)>>>,
-    /// Number of in-flight `queue.on_submitted_work_done` callbacks awaiting `device.poll`.
-    in_flight_gpu_callbacks: Arc<AtomicUsize>,
+    /// Generalized GPU fence retirement queue (`on_submitted_work_done`) covering both Wayland
+    /// DMA-BUF `BufferDone` releases and hardware media `SurfaceLease` (`IOSurface`/DMA-BUF) pools.
+    gpu_retirer: crate::media::GpuFenceRetirer,
     frame_ring: Option<FrameRingManager>,
     palette: CommandPalette,
     palette_layer: LayerSurfaceId,
@@ -420,6 +421,7 @@ impl StageApp {
             env_profile_enabled: false,
             terms,
             providers: HashMap::new(),
+            remote_scenes: HashMap::new(),
             repo_load_tx,
             repo_load_rx,
             control_server: None,
@@ -445,9 +447,7 @@ impl StageApp {
             pointer_router: PointerRouter::new(),
             wayland: WaylandManager::disabled(),
             wayland_cursors: HashMap::new(),
-            pending_gpu_releases: Vec::new(),
-            completed_gpu_releases: Arc::new(Mutex::new(Vec::new())),
-            in_flight_gpu_callbacks: Arc::new(AtomicUsize::new(0)),
+            gpu_retirer: crate::media::GpuFenceRetirer::new(),
             frame_ring: None,
             palette,
             palette_layer: LayerSurfaceId(u64::MAX),
@@ -625,11 +625,18 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
         }
         if let Some(gpu) = self.gpu.as_ref() {
-            if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
-                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            let (_, wayland) = self.gpu_retirer.wait_and_flush(gpu);
+            for (surface, buffer_id, commit_id) in wayland {
+                self.wayland
+                    .send(glyph_wayland::WaylandCommand::BufferDone {
+                        surface,
+                        buffer_id,
+                        commit_id,
+                    });
             }
+        } else {
+            self.flush_completed_gpu_releases();
         }
-        self.flush_completed_gpu_releases();
         if let Some(comp) = self.compositor.as_ref() {
             comp.save_pipeline_cache();
         }

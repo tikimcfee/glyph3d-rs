@@ -32,6 +32,43 @@ pub(crate) struct ImportedGpuTexture {
     pub force_opaque: bool,
 }
 
+/// Result of importing a zero-copy 2-plane NV12 (`R8Unorm` Y + `Rg8Unorm` UV) surface.
+pub(crate) struct ImportedNv12Textures {
+    pub y_texture: wgpu::Texture,
+    pub uv_texture: wgpu::Texture,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Import a 2-plane NV12 macOS `IOSurface` (plane 0 `R8Unorm` + plane 1 `Rg8Unorm`) without
+/// requiring `TextureFormat::NV12`.
+pub(crate) fn import_iosurface_nv12(
+    gpu: &GpuContext,
+    iosurface_id: u32,
+    width: u32,
+    height: u32,
+) -> Result<ImportedNv12Textures, String> {
+    let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+    check_dims(width, height, max_dim)?;
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(format!(
+            "NV12 IOSurface dimensions {width}x{height} must be even"
+        ));
+    }
+    if iosurface_id == 0 {
+        return Err("IOSurface id 0 is not a surface".to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::import_iosurface_nv12(gpu, iosurface_id, width, height)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (gpu, iosurface_id, width, height);
+        Err("NV12 IOSurface import requires macOS Metal".to_owned())
+    }
+}
+
 /// Import a platform-native zero-copy [`GpuSurfaceHandle`] into a `wgpu::Texture`.
 ///
 /// `dmabuf` is the device's advertised DMA-BUF table ([`glyph_gpu::query_dmabuf_capabilities`]):
@@ -319,12 +356,16 @@ mod macos {
         MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
     };
 
-    use super::{sampled_desc, GpuContext, ImportedGpuTexture};
+    use super::{sampled_desc, GpuContext, ImportedGpuTexture, ImportedNv12Textures};
     use crate::renderer::TextureEncoding;
 
-    /// CoreVideo pixel-format codes (`kCVPixelFormatType_32BGRA`, `kCVPixelFormatType_32RGBA`).
+    /// CoreVideo pixel-format codes (`kCVPixelFormatType_32BGRA`, `kCVPixelFormatType_32RGBA`,
+    /// `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange` = `'420v'`,
+    /// `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` = `'420f'`).
     const CV_32BGRA: u32 = u32::from_be_bytes(*b"BGRA");
     const CV_32RGBA: u32 = u32::from_be_bytes(*b"RGBA");
+    const CV_420V: u32 = u32::from_be_bytes(*b"420v");
+    const CV_420F: u32 = u32::from_be_bytes(*b"420f");
 
     pub(super) fn import_iosurface(
         gpu: &GpuContext,
@@ -450,6 +491,113 @@ mod macos {
             format: wgpu_format,
             encoding: TextureEncoding::SrgbValues,
             force_opaque: format == PixelFormat::Xrgb8,
+        })
+    }
+
+    pub(super) fn import_iosurface_nv12(
+        gpu: &GpuContext,
+        iosurface_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<ImportedNv12Textures, String> {
+        let surface = IOSurfaceRef::lookup(iosurface_id)
+            .ok_or_else(|| format!("IOSurface {iosurface_id} not found"))?;
+        if surface.plane_count() < 2 {
+            return Err(format!(
+                "IOSurface {iosurface_id} has {} plane(s), expected >= 2 for NV12",
+                surface.plane_count()
+            ));
+        }
+        let pf = surface.pixel_format();
+        if pf != 0 && pf != CV_420V && pf != CV_420F {
+            return Err(format!(
+                "IOSurface {iosurface_id} pixel format {pf:#010x} is not NV12 (420v/420f)"
+            ));
+        }
+        let (uv_w, uv_h) = (width / 2, height / 2);
+        let (y_hal, uv_hal) = unsafe {
+            let Some(hal_device) = gpu.device.as_hal::<wgpu::hal::api::Metal>() else {
+                return Err("IOSurface NV12 import requires the Metal backend".to_owned());
+            };
+            let raw_device = hal_device.raw_device();
+
+            let y_desc =
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::R8Unorm,
+                    width as usize,
+                    height as usize,
+                    false,
+                );
+            y_desc.setUsage(MTLTextureUsage::ShaderRead);
+            let y_raw = raw_device
+                .newTextureWithDescriptor_iosurface_plane(&y_desc, &surface, 0)
+                .ok_or_else(|| {
+                    format!("Metal refused Y plane texture over IOSurface {iosurface_id}")
+                })?;
+
+            let uv_desc =
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::RG8Unorm,
+                    uv_w as usize,
+                    uv_h as usize,
+                    false,
+                );
+            uv_desc.setUsage(MTLTextureUsage::ShaderRead);
+            let uv_raw = raw_device
+                .newTextureWithDescriptor_iosurface_plane(&uv_desc, &surface, 1)
+                .ok_or_else(|| {
+                    format!("Metal refused UV plane texture over IOSurface {iosurface_id}")
+                })?;
+
+            let y_hal = wgpu::hal::metal::Device::texture_from_raw(
+                y_raw,
+                wgpu::TextureFormat::R8Unorm,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent {
+                    width,
+                    height,
+                    depth: 1,
+                },
+                None,
+            );
+            let uv_hal = wgpu::hal::metal::Device::texture_from_raw(
+                uv_raw,
+                wgpu::TextureFormat::Rg8Unorm,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent {
+                    width: uv_w,
+                    height: uv_h,
+                    depth: 1,
+                },
+                None,
+            );
+            (y_hal, uv_hal)
+        };
+        let y_wgpu_desc = sampled_desc(width, height, wgpu::TextureFormat::R8Unorm);
+        let uv_wgpu_desc = sampled_desc(uv_w, uv_h, wgpu::TextureFormat::Rg8Unorm);
+        let y_texture = unsafe {
+            gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                y_hal,
+                &y_wgpu_desc,
+                wgpu::TextureUses::RESOURCE,
+            )
+        };
+        let uv_texture = unsafe {
+            gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                uv_hal,
+                &uv_wgpu_desc,
+                wgpu::TextureUses::RESOURCE,
+            )
+        };
+        Ok(ImportedNv12Textures {
+            y_texture,
+            uv_texture,
+            width,
+            height,
         })
     }
 }

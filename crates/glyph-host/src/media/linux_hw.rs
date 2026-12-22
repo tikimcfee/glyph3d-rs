@@ -1,0 +1,640 @@
+//! Linux hardware video probe & strict single-shared-context backend scaffold
+//! (`#[cfg(target_os = "linux")]`, `PLAN.md §4.3`, `I13`).
+//!
+//! - Uses pure `libc::dlopen` / `libc::dlsym` (`+0` Cargo/C deps!) to probe `libnvidia-encode.so.1`,
+//!   `libnvcuvid.so.1`, `libcuda.so.1`, and `libvulkan.so.1` (`VK_KHR_video_{decode,encode}_{h264,h265}`).
+//! - Enforces **one process-wide shared host context** ([`SharedLinuxVideoContext`]) via
+//!   [`OnceLock`]: NEVER creates per-window CUDA contexts (~150–350 MiB each), staying well clear
+//!   of the GPU VRAM test floor!
+//! - Implements [`MediaEncoder`] ([`LinuxHwEncoder`]) and [`MediaDecoder`] ([`LinuxHwDecoder`])
+//!   with structured capability & fallback reporting when a host lacks runtime libraries or driver
+//!   extensions.
+
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use super::{
+    CodecId, DecodedSurface, EncodedUnit, MediaDecoder, MediaDecoderConfig, MediaEncoder,
+    MediaEncoderConfig, MediaFrameInput,
+};
+
+/// Selected Linux hardware video runtime path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxHwBackendKind {
+    /// Vulkan Video (`VK_KHR_video_*`) — zero CUDA context overhead.
+    VulkanVideo,
+    /// Shared host NVENC / NVDEC (`libnvidia-encode.so.1` + `libnvcuvid.so.1` on one primary CUDA context).
+    SharedNvencNvdec,
+    /// No compatible runtime library / extension available on this host.
+    Unavailable,
+}
+
+/// Probed Linux hardware video runtime availability (0 VRAM allocated by probe).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxHwVideoCaps {
+    /// `libnvidia-encode.so.1` loaded and exports `NvEncodeAPICreateInstance`.
+    pub nvenc_lib_present: bool,
+    /// `libnvcuvid.so.1` loaded and exports `cuvidCreateDecoder` + `cuvidCtxLockCreate`.
+    pub nvcuvid_lib_present: bool,
+    /// `libcuda.so.1` loaded and exports `cuDevicePrimaryCtxRetain` (shared primary context).
+    pub cuda_primary_ctx_present: bool,
+    /// `libvulkan.so.1` loaded and exports `vkGetInstanceProcAddr`.
+    pub vulkan_loader_present: bool,
+    /// Vulkan physical device advertises `VK_KHR_video_decode_h264`.
+    pub vk_video_decode_h264: bool,
+    /// Vulkan physical device advertises `VK_KHR_video_decode_h265`.
+    pub vk_video_decode_h265: bool,
+    /// Vulkan physical device advertises `VK_KHR_video_encode_h264`.
+    pub vk_video_encode_h264: bool,
+    /// Vulkan physical device advertises `VK_KHR_video_encode_h265`.
+    pub vk_video_encode_h265: bool,
+}
+
+impl LinuxHwVideoCaps {
+    /// Preferred zero-bloat backend kind given probed host capabilities.
+    #[must_use]
+    pub const fn preferred_backend(&self) -> LinuxHwBackendKind {
+        if self.vk_video_decode_h265 || self.vk_video_decode_h264 {
+            LinuxHwBackendKind::VulkanVideo
+        } else if self.nvenc_lib_present
+            && self.nvcuvid_lib_present
+            && self.cuda_primary_ctx_present
+        {
+            LinuxHwBackendKind::SharedNvencNvdec
+        } else {
+            LinuxHwBackendKind::Unavailable
+        }
+    }
+
+    /// Whether hardware decode is available for `codec`.
+    #[must_use]
+    pub const fn supports_decode(&self, codec: CodecId) -> bool {
+        match codec {
+            CodecId::H264AnnexB => {
+                self.vk_video_decode_h264
+                    || (self.nvcuvid_lib_present && self.cuda_primary_ctx_present)
+            }
+            CodecId::HevcAnnexB => {
+                self.vk_video_decode_h265
+                    || (self.nvcuvid_lib_present && self.cuda_primary_ctx_present)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether hardware encode is available for `codec`.
+    #[must_use]
+    pub const fn supports_encode(&self, codec: CodecId) -> bool {
+        match codec {
+            CodecId::H264AnnexB => {
+                self.vk_video_encode_h264
+                    || (self.nvenc_lib_present && self.cuda_primary_ctx_present)
+            }
+            CodecId::HevcAnnexB => {
+                self.vk_video_encode_h265
+                    || (self.nvenc_lib_present && self.cuda_primary_ctx_present)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// RAII wrapper around a `dlopen` handle that closes cleanly on drop.
+struct DynLib {
+    handle: *mut c_void,
+}
+
+// SAFETY: `dlopen` handle is only queried with `dlsym` and released once on drop.
+unsafe impl Send for DynLib {}
+// SAFETY: `dlsym` is thread-safe on Linux glibc/musl.
+unsafe impl Sync for DynLib {}
+
+impl DynLib {
+    fn open(soname: &CStr) -> Option<Self> {
+        // SAFETY: `soname` is a valid NUL-terminated C string; `RTLD_LAZY | RTLD_LOCAL` avoids
+        // polluting global symbol resolution.
+        let handle = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        (!handle.is_null()).then_some(Self { handle })
+    }
+
+    fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
+        // SAFETY: `self.handle` is a live `dlopen` handle and `name` is NUL-terminated.
+        let sym = unsafe { libc::dlsym(self.handle, name.as_ptr()) };
+        (!sym.is_null()).then_some(sym)
+    }
+}
+
+impl Drop for DynLib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: closing our owned `dlopen` handle once.
+            unsafe { libc::dlclose(self.handle) };
+        }
+    }
+}
+
+/// Probe Linux NVENC/NVDEC/CUDA and Vulkan Video shared libraries & extensions without creating
+/// a CUDA context or allocating VRAM.
+#[must_use]
+pub fn probe_linux_hw_video() -> LinuxHwVideoCaps {
+    let mut caps = LinuxHwVideoCaps::default();
+
+    if let Some(lib) = DynLib::open(c"libnvidia-encode.so.1") {
+        caps.nvenc_lib_present = lib.symbol(c"NvEncodeAPICreateInstance").is_some();
+    }
+    if let Some(lib) = DynLib::open(c"libnvcuvid.so.1") {
+        caps.nvcuvid_lib_present = lib.symbol(c"cuvidCreateDecoder").is_some()
+            && lib.symbol(c"cuvidCtxLockCreate").is_some();
+    }
+    if let Some(lib) = DynLib::open(c"libcuda.so.1") {
+        caps.cuda_primary_ctx_present = lib.symbol(c"cuInit").is_some()
+            && lib.symbol(c"cuDevicePrimaryCtxRetain").is_some()
+            && lib.symbol(c"cuDevicePrimaryCtxRelease").is_some();
+    }
+    if let Some(lib) = DynLib::open(c"libvulkan.so.1") {
+        if let Some(get_proc) = lib.symbol(c"vkGetInstanceProcAddr") {
+            caps.vulkan_loader_present = true;
+            probe_vulkan_video_extensions(get_proc, &mut caps);
+        }
+    }
+    caps
+}
+
+// Minimal Vulkan C ABI structs for zero-dependency extension enumeration (0 VRAM allocated).
+#[repr(C)]
+struct VkApplicationInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    p_application_name: *const c_char,
+    application_version: u32,
+    p_engine_name: *const c_char,
+    engine_version: u32,
+    api_version: u32,
+}
+
+#[repr(C)]
+struct VkInstanceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    p_application_info: *const VkApplicationInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: *const *const c_char,
+    enabled_extension_count: u32,
+    pp_enabled_extension_names: *const *const c_char,
+}
+
+#[repr(C)]
+struct VkExtensionProperties {
+    extension_name: [c_char; 256],
+    spec_version: u32,
+}
+
+const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
+const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
+const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
+
+fn probe_vulkan_video_extensions(get_proc_raw: *mut c_void, caps: &mut LinuxHwVideoCaps) {
+    type PfnGetInstanceProcAddr =
+        unsafe extern "C" fn(instance: *mut c_void, p_name: *const c_char) -> *mut c_void;
+    type PfnCreateInstance = unsafe extern "C" fn(
+        p_create_info: *const VkInstanceCreateInfo,
+        p_allocator: *const c_void,
+        p_instance: *mut *mut c_void,
+    ) -> i32;
+    type PfnDestroyInstance =
+        unsafe extern "C" fn(instance: *mut c_void, p_allocator: *const c_void);
+    type PfnEnumeratePhysicalDevices = unsafe extern "C" fn(
+        instance: *mut c_void,
+        p_device_count: *mut u32,
+        p_physical_devices: *mut *mut c_void,
+    ) -> i32;
+    type PfnEnumerateDeviceExtensionProperties = unsafe extern "C" fn(
+        physical_device: *mut c_void,
+        p_layer_name: *const c_char,
+        p_property_count: *mut u32,
+        p_properties: *mut VkExtensionProperties,
+    ) -> i32;
+
+    // SAFETY: `get_proc_raw` was resolved from `libvulkan.so.1` as `vkGetInstanceProcAddr`.
+    let get_proc: PfnGetInstanceProcAddr = unsafe { std::mem::transmute(get_proc_raw) };
+    // SAFETY: querying global `vkCreateInstance` via `vkGetInstanceProcAddr(NULL, ...)`.
+    let create_ptr = unsafe { get_proc(ptr::null_mut(), c"vkCreateInstance".as_ptr()) };
+    if create_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `create_ptr` is `vkCreateInstance`.
+    let create_instance: PfnCreateInstance = unsafe { std::mem::transmute(create_ptr) };
+
+    let app_info = VkApplicationInfo {
+        s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        p_next: ptr::null(),
+        p_application_name: c"glyph-media-probe".as_ptr(),
+        application_version: 1,
+        p_engine_name: c"glyph".as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_3,
+    };
+    let create_info = VkInstanceCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+        p_application_info: &app_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: ptr::null(),
+    };
+    let mut instance: *mut c_void = ptr::null_mut();
+    // SAFETY: creating temporary extension-free Vulkan instance for physical device query.
+    let rc = unsafe { create_instance(&create_info, ptr::null(), &mut instance) };
+    if rc != 0 || instance.is_null() {
+        return;
+    }
+
+    // SAFETY: resolving instance-level functions and always destroying `instance` before return.
+    unsafe {
+        let destroy_ptr = get_proc(instance, c"vkDestroyInstance".as_ptr());
+        let enum_devs_ptr = get_proc(instance, c"vkEnumeratePhysicalDevices".as_ptr());
+        let enum_exts_ptr = get_proc(instance, c"vkEnumerateDeviceExtensionProperties".as_ptr());
+
+        if !enum_devs_ptr.is_null() && !enum_exts_ptr.is_null() {
+            let enum_devs: PfnEnumeratePhysicalDevices = std::mem::transmute(enum_devs_ptr);
+            let enum_exts: PfnEnumerateDeviceExtensionProperties =
+                std::mem::transmute(enum_exts_ptr);
+
+            let mut dev_count: u32 = 0;
+            if enum_devs(instance, &mut dev_count, ptr::null_mut()) == 0 && dev_count > 0 {
+                let mut devs = vec![ptr::null_mut(); dev_count as usize];
+                if enum_devs(instance, &mut dev_count, devs.as_mut_ptr()) == 0 {
+                    for dev in devs.into_iter().take(dev_count as usize) {
+                        let mut ext_count: u32 = 0;
+                        if enum_exts(dev, ptr::null(), &mut ext_count, ptr::null_mut()) != 0
+                            || ext_count == 0
+                        {
+                            continue;
+                        }
+                        let mut exts: Vec<VkExtensionProperties> = (0..ext_count as usize)
+                            .map(|_| VkExtensionProperties {
+                                extension_name: [0; 256],
+                                spec_version: 0,
+                            })
+                            .collect();
+                        if enum_exts(dev, ptr::null(), &mut ext_count, exts.as_mut_ptr()) == 0 {
+                            for ext in exts.iter().take(ext_count as usize) {
+                                let name = CStr::from_ptr(ext.extension_name.as_ptr());
+                                match name.to_bytes() {
+                                    b"VK_KHR_video_decode_h264" => caps.vk_video_decode_h264 = true,
+                                    b"VK_KHR_video_decode_h265" => caps.vk_video_decode_h265 = true,
+                                    b"VK_KHR_video_encode_h264" => caps.vk_video_encode_h264 = true,
+                                    b"VK_KHR_video_encode_h265" => caps.vk_video_encode_h265 = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !destroy_ptr.is_null() {
+            let destroy_instance: PfnDestroyInstance = std::mem::transmute(destroy_ptr);
+            destroy_instance(instance, ptr::null());
+        }
+    }
+}
+
+/// Process-wide single shared Linux hardware video context.
+///
+/// Enforces the strict single-host-context invariant (`PLAN.md §4.3`): every `LinuxHwEncoder` and
+/// `LinuxHwDecoder` holds an `Arc<SharedLinuxVideoContext>` pointing at the ONE global instance
+/// (never allocating per-window CUDA contexts!).
+pub struct SharedLinuxVideoContext {
+    context_id: u64,
+    caps: LinuxHwVideoCaps,
+    backend: LinuxHwBackendKind,
+    active_sessions: AtomicUsize,
+}
+
+static SHARED_LINUX_VIDEO_CTX: OnceLock<Arc<SharedLinuxVideoContext>> = OnceLock::new();
+
+impl SharedLinuxVideoContext {
+    /// Return the process-wide single shared Linux hardware video context (probing once).
+    #[must_use]
+    pub fn global() -> Arc<Self> {
+        Arc::clone(SHARED_LINUX_VIDEO_CTX.get_or_init(|| {
+            let caps = probe_linux_hw_video();
+            let backend = caps.preferred_backend();
+            Arc::new(Self {
+                context_id: 1,
+                caps,
+                backend,
+                active_sessions: AtomicUsize::new(0),
+            })
+        }))
+    }
+
+    /// Construct a test context with synthetic capabilities (never touches global state).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_caps_for_test(caps: LinuxHwVideoCaps) -> Arc<Self> {
+        let backend = caps.preferred_backend();
+        Arc::new(Self {
+            context_id: 1,
+            caps,
+            backend,
+            active_sessions: AtomicUsize::new(0),
+        })
+    }
+
+    /// Unique context identity (always `1` for the global singleton, proving single-context sharing).
+    #[must_use]
+    pub const fn context_id(&self) -> u64 {
+        self.context_id
+    }
+
+    /// Probed hardware capabilities of this host.
+    #[must_use]
+    pub const fn caps(&self) -> LinuxHwVideoCaps {
+        self.caps
+    }
+
+    /// Selected backend (`VulkanVideo`, `SharedNvencNvdec`, or `Unavailable`).
+    #[must_use]
+    pub const fn backend(&self) -> LinuxHwBackendKind {
+        self.backend
+    }
+
+    /// Number of currently configured encoder/decoder sessions sharing this single host context.
+    #[must_use]
+    pub fn active_sessions(&self) -> usize {
+        self.active_sessions.load(Ordering::Acquire)
+    }
+}
+
+/// Linux shared-context hardware video encoder scaffold implementing [`MediaEncoder`].
+pub struct LinuxHwEncoder {
+    ctx: Arc<SharedLinuxVideoContext>,
+    codec: CodecId,
+    configured: bool,
+    cfg: Option<MediaEncoderConfig>,
+    force_idr: bool,
+}
+
+impl LinuxHwEncoder {
+    /// Create a Linux HW encoder attached to the single shared host context.
+    #[must_use]
+    pub fn new(codec: CodecId) -> Self {
+        Self::with_context(SharedLinuxVideoContext::global(), codec)
+    }
+
+    /// Create a Linux HW encoder attached to an explicit shared context.
+    #[must_use]
+    pub fn with_context(ctx: Arc<SharedLinuxVideoContext>, codec: CodecId) -> Self {
+        Self {
+            ctx,
+            codec,
+            configured: false,
+            cfg: None,
+            force_idr: true,
+        }
+    }
+
+    /// Shared host context backing this encoder (identical `Arc` across all windows).
+    #[must_use]
+    pub fn shared_context(&self) -> &Arc<SharedLinuxVideoContext> {
+        &self.ctx
+    }
+}
+
+impl Drop for LinuxHwEncoder {
+    fn drop(&mut self) {
+        if self.configured {
+            self.ctx.active_sessions.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl MediaEncoder for LinuxHwEncoder {
+    fn codec_id(&self) -> CodecId {
+        self.codec
+    }
+
+    fn configure(&mut self, cfg: MediaEncoderConfig) -> Result<(), String> {
+        if !cfg.codec_id.is_hw_bitstream() {
+            return Err(format!(
+                "LinuxHwEncoder requires H264AnnexB or HevcAnnexB, got {:?}",
+                cfg.codec_id
+            ));
+        }
+        if !self.ctx.caps.supports_encode(cfg.codec_id) {
+            return Err(format!(
+                "Linux HW encode unavailable for {:?} (backend={:?}, vk_h265={}, nvenc={}, cuda_primary={}); fall back to DirtyTiles or CustomFleetCodec",
+                cfg.codec_id,
+                self.ctx.backend,
+                self.ctx.caps.vk_video_encode_h265,
+                self.ctx.caps.nvenc_lib_present,
+                self.ctx.caps.cuda_primary_ctx_present,
+            ));
+        }
+        if !self.configured {
+            self.ctx.active_sessions.fetch_add(1, Ordering::AcqRel);
+            self.configured = true;
+        }
+        self.codec = cfg.codec_id;
+        self.cfg = Some(cfg);
+        self.force_idr = true;
+        Ok(())
+    }
+
+    fn reconfigure_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+        let Some(cfg) = self.cfg.as_mut() else {
+            return Err("LinuxHwEncoder not configured".to_owned());
+        };
+        if bitrate_kbps == 0 {
+            return Err("bitrate_kbps must be > 0".to_owned());
+        }
+        cfg.bitrate_kbps = bitrate_kbps;
+        Ok(())
+    }
+
+    fn request_idr(&mut self) {
+        self.force_idr = true;
+    }
+
+    fn encode(&mut self, _frame: &MediaFrameInput) -> Result<Vec<EncodedUnit>, String> {
+        if !self.configured {
+            return Err("LinuxHwEncoder not configured".to_owned());
+        }
+        Err(format!(
+            "LinuxHwEncoder ({:?}, shared_ctx={}, sessions={}) bitstream submission requires live Vulkan Video encode queue / NVENC session binding; use DirtyTiles or CustomFleetCodec for software fallback",
+            self.ctx.backend,
+            self.ctx.context_id,
+            self.ctx.active_sessions(),
+        ))
+    }
+}
+
+/// Linux shared-context hardware video decoder scaffold implementing [`MediaDecoder`].
+pub struct LinuxHwDecoder {
+    ctx: Arc<SharedLinuxVideoContext>,
+    codec: CodecId,
+    configured: bool,
+    cfg: Option<MediaDecoderConfig>,
+}
+
+impl LinuxHwDecoder {
+    /// Create a Linux HW decoder attached to the single shared host context.
+    #[must_use]
+    pub fn new(codec: CodecId) -> Self {
+        Self::with_context(SharedLinuxVideoContext::global(), codec)
+    }
+
+    /// Create a Linux HW decoder attached to an explicit shared context.
+    #[must_use]
+    pub fn with_context(ctx: Arc<SharedLinuxVideoContext>, codec: CodecId) -> Self {
+        Self {
+            ctx,
+            codec,
+            configured: false,
+            cfg: None,
+        }
+    }
+
+    /// Shared host context backing this decoder (identical `Arc` across all windows).
+    #[must_use]
+    pub fn shared_context(&self) -> &Arc<SharedLinuxVideoContext> {
+        &self.ctx
+    }
+}
+
+impl Drop for LinuxHwDecoder {
+    fn drop(&mut self) {
+        if self.configured {
+            self.ctx.active_sessions.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl MediaDecoder for LinuxHwDecoder {
+    fn codec_id(&self) -> CodecId {
+        self.codec
+    }
+
+    fn configure(&mut self, cfg: MediaDecoderConfig) -> Result<(), String> {
+        if !cfg.codec_id.is_hw_bitstream() {
+            return Err(format!(
+                "LinuxHwDecoder requires H264AnnexB or HevcAnnexB, got {:?}",
+                cfg.codec_id
+            ));
+        }
+        if !self.ctx.caps.supports_decode(cfg.codec_id) {
+            return Err(format!(
+                "Linux HW decode unavailable for {:?} (backend={:?}, vk_h265={}, nvcuvid={}, cuda_primary={}); fall back to DirtyTiles or CustomFleetCodec",
+                cfg.codec_id,
+                self.ctx.backend,
+                self.ctx.caps.vk_video_decode_h265,
+                self.ctx.caps.nvcuvid_lib_present,
+                self.ctx.caps.cuda_primary_ctx_present,
+            ));
+        }
+        if !self.configured {
+            self.ctx.active_sessions.fetch_add(1, Ordering::AcqRel);
+            self.configured = true;
+        }
+        self.codec = cfg.codec_id;
+        self.cfg = Some(cfg);
+        Ok(())
+    }
+
+    fn decode(&mut self, unit: &EncodedUnit) -> Result<Option<DecodedSurface>, String> {
+        if !self.configured {
+            return Err("LinuxHwDecoder not configured".to_owned());
+        }
+        if unit.flags.is_config_only() {
+            return Ok(None);
+        }
+        Err(format!(
+            "LinuxHwDecoder ({:?}, shared_ctx={}, sessions={}) bitstream decode requires live Vulkan Video decode queue / NVDEC DPB binding; use DirtyTiles or CustomFleetCodec for software fallback",
+            self.ctx.backend,
+            self.ctx.context_id,
+            self.ctx.active_sessions(),
+        ))
+    }
+
+    fn flush_gop(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::MediaColorInfo;
+
+    #[test]
+    fn linux_hw_probe_runs_cleanly_and_shares_one_global_context() {
+        let ctx_a = SharedLinuxVideoContext::global();
+        let ctx_b = SharedLinuxVideoContext::global();
+        assert!(
+            Arc::ptr_eq(&ctx_a, &ctx_b),
+            "all windows must share ONE single host context (never per-window CUDA contexts)"
+        );
+        assert_eq!(ctx_a.context_id(), 1);
+
+        // Missing-library host reports structured fallback cleanly without panicking.
+        let empty = SharedLinuxVideoContext::with_caps_for_test(LinuxHwVideoCaps::default());
+        assert_eq!(empty.backend(), LinuxHwBackendKind::Unavailable);
+        let mut dec = LinuxHwDecoder::with_context(Arc::clone(&empty), CodecId::HevcAnnexB);
+        let err = dec
+            .configure(MediaDecoderConfig {
+                codec_id: CodecId::HevcAnnexB,
+                width: 1920,
+                height: 1080,
+                color_info: MediaColorInfo::Bt709Limited,
+            })
+            .unwrap_err();
+        assert!(
+            err.contains("unavailable") && err.contains("fall back"),
+            "{err}"
+        );
+
+        // Multiple sessions share one context and decrement cleanly on drop.
+        let synthetic = SharedLinuxVideoContext::with_caps_for_test(LinuxHwVideoCaps {
+            vulkan_loader_present: true,
+            vk_video_decode_h265: true,
+            vk_video_encode_h265: true,
+            ..LinuxHwVideoCaps::default()
+        });
+        assert_eq!(synthetic.backend(), LinuxHwBackendKind::VulkanVideo);
+        {
+            let mut enc = LinuxHwEncoder::with_context(Arc::clone(&synthetic), CodecId::HevcAnnexB);
+            let mut dec1 =
+                LinuxHwDecoder::with_context(Arc::clone(&synthetic), CodecId::HevcAnnexB);
+            let mut dec2 =
+                LinuxHwDecoder::with_context(Arc::clone(&synthetic), CodecId::HevcAnnexB);
+            enc.configure(MediaEncoderConfig {
+                codec_id: CodecId::HevcAnnexB,
+                ..MediaEncoderConfig::default()
+            })
+            .expect("enc cfg");
+            dec1.configure(MediaDecoderConfig {
+                codec_id: CodecId::HevcAnnexB,
+                width: 1920,
+                height: 1080,
+                color_info: MediaColorInfo::Bt709Limited,
+            })
+            .expect("dec1 cfg");
+            dec2.configure(MediaDecoderConfig {
+                codec_id: CodecId::HevcAnnexB,
+                width: 1280,
+                height: 720,
+                color_info: MediaColorInfo::Bt709Limited,
+            })
+            .expect("dec2 cfg");
+            assert!(Arc::ptr_eq(dec1.shared_context(), dec2.shared_context()));
+            assert_eq!(synthetic.active_sessions(), 3);
+        }
+        assert_eq!(synthetic.active_sessions(), 0);
+    }
+}

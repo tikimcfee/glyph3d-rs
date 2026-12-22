@@ -1567,6 +1567,7 @@ mod tests {
                     wayland: 1,
                     external_ring: 0,
                     remote_stream: 0,
+                    remote_media: 0,
                 },
                 gpu_textures: 4,
                 dmabuf_enabled: true,

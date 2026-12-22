@@ -36,12 +36,14 @@ pub(super) enum PipeMode {
 }
 
 /// Internal pipeline shader kind for non-unified `DrawUniform` stage shaders
-/// (`Shapes`, `CellsCached`, `Quad`). Unified analytic/emoji/sprite text uses `DerivedPipelines`.
+/// (`Shapes`, `CellsCached`, `Quad`, `QuadNv12`). Unified analytic/emoji/sprite text uses
+/// `DerivedPipelines`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PipeKind {
     Shapes,
     CellsCached,
     Quad,
+    QuadNv12,
 }
 
 impl PipeKind {
@@ -50,6 +52,7 @@ impl PipeKind {
             Self::Shapes => "shapes",
             Self::CellsCached => "cells_cached",
             Self::Quad => "quad",
+            Self::QuadNv12 => "quad_nv12",
         }
     }
 
@@ -100,6 +103,15 @@ pub(super) const OVERDRAW_SET: [PipeKey; 2] = [
 /// The always-on-top outline pipeline for debug overlays.
 pub(super) const OVERLAY_KEY: PipeKey = PipeKey::new(PipeKind::Shapes, PipeMode::Overlay);
 
+/// 2-plane NV12 quad pipelines built lazily on first render referencing an NV12 texture.
+pub(super) const NV12_NORMAL_SET: [PipeKey; 2] = [
+    PipeKey::new(PipeKind::QuadNv12, PipeMode::Normal),
+    PipeKey::new(PipeKind::QuadNv12, PipeMode::NoDepthWrite),
+];
+
+/// Additive overdraw variant for 2-plane NV12 quads (lazy).
+pub(super) const NV12_OVERDRAW_KEY: PipeKey = PipeKey::new(PipeKind::QuadNv12, PipeMode::Overdraw);
+
 /// One colour format's pipelines.
 #[derive(Default)]
 pub(super) struct Pipelines(pub HashMap<PipeKey, wgpu::RenderPipeline>);
@@ -131,6 +143,7 @@ pub(super) struct PipelineFactory<'a> {
     pub cache: Option<&'a wgpu::PipelineCache>,
     pub shapes_layout: &'a wgpu::PipelineLayout,
     pub quad_layout: &'a wgpu::PipelineLayout,
+    pub quad_nv12_layout: &'a wgpu::PipelineLayout,
 }
 
 impl PipelineFactory<'_> {
@@ -145,6 +158,7 @@ impl PipelineFactory<'_> {
             PipeKind::Shapes => super::reload::entry_points(StageShaderKind::Shapes),
             PipeKind::CellsCached => ("vs_cell_cached", "fs_cell_cached"),
             PipeKind::Quad => super::reload::entry_points(StageShaderKind::Quad),
+            PipeKind::QuadNv12 => ("vs_quad_nv12", "fs_quad_nv12"),
         };
         let (layout, instance) = match key.kind {
             PipeKind::Shapes => (
@@ -164,6 +178,7 @@ impl PipelineFactory<'_> {
                 }),
             ),
             PipeKind::Quad => (self.quad_layout, None),
+            PipeKind::QuadNv12 => (self.quad_nv12_layout, None),
         };
         let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> =
             instance.into_iter().map(Some).collect();

@@ -145,6 +145,12 @@ impl StageApp {
                     }
                     remote.last_visible_sent()
                 }
+                HostProvider::RemoteMedia(media) => {
+                    if !media.is_open() {
+                        continue;
+                    }
+                    media.last_visible_sent()
+                }
                 _ => continue,
             };
             let shown_out = self
@@ -192,6 +198,12 @@ impl StageApp {
                     }
                     remote.last_pace_hz_sent()
                 }
+                HostProvider::RemoteMedia(media) => {
+                    if !media.is_open() {
+                        continue;
+                    }
+                    media.last_pace_hz_sent()
+                }
                 _ => continue,
             };
             let Some(out_id) = self
@@ -217,21 +229,41 @@ impl StageApp {
                     HostProvider::RemoteStream(remote) => {
                         glyph_port::SurfaceProvider::set_target_pace_hz(remote.as_mut(), hz);
                     }
+                    HostProvider::RemoteMedia(media) => {
+                        glyph_port::SurfaceProvider::set_target_pace_hz(media.as_mut(), hz);
+                    }
                     _ => {}
                 }
             }
         }
     }
 
-    /// Drain incoming decoded events (`Connected`, `Hello`, `TileBatch`, `Closed`) for all
-    /// `RemoteStreamProvider` surfaces **before** `upload_provider_pixels()` so the final batch
-    /// before `0 bps` idle uploads and renders on the very same tick without stranding.
+    /// Drain incoming decoded events (`Connected`, `Hello`, `TileBatch`, `Closed`, 1-slot
+    /// latest-wins `RemoteMediaProvider` surfaces, and Profile 3A `RemoteSceneBridge` 3D updates)
+    /// **before** `upload_provider_pixels()` so the final frame before `0 bps` idle uploads and
+    /// renders on the very same tick without stranding.
     pub(super) fn drain_remote_stream_events(&mut self) -> bool {
         let mut any = false;
         for provider in self.providers.values_mut() {
-            if let HostProvider::RemoteStream(remote) = provider {
-                any |= remote.drain_client_events();
+            match provider {
+                HostProvider::RemoteStream(remote) => any |= remote.drain_client_events(),
+                HostProvider::RemoteMedia(media) => any |= media.drain_mailbox(),
+                _ => {}
             }
+        }
+        let mut closed_bridges = Vec::new();
+        for (&sid, bridge) in &mut self.remote_scenes {
+            if let Some(HostProvider::Scene3D(scene)) = self.providers.get_mut(&sid) {
+                if bridge.apply_latest_to_scene(scene).is_some() {
+                    any = true;
+                }
+            }
+            if bridge.is_closed() {
+                closed_bridges.push(sid);
+            }
+        }
+        for sid in closed_bridges {
+            self.remote_scenes.remove(&sid);
         }
         any
     }
@@ -522,6 +554,7 @@ impl StageApp {
                 let _ = self.kill_arm.cancel_target(&kill_target);
             }
             self.forget_port_surface(sid);
+            self.remote_scenes.remove(&sid);
             if let Some(mut provider) = self.providers.remove(&sid) {
                 if let HostProvider::Terminal(term) = &provider {
                     let zoom_key = terminals::term_zoom_key(term.target(), term.id());
@@ -530,8 +563,7 @@ impl StageApp {
                     }
                 }
                 provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
-                self.pending_gpu_releases
-                    .extend(provider.take_retired_buffers());
+                self.gpu_retirer.extend(provider.take_retired_gpu_tokens());
                 if let Some(comp) = self.compositor.as_mut() {
                     provider.unregister_gpu(comp);
                 }
@@ -648,14 +680,14 @@ impl StageApp {
         self.titlebar_cache.remove(&window);
         self.mark_state_dirty();
         self.forget_port_surface(surface);
+        self.remote_scenes.remove(&surface);
         if let Some(mut provider) = self.providers.remove(&surface) {
             provider
                 .as_provider_mut()
                 .handle_message(CompositorMessage::CloseRequested { surface });
             // Deliver the close (and anything queued before it) before dropping.
             provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
-            self.pending_gpu_releases
-                .extend(provider.take_retired_buffers());
+            self.gpu_retirer.extend(provider.take_retired_gpu_tokens());
             if let Some(comp) = self.compositor.as_mut() {
                 provider.unregister_gpu(comp);
                 comp.forget_window(window);
@@ -1756,11 +1788,7 @@ impl StageApp {
         .flatten()
         .min();
 
-        let flow = decide_control_flow(
-            now,
-            self.in_flight_gpu_callbacks.load(Ordering::Acquire),
-            wait_deadline,
-        );
+        let flow = decide_control_flow(now, self.gpu_retirer.in_flight_count(), wait_deadline);
         (flow, should_exit)
     }
 }

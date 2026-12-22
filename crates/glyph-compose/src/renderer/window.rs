@@ -790,17 +790,28 @@ impl StageCompositor {
             log::debug!("glyph-compose: texture {id} not registered");
             return None;
         };
-        let mut flags = 0;
-        if tex.encoding == TextureEncoding::SrgbValues {
-            flags |= FLAG_TEXTURE_SRGB_VALUES;
+        match &tex.views {
+            super::RegisteredViews::Single(_) => {
+                let mut flags = 0;
+                if tex.encoding == TextureEncoding::SrgbValues {
+                    flags |= FLAG_TEXTURE_SRGB_VALUES;
+                }
+                if premultiplied {
+                    flags |= FLAG_PREMULTIPLIED;
+                }
+                if tex.force_opaque {
+                    flags |= FLAG_FORCE_OPAQUE;
+                }
+                Some(flags)
+            }
+            super::RegisteredViews::Nv12 { range, .. } => {
+                let mut flags = 0;
+                if *range == super::Nv12ColorRange::Full {
+                    flags |= crate::batch::FLAG_NV12_FULL_RANGE;
+                }
+                Some(flags)
+            }
         }
-        if premultiplied {
-            flags |= FLAG_PREMULTIPLIED;
-        }
-        if tex.force_opaque {
-            flags |= FLAG_FORCE_OPAQUE;
-        }
-        Some(flags)
     }
 
     /// Append one slab's text runs (content UI/placeholder + title bar) directly into `plan`

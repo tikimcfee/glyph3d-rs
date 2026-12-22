@@ -1,0 +1,1059 @@
+//! Native macOS `VideoToolbox` [`MediaEncoder`] & [`MediaDecoder`] backend (`#[cfg(target_os = "macos")]`).
+//!
+//! Uses Apple's hardware Media Engine via direct `VideoToolbox` / `CoreMedia` / `CoreVideo` /
+//! `CoreFoundation` / `IOSurface` FFI (`+0` Cargo crates):
+//! - **Encoder (`VTCompressionSession`):** `RealTime = true`, `AllowFrameReordering = false`
+//!   (0 B-frames), dynamic bitrate via `VTSessionSetProperty`, force-IDR via per-frame
+//!   `kVTEncodeFrameOptionKey_ForceKeyFrame`, and Annex-B output with VPS/SPS/PPS prepended to
+//!   every IDR (`vt_common::avcc_to_annex_b`).
+//! - **Decoder (`VTDecompressionSession`):** decodes Annex-B H.264/HEVC directly into
+//!   `IOSurface`-backed `kCVPixelFormatType_32BGRA` (or 2-plane NV12 `'420v'`) `CVPixelBuffer`s
+//!   bounded to a 3-slot pool (`SurfaceSlotPool`), retaining each `CVPixelBufferRef` inside a
+//!   [`SurfaceLease`] so `CVPixelBufferRelease` runs strictly AFTER Stage's GPU fence
+//!   (`queue.on_submitted_work_done`, `I12`).
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::Mutex;
+
+use glyph_port::{GpuSurfaceHandle, PixelFormat};
+
+use super::fence::{SurfaceLease, SurfaceSlotPool};
+use super::vt_common::{
+    annex_b_to_avcc, avcc_to_annex_b, extract_parameter_sets, VideoToolboxPolicy,
+    CV_PIXEL_FORMAT_32BGRA,
+};
+use super::{
+    CodecId, DecodedSurface, EncodedUnit, MediaDecoder, MediaDecoderConfig, MediaEncoder,
+    MediaEncoderConfig, MediaFrameInput, UnitFlags,
+};
+
+type OSStatus = i32;
+type CFIndex = isize;
+type FourCharCode = u32;
+type CFTypeRef = *const c_void;
+type CFAllocatorRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFMutableDictionaryRef = *mut c_void;
+type CFStringRef = *const c_void;
+type CFBooleanRef = *const c_void;
+type CFNumberRef = *const c_void;
+type CVPixelBufferRef = *mut c_void;
+type CVImageBufferRef = *mut c_void;
+type IOSurfaceRefRaw = *mut c_void;
+type CMVideoFormatDescriptionRef = *const c_void;
+type CMSampleBufferRef = *mut c_void;
+type CMBlockBufferRef = *mut c_void;
+type VTCompressionSessionRef = *mut c_void;
+type VTDecompressionSessionRef = *mut c_void;
+
+const K_CM_VIDEO_CODEC_TYPE_H264: FourCharCode = u32::from_be_bytes(*b"avc1");
+const K_CM_VIDEO_CODEC_TYPE_HEVC: FourCharCode = u32::from_be_bytes(*b"hvc1");
+const K_CF_NUMBER_SINT32_TYPE: CFIndex = 3;
+const K_VT_DECODE_FRAME_1X_REALTIME: u32 = 1 << 4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CMTime {
+    value: i64,
+    timescale: i32,
+    flags: u32,
+    epoch: i64,
+}
+
+impl CMTime {
+    const INVALID: Self = Self {
+        value: 0,
+        timescale: 0,
+        flags: 0,
+        epoch: 0,
+    };
+
+    const fn from_micros(us: u64) -> Self {
+        Self {
+            value: us as i64,
+            timescale: 1_000_000,
+            flags: 1, // kCMTimeFlags_Valid
+            epoch: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct VTDecompressionOutputCallbackRecord {
+    decompression_output_callback: extern "C" fn(
+        decompression_output_ref_con: *mut c_void,
+        source_frame_ref_con: *mut c_void,
+        status: OSStatus,
+        info_flags: u32,
+        image_buffer: CVImageBufferRef,
+        presentation_time_stamp: CMTime,
+        presentation_duration: CMTime,
+    ),
+    decompression_output_ref_con: *mut c_void,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFAllocatorDefault: CFAllocatorRef;
+    static kCFBooleanTrue: CFBooleanRef;
+    static kCFBooleanFalse: CFBooleanRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+
+    fn CFRelease(cf: CFTypeRef);
+    fn CFDictionaryCreateMutable(
+        allocator: CFAllocatorRef,
+        capacity: CFIndex,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFMutableDictionaryRef;
+    fn CFDictionarySetValue(
+        the_dict: CFMutableDictionaryRef,
+        key: *const c_void,
+        value: *const c_void,
+    );
+    fn CFNumberCreate(
+        allocator: CFAllocatorRef,
+        the_type: CFIndex,
+        value_ptr: *const c_void,
+    ) -> CFNumberRef;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+
+    fn CVPixelBufferCreate(
+        allocator: CFAllocatorRef,
+        width: usize,
+        height: usize,
+        pixel_format_type: FourCharCode,
+        pixel_buffer_attributes: CFDictionaryRef,
+        pixel_buffer_out: *mut CVPixelBufferRef,
+    ) -> OSStatus;
+    fn CVPixelBufferRetain(buf: CVPixelBufferRef) -> CVPixelBufferRef;
+    fn CVPixelBufferRelease(buf: CVPixelBufferRef);
+    fn CVPixelBufferLockBaseAddress(buf: CVPixelBufferRef, lock_flags: u64) -> OSStatus;
+    fn CVPixelBufferUnlockBaseAddress(buf: CVPixelBufferRef, unlock_flags: u64) -> OSStatus;
+    fn CVPixelBufferGetBaseAddress(buf: CVPixelBufferRef) -> *mut c_void;
+    fn CVPixelBufferGetBytesPerRow(buf: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetWidth(buf: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetHeight(buf: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetIOSurface(buf: CVPixelBufferRef) -> IOSurfaceRefRaw;
+}
+
+#[link(name = "IOSurface", kind = "framework")]
+extern "C" {
+    fn IOSurfaceGetID(buffer: IOSurfaceRefRaw) -> u32;
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        allocator: CFAllocatorRef,
+        parameter_set_count: usize,
+        parameter_set_pointers: *const *const u8,
+        parameter_set_sizes: *const usize,
+        nal_unit_header_length: i32,
+        format_description_out: *mut CMVideoFormatDescriptionRef,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: CFAllocatorRef,
+        parameter_set_count: usize,
+        parameter_set_pointers: *const *const u8,
+        parameter_set_sizes: *const usize,
+        nal_unit_header_length: i32,
+        extensions: CFDictionaryRef,
+        format_description_out: *mut CMVideoFormatDescriptionRef,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        video_desc: CMVideoFormatDescriptionRef,
+        parameter_set_index: usize,
+        parameter_set_pointer_out: *mut *const u8,
+        parameter_set_size_out: *mut usize,
+        parameter_set_count_out: *mut usize,
+        nal_unit_header_length_out: *mut i32,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        video_desc: CMVideoFormatDescriptionRef,
+        parameter_set_index: usize,
+        parameter_set_pointer_out: *mut *const u8,
+        parameter_set_size_out: *mut usize,
+        parameter_set_count_out: *mut usize,
+        nal_unit_header_length_out: *mut i32,
+    ) -> OSStatus;
+    fn CMBlockBufferCreateWithMemoryBlock(
+        structure_allocator: CFAllocatorRef,
+        memory_block: *mut c_void,
+        block_length: usize,
+        block_allocator: CFAllocatorRef,
+        custom_block_source: *const c_void,
+        offset_to_data: usize,
+        data_length: usize,
+        flags: u32,
+        block_buffer_out: *mut CMBlockBufferRef,
+    ) -> OSStatus;
+    fn CMBlockBufferGetDataPointer(
+        the_buffer: CMBlockBufferRef,
+        offset: usize,
+        length_at_offset_out: *mut usize,
+        total_length_out: *mut usize,
+        data_pointer_out: *mut *mut u8,
+    ) -> OSStatus;
+    fn CMSampleBufferCreateReady(
+        allocator: CFAllocatorRef,
+        data_buffer: CMBlockBufferRef,
+        format_description: CMVideoFormatDescriptionRef,
+        num_samples: CFIndex,
+        num_sample_timing_entries: CFIndex,
+        sample_timing_array: *const c_void,
+        num_sample_size_entries: CFIndex,
+        sample_size_array: *const usize,
+        sample_buffer_out: *mut CMSampleBufferRef,
+    ) -> OSStatus;
+    fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
+    fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMVideoFormatDescriptionRef;
+}
+
+#[link(name = "VideoToolbox", kind = "framework")]
+extern "C" {
+    static kVTCompressionPropertyKey_RealTime: CFStringRef;
+    static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+    static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+    static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+    static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
+
+    fn VTSessionSetProperty(
+        session: *mut c_void,
+        property_key: CFStringRef,
+        property_value: CFTypeRef,
+    ) -> OSStatus;
+    fn VTCompressionSessionCreate(
+        allocator: CFAllocatorRef,
+        width: i32,
+        height: i32,
+        codec_type: FourCharCode,
+        encoder_specification: CFDictionaryRef,
+        source_image_buffer_attributes: CFDictionaryRef,
+        compressed_data_allocator: CFAllocatorRef,
+        output_callback: extern "C" fn(
+            output_callback_ref_con: *mut c_void,
+            source_frame_ref_con: *mut c_void,
+            status: OSStatus,
+            info_flags: u32,
+            sample_buffer: CMSampleBufferRef,
+        ),
+        output_callback_ref_con: *mut c_void,
+        compression_session_out: *mut VTCompressionSessionRef,
+    ) -> OSStatus;
+    fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;
+    fn VTCompressionSessionEncodeFrame(
+        session: VTCompressionSessionRef,
+        image_buffer: CVImageBufferRef,
+        presentation_time_stamp: CMTime,
+        duration: CMTime,
+        frame_properties: CFDictionaryRef,
+        source_frame_ref_con: *mut c_void,
+        info_flags_out: *mut u32,
+    ) -> OSStatus;
+    fn VTCompressionSessionCompleteFrames(
+        session: VTCompressionSessionRef,
+        complete_until_pts: CMTime,
+    ) -> OSStatus;
+    fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
+
+    fn VTDecompressionSessionCreate(
+        allocator: CFAllocatorRef,
+        video_format_description: CMVideoFormatDescriptionRef,
+        video_decoder_specification: CFDictionaryRef,
+        destination_image_buffer_attributes: CFDictionaryRef,
+        output_callback: *const VTDecompressionOutputCallbackRecord,
+        decompression_session_out: *mut VTDecompressionSessionRef,
+    ) -> OSStatus;
+    fn VTDecompressionSessionDecodeFrame(
+        session: VTDecompressionSessionRef,
+        sample_buffer: CMSampleBufferRef,
+        decode_flags: u32,
+        source_frame_ref_con: *mut c_void,
+        info_flags_out: *mut u32,
+    ) -> OSStatus;
+    fn VTDecompressionSessionWaitForAsynchronousFrames(
+        session: VTDecompressionSessionRef,
+    ) -> OSStatus;
+    fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
+}
+
+fn codec_fourcc(codec: CodecId) -> Result<FourCharCode, String> {
+    match codec {
+        CodecId::H264AnnexB => Ok(K_CM_VIDEO_CODEC_TYPE_H264),
+        CodecId::HevcAnnexB => Ok(K_CM_VIDEO_CODEC_TYPE_HEVC),
+        other => Err(format!(
+            "VideoToolbox supports H264AnnexB/HevcAnnexB, not {other:?}"
+        )),
+    }
+}
+
+struct EncoderCallbackState {
+    codec: CodecId,
+    units: Mutex<Vec<EncodedUnit>>,
+    frame_seq: Mutex<u32>,
+}
+
+extern "C" fn vt_encode_output_cb(
+    ref_con: *mut c_void,
+    _source_ref_con: *mut c_void,
+    status: OSStatus,
+    _info_flags: u32,
+    sample_buffer: CMSampleBufferRef,
+) {
+    if status != 0 || ref_con.is_null() || sample_buffer.is_null() {
+        return;
+    }
+    // SAFETY: `ref_con` points to the live `Box<EncoderCallbackState>` owned by `VideoToolboxEncoder`
+    // while the compression session is active and drained before drop.
+    let state = unsafe { &*(ref_con as *const EncoderCallbackState) };
+    // SAFETY: `sample_buffer` is a valid CMSampleBuffer delivered by VideoToolbox for this callback.
+    let block = unsafe { CMSampleBufferGetDataBuffer(sample_buffer) };
+    if block.is_null() {
+        return;
+    }
+    let mut total_len: usize = 0;
+    let mut data_ptr: *mut u8 = ptr::null_mut();
+    // SAFETY: querying contiguous pointer to sample buffer payload.
+    let rc = unsafe {
+        CMBlockBufferGetDataPointer(block, 0, ptr::null_mut(), &mut total_len, &mut data_ptr)
+    };
+    if rc != 0 || data_ptr.is_null() || total_len == 0 {
+        return;
+    }
+    // SAFETY: `data_ptr` is valid for `total_len` bytes during this callback.
+    let avcc = unsafe { std::slice::from_raw_parts(data_ptr, total_len) };
+
+    // Extract parameter sets from the format description to prepend on keyframes.
+    let mut param_vecs: Vec<Vec<u8>> = Vec::new();
+    // SAFETY: valid sample buffer.
+    let fmt = unsafe { CMSampleBufferGetFormatDescription(sample_buffer) };
+    if !fmt.is_null() {
+        let mut count: usize = 0;
+        // SAFETY: querying parameter set count.
+        let count_rc = unsafe {
+            match state.codec {
+                CodecId::H264AnnexB => CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    fmt,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut count,
+                    ptr::null_mut(),
+                ),
+                CodecId::HevcAnnexB => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                    fmt,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut count,
+                    ptr::null_mut(),
+                ),
+                _ => -1,
+            }
+        };
+        if count_rc == 0 {
+            for idx in 0..count {
+                let mut ps_ptr: *const u8 = ptr::null();
+                let mut ps_len: usize = 0;
+                // SAFETY: querying `idx < count` parameter set.
+                let ok = unsafe {
+                    match state.codec {
+                        CodecId::H264AnnexB => CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                            fmt,
+                            idx,
+                            &mut ps_ptr,
+                            &mut ps_len,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        ),
+                        CodecId::HevcAnnexB => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                            fmt,
+                            idx,
+                            &mut ps_ptr,
+                            &mut ps_len,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        ),
+                        _ => -1,
+                    }
+                };
+                if ok == 0 && !ps_ptr.is_null() && ps_len > 0 {
+                    // SAFETY: parameter set bytes remain valid for the duration of this callback.
+                    let slice = unsafe { std::slice::from_raw_parts(ps_ptr, ps_len) };
+                    param_vecs.push(slice.to_vec());
+                }
+            }
+        }
+    }
+    let param_refs: Vec<&[u8]> = param_vecs.iter().map(Vec::as_slice).collect();
+    // Prepend parameter sets cleanly on every output unit carrying IDR NALUs.
+    let is_idr = avcc.len() >= 5
+        && match state.codec {
+            CodecId::H264AnnexB => (avcc[4] & 0x1F) == 5,
+            CodecId::HevcAnnexB => matches!((avcc[4] >> 1) & 0x3F, 19..=21),
+            _ => false,
+        };
+    if let Ok(annex_b) = avcc_to_annex_b(avcc, &param_refs, is_idr) {
+        let mut seq_guard = state.frame_seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq_guard = seq_guard.wrapping_add(1);
+        let seq = *seq_guard;
+        drop(seq_guard);
+        let mut units = state.units.lock().unwrap_or_else(|e| e.into_inner());
+        units.push(EncodedUnit {
+            codec_id: state.codec,
+            gop_id: 0,
+            frame_seq: seq,
+            pts_us: 0,
+            flags: if is_idr {
+                UnitFlags::IDR
+            } else {
+                UnitFlags::EMPTY
+            },
+            payload: annex_b,
+        });
+    }
+}
+
+/// Native macOS `VTCompressionSession` encoder (`RealTime = true`, 0 B-frames, Annex-B output).
+pub struct VideoToolboxEncoder {
+    codec: CodecId,
+    policy: VideoToolboxPolicy,
+    session: VTCompressionSessionRef,
+    cb_state: Option<Box<EncoderCallbackState>>,
+    force_idr: bool,
+}
+
+// SAFETY: `VTCompressionSessionRef` is owned exclusively by `VideoToolboxEncoder` and mutated
+// only through `&mut self`.
+unsafe impl Send for VideoToolboxEncoder {}
+
+impl VideoToolboxEncoder {
+    /// Construct an unconfigured `VideoToolboxEncoder` for `H264AnnexB` or `HevcAnnexB`.
+    pub fn new(codec: CodecId, policy: VideoToolboxPolicy) -> Result<Self, String> {
+        let _ = codec_fourcc(codec)?;
+        Ok(Self {
+            codec,
+            policy,
+            session: ptr::null_mut(),
+            cb_state: None,
+            force_idr: true,
+        })
+    }
+
+    fn teardown(&mut self) {
+        if !self.session.is_null() {
+            // SAFETY: invalidating and releasing our owned compression session before dropping `cb_state`.
+            unsafe {
+                VTCompressionSessionInvalidate(self.session);
+                CFRelease(self.session.cast());
+            }
+            self.session = ptr::null_mut();
+        }
+        self.cb_state = None;
+    }
+}
+
+impl Drop for VideoToolboxEncoder {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+impl MediaEncoder for VideoToolboxEncoder {
+    fn codec_id(&self) -> CodecId {
+        self.codec
+    }
+
+    fn configure(&mut self, cfg: MediaEncoderConfig) -> Result<(), String> {
+        let fourcc = codec_fourcc(cfg.codec_id)?;
+        self.teardown();
+        self.codec = cfg.codec_id;
+        let state = Box::new(EncoderCallbackState {
+            codec: cfg.codec_id,
+            units: Mutex::new(Vec::new()),
+            frame_seq: Mutex::new(0),
+        });
+        let state_ptr = (&*state as *const EncoderCallbackState)
+            .cast_mut()
+            .cast::<c_void>();
+        let mut session: VTCompressionSessionRef = ptr::null_mut();
+        // SAFETY: creating a new `VTCompressionSession` with valid callback pointer kept alive by `self.cb_state`.
+        let status = unsafe {
+            VTCompressionSessionCreate(
+                kCFAllocatorDefault,
+                i32::from(cfg.width),
+                i32::from(cfg.height),
+                fourcc,
+                ptr::null(),
+                ptr::null(),
+                kCFAllocatorDefault,
+                vt_encode_output_cb,
+                state_ptr,
+                &mut session,
+            )
+        };
+        if status != 0 || session.is_null() {
+            return Err(format!(
+                "VTCompressionSessionCreate failed (OSStatus {status})"
+            ));
+        }
+        // SAFETY: configuring RealTime = true, AllowFrameReordering = false (0 B-frames), and GOP size.
+        unsafe {
+            let rt = if self.policy.real_time {
+                kCFBooleanTrue
+            } else {
+                kCFBooleanFalse
+            };
+            let reorder = if self.policy.allow_frame_reordering {
+                kCFBooleanTrue
+            } else {
+                kCFBooleanFalse
+            };
+            let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, rt);
+            let _ = VTSessionSetProperty(
+                session,
+                kVTCompressionPropertyKey_AllowFrameReordering,
+                reorder,
+            );
+            let gop_i32 = cfg.max_gop_frames.clamp(1, i32::MAX as u32) as i32;
+            let gop_num = CFNumberCreate(
+                kCFAllocatorDefault,
+                K_CF_NUMBER_SINT32_TYPE,
+                (&gop_i32 as *const i32).cast(),
+            );
+            if !gop_num.is_null() {
+                let _ = VTSessionSetProperty(
+                    session,
+                    kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                    gop_num,
+                );
+                CFRelease(gop_num);
+            }
+            let _ = VTCompressionSessionPrepareToEncodeFrames(session);
+        }
+        self.session = session;
+        self.cb_state = Some(state);
+        self.force_idr = true;
+        if cfg.bitrate_kbps > 0 {
+            self.reconfigure_bitrate(cfg.bitrate_kbps)?;
+        }
+        Ok(())
+    }
+
+    fn reconfigure_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+        if self.session.is_null() {
+            return Err("VideoToolboxEncoder not configured".to_owned());
+        }
+        let bps = bitrate_kbps.saturating_mul(1000).min(i32::MAX as u32) as i32;
+        // SAFETY: setting `kVTCompressionPropertyKey_AverageBitRate` on live compression session.
+        let status = unsafe {
+            let num = CFNumberCreate(
+                kCFAllocatorDefault,
+                K_CF_NUMBER_SINT32_TYPE,
+                (&bps as *const i32).cast(),
+            );
+            if num.is_null() {
+                return Err("CFNumberCreate failed for bitrate".to_owned());
+            }
+            let rc =
+                VTSessionSetProperty(self.session, kVTCompressionPropertyKey_AverageBitRate, num);
+            CFRelease(num);
+            rc
+        };
+        if status != 0 {
+            return Err(format!(
+                "VTSessionSetProperty(AverageBitRate) failed (OSStatus {status})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn request_idr(&mut self) {
+        self.force_idr = true;
+    }
+
+    fn encode(&mut self, frame: &MediaFrameInput) -> Result<Vec<EncodedUnit>, String> {
+        if self.session.is_null() {
+            return Err("VideoToolboxEncoder not configured".to_owned());
+        }
+        let MediaFrameInput::BgraCpu {
+            width,
+            height,
+            stride,
+            pts_us,
+            data,
+        } = frame
+        else {
+            return Err("VideoToolboxEncoder expects BgraCpu input".to_owned());
+        };
+        let mut pb: CVPixelBufferRef = ptr::null_mut();
+        // SAFETY: creating a temporary BGRA CVPixelBuffer for encode input.
+        let create_rc = unsafe {
+            CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                usize::from(*width),
+                usize::from(*height),
+                CV_PIXEL_FORMAT_32BGRA,
+                ptr::null(),
+                &mut pb,
+            )
+        };
+        if create_rc != 0 || pb.is_null() {
+            return Err(format!("CVPixelBufferCreate failed (OSStatus {create_rc})"));
+        }
+
+        // Copy rows into locked CVPixelBuffer.
+        // SAFETY: locking newly created CVPixelBuffer, copying bounded rows, and unlocking.
+        unsafe {
+            let _ = CVPixelBufferLockBaseAddress(pb, 0);
+            let dst_base = CVPixelBufferGetBaseAddress(pb).cast::<u8>();
+            let dst_bpr = CVPixelBufferGetBytesPerRow(pb);
+            let row_bytes = usize::from(*width) * 4;
+            let src_bpr = *stride as usize;
+            if !dst_base.is_null() && dst_bpr >= row_bytes && src_bpr >= row_bytes {
+                for row in 0..usize::from(*height) {
+                    let src_off = row * src_bpr;
+                    if src_off + row_bytes <= data.len() {
+                        ptr::copy_nonoverlapping(
+                            data.as_ptr().add(src_off),
+                            dst_base.add(row * dst_bpr),
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+            let _ = CVPixelBufferUnlockBaseAddress(pb, 0);
+        }
+
+        let mut frame_props: CFMutableDictionaryRef = ptr::null_mut();
+        if self.force_idr {
+            self.force_idr = false;
+            // SAFETY: constructing 1-entry dictionary requesting a forced keyframe.
+            unsafe {
+                frame_props = CFDictionaryCreateMutable(
+                    kCFAllocatorDefault,
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                );
+                if !frame_props.is_null() {
+                    CFDictionarySetValue(
+                        frame_props,
+                        kVTEncodeFrameOptionKey_ForceKeyFrame,
+                        kCFBooleanTrue,
+                    );
+                }
+            }
+        }
+
+        let mut info_flags: u32 = 0;
+        // SAFETY: encoding `pb` and completing synchronously for low-latency 0-B-frame output.
+        let enc_rc = unsafe {
+            let rc = VTCompressionSessionEncodeFrame(
+                self.session,
+                pb,
+                CMTime::from_micros(*pts_us),
+                CMTime::INVALID,
+                frame_props.cast(),
+                ptr::null_mut(),
+                &mut info_flags,
+            );
+            if !frame_props.is_null() {
+                CFRelease(frame_props.cast());
+            }
+            CVPixelBufferRelease(pb);
+            if rc == 0 {
+                let _ = VTCompressionSessionCompleteFrames(self.session, CMTime::INVALID);
+            }
+            rc
+        };
+        if enc_rc != 0 {
+            return Err(format!(
+                "VTCompressionSessionEncodeFrame failed (OSStatus {enc_rc})"
+            ));
+        }
+
+        let Some(state) = self.cb_state.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut units = state.units.lock().unwrap_or_else(|e| e.into_inner());
+        for u in units.iter_mut() {
+            u.pts_us = *pts_us;
+        }
+        Ok(std::mem::take(&mut *units))
+    }
+}
+
+struct DecoderCallbackState {
+    pool: SurfaceSlotPool<u32>,
+    decoded: Mutex<Option<DecodedSurface>>,
+}
+
+struct RetainedPixelBuffer(*mut c_void);
+
+// SAFETY: `CVPixelBufferRef` is thread-safe for `CVPixelBufferRetain`/`CVPixelBufferRelease`.
+unsafe impl Send for RetainedPixelBuffer {}
+
+impl Drop for RetainedPixelBuffer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: matches `CVPixelBufferRetain` acquired in `vt_decode_output_cb`.
+            unsafe { CVPixelBufferRelease(self.0) };
+        }
+    }
+}
+
+extern "C" fn vt_decode_output_cb(
+    ref_con: *mut c_void,
+    _source_ref_con: *mut c_void,
+    status: OSStatus,
+    _info_flags: u32,
+    image_buffer: CVImageBufferRef,
+    pts: CMTime,
+    _duration: CMTime,
+) {
+    if status != 0 || ref_con.is_null() || image_buffer.is_null() {
+        return;
+    }
+    // SAFETY: `ref_con` points to the live `DecoderCallbackState` owned by `VideoToolboxDecoder`.
+    let state = unsafe { &*(ref_con as *const DecoderCallbackState) };
+    // SAFETY: querying IOSurface ID and dimensions of decoded `CVPixelBuffer`.
+    let (iosurface_id, width, height) = unsafe {
+        let surf = CVPixelBufferGetIOSurface(image_buffer);
+        if surf.is_null() {
+            return;
+        }
+        (
+            IOSurfaceGetID(surf),
+            CVPixelBufferGetWidth(image_buffer) as u32,
+            CVPixelBufferGetHeight(image_buffer) as u32,
+        )
+    };
+    if iosurface_id == 0 || width == 0 || height == 0 {
+        return;
+    }
+    // Acquire a slot from the 3-slot pool so we never over-commit IOSurface retainers.
+    let Some((_idx, _tag, slot_lease)) = state.pool.acquire() else {
+        return;
+    };
+    // Retain the CVPixelBuffer until Stage's GPU fence (`on_submitted_work_done`) drops `lease`!
+    // SAFETY: retaining `image_buffer` balances `CVPixelBufferRelease` inside `RetainedPixelBuffer::drop`.
+    let retained = RetainedPixelBuffer(unsafe { CVPixelBufferRetain(image_buffer) });
+    let lease = SurfaceLease::new(move || {
+        drop(retained);
+        drop(slot_lease);
+    });
+    let pts_us = if pts.timescale > 0 && pts.value >= 0 {
+        ((pts.value as u128) * 1_000_000 / (pts.timescale as u128)) as u64
+    } else {
+        0
+    };
+    let surface = DecodedSurface::GpuHandle {
+        handle: GpuSurfaceHandle::IoSurface {
+            iosurface_id,
+            width,
+            height,
+            format: PixelFormat::Bgra8,
+            premultiplied: false,
+        },
+        pts_us,
+        lease,
+    };
+    let mut slot = state.decoded.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(surface);
+}
+
+/// Native macOS `VTDecompressionSession` decoder outputting zero-copy `kCVPixelFormatType_32BGRA`
+/// `IOSurface`s guarded by a 3-slot [`SurfaceSlotPool`] + [`SurfaceLease`].
+pub struct VideoToolboxDecoder {
+    codec: CodecId,
+    policy: VideoToolboxPolicy,
+    format_desc: CMVideoFormatDescriptionRef,
+    session: VTDecompressionSessionRef,
+    cb_state: Option<Box<DecoderCallbackState>>,
+}
+
+// SAFETY: `VTDecompressionSessionRef` and `CMVideoFormatDescriptionRef` are owned exclusively by
+// `VideoToolboxDecoder` and mutated only through `&mut self`.
+unsafe impl Send for VideoToolboxDecoder {}
+
+impl VideoToolboxDecoder {
+    /// Construct a new `VideoToolboxDecoder` with a 3-slot `IOSurface` retention pool.
+    pub fn new(codec: CodecId, policy: VideoToolboxPolicy) -> Result<Self, String> {
+        let _ = codec_fourcc(codec)?;
+        Ok(Self {
+            codec,
+            policy,
+            format_desc: ptr::null(),
+            session: ptr::null_mut(),
+            cb_state: None,
+        })
+    }
+
+    fn teardown(&mut self) {
+        if !self.session.is_null() {
+            // SAFETY: invalidate and release decompression session before dropping `cb_state`.
+            unsafe {
+                VTDecompressionSessionInvalidate(self.session);
+                CFRelease(self.session.cast());
+            }
+            self.session = ptr::null_mut();
+        }
+        if !self.format_desc.is_null() {
+            // SAFETY: releasing owned CMVideoFormatDescription.
+            unsafe { CFRelease(self.format_desc) };
+            self.format_desc = ptr::null();
+        }
+        self.cb_state = None;
+    }
+
+    fn ensure_session_from_params(&mut self, param_sets: &[&[u8]]) -> Result<(), String> {
+        if param_sets.is_empty() {
+            return Err("cannot initialize VideoToolbox decoder without parameter sets".to_owned());
+        }
+        self.teardown();
+        let ptrs: Vec<*const u8> = param_sets.iter().map(|s| s.as_ptr()).collect();
+        let sizes: Vec<usize> = param_sets.iter().map(|s| s.len()).collect();
+        let mut fmt: CMVideoFormatDescriptionRef = ptr::null();
+        // SAFETY: creating CMVideoFormatDescription from valid slice pointers & lengths.
+        let rc = unsafe {
+            match self.codec {
+                CodecId::H264AnnexB => CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    kCFAllocatorDefault,
+                    param_sets.len(),
+                    ptrs.as_ptr(),
+                    sizes.as_ptr(),
+                    4,
+                    &mut fmt,
+                ),
+                CodecId::HevcAnnexB => CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    kCFAllocatorDefault,
+                    param_sets.len(),
+                    ptrs.as_ptr(),
+                    sizes.as_ptr(),
+                    4,
+                    ptr::null(),
+                    &mut fmt,
+                ),
+                _ => -1,
+            }
+        };
+        if rc != 0 || fmt.is_null() {
+            return Err(format!(
+                "CMVideoFormatDescriptionCreate failed (OSStatus {rc})"
+            ));
+        }
+
+        // Destination pixel buffer attributes: kCVPixelFormatType_32BGRA + IOSurface-backed!
+        // SAFETY: constructing CoreFoundation dictionaries for IOSurface-backed BGRA output.
+        let dst_attrs = unsafe {
+            let dict = CFDictionaryCreateMutable(
+                kCFAllocatorDefault,
+                2,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            let iosurf_dict = CFDictionaryCreateMutable(
+                kCFAllocatorDefault,
+                0,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            let pf_i32 = self.policy.pixel_format as i32;
+            let pf_num = CFNumberCreate(
+                kCFAllocatorDefault,
+                K_CF_NUMBER_SINT32_TYPE,
+                (&pf_i32 as *const i32).cast(),
+            );
+            if !dict.is_null() && !pf_num.is_null() {
+                CFDictionarySetValue(dict, kCVPixelBufferPixelFormatTypeKey, pf_num);
+            }
+            if !dict.is_null() && !iosurf_dict.is_null() {
+                CFDictionarySetValue(
+                    dict,
+                    kCVPixelBufferIOSurfacePropertiesKey,
+                    iosurf_dict.cast(),
+                );
+            }
+            if !pf_num.is_null() {
+                CFRelease(pf_num);
+            }
+            if !iosurf_dict.is_null() {
+                CFRelease(iosurf_dict.cast());
+            }
+            dict
+        };
+
+        let slot_ids: Vec<u32> = (0..self.policy.pool_slots.max(3) as u32).collect();
+        let state = Box::new(DecoderCallbackState {
+            pool: SurfaceSlotPool::new(slot_ids),
+            decoded: Mutex::new(None),
+        });
+        let cb_record = VTDecompressionOutputCallbackRecord {
+            decompression_output_callback: vt_decode_output_cb,
+            decompression_output_ref_con: (&*state as *const DecoderCallbackState)
+                .cast_mut()
+                .cast::<c_void>(),
+        };
+
+        let mut session: VTDecompressionSessionRef = ptr::null_mut();
+        // SAFETY: creating decompression session with owned `fmt`, `dst_attrs`, and `cb_record`.
+        let status = unsafe {
+            let s = VTDecompressionSessionCreate(
+                kCFAllocatorDefault,
+                fmt,
+                ptr::null(),
+                dst_attrs.cast(),
+                &cb_record,
+                &mut session,
+            );
+            if !dst_attrs.is_null() {
+                CFRelease(dst_attrs.cast());
+            }
+            s
+        };
+        if status != 0 || session.is_null() {
+            // SAFETY: cleaning up `fmt` on session creation failure.
+            unsafe { CFRelease(fmt) };
+            return Err(format!(
+                "VTDecompressionSessionCreate failed (OSStatus {status})"
+            ));
+        }
+        self.format_desc = fmt;
+        self.session = session;
+        self.cb_state = Some(state);
+        Ok(())
+    }
+}
+
+impl Drop for VideoToolboxDecoder {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+impl MediaDecoder for VideoToolboxDecoder {
+    fn codec_id(&self) -> CodecId {
+        self.codec
+    }
+
+    fn configure(&mut self, cfg: MediaDecoderConfig) -> Result<(), String> {
+        let _ = codec_fourcc(cfg.codec_id)?;
+        self.codec = cfg.codec_id;
+        self.teardown();
+        Ok(())
+    }
+
+    fn decode(&mut self, unit: &EncodedUnit) -> Result<Option<DecodedSurface>, String> {
+        if unit.codec_id != self.codec {
+            return Err(format!(
+                "VideoToolboxDecoder expected {:?}, got {:?}",
+                self.codec, unit.codec_id
+            ));
+        }
+        let params = extract_parameter_sets(self.codec, &unit.payload);
+        if (self.session.is_null() || unit.flags.is_idr()) && !params.is_empty() {
+            self.ensure_session_from_params(&params)?;
+        }
+        if unit.flags.is_config_only() {
+            return Ok(None);
+        }
+        if self.session.is_null() || self.format_desc.is_null() {
+            return Err("VideoToolboxDecoder waiting for IDR with parameter sets".to_owned());
+        }
+        let mut avcc = annex_b_to_avcc(&unit.payload, self.codec, true);
+        if avcc.is_empty() {
+            return Ok(None);
+        }
+
+        let mut block: CMBlockBufferRef = ptr::null_mut();
+        let mut sample: CMSampleBufferRef = ptr::null_mut();
+        let sample_size = avcc.len();
+        // SAFETY: `avcc` remains alive through synchronous `VTDecompressionSessionDecodeFrame` +
+        // `VTDecompressionSessionWaitForAsynchronousFrames`; block allocator is null (non-owning).
+        let rc = unsafe {
+            let b_rc = CMBlockBufferCreateWithMemoryBlock(
+                kCFAllocatorDefault,
+                avcc.as_mut_ptr().cast(),
+                avcc.len(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                avcc.len(),
+                0,
+                &mut block,
+            );
+            if b_rc != 0 || block.is_null() {
+                return Err(format!(
+                    "CMBlockBufferCreateWithMemoryBlock failed (OSStatus {b_rc})"
+                ));
+            }
+            let s_rc = CMSampleBufferCreateReady(
+                kCFAllocatorDefault,
+                block,
+                self.format_desc,
+                1,
+                0,
+                ptr::null(),
+                1,
+                &sample_size,
+                &mut sample,
+            );
+            if s_rc != 0 || sample.is_null() {
+                CFRelease(block.cast());
+                return Err(format!(
+                    "CMSampleBufferCreateReady failed (OSStatus {s_rc})"
+                ));
+            }
+            let mut info_flags: u32 = 0;
+            let d_rc = VTDecompressionSessionDecodeFrame(
+                self.session,
+                sample,
+                K_VT_DECODE_FRAME_1X_REALTIME,
+                ptr::null_mut(),
+                &mut info_flags,
+            );
+            let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+            CFRelease(sample.cast());
+            CFRelease(block.cast());
+            d_rc
+        };
+        if rc != 0 {
+            return Err(format!(
+                "VTDecompressionSessionDecodeFrame failed (OSStatus {rc})"
+            ));
+        }
+        let Some(state) = self.cb_state.as_ref() else {
+            return Ok(None);
+        };
+        Ok(state
+            .decoded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take())
+    }
+
+    fn flush_gop(&mut self) {
+        if !self.session.is_null() {
+            // SAFETY: draining any asynchronous decode callbacks on GOP flush.
+            unsafe {
+                let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+            }
+        }
+        if let Some(state) = self.cb_state.as_ref() {
+            state
+                .decoded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
+    }
+}

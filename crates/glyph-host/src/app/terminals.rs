@@ -917,7 +917,8 @@ impl StageApp {
             }
             HostProvider::Wayland(_)
             | HostProvider::ExternalRing(_)
-            | HostProvider::RemoteStream(_) => None,
+            | HostProvider::RemoteStream(_)
+            | HostProvider::RemoteMedia(_) => None,
         }
     }
 
@@ -2474,6 +2475,7 @@ impl StageApp {
             Some(HostProvider::Scene3D(_)) => KillTarget::SurfaceOnly("3D repo scene"),
             Some(HostProvider::ExternalRing(_)) => KillTarget::SurfaceOnly("external frame ring"),
             Some(HostProvider::RemoteStream(_)) => KillTarget::SurfaceOnly("remote stream"),
+            Some(HostProvider::RemoteMedia(_)) => KillTarget::SurfaceOnly("remote media"),
             None => KillTarget::SurfaceOnly("window"),
         };
 
@@ -2753,6 +2755,7 @@ pub(super) fn group_entries(
 mod tests {
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     use serde_json::json;

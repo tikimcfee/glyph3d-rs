@@ -25,6 +25,7 @@ mod live_config;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_display_link;
+pub mod media;
 mod output_sync;
 
 #[doc(hidden)]
@@ -36,6 +37,7 @@ mod metrics;
 mod palette;
 mod plugin;
 mod providers;
+pub mod remote_scene;
 mod screens;
 mod settings;
 mod signals;

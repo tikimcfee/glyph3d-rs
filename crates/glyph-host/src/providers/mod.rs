@@ -19,6 +19,8 @@ use glyph_gpu::gpu::GpuContext;
 use glyph_port::{GpuSurfaceHandle, PixelBatch, PixelFrame, SurfaceProvider};
 use wayland::ChildContent;
 
+use crate::media::{GpuFenceToken, RemoteMediaProvider};
+
 /// Concrete host provider slot managed by [`crate::app::StageApp`].
 pub enum HostProvider {
     Terminal(Box<TerminalProvider>),
@@ -26,6 +28,7 @@ pub enum HostProvider {
     Wayland(Box<WaylandSurfaceProvider>),
     ExternalRing(Box<ExternalRingProvider>),
     RemoteStream(Box<RemoteStreamProvider>),
+    RemoteMedia(Box<RemoteMediaProvider>),
 }
 
 /// Per-kind provider counts (`ListPorts`).
@@ -36,6 +39,8 @@ pub struct ProviderCounts {
     pub wayland: usize,
     pub external_ring: usize,
     pub remote_stream: usize,
+    #[serde(default)]
+    pub remote_media: usize,
 }
 
 impl ProviderCounts {
@@ -48,6 +53,7 @@ impl ProviderCounts {
                 HostProvider::Wayland(_) => c.wayland += 1,
                 HostProvider::ExternalRing(_) => c.external_ring += 1,
                 HostProvider::RemoteStream(_) => c.remote_stream += 1,
+                HostProvider::RemoteMedia(_) => c.remote_media += 1,
             }
         }
         c
@@ -63,6 +69,7 @@ impl HostProvider {
             Self::Wayland(w) => w.as_ref(),
             Self::ExternalRing(r) => r.as_ref(),
             Self::RemoteStream(r) => r.as_ref(),
+            Self::RemoteMedia(m) => m.as_ref(),
         }
     }
 
@@ -73,6 +80,7 @@ impl HostProvider {
             Self::Wayland(w) => w.as_mut(),
             Self::ExternalRing(r) => r.as_mut(),
             Self::RemoteStream(r) => r.as_mut(),
+            Self::RemoteMedia(m) => m.as_mut(),
         }
     }
 
@@ -82,6 +90,7 @@ impl HostProvider {
             Self::Wayland(w) => Some(w.pixels_mut()),
             Self::ExternalRing(r) => Some(r.pixels_mut()),
             Self::RemoteStream(r) => Some(r.pixels_mut()),
+            Self::RemoteMedia(m) => Some(m.pixels_mut()),
             Self::Terminal(_) | Self::Scene3D(_) => None,
         }
     }
@@ -139,6 +148,7 @@ impl HostProvider {
                 match self {
                     Self::Wayland(w) => w.mark_gpu_presented(width, height, premultiplied),
                     Self::ExternalRing(r) => r.mark_gpu_presented(width, height, premultiplied),
+                    Self::RemoteMedia(m) => m.mark_gpu_presented(width, height, premultiplied),
                     Self::Terminal(_) | Self::Scene3D(_) | Self::RemoteStream(_) => {}
                 }
                 true
@@ -159,6 +169,7 @@ impl HostProvider {
                 match self {
                     Self::Wayland(w) => w.mark_gpu_import_failed(),
                     Self::ExternalRing(r) => r.mark_gpu_import_failed(err),
+                    Self::RemoteMedia(m) => m.mark_gpu_import_failed(),
                     Self::Terminal(_) | Self::Scene3D(_) | Self::RemoteStream(_) => {}
                 }
                 false
@@ -178,8 +189,8 @@ impl HostProvider {
         }
     }
 
-    /// Import any pending zero-copy GPU surface or upload any pending CPU pixel frame/batches into
-    /// `StageCompositor`, collecting any GPU import errors for Stage diagnostics.
+    /// Import any pending zero-copy GPU surface or upload any pending CPU pixel frame/batches/NV12
+    /// planes into `StageCompositor`, collecting any GPU import errors for Stage diagnostics.
     pub fn upload_pixels_with_errors(
         &mut self,
         gpu: &GpuContext,
@@ -190,12 +201,38 @@ impl HostProvider {
             &mut |id, handle| compositor.import_gpu_surface(gpu, id, handle),
             Some(gpu_errors),
         );
+        let nv12_uploaded = if let Self::RemoteMedia(m) = self {
+            if let Some(nv12) = m.take_nv12_frame() {
+                let tex_id = m.pixels_mut().texture_id();
+                if compositor.upload_nv12_frame(
+                    gpu,
+                    tex_id,
+                    nv12.width,
+                    nv12.height,
+                    &nv12.y_plane,
+                    nv12.y_stride,
+                    &nv12.uv_plane,
+                    nv12.uv_stride,
+                    nv12.range,
+                ) {
+                    m.mark_nv12_presented(nv12.width, nv12.height);
+                    true
+                } else {
+                    m.pixels_mut().cancel_pending_commit();
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let batches_uploaded = self.upload_pixel_batches_with(&mut |id, batch| {
             compositor.upload_pixel_batch(gpu, id, batch)
         });
         let uploaded =
             self.upload_pixels_with(&mut |id, frame| compositor.upload_pixel_frame(gpu, id, frame));
-        imported || batches_uploaded || uploaded
+        imported || nv12_uploaded || batches_uploaded || uploaded
     }
 
     /// Synchronize child surfaces (Wayland `wl_subsurface` & `xdg_popup`) with `StageCompositor`:
@@ -303,7 +340,8 @@ impl HostProvider {
                     }
                 }
             }
-            Self::Terminal(_) | Self::Scene3D(_) | Self::RemoteStream(_) => {}
+            Self::Terminal(_) | Self::Scene3D(_) | Self::RemoteStream(_) | Self::RemoteMedia(_) => {
+            }
         }
     }
 
@@ -321,11 +359,27 @@ impl HostProvider {
         }
     }
 
-    /// Drain retired DMA-BUF `(surface, buffer_id, commit_id)`s that were sampled on the GPU and
-    /// must wait for `gpu.queue.on_submitted_work_done` before sending `BufferDone`.
-    pub fn take_retired_buffers(&mut self) -> Vec<(glyph_wayland::SurfaceKey, u32, u64)> {
+    /// Drain retired GPU fence tokens (Wayland DMA-BUFs awaiting `BufferDone` and hardware media
+    /// [`crate::media::SurfaceLease`] slots) that were sampled on the GPU and must wait for
+    /// `gpu.queue.on_submitted_work_done` before release.
+    pub fn take_retired_gpu_tokens(&mut self) -> Vec<GpuFenceToken> {
         match self {
-            Self::Wayland(w) => w.take_retired_buffers(),
+            Self::Wayland(w) => w
+                .take_retired_buffers()
+                .into_iter()
+                .map(
+                    |(surface, buffer_id, commit_id)| GpuFenceToken::WaylandBuffer {
+                        surface,
+                        buffer_id,
+                        commit_id,
+                    },
+                )
+                .collect(),
+            Self::RemoteMedia(m) => m
+                .take_retired_leases()
+                .into_iter()
+                .map(GpuFenceToken::Lease)
+                .collect(),
             _ => Vec::new(),
         }
     }
