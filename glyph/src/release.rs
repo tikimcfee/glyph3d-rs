@@ -6,7 +6,7 @@
 
 use crate::paths::root as workspace_root;
 use crate::payload::{self, PublicUmask, Termd};
-use crate::private_names::run_private_names;
+use crate::private_names::run_private_names_checked;
 use clap::Args;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -570,7 +570,7 @@ fn execute_release(repo: &Path, args: &ReleaseArgs, plan: &ReleasePlan) -> Resul
             );
         }
     }
-    if run_private_names(Some(repo.to_path_buf()), None) != ExitCode::SUCCESS {
+    if run_private_names_checked(Some(repo.to_path_buf()), None, true) != ExitCode::SUCCESS {
         return Err("private-names scan failed; refusing to publish release".to_owned());
     }
     crate::thirdparty::audit(repo)

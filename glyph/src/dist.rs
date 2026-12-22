@@ -148,12 +148,25 @@ fn toml_string_array(items: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-/// The paths a dist binary must not name: the build user's home, and this checkout when it is
-/// not under that home (under it, the home already finds every path into the checkout, and
-/// each would be counted twice).
-pub fn machine_paths(home: Option<&Path>, repo: &Path) -> Vec<PathBuf> {
+/// The paths a dist binary must not name: the build user's home, cargo's home, the toolchain's
+/// sources, and this checkout — skipping any already covered by a wider path (e.g. a checkout
+/// under the home, which the home already matches).
+pub fn machine_paths(
+    home: Option<&Path>,
+    cargo_home: Option<&Path>,
+    toolchain: Option<&Toolchain>,
+    repo: &Path,
+) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
-    for path in [home, Some(repo)].into_iter().flatten() {
+    for path in [
+        home,
+        cargo_home,
+        toolchain.map(|t| t.sources.as_path()),
+        Some(repo),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if is_nameable(path) && !paths.iter().any(|p| path.starts_with(p)) {
             paths.push(path.to_path_buf());
         }
@@ -209,16 +222,24 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The machine paths discovered for this host and `repo` (`HOME`, `CARGO_HOME`, `rustc` sysroot
+/// sources, and `repo`).
+pub fn host_machine_paths(repo: &Path) -> Vec<PathBuf> {
+    machine_paths(
+        home_dir().as_deref(),
+        env_path("CARGO_HOME").as_deref(),
+        toolchain(repo).as_ref(),
+        repo,
+    )
+}
+
 /// Builds `bins` in the dist profile with [`dist_rustflags`], then checks each against
 /// [`machine_paths`]. Returns where they are.
 pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
     let home = home_dir();
-    let flags = dist_rustflags(
-        home.as_deref(),
-        env_path("CARGO_HOME").as_deref(),
-        toolchain(repo).as_ref(),
-        repo,
-    );
+    let cargo_home = env_path("CARGO_HOME");
+    let tc = toolchain(repo);
+    let flags = dist_rustflags(home.as_deref(), cargo_home.as_deref(), tc.as_ref(), repo);
     let mut cmd = Command::new("cargo");
     cmd.current_dir(repo)
         .env_remove("CARGO_TARGET_DIR")
@@ -252,7 +273,11 @@ pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
         .iter()
         .map(|bin| repo.join("target/dist").join(bin))
         .collect();
-    check_files(&built, &machine_paths(home.as_deref(), repo)).map_err(|found| {
+    check_files(
+        &built,
+        &machine_paths(home.as_deref(), cargo_home.as_deref(), tc.as_ref(), repo),
+    )
+    .map_err(|found| {
         format!(
             "{found}\na dist build must not name the machine that made it: something displaced \
              this build's rustc flags (a `target.*.rustflags` of this host's that contradicts \
@@ -277,7 +302,7 @@ pub fn run_dist(args: DistArgs) -> ExitCode {
             }
         })
     } else {
-        check_files(&args.check, &machine_paths(home_dir().as_deref(), &repo))
+        check_files(&args.check, &host_machine_paths(&repo))
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -365,19 +390,33 @@ mod tests {
     fn machine_paths_are_counted_and_a_clean_file_passes() {
         let home = Path::new("/home/user");
         let repo = Path::new("/home/user/src/glyph3d");
+        let tc = Toolchain {
+            sources: PathBuf::from("/opt/rust/lib/rustlib/src/rust"),
+            id: "abcdef1234".to_owned(),
+        };
         // A checkout under the home is found by the home; one elsewhere is its own path.
-        let paths = machine_paths(Some(home), repo);
+        let paths = machine_paths(Some(home), None, None, repo);
         assert_eq!(paths, [home.to_path_buf()]);
         assert_eq!(
-            machine_paths(Some(home), Path::new("/srv/glyph3d")),
-            [home.to_path_buf(), PathBuf::from("/srv/glyph3d")]
+            machine_paths(
+                Some(home),
+                Some(Path::new("/opt/cargo")),
+                Some(&tc),
+                Path::new("/srv/glyph3d")
+            ),
+            [
+                home.to_path_buf(),
+                PathBuf::from("/opt/cargo"),
+                tc.sources.clone(),
+                PathBuf::from("/srv/glyph3d"),
+            ]
         );
         // The root and a relative path are never searched for.
         assert_eq!(
-            machine_paths(Some(Path::new("/")), Path::new("rel")),
+            machine_paths(Some(Path::new("/")), None, None, Path::new("rel")),
             Vec::<PathBuf>::new()
         );
-        assert_eq!(machine_paths(None, repo), [repo.to_path_buf()]);
+        assert_eq!(machine_paths(None, None, None, repo), [repo.to_path_buf()]);
 
         let clean = b"\0panicked at ~/.cargo/registry/src/x-1.0/src/lib.rs\0crates/a/src/b.rs\0";
         assert_eq!(count_machine_paths(clean, &paths), 0);

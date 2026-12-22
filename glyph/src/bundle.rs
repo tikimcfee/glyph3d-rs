@@ -446,7 +446,7 @@ pub fn bundle(repo: &Path, args: &BundleArgs) -> Result<PathBuf, String> {
     }
     if args.portable {
         // Whatever built them: --no-build takes what is there.
-        let paths = crate::dist::machine_paths(crate::dist::home_dir().as_deref(), repo);
+        let paths = crate::dist::host_machine_paths(repo);
         crate::dist::check_files(&programs, &paths)?;
     }
 

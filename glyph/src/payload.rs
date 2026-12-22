@@ -298,7 +298,7 @@ impl Termd {
     /// are there. Nothing here can rebuild it, so each error says what does.
     pub fn check_portable(&self, repo: &Path) -> Result<(), String> {
         let files: Vec<PathBuf> = self.programs().map(|(_, p)| p.to_path_buf()).collect();
-        let paths = crate::dist::machine_paths(crate::dist::home_dir().as_deref(), repo);
+        let paths = crate::dist::host_machine_paths(repo);
         crate::dist::check_files(&files, &paths).map_err(|found| {
             format!(
                 "{found}\nthe g3d-termd binaries to package name this machine: `make` in \

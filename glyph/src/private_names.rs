@@ -188,9 +188,24 @@ fn scan_file(
 }
 
 pub(crate) fn run_private_names(root: Option<PathBuf>, patterns: Option<PathBuf>) -> ExitCode {
+    run_private_names_checked(root, patterns, false)
+}
+
+pub(crate) fn run_private_names_checked(
+    root: Option<PathBuf>,
+    patterns: Option<PathBuf>,
+    require_patterns: bool,
+) -> ExitCode {
     let root = root.unwrap_or_else(repo_root);
     let patterns_path = match resolve_pattern_source(patterns.as_deref()) {
         Ok(PatternSource::Active(p)) => p,
+        Ok(PatternSource::SkipDefault(p)) if require_patterns => {
+            eprintln!(
+                "check-private-names: error: required patterns file not found at {}; set PUSH_SCAN_PATTERNS",
+                p.display()
+            );
+            return ExitCode::from(2);
+        }
         Ok(PatternSource::SkipDefault(p)) => {
             println!(
                 "check-private-names: skipped (no patterns file at {}; set PUSH_SCAN_PATTERNS to enable)",
