@@ -7,7 +7,8 @@
 //! - `0x01` ([`OP_DATAGRAM`]): RFC 9221 unreliable datagram payload.
 //! - `0x02` ([`OP_STREAM_NEW`]): open a fresh `latest_wins` uni-stream (resetting any prior one).
 //! - `0x03` ([`OP_STREAM_APPEND`]): append bytes to the active `latest_wins` uni-stream.
-//! - `0x04` ([`OP_STREAM_RESET`]): reset / stop-sending a stale stream (`[stream_id: u32 LE][error_code: u32 LE]`).
+//! - `0x04` ([`OP_STREAM_RESET`]): reset / stop-sending a stale stream (`[stream_id: u32 LE][error_code: u32 LE]`,
+//!   where `stream_id` is a direction selector: [`RESET_BOTH`], [`RESET_INBOUND`], or [`RESET_OUTBOUND`]).
 //! - `0x05` ([`OP_PATH_TELEMETRY`]): piggybacked 24-byte [`PathTelemetry`] snapshot (zero polling timers).
 
 use std::fmt;
@@ -22,8 +23,35 @@ pub const MAX_DATA_FRAME_PAYLOAD: usize = 4 * 1024 * 1024;
 /// Fixed wire size of [`PathTelemetry`] (`0x05 PATH_TELEMETRY`).
 pub const PATH_TELEMETRY_WIRE_LEN: usize = 24;
 
-/// Fixed wire size of [`DataFrame::StreamReset`] (`[stream_id: u32 LE][error_code: u32 LE]`).
+/// Fixed wire size of [`DataFrame::StreamReset`] (`[stream_id: u32 LE][error_code: u32 LE]`,
+/// where `stream_id` is a direction selector: [`RESET_BOTH`], [`RESET_INBOUND`], or
+/// [`RESET_OUTBOUND`]).
 pub const STREAM_RESET_WIRE_LEN: usize = 8;
+
+/// [`DataFrame::StreamReset`] direction selector (`stream_id`): cancel both the active inbound
+/// and active outbound `latest_wins` uni-streams.
+///
+/// Matches `rmuxai/crates/agent-bus/src/dp/data_frame.rs`. `STREAM_RESET` `stream_id` is strictly
+/// a direction selector on `data_fd`; GOP scoping stays inside Stage's `MediaGopReceiver` and
+/// `MediaGopSender`.
+pub const RESET_BOTH: u32 = 0;
+/// [`DataFrame::StreamReset`] direction selector (`stream_id`): cancel only the active inbound
+/// `latest_wins` uni-stream.
+///
+/// - App -> `busd`: send QUIC `STOP_SENDING(error_code)` on the active inbound uni-stream without
+///   affecting any outbound stream on a bidirectional channel.
+/// - `busd` -> app: the remote peer reset its outbound stream (our inbound stream) or `busd`
+///   superseded it; the receiver should flush its active inbound GOP state.
+pub const RESET_INBOUND: u32 = 1;
+/// [`DataFrame::StreamReset`] direction selector (`stream_id`): cancel only the active outbound
+/// `latest_wins` uni-stream.
+///
+/// - App -> `busd`: send QUIC `RESET_STREAM(error_code)` on the active outbound uni-stream (e.g.,
+///   proactive `STALLED_50MS` GOP shed) without affecting any inbound stream on a bidirectional
+///   channel.
+/// - `busd` -> app: the remote peer sent QUIC `STOP_SENDING(error_code)` for our outbound stream;
+///   bidirectional receivers must NOT flush active inbound GOP state on `RESET_OUTBOUND`.
+pub const RESET_OUTBOUND: u32 = 2;
 
 /// `data_fd` opcode: RFC 9221 datagram payload.
 pub const OP_DATAGRAM: u8 = 0x01;
@@ -31,7 +59,8 @@ pub const OP_DATAGRAM: u8 = 0x01;
 pub const OP_STREAM_NEW: u8 = 0x02;
 /// `data_fd` opcode: append access-unit/chunk bytes to the active uni-stream.
 pub const OP_STREAM_APPEND: u8 = 0x03;
-/// `data_fd` opcode: cancel/stop-sending a stale stream (`[stream_id: u32 LE][error_code: u32 LE]`).
+/// `data_fd` opcode: cancel/stop-sending a stale stream (`[stream_id: u32 LE][error_code: u32 LE]`,
+/// where `stream_id` is [`RESET_BOTH`], [`RESET_INBOUND`], or [`RESET_OUTBOUND`]).
 pub const OP_STREAM_RESET: u8 = 0x04;
 /// `data_fd` opcode: piggybacked 24-byte path telemetry snapshot.
 pub const OP_PATH_TELEMETRY: u8 = 0x05;
@@ -156,7 +185,12 @@ pub enum DataFrame {
     StreamNew(Vec<u8>),
     /// `0x03`: append payload bytes to the active `latest_wins` uni-stream.
     StreamAppend(Vec<u8>),
-    /// `0x04`: reset/stop-sending a stale stream (`stream_id = 0` means current/any stale stream).
+    /// `0x04`: reset/stop-sending a stale `latest_wins` uni-stream.
+    ///
+    /// `stream_id` is a direction selector ([`RESET_BOTH`] = 0, [`RESET_INBOUND`] = 1,
+    /// [`RESET_OUTBOUND`] = 2) matching `rmuxai/crates/agent-bus/src/dp/data_frame.rs` — never an
+    /// application GOP ID (GOP scoping stays strictly inside Stage's `MediaGopReceiver` and
+    /// `MediaGopSender`).
     StreamReset { stream_id: u32, error_code: u32 },
     /// `0x05`: piggybacked 24-byte path telemetry snapshot.
     PathTelemetry(PathTelemetry),
@@ -357,7 +391,7 @@ mod tests {
             DataFrame::StreamNew(vec![0xAA; 32]),
             DataFrame::StreamAppend(vec![0xBB; 17]),
             DataFrame::StreamReset {
-                stream_id: 14,
+                stream_id: RESET_OUTBOUND,
                 error_code: 0x0001,
             },
             DataFrame::PathTelemetry(telemetry),
@@ -375,6 +409,35 @@ mod tests {
         }
         assert_eq!(decoded, frames);
         assert_eq!(cursor.position() as usize, cursor.into_inner().len());
+    }
+
+    #[test]
+    fn stream_reset_direction_selectors_wire_layout_and_roundtrip() {
+        assert_eq!(RESET_BOTH, 0);
+        assert_eq!(RESET_INBOUND, 1);
+        assert_eq!(RESET_OUTBOUND, 2);
+
+        for (dir, err_code) in [
+            (RESET_BOTH, 0x0001u32),
+            (RESET_INBOUND, 0x0001u32),
+            (RESET_OUTBOUND, 0x0002u32),
+        ] {
+            let frame = DataFrame::StreamReset {
+                stream_id: dir,
+                error_code: err_code,
+            };
+            let wire = frame.encode_wire().expect("encode stream reset");
+            let mut expected = Vec::with_capacity(DATA_FRAME_HEADER_LEN + STREAM_RESET_WIRE_LEN);
+            expected.push(OP_STREAM_RESET);
+            expected.extend_from_slice(&(STREAM_RESET_WIRE_LEN as u32).to_le_bytes());
+            expected.extend_from_slice(&dir.to_le_bytes());
+            expected.extend_from_slice(&err_code.to_le_bytes());
+            assert_eq!(wire, expected);
+
+            let mut cursor = Cursor::new(wire);
+            let decoded = read_data_frame(&mut cursor).expect("decode stream reset");
+            assert_eq!(decoded, frame);
+        }
     }
 
     #[test]

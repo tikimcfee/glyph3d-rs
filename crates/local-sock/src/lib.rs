@@ -26,9 +26,9 @@ pub use creds::{current_euid, current_uid, peer_uid, verify_peer_uid};
 pub use data_frame::{
     read_data_frame, write_data_frame, DataFrame, DataFrameError, DataFrameOp, PathTelemetry,
     DATA_FRAME_HEADER_LEN, MAX_DATA_FRAME_PAYLOAD, OP_DATAGRAM, OP_PATH_TELEMETRY,
-    OP_STREAM_APPEND, OP_STREAM_NEW, OP_STREAM_RESET, PATH_TELEMETRY_WIRE_LEN,
-    STREAM_RESET_WIRE_LEN, TELEMETRY_FLAG_CONGESTED, TELEMETRY_FLAG_MTU_CHANGED,
-    TELEMETRY_FLAG_STALLED_50MS,
+    OP_STREAM_APPEND, OP_STREAM_NEW, OP_STREAM_RESET, PATH_TELEMETRY_WIRE_LEN, RESET_BOTH,
+    RESET_INBOUND, RESET_OUTBOUND, STREAM_RESET_WIRE_LEN, TELEMETRY_FLAG_CONGESTED,
+    TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS,
 };
 pub use dir::{
     check_replaceable, ensure_private_dir, ensure_trusted_output_parent, read_bounded,

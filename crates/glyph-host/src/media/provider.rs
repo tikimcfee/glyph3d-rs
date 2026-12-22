@@ -34,7 +34,7 @@ use glyph_port::{
     SurfaceInput, SurfaceMessage, SurfaceMeta, SurfaceProvider,
 };
 use glyph_wm::SurfaceId;
-use local_sock::{read_data_frame, write_data_frame, DataFrame};
+use local_sock::{read_data_frame, write_data_frame, DataFrame, RESET_INBOUND};
 
 use crate::providers::pixels::{AckMode, PixelSurface};
 
@@ -581,7 +581,7 @@ impl RemoteMediaProvider {
                                                 hdr.codec_id
                                             );
                                             let _ = bg_data_out.push(DataFrame::StreamReset {
-                                                stream_id: hdr.gop_id,
+                                                stream_id: RESET_INBOUND,
                                                 error_code: ERR_STALE_GOP,
                                             });
                                             bg_mailbox.closed.store(true, Ordering::Release);

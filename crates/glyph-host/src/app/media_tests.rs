@@ -21,7 +21,8 @@ use glyph_compose::StageCompositor;
 use glyph_port::SurfaceProvider as _;
 use glyph_wm::{SplitPlacement, WmAction};
 use local_sock::{
-    send_split_pair, write_data_frame, DataFrame, PathTelemetry, TELEMETRY_FLAG_STALLED_50MS,
+    send_split_pair, write_data_frame, DataFrame, PathTelemetry, RESET_INBOUND, RESET_OUTBOUND,
+    TELEMETRY_FLAG_STALLED_50MS,
 };
 
 use super::control::tests::{private_dir, test_app_waking};
@@ -153,8 +154,10 @@ fn media_encoder_decoder_swappability_raw_and_custom_codec_128_roundtrip() {
 /// Verifies the full per-GOP stall/recovery & control lifecycle on custom `codec_id = 128`:
 /// 1. `GOP #14` streams IDR + P-frame cleanly.
 /// 2. `0x05 PATH_TELEMETRY` with `STALLED_50MS` proactively sheds `GOP #14`, emitting
-///    `0x04 STREAM_RESET(14, ERR_STALE_GOP)`.
-/// 3. Receiver flushes `GOP #14`; any late `GOP #14` P-frame is rejected with `ERR_STALE_GOP`.
+///    `0x04 STREAM_RESET(RESET_OUTBOUND, ERR_STALE_GOP)`.
+/// 3. Receiver ignores `RESET_OUTBOUND` for inbound GOP flush, flushes `GOP #14` when `busd`
+///    delivers `RESET_INBOUND`, and rejects any late `GOP #14` P-frame with
+///    `STREAM_RESET(RESET_INBOUND, ERR_STALE_GOP)`.
 /// 4. Next frame opens `GOP #15` via `0x02 STREAM_NEW` carrying a fresh IDR and recovers cleanly!
 /// 5. Rate-limited `Pli` strictly enforces `>= max(250 ms, 2 * srtt)` (both at 10 ms and 200 ms SRTT).
 /// 6. `Visibility(false)` drops encode count and wire output to `0` immediately; `Visibility(true)`
@@ -219,13 +222,28 @@ fn gop14_stall_shed_err_stale_gop_to_gop15_idr_pli_rate_limit_and_visibility_zer
     assert_eq!(
         shed_frames,
         vec![DataFrame::StreamReset {
-            stream_id: 14,
+            stream_id: RESET_OUTBOUND,
             error_code: ERR_STALE_GOP,
         }]
     );
 
-    // Receiver processes STREAM_RESET(14, ERR_STALE_GOP) -> flushes GOP #14 decoder reference.
-    let reset_out = receiver.on_data_frame(shed_frames[0].clone(), &mut decoder, t0);
+    // Outbound STOP_SENDING (`RESET_OUTBOUND`) MUST NOT flush receiver's active inbound GOP #14.
+    let ignored_out = receiver.on_data_frame(shed_frames[0].clone(), &mut decoder, t0);
+    assert!(ignored_out.surface.is_none());
+    assert_eq!(
+        receiver.active_gop().expect("GOP #14 still active").gop_id,
+        14
+    );
+
+    // Once `busd` delivers peer's QUIC RESET_STREAM as `RESET_INBOUND`, receiver flushes GOP #14.
+    let reset_out = receiver.on_data_frame(
+        DataFrame::StreamReset {
+            stream_id: RESET_INBOUND,
+            error_code: ERR_STALE_GOP,
+        },
+        &mut decoder,
+        t0,
+    );
     assert!(reset_out.surface.is_none());
     assert!(receiver.active_gop().is_none());
 
@@ -239,7 +257,7 @@ fn gop14_stall_shed_err_stale_gop_to_gop15_idr_pli_rate_limit_and_visibility_zer
     assert_eq!(
         late_p1_out.reset_frame,
         Some(DataFrame::StreamReset {
-            stream_id: 0,
+            stream_id: RESET_INBOUND,
             error_code: ERR_STALE_GOP,
         })
     );
@@ -284,7 +302,7 @@ fn gop14_stall_shed_err_stale_gop_to_gop15_idr_pli_rate_limit_and_visibility_zer
     assert_eq!(
         stale14.reset_frame,
         Some(DataFrame::StreamReset {
-            stream_id: 14,
+            stream_id: RESET_INBOUND,
             error_code: ERR_STALE_GOP,
         })
     );
@@ -903,8 +921,8 @@ fn media_codec_selection_rejects_unsupported_and_auto_negotiates_from_stream() {
 }
 
 /// `I7` regression test: monotonic `frame_seq` gap flushes GOP + sends PLI, duplicate orphan
-/// appends do not spam `StreamReset(0)`, RFC 1982 `gop_id` wraparound works cleanly, and a
-/// restarted `session_id` on the same channel resets GOP tracking cleanly.
+/// appends do not spam `StreamReset(RESET_INBOUND)`, RFC 1982 `gop_id` wraparound works cleanly,
+/// and a restarted `session_id` on the same channel resets GOP tracking cleanly.
 #[test]
 fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wrap_and_session_restart(
 ) {
@@ -946,13 +964,13 @@ fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wra
         .on_data_frame(f1[0].clone(), &mut decoder, t0)
         .surface
         .is_some());
-    // Frame 3 (seq 3, gap after seq 1!) MUST flush GOP, emit StreamReset(1), and emit PLI!
+    // Frame 3 (seq 3, gap after seq 1!) MUST flush GOP, emit StreamReset(RESET_INBOUND), and emit PLI!
     let gap = receiver.on_data_frame(f3[0].clone(), &mut decoder, t0 + Duration::from_millis(16));
     assert!(gap.surface.is_none());
     assert_eq!(
         gap.reset_frame,
         Some(DataFrame::StreamReset {
-            stream_id: 1,
+            stream_id: RESET_INBOUND,
             error_code: ERR_STALE_GOP,
         })
     );
@@ -962,13 +980,13 @@ fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wra
     ));
 
     // Subsequent orphan append (Frame 4) from the already-reset GOP MUST NOT emit a duplicate
-    // StreamReset(0) that could clobber recovery GOP 2!
+    // StreamReset(RESET_INBOUND) that could clobber recovery GOP 2!
     let orphan =
         receiver.on_data_frame(f4[0].clone(), &mut decoder, t0 + Duration::from_millis(32));
     assert!(orphan.surface.is_none());
     assert!(
         orphan.reset_frame.is_none(),
-        "orphan append after already-reset GOP must suppress duplicate StreamReset(0)"
+        "orphan append after already-reset GOP must suppress duplicate StreamReset(RESET_INBOUND)"
     );
 
     // RFC 1982 wraparound: starting near u32::MAX, stepping u32::MAX -> 1 -> 2 MUST be accepted
@@ -1025,7 +1043,7 @@ fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wra
     assert_eq!(
         stale_max.reset_frame,
         Some(DataFrame::StreamReset {
-            stream_id: u32::MAX,
+            stream_id: RESET_INBOUND,
             error_code: ERR_STALE_GOP,
         })
     );

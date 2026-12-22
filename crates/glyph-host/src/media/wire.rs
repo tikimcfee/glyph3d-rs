@@ -8,15 +8,16 @@
 //! - **Paired control bi-stream** (`ctrl_fd`): `[len: u32 LE][json]` carrying [`PairedControlMsg`]
 //!   (`Hello`, `Configure`, `Visibility`, `Input`, `Pli`, `Close`).
 //! - **Rate-limited PLI**: `>= max(250 ms, 2 * srtt)` (deterministic, injectable `Instant`).
-//! - **Proactive `STALLED_50MS` GOP shed**: requests IDR, emits `0x04 STREAM_RESET(ERR_STALE_GOP)`,
-//!   and opens `gop_id + 1` via `0x02 STREAM_NEW` on the next frame.
+//! - **Proactive `STALLED_50MS` GOP shed**: requests IDR, emits
+//!   `0x04 STREAM_RESET(RESET_OUTBOUND, ERR_STALE_GOP)`, and opens `gop_id + 1` via
+//!   `0x02 STREAM_NEW` on the next frame.
 //! - **Visibility pause**: `Visibility(false)` stops encoding immediately (`0` frames / `0` airtime).
 
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
 use glyph_port::{SurfaceInput, SurfaceMeta};
-use local_sock::{DataFrame, PathTelemetry};
+use local_sock::{DataFrame, PathTelemetry, RESET_BOTH, RESET_INBOUND, RESET_OUTBOUND};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -524,7 +525,7 @@ impl MediaGopSender {
     /// sheds the stalled GOP once per stall episode (hysteresis prevents repeated shedding on
     /// every telemetry tick while a stall persists) by requesting an IDR, forcing the next frame
     /// onto `gop_id + 1` via `0x02 STREAM_NEW`, and emitting
-    /// `0x04 STREAM_RESET(current_gop_id, ERR_STALE_GOP)`.
+    /// `0x04 STREAM_RESET(RESET_OUTBOUND, ERR_STALE_GOP)`.
     pub fn handle_telemetry(&mut self, telemetry: PathTelemetry) -> Vec<DataFrame> {
         if !telemetry.is_stalled_50ms() {
             self.stalled_episode = false;
@@ -541,7 +542,7 @@ impl MediaGopSender {
         self.gops_shed += 1;
         if self.current_gop_id > 0 {
             vec![DataFrame::StreamReset {
-                stream_id: self.current_gop_id,
+                stream_id: RESET_OUTBOUND,
                 error_code: ERR_STALE_GOP,
             }]
         } else {
@@ -751,10 +752,13 @@ impl MediaGopReceiver {
                 self.srtt = Duration::from_micros(u64::from(t.srtt_us));
             }
             DataFrame::StreamReset { stream_id, .. } => {
-                let matches_active = self
-                    .active_gop
-                    .is_some_and(|g| stream_id == 0 || g.gop_id == stream_id);
-                if matches_active {
+                // `stream_id` is a `data_fd` direction selector (`RESET_BOTH = 0`,
+                // `RESET_INBOUND = 1`, `RESET_OUTBOUND = 2`), not a GOP ID. Only flush the active
+                // inbound GOP on inbound or bidirectional resets so outbound `STOP_SENDING`
+                // (`RESET_OUTBOUND`) never flushes inbound GOPs on bidirectional channels.
+                if (stream_id == RESET_INBOUND || stream_id == RESET_BOTH)
+                    && self.active_gop.is_some()
+                {
                     decoder.flush_gop();
                     self.active_gop = None;
                     self.last_frame_seq = None;
@@ -782,7 +786,7 @@ impl MediaGopReceiver {
                     if self.has_good_gop && u32_lt(hdr.gop_id, self.last_good_gop) {
                         self.stales_rejected += 1;
                         out.reset_frame = Some(DataFrame::StreamReset {
-                            stream_id: hdr.gop_id,
+                            stream_id: RESET_INBOUND,
                             error_code: ERR_STALE_GOP,
                         });
                         return out;
@@ -804,7 +808,7 @@ impl MediaGopReceiver {
                             self.last_frame_seq = None;
                             self.orphan_reset_sent = true;
                             out.reset_frame = Some(DataFrame::StreamReset {
-                                stream_id: hdr.gop_id,
+                                stream_id: RESET_INBOUND,
                                 error_code: ERR_STALE_GOP,
                             });
                             out.pli_msg = self.maybe_pli(now, &format!("configure_error: {err}"));
@@ -832,7 +836,7 @@ impl MediaGopReceiver {
                             self.last_frame_seq = None;
                             self.orphan_reset_sent = true;
                             out.reset_frame = Some(DataFrame::StreamReset {
-                                stream_id: hdr.gop_id,
+                                stream_id: RESET_INBOUND,
                                 error_code: ERR_STALE_GOP,
                             });
                             out.pli_msg = self.maybe_pli(now, &format!("decode_error: {err}"));
@@ -846,7 +850,7 @@ impl MediaGopReceiver {
                     self.last_frame_seq = None;
                     self.orphan_reset_sent = true;
                     out.reset_frame = Some(DataFrame::StreamReset {
-                        stream_id: 0,
+                        stream_id: RESET_INBOUND,
                         error_code: ERR_STALE_GOP,
                     });
                     out.pli_msg = self.maybe_pli(now, "malformed_gop_header");
@@ -855,12 +859,13 @@ impl MediaGopReceiver {
             DataFrame::StreamAppend(bytes) => {
                 let Some(hdr) = self.active_gop else {
                     self.stales_rejected += 1;
-                    // Suppress duplicate `StreamReset(0)` frames for remaining in-flight appends
-                    // belonging to an already-reset GOP so they cannot cancel recovery GOP N+1.
+                    // Suppress duplicate `StreamReset(RESET_INBOUND)` frames for remaining
+                    // in-flight appends belonging to an already-reset GOP so they cannot cancel
+                    // recovery GOP N+1.
                     if !self.orphan_reset_sent {
                         self.orphan_reset_sent = true;
                         out.reset_frame = Some(DataFrame::StreamReset {
-                            stream_id: 0,
+                            stream_id: RESET_INBOUND,
                             error_code: ERR_STALE_GOP,
                         });
                     }
@@ -882,7 +887,7 @@ impl MediaGopReceiver {
                                 self.last_frame_seq = None;
                                 self.orphan_reset_sent = true;
                                 out.reset_frame = Some(DataFrame::StreamReset {
-                                    stream_id: hdr.gop_id,
+                                    stream_id: RESET_INBOUND,
                                     error_code: ERR_STALE_GOP,
                                 });
                                 out.pli_msg = self.maybe_pli(now, "frame_seq_gap");
@@ -907,7 +912,7 @@ impl MediaGopReceiver {
                                 self.last_frame_seq = None;
                                 self.orphan_reset_sent = true;
                                 out.reset_frame = Some(DataFrame::StreamReset {
-                                    stream_id: hdr.gop_id,
+                                    stream_id: RESET_INBOUND,
                                     error_code: ERR_STALE_GOP,
                                 });
                                 out.pli_msg = self.maybe_pli(now, &format!("decode_error: {err}"));
@@ -921,7 +926,7 @@ impl MediaGopReceiver {
                         self.last_frame_seq = None;
                         self.orphan_reset_sent = true;
                         out.reset_frame = Some(DataFrame::StreamReset {
-                            stream_id: hdr.gop_id,
+                            stream_id: RESET_INBOUND,
                             error_code: ERR_STALE_GOP,
                         });
                         out.pli_msg = self.maybe_pli(now, "malformed_au");
@@ -931,5 +936,378 @@ impl MediaGopReceiver {
             DataFrame::Datagram(_) => {}
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use local_sock::TELEMETRY_FLAG_STALLED_50MS;
+
+    use super::*;
+    use crate::media::{CustomFleetCodec, RawBgraCodec, CUSTOM_FLEET_DEMO_CODEC_ID};
+
+    fn test_frame(w: u16, h: u16, bgra: [u8; 4], pts_us: u64) -> MediaFrameInput {
+        MediaFrameInput::BgraCpu {
+            width: w,
+            height: h,
+            stride: u32::from(w) * 4,
+            pts_us,
+            data: bgra.repeat(usize::from(w) * usize::from(h)),
+        }
+    }
+
+    struct FailingDecoder {
+        codec: CodecId,
+        fail_configure: bool,
+        fail_decode: bool,
+        flushes: u32,
+    }
+
+    impl MediaDecoder for FailingDecoder {
+        fn codec_id(&self) -> CodecId {
+            self.codec
+        }
+
+        fn configure(&mut self, _cfg: MediaDecoderConfig) -> Result<(), String> {
+            if self.fail_configure {
+                Err("injected configure failure".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn decode(&mut self, _unit: &EncodedUnit) -> Result<Option<DecodedSurface>, String> {
+            if self.fail_decode {
+                Err("injected decode failure".to_owned())
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn flush_gop(&mut self) {
+            self.flushes += 1;
+        }
+    }
+
+    /// `I13` wire-alignment unit test: verifies `RESET_OUTBOUND` from sender proactive shed,
+    /// `RESET_INBOUND` and `RESET_BOTH` flushing receiver inbound GOP state, and `RESET_OUTBOUND`
+    /// (plus arbitrary non-selector values matching `gop_id`) NOT flushing inbound GOP state.
+    #[test]
+    fn stream_reset_direction_selectors_inbound_outbound_both_and_non_selector() {
+        let codec_id = CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID);
+        let mut sender = MediaGopSender::new(
+            77,
+            Box::new(CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID)),
+            MediaEncoderConfig {
+                codec_id,
+                width: 8,
+                height: 8,
+                color_info: MediaColorInfo::Srgb,
+                target_fps: 60,
+                bitrate_kbps: 4_000,
+                max_gop_frames: 60,
+            },
+        )
+        .expect("sender");
+        let mut receiver = MediaGopReceiver::new();
+        let mut decoder = CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID);
+        let t0 = Instant::now();
+
+        let stall = PathTelemetry {
+            srtt_us: 10_000,
+            cwnd_bytes: 16_384,
+            lost_packets: 1,
+            max_datagram_payload: 1_200,
+            tx_queue_age_ms: 55,
+            flags: TELEMETRY_FLAG_STALLED_50MS,
+            pacing_rate_kbps: 4_000,
+        };
+        let healthy = PathTelemetry {
+            tx_queue_age_ms: 4,
+            flags: 0,
+            ..stall
+        };
+
+        // Proactive shed emits `RESET_OUTBOUND` regardless of `gop_id` (1, 2, 14).
+        for target_gop in [1u32, 2, 14] {
+            sender.set_gop_id(target_gop - 1);
+            sender
+                .handle_control(PairedControlMsg::Pli {
+                    last_good_gop: 0,
+                    reason: "force_new_gop".to_owned(),
+                })
+                .expect("pli");
+            let idr = sender
+                .submit_frame(&test_frame(8, 8, [1, 2, 3, 255], u64::from(target_gop)))
+                .expect("idr");
+            assert_eq!(sender.current_gop_id(), target_gop);
+            assert!(matches!(idr[0], DataFrame::StreamNew(_)));
+
+            let shed = sender.handle_telemetry(stall);
+            assert_eq!(
+                shed,
+                vec![DataFrame::StreamReset {
+                    stream_id: RESET_OUTBOUND,
+                    error_code: ERR_STALE_GOP,
+                }],
+                "sender proactive shed on GOP {target_gop} must emit RESET_OUTBOUND"
+            );
+            assert!(sender.handle_telemetry(healthy).is_empty());
+        }
+
+        // Open GOP #14 on the receiver.
+        sender.set_gop_id(13);
+        let g14_idr = sender
+            .submit_frame(&test_frame(8, 8, [10, 20, 30, 255], 100))
+            .expect("g14 idr");
+        let g14_p1 = sender
+            .submit_frame(&test_frame(8, 8, [11, 21, 31, 255], 116))
+            .expect("g14 p1");
+        let g14_p2 = sender
+            .submit_frame(&test_frame(8, 8, [12, 22, 32, 255], 132))
+            .expect("g14 p2");
+        assert!(receiver
+            .on_data_frame(g14_idr[0].clone(), &mut decoder, t0)
+            .surface
+            .is_some());
+        assert_eq!(receiver.active_gop().expect("active gop 14").gop_id, 14);
+
+        // `RESET_OUTBOUND` (peer STOP_SENDING on our outbound stream) MUST NOT flush inbound GOP.
+        let out_rst = receiver.on_data_frame(
+            DataFrame::StreamReset {
+                stream_id: RESET_OUTBOUND,
+                error_code: ERR_STALE_GOP,
+            },
+            &mut decoder,
+            t0 + Duration::from_millis(5),
+        );
+        assert!(out_rst.surface.is_none());
+        assert!(out_rst.reset_frame.is_none());
+        assert_eq!(
+            receiver
+                .active_gop()
+                .expect("GOP 14 must stay active")
+                .gop_id,
+            14
+        );
+
+        // A raw non-selector value equal to `gop_id` (14) MUST ALSO NOT flush inbound GOP.
+        let raw_gop_rst = receiver.on_data_frame(
+            DataFrame::StreamReset {
+                stream_id: 14,
+                error_code: ERR_STALE_GOP,
+            },
+            &mut decoder,
+            t0 + Duration::from_millis(6),
+        );
+        assert!(raw_gop_rst.reset_frame.is_none());
+        assert_eq!(
+            receiver
+                .active_gop()
+                .expect("raw gop_id must not flush inbound GOP")
+                .gop_id,
+            14
+        );
+
+        // Subsequent P-frame on GOP #14 still decodes cleanly!
+        assert!(receiver
+            .on_data_frame(
+                g14_p1[0].clone(),
+                &mut decoder,
+                t0 + Duration::from_millis(16)
+            )
+            .surface
+            .is_some());
+
+        // `RESET_INBOUND` MUST flush the active inbound GOP.
+        let in_rst = receiver.on_data_frame(
+            DataFrame::StreamReset {
+                stream_id: RESET_INBOUND,
+                error_code: ERR_STALE_GOP,
+            },
+            &mut decoder,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(in_rst.surface.is_none());
+        assert!(receiver.active_gop().is_none());
+
+        // Late P-frame after `RESET_INBOUND` is rejected with `RESET_INBOUND`.
+        let orphan = receiver.on_data_frame(
+            g14_p2[0].clone(),
+            &mut decoder,
+            t0 + Duration::from_millis(24),
+        );
+        assert_eq!(
+            orphan.reset_frame,
+            Some(DataFrame::StreamReset {
+                stream_id: RESET_INBOUND,
+                error_code: ERR_STALE_GOP,
+            })
+        );
+
+        // Open GOP #15 and verify `RESET_BOTH` ALSO flushes active inbound GOP.
+        sender
+            .handle_control(PairedControlMsg::Pli {
+                last_good_gop: 14,
+                reason: "recover".to_owned(),
+            })
+            .expect("pli");
+        let g15_idr = sender
+            .submit_frame(&test_frame(8, 8, [40, 50, 60, 255], 200))
+            .expect("g15 idr");
+        assert!(receiver
+            .on_data_frame(
+                g15_idr[0].clone(),
+                &mut decoder,
+                t0 + Duration::from_millis(30)
+            )
+            .surface
+            .is_some());
+        assert_eq!(receiver.active_gop().expect("active gop 15").gop_id, 15);
+
+        let both_rst = receiver.on_data_frame(
+            DataFrame::StreamReset {
+                stream_id: RESET_BOTH,
+                error_code: ERR_STALE_GOP,
+            },
+            &mut decoder,
+            t0 + Duration::from_millis(35),
+        );
+        assert!(both_rst.surface.is_none());
+        assert!(
+            receiver.active_gop().is_none(),
+            "RESET_BOTH must flush active inbound GOP"
+        );
+    }
+
+    /// `I13` regression test: every receiver reject/error path emits `RESET_INBOUND` (never
+    /// `gop_id`, which broke GOP 2 as `RESET_OUTBOUND` and GOP >= 3 as `RESET_BOTH` on `busd`).
+    #[test]
+    fn receiver_reject_and_error_paths_always_emit_reset_inbound() {
+        let codec_id = CodecId::Raw;
+        let mut sender = MediaGopSender::new(
+            9,
+            Box::new(RawBgraCodec::new()),
+            MediaEncoderConfig {
+                codec_id,
+                width: 4,
+                height: 4,
+                color_info: MediaColorInfo::Srgb,
+                target_fps: 60,
+                bitrate_kbps: 2_000,
+                max_gop_frames: 60,
+            },
+        )
+        .expect("sender");
+        let t0 = Instant::now();
+
+        // Build GOP #2 and GOP #3 StreamNew frames (GOP #2 specifically reproduced `cancel_in=false`).
+        sender.set_gop_id(1);
+        let g2 = sender
+            .submit_frame(&test_frame(4, 4, [1, 0, 0, 255], 20))
+            .expect("g2");
+        assert_eq!(sender.current_gop_id(), 2);
+
+        sender
+            .handle_control(PairedControlMsg::Pli {
+                last_good_gop: 2,
+                reason: "next".to_owned(),
+            })
+            .expect("pli");
+        let g3 = sender
+            .submit_frame(&test_frame(4, 4, [2, 0, 0, 255], 30))
+            .expect("g3");
+        assert_eq!(sender.current_gop_id(), 3);
+        let g3_p1 = sender
+            .submit_frame(&test_frame(4, 4, [3, 0, 0, 255], 40))
+            .expect("g3 p1");
+        let g3_p2_gap = sender
+            .submit_frame(&test_frame(4, 4, [4, 0, 0, 255], 50))
+            .expect("g3 p2");
+
+        let expected_reset = Some(DataFrame::StreamReset {
+            stream_id: RESET_INBOUND,
+            error_code: ERR_STALE_GOP,
+        });
+
+        // 1. Stale GOP #2 arriving after GOP #3 -> RESET_INBOUND (not 2!).
+        let mut recv = MediaGopReceiver::new();
+        let mut dec = RawBgraCodec::new();
+        assert!(recv
+            .on_data_frame(g3[0].clone(), &mut dec, t0)
+            .surface
+            .is_some());
+        let stale_g2 = recv.on_data_frame(g2[0].clone(), &mut dec, t0 + Duration::from_millis(5));
+        assert_eq!(stale_g2.reset_frame, expected_reset);
+        assert_eq!(recv.stales_rejected(), 1);
+
+        // 2. frame_seq gap on GOP #3 -> RESET_INBOUND (not 3!).
+        let gap = recv.on_data_frame(
+            g3_p2_gap[0].clone(),
+            &mut dec,
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(gap.reset_frame, expected_reset);
+
+        // 3. Malformed StreamNew -> RESET_INBOUND (not 0!).
+        let bad_new = recv.on_data_frame(
+            DataFrame::StreamNew(vec![0u8; 4]),
+            &mut dec,
+            t0 + Duration::from_millis(300),
+        );
+        assert_eq!(bad_new.reset_frame, expected_reset);
+
+        // 4. Malformed StreamAppend on an active GOP -> RESET_INBOUND.
+        assert!(recv
+            .on_data_frame(g3[0].clone(), &mut dec, t0 + Duration::from_millis(600))
+            .surface
+            .is_some());
+        let bad_app = recv.on_data_frame(
+            DataFrame::StreamAppend(vec![0u8; 3]),
+            &mut dec,
+            t0 + Duration::from_millis(900),
+        );
+        assert_eq!(bad_app.reset_frame, expected_reset);
+
+        // 5. Decoder configure failure on StreamNew -> RESET_INBOUND.
+        let mut recv_cfg = MediaGopReceiver::new();
+        let mut fail_cfg = FailingDecoder {
+            codec: codec_id,
+            fail_configure: true,
+            fail_decode: false,
+            flushes: 0,
+        };
+        let cfg_err = recv_cfg.on_data_frame(g3[0].clone(), &mut fail_cfg, t0);
+        assert_eq!(cfg_err.reset_frame, expected_reset);
+
+        // 6. Decoder decode failure on StreamNew -> RESET_INBOUND.
+        let mut recv_dec = MediaGopReceiver::new();
+        let mut fail_dec = FailingDecoder {
+            codec: codec_id,
+            fail_configure: false,
+            fail_decode: true,
+            flushes: 0,
+        };
+        let dec_new_err = recv_dec.on_data_frame(g3[0].clone(), &mut fail_dec, t0);
+        assert_eq!(dec_new_err.reset_frame, expected_reset);
+        assert_eq!(fail_dec.flushes, 1);
+
+        // 7. Decoder decode failure on StreamAppend -> RESET_INBOUND.
+        let mut recv_app_dec = MediaGopReceiver::new();
+        let mut toggle_dec = FailingDecoder {
+            codec: codec_id,
+            fail_configure: false,
+            fail_decode: false,
+            flushes: 0,
+        };
+        let _ = recv_app_dec.on_data_frame(g3[0].clone(), &mut toggle_dec, t0);
+        toggle_dec.fail_decode = true;
+        let dec_app_err = recv_app_dec.on_data_frame(
+            g3_p1[0].clone(),
+            &mut toggle_dec,
+            t0 + Duration::from_millis(16),
+        );
+        assert_eq!(dec_app_err.reset_frame, expected_reset);
+        assert_eq!(toggle_dec.flushes, 1);
     }
 }
