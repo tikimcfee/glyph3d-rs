@@ -87,6 +87,10 @@ cost several review rounds.
   terminals or namespaces that someone is using is not yours to do without asking.
 - `g3d-termd` and `g3d` come from their own repository, g3d-termd, not from this
   tree or glyph3d-js.
+- **Upstream pins per batch:** pin `rmuxai` and `g3d-termd` (`g3d-wire`,
+  `agent-wire`, `agent-manager-core`) once per upstream batch tip in
+  `Cargo.toml`. While an upstream batch is open, use a path patch in untracked
+  `.cargo/host.toml` instead of re-pinning per piece.
 
 **Commits.** One logical change per commit, with what you ran in the message
 (§ Where work lands). No machine host names or home-directory paths in tracked
