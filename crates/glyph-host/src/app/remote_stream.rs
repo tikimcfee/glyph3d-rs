@@ -168,8 +168,11 @@ pub fn dial_data_socket_split(
         .map_err(|e| format!("flushing data.sock split open request: {e}"))?;
 
     let mut reply_buf = vec![0u8; MAX_DATA_SOCK_REPLY_BYTES];
-    let (n, ctrl_fd, data_fd) = local_sock::recv_split_pair(&stream, &mut reply_buf)
-        .map_err(|e| format!("receiving data.sock split (ctrl_fd, data_fd): {e}"))?;
+    let (n, mut fds) = local_sock::recv_with_fds(&stream, &mut reply_buf, 2)
+        .map_err(|e| format!("receiving data.sock split reply: {e}"))?;
+    if n == 0 {
+        return Err("data.sock closed before split open reply".to_owned());
+    }
     let reply_slice = reply_buf[..n]
         .split(|&b| b == b'\n')
         .next()
@@ -191,6 +194,14 @@ pub fn dial_data_socket_split(
             .unwrap_or("data.sock split open refused");
         return Err(format!("data.sock split open failed ({code}): {msg}"));
     }
+    if fds.len() != 2 {
+        return Err(format!(
+            "data.sock split open succeeded but delivered {} fds (expected 2)",
+            fds.len()
+        ));
+    }
+    let data_fd = UnixStream::from(fds.pop().expect("len checked == 2"));
+    let ctrl_fd = UnixStream::from(fds.pop().expect("len checked == 2"));
     Ok((ctrl_fd, data_fd))
 }
 

@@ -550,3 +550,215 @@ fn stage_app_generalized_gpu_fence_retires_surface_lease_only_after_submitted_wo
         "SurfaceLease must return slot 0 to pool after on_submitted_work_done + flush"
     );
 }
+
+/// Verifies `[CONFIG_ONLY, IDR]` multi-unit frames stay on ONE GOP (`StreamNew(CONFIG_ONLY)`
+/// followed by `StreamAppend(IDR)` on the exact same `gop_id`) and that `MediaGopReceiver`
+/// updates `last_good_gop` when the appended IDR decodes.
+#[test]
+fn config_only_plus_idr_stays_on_single_gop_and_updates_last_good_gop() {
+    use crate::media::{EncodedUnit, MediaDecoderConfig, UnitFlags};
+
+    struct ConfigThenIdrCodec {
+        saw_config: bool,
+    }
+
+    impl MediaEncoder for ConfigThenIdrCodec {
+        fn codec_id(&self) -> CodecId {
+            CodecId::CustomFleet(129)
+        }
+        fn configure(&mut self, _cfg: MediaEncoderConfig) -> Result<(), String> {
+            Ok(())
+        }
+        fn reconfigure_bitrate(&mut self, _bitrate_kbps: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn request_idr(&mut self) {}
+        fn encode(&mut self, frame: &MediaFrameInput) -> Result<Vec<EncodedUnit>, String> {
+            Ok(vec![
+                EncodedUnit {
+                    codec_id: CodecId::CustomFleet(129),
+                    gop_id: 0,
+                    frame_seq: 0,
+                    pts_us: frame.pts_us(),
+                    flags: UnitFlags::CONFIG_ONLY,
+                    payload: vec![0xCA, 0xFE],
+                },
+                EncodedUnit {
+                    codec_id: CodecId::CustomFleet(129),
+                    gop_id: 0,
+                    frame_seq: 0,
+                    pts_us: frame.pts_us(),
+                    flags: UnitFlags::IDR,
+                    payload: vec![1, 2, 3, 4],
+                },
+            ])
+        }
+    }
+
+    impl MediaDecoder for ConfigThenIdrCodec {
+        fn codec_id(&self) -> CodecId {
+            CodecId::CustomFleet(129)
+        }
+        fn configure(&mut self, _cfg: MediaDecoderConfig) -> Result<(), String> {
+            Ok(())
+        }
+        fn decode(&mut self, unit: &EncodedUnit) -> Result<Option<DecodedSurface>, String> {
+            if unit.flags.is_config_only() {
+                self.saw_config = true;
+                return Ok(None);
+            }
+            if !self.saw_config {
+                return Err("IDR decoded without CONFIG_ONLY parameter sets".to_owned());
+            }
+            Ok(Some(DecodedSurface::BgraCpu {
+                width: 2,
+                height: 2,
+                stride: 8,
+                premultiplied: false,
+                pts_us: unit.pts_us,
+                data: vec![0xFF; 16],
+            }))
+        }
+        fn flush_gop(&mut self) {
+            self.saw_config = false;
+        }
+    }
+
+    let mut sender = MediaGopSender::new(
+        1,
+        Box::new(ConfigThenIdrCodec { saw_config: false }),
+        MediaEncoderConfig {
+            codec_id: CodecId::CustomFleet(129),
+            width: 2,
+            height: 2,
+            ..MediaEncoderConfig::default()
+        },
+    )
+    .expect("sender");
+    let wire = sender
+        .submit_frame(&solid_bgra(2, 2, [1, 2, 3, 255], 500))
+        .expect("submit");
+    assert_eq!(wire.len(), 2);
+    assert_eq!(
+        sender.current_gop_id(),
+        1,
+        "[CONFIG_ONLY, IDR] must NOT increment gop_id twice"
+    );
+    assert!(matches!(wire[0], DataFrame::StreamNew(_)));
+    assert!(matches!(wire[1], DataFrame::StreamAppend(_)));
+
+    let mut receiver = MediaGopReceiver::new();
+    let mut dec = ConfigThenIdrCodec { saw_config: false };
+    let t0 = Instant::now();
+    let out0 = receiver.on_data_frame(wire[0].clone(), &mut dec, t0);
+    assert!(out0.surface.is_none());
+    assert!(out0.reset_frame.is_none());
+    assert_eq!(receiver.last_good_gop(), 0);
+
+    let out1 = receiver.on_data_frame(wire[1].clone(), &mut dec, t0);
+    assert!(out1.surface.is_some(), "appended IDR must decode cleanly");
+    assert!(out1.reset_frame.is_none());
+    assert_eq!(
+        receiver.last_good_gop(),
+        1,
+        "last_good_gop must advance when IDR arrives on StreamAppend"
+    );
+}
+
+/// Verifies `dial_data_socket_split` surfaces structured `{"ok":false,"code":...}` refusals even
+/// when the server sends 0 FDs, AND that `HostProvider::RemoteMedia` switching from `GpuHandle`
+/// to `BgraCpu` cleanly retires the previous `SurfaceLease` onto `take_retired_gpu_tokens()`.
+#[test]
+fn split_dial_surfaces_zero_fd_refusal_and_bgra_switch_retires_gpu_lease() {
+    use std::io::Write as _;
+
+    // 1. 0-FD refusal JSON must NOT be masked by "expected 2 fds, received 0".
+    let dir = private_dir("split-refusal");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let sock_path = dir.0.join("data.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind");
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read");
+        stream
+            .write_all(b"{\"ok\":false,\"code\":\"not_found\",\"message\":\"no listener\"}\n")
+            .expect("write refusal");
+    });
+    let err =
+        dial_data_socket_split(&sock_path, "node-1", "stage.video/v1", "latest_wins").unwrap_err();
+    srv.join().expect("join");
+    assert!(
+        err.contains("not_found") && err.contains("no listener"),
+        "expected structured JSON refusal, got: {err}"
+    );
+
+    // 2. Switching RemoteMediaProvider from GpuHandle -> BgraCpu MUST retire active_gpu_lease!
+    let (_ctrl_srv, ctrl_cli) = UnixStream::pair().expect("ctrl");
+    let (_data_srv, data_cli) = UnixStream::pair().expect("data");
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let mut media = RemoteMediaProvider::from_split_streams(
+        SurfaceId(99),
+        990,
+        ctrl_cli,
+        data_cli,
+        Box::new(RawBgraCodec::new()),
+        "test-switch".to_owned(),
+        None,
+        wake,
+    )
+    .expect("media");
+
+    let pool = SurfaceSlotPool::new(vec![1u32, 2u32]);
+    let (_, _, lease0) = pool.acquire().expect("slot 0");
+    assert_eq!(pool.free_count(), 1);
+    media.inject_surface_for_test(DecodedSurface::GpuHandle {
+        handle: glyph_port::GpuSurfaceHandle::IoSurface {
+            iosurface_id: 77,
+            width: 4,
+            height: 4,
+            format: glyph_port::PixelFormat::Bgra8,
+            premultiplied: false,
+        },
+        pts_us: 1,
+        lease: lease0,
+    });
+    assert!(media.drain_mailbox());
+    let mut slot = HostProvider::RemoteMedia(Box::new(media));
+    // Simulate successful GPU import -> lease0 becomes active_gpu_lease.
+    assert!(slot.upload_gpu_with_errors(&mut |_, _| Ok(()), None));
+    assert_eq!(pool.free_count(), 1, "active_gpu_lease still held");
+    assert!(slot.take_retired_gpu_tokens().is_empty());
+
+    // Now switch to CPU BGRA frame -> upload_pixels_with MUST retire lease0 onto GPU fence!
+    if let HostProvider::RemoteMedia(m) = &mut slot {
+        m.inject_surface_for_test(DecodedSurface::BgraCpu {
+            width: 4,
+            height: 4,
+            stride: 16,
+            premultiplied: false,
+            pts_us: 2,
+            data: vec![0xAA; 64],
+        });
+        assert!(m.drain_mailbox());
+    }
+    assert!(slot.upload_pixels_with(&mut |_, _| true));
+    let retired = slot.take_retired_gpu_tokens();
+    assert_eq!(
+        retired.len(),
+        1,
+        "switching GpuHandle -> BgraCpu must retire active_gpu_lease onto GPU fence"
+    );
+    assert_eq!(
+        pool.free_count(),
+        1,
+        "lease0 still held inside retired token until GPU fence drops it"
+    );
+    drop(retired);
+    assert_eq!(
+        pool.free_count(),
+        2,
+        "dropping retired token reclaims slot 0"
+    );
+}

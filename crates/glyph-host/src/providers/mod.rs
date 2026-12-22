@@ -107,6 +107,7 @@ impl HostProvider {
         if upload(texture_id, &frame) {
             match self {
                 Self::Wayland(w) => w.mark_shm_presented(&frame),
+                Self::RemoteMedia(m) => m.mark_cpu_presented(&frame),
                 _ => {
                     if let Some(px) = self.pixel_surface_mut() {
                         px.mark_presented(&frame);

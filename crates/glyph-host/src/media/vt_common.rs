@@ -155,6 +155,33 @@ pub fn is_parameter_set_nalu(codec: CodecId, nalu: &[u8]) -> bool {
     }
 }
 
+/// Scan all 4-byte length-prefixed AVCC/HVCC NALUs to detect whether any NALU is an IDR keyframe
+/// (handles AUD, SEI, or parameter-set NALUs preceding the IDR slice).
+#[must_use]
+pub fn avcc_contains_idr(codec: CodecId, avcc: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos + 4 <= avcc.len() {
+        let nalu_len = u32::from_be_bytes(avcc[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+        pos += 4;
+        if pos.checked_add(nalu_len).is_none_or(|end| end > avcc.len()) {
+            return false;
+        }
+        if nalu_len > 0 {
+            let hdr = avcc[pos];
+            let is_idr = match codec {
+                CodecId::H264AnnexB => (hdr & 0x1F) == 5,
+                CodecId::HevcAnnexB => matches!((hdr >> 1) & 0x3F, 19..=21),
+                _ => false,
+            };
+            if is_idr {
+                return true;
+            }
+        }
+        pos += nalu_len;
+    }
+    false
+}
+
 /// Extract parameter-set NALUs from an Annex-B IDR unit for `CMVideoFormatDescription` creation.
 #[must_use]
 pub fn extract_parameter_sets(codec: CodecId, annex_b: &[u8]) -> Vec<&[u8]> {
@@ -196,5 +223,23 @@ mod tests {
         assert_eq!(policy.pool_slots, 3);
         assert!(policy.real_time);
         assert!(!policy.allow_frame_reordering);
+
+        // AUD + SEI preceding an IDR NALU must still be detected as IDR; non-IDR must not.
+        let aud_hevc = [0x46u8, 0x01, 0x10]; // type 35 (AUD)
+        let sei_hevc = [0x4Eu8, 0x01, 0x05, 0x00]; // type 39 (PREFIX_SEI)
+        let trail_hevc = [0x02u8, 0x01, 0x99]; // type 1 (TRAIL_R)
+        let mut with_prefix = Vec::new();
+        for n in [&aud_hevc[..], &sei_hevc[..], &idr[..]] {
+            with_prefix.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            with_prefix.extend_from_slice(n);
+        }
+        assert!(avcc_contains_idr(CodecId::HevcAnnexB, &with_prefix));
+
+        let mut non_idr = Vec::new();
+        for n in [&aud_hevc[..], &trail_hevc[..]] {
+            non_idr.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            non_idr.extend_from_slice(n);
+        }
+        assert!(!avcc_contains_idr(CodecId::HevcAnnexB, &non_idr));
     }
 }

@@ -515,11 +515,73 @@ mod macos {
             ));
         }
         let (uv_w, uv_h) = (width / 2, height / 2);
+        let (y_sw, y_sh) = (surface.width_of_plane(0), surface.height_of_plane(0));
+        if (y_sw, y_sh) != (width as usize, height as usize) {
+            return Err(format!(
+                "IOSurface {iosurface_id} Y plane is {y_sw}x{y_sh}, frame claims {width}x{height}"
+            ));
+        }
+        if surface.bytes_per_element_of_plane(0) != 1 {
+            return Err(format!(
+                "IOSurface {iosurface_id} Y plane has {} bytes/element, expected 1",
+                surface.bytes_per_element_of_plane(0)
+            ));
+        }
+        let y_bpr = surface.bytes_per_row_of_plane(0);
+        if y_bpr < width as usize {
+            return Err(format!(
+                "IOSurface {iosurface_id} Y bytes_per_row {y_bpr} below width {width}"
+            ));
+        }
+        let (uv_sw, uv_sh) = (surface.width_of_plane(1), surface.height_of_plane(1));
+        if (uv_sw, uv_sh) != (uv_w as usize, uv_h as usize) {
+            return Err(format!(
+                "IOSurface {iosurface_id} UV plane is {uv_sw}x{uv_sh}, expected {uv_w}x{uv_h}"
+            ));
+        }
+        if surface.bytes_per_element_of_plane(1) != 2 {
+            return Err(format!(
+                "IOSurface {iosurface_id} UV plane has {} bytes/element, expected 2",
+                surface.bytes_per_element_of_plane(1)
+            ));
+        }
+        let uv_bpr = surface.bytes_per_row_of_plane(1);
+        let min_uv_bpr = (uv_w as usize).saturating_mul(2);
+        if uv_bpr < min_uv_bpr {
+            return Err(format!(
+                "IOSurface {iosurface_id} UV bytes_per_row {uv_bpr} below {min_uv_bpr}"
+            ));
+        }
+        let needed = (height as usize)
+            .saturating_mul(y_bpr)
+            .saturating_add((uv_h as usize).saturating_mul(uv_bpr));
+        if surface.alloc_size() < needed {
+            return Err(format!(
+                "IOSurface {iosurface_id} alloc_size {} below NV12 planes total {needed}",
+                surface.alloc_size()
+            ));
+        }
+
         let (y_hal, uv_hal) = unsafe {
             let Some(hal_device) = gpu.device.as_hal::<wgpu::hal::api::Metal>() else {
                 return Err("IOSurface NV12 import requires the Metal backend".to_owned());
             };
             let raw_device = hal_device.raw_device();
+
+            let y_align =
+                raw_device.minimumLinearTextureAlignmentForPixelFormat(MTLPixelFormat::R8Unorm);
+            if y_align > 0 && !y_bpr.is_multiple_of(y_align) {
+                return Err(format!(
+                    "IOSurface {iosurface_id} Y bytes_per_row {y_bpr} not aligned to Metal minimum {y_align}"
+                ));
+            }
+            let uv_align =
+                raw_device.minimumLinearTextureAlignmentForPixelFormat(MTLPixelFormat::RG8Unorm);
+            if uv_align > 0 && !uv_bpr.is_multiple_of(uv_align) {
+                return Err(format!(
+                    "IOSurface {iosurface_id} UV bytes_per_row {uv_bpr} not aligned to Metal minimum {uv_align}"
+                ));
+            }
 
             let y_desc =
                 MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(

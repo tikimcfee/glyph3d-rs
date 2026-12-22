@@ -20,8 +20,8 @@ use glyph_port::{GpuSurfaceHandle, PixelFormat};
 
 use super::fence::{SurfaceLease, SurfaceSlotPool};
 use super::vt_common::{
-    annex_b_to_avcc, avcc_to_annex_b, extract_parameter_sets, VideoToolboxPolicy,
-    CV_PIXEL_FORMAT_32BGRA,
+    annex_b_to_avcc, avcc_contains_idr, avcc_to_annex_b, extract_parameter_sets,
+    VideoToolboxPolicy, CV_PIXEL_FORMAT_32BGRA,
 };
 use super::{
     CodecId, DecodedSurface, EncodedUnit, MediaDecoder, MediaDecoderConfig, MediaEncoder,
@@ -50,7 +50,8 @@ type VTDecompressionSessionRef = *mut c_void;
 const K_CM_VIDEO_CODEC_TYPE_H264: FourCharCode = u32::from_be_bytes(*b"avc1");
 const K_CM_VIDEO_CODEC_TYPE_HEVC: FourCharCode = u32::from_be_bytes(*b"hvc1");
 const K_CF_NUMBER_SINT32_TYPE: CFIndex = 3;
-const K_VT_DECODE_FRAME_1X_REALTIME: u32 = 1 << 4;
+/// `kVTDecodeFrame_1xRealTimePlayback` (`1 << 2` = `0x04` in `VTDecompressionProperties.h`).
+const K_VT_DECODE_FRAME_1X_REALTIME: u32 = 1 << 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -96,6 +97,7 @@ struct VTDecompressionOutputCallbackRecord {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFAllocatorDefault: CFAllocatorRef;
+    static kCFAllocatorNull: CFAllocatorRef;
     static kCFBooleanTrue: CFBooleanRef;
     static kCFBooleanFalse: CFBooleanRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
@@ -195,12 +197,12 @@ extern "C" {
         flags: u32,
         block_buffer_out: *mut CMBlockBufferRef,
     ) -> OSStatus;
-    fn CMBlockBufferGetDataPointer(
-        the_buffer: CMBlockBufferRef,
-        offset: usize,
-        length_at_offset_out: *mut usize,
-        total_length_out: *mut usize,
-        data_pointer_out: *mut *mut u8,
+    fn CMBlockBufferGetDataLength(the_buffer: CMBlockBufferRef) -> usize;
+    fn CMBlockBufferCopyDataBytes(
+        the_source_buffer: CMBlockBufferRef,
+        offset_to_data: usize,
+        data_length: usize,
+        destination: *mut c_void,
     ) -> OSStatus;
     fn CMSampleBufferCreateReady(
         allocator: CFAllocatorRef,
@@ -319,17 +321,19 @@ extern "C" fn vt_encode_output_cb(
     if block.is_null() {
         return;
     }
-    let mut total_len: usize = 0;
-    let mut data_ptr: *mut u8 = ptr::null_mut();
-    // SAFETY: querying contiguous pointer to sample buffer payload.
-    let rc = unsafe {
-        CMBlockBufferGetDataPointer(block, 0, ptr::null_mut(), &mut total_len, &mut data_ptr)
-    };
-    if rc != 0 || data_ptr.is_null() || total_len == 0 {
+    // Always copy via `CMBlockBufferCopyDataBytes` so non-contiguous CMBlockBuffers never cause
+    // out-of-bounds reads across discontiguous memory ranges.
+    // SAFETY: querying total byte length of valid `CMBlockBuffer`.
+    let total_len = unsafe { CMBlockBufferGetDataLength(block) };
+    if total_len == 0 {
         return;
     }
-    // SAFETY: `data_ptr` is valid for `total_len` bytes during this callback.
-    let avcc = unsafe { std::slice::from_raw_parts(data_ptr, total_len) };
+    let mut avcc = vec![0u8; total_len];
+    // SAFETY: `avcc` has `total_len` writable bytes matching `CMBlockBufferGetDataLength(block)`.
+    let rc = unsafe { CMBlockBufferCopyDataBytes(block, 0, total_len, avcc.as_mut_ptr().cast()) };
+    if rc != 0 {
+        return;
+    }
 
     // Extract parameter sets from the format description to prepend on keyframes.
     let mut param_vecs: Vec<Vec<u8>> = Vec::new();
@@ -394,14 +398,9 @@ extern "C" fn vt_encode_output_cb(
         }
     }
     let param_refs: Vec<&[u8]> = param_vecs.iter().map(Vec::as_slice).collect();
-    // Prepend parameter sets cleanly on every output unit carrying IDR NALUs.
-    let is_idr = avcc.len() >= 5
-        && match state.codec {
-            CodecId::H264AnnexB => (avcc[4] & 0x1F) == 5,
-            CodecId::HevcAnnexB => matches!((avcc[4] >> 1) & 0x3F, 19..=21),
-            _ => false,
-        };
-    if let Ok(annex_b) = avcc_to_annex_b(avcc, &param_refs, is_idr) {
+    // Scan every AVCC/HVCC NALU (handles AUD/SEI preceding IDR) and prepend parameter sets on IDRs.
+    let is_idr = avcc_contains_idr(state.codec, &avcc);
+    if let Ok(annex_b) = avcc_to_annex_b(&avcc, &param_refs, is_idr) {
         let mut seq_guard = state.frame_seq.lock().unwrap_or_else(|e| e.into_inner());
         *seq_guard = seq_guard.wrapping_add(1);
         let seq = *seq_guard;
@@ -594,6 +593,23 @@ impl MediaEncoder for VideoToolboxEncoder {
         else {
             return Err("VideoToolboxEncoder expects BgraCpu input".to_owned());
         };
+        let row_bytes = usize::from(*width) * 4;
+        let src_bpr = *stride as usize;
+        if *width == 0 || *height == 0 || src_bpr < row_bytes {
+            return Err(format!(
+                "invalid BGRA frame geometry {}x{} stride={src_bpr}",
+                width, height
+            ));
+        }
+        let needed = src_bpr
+            .checked_mul(usize::from(*height))
+            .ok_or_else(|| "BGRA frame stride overflow".to_owned())?;
+        if data.len() < needed {
+            return Err(format!(
+                "BGRA frame data truncated: {} < {needed}",
+                data.len()
+            ));
+        }
         let mut pb: CVPixelBufferRef = ptr::null_mut();
         // SAFETY: creating a temporary BGRA CVPixelBuffer for encode input.
         let create_rc = unsafe {
@@ -610,27 +626,39 @@ impl MediaEncoder for VideoToolboxEncoder {
             return Err(format!("CVPixelBufferCreate failed (OSStatus {create_rc})"));
         }
 
-        // Copy rows into locked CVPixelBuffer.
-        // SAFETY: locking newly created CVPixelBuffer, copying bounded rows, and unlocking.
-        unsafe {
-            let _ = CVPixelBufferLockBaseAddress(pb, 0);
-            let dst_base = CVPixelBufferGetBaseAddress(pb).cast::<u8>();
-            let dst_bpr = CVPixelBufferGetBytesPerRow(pb);
-            let row_bytes = usize::from(*width) * 4;
-            let src_bpr = *stride as usize;
-            if !dst_base.is_null() && dst_bpr >= row_bytes && src_bpr >= row_bytes {
-                for row in 0..usize::from(*height) {
-                    let src_off = row * src_bpr;
-                    if src_off + row_bytes <= data.len() {
+        // Copy rows into locked CVPixelBuffer, aborting cleanly if lock fails (never encode uninit).
+        // SAFETY: locking newly created CVPixelBuffer, verifying pointer/stride, copying bounded rows.
+        let copy_res: Result<(), String> = unsafe {
+            let lock_rc = CVPixelBufferLockBaseAddress(pb, 0);
+            if lock_rc != 0 {
+                Err(format!(
+                    "CVPixelBufferLockBaseAddress failed (OSStatus {lock_rc})"
+                ))
+            } else {
+                let dst_base = CVPixelBufferGetBaseAddress(pb).cast::<u8>();
+                let dst_bpr = CVPixelBufferGetBytesPerRow(pb);
+                let res = if dst_base.is_null() || dst_bpr < row_bytes {
+                    Err(format!(
+                        "CVPixelBuffer base address null or stride {dst_bpr} < {row_bytes}"
+                    ))
+                } else {
+                    for row in 0..usize::from(*height) {
                         ptr::copy_nonoverlapping(
-                            data.as_ptr().add(src_off),
+                            data.as_ptr().add(row * src_bpr),
                             dst_base.add(row * dst_bpr),
                             row_bytes,
                         );
                     }
-                }
+                    Ok(())
+                };
+                let _ = CVPixelBufferUnlockBaseAddress(pb, 0);
+                res
             }
-            let _ = CVPixelBufferUnlockBaseAddress(pb, 0);
+        };
+        if let Err(err) = copy_res {
+            // SAFETY: releasing temporary CVPixelBuffer on error.
+            unsafe { CVPixelBufferRelease(pb) };
+            return Err(err);
         }
 
         let mut frame_props: CFMutableDictionaryRef = ptr::null_mut();
@@ -778,6 +806,7 @@ pub struct VideoToolboxDecoder {
     policy: VideoToolboxPolicy,
     format_desc: CMVideoFormatDescriptionRef,
     session: VTDecompressionSessionRef,
+    active_param_sets: Vec<Vec<u8>>,
     cb_state: Option<Box<DecoderCallbackState>>,
 }
 
@@ -794,6 +823,7 @@ impl VideoToolboxDecoder {
             policy,
             format_desc: ptr::null(),
             session: ptr::null_mut(),
+            active_param_sets: Vec::new(),
             cb_state: None,
         })
     }
@@ -812,6 +842,7 @@ impl VideoToolboxDecoder {
             unsafe { CFRelease(self.format_desc) };
             self.format_desc = ptr::null();
         }
+        self.active_param_sets.clear();
         self.cb_state = None;
     }
 
@@ -929,6 +960,7 @@ impl VideoToolboxDecoder {
         }
         self.format_desc = fmt;
         self.session = session;
+        self.active_param_sets = param_sets.iter().map(|p| p.to_vec()).collect();
         self.cb_state = Some(state);
         Ok(())
     }
@@ -960,7 +992,16 @@ impl MediaDecoder for VideoToolboxDecoder {
             ));
         }
         let params = extract_parameter_sets(self.codec, &unit.payload);
-        if (self.session.is_null() || unit.flags.is_idr()) && !params.is_empty() {
+        // Only recreate `VTDecompressionSession` + 3-slot pool on first init or when parameter
+        // sets actually change (e.g. resolution/profile change), never on identical periodic IDRs.
+        let params_changed = !params.is_empty()
+            && (self.active_param_sets.len() != params.len()
+                || self
+                    .active_param_sets
+                    .iter()
+                    .zip(params.iter())
+                    .any(|(cur, next)| cur.as_slice() != *next));
+        if (self.session.is_null() || params_changed) && !params.is_empty() {
             self.ensure_session_from_params(&params)?;
         }
         if unit.flags.is_config_only() {
@@ -978,13 +1019,15 @@ impl MediaDecoder for VideoToolboxDecoder {
         let mut sample: CMSampleBufferRef = ptr::null_mut();
         let sample_size = avcc.len();
         // SAFETY: `avcc` remains alive through synchronous `VTDecompressionSessionDecodeFrame` +
-        // `VTDecompressionSessionWaitForAsynchronousFrames`; block allocator is null (non-owning).
+        // `VTDecompressionSessionWaitForAsynchronousFrames`; `kCFAllocatorNull` prevents
+        // `CFRelease(block)` from freeing Rust-owned `avcc` memory (passing NULL would default to
+        // `kCFAllocatorDefault` and double-free!).
         let rc = unsafe {
             let b_rc = CMBlockBufferCreateWithMemoryBlock(
                 kCFAllocatorDefault,
                 avcc.as_mut_ptr().cast(),
                 avcc.len(),
-                ptr::null(),
+                kCFAllocatorNull,
                 ptr::null(),
                 0,
                 avcc.len(),

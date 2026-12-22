@@ -26,6 +26,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use glyph_port::SurfaceInput;
 use local_sock::{read_data_frame, write_data_frame, DataFrame, PathTelemetry};
@@ -55,6 +56,21 @@ pub const MIN_BASELINE_RING_K: usize = 16;
 pub const MAX_BASELINE_RING_K: usize = 32;
 /// Default confirmed-baseline delta ring depth (`K = 32`).
 pub const DEFAULT_BASELINE_RING_K: usize = 32;
+
+/// Bounded write timeout on paired `ctrl_fd`/`data_fd` so a stalled peer cannot wedge Stage's UI.
+const SCENE_SOCK_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// RFC 1982 modular strictly-greater comparison for wrapping `u32` simulation ticks.
+#[inline]
+const fn u32_gt(a: u32, b: u32) -> bool {
+    a != b && (a.wrapping_sub(b) as i32) > 0
+}
+
+/// RFC 1982 modular strictly-less comparison for wrapping `u16` authority generations.
+#[inline]
+const fn u16_lt(a: u16, b: u16) -> bool {
+    a != b && (a.wrapping_sub(b) as i16) < 0
+}
 
 /// Authoritative 3D scene node transform replicated to Stage.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -656,7 +672,7 @@ impl StateAuthorityRing {
                 if *generation == self.generation {
                     let advance = self
                         .last_acked
-                        .is_none_or(|(g, t)| g != *generation || *tick > t);
+                        .is_none_or(|(g, t)| g != *generation || u32_gt(*tick, t));
                     if advance {
                         self.last_acked = Some((*generation, *tick));
                     }
@@ -750,6 +766,7 @@ pub struct SceneReceiveOutcome {
 pub struct RemoteSceneClient {
     generation: u16,
     latest_tick: u32,
+    has_synced: bool,
     baselines: VecDeque<SceneStateSnapshot>,
     max_baselines: usize,
     mailbox: Arc<Mutex<Option<SceneStateSnapshot>>>,
@@ -778,6 +795,7 @@ impl RemoteSceneClient {
         Self {
             generation: 0,
             latest_tick: 0,
+            has_synced: false,
             baselines: VecDeque::with_capacity(MAX_BASELINE_RING_K),
             max_baselines: MAX_BASELINE_RING_K,
             mailbox,
@@ -843,19 +861,19 @@ impl RemoteSceneClient {
         };
 
         if pkt.is_keyframe() {
-            if pkt.generation < self.generation
-                || (pkt.generation == self.generation
-                    && pkt.tick <= self.latest_tick
-                    && self.latest_tick > 0)
+            if self.has_synced
+                && (u16_lt(pkt.generation, self.generation)
+                    || (pkt.generation == self.generation && !u32_gt(pkt.tick, self.latest_tick)))
             {
                 self.stale_packets_dropped += 1;
                 return Ok(SceneReceiveOutcome::default());
             }
             let snap = SceneStateSnapshot::decode_keyframe(pkt.tick, &raw)?;
-            if pkt.generation != self.generation {
+            if !self.has_synced || pkt.generation != self.generation {
                 self.baselines.clear();
                 self.generation = pkt.generation;
             }
+            self.has_synced = true;
             self.latest_tick = snap.tick;
             self.baseline_requested_for = None;
             self.push_baseline(snap.clone());
@@ -870,18 +888,21 @@ impl RemoteSceneClient {
             });
         }
 
-        // Delta packet: reject stale generation or older tick.
-        if pkt.generation < self.generation {
+        // Delta packet: reject stale generation or older/duplicate tick (RFC 1982 wrap-safe).
+        if self.has_synced && u16_lt(pkt.generation, self.generation) {
             self.stale_packets_dropped += 1;
             return Ok(SceneReceiveOutcome::default());
         }
-        if pkt.generation == self.generation && pkt.tick <= self.latest_tick {
+        if self.has_synced
+            && pkt.generation == self.generation
+            && !u32_gt(pkt.tick, self.latest_tick)
+        {
             self.stale_packets_dropped += 1;
             return Ok(SceneReceiveOutcome::default());
         }
 
         // Find confirmed baseline matching `(pkt.generation, pkt.base_tick)`.
-        let base = (pkt.generation == self.generation)
+        let base = (self.has_synced && pkt.generation == self.generation)
             .then(|| self.baselines.iter().find(|b| b.tick == pkt.base_tick))
             .flatten()
             .cloned();
@@ -953,6 +974,8 @@ impl RemoteSceneBridge {
         let mut data_reader = data_fd
             .try_clone()
             .map_err(|e| format!("clone scene data_fd: {e}"))?;
+        let _ = ctrl_fd.set_write_timeout(Some(SCENE_SOCK_WRITE_TIMEOUT));
+        let _ = data_fd.set_write_timeout(Some(SCENE_SOCK_WRITE_TIMEOUT));
         let ctrl_writer = Arc::new(Mutex::new(ctrl_fd));
         let data_writer = Arc::new(Mutex::new(data_fd));
         let mailbox = Arc::new(Mutex::new(None));
@@ -1185,7 +1208,12 @@ fn emit_lz4_literals(out: &mut Vec<u8>, lits: &[u8]) {
 
 /// Pure-Rust bounds-checked LZ4 block decompressor (rejects truncation, OOB offsets, and bombs).
 pub fn lz4_decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(expected_len);
+    if expected_len > MAX_STATE_PAYLOAD_BYTES {
+        return Err(format!(
+            "LZ4 expected output {expected_len} exceeds hard cap {MAX_STATE_PAYLOAD_BYTES}"
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
     let mut ip = 0usize;
     while ip < src.len() {
         let token = src[ip];
@@ -1592,5 +1620,108 @@ mod tests {
         assert_eq!(latest, s3);
         assert!(bridge.drain_latest().is_none(), "1-slot mailbox emptied");
         assert_eq!(bridge.latest_nodes().len(), 4);
+    }
+
+    #[test]
+    fn rfc1982_tick_and_generation_wraparound_and_tick_zero_never_wedge() {
+        let mut authority = StateAuthorityRing::new(16);
+        let mut client = RemoteSceneClient::new();
+
+        // Initial keyframe at tick 0 must be accepted cleanly (no `latest_tick > 0` bug).
+        let s0 = sample_snapshot(0, 3);
+        let f0 = authority.publish_tick(s0.clone()).expect("t0");
+        let r0 = client.on_data_frame(&f0).expect("apply t0");
+        assert_eq!(r0.snapshot, Some(s0));
+        authority.on_control(&r0.control_msg.expect("ack t0"));
+
+        // Duplicate tick 0 keyframe must be dropped as stale now that `has_synced == true`.
+        let dup0 = client.on_data_frame(&f0).expect("dup t0");
+        assert!(dup0.snapshot.is_none());
+        assert_eq!(client.stale_packets_dropped(), 1);
+
+        // Wrap u32 ticks cleanly across u32::MAX -> 0 -> 1 -> 2 using RFC 1982 arithmetic.
+        authority.bump_generation(); // gen 2
+        let mut wrap_client = RemoteSceneClient::new();
+        for tick in [u32::MAX - 2, u32::MAX - 1, u32::MAX, 0, 1, 2] {
+            let snap = sample_snapshot(tick, 4);
+            let frame = authority.publish_tick(snap.clone()).expect("wrap tick");
+            let out = wrap_client.on_data_frame(&frame).expect("apply wrap");
+            assert_eq!(
+                out.snapshot,
+                Some(snap),
+                "tick {tick} across u32 wrap failed"
+            );
+            authority.on_control(&out.control_msg.expect("ack wrap"));
+        }
+        assert_eq!(wrap_client.latest_tick(), 2);
+        assert_eq!(wrap_client.baseline_requests_sent(), 0);
+
+        // Wrap u16 generation across 65534 -> 65535 -> 1 -> 2: packets at gen 1 MUST be accepted as newer!
+        let mut gen_wrap_client = RemoteSceneClient::new();
+        authority.generation = u16::MAX - 1;
+        authority.ring.clear();
+        authority.last_acked = None;
+        let sg_prev = sample_snapshot(9, 4);
+        let fg_prev = authority.publish_tick(sg_prev.clone()).expect("gen 65534");
+        let rg_prev = gen_wrap_client
+            .on_data_frame(&fg_prev)
+            .expect("apply 65534");
+        assert_eq!(rg_prev.snapshot, Some(sg_prev));
+        assert_eq!(gen_wrap_client.generation(), u16::MAX - 1);
+        authority.on_control(&rg_prev.control_msg.expect("ack 65534"));
+
+        assert_eq!(authority.bump_generation(), u16::MAX);
+        let sg_max = sample_snapshot(10, 4);
+        let fg_max = authority.publish_tick(sg_max.clone()).expect("gen 65535");
+        let rg_max = gen_wrap_client.on_data_frame(&fg_max).expect("apply 65535");
+        assert_eq!(rg_max.snapshot, Some(sg_max));
+        assert_eq!(gen_wrap_client.generation(), u16::MAX);
+        authority.on_control(&rg_max.control_msg.expect("ack 65535"));
+
+        let wrapped_gen = authority.bump_generation();
+        assert_eq!(wrapped_gen, 1);
+        let sg_wrapped = sample_snapshot(1, 4);
+        let fg_wrapped = authority.publish_tick(sg_wrapped.clone()).expect("gen 1");
+        let rg_wrapped = gen_wrap_client
+            .on_data_frame(&fg_wrapped)
+            .expect("apply gen 1");
+        assert_eq!(rg_wrapped.snapshot, Some(sg_wrapped));
+        assert_eq!(gen_wrap_client.generation(), 1);
+        authority.on_control(&rg_wrapped.control_msg.expect("ack gen 1"));
+
+        // Delta on wrapped generation 1 works cleanly; old gen 65535 packet is dropped as stale.
+        let fg_wrapped_delta = authority
+            .publish_tick(sample_snapshot(2, 4))
+            .expect("gen 1 delta");
+        assert!(matches!(fg_wrapped_delta, DataFrame::Datagram(_)));
+        assert!(gen_wrap_client
+            .on_data_frame(&fg_wrapped_delta)
+            .expect("apply gen 1 delta")
+            .snapshot
+            .is_some());
+        assert!(gen_wrap_client
+            .on_data_frame(&fg_max)
+            .expect("stale gen 65535")
+            .snapshot
+            .is_none());
+    }
+
+    #[test]
+    fn lz4_decompress_rejects_oom_bomb_corrupt_offsets_and_truncations() {
+        // Hard-capped OOM bomb (> MAX_STATE_PAYLOAD_BYTES) must fail immediately without OOM.
+        assert!(lz4_decompress_block(&[0x10, b'a'], MAX_STATE_PAYLOAD_BYTES + 1).is_err());
+        assert!(lz4_decompress_block(&[0x10, b'a'], usize::MAX).is_err());
+        // Zero match offset.
+        assert!(lz4_decompress_block(&[0x40, b'a', b'b', b'c', b'd', 0, 0], 8).is_err());
+        // Out-of-bounds match offset (> output len).
+        assert!(lz4_decompress_block(&[0x40, b'a', b'b', b'c', b'd', 10, 0], 8).is_err());
+        // Truncated literal extension length.
+        assert!(lz4_decompress_block(&[0xF0, 255], 300).is_err());
+        // Truncated match extension length.
+        assert!(lz4_decompress_block(&[0x4F, b'a', b'b', b'c', b'd', 1, 0, 255], 300).is_err());
+        // Output overflow beyond expected_len.
+        assert!(lz4_decompress_block(&[0x40, b'a', b'b', b'c', b'd', 1, 0], 5).is_err());
+        // Exact decompression bomb trying to expand 1 byte into > expected_len.
+        assert!(lz4_decompress_block(&[0x1F, b'x', 1, 0, 255, 255, 0], 100).is_err());
     }
 }

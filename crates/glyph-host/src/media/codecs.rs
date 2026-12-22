@@ -13,6 +13,11 @@ use super::{
 /// Default custom fleet codec ID used by [`CustomFleetCodec`] (`128..=255`).
 pub const CUSTOM_FLEET_DEMO_CODEC_ID: u8 = 128;
 
+/// Maximum decoded width/height accepted by software loopback codecs (`glyph_port::MAX_RING_DIM`).
+const MAX_CODEC_DIM: u32 = glyph_port::MAX_RING_DIM;
+/// Hard ceiling on a decoded BGRA frame allocation (`4096 * 4096 * 4 = 64 MiB`).
+const MAX_DECODED_FRAME_BYTES: usize = (MAX_CODEC_DIM as usize) * (MAX_CODEC_DIM as usize) * 4;
+
 const CUSTOM_MODE_FULL_BGRA_RLE4: u8 = 0x01;
 const CUSTOM_MODE_DELTA_BGRA_RLE4: u8 = 0x02;
 const CUSTOM_MODE_FULL_NV12_RAW: u8 = 0x03;
@@ -119,8 +124,16 @@ impl MediaDecoder for RawBgraCodec {
         }
         let w = u32::from(u16::from_le_bytes([unit.payload[0], unit.payload[1]]));
         let h = u32::from(u16::from_le_bytes([unit.payload[2], unit.payload[3]]));
-        let expected = (w as usize) * (h as usize) * 4;
-        if unit.payload.len() != 4 + expected {
+        if w == 0 || h == 0 || w > MAX_CODEC_DIM || h > MAX_CODEC_DIM {
+            return Err(format!(
+                "RawBgraCodec invalid dimensions {w}x{h} (max {MAX_CODEC_DIM})"
+            ));
+        }
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "RawBgraCodec frame size overflow".to_owned())?;
+        if expected > MAX_DECODED_FRAME_BYTES || unit.payload.len() != 4 + expected {
             return Err(format!(
                 "RawBgraCodec payload len {} != expected {}",
                 unit.payload.len(),
@@ -355,6 +368,17 @@ impl MediaDecoder for CustomFleetCodec {
                 let color_info = MediaColorInfo::from_u8(unit.payload[1]);
                 let w = u32::from(u16::from_le_bytes([unit.payload[2], unit.payload[3]]));
                 let h = u32::from(u16::from_le_bytes([unit.payload[4], unit.payload[5]]));
+                if w < 2
+                    || h < 2
+                    || !w.is_multiple_of(2)
+                    || !h.is_multiple_of(2)
+                    || w > MAX_CODEC_DIM
+                    || h > MAX_CODEC_DIM
+                {
+                    return Err(format!(
+                        "CustomFleetCodec invalid NV12 dimensions {w}x{h} (must be even 2..={MAX_CODEC_DIM})"
+                    ));
+                }
                 let y_len = (w as usize) * (h as usize);
                 let uv_len = (w as usize) * ((h as usize) / 2);
                 if unit.payload.len() != 6 + y_len + uv_len {
@@ -376,7 +400,16 @@ impl MediaDecoder for CustomFleetCodec {
             CUSTOM_MODE_FULL_BGRA_RLE4 => {
                 let w = u16::from_le_bytes([unit.payload[1], unit.payload[2]]);
                 let h = u16::from_le_bytes([unit.payload[3], unit.payload[4]]);
-                let expected = usize::from(w) * usize::from(h) * 4;
+                if w == 0 || h == 0 || u32::from(w) > MAX_CODEC_DIM || u32::from(h) > MAX_CODEC_DIM
+                {
+                    return Err(format!(
+                        "CustomFleetCodec invalid BGRA dimensions {w}x{h} (max {MAX_CODEC_DIM})"
+                    ));
+                }
+                let expected = usize::from(w)
+                    .checked_mul(usize::from(h))
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or_else(|| "CustomFleetCodec frame size overflow".to_owned())?;
                 let pixels = rle4_decode(&unit.payload[5..], expected)?;
                 self.dec_ref = Some((w, h, pixels.clone()));
                 Ok(Some(DecodedSurface::BgraCpu {
@@ -391,6 +424,12 @@ impl MediaDecoder for CustomFleetCodec {
             CUSTOM_MODE_DELTA_BGRA_RLE4 => {
                 let w = u16::from_le_bytes([unit.payload[1], unit.payload[2]]);
                 let h = u16::from_le_bytes([unit.payload[3], unit.payload[4]]);
+                if w == 0 || h == 0 || u32::from(w) > MAX_CODEC_DIM || u32::from(h) > MAX_CODEC_DIM
+                {
+                    return Err(format!(
+                        "CustomFleetCodec invalid delta dimensions {w}x{h} (max {MAX_CODEC_DIM})"
+                    ));
+                }
                 let Some((rw, rh, prev)) = self.dec_ref.as_mut() else {
                     return Err(
                         "P-frame arrived without active IDR reference (flush/loss)".to_owned()
@@ -401,7 +440,10 @@ impl MediaDecoder for CustomFleetCodec {
                         "P-frame dims {w}x{h} do not match IDR reference {rw}x{rh}"
                     ));
                 }
-                let expected = usize::from(w) * usize::from(h) * 4;
+                let expected = usize::from(w)
+                    .checked_mul(usize::from(h))
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or_else(|| "CustomFleetCodec delta size overflow".to_owned())?;
                 let xor_diff = rle4_decode(&unit.payload[5..], expected)?;
                 for (dst, &d) in prev.iter_mut().zip(xor_diff.iter()) {
                     *dst ^= d;
@@ -486,13 +528,20 @@ fn rle4_encode(pixels: &[u8], out: &mut Vec<u8>) {
 }
 
 fn rle4_decode(src: &[u8], expected_bytes: usize) -> Result<Vec<u8>, String> {
+    if expected_bytes == 0 || expected_bytes > MAX_DECODED_FRAME_BYTES {
+        return Err(format!(
+            "RLE4 expected size {expected_bytes} out of bounds (1..={MAX_DECODED_FRAME_BYTES})"
+        ));
+    }
     if !src.len().is_multiple_of(6) {
         return Err(format!(
             "RLE4 stream length {} not a multiple of 6",
             src.len()
         ));
     }
-    let mut out = Vec::with_capacity(expected_bytes);
+    // Pre-validate total decoded byte count BEFORE allocating so crafted tiny payloads cannot
+    // trigger multi-gigabyte allocations.
+    let mut total: usize = 0;
     for chunk in src.as_chunks::<6>().0 {
         let run = usize::from(u16::from_le_bytes([chunk[0], chunk[1]]));
         if run == 0 {
@@ -501,18 +550,91 @@ fn rle4_decode(src: &[u8], expected_bytes: usize) -> Result<Vec<u8>, String> {
         let add = run
             .checked_mul(4)
             .ok_or_else(|| "RLE4 run overflow".to_owned())?;
-        if out.len().saturating_add(add) > expected_bytes {
+        total = total
+            .checked_add(add)
+            .ok_or_else(|| "RLE4 decoded size overflow".to_owned())?;
+        if total > expected_bytes {
             return Err("RLE4 decoded output exceeds frame size".to_owned());
         }
+    }
+    if total != expected_bytes {
+        return Err(format!(
+            "RLE4 decoded {total} bytes, expected {expected_bytes}"
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_bytes);
+    for chunk in src.as_chunks::<6>().0 {
+        let run = usize::from(u16::from_le_bytes([chunk[0], chunk[1]]));
         for _ in 0..run {
             out.extend_from_slice(&chunk[2..6]);
         }
     }
-    if out.len() != expected_bytes {
-        return Err(format!(
-            "RLE4 decoded {} bytes, expected {expected_bytes}",
-            out.len()
-        ));
-    }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codecs_reject_oom_bombs_and_invalid_dimensions_without_allocating() {
+        let mut custom = CustomFleetCodec::default();
+        // 11-byte crafted payload claiming 65535x65535 (~17.2 GiB) must fail cleanly in O(1).
+        let mut bomb = vec![CUSTOM_MODE_FULL_BGRA_RLE4];
+        bomb.extend_from_slice(&u16::MAX.to_le_bytes());
+        bomb.extend_from_slice(&u16::MAX.to_le_bytes());
+        bomb.extend_from_slice(&[1, 0, 255, 0, 0, 255]); // 1-pixel RLE run
+        let unit = EncodedUnit {
+            codec_id: CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID),
+            gop_id: 1,
+            frame_seq: 1,
+            pts_us: 0,
+            flags: UnitFlags::IDR,
+            payload: bomb,
+        };
+        assert!(custom.decode(&unit).is_err());
+
+        // Valid-dim 4096x4096 with short RLE payload must fail pre-validation BEFORE allocating 64 MiB.
+        let mut short_4k = vec![CUSTOM_MODE_FULL_BGRA_RLE4];
+        short_4k.extend_from_slice(&4096u16.to_le_bytes());
+        short_4k.extend_from_slice(&4096u16.to_le_bytes());
+        short_4k.extend_from_slice(&[1, 0, 0, 0, 0, 255]);
+        assert!(custom
+            .decode(&EncodedUnit {
+                payload: short_4k,
+                ..unit.clone()
+            })
+            .is_err());
+
+        // Odd NV12 dimensions must be rejected cleanly.
+        let mut odd_nv12 = vec![
+            CUSTOM_MODE_FULL_NV12_RAW,
+            MediaColorInfo::Bt709Limited.to_u8(),
+        ];
+        odd_nv12.extend_from_slice(&3u16.to_le_bytes());
+        odd_nv12.extend_from_slice(&2u16.to_le_bytes());
+        odd_nv12.extend_from_slice(&[0u8; 9]);
+        assert!(custom
+            .decode(&EncodedUnit {
+                payload: odd_nv12,
+                ..unit
+            })
+            .is_err());
+
+        // RawBgraCodec rejects 0x0 and > MAX_RING_DIM.
+        let mut raw = RawBgraCodec::new();
+        let mut raw_zero = Vec::new();
+        raw_zero.extend_from_slice(&0u16.to_le_bytes());
+        raw_zero.extend_from_slice(&0u16.to_le_bytes());
+        assert!(raw
+            .decode(&EncodedUnit {
+                codec_id: CodecId::Raw,
+                gop_id: 1,
+                frame_seq: 1,
+                pts_us: 0,
+                flags: UnitFlags::IDR,
+                payload: raw_zero,
+            })
+            .is_err());
+    }
 }

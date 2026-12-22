@@ -18,7 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glyph_compose::Nv12ColorRange;
 use glyph_port::{
@@ -106,6 +106,9 @@ impl RemoteMediaProvider {
         let mut data_reader = data_fd
             .try_clone()
             .map_err(|e| format!("clone media data_fd: {e}"))?;
+        // Bounded write timeouts ensure a stalled peer can never wedge Stage's UI thread.
+        let _ = ctrl_fd.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = data_fd.set_write_timeout(Some(Duration::from_secs(2)));
         let ctrl_writer = Arc::new(Mutex::new(ctrl_fd));
         let data_writer = Arc::new(Mutex::new(data_fd));
 
@@ -348,6 +351,15 @@ impl RemoteMediaProvider {
     /// Take any pending 2-plane NV12 CPU frame for `StageCompositor::upload_nv12_frame`.
     pub fn take_nv12_frame(&mut self) -> Option<PendingNv12Frame> {
         self.pending_nv12.take()
+    }
+
+    /// Mark a CPU BGRA frame upload as presented, retiring any previously displayed GPU surface
+    /// lease onto `gpu.queue.on_submitted_work_done` when switching `GpuHandle -> BgraCpu`.
+    pub fn mark_cpu_presented(&mut self, frame: &PixelFrame) {
+        if let Some(prev) = self.active_gpu_lease.take() {
+            self.retired_gpu_leases.push(prev);
+        }
+        self.pixels.mark_presented(frame);
     }
 
     /// Mark an NV12 upload as presented (and retire any prior GPU surface lease onto the fence).

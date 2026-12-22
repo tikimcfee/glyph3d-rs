@@ -531,14 +531,20 @@ impl MediaGopSender {
             return Ok(Vec::new());
         }
         let units = self.encoder.encode(frame)?;
+        if units.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(units.len());
         let (fw, fh) = frame.size();
-        for mut unit in units {
+        // Multi-unit frames like `[CONFIG_ONLY, IDR]` MUST stay on ONE GOP: open `StreamNew`
+        // once for the first unit (`idx == 0`) and follow with `StreamAppend` for remaining units.
+        let frame_starts_gop = self.pending_new_gop
+            || self.current_gop_id == 0
+            || units.iter().any(|u| u.flags.is_idr());
+        for (idx, mut unit) in units.into_iter().enumerate() {
             self.next_frame_seq = self.next_frame_seq.wrapping_add(1);
             unit.frame_seq = self.next_frame_seq;
-            let start_new_gop =
-                unit.flags.is_idr() || self.pending_new_gop || self.current_gop_id == 0;
-            if start_new_gop {
+            if frame_starts_gop && idx == 0 {
                 self.current_gop_id = self.current_gop_id.wrapping_add(1).max(1);
                 self.pending_new_gop = false;
                 unit.gop_id = self.current_gop_id;
@@ -750,6 +756,9 @@ impl MediaGopReceiver {
                 match parse_au(&bytes, hdr.codec_id, hdr.gop_id) {
                     Ok(unit) => match decoder.decode(&unit) {
                         Ok(surface) => {
+                            if unit.flags.is_idr() || surface.is_some() {
+                                self.last_good_gop = self.last_good_gop.max(hdr.gop_id);
+                            }
                             out.surface = surface;
                         }
                         Err(err) => {
