@@ -22,7 +22,7 @@ false).
 | One check | `cargo glyph gate <name>` | A single gate by name (`cargo glyph gates` lists them, with what each cannot see). |
 | Run | `cargo glyph run [args]` | Builds if stale, then runs the renderer in YOUR directory; no arguments opens the wall (`--launcher` opens the launcher). |
 
-Do not hand-run `cargo build`, `tools/*.sh` or the binary's check flags in
+Do not hand-run `cargo build` or the binary's check flags in
 place of a gate: the ordering between them is what the tool holds for you.
 `pixi run test` (`cargo nextest run --workspace`) is fine for a fast manual loop;
 the gate is `cargo glyph test`.

@@ -24,7 +24,7 @@ the checks themselves (what each gate runs and cannot see) live in the root
 - Green means the landing check root `AGENTS.md` names for the work (UI work: the recorded `glyph3d-rs-check`, plus the gates it lists for a final round; anything else: `cargo glyph test`), never `cargo build`. `cargo glyph test rust` covers the compiler, lints, docs, orphan modules and tests but no pixels; `cargo glyph test render` is the golden check. The testing skill (`.agents/skills/glyph-engine-testing/SKILL.md`) has the procedure.
 
 ## 5. Tooling
-- `pixi.toml` is the one tool declaration (`docs/agents/build-and-tools.md` § Tools); Rust and rust-analyzer are per host. The entry point is `cargo glyph` (`build.toml` declares every gate); pixi tasks are thin doors onto it. Do not add new ad-hoc shell entry points or `wasm-pack` workflows: a new check is a gate in `build.toml` (several existing gates are `tools/*.sh` scripts the runner calls).
+- `pixi.toml` is the one tool declaration (`docs/agents/build-and-tools.md` § Tools); Rust and rust-analyzer are per host. The entry point is `cargo glyph` (`build.toml` declares every gate); pixi tasks are thin doors onto it. Do not add new ad-hoc shell entry points or `wasm-pack` workflows: a new check is a gate in `build.toml`.
 
 ## 6. Style
 - **Format**: the tree is `cargo fmt`-clean, and `cargo fmt --all --check` is part of the landing check.
