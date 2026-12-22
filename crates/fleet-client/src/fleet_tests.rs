@@ -980,3 +980,40 @@ fn send_message_rpc_and_decode_sent_vs_held_outcomes() {
     })
     .is_err());
 }
+
+#[test]
+fn data_socket_is_none_when_omitted_and_exposed_when_advertised_in_hello() {
+    let mut bus = FakeBus::start("node-1");
+    bus.set_view(fake_view(vec![row("builder", "idle")]));
+    let wakes = Arc::new(Wakes::default());
+    let fleet = Fleet::start(
+        bus.control_path(),
+        "test",
+        wakes.callback(),
+        &[Slice::Agents],
+    )
+    .expect("start");
+    wakes.wait_for("initial view without data_socket", || {
+        fleet.snapshot().connected && statuses(&fleet).len() == 1
+    });
+    // Backward compatibility: older bus hello omits `data_socket`.
+    assert_eq!(fleet.snapshot().data_socket, None);
+    assert_eq!(fleet.data_socket(), None);
+
+    // Restart bus advertising `data_socket`: Fleet reconnects and exposes it.
+    let expected_data = bus.data_path();
+    bus.go_down();
+    wakes.wait_for("down", || !fleet.snapshot().connected);
+    bus.set_data_socket(Some(expected_data.clone()));
+    bus.come_up();
+    wakes.wait_for("reconnected with data_socket", || {
+        fleet.snapshot().connected && fleet.data_socket() == Some(expected_data.clone())
+    });
+    assert_eq!(fleet.snapshot().data_socket, Some(expected_data.clone()));
+    assert_eq!(fleet.snapshot().stream_socket, Some(bus.stream_path()));
+
+    // Preserved across transient outage (like stream_socket).
+    bus.go_down();
+    wakes.wait_for("down preserves data_socket", || !fleet.snapshot().connected);
+    assert_eq!(fleet.data_socket(), Some(expected_data));
+}

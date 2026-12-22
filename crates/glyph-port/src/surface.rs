@@ -78,6 +78,21 @@ pub enum PixelFormat {
     Xrgb8,
 }
 
+/// Color space of uploaded CPU/SHM/remote pixel buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorSpace {
+    /// Standard sRGB (Phase 2c baseline).
+    #[default]
+    Srgb,
+    /// Display P3 (reserved for wide-gamut remote surfaces).
+    DisplayP3,
+    /// BT.709 limited range (reserved).
+    Bt709Limited,
+    /// BT.709 full range (reserved).
+    Bt709Full,
+}
+
 /// CPU-accessible pixel frame handed across `SurfaceProvider::take_pixel_frame` for GPU upload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PixelFrame {
@@ -89,6 +104,48 @@ pub struct PixelFrame {
     /// Whether RGB channels are already premultiplied by alpha.
     pub premultiplied: bool,
     pub data: Vec<u8>,
+}
+
+/// One dirty rectangle update inside an atomic [`PixelBatch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PixelRectUpdate {
+    /// Physical x origin (`x + width <= batch.width`).
+    pub x: u32,
+    /// Physical y origin (`y + height <= batch.height`).
+    pub y: u32,
+    /// Rectangle width in physical pixels (`>= 1`).
+    pub width: u32,
+    /// Rectangle height in physical pixels (`>= 1`).
+    pub height: u32,
+    /// Bytes per row (`>= width * 4`).
+    pub stride: u32,
+    pub data: Vec<u8>,
+}
+
+/// Atomic multi-rectangle pixel update batch handed across [`SurfaceProvider::take_pixel_batches`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PixelBatch {
+    /// Strictly monotonic per-stream batch sequence number (`1, 2, 3, ...`).
+    pub batch_seq: u32,
+    /// Surface generation incremented by the sender on every resize, format, or scale change.
+    pub surface_gen: u32,
+    /// Backing texture width in physical pixels.
+    pub width: u32,
+    /// Backing texture height in physical pixels.
+    pub height: u32,
+    /// HiDPI buffer scale in 8.8 fixed point (`256 = 1.0x`, `512 = 2.0x`).
+    pub scale_fp8: u16,
+    pub format: PixelFormat,
+    pub color_space: ColorSpace,
+    /// Whether RGB channels are already premultiplied by alpha.
+    pub premultiplied: bool,
+    /// `true` when this batch replaces the full surface (may reallocate / resize texture);
+    /// `false` for a partial dirty-rect patch against an existing matching backing texture.
+    pub full_frame: bool,
+    /// Optional compositor configure serial applied by this batch.
+    pub ack_configure: Option<u64>,
+    /// Non-empty list of decoded pixel rectangles in physical coordinates.
+    pub rects: Vec<PixelRectUpdate>,
 }
 
 /// Generic input event routed from the compositor to a surface provider.
@@ -223,6 +280,12 @@ pub trait SurfaceProvider: Send {
     fn take_pixel_frame(&mut self) -> Option<PixelFrame> {
         None
     }
+    /// Take all pending atomic CPU pixel batches in FIFO order for upload into `StageCompositor`.
+    fn take_pixel_batches(&mut self) -> Vec<PixelBatch> {
+        Vec::new()
+    }
+    /// Hint the provider's target presentation cadence in Hz (`1..=1000`).
+    fn set_target_pace_hz(&mut self, _hz: u16) {}
     /// Take the latest pending zero-copy GPU surface handle (Linux DMA-BUF or macOS IOSurface).
     fn take_gpu_surface(&mut self) -> Option<crate::gpu_handle::GpuSurfaceHandle> {
         None

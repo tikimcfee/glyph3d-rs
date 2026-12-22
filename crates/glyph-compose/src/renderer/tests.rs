@@ -8154,3 +8154,270 @@ fn gpu_terminal_cache_evicts_by_wall_clock_not_frame_count() {
         "preserve_state (CaptureOutput) render must not evict onscreen idle terminal caches"
     );
 }
+
+/// Phase 2c Check (4) — GPU compositor half:
+/// Verifies `StageCompositor::upload_pixel_batch` shares `TextureEncoding::SrgbValues` parity,
+/// uploads multi-rect patches atomically at non-zero origins (including unaligned strides via
+/// `Queue::write_texture`), rejects out-of-bounds rects atomically (rect 1 untouched when rect 2
+/// is out of bounds), rejects patches against `owned.imported == true` without modifying pixels,
+/// and cleanly reallocates an owned texture when a `FULL_FRAME` replaces an imported texture.
+#[test]
+fn upload_pixel_batch_atomic_rects_srgb_parity_and_imported_rejection() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let cam = ortho_camera();
+    let slab = Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0));
+    let bounds = Bounds3D::flat(200.0, 200.0);
+
+    let draw_tex = |comp: &mut StageCompositor, id: u64, size: (u32, u32), premul: bool| {
+        render_one(
+            comp,
+            &gpu,
+            WindowDraw {
+                id: WindowId(id),
+                transform: slab,
+                bounds,
+                clip: None,
+                focused: false,
+                urgent: false,
+                kill_arm_progress: 0.0,
+                opacity: 1.0,
+                title_bar: None,
+                content: WindowContent::Texture {
+                    texture_id: id,
+                    size_px: size,
+                    expect_px: size,
+                    premultiplied: premul,
+                    src_rect: None,
+                },
+                overlays: &[],
+                glyph_mode: None,
+            },
+        )
+    };
+
+    // 1. Patch without existing texture must fail cleanly.
+    let no_backing = glyph_port::PixelBatch {
+        batch_seq: 1,
+        surface_gen: 1,
+        width: 64,
+        height: 64,
+        scale_fp8: 256,
+        format: glyph_port::PixelFormat::Bgra8,
+        color_space: glyph_port::ColorSpace::Srgb,
+        premultiplied: true,
+        full_frame: false,
+        ack_configure: None,
+        rects: vec![glyph_port::PixelRectUpdate {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+            stride: 8 * 4,
+            data: [0, 0, 255, 255].repeat(8 * 8),
+        }],
+    };
+    assert!(!comp.upload_pixel_batch(&gpu, 810, &no_backing));
+
+    // 2. FULL_FRAME premultiplied 50%-alpha white matches upload_pixel_frame TextureEncoding::SrgbValues.
+    let full_premul = glyph_port::PixelBatch {
+        batch_seq: 1,
+        surface_gen: 1,
+        width: 64,
+        height: 64,
+        scale_fp8: 256,
+        format: glyph_port::PixelFormat::Bgra8,
+        color_space: glyph_port::ColorSpace::Srgb,
+        premultiplied: true,
+        full_frame: true,
+        ack_configure: None,
+        rects: vec![glyph_port::PixelRectUpdate {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            data: [128u8, 128, 128, 128].repeat(64 * 64),
+        }],
+    };
+    assert!(comp.upload_pixel_batch(&gpu, 810, &full_premul));
+    let buf = draw_tex(&mut comp, 810, (64, 64), true);
+    let (cx, cy) = slab_px(&cam, slab, Vec2::new(100.0, 100.0));
+    let c = pixel(&buf, cx, cy);
+    assert!(
+        c[0] >= 175 && c[0] <= 200 && c[1] >= 175 && c[2] >= 175,
+        "upload_pixel_batch premul sRGB must match upload_pixel_frame (~188), got {c:?}"
+    );
+
+    // 3. Multi-rect dirty patch (4 quadrants: red, green, blue, yellow) with non-256-aligned stride.
+    let patch_4 = glyph_port::PixelBatch {
+        batch_seq: 2,
+        surface_gen: 1,
+        width: 64,
+        height: 64,
+        scale_fp8: 256,
+        format: glyph_port::PixelFormat::Bgra8,
+        color_space: glyph_port::ColorSpace::Srgb,
+        premultiplied: true,
+        full_frame: false,
+        ack_configure: None,
+        rects: vec![
+            glyph_port::PixelRectUpdate {
+                x: 0,
+                y: 0,
+                width: 30, // 120 bytes/row (not 256-aligned!)
+                height: 30,
+                stride: 30 * 4,
+                data: [0, 0, 255, 255].repeat(30 * 30), // red (BGRA)
+            },
+            glyph_port::PixelRectUpdate {
+                x: 34,
+                y: 0,
+                width: 30,
+                height: 30,
+                stride: 30 * 4,
+                data: [0, 255, 0, 255].repeat(30 * 30), // green
+            },
+            glyph_port::PixelRectUpdate {
+                x: 0,
+                y: 34,
+                width: 30,
+                height: 30,
+                stride: 30 * 4,
+                data: [255, 0, 0, 255].repeat(30 * 30), // blue
+            },
+            glyph_port::PixelRectUpdate {
+                x: 34,
+                y: 34,
+                width: 30,
+                height: 30,
+                stride: 30 * 4,
+                data: [0, 255, 255, 255].repeat(30 * 30), // yellow
+            },
+        ],
+    };
+    assert!(comp.upload_pixel_batch(&gpu, 810, &patch_4));
+    let buf4 = draw_tex(&mut comp, 810, (64, 64), true);
+    let (tlx, tly) = slab_px(&cam, slab, Vec2::new(40.0, 40.0));
+    let (trx, try_) = slab_px(&cam, slab, Vec2::new(160.0, 40.0));
+    let (blx, bly) = slab_px(&cam, slab, Vec2::new(40.0, 160.0));
+    let (brx, bry) = slab_px(&cam, slab, Vec2::new(160.0, 160.0));
+    assert_rgb(pixel(&buf4, tlx, tly), [255, 0, 0], "top-left red");
+    assert_rgb(pixel(&buf4, trx, try_), [0, 255, 0], "top-right green");
+    assert_rgb(pixel(&buf4, blx, bly), [0, 0, 255], "bottom-left blue");
+    assert_rgb(pixel(&buf4, brx, bry), [255, 255, 0], "bottom-right yellow");
+
+    // 4. Atomic out-of-bounds rejection: rect #1 is valid (cyan over top-left red), rect #2 is OOB.
+    //    Entire batch MUST fail and top-left MUST remain red (zero partial upload!).
+    let oob_atomic = glyph_port::PixelBatch {
+        batch_seq: 3,
+        surface_gen: 1,
+        width: 64,
+        height: 64,
+        scale_fp8: 256,
+        format: glyph_port::PixelFormat::Bgra8,
+        color_space: glyph_port::ColorSpace::Srgb,
+        premultiplied: true,
+        full_frame: false,
+        ack_configure: None,
+        rects: vec![
+            glyph_port::PixelRectUpdate {
+                x: 0,
+                y: 0,
+                width: 30,
+                height: 30,
+                stride: 30 * 4,
+                data: [255, 255, 0, 255].repeat(30 * 30), // cyan
+            },
+            glyph_port::PixelRectUpdate {
+                x: 60,
+                y: 0,
+                width: 8, // 60 + 8 = 68 > 64 -> OOB!
+                height: 8,
+                stride: 8 * 4,
+                data: [255, 255, 255, 255].repeat(64),
+            },
+        ],
+    };
+    assert!(
+        !comp.upload_pixel_batch(&gpu, 810, &oob_atomic),
+        "out-of-bounds rect #2 must reject entire batch"
+    );
+    let buf_after_oob = draw_tex(&mut comp, 810, (64, 64), true);
+    assert_rgb(
+        pixel(&buf_after_oob, tlx, tly),
+        [255, 0, 0],
+        "atomic OOB rejection must leave rect #1 (red) untouched",
+    );
+
+    // 5. `owned.imported == true`: patch MUST be rejected atomically without modifying pixels,
+    //    while `FULL_FRAME` cleanly reallocates an owned (`imported == false`) texture.
+    comp.owned_textures.get_mut(&810).expect("owned").imported = true;
+    let patch_on_imported = glyph_port::PixelBatch {
+        batch_seq: 4,
+        surface_gen: 1,
+        width: 64,
+        height: 64,
+        scale_fp8: 256,
+        format: glyph_port::PixelFormat::Bgra8,
+        color_space: glyph_port::ColorSpace::Srgb,
+        premultiplied: true,
+        full_frame: false,
+        ack_configure: None,
+        rects: vec![glyph_port::PixelRectUpdate {
+            x: 0,
+            y: 0,
+            width: 30,
+            height: 30,
+            stride: 30 * 4,
+            data: [255, 255, 255, 255].repeat(30 * 30),
+        }],
+    };
+    assert!(
+        !comp.upload_pixel_batch(&gpu, 810, &patch_on_imported),
+        "patch against owned.imported == true must be rejected"
+    );
+    let buf_imported = draw_tex(&mut comp, 810, (64, 64), true);
+    assert_rgb(
+        pixel(&buf_imported, tlx, tly),
+        [255, 0, 0],
+        "rejected patch on imported texture must leave pixels untouched",
+    );
+
+    // FULL_FRAME transitions cleanly from imported -> owned (and resizes to 128x128).
+    let full_replaces_imported = glyph_port::PixelBatch {
+        batch_seq: 5,
+        surface_gen: 2,
+        width: 128,
+        height: 128,
+        scale_fp8: 512,
+        format: glyph_port::PixelFormat::Bgra8,
+        color_space: glyph_port::ColorSpace::Srgb,
+        premultiplied: false,
+        full_frame: true,
+        ack_configure: None,
+        rects: vec![glyph_port::PixelRectUpdate {
+            x: 0,
+            y: 0,
+            width: 128,
+            height: 128,
+            stride: 128 * 4,
+            data: [0, 255, 0, 255].repeat(128 * 128), // solid green
+        }],
+    };
+    assert!(comp.upload_pixel_batch(&gpu, 810, &full_replaces_imported));
+    assert!(!comp.owned_textures[&810].imported);
+    assert_eq!(
+        (
+            comp.owned_textures[&810].width,
+            comp.owned_textures[&810].height
+        ),
+        (128, 128)
+    );
+    let buf_replaced = draw_tex(&mut comp, 810, (128, 128), false);
+    assert_rgb(
+        pixel(&buf_replaced, cx, cy),
+        [0, 255, 0],
+        "FULL_FRAME replacing imported texture must render green",
+    );
+}

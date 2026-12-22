@@ -16,6 +16,7 @@ name = "g3d-stage"
 path = "src/bin/g3d-stage.rs"
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 glyph-wm = { path = "../glyph-wm" }
 local-sock = { path = "../local-sock" }
 term-cells = { path = "../term-cells" }

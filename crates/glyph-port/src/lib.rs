@@ -32,8 +32,13 @@ pub use live::{
     MAX_LIVE_CALL_BYTES, MAX_LIVE_NAME_BYTES, MAX_LIVE_PATH_BYTES, MAX_LIVE_SOURCE_BYTES,
     MAX_LIVE_TOPIC_BYTES, VALID_LIVE_HOOKS,
 };
-pub use remote::{FrameEncoding, RemotePacket, MAX_REMOTE_PACKET_BYTES, REMOTE_PROTOCOL_VERSION};
+pub use remote::{
+    DirtyRect, DirtyRectAccumulator, FrameEncoding, PaceBucket, RemotePacket, TileBatch,
+    TileBatchSender, TileRect, DEFAULT_CREDIT_WINDOW_DESKTOP, DEFAULT_CREDIT_WINDOW_EINK,
+    DEFAULT_SCALE_FP8, MAX_BATCH_RECTS, MAX_REMOTE_PACKET_BYTES, REMOTE_PROTOCOL_VERSION,
+};
 pub use surface::{
-    CompositorMessage, ContentKind, ExternalTextureDesc, Modifiers, MouseButton, PixelFormat,
-    PixelFrame, SurfaceInput, SurfaceMessage, SurfaceMeta, SurfaceProvider, PROTOCOL_VERSION,
+    ColorSpace, CompositorMessage, ContentKind, ExternalTextureDesc, Modifiers, MouseButton,
+    PixelBatch, PixelFormat, PixelFrame, PixelRectUpdate, SurfaceInput, SurfaceMessage,
+    SurfaceMeta, SurfaceProvider, PROTOCOL_VERSION,
 };

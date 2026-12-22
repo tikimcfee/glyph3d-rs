@@ -76,6 +76,9 @@ pub struct Snapshot {
     /// The bus's `stream.sock` as its last `hello` named it; kept while the bus is down, so a
     /// reader lets go of what it watched there through the same path.
     pub stream_socket: Option<PathBuf>,
+    /// The bus's optional `data.sock` as its last `hello` named it (`None` when omitted by the
+    /// bus); kept while the bus is down and refreshed on reconnect.
+    pub data_socket: Option<PathBuf>,
     /// Why the bus is down, or why the last read failed.
     pub last_error: Option<String>,
     /// `(host, agent)` named by bus events (status, agent, session, message) since the previous
@@ -190,6 +193,9 @@ pub(crate) trait BusPort {
     fn request(&self, op: ControlOp) -> Result<u64, String>;
     fn subscribe(&self, hosts: Vec<String>);
     fn unsubscribe(&self);
+    fn data_socket(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 impl BusPort for Arc<ControlClient> {
@@ -204,6 +210,10 @@ impl BusPort for Arc<ControlClient> {
 
     fn unsubscribe(&self) {
         ControlClient::unsubscribe(self);
+    }
+
+    fn data_socket(&self) -> Option<PathBuf> {
+        ControlClient::data_socket(self)
     }
 }
 
@@ -243,6 +253,8 @@ pub(crate) struct Worker<B: BusPort> {
     hello: Option<ControlHelloData>,
     /// The `stream.sock` the last `hello` named, kept while the bus is down.
     stream_socket: Option<PathBuf>,
+    /// The optional `data.sock` the last `hello` named, kept while the bus is down.
+    data_socket: Option<PathBuf>,
     down_reason: Option<String>,
     closing_reason: Option<String>,
     paused: bool,
@@ -265,6 +277,7 @@ impl<B: BusPort> Worker<B> {
             deferred: VecDeque::new(),
             hello: None,
             stream_socket: None,
+            data_socket: None,
             down_reason: None,
             closing_reason: None,
             paused: false,
@@ -329,6 +342,7 @@ impl<B: BusPort> Worker<B> {
                 if !hello.stream_socket.is_empty() {
                     self.stream_socket = Some(PathBuf::from(&hello.stream_socket));
                 }
+                self.data_socket = self.bus.data_socket();
                 self.hello = Some(hello);
                 self.down_reason = None;
                 self.closing_reason = None;
@@ -529,12 +543,14 @@ impl<B: BusPort> Worker<B> {
             .clone()
             .or_else(|| self.model.load_error.clone());
         let stream_socket = self.stream_socket.clone();
+        let data_socket = self.data_socket.clone();
         let mut current = lock(&self.shared.snapshot);
         let same = !std::mem::take(&mut self.dirty)
             && self.touched.is_empty()
             && current.connected == connected
             && current.local_host == local_host
             && current.stream_socket == stream_socket
+            && current.data_socket == data_socket
             && current.last_error == last_error
             && current.model.view == self.model.view;
         if same {
@@ -545,6 +561,7 @@ impl<B: BusPort> Worker<B> {
             connected,
             local_host,
             stream_socket,
+            data_socket,
             last_error,
             touched: std::mem::take(&mut self.touched),
             model: self.model.clone(),
@@ -794,6 +811,12 @@ impl Fleet {
             .stream_socket
             .clone()
             .unwrap_or_else(|| self.client.socket_path().with_file_name("stream.sock"))
+    }
+
+    /// The bus's optional `data.sock` as its last `hello` named it (`None` when omitted).
+    #[must_use]
+    pub fn data_socket(&self) -> Option<PathBuf> {
+        self.snapshot().data_socket.clone()
     }
 
     /// Reads the wanted slices again (from the bus's cache).

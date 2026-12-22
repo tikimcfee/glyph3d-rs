@@ -1660,8 +1660,8 @@ impl StageApp {
         }
         self.terms.held = held;
         if attached_any {
-            self.sync_terminal_visibility();
-            self.sync_terminal_pace_hz();
+            self.sync_provider_visibility();
+            self.sync_provider_pace_hz();
         }
         (changed, attached_any)
     }

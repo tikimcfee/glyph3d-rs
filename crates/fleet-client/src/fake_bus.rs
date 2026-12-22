@@ -54,6 +54,7 @@ struct State {
     up: bool,
     local_host: String,
     stream_socket: String,
+    data_socket: Option<String>,
     bus_instance: String,
     host_ver: u64,
     view: ManageView,
@@ -159,6 +160,17 @@ impl FakeBus {
     /// `<dir>/stream.sock`.
     pub fn stream_path(&self) -> PathBuf {
         self.dir.join("stream.sock")
+    }
+
+    /// `<dir>/data.sock`.
+    pub fn data_path(&self) -> PathBuf {
+        self.dir.join("data.sock")
+    }
+
+    /// Configure the optional `data_socket` advertised in `hello` (`None` omits the field,
+    /// matching legacy buses). Takes effect on the next `hello`.
+    pub fn set_data_socket(&self, path: Option<PathBuf>) {
+        self.inner.lock().data_socket = path.map(|p| p.to_string_lossy().into_owned());
     }
 
     /// This fake bus's instance id (new on every [`Self::come_up`]).
@@ -525,7 +537,15 @@ fn handle_request(
                     .map(str::to_string)
                     .collect(),
                 };
-                let data = serde_json::to_value(&hello).expect("hello json");
+                let mut data = serde_json::to_value(&hello).expect("hello json");
+                if let Some(ds) = st.data_socket.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert(
+                            "data_socket".to_owned(),
+                            serde_json::Value::String(ds.to_owned()),
+                        );
+                    }
+                }
                 reply_line(&ok(&st, Some(data)))
             };
             send(writer, &line);

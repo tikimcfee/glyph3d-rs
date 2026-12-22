@@ -16,7 +16,7 @@ pub use wayland::{WaylandManager, WaylandSurfaceProvider};
 
 use glyph_compose::{StageCompositor, SurfaceOverlay};
 use glyph_gpu::gpu::GpuContext;
-use glyph_port::{GpuSurfaceHandle, PixelFrame, SurfaceProvider};
+use glyph_port::{GpuSurfaceHandle, PixelBatch, PixelFrame, SurfaceProvider};
 use wayland::ChildContent;
 
 /// Concrete host provider slot managed by [`crate::app::StageApp`].
@@ -166,7 +166,19 @@ impl HostProvider {
         }
     }
 
-    /// Import any pending zero-copy GPU surface or upload any pending CPU pixel frame into
+    /// Upload all pending [`PixelBatch`]es for batch-capable providers (`RemoteStream`) in FIFO
+    /// order through `upload(texture_id, batch)`. Returns `true` when at least one batch uploaded.
+    pub fn upload_pixel_batches_with(
+        &mut self,
+        upload: &mut dyn FnMut(u64, &PixelBatch) -> bool,
+    ) -> bool {
+        match self {
+            Self::RemoteStream(r) => r.upload_batches_with(upload),
+            _ => false,
+        }
+    }
+
+    /// Import any pending zero-copy GPU surface or upload any pending CPU pixel frame/batches into
     /// `StageCompositor`, collecting any GPU import errors for Stage diagnostics.
     pub fn upload_pixels_with_errors(
         &mut self,
@@ -178,9 +190,12 @@ impl HostProvider {
             &mut |id, handle| compositor.import_gpu_surface(gpu, id, handle),
             Some(gpu_errors),
         );
+        let batches_uploaded = self.upload_pixel_batches_with(&mut |id, batch| {
+            compositor.upload_pixel_batch(gpu, id, batch)
+        });
         let uploaded =
             self.upload_pixels_with(&mut |id, frame| compositor.upload_pixel_frame(gpu, id, frame));
-        imported || uploaded
+        imported || batches_uploaded || uploaded
     }
 
     /// Synchronize child surfaces (Wayland `wl_subsurface` & `xdg_popup`) with `StageCompositor`:
@@ -375,10 +390,12 @@ impl HostProvider {
         }
     }
 
-    /// Update the display DPI scale factor for offscreen GPU render targets.
+    /// Update the display DPI scale factor for offscreen GPU render targets and HiDPI remote streams.
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
-        if let Self::Scene3D(s) = self {
-            s.set_scale_factor(scale_factor);
+        match self {
+            Self::Scene3D(s) => s.set_scale_factor(scale_factor),
+            Self::RemoteStream(r) => r.set_scale_factor(scale_factor),
+            _ => {}
         }
     }
 }

@@ -2027,6 +2027,7 @@ version = "0.1.0"
 name = "glyph-port"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "glyph-wm",
  "libc",
  "local-sock",

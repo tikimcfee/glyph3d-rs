@@ -386,13 +386,17 @@ pub(super) fn handle_acquire_failure(
 }
 
 impl StageApp {
-    pub(super) fn upload_provider_pixels(&mut self) -> bool {
+    pub(super) fn upload_provider_pixels(
+        &mut self,
+        override_gpu: Option<&glyph_gpu::gpu::GpuContext>,
+    ) -> bool {
         let mut next_tex = self.next_texture_id;
         let mut uploaded = false;
         let mut child_synced_surfaces = Vec::new();
         let mut gpu_errors = Vec::new();
         {
-            let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut())
+            let (Some(gpu), Some(compositor)) =
+                (override_gpu.or(self.gpu.as_ref()), self.compositor.as_mut())
             else {
                 return false;
             };
@@ -1314,9 +1318,9 @@ impl StageApp {
                 out.last_anim_step = None;
             }
             self.clear_pending_latencies_for_output(output_id);
-            self.sync_terminal_visibility();
+            self.sync_provider_visibility();
         } else if had_events {
-            self.sync_terminal_visibility();
+            self.sync_provider_visibility();
         }
         preflight
     }
@@ -1379,7 +1383,7 @@ impl StageApp {
             }
             self.clear_pending_latencies_for_output(output_id);
         }
-        self.sync_terminal_visibility();
+        self.sync_provider_visibility();
         if recovery.reconfigure {
             self.reconfigure_output_surface(output_id);
         }
@@ -1614,7 +1618,7 @@ impl StageApp {
         }
         self.screens
             .note_output_presented_at(output_id, presented_at, still_animating);
-        self.sync_terminal_visibility();
+        self.sync_provider_visibility();
         self.record_presented_terminal_latencies(prepared, presented_at, true);
         self.clear_pending_latencies_for_hidden_on_output(output_id);
 

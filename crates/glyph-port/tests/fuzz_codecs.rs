@@ -12,11 +12,13 @@
 //! `PORT_FUZZ_ITERS=2000000 cargo test --release -p glyph-port --test fuzz_codecs -- --nocapture --test-threads=1`
 use glyph_port::control::{decode_request, decode_response, encode_line, ControlRequest};
 use glyph_port::remote::{
-    decode_rle4, encode_rle4, read_packet, write_packet, RemoteStreamClient, RemoteStreamEvent,
+    decode_deflate, decode_rle4, decode_tile_batch, encode_deflate, encode_rle4, read_packet,
+    write_packet, RemoteStreamClient, RemoteStreamEvent,
 };
 use glyph_port::{
-    ControlCommand, ControlResponse, FrameEncoding, PixelFormat, RemotePacket, SurfaceInput,
-    SurfaceMeta,
+    ColorSpace, ControlCommand, ControlResponse, FrameEncoding, PixelFormat, RemotePacket,
+    SurfaceInput, SurfaceMeta, TileBatch, TileRect, DEFAULT_CREDIT_WINDOW_DESKTOP,
+    DEFAULT_SCALE_FP8, MAX_RING_DIM, REMOTE_PROTOCOL_VERSION,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
@@ -326,36 +328,61 @@ fn pixels(rng: &mut Rng, w: u32, h: u32) -> Vec<u8> {
 }
 
 fn valid_packet(rng: &mut Rng) -> RemotePacket {
-    match rng.below(8) {
+    match rng.below(10) {
         0 | 1 => {
-            let (w, h) = (1 + rng.below(64) as u32, 1 + rng.below(64) as u32);
-            let px = pixels(rng, w, h);
-            let rle = rng.chance(1, 2);
-            RemotePacket::Frame {
-                serial: rng.next(),
-                width: w,
-                height: h,
+            let (w, h) = (1 + rng.below(64) as u16, 1 + rng.below(64) as u16);
+            let px = pixels(rng, u32::from(w), u32::from(h));
+            let mode = rng.below(4);
+            let (codec, solid_fill, payload) = match mode {
+                0 => (FrameEncoding::Raw, false, px),
+                1 => (FrameEncoding::Rle4, false, encode_rle4(&px)),
+                2 => (
+                    FrameEncoding::Deflate,
+                    false,
+                    encode_deflate(&px).expect("encode deflate"),
+                ),
+                _ => (FrameEncoding::Raw, true, px[..4].to_vec()),
+            };
+            RemotePacket::TileBatch(TileBatch {
+                batch_seq: (rng.next() as u32).max(1),
+                surface_gen: (rng.next() as u32).max(1),
+                ack_configure: rng.next(),
+                surface_w: w,
+                surface_h: h,
+                scale_fp8: [DEFAULT_SCALE_FP8, 512][rng.below(2)],
                 format: [PixelFormat::Rgba8, PixelFormat::Bgra8, PixelFormat::Xrgb8][rng.below(3)],
+                color_space: ColorSpace::Srgb,
+                full_frame: rng.chance(1, 2),
                 premultiplied: rng.chance(1, 2),
-                encoding: if rle {
-                    FrameEncoding::Rle4
-                } else {
-                    FrameEncoding::Raw
-                },
-                payload: if rle { encode_rle4(&px) } else { px },
-            }
+                rects: vec![TileRect {
+                    x: 0,
+                    y: 0,
+                    w,
+                    h,
+                    codec,
+                    solid_fill,
+                    payload,
+                }],
+            })
         }
         2 => RemotePacket::Hello {
-            version: 1,
+            version: REMOTE_PROTOCOL_VERSION,
             meta: SurfaceMeta {
                 title: "t".repeat(rng.below(64)),
                 ..SurfaceMeta::default()
             },
+            credit_window: DEFAULT_CREDIT_WINDOW_DESKTOP,
+            max_dim: MAX_RING_DIM,
         },
-        3 => RemotePacket::Ack { serial: rng.next() },
+        3 => RemotePacket::Credit {
+            add: 1 + rng.below(4) as u16,
+            last_batch_seq: rng.next() as u32,
+        },
         4 => RemotePacket::Configure {
+            serial: rng.next(),
             width: rng.next() as u32,
             height: rng.next() as u32,
+            scale_fp8: DEFAULT_SCALE_FP8,
         },
         5 => RemotePacket::Input {
             event: SurfaceInput::PointerMotion {
@@ -365,6 +392,12 @@ fn valid_packet(rng: &mut Rng) -> RemotePacket {
             },
         },
         6 => RemotePacket::Ping { nonce: rng.next() },
+        7 => RemotePacket::Visibility {
+            visible: rng.chance(1, 2),
+        },
+        8 => RemotePacket::SetPace {
+            hz: 1 + rng.below(120) as u16,
+        },
         _ => RemotePacket::Close,
     }
 }
@@ -402,20 +435,11 @@ fn fuzz_remote_read_packet() {
         let mut ok = false;
         for _ in 0..8 {
             match read_packet(&mut c) {
-                Ok(RemotePacket::Frame {
-                    width,
-                    height,
-                    encoding,
-                    payload,
-                    ..
-                }) => {
+                Ok(RemotePacket::TileBatch(batch)) => {
                     ok = true;
-                    if encoding == FrameEncoding::Rle4 {
-                        let expected = (width as usize)
-                            .saturating_mul(height as usize)
-                            .saturating_mul(4);
-                        if let Ok(v) = decode_rle4(&payload, expected) {
-                            assert_eq!(v.len(), expected);
+                    if let Ok(decoded) = decode_tile_batch(batch, MAX_RING_DIM) {
+                        for rect in &decoded.rects {
+                            assert_eq!(rect.data.len(), (rect.width * rect.height * 4) as usize);
                         }
                     }
                 }
@@ -474,6 +498,50 @@ fn fuzz_rle4_decode() {
                     assert!(alloc_live() <= base + 4096, "an error path kept memory");
                     false
                 }
+            }
+        },
+    );
+}
+
+/// `decode_deflate` on mutated and random raw Deflate streams: an `Ok` is exactly `expected_len`
+/// bytes and zip-bombs / corrupt streams never exceed the per-input allocation bound.
+#[test]
+fn fuzz_deflate_decode() {
+    drive(
+        "decode_deflate",
+        iters(4000),
+        seed() ^ 0x77,
+        64 << 20,
+        |rng| {
+            let (w, h) = (1 + rng.below(32) as u32, 1 + rng.below(32) as u32);
+            let px = pixels(rng, w, h);
+            let mut enc = encode_deflate(&px).expect("encode deflate");
+            let mut expected = px.len();
+            match rng.below(4) {
+                0 => {}
+                1 => mutate(rng, &mut enc),
+                2 => {
+                    expected = [
+                        0,
+                        4,
+                        expected + 4,
+                        expected.saturating_sub(4),
+                        usize::MAX & !3,
+                        (64 << 20) + 4,
+                    ][rng.below(6)]
+                }
+                _ => {
+                    let n = rng.below(256);
+                    enc = rng.bytes(n);
+                    expected = 4 * rng.below(4096);
+                }
+            }
+            match decode_deflate(&enc, expected) {
+                Ok(v) => {
+                    assert_eq!(v.len(), expected);
+                    true
+                }
+                Err(_) => false,
             }
         },
     );
@@ -612,9 +680,11 @@ fn fuzz_remote_stream_client() {
                     closed += 1;
                     done = true;
                 }
-                Some(RemoteStreamEvent::Frame { frame, .. }) => {
+                Some(RemoteStreamEvent::Batch(batch)) => {
                     frames += 1;
-                    assert_eq!(frame.data.len(), (frame.width * frame.height * 4) as usize);
+                    for rect in &batch.rects {
+                        assert_eq!(rect.data.len(), (rect.width * rect.height * 4) as usize);
+                    }
                 }
                 _ => {}
             }

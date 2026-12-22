@@ -756,8 +756,8 @@ impl StageApp {
         });
         self.install_output_hud_layers(out_id);
         self.sync_and_snap_camera(out_id);
-        self.sync_terminal_visibility();
-        self.sync_terminal_pace_hz();
+        self.sync_provider_visibility();
+        self.sync_provider_pace_hz();
         Ok(out_id)
     }
 }

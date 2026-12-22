@@ -2083,6 +2083,63 @@ impl StageCompositor {
         );
     }
 
+    /// Map a [`glyph_port::PixelFormat`] + `premultiplied` flag to its `(wgpu::TextureFormat,
+    /// TextureEncoding, force_opaque)` triple so full-frame and dirty-tile batch uploads share
+    /// identical sRGB/linear encoding semantics.
+    fn pixel_format_to_wgpu(
+        pixel_format: glyph_port::PixelFormat,
+        premultiplied: bool,
+    ) -> (wgpu::TextureFormat, TextureEncoding, bool) {
+        let force_opaque = pixel_format == glyph_port::PixelFormat::Xrgb8;
+        let use_shader_premul_srgb = premultiplied && !force_opaque;
+        let (format, encoding) = match (pixel_format, use_shader_premul_srgb) {
+            (glyph_port::PixelFormat::Rgba8, true) => {
+                (wgpu::TextureFormat::Rgba8Unorm, TextureEncoding::SrgbValues)
+            }
+            (glyph_port::PixelFormat::Bgra8 | glyph_port::PixelFormat::Xrgb8, true) => {
+                (wgpu::TextureFormat::Bgra8Unorm, TextureEncoding::SrgbValues)
+            }
+            (glyph_port::PixelFormat::Rgba8, false) => {
+                (wgpu::TextureFormat::Rgba8UnormSrgb, TextureEncoding::Linear)
+            }
+            (glyph_port::PixelFormat::Bgra8 | glyph_port::PixelFormat::Xrgb8, false) => {
+                (wgpu::TextureFormat::Bgra8UnormSrgb, TextureEncoding::Linear)
+            }
+        };
+        (format, encoding, force_opaque)
+    }
+
+    fn upload_pixel_rect(
+        gpu: &GpuContext,
+        texture: &wgpu::Texture,
+        rect: &glyph_port::PixelRectUpdate,
+    ) {
+        let needed = (rect.stride as usize) * (rect.height as usize);
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: rect.x,
+                    y: rect.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rect.data[..needed],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(rect.stride),
+                rows_per_image: Some(rect.height),
+            },
+            wgpu::Extent3d {
+                width: rect.width,
+                height: rect.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     /// Upload a CPU/SHM [`glyph_port::PixelFrame`] into an owned GPU texture registered under `id`.
     ///
     /// Wayland `ARGB8888`/`XRGB8888` frames map directly to `Bgra8UnormSrgb` with zero CPU
@@ -2106,22 +2163,8 @@ impl StageCompositor {
         if frame.data.len() < needed {
             return false;
         }
-        let force_opaque = frame.format == glyph_port::PixelFormat::Xrgb8;
-        let use_shader_premul_srgb = frame.premultiplied && !force_opaque;
-        let (format, encoding) = match (frame.format, use_shader_premul_srgb) {
-            (glyph_port::PixelFormat::Rgba8, true) => {
-                (wgpu::TextureFormat::Rgba8Unorm, TextureEncoding::SrgbValues)
-            }
-            (glyph_port::PixelFormat::Bgra8 | glyph_port::PixelFormat::Xrgb8, true) => {
-                (wgpu::TextureFormat::Bgra8Unorm, TextureEncoding::SrgbValues)
-            }
-            (glyph_port::PixelFormat::Rgba8, false) => {
-                (wgpu::TextureFormat::Rgba8UnormSrgb, TextureEncoding::Linear)
-            }
-            (glyph_port::PixelFormat::Bgra8 | glyph_port::PixelFormat::Xrgb8, false) => {
-                (wgpu::TextureFormat::Bgra8UnormSrgb, TextureEncoding::Linear)
-            }
-        };
+        let (format, encoding, force_opaque) =
+            Self::pixel_format_to_wgpu(frame.format, frame.premultiplied);
         let needs_alloc = self.owned_textures.get(&id).is_none_or(|o| {
             o.imported || o.width != frame.width || o.height != frame.height || o.format != format
         });
@@ -2188,6 +2231,138 @@ impl StageCompositor {
             return true;
         }
         false
+    }
+
+    /// Atomically validate and upload a [`glyph_port::PixelBatch`] (full frame or dirty-tile
+    /// patch) into an owned GPU texture registered under `id`.
+    ///
+    /// Validates surface geometry, color space, every rectangle's bounds/stride/payload length,
+    /// and (for partial patches) an existing non-imported (`!owned.imported`) backing texture of
+    /// matching dimensions and encoding **before** mutating `owned_textures` or submitting any
+    /// `queue.write_texture` call. All rects in a valid batch land in one GPU submission before
+    /// the next render pass.
+    pub fn upload_pixel_batch(
+        &mut self,
+        gpu: &GpuContext,
+        id: u64,
+        batch: &glyph_port::PixelBatch,
+    ) -> bool {
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+        if batch.width == 0
+            || batch.height == 0
+            || batch.width > max_dim
+            || batch.height > max_dim
+            || batch.scale_fp8 == 0
+            || batch.color_space != glyph_port::ColorSpace::Srgb
+            || batch.rects.is_empty()
+        {
+            return false;
+        }
+
+        for rect in &batch.rects {
+            if rect.width == 0 || rect.height == 0 {
+                return false;
+            }
+            if rect
+                .x
+                .checked_add(rect.width)
+                .is_none_or(|end| end > batch.width)
+                || rect
+                    .y
+                    .checked_add(rect.height)
+                    .is_none_or(|end| end > batch.height)
+            {
+                return false;
+            }
+            let Some(min_stride) = rect.width.checked_mul(4) else {
+                return false;
+            };
+            if rect.stride < min_stride {
+                return false;
+            }
+            let Some(needed) = (rect.stride as usize).checked_mul(rect.height as usize) else {
+                return false;
+            };
+            if rect.data.len() < needed {
+                return false;
+            }
+        }
+
+        let (format, encoding, force_opaque) =
+            Self::pixel_format_to_wgpu(batch.format, batch.premultiplied);
+
+        if !batch.full_frame {
+            let Some(owned) = self.owned_textures.get(&id) else {
+                return false;
+            };
+            if owned.imported
+                || owned.width != batch.width
+                || owned.height != batch.height
+                || owned.format != format
+            {
+                return false;
+            }
+            let Some(reg) = self.textures.get(&id) else {
+                return false;
+            };
+            if reg.encoding != encoding || reg.force_opaque != force_opaque {
+                return false;
+            }
+        } else {
+            let needs_alloc = self.owned_textures.get(&id).is_none_or(|o| {
+                o.imported
+                    || o.width != batch.width
+                    || o.height != batch.height
+                    || o.format != format
+            });
+            if needs_alloc {
+                let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("glyph-compose uploaded tile surface"),
+                    size: wgpu::Extent3d {
+                        width: batch.width,
+                        height: batch.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                self.owned_textures.insert(
+                    id,
+                    OwnedTexture {
+                        texture,
+                        width: batch.width,
+                        height: batch.height,
+                        format,
+                        imported: false,
+                    },
+                );
+                self.textures.insert(
+                    id,
+                    RegisteredTexture {
+                        view,
+                        encoding,
+                        force_opaque,
+                        bind_group: None,
+                    },
+                );
+            } else if let Some(reg) = self.textures.get_mut(&id) {
+                reg.encoding = encoding;
+                reg.force_opaque = force_opaque;
+            }
+        }
+
+        let Some(owned) = self.owned_textures.get(&id) else {
+            return false;
+        };
+        for rect in &batch.rects {
+            Self::upload_pixel_rect(gpu, &owned.texture, rect);
+        }
+        true
     }
 
     /// Query Linux Vulkan DMA-BUF single-plane capabilities for advertising to Wayland clients.

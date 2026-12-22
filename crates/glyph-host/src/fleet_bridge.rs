@@ -577,6 +577,12 @@ impl FleetBridge {
         self.fleet.as_deref().map(Fleet::stream_socket)
     }
 
+    /// The bus's optional `data.sock` ([`Fleet::data_socket`]) when advertised in `hello`.
+    #[must_use]
+    pub fn data_socket(&self) -> Option<PathBuf> {
+        self.fleet.as_deref().and_then(Fleet::data_socket)
+    }
+
     /// Live host inventory (local host first, followed by linked peer hosts including offline
     /// peers) while connected; empty while disconnected.
     #[must_use]

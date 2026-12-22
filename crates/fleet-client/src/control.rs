@@ -188,6 +188,8 @@ struct Shared {
     stopped: AtomicBool,
     /// The last `hello` the bus answered (kept across outages: its paths are stable).
     hello: Mutex<Option<ControlHelloData>>,
+    /// Optional `data.sock` path advertised alongside `stream_socket` in `hello`.
+    data_socket: Mutex<Option<PathBuf>>,
     /// The reader thread's kernel tid, so tests can see it parked in the watcher's `poll`.
     #[cfg(all(test, target_os = "linux"))]
     tid: std::sync::atomic::AtomicU64,
@@ -225,6 +227,7 @@ impl ControlClient {
             wake: Mutex::new(Some(wake)),
             stopped: AtomicBool::new(false),
             hello: Mutex::new(None),
+            data_socket: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             tid: std::sync::atomic::AtomicU64::new(0),
         });
@@ -337,6 +340,16 @@ impl ControlClient {
     pub fn hello(&self) -> Option<ControlHelloData> {
         self.shared
             .hello
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Optional `data.sock` path advertised by the bus's last `hello`, or `None` when omitted.
+    #[must_use]
+    pub fn data_socket(&self) -> Option<PathBuf> {
+        self.shared
+            .data_socket
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -544,18 +557,14 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
     if let Err(e) = write_line(&mut writer, &hello) {
         return fail(e);
     }
-    let hello_data = loop {
+    let (hello_data, data_socket) = loop {
         match read_line(&mut reader) {
             Ok(Some(line)) => match parse_control_line_bytes(&line) {
                 ControlLine::Reply(r) if r.id == 0 => {
                     if !r.ok {
                         return fail(format!("control.sock hello: {}", r.error));
                     }
-                    match r
-                        .data
-                        .as_deref()
-                        .map(|d| serde_json::from_str::<ControlHelloData>(d.get()))
-                    {
+                    match r.data.as_deref().map(|d| parse_hello_data(d.get())) {
                         Some(Ok(h)) => break h,
                         Some(Err(e)) => return fail(format!("control.sock hello reply: {e}")),
                         None => return fail("control.sock hello reply has no data".into()),
@@ -612,6 +621,7 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
         }
     }
     *shared.hello.lock().unwrap_or_else(|e| e.into_inner()) = Some(hello_data.clone());
+    *shared.data_socket.lock().unwrap_or_else(|e| e.into_inner()) = data_socket;
     (shared.sink)(ControlNote::Up(hello_data));
 
     let reason = loop {
@@ -677,6 +687,22 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
         reason,
         was_up: true,
     }
+}
+
+/// Parses `hello`'s `ControlHelloData` plus the optional `"data_socket"` path field
+/// (backward-compatible when omitted, null, or empty).
+fn parse_hello_data(raw: &str) -> Result<(ControlHelloData, Option<PathBuf>), serde_json::Error> {
+    let hello: ControlHelloData = serde_json::from_str(raw)?;
+    let data_socket = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.get("data_socket")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+    Ok((hello, data_socket))
 }
 
 /// Reads one NDJSON line (without its newline); `Ok(None)` on clean EOF.

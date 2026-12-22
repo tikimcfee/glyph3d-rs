@@ -6,7 +6,7 @@
 //! presented size so [`PixelSurface::external_texture`] only describes texture state the
 //! compositor actually holds.
 
-use glyph_port::{ExternalTextureDesc, PixelFrame, SurfaceMessage};
+use glyph_port::{ColorSpace, ExternalTextureDesc, PixelBatch, PixelFrame, SurfaceMessage};
 use glyph_wm::{ConfigureSerial, SurfaceId, WindowConfigure};
 
 /// Largest pixel dimension a pixel provider accepts from an external producer.
@@ -124,6 +124,24 @@ impl PixelSurface {
         self.presented = Some((frame.width, frame.height, frame.premultiplied));
     }
 
+    /// Record that an uploaded [`PixelBatch`] now backs this surface's texture in the compositor
+    /// and arm a commit for the current tick (so `poll_commit` emits `SurfaceMessage::Commit`
+    /// strictly after upload succeeds).
+    pub fn mark_batch_presented(&mut self, batch: &PixelBatch) {
+        self.presented = Some((batch.width, batch.height, batch.premultiplied));
+        let scale = f64::from(batch.scale_fp8.max(1)) / 256.0;
+        let logical_w = (f64::from(batch.width) / scale).round().max(1.0) as u32;
+        let logical_h = (f64::from(batch.height) / scale).round().max(1.0) as u32;
+        self.frame_size = Some((logical_w, logical_h));
+        if let Some(serial) = batch.ack_configure {
+            self.pending_ack = Some(match self.pending_ack {
+                Some(cur) => ConfigureSerial(cur.0.max(serial)),
+                None => ConfigureSerial(serial),
+            });
+        }
+        self.commit_due = true;
+    }
+
     /// Texture descriptor once at least one frame has been uploaded.
     #[must_use]
     pub fn external_texture(&self) -> Option<ExternalTextureDesc> {
@@ -172,6 +190,62 @@ pub fn configure_px(configure: &WindowConfigure) -> (u32, u32) {
         }
     };
     (px(configure.width), px(configure.height))
+}
+
+/// Check a batch's geometry, color space, scale, and every rect's bounds/stride/data length.
+pub fn validate_batch(batch: &PixelBatch) -> Result<(), String> {
+    if batch.width == 0 || batch.height == 0 {
+        return Err(format!("empty batch {}x{}", batch.width, batch.height));
+    }
+    if batch.width > MAX_PIXEL_DIM || batch.height > MAX_PIXEL_DIM {
+        return Err(format!(
+            "batch {}x{} exceeds {MAX_PIXEL_DIM}px limit",
+            batch.width, batch.height
+        ));
+    }
+    if batch.scale_fp8 == 0 {
+        return Err("batch scale_fp8 must be non-zero".to_owned());
+    }
+    if batch.color_space != ColorSpace::Srgb {
+        return Err(format!(
+            "unsupported batch color space {:?}",
+            batch.color_space
+        ));
+    }
+    if batch.rects.is_empty() {
+        return Err("batch has zero rects".to_owned());
+    }
+    for (idx, rect) in batch.rects.iter().enumerate() {
+        if rect.width == 0 || rect.height == 0 {
+            return Err(format!(
+                "batch rect[{idx}] is empty {}x{}",
+                rect.width, rect.height
+            ));
+        }
+        let end_x = u64::from(rect.x) + u64::from(rect.width);
+        let end_y = u64::from(rect.y) + u64::from(rect.height);
+        if end_x > u64::from(batch.width) || end_y > u64::from(batch.height) {
+            return Err(format!(
+                "batch rect[{idx}] ({},{} {}x{}) exceeds {}x{}",
+                rect.x, rect.y, rect.width, rect.height, batch.width, batch.height
+            ));
+        }
+        let min_stride = u64::from(rect.width) * 4;
+        if u64::from(rect.stride) < min_stride {
+            return Err(format!(
+                "batch rect[{idx}] stride {} below width*4 = {min_stride}",
+                rect.stride
+            ));
+        }
+        let needed = u64::from(rect.stride) * u64::from(rect.height);
+        if (rect.data.len() as u64) < needed {
+            return Err(format!(
+                "batch rect[{idx}] data {} bytes, needs {needed}",
+                rect.data.len()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Check a frame's geometry against its byte length and the provider dimension limit.

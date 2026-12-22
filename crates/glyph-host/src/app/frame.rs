@@ -122,22 +122,31 @@ impl StageApp {
         out_id.map_or(term_session::DEFAULT_PACE_HZ, |o| self.output_pace_hz(o))
     }
 
-    /// Idempotently reconcile every live/mock terminal's visibility (`CompositorMessage::Visibility`
-    /// -> `TerminalSession::set_visible` -> `Op::Suspend`) with
+    /// Idempotently reconcile every visibility-aware provider (`Terminal` -> `Op::Suspend`,
+    /// `RemoteStream` -> `RemotePacket::Visibility` pausing hidden streams at `0 bps`) with
     /// `shown_output_of_surface(sid).is_some_and(|out| screens.is_output_renderable(out))`.
     ///
-    /// Hidden terminals (inactive workspace/tab) and terminals on occluded, `0x0`, or
-    /// acquire-held outputs suspend cleanly at 0 Hz without touching durable ownership or PTY
-    /// size; revealing them unsuspends and requests an authoritative `CELLS FULL` refresh.
-    pub(super) fn sync_terminal_visibility(&mut self) {
+    /// Hidden windows (inactive workspace/tab) and windows on occluded, `0x0`, or acquire-held
+    /// outputs suspend cleanly at 0 Hz without touching durable ownership or PTY size; revealing
+    /// them unsuspends and requests an authoritative full refresh.
+    pub(super) fn sync_provider_visibility(&mut self) {
         let mut updates = Vec::new();
         for (&sid, provider) in &self.providers {
-            let HostProvider::Terminal(term) = provider else {
-                continue;
+            let last_sent = match provider {
+                HostProvider::Terminal(term) => {
+                    if !term.accepts_session_sync() {
+                        continue;
+                    }
+                    term.last_visible_sent()
+                }
+                HostProvider::RemoteStream(remote) => {
+                    if !remote.is_open() {
+                        continue;
+                    }
+                    remote.last_visible_sent()
+                }
+                _ => continue,
             };
-            if !term.accepts_session_sync() {
-                continue;
-            }
             let shown_out = self
                 .wm
                 .surface_window
@@ -148,7 +157,7 @@ impl StageApp {
                 .and_then(|ws_id| self.wm.workspaces.get(ws_id))
                 .map(|ws| ws.output);
             let visible = shown_out.is_some_and(|out_id| self.screens.is_output_renderable(out_id));
-            if term.last_visible_sent() != Some(visible) {
+            if last_sent != Some(visible) {
                 updates.push((sid, visible));
             }
         }
@@ -164,17 +173,27 @@ impl StageApp {
         }
     }
 
-    /// Idempotently reconcile every live/mock terminal's Protocol `1.15` token-bucket rate
-    /// (`Op::SetPace`) with its owning output's cached refresh rate (`1..=1000` Hz).
-    pub(super) fn sync_terminal_pace_hz(&mut self) {
+    /// Idempotently reconcile every pace-aware provider (`Terminal` -> `Op::SetPace`,
+    /// `RemoteStream` -> `RemotePacket::SetPace`) with its owning output's cached refresh rate
+    /// (`1..=1000` Hz).
+    pub(super) fn sync_provider_pace_hz(&mut self) {
         let mut updates = Vec::new();
         for (&sid, provider) in &self.providers {
-            let HostProvider::Terminal(term) = provider else {
-                continue;
+            let last_sent = match provider {
+                HostProvider::Terminal(term) => {
+                    if !term.accepts_session_sync() {
+                        continue;
+                    }
+                    term.last_pace_hz_sent()
+                }
+                HostProvider::RemoteStream(remote) => {
+                    if !remote.is_open() {
+                        continue;
+                    }
+                    remote.last_pace_hz_sent()
+                }
+                _ => continue,
             };
-            if !term.accepts_session_sync() {
-                continue;
-            }
             let Some(out_id) = self
                 .wm
                 .surface_window
@@ -187,15 +206,34 @@ impl StageApp {
                 continue;
             };
             let hz = Self::pace_hz_for_interval(self.screens.output_refresh_interval(out_id));
-            if term.last_pace_hz_sent() != Some(hz) {
+            if last_sent != Some(hz) {
                 updates.push((sid, hz));
             }
         }
         for (sid, hz) in updates {
-            if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) {
-                term.set_pace_hz(hz);
+            if let Some(provider) = self.providers.get_mut(&sid) {
+                match provider {
+                    HostProvider::Terminal(term) => term.set_pace_hz(hz),
+                    HostProvider::RemoteStream(remote) => {
+                        glyph_port::SurfaceProvider::set_target_pace_hz(remote.as_mut(), hz);
+                    }
+                    _ => {}
+                }
             }
         }
+    }
+
+    /// Drain incoming decoded events (`Connected`, `Hello`, `TileBatch`, `Closed`) for all
+    /// `RemoteStreamProvider` surfaces **before** `upload_provider_pixels()` so the final batch
+    /// before `0 bps` idle uploads and renders on the very same tick without stranding.
+    pub(super) fn drain_remote_stream_events(&mut self) -> bool {
+        let mut any = false;
+        for provider in self.providers.values_mut() {
+            if let HostProvider::RemoteStream(remote) = provider {
+                any |= remote.drain_client_events();
+            }
+        }
+        any
     }
 
     /// Clear pending `key_to_present` / `cells_to_present` latency stamps on every terminal
@@ -562,8 +600,8 @@ impl StageApp {
                 }
             }
         }
-        self.sync_terminal_visibility();
-        self.sync_terminal_pace_hz();
+        self.sync_provider_visibility();
+        self.sync_provider_pace_hz();
     }
 
     /// Cancel any active or pending window drag/resize in both [`DragController`] and [`WmState`],
@@ -1077,7 +1115,7 @@ impl StageApp {
             self.screens
                 .on_output_vsync(output_id, timestamp, duration, output_animating);
         if self.screens.output_refresh_interval(output_id) != prev_interval {
-            self.sync_terminal_pace_hz();
+            self.sync_provider_pace_hz();
         }
         requested
     }
@@ -1380,12 +1418,28 @@ impl StageApp {
     /// Separated from `ActiveEventLoop` so headless tests drive the exact production tick path.
     pub(super) fn tick_frame(&mut self, now: Instant) -> (ControlFlow, bool) {
         self.screens.set_tick_now(Some(now));
-        let res = self.tick_frame_inner(now);
+        let res = self.tick_frame_inner(now, None);
         self.screens.set_tick_now(None);
         res
     }
 
-    fn tick_frame_inner(&mut self, now: Instant) -> (ControlFlow, bool) {
+    #[cfg(test)]
+    pub(super) fn tick_frame_with_gpu(
+        &mut self,
+        now: Instant,
+        gpu: &glyph_gpu::gpu::GpuContext,
+    ) -> (ControlFlow, bool) {
+        self.screens.set_tick_now(Some(now));
+        let res = self.tick_frame_inner(now, Some(gpu));
+        self.screens.set_tick_now(None);
+        res
+    }
+
+    fn tick_frame_inner(
+        &mut self,
+        now: Instant,
+        override_gpu: Option<&glyph_gpu::gpu::GpuContext>,
+    ) -> (ControlFlow, bool) {
         if !self.prev_control_flow_poll {
             // Waking from an idle pause: mark non-animating outputs as `after_idle` so the idle
             // gap never counts as frame-pacing jank.
@@ -1479,6 +1533,7 @@ impl StageApp {
         let providers_t0 = Instant::now();
         let _wayland_events = self.drain_wayland_events();
         let _ring_events = self.drain_frame_ring_events();
+        let _remote_events = self.drain_remote_stream_events();
         let mut wayland_frame_surfaces = Vec::new();
         for (&sid, provider) in &mut self.providers {
             if let HostProvider::Wayland(w) = provider {
@@ -1490,9 +1545,10 @@ impl StageApp {
         for sid in wayland_frame_surfaces {
             self.mark_surface_output_if_shown(sid);
         }
-        // Upload/import frames BEFORE `poll_providers` so failed GPU imports cancel their pending
-        // commit/ack before `WmState` observes them.
-        let _pixels_uploaded = self.upload_provider_pixels();
+        // Upload/import frames and dirty-tile batches BEFORE `poll_providers` so failed GPU
+        // imports/batches cancel their pending commit/ack before `WmState` observes them, and
+        // final batches before `0 bps` idle render on THIS SAME tick without stranding.
+        let _pixels_uploaded = self.upload_provider_pixels(override_gpu);
         let mut providers_damaged = self.poll_providers(dt);
         let fleet_spawn_dirty = self.drain_fleet_spawn_events();
         let repo_loads_dirty = self.drain_pending_repo_loads();
@@ -1504,10 +1560,10 @@ impl StageApp {
             providers_damaged |= self.poll_providers(0.0);
             self.drain_wm_effects();
         }
-        // Idempotent safety reconciliation for visibility (`Op::Suspend`) and per-output
-        // `pace_hz` (`Op::SetPace`): zero RPCs when unchanged.
-        self.sync_terminal_visibility();
-        self.sync_terminal_pace_hz();
+        // Idempotent safety reconciliation for visibility (`Op::Suspend` / `Visibility`) and
+        // per-output `pace_hz` (`Op::SetPace` / `SetPace`): zero RPCs when unchanged.
+        self.sync_provider_visibility();
+        self.sync_provider_pace_hz();
 
         // Phase 1 & 2: Resident-program `on_tick` + deferred render-phase effects -> immediate
         // bounded micro-drain reconcile (cap = 3 passes).

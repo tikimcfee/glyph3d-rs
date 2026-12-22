@@ -18,6 +18,8 @@ mod live;
 mod output;
 mod plugins;
 mod remote_stream;
+#[cfg(test)]
+mod remote_tile_tests;
 mod render;
 #[cfg(test)]
 mod smooth_resize_tests;
