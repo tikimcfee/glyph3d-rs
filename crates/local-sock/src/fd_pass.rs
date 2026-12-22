@@ -242,10 +242,12 @@ pub fn recv_with_fds(
 }
 
 /// Send a split `(ctrl_fd, data_fd)` `UnixStream` pair together with `reply` bytes (for
-/// `<bus_dir>/data.sock` `paired_control = true` handoffs).
+/// `<bus_dir>/data.sock` `paired_control = true` handoffs), looping on partial `sendmsg` writes
+/// so all `reply` bytes are delivered without re-sending ancillary descriptors.
 ///
 /// # Errors
-/// Propagates any error from [`send_with_fds`].
+/// Propagates any error from [`send_with_fds`] or returns [`io::ErrorKind::WriteZero`] if the
+/// socket stops accepting bytes before `reply` completes.
 pub fn send_split_pair(
     stream: &UnixStream,
     reply: &[u8],
@@ -253,7 +255,24 @@ pub fn send_split_pair(
     data: &UnixStream,
 ) -> io::Result<usize> {
     let fds = [ctrl.as_fd(), data.as_fd()];
-    send_with_fds(stream, reply, &fds)
+    let mut written = send_with_fds(stream, reply, &fds)?;
+    if written == 0 && !reply.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "send_split_pair wrote 0 bytes",
+        ));
+    }
+    while written < reply.len() {
+        let n = send_with_fds(stream, &reply[written..], &[])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "send_split_pair wrote 0 trailing bytes",
+            ));
+        }
+        written += n;
+    }
+    Ok(written)
 }
 
 /// Receive a split `(ctrl_fd, data_fd)` `UnixStream` pair together with its reply bytes from
@@ -363,5 +382,33 @@ mod tests {
         let (n, fds) = recv_with_fds(&b, &mut buf, 2).expect("recv");
         assert_eq!(&buf[..n], b"plain-bytes");
         assert!(fds.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scm_rights_msg_ctrunc_rejects_and_closes_excess_fds() {
+        let (a, b) = UnixStream::pair().expect("pair");
+        let (x1, _y1) = UnixStream::pair().expect("fd1");
+        let (x2, _y2) = UnixStream::pair().expect("fd2");
+        let (x3, _y3) = UnixStream::pair().expect("fd3");
+        // On 64-bit Linux `CMSG_SPACE(4)` aligns up to 8 bytes (fitting 2 `RawFd`s), so send 3
+        // FDs into a `max_fds = 1` receive buffer to guarantee `MSG_CTRUNC`.
+        let sent =
+            send_with_fds(&a, b"ok", &[x1.as_fd(), x2.as_fd(), x3.as_fd()]).expect("send 3 fds");
+        assert_eq!(sent, 2);
+        let mut buf = [0u8; 16];
+        let err = recv_with_fds(&b, &mut buf, 1).expect_err("3 fds into max_fds=1 must MSG_CTRUNC");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("MSG_CTRUNC"), "{err}");
+
+        // `max_fds = 0` with attached FDs also returns InvalidData (MSG_CTRUNC) cleanly.
+        assert_eq!(
+            send_with_fds(&a, b"no", &[x1.as_fd(), x2.as_fd()]).expect("send 2 fds"),
+            2
+        );
+        let err0 =
+            recv_with_fds(&b, &mut buf, 0).expect_err("2 fds into max_fds=0 must MSG_CTRUNC");
+        assert_eq!(err0.kind(), io::ErrorKind::InvalidData);
+        assert!(err0.to_string().contains("MSG_CTRUNC"), "{err0}");
     }
 }

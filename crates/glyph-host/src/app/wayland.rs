@@ -438,7 +438,15 @@ impl StageApp {
     /// Poll completed GPU submissions, dropping finished `SurfaceLease` tokens (returning pool
     /// slots) and emitting deferred `WaylandCommand::BufferDone` releases.
     pub(super) fn flush_completed_gpu_releases(&mut self) -> bool {
-        let (flushed, ready_wayland) = self.gpu_retirer.flush(self.gpu.as_ref());
+        self.flush_completed_gpu_releases_inner(None)
+    }
+
+    pub(super) fn flush_completed_gpu_releases_inner(
+        &mut self,
+        override_gpu: Option<&GpuContext>,
+    ) -> bool {
+        let gpu = override_gpu.or(self.gpu.as_ref());
+        let (flushed, ready_wayland) = self.gpu_retirer.flush(gpu);
         for (surface, buffer_id, commit_id) in ready_wayland {
             self.wayland
                 .send(glyph_wayland::WaylandCommand::BufferDone {

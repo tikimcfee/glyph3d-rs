@@ -1,40 +1,55 @@
-//! Remote pixel streams: opening a `RemoteStreamProvider` window directly or via the fleet
-//! bus's `<bus_dir>/data.sock` (`reliable_stream` in-place upgrade).
+//! Remote pixel, media, and Profile 3A scene streams: opening a provider window directly or via
+//! the fleet bus's `<bus_dir>/data.sock` strictly off Stage's UI thread (`I5`).
 
 use std::io::{Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glyph_wm::{SurfaceId, WindowId};
 
 use super::StageApp;
-use crate::media::{
-    create_media_decoder, CodecId, RemoteMediaProvider, CUSTOM_FLEET_DEMO_CODEC_ID,
-};
+use crate::media::RemoteMediaProvider;
 use crate::providers::{HostProvider, RemoteStreamProvider};
 
 /// Maximum `data.sock` open reply line accepted (`4 KiB`).
 const MAX_DATA_SOCK_REPLY_BYTES: usize = 4096;
 
-/// Bounded handshake timeout when opening a `data.sock` channel.
+/// Total wall-clock deadline for one `data.sock` open handshake (never per-byte!).
 const DATA_SOCK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn remaining_deadline(deadline: Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "data.sock open handshake timed out".to_owned())
+}
+
 /// Dial `<bus_dir>/data.sock`, verify parent directory & peer UID, send the 1-line JSON
-/// `reliable_stream` open request, read the 1-line JSON reply without over-reading past `\n`,
-/// and return the upgraded [`UnixStream`] ready to hand to
-/// [`glyph_port::remote::RemoteStreamClient::from_unix_stream`].
+/// `reliable_stream` open request, read the 1-line JSON reply without over-reading past `\n`
+/// under a single total wall-clock deadline, and return the upgraded [`UnixStream`] ready to hand
+/// to [`glyph_port::remote::RemoteStreamClient::from_unix_stream`].
 pub fn dial_data_socket(
     socket_path: &Path,
     host: &str,
     capability: &str,
+) -> Result<UnixStream, String> {
+    dial_data_socket_with_timeout(socket_path, host, capability, DATA_SOCK_HANDSHAKE_TIMEOUT)
+}
+
+pub(crate) fn dial_data_socket_with_timeout(
+    socket_path: &Path,
+    host: &str,
+    capability: &str,
+    timeout: Duration,
 ) -> Result<UnixStream, String> {
     let host = host.trim();
     let capability = capability.trim();
     if host.is_empty() || capability.is_empty() {
         return Err("data.sock open requires non-empty host and capability".to_owned());
     }
+    let deadline = Instant::now() + timeout;
     let uid = local_sock::current_euid();
     local_sock::check_socket_parent(socket_path, uid)
         .map_err(|e| format!("{}: {e}", socket_path.display()))?;
@@ -51,8 +66,8 @@ pub fn dial_data_socket(
             socket_path.display()
         ));
     }
-    let _ = stream.set_read_timeout(Some(DATA_SOCK_HANDSHAKE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(DATA_SOCK_HANDSHAKE_TIMEOUT));
+    let rem = remaining_deadline(deadline)?;
+    let _ = stream.set_write_timeout(Some(rem));
 
     let req = serde_json::json!({
         "op": "open",
@@ -71,10 +86,13 @@ pub fn dial_data_socket(
         .map_err(|e| format!("flushing data.sock open request: {e}"))?;
 
     // Read 1 byte at a time until `\n` so we never over-read pipelined v2 TileBatch bytes
-    // arriving immediately after the JSON reply line on the upgraded socket.
+    // arriving immediately after the JSON reply line on the upgraded socket, enforcing the ONE
+    // shared total wall-clock `deadline` across all reads so a byte-dribbling peer cannot stall.
     let mut reply_bytes = Vec::with_capacity(128);
     let mut byte = [0u8; 1];
     loop {
+        let rem = remaining_deadline(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut byte) {
             Ok(0) => return Err("data.sock closed before open reply".to_owned()),
             Ok(_) => {
@@ -114,14 +132,30 @@ pub fn dial_data_socket(
     Ok(stream)
 }
 
-/// Dial `<bus_dir>/data.sock` in `paired_control = true` mode (`latest_wins` or `datagram`) and
-/// receive a split `(ctrl_fd, data_fd)` `UnixStream` pair via cross-platform `SCM_RIGHTS`
-/// (`local_sock::recv_split_pair`), working identically on both Linux and macOS (`I12`).
+/// Dial `<bus_dir>/data.sock` in `paired_control = true` mode (`latest_wins` or `datagram`) under
+/// a single total wall-clock deadline and receive a split `(ctrl_fd, data_fd)` `UnixStream` pair
+/// via cross-platform `SCM_RIGHTS`, working identically on both Linux and macOS (`I12`).
 pub fn dial_data_socket_split(
     socket_path: &Path,
     host: &str,
     capability: &str,
     mode: &str,
+) -> Result<(UnixStream, UnixStream), String> {
+    dial_data_socket_split_with_timeout(
+        socket_path,
+        host,
+        capability,
+        mode,
+        DATA_SOCK_HANDSHAKE_TIMEOUT,
+    )
+}
+
+pub(crate) fn dial_data_socket_split_with_timeout(
+    socket_path: &Path,
+    host: &str,
+    capability: &str,
+    mode: &str,
+    timeout: Duration,
 ) -> Result<(UnixStream, UnixStream), String> {
     let host = host.trim();
     let capability = capability.trim();
@@ -131,6 +165,7 @@ pub fn dial_data_socket_split(
             "data.sock split open requires non-empty host, capability, and mode".to_owned(),
         );
     }
+    let deadline = Instant::now() + timeout;
     let uid = local_sock::current_euid();
     local_sock::check_socket_parent(socket_path, uid)
         .map_err(|e| format!("{}: {e}", socket_path.display()))?;
@@ -147,8 +182,8 @@ pub fn dial_data_socket_split(
             socket_path.display()
         ));
     }
-    let _ = stream.set_read_timeout(Some(DATA_SOCK_HANDSHAKE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(DATA_SOCK_HANDSHAKE_TIMEOUT));
+    let rem = remaining_deadline(deadline)?;
+    let _ = stream.set_write_timeout(Some(rem));
 
     let req = serde_json::json!({
         "op": "open",
@@ -167,6 +202,8 @@ pub fn dial_data_socket_split(
         .flush()
         .map_err(|e| format!("flushing data.sock split open request: {e}"))?;
 
+    let rem = remaining_deadline(deadline)?;
+    let _ = stream.set_read_timeout(Some(rem));
     let mut reply_buf = vec![0u8; MAX_DATA_SOCK_REPLY_BYTES];
     let (n, mut fds) = local_sock::recv_with_fds(&stream, &mut reply_buf, 2)
         .map_err(|e| format!("receiving data.sock split reply: {e}"))?;
@@ -241,12 +278,7 @@ impl StageApp {
                          expected media://<host>/<capability>"
                     )
                 })?;
-            return self.connect_remote_media_via_data_socket(
-                host,
-                capability,
-                CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID),
-                title,
-            );
+            return self.connect_remote_media_via_data_socket(host, capability, title);
         }
         if let Some(rest) = addr.trim().strip_prefix("data://") {
             let (host, capability) = rest
@@ -270,8 +302,7 @@ impl StageApp {
     }
 
     /// Open a remote dirty-tile surface over the fleet bus's `<bus_dir>/data.sock` by dialing
-    /// `host` / `capability` in-place and injecting the upgraded `UnixStream` into
-    /// [`RemoteStreamProvider::from_unix_stream`].
+    /// `host` / `capability` on a background thread (`I5`) so Stage's UI thread never blocks.
     pub(super) fn connect_remote_stream_via_data_socket(
         &mut self,
         host: &str,
@@ -282,17 +313,18 @@ impl StageApp {
             .fleet
             .data_socket()
             .ok_or_else(|| "fleet bus did not advertise data_socket".to_owned())?;
-        let stream = dial_data_socket(&sock, host, capability)?;
         let sid = self.alloc_surface_id();
         let tex_id = self.alloc_texture_id();
-        let label = format!("data.sock:{host}/{capability}");
-        let mut provider = RemoteStreamProvider::from_unix_stream(
+        let host_owned = host.trim().to_owned();
+        let cap_owned = capability.trim().to_owned();
+        let label = format!("data.sock:{host_owned}/{cap_owned}");
+        let mut provider = RemoteStreamProvider::connect_via_opener(
             sid,
             tex_id,
-            stream,
             label,
             title,
             self.make_wake_fn(),
+            move || dial_data_socket(&sock, &host_owned, &cap_owned),
         )?;
         provider.set_scale_factor(self.active_output_scale_factor());
         self.register_provider_window(HostProvider::RemoteStream(Box::new(provider)), None)
@@ -300,40 +332,38 @@ impl StageApp {
     }
 
     /// Open a remote per-GOP video surface over `<bus_dir>/data.sock` in split `(ctrl_fd, data_fd)`
-    /// `latest_wins` mode via cross-platform `SCM_RIGHTS` (`dial_data_socket_split`).
+    /// `latest_wins` mode on a background thread (`I5`), selecting the decoder dynamically from
+    /// `Hello.codec_id` / `GopStreamHeader.codec_id` (`I3`).
     pub(super) fn connect_remote_media_via_data_socket(
         &mut self,
         host: &str,
         capability: &str,
-        codec_id: CodecId,
         title: Option<String>,
     ) -> Result<(WindowId, SurfaceId), String> {
         let sock = self
             .fleet
             .data_socket()
             .ok_or_else(|| "fleet bus did not advertise data_socket".to_owned())?;
-        let (ctrl_fd, data_fd) = dial_data_socket_split(&sock, host, capability, "latest_wins")?;
         let sid = self.alloc_surface_id();
         let tex_id = self.alloc_texture_id();
-        let label = format!("media:{host}/{capability}");
-        let decoder = create_media_decoder(codec_id);
-        let provider = RemoteMediaProvider::from_split_streams(
+        let host_owned = host.trim().to_owned();
+        let cap_owned = capability.trim().to_owned();
+        let label = format!("media:{host_owned}/{cap_owned}");
+        let provider = RemoteMediaProvider::connect_split_background(
             sid,
             tex_id,
-            ctrl_fd,
-            data_fd,
-            decoder,
             label,
             title,
             self.make_wake_fn(),
+            move || dial_data_socket_split(&sock, &host_owned, &cap_owned, "latest_wins"),
         )?;
         self.register_provider_window(HostProvider::RemoteMedia(Box::new(provider)), None)
             .ok_or_else(|| "no active workspace available to host remote media stream".to_owned())
     }
 
     /// Attach a Profile 3A [`crate::remote_scene::RemoteSceneBridge`] dialed over `<bus_dir>/data.sock`
-    /// (`datagram` + `paired_control`) to the focused `Scene3DProvider` surface so authoritative
-    /// camera poses and 3D transforms replicate locally at native refresh rate.
+    /// (`datagram` + `paired_control`) on a background thread (`I5`) to the focused `Scene3DProvider`
+    /// surface so authoritative camera poses and 3D transforms replicate locally at native refresh rate.
     pub(super) fn connect_remote_scene_via_data_socket(
         &mut self,
         host: &str,
@@ -352,11 +382,11 @@ impl StageApp {
             .fleet
             .data_socket()
             .ok_or_else(|| "fleet bus did not advertise data_socket".to_owned())?;
-        let (ctrl_fd, data_fd) = dial_data_socket_split(&sock, host, capability, "datagram")?;
-        let bridge = crate::remote_scene::RemoteSceneBridge::from_split_streams(
-            ctrl_fd,
-            data_fd,
+        let host_owned = host.trim().to_owned();
+        let cap_owned = capability.trim().to_owned();
+        let bridge = crate::remote_scene::RemoteSceneBridge::connect_split_background(
             self.make_wake_fn(),
+            move || dial_data_socket_split(&sock, &host_owned, &cap_owned, "datagram"),
         )?;
         self.remote_scenes.insert(sid, bridge);
         Ok((win_id, sid))

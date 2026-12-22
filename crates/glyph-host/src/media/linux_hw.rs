@@ -1,14 +1,16 @@
-//! Linux hardware video probe & strict single-shared-context backend scaffold
+//! Linux hardware video capability probe & single-shared-context scaffold
 //! (`#[cfg(target_os = "linux")]`, `PLAN.md §4.3`, `I13`).
 //!
-//! - Uses pure `libc::dlopen` / `libc::dlsym` (`+0` Cargo/C deps!) to probe `libnvidia-encode.so.1`,
-//!   `libnvcuvid.so.1`, `libcuda.so.1`, and `libvulkan.so.1` (`VK_KHR_video_{decode,encode}_{h264,h265}`).
-//! - Enforces **one process-wide shared host context** ([`SharedLinuxVideoContext`]) via
-//!   [`OnceLock`]: NEVER creates per-window CUDA contexts (~150–350 MiB each), staying well clear
-//!   of the GPU VRAM test floor!
-//! - Implements [`MediaEncoder`] ([`LinuxHwEncoder`]) and [`MediaDecoder`] ([`LinuxHwDecoder`])
-//!   with structured capability & fallback reporting when a host lacks runtime libraries or driver
-//!   extensions.
+//! **Status: probe & scaffold only (NOT an active decoder/encoder yet).**
+//! - [`probe_linux_hw_video`] uses `libc::dlopen` / `libc::dlsym` (`+0` Cargo/C deps) to check
+//!   runtime presence of `libnvidia-encode.so.1`, `libnvcuvid.so.1`, `libcuda.so.1`, and
+//!   `libvulkan.so.1` (`VK_KHR_video_{decode,encode}_{h264,h265}`).
+//! - [`SharedLinuxVideoContext`] establishes the single process-wide shared host context invariant
+//!   via [`OnceLock`] so future Linux hardware decode/encode bindings never allocate per-window
+//!   CUDA contexts (~150–350 MiB each).
+//! - [`LinuxHwEncoder`] and [`LinuxHwDecoder`] are **unimplemented scaffolds** whose `encode()` /
+//!   `decode()` currently return structured fallback errors; they are intentionally gated out of
+//!   [`super::create_media_decoder`] until live Vulkan Video / NVDEC bitstream submission lands.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
@@ -570,19 +572,11 @@ impl MediaDecoder for LinuxHwDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::MediaColorInfo;
+    use crate::media::{MediaColorInfo, UnitFlags};
 
     #[test]
-    fn linux_hw_probe_runs_cleanly_and_shares_one_global_context() {
-        let ctx_a = SharedLinuxVideoContext::global();
-        let ctx_b = SharedLinuxVideoContext::global();
-        assert!(
-            Arc::ptr_eq(&ctx_a, &ctx_b),
-            "all windows must share ONE single host context (never per-window CUDA contexts)"
-        );
-        assert_eq!(ctx_a.context_id(), 1);
-
-        // Missing-library host reports structured fallback cleanly without panicking.
+    fn linux_hw_scaffold_shares_context_counts_sessions_and_reports_unimplemented_decode() {
+        // Synthetic unit test — does NOT dlopen or call vkCreateInstance in the default suite.
         let empty = SharedLinuxVideoContext::with_caps_for_test(LinuxHwVideoCaps::default());
         assert_eq!(empty.backend(), LinuxHwBackendKind::Unavailable);
         let mut dec = LinuxHwDecoder::with_context(Arc::clone(&empty), CodecId::HevcAnnexB);
@@ -634,7 +628,31 @@ mod tests {
             .expect("dec2 cfg");
             assert!(Arc::ptr_eq(dec1.shared_context(), dec2.shared_context()));
             assert_eq!(synthetic.active_sessions(), 3);
+
+            // Scaffold decode returns structured fallback error rather than pretending to decode.
+            let dec_err = dec1
+                .decode(&EncodedUnit {
+                    codec_id: CodecId::HevcAnnexB,
+                    gop_id: 1,
+                    frame_seq: 1,
+                    pts_us: 0,
+                    flags: UnitFlags::IDR,
+                    payload: vec![0, 0, 0, 1, 0x26, 0x01],
+                })
+                .unwrap_err();
+            assert!(dec_err.contains("software fallback"), "{dec_err}");
         }
         assert_eq!(synthetic.active_sessions(), 0);
+    }
+
+    #[test]
+    #[ignore = "probes live Vulkan/CUDA dynamic libraries via dlopen/vkCreateInstance"]
+    fn linux_hw_live_probe_shares_one_global_context() {
+        let ctx_a = SharedLinuxVideoContext::global();
+        let ctx_b = SharedLinuxVideoContext::global();
+        assert!(
+            Arc::ptr_eq(&ctx_a, &ctx_b),
+            "all windows must share ONE single host context (never per-window CUDA contexts)"
+        );
     }
 }

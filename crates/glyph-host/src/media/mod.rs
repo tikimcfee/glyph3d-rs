@@ -348,35 +348,33 @@ pub trait MediaEncoder: Send {
     fn encode(&mut self, frame: &MediaFrameInput) -> Result<Vec<EncodedUnit>, String>;
 }
 
-/// Trait implemented by every codec-agnostic video decoder.
-///
 /// Construct a host-appropriate [`MediaDecoder`] for `codec_id` (`Raw`, `CustomFleet(128..=255)`,
-/// macOS `VideoToolbox`, or Linux shared-context HW video).
-#[must_use]
-pub fn create_media_decoder(codec_id: CodecId) -> Box<dyn MediaDecoder> {
+/// or macOS `VideoToolbox` for `H264AnnexB` / `HevcAnnexB`).
+///
+/// Returns `Err` for codecs with no active decoder on this platform (including Linux hardware
+/// video, which is currently a capability-probe scaffold only) so callers reject unsupported
+/// streams cleanly instead of entering a keyframe-request storm.
+pub fn create_media_decoder(codec_id: CodecId) -> Result<Box<dyn MediaDecoder>, String> {
     match codec_id {
-        CodecId::Raw => Box::new(RawBgraCodec::new()),
-        CodecId::CustomFleet(id) => Box::new(CustomFleetCodec::new(id)),
+        CodecId::Raw => Ok(Box::new(RawBgraCodec::new())),
+        CodecId::CustomFleet(id) => Ok(Box::new(CustomFleetCodec::new(id))),
         CodecId::H264AnnexB | CodecId::HevcAnnexB => {
             #[cfg(target_os = "macos")]
             {
-                if let Ok(dec) = macos_vt::VideoToolboxDecoder::new(
+                macos_vt::VideoToolboxDecoder::new(
                     codec_id,
                     vt_common::VideoToolboxPolicy::default(),
-                ) {
-                    return Box::new(dec);
-                }
+                )
+                .map(|dec| Box::new(dec) as Box<dyn MediaDecoder>)
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "macos"))]
             {
-                let ctx = linux_hw::SharedLinuxVideoContext::global();
-                if ctx.caps().supports_decode(codec_id) {
-                    return Box::new(linux_hw::LinuxHwDecoder::with_context(ctx, codec_id));
-                }
+                Err(format!(
+                    "no active hardware or software decoder for {codec_id:?} on this platform"
+                ))
             }
-            Box::new(CustomFleetCodec::default())
         }
-        _ => Box::new(RawBgraCodec::new()),
+        other => Err(format!("unsupported media stream codec {other:?}")),
     }
 }
 

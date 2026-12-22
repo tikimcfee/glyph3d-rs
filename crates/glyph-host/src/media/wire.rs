@@ -40,6 +40,20 @@ pub const MAX_CTRL_MSG_BYTES: usize = 64 * 1024;
 pub const ERR_STALE_GOP: u32 = 0x0001;
 /// Minimum floor between consecutive receiver PLI requests (`250 ms`).
 pub const PLI_MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// Default maximum frames allowed in-flight during an active stall episode (`PLAN.md §4.3`).
+pub const DEFAULT_MAX_INFLIGHT_STALLED_FRAMES: u32 = 2;
+
+/// RFC 1982 modular strictly-less comparison for wrapping `u32` GOP IDs.
+#[inline]
+const fn u32_lt(a: u32, b: u32) -> bool {
+    a != b && (a.wrapping_sub(b) as i32) < 0
+}
+
+/// RFC 1982 modular strictly-greater comparison for wrapping `u32` GOP IDs.
+#[inline]
+const fn u32_gt(a: u32, b: u32) -> bool {
+    a != b && (a.wrapping_sub(b) as i32) > 0
+}
 
 /// 16-byte little-endian GOP uni-stream header written once at the start of `0x02 STREAM_NEW`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,6 +390,9 @@ pub struct MediaGopSender {
     visible: bool,
     target_hz: u16,
     pending_new_gop: bool,
+    stalled_episode: bool,
+    inflight_frames: u32,
+    max_inflight_frames: u32,
     frames_encoded: u64,
     gops_shed: u64,
 }
@@ -402,6 +419,9 @@ impl MediaGopSender {
             visible: true,
             target_hz,
             pending_new_gop: true,
+            stalled_episode: false,
+            inflight_frames: 0,
+            max_inflight_frames: DEFAULT_MAX_INFLIGHT_STALLED_FRAMES,
             frames_encoded: 0,
             gops_shed: 0,
         })
@@ -456,6 +476,8 @@ impl MediaGopSender {
                 if visible && was_hidden {
                     self.encoder.request_idr();
                     self.pending_new_gop = true;
+                    self.stalled_episode = false;
+                    self.inflight_frames = 0;
                 }
             }
             PairedControlMsg::Configure {
@@ -479,6 +501,8 @@ impl MediaGopSender {
                     self.encoder.configure(self.cfg.clone())?;
                     self.encoder.request_idr();
                     self.pending_new_gop = true;
+                    self.stalled_episode = false;
+                    self.inflight_frames = 0;
                 } else if max_kbps > 0 && max_kbps != self.cfg.bitrate_kbps {
                     self.cfg.bitrate_kbps = max_kbps;
                     self.encoder.reconfigure_bitrate(max_kbps)?;
@@ -487,6 +511,7 @@ impl MediaGopSender {
             PairedControlMsg::Pli { .. } => {
                 self.encoder.request_idr();
                 self.pending_new_gop = true;
+                self.inflight_frames = 0;
             }
             PairedControlMsg::Hello { .. }
             | PairedControlMsg::Input { .. }
@@ -496,12 +521,21 @@ impl MediaGopSender {
     }
 
     /// Process piggybacked `0x05 PATH_TELEMETRY`. When `STALLED_50MS` is signaled, proactively
-    /// sheds the stalled GOP by requesting an IDR, forcing the next frame onto `gop_id + 1` via
-    /// `0x02 STREAM_NEW`, and emitting `0x04 STREAM_RESET(current_gop_id, ERR_STALE_GOP)`.
+    /// sheds the stalled GOP once per stall episode (hysteresis prevents repeated shedding on
+    /// every telemetry tick while a stall persists) by requesting an IDR, forcing the next frame
+    /// onto `gop_id + 1` via `0x02 STREAM_NEW`, and emitting
+    /// `0x04 STREAM_RESET(current_gop_id, ERR_STALE_GOP)`.
     pub fn handle_telemetry(&mut self, telemetry: PathTelemetry) -> Vec<DataFrame> {
         if !telemetry.is_stalled_50ms() {
+            self.stalled_episode = false;
+            self.inflight_frames = 0;
             return Vec::new();
         }
+        if self.stalled_episode {
+            return Vec::new();
+        }
+        self.stalled_episode = true;
+        self.inflight_frames = 0;
         self.encoder.request_idr();
         self.pending_new_gop = true;
         self.gops_shed += 1;
@@ -522,7 +556,12 @@ impl MediaGopSender {
 
     /// Encode `frame` into `data_fd` [`DataFrame`]s (`0x02 STREAM_NEW` on IDR/new GOP, `0x03
     /// STREAM_APPEND` for P-frames). Returns an empty `Vec` with **0 encoder calls and 0 wire
-    /// bytes** when `Visibility(false)` or `target_hz == 0`.
+    /// bytes** when `Visibility(false)`, `target_hz == 0`, or when the in-flight cap during a
+    /// stall episode (`max_inflight_frames = 2`) is already reached.
+    ///
+    /// Mutates `current_gop_id`, `next_frame_seq`, `pending_new_gop`, and `frames_encoded` only
+    /// AFTER every unit frames cleanly; on any framing failure (e.g. AU > 2 MiB), re-arms an IDR
+    /// so the next frame cannot emit an orphan delta against an unsent reference.
     ///
     /// # Errors
     /// Propagates encoder or wire framing errors.
@@ -530,10 +569,16 @@ impl MediaGopSender {
         if !self.visible || self.target_hz == 0 {
             return Ok(Vec::new());
         }
+        if self.stalled_episode && self.inflight_frames >= self.max_inflight_frames {
+            return Ok(Vec::new());
+        }
         let units = self.encoder.encode(frame)?;
         if units.is_empty() {
             return Ok(Vec::new());
         }
+        let mut staged_gop_id = self.current_gop_id;
+        let mut staged_frame_seq = self.next_frame_seq;
+        let mut staged_pending_new_gop = self.pending_new_gop;
         let mut out = Vec::with_capacity(units.len());
         let (fw, fh) = frame.size();
         // Multi-unit frames like `[CONFIG_ONLY, IDR]` MUST stay on ONE GOP: open `StreamNew`
@@ -542,28 +587,48 @@ impl MediaGopSender {
             || self.current_gop_id == 0
             || units.iter().any(|u| u.flags.is_idr());
         for (idx, mut unit) in units.into_iter().enumerate() {
-            self.next_frame_seq = self.next_frame_seq.wrapping_add(1);
-            unit.frame_seq = self.next_frame_seq;
+            staged_frame_seq = staged_frame_seq.wrapping_add(1);
+            unit.frame_seq = staged_frame_seq;
             if frame_starts_gop && idx == 0 {
-                self.current_gop_id = self.current_gop_id.wrapping_add(1).max(1);
-                self.pending_new_gop = false;
-                unit.gop_id = self.current_gop_id;
+                staged_gop_id = staged_gop_id.wrapping_add(1).max(1);
+                staged_pending_new_gop = false;
+                unit.gop_id = staged_gop_id;
                 let hdr = GopStreamHeader {
                     version: MEDIA_WIRE_VERSION,
                     kind: MEDIA_STREAM_KIND_GOP,
                     session_id: self.session_id,
-                    gop_id: self.current_gop_id,
+                    gop_id: staged_gop_id,
                     codec_id: unit.codec_id,
                     color_info: self.cfg.color_info,
                     width: fw,
                     height: fh,
                 };
-                out.push(DataFrame::StreamNew(encode_gop_stream_new(hdr, &unit)?));
+                match encode_gop_stream_new(hdr, &unit) {
+                    Ok(payload) => out.push(DataFrame::StreamNew(payload)),
+                    Err(err) => {
+                        self.encoder.request_idr();
+                        self.pending_new_gop = true;
+                        return Err(err);
+                    }
+                }
             } else {
-                unit.gop_id = self.current_gop_id;
-                out.push(DataFrame::StreamAppend(encode_au(&unit)?));
+                unit.gop_id = staged_gop_id;
+                match encode_au(&unit) {
+                    Ok(payload) => out.push(DataFrame::StreamAppend(payload)),
+                    Err(err) => {
+                        self.encoder.request_idr();
+                        self.pending_new_gop = true;
+                        return Err(err);
+                    }
+                }
             }
-            self.frames_encoded += 1;
+        }
+        self.current_gop_id = staged_gop_id;
+        self.next_frame_seq = staged_frame_seq;
+        self.pending_new_gop = staged_pending_new_gop;
+        self.frames_encoded += out.len() as u64;
+        if self.stalled_episode {
+            self.inflight_frames = self.inflight_frames.saturating_add(1);
         }
         Ok(out)
     }
@@ -582,9 +647,13 @@ pub struct GopReceiveOutcome {
 
 /// Receiver-side per-GOP state machine driving any [`MediaDecoder`] from `data_fd` [`DataFrame`]s.
 pub struct MediaGopReceiver {
+    active_session_id: Option<u32>,
     active_gop: Option<GopStreamHeader>,
     configured_for: Option<(CodecId, u16, u16, MediaColorInfo)>,
     last_good_gop: u32,
+    has_good_gop: bool,
+    last_frame_seq: Option<u32>,
+    orphan_reset_sent: bool,
     srtt: Duration,
     pli_limiter: PliRateLimiter,
     stales_rejected: u64,
@@ -601,9 +670,13 @@ impl MediaGopReceiver {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            active_session_id: None,
             active_gop: None,
             configured_for: None,
             last_good_gop: 0,
+            has_good_gop: false,
+            last_frame_seq: None,
+            orphan_reset_sent: false,
             srtt: Duration::from_millis(10),
             pli_limiter: PliRateLimiter::new(),
             stales_rejected: 0,
@@ -645,6 +718,13 @@ impl MediaGopReceiver {
         }
     }
 
+    fn record_good_gop(&mut self, gop_id: u32) {
+        if !self.has_good_gop || u32_gt(gop_id, self.last_good_gop) {
+            self.last_good_gop = gop_id;
+            self.has_good_gop = true;
+        }
+    }
+
     /// Trigger a reveal recovery (`Visibility(false -> true)`): flush stale GOP references and
     /// emit a rate-limited PLI.
     pub fn on_reveal(
@@ -654,6 +734,7 @@ impl MediaGopReceiver {
     ) -> Option<PairedControlMsg> {
         decoder.flush_gop();
         self.active_gop = None;
+        self.last_frame_seq = None;
         self.maybe_pli(now, "reveal")
     }
 
@@ -676,11 +757,29 @@ impl MediaGopReceiver {
                 if matches_active {
                     decoder.flush_gop();
                     self.active_gop = None;
+                    self.last_frame_seq = None;
+                    self.orphan_reset_sent = false;
                 }
             }
             DataFrame::StreamNew(bytes) => match parse_gop_stream_new(&bytes) {
                 Ok((hdr, unit)) => {
-                    if hdr.gop_id < self.last_good_gop {
+                    if self
+                        .active_session_id
+                        .is_some_and(|sid| sid != hdr.session_id)
+                    {
+                        // Peer restarted with a new session_id: reset GOP monotonicity tracking.
+                        decoder.flush_gop();
+                        self.active_gop = None;
+                        self.last_frame_seq = None;
+                        self.has_good_gop = false;
+                        self.last_good_gop = 0;
+                        self.orphan_reset_sent = false;
+                        self.active_session_id = Some(hdr.session_id);
+                    } else if self.active_session_id.is_none() {
+                        self.active_session_id = Some(hdr.session_id);
+                    }
+
+                    if self.has_good_gop && u32_lt(hdr.gop_id, self.last_good_gop) {
                         self.stales_rejected += 1;
                         out.reset_frame = Some(DataFrame::StreamReset {
                             stream_id: hdr.gop_id,
@@ -690,6 +789,7 @@ impl MediaGopReceiver {
                     }
                     if self.active_gop.is_some_and(|cur| cur.gop_id != hdr.gop_id) {
                         decoder.flush_gop();
+                        self.last_frame_seq = None;
                     }
                     let want_cfg = (hdr.codec_id, hdr.width, hdr.height, hdr.color_info);
                     if self.configured_for != Some(want_cfg) {
@@ -700,6 +800,9 @@ impl MediaGopReceiver {
                             color_info: hdr.color_info,
                         }) {
                             log::warn!("glyph-host: media decoder configure failed: {err}");
+                            self.active_gop = None;
+                            self.last_frame_seq = None;
+                            self.orphan_reset_sent = true;
                             out.reset_frame = Some(DataFrame::StreamReset {
                                 stream_id: hdr.gop_id,
                                 error_code: ERR_STALE_GOP,
@@ -710,10 +813,12 @@ impl MediaGopReceiver {
                         self.configured_for = Some(want_cfg);
                     }
                     self.active_gop = Some(hdr);
+                    self.orphan_reset_sent = false;
                     match decoder.decode(&unit) {
                         Ok(surface) => {
+                            self.last_frame_seq = Some(unit.frame_seq);
                             if unit.flags.is_idr() || surface.is_some() {
-                                self.last_good_gop = self.last_good_gop.max(hdr.gop_id);
+                                self.record_good_gop(hdr.gop_id);
                             }
                             out.surface = surface;
                         }
@@ -724,6 +829,8 @@ impl MediaGopReceiver {
                             );
                             decoder.flush_gop();
                             self.active_gop = None;
+                            self.last_frame_seq = None;
+                            self.orphan_reset_sent = true;
                             out.reset_frame = Some(DataFrame::StreamReset {
                                 stream_id: hdr.gop_id,
                                 error_code: ERR_STALE_GOP,
@@ -736,6 +843,8 @@ impl MediaGopReceiver {
                     log::warn!("glyph-host: malformed STREAM_NEW GOP frame: {err}");
                     decoder.flush_gop();
                     self.active_gop = None;
+                    self.last_frame_seq = None;
+                    self.orphan_reset_sent = true;
                     out.reset_frame = Some(DataFrame::StreamReset {
                         stream_id: 0,
                         error_code: ERR_STALE_GOP,
@@ -746,39 +855,71 @@ impl MediaGopReceiver {
             DataFrame::StreamAppend(bytes) => {
                 let Some(hdr) = self.active_gop else {
                     self.stales_rejected += 1;
-                    out.reset_frame = Some(DataFrame::StreamReset {
-                        stream_id: 0,
-                        error_code: ERR_STALE_GOP,
-                    });
+                    // Suppress duplicate `StreamReset(0)` frames for remaining in-flight appends
+                    // belonging to an already-reset GOP so they cannot cancel recovery GOP N+1.
+                    if !self.orphan_reset_sent {
+                        self.orphan_reset_sent = true;
+                        out.reset_frame = Some(DataFrame::StreamReset {
+                            stream_id: 0,
+                            error_code: ERR_STALE_GOP,
+                        });
+                    }
                     out.pli_msg = self.maybe_pli(now, "orphan_append_without_gop");
                     return out;
                 };
                 match parse_au(&bytes, hdr.codec_id, hdr.gop_id) {
-                    Ok(unit) => match decoder.decode(&unit) {
-                        Ok(surface) => {
-                            if unit.flags.is_idr() || surface.is_some() {
-                                self.last_good_gop = self.last_good_gop.max(hdr.gop_id);
+                    Ok(unit) => {
+                        if let Some(prev_seq) = self.last_frame_seq {
+                            let expected = prev_seq.wrapping_add(1);
+                            if unit.frame_seq != expected {
+                                log::warn!(
+                                    "glyph-host: media frame_seq gap on GOP {} (got {}, expected {expected})",
+                                    hdr.gop_id,
+                                    unit.frame_seq
+                                );
+                                decoder.flush_gop();
+                                self.active_gop = None;
+                                self.last_frame_seq = None;
+                                self.orphan_reset_sent = true;
+                                out.reset_frame = Some(DataFrame::StreamReset {
+                                    stream_id: hdr.gop_id,
+                                    error_code: ERR_STALE_GOP,
+                                });
+                                out.pli_msg = self.maybe_pli(now, "frame_seq_gap");
+                                return out;
                             }
-                            out.surface = surface;
                         }
-                        Err(err) => {
-                            log::warn!(
-                                "glyph-host: media decode error on GOP {} append: {err}",
-                                hdr.gop_id
-                            );
-                            decoder.flush_gop();
-                            self.active_gop = None;
-                            out.reset_frame = Some(DataFrame::StreamReset {
-                                stream_id: hdr.gop_id,
-                                error_code: ERR_STALE_GOP,
-                            });
-                            out.pli_msg = self.maybe_pli(now, &format!("decode_error: {err}"));
+                        match decoder.decode(&unit) {
+                            Ok(surface) => {
+                                self.last_frame_seq = Some(unit.frame_seq);
+                                if unit.flags.is_idr() || surface.is_some() {
+                                    self.record_good_gop(hdr.gop_id);
+                                }
+                                out.surface = surface;
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "glyph-host: media decode error on GOP {} append: {err}",
+                                    hdr.gop_id
+                                );
+                                decoder.flush_gop();
+                                self.active_gop = None;
+                                self.last_frame_seq = None;
+                                self.orphan_reset_sent = true;
+                                out.reset_frame = Some(DataFrame::StreamReset {
+                                    stream_id: hdr.gop_id,
+                                    error_code: ERR_STALE_GOP,
+                                });
+                                out.pli_msg = self.maybe_pli(now, &format!("decode_error: {err}"));
+                            }
                         }
-                    },
+                    }
                     Err(err) => {
                         log::warn!("glyph-host: malformed STREAM_APPEND AU: {err}");
                         decoder.flush_gop();
                         self.active_gop = None;
+                        self.last_frame_seq = None;
+                        self.orphan_reset_sent = true;
                         out.reset_frame = Some(DataFrame::StreamReset {
                             stream_id: hdr.gop_id,
                             error_code: ERR_STALE_GOP,

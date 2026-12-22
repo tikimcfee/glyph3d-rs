@@ -1,6 +1,7 @@
-//! Hardened local Unix-domain socket and private-directory primitives shared across `glyph3d-rs`.
+//! Hardened local Unix-domain socket, `SCM_RIGHTS` FD passing, 5-op binary `data_fd` framing,
+//! and private-directory primitives shared across `glyph3d-rs`.
 //!
-//! Zero domain types, zero serialization crates, zero async runtime: `libc` only on Unix.
+//! Zero serialization crates, zero async runtime: `libc` only on Unix.
 //! [`sync`] is the one rule these crates share for a lock another thread panicked under.
 //! Event loops in [`server::run_accept_loop`] block in `poll(2)` with zero timers; the only
 //! bounded wait in this crate is the stale-socket probe ceiling (1 s).
@@ -23,8 +24,8 @@ pub mod sync;
 #[cfg(unix)]
 pub use creds::{current_euid, current_uid, peer_uid, verify_peer_uid};
 pub use data_frame::{
-    read_data_frame, write_data_frame, DataFrame, DataFrameError, DataFrameOp, DataFrameOutbox,
-    PathTelemetry, DATA_FRAME_HEADER_LEN, MAX_DATA_FRAME_PAYLOAD, OP_DATAGRAM, OP_PATH_TELEMETRY,
+    read_data_frame, write_data_frame, DataFrame, DataFrameError, DataFrameOp, PathTelemetry,
+    DATA_FRAME_HEADER_LEN, MAX_DATA_FRAME_PAYLOAD, OP_DATAGRAM, OP_PATH_TELEMETRY,
     OP_STREAM_APPEND, OP_STREAM_NEW, OP_STREAM_RESET, PATH_TELEMETRY_WIRE_LEN,
     STREAM_RESET_WIRE_LEN, TELEMETRY_FLAG_CONGESTED, TELEMETRY_FLAG_MTU_CHANGED,
     TELEMETRY_FLAG_STALLED_50MS,

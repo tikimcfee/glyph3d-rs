@@ -562,6 +562,12 @@ mod macos {
             ));
         }
 
+        // SAFETY: `surface` is a validated 2-plane NV12 `IOSurface` whose plane counts, pixel
+        // format, dimensions, bytes-per-element, bytes-per-row, and total `alloc_size` were
+        // verified above; `as_hal::<Metal>()` returns the live Metal device while `gpu.device`
+        // lives, Metal linear texture alignments are checked for both planes before creation, and
+        // `Device::texture_from_raw` transfers ownership of the retained Metal Y (`R8Unorm`) and
+        // UV (`Rg8Unorm`) plane textures into `wgpu::hal::metal::Texture` wrappers.
         let (y_hal, uv_hal) = unsafe {
             let Some(hal_device) = gpu.device.as_hal::<wgpu::hal::api::Metal>() else {
                 return Err("IOSurface NV12 import requires the Metal backend".to_owned());
@@ -641,6 +647,9 @@ mod macos {
         };
         let y_wgpu_desc = sampled_desc(width, height, wgpu::TextureFormat::R8Unorm);
         let uv_wgpu_desc = sampled_desc(uv_w, uv_h, wgpu::TextureFormat::Rg8Unorm);
+        // SAFETY: `y_hal` wraps a Metal `R8Unorm` texture created on this `gpu.device` with extent
+        // `(width, height, 1)` matching `y_wgpu_desc`, backed by the validated IOSurface plane 0
+        // and used strictly as a sampled `RESOURCE` texture.
         let y_texture = unsafe {
             gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
                 y_hal,
@@ -648,6 +657,9 @@ mod macos {
                 wgpu::TextureUses::RESOURCE,
             )
         };
+        // SAFETY: `uv_hal` wraps a Metal `Rg8Unorm` texture created on this `gpu.device` with
+        // extent `(uv_w, uv_h, 1)` matching `uv_wgpu_desc`, backed by the validated IOSurface
+        // plane 1 and used strictly as a sampled `RESOURCE` texture.
         let uv_texture = unsafe {
             gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
                 uv_hal,

@@ -358,8 +358,16 @@ mod tests {
         let immediate = retirer.schedule(Some(&gpu), wake);
         assert!(immediate.is_empty());
 
-        // Immediately after `schedule` (before `flush` drains completed callbacks), the lease MUST
-        // STILL be held (never dropped inside `schedule` or inside the GPU callback thread!).
+        // Immediately after `schedule` (before the GPU callback fires via `device.poll`),
+        // `flush(None)` MUST return `(false, [])` and the slot MUST STILL be held (kills any
+        // mutation that skips `on_submitted_work_done` and completes the lease immediately).
+        let (early_flushed, early_wayland) = retirer.flush(None);
+        assert!(
+            !early_flushed,
+            "flush(None) right after schedule must return false before GPU callback fires"
+        );
+        assert!(early_wayland.is_empty());
+        assert_eq!(retirer.in_flight_count(), 1);
         assert_eq!(
             pool.free_count(),
             2,

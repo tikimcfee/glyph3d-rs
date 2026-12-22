@@ -24,7 +24,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -57,8 +57,12 @@ pub const MAX_BASELINE_RING_K: usize = 32;
 /// Default confirmed-baseline delta ring depth (`K = 32`).
 pub const DEFAULT_BASELINE_RING_K: usize = 32;
 
-/// Bounded write timeout on paired `ctrl_fd`/`data_fd` so a stalled peer cannot wedge Stage's UI.
+/// Bounded write timeout on paired `ctrl_fd`/`data_fd` background writer threads.
 const SCENE_SOCK_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum queued outbound control messages on `ctrl_fd`.
+const SCENE_CTRL_QUEUE_CAP: usize = 256;
+/// Maximum queued outbound `SurfaceInput` events on `ctrl_fd`.
+const SCENE_INPUT_QUEUE_CAP: usize = 256;
 
 /// RFC 1982 modular strictly-greater comparison for wrapping `u32` simulation ticks.
 #[inline]
@@ -523,7 +527,7 @@ fn read_exact_eintr<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> io::Result<(
 pub struct CadenceController {
     hz: u16,
     healthy_streak: u8,
-    prev_lost_packets: u32,
+    prev_lost_packets: Option<u32>,
 }
 
 impl Default for CadenceController {
@@ -539,7 +543,7 @@ impl CadenceController {
         Self {
             hz: 60,
             healthy_streak: 0,
-            prev_lost_packets: 0,
+            prev_lost_packets: None,
         }
     }
 
@@ -551,8 +555,13 @@ impl CadenceController {
 
     /// Update target cadence from piggybacked [`PathTelemetry`] and return the new Hz.
     pub fn on_telemetry(&mut self, t: PathTelemetry) -> u16 {
-        let new_loss = t.lost_packets.saturating_sub(self.prev_lost_packets);
-        self.prev_lost_packets = t.lost_packets;
+        // Initialize cumulative loss baseline on the first sample so pre-existing QUIC connection
+        // losses do not falsely step 60 -> 30 Hz on sample 1.
+        let new_loss = match self.prev_lost_packets {
+            Some(prev) => t.lost_packets.saturating_sub(prev),
+            None => 0,
+        };
+        self.prev_lost_packets = Some(t.lost_packets);
         let stressed =
             t.is_stalled_50ms() || t.is_congested() || t.srtt_us >= 80_000 || new_loss >= 4;
         if stressed {
@@ -570,6 +579,9 @@ impl CadenceController {
                     _ => 60,
                 };
             }
+        } else {
+            // Neutral band: do not accumulate recovery streak across elevated RTT / minor loss.
+            self.healthy_streak = 0;
         }
         self.hz
     }
@@ -949,44 +961,262 @@ impl RemoteSceneClient {
     }
 }
 
+#[derive(Default)]
+struct SceneCtrlQueueState {
+    control: VecDeque<SceneControlMsg>,
+    input: VecDeque<SurfaceInput>,
+    close_requested: bool,
+    closed: bool,
+}
+
+/// Bounded non-blocking outbound channel for Profile 3A `ctrl_fd` messages, drained solely by a
+/// dedicated background writer thread so Stage's UI thread and `Drop` never block on peer I/O.
+#[derive(Default)]
+struct SceneCtrlChannel {
+    state: Mutex<SceneCtrlQueueState>,
+    ready: Condvar,
+}
+
+impl SceneCtrlChannel {
+    fn push(&self, msg: SceneControlMsg) -> bool {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed || q.close_requested {
+            return false;
+        }
+        match msg {
+            SceneControlMsg::Close => {
+                q.close_requested = true;
+            }
+            SceneControlMsg::Input { event } => {
+                if matches!(event, SurfaceInput::PointerMotion { .. }) {
+                    if let Some(last) = q.input.back_mut() {
+                        if matches!(last, SurfaceInput::PointerMotion { .. }) {
+                            *last = event;
+                            self.ready.notify_one();
+                            return true;
+                        }
+                    }
+                }
+                if q.input.len() >= SCENE_INPUT_QUEUE_CAP {
+                    if let Some(pos) = q
+                        .input
+                        .iter()
+                        .position(|ev| matches!(ev, SurfaceInput::PointerMotion { .. }))
+                    {
+                        q.input.remove(pos);
+                    } else {
+                        q.input.pop_front();
+                    }
+                }
+                q.input.push_back(event);
+            }
+            other => {
+                if q.control.len() >= SCENE_CTRL_QUEUE_CAP {
+                    let evicted = match &other {
+                        SceneControlMsg::AckBaseline { .. } => q
+                            .control
+                            .iter()
+                            .position(|m| matches!(m, SceneControlMsg::AckBaseline { .. })),
+                        SceneControlMsg::RequestBaseline { .. } => q
+                            .control
+                            .iter()
+                            .position(|m| matches!(m, SceneControlMsg::RequestBaseline { .. })),
+                        _ => None,
+                    };
+                    if let Some(pos) = evicted {
+                        q.control.remove(pos);
+                    } else {
+                        q.control.pop_front();
+                    }
+                }
+                q.control.push_back(other);
+            }
+        }
+        self.ready.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        self.ready.notify_all();
+    }
+
+    fn pop(&self) -> Option<SceneControlMsg> {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(msg) = q.control.pop_front() {
+                return Some(msg);
+            }
+            if let Some(event) = q.input.pop_front() {
+                return Some(SceneControlMsg::Input { event });
+            }
+            if q.close_requested {
+                q.close_requested = false;
+                q.closed = true;
+                return Some(SceneControlMsg::Close);
+            }
+            if q.closed {
+                return None;
+            }
+            q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn shutdown_scene_transport_ctl(ctl: &Mutex<Option<(UnixStream, UnixStream)>>) {
+    if let Ok(guard) = ctl.lock() {
+        if let Some((ctrl, data)) = guard.as_ref() {
+            let _ = ctrl.shutdown(Shutdown::Both);
+            let _ = data.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 /// Async off-UI-thread bridge connecting split `(ctrl_fd, data_fd)` sockets to Stage's
 /// 1-slot overwrite mailbox and `Scene3DProvider` camera/transform updates.
 pub struct RemoteSceneBridge {
     mailbox: Arc<Mutex<Option<SceneStateSnapshot>>>,
     latest_nodes: BTreeMap<u32, SceneNodeTransform>,
-    ctrl_writer: Arc<Mutex<UnixStream>>,
-    data_writer: Arc<Mutex<UnixStream>>,
+    ctrl_outbound: Arc<SceneCtrlChannel>,
+    data_writer: Arc<Mutex<Option<UnixStream>>>,
+    transport_ctl: Arc<Mutex<Option<(UnixStream, UnixStream)>>>,
+    shutdown: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     _reader: Option<thread::JoinHandle<()>>,
 }
 
 impl RemoteSceneBridge {
-    /// Spawn a background reader thread on `(ctrl_fd, data_fd)` feeding a 1-slot overwrite
-    /// mailbox and waking Stage via `wake` whenever a newer authoritative snapshot arrives.
+    /// Spawn background reader & `ctrl_fd` writer threads on `(ctrl_fd, data_fd)` feeding a
+    /// 1-slot overwrite mailbox and waking Stage via `wake` whenever a newer authoritative
+    /// snapshot arrives.
     ///
     /// # Errors
-    /// Returns an error if cloning `data_fd` or spawning the reader thread fails.
+    /// Returns an error if spawning the session thread fails.
     pub fn from_split_streams(
         ctrl_fd: UnixStream,
         data_fd: UnixStream,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
-        let mut data_reader = data_fd
-            .try_clone()
-            .map_err(|e| format!("clone scene data_fd: {e}"))?;
-        let _ = ctrl_fd.set_write_timeout(Some(SCENE_SOCK_WRITE_TIMEOUT));
-        let _ = data_fd.set_write_timeout(Some(SCENE_SOCK_WRITE_TIMEOUT));
-        let ctrl_writer = Arc::new(Mutex::new(ctrl_fd));
-        let data_writer = Arc::new(Mutex::new(data_fd));
+        Self::connect_split_background(wake, move || Ok((ctrl_fd, data_fd)))
+    }
+
+    /// Dial a split `(ctrl_fd, data_fd)` pair via `opener` off Stage's UI thread (`I5`) and run
+    /// the Profile 3A reader & dedicated `ctrl_fd` writer loops in the background.
+    ///
+    /// # Errors
+    /// Returns an error if spawning the background thread fails.
+    pub fn connect_split_background<F>(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        opener: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce() -> Result<(UnixStream, UnixStream), String> + Send + 'static,
+    {
         let mailbox = Arc::new(Mutex::new(None));
+        let ctrl_outbound = Arc::new(SceneCtrlChannel::default());
+        let data_writer: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+        let transport_ctl: Arc<Mutex<Option<(UnixStream, UnixStream)>>> =
+            Arc::new(Mutex::new(None));
+        let shutdown = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
 
         let reader_mailbox = Arc::clone(&mailbox);
-        let reader_ctrl = Arc::clone(&ctrl_writer);
+        let reader_ctrl_out = Arc::clone(&ctrl_outbound);
+        let reader_data_w = Arc::clone(&data_writer);
+        let reader_ctl = Arc::clone(&transport_ctl);
+        let reader_shutdown = Arc::clone(&shutdown);
         let reader_closed = Arc::clone(&closed);
         let handle = thread::Builder::new()
             .name("stage-scene-3a".to_owned())
             .spawn(move || {
+                let (ctrl_fd, data_fd) = match opener() {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        log::warn!("glyph-host: Profile 3A scene dial failed: {err}");
+                        reader_closed.store(true, Ordering::Release);
+                        reader_ctrl_out.close();
+                        wake();
+                        return;
+                    }
+                };
+                if reader_shutdown.load(Ordering::Acquire) {
+                    let _ = ctrl_fd.shutdown(Shutdown::Both);
+                    let _ = data_fd.shutdown(Shutdown::Both);
+                    return;
+                }
+                let (mut ctrl_writer, ctrl_ctl) = match (ctrl_fd.try_clone(), ctrl_fd.try_clone()) {
+                    (Ok(w), Ok(c)) => (w, c),
+                    (Err(e), _) | (_, Err(e)) => {
+                        log::warn!("glyph-host: clone scene ctrl_fd failed: {e}");
+                        reader_closed.store(true, Ordering::Release);
+                        reader_ctrl_out.close();
+                        wake();
+                        return;
+                    }
+                };
+                let (mut data_reader, data_w, data_ctl) = match (
+                    data_fd.try_clone(),
+                    data_fd.try_clone(),
+                    data_fd.try_clone(),
+                ) {
+                    (Ok(r), Ok(w), Ok(c)) => (r, w, c),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        log::warn!("glyph-host: clone scene data_fd failed: {e}");
+                        reader_closed.store(true, Ordering::Release);
+                        reader_ctrl_out.close();
+                        wake();
+                        return;
+                    }
+                };
+                let _ = ctrl_writer.set_write_timeout(Some(SCENE_SOCK_WRITE_TIMEOUT));
+                let _ = data_w.set_write_timeout(Some(SCENE_SOCK_WRITE_TIMEOUT));
+                let _ = data_reader.set_read_timeout(None);
+
+                {
+                    let mut guard = reader_ctl.lock().unwrap_or_else(|e| e.into_inner());
+                    if reader_shutdown.load(Ordering::Acquire) {
+                        let _ = ctrl_ctl.shutdown(Shutdown::Both);
+                        let _ = data_ctl.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    *guard = Some((ctrl_ctl, data_ctl));
+                }
+                *reader_data_w.lock().unwrap_or_else(|e| e.into_inner()) = Some(data_w);
+
+                // Dedicated ctrl_fd writer thread: sole writer to `ctrl_fd`; any write error or
+                // timeout immediately closes the stream so `[len][json]` framing is never torn.
+                let cw_out = Arc::clone(&reader_ctrl_out);
+                let cw_ctl = Arc::clone(&reader_ctl);
+                let cw_shutdown = Arc::clone(&reader_shutdown);
+                let cw_closed = Arc::clone(&reader_closed);
+                let cw_wake = Arc::clone(&wake);
+                let ctrl_w_join = thread::Builder::new()
+                    .name("stage-scene-3a-cw".to_owned())
+                    .spawn(move || {
+                        while let Some(msg) = cw_out.pop() {
+                            if cw_shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let is_close = matches!(msg, SceneControlMsg::Close);
+                            if let Err(err) = write_scene_ctrl(&mut ctrl_writer, &msg) {
+                                if !is_close && !cw_shutdown.load(Ordering::Acquire) {
+                                    log::warn!("glyph-host: scene ctrl_fd write failed: {err}");
+                                    cw_closed.store(true, Ordering::Release);
+                                    cw_out.close();
+                                    shutdown_scene_transport_ctl(&cw_ctl);
+                                    cw_wake();
+                                }
+                                break;
+                            }
+                            if is_close {
+                                let _ = ctrl_writer.shutdown(Shutdown::Write);
+                                break;
+                            }
+                        }
+                    })
+                    .ok();
+
                 let mut client = RemoteSceneClient::with_mailbox(reader_mailbox);
                 loop {
                     let frame = match read_data_frame(&mut data_reader) {
@@ -1000,9 +1230,7 @@ impl RemoteSceneBridge {
                     match client.on_data_frame(&frame) {
                         Ok(outcome) => {
                             if let Some(ctrl) = outcome.control_msg {
-                                if let Ok(mut w) = reader_ctrl.lock() {
-                                    let _ = write_scene_ctrl(&mut *w, &ctrl);
-                                }
+                                let _ = reader_ctrl_out.push(ctrl);
                             }
                             if outcome.snapshot.is_some() {
                                 wake();
@@ -1013,29 +1241,49 @@ impl RemoteSceneBridge {
                         }
                     }
                 }
+
+                reader_ctrl_out.close();
+                shutdown_scene_transport_ctl(&reader_ctl);
+                if let Some(j) = ctrl_w_join {
+                    let _ = j.join();
+                }
             })
             .map_err(|e| format!("spawn scene state thread: {e}"))?;
 
         Ok(Self {
             mailbox,
             latest_nodes: BTreeMap::new(),
-            ctrl_writer,
+            ctrl_outbound,
             data_writer,
+            transport_ctl,
+            shutdown,
             closed,
             _reader: Some(handle),
         })
     }
 
-    /// Forward an interactive input event over the reliable paired `ctrl_fd`.
+    /// Forward an interactive input event non-blockingly over the reliable paired `ctrl_fd`.
     pub fn send_input(&self, event: SurfaceInput) -> io::Result<()> {
-        let mut w = self.ctrl_writer.lock().unwrap_or_else(|e| e.into_inner());
-        write_scene_ctrl(&mut *w, &SceneControlMsg::Input { event })
+        if self.ctrl_outbound.push(SceneControlMsg::Input { event }) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "scene ctrl_fd closed",
+            ))
+        }
     }
 
     /// Write a `DataFrame` directly (for tests or symmetric authority peers).
     pub fn send_data_frame(&self, frame: &DataFrame) -> io::Result<()> {
-        let mut w = self.data_writer.lock().unwrap_or_else(|e| e.into_inner());
-        write_data_frame(&mut *w, frame)
+        let mut guard = self.data_writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = guard.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "scene data_fd not connected yet",
+            ));
+        };
+        write_data_frame(w, frame)
     }
 
     /// Whether the underlying `data_fd` has closed.
@@ -1075,12 +1323,10 @@ impl RemoteSceneBridge {
 
 impl Drop for RemoteSceneBridge {
     fn drop(&mut self) {
-        if let Ok(w) = self.ctrl_writer.lock() {
-            let _ = w.shutdown(Shutdown::Both);
-        }
-        if let Ok(w) = self.data_writer.lock() {
-            let _ = w.shutdown(Shutdown::Both);
-        }
+        self.shutdown.store(true, Ordering::Release);
+        self.ctrl_outbound.close();
+        // `transport_ctl` is NEVER held across blocking I/O, so Drop returns immediately.
+        shutdown_scene_transport_ctl(&self.transport_ctl);
     }
 }
 
@@ -1723,5 +1969,66 @@ mod tests {
         assert!(lz4_decompress_block(&[0x40, b'a', b'b', b'c', b'd', 1, 0], 5).is_err());
         // Exact decompression bomb trying to expand 1 byte into > expected_len.
         assert!(lz4_decompress_block(&[0x1F, b'x', 1, 0, 255, 255, 0], 100).is_err());
+    }
+
+    #[test]
+    fn cadence_initializes_loss_baseline_on_first_sample_and_resets_streak_in_neutral_band() {
+        let mut cadence = CadenceController::new();
+        // First sample with pre-existing cumulative QUIC losses (lost_packets = 120) and healthy
+        // RTT/flags MUST stay at 60 Hz instead of falsely stepping 60 -> 30!
+        let first = PathTelemetry {
+            srtt_us: 12_000,
+            cwnd_bytes: 65_536,
+            lost_packets: 120,
+            max_datagram_payload: 1_200,
+            tx_queue_age_ms: 2,
+            flags: 0,
+            pacing_rate_kbps: 20_000,
+        };
+        assert_eq!(cadence.on_telemetry(first), 60);
+
+        // Step down to 30 Hz on real congestion.
+        assert_eq!(
+            cadence.on_telemetry(PathTelemetry {
+                srtt_us: 95_000,
+                flags: TELEMETRY_FLAG_CONGESTED,
+                ..first
+            }),
+            30
+        );
+
+        // Two healthy samples followed by a neutral-band sample (srtt_us = 55_000) MUST reset
+        // `healthy_streak`, so the next single healthy sample stays at 30 Hz (needs 3 in a row).
+        assert_eq!(cadence.on_telemetry(first), 30);
+        assert_eq!(cadence.on_telemetry(first), 30);
+        assert_eq!(
+            cadence.on_telemetry(PathTelemetry {
+                srtt_us: 55_000,
+                ..first
+            }),
+            30
+        );
+        assert_eq!(cadence.on_telemetry(first), 30);
+        assert_eq!(cadence.on_telemetry(first), 30);
+        assert_eq!(cadence.on_telemetry(first), 60);
+    }
+
+    #[test]
+    fn remote_scene_background_dial_and_drop_never_block_ui_thread() {
+        let t0 = Instant::now();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let bridge = RemoteSceneBridge::connect_split_background(Arc::new(|| {}), move || {
+            let _ = gate_rx.recv_timeout(Duration::from_secs(2));
+            Err("simulated refusal".to_owned())
+        })
+        .expect("spawn bg scene");
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "connect_split_background must return immediately"
+        );
+        let _ = gate_tx.send(());
+        let drop_t0 = Instant::now();
+        drop(bridge);
+        assert!(drop_t0.elapsed() < Duration::from_millis(500));
     }
 }

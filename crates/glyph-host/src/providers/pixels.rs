@@ -6,7 +6,10 @@
 //! presented size so [`PixelSurface::external_texture`] only describes texture state the
 //! compositor actually holds.
 
-use glyph_port::{ColorSpace, ExternalTextureDesc, PixelBatch, PixelFrame, SurfaceMessage};
+use glyph_port::{
+    full_frame_covers_surface, ColorSpace, ExternalTextureDesc, PixelBatch, PixelFrame,
+    SurfaceMessage, MAX_SCALE_FP8, MIN_SCALE_FP8,
+};
 use glyph_wm::{ConfigureSerial, SurfaceId, WindowConfigure};
 
 /// Largest pixel dimension a pixel provider accepts from an external producer.
@@ -129,7 +132,8 @@ impl PixelSurface {
     /// strictly after upload succeeds).
     pub fn mark_batch_presented(&mut self, batch: &PixelBatch) {
         self.presented = Some((batch.width, batch.height, batch.premultiplied));
-        let scale = f64::from(batch.scale_fp8.max(1)) / 256.0;
+        let scale_fp8 = batch.scale_fp8.clamp(MIN_SCALE_FP8, MAX_SCALE_FP8);
+        let scale = f64::from(scale_fp8) / 256.0;
         let logical_w = (f64::from(batch.width) / scale).round().max(1.0) as u32;
         let logical_h = (f64::from(batch.height) / scale).round().max(1.0) as u32;
         self.frame_size = Some((logical_w, logical_h));
@@ -242,6 +246,19 @@ pub fn validate_batch(batch: &PixelBatch) -> Result<(), String> {
             return Err(format!(
                 "batch rect[{idx}] data {} bytes, needs {needed}",
                 rect.data.len()
+            ));
+        }
+    }
+    if batch.full_frame {
+        let rect_bounds: Vec<(u32, u32, u32, u32)> = batch
+            .rects
+            .iter()
+            .map(|r| (r.x, r.y, r.width, r.height))
+            .collect();
+        if !full_frame_covers_surface(batch.width, batch.height, &rect_bounds) {
+            return Err(format!(
+                "FULL_FRAME batch rects do not cover full surface {}x{}",
+                batch.width, batch.height
             ));
         }
     }

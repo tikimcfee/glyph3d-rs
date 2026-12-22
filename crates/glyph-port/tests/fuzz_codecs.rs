@@ -17,7 +17,7 @@ use glyph_port::remote::{
 };
 use glyph_port::{
     ColorSpace, ControlCommand, ControlResponse, FrameEncoding, PixelFormat, RemotePacket,
-    SurfaceInput, SurfaceMeta, TileBatch, TileRect, DEFAULT_CREDIT_WINDOW_DESKTOP,
+    SurfaceInput, SurfaceMeta, TileBatch, TileRect, DEFAULT_INFLIGHT_WINDOW_DESKTOP,
     DEFAULT_SCALE_FP8, MAX_RING_DIM, REMOTE_PROTOCOL_VERSION,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -371,12 +371,12 @@ fn valid_packet(rng: &mut Rng) -> RemotePacket {
                 title: "t".repeat(rng.below(64)),
                 ..SurfaceMeta::default()
             },
-            credit_window: DEFAULT_CREDIT_WINDOW_DESKTOP,
+            inflight_window: DEFAULT_INFLIGHT_WINDOW_DESKTOP,
             max_dim: MAX_RING_DIM,
         },
-        3 => RemotePacket::Credit {
-            add: 1 + rng.below(4) as u16,
+        3 => RemotePacket::BatchAck {
             last_batch_seq: rng.next() as u32,
+            window: rng.chance(1, 2).then(|| 1 + rng.below(4) as u16),
         },
         4 => RemotePacket::Configure {
             serial: rng.next(),

@@ -4,7 +4,7 @@
 //! Packets are framed on the wire as `[len: u32 LE][kind: u8][body...]`, capped at
 //! [`MAX_REMOTE_PACKET_BYTES`]:
 //! - `kind = 0x01`: compact JSON control (`<= MAX_REMOTE_JSON_BYTES`, 64 KiB) carrying `Hello`,
-//!   `Configure`, `Credit`, `Visibility`, `SetPace`, `RequestFull`, `Input`, `Ping`, `Pong`,
+//!   `Configure`, `BatchAck`, `Visibility`, `SetPace`, `RequestFull`, `Input`, `Ping`, `Pong`,
 //!   `Close`.
 //! - `kind = 0x02`: atomic binary [`TileBatch`] (32-byte header + `rect_count` × 16-byte rect
 //!   header + payload), supporting `Raw`, `Rle4`, raw `Deflate` (level 1, zip-bomb guarded),
@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,11 +37,17 @@ pub const REMOTE_PROTOCOL_VERSION: u32 = 2;
 /// Default HiDPI scale in 8.8 fixed point (`256 = 1.0x`, `512 = 2.0x`).
 pub const DEFAULT_SCALE_FP8: u16 = 256;
 
-/// Default receiver credit window for desktop hosts (`W = 3`, Wi-Fi/LAN pipelining).
-pub const DEFAULT_CREDIT_WINDOW_DESKTOP: u16 = 3;
+/// Minimum accepted HiDPI scale in 8.8 fixed point (`64 = 0.25x`).
+pub const MIN_SCALE_FP8: u16 = 64;
 
-/// Default receiver credit window for E-Ink / edge hosts (`W = 1`).
-pub const DEFAULT_CREDIT_WINDOW_EINK: u16 = 1;
+/// Maximum accepted HiDPI scale in 8.8 fixed point (`4096 = 16.0x`).
+pub const MAX_SCALE_FP8: u16 = 4096;
+
+/// Default receiver sliding in-flight window for desktop hosts (`W = 3`, Wi-Fi/LAN pipelining).
+pub const DEFAULT_INFLIGHT_WINDOW_DESKTOP: u16 = 3;
+
+/// Default receiver sliding in-flight window for E-Ink / edge hosts (`W = 1`).
+pub const DEFAULT_INFLIGHT_WINDOW_EINK: u16 = 1;
 
 /// Maximum number of dirty rectangles permitted inside one [`TileBatch`].
 pub const MAX_BATCH_RECTS: usize = 1024;
@@ -81,7 +87,7 @@ pub const MAX_REMOTE_PACKET_BYTES: usize = MAX_DECODED_FRAME_BYTES
 pub const MAX_REMOTE_JSON_BYTES: usize = 64 * 1024;
 
 /// Maximum queued un-uploaded [`PixelBatch`]es in receiver mailbox before overflow triggers
-/// `RequestFull` (defense-in-depth against a sender ignoring credits).
+/// `RequestFull` (defense-in-depth against a sender ignoring `inflight_window`).
 pub const MAX_QUEUED_TILE_BATCHES: usize = 8;
 
 /// Maximum queued decoded tile bytes in receiver mailbox on desktop (`32 MiB`).
@@ -103,10 +109,11 @@ const RECT_FLAGS_KNOWN_MASK: u8 = RECT_FLAG_SOLID_FILL;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const OUTBOUND_INPUT_CAP: usize = 256;
+const OUTBOUND_CONTROL_CAP: usize = 1024;
 const MAX_QUEUED_CONTROL_EVENTS: usize = 256;
 
-fn default_credit_window() -> u16 {
-    DEFAULT_CREDIT_WINDOW_DESKTOP
+fn default_inflight_window() -> u16 {
+    DEFAULT_INFLIGHT_WINDOW_DESKTOP
 }
 
 fn default_max_dim() -> u32 {
@@ -165,8 +172,8 @@ pub enum RemotePacket {
     Hello {
         version: u32,
         meta: SurfaceMeta,
-        #[serde(default = "default_credit_window")]
-        credit_window: u16,
+        #[serde(default = "default_inflight_window")]
+        inflight_window: u16,
         #[serde(default = "default_max_dim")]
         max_dim: u32,
     },
@@ -181,9 +188,12 @@ pub enum RemotePacket {
         #[serde(default = "default_scale_fp8")]
         scale_fp8: u16,
     },
-    Credit {
-        add: u16,
+    /// Cumulative sliding-window acknowledgement up through `last_batch_seq`, with an optional
+    /// receiver-requested `window` update (`max_inflight`).
+    BatchAck {
         last_batch_seq: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<u16>,
     },
     Visibility {
         visible: bool,
@@ -214,7 +224,7 @@ pub enum RemoteStreamEvent {
     Hello {
         version: u32,
         meta: SurfaceMeta,
-        credit_window: u16,
+        inflight_window: u16,
         max_dim: u32,
     },
     Batch(PixelBatch),
@@ -314,7 +324,7 @@ impl DirtyRect {
 }
 
 /// RFB-style sender dirty-region accumulator:
-/// - Tracks coordinates only (zero pixel copies while `credits == 0`).
+/// - Tracks coordinates only (zero pixel copies while the sliding window is full).
 /// - Keeps disjoint dirty rects pairwise non-overlapping, coalescing overlapping / edge-aligned
 ///   rects into their bounding union so no dirty pixel is ever lost.
 /// - Collapses automatically to a single `FULL_FRAME` rect whenever accumulated count exceeds
@@ -544,18 +554,23 @@ impl PaceBucket {
     }
 }
 
-/// Sender-side RFB dirty-tile state machine combining [`DirtyRectAccumulator`], credit window
-/// (`W = 2..3` desktop, `W = 1` E-Ink), leading-edge [`PaceBucket`], visibility gating (`0 bps`
-/// when hidden), and `surface_gen` / `RequestFull` recovery.
+/// Sender-side RFB dirty-tile state machine combining [`DirtyRectAccumulator`], sliding in-flight
+/// window (`W = 2..3` desktop, `W = 1` E-Ink), leading-edge [`PaceBucket`], visibility gating
+/// (`0 bps` when hidden), and `surface_gen` / `RequestFull` recovery.
+///
+/// Sliding-window flow control derives strictly from
+/// `in_flight = batch_seq.wrapping_sub(last_acked_batch_seq) < inflight_window`, so `FULL_FRAME`
+/// superseding on the receiver never leaks window slots and stale `BatchAck` packets after
+/// `RequestFull` / `Visibility(true)` never over-commit the window.
 #[derive(Clone, Debug)]
 pub struct TileBatchSender {
     damage: DirtyRectAccumulator,
     pace: PaceBucket,
-    credit_window: u16,
-    credits: u16,
+    inflight_window: u16,
     visible: bool,
     needs_full_on_reveal: bool,
     batch_seq: u32,
+    last_acked_batch_seq: u32,
     surface_gen: u32,
     pending_ack_configure: u64,
     scale_fp8: u16,
@@ -577,38 +592,56 @@ impl TileBatchSender {
         format: PixelFormat,
         color_space: ColorSpace,
         premultiplied: bool,
-        credit_window: u16,
+        inflight_window: u16,
         pace_hz: u16,
         now: Instant,
     ) -> Self {
-        let w = credit_window.max(1);
+        let w = inflight_window.max(1);
         let mut damage = DirtyRectAccumulator::new(surface_w, surface_h);
         damage.mark_full();
         Self {
             damage,
             pace: PaceBucket::new(pace_hz, now),
-            credit_window: w,
-            credits: w,
+            inflight_window: w,
             visible: true,
             needs_full_on_reveal: false,
             batch_seq: 0,
+            last_acked_batch_seq: 0,
             surface_gen: 1,
             pending_ack_configure: 0,
-            scale_fp8: scale_fp8.max(1),
+            scale_fp8: scale_fp8.clamp(MIN_SCALE_FP8, MAX_SCALE_FP8),
             format,
             color_space,
             premultiplied,
         }
     }
 
+    /// Number of emitted batches not yet acknowledged by `BatchAck.last_batch_seq`.
     #[must_use]
-    pub const fn credits(&self) -> u16 {
-        self.credits
+    pub const fn in_flight(&self) -> u32 {
+        self.batch_seq.wrapping_sub(self.last_acked_batch_seq)
+    }
+
+    /// Maximum batches permitted in flight simultaneously (`inflight_window`).
+    #[must_use]
+    pub const fn max_inflight(&self) -> u16 {
+        self.inflight_window
+    }
+
+    /// Remaining open slots in the sliding in-flight window (`inflight_window - in_flight`).
+    #[must_use]
+    pub const fn available_window(&self) -> u16 {
+        let inflight = self.in_flight();
+        if inflight >= self.inflight_window as u32 {
+            0
+        } else {
+            self.inflight_window - inflight as u16
+        }
     }
 
     #[must_use]
-    pub const fn credit_window(&self) -> u16 {
-        self.credit_window
+    pub const fn inflight_window(&self) -> u16 {
+        self.inflight_window
     }
 
     #[must_use]
@@ -627,6 +660,11 @@ impl TileBatchSender {
     }
 
     #[must_use]
+    pub const fn last_acked_batch_seq(&self) -> u32 {
+        self.last_acked_batch_seq
+    }
+
+    #[must_use]
     pub fn damage(&self) -> &DirtyRectAccumulator {
         &self.damage
     }
@@ -637,6 +675,12 @@ impl TileBatchSender {
 
     pub fn mark_full(&mut self) {
         self.damage.mark_full();
+    }
+
+    #[cfg(test)]
+    fn set_seq_for_test(&mut self, batch_seq: u32, last_acked_batch_seq: u32) {
+        self.batch_seq = batch_seq;
+        self.last_acked_batch_seq = last_acked_batch_seq;
     }
 
     /// Update backing geometry / scale / format, bumping `surface_gen` and marking a mandatory
@@ -655,14 +699,15 @@ impl TileBatchSender {
         premultiplied: bool,
         ack_configure: u64,
     ) {
+        let clamped_scale = scale_fp8.clamp(MIN_SCALE_FP8, MAX_SCALE_FP8);
         let changed = self.damage.surface_size() != (surface_w, surface_h)
-            || self.scale_fp8 != scale_fp8.max(1)
+            || self.scale_fp8 != clamped_scale
             || self.format != format
             || self.color_space != color_space
             || self.premultiplied != premultiplied;
         if changed {
             self.surface_gen = self.surface_gen.wrapping_add(1).max(1);
-            self.scale_fp8 = scale_fp8.max(1);
+            self.scale_fp8 = clamped_scale;
             self.format = format;
             self.color_space = color_space;
             self.premultiplied = premultiplied;
@@ -673,12 +718,30 @@ impl TileBatchSender {
         }
     }
 
-    /// Apply one incoming control packet from Stage (`Credit`, `Visibility`, `SetPace`,
+    /// Apply one incoming control packet from Stage (`BatchAck`, `Visibility`, `SetPace`,
     /// `RequestFull`, `Configure`).
     pub fn handle_control(&mut self, packet: &RemotePacket, now: Instant) {
         match packet {
-            RemotePacket::Credit { add, .. } => {
-                self.credits = self.credits.saturating_add(*add).min(self.credit_window);
+            RemotePacket::BatchAck {
+                last_batch_seq,
+                window,
+            } => {
+                if let Some(w) = window {
+                    if *w > 0 {
+                        self.inflight_window = *w;
+                    }
+                }
+                // Wrap-safe sequence-number accounting: accept `last_batch_seq` only if it lies
+                // strictly within `(last_acked_batch_seq, batch_seq]`. This both reclaims window
+                // slots for batches superseded by a receiver-side `FULL_FRAME` and ignores stale
+                // or out-of-range acks after `RequestFull` / `Visibility(true)`.
+                let inflight = self.batch_seq.wrapping_sub(self.last_acked_batch_seq);
+                if inflight > 0 {
+                    let advance = last_batch_seq.wrapping_sub(self.last_acked_batch_seq);
+                    if advance > 0 && advance <= inflight {
+                        self.last_acked_batch_seq = *last_batch_seq;
+                    }
+                }
             }
             RemotePacket::Visibility { visible } => {
                 if !*visible {
@@ -686,7 +749,9 @@ impl TileBatchSender {
                     self.needs_full_on_reveal = true;
                 } else if !self.visible {
                     self.visible = true;
-                    self.credits = self.credit_window;
+                    // Reset window floor to current `batch_seq` so reveal can send immediately
+                    // while any late pre-hide acks (<= old `batch_seq`) are ignored.
+                    self.last_acked_batch_seq = self.batch_seq;
                     if self.needs_full_on_reveal {
                         self.damage.mark_full();
                         self.needs_full_on_reveal = false;
@@ -698,7 +763,9 @@ impl TileBatchSender {
             }
             RemotePacket::RequestFull { .. } => {
                 self.damage.mark_full();
-                self.credits = self.credit_window;
+                // Reset window floor to current `batch_seq` so recovery `FULL_FRAME` can emit
+                // immediately while late acks from discarded pre-recovery batches are ignored.
+                self.last_acked_batch_seq = self.batch_seq;
             }
             RemotePacket::Configure { serial, .. } if *serial != 0 => {
                 self.pending_ack_configure = *serial;
@@ -709,20 +776,26 @@ impl TileBatchSender {
 
     #[must_use]
     pub fn can_emit(&mut self, now: Instant) -> bool {
-        self.visible && !self.damage.is_empty() && self.credits > 0 && self.pace.has_token(now)
+        self.visible
+            && !self.damage.is_empty()
+            && self.in_flight() < u32::from(self.inflight_window)
+            && self.pace.has_token(now)
     }
 
     /// Snapshot current pixels for the accumulated dirty region and emit one atomic [`TileBatch`]
-    /// if `visible && !damage.is_empty() && credits > 0 && pace.has_token(now)`.
+    /// if `visible && !damage.is_empty() && in_flight() < inflight_window && pace.has_token(now)`.
     ///
-    /// Returns `Ok(None)` when idle, hidden, out of credits, or paced (`0 bps`).
+    /// Returns `Ok(None)` when idle, hidden, sliding window is full, or paced (`0 bps`).
     pub fn emit_from_framebuffer(
         &mut self,
         framebuffer: &[u8],
         stride: usize,
         now: Instant,
     ) -> Result<Option<TileBatch>, String> {
-        if !self.visible || self.damage.is_empty() || self.credits == 0 {
+        if !self.visible
+            || self.damage.is_empty()
+            || self.in_flight() >= u32::from(self.inflight_window)
+        {
             return Ok(None);
         }
         let (surface_w, surface_h) = self.damage.surface_size();
@@ -763,8 +836,7 @@ impl TileBatchSender {
             encoded_rects.push(encode_tile_rect(r.x, r.y, r.w, r.h, &scratch)?);
         }
 
-        self.batch_seq = self.batch_seq.wrapping_add(1).max(1);
-        self.credits -= 1;
+        self.batch_seq = self.batch_seq.wrapping_add(1);
         let ack_configure = std::mem::take(&mut self.pending_ack_configure);
         Ok(Some(TileBatch {
             batch_seq: self.batch_seq,
@@ -990,6 +1062,85 @@ pub fn encode_tile_rect(x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) -> Result
     }
 }
 
+/// Verify that a `FULL_FRAME` rect set completely covers every pixel of `(0, 0, surface_w, surface_h)`.
+///
+/// Accepts either one full-surface rect (O(1) fast path) or an exact/overlapping multi-rect
+/// cover (e.g. 4 quadrants) via scanline interval merging, rejecting partial-only `FULL_FRAME`s
+/// that would drop older queued patches or leave freshly allocated textures uninitialized.
+#[must_use]
+pub fn full_frame_covers_surface(
+    surface_w: u32,
+    surface_h: u32,
+    rects: &[(u32, u32, u32, u32)],
+) -> bool {
+    if surface_w == 0 || surface_h == 0 || rects.is_empty() {
+        return false;
+    }
+    let mut area_sum: u64 = 0;
+    for &(x, y, w, h) in rects {
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let Some(x1) = x.checked_add(w) else {
+            return false;
+        };
+        let Some(y1) = y.checked_add(h) else {
+            return false;
+        };
+        if x1 > surface_w || y1 > surface_h {
+            return false;
+        }
+        if x == 0 && y == 0 && w == surface_w && h == surface_h {
+            return true;
+        }
+        area_sum = area_sum.saturating_add(u64::from(w) * u64::from(h));
+    }
+    let surface_area = u64::from(surface_w) * u64::from(surface_h);
+    if area_sum < surface_area {
+        return false;
+    }
+
+    let mut ys: Vec<u32> = Vec::with_capacity(rects.len() * 2);
+    for &(_, y, _, h) in rects {
+        ys.push(y);
+        ys.push(y + h);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    if ys.first() != Some(&0) || ys.last() != Some(&surface_h) {
+        return false;
+    }
+
+    let mut xs: Vec<(u32, u32)> = Vec::with_capacity(rects.len());
+    for pair in ys.windows(2) {
+        let (y0, y1) = (pair[0], pair[1]);
+        if y0 == y1 {
+            continue;
+        }
+        xs.clear();
+        for &(rx, ry, rw, rh) in rects {
+            if ry <= y0 && ry + rh >= y1 {
+                xs.push((rx, rx + rw));
+            }
+        }
+        xs.sort_unstable_by_key(|&(x0, _)| x0);
+        let mut covered_x = 0u32;
+        for &(x0, x1) in &xs {
+            if x0 > covered_x {
+                return false;
+            }
+            covered_x = covered_x.max(x1);
+            if covered_x >= surface_w {
+                break;
+            }
+        }
+        if covered_x < surface_w {
+            return false;
+        }
+    }
+    true
+}
+
 /// Validate and decode a wire [`TileBatch`] into an atomic CPU [`PixelBatch`].
 pub fn decode_tile_batch(batch: TileBatch, max_dim: u32) -> Result<PixelBatch, String> {
     let dim_cap = max_dim.clamp(1, MAX_RING_DIM);
@@ -1006,11 +1157,36 @@ pub fn decode_tile_batch(batch: TileBatch, max_dim: u32) -> Result<PixelBatch, S
     if batch.scale_fp8 == 0 {
         return Err("remote TileBatch scale_fp8 must be non-zero".to_owned());
     }
+    let scale_fp8 = batch.scale_fp8.clamp(MIN_SCALE_FP8, MAX_SCALE_FP8);
     if batch.rects.is_empty() || batch.rects.len() > MAX_BATCH_RECTS {
         return Err(format!(
             "remote TileBatch rect_count {} out of range 1..={MAX_BATCH_RECTS}",
             batch.rects.len()
         ));
+    }
+    if batch.full_frame {
+        let rect_bounds: Vec<(u32, u32, u32, u32)> = batch
+            .rects
+            .iter()
+            .map(|r| {
+                (
+                    u32::from(r.x),
+                    u32::from(r.y),
+                    u32::from(r.w),
+                    u32::from(r.h),
+                )
+            })
+            .collect();
+        if !full_frame_covers_surface(
+            u32::from(batch.surface_w),
+            u32::from(batch.surface_h),
+            &rect_bounds,
+        ) {
+            return Err(format!(
+                "remote FULL_FRAME TileBatch rects do not cover full surface {}x{}",
+                batch.surface_w, batch.surface_h
+            ));
+        }
     }
 
     let mut total_decoded_bytes: usize = 0;
@@ -1089,7 +1265,7 @@ pub fn decode_tile_batch(batch: TileBatch, max_dim: u32) -> Result<PixelBatch, S
         surface_gen: batch.surface_gen,
         width: u32::from(batch.surface_w),
         height: u32::from(batch.surface_h),
-        scale_fp8: batch.scale_fp8,
+        scale_fp8,
         format: batch.format,
         color_space: batch.color_space,
         premultiplied: batch.premultiplied,
@@ -1154,43 +1330,70 @@ fn decode_encoding_u8(raw: u8) -> Result<FrameEncoding, String> {
     }
 }
 
+enum WritePacketError {
+    /// Rejected before writing any bytes (e.g. control JSON > 64 KiB): non-fatal to the socket.
+    DroppedPacket(String),
+    /// Transport I/O failure during write/flush: fatal to the connection.
+    Io(String),
+}
+
+impl WritePacketError {
+    fn into_string(self) -> String {
+        match self {
+            Self::DroppedPacket(s) | Self::Io(s) => s,
+        }
+    }
+}
+
 /// Write one length-prefixed [`RemotePacket`] (`[len: u32 LE][kind: u8][body...]`) to `w`.
 ///
 /// Rejects invalid/oversized packets before writing any bytes to `w`.
 pub fn write_packet<W: Write>(w: &mut W, packet: &RemotePacket) -> Result<(), String> {
+    write_packet_inner(w, packet).map_err(WritePacketError::into_string)
+}
+
+fn write_packet_inner<W: Write>(w: &mut W, packet: &RemotePacket) -> Result<(), WritePacketError> {
     match packet {
         RemotePacket::TileBatch(batch) => {
             if batch.rects.is_empty() || batch.rects.len() > MAX_BATCH_RECTS {
-                return Err(format!(
+                return Err(WritePacketError::DroppedPacket(format!(
                     "TileBatch rect_count {} out of range 1..={MAX_BATCH_RECTS}",
                     batch.rects.len()
-                ));
+                )));
             }
             if batch.scale_fp8 == 0 {
-                return Err("TileBatch scale_fp8 must be non-zero".to_owned());
+                return Err(WritePacketError::DroppedPacket(
+                    "TileBatch scale_fp8 must be non-zero".to_owned(),
+                ));
             }
             let mut wire_len: usize = 1 + TILE_BATCH_HEADER_BYTES;
             for rect in &batch.rects {
                 if rect.solid_fill && rect.payload.len() != 4 {
-                    return Err(format!(
+                    return Err(WritePacketError::DroppedPacket(format!(
                         "SOLID_FILL TileRect payload length {} != 4",
                         rect.payload.len()
-                    ));
+                    )));
                 }
-                let _ = u32::try_from(rect.payload.len())
-                    .map_err(|_| "TileRect payload length exceeds u32".to_owned())?;
+                let _ = u32::try_from(rect.payload.len()).map_err(|_| {
+                    WritePacketError::DroppedPacket(
+                        "TileRect payload length exceeds u32".to_owned(),
+                    )
+                })?;
                 wire_len = wire_len
                     .checked_add(TILE_RECT_HEADER_BYTES)
                     .and_then(|n| n.checked_add(rect.payload.len()))
-                    .ok_or_else(|| "TileBatch wire length overflow".to_owned())?;
+                    .ok_or_else(|| {
+                        WritePacketError::DroppedPacket("TileBatch wire length overflow".to_owned())
+                    })?;
             }
             if wire_len > MAX_REMOTE_PACKET_BYTES {
-                return Err(format!(
+                return Err(WritePacketError::DroppedPacket(format!(
                     "remote packet size {wire_len} exceeds limit {MAX_REMOTE_PACKET_BYTES}"
-                ));
+                )));
             }
-            let len_u32 = u32::try_from(wire_len)
-                .map_err(|_| "remote packet length exceeds u32".to_owned())?;
+            let len_u32 = u32::try_from(wire_len).map_err(|_| {
+                WritePacketError::DroppedPacket("remote packet length exceeds u32".to_owned())
+            })?;
             let mut batch_flags: u16 = 0;
             if batch.full_frame {
                 batch_flags |= BATCH_FLAG_FULL_FRAME;
@@ -1215,8 +1418,9 @@ pub fn write_packet<W: Write>(w: &mut W, packet: &RemotePacket) -> Result<(), St
             hdr[31..33].copy_from_slice(&rect_count_u16.to_le_bytes());
             hdr[33..37].copy_from_slice(&0u32.to_le_bytes());
 
-            w.write_all(&hdr)
-                .map_err(|e| format!("failed writing TileBatch header: {e}"))?;
+            w.write_all(&hdr).map_err(|e| {
+                WritePacketError::Io(format!("failed writing TileBatch header: {e}"))
+            })?;
             for rect in &batch.rects {
                 let mut rh = [0u8; TILE_RECT_HEADER_BYTES];
                 rh[0..2].copy_from_slice(&rect.x.to_le_bytes());
@@ -1231,36 +1435,44 @@ pub fn write_packet<W: Write>(w: &mut W, packet: &RemotePacket) -> Result<(), St
                 };
                 rh[10..12].copy_from_slice(&0u16.to_le_bytes());
                 rh[12..16].copy_from_slice(&(rect.payload.len() as u32).to_le_bytes());
-                w.write_all(&rh)
-                    .map_err(|e| format!("failed writing TileRect header: {e}"))?;
-                w.write_all(&rect.payload)
-                    .map_err(|e| format!("failed writing TileRect payload: {e}"))?;
+                w.write_all(&rh).map_err(|e| {
+                    WritePacketError::Io(format!("failed writing TileRect header: {e}"))
+                })?;
+                w.write_all(&rect.payload).map_err(|e| {
+                    WritePacketError::Io(format!("failed writing TileRect payload: {e}"))
+                })?;
             }
-            w.flush()
-                .map_err(|e| format!("failed flushing TileBatch packet: {e}"))?;
+            w.flush().map_err(|e| {
+                WritePacketError::Io(format!("failed flushing TileBatch packet: {e}"))
+            })?;
             Ok(())
         }
         _ => {
-            let json = serde_json::to_vec(packet)
-                .map_err(|e| format!("failed serializing remote packet: {e}"))?;
-            let wire_len = 1usize
-                .checked_add(json.len())
-                .ok_or_else(|| "remote packet size overflow".to_owned())?;
+            let json = serde_json::to_vec(packet).map_err(|e| {
+                WritePacketError::DroppedPacket(format!("failed serializing remote packet: {e}"))
+            })?;
+            let wire_len = 1usize.checked_add(json.len()).ok_or_else(|| {
+                WritePacketError::DroppedPacket("remote packet size overflow".to_owned())
+            })?;
             if wire_len > MAX_REMOTE_JSON_BYTES {
-                return Err(format!(
+                return Err(WritePacketError::DroppedPacket(format!(
                     "remote JSON control packet size {wire_len} exceeds limit {MAX_REMOTE_JSON_BYTES}"
-                ));
+                )));
             }
-            let len_u32 = u32::try_from(wire_len)
-                .map_err(|_| "remote packet length exceeds u32".to_owned())?;
-            w.write_all(&len_u32.to_le_bytes())
-                .map_err(|e| format!("failed writing remote packet length: {e}"))?;
-            w.write_all(&[WIRE_KIND_JSON])
-                .map_err(|e| format!("failed writing remote packet tag: {e}"))?;
-            w.write_all(&json)
-                .map_err(|e| format!("failed writing remote packet body: {e}"))?;
+            let len_u32 = u32::try_from(wire_len).map_err(|_| {
+                WritePacketError::DroppedPacket("remote packet length exceeds u32".to_owned())
+            })?;
+            w.write_all(&len_u32.to_le_bytes()).map_err(|e| {
+                WritePacketError::Io(format!("failed writing remote packet length: {e}"))
+            })?;
+            w.write_all(&[WIRE_KIND_JSON]).map_err(|e| {
+                WritePacketError::Io(format!("failed writing remote packet tag: {e}"))
+            })?;
+            w.write_all(&json).map_err(|e| {
+                WritePacketError::Io(format!("failed writing remote packet body: {e}"))
+            })?;
             w.flush()
-                .map_err(|e| format!("failed flushing remote packet: {e}"))?;
+                .map_err(|e| WritePacketError::Io(format!("failed flushing remote packet: {e}")))?;
             Ok(())
         }
     }
@@ -1672,10 +1884,16 @@ enum PushBatchOutcome {
 struct RemoteEventQueue {
     items: VecDeque<QueuedRemote>,
     pending_batches: VecDeque<PixelBatch>,
-    queued_tile_bytes: usize,
+    /// Decoded pixel bytes belonging strictly to queued delta (non-`FULL_FRAME`) patches.
+    /// Kept separate from the single `FULL_FRAME` baseline so large Retina full frames (up to
+    /// `MAX_DECODED_FRAME_BYTES`) never trip the delta cap on the very next small patch.
+    queued_delta_bytes: usize,
     max_queued_batches: usize,
     max_queued_bytes: usize,
     awaiting_full: bool,
+    /// Highest `ack_configure` observed on batches discarded during overflow or `awaiting_full`,
+    /// preserved and re-attached to the next `FULL_FRAME` so configure acks are never lost.
+    dropped_max_ack: Option<u64>,
 }
 
 impl Default for RemoteEventQueue {
@@ -1683,16 +1901,23 @@ impl Default for RemoteEventQueue {
         Self {
             items: VecDeque::new(),
             pending_batches: VecDeque::new(),
-            queued_tile_bytes: 0,
+            queued_delta_bytes: 0,
             max_queued_batches: MAX_QUEUED_TILE_BATCHES,
             max_queued_bytes: MAX_QUEUED_TILE_BYTES_DESKTOP,
             awaiting_full: false,
+            dropped_max_ack: None,
         }
     }
 }
 
 fn batch_byte_len(batch: &PixelBatch) -> usize {
     batch.rects.iter().map(|r| r.data.len()).sum()
+}
+
+fn fold_max_ack(dst: &mut Option<u64>, incoming: Option<u64>) {
+    if let Some(a) = incoming {
+        *dst = Some(dst.map_or(a, |cur| cur.max(a)));
+    }
 }
 
 impl RemoteEventQueue {
@@ -1714,21 +1939,22 @@ impl RemoteEventQueue {
 
     /// Push a decoded [`PixelBatch`]:
     /// - A `FULL_FRAME` batch supersedes all older un-uploaded batches while preserving
-    ///   `max(ack_configure)`.
+    ///   `max(ack_configure)` (including acks from previously dropped overflow/awaiting-full
+    ///   batches) and resetting `queued_delta_bytes` to `0`.
     /// - A patch batch never drops individual older delta rects: if the mailbox exceeds
-    ///   `max_queued_batches` or `max_queued_bytes`, it clears all queued patches, enters
+    ///   `max_queued_batches` or cumulative follow-up delta bytes exceed `max_queued_bytes`, it
+    ///   clears all queued batches (preserving their `max(ack_configure)`), enters
     ///   `awaiting_full = true`, and asks the caller to send `RequestFull`.
     fn push_batch(&mut self, mut batch: PixelBatch) -> PushBatchOutcome {
         let bytes = batch_byte_len(&batch);
         if batch.full_frame {
             let mut max_ack = batch.ack_configure;
+            fold_max_ack(&mut max_ack, self.dropped_max_ack.take());
             for old in self.pending_batches.drain(..) {
-                if let Some(old_ack) = old.ack_configure {
-                    max_ack = Some(max_ack.map_or(old_ack, |cur| cur.max(old_ack)));
-                }
+                fold_max_ack(&mut max_ack, old.ack_configure);
             }
             batch.ack_configure = max_ack;
-            self.queued_tile_bytes = bytes;
+            self.queued_delta_bytes = 0;
             self.awaiting_full = false;
             self.items
                 .retain(|item| !matches!(item, QueuedRemote::BatchSlot));
@@ -1738,21 +1964,26 @@ impl RemoteEventQueue {
         }
 
         if self.awaiting_full {
+            fold_max_ack(&mut self.dropped_max_ack, batch.ack_configure);
             return PushBatchOutcome::DroppedAwaitingFull;
         }
 
         if self.pending_batches.len() >= self.max_queued_batches
-            || self.queued_tile_bytes.saturating_add(bytes) > self.max_queued_bytes
+            || (self.queued_delta_bytes > 0
+                && self.queued_delta_bytes.saturating_add(bytes) > self.max_queued_bytes)
         {
-            self.pending_batches.clear();
-            self.queued_tile_bytes = 0;
+            for old in self.pending_batches.drain(..) {
+                fold_max_ack(&mut self.dropped_max_ack, old.ack_configure);
+            }
+            fold_max_ack(&mut self.dropped_max_ack, batch.ack_configure);
+            self.queued_delta_bytes = 0;
             self.awaiting_full = true;
             self.items
                 .retain(|item| !matches!(item, QueuedRemote::BatchSlot));
             return PushBatchOutcome::OverflowRequestFull;
         }
 
-        self.queued_tile_bytes = self.queued_tile_bytes.saturating_add(bytes);
+        self.queued_delta_bytes = self.queued_delta_bytes.saturating_add(bytes);
         self.pending_batches.push_back(batch);
         self.items.push_back(QueuedRemote::BatchSlot);
         PushBatchOutcome::Queued
@@ -1764,9 +1995,11 @@ impl RemoteEventQueue {
                 QueuedRemote::Event(ev) => return Some(ev),
                 QueuedRemote::BatchSlot => {
                     if let Some(batch) = self.pending_batches.pop_front() {
-                        self.queued_tile_bytes = self
-                            .queued_tile_bytes
-                            .saturating_sub(batch_byte_len(&batch));
+                        if !batch.full_frame {
+                            self.queued_delta_bytes = self
+                                .queued_delta_bytes
+                                .saturating_sub(batch_byte_len(&batch));
+                        }
                         return Some(RemoteStreamEvent::Batch(batch));
                     }
                 }
@@ -1784,17 +2017,19 @@ impl RemoteEventQueue {
     }
 }
 
-/// Priority, coalescing, lossless-control outbound queue:
-/// - `Credit` accumulates atomically in `pending_credit_add` / `last_credit_batch_seq` (never
-///   droppable, always drained first).
+/// Priority, coalescing, bounded-control outbound queue:
+/// - `BatchAck` coalesces atomically in `pending_batch_ack` (always keeping the newest
+///   `last_batch_seq` and any window update; never droppable, always drained first).
 /// - Control messages (`Configure`, `Visibility`, `SetPace`, `RequestFull`, `Hello`, `Ping`,
-///   `Pong`) live in a dedicated lossless FIFO queue drained before input.
+///   `Pong`) live in a bounded FIFO queue (`OUTBOUND_CONTROL_CAP`, with latest-wins `Pong`
+///   coalescing) drained before input.
 /// - `Input` events live in a bounded queue (`OUTBOUND_INPUT_CAP`) that coalesces consecutive
 ///   `PointerMotion` events in place and evicts old `PointerMotion` before dropping discrete
-///   input, never affecting `Credit` or control packets.
+///   input, never affecting `BatchAck` or control packets.
 /// - `Close` sets `close_requested` and drains last after queued packets are flushed.
 #[derive(Default)]
 struct OutboundState {
+    pending_batch_ack: Option<(u32, Option<u16>)>,
     control: VecDeque<RemotePacket>,
     input: VecDeque<SurfaceInput>,
     close_requested: bool,
@@ -1803,8 +2038,6 @@ struct OutboundState {
 
 #[derive(Default)]
 struct OutboundChannel {
-    pending_credit_add: AtomicU32,
-    last_credit_batch_seq: AtomicU32,
     state: Mutex<OutboundState>,
     ready: Condvar,
 }
@@ -1812,27 +2045,19 @@ struct OutboundChannel {
 impl OutboundChannel {
     fn push(&self, packet: RemotePacket) -> bool {
         match packet {
-            RemotePacket::Credit {
-                add,
+            RemotePacket::BatchAck {
                 last_batch_seq,
+                window,
             } => {
-                if add == 0 {
-                    return true;
-                }
-                let q = self
+                let mut q = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if q.closed || q.close_requested {
                     return false;
                 }
-                let _ = self.pending_credit_add.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |cur| Some(cur.saturating_add(u32::from(add))),
-                );
-                self.last_credit_batch_seq
-                    .store(last_batch_seq, Ordering::Release);
+                let prev_window = q.pending_batch_ack.and_then(|(_, w)| w);
+                q.pending_batch_ack = Some((last_batch_seq, window.or(prev_window)));
                 self.ready.notify_one();
                 true
             }
@@ -1880,6 +2105,34 @@ impl OutboundChannel {
                 self.ready.notify_one();
                 true
             }
+            RemotePacket::Pong { nonce } => {
+                let mut q = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if q.closed || q.close_requested {
+                    return false;
+                }
+                // Coalesce pending Pongs while pushing the latest nonce at the back so Ping
+                // barrier ordering behind earlier control packets is preserved and a Ping flood
+                // under a stalled writer stays O(1).
+                q.control
+                    .retain(|p| !matches!(p, RemotePacket::Pong { .. }));
+                if q.control.len() >= OUTBOUND_CONTROL_CAP {
+                    if let Some(pos) = q
+                        .control
+                        .iter()
+                        .position(|p| matches!(p, RemotePacket::Ping { .. }))
+                    {
+                        q.control.remove(pos);
+                    } else {
+                        q.control.pop_front();
+                    }
+                }
+                q.control.push_back(RemotePacket::Pong { nonce });
+                self.ready.notify_one();
+                true
+            }
             other => {
                 let mut q = self
                     .state
@@ -1887,6 +2140,37 @@ impl OutboundChannel {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if q.closed || q.close_requested {
                     return false;
+                }
+                if q.control.len() >= OUTBOUND_CONTROL_CAP {
+                    let evicted = match &other {
+                        RemotePacket::Configure { .. } => q
+                            .control
+                            .iter()
+                            .position(|p| matches!(p, RemotePacket::Configure { .. })),
+                        RemotePacket::Visibility { .. } => q
+                            .control
+                            .iter()
+                            .position(|p| matches!(p, RemotePacket::Visibility { .. })),
+                        RemotePacket::SetPace { .. } => q
+                            .control
+                            .iter()
+                            .position(|p| matches!(p, RemotePacket::SetPace { .. })),
+                        RemotePacket::RequestFull { .. } => q
+                            .control
+                            .iter()
+                            .position(|p| matches!(p, RemotePacket::RequestFull { .. })),
+                        _ => None,
+                    }
+                    .or_else(|| {
+                        q.control.iter().position(|p| {
+                            matches!(p, RemotePacket::Pong { .. } | RemotePacket::Ping { .. })
+                        })
+                    });
+                    if let Some(pos) = evicted {
+                        q.control.remove(pos);
+                    } else {
+                        q.control.pop_front();
+                    }
                 }
                 q.control.push_back(other);
                 self.ready.notify_one();
@@ -1904,35 +2188,17 @@ impl OutboundChannel {
         self.ready.notify_all();
     }
 
-    fn take_pending_credit(&self) -> Option<RemotePacket> {
-        let cur = self.pending_credit_add.swap(0, Ordering::AcqRel);
-        if cur == 0 {
-            return None;
-        }
-        let emit = cur.min(u32::from(u16::MAX));
-        let rem = cur - emit;
-        if rem > 0 {
-            let _ =
-                self.pending_credit_add
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                        Some(v.saturating_add(rem))
-                    });
-        }
-        let last_batch_seq = self.last_credit_batch_seq.load(Ordering::Acquire);
-        Some(RemotePacket::Credit {
-            add: emit as u16,
-            last_batch_seq,
-        })
-    }
-
     fn pop(&self) -> Option<RemotePacket> {
         let mut q = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some(credit) = self.take_pending_credit() {
-                return Some(credit);
+            if let Some((last_batch_seq, window)) = q.pending_batch_ack.take() {
+                return Some(RemotePacket::BatchAck {
+                    last_batch_seq,
+                    window,
+                });
             }
             if let Some(ctrl) = q.control.pop_front() {
                 return Some(ctrl);
@@ -1956,13 +2222,25 @@ impl OutboundChannel {
     }
 
     #[cfg(test)]
+    fn control_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .control
+            .len()
+    }
+
+    #[cfg(test)]
     fn try_pop(&self) -> Option<RemotePacket> {
         let mut q = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(credit) = self.take_pending_credit() {
-            return Some(credit);
+        if let Some((last_batch_seq, window)) = q.pending_batch_ack.take() {
+            return Some(RemotePacket::BatchAck {
+                last_batch_seq,
+                window,
+            });
         }
         if let Some(ctrl) = q.control.pop_front() {
             return Some(ctrl);
@@ -1984,7 +2262,7 @@ impl OutboundChannel {
 ///
 /// Decodes incoming `Raw` / `Rle4` / `Deflate` / `SOLID_FILL` [`TileBatch`]es off the UI thread
 /// into a FIFO [`PixelBatch`] mailbox (with `FULL_FRAME` superseding and overflow `RequestFull`)
-/// and routes outbound `Credit` / control / coalesced `Input` packets through a priority queue.
+/// and routes outbound `BatchAck` / control / coalesced `Input` packets through a priority queue.
 pub struct RemoteStreamClient {
     addr: String,
     transport_ctl: Arc<Mutex<Option<RemoteTransport>>>,
@@ -2020,16 +2298,28 @@ impl RemoteStreamClient {
         let transport_ctl = Arc::new(Mutex::new(Some(transport)));
         let shutdown = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
+        let closed_emitted = Arc::new(AtomicBool::new(false));
         let events = Arc::new((Mutex::new(RemoteEventQueue::default()), Condvar::new()));
         let outbound = Arc::new(OutboundChannel::default());
 
         let shutdown_w = Arc::clone(&shutdown);
         let closed_w = Arc::clone(&closed);
+        let closed_emitted_w = Arc::clone(&closed_emitted);
+        let events_w = Arc::clone(&events);
         let outbound_w = Arc::clone(&outbound);
+        let wake_w = Arc::clone(&wake);
         let writer_thread = thread::Builder::new()
             .name("glyph-port-remote-writer".to_owned())
             .spawn(move || {
-                writer_loop(&mut write_transport, &shutdown_w, &closed_w, &outbound_w);
+                writer_loop(
+                    &mut write_transport,
+                    &shutdown_w,
+                    &closed_w,
+                    &closed_emitted_w,
+                    &events_w,
+                    &outbound_w,
+                    &*wake_w,
+                );
             })
             .map_err(|e| format!("failed spawning remote stream writer thread: {e}"))?;
 
@@ -2037,6 +2327,7 @@ impl RemoteStreamClient {
 
         let shutdown_r = Arc::clone(&shutdown);
         let closed_r = Arc::clone(&closed);
+        let closed_emitted_r = Arc::clone(&closed_emitted);
         let events_r = Arc::clone(&events);
         let outbound_r = Arc::clone(&outbound);
         let reader_thread = match thread::Builder::new()
@@ -2046,6 +2337,7 @@ impl RemoteStreamClient {
                     read_transport,
                     shutdown_r,
                     closed_r,
+                    closed_emitted_r,
                     events_r,
                     Arc::clone(&outbound_r),
                     wake,
@@ -2073,6 +2365,21 @@ impl RemoteStreamClient {
         })
     }
 
+    /// Dial a Unix stream via `opener` on a background thread (for `<bus_dir>/data.sock`
+    /// upgrades without blocking Stage's UI thread), then run the standard reader/writer loops.
+    ///
+    /// Emits [`RemoteStreamEvent::Connected`] on success or [`RemoteStreamEvent::Closed`] on error.
+    pub fn from_unix_opener_background<F>(
+        label: String,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        opener: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce() -> Result<UnixStream, String> + Send + 'static,
+    {
+        Self::connect_background_inner(label, wake, move || opener().map(RemoteTransport::Unix))
+    }
+
     /// Validate `addr` and connect on a background thread so UI threads never block on network I/O.
     ///
     /// Emits [`RemoteStreamEvent::Connected`] on success or [`RemoteStreamEvent::Closed`] on error.
@@ -2082,33 +2389,47 @@ impl RemoteStreamClient {
     ) -> Result<Self, String> {
         validate_remote_addr(addr)?;
         let addr_owned = addr.trim().to_owned();
+        let addr_bg = addr_owned.clone();
+        Self::connect_background_inner(addr_owned, wake, move || RemoteTransport::connect(&addr_bg))
+    }
+
+    fn connect_background_inner<F>(
+        label: String,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        connect_fn: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce() -> Result<RemoteTransport, String> + Send + 'static,
+    {
         let transport_ctl: Arc<Mutex<Option<RemoteTransport>>> = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
+        let closed_emitted = Arc::new(AtomicBool::new(false));
         let events = Arc::new((Mutex::new(RemoteEventQueue::default()), Condvar::new()));
         let outbound = Arc::new(OutboundChannel::default());
 
         let transport_bg = Arc::clone(&transport_ctl);
         let shutdown_bg = Arc::clone(&shutdown);
         let closed_bg = Arc::clone(&closed);
+        let closed_emitted_bg = Arc::clone(&closed_emitted);
         let events_bg = Arc::clone(&events);
         let outbound_bg = Arc::clone(&outbound);
-        let addr_bg = addr_owned.clone();
 
         let reader_thread = thread::Builder::new()
             .name("glyph-port-remote-bg".to_owned())
             .spawn(move || {
-                let transport = match RemoteTransport::connect(&addr_bg) {
+                let transport = match connect_fn() {
                     Ok(t) => t,
                     Err(err) => {
                         closed_bg.store(true, Ordering::Release);
-                        if !shutdown_bg.load(Ordering::Acquire) {
-                            push_remote_event(
-                                &events_bg,
-                                RemoteStreamEvent::Closed { reason: Some(err) },
-                                &*wake,
-                            );
-                        }
+                        outbound_bg.close();
+                        emit_closed_once(
+                            &shutdown_bg,
+                            &closed_emitted_bg,
+                            &events_bg,
+                            &*wake,
+                            Some(err),
+                        );
                         return;
                     }
                 };
@@ -2121,15 +2442,14 @@ impl RemoteStreamClient {
                         (Ok(r), Ok(w)) => (r, w),
                         (Err(e), _) | (_, Err(e)) => {
                             closed_bg.store(true, Ordering::Release);
-                            if !shutdown_bg.load(Ordering::Acquire) {
-                                push_remote_event(
-                                    &events_bg,
-                                    RemoteStreamEvent::Closed {
-                                        reason: Some(format!("failed cloning remote stream: {e}")),
-                                    },
-                                    &*wake,
-                                );
-                            }
+                            outbound_bg.close();
+                            emit_closed_once(
+                                &shutdown_bg,
+                                &closed_emitted_bg,
+                                &events_bg,
+                                &*wake,
+                                Some(format!("failed cloning remote stream: {e}")),
+                            );
                             return;
                         }
                     };
@@ -2149,11 +2469,22 @@ impl RemoteStreamClient {
 
                 let shutdown_w = Arc::clone(&shutdown_bg);
                 let closed_w = Arc::clone(&closed_bg);
+                let closed_emitted_w = Arc::clone(&closed_emitted_bg);
+                let events_w = Arc::clone(&events_bg);
                 let outbound_w = Arc::clone(&outbound_bg);
+                let wake_w = Arc::clone(&wake);
                 let writer_join = thread::Builder::new()
                     .name("glyph-port-remote-writer".to_owned())
                     .spawn(move || {
-                        writer_loop(&mut write_transport, &shutdown_w, &closed_w, &outbound_w);
+                        writer_loop(
+                            &mut write_transport,
+                            &shutdown_w,
+                            &closed_w,
+                            &closed_emitted_w,
+                            &events_w,
+                            &outbound_w,
+                            &*wake_w,
+                        );
                     })
                     .ok();
 
@@ -2162,6 +2493,7 @@ impl RemoteStreamClient {
                     read_transport,
                     shutdown_bg,
                     closed_bg,
+                    closed_emitted_bg,
                     events_bg,
                     Arc::clone(&outbound_bg),
                     wake,
@@ -2174,7 +2506,7 @@ impl RemoteStreamClient {
             .map_err(|e| format!("failed spawning remote stream thread: {e}"))?;
 
         Ok(Self {
-            addr: addr_owned,
+            addr: label,
             transport_ctl,
             shutdown,
             closed,
@@ -2245,11 +2577,12 @@ impl RemoteStreamClient {
         })
     }
 
-    /// Replenish `add` tile-batch credits after uploading up through `last_batch_seq`.
-    pub fn send_credit(&self, add: u16, last_batch_seq: u32) -> bool {
-        self.send(RemotePacket::Credit {
-            add,
+    /// Acknowledge uploaded batches up through `last_batch_seq` (with an optional receiver
+    /// `window` update for sliding-window flow control).
+    pub fn send_batch_ack(&self, last_batch_seq: u32, window: Option<u16>) -> bool {
+        self.send(RemotePacket::BatchAck {
             last_batch_seq,
+            window,
         })
     }
 
@@ -2310,23 +2643,57 @@ impl Drop for RemoteStreamClient {
     }
 }
 
+fn emit_closed_once(
+    shutdown: &AtomicBool,
+    closed_emitted: &AtomicBool,
+    events: &(Mutex<RemoteEventQueue>, Condvar),
+    wake: &(dyn Fn() + Send + Sync),
+    reason: Option<String>,
+) {
+    if !shutdown.load(Ordering::Acquire) && !closed_emitted.swap(true, Ordering::AcqRel) {
+        push_remote_event(events, RemoteStreamEvent::Closed { reason }, wake);
+    }
+}
+
 fn writer_loop(
     write_transport: &mut RemoteTransport,
     shutdown: &AtomicBool,
     closed: &AtomicBool,
+    closed_emitted: &AtomicBool,
+    events: &(Mutex<RemoteEventQueue>, Condvar),
     outbound: &OutboundChannel,
+    wake: &(dyn Fn() + Send + Sync),
 ) {
     while let Some(packet) = outbound.pop() {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
         let is_close = matches!(packet, RemotePacket::Close);
-        if write_packet(write_transport, &packet).is_err() || is_close {
-            let _ = write_transport.shutdown(Shutdown::Write);
-            if !is_close {
-                closed.store(true, Ordering::Release);
+        match write_packet_inner(write_transport, &packet) {
+            Ok(()) => {
+                if is_close {
+                    let _ = write_transport.shutdown(Shutdown::Write);
+                    break;
+                }
             }
-            break;
+            Err(WritePacketError::DroppedPacket(msg)) => {
+                // Oversized or unserializable outbound control packet (e.g. > 64 KiB paste):
+                // no bytes were written, so drop & log without wedging or closing the stream.
+                eprintln!("glyph-port: dropping outbound remote packet: {msg}");
+                if is_close {
+                    let _ = write_transport.shutdown(Shutdown::Write);
+                    break;
+                }
+            }
+            Err(WritePacketError::Io(err)) => {
+                let _ = write_transport.shutdown(Shutdown::Both);
+                closed.store(true, Ordering::Release);
+                outbound.close();
+                if !is_close {
+                    emit_closed_once(shutdown, closed_emitted, events, wake, Some(err));
+                }
+                break;
+            }
         }
     }
 }
@@ -2351,6 +2718,7 @@ fn reader_loop(
     transport: RemoteTransport,
     shutdown: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
+    closed_emitted: Arc<AtomicBool>,
     events: Arc<(Mutex<RemoteEventQueue>, Condvar)>,
     outbound: Arc<OutboundChannel>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -2369,7 +2737,7 @@ fn reader_loop(
             Ok(RemotePacket::Hello {
                 version,
                 meta,
-                credit_window,
+                inflight_window,
                 max_dim: peer_max_dim,
             }) => {
                 if version != REMOTE_PROTOCOL_VERSION {
@@ -2385,7 +2753,7 @@ fn reader_loop(
                     RemoteStreamEvent::Hello {
                         version,
                         meta,
-                        credit_window,
+                        inflight_window,
                         max_dim,
                     },
                     &*wake,
@@ -2426,7 +2794,7 @@ fn reader_loop(
             }
             Ok(
                 RemotePacket::Configure { .. }
-                | RemotePacket::Credit { .. }
+                | RemotePacket::BatchAck { .. }
                 | RemotePacket::Visibility { .. }
                 | RemotePacket::SetPace { .. }
                 | RemotePacket::RequestFull { .. }
@@ -2442,15 +2810,7 @@ fn reader_loop(
     };
 
     closed.store(true, Ordering::Release);
-    if !shutdown.load(Ordering::Acquire) {
-        push_remote_event(
-            &events,
-            RemoteStreamEvent::Closed {
-                reason: close_reason,
-            },
-            &*wake,
-        );
-    }
+    emit_closed_once(&shutdown, &closed_emitted, &events, &*wake, close_reason);
 }
 
 #[cfg(test)]
@@ -2762,18 +3122,18 @@ mod tests {
         assert!(decode_tile_batch(bad_solid, MAX_RING_DIM).is_err());
     }
 
-    /// Phase 2c Check (1) — RFB dirty-region union under credit backpressure (`I11`):
-    /// 50 disjoint updates while `credits == 0` coalesce into ONE complete `TileBatch` on
-    /// `Credit(1)` with current pixel values, `0` lost rects, and `0` bytes at idle.
+    /// Phase 2c Check (1) — RFB dirty-region union under sliding-window backpressure (`I11`):
+    /// 50 disjoint updates while `in_flight == inflight_window` coalesce into ONE complete
+    /// `TileBatch` on `BatchAck` with current pixel values, `0` lost rects, and `0` bytes at idle.
     #[test]
-    fn fifty_disjoint_updates_while_credits_zero_coalesce_into_one_complete_batch() {
+    fn fifty_disjoint_updates_while_window_full_coalesce_into_one_complete_batch() {
         let t0 = Instant::now();
         let w: u16 = 640;
         let h: u16 = 480;
         let stride = usize::from(w) * 4;
         let mut fb = vec![0u8; stride * usize::from(h)];
 
-        // Desktop window W = 2; E-Ink window W = 1 tested below as well.
+        // Desktop window W = 2..3; E-Ink window W = 1 tested here.
         let mut sender = TileBatchSender::new(
             w,
             h,
@@ -2781,20 +3141,21 @@ mod tests {
             PixelFormat::Bgra8,
             ColorSpace::Srgb,
             true,
-            1, // W = 1 so initial FULL_FRAME consumes the single credit -> credits == 0
+            1, // W = 1 so initial FULL_FRAME fills the sliding window -> available_window == 0
             DEFAULT_PACE_HZ,
             t0,
         );
-        // Emit initial FULL_FRAME (consumes credit 1 -> 0).
+        // Emit initial FULL_FRAME (in_flight: 0 -> 1 == W).
         let init = sender
             .emit_from_framebuffer(&fb, stride, t0)
             .expect("emit init")
             .expect("initial full frame");
         assert!(init.full_frame);
-        assert_eq!(sender.credits(), 0);
+        assert_eq!(sender.available_window(), 0);
+        assert_eq!(sender.in_flight(), 1);
 
         // Apply 50 strictly disjoint 8x8 updates on a 10x5 grid (spaced by 32px so non-adjacent)
-        // while credits == 0.
+        // while sliding window is full.
         let mut expected_rects = Vec::new();
         for idx in 0u16..50 {
             let col = idx % 10;
@@ -2819,19 +3180,19 @@ mod tests {
             sender.mark_dirty(r);
             expected_rects.push((r, color));
 
-            // While credits == 0, sender MUST emit 0 bytes (zero lost rects, zero pixel copies).
+            // While window is full, sender MUST emit 0 bytes (zero lost rects, zero pixel copies).
             assert!(
                 sender
                     .emit_from_framebuffer(&fb, stride, t0)
                     .expect("emit blocked")
                     .is_none(),
-                "must emit 0 batches while credits == 0"
+                "must emit 0 batches while sliding window is full"
             );
         }
         assert_eq!(sender.damage().rect_count(), 50);
         assert!(!sender.damage().is_full_frame());
 
-        // Overwrite rect #0 with a newer pixel value before credit arrives: the coalesced batch
+        // Overwrite rect #0 with a newer pixel value before BatchAck arrives: the coalesced batch
         // must snapshot the CURRENT framebuffer pixels (never stale old pixels).
         let new_color_0 = [0xfe, 0xdc, 0xba, 0xff];
         let r0 = expected_rects[0].0;
@@ -2849,12 +3210,12 @@ mod tests {
             "re-dirtying rect #0 must coalesce in place without adding a 51st rect"
         );
 
-        // Credit(1) arrives -> emits ONE complete TileBatch carrying all 50 disjoint rects!
+        // BatchAck arrives -> emits ONE complete TileBatch carrying all 50 disjoint rects!
         let t1 = t0 + Duration::from_millis(20);
         sender.handle_control(
-            &RemotePacket::Credit {
-                add: 1,
+            &RemotePacket::BatchAck {
                 last_batch_seq: init.batch_seq,
+                window: None,
             },
             t1,
         );
@@ -2890,12 +3251,12 @@ mod tests {
             "all 50 disjoint rects must arrive intact with current pixels"
         );
 
-        // At idle (even with replenished credits and advancing time), sender emits 0 bytes!
+        // At idle (even with open window and advancing time), sender emits 0 bytes!
         let t2 = t1 + Duration::from_secs(1);
         sender.handle_control(
-            &RemotePacket::Credit {
-                add: 1,
+            &RemotePacket::BatchAck {
                 last_batch_seq: decoded.batch_seq,
+                window: None,
             },
             t2,
         );
@@ -2956,7 +3317,7 @@ mod tests {
         assert!(!bucket.has_token(t1 + Duration::from_secs(10)));
         assert_eq!(bucket.time_until_token(t1 + Duration::from_secs(10)), None);
 
-        // Visibility(false) pauses sender at 0 bps; Visibility(true) resets credits + FULL_FRAME.
+        // Visibility(false) pauses sender at 0 bps; Visibility(true) resets window + FULL_FRAME.
         let fb = vec![7u8; 16 * 16 * 4];
         let mut sender = TileBatchSender::new(
             16,
@@ -2965,7 +3326,7 @@ mod tests {
             PixelFormat::Rgba8,
             ColorSpace::Srgb,
             false,
-            DEFAULT_CREDIT_WINDOW_DESKTOP,
+            DEFAULT_INFLIGHT_WINDOW_DESKTOP,
             60,
             t0,
         );
@@ -2976,7 +3337,7 @@ mod tests {
             .unwrap()
             .is_none());
         sender.handle_control(&RemotePacket::Visibility { visible: true }, t1);
-        assert_eq!(sender.credits(), DEFAULT_CREDIT_WINDOW_DESKTOP);
+        assert_eq!(sender.available_window(), DEFAULT_INFLIGHT_WINDOW_DESKTOP);
         let reveal = sender
             .emit_from_framebuffer(&fb, 16 * 4, t1)
             .unwrap()
@@ -2984,17 +3345,18 @@ mod tests {
         assert!(reveal.full_frame);
     }
 
-    /// Phase 2c Check (5) — Control starvation immunity:
+    /// Phase 2c Check (5) — Control starvation immunity + mutation-killing input coalescing/cap:
     /// Flooding 1,000 `PointerMotion` events while `OutboundChannel` is backed up MUST drop
-    /// ZERO `Credit`, `Configure`, `Visibility`, or `Close` packets.
+    /// ZERO `BatchAck`, `Configure`, `Visibility`, or `Close` packets, MUST coalesce consecutive
+    /// `PointerMotion`s, and MUST strictly enforce `OUTBOUND_INPUT_CAP` (256) evicting motions
+    /// before discrete buttons.
     #[test]
-    fn pointer_motion_flood_drops_zero_credit_configure_visibility_or_close() {
+    fn pointer_motion_flood_drops_zero_batch_ack_configure_visibility_or_close() {
         let out = OutboundChannel::default();
 
         // Interleave 1,000 PointerMotion events (including non-consecutive bursts separated by
         // discrete PointerButton events to force queue saturation past OUTBOUND_INPUT_CAP = 256)
-        // alongside Credit, Configure, Visibility, and finally Close — with no reader draining yet!
-        let mut total_credits_sent: u32 = 0;
+        // alongside BatchAck, Configure, Visibility, and finally Close — with no reader draining yet!
         let mut expected_configures = Vec::new();
         let mut expected_visibilities = Vec::new();
 
@@ -3019,11 +3381,10 @@ mod tests {
                 }));
             }
             if i % 100 == 0 {
-                assert!(out.push(RemotePacket::Credit {
-                    add: 1,
+                assert!(out.push(RemotePacket::BatchAck {
                     last_batch_seq: i + 1,
+                    window: None,
                 }));
-                total_credits_sent += 1;
             }
             if i == 250 || i == 750 {
                 let pkt = RemotePacket::Configure {
@@ -3048,24 +3409,14 @@ mod tests {
             drained.push(pkt);
         }
 
-        // Credit is accumulated atomically and drained FIRST with zero drops.
-        let credits_sum: u32 = drained
-            .iter()
-            .filter_map(|p| match p {
-                RemotePacket::Credit { add, .. } => Some(u32::from(*add)),
-                _ => None,
-            })
-            .sum();
-        assert_eq!(credits_sum, total_credits_sent);
-        assert!(
-            matches!(
-                drained.first(),
-                Some(RemotePacket::Credit {
-                    add: 10,
-                    last_batch_seq: 901
-                })
-            ),
-            "atomic Credit must drain first with full accumulated count: {:?}",
+        // BatchAck coalesces atomically and drains FIRST with the latest sequence number.
+        assert_eq!(
+            drained.first(),
+            Some(&RemotePacket::BatchAck {
+                last_batch_seq: 901,
+                window: None,
+            }),
+            "atomic BatchAck must drain first with latest batch_seq: {:?}",
             drained.first()
         );
 
@@ -3088,6 +3439,102 @@ mod tests {
             Some(&RemotePacket::Close),
             "Close must never be dropped and must drain last"
         );
+
+        // Mutation-killing checks for PointerMotion coalescing + OUTBOUND_INPUT_CAP (256) +
+        // motion-first eviction:
+        let drained_inputs: Vec<&SurfaceInput> = drained
+            .iter()
+            .filter_map(|p| match p {
+                RemotePacket::Input { event } => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            drained_inputs.len() <= OUTBOUND_INPUT_CAP,
+            "queued inputs {} must never exceed OUTBOUND_INPUT_CAP ({OUTBOUND_INPUT_CAP})",
+            drained_inputs.len()
+        );
+        let drained_buttons = drained_inputs
+            .iter()
+            .filter(|e| matches!(e, SurfaceInput::PointerButton { .. }))
+            .count();
+        assert_eq!(
+            drained_buttons, 100,
+            "all 100 discrete PointerButton events must survive motion flood"
+        );
+
+        // 50 consecutive PointerMotions MUST coalesce into exactly 1 with the final coordinates.
+        let coalesce_ch = OutboundChannel::default();
+        for i in 0u32..50 {
+            assert!(coalesce_ch.push(RemotePacket::Input {
+                event: SurfaceInput::PointerMotion {
+                    x: i as f32,
+                    y: (i * 3) as f32,
+                    mods: Modifiers::default(),
+                },
+            }));
+        }
+        let mut coalesced = Vec::new();
+        while let Some(pkt) = coalesce_ch.try_pop() {
+            coalesced.push(pkt);
+        }
+        assert_eq!(
+            coalesced.len(),
+            1,
+            "50 consecutive PointerMotions must coalesce to 1"
+        );
+        assert!(matches!(
+            coalesced[0],
+            RemotePacket::Input {
+                event: SurfaceInput::PointerMotion { x, y, .. }
+            } if (x - 49.0).abs() < f32::EPSILON && (y - 147.0).abs() < f32::EPSILON
+        ));
+
+        // 200 interleaved (PointerMotion, PointerButton) pairs (= 400 events > 256 cap) MUST
+        // cap at exact OUTBOUND_INPUT_CAP = 256 while preserving ALL 200 discrete buttons!
+        let cap_ch = OutboundChannel::default();
+        for i in 0u32..200 {
+            assert!(cap_ch.push(RemotePacket::Input {
+                event: SurfaceInput::PointerMotion {
+                    x: i as f32,
+                    y: 0.0,
+                    mods: Modifiers::default(),
+                },
+            }));
+            assert!(cap_ch.push(RemotePacket::Input {
+                event: SurfaceInput::PointerButton {
+                    button: MouseButton::Left,
+                    pressed: (i % 2) == 0,
+                    x: i as f32,
+                    y: 0.0,
+                    mods: Modifiers::default(),
+                },
+            }));
+        }
+        let mut capped = Vec::new();
+        while let Some(pkt) = cap_ch.try_pop() {
+            capped.push(pkt);
+        }
+        assert_eq!(
+            capped.len(),
+            OUTBOUND_INPUT_CAP,
+            "400 interleaved inputs must cap at OUTBOUND_INPUT_CAP = {OUTBOUND_INPUT_CAP}"
+        );
+        let kept_buttons = capped
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    RemotePacket::Input {
+                        event: SurfaceInput::PointerButton { .. }
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            kept_buttons, 200,
+            "PointerMotion eviction must preserve all 200 discrete PointerButton events"
+        );
     }
 
     #[test]
@@ -3101,7 +3548,7 @@ mod tests {
                     kind: ContentKind::ExternalTexture,
                     ..SurfaceMeta::default()
                 },
-                credit_window: DEFAULT_CREDIT_WINDOW_DESKTOP,
+                inflight_window: DEFAULT_INFLIGHT_WINDOW_DESKTOP,
                 max_dim: MAX_RING_DIM,
             },
             RemotePacket::TileBatch(sample_batch_raw(1, 1, 4, 2, vec![42u8; 32], true)),
@@ -3111,9 +3558,13 @@ mod tests {
                 height: 720,
                 scale_fp8: 512,
             },
-            RemotePacket::Credit {
-                add: 2,
+            RemotePacket::BatchAck {
                 last_batch_seq: 1,
+                window: Some(DEFAULT_INFLIGHT_WINDOW_DESKTOP),
+            },
+            RemotePacket::BatchAck {
+                last_batch_seq: 2,
+                window: None,
             },
             RemotePacket::Visibility { visible: false },
             RemotePacket::SetPace { hz: 120 },
@@ -3217,7 +3668,7 @@ mod tests {
                         app_id: "stage.tiles".to_owned(),
                         ..SurfaceMeta::default()
                     },
-                    credit_window: DEFAULT_CREDIT_WINDOW_DESKTOP,
+                    inflight_window: DEFAULT_INFLIGHT_WINDOW_DESKTOP,
                     max_dim: MAX_RING_DIM,
                 },
             )
@@ -3271,12 +3722,12 @@ mod tests {
             RemoteStreamEvent::Hello {
                 version,
                 meta,
-                credit_window,
+                inflight_window,
                 ..
             } => {
                 assert_eq!(version, REMOTE_PROTOCOL_VERSION);
                 assert_eq!(meta.title, "Remote Desktop");
-                assert_eq!(credit_window, DEFAULT_CREDIT_WINDOW_DESKTOP);
+                assert_eq!(inflight_window, DEFAULT_INFLIGHT_WINDOW_DESKTOP);
             }
             other => panic!("expected Hello, got {other:?}"),
         }
@@ -3306,7 +3757,7 @@ mod tests {
             other => panic!("expected Batch 2, got {other:?}"),
         }
 
-        assert!(client.send_credit(2, 2));
+        assert!(client.send_batch_ack(2, None));
         assert!(client.send_configure(9, 800, 600, 512));
         assert!(client.send_visibility(false));
         assert!(client.send_set_pace(60));
@@ -3320,9 +3771,9 @@ mod tests {
         assert!(client.send_close());
 
         let got = server.join().expect("server");
-        assert!(got.contains(&RemotePacket::Credit {
-            add: 2,
-            last_batch_seq: 2
+        assert!(got.contains(&RemotePacket::BatchAck {
+            last_batch_seq: 2,
+            window: None,
         }));
         assert!(got.contains(&RemotePacket::Configure {
             serial: 9,
@@ -3601,5 +4052,455 @@ mod tests {
         let mixed_err = verify_loopback_addrs("localhost:9000", [loop_sa, lan_sa])
             .expect_err("mixed loopback + non-loopback resolution must fail");
         assert!(mixed_err.contains("loopback"), "got {mixed_err:?}");
+    }
+
+    /// `B2` regression test: pasting > 64 KiB (70 KiB) MUST drop & log the oversized control
+    /// packet without killing `writer_loop` or freezing the stream, while a genuine fatal writer
+    /// I/O error MUST emit `RemoteStreamEvent::Closed` and wake the host.
+    #[test]
+    fn oversized_control_paste_keeps_stream_alive_and_real_writer_eof_emits_closed() {
+        let (client_sock, mut server_sock) = UnixStream::pair().expect("pair");
+        server_sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let client = RemoteStreamClient::from_unix_stream(
+            client_sock,
+            "b2-test".to_owned(),
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .expect("client");
+        assert_eq!(
+            client.recv_event_timeout(Duration::from_secs(2)),
+            Some(RemoteStreamEvent::Connected)
+        );
+
+        // Send a 70 KiB Paste (exceeds MAX_REMOTE_JSON_BYTES = 64 KiB) followed by valid packets.
+        assert!(client.send_input(SurfaceInput::Paste("x".repeat(70 * 1024))));
+        assert!(client.send_batch_ack(5, None));
+        assert!(client.send_visibility(true));
+
+        let pkt1 = read_packet(&mut server_sock).expect("BatchAck after 70 KiB paste");
+        let pkt2 = read_packet(&mut server_sock).expect("Visibility after 70 KiB paste");
+        assert_eq!(
+            pkt1,
+            RemotePacket::BatchAck {
+                last_batch_seq: 5,
+                window: None,
+            }
+        );
+        assert_eq!(pkt2, RemotePacket::Visibility { visible: true });
+        assert!(
+            !client.is_closed(),
+            "70 KiB paste must NOT mark RemoteStreamClient closed"
+        );
+
+        // Real fatal writer failure: drop server socket and write -> client MUST emit Closed + wake!
+        let wakes_before_drop = wakes.load(Ordering::SeqCst);
+        drop(server_sock);
+        let _ = client.send_visibility(false);
+        let closed_ev = client
+            .recv_event_timeout(Duration::from_secs(3))
+            .expect("Closed event on fatal writer/peer disconnect");
+        assert!(
+            matches!(closed_ev, RemoteStreamEvent::Closed { .. }),
+            "expected Closed event, got {closed_ev:?}"
+        );
+        assert!(client.is_closed());
+        assert!(
+            wakes.load(Ordering::SeqCst) > wakes_before_drop,
+            "Closed event must wake host"
+        );
+    }
+
+    /// `I1` regression test: queuing patch P1 then FULL_FRAME F2 under `W = 3` (where F2
+    /// supersedes P1 so receiver only sends `BatchAck(F2)`) MUST return the full sliding window
+    /// `W = 3` cleanly with zero leak, ignore stale acks after `RequestFull`, and wrap cleanly
+    /// across `u32::MAX -> 0 -> 1`.
+    #[test]
+    fn full_frame_supersede_returns_full_window_and_ignores_stale_acks_across_wrap() {
+        let t0 = Instant::now();
+        let w = 16u16;
+        let h = 16u16;
+        let stride = usize::from(w) * 4;
+        let fb = vec![0x55u8; stride * usize::from(h)];
+        let mut sender = TileBatchSender::new(
+            w,
+            h,
+            DEFAULT_SCALE_FP8,
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+            DEFAULT_INFLIGHT_WINDOW_DESKTOP, // W = 3
+            1000,
+            t0,
+        );
+        let mut t = t0;
+        // Emit initial FULL_FRAME (seq 1) and ack it.
+        let init = sender
+            .emit_from_framebuffer(&fb, stride, t)
+            .unwrap()
+            .unwrap();
+        sender.handle_control(
+            &RemotePacket::BatchAck {
+                last_batch_seq: init.batch_seq,
+                window: None,
+            },
+            t,
+        );
+        assert_eq!(sender.available_window(), 3);
+
+        // Repeat 10 cycles of (P1 then F2) where receiver supersedes P1 with F2 and emits only
+        // one BatchAck(F2): available_window MUST ALWAYS return to W = 3!
+        let mut queue = RemoteEventQueue::default();
+        for _ in 0..10 {
+            t += Duration::from_millis(5);
+            sender.mark_dirty(DirtyRect::new(0, 0, 4, 4));
+            let p1 = sender
+                .emit_from_framebuffer(&fb, stride, t)
+                .unwrap()
+                .expect("P1");
+            assert!(!p1.full_frame);
+            assert_eq!(sender.available_window(), 2);
+
+            t += Duration::from_millis(5);
+            sender.mark_full();
+            let f2 = sender
+                .emit_from_framebuffer(&fb, stride, t)
+                .unwrap()
+                .expect("F2");
+            assert!(f2.full_frame);
+            assert_eq!(sender.available_window(), 1);
+
+            // Receiver queues P1 then F2: F2 supersedes P1, so receiver uploads ONLY F2 and sends
+            // a single BatchAck { last_batch_seq: f2.batch_seq }.
+            assert!(matches!(
+                queue.push_batch(decode_tile_batch(p1, MAX_RING_DIM).unwrap()),
+                PushBatchOutcome::Queued
+            ));
+            assert!(matches!(
+                queue.push_batch(decode_tile_batch(f2.clone(), MAX_RING_DIM).unwrap()),
+                PushBatchOutcome::Queued
+            ));
+            let drained = queue.drain();
+            assert_eq!(drained.len(), 1);
+            sender.handle_control(
+                &RemotePacket::BatchAck {
+                    last_batch_seq: f2.batch_seq,
+                    window: None,
+                },
+                t,
+            );
+            assert_eq!(
+                sender.available_window(),
+                3,
+                "FULL_FRAME supersede must reclaim all W=3 slots cleanly"
+            );
+            assert_eq!(sender.in_flight(), 0);
+        }
+
+        // RequestFull while batches are in flight: stale BatchAck for pre-recovery seq MUST NOT
+        // over-commit window!
+        t += Duration::from_millis(5);
+        sender.mark_dirty(DirtyRect::new(0, 0, 4, 4));
+        let pre = sender
+            .emit_from_framebuffer(&fb, stride, t)
+            .unwrap()
+            .unwrap();
+        let pre_seq = pre.batch_seq;
+        sender.handle_control(
+            &RemotePacket::RequestFull {
+                reason: "test".to_owned(),
+            },
+            t,
+        );
+        assert_eq!(sender.available_window(), 3);
+        t += Duration::from_millis(5);
+        let rec = sender
+            .emit_from_framebuffer(&fb, stride, t)
+            .unwrap()
+            .unwrap();
+        assert!(rec.full_frame);
+        assert_eq!(sender.in_flight(), 1);
+        assert_eq!(sender.available_window(), 2);
+        // Late ack for pre_seq arrives -> MUST be ignored!
+        sender.handle_control(
+            &RemotePacket::BatchAck {
+                last_batch_seq: pre_seq,
+                window: None,
+            },
+            t,
+        );
+        assert_eq!(sender.in_flight(), 1);
+        assert_eq!(sender.available_window(), 2);
+
+        // Wrap-safe u32::MAX -> 0 -> 1 accounting.
+        sender.set_seq_for_test(u32::MAX, u32::MAX);
+        t += Duration::from_millis(5);
+        sender.mark_dirty(DirtyRect::new(0, 0, 4, 4));
+        let b0 = sender
+            .emit_from_framebuffer(&fb, stride, t)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b0.batch_seq, 0);
+        assert_eq!(sender.in_flight(), 1);
+        t += Duration::from_millis(5);
+        sender.mark_full();
+        let b1 = sender
+            .emit_from_framebuffer(&fb, stride, t)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b1.batch_seq, 1);
+        assert_eq!(sender.in_flight(), 2);
+        sender.handle_control(
+            &RemotePacket::BatchAck {
+                last_batch_seq: 1,
+                window: None,
+            },
+            t,
+        );
+        assert_eq!(sender.in_flight(), 0);
+        assert_eq!(sender.available_window(), 3);
+    }
+
+    /// `I2` + `I9` tests:
+    /// 1. 3840x2160 FULL_FRAME + 400x240 follow-up patch BOTH queue & drain cleanly (no livelock!).
+    /// 2. 4096x4096 FULL_FRAME + 1x1 patch AND lone 4096x2100 patch BOTH succeed.
+    /// 3. Runaway multi-patch delta cap (4 × 9 MiB = 36 MiB > 32 MiB while count 4 < 8) trips
+    ///    `OverflowRequestFull` (fails if the 32 MiB delta cap is removed!).
+    /// 4. `ack_configure` from dropped overflow & awaiting_full batches is preserved on recovery.
+    #[test]
+    fn retina_full_frame_plus_patch_succeeds_and_runaway_patch_cap_preserves_ack_configure() {
+        let make_batch =
+            |seq: u32, w: u32, h: u32, rw: u32, rh: u32, full: bool, ack: Option<u64>| PixelBatch {
+                batch_seq: seq,
+                surface_gen: 1,
+                width: w,
+                height: h,
+                scale_fp8: 512,
+                format: PixelFormat::Bgra8,
+                color_space: ColorSpace::Srgb,
+                premultiplied: true,
+                full_frame: full,
+                ack_configure: ack,
+                rects: vec![PixelRectUpdate {
+                    x: 0,
+                    y: 0,
+                    width: rw,
+                    height: rh,
+                    stride: rw * 4,
+                    data: vec![0u8; (rw as usize) * (rh as usize) * 4],
+                }],
+            };
+
+        // 1. 3840x2160 FULL (~31.6 MiB) + 400x240 patch (~384 KiB) MUST both succeed!
+        let mut q = RemoteEventQueue::default();
+        assert!(matches!(
+            q.push_batch(make_batch(1, 3840, 2160, 3840, 2160, true, Some(10))),
+            PushBatchOutcome::Queued
+        ));
+        assert!(matches!(
+            q.push_batch(make_batch(2, 3840, 2160, 400, 240, false, None)),
+            PushBatchOutcome::Queued
+        ));
+        let drained = q.drain();
+        assert_eq!(drained.len(), 2, "FULL + follow-up patch must both survive");
+
+        // 2. 4096x4096 FULL (64 MiB) + 1x1 patch AND lone 4096x2100 patch (32.8 MiB) succeed!
+        assert!(matches!(
+            q.push_batch(make_batch(3, 4096, 4096, 4096, 4096, true, None)),
+            PushBatchOutcome::Queued
+        ));
+        assert!(matches!(
+            q.push_batch(make_batch(4, 4096, 4096, 1, 1, false, None)),
+            PushBatchOutcome::Queued
+        ));
+        assert_eq!(q.drain().len(), 2);
+        assert!(matches!(
+            q.push_batch(make_batch(5, 4096, 4096, 4096, 2100, false, None)),
+            PushBatchOutcome::Queued
+        ));
+        assert_eq!(q.drain().len(), 1);
+
+        // 3. Mutation-killing 32 MiB runaway delta cap: 4 patches of 9 MiB (1536x1536x4 = 9 MiB)
+        //    total 36 MiB > MAX_QUEUED_TILE_BYTES_DESKTOP (32 MiB) while count 4 < 8!
+        let mut q2 = RemoteEventQueue::default();
+        assert!(matches!(
+            q2.push_batch(make_batch(10, 4096, 4096, 1536, 1536, false, Some(50))),
+            PushBatchOutcome::Queued
+        ));
+        assert!(matches!(
+            q2.push_batch(make_batch(11, 4096, 4096, 1536, 1536, false, Some(77))),
+            PushBatchOutcome::Queued
+        ));
+        assert!(matches!(
+            q2.push_batch(make_batch(12, 4096, 4096, 1536, 1536, false, None)),
+            PushBatchOutcome::Queued
+        ));
+        assert!(
+            matches!(
+                q2.push_batch(make_batch(13, 4096, 4096, 1536, 1536, false, Some(88))),
+                PushBatchOutcome::OverflowRequestFull
+            ),
+            "4th 9 MiB patch (36 MiB > 32 MiB cap, count 4 < 8) MUST trigger OverflowRequestFull"
+        );
+        // Dropped patch while awaiting_full carries ack 99 -> must ALSO be preserved!
+        assert!(matches!(
+            q2.push_batch(make_batch(14, 4096, 4096, 4, 4, false, Some(99))),
+            PushBatchOutcome::DroppedAwaitingFull
+        ));
+        // Recovery FULL_FRAME with ack None MUST inherit max dropped ack_configure = Some(99)!
+        assert!(matches!(
+            q2.push_batch(make_batch(15, 16, 16, 16, 16, true, None)),
+            PushBatchOutcome::Queued
+        ));
+        let rec = q2.drain();
+        assert_eq!(rec.len(), 1);
+        match &rec[0] {
+            RemoteStreamEvent::Batch(b) => {
+                assert_eq!(b.batch_seq, 15);
+                assert_eq!(
+                    b.ack_configure,
+                    Some(99),
+                    "recovery FULL_FRAME must preserve max(ack_configure) across overflow/awaiting_full drops"
+                );
+            }
+            other => panic!("expected Batch, got {other:?}"),
+        }
+    }
+
+    /// `I6` regression test: 10,000 Pings (yielding 10,000 Pongs) + control flood stay strictly
+    /// bounded while preserving Ping-barrier ordering behind earlier control packets.
+    #[test]
+    fn outbound_control_queue_bounds_ten_thousand_pongs_and_preserves_barrier_order() {
+        let ch = OutboundChannel::default();
+        assert!(ch.push(RemotePacket::Visibility { visible: false }));
+        assert!(ch.push(RemotePacket::SetPace { hz: 30 }));
+        for nonce in 1u64..=10_000 {
+            assert!(ch.push(RemotePacket::Pong { nonce }));
+        }
+        assert_eq!(
+            ch.control_len(),
+            3,
+            "10,000 Pongs must coalesce to 1 slot behind Visibility and SetPace"
+        );
+        assert_eq!(
+            ch.try_pop(),
+            Some(RemotePacket::Visibility { visible: false })
+        );
+        assert_eq!(ch.try_pop(), Some(RemotePacket::SetPace { hz: 30 }));
+        assert_eq!(ch.try_pop(), Some(RemotePacket::Pong { nonce: 10_000 }));
+        assert_eq!(ch.try_pop(), None);
+
+        // Flooding > OUTBOUND_CONTROL_CAP general control packets stays strictly bounded.
+        for nonce in 1u64..=5_000 {
+            assert!(ch.push(RemotePacket::Ping { nonce }));
+        }
+        assert!(
+            ch.control_len() <= OUTBOUND_CONTROL_CAP,
+            "control queue {} must stay <= OUTBOUND_CONTROL_CAP ({OUTBOUND_CONTROL_CAP})",
+            ch.control_len()
+        );
+    }
+
+    /// `I9` mutation-killing zip-bomb guard test: proves `decode_deflate` uses `take(expected + 1)`
+    /// and stops reading BEFORE decoding subsequent corrupt blocks past `expected + 1`.
+    #[test]
+    fn deflate_zip_bomb_take_guard_stops_before_reading_past_expected_plus_one() {
+        // Two valid RFC 1951 §3.2.4 non-final stored blocks of 32 KiB each (64 KiB total, larger
+        // than miniz_oxide's 32 KiB internal ring buffer), immediately followed by an illegal
+        // reserved block header (BFINAL=1, BTYPE=11 -> 0x07).
+        let block_len: u16 = 32 * 1024;
+        let mut crafted = Vec::with_capacity(2 * (5 + usize::from(block_len)) + 1);
+        for _ in 0..2 {
+            crafted.push(0x00); // BFINAL=0, BTYPE=00 (stored)
+            crafted.extend_from_slice(&block_len.to_le_bytes());
+            crafted.extend_from_slice(&(!block_len).to_le_bytes());
+            crafted.extend_from_slice(&vec![0u8; usize::from(block_len)]);
+        }
+        crafted.push(0x07); // illegal reserved BTYPE=11
+
+        // Counterfactual check: an unbounded DeflateDecoder reaches 0x07 and fails with I/O error.
+        let mut raw_dec = DeflateDecoder::new(&crafted[..]);
+        assert!(
+            raw_dec.read_to_end(&mut Vec::new()).is_err(),
+            "unbounded inflate must hit trailing illegal block 0x07"
+        );
+
+        // With `take(64 + 1)`, decode_deflate stops after reading 65 bytes of Block 1 and rejects
+        // as zip-bomb WITHOUT ever reaching the illegal 0x07 byte! Removing `.take(expected + 1)`
+        // reads past 64 KiB into 0x07 and fails with "invalid raw Deflate stream" instead.
+        let err = decode_deflate(&crafted, 64).expect_err("must reject as zip-bomb");
+        assert!(
+            err.contains("zip-bomb"),
+            "take(expected+1) guard must stop before corrupt trailing block, got: {err}"
+        );
+    }
+
+    /// Minor regression tests: partial-only `FULL_FRAME` is rejected while multi-rect full covers
+    /// pass, and peer `scale_fp8` is clamped into `MIN_SCALE_FP8..=MAX_SCALE_FP8` (`64..=4096`).
+    #[test]
+    fn partial_full_frame_rejected_and_peer_scale_fp8_clamped() {
+        // Partial-only FULL_FRAME (only covers top-left 4x4 of an 8x8 surface) MUST be rejected.
+        let partial_full = TileBatch {
+            batch_seq: 1,
+            surface_gen: 1,
+            ack_configure: 0,
+            surface_w: 8,
+            surface_h: 8,
+            scale_fp8: 256,
+            format: PixelFormat::Bgra8,
+            color_space: ColorSpace::Srgb,
+            full_frame: true,
+            premultiplied: false,
+            rects: vec![TileRect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+                codec: FrameEncoding::Raw,
+                solid_fill: true,
+                payload: vec![1, 2, 3, 255],
+            }],
+        };
+        let err = decode_tile_batch(partial_full, MAX_RING_DIM).expect_err("partial FULL_FRAME");
+        assert!(err.contains("do not cover full surface"), "{err}");
+
+        // Two overlapping half-rects that miss the right half despite area == W*H MUST fail!
+        assert!(!full_frame_covers_surface(
+            8,
+            8,
+            &[(0, 0, 4, 8), (0, 0, 4, 8)]
+        ));
+        // Four exact quadrants covering 8x8 MUST pass!
+        assert!(full_frame_covers_surface(
+            8,
+            8,
+            &[(0, 0, 4, 4), (4, 0, 4, 4), (0, 4, 4, 4), (4, 4, 4, 4)]
+        ));
+
+        // Peer scale_fp8 below MIN_SCALE_FP8 (1) clamps to 64; above MAX_SCALE_FP8 clamps to 4096.
+        let tiny_scale = decode_tile_batch(
+            TileBatch {
+                scale_fp8: 1,
+                ..sample_batch_raw(1, 1, 2, 2, vec![0; 16], true)
+            },
+            MAX_RING_DIM,
+        )
+        .expect("tiny scale clamped");
+        assert_eq!(tiny_scale.scale_fp8, MIN_SCALE_FP8);
+
+        let huge_scale = decode_tile_batch(
+            TileBatch {
+                scale_fp8: u16::MAX,
+                ..sample_batch_raw(2, 1, 2, 2, vec![0; 16], true)
+            },
+            MAX_RING_DIM,
+        )
+        .expect("huge scale clamped");
+        assert_eq!(huge_scale.scale_fp8, MAX_SCALE_FP8);
     }
 }

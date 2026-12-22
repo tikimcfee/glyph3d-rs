@@ -54,8 +54,9 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
   No emulator, window, GPU or async runtime.
 - `term-session`: live terminals; `TerminalDirectory` owns every termd connection of an app.
   No window or GPU.
-- `local-sock`: hardened Unix sockets, private directories, atomic writes, file watches.
-  `libc` only: no domain types, serialization or async runtime.
+- `local-sock`: hardened Unix sockets, private directories, atomic writes, file watches,
+  `SCM_RIGHTS` FD passing, and the 5-op binary `data_fd` framing codec.
+  `libc` only: no serialization crates or async runtime.
 - `fleet-client`: the one client of the bus's `control.sock`; `Fleet` keeps the fleet model.
   No terminal, window, GPU or `egui`.
 - `glyph-wm`: the window manager as pure data (`WmState`: outputs, workspaces, strips, slabs).
@@ -262,10 +263,14 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
 - **Templates and probes.** JSON cards drawn over Stage (`UiTemplate`) and alert rules over live
   `Inspect` data (`ProbeRule`), both in `crates/glyph-ui/src/template.rs`. App side:
   `app/templates.rs`. Driven with `stagectl template ...` and `stagectl probe ...`.
-- **The remote pixel stream.** A window that shows frames from another process: codec, RLE4 and
-  address rules in `crates/glyph-port/src/remote.rs`; window in `providers/remote.rs`; opened by
-  the `ConnectRemoteStream` command (`app/remote_stream.rs`). Loopback TCP and Unix sockets
-  only. No producer ships in this repo.
+- **Remote data-plane streams (`DirtyTiles` v2, per-GOP media, Profile 3A 3D state).**
+  Windows and scene bridges fed over another process or over the fleet bus's authenticated
+  `<bus_dir>/data.sock`: `DirtyTiles` v2 codec, RLE4/Deflate/SOLID_FILL, and address rules in
+  `crates/glyph-port/src/remote.rs` (`providers/remote.rs`); per-GOP media (`media://`) in
+  `glyph-host/src/media/`; Profile 3A authoritative 3D state (`scene://`) in
+  `glyph-host/src/remote_scene.rs`; opened by `ConnectRemoteStream` (`app/remote_stream.rs`,
+  handling direct Unix / loopback TCP as well as `data://`, `media://`, and `scene://` over
+  `data.sock`). Direct unauthenticated TCP remains loopback-only.
 
 Shaders and stage.json also reload live (`live_config.rs`): a WGSL edit is validated before it
 reaches the GPU, so a bad edit leaves the running pipelines alone.
@@ -364,5 +369,6 @@ its PID, then `g3d --ns <unique> stop` with the same `G3D_TERMD_DIR`. Judge the 
   transport.
 - `SurfaceInput::Key` is one event with `pressed: bool`, not separate press and release.
 - A slow event subscriber is dropped without a closing frame (`control_server.rs`).
-- Pixels do not cross hosts. `stream.sock` carries terminals only; the remote pixel stream is
-  local-only.
+- `stream.sock` carries terminals only; cross-host pixel (`data://`), media (`media://`), and
+  3D state (`scene://`) streams require the bus's authenticated `<bus_dir>/data.sock`, while
+  direct unauthenticated TCP remote streams remain loopback-only.

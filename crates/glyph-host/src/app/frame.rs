@@ -1508,7 +1508,7 @@ impl StageApp {
         if fleet_dirty && self.spawn_modal.is_open() {
             self.sync_spawn_modal_live_data();
         }
-        self.flush_completed_gpu_releases();
+        self.flush_completed_gpu_releases_inner(override_gpu);
         if let Some(text) = self
             .clipboard
             .as_mut()
@@ -1626,7 +1626,7 @@ impl StageApp {
         let atlas_pending = self.atlas_rebuild_wants_frames(now);
         let offscreen_rendered = self.render_offscreen_providers(now);
         self.flush_provider_outboxes();
-        self.flush_completed_gpu_releases();
+        self.flush_completed_gpu_releases_inner(override_gpu);
 
         let kill_expired = self.kill_arm.expire_if_due(now);
         let kill_arm_active = self.kill_arm.is_active(now);

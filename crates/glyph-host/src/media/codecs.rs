@@ -101,6 +101,9 @@ impl MediaDecoder for RawBgraCodec {
     }
 
     fn configure(&mut self, cfg: MediaDecoderConfig) -> Result<(), String> {
+        if cfg.codec_id != CodecId::Raw {
+            return Err(format!("RawBgraCodec cannot decode {:?}", cfg.codec_id));
+        }
         if cfg.width == 0 || cfg.height == 0 {
             return Err(format!("invalid decoder size {}x{}", cfg.width, cfg.height));
         }

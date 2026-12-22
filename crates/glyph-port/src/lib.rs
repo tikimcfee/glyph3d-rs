@@ -33,9 +33,10 @@ pub use live::{
     MAX_LIVE_TOPIC_BYTES, VALID_LIVE_HOOKS,
 };
 pub use remote::{
-    DirtyRect, DirtyRectAccumulator, FrameEncoding, PaceBucket, RemotePacket, TileBatch,
-    TileBatchSender, TileRect, DEFAULT_CREDIT_WINDOW_DESKTOP, DEFAULT_CREDIT_WINDOW_EINK,
-    DEFAULT_SCALE_FP8, MAX_BATCH_RECTS, MAX_REMOTE_PACKET_BYTES, REMOTE_PROTOCOL_VERSION,
+    full_frame_covers_surface, DirtyRect, DirtyRectAccumulator, FrameEncoding, PaceBucket,
+    RemotePacket, TileBatch, TileBatchSender, TileRect, DEFAULT_INFLIGHT_WINDOW_DESKTOP,
+    DEFAULT_INFLIGHT_WINDOW_EINK, DEFAULT_SCALE_FP8, MAX_BATCH_RECTS, MAX_REMOTE_PACKET_BYTES,
+    MAX_SCALE_FP8, MIN_SCALE_FP8, REMOTE_PROTOCOL_VERSION,
 };
 pub use surface::{
     ColorSpace, CompositorMessage, ContentKind, ExternalTextureDesc, Modifiers, MouseButton,

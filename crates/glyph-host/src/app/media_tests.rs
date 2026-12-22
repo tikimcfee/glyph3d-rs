@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use glyph_compose::StageCompositor;
+use glyph_port::SurfaceProvider as _;
 use glyph_wm::{SplitPlacement, WmAction};
 use local_sock::{
     send_split_pair, write_data_frame, DataFrame, PathTelemetry, TELEMETRY_FLAG_STALLED_50MS,
@@ -535,7 +536,13 @@ fn stage_app_generalized_gpu_fence_retires_surface_lease_only_after_submitted_wo
     app.gpu_retirer.push(GpuFenceToken::Lease(lease0));
     app.schedule_pending_gpu_releases_with(&gpu);
 
-    // Before GPU work completion + flush, slot 0 MUST NOT have been returned to the pool!
+    // Immediately after `schedule` (before the GPU callback fires via `device.poll`),
+    // `flush(None)` MUST return `(false, [])` and the slot MUST remain held at free_count == 2!
+    let (early_flushed, early_wayland) = app.gpu_retirer.flush(None);
+    assert!(
+        !early_flushed && early_wayland.is_empty(),
+        "flush(None) before GPU callback fires must return (false, [])"
+    );
     assert_eq!(
         pool.free_count(),
         2,
@@ -760,5 +767,460 @@ fn split_dial_surfaces_zero_fd_refusal_and_bgra_switch_retires_gpu_lease() {
         pool.free_count(),
         2,
         "dropping retired token reclaims slot 0"
+    );
+}
+
+/// `I3` regression test: `create_media_decoder` selects the right codec, rejects unsupported
+/// codecs cleanly (and never returns the unimplemented Linux HW stub), `RawBgraCodec::configure`
+/// rejects wrong codecs, and `RemoteMediaProvider::from_split_streams_auto` dynamically picks
+/// `Raw` vs `CustomFleet(128)` and closes cleanly on unsupported codecs without a PLI storm.
+#[test]
+fn media_codec_selection_rejects_unsupported_and_auto_negotiates_from_stream() {
+    use crate::media::{create_media_decoder, MediaDecoderConfig};
+
+    assert_eq!(
+        create_media_decoder(CodecId::Raw)
+            .expect("Raw decoder")
+            .codec_id(),
+        CodecId::Raw
+    );
+    assert_eq!(
+        create_media_decoder(CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID))
+            .expect("CustomFleet decoder")
+            .codec_id(),
+        CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID)
+    );
+    assert!(create_media_decoder(CodecId::Av1Reserved).is_err());
+    assert!(create_media_decoder(CodecId::Rle4).is_err());
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(
+            create_media_decoder(CodecId::H264AnnexB).is_err(),
+            "Linux must gate out the unimplemented LinuxHwDecoder stub"
+        );
+        assert!(create_media_decoder(CodecId::HevcAnnexB).is_err());
+    }
+
+    // RawBgraCodec::configure must reject non-Raw codecs immediately.
+    let mut raw = RawBgraCodec::new();
+    assert!(MediaDecoder::configure(
+        &mut raw,
+        MediaDecoderConfig {
+            codec_id: CodecId::Av1Reserved,
+            width: 16,
+            height: 16,
+            color_info: MediaColorInfo::Srgb,
+        }
+    )
+    .is_err());
+
+    // 1. Auto-negotiated Raw stream over split FDs decodes cleanly without hardcoded CustomFleet.
+    let (mut ctrl_srv, ctrl_cli) = UnixStream::pair().expect("ctrl");
+    let (mut data_srv, data_cli) = UnixStream::pair().expect("data");
+    let wake = Arc::new(WakeSignal::default());
+    let mut media = RemoteMediaProvider::from_split_streams_auto(
+        SurfaceId(101),
+        1010,
+        ctrl_cli,
+        data_cli,
+        "auto-raw".to_owned(),
+        None,
+        wake.waker(),
+    )
+    .expect("auto media");
+
+    let w0 = wake.count();
+    write_ctrl_msg(
+        &mut ctrl_srv,
+        &PairedControlMsg::Hello {
+            session_id: 1,
+            meta: glyph_port::SurfaceMeta::default(),
+            codec_id: CodecId::Raw.to_u8(),
+            color_info: MediaColorInfo::Srgb.to_u8(),
+            width: 4,
+            height: 4,
+        },
+    )
+    .expect("hello raw");
+    let mut raw_sender = MediaGopSender::new(
+        1,
+        Box::new(RawBgraCodec::new()),
+        MediaEncoderConfig {
+            codec_id: CodecId::Raw,
+            width: 4,
+            height: 4,
+            ..MediaEncoderConfig::default()
+        },
+    )
+    .expect("raw sender");
+    for f in raw_sender
+        .submit_frame(&solid_bgra(4, 4, [1, 2, 3, 255], 100))
+        .expect("encode raw")
+    {
+        write_data_frame(&mut data_srv, &f).expect("write raw");
+    }
+    wake.wait_since(w0, "auto-negotiated Raw frame");
+    assert!(media.drain_mailbox());
+    let frame = media
+        .take_pixel_frame()
+        .expect("Raw frame decoded via auto codec selection");
+    assert_eq!((frame.width, frame.height), (4, 4));
+    assert_eq!(&frame.data[..4], &[1, 2, 3, 255]);
+
+    // 2. Unsupported codec in Hello closes cleanly without a PLI storm.
+    let (mut bad_ctrl_srv, bad_ctrl_cli) = UnixStream::pair().expect("ctrl");
+    let (_bad_data_srv, bad_data_cli) = UnixStream::pair().expect("data");
+    let wake_bad = Arc::new(WakeSignal::default());
+    let mut bad_media = RemoteMediaProvider::from_split_streams_auto(
+        SurfaceId(102),
+        1020,
+        bad_ctrl_cli,
+        bad_data_cli,
+        "auto-bad".to_owned(),
+        None,
+        wake_bad.waker(),
+    )
+    .expect("bad auto media");
+    let wb0 = wake_bad.count();
+    write_ctrl_msg(
+        &mut bad_ctrl_srv,
+        &PairedControlMsg::Hello {
+            session_id: 2,
+            meta: glyph_port::SurfaceMeta::default(),
+            codec_id: CodecId::Av1Reserved.to_u8(),
+            color_info: MediaColorInfo::Bt709Limited.to_u8(),
+            width: 16,
+            height: 16,
+        },
+    )
+    .expect("hello unsupported");
+    wake_bad.wait_since(wb0, "unsupported codec close");
+    let _ = bad_media.drain_mailbox();
+    assert!(
+        !bad_media.is_open(),
+        "unsupported codec must close stream cleanly instead of looping PLIs"
+    );
+}
+
+/// `I7` regression test: monotonic `frame_seq` gap flushes GOP + sends PLI, duplicate orphan
+/// appends do not spam `StreamReset(0)`, RFC 1982 `gop_id` wraparound works cleanly, and a
+/// restarted `session_id` on the same channel resets GOP tracking cleanly.
+#[test]
+fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wrap_and_session_restart(
+) {
+    let codec_id = CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID);
+    let mut sender = MediaGopSender::new(
+        10,
+        Box::new(CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID)),
+        MediaEncoderConfig {
+            codec_id,
+            width: 8,
+            height: 8,
+            color_info: MediaColorInfo::Srgb,
+            target_fps: 60,
+            bitrate_kbps: 4_000,
+            max_gop_frames: 60,
+        },
+    )
+    .expect("sender");
+    let mut receiver = MediaGopReceiver::new();
+    let mut decoder = CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID);
+    let t0 = Instant::now();
+
+    let f1 = sender
+        .submit_frame(&solid_bgra(8, 8, [10, 0, 0, 255], 1))
+        .unwrap();
+    let f2 = sender
+        .submit_frame(&solid_bgra(8, 8, [20, 0, 0, 255], 2))
+        .unwrap(); // DROPPED!
+    let f3 = sender
+        .submit_frame(&solid_bgra(8, 8, [30, 0, 0, 255], 3))
+        .unwrap();
+    let f4 = sender
+        .submit_frame(&solid_bgra(8, 8, [40, 0, 0, 255], 4))
+        .unwrap();
+    let _ = f2;
+
+    // Frame 1 (seq 1) decodes cleanly.
+    assert!(receiver
+        .on_data_frame(f1[0].clone(), &mut decoder, t0)
+        .surface
+        .is_some());
+    // Frame 3 (seq 3, gap after seq 1!) MUST flush GOP, emit StreamReset(1), and emit PLI!
+    let gap = receiver.on_data_frame(f3[0].clone(), &mut decoder, t0 + Duration::from_millis(16));
+    assert!(gap.surface.is_none());
+    assert_eq!(
+        gap.reset_frame,
+        Some(DataFrame::StreamReset {
+            stream_id: 1,
+            error_code: ERR_STALE_GOP,
+        })
+    );
+    assert!(matches!(
+        gap.pli_msg,
+        Some(PairedControlMsg::Pli { ref reason, .. }) if reason == "frame_seq_gap"
+    ));
+
+    // Subsequent orphan append (Frame 4) from the already-reset GOP MUST NOT emit a duplicate
+    // StreamReset(0) that could clobber recovery GOP 2!
+    let orphan =
+        receiver.on_data_frame(f4[0].clone(), &mut decoder, t0 + Duration::from_millis(32));
+    assert!(orphan.surface.is_none());
+    assert!(
+        orphan.reset_frame.is_none(),
+        "orphan append after already-reset GOP must suppress duplicate StreamReset(0)"
+    );
+
+    // RFC 1982 wraparound: starting near u32::MAX, stepping u32::MAX -> 1 -> 2 MUST be accepted
+    // as newer while an older u32::MAX arriving after 1 is rejected as stale!
+    let mut wrap_receiver = MediaGopReceiver::new();
+    let mut wrap_decoder = CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID);
+    sender.set_gop_id(u32::MAX - 1);
+    sender
+        .handle_control(PairedControlMsg::Pli {
+            last_good_gop: 1,
+            reason: "wrap".to_owned(),
+        })
+        .unwrap();
+    let g_max = sender
+        .submit_frame(&solid_bgra(8, 8, [50, 0, 0, 255], 5))
+        .unwrap();
+    assert_eq!(sender.current_gop_id(), u32::MAX);
+    assert!(wrap_receiver
+        .on_data_frame(
+            g_max[0].clone(),
+            &mut wrap_decoder,
+            t0 + Duration::from_secs(1)
+        )
+        .surface
+        .is_some());
+    assert_eq!(wrap_receiver.last_good_gop(), u32::MAX);
+
+    sender
+        .handle_control(PairedControlMsg::Pli {
+            last_good_gop: u32::MAX,
+            reason: "wrap2".to_owned(),
+        })
+        .unwrap();
+    let g_wrapped = sender
+        .submit_frame(&solid_bgra(8, 8, [60, 0, 0, 255], 6))
+        .unwrap();
+    assert_eq!(sender.current_gop_id(), 1);
+    assert!(wrap_receiver
+        .on_data_frame(
+            g_wrapped[0].clone(),
+            &mut wrap_decoder,
+            t0 + Duration::from_secs(2)
+        )
+        .surface
+        .is_some());
+    assert_eq!(wrap_receiver.last_good_gop(), 1);
+    // Late u32::MAX arriving after wrapped GOP 1 is rejected as stale!
+    let stale_max = wrap_receiver.on_data_frame(
+        g_max[0].clone(),
+        &mut wrap_decoder,
+        t0 + Duration::from_secs(2) + Duration::from_millis(16),
+    );
+    assert!(stale_max.surface.is_none());
+    assert_eq!(
+        stale_max.reset_frame,
+        Some(DataFrame::StreamReset {
+            stream_id: u32::MAX,
+            error_code: ERR_STALE_GOP,
+        })
+    );
+
+    // Peer restart with new session_id = 99 starting back at gop_id = 1 MUST be accepted cleanly!
+    let mut restarted = MediaGopSender::new(
+        99,
+        Box::new(CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID)),
+        MediaEncoderConfig {
+            codec_id,
+            width: 8,
+            height: 8,
+            color_info: MediaColorInfo::Srgb,
+            target_fps: 60,
+            bitrate_kbps: 4_000,
+            max_gop_frames: 60,
+        },
+    )
+    .expect("restarted sender");
+    let restart_f = restarted
+        .submit_frame(&solid_bgra(8, 8, [0, 255, 255, 255], 7))
+        .unwrap();
+    let restart_out = wrap_receiver.on_data_frame(
+        restart_f[0].clone(),
+        &mut wrap_decoder,
+        t0 + Duration::from_secs(3),
+    );
+    assert!(restart_out.surface.is_some());
+    assert!(restart_out.reset_frame.is_none());
+}
+
+/// `I8` regression test: `MediaGopSender` only mutates state AFTER framing succeeds (re-arming
+/// IDR on oversize AU failure), and applies stall hysteresis (single shed per stall episode +
+/// `max_inflight_frames = 2` drop cap while stalled).
+#[test]
+fn media_gop_sender_preserves_state_on_framing_error_and_enforces_stall_hysteresis() {
+    // 1. Oversize Raw frame (> 2 MiB MAX_AU_PAYLOAD_BYTES) fails encode_gop_stream_new cleanly
+    //    WITHOUT bumping current_gop_id / frames_encoded, and re-arms IDR for next valid frame.
+    let mut raw_sender = MediaGopSender::new(
+        1,
+        Box::new(RawBgraCodec::new()),
+        MediaEncoderConfig {
+            codec_id: CodecId::Raw,
+            width: 1024,
+            height: 1024, // 4 MiB > 2 MiB cap
+            ..MediaEncoderConfig::default()
+        },
+    )
+    .expect("raw sender");
+    let huge_frame = solid_bgra(1024, 1024, [1, 2, 3, 255], 10);
+    assert!(raw_sender.submit_frame(&huge_frame).is_err());
+    assert_eq!(
+        raw_sender.current_gop_id(),
+        0,
+        "failed framing must NOT bump current_gop_id"
+    );
+    assert_eq!(
+        raw_sender.frames_encoded(),
+        0,
+        "failed framing must NOT bump frames_encoded"
+    );
+    // Next smaller frame MUST emit a fresh StreamNew IDR on gop_id = 1!
+    let small_out = raw_sender
+        .submit_frame(&solid_bgra(16, 16, [4, 5, 6, 255], 20))
+        .expect("recovery frame");
+    assert_eq!(raw_sender.current_gop_id(), 1);
+    assert!(matches!(small_out[0], DataFrame::StreamNew(_)));
+
+    // 2. Stall hysteresis: repeated STALLED_50MS ticks shed ONCE per episode, cap in-flight
+    //    frames while stalled to 2, and resume normally after healthy telemetry clears the stall.
+    let mut sender = MediaGopSender::new(
+        2,
+        Box::new(CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID)),
+        MediaEncoderConfig {
+            codec_id: CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID),
+            width: 8,
+            height: 8,
+            ..MediaEncoderConfig::default()
+        },
+    )
+    .expect("sender");
+    let _ = sender
+        .submit_frame(&solid_bgra(8, 8, [1, 1, 1, 255], 1))
+        .unwrap();
+    let stalled = PathTelemetry {
+        srtt_us: 20_000,
+        cwnd_bytes: 16_384,
+        lost_packets: 1,
+        max_datagram_payload: 1_192,
+        tx_queue_age_ms: 60,
+        flags: TELEMETRY_FLAG_STALLED_50MS,
+        pacing_rate_kbps: 2_000,
+    };
+    assert_eq!(sender.handle_telemetry(stalled).len(), 1);
+    assert_eq!(sender.gops_shed(), 1);
+    // Repeated STALLED_50MS ticks during the same stall episode MUST NOT shed again!
+    assert!(sender.handle_telemetry(stalled).is_empty());
+    assert!(sender.handle_telemetry(stalled).is_empty());
+    assert_eq!(sender.gops_shed(), 1);
+
+    // While stalled, at most max_inflight_frames = 2 frames emit; 3rd & 4th drop cleanly.
+    assert_eq!(
+        sender
+            .submit_frame(&solid_bgra(8, 8, [2, 2, 2, 255], 2))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        sender
+            .submit_frame(&solid_bgra(8, 8, [3, 3, 3, 255], 3))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        sender
+            .submit_frame(&solid_bgra(8, 8, [4, 4, 4, 255], 4))
+            .unwrap()
+            .is_empty(),
+        "3rd frame during persistent stall must drop cleanly under max_inflight_frames = 2"
+    );
+
+    // Healthy telemetry clears stall episode -> frames emit again and next stall sheds once.
+    let healthy = PathTelemetry {
+        tx_queue_age_ms: 5,
+        flags: 0,
+        ..stalled
+    };
+    assert!(sender.handle_telemetry(healthy).is_empty());
+    assert_eq!(
+        sender
+            .submit_frame(&solid_bgra(8, 8, [5, 5, 5, 255], 5))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(sender.handle_telemetry(stalled).len(), 1);
+    assert_eq!(sender.gops_shed(), 2);
+}
+
+/// `I5` regression test: `RemoteMediaProvider::connect_split_background` returns immediately
+/// without blocking the caller thread, and dropping a provider whose peer stopped reading
+/// `ctrl_fd` returns promptly (never stalling 2s on a write mutex!).
+#[test]
+fn remote_media_background_dial_and_drop_never_block_ui_thread() {
+    let wake = Arc::new(WakeSignal::default());
+    let t0 = Instant::now();
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let mut media = RemoteMediaProvider::connect_split_background(
+        SurfaceId(103),
+        1030,
+        "bg-slow".to_owned(),
+        None,
+        wake.waker(),
+        move || {
+            let _ = gate_rx.recv_timeout(Duration::from_secs(2));
+            Err("simulated refusal".to_owned())
+        },
+    )
+    .expect("spawn bg dial");
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "connect_split_background must return immediately without blocking UI thread"
+    );
+    let w0 = wake.count();
+    let _ = gate_tx.send(());
+    wake.wait_since(w0, "bg dial failure wake");
+    let _ = media.drain_mailbox();
+    assert!(!media.is_open());
+
+    // Dropping a provider after flooding ctrl_fd to a non-reading peer must return immediately!
+    let (_ctrl_srv, ctrl_cli) = UnixStream::pair().expect("ctrl");
+    let (_data_srv, data_cli) = UnixStream::pair().expect("data");
+    let mut stalled = RemoteMediaProvider::from_split_streams(
+        SurfaceId(104),
+        1040,
+        ctrl_cli,
+        data_cli,
+        Box::new(RawBgraCodec::new()),
+        "stalled-peer".to_owned(),
+        None,
+        Arc::new(|| {}),
+    )
+    .expect("stalled");
+    for i in 0..64 {
+        stalled.handle_message(glyph_port::CompositorMessage::Input {
+            surface: SurfaceId(104),
+            event: glyph_port::SurfaceInput::Paste(format!("payload-{i}-{}", "a".repeat(2048))),
+        });
+    }
+    let drop_t0 = Instant::now();
+    drop(stalled);
+    assert!(
+        drop_t0.elapsed() < Duration::from_millis(500),
+        "RemoteMediaProvider::drop must never block on a stalled ctrl_fd writer"
     );
 }

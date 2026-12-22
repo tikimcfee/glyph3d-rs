@@ -9,11 +9,6 @@
 //! - `0x03` ([`OP_STREAM_APPEND`]): append bytes to the active `latest_wins` uni-stream.
 //! - `0x04` ([`OP_STREAM_RESET`]): reset / stop-sending a stale stream (`[stream_id: u32 LE][error_code: u32 LE]`).
 //! - `0x05` ([`OP_PATH_TELEMETRY`]): piggybacked 24-byte [`PathTelemetry`] snapshot (zero polling timers).
-//!
-//! [`DataFrameOutbox`] implements the `I10` partial-write contract for non-blocking `SOCK_STREAM`
-//! socketpairs: at most 1 in-progress frame (never truncated or interrupted mid-write) + 1 newest
-//! evictable pending frame, plus a separate queued reset slot emitted strictly after any
-//! in-progress frame finishes.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -242,10 +237,6 @@ impl DataFrame {
                     stream_id: u32::from_le_bytes(payload[0..4].try_into().expect("4 bytes")),
                     error_code: u32::from_le_bytes(payload[4..8].try_into().expect("4 bytes")),
                 }),
-                4 => Ok(Self::StreamReset {
-                    stream_id: 0,
-                    error_code: u32::from_le_bytes(payload[0..4].try_into().expect("4 bytes")),
-                }),
                 other => Err(DataFrameError::BadResetLen(other)),
             },
             DataFrameOp::PathTelemetry => {
@@ -273,7 +264,10 @@ impl fmt::Display for DataFrameError {
                 "data_fd payload {n} bytes exceeds max {MAX_DATA_FRAME_PAYLOAD}"
             ),
             Self::BadResetLen(n) => {
-                write!(f, "STREAM_RESET payload is {n} bytes (expected 4 or 8)")
+                write!(
+                    f,
+                    "STREAM_RESET payload is {n} bytes (expected {STREAM_RESET_WIRE_LEN})"
+                )
             }
             Self::BadTelemetryLen(n) => write!(
                 f,
@@ -337,178 +331,6 @@ fn read_exact_eintr<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> io::Result<(
     Ok(())
 }
 
-/// Non-blocking `I10` partial-write outbox for `data_fd` (`SOCK_STREAM` socketpair).
-///
-/// Invariants:
-/// 1. At most **1 in-progress frame** (`active`) is currently mid-write (`offset > 0`): once its
-///    first byte has entered the kernel socket buffer, it is NEVER truncated or interrupted. If
-///    `offset == 0` (0 bytes written yet), a superseding `StreamReset` or `StreamNew` evicts it
-///    immediately instead of flushing up to 2 MiB of cancelled data.
-/// 2. `0x04 STREAM_RESET` (`pending_reset`) emits strictly after any in-progress frame (`offset > 0`)
-///    and BEFORE any new GOP `StreamNew`.
-/// 3. `0x05 PATH_TELEMETRY` (`pending_telemetry`) has its own 1-slot coalescing slot so telemetry
-///    NEVER overwrites or gets overwritten by video/state frames.
-/// 4. `0x02 STREAM_NEW` (`pending_stream_new`) is kept separate from `pending_tail` (`StreamAppend`
-///    / `Datagram`) so a P-frame `StreamAppend` for GOP `N+1` NEVER overwrites the unstarted
-///    `StreamNew(GOP N+1)` header/IDR and corrupts the previous GOP!
-#[derive(Debug, Default)]
-pub struct DataFrameOutbox {
-    active: Option<(DataFrameOp, Vec<u8>, usize)>,
-    pending_reset: Option<Vec<u8>>,
-    pending_telemetry: Option<Vec<u8>>,
-    pending_stream_new: Option<Vec<u8>>,
-    pending_tail: Option<Vec<u8>>,
-    evicted_count: u64,
-}
-
-impl DataFrameOutbox {
-    /// Create an empty `I10` partial-write outbox.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            active: None,
-            pending_reset: None,
-            pending_telemetry: None,
-            pending_stream_new: None,
-            pending_tail: None,
-            evicted_count: 0,
-        }
-    }
-
-    /// Number of unstarted pending frames replaced or cancelled before writing began.
-    #[must_use]
-    pub const fn evicted_count(&self) -> u64 {
-        self.evicted_count
-    }
-
-    /// Whether any bytes remain to flush.
-    #[must_use]
-    pub fn has_pending(&self) -> bool {
-        self.active.is_some()
-            || self.pending_reset.is_some()
-            || self.pending_telemetry.is_some()
-            || self.pending_stream_new.is_some()
-            || self.pending_tail.is_some()
-    }
-
-    fn evict_unstarted_active_if<F: FnOnce(DataFrameOp) -> bool>(&mut self, pred: F) {
-        if let Some((op, _, offset)) = &self.active {
-            if *offset == 0 && pred(*op) {
-                self.active = None;
-                self.evicted_count += 1;
-            }
-        }
-    }
-
-    /// Enqueue a `data_fd` frame while preserving GOP boundaries and `I10` partial-write safety.
-    ///
-    /// # Errors
-    /// Propagates [`DataFrameError`] if `frame` cannot be wire-encoded.
-    pub fn push(&mut self, frame: &DataFrame) -> Result<(), DataFrameError> {
-        let op = frame.op();
-        let wire = frame.encode_wire()?;
-        match frame {
-            DataFrame::PathTelemetry(_) => {
-                // Dedicated coalescing slot: never evicts video/state frames.
-                self.pending_telemetry = Some(wire);
-            }
-            DataFrame::StreamReset { .. } => {
-                // Evict any unstarted (`offset == 0`) non-telemetry active frame + all queued data.
-                self.evict_unstarted_active_if(|a| a != DataFrameOp::PathTelemetry);
-                if self.pending_stream_new.take().is_some() {
-                    self.evicted_count += 1;
-                }
-                if self.pending_tail.take().is_some() {
-                    self.evicted_count += 1;
-                }
-                self.pending_reset = Some(wire);
-            }
-            DataFrame::StreamNew(_) => {
-                // New GOP/keyframe supersedes any unstarted prior data frame, but never drops an
-                // active in-progress frame (`offset > 0`) or a pending `StreamReset`.
-                self.evict_unstarted_active_if(|a| {
-                    matches!(
-                        a,
-                        DataFrameOp::StreamNew | DataFrameOp::StreamAppend | DataFrameOp::Datagram
-                    )
-                });
-                if self.pending_stream_new.take().is_some() {
-                    self.evicted_count += 1;
-                }
-                if self.pending_tail.take().is_some() {
-                    self.evicted_count += 1;
-                }
-                self.pending_stream_new = Some(wire);
-            }
-            DataFrame::StreamAppend(_) => {
-                // Never overwrite `pending_stream_new`! Only replace an unstarted tail frame.
-                if self.pending_tail.replace(wire).is_some() {
-                    self.evicted_count += 1;
-                }
-            }
-            DataFrame::Datagram(_) => {
-                self.evict_unstarted_active_if(|a| a == DataFrameOp::Datagram);
-                if self.pending_tail.replace(wire).is_some() {
-                    self.evicted_count += 1;
-                }
-            }
-        }
-        // Promote immediately into `active` only when idle so `flush` has direct work ready.
-        let _ = op;
-        Ok(())
-    }
-
-    fn promote_next(&mut self) -> bool {
-        if self.active.is_some() {
-            return true;
-        }
-        if let Some(reset) = self.pending_reset.take() {
-            self.active = Some((DataFrameOp::StreamReset, reset, 0));
-        } else if let Some(tel) = self.pending_telemetry.take() {
-            self.active = Some((DataFrameOp::PathTelemetry, tel, 0));
-        } else if let Some(snew) = self.pending_stream_new.take() {
-            self.active = Some((DataFrameOp::StreamNew, snew, 0));
-        } else if let Some(tail) = self.pending_tail.take() {
-            let tail_op = DataFrameOp::from_u8(tail[0]).unwrap_or(DataFrameOp::StreamAppend);
-            self.active = Some((tail_op, tail, 0));
-        } else {
-            return false;
-        }
-        true
-    }
-
-    /// Flush as many bytes as `writer` accepts without blocking. Returns `Ok(true)` when the
-    /// outbox is completely drained, or `Ok(false)` on [`io::ErrorKind::WouldBlock`].
-    ///
-    /// # Errors
-    /// Propagates non-`WouldBlock` / non-`Interrupted` write errors.
-    pub fn flush<W: Write>(&mut self, writer: &mut W) -> io::Result<bool> {
-        loop {
-            if !self.promote_next() {
-                return Ok(true);
-            }
-            let Some((_, bytes, offset)) = self.active.as_mut() else {
-                unreachable!("active populated above");
-            };
-            while *offset < bytes.len() {
-                match writer.write(&bytes[*offset..]) {
-                    Ok(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "data_fd write returned 0 bytes",
-                        ));
-                    }
-                    Ok(n) => *offset += n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                    Err(e) => return Err(e),
-                }
-            }
-            self.active = None;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -569,13 +391,9 @@ mod tests {
             DataFrame::decode_payload(OP_STREAM_RESET, &[0u8; 3]),
             Err(DataFrameError::BadResetLen(3))
         );
-        // 4-byte legacy STREAM_RESET decodes cleanly with stream_id = 0.
         assert_eq!(
             DataFrame::decode_payload(OP_STREAM_RESET, &42u32.to_le_bytes()),
-            Ok(DataFrame::StreamReset {
-                stream_id: 0,
-                error_code: 42,
-            })
+            Err(DataFrameError::BadResetLen(4))
         );
 
         let mut bad_hdr = [0u8; 5];
@@ -584,129 +402,5 @@ mod tests {
         let mut cursor = Cursor::new(bad_hdr);
         let err = read_data_frame(&mut cursor).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    /// Writer that accepts at most `budget` bytes per flush, then returns `WouldBlock`.
-    struct BudgetWriter {
-        budget: usize,
-        out: Vec<u8>,
-    }
-
-    impl Write for BudgetWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.budget == 0 {
-                return Err(io::Error::from(io::ErrorKind::WouldBlock));
-            }
-            let n = buf.len().min(self.budget);
-            self.budget -= n;
-            self.out.extend_from_slice(&buf[..n]);
-            Ok(n)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn outbox_preserves_in_progress_frame_evicts_unstarted_and_orders_reset_after_active() {
-        let mut outbox = DataFrameOutbox::new();
-        let f1 = DataFrame::StreamNew(vec![0x11; 20]);
-        let f2 = DataFrame::StreamAppend(vec![0x22; 12]);
-        let f3 = DataFrame::StreamAppend(vec![0x33; 12]);
-        let rst = DataFrame::StreamReset {
-            stream_id: 14,
-            error_code: 7,
-        };
-        let f4 = DataFrame::StreamNew(vec![0x44; 16]);
-
-        outbox.push(&f1).expect("push f1");
-        let mut sink = BudgetWriter {
-            budget: 7, // partial write into f1 (25 bytes total)
-            out: Vec::new(),
-        };
-        assert!(!outbox.flush(&mut sink).expect("partial flush"));
-        assert_eq!(sink.out.len(), 7);
-
-        // Push f2, then f3 (f2 is evicted because it never started writing; f1 stays intact).
-        outbox.push(&f2).expect("push f2");
-        outbox.push(&f3).expect("push f3");
-        assert_eq!(outbox.evicted_count(), 1);
-
-        // Push STREAM_RESET (evicts unstarted f3, queues strictly AFTER in-progress f1!), then f4.
-        outbox.push(&rst).expect("push rst");
-        assert_eq!(outbox.evicted_count(), 2);
-        outbox.push(&f4).expect("push f4");
-
-        // Drain completely and verify exact frame sequence: [f1, rst, f4] with ZERO mid-frame corruption!
-        sink.budget = usize::MAX;
-        assert!(outbox.flush(&mut sink).expect("drain flush"));
-        assert!(!outbox.has_pending());
-
-        let mut cursor = Cursor::new(sink.out);
-        assert_eq!(read_data_frame(&mut cursor).expect("f1"), f1);
-        assert_eq!(read_data_frame(&mut cursor).expect("rst"), rst);
-        assert_eq!(read_data_frame(&mut cursor).expect("f4"), f4);
-        assert_eq!(cursor.position() as usize, cursor.into_inner().len());
-    }
-
-    #[test]
-    fn outbox_preserves_stream_new_before_append_telemetry_and_evicts_unstarted_active() {
-        // 1. StreamAppend & PathTelemetry must NEVER overwrite an unstarted StreamNew(GOP 15)!
-        let mut outbox = DataFrameOutbox::new();
-        let g14 = DataFrame::StreamNew(vec![0x14; 20]);
-        let g15_new = DataFrame::StreamNew(vec![0x15; 16]);
-        let g15_p1 = DataFrame::StreamAppend(vec![0x51; 10]);
-        let tel = DataFrame::PathTelemetry(PathTelemetry {
-            srtt_us: 8_000,
-            cwnd_bytes: 32_768,
-            lost_packets: 1,
-            max_datagram_payload: 1_414,
-            tx_queue_age_ms: 5,
-            flags: 0,
-            pacing_rate_kbps: 20_000,
-        });
-
-        outbox.push(&g14).expect("g14");
-        let mut sink = BudgetWriter {
-            budget: 5, // partially write g14
-            out: Vec::new(),
-        };
-        assert!(!outbox.flush(&mut sink).expect("partial"));
-        outbox.push(&g15_new).expect("g15_new");
-        outbox.push(&g15_p1).expect("g15_p1");
-        outbox.push(&tel).expect("tel");
-
-        sink.budget = usize::MAX;
-        assert!(outbox.flush(&mut sink).expect("drain"));
-        let mut cursor = Cursor::new(sink.out);
-        assert_eq!(read_data_frame(&mut cursor).expect("g14"), g14);
-        assert_eq!(read_data_frame(&mut cursor).expect("tel"), tel);
-        assert_eq!(read_data_frame(&mut cursor).expect("g15_new"), g15_new);
-        assert_eq!(read_data_frame(&mut cursor).expect("g15_p1"), g15_p1);
-        assert_eq!(cursor.position() as usize, cursor.into_inner().len());
-
-        // 2. When 0 bytes of a huge queued frame have been written (`offset == 0`), StreamReset
-        //    must evict it immediately instead of flushing the cancelled frame!
-        let mut outbox2 = DataFrameOutbox::new();
-        let huge_cancelled = DataFrame::StreamNew(vec![0xAA; 1024]);
-        let rst = DataFrame::StreamReset {
-            stream_id: 99,
-            error_code: 1,
-        };
-        outbox2.push(&huge_cancelled).expect("push huge");
-        let mut blocked = BudgetWriter {
-            budget: 0, // 0 bytes written -> WouldBlock with offset == 0!
-            out: Vec::new(),
-        };
-        assert!(!outbox2.flush(&mut blocked).expect("blocked"));
-        outbox2.push(&rst).expect("push reset");
-        assert_eq!(outbox2.evicted_count(), 1);
-
-        blocked.budget = usize::MAX;
-        assert!(outbox2.flush(&mut blocked).expect("flush reset only"));
-        let mut c2 = Cursor::new(blocked.out);
-        assert_eq!(read_data_frame(&mut c2).expect("only reset"), rst);
-        assert_eq!(c2.position() as usize, c2.into_inner().len());
     }
 }

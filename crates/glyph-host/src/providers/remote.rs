@@ -6,7 +6,7 @@
 //! `RemoteStreamClient`'s background threads so the compositor UI thread never decodes frames or
 //! blocks on peer I/O. `StageApp::drain_remote_stream_events()` drains batches **before**
 //! `upload_provider_pixels()` (fixing the final-frame idle strand), uploads `Vec<PixelBatch>`
-//! atomically in FIFO order, and replenishes `Credit` immediately after upload.
+//! atomically in FIFO order, and emits cumulative `BatchAck` immediately after upload.
 
 use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
@@ -15,8 +15,8 @@ use std::sync::Arc;
 use glyph_port::remote::{validate_remote_addr, RemoteStreamClient, RemoteStreamEvent};
 use glyph_port::{
     ColorSpace, CompositorMessage, ContentKind, ExternalTextureDesc, PixelBatch, PixelFormat,
-    RemotePacket, SurfaceMessage, SurfaceMeta, SurfaceProvider, DEFAULT_CREDIT_WINDOW_DESKTOP,
-    DEFAULT_SCALE_FP8, MAX_RING_DIM,
+    RemotePacket, SurfaceMessage, SurfaceMeta, SurfaceProvider, DEFAULT_INFLIGHT_WINDOW_DESKTOP,
+    DEFAULT_SCALE_FP8, MAX_RING_DIM, MAX_SCALE_FP8, MIN_SCALE_FP8,
 };
 use glyph_wm::SurfaceId;
 
@@ -75,9 +75,10 @@ pub struct RemoteStreamProvider {
     last_configure_serial: u64,
     last_visible_sent: Option<bool>,
     last_pace_hz_sent: Option<u16>,
-    peer_credit_window: u16,
+    peer_inflight_window: u16,
     peer_max_dim: u32,
     awaiting_full: bool,
+    dropped_max_ack: Option<u64>,
     connected: bool,
     meta_dirty: bool,
     registered_emitted: bool,
@@ -114,9 +115,10 @@ impl RemoteStreamProvider {
             last_configure_serial: 0,
             last_visible_sent: None,
             last_pace_hz_sent: None,
-            peer_credit_window: DEFAULT_CREDIT_WINDOW_DESKTOP,
+            peer_inflight_window: DEFAULT_INFLIGHT_WINDOW_DESKTOP,
             peer_max_dim: MAX_RING_DIM,
             awaiting_full: false,
+            dropped_max_ack: None,
             connected: false,
             meta_dirty: false,
             registered_emitted: false,
@@ -147,6 +149,7 @@ impl RemoteStreamProvider {
 
     /// Attach to an already-connected `UnixStream` (such as an in-place upgraded `data.sock`
     /// stream from `agent-busd`).
+    #[cfg(test)]
     pub fn from_unix_stream(
         surface_id: SurfaceId,
         texture_id: u64,
@@ -156,6 +159,26 @@ impl RemoteStreamProvider {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
         let client = RemoteStreamClient::from_unix_stream(stream, label.clone(), wake)?;
+        Ok(Self::from_client(
+            surface_id, texture_id, label, title, client,
+        ))
+    }
+
+    /// Dial a Unix stream (e.g. `<bus_dir>/data.sock`) on a background thread so Stage's UI
+    /// thread never blocks on bus/peer handshakes; the window opens immediately and unregisters
+    /// itself if the dial fails or ends.
+    pub fn connect_via_opener<F>(
+        surface_id: SurfaceId,
+        texture_id: u64,
+        label: String,
+        title: Option<String>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        opener: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce() -> Result<UnixStream, String> + Send + 'static,
+    {
+        let client = RemoteStreamClient::from_unix_opener_background(label.clone(), wake, opener)?;
         Ok(Self::from_client(
             surface_id, texture_id, label, title, client,
         ))
@@ -217,12 +240,20 @@ impl RemoteStreamProvider {
         }
     }
 
+    fn record_dropped_ack(&mut self, ack: Option<u64>) {
+        if let Some(a) = ack {
+            self.dropped_max_ack = Some(self.dropped_max_ack.map_or(a, |cur| cur.max(a)));
+        }
+    }
+
     fn request_full_once(&mut self, reason: String) {
         if self.awaiting_full {
             return;
         }
         self.awaiting_full = true;
-        self.pending_batches.clear();
+        while let Some(old) = self.pending_batches.pop_front() {
+            self.record_dropped_ack(old.ack_configure);
+        }
         self.send(RemotePacket::RequestFull { reason });
     }
 
@@ -257,12 +288,12 @@ impl RemoteStreamProvider {
                 }
                 RemoteStreamEvent::Hello {
                     meta,
-                    credit_window,
+                    inflight_window,
                     max_dim,
                     ..
                 } => {
-                    if credit_window > 0 {
-                        self.peer_credit_window = credit_window;
+                    if inflight_window > 0 {
+                        self.peer_inflight_window = inflight_window;
                     }
                     if max_dim > 0 {
                         self.peer_max_dim = max_dim.min(MAX_RING_DIM);
@@ -276,6 +307,9 @@ impl RemoteStreamProvider {
                     Ok(()) => {
                         if batch.full_frame {
                             let mut max_ack = batch.ack_configure;
+                            if let Some(a) = self.dropped_max_ack.take() {
+                                max_ack = Some(max_ack.map_or(a, |cur| cur.max(a)));
+                            }
                             for old in self.pending_batches.drain(..) {
                                 if let Some(a) = old.ack_configure {
                                     max_ack = Some(max_ack.map_or(a, |cur| cur.max(a)));
@@ -286,9 +320,12 @@ impl RemoteStreamProvider {
                             self.pending_batches.push_back(batch);
                         } else if !self.awaiting_full {
                             self.pending_batches.push_back(batch);
+                        } else {
+                            self.record_dropped_ack(batch.ack_configure);
                         }
                     }
                     Err(err) => {
+                        self.record_dropped_ack(batch.ack_configure);
                         log::warn!("glyph-host: remote stream {} bad batch: {err}", self.addr);
                         self.request_full_once(format!("invalid_batch: {err}"));
                     }
@@ -307,7 +344,8 @@ impl RemoteStreamProvider {
 
     /// Upload all pending [`PixelBatch`]es in strict FIFO order through `upload(texture_id, batch)`,
     /// enforcing strict `surface_gen` / geometry / format guards before touching the GPU texture,
-    /// arming `PixelSurface` commit on success, and replenishing `Credit` right after upload.
+    /// arming `PixelSurface` commit on success, and emitting cumulative `BatchAck` right after
+    /// upload.
     ///
     /// On any patch mismatch or compositor rejection, drops remaining stale patches without
     /// partial upload and sends rate-limited `RequestFull`.
@@ -349,21 +387,22 @@ impl RemoteStreamProvider {
 
             if upload(tex_id, &batch) {
                 self.active_state = Some(expected);
-                self.shown_scale_fp8 = batch.scale_fp8;
+                self.shown_scale_fp8 = batch.scale_fp8.clamp(MIN_SCALE_FP8, MAX_SCALE_FP8);
                 self.pixels.mark_batch_presented(&batch);
                 self.awaiting_full = false;
                 uploaded_count = uploaded_count.saturating_add(1);
                 last_uploaded_seq = batch.batch_seq;
             } else {
+                self.record_dropped_ack(batch.ack_configure);
                 mismatch_reason = Some("compositor_upload_rejected".to_owned());
                 break;
             }
         }
 
         if uploaded_count > 0 {
-            self.send(RemotePacket::Credit {
-                add: uploaded_count,
+            self.send(RemotePacket::BatchAck {
                 last_batch_seq: last_uploaded_seq,
+                window: None,
             });
         }
         if let Some(reason) = mismatch_reason {
@@ -460,10 +499,11 @@ impl SurfaceProvider for RemoteStreamProvider {
     /// of cropping to the top-left quadrant in `stage_quad.wgsl`.
     fn external_texture(&self) -> Option<ExternalTextureDesc> {
         let mut desc = self.pixels.external_texture()?;
-        if self.shown_scale_fp8 == DEFAULT_SCALE_FP8 || self.shown_scale_fp8 == 0 {
+        let scale_fp8 = self.shown_scale_fp8.clamp(MIN_SCALE_FP8, MAX_SCALE_FP8);
+        if scale_fp8 == DEFAULT_SCALE_FP8 {
             return Some(desc);
         }
-        let scale = f64::from(self.shown_scale_fp8) / 256.0;
+        let scale = f64::from(scale_fp8) / 256.0;
         let c = self.pixels.expect_px();
         if c.0 > 0 && c.1 > 0 {
             let px = |l: u32| {
@@ -500,7 +540,7 @@ mod tests {
     use glyph_port::remote::{encode_rle4, read_packet, write_packet};
     use glyph_port::{
         FrameEncoding, Modifiers, PixelFormat, SurfaceInput, TileBatch, TileRect,
-        DEFAULT_CREDIT_WINDOW_DESKTOP, MAX_RING_DIM, REMOTE_PROTOCOL_VERSION,
+        DEFAULT_INFLIGHT_WINDOW_DESKTOP, MAX_RING_DIM, REMOTE_PROTOCOL_VERSION,
     };
     use glyph_wm::{ConfigureSerial, WindowConfigure, WindowStateFlags};
 
@@ -571,7 +611,7 @@ mod tests {
                         title: "remote plasma".to_owned(),
                         ..SurfaceMeta::default()
                     },
-                    credit_window: DEFAULT_CREDIT_WINDOW_DESKTOP,
+                    inflight_window: DEFAULT_INFLIGHT_WINDOW_DESKTOP,
                     max_dim: MAX_RING_DIM,
                 },
             )
@@ -686,9 +726,9 @@ mod tests {
             height: 240,
             scale_fp8: DEFAULT_SCALE_FP8,
         }));
-        assert!(got.contains(&RemotePacket::Credit {
-            add: 1,
-            last_batch_seq: 11
+        assert!(got.contains(&RemotePacket::BatchAck {
+            last_batch_seq: 11,
+            window: None,
         }));
         assert!(got.contains(&RemotePacket::Pong { nonce: 5 }));
         assert!(got.iter().any(|p| matches!(p, RemotePacket::Input { .. })));
@@ -766,19 +806,19 @@ mod tests {
             )
             .expect("full gen 2");
 
-            // Wait until host replenishes Credit for batch 1 before sending stale gen 1 patch.
+            // Wait until host sends BatchAck for batch 1 before sending stale gen 1 patch.
             let mut seen = Vec::new();
             loop {
-                let pkt = read_packet(&mut server_sock).expect("read credit");
-                let got_credit = matches!(
+                let pkt = read_packet(&mut server_sock).expect("read batch ack");
+                let got_ack = matches!(
                     pkt,
-                    RemotePacket::Credit {
+                    RemotePacket::BatchAck {
                         last_batch_seq: 1,
                         ..
                     }
                 );
                 seen.push(pkt);
-                if got_credit {
+                if got_ack {
                     break;
                 }
             }

@@ -66,27 +66,11 @@ fn srgb_channel_to_linear(c: f32) -> f32 {
     return pow((c + 0.055) / 1.055, 2.4);
 }
 
-fn linear_channel_to_srgb(l: f32) -> f32 {
-    let x = max(l, 0.0);
-    if x <= 0.0031308 {
-        return x * 12.92;
-    }
-    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
-}
-
 fn srgb_to_linear3(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
         srgb_channel_to_linear(c.x),
         srgb_channel_to_linear(c.y),
         srgb_channel_to_linear(c.z),
-    );
-}
-
-fn linear_to_srgb3(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        linear_channel_to_srgb(c.x),
-        linear_channel_to_srgb(c.y),
-        linear_channel_to_srgb(c.z),
     );
 }
 
@@ -132,16 +116,28 @@ fn fs_quad_nv12(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    var tex_px = max(draw.aux.xy, vec2<f32>(1.0));
+    let tex_px = max(draw.aux.xy, vec2<f32>(1.0));
     let expect_px = select(tex_px, draw.aux.zw, draw.aux.z > 0.0 && draw.aux.w > 0.0);
-    var texel = in.uv * expect_px;
+    let texel = in.uv * expect_px;
     var covered = texel.x < tex_px.x && texel.y < tex_px.y;
+    var y_coord = texel / tex_px;
+    var uv_coord = y_coord;
     if (flags & FLAG_SRC_RECT) != 0u {
         let origin = draw.aux.xy;
         let size = max(draw.aux.zw, vec2<f32>(1.0 / 256.0));
-        let inset = min(vec2<f32>(0.5), 0.5 * size);
-        texel = clamp(origin + in.uv * size, origin + inset, origin + size - inset);
-        tex_px = max(vec2<f32>(textureDimensions(y_tex)), vec2<f32>(1.0));
+        let y_dims = max(vec2<f32>(textureDimensions(y_tex)), vec2<f32>(1.0));
+        let uv_dims = max(vec2<f32>(textureDimensions(uv_tex)), vec2<f32>(1.0));
+        let y_inset = min(vec2<f32>(0.5), 0.5 * size);
+        let y_texel = clamp(origin + in.uv * size, origin + y_inset, origin + size - y_inset);
+        y_coord = y_texel / y_dims;
+        let crop_origin = origin / y_dims;
+        let crop_size = size / y_dims;
+        let uv_inset = min(vec2<f32>(0.5) / uv_dims, 0.5 * crop_size);
+        uv_coord = clamp(
+            crop_origin + in.uv * crop_size,
+            crop_origin + uv_inset,
+            crop_origin + crop_size - uv_inset,
+        );
         covered = true;
     }
 
@@ -149,8 +145,7 @@ fn fs_quad_nv12(in: VsOut) -> @location(0) vec4<f32> {
     var rgb_srgb: vec3<f32>;
     var alpha: f32;
     if covered {
-        let uv_coord = texel / tex_px;
-        let y_sample = textureSampleLevel(y_tex, plane_samp, uv_coord, 0.0).r;
+        let y_sample = textureSampleLevel(y_tex, plane_samp, y_coord, 0.0).r;
         let uv_sample = textureSampleLevel(uv_tex, plane_samp, uv_coord, 0.0).rg;
         let full_range = (flags & FLAG_NV12_FULL_RANGE) != 0u;
         rgb_srgb = bt709_to_srgb(y_sample, uv_sample, full_range);

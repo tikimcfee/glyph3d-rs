@@ -2644,6 +2644,16 @@ impl StageCompositor {
                 return false;
             }
         }
+        if batch.full_frame {
+            let rect_bounds: Vec<(u32, u32, u32, u32)> = batch
+                .rects
+                .iter()
+                .map(|r| (r.x, r.y, r.width, r.height))
+                .collect();
+            if !glyph_port::full_frame_covers_surface(batch.width, batch.height, &rect_bounds) {
+                return false;
+            }
+        }
 
         let (format, encoding, force_opaque) =
             Self::pixel_format_to_wgpu(batch.format, batch.premultiplied);
@@ -4794,7 +4804,7 @@ impl StageCompositor {
     }
 
     fn prepare_textures(&mut self, device: &wgpu::Device, plan: &Plan) {
-        for cmd in plan.world.iter().chain(&plan.popups) {
+        for cmd in &plan.world {
             if let Cmd::Quad { texture, .. } | Cmd::PopupQuad { texture, .. } = cmd {
                 if let Some(t) = self.textures.get_mut(texture) {
                     if t.bind_group.is_none() {

@@ -1,7 +1,7 @@
 //! Deterministic, zero-sleep Stage integration tests for Phase 2c (`Stage DirtyTiles v2` +
 //! `data.sock` plumbing):
 //! - `M9` final-frame idle strand fix: 4-rect `TileBatch` followed by silence renders all 4 rects
-//!   on Tick `N` itself (drained before `upload_provider_pixels`, `Credit` sent right after upload).
+//!   on Tick `N` itself (drained before `upload_provider_pixels`, `BatchAck` sent right after upload).
 //! - Retina `2x` (`scale_fp8 = 512`) GPU rendering without top-left quadrant crop + stale
 //!   `surface_gen` patch rejection without partial upload triggering `RequestFull`.
 //! - Generalized `sync_provider_visibility` & `sync_provider_pace_hz` pausing hidden remote
@@ -19,7 +19,7 @@ use glyph_compose::StageCompositor;
 use glyph_port::remote::{encode_deflate, read_packet, write_packet};
 use glyph_port::{
     ColorSpace, FrameEncoding, PixelFormat, RemotePacket, SurfaceMeta, SurfaceProvider as _,
-    TileBatch, TileRect, DEFAULT_CREDIT_WINDOW_DESKTOP, DEFAULT_SCALE_FP8, MAX_RING_DIM,
+    TileBatch, TileRect, DEFAULT_INFLIGHT_WINDOW_DESKTOP, DEFAULT_SCALE_FP8, MAX_RING_DIM,
     REMOTE_PROTOCOL_VERSION,
 };
 use glyph_wm::{SplitPlacement, SurfaceId, WmAction};
@@ -98,7 +98,7 @@ fn attach_remote_unix(
 }
 
 /// Phase 2c Check (2) — `M9` final-frame idle strand fix:
-/// A 4-rect `TileBatch` followed by complete silence MUST upload, replenish `Credit`, commit,
+/// A 4-rect `TileBatch` followed by complete silence MUST upload, send `BatchAck`, commit,
 /// damage the output, and render ALL 4 updated rects on **Tick `N`** (zero stranding!).
 #[test]
 fn m9_four_rect_tile_batch_followed_by_silence_renders_on_same_tick_n() {
@@ -181,13 +181,13 @@ fn m9_four_rect_tile_batch_followed_by_silence_renders_on_same_tick_n() {
     clock += Duration::from_millis(16);
     let _ = app.tick_frame_with_gpu(clock, &gpu);
 
-    // Wait for Credit(1, seq=1) on server side to confirm batch 1 uploaded.
+    // Wait for BatchAck(seq=1) on server side to confirm batch 1 uploaded.
     loop {
         if matches!(
-            read_packet(&mut server_sock).expect("read credit 1"),
-            RemotePacket::Credit {
-                add: 1,
+            read_packet(&mut server_sock).expect("read batch ack 1"),
+            RemotePacket::BatchAck {
                 last_batch_seq: 1,
+                ..
             }
         ) {
             break;
@@ -263,7 +263,7 @@ fn m9_four_rect_tile_batch_followed_by_silence_renders_on_same_tick_n() {
     let _ = app.tick_frame_with_gpu(clock, &gpu);
 
     // M9 invariant: pending_batches is ALREADY drained & uploaded on Tick N (NOT stranded!),
-    // Credit(1, seq=2) is ALREADY sent, and output is marked dirty on Tick N!
+    // BatchAck(seq=2) is ALREADY sent, and output is marked dirty on Tick N!
     let pending = match app.providers.get(&sid) {
         Some(HostProvider::RemoteStream(r)) => r.pending_batch_count(),
         _ => panic!("remote provider"),
@@ -278,10 +278,10 @@ fn m9_four_rect_tile_batch_followed_by_silence_renders_on_same_tick_n() {
     );
     loop {
         if matches!(
-            read_packet(&mut server_sock).expect("read credit 2"),
-            RemotePacket::Credit {
-                add: 1,
+            read_packet(&mut server_sock).expect("read batch ack 2"),
+            RemotePacket::BatchAck {
                 last_batch_seq: 2,
+                ..
             }
         ) {
             break;
@@ -666,7 +666,7 @@ fn dial_data_socket_in_place_upgrade_preserves_pipelined_tile_batch() {
                     title: "Pipelined Remote".to_owned(),
                     ..SurfaceMeta::default()
                 },
-                credit_window: DEFAULT_CREDIT_WINDOW_DESKTOP,
+                inflight_window: DEFAULT_INFLIGHT_WINDOW_DESKTOP,
                 max_dim: MAX_RING_DIM,
             },
         )
@@ -736,4 +736,51 @@ fn dial_data_socket_in_place_upgrade_preserves_pipelined_tile_batch() {
     assert_eq!(uploaded.len(), 1);
     assert_eq!(uploaded[0].rects[0].data, [12, 34, 56, 255].repeat(16));
     server.join().expect("server join");
+}
+
+/// `I5` total-deadline regression test: a peer that dribbles 1 byte every 80 ms without `\n`
+/// MUST fail within the single total deadline (`200 ms`), never resetting a per-byte timer!
+#[test]
+fn dial_data_socket_enforces_total_deadline_against_byte_dribbling_peer() {
+    use super::remote_stream::dial_data_socket_with_timeout;
+
+    let dir = private_dir("data-sock-dribble");
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).expect("0700");
+    let sock_path = dir.0.join("data.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind");
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).expect("0600");
+
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let srv = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(conn.try_clone().expect("clone"));
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        // Dribble 1 byte every 80 ms: per-byte timeout would wait 10+ seconds, total 200 ms cap
+        // must abort after ~200 ms!
+        for _ in 0..40 {
+            if conn.write_all(b"{").is_err() {
+                break;
+            }
+            if stop_rx.recv_timeout(Duration::from_millis(80)).is_ok() {
+                break;
+            }
+        }
+    });
+
+    let t0 = Instant::now();
+    let err = dial_data_socket_with_timeout(
+        &sock_path,
+        "node-1",
+        "stage.tiles/v1",
+        Duration::from_millis(200),
+    )
+    .expect_err("dribbling peer must time out under total deadline");
+    let elapsed = t0.elapsed();
+    let _ = stop_tx.send(());
+    let _ = srv.join();
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "total deadline must cap dribbling peer (~200 ms), took {elapsed:?} (err: {err})"
+    );
 }
