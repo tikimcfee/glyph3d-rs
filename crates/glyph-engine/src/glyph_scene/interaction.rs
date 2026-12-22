@@ -10,7 +10,7 @@ impl GlyphScene {
         self.fly.pitch = pitch;
         self.fly.vel = Vec3::ZERO;
         self.fly.keys = 0;
-        log::info!(
+        log::debug!(
             "cam pose: eye=({:.2},{:.2},{:.2}) yaw={yaw:.4} pitch={pitch:.4} (Fly)",
             eye[0],
             eye[1],
