@@ -4,7 +4,7 @@
 //! inheriting `O_NOFOLLOW` `0700` parent checks, kernel peer-UID verification, single total
 //! handshake deadlines, and chunk-safe `SCM_RIGHTS` line reassembly (`A-B2`, `A-B3`, `A-B4`).
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -47,6 +47,13 @@ impl DataSockListener {
     ///
     /// # Errors
     /// Returns an error if `data.sock` fails verification, is unreachable, or refuses registration.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "used by platform-neutral multi-monitor worker (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+        )
+    )]
     pub fn register(
         data_sock_path: &Path,
         capability: &str,
@@ -54,6 +61,30 @@ impl DataSockListener {
         paired_control: bool,
         max_channels: usize,
     ) -> Result<Self, String> {
+        Self::register_or_stop(
+            data_sock_path,
+            capability,
+            modes,
+            paired_control,
+            max_channels,
+            None,
+        )?
+        .ok_or_else(|| "listener registration interrupted".to_owned())
+    }
+
+    /// Like [`Self::register`], returning `Ok(None)` immediately if `stop_fd` becomes readable
+    /// while waiting for `agent-busd`'s registration ack.
+    ///
+    /// # Errors
+    /// Returns an error if `data.sock` fails verification, is unreachable, or refuses registration.
+    pub fn register_or_stop(
+        data_sock_path: &Path,
+        capability: &str,
+        modes: &[&str],
+        paired_control: bool,
+        max_channels: usize,
+        stop_fd: Option<RawFd>,
+    ) -> Result<Option<Self>, String> {
         let parsed_modes = modes
             .iter()
             .map(|m| parse_mode(m))
@@ -66,31 +97,22 @@ impl DataSockListener {
             allow_hosts: None,
             meta: None,
         };
-        let inner = WireDataSockListener::register(data_sock_path, params, HANDSHAKE_TIMEOUT)
-            .map_err(|e| format!("{e}"))?;
-        Ok(Self { inner })
-    }
-
-    /// Capability name held by this listener.
-    #[must_use]
-    pub fn capability(&self) -> &str {
-        self.inner.capability()
-    }
-
-    /// Block until `agent-busd` delivers the next incoming peer channel.
-    ///
-    /// # Errors
-    /// Returns [`AcceptError::BusClosed`] on EOF/socket error and [`AcceptError::BadDelivery`] on
-    /// a single malformed notice or wrong FD count so the caller can keep listening (D7).
-    pub fn accept(&mut self) -> Result<(ListenerAcceptNotice, Vec<OwnedFd>), AcceptError> {
-        self.inner.accept()
+        WireDataSockListener::register_or_stop(data_sock_path, params, HANDSHAKE_TIMEOUT, stop_fd)
+            .map(|opt| opt.map(|inner| Self { inner }))
+            .map_err(|e| format!("{e}"))
     }
 
     /// Wait up to `timeout` using `poll(2)` for one incoming peer channel on this listener.
     ///
     /// # Errors
     /// Returns an error on `poll(2)` failure, EOF, or malformed delivery.
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "used by platform-neutral multi-monitor worker (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+        )
+    )]
     pub fn accept_timeout(
         &mut self,
         timeout: Duration,
@@ -98,6 +120,17 @@ impl DataSockListener {
         self.inner
             .accept_timeout(timeout)
             .map_err(|e| e.to_string())
+    }
+
+    /// Wait for either an incoming peer channel OR `stop_fd` becoming readable (zero timers).
+    ///
+    /// # Errors
+    /// Returns [`AcceptError::BusClosed`] or [`AcceptError::BadDelivery`].
+    pub fn accept_or_stop(
+        &mut self,
+        stop_fd: RawFd,
+    ) -> Result<Option<(ListenerAcceptNotice, Vec<OwnedFd>)>, AcceptError> {
+        self.inner.accept_or_stop(stop_fd)
     }
 }
 

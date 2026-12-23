@@ -26,6 +26,52 @@ use glyph_media::{
 
 use crate::data_sock::open_split_stream;
 
+/// Platform-neutral active audio capture handle stopped cleanly on worker exit.
+pub trait AudioCaptureHandle: Send {
+    fn stop(self: Box<Self>);
+}
+
+struct TestToneCaptureHandle {
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl AudioCaptureHandle for TestToneCaptureHandle {
+    fn stop(mut self: Box<Self>) {
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn spawn_test_tone_capture(
+    tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
+    stop: Arc<AtomicBool>,
+) -> Result<Box<dyn AudioCaptureHandle>, String> {
+    let join = thread::Builder::new()
+        .name("g3d-desk-rt-tone".to_owned())
+        .spawn(move || generate_test_tone(tx, stop))
+        .map_err(|e| format!("spawn test-tone thread: {e}"))?;
+    Ok(Box::new(TestToneCaptureHandle { join: Some(join) }))
+}
+
+fn spawn_system_audio_capture(
+    tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
+    stop: Arc<AtomicBool>,
+) -> Result<Box<dyn AudioCaptureHandle>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(crate::linux::spawn_pipewire_audio_capture(
+            tx, stop,
+        )?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Phase 3 wires ScreenCaptureKit audio capture on macOS; fall back cleanly to synthetic
+        // tone on non-Linux hosts in the interim.
+        spawn_test_tone_capture(tx, stop)
+    }
+}
+
 /// Run one ephemeral `stage.desk.rt/v1` audio worker session until the viewer disconnects.
 ///
 /// # Errors
@@ -130,35 +176,10 @@ pub fn run_rt_audio_worker(
 
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<[f32; AUDIO_FRAME_FLOATS]>(16);
 
-    #[cfg(target_os = "linux")]
-    let mut pw_handle = None;
-    let mut tone_join = if test_tone {
-        let tone_stop = Arc::clone(&stop);
-        Some(
-            thread::Builder::new()
-                .name("g3d-desk-rt-tone".to_owned())
-                .spawn(move || generate_test_tone(pcm_tx, tone_stop))
-                .map_err(|e| format!("spawn test-tone thread: {e}"))?,
-        )
+    let capture_handle: Box<dyn AudioCaptureHandle> = if test_tone {
+        spawn_test_tone_capture(pcm_tx, Arc::clone(&stop))?
     } else {
-        #[cfg(target_os = "linux")]
-        {
-            pw_handle = Some(crate::linux::spawn_pipewire_audio_capture(
-                pcm_tx,
-                Arc::clone(&stop),
-            )?);
-            None
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let tone_stop = Arc::clone(&stop);
-            Some(
-                thread::Builder::new()
-                    .name("g3d-desk-rt-tone".to_owned())
-                    .spawn(move || generate_test_tone(pcm_tx, tone_stop))
-                    .map_err(|e| format!("spawn fallback test-tone thread: {e}"))?,
-            )
-        }
+        spawn_system_audio_capture(pcm_tx, Arc::clone(&stop))?
     };
 
     log::info!(
@@ -208,13 +229,7 @@ pub fn run_rt_audio_worker(
     }
 
     stop.store(true, Ordering::Release);
-    #[cfg(target_os = "linux")]
-    if let Some(h) = pw_handle.take() {
-        h.stop();
-    }
-    if let Some(j) = tone_join.take() {
-        let _ = j.join();
-    }
+    capture_handle.stop();
     let _ = ctrl_writer.shutdown(Shutdown::Both);
     if let Ok(w) = data_writer.lock() {
         let _ = w.shutdown(Shutdown::Both);

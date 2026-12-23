@@ -14,7 +14,9 @@
 //!   recovers gradually once clear.
 
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -22,10 +24,14 @@ use std::time::{Duration, Instant};
 
 use agent_dp_wire::{read_data_frame, write_data_frame, DataFrame, PathTelemetry};
 use glyph_media::{
-    read_ctrl_msg, write_ctrl_msg, CodecId, DeskMonitorSpec, MediaColorInfo, MediaEncoder,
-    MediaEncoderConfig, MediaFrameInput, MediaGopSender, PairedControlMsg,
+    create_media_encoder, read_ctrl_msg, write_ctrl_msg, CodecId, DeskMonitorSpec, MediaColorInfo,
+    MediaEncoder, MediaEncoderConfig, MediaFrameInput, MediaGopSender, PairedControlMsg,
 };
 use glyph_port::{ContentKind, SurfaceInput, SurfaceMeta};
+use local_sock::SelfPipe;
+
+use crate::data_sock::DataSockListener;
+use crate::hostname_short;
 
 /// Latest-wins 1-slot capture mailbox: overwrites any un-encoded frame immediately so capture
 /// latency never builds a queue behind NVENC or the network.
@@ -683,6 +689,360 @@ pub fn run_desk_session(
     Ok(())
 }
 
+/// Geometry and placement metadata for one captured OS monitor.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeskMonitorInfo {
+    pub width: u16,
+    pub height: u16,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Configuration for [`run_multi_monitor_desk_worker`].
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+    )
+)]
+#[derive(Clone, Debug)]
+pub struct MultiMonitorWorkerConfig {
+    pub virtual_output: bool,
+    pub caller: String,
+    pub data_sock_path: PathBuf,
+    pub codec_id: CodecId,
+    pub target_fps: u16,
+    pub bitrate_kbps: u32,
+    pub min_bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
+}
+
+/// Platform-specific desktop capture and input backend driving [`run_multi_monitor_desk_worker`].
+///
+/// Implemented by Linux (`xdg-desktop-portal` + PipeWire + EIS) today and macOS
+/// (`ScreenCaptureKit` + `CoreGraphics`) in Phase 3, keeping all sibling-monitor listener
+/// registration, caller verification (`m3`), codec auto-upgrade, and session teardown in ONE
+/// platform-neutral implementation.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+    )
+)]
+pub trait DeskHostBackend: Send + Sync {
+    /// Captured monitor descriptors (`monitors.len() >= 1`).
+    fn monitors(&self) -> &[DeskMonitorInfo];
+    /// Frame mailbox for monitor `idx`.
+    fn mailbox(&self, idx: usize) -> Arc<FrameMailbox>;
+    /// Input sink for monitor `idx` (or [`NullInputSink`] if view-only).
+    fn input_sink(&self, idx: usize) -> Box<dyn InputSink>;
+    /// Optional dynamic virtual-monitor resize callback for monitor `0`.
+    fn virtual_resize_callback(&self) -> Option<ResizeCallback>;
+    /// Disconnect capture stream `idx` once its pane closes.
+    fn disconnect_monitor(&self, idx: usize);
+}
+
+/// Choose the effective hardware codec for a capture of size `w x h`, automatically upgrading
+/// H.264 to HEVC when either dimension exceeds H.264's 4096 px profile limit.
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+    )
+)]
+#[must_use]
+pub fn effective_codec_for_size(codec_id: CodecId, w: u16, h: u16) -> CodecId {
+    if codec_id == CodecId::H264AnnexB && (w > 4096 || h > 4096) {
+        log::info!("g3d-desk: capture {w}x{h} exceeds H.264 4096 px limit; auto-upgrading to HEVC");
+        CodecId::HevcAnnexB
+    } else {
+        codec_id
+    }
+}
+
+/// RAII watcher that sets `cancel` if `ctrl_stream` hangs up while waiting on an OS capture
+/// permission/portal dialog (`D5`), waking immediately via [`SelfPipe`] on drop (zero timers).
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "platform-neutral setup hangup watcher (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+    )
+)]
+pub struct CtrlHangupGuard {
+    done: Arc<AtomicBool>,
+    stop_pipe: Arc<SelfPipe>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for CtrlHangupGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        self.stop_pipe.signal();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// Watch `ctrl_stream` for peer hangup (`POLLHUP`/`POLLERR` + `POLLRDHUP` on Linux) until the
+/// returned [`CtrlHangupGuard`] drops.
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "platform-neutral setup hangup watcher (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+    )
+)]
+#[must_use]
+pub fn watch_ctrl_hangup_during_setup(
+    ctrl_stream: &UnixStream,
+    cancel: Arc<AtomicBool>,
+) -> Option<CtrlHangupGuard> {
+    let stop_pipe = Arc::new(SelfPipe::new().ok()?);
+    let cloned = ctrl_stream.try_clone().ok()?;
+    let done = Arc::new(AtomicBool::new(false));
+    let bg_done = Arc::clone(&done);
+    let bg_pipe = Arc::clone(&stop_pipe);
+    let join = thread::Builder::new()
+        .name("g3d-setup-watch".to_owned())
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            let hup_events = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
+            #[cfg(not(target_os = "linux"))]
+            let hup_events = libc::POLLHUP | libc::POLLERR;
+
+            while !bg_done.load(Ordering::Acquire) {
+                let mut fds = [
+                    libc::pollfd {
+                        fd: cloned.as_raw_fd(),
+                        events: hup_events,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: bg_pipe.read_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: `fds` is a valid 2-element `pollfd` array with open descriptors.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if (fds[1].revents & libc::POLLIN) != 0 || bg_done.load(Ordering::Acquire) {
+                    bg_pipe.drain();
+                    break;
+                }
+                if (fds[0].revents & hup_events) != 0 {
+                    cancel.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    Some(CtrlHangupGuard {
+        done,
+        stop_pipe,
+        join: Some(join),
+    })
+}
+
+/// Platform-neutral multi-monitor desktop worker orchestration (`1..N` monitors).
+///
+/// Monitor `0` streams directly on `(ctrl_stream, data_stream)`. For every additional monitor
+/// `1..N`, registers an ephemeral `stage.desk.mon.<pid>.<idx>/v1` listener on `data.sock`
+/// BEFORE sending `DeskMonitors` on Monitor `0`, verifies `notice.caller == cfg.caller` (`m3`)
+/// under a bounded 15 s accept timeout, and keeps the worker alive until every open monitor pane
+/// disconnects.
+///
+/// # Errors
+/// Returns an error if `backend` exposes no monitors or the primary encoder/session fails.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+    )
+)]
+pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
+    backend: Arc<B>,
+    ctrl_stream: UnixStream,
+    data_stream: UnixStream,
+    cfg: MultiMonitorWorkerConfig,
+) -> Result<(), String> {
+    let monitors = backend.monitors().to_vec();
+    if monitors.is_empty() {
+        return Err("desktop capture backend returned zero monitors".to_owned());
+    }
+
+    let host = hostname_short();
+    let pid = std::process::id();
+    let mut sibling_specs = Vec::new();
+    let mut sibling_threads = Vec::new();
+
+    // Register ephemeral per-monitor `data.sock` listeners for monitors `1..N` BEFORE sending
+    // `DeskMonitors` on Monitor 0 so Stage can dial them immediately with zero race.
+    for (idx, mon) in monitors.iter().enumerate().skip(1) {
+        let cap = format!("stage.desk.mon.{pid}.{idx}/v1");
+        match DataSockListener::register(&cfg.data_sock_path, &cap, &["latest_wins"], true, 1) {
+            Ok(mut listener) => {
+                let label = format!("{host} monitor {}", idx + 1);
+                sibling_specs.push(DeskMonitorSpec {
+                    index: idx as u16,
+                    label: label.clone(),
+                    capability: cap.clone(),
+                    width: mon.width,
+                    height: mon.height,
+                    x: mon.x,
+                    y: mon.y,
+                });
+                let mb = backend.mailbox(idx);
+                let backend_cb = Arc::clone(&backend);
+                let sink = backend.input_sink(idx);
+                let eff_codec = effective_codec_for_size(cfg.codec_id, mon.width, mon.height);
+                let expected_caller = cfg.caller.clone();
+                let w = mon.width;
+                let h = mon.height;
+                let target_fps = cfg.target_fps;
+                let bitrate_kbps = cfg.bitrate_kbps;
+                let max_bitrate_kbps = cfg.max_bitrate_kbps;
+                let min_bitrate_kbps = cfg.min_bitrate_kbps;
+                let join = thread::Builder::new()
+                    .name(format!("g3d-desk-mon-{idx}"))
+                    .spawn(move || {
+                        // Bounded accept wait (15 s) and strict caller verification (m3) so an
+                        // unrelated peer cannot hijack a sibling monitor channel.
+                        match listener.accept_timeout(Duration::from_secs(15)) {
+                            Ok(Some((notice, fds))) => {
+                                if notice.caller != expected_caller {
+                                    log::warn!(
+                                        "g3d-desk mon[{idx}] rejected unexpected caller={} (expected={expected_caller})",
+                                        notice.caller
+                                    );
+                                } else {
+                                    let mut it = fds.into_iter();
+                                    if let (Some(c_fd), Some(d_fd)) = (it.next(), it.next()) {
+                                        drop(listener);
+                                        match create_media_encoder(eff_codec) {
+                                            Ok(enc) => {
+                                                let _ = run_desk_session(
+                                                    UnixStream::from(c_fd),
+                                                    UnixStream::from(d_fd),
+                                                    DeskSessionConfig {
+                                                        title: label,
+                                                        codec_id: eff_codec,
+                                                        initial_width: w,
+                                                        initial_height: h,
+                                                        target_fps,
+                                                        initial_bitrate_kbps: bitrate_kbps,
+                                                        max_bitrate_kbps,
+                                                        min_bitrate_kbps,
+                                                        virtual_output: false,
+                                                        max_virtual_dim: 4096,
+                                                        sibling_monitors: Vec::new(),
+                                                    },
+                                                    enc,
+                                                    Arc::clone(&mb),
+                                                    sink,
+                                                    None,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                log::warn!(
+                                                    "g3d-desk mon[{idx}] encoder init: {err}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                log::info!("g3d-desk mon[{idx}] not dialed within 15 s; releasing");
+                            }
+                            Err(err) => {
+                                log::warn!("g3d-desk mon[{idx}] accept failed: {err}");
+                            }
+                        }
+                        mb.close();
+                        backend_cb.disconnect_monitor(idx);
+                    })
+                    .map_err(|e| format!("spawn sibling monitor thread {idx}: {e}"))?;
+                sibling_threads.push(join);
+            }
+            Err(err) => {
+                log::warn!("g3d-desk: failed registering sibling monitor {idx} ({cap}): {err}");
+            }
+        }
+    }
+
+    let m0 = &monitors[0];
+    let eff_codec0 = effective_codec_for_size(cfg.codec_id, m0.width, m0.height);
+    let encoder0 = create_media_encoder(eff_codec0)?;
+    let sink0 = backend.input_sink(0);
+    let on_virtual_resize = backend.virtual_resize_callback();
+
+    let title0 = if cfg.virtual_output {
+        format!("{host} virtual ({})", cfg.caller)
+    } else if monitors.len() > 1 {
+        format!("{host} monitor 1")
+    } else {
+        format!("{host} desktop ({})", cfg.caller)
+    };
+
+    let mb0 = backend.mailbox(0);
+    let res = run_desk_session(
+        ctrl_stream,
+        data_stream,
+        DeskSessionConfig {
+            title: title0,
+            codec_id: eff_codec0,
+            initial_width: m0.width,
+            initial_height: m0.height,
+            target_fps: cfg.target_fps,
+            initial_bitrate_kbps: cfg.bitrate_kbps,
+            max_bitrate_kbps: cfg.max_bitrate_kbps,
+            min_bitrate_kbps: cfg.min_bitrate_kbps,
+            virtual_output: cfg.virtual_output,
+            max_virtual_dim: if eff_codec0 == CodecId::H264AnnexB {
+                4096
+            } else {
+                7680
+            },
+            sibling_monitors: sibling_specs,
+        },
+        encoder0,
+        Arc::clone(&mb0),
+        sink0,
+        on_virtual_resize,
+    );
+
+    mb0.close();
+    backend.disconnect_monitor(0);
+
+    // Keep worker alive while any sibling monitor pane is still open, then exit immediately.
+    for j in sibling_threads {
+        let _ = j.join();
+    }
+    for idx in 0..monitors.len() {
+        backend.mailbox(idx).close();
+    }
+    res
+}
+
 /// Spawn a synthetic 60 FPS moving-gradient BGRA test-pattern producer into `mailbox`
 /// (used for `--test-pattern` end-to-end verification without requiring a desktop portal prompt).
 pub fn spawn_test_pattern_producer(
@@ -877,5 +1237,40 @@ mod tests {
             d.request(2560, 1440, 100, t0 + Duration::from_millis(160)),
             Some((2560, 1440, 100))
         );
+    }
+
+    #[test]
+    fn effective_codec_upgrades_h264_above_4096_and_setup_hangup_wakes_immediately() {
+        assert_eq!(
+            effective_codec_for_size(CodecId::H264AnnexB, 3840, 2160),
+            CodecId::H264AnnexB
+        );
+        assert_eq!(
+            effective_codec_for_size(CodecId::H264AnnexB, 5120, 1440),
+            CodecId::HevcAnnexB
+        );
+        assert_eq!(
+            effective_codec_for_size(CodecId::Raw, 5120, 1440),
+            CodecId::Raw
+        );
+
+        // Dropping guard wakes the poll thread immediately (0 ms self-pipe wakeup).
+        let (peer, ctrl) = UnixStream::pair().expect("pair");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let guard = watch_ctrl_hangup_during_setup(&ctrl, Arc::clone(&cancel)).expect("guard");
+        let t0 = Instant::now();
+        drop(guard);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(!cancel.load(Ordering::Acquire));
+
+        // Peer disconnect flips `cancel = true` immediately via POLLHUP.
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let _guard2 = watch_ctrl_hangup_during_setup(&ctrl, Arc::clone(&cancel2)).expect("guard2");
+        drop(peer);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !cancel2.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cancel2.load(Ordering::Acquire));
     }
 }

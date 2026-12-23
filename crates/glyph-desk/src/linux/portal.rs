@@ -14,9 +14,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write as _;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -138,24 +136,14 @@ fn load_restore_token(path: &Path) -> Option<String> {
 
 fn save_restore_token(path: &Path, token: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        local_sock::ensure_private_dir(parent, "g3d-desk portal token dir")?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let json = serde_json::to_vec(&SavedToken {
         restore_token: token.to_owned(),
     })
     .map_err(|e| format!("serialize token: {e}"))?;
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod 0600 token: {e}"))?;
-        f.write_all(&json)
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("write token: {e}"))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| format!("rename token: {e}"))?;
-    Ok(())
+    local_sock::write_atomic(path, &json)
+        .map_err(|e| format!("write token {}: {e}", path.display()))
 }
 
 /// Print read-only portal versions and restore-token status for `g3d-desk probe`.

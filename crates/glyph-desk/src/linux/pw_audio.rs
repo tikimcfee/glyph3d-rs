@@ -19,13 +19,15 @@ use pw::spa::param::audio::AudioInfoRaw;
 use pw::spa::pod::Pod;
 use pw::stream::{StreamBox, StreamFlags};
 
+use crate::rt_session::AudioCaptureHandle;
+
 /// Active PipeWire desktop audio capture thread (shuts down cleanly on `stop` / `Drop`).
 pub struct PwAudioCaptureHandle {
     inner: PwAudioThreadHandle,
 }
 
-impl PwAudioCaptureHandle {
-    pub fn stop(self) {
+impl AudioCaptureHandle for PwAudioCaptureHandle {
+    fn stop(self: Box<Self>) {
         self.inner.stop();
     }
 }
