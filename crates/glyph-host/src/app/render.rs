@@ -1318,9 +1318,9 @@ impl StageApp {
                 out.last_anim_step = None;
             }
             self.clear_pending_latencies_for_output(output_id);
-            self.sync_provider_visibility();
+            self.sync_provider_output_state();
         } else if had_events {
-            self.sync_provider_visibility();
+            self.sync_provider_output_state();
         }
         preflight
     }
@@ -1354,8 +1354,8 @@ impl StageApp {
 
     /// Complete a failed `get_current_texture()` for `output_id`: applies G1/R1/R2/R4/R5 retry
     /// and acquire-hold transitions onto `OutputDrawState`, logs observability events,
-    /// reconfigures or schedules a redraw when appropriate, and suspends terminals via
-    /// `sync_terminal_visibility()` whenever `output_id` becomes non-renderable. Shared by
+    /// reconfigures or schedules a redraw when appropriate, and suspends providers via
+    /// `sync_provider_output_state()` whenever `output_id` becomes non-renderable. Shared by
     /// production `render_output` and headless tests.
     pub(super) fn finish_failed_acquire(
         &mut self,
@@ -1383,7 +1383,7 @@ impl StageApp {
             }
             self.clear_pending_latencies_for_output(output_id);
         }
-        self.sync_provider_visibility();
+        self.sync_provider_output_state();
         if recovery.reconfigure {
             self.reconfigure_output_surface(output_id);
         }
@@ -1618,7 +1618,7 @@ impl StageApp {
         }
         self.screens
             .note_output_presented_at(output_id, presented_at, still_animating);
-        self.sync_provider_visibility();
+        self.sync_provider_output_state();
         self.record_presented_terminal_latencies(prepared, presented_at, true);
         self.clear_pending_latencies_for_hidden_on_output(output_id);
 

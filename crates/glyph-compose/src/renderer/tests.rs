@@ -8768,14 +8768,23 @@ fn upload_pixel_frame_and_batch_delegate_validation_and_preserve_state_on_reject
         data: vec![0x80; len],
     };
 
+    let over_dim = max_dim.saturating_add(1);
+    let over_dim_stride = over_dim.saturating_mul(4);
+    let over_dim_frame = make_frame(over_dim, 1, over_dim_stride, over_dim_stride as usize);
+    // Counterfactual check: valid stride & payload, so rejection is strictly due to `max_dim`.
+    assert!(
+        over_dim_frame
+            .validate(max_dim)
+            .expect_err("over_dim frame must fail max_dim check")
+            .contains("exceeds"),
+        "over_dim frame must fail specifically on max_dim limit"
+    );
+
     // Frame validation rejections leave owned_textures / textures untouched.
     let bad_frames = [
         ("zero width", make_frame(0, 4, 16, 64)),
         ("zero height", make_frame(4, 0, 16, 64)),
-        (
-            "over max_dim",
-            make_frame(max_dim.saturating_add(1), 1, 16, 64),
-        ),
+        ("over max_dim", over_dim_frame),
         ("short stride", make_frame(4, 4, 12, 64)),
         ("short data", make_frame(4, 4, 16, 63)),
     ];
@@ -8834,8 +8843,18 @@ fn upload_pixel_frame_and_batch_delegate_validation_and_preserve_state_on_reject
             rects,
         };
 
-    let mut over_max = make_batch(true, vec![rect(0, 0, 8, 8)]);
-    over_max.width = max_dim.saturating_add(1);
+    // Counterfactual `(max_dim + 1) x 1` batch with valid stride and a single full-coverage rect,
+    // so rejection is strictly due to `max_dim`.
+    let mut over_max = make_batch(true, vec![rect(0, 0, over_dim, 1)]);
+    over_max.width = over_dim;
+    over_max.height = 1;
+    assert!(
+        over_max
+            .validate(max_dim)
+            .expect_err("over_dim batch must fail max_dim check")
+            .contains("exceeds"),
+        "over_dim batch must fail specifically on max_dim limit"
+    );
     let mut zero_scale = make_batch(true, vec![rect(0, 0, 8, 8)]);
     zero_scale.scale_fp8 = 0;
     let mut p3_space = make_batch(true, vec![rect(0, 0, 8, 8)]);

@@ -62,6 +62,9 @@ pub fn build_remote_shell_spawn(
 ///   paths other than `"~"` / `"~/..."`.
 /// - Bare `"~"` normalizes to `cwd: None` (`$HOME`); `"~/sub"` wraps in `/bin/sh -lc` so it
 ///   expands on the target host across Linux and macOS alike.
+/// - **Shell execution:** `raw_cmd` is passed verbatim to `/bin/sh -lc` and is shell-interpreted.
+///   Validation only rejects control characters and oversized strings (not shell metacharacters),
+///   so callers must pass only caller-trusted user commands.
 pub fn build_shell_spawn_options(
     id: &str,
     raw_cwd: Option<&str>,

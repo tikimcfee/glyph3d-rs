@@ -547,7 +547,7 @@ impl SurfaceProvider for RemoteStreamProvider {
 mod tests {
     use std::os::unix::net::UnixListener;
     use std::sync::{mpsc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use glyph_port::remote::{encode_rle4, read_packet, write_packet};
     use glyph_port::{
@@ -989,7 +989,7 @@ mod tests {
     fn remote_stream_releases_held_keys_on_blur_and_hide() {
         let (client_sock, mut server_sock) = UnixStream::pair().expect("pair");
         server_sock
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
         let wake_tx = Mutex::new(wake_tx);
@@ -1006,9 +1006,15 @@ mod tests {
             wake,
         )
         .expect("from_unix_stream");
-        // Wait for Connected event.
+        // Wait for Connected event within a bounded deadline (safe under battery load).
+        let connect_deadline = Instant::now() + Duration::from_secs(60);
         while !p.is_connected() {
-            let _ = wake_rx.recv_timeout(Duration::from_secs(5));
+            let remaining = connect_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for RemoteStreamProvider to connect"
+            );
+            let _ = wake_rx.recv_timeout(remaining);
             let _ = p.drain_client_events();
         }
 

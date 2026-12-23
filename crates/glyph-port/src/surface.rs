@@ -126,9 +126,8 @@ impl PixelFrame {
                 self.stride
             ));
         }
-        let needed = u64::from(self.stride)
-            .checked_mul(u64::from(self.height))
-            .ok_or_else(|| "frame byte length overflow".to_owned())?;
+        // `u32::MAX * u32::MAX < u64::MAX`, so widening to `u64` cannot overflow.
+        let needed = u64::from(self.stride) * u64::from(self.height);
         if (self.data.len() as u64) < needed {
             return Err(format!(
                 "frame data {} bytes, needs {needed}",
@@ -229,9 +228,8 @@ impl PixelBatch {
                     rect.stride
                 ));
             }
-            let needed = u64::from(rect.stride)
-                .checked_mul(u64::from(rect.height))
-                .ok_or_else(|| format!("batch rect[{idx}] byte length overflow"))?;
+            // `u32::MAX * u32::MAX < u64::MAX`, so widening to `u64` cannot overflow.
+            let needed = u64::from(rect.stride) * u64::from(rect.height);
             if (rect.data.len() as u64) < needed {
                 return Err(format!(
                     "batch rect[{idx}] data {} bytes, needs {needed}",
@@ -730,8 +728,9 @@ mod tests {
         short.data.truncate(59);
         assert!(short.validate(64).is_err());
 
-        // Large stride/height overflow check (must not wrap u32::MAX * 4).
-        let huge = PixelFrame {
+        // Wide `width * 4` check (must widen to `u64` so `u32::MAX * 4` does not wrap and pass
+        // the stride check).
+        let huge_width = PixelFrame {
             width: u32::MAX,
             height: 2,
             stride: u32::MAX,
@@ -739,7 +738,25 @@ mod tests {
             premultiplied: false,
             data: vec![0; 16],
         };
-        assert!(huge.validate(u32::MAX).is_err());
+        let err = huge_width
+            .validate(u32::MAX)
+            .expect_err("u32::MAX width must fail stride check without u32 wrap");
+        assert!(err.contains("stride"), "{err}");
+
+        // Wide `stride * height` check (must widen to `u64` so `u32 * u32` does not wrap and pass
+        // the data-length check).
+        let huge_bytes = PixelFrame {
+            width: 1,
+            height: u32::MAX,
+            stride: u32::MAX,
+            format: PixelFormat::Rgba8,
+            premultiplied: false,
+            data: vec![0; 16],
+        };
+        let err = huge_bytes
+            .validate(u32::MAX)
+            .expect_err("u32::MAX stride * height must fail data-length check without u32 wrap");
+        assert!(err.contains("needs"), "{err}");
     }
 
     #[test]

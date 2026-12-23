@@ -1062,7 +1062,8 @@ pub fn encode_tile_rect(x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) -> Result
     }
 }
 
-/// Generic zero-allocation scanline cover check over any rectangle slice.
+/// Generic scanline cover check over any rectangle slice that avoids allocating an intermediate
+/// rect-bounds `Vec`.
 ///
 /// Accepts either one full-surface rect (O(N) bounds check, zero heap allocation) or an
 /// exact/overlapping multi-rect cover (e.g. 4 quadrants) via scanline interval merging,

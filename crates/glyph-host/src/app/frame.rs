@@ -175,16 +175,6 @@ impl StageApp {
         }
     }
 
-    #[inline]
-    pub(super) fn sync_provider_visibility(&mut self) {
-        self.sync_provider_output_state();
-    }
-
-    #[inline]
-    pub(super) fn sync_provider_pace_hz(&mut self) {
-        self.sync_provider_output_state();
-    }
-
     /// Drain incoming decoded events (`Connected`, `Hello`, `TileBatch`, `Closed`, 1-slot
     /// latest-wins `RemoteMediaProvider` surfaces, and Profile 3A `RemoteSceneBridge` 3D updates)
     /// **before** `upload_provider_pixels()` so the final frame before `0 bps` idle uploads and

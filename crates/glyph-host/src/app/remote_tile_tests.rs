@@ -4,7 +4,7 @@
 //!   on Tick `N` itself (drained before `upload_provider_pixels`, `BatchAck` sent right after upload).
 //! - Retina `2x` (`scale_fp8 = 512`) GPU rendering without top-left quadrant crop + stale
 //!   `surface_gen` patch rejection without partial upload triggering `RequestFull`.
-//! - Generalized `sync_provider_visibility` & `sync_provider_pace_hz` pausing hidden remote
+//! - Generalized `sync_provider_output_state` pausing hidden remote
 //!   windows at `0 bps` and tracking output refresh rate (`SetPace`).
 //! - `dial_data_socket` in-place `reliable_stream` upgrade preserving pipelined binary packets.
 
@@ -506,7 +506,7 @@ fn retina_2x_scale_fp8_renders_full_buffer_and_rejects_stale_surface_gen() {
     );
 }
 
-/// Generalized `sync_provider_visibility` & `sync_provider_pace_hz` for `RemoteStreamProvider`:
+/// Generalized `sync_provider_output_state` for `RemoteStreamProvider`:
 /// hidden workspace and occluded output pause the remote sender (`Visibility(false)` -> `0 bps`),
 /// reveal resumes it (`Visibility(true)`), and output refresh changes forward `SetPace(hz)`.
 #[test]

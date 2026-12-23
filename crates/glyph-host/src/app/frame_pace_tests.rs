@@ -1023,7 +1023,7 @@ fn sync_terminal_visibility_idempotently_suspends_and_resumes_across_all_transit
     for _ in 0..3 {
         clock += Duration::from_millis(1);
         let _ = app.tick_frame(clock);
-        app.sync_provider_visibility();
+        app.sync_provider_output_state();
     }
     assert!(
         suspends(&mock.cmds_before_barrier(&app, sid_a1)).is_empty(),

@@ -309,6 +309,9 @@ pub fn run_scene(
 
     // Copy the rendered texture to staging, wait boundedly, strip row padding,
     // and swizzle BGRA -> RGBA when the L3 shader-composite hook is active.
+    // Note: `map_time` measures the complete `glyph_gpu::readback_rgba8` call
+    // (staging buffer creation, copy encode/submit, bounded GPU wait, map, row
+    // unpack, and optional BGRA -> RGBA swizzle).
     let map_t0 = std::time::Instant::now();
     let pixels = glyph_gpu::readback_rgba8(
         ctx,
