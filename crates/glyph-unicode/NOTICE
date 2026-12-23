@@ -1,0 +1,9 @@
+THIRD-PARTY NOTICES FOR `glyph-unicode`
+
+Unicode Character Database 15.1.0 (`src/tables.rs`)
+SPDX-License-Identifier: Unicode-3.0
+
+Copyright © 1991-2023 Unicode, Inc.
+
+Distributed under the Unicode License v3 (see `crates/glyph-vt/NOTICE` for the
+full license text).

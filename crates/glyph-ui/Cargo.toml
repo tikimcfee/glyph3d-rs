@@ -7,6 +7,7 @@ license.workspace = true
 description = "Native zero-egui GPU UI toolkit: box/flex layout, deep-merge theme tokens, SDF shapes, Slug text draw IR, and compositor chrome surfaces."
 
 [dependencies]
+glyph-unicode = { path = "../glyph-unicode" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

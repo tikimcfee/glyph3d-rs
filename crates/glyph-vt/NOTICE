@@ -158,7 +158,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-4. Unicode Character Database 15.1.0 (`src/cell_width/unicode_tables.rs`)
+4. Unicode Character Database 15.1.0 (`crates/glyph-unicode/src/tables.rs`)
    SPDX-License-Identifier: Unicode-3.0
 ------------------------------------------------------------------------------
 
