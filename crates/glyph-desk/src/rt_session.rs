@@ -18,25 +18,13 @@ use std::time::{Duration, Instant};
 
 use agent_dp_wire::{read_data_frame, write_data_frame, DataFrame};
 use glyph_media::{
-    read_ctrl_msg, write_ctrl_msg, AudioJitterFeeder, AudioOutputStream, AudioPlayoutBuffer,
-    DeskRtDatagram, OpusLowDelayEncoder, PairedControlMsg, AUDIO_CHANNELS,
+    boost_audio_thread_qos, read_ctrl_msg, write_ctrl_msg, AudioJitterFeeder, AudioOutputStream,
+    AudioPlayoutBuffer, DeskRtDatagram, OpusLowDelayEncoder, PairedControlMsg, AUDIO_CHANNELS,
     AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_FLOATS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES,
     AUDIO_FRAME_US, AUDIO_MAX_PACKET_BYTES, AUDIO_SAMPLE_RATE, CAP_DESK_RT,
 };
 
 use crate::data_sock::open_split_stream;
-
-#[cfg(target_os = "macos")]
-fn boost_audio_thread_qos() {
-    extern "C" {
-        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-    }
-    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
-    // SAFETY: setting current thread's macOS QoS class has no pointer/aliasing preconditions.
-    unsafe {
-        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    }
-}
 
 /// Run one ephemeral `stage.desk.rt/v1` audio worker session until the viewer disconnects.
 ///
@@ -282,7 +270,6 @@ pub fn run_audio_test_client(
     seconds: u16,
     play_audio: bool,
 ) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
     boost_audio_thread_qos();
 
     let duration = Duration::from_secs(u64::from(seconds.max(1)));

@@ -326,6 +326,10 @@ impl MediaEncoder for CustomFleetCodec {
                     payload,
                 }])
             }
+            #[cfg(target_os = "macos")]
+            MediaFrameInput::CvPixelBuffer { .. } => {
+                Err("CustomFleetCodec requires CPU BgraCpu or Nv12Cpu input".to_owned())
+            }
         }
     }
 }
@@ -505,6 +509,10 @@ fn pack_bgra_input(frame: &MediaFrameInput) -> Result<(u16, u16, u64, Vec<u8>), 
             }
         }
         MediaFrameInput::Nv12Cpu { .. } => {
+            Err("BGRA codec requires MediaFrameInput::BgraCpu".to_owned())
+        }
+        #[cfg(target_os = "macos")]
+        MediaFrameInput::CvPixelBuffer { .. } => {
             Err("BGRA codec requires MediaFrameInput::BgraCpu".to_owned())
         }
     }

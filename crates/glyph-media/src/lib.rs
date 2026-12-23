@@ -5,32 +5,46 @@
 //! Strictly `wgpu`-free and `winit`-free so both `glyph3d-stage` (`glyph-host`) and the zero-idle
 //! `g3d-desk` host daemon (`glyph-desk`) share one canonical wire & codec engine.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod apple_audio_ffi;
 pub mod audio;
+pub mod audio_client;
 pub mod audio_out;
 pub mod codecs;
 pub mod keymap;
 pub mod lease;
 #[cfg(target_os = "linux")]
+pub mod linux_cuda;
+#[cfg(target_os = "linux")]
 pub mod linux_hw;
 #[cfg(target_os = "macos")]
 pub mod macos_vt;
 #[cfg(target_os = "linux")]
+mod nvenc_abi;
+#[cfg(target_os = "linux")]
 mod nvenc_ffi;
+pub mod pixel_convert;
+#[cfg(target_os = "linux")]
+pub mod pw_audio_common;
+pub mod scene;
 pub mod snapshot;
+pub mod transport;
 pub mod vt_common;
 pub mod wire;
 
 use serde::{Deserialize, Serialize};
 
 pub use audio::{
-    base64_decode_bounded, base64_encode, AudioJitterFeeder, AudioPlayoutBuffer, AudioPlayoutStats,
-    OpusLowDelayDecoder, OpusLowDelayEncoder, AUDIO_CHANNELS, AUDIO_DEFAULT_BITRATE_BPS,
-    AUDIO_FRAME_FLOATS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_FRAME_US,
-    AUDIO_MAX_PACKET_BYTES, AUDIO_SAMPLE_RATE,
+    base64_decode_bounded, base64_encode, boost_audio_thread_qos, AudioJitterFeeder,
+    AudioPlayoutBuffer, AudioPlayoutStats, OpusLowDelayDecoder, OpusLowDelayEncoder,
+    AUDIO_CHANNELS, AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_FLOATS, AUDIO_FRAME_MS,
+    AUDIO_FRAME_SAMPLES, AUDIO_FRAME_US, AUDIO_MAX_PACKET_BYTES, AUDIO_SAMPLE_RATE,
 };
+pub use audio_client::DeskAudioClient;
 pub use audio_out::AudioOutputStream;
 pub use codecs::{CustomFleetCodec, RawBgraCodec, CUSTOM_FLEET_DEMO_CODEC_ID};
 pub use lease::{SurfaceLease, SurfaceSlotPool};
+pub use pixel_convert::{bgra_to_rgba, frame_to_rgba, nv12_to_rgba, swap_rb_in_place};
 pub use snapshot::{
     read_snapshot_reply, read_snapshot_request, write_snapshot_reply, write_snapshot_request,
     SnapshotFormat, SnapshotReply, SnapshotRequest, CAP_DESK_SNAPSHOT, MAX_SNAPSHOT_BYTES,
@@ -40,8 +54,8 @@ pub use wire::{
     write_ctrl_msg, AccessUnitHeader, DeskMonitorSpec, DeskRtDatagram, GopReceiveOutcome,
     GopStreamHeader, MediaGopReceiver, MediaGopSender, PairedControlMsg, PliRateLimiter,
     AU_HEADER_LEN, CAP_DESK_RT, CAP_DESK_SCREEN, CAP_DESK_VIRTUAL, ERR_STALE_GOP,
-    GOP_STREAM_HEADER_LEN, MAX_AU_PAYLOAD_BYTES, MEDIA_STREAM_KIND_GOP, MEDIA_WIRE_VERSION,
-    PLI_MIN_INTERVAL,
+    GOP_STREAM_HEADER_LEN, MAX_AU_PAYLOAD_BYTES, MAX_CLIPBOARD_CTRL_BYTES, MEDIA_STREAM_KIND_GOP,
+    MEDIA_WIRE_VERSION, PLI_MIN_INTERVAL,
 };
 
 /// Wire codec identifier (`PLAN.md §4.3`).
@@ -267,6 +281,16 @@ pub enum MediaFrameInput {
         y_plane: Vec<u8>,
         uv_plane: Vec<u8>,
     },
+    /// macOS zero-copy retained `CVPixelBuffer` (`IOSurface`-backed `'420v'` / `'BGRA'` frame
+    /// from `ScreenCaptureKit` passed directly to `VTCompressionSessionEncodeFrame`).
+    #[cfg(target_os = "macos")]
+    CvPixelBuffer {
+        width: u16,
+        height: u16,
+        color_info: MediaColorInfo,
+        pts_us: u64,
+        pixel_buffer: macos_vt::RetainedPixelBuffer,
+    },
 }
 
 impl MediaFrameInput {
@@ -277,6 +301,8 @@ impl MediaFrameInput {
             Self::BgraCpu { width, height, .. } | Self::Nv12Cpu { width, height, .. } => {
                 (*width, *height)
             }
+            #[cfg(target_os = "macos")]
+            Self::CvPixelBuffer { width, height, .. } => (*width, *height),
         }
     }
 
@@ -285,6 +311,8 @@ impl MediaFrameInput {
     pub const fn pts_us(&self) -> u64 {
         match self {
             Self::BgraCpu { pts_us, .. } | Self::Nv12Cpu { pts_us, .. } => *pts_us,
+            #[cfg(target_os = "macos")]
+            Self::CvPixelBuffer { pts_us, .. } => *pts_us,
         }
     }
 }

@@ -7,37 +7,26 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
-use std::thread;
 use std::time::Duration;
 
+use glyph_media::pw_audio_common::{
+    attach_quit_handler, build_f32_stereo_audio_pod, PwAudioThreadHandle,
+};
 use glyph_media::{AUDIO_CHANNELS, AUDIO_FRAME_FLOATS, AUDIO_SAMPLE_RATE};
 use pipewire as pw;
 use pw::spa;
-use pw::spa::param::audio::{AudioFormat, AudioInfoRaw};
+use pw::spa::param::audio::AudioInfoRaw;
 use pw::spa::pod::Pod;
 use pw::stream::{StreamBox, StreamFlags};
 
 /// Active PipeWire desktop audio capture thread (shuts down cleanly on `stop` / `Drop`).
 pub struct PwAudioCaptureHandle {
-    quit_tx: pw::channel::Sender<()>,
-    join: Option<thread::JoinHandle<()>>,
+    inner: PwAudioThreadHandle,
 }
 
 impl PwAudioCaptureHandle {
-    pub fn stop(mut self) {
-        let _ = self.quit_tx.send(());
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-    }
-}
-
-impl Drop for PwAudioCaptureHandle {
-    fn drop(&mut self) {
-        let _ = self.quit_tx.send(());
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
+    pub fn stop(self) {
+        self.inner.stop();
     }
 }
 
@@ -63,34 +52,12 @@ pub fn spawn_pipewire_audio_capture(
     tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
     stop: Arc<AtomicBool>,
 ) -> Result<PwAudioCaptureHandle, String> {
-    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-
-    let join = thread::Builder::new()
-        .name("g3d-desk-pw-audio".to_owned())
-        .spawn(move || {
-            pw::init();
-            if let Err(err) = run_pw_audio_capture(tx, stop, quit_rx, &ready_tx) {
-                let _ = ready_tx.send(Err(err));
-            }
-        })
-        .map_err(|e| format!("spawn PipeWire audio capture thread: {e}"))?;
-
-    match ready_rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(Ok(())) => Ok(PwAudioCaptureHandle {
-            quit_tx,
-            join: Some(join),
-        }),
-        Ok(Err(err)) => {
-            let _ = join.join();
-            Err(err)
-        }
-        Err(_) => {
-            let _ = quit_tx.send(());
-            let _ = join.join();
-            Err("timed out starting PipeWire audio capture".to_owned())
-        }
-    }
+    let inner = PwAudioThreadHandle::spawn(
+        "g3d-desk-pw-audio",
+        Duration::from_secs(3),
+        move |quit_rx, ready_tx| run_pw_audio_capture(tx, stop, quit_rx, ready_tx),
+    )?;
+    Ok(PwAudioCaptureHandle { inner })
 }
 
 fn run_pw_audio_capture(
@@ -226,22 +193,7 @@ fn run_pw_audio_capture(
         .register()
         .map_err(|e| format!("pw audio capture listener register: {e}"))?;
 
-    let mut audio_info = AudioInfoRaw::new();
-    audio_info.set_format(AudioFormat::F32LE);
-    audio_info.set_rate(AUDIO_SAMPLE_RATE);
-    audio_info.set_channels(u32::from(AUDIO_CHANNELS));
-    let obj = spa::pod::Object {
-        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-        id: spa::param::ParamType::EnumFormat.as_raw(),
-        properties: audio_info.into(),
-    };
-    let pod_bytes = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| format!("serialize audio capture pod: {e:?}"))?
-    .0
-    .into_inner();
+    let pod_bytes = build_f32_stereo_audio_pod()?;
     let mut params = [Pod::from_bytes(&pod_bytes)
         .ok_or_else(|| "invalid PipeWire audio capture pod".to_owned())?];
 
@@ -254,12 +206,7 @@ fn run_pw_audio_capture(
         )
         .map_err(|e| format!("pw audio capture connect: {e}"))?;
 
-    let loop_weak = mainloop.downgrade();
-    let _attached = quit_rx.attach(mainloop.loop_(), move |()| {
-        if let Some(ml) = loop_weak.upgrade() {
-            ml.quit();
-        }
-    });
+    let _attached = attach_quit_handler(&mainloop, quit_rx);
 
     let _ = ready_tx.send(Ok(()));
     mainloop.run();

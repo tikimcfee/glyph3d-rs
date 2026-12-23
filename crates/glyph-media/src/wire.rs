@@ -20,6 +20,7 @@ use agent_dp_wire::{DataFrame, PathTelemetry, ResetDirection};
 use glyph_port::{SurfaceInput, SurfaceMeta};
 use serde::{Deserialize, Serialize};
 
+use super::transport::{read_json_ctrl, write_json_ctrl};
 use super::{
     CodecId, DecodedSurface, EncodedUnit, MediaColorInfo, MediaDecoder, MediaDecoderConfig,
     MediaEncoder, MediaEncoderConfig, MediaFrameInput, UnitFlags,
@@ -37,6 +38,10 @@ pub const AU_HEADER_LEN: usize = 17;
 pub const MAX_AU_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum JSON control message length on `ctrl_fd` (`64 KiB`).
 pub const MAX_CTRL_MSG_BYTES: usize = 64 * 1024;
+/// Safe UTF-8 payload ceiling for [`PairedControlMsg::Clipboard`] on `ctrl_fd` (`48 KiB`),
+/// leaving generous JSON escaping & envelope headroom below [`MAX_CTRL_MSG_BYTES`] so clipboard
+/// sync never risks tearing down `ctrl_fd`.
+pub const MAX_CLIPBOARD_CTRL_BYTES: usize = 48 * 1024;
 /// QUIC stream reset / stop-sending error code for superseded or stalled GOPs.
 pub const ERR_STALE_GOP: u32 = 0x0001;
 /// Minimum floor between consecutive receiver PLI requests (`250 ms`).
@@ -363,6 +368,35 @@ pub enum PairedControlMsg {
     Close,
 }
 
+impl PairedControlMsg {
+    /// Construct a [`Self::Clipboard`] message only if `text` fits safely within
+    /// [`MAX_CLIPBOARD_CTRL_BYTES`] (and the encoded JSON stays under [`MAX_CTRL_MSG_BYTES`]).
+    ///
+    /// # Errors
+    /// Returns `Err(text.len())` when `text` exceeds the safe `ctrl_fd` clipboard budget so
+    /// callers can emit a clean notice without ever triggering a `ctrl_fd` frame-size teardown.
+    pub fn clipboard_bounded(
+        seq: u64,
+        mime: impl Into<String>,
+        text: String,
+    ) -> Result<Self, usize> {
+        let len = text.len();
+        if len > MAX_CLIPBOARD_CTRL_BYTES {
+            return Err(len);
+        }
+        let msg = Self::Clipboard {
+            seq,
+            mime: mime.into(),
+            text,
+        };
+        let encoded_len = serde_json::to_vec(&msg).map_or(usize::MAX, |v| v.len());
+        if encoded_len > MAX_CTRL_MSG_BYTES {
+            return Err(len);
+        }
+        Ok(msg)
+    }
+}
+
 /// Binary tag for `stage.desk.rt/v1` RFC 9221 QUIC datagrams (zero JSON on the 200 Hz hot path).
 pub const RT_TAG_AUDIO_OPUS: u8 = 0x01;
 pub const RT_TAG_CURSOR_POS: u8 = 0x02;
@@ -376,7 +410,7 @@ pub const MAX_DESK_RT_DATAGRAM_BYTES: usize = 1100;
 /// Ultra-low-latency binary datagram carried on `stage.desk.rt/v1`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeskRtDatagram {
-    /// 5 ms 48 kHz stereo Opus frame (`~76–96 B` total on the wire).
+    /// 2.5 ms (`120`-sample) 48 kHz stereo Opus frame (`~65–85 B` total on the wire).
     AudioOpus {
         seq: u32,
         timestamp_48k: u32,
@@ -566,17 +600,7 @@ impl DeskRtDatagram {
 /// # Errors
 /// Returns an error if serialization fails, message exceeds 64 KiB, or the write fails.
 pub fn write_ctrl_msg<W: Write>(writer: &mut W, msg: &PairedControlMsg) -> io::Result<()> {
-    let json = serde_json::to_vec(msg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("encode ctrl: {e}")))?;
-    if json.len() > MAX_CTRL_MSG_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("ctrl msg {} exceeds {MAX_CTRL_MSG_BYTES} B", json.len()),
-        ));
-    }
-    writer.write_all(&(json.len() as u32).to_le_bytes())?;
-    writer.write_all(&json)?;
-    writer.flush()
+    write_json_ctrl(writer, msg, MAX_CTRL_MSG_BYTES)
 }
 
 /// Read one length-prefixed JSON [`PairedControlMsg`] (`[len: u32 LE][json]`) from `ctrl_fd`.
@@ -584,36 +608,7 @@ pub fn write_ctrl_msg<W: Write>(writer: &mut W, msg: &PairedControlMsg) -> io::R
 /// # Errors
 /// Returns `UnexpectedEof` on clean close, `InvalidData` on corrupt framing/JSON, or I/O errors.
 pub fn read_ctrl_msg<R: Read>(reader: &mut R) -> io::Result<PairedControlMsg> {
-    let mut len_buf = [0u8; 4];
-    read_exact_eintr(reader, &mut len_buf)?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_CTRL_MSG_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid ctrl msg length {len}"),
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    read_exact_eintr(reader, &mut buf)?;
-    serde_json::from_slice(&buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad ctrl JSON: {e}")))
-}
-
-fn read_exact_eintr<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        match reader.read(buf) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "ctrl_fd closed before message completed",
-                ));
-            }
-            Ok(n) => buf = &mut buf[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+    read_json_ctrl(reader, MAX_CTRL_MSG_BYTES)
 }
 
 /// Deterministic receiver PLI rate limiter enforcing `interval >= max(250 ms, 2 * srtt)`.
@@ -1001,6 +996,20 @@ impl MediaGopReceiver {
         }
     }
 
+    /// Update observed path SRTT from piggybacked [`PathTelemetry`] even before a decoder is
+    /// instantiated (auto-select startup path).
+    pub fn on_telemetry(&mut self, telemetry: PathTelemetry) {
+        self.srtt = Duration::from_micros(u64::from(telemetry.srtt_us));
+    }
+
+    /// Trigger a reveal recovery (`Visibility(false -> true)`) before a decoder is active:
+    /// clears stale GOP tracking and emits a rate-limited PLI using real observed SRTT.
+    pub fn on_reveal_no_decoder(&mut self, now: Instant) -> Option<PairedControlMsg> {
+        self.active_gop = None;
+        self.last_frame_seq = None;
+        self.maybe_pli(now, "reveal")
+    }
+
     /// Trigger a reveal recovery (`Visibility(false -> true)`): flush stale GOP references and
     /// emit a rate-limited PLI.
     pub fn on_reveal(
@@ -1009,9 +1018,7 @@ impl MediaGopReceiver {
         now: Instant,
     ) -> Option<PairedControlMsg> {
         decoder.flush_gop();
-        self.active_gop = None;
-        self.last_frame_seq = None;
-        self.maybe_pli(now, "reveal")
+        self.on_reveal_no_decoder(now)
     }
 
     /// Process one incoming [`DataFrame`] from `data_fd`.
@@ -1613,5 +1620,52 @@ mod tests {
         };
         let nan_bytes = nan_rel.to_bytes().expect("encode nan");
         assert!(DeskRtDatagram::from_bytes(&nan_bytes).is_err());
+    }
+
+    #[test]
+    fn clipboard_bounded_enforces_48kib_and_64kib_json_caps() {
+        let small = PairedControlMsg::clipboard_bounded(1, "text/plain", "hello".to_owned())
+            .expect("small clipboard fits");
+        assert!(matches!(small, PairedControlMsg::Clipboard { seq: 1, .. }));
+
+        let at_cap = "a".repeat(MAX_CLIPBOARD_CTRL_BYTES);
+        let msg = PairedControlMsg::clipboard_bounded(2, "text/plain", at_cap)
+            .expect("48 KiB ASCII fits under 64 KiB JSON");
+        let mut wire = Vec::new();
+        write_ctrl_msg(&mut wire, &msg).expect("wire encode under 64 KiB");
+
+        let over_cap = "a".repeat(MAX_CLIPBOARD_CTRL_BYTES + 1);
+        assert_eq!(
+            PairedControlMsg::clipboard_bounded(3, "text/plain", over_cap),
+            Err(MAX_CLIPBOARD_CTRL_BYTES + 1)
+        );
+
+        // Escape-heavy UTF-8 (e.g. control bytes -> \u0001 = 6x expansion) under 48 KiB raw
+        // MUST still be rejected if its JSON exceeds 64 KiB so `ctrl_fd` never tears down.
+        let escape_heavy = "\x01".repeat(20 * 1024);
+        assert_eq!(
+            PairedControlMsg::clipboard_bounded(4, "text/plain", escape_heavy),
+            Err(20 * 1024)
+        );
+    }
+
+    #[test]
+    fn receiver_on_telemetry_updates_srtt_before_decoder_init() {
+        let mut rx = MediaGopReceiver::new();
+        assert_eq!(rx.srtt(), Duration::from_millis(10));
+        rx.on_telemetry(PathTelemetry {
+            srtt_us: 300_000, // 300 ms -> min PLI interval = 600 ms
+            ..PathTelemetry::default()
+        });
+        assert_eq!(rx.srtt(), Duration::from_millis(300));
+        let t0 = Instant::now();
+        assert!(rx.on_reveal_no_decoder(t0).is_some());
+        // 400 ms < 2 * 300 ms = 600 ms -> paced out by real SRTT (would pass under 250 ms floor!).
+        assert!(rx
+            .on_reveal_no_decoder(t0 + Duration::from_millis(400))
+            .is_none());
+        assert!(rx
+            .on_reveal_no_decoder(t0 + Duration::from_millis(650))
+            .is_some());
     }
 }

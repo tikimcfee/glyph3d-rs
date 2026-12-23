@@ -3,8 +3,8 @@
 //! OS audio callback.
 //!
 //! - **macOS:** CoreAudio / `AudioToolbox.framework` `AudioUnit` (`kAudioUnitSubType_DefaultOutput`,
-//!   hinting a `256`-sample `5.3 ms` IO buffer size).
-//! - **Linux:** PipeWire `0.10` low-latency playback stream (`node.latency = 240/48000`, `5.0 ms`).
+//!   hinting a `128`-sample `2.67 ms` IO buffer size).
+//! - **Linux:** PipeWire `0.10` low-latency playback stream (`node.latency = 128/48000`, `2.67 ms`).
 
 use std::sync::Arc;
 
@@ -82,7 +82,8 @@ mod macos_au {
     use std::ffi::c_void;
     use std::sync::Arc;
 
-    use crate::audio::{AudioPlayoutBuffer, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+    use crate::apple_audio_ffi::{pcm_asbd, AudioBufferList, AudioStreamBasicDescription};
+    use crate::audio::{AudioPlayoutBuffer, AUDIO_SAMPLE_RATE};
 
     const UNIT_TYPE_OUTPUT: u32 = u32::from_be_bytes(*b"auou");
     const UNIT_SUBTYPE_DEFAULT_OUTPUT: u32 = u32::from_be_bytes(*b"def ");
@@ -92,9 +93,6 @@ mod macos_au {
     const PROP_STREAM_FORMAT: u32 = 8;
     const PROP_SET_RENDER_CALLBACK: u32 = 23;
     const PROP_CURRENT_DEVICE: u32 = 2000;
-    const FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
-    const FLAG_IS_FLOAT: u32 = 1 << 0;
-    const FLAG_IS_PACKED: u32 = 1 << 3;
     const DEV_PROP_BUFFER_FRAME_SIZE: u32 = u32::from_be_bytes(*b"fsiz");
     const DEV_PROP_LATENCY: u32 = u32::from_be_bytes(*b"ltnc");
     const DEV_PROP_SAFETY_OFFSET: u32 = u32::from_be_bytes(*b"saft");
@@ -109,32 +107,6 @@ mod macos_au {
         component_manufacturer: u32,
         component_flags: u32,
         component_flags_mask: u32,
-    }
-
-    #[repr(C)]
-    struct AudioStreamBasicDescription {
-        sample_rate: f64,
-        format_id: u32,
-        format_flags: u32,
-        bytes_per_packet: u32,
-        frames_per_packet: u32,
-        bytes_per_frame: u32,
-        channels_per_frame: u32,
-        bits_per_channel: u32,
-        reserved: u32,
-    }
-
-    #[repr(C)]
-    struct AudioBuffer {
-        number_channels: u32,
-        data_byte_size: u32,
-        data: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct AudioBufferList {
-        number_buffers: u32,
-        buffers: [AudioBuffer; 1],
     }
 
     #[repr(C)]
@@ -282,18 +254,7 @@ mod macos_au {
                 return Err(format!("AudioComponentInstanceNew failed (status={st})"));
             }
 
-            let ch = u32::from(AUDIO_CHANNELS);
-            let asbd = AudioStreamBasicDescription {
-                sample_rate: f64::from(AUDIO_SAMPLE_RATE),
-                format_id: FORMAT_LINEAR_PCM,
-                format_flags: FLAG_IS_FLOAT | FLAG_IS_PACKED,
-                bytes_per_packet: 4 * ch,
-                frames_per_packet: 1,
-                bytes_per_frame: 4 * ch,
-                channels_per_frame: ch,
-                bits_per_channel: 32,
-                reserved: 0,
-            };
+            let asbd = pcm_asbd();
             // SAFETY: setting stream format on input scope element 0 of newly created output unit.
             let st = unsafe {
                 AudioUnitSetProperty(
@@ -469,64 +430,32 @@ mod macos_au {
 #[cfg(target_os = "linux")]
 mod linux_pw {
     use std::sync::{mpsc, Arc};
-    use std::thread;
     use std::time::Duration;
 
     use pipewire as pw;
     use pw::spa;
-    use pw::spa::param::audio::{AudioFormat, AudioInfoRaw};
     use pw::spa::pod::Pod;
     use pw::stream::{StreamBox, StreamFlags};
 
     use super::compute_pw_playback_frames;
     use crate::audio::{AudioPlayoutBuffer, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+    use crate::pw_audio_common::{
+        attach_quit_handler, build_f32_stereo_audio_pod, PwAudioThreadHandle,
+    };
 
     pub struct LinuxAudioOutput {
-        quit_tx: pw::channel::Sender<()>,
-        join: Option<thread::JoinHandle<()>>,
+        _handle: PwAudioThreadHandle,
     }
 
     impl LinuxAudioOutput {
         pub fn start(playout: Arc<AudioPlayoutBuffer>, app_name: &str) -> Result<Self, String> {
-            let (quit_tx, quit_rx) = pw::channel::channel::<()>();
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
             let app_owned = app_name.to_owned();
-
-            let join = thread::Builder::new()
-                .name("glyph-audio-out".to_owned())
-                .spawn(move || {
-                    pw::init();
-                    let res = run_pw_playback(playout, &app_owned, quit_rx, &ready_tx);
-                    if let Err(err) = res {
-                        let _ = ready_tx.send(Err(err));
-                    }
-                })
-                .map_err(|e| format!("spawn PipeWire playback thread: {e}"))?;
-
-            match ready_rx.recv_timeout(Duration::from_secs(3)) {
-                Ok(Ok(())) => Ok(Self {
-                    quit_tx,
-                    join: Some(join),
-                }),
-                Ok(Err(err)) => {
-                    let _ = join.join();
-                    Err(err)
-                }
-                Err(_) => {
-                    let _ = quit_tx.send(());
-                    let _ = join.join();
-                    Err("timed out starting PipeWire audio playback".to_owned())
-                }
-            }
-        }
-    }
-
-    impl Drop for LinuxAudioOutput {
-        fn drop(&mut self) {
-            let _ = self.quit_tx.send(());
-            if let Some(j) = self.join.take() {
-                let _ = j.join();
-            }
+            let handle = PwAudioThreadHandle::spawn(
+                "glyph-audio-out",
+                Duration::from_secs(3),
+                move |quit_rx, ready_tx| run_pw_playback(playout, &app_owned, quit_rx, ready_tx),
+            )?;
+            Ok(Self { _handle: handle })
         }
     }
 
@@ -594,22 +523,7 @@ mod linux_pw {
             .register()
             .map_err(|e| format!("pw playback listener register: {e}"))?;
 
-        let mut audio_info = AudioInfoRaw::new();
-        audio_info.set_format(AudioFormat::F32LE);
-        audio_info.set_rate(AUDIO_SAMPLE_RATE);
-        audio_info.set_channels(u32::from(AUDIO_CHANNELS));
-        let obj = spa::pod::Object {
-            type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-            id: spa::param::ParamType::EnumFormat.as_raw(),
-            properties: audio_info.into(),
-        };
-        let pod_bytes = spa::pod::serialize::PodSerializer::serialize(
-            std::io::Cursor::new(Vec::new()),
-            &spa::pod::Value::Object(obj),
-        )
-        .map_err(|e| format!("serialize audio format pod: {e:?}"))?
-        .0
-        .into_inner();
+        let pod_bytes = build_f32_stereo_audio_pod()?;
         let mut params = [Pod::from_bytes(&pod_bytes)
             .ok_or_else(|| "invalid PipeWire audio format pod".to_owned())?];
 
@@ -622,12 +536,7 @@ mod linux_pw {
             )
             .map_err(|e| format!("pw playback connect: {e}"))?;
 
-        let loop_weak = mainloop.downgrade();
-        let _attached = quit_rx.attach(mainloop.loop_(), move |()| {
-            if let Some(ml) = loop_weak.upgrade() {
-                ml.quit();
-            }
-        });
+        let _attached = attach_quit_handler(&mainloop, quit_rx);
 
         let _ = ready_tx.send(Ok(()));
         mainloop.run();

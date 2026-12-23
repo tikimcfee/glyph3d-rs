@@ -375,19 +375,12 @@ pub fn run_desk_session(
 
     // Send initial `Hello` carrying initial desktop `width`/`height` so Stage opens the matching
     // decoder & geometry (`DeskGeometry` is emitted subsequently whenever dimensions change).
-    let hello = PairedControlMsg::Hello {
-        session_id: 1,
-        meta: SurfaceMeta {
-            title: cfg.title.clone(),
-            app_id: "glyph.desk".to_owned(),
-            kind: ContentKind::ExternalTexture,
-            ..SurfaceMeta::default()
-        },
-        codec_id: cfg.codec_id.to_u8(),
-        color_info: MediaColorInfo::Bt709Limited.to_u8(),
-        width: cfg.initial_width,
-        height: cfg.initial_height,
-    };
+    let hello = gop_sender.hello_msg(SurfaceMeta {
+        title: cfg.title.clone(),
+        app_id: "glyph.desk".to_owned(),
+        kind: ContentKind::ExternalTexture,
+        ..SurfaceMeta::default()
+    });
     write_ctrl_msg(&mut ctrl_writer, &hello).map_err(|e| format!("send Hello: {e}"))?;
     if !cfg.sibling_monitors.is_empty() {
         let mon_msg = PairedControlMsg::DeskMonitors {

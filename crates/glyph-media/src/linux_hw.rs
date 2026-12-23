@@ -1,22 +1,23 @@
-//! Linux hardware video capability probe & single-shared-context scaffold
-//! (`#[cfg(target_os = "linux")]`, `PLAN.md §4.3`, `I13`).
+//! Linux hardware video capability probe, shared primary CUDA context, live NVENC 12.2 encoder,
+//! and decoder scaffold (`#[cfg(target_os = "linux")]`, `PLAN.md §4.3`, `I13`).
 //!
-//! **Status: probe & scaffold only (NOT an active decoder/encoder yet).**
 //! - [`probe_linux_hw_video`] uses `libc::dlopen` / `libc::dlsym` (`+0` Cargo/C deps) to check
 //!   runtime presence of `libnvidia-encode.so.1`, `libnvcuvid.so.1`, `libcuda.so.1`, and
-//!   `libvulkan.so.1` (`VK_KHR_video_{decode,encode}_{h264,h265}`).
-//! - [`SharedLinuxVideoContext`] establishes the single process-wide shared host context invariant
-//!   via [`OnceLock`] so future Linux hardware decode/encode bindings never allocate per-window
+//!   `libvulkan.so.1` (`VK_KHR_video_{decode,encode}_{h264,h265}`) with `0 MiB` VRAM allocated.
+//! - [`SharedLinuxVideoContext`] enforces the single process-wide shared host context invariant
+//!   via [`OnceLock`] and exposes [`SharedLinuxVideoContext::acquire_cuda_primary_ctx`] backed by
+//!   [`crate::linux_cuda::CudaPrimaryCtx`] so NVENC and Phase 3 NVDEC never allocate per-window
 //!   CUDA contexts (~150–350 MiB each).
-//! - [`LinuxHwEncoder`] and [`LinuxHwDecoder`] are **unimplemented scaffolds** whose `encode()` /
-//!   `decode()` currently return structured fallback errors; they are intentionally gated out of
-//!   [`super::create_media_decoder`] until live Vulkan Video / NVDEC bitstream submission lands.
+//! - [`LinuxHwEncoder`] drives live `dlopen` NVENC 12.2 (`nvenc_ffi::NvencSession`) for H.264 and
+//!   HEVC Annex-B encoding. [`LinuxHwDecoder`] remains a scaffold gated out of
+//!   [`super::create_media_decoder`] until Phase 3 NVDEC / Vulkan Video decode lands.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use super::linux_cuda::{CudaCtxLease, CudaPrimaryCtx, DynLib};
 use super::nvenc_ffi::NvencSession;
 use super::{
     CodecId, DecodedSurface, EncodedUnit, MediaDecoder, MediaDecoderConfig, MediaEncoder,
@@ -104,60 +105,27 @@ impl LinuxHwVideoCaps {
     }
 }
 
-/// RAII wrapper around a `dlopen` handle that closes cleanly on drop.
-struct DynLib {
-    handle: *mut c_void,
-}
-
-// SAFETY: `dlopen` handle is only queried with `dlsym` and released once on drop.
-unsafe impl Send for DynLib {}
-// SAFETY: `dlsym` is thread-safe on Linux glibc/musl.
-unsafe impl Sync for DynLib {}
-
-impl DynLib {
-    fn open(soname: &CStr) -> Option<Self> {
-        // SAFETY: `soname` is a valid NUL-terminated C string; `RTLD_LAZY | RTLD_LOCAL` avoids
-        // polluting global symbol resolution.
-        let handle = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-        (!handle.is_null()).then_some(Self { handle })
-    }
-
-    fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
-        // SAFETY: `self.handle` is a live `dlopen` handle and `name` is NUL-terminated.
-        let sym = unsafe { libc::dlsym(self.handle, name.as_ptr()) };
-        (!sym.is_null()).then_some(sym)
-    }
-}
-
-impl Drop for DynLib {
-    fn drop(&mut self) {
-        if !self.handle.is_null() {
-            // SAFETY: closing our owned `dlopen` handle once.
-            unsafe { libc::dlclose(self.handle) };
-        }
-    }
-}
-
 /// Probe Linux NVENC/NVDEC/CUDA and Vulkan Video shared libraries & extensions without creating
 /// a CUDA context or allocating VRAM.
 #[must_use]
 pub fn probe_linux_hw_video() -> LinuxHwVideoCaps {
     let mut caps = LinuxHwVideoCaps::default();
 
-    if let Some(lib) = DynLib::open(c"libnvidia-encode.so.1") {
-        caps.nvenc_lib_present = lib.symbol(c"NvEncodeAPICreateInstance").is_some();
+    if let Some(lib) = DynLib::open_scoped(c"libnvidia-encode.so.1") {
+        caps.nvenc_lib_present = lib.symbol_opt(c"NvEncodeAPICreateInstance").is_some();
     }
-    if let Some(lib) = DynLib::open(c"libnvcuvid.so.1") {
-        caps.nvcuvid_lib_present = lib.symbol(c"cuvidCreateDecoder").is_some()
-            && lib.symbol(c"cuvidCtxLockCreate").is_some();
+    if let Some(lib) = DynLib::open_scoped(c"libnvcuvid.so.1") {
+        caps.nvcuvid_lib_present = lib.symbol_opt(c"cuvidCreateDecoder").is_some()
+            && lib.symbol_opt(c"cuvidCtxLockCreate").is_some();
     }
-    if let Some(lib) = DynLib::open(c"libcuda.so.1") {
-        caps.cuda_primary_ctx_present = lib.symbol(c"cuInit").is_some()
-            && lib.symbol(c"cuDevicePrimaryCtxRetain").is_some()
-            && lib.symbol(c"cuDevicePrimaryCtxRelease").is_some();
+    if let Some(lib) = DynLib::open_scoped(c"libcuda.so.1") {
+        caps.cuda_primary_ctx_present = lib.symbol_opt(c"cuInit").is_some()
+            && lib.symbol_opt(c"cuDevicePrimaryCtxRetain").is_some()
+            && (lib.symbol_opt(c"cuDevicePrimaryCtxRelease_v2").is_some()
+                || lib.symbol_opt(c"cuDevicePrimaryCtxRelease").is_some());
     }
-    if let Some(lib) = DynLib::open(c"libvulkan.so.1") {
-        if let Some(get_proc) = lib.symbol(c"vkGetInstanceProcAddr") {
+    if let Some(lib) = DynLib::open_scoped(c"libvulkan.so.1") {
+        if let Some(get_proc) = lib.symbol_opt(c"vkGetInstanceProcAddr") {
             caps.vulkan_loader_present = true;
             probe_vulkan_video_extensions(get_proc, &mut caps);
         }
@@ -375,6 +343,15 @@ impl SharedLinuxVideoContext {
     pub fn active_sessions(&self) -> usize {
         self.active_sessions.load(Ordering::Acquire)
     }
+
+    /// Acquire a refcounted lease on the single shared process-wide CUDA primary context
+    /// (`device 0`), shared cleanly across NVENC encoders and Phase 3 NVDEC decoders.
+    ///
+    /// # Errors
+    /// Returns an error if `libcuda.so.1` cannot be loaded or primary context retention fails.
+    pub fn acquire_cuda_primary_ctx(&self) -> Result<CudaCtxLease, String> {
+        CudaPrimaryCtx::global()?.acquire()
+    }
 }
 
 /// Linux shared-context hardware video encoder implementing [`MediaEncoder`] via `dlopen` NVENC
@@ -457,7 +434,8 @@ impl MediaEncoder for LinuxHwEncoder {
         if self.ctx.caps.nvenc_lib_present && self.ctx.caps.cuda_primary_ctx_present {
             if need_reopen {
                 self.nvenc = None;
-                self.nvenc = Some(NvencSession::open(cfg.clone())?);
+                let lease = self.ctx.acquire_cuda_primary_ctx()?;
+                self.nvenc = Some(NvencSession::open(lease, cfg.clone())?);
             } else if let Some(sess) = self.nvenc.as_mut() {
                 sess.reconfigure_bitrate(cfg.bitrate_kbps)?;
                 sess.request_idr();

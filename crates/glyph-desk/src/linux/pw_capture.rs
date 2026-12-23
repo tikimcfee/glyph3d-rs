@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-use glyph_media::{base64_encode, MediaColorInfo, MediaFrameInput, PairedControlMsg};
+use glyph_media::{base64_encode, bgra_to_rgba, MediaColorInfo, MediaFrameInput, PairedControlMsg};
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use spa::buffer::meta::MetaCursor;
@@ -260,31 +260,18 @@ fn run_pw_loop(
                         });
                     }
                     VideoFormat::RGBA | VideoFormat::RGBx => {
-                        let mut out = vec![0u8; (w * h * 4) as usize];
-                        for y in 0..h as usize {
-                            let src_row = &bytes[y * eff_stride as usize
-                                ..y * eff_stride as usize + row_bytes as usize];
-                            let dst_row =
-                                &mut out[y * row_bytes as usize..(y + 1) * row_bytes as usize];
-                            for (sp, dp) in src_row
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                            {
-                                dp[0] = sp[2]; // B
-                                dp[1] = sp[1]; // G
-                                dp[2] = sp[0]; // R
-                                dp[3] = 255;
+                        if let Ok(mut out) = bgra_to_rgba(bytes, w as u16, h as u16, eff_stride) {
+                            for px in out.as_chunks_mut::<4>().0 {
+                                px[3] = 255;
                             }
+                            st.mailbox.push_frame(MediaFrameInput::BgraCpu {
+                                width: w as u16,
+                                height: h as u16,
+                                stride: row_bytes,
+                                pts_us,
+                                data: out,
+                            });
                         }
-                        st.mailbox.push_frame(MediaFrameInput::BgraCpu {
-                            width: w as u16,
-                            height: h as u16,
-                            stride: row_bytes,
-                            pts_us,
-                            data: out,
-                        });
                     }
                     _ => {}
                 }
@@ -553,26 +540,17 @@ fn extract_cursor_shape(
     }
 
     let swap_rb = matches!(bm.format(), VideoFormat::BGRA | VideoFormat::BGRx);
-    let mut rgba_full = vec![0u8; src_w * src_h * 4];
-    for y in 0..src_h {
-        let src_row = &raw[y * stride..y * stride + row_bytes];
-        let dst_row = &mut rgba_full[y * row_bytes..(y + 1) * row_bytes];
-        if swap_rb {
-            for (sp, dp) in src_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-            {
-                dp[0] = sp[2];
-                dp[1] = sp[1];
-                dp[2] = sp[0];
-                dp[3] = sp[3];
-            }
-        } else {
+    let rgba_full = if swap_rb {
+        bgra_to_rgba(raw, src_w as u16, src_h as u16, stride as u32).ok()?
+    } else {
+        let mut out = vec![0u8; src_w * src_h * 4];
+        for y in 0..src_h {
+            let src_row = &raw[y * stride..y * stride + row_bytes];
+            let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
             dst_row.copy_from_slice(src_row);
         }
-    }
+        out
+    };
 
     let hotspot = cursor.hotspot();
     // Clamp cursor to <= 64x64 so `CursorShape` JSON stays well under 24 KiB and fits every OS.

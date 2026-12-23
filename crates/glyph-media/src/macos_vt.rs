@@ -18,10 +18,10 @@ use std::sync::Mutex;
 
 use glyph_port::{GpuSurfaceHandle, PixelFormat};
 
-use super::lease::{SurfaceLease, SurfaceSlotPool};
+use super::lease::SurfaceLease;
 use super::vt_common::{
     annex_b_to_avcc, avcc_contains_idr, avcc_to_annex_b, extract_parameter_sets,
-    VideoToolboxPolicy, CV_PIXEL_FORMAT_32BGRA,
+    VideoToolboxPolicy, CV_PIXEL_FORMAT_32BGRA, CV_PIXEL_FORMAT_420F, CV_PIXEL_FORMAT_420V,
 };
 use super::{
     CodecId, DecodedSurface, EncodedUnit, MediaDecoder, MediaDecoderConfig, MediaEncoder,
@@ -147,6 +147,9 @@ extern "C" {
     fn CVPixelBufferUnlockBaseAddress(buf: CVPixelBufferRef, unlock_flags: u64) -> OSStatus;
     fn CVPixelBufferGetBaseAddress(buf: CVPixelBufferRef) -> *mut c_void;
     fn CVPixelBufferGetBytesPerRow(buf: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetBaseAddressOfPlane(buf: CVPixelBufferRef, plane_index: usize)
+        -> *mut c_void;
+    fn CVPixelBufferGetBytesPerRowOfPlane(buf: CVPixelBufferRef, plane_index: usize) -> usize;
     fn CVPixelBufferGetIOSurface(buf: CVPixelBufferRef) -> IOSurfaceRefRaw;
 }
 
@@ -590,83 +593,189 @@ impl MediaEncoder for VideoToolboxEncoder {
         if self.session.is_null() {
             return Err("VideoToolboxEncoder not configured".to_owned());
         }
-        let MediaFrameInput::BgraCpu {
-            width,
-            height,
-            stride,
-            pts_us,
-            data,
-        } = frame
-        else {
-            return Err("VideoToolboxEncoder expects BgraCpu input".to_owned());
-        };
-        let row_bytes = usize::from(*width) * 4;
-        let src_bpr = *stride as usize;
-        if *width == 0 || *height == 0 || src_bpr < row_bytes {
-            return Err(format!(
-                "invalid BGRA frame geometry {}x{} stride={src_bpr}",
-                width, height
-            ));
-        }
-        let needed = src_bpr
-            .checked_mul(usize::from(*height))
-            .ok_or_else(|| "BGRA frame stride overflow".to_owned())?;
-        if data.len() < needed {
-            return Err(format!(
-                "BGRA frame data truncated: {} < {needed}",
-                data.len()
-            ));
-        }
-        let mut pb: CVPixelBufferRef = ptr::null_mut();
-        // SAFETY: creating a temporary BGRA CVPixelBuffer for encode input.
-        let create_rc = unsafe {
-            CVPixelBufferCreate(
-                kCFAllocatorDefault,
-                usize::from(*width),
-                usize::from(*height),
-                CV_PIXEL_FORMAT_32BGRA,
-                ptr::null(),
-                &mut pb,
-            )
-        };
-        if create_rc != 0 || pb.is_null() {
-            return Err(format!("CVPixelBufferCreate failed (OSStatus {create_rc})"));
-        }
-
-        // Copy rows into locked CVPixelBuffer, aborting cleanly if lock fails (never encode uninit).
-        // SAFETY: locking newly created CVPixelBuffer, verifying pointer/stride, copying bounded rows.
-        let copy_res: Result<(), String> = unsafe {
-            let lock_rc = CVPixelBufferLockBaseAddress(pb, 0);
-            if lock_rc != 0 {
-                Err(format!(
-                    "CVPixelBufferLockBaseAddress failed (OSStatus {lock_rc})"
-                ))
-            } else {
-                let dst_base = CVPixelBufferGetBaseAddress(pb).cast::<u8>();
-                let dst_bpr = CVPixelBufferGetBytesPerRow(pb);
-                let res = if dst_base.is_null() || dst_bpr < row_bytes {
-                    Err(format!(
-                        "CVPixelBuffer base address null or stride {dst_bpr} < {row_bytes}"
-                    ))
-                } else {
-                    for row in 0..usize::from(*height) {
-                        ptr::copy_nonoverlapping(
-                            data.as_ptr().add(row * src_bpr),
-                            dst_base.add(row * dst_bpr),
-                            row_bytes,
-                        );
-                    }
-                    Ok(())
+        let pts_us = frame.pts_us();
+        let (pb, owned_pb): (CVPixelBufferRef, bool) = match frame {
+            MediaFrameInput::CvPixelBuffer {
+                width,
+                height,
+                pixel_buffer,
+                ..
+            } => {
+                if *width == 0 || *height == 0 || pixel_buffer.as_ptr().is_null() {
+                    return Err(format!("invalid CvPixelBuffer input {}x{}", width, height));
+                }
+                (pixel_buffer.as_ptr(), false)
+            }
+            MediaFrameInput::BgraCpu {
+                width,
+                height,
+                stride,
+                data,
+                ..
+            } => {
+                let row_bytes = usize::from(*width) * 4;
+                let src_bpr = *stride as usize;
+                if *width == 0 || *height == 0 || src_bpr < row_bytes {
+                    return Err(format!(
+                        "invalid BGRA frame geometry {}x{} stride={src_bpr}",
+                        width, height
+                    ));
+                }
+                let needed = src_bpr
+                    .checked_mul(usize::from(*height))
+                    .ok_or_else(|| "BGRA frame stride overflow".to_owned())?;
+                if data.len() < needed {
+                    return Err(format!(
+                        "BGRA frame data truncated: {} < {needed}",
+                        data.len()
+                    ));
+                }
+                let mut pb: CVPixelBufferRef = ptr::null_mut();
+                // SAFETY: creating a temporary BGRA CVPixelBuffer for encode input.
+                let create_rc = unsafe {
+                    CVPixelBufferCreate(
+                        kCFAllocatorDefault,
+                        usize::from(*width),
+                        usize::from(*height),
+                        CV_PIXEL_FORMAT_32BGRA,
+                        ptr::null(),
+                        &mut pb,
+                    )
                 };
-                let _ = CVPixelBufferUnlockBaseAddress(pb, 0);
-                res
+                if create_rc != 0 || pb.is_null() {
+                    return Err(format!("CVPixelBufferCreate failed (OSStatus {create_rc})"));
+                }
+
+                // Copy rows into locked CVPixelBuffer, aborting cleanly if lock fails.
+                // SAFETY: locking newly created CVPixelBuffer, verifying pointer/stride, copying bounded rows.
+                let copy_res: Result<(), String> = unsafe {
+                    let lock_rc = CVPixelBufferLockBaseAddress(pb, 0);
+                    if lock_rc != 0 {
+                        Err(format!(
+                            "CVPixelBufferLockBaseAddress failed (OSStatus {lock_rc})"
+                        ))
+                    } else {
+                        let dst_base = CVPixelBufferGetBaseAddress(pb).cast::<u8>();
+                        let dst_bpr = CVPixelBufferGetBytesPerRow(pb);
+                        let res = if dst_base.is_null() || dst_bpr < row_bytes {
+                            Err(format!(
+                                "CVPixelBuffer base address null or stride {dst_bpr} < {row_bytes}"
+                            ))
+                        } else {
+                            for row in 0..usize::from(*height) {
+                                ptr::copy_nonoverlapping(
+                                    data.as_ptr().add(row * src_bpr),
+                                    dst_base.add(row * dst_bpr),
+                                    row_bytes,
+                                );
+                            }
+                            Ok(())
+                        };
+                        let _ = CVPixelBufferUnlockBaseAddress(pb, 0);
+                        res
+                    }
+                };
+                if let Err(err) = copy_res {
+                    // SAFETY: releasing temporary CVPixelBuffer on error.
+                    unsafe { CVPixelBufferRelease(pb) };
+                    return Err(err);
+                }
+                (pb, true)
+            }
+            MediaFrameInput::Nv12Cpu {
+                width,
+                height,
+                y_stride,
+                uv_stride,
+                color_info,
+                y_plane,
+                uv_plane,
+                ..
+            } => {
+                let w = usize::from(*width);
+                let h = usize::from(*height);
+                let uv_h = h.div_ceil(2);
+                let sy = *y_stride as usize;
+                let suv = *uv_stride as usize;
+                let uv_row_bytes = w.div_ceil(2) * 2;
+                if w < 2 || h < 2 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+                    return Err(format!("invalid NV12 frame geometry {w}x{h}"));
+                }
+                let y_need = sy
+                    .checked_mul(h)
+                    .ok_or_else(|| "NV12 Y stride overflow".to_owned())?;
+                let uv_need = suv
+                    .checked_mul(uv_h)
+                    .ok_or_else(|| "NV12 UV stride overflow".to_owned())?;
+                if sy < w
+                    || suv < uv_row_bytes
+                    || y_plane.len() < y_need
+                    || uv_plane.len() < uv_need
+                {
+                    return Err("NV12 plane stride or length invalid".to_owned());
+                }
+                let pix_fmt = if color_info.is_full_range() {
+                    CV_PIXEL_FORMAT_420F
+                } else {
+                    CV_PIXEL_FORMAT_420V
+                };
+                let mut pb: CVPixelBufferRef = ptr::null_mut();
+                // SAFETY: creating a temporary 2-plane NV12 CVPixelBuffer for encode input.
+                let create_rc = unsafe {
+                    CVPixelBufferCreate(kCFAllocatorDefault, w, h, pix_fmt, ptr::null(), &mut pb)
+                };
+                if create_rc != 0 || pb.is_null() {
+                    return Err(format!(
+                        "CVPixelBufferCreate(NV12) failed (OSStatus {create_rc})"
+                    ));
+                }
+                // SAFETY: locking newly created planar CVPixelBuffer and copying bounded Y/UV rows.
+                let copy_res: Result<(), String> = unsafe {
+                    let lock_rc = CVPixelBufferLockBaseAddress(pb, 0);
+                    if lock_rc != 0 {
+                        Err(format!(
+                            "CVPixelBufferLockBaseAddress(NV12) failed (OSStatus {lock_rc})"
+                        ))
+                    } else {
+                        let y_dst = CVPixelBufferGetBaseAddressOfPlane(pb, 0).cast::<u8>();
+                        let y_dst_bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+                        let uv_dst = CVPixelBufferGetBaseAddressOfPlane(pb, 1).cast::<u8>();
+                        let uv_dst_bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+                        let res = if y_dst.is_null()
+                            || uv_dst.is_null()
+                            || y_dst_bpr < w
+                            || uv_dst_bpr < uv_row_bytes
+                        {
+                            Err("NV12 CVPixelBuffer plane pointers or strides invalid".to_owned())
+                        } else {
+                            for row in 0..h {
+                                ptr::copy_nonoverlapping(
+                                    y_plane.as_ptr().add(row * sy),
+                                    y_dst.add(row * y_dst_bpr),
+                                    w,
+                                );
+                            }
+                            for row in 0..uv_h {
+                                ptr::copy_nonoverlapping(
+                                    uv_plane.as_ptr().add(row * suv),
+                                    uv_dst.add(row * uv_dst_bpr),
+                                    uv_row_bytes,
+                                );
+                            }
+                            Ok(())
+                        };
+                        let _ = CVPixelBufferUnlockBaseAddress(pb, 0);
+                        res
+                    }
+                };
+                if let Err(err) = copy_res {
+                    // SAFETY: releasing temporary NV12 CVPixelBuffer on error.
+                    unsafe { CVPixelBufferRelease(pb) };
+                    return Err(err);
+                }
+                (pb, true)
             }
         };
-        if let Err(err) = copy_res {
-            // SAFETY: releasing temporary CVPixelBuffer on error.
-            unsafe { CVPixelBufferRelease(pb) };
-            return Err(err);
-        }
 
         let requested_idr = self.force_idr;
         let mut frame_props: CFMutableDictionaryRef = ptr::null_mut();
@@ -695,7 +804,7 @@ impl MediaEncoder for VideoToolboxEncoder {
             let rc = VTCompressionSessionEncodeFrame(
                 self.session,
                 pb,
-                CMTime::from_micros(*pts_us),
+                CMTime::from_micros(pts_us),
                 CMTime::INVALID,
                 frame_props.cast(),
                 ptr::null_mut(),
@@ -704,7 +813,9 @@ impl MediaEncoder for VideoToolboxEncoder {
             if !frame_props.is_null() {
                 CFRelease(frame_props.cast());
             }
-            CVPixelBufferRelease(pb);
+            if owned_pb {
+                CVPixelBufferRelease(pb);
+            }
             if rc == 0 {
                 let _ = VTCompressionSessionCompleteFrames(self.session, CMTime::INVALID);
             }
@@ -724,27 +835,83 @@ impl MediaEncoder for VideoToolboxEncoder {
         };
         let mut units = state.units.lock().unwrap_or_else(|e| e.into_inner());
         for u in units.iter_mut() {
-            u.pts_us = *pts_us;
+            u.pts_us = pts_us;
         }
         Ok(std::mem::take(&mut *units))
     }
 }
 
 struct DecoderCallbackState {
-    pool: SurfaceSlotPool<u32>,
     decoded: Mutex<Option<DecodedSurface>>,
     last_error: Mutex<Option<OSStatus>>,
 }
 
-struct RetainedPixelBuffer(*mut c_void);
+/// Refcounted macOS `CVPixelBufferRef` wrapper (`CVPixelBufferRetain` / `CVPixelBufferRelease`).
+///
+/// Enables zero-copy `ScreenCaptureKit` `IOSurface`-backed `CVPixelBuffer` submission into
+/// [`VideoToolboxEncoder`] as well as GPU-fence-retained decoded surfaces (`SurfaceLease`).
+pub struct RetainedPixelBuffer(*mut c_void);
 
 // SAFETY: `CVPixelBufferRef` is thread-safe for `CVPixelBufferRetain`/`CVPixelBufferRelease`.
 unsafe impl Send for RetainedPixelBuffer {}
 
+impl RetainedPixelBuffer {
+    /// Retain a borrowed non-null `CVPixelBufferRef` (`CVPixelBufferRetain`).
+    ///
+    /// # Safety
+    /// `ptr` must be a valid `CVPixelBufferRef` (or null, which returns `None`).
+    pub unsafe fn retain_raw(ptr: *mut c_void) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: caller guarantees `ptr` is a live `CVPixelBufferRef`.
+        Some(Self(unsafe { CVPixelBufferRetain(ptr) }))
+    }
+
+    /// Take ownership of an already-retained `CVPixelBufferRef` without adding a retain count.
+    ///
+    /// # Safety
+    /// Caller transfers one owned retain count of a valid `CVPixelBufferRef` (or null -> `None`).
+    pub unsafe fn from_retained_raw(ptr: *mut c_void) -> Option<Self> {
+        (!ptr.is_null()).then_some(Self(ptr))
+    }
+
+    /// Raw `CVPixelBufferRef` pointer valid for the lifetime of `self`.
+    #[must_use]
+    pub const fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Clone for RetainedPixelBuffer {
+    fn clone(&self) -> Self {
+        if self.0.is_null() {
+            Self(ptr::null_mut())
+        } else {
+            // SAFETY: `self.0` is a live retained `CVPixelBufferRef`.
+            Self(unsafe { CVPixelBufferRetain(self.0) })
+        }
+    }
+}
+
+impl std::fmt::Debug for RetainedPixelBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RetainedPixelBuffer").field(&self.0).finish()
+    }
+}
+
+impl PartialEq for RetainedPixelBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for RetainedPixelBuffer {}
+
 impl Drop for RetainedPixelBuffer {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: matches `CVPixelBufferRetain` acquired in `vt_decode_output_cb`.
+            // SAFETY: matches `CVPixelBufferRetain` acquired on construction/clone.
             unsafe { CVPixelBufferRelease(self.0) };
         }
     }
@@ -786,25 +953,19 @@ extern "C" fn vt_decode_output_cb(
     if iosurface_id == 0 || width == 0 || height == 0 {
         return;
     }
-    // Latest-wins eviction: drop any unpresented older frame BEFORE acquiring a pool slot so
-    // an older unpresented surface is evicted in favor of the newest frame. If all pool slots are
-    // transiently held downstream by Stage (`mailbox`/`active`/GPU fence), keep the newest frame
-    // anyway with its own `CVPixelBufferRetain` lease (`I12` stays intact and Stage's 1-slot
-    // mailbox immediately drops the older unpresented frame on overwrite).
+    // Latest-wins eviction: drop any unpresented older frame BEFORE storing the newest frame.
     let evicted = state
         .decoded
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
     drop(evicted);
-    let slot_lease = state.pool.acquire().map(|(_idx, _tag, lease)| lease);
 
     // Retain the CVPixelBuffer until Stage's GPU fence (`on_submitted_work_done`) drops `lease`!
     // SAFETY: retaining `image_buffer` balances `CVPixelBufferRelease` inside `RetainedPixelBuffer::drop`.
     let retained = RetainedPixelBuffer(unsafe { CVPixelBufferRetain(image_buffer) });
     let lease = SurfaceLease::new(move || {
         drop(retained);
-        drop(slot_lease);
     });
     let pts_us = if pts.timescale > 0 && pts.value >= 0 {
         ((pts.value as u128) * 1_000_000 / (pts.timescale as u128)) as u64
@@ -961,9 +1122,7 @@ impl VideoToolboxDecoder {
             dict
         };
 
-        let slot_ids: Vec<u32> = (0..self.policy.pool_slots.max(3) as u32).collect();
         let state = Box::new(DecoderCallbackState {
-            pool: SurfaceSlotPool::new(slot_ids),
             decoded: Mutex::new(None),
             last_error: Mutex::new(None),
         });

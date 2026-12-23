@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use glyph_media::{create_media_encoder, CodecId, DeskMonitorSpec, MediaFrameInput};
+use glyph_media::{create_media_encoder, frame_to_rgba, CodecId, DeskMonitorSpec};
 
 pub use portal::{probe_portal_summary, reset_saved_tokens};
 pub use pw_audio::spawn_pipewire_audio_capture;
@@ -402,76 +402,5 @@ pub fn capture_single_rgba_frame(virtual_output: bool) -> Result<(u32, u32, Vec<
         .wait_frame_timeout(Duration::from_secs(5))
         .ok_or_else(|| "timed out waiting for first PipeWire frame for snapshot".to_owned())?;
     pw_handle.stop();
-    frame_to_rgba(captured)
-}
-
-fn frame_to_rgba(frame: MediaFrameInput) -> Result<(u32, u32, Vec<u8>), String> {
-    match frame {
-        MediaFrameInput::BgraCpu {
-            width,
-            height,
-            stride,
-            data,
-            ..
-        } => {
-            let w = u32::from(width);
-            let h = u32::from(height);
-            let row_bytes = (w * 4) as usize;
-            let src_stride = stride as usize;
-            let mut rgba = vec![0u8; (w * h * 4) as usize];
-            for y in 0..h as usize {
-                let src = &data[y * src_stride..y * src_stride + row_bytes];
-                let dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
-                for (sp, dp) in src
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    dp[0] = sp[2]; // R
-                    dp[1] = sp[1]; // G
-                    dp[2] = sp[0]; // B
-                    dp[3] = 255;
-                }
-            }
-            Ok((w, h, rgba))
-        }
-        MediaFrameInput::Nv12Cpu {
-            width,
-            height,
-            y_stride,
-            uv_stride,
-            y_plane,
-            uv_plane,
-            ..
-        } => {
-            let w = usize::from(width);
-            let h = usize::from(height);
-            let sy = y_stride as usize;
-            let suv = uv_stride as usize;
-            let mut rgba = vec![0u8; w * h * 4];
-            let uv_rows = (uv_plane.len() / suv.max(1)).max(1);
-            for y in 0..h {
-                let uv_y = (y / 2).min(uv_rows - 1);
-                for x in 0..w {
-                    let yv = f32::from(y_plane[y * sy + x]);
-                    let uv_off = uv_y * suv + (x & !1);
-                    if uv_off + 1 >= uv_plane.len() {
-                        continue;
-                    }
-                    let cb = f32::from(uv_plane[uv_off]) - 128.0;
-                    let cr = f32::from(uv_plane[uv_off + 1]) - 128.0;
-                    let r = (yv + 1.5748 * cr).clamp(0.0, 255.0) as u8;
-                    let g = (yv - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 255.0) as u8;
-                    let b = (yv + 1.8556 * cb).clamp(0.0, 255.0) as u8;
-                    let idx = (y * w + x) * 4;
-                    rgba[idx] = r;
-                    rgba[idx + 1] = g;
-                    rgba[idx + 2] = b;
-                    rgba[idx + 3] = 255;
-                }
-            }
-            Ok((w as u32, h as u32, rgba))
-        }
-    }
+    frame_to_rgba(&captured)
 }

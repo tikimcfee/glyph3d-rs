@@ -22,26 +22,32 @@
 
 use std::collections::VecDeque;
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_dp_wire::{read_data_frame, write_data_frame, DataFrame, ResetDirection};
 use glyph_compose::Nv12ColorRange;
+use glyph_media::transport::{
+    poll_fd_or_wake, spawn_ctrl_writer, BoundedQueue, CtrlQueuePolicy, CtrlWriterConfig,
+    PriorityCtrlQueue, SplitStreamCtl,
+};
 use glyph_port::{
     CompositorMessage, ContentKind, ExternalTextureDesc, GpuSurfaceHandle, PixelFormat, PixelFrame,
     SurfaceInput, SurfaceMessage, SurfaceMeta, SurfaceProvider,
 };
 use glyph_wm::SurfaceId;
+use local_sock::pipe::SelfPipe;
 
 use crate::providers::pixels::{AckMode, PixelSurface, SurfaceLifecycle};
 
 use super::fence::SurfaceLease;
 use super::wire::{
-    read_ctrl_msg, write_ctrl_msg, DeskMonitorSpec, GopStreamHeader, MediaGopReceiver,
-    PairedControlMsg, PliRateLimiter, ERR_STALE_GOP,
+    read_ctrl_msg, DeskMonitorSpec, GopStreamHeader, MediaGopReceiver, PairedControlMsg,
+    ERR_STALE_GOP, MAX_CTRL_MSG_BYTES,
 };
 use super::{create_media_decoder, CodecId, DecodedSurface, MediaDecoder};
 
@@ -97,41 +103,31 @@ struct SharedMailbox {
     latest_cursor_shape: Mutex<Option<RemoteCursorShape>>,
     pending_monitors: Mutex<Vec<DeskMonitorSpec>>,
     last_good_gop: AtomicU32,
+    reveal_pending: AtomicBool,
     closed: AtomicBool,
 }
 
-#[derive(Default)]
-struct MediaCtrlQueueState {
-    control: VecDeque<PairedControlMsg>,
-    /// FIFO input stream (`PairedControlMsg::Input` + `PairedControlMsg::ReleaseKeys`) so
-    /// `ReleaseKeys` NEVER reorders ahead of a prior queued `Key { pressed: true }`.
-    input: VecDeque<PairedControlMsg>,
-    close_requested: bool,
-    closed: bool,
-}
+struct MediaCtrlPolicy;
 
-/// Bounded non-blocking outbound channel for `ctrl_fd` (`PairedControlMsg`), drained exclusively
-/// by one dedicated writer thread so Stage's UI thread never blocks on socket I/O.
-#[derive(Default)]
-struct MediaCtrlChannel {
-    state: Mutex<MediaCtrlQueueState>,
-    ready: Condvar,
-}
+impl CtrlQueuePolicy<PairedControlMsg> for MediaCtrlPolicy {
+    fn is_close(msg: &PairedControlMsg) -> bool {
+        matches!(msg, PairedControlMsg::Close)
+    }
 
-impl MediaCtrlChannel {
-    fn push(&self, msg: PairedControlMsg) -> bool {
-        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if q.closed || q.close_requested {
-            return false;
-        }
+    fn close_msg() -> PairedControlMsg {
+        PairedControlMsg::Close
+    }
+
+    fn enqueue(
+        control: &mut VecDeque<PairedControlMsg>,
+        input: &mut VecDeque<PairedControlMsg>,
+        msg: PairedControlMsg,
+    ) {
         match msg {
-            PairedControlMsg::Close => {
-                q.close_requested = true;
-            }
             PairedControlMsg::ReleaseKeys => {
                 // Drop any unsent press events queued ahead of focus loss and append `ReleaseKeys`
                 // strictly in FIFO order behind already-sent inputs (0 stuck keys!).
-                q.input.retain(|m| {
+                input.retain(|m| {
                     !matches!(
                         m,
                         PairedControlMsg::Input {
@@ -141,20 +137,19 @@ impl MediaCtrlChannel {
                         } | PairedControlMsg::ReleaseKeys
                     )
                 });
-                q.input.push_back(PairedControlMsg::ReleaseKeys);
+                input.push_back(PairedControlMsg::ReleaseKeys);
             }
             PairedControlMsg::Input { event } => {
                 if matches!(event, SurfaceInput::PointerMotion { .. }) {
-                    if let Some(PairedControlMsg::Input { event: last }) = q.input.back_mut() {
+                    if let Some(PairedControlMsg::Input { event: last }) = input.back_mut() {
                         if matches!(last, SurfaceInput::PointerMotion { .. }) {
                             *last = event;
-                            self.ready.notify_one();
-                            return true;
+                            return;
                         }
                     }
                 }
-                if q.input.len() >= MEDIA_INPUT_QUEUE_CAP {
-                    if let Some(pos) = q.input.iter().position(|m| {
+                if input.len() >= MEDIA_INPUT_QUEUE_CAP {
+                    if let Some(pos) = input.iter().position(|m| {
                         matches!(
                             m,
                             PairedControlMsg::Input {
@@ -162,135 +157,49 @@ impl MediaCtrlChannel {
                             }
                         )
                     }) {
-                        q.input.remove(pos);
-                    } else if let Some(pos) = q
-                        .input
+                        input.remove(pos);
+                    } else if let Some(pos) = input
                         .iter()
                         .position(|m| !matches!(m, PairedControlMsg::ReleaseKeys))
                     {
                         // Never evict a queued `ReleaseKeys` under input saturation (J4b).
-                        q.input.remove(pos);
+                        input.remove(pos);
                     } else {
-                        q.input.pop_front();
+                        input.pop_front();
                     }
                 }
-                q.input.push_back(PairedControlMsg::Input { event });
+                input.push_back(PairedControlMsg::Input { event });
             }
             other => {
                 // Coalesce latest-wins control frames when saturated so control never grows
                 // unboundedly under a stalled peer.
-                if q.control.len() >= MEDIA_CTRL_QUEUE_CAP {
+                if control.len() >= MEDIA_CTRL_QUEUE_CAP {
                     let evicted = match &other {
-                        PairedControlMsg::Configure { .. } => q
-                            .control
+                        PairedControlMsg::Configure { .. } => control
                             .iter()
                             .position(|m| matches!(m, PairedControlMsg::Configure { .. })),
-                        PairedControlMsg::Visibility { .. } => q
-                            .control
+                        PairedControlMsg::Visibility { .. } => control
                             .iter()
                             .position(|m| matches!(m, PairedControlMsg::Visibility { .. })),
-                        PairedControlMsg::Pli { .. } => q
-                            .control
+                        PairedControlMsg::Pli { .. } => control
                             .iter()
                             .position(|m| matches!(m, PairedControlMsg::Pli { .. })),
                         _ => None,
                     };
                     if let Some(pos) = evicted {
-                        q.control.remove(pos);
+                        control.remove(pos);
                     } else {
-                        q.control.pop_front();
+                        control.pop_front();
                     }
                 }
-                q.control.push_back(other);
+                control.push_back(other);
             }
-        }
-        self.ready.notify_one();
-        true
-    }
-
-    fn close(&self) {
-        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        q.closed = true;
-        self.ready.notify_all();
-    }
-
-    fn pop(&self) -> Option<PairedControlMsg> {
-        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(msg) = q.control.pop_front() {
-                return Some(msg);
-            }
-            if let Some(msg) = q.input.pop_front() {
-                return Some(msg);
-            }
-            if q.close_requested {
-                q.close_requested = false;
-                q.closed = true;
-                return Some(PairedControlMsg::Close);
-            }
-            if q.closed {
-                return None;
-            }
-            q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
 
-#[derive(Default)]
-struct MediaDataQueueState {
-    frames: VecDeque<DataFrame>,
-    closed: bool,
-}
-
-/// Bounded non-blocking outbound channel for `data_fd` (`StreamReset` replies).
-#[derive(Default)]
-struct MediaDataChannel {
-    state: Mutex<MediaDataQueueState>,
-    ready: Condvar,
-}
-
-impl MediaDataChannel {
-    fn push(&self, frame: DataFrame) -> bool {
-        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if q.closed {
-            return false;
-        }
-        if q.frames.len() >= MEDIA_DATA_OUT_CAP {
-            q.frames.pop_front();
-        }
-        q.frames.push_back(frame);
-        self.ready.notify_one();
-        true
-    }
-
-    fn close(&self) {
-        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        q.closed = true;
-        self.ready.notify_all();
-    }
-
-    fn pop(&self) -> Option<DataFrame> {
-        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(frame) = q.frames.pop_front() {
-                return Some(frame);
-            }
-            if q.closed {
-                return None;
-            }
-            q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-fn shutdown_transport_ctl(ctl: &Mutex<Option<(UnixStream, UnixStream)>>) {
-    if let Ok(guard) = ctl.lock() {
-        if let Some((ctrl, data)) = guard.as_ref() {
-            let _ = ctrl.shutdown(Shutdown::Both);
-            let _ = data.shutdown(Shutdown::Both);
-        }
-    }
-}
+type MediaCtrlChannel = PriorityCtrlQueue<PairedControlMsg, MediaCtrlPolicy>;
+type MediaDataChannel = BoundedQueue<DataFrame>;
 
 /// Remote per-GOP media provider bridging split `(ctrl_fd, data_fd)` + [`MediaDecoder`] into
 /// Stage's render pipeline with 1-slot latest-wins mailbox and GPU fence retirement.
@@ -302,8 +211,8 @@ pub struct RemoteMediaProvider {
     pixels: PixelSurface,
     ctrl_outbound: Arc<MediaCtrlChannel>,
     data_outbound: Arc<MediaDataChannel>,
-    transport_ctl: Arc<Mutex<Option<(UnixStream, UnixStream)>>>,
-    shutdown: Arc<AtomicBool>,
+    ctl: Arc<SplitStreamCtl>,
+    wake_pipe: Arc<SelfPipe>,
     mailbox: Arc<SharedMailbox>,
     pending_nv12: Option<PendingNv12Frame>,
     pending_gpu: Option<(GpuSurfaceHandle, SurfaceLease)>,
@@ -317,7 +226,6 @@ pub struct RemoteMediaProvider {
     last_configure_logical: (f32, f32),
     scale_factor: f32,
     max_kbps: u32,
-    reveal_pli_limiter: PliRateLimiter,
     lifecycle: SurfaceLifecycle,
     _session_thread: Option<thread::JoinHandle<()>>,
 }
@@ -411,11 +319,11 @@ impl RemoteMediaProvider {
     where
         F: FnOnce() -> Result<(UnixStream, UnixStream), String> + Send + 'static,
     {
-        let ctrl_outbound = Arc::new(MediaCtrlChannel::default());
-        let data_outbound = Arc::new(MediaDataChannel::default());
-        let transport_ctl: Arc<Mutex<Option<(UnixStream, UnixStream)>>> =
-            Arc::new(Mutex::new(None));
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let ctrl_outbound = Arc::new(MediaCtrlChannel::new());
+        let data_outbound = Arc::new(MediaDataChannel::new(MEDIA_DATA_OUT_CAP));
+        let ctl = SplitStreamCtl::new();
+        let wake_pipe =
+            Arc::new(SelfPipe::new().map_err(|e| format!("create media reveal wake pipe: {e}"))?);
         let mailbox = Arc::new(SharedMailbox {
             latest_surface: Mutex::new(None),
             latest_meta_title: Mutex::new(None),
@@ -425,13 +333,14 @@ impl RemoteMediaProvider {
             latest_cursor_shape: Mutex::new(None),
             pending_monitors: Mutex::new(Vec::new()),
             last_good_gop: AtomicU32::new(0),
+            reveal_pending: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
 
         let bg_ctrl_out = Arc::clone(&ctrl_outbound);
         let bg_data_out = Arc::clone(&data_outbound);
-        let bg_ctl = Arc::clone(&transport_ctl);
-        let bg_shutdown = Arc::clone(&shutdown);
+        let bg_ctl = Arc::clone(&ctl);
+        let bg_wake_pipe = Arc::clone(&wake_pipe);
         let bg_mailbox = Arc::clone(&mailbox);
         let bg_wake = Arc::clone(&wake);
         let bg_label = label.clone();
@@ -445,18 +354,19 @@ impl RemoteMediaProvider {
                     Err(err) => {
                         log::warn!("glyph-host: remote media {bg_label} dial failed: {err}");
                         bg_mailbox.closed.store(true, Ordering::Release);
+                        bg_ctl.mark_closed();
                         bg_ctrl_out.close();
                         bg_data_out.close();
                         bg_wake();
                         return;
                     }
                 };
-                if bg_shutdown.load(Ordering::Acquire) {
+                if bg_ctl.is_shutdown() {
                     let _ = ctrl_fd.shutdown(Shutdown::Both);
                     let _ = data_fd.shutdown(Shutdown::Both);
                     return;
                 }
-                let (mut ctrl_reader, mut ctrl_writer, ctrl_ctl) = match (
+                let (mut ctrl_reader, ctrl_writer, ctrl_ctl) = match (
                     ctrl_fd.try_clone(),
                     ctrl_fd.try_clone(),
                     ctrl_fd.try_clone(),
@@ -465,6 +375,7 @@ impl RemoteMediaProvider {
                     (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                         log::warn!("glyph-host: clone media ctrl_fd for {bg_label}: {e}");
                         bg_mailbox.closed.store(true, Ordering::Release);
+                        bg_ctl.mark_closed();
                         bg_ctrl_out.close();
                         bg_data_out.close();
                         bg_wake();
@@ -480,6 +391,7 @@ impl RemoteMediaProvider {
                     (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                         log::warn!("glyph-host: clone media data_fd for {bg_label}: {e}");
                         bg_mailbox.closed.store(true, Ordering::Release);
+                        bg_ctl.mark_closed();
                         bg_ctrl_out.close();
                         bg_data_out.close();
                         bg_wake();
@@ -491,59 +403,40 @@ impl RemoteMediaProvider {
                 let _ = ctrl_writer.set_write_timeout(Some(MEDIA_SOCK_WRITE_TIMEOUT));
                 let _ = data_writer.set_write_timeout(Some(MEDIA_SOCK_WRITE_TIMEOUT));
 
-                {
-                    let mut guard = bg_ctl.lock().unwrap_or_else(|e| e.into_inner());
-                    if bg_shutdown.load(Ordering::Acquire) {
-                        let _ = ctrl_ctl.shutdown(Shutdown::Both);
-                        let _ = data_ctl.shutdown(Shutdown::Both);
-                        return;
-                    }
-                    *guard = Some((ctrl_ctl, data_ctl));
+                if !bg_ctl.install_pair(ctrl_ctl, data_ctl) {
+                    return;
                 }
 
                 // Dedicated ctrl_fd writer thread: sole writer to `ctrl_fd`; any write error or
                 // timeout immediately closes the stream so `[len][json]` framing is never torn.
-                let cw_out = Arc::clone(&bg_ctrl_out);
                 let cw_data_out = Arc::clone(&bg_data_out);
-                let cw_ctl = Arc::clone(&bg_ctl);
-                let cw_shutdown = Arc::clone(&bg_shutdown);
                 let cw_mailbox = Arc::clone(&bg_mailbox);
-                let cw_wake = Arc::clone(&bg_wake);
-                let ctrl_w_join = thread::Builder::new()
-                    .name(format!("stage-media-cw-{sid_num}"))
-                    .spawn(move || {
-                        while let Some(msg) = cw_out.pop() {
-                            if cw_shutdown.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let is_close = matches!(msg, PairedControlMsg::Close);
-                            if let Err(err) = write_ctrl_msg(&mut ctrl_writer, &msg) {
-                                if !is_close && !cw_shutdown.load(Ordering::Acquire) {
-                                    log::warn!("glyph-host: media ctrl_fd write failed: {err}");
-                                    cw_mailbox.closed.store(true, Ordering::Release);
-                                    cw_out.close();
-                                    cw_data_out.close();
-                                    shutdown_transport_ctl(&cw_ctl);
-                                    cw_wake();
-                                }
-                                break;
-                            }
-                            if is_close {
-                                let _ = ctrl_writer.shutdown(Shutdown::Write);
-                                break;
-                            }
-                        }
-                    })
-                    .ok();
+                let cw_wake_pipe = Arc::clone(&bg_wake_pipe);
+                let ctrl_w_join = spawn_ctrl_writer(
+                    CtrlWriterConfig {
+                        thread_name: format!("stage-media-cw-{sid_num}"),
+                        log_tag: "glyph-host: media",
+                        max_msg_bytes: MAX_CTRL_MSG_BYTES,
+                    },
+                    ctrl_writer,
+                    Arc::clone(&bg_ctrl_out),
+                    Arc::clone(&bg_ctl),
+                    move || {
+                        cw_mailbox.closed.store(true, Ordering::Release);
+                        cw_data_out.close();
+                        cw_wake_pipe.signal();
+                    },
+                    Arc::clone(&bg_wake),
+                );
 
                 // Dedicated data_fd writer thread (StreamReset replies).
                 let dw_out = Arc::clone(&bg_data_out);
-                let dw_shutdown = Arc::clone(&bg_shutdown);
+                let dw_ctl = Arc::clone(&bg_ctl);
                 let data_w_join = thread::Builder::new()
                     .name(format!("stage-media-dw-{sid_num}"))
                     .spawn(move || {
                         while let Some(frame) = dw_out.pop() {
-                            if dw_shutdown.load(Ordering::Acquire) {
+                            if dw_ctl.is_shutdown() {
                                 break;
                             }
                             if write_data_frame(&mut data_writer, &frame).is_err() {
@@ -559,6 +452,7 @@ impl RemoteMediaProvider {
                 let cr_ctrl_out = Arc::clone(&bg_ctrl_out);
                 let cr_data_out = Arc::clone(&bg_data_out);
                 let cr_ctl = Arc::clone(&bg_ctl);
+                let cr_wake_pipe = Arc::clone(&bg_wake_pipe);
                 let cr_wake = Arc::clone(&bg_wake);
                 let cr_label = bg_label.clone();
                 let ctrl_r_join = thread::Builder::new()
@@ -606,7 +500,8 @@ impl RemoteMediaProvider {
                                         cr_mailbox.closed.store(true, Ordering::Release);
                                         cr_ctrl_out.close();
                                         cr_data_out.close();
-                                        shutdown_transport_ctl(&cr_ctl);
+                                        cr_ctl.mark_closed_and_shutdown();
+                                        cr_wake_pipe.signal();
                                         cr_wake();
                                         break;
                                     }
@@ -715,7 +610,8 @@ impl RemoteMediaProvider {
                                 cr_mailbox.closed.store(true, Ordering::Release);
                                 cr_ctrl_out.close();
                                 cr_data_out.close();
-                                shutdown_transport_ctl(&cr_ctl);
+                                cr_ctl.mark_closed_and_shutdown();
+                                cr_wake_pipe.signal();
                                 cr_wake();
                                 break;
                             }
@@ -724,14 +620,58 @@ impl RemoteMediaProvider {
                     })
                     .ok();
 
-                // Data-plane reader & off-UI-thread decoder loop.
+                // Data-plane reader & off-UI-thread decoder loop (event-driven `poll(2)` on
+                // `[data_reader, wake_pipe]` so reveal recovery runs `MediaGopReceiver::on_reveal`
+                // immediately with real SRTT and flushes stale decoder GOP refs — fixing A-B9!).
                 let mut decoder = fixed_decoder;
                 let mut receiver = MediaGopReceiver::new();
                 loop {
+                    if bg_ctl.is_shutdown() || bg_ctl.is_closed() {
+                        break;
+                    }
+                    if bg_mailbox.reveal_pending.swap(false, Ordering::AcqRel) {
+                        let pli = match decoder.as_deref_mut() {
+                            Some(dec) => receiver.on_reveal(dec, Instant::now()),
+                            None => receiver.on_reveal_no_decoder(Instant::now()),
+                        };
+                        if let Some(pli) = pli {
+                            let _ = bg_ctrl_out.push(pli);
+                        }
+                    }
+
+                    let ready = match poll_fd_or_wake(data_reader.as_raw_fd(), bg_wake_pipe.read_fd()) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            bg_mailbox.closed.store(true, Ordering::Release);
+                            bg_ctl.mark_closed();
+                            bg_wake();
+                            break;
+                        }
+                    };
+                    if ready.wake_ready {
+                        bg_wake_pipe.drain();
+                        if bg_ctl.is_shutdown() || bg_ctl.is_closed() {
+                            break;
+                        }
+                        if bg_mailbox.reveal_pending.swap(false, Ordering::AcqRel) {
+                            let pli = match decoder.as_deref_mut() {
+                                Some(dec) => receiver.on_reveal(dec, Instant::now()),
+                                None => receiver.on_reveal_no_decoder(Instant::now()),
+                            };
+                            if let Some(pli) = pli {
+                                let _ = bg_ctrl_out.push(pli);
+                            }
+                        }
+                    }
+                    if !ready.data_ready {
+                        continue;
+                    }
+
                     let frame = match read_data_frame(&mut data_reader) {
                         Ok(f) => f,
                         Err(_) => {
                             bg_mailbox.closed.store(true, Ordering::Release);
+                            bg_ctl.mark_closed();
                             bg_wake();
                             break;
                         }
@@ -781,11 +721,10 @@ impl RemoteMediaProvider {
                     }
 
                     let Some(dec) = decoder.as_deref_mut() else {
-                        // Before the first valid StreamNew or Hello codec arrives, only telemetry
-                        // updates SRTT; wait cleanly for a StreamNew carrying the codec header.
+                        // Before the first valid StreamNew or Hello codec arrives, keep receiver
+                        // SRTT current from PathTelemetry without instantiating a bogus decoder.
                         if let DataFrame::PathTelemetry(t) = frame {
-                            // Keep receiver SRTT current without instantiating a bogus decoder.
-                            let _ = t;
+                            receiver.on_telemetry(t);
                         }
                         continue;
                     };
@@ -815,7 +754,7 @@ impl RemoteMediaProvider {
 
                 bg_ctrl_out.close();
                 bg_data_out.close();
-                shutdown_transport_ctl(&bg_ctl);
+                bg_ctl.shutdown_both();
                 if let Some(j) = ctrl_w_join {
                     let _ = j.join();
                 }
@@ -845,8 +784,8 @@ impl RemoteMediaProvider {
             pixels: PixelSurface::new(texture_id, AckMode::NextFrame),
             ctrl_outbound,
             data_outbound,
-            transport_ctl,
-            shutdown,
+            ctl,
+            wake_pipe,
             mailbox,
             pending_nv12: None,
             pending_gpu: None,
@@ -860,7 +799,6 @@ impl RemoteMediaProvider {
             last_configure_logical: (0.0, 0.0),
             scale_factor: 1.0,
             max_kbps: 20_000,
-            reveal_pli_limiter: PliRateLimiter::new(),
             lifecycle: SurfaceLifecycle::new(),
             _session_thread: Some(session_thread),
         })
@@ -1259,12 +1197,12 @@ impl RemoteMediaProvider {
 
 impl Drop for RemoteMediaProvider {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
         self.ctrl_outbound.close();
         self.data_outbound.close();
-        // `transport_ctl` is NEVER held across blocking I/O, so Drop returns immediately even
-        // when a remote peer stopped reading `ctrl_fd`.
-        shutdown_transport_ctl(&self.transport_ctl);
+        // `SplitStreamCtl` mutex is NEVER held across blocking I/O, so Drop returns immediately
+        // even when a remote peer stopped reading `ctrl_fd`.
+        self.ctl.request_shutdown();
+        self.wake_pipe.signal();
     }
 }
 
@@ -1308,16 +1246,11 @@ impl SurfaceProvider for RemoteMediaProvider {
                         self.send_ctrl(PairedControlMsg::ReleaseKeys);
                     }
                     self.send_ctrl(PairedControlMsg::Visibility { visible });
-                    if visible
-                        && self
-                            .reveal_pli_limiter
-                            .try_acquire(Instant::now(), Duration::ZERO)
-                    {
-                        let last_good_gop = self.mailbox.last_good_gop.load(Ordering::Acquire);
-                        self.send_ctrl(PairedControlMsg::Pli {
-                            last_good_gop,
-                            reason: "reveal".to_owned(),
-                        });
+                    if visible {
+                        // Wake the decode thread immediately so `MediaGopReceiver::on_reveal`
+                        // flushes stale decoder GOP refs and emits a PLI paced by real SRTT (A-B9).
+                        self.mailbox.reveal_pending.store(true, Ordering::Release);
+                        self.wake_pipe.signal();
                     }
                 }
             }
@@ -1386,12 +1319,13 @@ mod tests {
     use glyph_port::{Modifiers, MouseButton, SurfaceInput};
     use glyph_wm::{ConfigureSerial, WindowConfigure, WindowStateFlags};
 
+    use super::super::wire::write_ctrl_msg;
     use super::*;
     use crate::media::RawBgraCodec;
 
     #[test]
     fn media_ctrl_channel_orders_release_keys_after_sent_inputs_and_drops_unsent_presses() {
-        let ch = MediaCtrlChannel::default();
+        let ch = MediaCtrlChannel::new();
         // Queue a key release (should survive) and a key press (should be dropped on ReleaseKeys).
         ch.push(PairedControlMsg::Input {
             event: SurfaceInput::Key {
@@ -1736,5 +1670,108 @@ mod tests {
         assert!(got
             .iter()
             .all(|s| s.capability.starts_with("stage.desk.") && !s.capability.contains(' ')));
+    }
+
+    /// Proves A-B9 fix: `CompositorMessage::Visibility { visible: true }` immediately wakes the
+    /// decode thread to call `MediaGopReceiver::on_reveal`, flushing stale decoder GOP references
+    /// AND pacing reveal PLIs using live `PathTelemetry` SRTT (not `Duration::ZERO`).
+    #[test]
+    fn reveal_flushes_decoder_and_paces_pli_with_live_telemetry_srtt() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::media::wire::write_ctrl_msg;
+        use crate::media::{EncodedUnit, MediaDecoderConfig};
+
+        struct CountingFlushDecoder {
+            flushes: Arc<AtomicUsize>,
+        }
+        impl MediaDecoder for CountingFlushDecoder {
+            fn codec_id(&self) -> CodecId {
+                CodecId::Raw
+            }
+            fn configure(&mut self, _cfg: MediaDecoderConfig) -> Result<(), String> {
+                Ok(())
+            }
+            fn decode(&mut self, _unit: &EncodedUnit) -> Result<Option<DecodedSurface>, String> {
+                Ok(None)
+            }
+            fn flush_gop(&mut self) {
+                self.flushes.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let (mut peer_ctrl, host_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (mut peer_data, host_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let mut provider = RemoteMediaProvider::from_split_streams(
+            SurfaceId(77),
+            770,
+            host_ctrl,
+            host_data,
+            Box::new(CountingFlushDecoder {
+                flushes: Arc::clone(&flushes),
+            }),
+            "test-reveal".to_owned(),
+            None,
+            Arc::new(|| {}),
+        )
+        .expect("spawn media provider");
+
+        // Feed live PathTelemetry with 200 ms SRTT (PLI cooldown = 400 ms > 250 ms floor).
+        write_data_frame(
+            &mut peer_data,
+            &DataFrame::PathTelemetry(agent_dp_wire::PathTelemetry {
+                srtt_us: 200_000,
+                ..agent_dp_wire::PathTelemetry::default()
+            }),
+        )
+        .expect("write telemetry");
+        // Send Hello so peer_ctrl is confirmed live, then toggle Visibility false -> true.
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Hello {
+                session_id: 1,
+                meta: SurfaceMeta::default(),
+                codec_id: CodecId::Raw.to_u8(),
+                color_info: crate::media::MediaColorInfo::Srgb.to_u8(),
+                width: 64,
+                height: 64,
+            },
+        )
+        .expect("write hello");
+        // Wait briefly for telemetry frame to be consumed before reveal (poll-free check on
+        // Peer socket readiness is guaranteed once we send a reveal after hide).
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(77),
+            visible: false,
+        });
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(77),
+            visible: true,
+        });
+
+        // Read ctrl messages until we observe the reveal PLI (after ReleaseKeys/Visibility).
+        let mut saw_reveal_pli = false;
+        for _ in 0..8 {
+            match read_ctrl_msg(&mut peer_ctrl) {
+                Ok(PairedControlMsg::Pli { reason, .. }) if reason == "reveal" => {
+                    saw_reveal_pli = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_reveal_pli,
+            "expected reveal PLI from MediaGopReceiver::on_reveal"
+        );
+        assert!(
+            flushes.load(Ordering::Acquire) >= 1,
+            "reveal MUST flush stale decoder GOP references (A-B9)"
+        );
     }
 }

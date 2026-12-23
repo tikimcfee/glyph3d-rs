@@ -1,277 +1,52 @@
 //! Zero-SDK runtime `dlopen` NVIDIA NVENC 12.2 hardware video encoder (`#[cfg(target_os = "linux")]`).
 //!
-//! Loads `libcuda.so.1` and `libnvidia-encode.so.1` dynamically at runtime with `+0` Cargo or
-//! CUDA/NVENC build-time dependencies. Struct sizes and field offsets are verified directly
-//! against NVIDIA Video Codec SDK 12.2 (`nvEncodeAPI.h`) on x86_64 Linux:
+//! Uses [`crate::linux_cuda::CudaCtxLease`] (shared with Phase 3 NVDEC) and
+//! [`crate::nvenc_abi`] struct offsets verified against NVIDIA Video Codec SDK 12.2 (`nvEncodeAPI.h`)
+//! on x86_64 Linux:
 //! - Ultra-low-latency tuning (`NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY`), `frameIntervalP = 1`
 //!   (zero B-frames), single-frame VBV CBR, single slice, infinite GOP, `repeatSPSPPS = 1`.
 //! - Direct `NV_ENC_BUFFER_FORMAT_ARGB` (LE `[B, G, R, A]`) and `NV_ENC_BUFFER_FORMAT_NV12`
 //!   input upload (zero CPU RGB->YUV conversion).
-//! - Refcounted primary CUDA context (`cuDevicePrimaryCtxRetain` / `cuDevicePrimaryCtxRelease`)
-//!   wrapped in per-call `cuCtxPushCurrent_v2` / `cuCtxPopCurrent_v2` so encoders are `Send`
-//!   and release all VRAM (`0 MiB`) when the last active session closes.
 
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
+use super::linux_cuda::{CudaCtxLease, DynLib};
+use super::nvenc_abi::{
+    AlignedBuf, Guid, MASK_H264_REPEAT_SPSPPS, MASK_HEVC_REPEAT_SPSPPS, NVENCAPI_VERSION_12_2,
+    NVENC_INFINITE_GOPLENGTH, NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_BUFFER_FORMAT_ARGB,
+    NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG_VER,
+    NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_CREATE_INPUT_BUFFER_VER, NV_ENC_DEVICE_TYPE_CUDA,
+    NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_LOCK_INPUT_BUFFER_VER,
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_RC_CBR, NV_ENC_PIC_FLAG_FORCEIDR,
+    NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME,
+    NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P2_GUID,
+    NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_SUCCESS, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+    OFF_CBS_HANDLE, OFF_CFG_CODEC_CONFIG, OFF_CFG_FRAME_INTERVAL_P, OFF_CFG_GOP_LENGTH,
+    OFF_CFG_RC_PARAMS, OFF_CIN_FMT, OFF_CIN_HANDLE, OFF_CIN_HEIGHT, OFF_CIN_WIDTH,
+    OFF_FN_CREATE_BITSTREAM_BUFFER, OFF_FN_CREATE_INPUT_BUFFER, OFF_FN_DESTROY_BITSTREAM_BUFFER,
+    OFF_FN_DESTROY_ENCODER, OFF_FN_DESTROY_INPUT_BUFFER, OFF_FN_ENCODE_PICTURE,
+    OFF_FN_GET_ENCODE_PRESET_CONFIG_EX, OFF_FN_GET_LAST_ERROR_STRING, OFF_FN_INITIALIZE_ENCODER,
+    OFF_FN_LOCK_BITSTREAM, OFF_FN_LOCK_INPUT_BUFFER, OFF_FN_OPEN_ENCODE_SESSION_EX,
+    OFF_FN_RECONFIGURE_ENCODER, OFF_FN_UNLOCK_BITSTREAM, OFF_FN_UNLOCK_INPUT_BUFFER,
+    OFF_H264_FLAGS0, OFF_H264_IDR_PERIOD, OFF_H264_SLICE_MODE, OFF_H264_SLICE_MODE_DATA,
+    OFF_HEVC_FLAGS4, OFF_HEVC_IDR_PERIOD, OFF_HEVC_SLICE_MODE, OFF_HEVC_SLICE_MODE_DATA,
+    OFF_INIT_DAR_HEIGHT, OFF_INIT_DAR_WIDTH, OFF_INIT_ENABLE_PTD, OFF_INIT_ENCODE_CONFIG,
+    OFF_INIT_ENCODE_GUID, OFF_INIT_FPS_DEN, OFF_INIT_FPS_NUM, OFF_INIT_HEIGHT, OFF_INIT_MAX_HEIGHT,
+    OFF_INIT_MAX_WIDTH, OFF_INIT_PRESET_GUID, OFF_INIT_TUNING_INFO, OFF_INIT_WIDTH,
+    OFF_LBS_DATA_PTR, OFF_LBS_HANDLE, OFF_LBS_PIC_TYPE, OFF_LBS_SIZE, OFF_LIN_DATA_PTR,
+    OFF_LIN_HANDLE, OFF_LIN_PITCH, OFF_OPEN_API_VERSION, OFF_OPEN_DEVICE, OFF_OPEN_DEVICE_TYPE,
+    OFF_PIC_BUF_FMT, OFF_PIC_DURATION, OFF_PIC_FLAGS, OFF_PIC_FRAME_IDX, OFF_PIC_HEIGHT,
+    OFF_PIC_INPUT_BUF, OFF_PIC_OUTPUT_BS, OFF_PIC_PITCH, OFF_PIC_STRUCT, OFF_PIC_TIMESTAMP,
+    OFF_PIC_WIDTH, OFF_PRESET_CFG, OFF_RC_AVG_BITRATE, OFF_RC_MAX_BITRATE, OFF_RC_MODE,
+    OFF_RC_VBV_BUF_SIZE, OFF_RC_VBV_INIT_DELAY, OFF_RECONF_INIT_PARAMS, SZ_CREATE_BS_BUF,
+    SZ_CREATE_INPUT_BUF, SZ_ENC_CONFIG, SZ_FN_LIST, SZ_INIT_PARAMS, SZ_LOCK_BS, SZ_LOCK_INPUT_BUF,
+    SZ_OPEN_SESSION_EX, SZ_PIC_PARAMS, SZ_PRESET_CONFIG, SZ_RECONF_PARAMS,
+};
 use super::{CodecId, EncodedUnit, MediaEncoderConfig, MediaFrameInput, UnitFlags};
 
-// ---------------------------------------------------------------------------
-// NVENC 12.2 ABI version constants & GUIDs (x86_64 Linux verified against nvEncodeAPI.h)
-// ---------------------------------------------------------------------------
-
-const NVENCAPI_MAJOR_VERSION: u32 = 12;
-const NVENCAPI_MINOR_VERSION: u32 = 2;
-const NVENCAPI_VERSION_12_2: u32 = NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24);
-const fn nvenc_struct_ver(ver: u32, hi_bit: bool) -> u32 {
-    NVENCAPI_VERSION_12_2 | (ver << 16) | (0x7 << 28) | if hi_bit { 1 << 31 } else { 0 }
-}
-
-const NV_ENCODE_API_FUNCTION_LIST_VER: u32 = nvenc_struct_ver(2, false);
-const NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER: u32 = nvenc_struct_ver(1, false);
-const NV_ENC_PRESET_CONFIG_VER: u32 = nvenc_struct_ver(5, true);
-const NV_ENC_CONFIG_VER: u32 = nvenc_struct_ver(9, true);
-const NV_ENC_INITIALIZE_PARAMS_VER: u32 = nvenc_struct_ver(7, true);
-const NV_ENC_RECONFIGURE_PARAMS_VER: u32 = nvenc_struct_ver(2, true);
-const NV_ENC_CREATE_INPUT_BUFFER_VER: u32 = nvenc_struct_ver(2, false);
-const NV_ENC_CREATE_BITSTREAM_BUFFER_VER: u32 = nvenc_struct_ver(1, false);
-const NV_ENC_LOCK_INPUT_BUFFER_VER: u32 = nvenc_struct_ver(1, false);
-const NV_ENC_PIC_PARAMS_VER: u32 = nvenc_struct_ver(7, true);
-const NV_ENC_LOCK_BITSTREAM_VER: u32 = nvenc_struct_ver(2, true);
-
-const NV_ENC_SUCCESS: i32 = 0;
-const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
-const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
-const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
-const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x0100_0000;
-const NV_ENC_PARAMS_RC_CBR: u32 = 0x2;
-const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x2;
-const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
-const NV_ENC_PIC_STRUCT_FRAME: u32 = 0x01;
-const NV_ENC_PIC_TYPE_I: u32 = 0x02;
-const NV_ENC_PIC_TYPE_IDR: u32 = 0x03;
-const NVENC_INFINITE_GOPLENGTH: u32 = 0xffff_ffff;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Guid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-const NV_ENC_CODEC_H264_GUID: Guid = Guid {
-    data1: 0x6bc8_2762,
-    data2: 0x4e63,
-    data3: 0x4ca4,
-    data4: [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf],
-};
-
-const NV_ENC_CODEC_HEVC_GUID: Guid = Guid {
-    data1: 0x790c_dc88,
-    data2: 0x4522,
-    data3: 0x4d7b,
-    data4: [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03],
-};
-
-/// `NV_ENC_PRESET_P2_GUID`: ultra-low-latency speed with clean desktop text.
-const NV_ENC_PRESET_P2_GUID: Guid = Guid {
-    data1: 0xf581_cfb8,
-    data2: 0x88d6,
-    data3: 0x4381,
-    data4: [0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab],
-};
-
-// Exact byte sizes & offsets verified by C compiler probe against nvEncodeAPI.h 12.2 on x86_64.
-const SZ_FN_LIST: usize = 2552;
-const OFF_FN_INITIALIZE_ENCODER: usize = 96;
-const OFF_FN_CREATE_INPUT_BUFFER: usize = 104;
-const OFF_FN_DESTROY_INPUT_BUFFER: usize = 112;
-const OFF_FN_CREATE_BITSTREAM_BUFFER: usize = 120;
-const OFF_FN_DESTROY_BITSTREAM_BUFFER: usize = 128;
-const OFF_FN_ENCODE_PICTURE: usize = 136;
-const OFF_FN_LOCK_BITSTREAM: usize = 144;
-const OFF_FN_UNLOCK_BITSTREAM: usize = 152;
-const OFF_FN_LOCK_INPUT_BUFFER: usize = 160;
-const OFF_FN_UNLOCK_INPUT_BUFFER: usize = 168;
-const OFF_FN_DESTROY_ENCODER: usize = 224;
-const OFF_FN_OPEN_ENCODE_SESSION_EX: usize = 240;
-const OFF_FN_RECONFIGURE_ENCODER: usize = 264;
-const OFF_FN_GET_LAST_ERROR_STRING: usize = 304;
-const OFF_FN_GET_ENCODE_PRESET_CONFIG_EX: usize = 320;
-
-const SZ_OPEN_SESSION_EX: usize = 1552;
-const OFF_OPEN_DEVICE_TYPE: usize = 4;
-const OFF_OPEN_DEVICE: usize = 8;
-const OFF_OPEN_API_VERSION: usize = 24;
-
-const SZ_PRESET_CONFIG: usize = 5128;
-const OFF_PRESET_CFG: usize = 8;
-
-const SZ_ENC_CONFIG: usize = 3584;
-const OFF_CFG_GOP_LENGTH: usize = 20;
-const OFF_CFG_FRAME_INTERVAL_P: usize = 24;
-const OFF_CFG_RC_PARAMS: usize = 40;
-const OFF_RC_MODE: usize = 4;
-const OFF_RC_AVG_BITRATE: usize = 20;
-const OFF_RC_MAX_BITRATE: usize = 24;
-const OFF_RC_VBV_BUF_SIZE: usize = 28;
-const OFF_RC_VBV_INIT_DELAY: usize = 32;
-const OFF_CFG_CODEC_CONFIG: usize = 168;
-const OFF_H264_FLAGS0: usize = 0;
-const MASK_H264_REPEAT_SPSPPS: u32 = 0x0000_1000;
-const OFF_H264_IDR_PERIOD: usize = 8;
-const OFF_H264_SLICE_MODE: usize = 64;
-const OFF_H264_SLICE_MODE_DATA: usize = 68;
-const OFF_HEVC_FLAGS4: usize = 16;
-const MASK_HEVC_REPEAT_SPSPPS: u32 = 0x0000_0080;
-const OFF_HEVC_IDR_PERIOD: usize = 20;
-const OFF_HEVC_SLICE_MODE: usize = 52;
-const OFF_HEVC_SLICE_MODE_DATA: usize = 56;
-
-const SZ_INIT_PARAMS: usize = 1800;
-const OFF_INIT_ENCODE_GUID: usize = 4;
-const OFF_INIT_PRESET_GUID: usize = 20;
-const OFF_INIT_WIDTH: usize = 36;
-const OFF_INIT_HEIGHT: usize = 40;
-const OFF_INIT_DAR_WIDTH: usize = 44;
-const OFF_INIT_DAR_HEIGHT: usize = 48;
-const OFF_INIT_FPS_NUM: usize = 52;
-const OFF_INIT_FPS_DEN: usize = 56;
-const OFF_INIT_ENABLE_PTD: usize = 64;
-const OFF_INIT_ENCODE_CONFIG: usize = 88;
-const OFF_INIT_MAX_WIDTH: usize = 96;
-const OFF_INIT_MAX_HEIGHT: usize = 100;
-const OFF_INIT_TUNING_INFO: usize = 136;
-
-const SZ_RECONF_PARAMS: usize = 1816;
-const OFF_RECONF_INIT_PARAMS: usize = 8;
-const OFF_RECONF_FLAGS: usize = 1808;
-const MASK_RECONF_RESET_ENCODER: u32 = 0x0000_0001;
-const MASK_RECONF_FORCE_IDR: u32 = 0x0000_0002;
-
-const SZ_CREATE_INPUT_BUF: usize = 776;
-const OFF_CIN_WIDTH: usize = 4;
-const OFF_CIN_HEIGHT: usize = 8;
-const OFF_CIN_FMT: usize = 16;
-const OFF_CIN_HANDLE: usize = 24;
-
-const SZ_CREATE_BS_BUF: usize = 776;
-const OFF_CBS_HANDLE: usize = 16;
-
-const SZ_LOCK_INPUT_BUF: usize = 1544;
-const OFF_LIN_HANDLE: usize = 8;
-const OFF_LIN_DATA_PTR: usize = 16;
-const OFF_LIN_PITCH: usize = 24;
-
-const SZ_PIC_PARAMS: usize = 3360;
-const OFF_PIC_WIDTH: usize = 4;
-const OFF_PIC_HEIGHT: usize = 8;
-const OFF_PIC_PITCH: usize = 12;
-const OFF_PIC_FLAGS: usize = 16;
-const OFF_PIC_FRAME_IDX: usize = 20;
-const OFF_PIC_TIMESTAMP: usize = 24;
-const OFF_PIC_DURATION: usize = 32;
-const OFF_PIC_INPUT_BUF: usize = 40;
-const OFF_PIC_OUTPUT_BS: usize = 48;
-const OFF_PIC_BUF_FMT: usize = 64;
-const OFF_PIC_STRUCT: usize = 68;
-
-const SZ_LOCK_BS: usize = 1544;
-const OFF_LBS_HANDLE: usize = 8;
-const OFF_LBS_SIZE: usize = 36;
-const OFF_LBS_DATA_PTR: usize = 56;
-const OFF_LBS_PIC_TYPE: usize = 64;
-
-/// 8-byte-aligned raw ABI struct buffer with bounds-checked typed offset accessors.
-#[repr(C, align(8))]
-#[derive(Clone)]
-struct AlignedBuf<const N: usize>([u8; N]);
-
-impl<const N: usize> AlignedBuf<N> {
-    fn zeroed() -> Self {
-        Self([0u8; N])
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut c_void {
-        self.0.as_mut_ptr().cast()
-    }
-
-    fn write_u32(&mut self, off: usize, val: u32) {
-        self.0[off..off + 4].copy_from_slice(&val.to_le_bytes());
-    }
-
-    fn or_u32(&mut self, off: usize, mask: u32) {
-        let cur = self.read_u32(off);
-        self.write_u32(off, cur | mask);
-    }
-
-    fn write_u64(&mut self, off: usize, val: u64) {
-        self.0[off..off + 8].copy_from_slice(&val.to_le_bytes());
-    }
-
-    fn write_ptr(&mut self, off: usize, ptr_val: *mut c_void) {
-        self.write_u64(off, ptr_val as usize as u64);
-    }
-
-    fn write_guid(&mut self, off: usize, g: Guid) {
-        self.0[off..off + 4].copy_from_slice(&g.data1.to_le_bytes());
-        self.0[off + 4..off + 6].copy_from_slice(&g.data2.to_le_bytes());
-        self.0[off + 6..off + 8].copy_from_slice(&g.data3.to_le_bytes());
-        self.0[off + 8..off + 16].copy_from_slice(&g.data4);
-    }
-
-    fn read_u32(&self, off: usize) -> u32 {
-        u32::from_le_bytes(self.0[off..off + 4].try_into().expect("4 bytes"))
-    }
-
-    fn read_ptr(&self, off: usize) -> *mut c_void {
-        let raw = u64::from_le_bytes(self.0[off..off + 8].try_into().expect("8 bytes"));
-        raw as usize as *mut c_void
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Dynamic libraries & shared refcounted CUDA primary context
-// ---------------------------------------------------------------------------
-
-struct RawDynLib(*mut c_void);
-
-// SAFETY: `dlopen` handles are process-global and only passed to `dlsym`/`dlclose`.
-unsafe impl Send for RawDynLib {}
-// SAFETY: `dlsym` is thread-safe on Linux glibc/musl.
-unsafe impl Sync for RawDynLib {}
-
-impl RawDynLib {
-    fn open(soname: &CStr) -> Result<Self, String> {
-        // SAFETY: `soname` is a valid NUL-terminated C string.
-        let handle = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            return Err(format!("dlopen({}) failed", soname.to_string_lossy()));
-        }
-        Ok(Self(handle))
-    }
-
-    fn symbol(&self, name: &CStr) -> Result<*mut c_void, String> {
-        // SAFETY: `self.0` is a live `dlopen` handle and `name` is NUL-terminated.
-        let p = unsafe { libc::dlsym(self.0, name.as_ptr()) };
-        if p.is_null() {
-            return Err(format!("dlsym({}) failed", name.to_string_lossy()));
-        }
-        Ok(p)
-    }
-}
-
-type PfnCuInit = unsafe extern "C" fn(c_uint) -> c_int;
-type PfnCuDeviceGet = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
-type PfnCuPrimaryRetain = unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int;
-type PfnCuPrimaryRelease = unsafe extern "C" fn(c_int) -> c_int;
-type PfnCuCtxPush = unsafe extern "C" fn(*mut c_void) -> c_int;
-type PfnCuCtxPop = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 type PfnCreateInstance = unsafe extern "C" fn(*mut c_void) -> i32;
-
 type PfnOpenSessionEx = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
 type PfnGetPresetCfgEx = unsafe extern "C" fn(*mut c_void, Guid, Guid, u32, *mut c_void) -> i32;
 type PfnInitEncoder = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
@@ -288,15 +63,8 @@ type PfnUnlockBs = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type PfnDestroyEncoder = unsafe extern "C" fn(*mut c_void) -> i32;
 type PfnGetLastErrorStr = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 
-struct NvencRuntime {
-    _cuda_lib: RawDynLib,
-    _nvenc_lib: RawDynLib,
-    cu_init: PfnCuInit,
-    cu_device_get: PfnCuDeviceGet,
-    cu_primary_retain: PfnCuPrimaryRetain,
-    cu_primary_release: PfnCuPrimaryRelease,
-    cu_ctx_push: PfnCuCtxPush,
-    cu_ctx_pop: PfnCuCtxPop,
+struct NvencApi {
+    _nvenc_lib: DynLib,
     open_session_ex: PfnOpenSessionEx,
     get_preset_cfg_ex: PfnGetPresetCfgEx,
     init_encoder: PfnInitEncoder,
@@ -312,57 +80,17 @@ struct NvencRuntime {
     unlock_bs: PfnUnlockBs,
     destroy_encoder: PfnDestroyEncoder,
     get_last_error_str: PfnGetLastErrorStr,
-    primary_ctx: Mutex<PrimaryCtxState>,
 }
 
-struct PrimaryCtxState {
-    dev: c_int,
-    ctx: *mut c_void,
-    refcount: usize,
-}
+static NVENC_API: OnceLock<Result<Arc<NvencApi>, String>> = OnceLock::new();
 
-// SAFETY: CUDA primary context pointer is only accessed under `Mutex` and bound per-call via
-// `cuCtxPushCurrent_v2` / `cuCtxPopCurrent_v2`.
-unsafe impl Send for PrimaryCtxState {}
-
-static NVENC_RUNTIME: OnceLock<Result<Arc<NvencRuntime>, String>> = OnceLock::new();
-
-fn load_runtime() -> Result<Arc<NvencRuntime>, String> {
-    NVENC_RUNTIME
+fn load_nvenc_api() -> Result<Arc<NvencApi>, String> {
+    NVENC_API
         .get_or_init(|| {
-            let cuda_lib = RawDynLib::open(c"libcuda.so.1")?;
-            let nvenc_lib = RawDynLib::open(c"libnvidia-encode.so.1")?;
-
-            // SAFETY: resolved symbols match NVIDIA CUDA driver API signatures.
-            let (
-                cu_init,
-                cu_device_get,
-                cu_primary_retain,
-                cu_primary_release,
-                cu_ctx_push,
-                cu_ctx_pop,
-            ) = unsafe {
-                (
-                    std::mem::transmute::<*mut c_void, PfnCuInit>(cuda_lib.symbol(c"cuInit")?),
-                    std::mem::transmute::<*mut c_void, PfnCuDeviceGet>(
-                        cuda_lib.symbol(c"cuDeviceGet")?,
-                    ),
-                    std::mem::transmute::<*mut c_void, PfnCuPrimaryRetain>(
-                        cuda_lib.symbol(c"cuDevicePrimaryCtxRetain")?,
-                    ),
-                    std::mem::transmute::<*mut c_void, PfnCuPrimaryRelease>(
-                        cuda_lib
-                            .symbol(c"cuDevicePrimaryCtxRelease_v2")
-                            .or_else(|_| cuda_lib.symbol(c"cuDevicePrimaryCtxRelease"))?,
-                    ),
-                    std::mem::transmute::<*mut c_void, PfnCuCtxPush>(
-                        cuda_lib.symbol(c"cuCtxPushCurrent_v2")?,
-                    ),
-                    std::mem::transmute::<*mut c_void, PfnCuCtxPop>(
-                        cuda_lib.symbol(c"cuCtxPopCurrent_v2")?,
-                    ),
-                )
-            };
+            let nvenc_lib = DynLib::open_persistent(
+                c"libnvidia-encode.so.1",
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            )?;
 
             let create_inst_raw = nvenc_lib.symbol(c"NvEncodeAPICreateInstance")?;
             // SAFETY: `NvEncodeAPICreateInstance` writes function pointers into an aligned
@@ -385,17 +113,10 @@ fn load_runtime() -> Result<Arc<NvencRuntime>, String> {
             };
 
             // SAFETY: function pointers read at C-verified offsets of `NV_ENCODE_API_FUNCTION_LIST`.
-            let rt =
+            let api =
                 unsafe {
-                    NvencRuntime {
-                        _cuda_lib: cuda_lib,
+                    NvencApi {
                         _nvenc_lib: nvenc_lib,
-                        cu_init,
-                        cu_device_get,
-                        cu_primary_retain,
-                        cu_primary_release,
-                        cu_ctx_push,
-                        cu_ctx_pop,
                         open_session_ex: std::mem::transmute::<*mut c_void, PfnOpenSessionEx>(
                             read_fn(OFF_FN_OPEN_ENCODE_SESSION_EX, "nvEncOpenEncodeSessionEx")?,
                         ),
@@ -451,110 +172,16 @@ fn load_runtime() -> Result<Arc<NvencRuntime>, String> {
                         get_last_error_str: std::mem::transmute::<*mut c_void, PfnGetLastErrorStr>(
                             read_fn(OFF_FN_GET_LAST_ERROR_STRING, "nvEncGetLastErrorString")?,
                         ),
-                        primary_ctx: Mutex::new(PrimaryCtxState {
-                            dev: 0,
-                            ctx: ptr::null_mut(),
-                            refcount: 0,
-                        }),
                     }
                 };
-            Ok(Arc::new(rt))
+            Ok(Arc::new(api))
         })
         .clone()
 }
 
-struct CudaCtxLease {
-    rt: Arc<NvencRuntime>,
-    ctx: *mut c_void,
-}
-
-// SAFETY: `ctx` is a process-wide CUDA primary context pushed/popped around each call.
-unsafe impl Send for CudaCtxLease {}
-
-impl CudaCtxLease {
-    fn acquire(rt: Arc<NvencRuntime>) -> Result<Self, String> {
-        let mut st = rt.primary_ctx.lock().unwrap_or_else(|e| e.into_inner());
-        if st.refcount == 0 {
-            // SAFETY: initializing CUDA driver and retaining device 0's shared primary context.
-            unsafe {
-                let rc = (rt.cu_init)(0);
-                if rc != 0 {
-                    return Err(format!("cuInit(0) failed with CUDA error {rc}"));
-                }
-                let mut dev: c_int = 0;
-                let rc = (rt.cu_device_get)(&mut dev, 0);
-                if rc != 0 {
-                    return Err(format!("cuDeviceGet(0) failed with CUDA error {rc}"));
-                }
-                let mut ctx: *mut c_void = ptr::null_mut();
-                let rc = (rt.cu_primary_retain)(&mut ctx, dev);
-                if rc != 0 || ctx.is_null() {
-                    return Err(format!(
-                        "cuDevicePrimaryCtxRetain failed with CUDA error {rc}"
-                    ));
-                }
-                st.dev = dev;
-                st.ctx = ctx;
-            }
-        }
-        st.refcount += 1;
-        let ctx = st.ctx;
-        drop(st);
-        Ok(Self { rt, ctx })
-    }
-
-    fn push(&self) -> Result<CudaPushGuard, String> {
-        // SAFETY: `self.ctx` is retained for the lifetime of `self`.
-        let rc = unsafe { (self.rt.cu_ctx_push)(self.ctx) };
-        if rc != 0 {
-            return Err(format!("cuCtxPushCurrent_v2 failed with CUDA error {rc}"));
-        }
-        Ok(CudaPushGuard {
-            rt: Arc::clone(&self.rt),
-        })
-    }
-}
-
-impl Drop for CudaCtxLease {
-    fn drop(&mut self) {
-        let mut st = self
-            .rt
-            .primary_ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.refcount = st.refcount.saturating_sub(1);
-        if st.refcount == 0 && !st.ctx.is_null() {
-            let dev = st.dev;
-            st.ctx = ptr::null_mut();
-            // SAFETY: matching release for our retain; drops CUDA VRAM back to 0 MiB when last
-            // active encoder/decoder session ends.
-            unsafe {
-                let _ = (self.rt.cu_primary_release)(dev);
-            }
-        }
-    }
-}
-
-struct CudaPushGuard {
-    rt: Arc<NvencRuntime>,
-}
-
-impl Drop for CudaPushGuard {
-    fn drop(&mut self) {
-        let mut popped: *mut c_void = ptr::null_mut();
-        // SAFETY: pops the context pushed by `CudaCtxLease::push`.
-        unsafe {
-            let _ = (self.rt.cu_ctx_pop)(&mut popped);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Live NVENC Encoder Session
-// ---------------------------------------------------------------------------
-
 /// Active Linux NVENC 12.2 hardware encoder session (H.264 / HEVC Annex-B).
 pub(crate) struct NvencSession {
+    api: Arc<NvencApi>,
     lease: CudaCtxLease,
     encoder: *mut c_void,
     input_buf: *mut c_void,
@@ -573,7 +200,7 @@ pub(crate) struct NvencSession {
 unsafe impl Send for NvencSession {}
 
 impl NvencSession {
-    pub(crate) fn open(cfg: MediaEncoderConfig) -> Result<Self, String> {
+    pub(crate) fn open(lease: CudaCtxLease, cfg: MediaEncoderConfig) -> Result<Self, String> {
         let codec_guid = match cfg.codec_id {
             CodecId::H264AnnexB => NV_ENC_CODEC_H264_GUID,
             CodecId::HevcAnnexB => NV_ENC_CODEC_HEVC_GUID,
@@ -587,25 +214,25 @@ impl NvencSession {
             return Err("NvencSession requires non-zero width and height".to_owned());
         }
 
-        let rt = load_runtime()?;
-        let lease = CudaCtxLease::acquire(rt)?;
+        let api = load_nvenc_api()?;
         let _guard = lease.push()?;
 
         let mut open_params = AlignedBuf::<SZ_OPEN_SESSION_EX>::zeroed();
         open_params.write_u32(0, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER);
         open_params.write_u32(OFF_OPEN_DEVICE_TYPE, NV_ENC_DEVICE_TYPE_CUDA);
-        open_params.write_ptr(OFF_OPEN_DEVICE, lease.ctx);
+        open_params.write_ptr(OFF_OPEN_DEVICE, lease.raw_ctx());
         open_params.write_u32(OFF_OPEN_API_VERSION, NVENCAPI_VERSION_12_2);
 
         let mut encoder: *mut c_void = ptr::null_mut();
         // SAFETY: `open_params` is a valid NVENC 12.2 open-session struct referencing our live
         // primary CUDA context.
-        let st = unsafe { (lease.rt.open_session_ex)(open_params.as_mut_ptr(), &mut encoder) };
+        let st = unsafe { (api.open_session_ex)(open_params.as_mut_ptr(), &mut encoder) };
         if st != NV_ENC_SUCCESS || encoder.is_null() {
             return Err(format!("nvEncOpenEncodeSessionEx failed with status {st}"));
         }
 
         let mut sess = Self {
+            api,
             lease,
             encoder,
             input_buf: ptr::null_mut(),
@@ -625,7 +252,7 @@ impl NvencSession {
         preset_cfg.write_u32(OFF_PRESET_CFG, NV_ENC_CONFIG_VER);
         // SAFETY: `sess.encoder` is open and `preset_cfg` matches `NV_ENC_PRESET_CONFIG`.
         let st = unsafe {
-            (sess.lease.rt.get_preset_cfg_ex)(
+            (sess.api.get_preset_cfg_ex)(
                 sess.encoder,
                 codec_guid,
                 NV_ENC_PRESET_P2_GUID,
@@ -648,9 +275,8 @@ impl NvencSession {
         sess.init_params_buf
             .write_ptr(OFF_INIT_ENCODE_CONFIG, enc_cfg_ptr);
         // SAFETY: initializing open NVENC session with valid 12.2 parameters.
-        let st = unsafe {
-            (sess.lease.rt.init_encoder)(sess.encoder, sess.init_params_buf.as_mut_ptr())
-        };
+        let st =
+            unsafe { (sess.api.init_encoder)(sess.encoder, sess.init_params_buf.as_mut_ptr()) };
         if st != NV_ENC_SUCCESS {
             return Err(sess.format_err("nvEncInitializeEncoder", st));
         }
@@ -658,68 +284,54 @@ impl NvencSession {
         // Create output bitstream buffer once.
         let mut create_bs = AlignedBuf::<SZ_CREATE_BS_BUF>::zeroed();
         create_bs.write_u32(0, NV_ENC_CREATE_BITSTREAM_BUFFER_VER);
-        // SAFETY: `sess.encoder` is initialized.
-        let st = unsafe { (sess.lease.rt.create_bs_buf)(sess.encoder, create_bs.as_mut_ptr()) };
+        // SAFETY: `sess.encoder` is initialized and `create_bs` matches NVENC 12.2 struct.
+        let st = unsafe { (sess.api.create_bs_buf)(sess.encoder, create_bs.as_mut_ptr()) };
         if st != NV_ENC_SUCCESS {
             return Err(sess.format_err("nvEncCreateBitstreamBuffer", st));
         }
-        sess.bs_buf = create_bs.read_ptr(OFF_CBS_HANDLE);
-        if sess.bs_buf.is_null() {
+        let bs_buf = create_bs.read_ptr(OFF_CBS_HANDLE);
+        if bs_buf.is_null() {
             return Err("nvEncCreateBitstreamBuffer returned NULL handle".to_owned());
         }
-
+        sess.bs_buf = bs_buf;
         Ok(sess)
     }
 
     fn apply_enc_cfg(&mut self, cfg: &MediaEncoderConfig) {
+        let bps = cfg.bitrate_kbps.saturating_mul(1_000).max(500_000);
         let fps = u32::from(cfg.target_fps.max(1));
-        let bps = cfg.bitrate_kbps.max(250).saturating_mul(1000);
         let vbv = (bps / fps).max(32_000);
 
         self.enc_cfg_buf.write_u32(0, NV_ENC_CONFIG_VER);
         self.enc_cfg_buf
             .write_u32(OFF_CFG_GOP_LENGTH, NVENC_INFINITE_GOPLENGTH);
-        self.enc_cfg_buf.write_u32(OFF_CFG_FRAME_INTERVAL_P, 1); // 0 B-frames (IPPP)
+        self.enc_cfg_buf.write_u32(OFF_CFG_FRAME_INTERVAL_P, 1);
 
+        let rc = OFF_CFG_RC_PARAMS;
         self.enc_cfg_buf
-            .write_u32(OFF_CFG_RC_PARAMS + OFF_RC_MODE, NV_ENC_PARAMS_RC_CBR);
-        self.enc_cfg_buf
-            .write_u32(OFF_CFG_RC_PARAMS + OFF_RC_AVG_BITRATE, bps);
-        self.enc_cfg_buf
-            .write_u32(OFF_CFG_RC_PARAMS + OFF_RC_MAX_BITRATE, bps);
-        self.enc_cfg_buf
-            .write_u32(OFF_CFG_RC_PARAMS + OFF_RC_VBV_BUF_SIZE, vbv);
-        self.enc_cfg_buf
-            .write_u32(OFF_CFG_RC_PARAMS + OFF_RC_VBV_INIT_DELAY, vbv);
+            .write_u32(rc + OFF_RC_MODE, NV_ENC_PARAMS_RC_CBR);
+        self.enc_cfg_buf.write_u32(rc + OFF_RC_AVG_BITRATE, bps);
+        self.enc_cfg_buf.write_u32(rc + OFF_RC_MAX_BITRATE, bps);
+        self.enc_cfg_buf.write_u32(rc + OFF_RC_VBV_BUF_SIZE, vbv);
+        self.enc_cfg_buf.write_u32(rc + OFF_RC_VBV_INIT_DELAY, vbv);
 
+        let cc = OFF_CFG_CODEC_CONFIG;
         match cfg.codec_id {
             CodecId::H264AnnexB => {
-                self.enc_cfg_buf.or_u32(
-                    OFF_CFG_CODEC_CONFIG + OFF_H264_FLAGS0,
-                    MASK_H264_REPEAT_SPSPPS,
-                );
-                self.enc_cfg_buf.write_u32(
-                    OFF_CFG_CODEC_CONFIG + OFF_H264_IDR_PERIOD,
-                    NVENC_INFINITE_GOPLENGTH,
-                );
                 self.enc_cfg_buf
-                    .write_u32(OFF_CFG_CODEC_CONFIG + OFF_H264_SLICE_MODE, 0);
+                    .or_u32(cc + OFF_H264_FLAGS0, MASK_H264_REPEAT_SPSPPS);
                 self.enc_cfg_buf
-                    .write_u32(OFF_CFG_CODEC_CONFIG + OFF_H264_SLICE_MODE_DATA, 0);
+                    .write_u32(cc + OFF_H264_IDR_PERIOD, NVENC_INFINITE_GOPLENGTH);
+                self.enc_cfg_buf.write_u32(cc + OFF_H264_SLICE_MODE, 0);
+                self.enc_cfg_buf.write_u32(cc + OFF_H264_SLICE_MODE_DATA, 0);
             }
             CodecId::HevcAnnexB => {
-                self.enc_cfg_buf.or_u32(
-                    OFF_CFG_CODEC_CONFIG + OFF_HEVC_FLAGS4,
-                    MASK_HEVC_REPEAT_SPSPPS,
-                );
-                self.enc_cfg_buf.write_u32(
-                    OFF_CFG_CODEC_CONFIG + OFF_HEVC_IDR_PERIOD,
-                    NVENC_INFINITE_GOPLENGTH,
-                );
                 self.enc_cfg_buf
-                    .write_u32(OFF_CFG_CODEC_CONFIG + OFF_HEVC_SLICE_MODE, 0);
+                    .or_u32(cc + OFF_HEVC_FLAGS4, MASK_HEVC_REPEAT_SPSPPS);
                 self.enc_cfg_buf
-                    .write_u32(OFF_CFG_CODEC_CONFIG + OFF_HEVC_SLICE_MODE_DATA, 0);
+                    .write_u32(cc + OFF_HEVC_IDR_PERIOD, NVENC_INFINITE_GOPLENGTH);
+                self.enc_cfg_buf.write_u32(cc + OFF_HEVC_SLICE_MODE, 0);
+                self.enc_cfg_buf.write_u32(cc + OFF_HEVC_SLICE_MODE_DATA, 0);
             }
             _ => {}
         }
@@ -767,15 +379,9 @@ impl NvencSession {
         reconf.write_u32(0, NV_ENC_RECONFIGURE_PARAMS_VER);
         reconf.0[OFF_RECONF_INIT_PARAMS..OFF_RECONF_INIT_PARAMS + SZ_INIT_PARAMS]
             .copy_from_slice(&self.init_params_buf.0);
-        // Do NOT force resetEncoder/forceIDR on routine bitrate adjustment; update CBR smoothly.
-        let _ = (
-            MASK_RECONF_RESET_ENCODER,
-            MASK_RECONF_FORCE_IDR,
-            OFF_RECONF_FLAGS,
-        );
 
         // SAFETY: `self.encoder` is initialized and `reconf` points to live `enc_cfg_buf`.
-        let st = unsafe { (self.lease.rt.reconf_encoder)(self.encoder, reconf.as_mut_ptr()) };
+        let st = unsafe { (self.api.reconf_encoder)(self.encoder, reconf.as_mut_ptr()) };
         if st != NV_ENC_SUCCESS {
             return Err(self.format_err("nvEncReconfigureEncoder", st));
         }
@@ -797,7 +403,7 @@ impl NvencSession {
         if !self.input_buf.is_null() {
             // SAFETY: destroying our owned NVENC input buffer before recreating with a new format.
             unsafe {
-                let _ = (self.lease.rt.destroy_input_buf)(self.encoder, self.input_buf);
+                let _ = (self.api.destroy_input_buf)(self.encoder, self.input_buf);
             }
             self.input_buf = ptr::null_mut();
             self.input_fmt = 0;
@@ -808,7 +414,7 @@ impl NvencSession {
         create_in.write_u32(OFF_CIN_HEIGHT, u32::from(self.cfg.height));
         create_in.write_u32(OFF_CIN_FMT, fmt);
         // SAFETY: `self.encoder` is initialized and CUDA context is pushed by caller.
-        let st = unsafe { (self.lease.rt.create_input_buf)(self.encoder, create_in.as_mut_ptr()) };
+        let st = unsafe { (self.api.create_input_buf)(self.encoder, create_in.as_mut_ptr()) };
         if st != NV_ENC_SUCCESS {
             return Err(self.format_err("nvEncCreateInputBuffer", st));
         }
@@ -842,7 +448,7 @@ impl NvencSession {
         lock_in.write_u32(0, NV_ENC_LOCK_INPUT_BUFFER_VER);
         lock_in.write_ptr(OFF_LIN_HANDLE, self.input_buf);
         // SAFETY: `self.input_buf` is owned by `self.encoder`.
-        let st = unsafe { (self.lease.rt.lock_input_buf)(self.encoder, lock_in.as_mut_ptr()) };
+        let st = unsafe { (self.api.lock_input_buf)(self.encoder, lock_in.as_mut_ptr()) };
         if st != NV_ENC_SUCCESS {
             return Err(self.format_err("nvEncLockInputBuffer", st));
         }
@@ -851,7 +457,7 @@ impl NvencSession {
 
         let copy_res = copy_frame_into_nvenc(frame, dst_ptr, dst_pitch);
         // SAFETY: always unlock input buffer paired with the lock above, even on copy error.
-        let unlock_st = unsafe { (self.lease.rt.unlock_input_buf)(self.encoder, self.input_buf) };
+        let unlock_st = unsafe { (self.api.unlock_input_buf)(self.encoder, self.input_buf) };
         copy_res?;
         if unlock_st != NV_ENC_SUCCESS {
             return Err(self.format_err("nvEncUnlockInputBuffer", unlock_st));
@@ -881,7 +487,7 @@ impl NvencSession {
         pic.write_u32(OFF_PIC_STRUCT, NV_ENC_PIC_STRUCT_FRAME);
 
         // SAFETY: `pic` references our valid input and bitstream buffers.
-        let st = unsafe { (self.lease.rt.encode_picture)(self.encoder, pic.as_mut_ptr()) };
+        let st = unsafe { (self.api.encode_picture)(self.encoder, pic.as_mut_ptr()) };
         if st != NV_ENC_SUCCESS {
             return Err(self.format_err("nvEncEncodePicture", st));
         }
@@ -891,7 +497,7 @@ impl NvencSession {
         lock_bs.write_u32(0, NV_ENC_LOCK_BITSTREAM_VER);
         lock_bs.write_ptr(OFF_LBS_HANDLE, self.bs_buf);
         // SAFETY: `self.bs_buf` holds the synchronously encoded picture from `nvEncEncodePicture`.
-        let st = unsafe { (self.lease.rt.lock_bs)(self.encoder, lock_bs.as_mut_ptr()) };
+        let st = unsafe { (self.api.lock_bs)(self.encoder, lock_bs.as_mut_ptr()) };
         if st != NV_ENC_SUCCESS {
             return Err(self.format_err("nvEncLockBitstream", st));
         }
@@ -907,7 +513,7 @@ impl NvencSession {
         };
 
         // SAFETY: always unlock bitstream paired with `nvEncLockBitstream`.
-        let _ = unsafe { (self.lease.rt.unlock_bs)(self.encoder, self.bs_buf) };
+        let _ = unsafe { (self.api.unlock_bs)(self.encoder, self.bs_buf) };
 
         if payload.is_empty() {
             return Ok(Vec::new());
@@ -939,7 +545,7 @@ impl NvencSession {
     fn format_err(&self, op: &str, status: i32) -> String {
         // SAFETY: `nvEncGetLastErrorString` returns a NUL-terminated static or session string.
         let detail = unsafe {
-            let p = (self.lease.rt.get_last_error_str)(self.encoder);
+            let p = (self.api.get_last_error_str)(self.encoder);
             if p.is_null() {
                 String::new()
             } else {
@@ -960,15 +566,15 @@ impl Drop for NvencSession {
         // SAFETY: tearing down NVENC resources in reverse creation order before releasing CUDA ctx.
         unsafe {
             if !self.bs_buf.is_null() {
-                let _ = (self.lease.rt.destroy_bs_buf)(self.encoder, self.bs_buf);
+                let _ = (self.api.destroy_bs_buf)(self.encoder, self.bs_buf);
                 self.bs_buf = ptr::null_mut();
             }
             if !self.input_buf.is_null() {
-                let _ = (self.lease.rt.destroy_input_buf)(self.encoder, self.input_buf);
+                let _ = (self.api.destroy_input_buf)(self.encoder, self.input_buf);
                 self.input_buf = ptr::null_mut();
             }
             if !self.encoder.is_null() {
-                let _ = (self.lease.rt.destroy_encoder)(self.encoder);
+                let _ = (self.api.destroy_encoder)(self.encoder);
                 self.encoder = ptr::null_mut();
             }
         }
@@ -1047,7 +653,7 @@ fn copy_frame_into_nvenc(
                     ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr.add(y * dst_pitch), w);
                 }
             }
-            // SAFETY: NV12 UV plane immediately follows `h * dst_pitch` bytes of Y plane.
+            // SAFETY: NVENC NV12 UV plane immediately follows `h * dst_pitch` bytes of Y plane.
             let uv_dst = unsafe { dst_ptr.add(h * dst_pitch) };
             for y in 0..uv_h {
                 let src = &uv_plane[y * suv..y * suv + w];
