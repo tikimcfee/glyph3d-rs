@@ -14,7 +14,7 @@ use glam::{Affine3A, Quat, Vec3};
 pub use glyph_config::EnvironmentMode;
 pub use glyph_field::GlyphFieldMode;
 use glyph_layout::layout::GlyphArena;
-use glyph_layout::repo::{RepoLayoutMode, RepoParams, Strategy, WalkResult};
+use glyph_layout::repo::{PrefetchedRepo, RepoLayoutMode, RepoParams, Strategy, WalkResult};
 use glyph_scene_data::layout_types::RepoFile;
 pub use glyph_scene_data::MeshInstance;
 use glyph_scene_graph::{Appearance, Similarity};
@@ -229,10 +229,39 @@ pub fn build_world_blocks_scene_shared(
     finish_world_blocks_scene(scene, blocks, &group_ids, empty)
 }
 
+/// Build a live 3D [`GlyphScene`] from an already-walked [`PrefetchedRepo`]
+/// using a standalone host [`EngineAtlas`].
+pub fn build_repo_world_scene_from_prefetched(
+    mut atlas: EngineAtlas,
+    dir: &Path,
+    prefetched: PrefetchedRepo,
+    params: &RepoParams,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+) -> Result<GlyphScene, String> {
+    let emoji = atlas.emoji_source.clone();
+    let load = try_load_repo_from_prefetched_with_atlas(
+        dir,
+        prefetched,
+        params,
+        Strategy::Hyper,
+        home,
+        GlyphArena::new(),
+        None,
+        &mut atlas.font_atlas,
+        atlas.family,
+        emoji.as_deref().map(|s| s.index()),
+    )?;
+    let slot_ink = load.needs_slot_ink().then(|| atlas.slot_ink_table());
+    let staged = load.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
+    let mut scene = GlyphScene::new(atlas, staged, CameraMode::Fly, true, params.field_mode);
+    scene.set_environment(EnvironmentMode::Ground, None);
+    Ok(scene)
+}
+
 /// Build a live 3D [`GlyphScene`] directly from a real repository directory on disk
 /// using a standalone host [`EngineAtlas`].
 pub fn build_repo_world_scene(
-    mut atlas: EngineAtlas,
+    atlas: EngineAtlas,
     dir: &Path,
     layout_mode: RepoLayoutMode,
     field_mode: GlyphFieldMode,
@@ -244,22 +273,52 @@ pub fn build_repo_world_scene(
         ..Default::default()
     };
     let prefetched = walk_only_prefetched(dir, params);
-    let emoji = atlas.emoji_source.clone();
-    let load = try_load_repo_from_prefetched_with_atlas(
-        dir,
-        prefetched,
-        &params,
-        Strategy::Hyper,
-        home,
-        GlyphArena::new(),
-        None,
-        &mut atlas.font_atlas,
-        atlas.family,
-        emoji.as_deref().map(|s| s.index()),
-    )?;
-    let slot_ink = load.needs_slot_ink().then(|| atlas.slot_ink_table());
-    let staged = load.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
-    let mut scene = GlyphScene::new(atlas, staged, CameraMode::Fly, true, field_mode);
+    build_repo_world_scene_from_prefetched(atlas, dir, prefetched, &params, home)
+}
+
+/// Build a live 3D repository [`GlyphScene`] from an already-walked [`PrefetchedRepo`]
+/// directly into a shared `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` +
+/// `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
+/// (Stage's `WorldFieldHost` zero-duplicate-atlas path).
+#[cfg(feature = "wgpu")]
+pub fn build_repo_world_scene_from_prefetched_shared(
+    pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
+    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    dir: &Path,
+    prefetched: PrefetchedRepo,
+    params: &RepoParams,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+) -> Result<GlyphScene, String> {
+    let (staged, trie) = {
+        let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
+        let family = repo_family_id(atlas.font_atlas());
+        let emoji = atlas.emoji_source().cloned();
+        let load = try_load_repo_from_prefetched_with_atlas(
+            dir,
+            prefetched,
+            params,
+            Strategy::Hyper,
+            home,
+            GlyphArena::new(),
+            None,
+            atlas.font_atlas_mut(),
+            family,
+            emoji.as_deref().map(|s| s.index()),
+        )?;
+        let trie = Arc::clone(&load.trie);
+        let slot_ink = load.needs_slot_ink().then(|| atlas.slot_ink_table());
+        let staged = load.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
+        (staged, trie)
+    };
+    let mut scene = GlyphScene::new_shared(
+        pipelines,
+        shared_atlas,
+        trie,
+        staged,
+        CameraMode::Fly,
+        true,
+        params.field_mode,
+    );
     scene.set_environment(EnvironmentMode::Ground, None);
     Ok(scene)
 }
@@ -282,38 +341,14 @@ pub fn build_repo_world_scene_shared(
         ..Default::default()
     };
     let prefetched = walk_only_prefetched(dir, params);
-    let (staged, trie) = {
-        let mut atlas = shared_atlas.lock().unwrap_or_else(|e| e.into_inner());
-        let family = repo_family_id(atlas.font_atlas());
-        let emoji = atlas.emoji_source().cloned();
-        let load = try_load_repo_from_prefetched_with_atlas(
-            dir,
-            prefetched,
-            &params,
-            Strategy::Hyper,
-            home,
-            GlyphArena::new(),
-            None,
-            atlas.font_atlas_mut(),
-            family,
-            emoji.as_deref().map(|s| s.index()),
-        )?;
-        let trie = Arc::clone(&load.trie);
-        let slot_ink = load.needs_slot_ink().then(|| atlas.slot_ink_table());
-        let staged = load.into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
-        (staged, trie)
-    };
-    let mut scene = GlyphScene::new_shared(
+    build_repo_world_scene_from_prefetched_shared(
         pipelines,
         shared_atlas,
-        trie,
-        staged,
-        CameraMode::Fly,
-        true,
-        field_mode,
-    );
-    scene.set_environment(EnvironmentMode::Ground, None);
-    Ok(scene)
+        dir,
+        prefetched,
+        &params,
+        home,
+    )
 }
 
 impl GlyphScene {

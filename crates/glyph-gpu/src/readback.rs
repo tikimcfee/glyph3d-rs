@@ -2,21 +2,26 @@
 //! 256-byte row-alignment padding strip, optional BGRA->RGBA swizzle, and
 //! bounded device poll timeout).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::gpu::GpuContext;
 
-/// Copy a 4-byte-per-texel 2D `texture` (e.g. `Rgba8Unorm[Srgb]` or
-/// `Bgra8Unorm[Srgb]`) to a staging buffer, wait for GPU completion within
-/// `wait_limit`, strip 256-byte row alignment padding, and return tightly
-/// packed RGBA8 bytes (`width * height * 4`).
+/// Copy an 8-bit 2D RGBA/BGRA `texture` (`Rgba8Unorm`, `Rgba8UnormSrgb`,
+/// `Bgra8Unorm`, or `Bgra8UnormSrgb`, created with
+/// [`wgpu::TextureUsages::COPY_SRC`]) to a staging buffer, wait for GPU
+/// completion within `wait_limit`, strip 256-byte row alignment padding, and
+/// return tightly packed RGBA8 bytes (`width * height * 4`).
 ///
 /// When `swizzle_bgra` is `true`, each texel's red and blue channels are
 /// swapped (`BGRA -> RGBA`).
 ///
-/// Uses a bounded [`wgpu::PollType::Wait`] timeout (never
-/// `PollType::wait_indefinitely()`) and returns `Err` on invalid texture
-/// geometry, buffer-size overflow, GPU timeout, or map failure.
+/// Wraps the copy/submit path in a [`wgpu::ErrorFilter::Validation`] scope so
+/// wgpu copy validation errors return `Err` instead of triggering the device's
+/// uncaptured-error handler, tracks a single `wait_limit` deadline across
+/// [`wgpu::PollType::Wait`] and the map callback wait (never
+/// `PollType::wait_indefinitely()`), and returns `Err` on unsupported format,
+/// missing `COPY_SRC`, invalid geometry, buffer-size overflow, GPU timeout, or
+/// map failure.
 pub fn readback_rgba8(
     gpu: &GpuContext,
     texture: &wgpu::Texture,
@@ -30,9 +35,21 @@ pub fn readback_rgba8(
         ));
     }
     let format = texture.format();
-    if format.block_copy_size(Some(wgpu::TextureAspect::All)) != Some(4) {
+    if !matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb
+            | wgpu::TextureFormat::Bgra8Unorm
+            | wgpu::TextureFormat::Bgra8UnormSrgb
+    ) {
         return Err(format!(
-            "readback_rgba8 requires a 4-byte-per-texel format, got {format:?}"
+            "readback_rgba8 requires an 8-bit RGBA/BGRA format (Rgba8Unorm[Srgb] or Bgra8Unorm[Srgb]), got {format:?}"
+        ));
+    }
+    if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        return Err(format!(
+            "readback_rgba8 requires TextureUsages::COPY_SRC on texture, got {:?}",
+            texture.usage()
         ));
     }
 
@@ -64,6 +81,7 @@ pub fn readback_rgba8(
         ));
     }
 
+    let val_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("glyph-gpu readback"),
         size: buffer_size,
@@ -97,6 +115,12 @@ pub fn readback_rgba8(
         },
     );
     let submission = gpu.queue.submit(std::iter::once(encoder.finish()));
+    if let Some(err) = pollster::block_on(val_scope.pop()) {
+        return Err(format!("GPU readback validation failed: {err}"));
+    }
+
+    let deadline = Instant::now().checked_add(wait_limit);
+    let remaining = || deadline.map_or(wait_limit, |d| d.saturating_duration_since(Instant::now()));
 
     let slice = readback.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -105,7 +129,7 @@ pub fn readback_rgba8(
     });
     match gpu.device.poll(wgpu::PollType::Wait {
         submission_index: Some(submission),
-        timeout: Some(wait_limit),
+        timeout: Some(remaining()),
     }) {
         Ok(_) => {}
         Err(wgpu::PollError::Timeout) => {
@@ -116,7 +140,7 @@ pub fn readback_rgba8(
         }
         Err(e) => return Err(format!("GPU readback wait failed: {e}")),
     }
-    match rx.recv_timeout(wait_limit) {
+    match rx.recv_timeout(remaining()) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(format!("GPU readback map failed: {e}")),
         Err(e) => return Err(format!("GPU readback map callback never ran: {e}")),
@@ -272,27 +296,39 @@ mod tests {
     }
 
     #[test]
-    fn readback_rgba8_rejects_non_4byte_and_non_2d_textures() {
+    fn readback_rgba8_rejects_invalid_formats_missing_copy_src_and_validation_errors() {
         let gpu = crate::gpu::test_device::context();
         let wait = Duration::from_secs(5);
+        let size_4x4 = wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        };
 
-        let r8_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("readback test r8"),
-            size: wgpu::Extent3d {
-                width: 4,
-                height: 4,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let err = readback_rgba8(&gpu, &r8_tex, false, wait).expect_err("must reject R8Unorm");
-        assert!(err.contains("4-byte-per-texel"), "{err}");
+        // 1. Reject both non-4-byte formats and non-RGBA8 4-byte formats.
+        for bad_format in [
+            wgpu::TextureFormat::R8Unorm,
+            wgpu::TextureFormat::R32Float,
+            wgpu::TextureFormat::Rg16Float,
+            wgpu::TextureFormat::Rgba8Snorm,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+        ] {
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("readback test bad format"),
+                size: size_4x4,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: bad_format,
+                usage: wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let err = readback_rgba8(&gpu, &tex, false, wait)
+                .expect_err(&format!("must reject {bad_format:?}"));
+            assert!(err.contains("8-bit RGBA/BGRA format"), "{err}");
+        }
 
+        // 2. Reject 1D texture.
         let tex_1d = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("readback test 1d"),
             size: wgpu::Extent3d {
@@ -309,5 +345,37 @@ mod tests {
         });
         let err = readback_rgba8(&gpu, &tex_1d, false, wait).expect_err("must reject 1D texture");
         assert!(err.contains("2D texture"), "{err}");
+
+        // 3. Reject texture missing TextureUsages::COPY_SRC up front.
+        let no_copy_src = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("readback test no copy_src"),
+            size: size_4x4,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let err = readback_rgba8(&gpu, &no_copy_src, false, wait)
+            .expect_err("must reject texture without COPY_SRC");
+        assert!(err.contains("COPY_SRC"), "{err}");
+
+        // 4. Catch wgpu copy/submit validation errors (e.g. destroyed texture) via the
+        //    ErrorFilter::Validation scope instead of panicking on the uncaptured error handler.
+        let destroyed = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("readback test destroyed"),
+            size: size_4x4,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        destroyed.destroy();
+        let err = readback_rgba8(&gpu, &destroyed, false, wait)
+            .expect_err("must return Err on destroyed texture validation error");
+        assert!(err.contains("validation failed"), "{err}");
     }
 }

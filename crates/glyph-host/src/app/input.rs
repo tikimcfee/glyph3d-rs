@@ -933,7 +933,7 @@ impl StageApp {
     }
 
     /// Queue an asynchronous OS clipboard paste into the focused paste-capable surface
-    /// (`Terminal`, `ExternalRing`, `RemoteStream`, or `RemoteMedia`).
+    /// (`Terminal`, `ExternalRing`, or `RemoteStream`).
     pub(super) fn handle_host_paste(&mut self) {
         let Some(win_id) = self.wm.seat.keyboard_focus else {
             return;
@@ -954,9 +954,11 @@ impl StageApp {
     ///
     /// - `Copy` is intercepted for Stage UI text inputs and terminals (Wayland/remote apps keep
     ///   their own copy shortcuts).
-    /// - `Paste` is intercepted for Stage UI text inputs and any provider supporting wire
-    ///   `SurfaceInput::Paste` (`Terminal`, `ExternalRing`, `RemoteStream`, `RemoteMedia`), while
-    ///   nested Wayland GUI apps keep `wl_data_device` shortcuts and `Scene3D` is unaffected.
+    /// - `Paste` is intercepted for Stage UI text inputs and providers that handle wire
+    ///   `SurfaceInput::Paste` (`Terminal`, `ExternalRing`, `RemoteStream`), while nested Wayland
+    ///   GUI apps keep `wl_data_device` shortcuts, `RemoteMedia` (`glyph-desk`) lets paste chords
+    ///   pass through as key events (EIS currently discards wire `Paste`), and `Scene3D` is
+    ///   unaffected.
     /// - `ContentZoom*` passes through to a focused Wayland app whenever no Stage overlay, chrome
     ///   modal, or Overview intercepts keyboard focus.
     pub(super) fn should_intercept_keybind(
@@ -2878,7 +2880,7 @@ mod tests {
     }
 
     #[test]
-    fn host_paste_intercepts_external_remote_and_media_surfaces_but_preserves_wayland() {
+    fn host_paste_intercepts_terminal_ring_and_remote_stream_but_preserves_media_and_wayland() {
         use std::os::unix::net::UnixStream;
         use std::sync::Arc;
         use std::time::Instant;
@@ -2886,13 +2888,39 @@ mod tests {
         use glyph_port::{SurfaceMeta, SurfacePortResponse};
         use glyph_wayland::{ClientId, SurfaceKey};
         use glyph_wm::SurfaceId;
+        use term_session::Role;
 
         use crate::input::HostKeyCommand;
+        use crate::providers::terminal::{TerminalProvider, DEFAULT_CELL_SIZE};
 
         let dir = crate::app::control::tests::private_dir("host-paste-providers");
         let mut app = crate::app::control::tests::test_app(&dir.0);
         let out_a = *app.wm.outputs.keys().next().expect("output A");
         let ws_a = app.wm.outputs[&out_a].active_workspace;
+
+        // 0. Terminal: both Copy and Paste are intercepted.
+        let term_sid = app.alloc_surface_id();
+        let term_target = app.terms.local.clone();
+        let term = TerminalProvider::mock_for_stage_test(
+            term_sid,
+            term_target,
+            "paste-term".into(),
+            Role::Own,
+            80,
+            24,
+            DEFAULT_CELL_SIZE,
+        );
+        let (term_win, _) = app
+            .register_provider_window_split(
+                HostProvider::Terminal(Box::new(term)),
+                Some(ws_a),
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("register Terminal");
+        app.wm.dispatch(WmAction::FocusWindow(term_win));
+        assert!(app.should_intercept_keybind(&HostKeyCommand::Paste, false));
+        assert!(app.should_intercept_keybind(&HostKeyCommand::Copy, false));
 
         // 1. ExternalRing: Paste intercepted and forwarded via SurfacePortResponse::Input(Paste).
         let ring_sid = app.alloc_surface_id();
@@ -2949,7 +2977,9 @@ mod tests {
         assert!(app.should_intercept_keybind(&HostKeyCommand::Paste, false));
         assert!(!app.should_intercept_keybind(&HostKeyCommand::Copy, false));
 
-        // 3. RemoteMedia: Paste intercepted, Copy not intercepted.
+        // 3. RemoteMedia (glyph-desk): Paste MUST NOT be intercepted because EIS currently
+        //    discards wire `SurfaceInput::Paste`; letting chords pass as key events preserves
+        //    remote desktop clipboard paste.
         let (ctrl_c, _ctrl_s) = UnixStream::pair().expect("ctrl pair");
         let (data_c, _data_s) = UnixStream::pair().expect("data pair");
         let media_sid = app.alloc_surface_id();
@@ -2974,7 +3004,10 @@ mod tests {
             )
             .expect("register RemoteMedia");
         app.wm.dispatch(WmAction::FocusWindow(media_win));
-        assert!(app.should_intercept_keybind(&HostKeyCommand::Paste, false));
+        assert!(
+            !app.should_intercept_keybind(&HostKeyCommand::Paste, false),
+            "RemoteMedia surfaces must pass paste chords as key events until glyph-desk handles Paste"
+        );
         assert!(!app.should_intercept_keybind(&HostKeyCommand::Copy, false));
 
         // 4. Wayland: Paste MUST NOT be intercepted (preserves wl_data_device shortcuts).
