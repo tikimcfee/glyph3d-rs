@@ -1691,4 +1691,25 @@ mod tests {
         );
         assert_eq!(std::path::Path::new(&got), expected.as_path());
     }
+
+    #[test]
+    fn split_shell_command_delegates_to_shell_quote_parser() {
+        assert_eq!(split_shell_command("   ").unwrap(), None);
+        assert_eq!(
+            split_shell_command(r#"echo "hello world" 'a b' c\ d"#).unwrap(),
+            Some(vec![
+                "echo".into(),
+                "hello world".into(),
+                "a b".into(),
+                "c d".into()
+            ])
+        );
+        // Inside double quotes, backslash before non-special char stays literal (POSIX shell rule).
+        assert_eq!(
+            split_shell_command(r#"printf "a\nb""#).unwrap(),
+            Some(vec!["printf".into(), r"a\nb".into()])
+        );
+        assert!(split_shell_command(r#"echo "unterminated"#).is_err());
+        assert!(split_shell_command(r"echo trailing\").is_err());
+    }
 }

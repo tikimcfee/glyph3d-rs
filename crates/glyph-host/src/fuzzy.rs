@@ -342,8 +342,7 @@ mod tests {
 
     #[test]
     fn optimal_dp_subsequence_prefers_word_boundary_over_early_greedy_hit() {
-        // Query "ov" in "a_old_overview": optimal DP picks word-boundary contiguous "ov" in
-        // "overview" over the scattered "o" in "old" + "v" in "overview".
+        // Query "td": contiguous word-boundary match in "xx_td" outscores scattered "t_xxxxx_d".
         let q: Vec<char> = "td".chars().collect();
         let scattered: Vec<char> = "t_xxxxx_d".chars().collect();
         let contiguous: Vec<char> = "xx_td".chars().collect();

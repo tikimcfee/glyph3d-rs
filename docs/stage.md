@@ -49,7 +49,9 @@ glyph-ui ──> glyph-live-api ──> glyph-host
 An arrow means "is used by". Each line ends with what the crate must not depend on.
 
 - `term-cells`: plain-data `Screen`, `Cell`, `Cursor`, `Modes`. No dependencies at all.
-- `glyph-vt`: a VT emulator: terminal bytes in, a `Screen` out. `term-cells` only.
+- `glyph-unicode`: shared UCD 15.1.0 display-width, grapheme-cluster, and truncation tables
+  used by `glyph-vt`, `glyph-font`, and `glyph-ui`. No dependencies at all.
+- `glyph-vt`: a VT emulator: terminal bytes in, a `Screen` out. `term-cells` and `glyph-unicode` only.
 - `termd-client`: the socket client for `g3d-termd`, local or through the bus's `stream.sock`.
   No emulator, window, GPU or async runtime.
 - `term-session`: live terminals; `TerminalDirectory` owns every termd connection of an app.

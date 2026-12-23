@@ -2154,4 +2154,32 @@ mod tests {
         });
         assert_eq!(ctrl.app_scroll_px(), 0.0);
     }
+
+    #[test]
+    fn dock_config_validate_covers_all_ranged_dock_settings_in_table() {
+        let ranged_dock_keys: Vec<&str> = crate::settings::table::SETTINGS
+            .iter()
+            .filter(|s| s.key.starts_with("dock."))
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    crate::settings::table::Kind::Float { .. }
+                        | crate::settings::table::Kind::Color { .. }
+                )
+            })
+            .map(|s| s.key)
+            .collect();
+        assert_eq!(
+            ranged_dock_keys,
+            vec!["dock.width"],
+            "update DockConfig::validate when adding new ranged dock.* settings"
+        );
+        assert!(DockConfig::default().validate().is_ok());
+        assert!(DockConfig {
+            width: DOCK_MIN_WIDTH - 1.0,
+            ..DockConfig::default()
+        }
+        .validate()
+        .is_err());
+    }
 }

@@ -210,13 +210,15 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   `{word: text}`, e.g. Webster's 1913 from glyph3d-js, linked in, not
   vendored) answer a selected word at once, before any agent
   (`definition_engine::dictionary`).
-- **Stage and its terminals** (`term-cells`, `glyph-vt`, `termd-client`,
+- **Stage and its terminals** (`term-cells`, `glyph-unicode`, `glyph-vt`, `termd-client`,
   `term-session`, `local-sock`, `fleet-client`, `glyph-wm`, `glyph-port`,
   `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
   `glyph-ui-live`, `glyph-host`): `docs/stage.md` has the
   crate map, what each owns and must not depend on, and how a terminal
-  reaches the screen. `crates/glyph-vt/NOTICE` holds the vendored VT core's
-  attributions (MIT + Unicode-3.0). Shared with the renderer:
+  reaches the screen. `crates/glyph-unicode/NOTICE` and `crates/glyph-vt/NOTICE`
+  hold the Unicode-3.0 and vendored VT core attributions. Shared with the renderer:
+  - `crates/glyph-unicode` — zero-dependency UCD 15.1.0 display-width, grapheme-cluster,
+    and width-truncation tables shared by `glyph-vt`, `glyph-font`, and `glyph-ui`.
   - `crates/glyph-font` — runtime TrueType / variable-TTF / OpenType-CFF font
     loader, Slug quadratic-curve encoder (`assets/atlas/FORMAT.md`), procedural
     cell sprites (box drawing, blocks, braille, legacy computing, powerline),

@@ -545,60 +545,14 @@ fn is_table_line(trimmed: &str) -> bool {
 }
 
 fn split_table_cells(trimmed: &str) -> Vec<String> {
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
-    let mut cells = Vec::new();
-    let mut cur = String::new();
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            if ch == '|' {
-                cur.push('|');
-            } else {
-                cur.push('\\');
-                cur.push(ch);
-            }
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '|' {
-            cells.push(clean_inline_markdown(cur.trim()));
-            cur.clear();
-        } else {
-            cur.push(ch);
-        }
-    }
-    if escaped {
-        cur.push('\\');
-    }
-    cells.push(clean_inline_markdown(cur.trim()));
-    cells
+    split_gfm_table_row(trimmed)
+        .into_iter()
+        .map(|cell| clean_inline_markdown(&cell))
+        .collect()
 }
 
 fn is_table_separator(trimmed: &str) -> bool {
-    if !is_table_line(trimmed) {
-        return false;
-    }
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
-    let mut saw_dash = false;
-    for part in inner.split('|') {
-        let p = part.trim();
-        if p.is_empty() {
-            return false;
-        }
-        if !p.chars().all(|c| matches!(c, '-' | ':')) || !p.contains('-') {
-            return false;
-        }
-        saw_dash = true;
-    }
-    saw_dash
+    is_table_line(trimmed) && parse_gfm_separator_row(trimmed).is_some()
 }
 
 fn has_top_level_h2(markdown: &str) -> bool {
@@ -912,31 +866,41 @@ fn push_hard_wrapped(
     }
 }
 
-/// Convert byte-indexed [`crate::links::DetectedLink`]s inside `text` to char-indexed
-/// [`WrappedLinkSpan`]s.
-fn autolinks_for_text(text: &str) -> Vec<WrappedLinkSpan> {
-    let detected = scan_links(text);
-    if detected.is_empty() {
-        return Vec::new();
+/// Map styles covering `[orig_start, orig_end)` onto an output line at `out_start`, merging
+/// contiguous pieces of the same style span on that line.
+fn project_styles_for_chunk(
+    orig_start: usize,
+    orig_end: usize,
+    out_start: usize,
+    source_styles: &[WrappedStyleSpan],
+    line_styles: &mut Vec<WrappedStyleSpan>,
+) {
+    if source_styles.is_empty() || orig_start >= orig_end {
+        return;
     }
-    let mut out = Vec::with_capacity(detected.len());
-    let mut prev_byte = 0usize;
-    let mut prev_char = 0usize;
-    for link in detected {
-        let start_char = prev_char + text[prev_byte..link.byte_start].chars().count();
-        let len_chars = text[link.byte_start..link.byte_end].chars().count();
-        prev_byte = link.byte_end;
-        prev_char = start_char + len_chars;
-        if len_chars > 0 {
-            out.push(WrappedLinkSpan {
-                char_start: start_char,
-                char_end: start_char + len_chars,
-                target: link.kind,
-                raw: link.raw,
-            });
+    for style in source_styles {
+        if style.char_end <= orig_start || style.char_start >= orig_end {
+            continue;
         }
+        let ov_s = style.char_start.max(orig_start);
+        let ov_e = style.char_end.min(orig_end);
+        let mapped_s = out_start + (ov_s - orig_start);
+        let mapped_e = out_start + (ov_e - orig_start);
+        if let Some(last) = line_styles.last_mut() {
+            if style.char_start < orig_start
+                && last.kind == style.kind
+                && mapped_s <= last.char_end + 1
+            {
+                last.char_end = last.char_end.max(mapped_e);
+                continue;
+            }
+        }
+        line_styles.push(WrappedStyleSpan {
+            char_start: mapped_s,
+            char_end: mapped_e,
+            kind: style.kind,
+        });
     }
-    out
 }
 
 /// Map links covering `[orig_start, orig_end)` onto an output line at `out_start`, merging
@@ -978,26 +942,30 @@ fn project_links_for_chunk(
     }
 }
 
-/// Wrap `text` on word / extended-grapheme-cluster boundaries by monospace display columns
-/// while projecting Unicode-scalar-indexed [`WrappedLinkSpan`]s accurately onto every resulting
-/// visual line.
-#[must_use]
-pub fn wrap_text_with_links(
+/// Shared word / extended-grapheme-cluster display-column wrapper projecting both
+/// [`WrappedStyleSpan`]s and [`WrappedLinkSpan`]s onto every resulting visual line.
+fn wrap_columns_with_spans(
     text: &str,
+    styles: &[WrappedStyleSpan],
     links: &[WrappedLinkSpan],
-    max_chars: usize,
-) -> Vec<(String, Vec<WrappedLinkSpan>)> {
-    if links.is_empty() {
-        return wrap_chars(text, max_chars)
+    max_cols: usize,
+) -> Vec<StyledLine> {
+    if styles.is_empty() && links.is_empty() {
+        return wrap_chars(text, max_cols)
             .into_iter()
-            .map(|l| (l, Vec::new()))
+            .map(|l| StyledLine {
+                text: l,
+                styles: Vec::new(),
+                links: Vec::new(),
+            })
             .collect();
     }
-    let limit = max_chars.max(1);
-    let mut out: Vec<(String, Vec<WrappedLinkSpan>)> = Vec::new();
+    let limit = max_cols.max(1);
+    let mut out: Vec<StyledLine> = Vec::new();
     let mut cur_text = String::new();
     let mut cur_cols = 0usize;
     let mut cur_chars = 0usize;
+    let mut cur_styles: Vec<WrappedStyleSpan> = Vec::new();
     let mut cur_links: Vec<WrappedLinkSpan> = Vec::new();
 
     // Walk words tracking exact scalar offsets in `text` (no `Vec<char>` allocation).
@@ -1024,16 +992,24 @@ pub fn wrap_text_with_links(
         let word_cols = display_width(word);
 
         let place_hard_wrapped =
-            |out: &mut Vec<(String, Vec<WrappedLinkSpan>)>,
+            |out: &mut Vec<StyledLine>,
              cur_text: &mut String,
              cur_cols: &mut usize,
              cur_chars: &mut usize,
+             cur_styles: &mut Vec<WrappedStyleSpan>,
              cur_links: &mut Vec<WrappedLinkSpan>| {
                 let mut chunk_orig = word_char_start;
                 let mut chunk_out_start = *cur_chars;
                 let mut chunk_chars = 0usize;
                 for (cluster, cluster_cols) in grapheme_clusters(word) {
                     if !cur_text.is_empty() && *cur_cols + cluster_cols > limit {
+                        project_styles_for_chunk(
+                            chunk_orig,
+                            chunk_orig + chunk_chars,
+                            chunk_out_start,
+                            styles,
+                            cur_styles,
+                        );
                         project_links_for_chunk(
                             chunk_orig,
                             chunk_orig + chunk_chars,
@@ -1041,7 +1017,11 @@ pub fn wrap_text_with_links(
                             links,
                             cur_links,
                         );
-                        out.push((std::mem::take(cur_text), std::mem::take(cur_links)));
+                        out.push(StyledLine {
+                            text: std::mem::take(cur_text),
+                            styles: std::mem::take(cur_styles),
+                            links: std::mem::take(cur_links),
+                        });
                         *cur_cols = 0;
                         *cur_chars = 0;
                         chunk_orig += chunk_chars;
@@ -1055,6 +1035,13 @@ pub fn wrap_text_with_links(
                     chunk_chars += n_chars;
                 }
                 if chunk_chars > 0 {
+                    project_styles_for_chunk(
+                        chunk_orig,
+                        chunk_orig + chunk_chars,
+                        chunk_out_start,
+                        styles,
+                        cur_styles,
+                    );
                     project_links_for_chunk(
                         chunk_orig,
                         chunk_orig + chunk_chars,
@@ -1068,6 +1055,7 @@ pub fn wrap_text_with_links(
         if cur_text.is_empty() {
             if word_cols <= limit {
                 cur_text.push_str(word);
+                project_styles_for_chunk(word_char_start, char_pos, 0, styles, &mut cur_styles);
                 project_links_for_chunk(word_char_start, char_pos, 0, links, &mut cur_links);
                 cur_cols = word_cols;
                 cur_chars = word_chars;
@@ -1077,6 +1065,7 @@ pub fn wrap_text_with_links(
                     &mut cur_text,
                     &mut cur_cols,
                     &mut cur_chars,
+                    &mut cur_styles,
                     &mut cur_links,
                 );
             }
@@ -1086,18 +1075,27 @@ pub fn wrap_text_with_links(
             cur_chars += 1;
             let out_start = cur_chars;
             cur_text.push_str(word);
+            project_styles_for_chunk(
+                word_char_start,
+                char_pos,
+                out_start,
+                styles,
+                &mut cur_styles,
+            );
             project_links_for_chunk(word_char_start, char_pos, out_start, links, &mut cur_links);
             cur_cols += word_cols;
             cur_chars += word_chars;
         } else {
-            out.push((
-                std::mem::take(&mut cur_text),
-                std::mem::take(&mut cur_links),
-            ));
+            out.push(StyledLine {
+                text: std::mem::take(&mut cur_text),
+                styles: std::mem::take(&mut cur_styles),
+                links: std::mem::take(&mut cur_links),
+            });
             cur_cols = 0;
             cur_chars = 0;
             if word_cols <= limit {
                 cur_text.push_str(word);
+                project_styles_for_chunk(word_char_start, char_pos, 0, styles, &mut cur_styles);
                 project_links_for_chunk(word_char_start, char_pos, 0, links, &mut cur_links);
                 cur_cols = word_cols;
                 cur_chars = word_chars;
@@ -1107,15 +1105,35 @@ pub fn wrap_text_with_links(
                     &mut cur_text,
                     &mut cur_cols,
                     &mut cur_chars,
+                    &mut cur_styles,
                     &mut cur_links,
                 );
             }
         }
     }
     if !cur_text.is_empty() || out.is_empty() {
-        out.push((cur_text, cur_links));
+        out.push(StyledLine {
+            text: cur_text,
+            styles: cur_styles,
+            links: cur_links,
+        });
     }
     out
+}
+
+/// Wrap `text` on word / extended-grapheme-cluster boundaries by monospace display columns
+/// while projecting Unicode-scalar-indexed [`WrappedLinkSpan`]s accurately onto every resulting
+/// visual line.
+#[must_use]
+pub fn wrap_text_with_links(
+    text: &str,
+    links: &[WrappedLinkSpan],
+    max_chars: usize,
+) -> Vec<(String, Vec<WrappedLinkSpan>)> {
+    wrap_columns_with_spans(text, &[], links, max_chars)
+        .into_iter()
+        .map(|line| (line.text, line.links))
+        .collect()
 }
 
 /// Wrap a literal code / plain-text line on extended grapheme cluster boundaries by monospace
@@ -1129,7 +1147,7 @@ fn wrap_literal_line_with_links(
     if line.is_empty() {
         return vec![(String::new(), Vec::new())];
     }
-    let src_links = autolinks_for_text(line);
+    let src_links = autolinks_char_spans(line);
     let prefix_cols = display_width(cont_prefix);
     let prefix_chars = cont_prefix.chars().count();
     let mut out = Vec::new();
@@ -1383,7 +1401,7 @@ fn push_block_lines(
     match block {
         GuideBlock::Subheading(title) => {
             let effective = if block_links.is_empty() {
-                autolinks_for_text(title)
+                autolinks_char_spans(title)
             } else {
                 block_links.to_vec()
             };
@@ -1400,7 +1418,7 @@ fn push_block_lines(
         }
         GuideBlock::Paragraph(text) => {
             let effective = if block_links.is_empty() {
-                autolinks_for_text(text)
+                autolinks_char_spans(text)
             } else {
                 block_links.to_vec()
             };
@@ -1421,7 +1439,7 @@ fn push_block_lines(
             let extra_indent = usize::from(*indent) * 3 + display_width(marker) + 2;
             let limit = body_chars.saturating_sub(extra_indent).max(14);
             let effective = if block_links.is_empty() {
-                autolinks_for_text(text)
+                autolinks_char_spans(text)
             } else {
                 block_links.to_vec()
             };
@@ -1501,7 +1519,7 @@ fn push_table_lines(
             } else {
                 format!("{left}  —  {right}")
             };
-            let links = autolinks_for_text(&combined);
+            let links = autolinks_char_spans(&combined);
             for (i, (wrapped, line_links)) in wrap_text_with_links(&combined, &links, limit)
                 .into_iter()
                 .enumerate()
@@ -1517,7 +1535,7 @@ fn push_table_lines(
         }
 
         let (lead, detail) = format_record_row(headers, row);
-        let lead_links = autolinks_for_text(&lead);
+        let lead_links = autolinks_char_spans(&lead);
         for (wrapped, line_links) in wrap_text_with_links(&lead, &lead_links, limit) {
             out.push(GuideDisplayLine {
                 kind: GuideLineKind::TableRow { alt, lead: true },
@@ -1527,7 +1545,7 @@ fn push_table_lines(
             });
         }
         if !detail.is_empty() {
-            let detail_links = autolinks_for_text(&detail);
+            let detail_links = autolinks_char_spans(&detail);
             for (wrapped, line_links) in
                 wrap_text_with_links(&detail, &detail_links, limit.saturating_sub(2).max(16))
             {
@@ -1789,8 +1807,9 @@ fn find_closing_single_star(s: &str) -> Option<usize> {
     None
 }
 
-/// Word/character wrap `text` to `max_cols` (UTF-8 safe, zero `Vec<char>`), remapping both
-/// [`WrappedStyleSpan`]s and [`WrappedLinkSpan`]s accurately to each wrapped [`StyledLine`].
+/// Wrap `text` on word / extended-grapheme-cluster boundaries by monospace display columns
+/// (`max_cols`), projecting both [`WrappedStyleSpan`]s and [`WrappedLinkSpan`]s accurately onto
+/// every resulting [`StyledLine`] (never exceeding `max_cols` on wide CJK or splitting ZWJ emoji).
 #[must_use]
 pub fn wrap_rich_text(
     text: &str,
@@ -1798,142 +1817,7 @@ pub fn wrap_rich_text(
     links: &[WrappedLinkSpan],
     max_cols: usize,
 ) -> Vec<StyledLine> {
-    let cap = max_cols.max(1);
-    if text.is_empty() {
-        return vec![StyledLine {
-            text: String::new(),
-            styles: Vec::new(),
-            links: Vec::new(),
-        }];
-    }
-
-    let mut out = Vec::new();
-    let mut b_pos = 0usize;
-    let mut c_pos = 0usize;
-    let len = text.len();
-
-    while b_pos < len {
-        if !out.is_empty() {
-            while b_pos < len {
-                let ch = text[b_pos..].chars().next().unwrap_or('\0');
-                if ch == ' ' {
-                    b_pos += 1;
-                    c_pos += 1;
-                } else {
-                    break;
-                }
-            }
-            if b_pos >= len {
-                break;
-            }
-        }
-
-        let line_b_start = b_pos;
-        let line_c_start = c_pos;
-        let mut scan_b = b_pos;
-        let mut scan_c = 0usize;
-        let mut last_break: Option<(usize, usize)> = None;
-
-        while scan_b < len {
-            let ch = text[scan_b..].chars().next().unwrap_or('\0');
-            let ch_len = ch.len_utf8();
-            if scan_c >= cap {
-                break;
-            }
-            if ch == ' ' && scan_c > 0 {
-                last_break = Some((scan_b, scan_c));
-            }
-            scan_b += ch_len;
-            scan_c += 1;
-        }
-
-        let (line_b_end, line_c_len, next_b, next_c) = if scan_b >= len {
-            (len, scan_c, len, line_c_start + scan_c)
-        } else {
-            let next_ch = text[scan_b..].chars().next().unwrap_or('\0');
-            if next_ch == ' ' {
-                (scan_b, scan_c, scan_b + 1, line_c_start + scan_c + 1)
-            } else if let Some((brk_b, brk_c)) = last_break {
-                (brk_b, brk_c, brk_b + 1, line_c_start + brk_c + 1)
-            } else {
-                (scan_b, scan_c, scan_b, line_c_start + scan_c)
-            }
-        };
-
-        let line_c_end = line_c_start + line_c_len;
-        let line_styles = remap_style_spans(styles, line_c_start, line_c_end);
-        let line_links = remap_rich_link_spans(links, line_c_start, line_c_end);
-        out.push(StyledLine {
-            text: text[line_b_start..line_b_end].to_owned(),
-            styles: line_styles,
-            links: line_links,
-        });
-
-        b_pos = next_b;
-        c_pos = next_c;
-    }
-
-    if out.is_empty() {
-        out.push(StyledLine {
-            text: String::new(),
-            styles: Vec::new(),
-            links: Vec::new(),
-        });
-    }
-    out
-}
-
-fn remap_style_spans(
-    spans: &[WrappedStyleSpan],
-    line_start: usize,
-    line_end: usize,
-) -> Vec<WrappedStyleSpan> {
-    if spans.is_empty() || line_end <= line_start {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for s in spans {
-        if s.char_end <= line_start || s.char_start >= line_end {
-            continue;
-        }
-        let lo = s.char_start.max(line_start) - line_start;
-        let hi = s.char_end.min(line_end) - line_start;
-        if hi > lo {
-            out.push(WrappedStyleSpan {
-                char_start: lo,
-                char_end: hi,
-                kind: s.kind,
-            });
-        }
-    }
-    out
-}
-
-fn remap_rich_link_spans(
-    links: &[WrappedLinkSpan],
-    line_start: usize,
-    line_end: usize,
-) -> Vec<WrappedLinkSpan> {
-    if links.is_empty() || line_end <= line_start {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for l in links {
-        if l.char_end <= line_start || l.char_start >= line_end {
-            continue;
-        }
-        let lo = l.char_start.max(line_start) - line_start;
-        let hi = l.char_end.min(line_end) - line_start;
-        if hi > lo {
-            out.push(WrappedLinkSpan {
-                char_start: lo,
-                char_end: hi,
-                target: l.target.clone(),
-                raw: l.raw.clone(),
-            });
-        }
-    }
-    out
+    wrap_columns_with_spans(text, styles, links, max_cols)
 }
 
 /// Split a GFM pipe-table row into trimmed cell strings, respecting `\|` escapes and `` `a | b` ``
@@ -1967,12 +1851,22 @@ pub fn split_gfm_table_row(line: &str) -> Vec<String> {
 
     while i < len {
         match bytes[i] {
+            b'\\' if i + 1 < len && bytes[i + 1] == b'\\' => {
+                // Keep paired backslashes intact so `\\|` terminates the cell cleanly.
+                cur.push('\\');
+                cur.push('\\');
+                i += 2;
+            }
             b'\\' if i + 1 < len && bytes[i + 1] == b'|' => {
                 cur.push('|');
                 i += 2;
             }
             b'`' => {
-                in_code = !in_code;
+                if in_code {
+                    in_code = false;
+                } else if s[i + 1..].contains('`') {
+                    in_code = true;
+                }
                 cur.push('`');
                 i += 1;
             }
@@ -2002,7 +1896,11 @@ pub fn has_unescaped_pipe(line: &str) -> bool {
         match bytes[i] {
             b'\\' if !in_code && i + 1 < bytes.len() => i += 2,
             b'`' => {
-                in_code = !in_code;
+                if in_code {
+                    in_code = false;
+                } else if line[i + 1..].contains('`') {
+                    in_code = true;
+                }
                 i += 1;
             }
             b'|' if !in_code => return true,
@@ -2310,6 +2208,24 @@ mod tests {
             })
             .collect();
         assert_eq!(link_parts.concat(), "reference");
+
+        // Wide CJK and ZWJ emoji respect display-column width and never split grapheme clusters.
+        let (cjk_text, cjk_styles, cjk_links) = parse_rich_inline("**日本語のテキスト** 👨‍👩‍👧‍👦 family");
+        let cjk_lines = wrap_rich_text(&cjk_text, &cjk_styles, &cjk_links, 6);
+        assert!(cjk_lines.len() >= 4);
+        for line in &cjk_lines {
+            assert!(
+                display_width(&line.text) <= 6,
+                "wrapped rich line {:?} exceeded 6 display cols ({})",
+                line.text,
+                display_width(&line.text)
+            );
+        }
+        assert!(
+            cjk_lines.iter().any(|l| l.text.contains("👨‍👩‍👧‍👦")),
+            "ZWJ family cluster must stay intact: {:?}",
+            cjk_lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -2318,7 +2234,16 @@ mod tests {
             split_gfm_table_row(r"| `a | b` | c \| d | plain |"),
             vec!["`a | b`", "c | d", "plain"]
         );
+        // Even backslashes before `|` do not escape the pipe (matches trailing-pipe parity).
+        assert_eq!(split_gfm_table_row(r"| a\\| b |"), vec![r"a\\", "b"]);
+        // Unmatched backtick never swallows subsequent column separators (e.g. keybind docs).
+        assert_eq!(
+            split_gfm_table_row("| ` | toggle console |"),
+            vec!["`", "toggle console"]
+        );
+        assert!(has_unescaped_pipe("| ` | toggle console |"));
         assert!(has_unescaped_pipe("a | b"));
+        assert!(has_unescaped_pipe(r"a\\|b"));
         assert!(!has_unescaped_pipe(r"`a | b` and c \| d"));
     }
 

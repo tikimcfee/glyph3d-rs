@@ -747,4 +747,23 @@ mod tests {
     fn unicode_version_matches_ucd_15_1() {
         assert_eq!(UNICODE_VERSION, "15.1.0");
     }
+
+    #[test]
+    fn text_grapheme_clusters_pin_vs16_skin_tone_and_strict_gb11() {
+        // Emoji + VS16 + skin tone modifier stays a single 2-column cluster under UAX #29.
+        let heart_tone = "\u{2764}\u{FE0F}\u{1F3FB}";
+        let clusters: Vec<&str> = text_grapheme_clusters(heart_tone).collect();
+        assert_eq!(clusters, vec![heart_tone]);
+        assert_eq!(display_width(heart_tone), 2);
+
+        // Malformed double-ZWJ breaks GB11 rather than fusing across an extra ZWJ.
+        let double_zwj = "\u{1F468}\u{200D}\u{200D}\u{1F469}";
+        let parts: Vec<&str> = text_grapheme_clusters(double_zwj).collect();
+        assert_eq!(parts.len(), 2);
+
+        // SpacingMark between pictograph and ZWJ resets GB11 state cleanly.
+        let spacing_before_zwj = "\u{1F468}\u{0903}\u{200D}\u{1F469}";
+        let parts: Vec<&str> = text_grapheme_clusters(spacing_before_zwj).collect();
+        assert_eq!(parts.len(), 2);
+    }
 }
