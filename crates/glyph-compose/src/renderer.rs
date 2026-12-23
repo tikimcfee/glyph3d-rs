@@ -2544,6 +2544,8 @@ impl StageCompositor {
 
     /// Upload a CPU/SHM [`glyph_port::PixelFrame`] into an owned GPU texture registered under `id`.
     ///
+    /// Delegates dimension, stride, and byte-length validation to
+    /// [`glyph_port::PixelFrame::validate`] against the device's `max_texture_dimension_2d`.
     /// Wayland `ARGB8888`/`XRGB8888` frames map directly to `Bgra8UnormSrgb` with zero CPU
     /// channel swizzling; `Xrgb8` sets `FLAG_FORCE_OPAQUE` in `stage_quad.wgsl`.
     pub fn upload_pixel_frame(
@@ -2553,16 +2555,8 @@ impl StageCompositor {
         frame: &glyph_port::PixelFrame,
     ) -> bool {
         let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
-        if frame.width == 0 || frame.height == 0 || frame.width > max_dim || frame.height > max_dim
-        {
-            return false;
-        }
-        let min_stride = frame.width.saturating_mul(4);
-        if frame.stride < min_stride {
-            return false;
-        }
-        let needed = (frame.stride as usize).saturating_mul(frame.height as usize);
-        if frame.data.len() < needed {
+        if let Err(err) = frame.validate(max_dim) {
+            log::debug!("glyph-compose: rejecting pixel frame for texture {id}: {err}");
             return false;
         }
         let (format, encoding, force_opaque) =
@@ -2599,11 +2593,12 @@ impl StageCompositor {
     /// Atomically validate and upload a [`glyph_port::PixelBatch`] (full frame or dirty-tile
     /// patch) into an owned GPU texture registered under `id`.
     ///
-    /// Validates surface geometry, color space, every rectangle's bounds/stride/payload length,
-    /// and (for partial patches) an existing non-imported (`!owned.imported`) backing texture of
-    /// matching dimensions and encoding **before** mutating `owned_textures` or submitting any
-    /// `queue.write_texture` call. All rects in a valid batch land in one GPU submission before
-    /// the next render pass.
+    /// Delegates surface geometry, scale, color space, every rectangle's bounds/stride/payload
+    /// length, and `full_frame` coverage checks to [`glyph_port::PixelBatch::validate`] (zero
+    /// intermediate `Vec` allocation), then checks (for partial patches) an existing non-imported
+    /// (`!owned.imported`) backing texture of matching dimensions, format, and encoding **before**
+    /// mutating `owned_textures` or submitting any `queue.write_texture` call. All rects in a
+    /// valid batch land in one GPU submission before the next render pass.
     pub fn upload_pixel_batch(
         &mut self,
         gpu: &GpuContext,
@@ -2611,54 +2606,9 @@ impl StageCompositor {
         batch: &glyph_port::PixelBatch,
     ) -> bool {
         let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
-        if batch.width == 0
-            || batch.height == 0
-            || batch.width > max_dim
-            || batch.height > max_dim
-            || batch.scale_fp8 == 0
-            || batch.color_space != glyph_port::ColorSpace::Srgb
-            || batch.rects.is_empty()
-        {
+        if let Err(err) = batch.validate(max_dim) {
+            log::debug!("glyph-compose: rejecting pixel batch for texture {id}: {err}");
             return false;
-        }
-
-        for rect in &batch.rects {
-            if rect.width == 0 || rect.height == 0 {
-                return false;
-            }
-            if rect
-                .x
-                .checked_add(rect.width)
-                .is_none_or(|end| end > batch.width)
-                || rect
-                    .y
-                    .checked_add(rect.height)
-                    .is_none_or(|end| end > batch.height)
-            {
-                return false;
-            }
-            let Some(min_stride) = rect.width.checked_mul(4) else {
-                return false;
-            };
-            if rect.stride < min_stride {
-                return false;
-            }
-            let Some(needed) = (rect.stride as usize).checked_mul(rect.height as usize) else {
-                return false;
-            };
-            if rect.data.len() < needed {
-                return false;
-            }
-        }
-        if batch.full_frame {
-            let rect_bounds: Vec<(u32, u32, u32, u32)> = batch
-                .rects
-                .iter()
-                .map(|r| (r.x, r.y, r.width, r.height))
-                .collect();
-            if !glyph_port::full_frame_covers_surface(batch.width, batch.height, &rect_bounds) {
-                return false;
-            }
         }
 
         let (format, encoding, force_opaque) =

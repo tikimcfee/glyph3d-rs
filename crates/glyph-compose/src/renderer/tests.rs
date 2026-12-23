@@ -8752,3 +8752,148 @@ fn single_pass_render_keeps_one_frame_slot_and_preserve_state_is_non_intrusive()
         "render_batch must double-buffer frame_slots for TBDR safety"
     );
 }
+
+#[test]
+fn upload_pixel_frame_and_batch_delegate_validation_and_preserve_state_on_rejection() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+
+    let make_frame = |w: u32, h: u32, stride: u32, len: usize| glyph_port::PixelFrame {
+        width: w,
+        height: h,
+        stride,
+        format: glyph_port::PixelFormat::Bgra8,
+        premultiplied: true,
+        data: vec![0x80; len],
+    };
+
+    // Frame validation rejections leave owned_textures / textures untouched.
+    let bad_frames = [
+        ("zero width", make_frame(0, 4, 16, 64)),
+        ("zero height", make_frame(4, 0, 16, 64)),
+        (
+            "over max_dim",
+            make_frame(max_dim.saturating_add(1), 1, 16, 64),
+        ),
+        ("short stride", make_frame(4, 4, 12, 64)),
+        ("short data", make_frame(4, 4, 16, 63)),
+    ];
+    for (label, bad) in bad_frames {
+        assert!(
+            !comp.upload_pixel_frame(&gpu, 930, &bad),
+            "upload_pixel_frame must reject {label}"
+        );
+        assert!(
+            !comp.owned_textures.contains_key(&930) && !comp.textures.contains_key(&930),
+            "rejected frame ({label}) must not register texture state"
+        );
+    }
+
+    // Valid padded-stride frame registers texture 930; subsequent invalid frame preserves it.
+    let valid_padded = make_frame(4, 3, 20, 60);
+    assert!(comp.upload_pixel_frame(&gpu, 930, &valid_padded));
+    assert_eq!(
+        (
+            comp.owned_textures[&930].width,
+            comp.owned_textures[&930].height
+        ),
+        (4, 3)
+    );
+    assert!(!comp.upload_pixel_frame(&gpu, 930, &make_frame(8, 8, 32, 8 * 8 * 4 - 1)));
+    assert_eq!(
+        (
+            comp.owned_textures[&930].width,
+            comp.owned_textures[&930].height
+        ),
+        (4, 3),
+        "rejected resize frame must preserve existing owned texture"
+    );
+
+    // Batch validation rejections delegated to PixelBatch::validate leave texture 931 absent.
+    let rect = |x: u32, y: u32, w: u32, h: u32| glyph_port::PixelRectUpdate {
+        x,
+        y,
+        width: w,
+        height: h,
+        stride: w * 4,
+        data: vec![0x40; (w * h * 4) as usize],
+    };
+    let make_batch =
+        |full_frame: bool, rects: Vec<glyph_port::PixelRectUpdate>| glyph_port::PixelBatch {
+            batch_seq: 1,
+            surface_gen: 1,
+            width: 8,
+            height: 8,
+            scale_fp8: 256,
+            format: glyph_port::PixelFormat::Bgra8,
+            color_space: glyph_port::ColorSpace::Srgb,
+            premultiplied: true,
+            full_frame,
+            ack_configure: None,
+            rects,
+        };
+
+    let mut over_max = make_batch(true, vec![rect(0, 0, 8, 8)]);
+    over_max.width = max_dim.saturating_add(1);
+    let mut zero_scale = make_batch(true, vec![rect(0, 0, 8, 8)]);
+    zero_scale.scale_fp8 = 0;
+    let mut p3_space = make_batch(true, vec![rect(0, 0, 8, 8)]);
+    p3_space.color_space = glyph_port::ColorSpace::DisplayP3;
+    let empty_rects = make_batch(true, vec![]);
+    let zero_rect = make_batch(false, vec![rect(0, 0, 0, 4)]);
+    let incomplete_full = make_batch(true, vec![rect(0, 0, 4, 8)]);
+    let mut overflow_rect = make_batch(false, vec![rect(0, 0, 4, 4)]);
+    overflow_rect.rects[0].x = u32::MAX;
+    let mut short_stride_rect = make_batch(true, vec![rect(0, 0, 8, 8)]);
+    short_stride_rect.rects[0].stride = 28;
+    let mut short_rect = make_batch(true, vec![rect(0, 0, 8, 8)]);
+    short_rect.rects[0].data.pop();
+
+    let bad_batches = [
+        ("over max_dim", over_max),
+        ("zero scale_fp8", zero_scale),
+        ("non-sRGB color space", p3_space),
+        ("empty rects", empty_rects),
+        ("zero-width rect", zero_rect),
+        ("incomplete full_frame coverage", incomplete_full),
+        ("u32::MAX rect.x overflow", overflow_rect),
+        ("short rect stride", short_stride_rect),
+        ("short rect payload", short_rect),
+    ];
+    for (label, bad) in bad_batches {
+        assert!(
+            !comp.upload_pixel_batch(&gpu, 931, &bad),
+            "upload_pixel_batch must reject {label}"
+        );
+        assert!(
+            !comp.owned_textures.contains_key(&931) && !comp.textures.contains_key(&931),
+            "rejected batch ({label}) must not register texture state"
+        );
+    }
+
+    // Valid multi-rect FULL_FRAME passes zero-Vec coverage check and allocates texture 931.
+    let two_half_full = make_batch(true, vec![rect(0, 0, 8, 4), rect(0, 4, 8, 4)]);
+    assert!(comp.upload_pixel_batch(&gpu, 931, &two_half_full));
+    assert_eq!(
+        (
+            comp.owned_textures[&931].width,
+            comp.owned_textures[&931].height
+        ),
+        (8, 8)
+    );
+
+    // Compose-specific partial-patch invariant: mismatched encoding/premultiplied must reject.
+    let mut wrong_encoding = make_batch(false, vec![rect(0, 0, 4, 4)]);
+    wrong_encoding.premultiplied = false;
+    assert!(
+        !comp.upload_pixel_batch(&gpu, 931, &wrong_encoding),
+        "partial batch with mismatched premultiplied/encoding must reject"
+    );
+    let mut wrong_opacity = make_batch(false, vec![rect(0, 0, 4, 4)]);
+    wrong_opacity.format = glyph_port::PixelFormat::Xrgb8;
+    assert!(
+        !comp.upload_pixel_batch(&gpu, 931, &wrong_opacity),
+        "partial batch with mismatched force_opaque/format must reject"
+    );
+}
