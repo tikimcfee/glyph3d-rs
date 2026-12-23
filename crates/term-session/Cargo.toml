@@ -7,6 +7,7 @@ license.workspace = true
 description = "Live terminal sessions over g3d-termd: one emulator thread per terminal with frame-coalesced screen publishing."
 
 [dependencies]
+agent-dp-wire = { workspace = true, features = ["serde"] }
 glyph-vt = { path = "../glyph-vt" }
 local-sock = { path = "../local-sock" }
 log = "0.4"

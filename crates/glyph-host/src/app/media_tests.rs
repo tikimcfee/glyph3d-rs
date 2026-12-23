@@ -17,13 +17,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_dp_wire::{
+    write_data_frame, DataFrame, PathTelemetry, ResetDirection, TELEMETRY_FLAG_STALLED_50MS,
+};
 use glyph_compose::StageCompositor;
 use glyph_port::SurfaceProvider as _;
 use glyph_wm::{SplitPlacement, WmAction};
-use local_sock::{
-    send_split_pair, write_data_frame, DataFrame, PathTelemetry, RESET_INBOUND, RESET_OUTBOUND,
-    TELEMETRY_FLAG_STALLED_50MS,
-};
+use local_sock::send_split_pair;
 
 use super::control::tests::{private_dir, test_app_waking};
 use super::remote_stream::dial_data_socket_split;
@@ -222,7 +222,7 @@ fn gop14_stall_shed_err_stale_gop_to_gop15_idr_pli_rate_limit_and_visibility_zer
     assert_eq!(
         shed_frames,
         vec![DataFrame::StreamReset {
-            stream_id: RESET_OUTBOUND,
+            direction: ResetDirection::Outbound,
             error_code: ERR_STALE_GOP,
         }]
     );
@@ -238,7 +238,7 @@ fn gop14_stall_shed_err_stale_gop_to_gop15_idr_pli_rate_limit_and_visibility_zer
     // Once `busd` delivers peer's QUIC RESET_STREAM as `RESET_INBOUND`, receiver flushes GOP #14.
     let reset_out = receiver.on_data_frame(
         DataFrame::StreamReset {
-            stream_id: RESET_INBOUND,
+            direction: ResetDirection::Inbound,
             error_code: ERR_STALE_GOP,
         },
         &mut decoder,
@@ -257,7 +257,7 @@ fn gop14_stall_shed_err_stale_gop_to_gop15_idr_pli_rate_limit_and_visibility_zer
     assert_eq!(
         late_p1_out.reset_frame,
         Some(DataFrame::StreamReset {
-            stream_id: RESET_INBOUND,
+            direction: ResetDirection::Inbound,
             error_code: ERR_STALE_GOP,
         })
     );
@@ -302,7 +302,7 @@ fn gop14_stall_shed_err_stale_gop_to_gop15_idr_pli_rate_limit_and_visibility_zer
     assert_eq!(
         stale14.reset_frame,
         Some(DataFrame::StreamReset {
-            stream_id: RESET_INBOUND,
+            direction: ResetDirection::Inbound,
             error_code: ERR_STALE_GOP,
         })
     );
@@ -970,7 +970,7 @@ fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wra
     assert_eq!(
         gap.reset_frame,
         Some(DataFrame::StreamReset {
-            stream_id: RESET_INBOUND,
+            direction: ResetDirection::Inbound,
             error_code: ERR_STALE_GOP,
         })
     );
@@ -1043,7 +1043,7 @@ fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wra
     assert_eq!(
         stale_max.reset_frame,
         Some(DataFrame::StreamReset {
-            stream_id: RESET_INBOUND,
+            direction: ResetDirection::Inbound,
             error_code: ERR_STALE_GOP,
         })
     );

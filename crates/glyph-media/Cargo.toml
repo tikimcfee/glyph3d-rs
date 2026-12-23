@@ -7,6 +7,8 @@ license.workspace = true
 description = "UI-free codec-agnostic video wire protocol, hardware codecs (VideoToolbox / dlopen NVENC), KVM keymap, and desktop snapshot framing."
 
 [dependencies]
+agent-dp-wire = { workspace = true }
+agent-wire = { workspace = true }
 glyph-port = { path = "../glyph-port" }
 local-sock = { path = "../local-sock" }
 log = "0.4"

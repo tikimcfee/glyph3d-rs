@@ -11,6 +11,7 @@ name = "g3d-desk"
 path = "src/main.rs"
 
 [dependencies]
+agent-dp-wire = { workspace = true, features = ["client"] }
 clap = { version = "4", features = ["derive"] }
 glyph-media = { path = "../glyph-media" }
 glyph-port = { path = "../glyph-port" }

@@ -6,9 +6,10 @@
 //! means the host is alive and serves streams). Between connections the watcher sleeps in
 //! `inotify`/`kqueue` on `stream.sock`: no timers, no polling.
 
+use agent_dp_wire::{LinkFeedEvent, StreamSockReq, MAX_PREAMBLE_LINE};
 use local_sock::sync::Locked;
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -17,8 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use termd_client::paths::{check_socket_parent, current_uid, verify_peer_uid};
+use local_sock::{check_socket_parent, current_euid, verify_peer_uid};
 
 use crate::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
 
@@ -40,21 +40,6 @@ pub(crate) enum BusLinkEvent {
     Bus { up: bool },
     /// A peer host's link, only when its `ver` is newer than the last one seen on this connection.
     HostLink { host: String, up: bool },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "ev", rename_all = "snake_case")]
-enum WireWatchEvent {
-    Bus {
-        up: bool,
-    },
-    Link {
-        host: String,
-        up: bool,
-        ver: u64,
-    },
-    #[serde(other)]
-    Unknown,
 }
 
 /// One background thread holding a `watch_links` connection to `stream.sock`, handing each
@@ -139,42 +124,86 @@ pub(crate) fn path_signature(path: &Path) -> Option<(u64, u64, i64, i64)> {
 }
 
 fn connect_watch_links(socket_path: &Path) -> io::Result<UnixStream> {
-    let uid = current_uid();
+    let uid = current_euid();
     check_socket_parent(socket_path, uid)?;
     let mut sock = UnixStream::connect(socket_path)?;
     if let Err(err) = verify_peer_uid(&sock, uid) {
         let _ = sock.shutdown(Shutdown::Both);
         return Err(err);
     }
-    sock.write_all(b"{\"op\":\"watch_links\"}\n")?;
+    let mut req = serde_json::to_vec(&StreamSockReq::WatchLinks)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    req.push(b'\n');
+    sock.write_all(&req)?;
     Ok(sock)
 }
 
-/// Reads `watch_links` lines until EOF, passing each on; returns whether any line was served.
+/// Reads one newline-terminated line capped at `max_bytes` (excluding `\n`) so an
+/// unbounded or malformed `watch_links` line can never exhaust memory (`A-B6`).
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    buf.clear();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut limited = reader.take(limit);
+    loop {
+        match limited.read_until(b'\n', buf) {
+            Ok(0) => return Ok(buf.len()),
+            Ok(_) => {
+                if buf.ends_with(b"\n") {
+                    buf.pop();
+                    return Ok(buf.len() + 1);
+                }
+                if buf.len() > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("watch_links line exceeded {max_bytes} bytes"),
+                    ));
+                }
+                if limited.limit() == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("watch_links line exceeded {max_bytes} bytes"),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Reads `watch_links` lines until EOF or framing error, passing each on; returns whether any
+/// line was served.
 fn read_links(sock: UnixStream, on_event: &(dyn Fn(BusLinkEvent) + Send + Sync)) -> bool {
     let mut seen_ver: BTreeMap<String, u64> = BTreeMap::new();
     let mut served = false;
     let mut reader = BufReader::new(sock);
-    let mut line = String::new();
+    let mut line = Vec::with_capacity(256);
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
+        match read_line_bounded(&mut reader, &mut line, MAX_PREAMBLE_LINE) {
             Ok(0) => return served,
-            Ok(_) => match serde_json::from_str::<WireWatchEvent>(line.trim()) {
-                Ok(WireWatchEvent::Bus { up }) => {
-                    served = true;
-                    on_event(BusLinkEvent::Bus { up });
-                }
-                Ok(WireWatchEvent::Link { host, up, ver }) => {
-                    served = true;
-                    if seen_ver.get(&host).is_none_or(|&prev| ver > prev) {
-                        seen_ver.insert(host.clone(), ver);
-                        on_event(BusLinkEvent::HostLink { host, up });
+            Ok(_) => {
+                let Ok(text) = std::str::from_utf8(&line) else {
+                    continue;
+                };
+                match serde_json::from_str::<LinkFeedEvent>(text.trim()) {
+                    Ok(LinkFeedEvent::Bus { up }) => {
+                        served = true;
+                        on_event(BusLinkEvent::Bus { up });
                     }
+                    Ok(LinkFeedEvent::Link { host, up, ver, .. }) => {
+                        served = true;
+                        if seen_ver.get(&host).is_none_or(|&prev| ver > prev) {
+                            seen_ver.insert(host.clone(), ver);
+                            on_event(BusLinkEvent::HostLink { host, up });
+                        }
+                    }
+                    _ => {}
                 }
-                Ok(WireWatchEvent::Unknown) | Err(_) => {}
-            },
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            }
             Err(_) => return served,
         }
     }
@@ -448,5 +477,23 @@ mod tests {
         drop(UnixStream::connect(&sock_path).unwrap());
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_links_rejects_oversized_line_without_unbounded_allocation() {
+        let mut buf = Vec::new();
+        let exact = format!("{}\n", "a".repeat(MAX_PREAMBLE_LINE));
+        let mut cursor = io::Cursor::new(exact.as_bytes());
+        assert_eq!(
+            read_line_bounded(&mut cursor, &mut buf, MAX_PREAMBLE_LINE).unwrap(),
+            MAX_PREAMBLE_LINE + 1
+        );
+        assert_eq!(buf.len(), MAX_PREAMBLE_LINE);
+
+        let too_big = format!("{}\n", "b".repeat(MAX_PREAMBLE_LINE + 1));
+        let mut cursor2 = io::Cursor::new(too_big.as_bytes());
+        let err = read_line_bounded(&mut cursor2, &mut buf, MAX_PREAMBLE_LINE)
+            .expect_err("oversized line must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

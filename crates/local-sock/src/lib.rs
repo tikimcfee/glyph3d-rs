@@ -1,55 +1,56 @@
-//! Hardened local Unix-domain socket, `SCM_RIGHTS` FD passing, 5-op binary `data_fd` framing,
-//! and private-directory primitives shared across `glyph3d-rs`.
+//! Hardened local Unix-domain socket, `SCM_RIGHTS` FD passing, and private-directory primitives
+//! shared across `glyph3d-rs`.
 //!
-//! Zero serialization crates, zero async runtime: `libc` only on Unix.
-//! [`sync`] is the one rule these crates share for a lock another thread panicked under.
-//! Event loops in [`server::run_accept_loop`] block in `poll(2)` with zero timers; the only
-//! bounded wait in this crate is the stale-socket probe ceiling (1 s).
+//! Delegates core IPC primitives (`creds`, `dir`, `fd_pass`, `fs_watch`, `pipe`, `server`, `sock`)
+//! to `rmux-ipc` (`libc`-only on Unix, zero serialization crates, zero async runtime).
+//! [`sync`] is the one rule these crates share for a lock another thread panicked under; [`ready`]
+//! adds `ProcessExit` and `accepts_before_exit`.
 
 #[cfg(unix)]
-pub mod creds;
-pub mod data_frame;
-pub mod dir;
-#[cfg(unix)]
-pub mod fd_pass;
-pub mod fs_watch;
-#[cfg(unix)]
-pub mod pipe;
-#[cfg(unix)]
 pub mod ready;
-#[cfg(unix)]
-pub mod server;
 pub mod sync;
 
 #[cfg(unix)]
-pub use creds::{current_euid, current_uid, peer_uid, verify_peer_uid};
-pub use data_frame::{
-    read_data_frame, write_data_frame, DataFrame, DataFrameError, DataFrameOp, PathTelemetry,
-    DATA_FRAME_HEADER_LEN, MAX_DATA_FRAME_PAYLOAD, OP_DATAGRAM, OP_PATH_TELEMETRY,
-    OP_STREAM_APPEND, OP_STREAM_NEW, OP_STREAM_RESET, PATH_TELEMETRY_WIRE_LEN, RESET_BOTH,
-    RESET_INBOUND, RESET_OUTBOUND, STREAM_RESET_WIRE_LEN, TELEMETRY_FLAG_CONGESTED,
-    TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS,
+pub use rmux_ipc::{creds, fd_pass, pipe, server, sock};
+pub use rmux_ipc::{dir, fs_watch};
+
+#[cfg(unix)]
+pub use ready::{accepts_before_exit, ProcessExit};
+#[cfg(unix)]
+pub use rmux_ipc::creds::{
+    current_euid, current_uid, peer_pid, peer_pid_fd, peer_uid, peer_uid_fd, verify_peer_euid,
+    verify_peer_euid_fd, verify_peer_uid, verify_peer_uid_fd,
 };
-pub use dir::{
+pub use rmux_ipc::dir::{
     check_replaceable, ensure_private_dir, ensure_trusted_output_parent, read_bounded,
     sweep_stale_tmp_files, verify_existing_private_dir, write_atomic,
 };
 #[cfg(unix)]
-pub use dir::{check_socket_dir, check_socket_parent, ensure_socket_dir, ensure_socket_parent};
+pub use rmux_ipc::dir::{
+    check_socket_dir, check_socket_parent, check_socket_path_len, ensure_socket_dir,
+    ensure_socket_parent, max_socket_path_len, sun_path_size,
+};
 #[cfg(unix)]
-pub use fd_pass::{recv_split_pair, recv_with_fds, send_split_pair, send_with_fds, MAX_PASS_FDS};
-pub use fs_watch::PathWatcher;
+pub use rmux_ipc::fd_pass::{
+    recv_one_fd, recv_split_pair, recv_with_fds, recv_with_fds_fd, send_all_with_fds,
+    send_split_pair, send_with_fds, send_with_fds_fd, MAX_PASS_FDS,
+};
+pub use rmux_ipc::fs_watch::PathWatcher;
 #[cfg(unix)]
-pub use fs_watch::{SocketWatcher, WatchEvent, WatchWake};
+pub use rmux_ipc::fs_watch::{BusDirWatcher, EntryFilter, SocketWatcher, WatchEvent, WatchWake};
 #[cfg(unix)]
-pub use pipe::{drain_fd, signal_fd, SelfPipe};
+pub use rmux_ipc::pipe::{drain_fd, drain_fd_eof, signal_fd, SelfPipe};
 #[cfg(unix)]
-pub use ready::{accepts_before_exit, ProcessExit};
+pub use rmux_ipc::server::{
+    bind_atomic_unix_socket, is_fatal_listener_error, is_transient_peer_accept_error,
+    lock_file_path, run_accept_loop, AcceptConfig, AcceptHandler, AcceptLoopHandle,
+    AcceptLoopState, BindError, BindOptions, BoundSocket, ClientSlotGuard, SocketFile, SocketLock,
+};
 #[cfg(unix)]
-pub use server::{
-    is_fatal_listener_error, is_transient_peer_accept_error, lock_file_path, run_accept_loop,
-    AcceptConfig, AcceptHandler, AcceptLoopHandle, AcceptLoopState, BindError, BindOptions,
-    BoundSocket, ClientSlotGuard, SocketLock,
+pub use rmux_ipc::sock::{
+    configure_nosigpipe_fd, configure_nosigpipe_if_connected_fd, is_peer_write_closed_fd,
+    read_exact_eintr, read_line_exact_deadline, read_line_exact_deadline_or_stop,
+    read_line_with_fds_deadline, send_nosigpipe_fd, write_all_deadline,
 };
 
 /// Cached hostname of the local machine (`gethostname(2)` on Unix, falling back to `HOSTNAME`).

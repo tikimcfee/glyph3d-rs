@@ -194,8 +194,9 @@ impl Mock {
             let next = AtomicU32::new(1);
             let slow_rx = Mutex::new(slow_rx);
             while let Some(f) = read_frame(&mut s, &mut dec) {
-                if f.ty == ty::CREDIT {
-                    let _ = sent_tx.send(Sent::Credit(f.stream, frame::parse_credit(&f.payload)));
+                if f.ty == ty::FRAME_ACK {
+                    let _ =
+                        sent_tx.send(Sent::Credit(f.stream, frame::parse_frame_ack(&f.payload)));
                     continue;
                 }
                 if f.ty == ty::INPUT {

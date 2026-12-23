@@ -16,13 +16,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_dp_wire::{read_data_frame, write_data_frame, DataFrame};
 use glyph_media::{
     read_ctrl_msg, write_ctrl_msg, AudioJitterFeeder, AudioOutputStream, AudioPlayoutBuffer,
     DeskRtDatagram, OpusLowDelayEncoder, PairedControlMsg, AUDIO_CHANNELS,
     AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_FLOATS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES,
     AUDIO_FRAME_US, AUDIO_MAX_PACKET_BYTES, AUDIO_SAMPLE_RATE, CAP_DESK_RT,
 };
-use local_sock::{read_data_frame, write_data_frame, DataFrame};
 
 use crate::data_sock::open_split_stream;
 

@@ -524,6 +524,11 @@ fn handle_request(
                     bus_instance: st.bus_instance.clone(),
                     host_ver: st.host_ver,
                     stream_socket: st.stream_socket.clone(),
+                    data_socket: st
+                        .data_socket
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from),
                     capabilities: [
                         "rpc",
                         "events",
@@ -537,15 +542,7 @@ fn handle_request(
                     .map(str::to_string)
                     .collect(),
                 };
-                let mut data = serde_json::to_value(&hello).expect("hello json");
-                if let Some(ds) = st.data_socket.as_deref().filter(|s| !s.is_empty()) {
-                    if let Some(obj) = data.as_object_mut() {
-                        obj.insert(
-                            "data_socket".to_owned(),
-                            serde_json::Value::String(ds.to_owned()),
-                        );
-                    }
-                }
+                let data = serde_json::to_value(&hello).expect("hello json");
                 reply_line(&ok(&st, Some(data)))
             };
             send(writer, &line);

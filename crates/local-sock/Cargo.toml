@@ -6,6 +6,9 @@ publish = false
 license.workspace = true
 description = "Hardened local Unix-domain socket and OS filesystem watch primitives: peer-UID verification, fd-based private directory checks, advisory locks, (dev, ino)-guarded bind/unlink, self-pipes, EMFILE-safe poll accept loops, and zero-polling inotify/kqueue watchers."
 
+[dependencies]
+rmux-ipc.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

@@ -28,8 +28,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use agent_dp_wire::{read_data_frame, write_data_frame, DataFrame, PathTelemetry};
 use glyph_port::SurfaceInput;
-use local_sock::{read_data_frame, write_data_frame, DataFrame, PathTelemetry};
 use serde::{Deserialize, Serialize};
 
 use crate::providers::Scene3DProvider;
@@ -1540,7 +1540,7 @@ mod tests {
     use std::sync::{Condvar, Mutex as StdMutex};
     use std::time::{Duration, Instant};
 
-    use local_sock::{TELEMETRY_FLAG_CONGESTED, TELEMETRY_FLAG_STALLED_50MS};
+    use agent_dp_wire::{TELEMETRY_FLAG_CONGESTED, TELEMETRY_FLAG_STALLED_50MS};
 
     use super::*;
 

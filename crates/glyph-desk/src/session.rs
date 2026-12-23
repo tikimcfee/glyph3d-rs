@@ -20,12 +20,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_dp_wire::{read_data_frame, write_data_frame, DataFrame, PathTelemetry};
 use glyph_media::{
     read_ctrl_msg, write_ctrl_msg, CodecId, DeskMonitorSpec, MediaColorInfo, MediaEncoder,
     MediaEncoderConfig, MediaFrameInput, MediaGopSender, PairedControlMsg,
 };
 use glyph_port::{ContentKind, SurfaceInput, SurfaceMeta};
-use local_sock::{read_data_frame, write_data_frame, DataFrame, PathTelemetry};
 
 /// Latest-wins 1-slot capture mailbox: overwrites any un-encoded frame immediately so capture
 /// latency never builds a queue behind NVENC or the network.

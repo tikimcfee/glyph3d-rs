@@ -26,6 +26,7 @@ termd-client = { path = "../termd-client" }
 term-session = { path = "../term-session" }
 local-sock = { path = "../local-sock" }
 fleet-client = { path = "../fleet-client" }
+agent-dp-wire = { workspace = true, features = ["client"] }
 agent-manager-core = { workspace = true }
 agent-wire = { workspace = true }
 jiff = "1.0"

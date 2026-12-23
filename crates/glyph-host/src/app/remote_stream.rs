@@ -1,29 +1,27 @@
 //! Remote pixel, media, and Profile 3A scene streams: opening a provider window directly or via
 //! the fleet bus's `<bus_dir>/data.sock` strictly off Stage's UI thread (`I5`).
 
-use std::io::{Read as _, Write as _};
-use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use agent_dp_wire::{DataChannelFraming, DataChannelMode, DataSockClient};
 use glyph_wm::{SurfaceId, WindowId};
 
 use super::StageApp;
 use crate::media::RemoteMediaProvider;
 use crate::providers::{HostProvider, RemoteStreamProvider};
 
-/// Maximum `data.sock` open reply line accepted (`4 KiB`).
-const MAX_DATA_SOCK_REPLY_BYTES: usize = 4096;
-
 /// Total wall-clock deadline for one `data.sock` open handshake (never per-byte!).
 const DATA_SOCK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn remaining_deadline(deadline: Instant) -> Result<Duration, String> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| "data.sock open handshake timed out".to_owned())
+fn parse_data_channel_mode(mode: &str) -> Result<DataChannelMode, String> {
+    match mode.trim() {
+        "reliable_stream" => Ok(DataChannelMode::ReliableStream),
+        "datagram" => Ok(DataChannelMode::Datagram),
+        "latest_wins" => Ok(DataChannelMode::LatestWins),
+        other => Err(format!("unsupported data.sock channel mode {other:?}")),
+    }
 }
 
 /// Dial `<bus_dir>/data.sock`, verify parent directory & peer UID, send the 1-line JSON
@@ -44,92 +42,14 @@ pub(crate) fn dial_data_socket_with_timeout(
     capability: &str,
     timeout: Duration,
 ) -> Result<UnixStream, String> {
-    let host = host.trim();
-    let capability = capability.trim();
-    if host.is_empty() || capability.is_empty() {
-        return Err("data.sock open requires non-empty host and capability".to_owned());
-    }
-    let deadline = Instant::now() + timeout;
-    let uid = local_sock::current_euid();
-    local_sock::check_socket_parent(socket_path, uid)
-        .map_err(|e| format!("{}: {e}", socket_path.display()))?;
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
-        format!(
-            "failed connecting to data.sock {}: {e}",
-            socket_path.display()
-        )
-    })?;
-    if let Err(e) = local_sock::verify_peer_uid(&stream, uid) {
-        let _ = stream.shutdown(Shutdown::Both);
-        return Err(format!(
-            "data.sock {} peer UID verification failed: {e}",
-            socket_path.display()
-        ));
-    }
-    let rem = remaining_deadline(deadline)?;
-    let _ = stream.set_write_timeout(Some(rem));
-
-    let req = serde_json::json!({
-        "op": "open",
-        "host": host,
-        "capability": capability,
-        "mode": "reliable_stream",
-        "framing": "raw",
-    });
-    let mut line = serde_json::to_vec(&req).map_err(|e| format!("encode data.sock open: {e}"))?;
-    line.push(b'\n');
-    stream
-        .write_all(&line)
-        .map_err(|e| format!("writing data.sock open request: {e}"))?;
-    stream
-        .flush()
-        .map_err(|e| format!("flushing data.sock open request: {e}"))?;
-
-    // Read 1 byte at a time until `\n` so we never over-read pipelined v2 TileBatch bytes
-    // arriving immediately after the JSON reply line on the upgraded socket, enforcing the ONE
-    // shared total wall-clock `deadline` across all reads so a byte-dribbling peer cannot stall.
-    let mut reply_bytes = Vec::with_capacity(128);
-    let mut byte = [0u8; 1];
-    loop {
-        let rem = remaining_deadline(deadline)?;
-        let _ = stream.set_read_timeout(Some(rem));
-        match stream.read(&mut byte) {
-            Ok(0) => return Err("data.sock closed before open reply".to_owned()),
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                if reply_bytes.len() >= MAX_DATA_SOCK_REPLY_BYTES {
-                    return Err("data.sock open reply exceeds 4 KiB limit".to_owned());
-                }
-                reply_bytes.push(byte[0]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("reading data.sock open reply: {e}")),
-        }
-    }
-
-    let reply: serde_json::Value = serde_json::from_slice(&reply_bytes)
-        .map_err(|e| format!("invalid data.sock open reply JSON: {e}"))?;
-    if !reply
-        .get("ok")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        let code = reply
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("error");
-        let msg = reply
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("data.sock open refused");
-        return Err(format!("data.sock open failed ({code}): {msg}"));
-    }
-
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(None);
-    Ok(stream)
+    DataSockClient::open_reliable(
+        socket_path,
+        host,
+        capability,
+        DataChannelFraming::Raw,
+        timeout,
+    )
+    .map_err(|e| format!("data.sock open failed: {e}"))
 }
 
 /// Dial `<bus_dir>/data.sock` in `paired_control = true` mode (`latest_wins` or `datagram`) under
@@ -157,89 +77,9 @@ pub(crate) fn dial_data_socket_split_with_timeout(
     mode: &str,
     timeout: Duration,
 ) -> Result<(UnixStream, UnixStream), String> {
-    let host = host.trim();
-    let capability = capability.trim();
-    let mode = mode.trim();
-    if host.is_empty() || capability.is_empty() || mode.is_empty() {
-        return Err(
-            "data.sock split open requires non-empty host, capability, and mode".to_owned(),
-        );
-    }
-    let deadline = Instant::now() + timeout;
-    let uid = local_sock::current_euid();
-    local_sock::check_socket_parent(socket_path, uid)
-        .map_err(|e| format!("{}: {e}", socket_path.display()))?;
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
-        format!(
-            "failed connecting to data.sock {}: {e}",
-            socket_path.display()
-        )
-    })?;
-    if let Err(e) = local_sock::verify_peer_uid(&stream, uid) {
-        let _ = stream.shutdown(Shutdown::Both);
-        return Err(format!(
-            "data.sock {} peer UID verification failed: {e}",
-            socket_path.display()
-        ));
-    }
-    let rem = remaining_deadline(deadline)?;
-    let _ = stream.set_write_timeout(Some(rem));
-
-    let req = serde_json::json!({
-        "op": "open",
-        "host": host,
-        "capability": capability,
-        "mode": mode,
-        "paired_control": true,
-    });
-    let mut line =
-        serde_json::to_vec(&req).map_err(|e| format!("encode data.sock split open: {e}"))?;
-    line.push(b'\n');
-    stream
-        .write_all(&line)
-        .map_err(|e| format!("writing data.sock split open request: {e}"))?;
-    stream
-        .flush()
-        .map_err(|e| format!("flushing data.sock split open request: {e}"))?;
-
-    let rem = remaining_deadline(deadline)?;
-    let _ = stream.set_read_timeout(Some(rem));
-    let mut reply_buf = vec![0u8; MAX_DATA_SOCK_REPLY_BYTES];
-    let (n, mut fds) = local_sock::recv_with_fds(&stream, &mut reply_buf, 2)
-        .map_err(|e| format!("receiving data.sock split reply: {e}"))?;
-    if n == 0 {
-        return Err("data.sock closed before split open reply".to_owned());
-    }
-    let reply_slice = reply_buf[..n]
-        .split(|&b| b == b'\n')
-        .next()
-        .unwrap_or(&reply_buf[..n]);
-    let reply: serde_json::Value = serde_json::from_slice(reply_slice)
-        .map_err(|e| format!("invalid data.sock split reply JSON: {e}"))?;
-    if !reply
-        .get("ok")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        let code = reply
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("error");
-        let msg = reply
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("data.sock split open refused");
-        return Err(format!("data.sock split open failed ({code}): {msg}"));
-    }
-    if fds.len() != 2 {
-        return Err(format!(
-            "data.sock split open succeeded but delivered {} fds (expected 2)",
-            fds.len()
-        ));
-    }
-    let data_fd = UnixStream::from(fds.pop().expect("len checked == 2"));
-    let ctrl_fd = UnixStream::from(fds.pop().expect("len checked == 2"));
-    Ok((ctrl_fd, data_fd))
+    let mode = parse_data_channel_mode(mode)?;
+    DataSockClient::open_split(socket_path, host, capability, mode, timeout)
+        .map_err(|e| format!("data.sock split open failed: {e}"))
 }
 
 impl StageApp {

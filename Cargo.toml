@@ -26,19 +26,25 @@ exclude = ["experiments"]
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
-# rmuxai, pinned by git rev: agent-wire (the zero-I/O fleet wire contract, serde + jiff
-# only: control.sock envelopes, fleet views, events, transcript pages) and
-# agent-manager-core (the fleet manager's pure model: no I/O, no subprocess).
-# Stage reaches the bus only through `<bus_dir>/control.sock` and `stream.sock`.
+# rmuxai, pinned by git rev:
+# - rmux-ipc (libc-only Unix IPC substrate: creds, dir, fd_pass, pipe, fs_watch, server, sock)
+# - agent-dp-wire (Tokio-free data-plane wire protocol: std-only DataFrame + serde/client features)
+# - agent-wire (zero-I/O fleet wire contract: serde + jiff only)
+# - agent-manager-core (pure UI-free fleet manager model)
+# Stage reaches the bus only through `<bus_dir>/control.sock`, `stream.sock`, and `data.sock`.
 # Note: the first `relax` run after a pin bump compiles git dependencies from source.
 # For local co-development against a sibling rmuxai checkout, add to untracked `.cargo/host.toml`:
 #   [patch."https://github.com/tikimcfee/rmuxai"]
+#   rmux-ipc = { path = "../rmuxai/crates/rmux-ipc" }
+#   agent-dp-wire = { path = "../rmuxai/crates/agent-dp-wire" }
 #   agent-manager-core = { path = "../rmuxai/crates/agent-manager-core" }
 #   agent-wire = { path = "../rmuxai/crates/agent-wire" }
-agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "1d960b44597cfa9158a20dc1120183131e4edfec" }
-agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "1d960b44597cfa9158a20dc1120183131e4edfec" }
-# Canonical g3d-termd wire protocol 1.15 crate (zero I/O, serde-only; g3d-termd main fb687f5).
-g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "e2a04bc953488dd43376dd96da326d8b35cd6d48" }
+rmux-ipc = { git = "https://github.com/tikimcfee/rmuxai", rev = "1dcf64f8cf2afd93a9391b918ddb07f1fb325154" }
+agent-dp-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "1dcf64f8cf2afd93a9391b918ddb07f1fb325154" }
+agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "1dcf64f8cf2afd93a9391b918ddb07f1fb325154" }
+agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "1dcf64f8cf2afd93a9391b918ddb07f1fb325154" }
+# Canonical g3d-termd wire protocol 1.16 crate (zero I/O, serde-only; g3d-termd main 92c2da5).
+g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "92c2da547b78290f9153c39d4c6a06b6acbaf2f2" }
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning

@@ -182,7 +182,7 @@ impl Mock {
                 let writer = Arc::new(Mutex::new(s.try_clone().unwrap()));
                 let _ = w_tx.send(Arc::clone(&writer));
                 while let Some(f) = read_frame(&mut s, &mut dec) {
-                    if f.ty == ty::CREDIT {
+                    if f.ty == ty::FRAME_ACK {
                         if w.proto < [1, 15] {
                             credits_on_old_bg.fetch_add(1, Ordering::Relaxed);
                             // What an older daemon does with an unexpected protocol 1.15 credit.

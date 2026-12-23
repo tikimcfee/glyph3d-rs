@@ -361,8 +361,9 @@ impl MockTermd115 {
             let next_handle = AtomicU32::new(1);
             while let Some(f) = read_wire_frame(&mut s, &mut dec) {
                 match f.ty {
-                    ty::CREDIT => {
-                        let add = frame::parse_credit(&f.payload).expect("valid CREDIT payload");
+                    ty::FRAME_ACK => {
+                        let add =
+                            frame::parse_frame_ack(&f.payload).expect("valid FRAME_ACK payload");
                         let _ = credits_tx.send((f.stream, add));
                     }
                     ty::INPUT => {

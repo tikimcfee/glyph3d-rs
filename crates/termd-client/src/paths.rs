@@ -6,8 +6,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Maximum socket path length accepted by `g3d-termd` across macOS (`sun_path` 104 B) and Linux.
-pub const MAX_SOCKET_PATH_BYTES: usize = 100;
+pub use g3d_wire::{validate_name, MAX_SOCKET_PATH_BYTES};
 
 /// Which `g3d-termd` daemon to connect to or start.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -157,22 +156,6 @@ fn non_empty_env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|val| !val.is_empty())
         .map(PathBuf::from)
-}
-
-/// Validates a namespace or terminal identifier: 1 to 64 ASCII bytes of `[A-Za-z0-9._-]`.
-pub fn validate_name(what: &str, name: &str) -> Result<(), String> {
-    let valid = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    if valid {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {name:?} must be 1 to 64 bytes of [A-Za-z0-9._-]"
-        ))
-    }
 }
 
 /// Current real user ID from the OS.

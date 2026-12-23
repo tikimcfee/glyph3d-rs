@@ -36,7 +36,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "agent-base"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=1d960b44597cfa9158a20dc1120183131e4edfec#1d960b44597cfa9158a20dc1120183131e4edfec"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1dcf64f8cf2afd93a9391b918ddb07f1fb325154#1dcf64f8cf2afd93a9391b918ddb07f1fb325154"
 dependencies = [
  "agent-wire",
  "anyhow",
@@ -48,9 +48,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-dp-wire"
+version = "0.2.0"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1dcf64f8cf2afd93a9391b918ddb07f1fb325154#1dcf64f8cf2afd93a9391b918ddb07f1fb325154"
+dependencies = [
+ "libc",
+ "rmux-ipc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "agent-manage"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=1d960b44597cfa9158a20dc1120183131e4edfec#1d960b44597cfa9158a20dc1120183131e4edfec"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1dcf64f8cf2afd93a9391b918ddb07f1fb325154#1dcf64f8cf2afd93a9391b918ddb07f1fb325154"
 dependencies = [
  "agent-base",
  "agent-wire",
@@ -60,7 +72,7 @@ dependencies = [
 [[package]]
 name = "agent-manager-core"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=1d960b44597cfa9158a20dc1120183131e4edfec#1d960b44597cfa9158a20dc1120183131e4edfec"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1dcf64f8cf2afd93a9391b918ddb07f1fb325154#1dcf64f8cf2afd93a9391b918ddb07f1fb325154"
 dependencies = [
  "agent-manage",
  "agent-wire",
@@ -86,7 +98,7 @@ dependencies = [
 [[package]]
 name = "agent-wire"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=1d960b44597cfa9158a20dc1120183131e4edfec#1d960b44597cfa9158a20dc1120183131e4edfec"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1dcf64f8cf2afd93a9391b918ddb07f1fb325154#1dcf64f8cf2afd93a9391b918ddb07f1fb325154"
 dependencies = [
  "jiff",
  "serde",
@@ -1920,7 +1932,7 @@ dependencies = [
 [[package]]
 name = "g3d-wire"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=e2a04bc953488dd43376dd96da326d8b35cd6d48#e2a04bc953488dd43376dd96da326d8b35cd6d48"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=92c2da547b78290f9153c39d4c6a06b6acbaf2f2#92c2da547b78290f9153c39d4c6a06b6acbaf2f2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2100,6 +2112,7 @@ dependencies = [
 name = "glyph-desk"
 version = "0.1.0"
 dependencies = [
+ "agent-dp-wire",
  "clap",
  "glyph-media",
  "glyph-port",
@@ -2196,6 +2209,7 @@ dependencies = [
 name = "glyph-host"
 version = "0.1.0"
 dependencies = [
+ "agent-dp-wire",
  "agent-manager-core",
  "agent-wire",
  "arboard",
@@ -2278,6 +2292,8 @@ dependencies = [
 name = "glyph-media"
 version = "0.1.0"
 dependencies = [
+ "agent-dp-wire",
+ "agent-wire",
  "glyph-port",
  "libc",
  "local-sock",
@@ -3062,6 +3078,7 @@ name = "local-sock"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rmux-ipc",
 ]
 
 [[package]]
@@ -4375,6 +4392,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 
 [[package]]
+name = "rmux-ipc"
+version = "0.2.0"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1dcf64f8cf2afd93a9391b918ddb07f1fb325154#1dcf64f8cf2afd93a9391b918ddb07f1fb325154"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4887,6 +4912,7 @@ version = "0.1.0"
 name = "term-session"
 version = "0.1.0"
 dependencies = [
+ "agent-dp-wire",
  "glyph-vt",
  "libc",
  "local-sock",
@@ -4910,6 +4936,7 @@ dependencies = [
 name = "termd-client"
 version = "0.1.0"
 dependencies = [
+ "agent-dp-wire",
  "ctrlc",
  "g3d-wire",
  "glyph-vt",

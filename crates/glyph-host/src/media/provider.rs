@@ -7,7 +7,7 @@
 //! - Outbound `ctrl_fd` and `data_fd` writes run on dedicated writer threads fed by bounded
 //!   non-blocking channels so Stage's UI thread and `Drop` never block on a stalled peer, and any
 //!   write timeout immediately closes the connection instead of leaving torn `[len][json]` frames.
-//! - The data-plane reader thread reads `local_sock::DataFrame`s from `data_fd`, negotiates the
+//! - The data-plane reader thread reads `agent_dp_wire::DataFrame`s from `data_fd`, negotiates the
 //!   [`MediaDecoder`] dynamically from `Hello.codec_id` / `GopStreamHeader.codec_id` when in
 //!   auto-select mode (`I3`), runs [`MediaGopReceiver::on_data_frame`] + [`MediaDecoder::decode`]
 //!   off the UI thread, and stores the newest [`DecodedSurface`] into a **1-slot latest-wins
@@ -28,13 +28,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_dp_wire::{read_data_frame, write_data_frame, DataFrame, ResetDirection};
 use glyph_compose::Nv12ColorRange;
 use glyph_port::{
     CompositorMessage, ContentKind, ExternalTextureDesc, GpuSurfaceHandle, PixelFormat, PixelFrame,
     SurfaceInput, SurfaceMessage, SurfaceMeta, SurfaceProvider,
 };
 use glyph_wm::SurfaceId;
-use local_sock::{read_data_frame, write_data_frame, DataFrame, RESET_INBOUND};
 
 use crate::providers::pixels::{AckMode, PixelSurface, SurfaceLifecycle};
 
@@ -757,7 +757,7 @@ impl RemoteMediaProvider {
                                                 hdr.codec_id
                                             );
                                             let _ = bg_data_out.push(DataFrame::StreamReset {
-                                                stream_id: RESET_INBOUND,
+                                                direction: ResetDirection::Inbound,
                                                 error_code: ERR_STALE_GOP,
                                             });
                                             bg_mailbox.closed.store(true, Ordering::Release);

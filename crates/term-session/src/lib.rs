@@ -55,6 +55,6 @@ pub use termd_client::{
     Modes as WireModes, Mouse, MouseAction, MouseButton, OptionAsAlt, OwnerInfo, ReleaseReply,
     Role, SetLabel, SetLabelReply, SetPace, Size, StateEvent, StateReason, StateYou, Subscribe,
     SubscribeExt, Suspend, SyncReply, TakeOptions, TakeReply, Target, TermInfo, View, ViewReply,
-    Welcome, WelcomeExt, WireError, WriterInfo, CELLS_WINDOW_MAX, DEFAULT_PACE_HZ, MAX_LABEL_BYTES,
-    MAX_PACE_HZ, MIN_PACE_HZ,
+    Welcome, WelcomeExt, WireError, WriterInfo, CELLS_INFLIGHT_WINDOW, DEFAULT_PACE_HZ,
+    MAX_LABEL_BYTES, MAX_PACE_HZ, MIN_PACE_HZ,
 };

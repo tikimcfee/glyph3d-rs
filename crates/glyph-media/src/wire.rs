@@ -16,8 +16,8 @@
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
+use agent_dp_wire::{DataFrame, PathTelemetry, ResetDirection};
 use glyph_port::{SurfaceInput, SurfaceMeta};
-use local_sock::{DataFrame, PathTelemetry, RESET_BOTH, RESET_INBOUND, RESET_OUTBOUND};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -817,7 +817,7 @@ impl MediaGopSender {
         self.gops_shed += 1;
         if self.current_gop_id > 0 {
             vec![DataFrame::StreamReset {
-                stream_id: RESET_OUTBOUND,
+                direction: ResetDirection::Outbound,
                 error_code: ERR_STALE_GOP,
             }]
         } else {
@@ -1026,12 +1026,10 @@ impl MediaGopReceiver {
             DataFrame::PathTelemetry(t) => {
                 self.srtt = Duration::from_micros(u64::from(t.srtt_us));
             }
-            DataFrame::StreamReset { stream_id, .. } => {
-                // `stream_id` is a `data_fd` direction selector (`RESET_BOTH = 0`,
-                // `RESET_INBOUND = 1`, `RESET_OUTBOUND = 2`), not a GOP ID. Only flush the active
-                // inbound GOP on inbound or bidirectional resets so outbound `STOP_SENDING`
-                // (`RESET_OUTBOUND`) never flushes inbound GOPs on bidirectional channels.
-                if (stream_id == RESET_INBOUND || stream_id == RESET_BOTH)
+            DataFrame::StreamReset { direction, .. } => {
+                // Only flush the active inbound GOP on inbound or bidirectional resets so outbound
+                // `STOP_SENDING` (`ResetDirection::Outbound`) never flushes inbound GOPs.
+                if matches!(direction, ResetDirection::Inbound | ResetDirection::Both)
                     && self.active_gop.is_some()
                 {
                     decoder.flush_gop();
@@ -1061,7 +1059,7 @@ impl MediaGopReceiver {
                     if self.has_good_gop && u32_lt(hdr.gop_id, self.last_good_gop) {
                         self.stales_rejected += 1;
                         out.reset_frame = Some(DataFrame::StreamReset {
-                            stream_id: RESET_INBOUND,
+                            direction: ResetDirection::Inbound,
                             error_code: ERR_STALE_GOP,
                         });
                         return out;
@@ -1083,7 +1081,7 @@ impl MediaGopReceiver {
                             self.last_frame_seq = None;
                             self.orphan_reset_sent = true;
                             out.reset_frame = Some(DataFrame::StreamReset {
-                                stream_id: RESET_INBOUND,
+                                direction: ResetDirection::Inbound,
                                 error_code: ERR_STALE_GOP,
                             });
                             out.pli_msg = self.maybe_pli(now, &format!("configure_error: {err}"));
@@ -1111,7 +1109,7 @@ impl MediaGopReceiver {
                             self.last_frame_seq = None;
                             self.orphan_reset_sent = true;
                             out.reset_frame = Some(DataFrame::StreamReset {
-                                stream_id: RESET_INBOUND,
+                                direction: ResetDirection::Inbound,
                                 error_code: ERR_STALE_GOP,
                             });
                             out.pli_msg = self.maybe_pli(now, &format!("decode_error: {err}"));
@@ -1125,7 +1123,7 @@ impl MediaGopReceiver {
                     self.last_frame_seq = None;
                     self.orphan_reset_sent = true;
                     out.reset_frame = Some(DataFrame::StreamReset {
-                        stream_id: RESET_INBOUND,
+                        direction: ResetDirection::Inbound,
                         error_code: ERR_STALE_GOP,
                     });
                     out.pli_msg = self.maybe_pli(now, "malformed_gop_header");
@@ -1140,7 +1138,7 @@ impl MediaGopReceiver {
                     if !self.orphan_reset_sent {
                         self.orphan_reset_sent = true;
                         out.reset_frame = Some(DataFrame::StreamReset {
-                            stream_id: RESET_INBOUND,
+                            direction: ResetDirection::Inbound,
                             error_code: ERR_STALE_GOP,
                         });
                     }
@@ -1162,7 +1160,7 @@ impl MediaGopReceiver {
                                 self.last_frame_seq = None;
                                 self.orphan_reset_sent = true;
                                 out.reset_frame = Some(DataFrame::StreamReset {
-                                    stream_id: RESET_INBOUND,
+                                    direction: ResetDirection::Inbound,
                                     error_code: ERR_STALE_GOP,
                                 });
                                 out.pli_msg = self.maybe_pli(now, "frame_seq_gap");
@@ -1187,7 +1185,7 @@ impl MediaGopReceiver {
                                 self.last_frame_seq = None;
                                 self.orphan_reset_sent = true;
                                 out.reset_frame = Some(DataFrame::StreamReset {
-                                    stream_id: RESET_INBOUND,
+                                    direction: ResetDirection::Inbound,
                                     error_code: ERR_STALE_GOP,
                                 });
                                 out.pli_msg = self.maybe_pli(now, &format!("decode_error: {err}"));
@@ -1201,7 +1199,7 @@ impl MediaGopReceiver {
                         self.last_frame_seq = None;
                         self.orphan_reset_sent = true;
                         out.reset_frame = Some(DataFrame::StreamReset {
-                            stream_id: RESET_INBOUND,
+                            direction: ResetDirection::Inbound,
                             error_code: ERR_STALE_GOP,
                         });
                         out.pli_msg = self.maybe_pli(now, "malformed_au");
@@ -1216,7 +1214,7 @@ impl MediaGopReceiver {
 
 #[cfg(test)]
 mod tests {
-    use local_sock::TELEMETRY_FLAG_STALLED_50MS;
+    use agent_dp_wire::TELEMETRY_FLAG_STALLED_50MS;
 
     use super::*;
     use crate::{CustomFleetCodec, RawBgraCodec, CUSTOM_FLEET_DEMO_CODEC_ID};
@@ -1322,7 +1320,7 @@ mod tests {
             assert_eq!(
                 shed,
                 vec![DataFrame::StreamReset {
-                    stream_id: RESET_OUTBOUND,
+                    direction: ResetDirection::Outbound,
                     error_code: ERR_STALE_GOP,
                 }],
                 "sender proactive shed on GOP {target_gop} must emit RESET_OUTBOUND"
@@ -1347,10 +1345,10 @@ mod tests {
             .is_some());
         assert_eq!(receiver.active_gop().expect("active gop 14").gop_id, 14);
 
-        // `RESET_OUTBOUND` (peer STOP_SENDING on our outbound stream) MUST NOT flush inbound GOP.
+        // `ResetDirection::Outbound` (peer STOP_SENDING on our outbound stream) MUST NOT flush inbound GOP.
         let out_rst = receiver.on_data_frame(
             DataFrame::StreamReset {
-                stream_id: RESET_OUTBOUND,
+                direction: ResetDirection::Outbound,
                 error_code: ERR_STALE_GOP,
             },
             &mut decoder,
@@ -1362,24 +1360,6 @@ mod tests {
             receiver
                 .active_gop()
                 .expect("GOP 14 must stay active")
-                .gop_id,
-            14
-        );
-
-        // A raw non-selector value equal to `gop_id` (14) MUST ALSO NOT flush inbound GOP.
-        let raw_gop_rst = receiver.on_data_frame(
-            DataFrame::StreamReset {
-                stream_id: 14,
-                error_code: ERR_STALE_GOP,
-            },
-            &mut decoder,
-            t0 + Duration::from_millis(6),
-        );
-        assert!(raw_gop_rst.reset_frame.is_none());
-        assert_eq!(
-            receiver
-                .active_gop()
-                .expect("raw gop_id must not flush inbound GOP")
                 .gop_id,
             14
         );
@@ -1397,7 +1377,7 @@ mod tests {
         // `RESET_INBOUND` MUST flush the active inbound GOP.
         let in_rst = receiver.on_data_frame(
             DataFrame::StreamReset {
-                stream_id: RESET_INBOUND,
+                direction: ResetDirection::Inbound,
                 error_code: ERR_STALE_GOP,
             },
             &mut decoder,
@@ -1415,7 +1395,7 @@ mod tests {
         assert_eq!(
             orphan.reset_frame,
             Some(DataFrame::StreamReset {
-                stream_id: RESET_INBOUND,
+                direction: ResetDirection::Inbound,
                 error_code: ERR_STALE_GOP,
             })
         );
@@ -1442,7 +1422,7 @@ mod tests {
 
         let both_rst = receiver.on_data_frame(
             DataFrame::StreamReset {
-                stream_id: RESET_BOTH,
+                direction: ResetDirection::Both,
                 error_code: ERR_STALE_GOP,
             },
             &mut decoder,
@@ -1501,7 +1481,7 @@ mod tests {
             .expect("g3 p2");
 
         let expected_reset = Some(DataFrame::StreamReset {
-            stream_id: RESET_INBOUND,
+            direction: ResetDirection::Inbound,
             error_code: ERR_STALE_GOP,
         });
 

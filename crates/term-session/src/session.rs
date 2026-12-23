@@ -2871,15 +2871,15 @@ mod tests {
                 .unwrap();
             let mut pending = None;
             while let Some(f) = next(&mut s) {
-                let credit = (f.ty == ty::CREDIT)
-                    .then(|| frame::parse_credit(&f.payload))
+                let credit = (f.ty == ty::FRAME_ACK)
+                    .then(|| frame::parse_frame_ack(&f.payload))
                     .flatten();
                 let _ = seen_tx.send((f.ty, f.stream, credit));
                 if f.ty == ty::REQUEST {
                     pending =
                         Some(serde_json::from_slice::<serde_json::Value>(&f.payload).unwrap());
                 }
-                if f.ty == ty::CREDIT {
+                if f.ty == ty::FRAME_ACK {
                     answer_rx.recv().unwrap();
                     let v = pending.take().unwrap();
                     let body = serde_json::json!({"req": v["req"], "ok": true});
@@ -2914,7 +2914,7 @@ mod tests {
         acks.push(3, 3);
         assert_eq!(
             seen_rx.recv_timeout(wait).unwrap(),
-            (ty::CREDIT, 3, Some(3))
+            (ty::FRAME_ACK, 3, Some(3))
         );
 
         answer_tx.send(()).unwrap();

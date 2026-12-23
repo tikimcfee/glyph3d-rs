@@ -31,7 +31,7 @@ use crate::paths::{self, Target};
 use crate::Subscription;
 use local_sock::sync::Locked;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -54,16 +54,10 @@ const MAX_HANDSHAKE_EOF_RETRIES: usize = 8;
 /// Longest a reconnecting reader waits on one read or write while it restores subscriptions.
 const RESTORE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maximum `paste` text chunk size under normal 16 MiB frames (1 MiB, matching `g3d paste`).
-const MAX_PASTE_CHUNK_CAP: usize = 1 << 20;
-
 /// Read/write timeout during the initial `stream.sock` `dial` + `HELLO`/`WELCOME` handshake
 /// (exceeds `stream.sock`'s 10 s dial cap so the bus's structured `timeout` JSON reply arrives
 /// cleanly).
 const BUS_DIAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Maximum length of the single JSON reply line from `stream.sock` `dial`.
-const MAX_BUS_DIAL_LINE_BYTES: usize = 4096;
 
 /// Extension helper on [`Welcome`] for feature checks.
 pub trait WelcomeExt {
@@ -789,55 +783,6 @@ struct RawStatusReply {
     status: serde_json::Value,
 }
 
-#[derive(Serialize)]
-struct BusDialReq<'a> {
-    op: &'static str,
-    host: &'a str,
-    service: String,
-}
-
-#[derive(Deserialize)]
-struct BusDialReply {
-    ok: bool,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-}
-
-fn op_name(op: &Op) -> &'static str {
-    match op {
-        Op::Create(_) => "create",
-        Op::List => "list",
-        Op::Kill(_) => "kill",
-        Op::Subscribe(_) => "subscribe",
-        Op::Unsubscribe(_) => "unsubscribe",
-        Op::Take(_) => "take",
-        Op::Resize(_) => "resize",
-        Op::Repaint(_) => "repaint",
-        Op::View(_) => "view",
-        Op::Capture(_) => "capture",
-        Op::Ping => "ping",
-        Op::Stop => "stop",
-        Op::Upgrade(_) => "upgrade",
-        Op::Status => "status",
-        Op::StatusFollow(_) => "status_follow",
-        Op::StatusUnfollow => "status_unfollow",
-        Op::Env(_) => "env",
-        Op::Key(_) => "key",
-        Op::Paste(_) => "paste",
-        Op::Mouse(_) => "mouse",
-        Op::TerminalsFollow => "terminals_follow",
-        Op::TerminalsUnfollow => "terminals_unfollow",
-        Op::Release(_) => "release",
-        Op::Viewport(_) => "viewport",
-        Op::Sync(_) => "sync",
-        Op::Suspend(_) => "suspend",
-        Op::SetLabel(_) => "set_label",
-        Op::SetPace(_) => "set_pace",
-    }
-}
-
 /// Thread-safe (`Clone + Send + Sync`) request handle onto a [`Termd`] connection.
 #[derive(Clone)]
 pub struct TermdHandle {
@@ -1129,7 +1074,7 @@ impl TermdHandle {
     pub fn paste_checked(&self, handle: u32, text: &str, allow_unsafe: bool) -> Result<(), Error> {
         let welcome = self.welcome();
         let max_frame = self.shared.max_frame_bytes();
-        let max_chunk = (max_frame.saturating_sub(1024) / 6).clamp(4, MAX_PASTE_CHUNK_CAP);
+        let max_chunk = g3d_wire::paste::chunk_budget(max_frame, g3d_wire::paste::PASTE_CHUNK_MAX);
 
         if text.len() <= max_chunk || !welcome.has_feature("paste_stream") {
             let _: WrittenReply = self.request(Op::Paste(Paste {
@@ -1141,18 +1086,12 @@ impl TermdHandle {
             return Ok(());
         }
 
-        let mut offset = 0usize;
-        while offset < text.len() {
-            let remaining = &text[offset..];
-            let cut = floor_char_boundary(remaining, max_chunk);
-            let chunk = &remaining[..cut];
-            offset += cut;
-            let has_more = offset < text.len();
-            let allow = if offset == cut && allow_unsafe {
-                Some(true)
-            } else {
-                None
-            };
+        let mut chunks = g3d_wire::paste::chunk_iter(text, max_chunk);
+        let mut first = true;
+        while let Some(chunk) = chunks.next() {
+            let has_more = chunks.has_more();
+            let allow = (first && allow_unsafe).then_some(true);
+            first = false;
             let result: Result<WrittenReply, Error> = self.request(Op::Paste(Paste {
                 handle,
                 text: chunk.to_owned(),
@@ -1200,11 +1139,11 @@ impl TermdHandle {
         Ok(())
     }
 
-    /// Replenishes the daemon's IO sliding window (`CREDIT`, protocol 1.15) by `count` frames for
-    /// each `(handle, count)` entry in `grants`. One write for all of them, and no answer.
+    /// Replenishes the daemon's IO sliding window (`FRAME_ACK`, protocol 1.15/1.16) by `count`
+    /// frames for each `(handle, count)` entry in `grants`. One write for all of them, and no answer.
     ///
     /// Entries with `count == 0` are skipped; counts larger than `u16::MAX` are chunked across
-    /// multiple `CREDIT` frames (`add >= 1`). While the connection is down the acks are dropped,
+    /// multiple `FRAME_ACK` frames (`add >= 1`). While the connection is down the acks are dropped,
     /// not kept: a re-subscribed handle starts with a fresh daemon window.
     pub fn credit(&self, grants: &[(u32, u32)]) -> Result<(), Error> {
         if grants.is_empty() || !self.is_writable() {
@@ -1214,7 +1153,7 @@ impl TermdHandle {
         for &(handle, mut count) in grants {
             while count > 0 {
                 let add = count.min(u32::from(u16::MAX)) as u16;
-                burst.extend_from_slice(&frame::encode_credit(handle, add));
+                burst.extend_from_slice(&frame::encode_frame_ack(handle, add));
                 count -= u32::from(add);
             }
         }
@@ -1446,7 +1385,7 @@ impl TermdHandle {
         op: Op,
         effect: PendingEffect,
     ) -> Result<AwaitedReply, Error> {
-        let name = op_name(&op);
+        let name = op.name();
         let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
         let wire_bytes = encode_request(req, op);
         let payload_len = wire_bytes.len() - frame::HEADER_LEN;
@@ -1485,7 +1424,7 @@ impl TermdHandle {
             return Ok(());
         }
         self.wait_until_writable()?;
-        let name = op_name(&op);
+        let name = op.name();
         let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
         let wire_bytes = encode_request(req, op);
         let payload_len = wire_bytes.len() - frame::HEADER_LEN;
@@ -1898,9 +1837,10 @@ fn read_json_line_exact(sock: &mut UnixStream) -> Result<Vec<u8>, Error> {
                 if byte[0] == b'\n' {
                     return Ok(line);
                 }
-                if line.len() >= MAX_BUS_DIAL_LINE_BYTES {
+                if line.len() >= agent_dp_wire::MAX_PREAMBLE_LINE {
                     return Err(Error::Protocol(format!(
-                        "stream.sock dial reply exceeded {MAX_BUS_DIAL_LINE_BYTES} bytes"
+                        "stream.sock dial reply exceeded {} bytes",
+                        agent_dp_wire::MAX_PREAMBLE_LINE
                     )));
                 }
                 line.push(byte[0]);
@@ -1913,9 +1853,8 @@ fn read_json_line_exact(sock: &mut UnixStream) -> Result<Vec<u8>, Error> {
 
 /// Runs the 1-line JSON `dial` handshake on an already-connected `stream.sock` `UnixStream`.
 fn perform_bus_stream_dial(sock: &mut UnixStream, host: &str, ns: &str) -> Result<(), Error> {
-    let req = BusDialReq {
-        op: "dial",
-        host,
+    let req = agent_dp_wire::StreamSockReq::Dial {
+        host: host.to_owned(),
         service: format!("termd/{ns}"),
     };
     let mut line = serde_json::to_vec(&req)
@@ -1924,14 +1863,18 @@ fn perform_bus_stream_dial(sock: &mut UnixStream, host: &str, ns: &str) -> Resul
     sock.write_all(&line)?;
 
     let reply_bytes = read_json_line_exact(sock)?;
-    let reply: BusDialReply = serde_json::from_slice(&reply_bytes)
+    let reply: agent_dp_wire::StreamOpenReply = serde_json::from_slice(&reply_bytes)
         .map_err(|err| Error::Protocol(format!("stream.sock dial reply JSON: {err}")))?;
     if reply.ok {
         return Ok(());
     }
     Err(Error::BusDial(BusDialError {
-        code: reply.code.unwrap_or_else(|| "unknown".to_owned()),
-        message: reply.message.unwrap_or_default(),
+        code: if reply.code.is_empty() {
+            "unknown".to_owned()
+        } else {
+            reply.code
+        },
+        message: reply.message,
     }))
 }
 
@@ -3299,21 +3242,6 @@ fn route_json_event(
     }
 }
 
-fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
-    if max_bytes >= text.len() {
-        return text.len();
-    }
-    let mut index = max_bytes;
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    if index == 0 {
-        text.chars().next().map_or(0, char::len_utf8)
-    } else {
-        index
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3736,8 +3664,8 @@ mod tests {
             let mut seen = Vec::new();
             loop {
                 let f = read_raw_frame(&mut s, &mut dec).unwrap();
-                if f.ty == ty::CREDIT {
-                    seen.push((f.stream, frame::parse_credit(&f.payload)));
+                if f.ty == ty::FRAME_ACK {
+                    seen.push((f.stream, frame::parse_frame_ack(&f.payload)));
                     continue;
                 }
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
@@ -3783,8 +3711,8 @@ mod tests {
                 .unwrap();
             let mut seen = Vec::new();
             while let Some(f) = read_raw_frame(&mut s, &mut dec) {
-                if f.ty == ty::CREDIT {
-                    seen.push((f.stream, frame::parse_credit(&f.payload)));
+                if f.ty == ty::FRAME_ACK {
+                    seen.push((f.stream, frame::parse_frame_ack(&f.payload)));
                     continue;
                 }
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();

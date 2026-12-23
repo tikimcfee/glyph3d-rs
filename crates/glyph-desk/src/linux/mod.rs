@@ -169,7 +169,7 @@ pub fn run_linux_desk_worker(
         let h = s.height.min(u32::from(u16::MAX)) as u16;
         let (px, py) = s.position.unwrap_or((0, 0));
         match DataSockListener::register(data_sock_path, &cap, &["latest_wins"], true, 1) {
-            Ok(listener) => {
+            Ok(mut listener) => {
                 let label = format!("{host} monitor {}", idx + 1);
                 sibling_specs.push(DeskMonitorSpec {
                     index: idx as u16,

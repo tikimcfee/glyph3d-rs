@@ -11,12 +11,12 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use agent_dp_wire::{read_data_frame, DataFrame};
 use glyph_media::{
     write_ctrl_msg, AudioJitterFeeder, AudioOutputStream, AudioPlayoutBuffer, AudioPlayoutStats,
     DeskRtDatagram, PairedControlMsg, AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES,
     AUDIO_SAMPLE_RATE,
 };
-use local_sock::{read_data_frame, DataFrame};
 
 const AUDIO_CTRL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
