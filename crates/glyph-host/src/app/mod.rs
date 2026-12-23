@@ -472,7 +472,7 @@ impl StageApp {
             viewer: FileViewerWindow::new(),
             viewer_layer: LayerSurfaceId(u64::MAX - 4),
             spawn_modal: SpawnModalWindow::new(),
-            spawn_modal_layer: LayerSurfaceId(u64::MAX - 6),
+            spawn_modal_layer: LayerSurfaceId(u64::MAX - 7),
             spawn_modal_pointer_captured: false,
             fleet_spawn: FleetSpawnManager::new(),
             hovered_link: None,
@@ -840,5 +840,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn pre_boot_sentinel_layer_ids_are_all_distinct() {
+        let dir = ScratchDir::new("layer-sentinels");
+        let opts = StageOptions {
+            state_path: Some(dir.0.join("state.json")),
+            config_path: Some(dir.0.join("stage.json")),
+            ..StageOptions::default()
+        };
+        let launcher = AppLauncher::with_dirs(dir.0.join("apps.json"), Vec::<PathBuf>::new());
+        let app = StageApp::new(opts, Arc::new(|| {}), launcher);
+        let ids = [
+            app.palette_layer,
+            app.perf_hud_layer,
+            app.settings_layer,
+            app.guide_layer,
+            app.viewer_layer,
+            app.context_menu_layer,
+            app.empty_viewport_layer,
+            app.spawn_modal_layer,
+        ];
+        let unique: HashSet<LayerSurfaceId> = ids.into_iter().collect();
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "all pre-boot sentinel layer IDs must be distinct: {ids:?}"
+        );
     }
 }

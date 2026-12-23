@@ -702,7 +702,6 @@ pub struct OutputScreen {
     pub depth_view: wgpu::TextureView,
     pub scale_factor: f32,
     pub logical_size: (f32, f32),
-    pub refresh_interval: Duration,
     pub camera: StageCamera,
     pub target_camera: StageCamera,
     pub camera_lerp_rate: f32,
@@ -1036,7 +1035,6 @@ impl ScreenSet {
             depth_view,
             scale_factor,
             logical_size: actual_logical,
-            refresh_interval,
             camera: initial_camera,
             target_camera: initial_camera,
             camera_lerp_rate: self.camera_lerp_rate,
@@ -1068,12 +1066,10 @@ impl ScreenSet {
         let output_id = *self.by_window.get(&window_id)?;
         let refresh_interval = {
             let screen = self.screens.get_mut(&output_id)?;
-            let refresh = query_window_refresh_interval(&screen.window);
-            screen.refresh_interval = refresh;
             if let Some(scale) = scale_factor {
                 screen.scale_factor = (scale as f32).max(0.25);
             }
-            refresh
+            query_window_refresh_interval(&screen.window)
         };
         if let Some(state) = self.draw_states.get_mut(&output_id) {
             state.sync.set_refresh_interval(refresh_interval);
@@ -1106,15 +1102,12 @@ impl ScreenSet {
     /// Re-query `output_id`'s monitor refresh rate (called on `WindowEvent::Moved` when a window
     /// may have moved onto a monitor with a different refresh rate).
     pub fn refresh_output_rate(&mut self, output_id: OutputId) {
-        let Some(screen) = self.screens.get_mut(&output_id) else {
+        let Some(screen) = self.screens.get(&output_id) else {
             return;
         };
         let refresh = query_window_refresh_interval(&screen.window);
-        if screen.refresh_interval != refresh {
-            screen.refresh_interval = refresh;
-            if let Some(state) = self.draw_states.get_mut(&output_id) {
-                state.sync.set_refresh_interval(refresh);
-            }
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.sync.set_refresh_interval(refresh);
         }
     }
 
@@ -1332,10 +1325,6 @@ impl ScreenSet {
             return false;
         };
         let eff = state.on_vsync(timestamp, duration, output_animating);
-        let refreshed = state.sync.refresh_interval;
-        if let Some(screen) = self.screens.get_mut(&output_id) {
-            screen.refresh_interval = refreshed;
-        }
         self.apply_sync_effect(output_id, eff);
         eff.request_redraw
     }

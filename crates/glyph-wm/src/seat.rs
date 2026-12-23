@@ -1,12 +1,9 @@
-//! Seat focus, pointer capture, and ray-hit target types.
+//! Seat focus and ray-hit target types.
 
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{LayerSurfaceId, OutputId, WindowId};
-
-/// Sentinel pointer coordinate sent to non-owner surfaces to guarantee clean hover-out.
-pub const FAR_POINTER: Vec2 = Vec2::new(-1.0e7, -1.0e7);
 
 /// Interactive chrome region hit on a window frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,14 +44,11 @@ impl PointerHit {
     }
 }
 
-/// Active input seat tracking keyboard focus, pointer hover, and button capture.
+/// Active input seat tracking active output, keyboard focus, and bounded focus history.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Seat {
     pub active_output: Option<OutputId>,
     pub keyboard_focus: Option<WindowId>,
-    pub keyboard_layer: Option<LayerSurfaceId>,
-    pub pointer_hover: Option<HitTarget>,
-    pub pointer_capture: Option<HitTarget>,
     pub focus_history: Vec<WindowId>,
 }
 

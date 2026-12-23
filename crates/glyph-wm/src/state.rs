@@ -606,15 +606,6 @@ impl WmState {
             .collect();
         for lid in removed_layers {
             self.layers.remove(&lid);
-            if self.seat.keyboard_layer == Some(lid) {
-                self.seat.keyboard_layer = None;
-            }
-            if self.seat.pointer_hover == Some(HitTarget::Layer(lid)) {
-                self.seat.pointer_hover = None;
-            }
-            if self.seat.pointer_capture == Some(HitTarget::Layer(lid)) {
-                self.seat.pointer_capture = None;
-            }
         }
 
         // Clear any active resize drag that involved windows hosted on the removed output.
@@ -1237,11 +1228,6 @@ impl WmState {
             self.detach_from_workspace(id, ws_id);
         }
         self.seat.focus_history.retain(|&w| w != id);
-        for slot in [&mut self.seat.pointer_hover, &mut self.seat.pointer_capture] {
-            if matches!(slot, Some(HitTarget::Window(w) | HitTarget::Chrome(w, _)) if *w == id) {
-                *slot = None;
-            }
-        }
         let focus_fx = if self.seat.keyboard_focus == Some(id) {
             let next = ws_id
                 .filter(|ws| self.is_active_workspace(*ws))
@@ -1879,9 +1865,6 @@ impl WmState {
                 visible: true,
             },
         );
-        if keyboard == KeyboardInteractivity::Exclusive {
-            self.seat.keyboard_layer = Some(id);
-        }
         self.after_output_change(output);
         Some(id)
     }
@@ -1891,9 +1874,6 @@ impl WmState {
         let Some(ls) = self.layers.remove(&id) else {
             return false;
         };
-        if self.seat.keyboard_layer == Some(id) {
-            self.seat.keyboard_layer = None;
-        }
         self.after_output_change(ls.output);
         true
     }
@@ -1907,9 +1887,6 @@ impl WmState {
         }
         ls.visible = visible;
         let output = ls.output;
-        if !visible && self.seat.keyboard_layer == Some(id) {
-            self.seat.keyboard_layer = None;
-        }
         self.after_output_change(output);
     }
 

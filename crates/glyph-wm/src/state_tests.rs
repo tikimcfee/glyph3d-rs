@@ -519,7 +519,6 @@ fn closing_restores_focus_by_the_strip_rules() {
     // n opened from a: closing it straight away goes back to a.
     let n = open(&mut s, 13);
     assert_eq!(s.workspaces[&w1].layout.windows(), vec![a, n, b, c]);
-    s.seat.pointer_hover = Some(HitTarget::Window(n));
     s.drain_effects();
     s.dispatch(WmAction::CloseFocused);
     let fx = s.drain_effects();
@@ -535,7 +534,6 @@ fn closing_restores_focus_by_the_strip_rules() {
     assert!(!s.window_workspace.contains_key(&n));
     assert!(!s.surface_window.contains_key(&SurfaceId(13)));
     assert!(!s.seat.focus_history.contains(&n));
-    assert_eq!(s.seat.pointer_hover, None);
     // Closing an unfocused window leaves the focus alone.
     s.dispatch(WmAction::CloseWindow(c));
     assert_eq!(s.focused_window(), Some(a));
@@ -566,7 +564,6 @@ fn exclusive_zones_shrink_the_working_area_and_announce_it() {
         keyboard: KeyboardInteractivity::Exclusive,
     });
     let bar = *s.layers.keys().next().unwrap();
-    assert_eq!(s.seat.keyboard_layer, Some(bar));
     let shrunk = Rect2D::new(0.0, 30.0, 1000.0, 570.0);
     let fx = s.drain_effects();
     assert!(fx.contains(&WmEffect::WorkingAreaChanged {
@@ -581,7 +578,6 @@ fn exclusive_zones_shrink_the_working_area_and_announce_it() {
         id: bar,
         visible: false,
     });
-    assert_eq!(s.seat.keyboard_layer, None);
     assert!(s.drain_effects().contains(&WmEffect::WorkingAreaChanged {
         output: o,
         working_area: Rect2D::new(0.0, 0.0, 1000.0, 600.0)

@@ -27,7 +27,7 @@ pub use layout::{
     LayoutMode, NavigationMode, PivotOutcome, PlacedWindow, Side, SplitGutter, SplitPlacement,
 };
 pub use output::Output;
-pub use seat::{ChromePart, HitTarget, PointerHit, Seat, FAR_POINTER};
+pub use seat::{ChromePart, HitTarget, PointerHit, Seat};
 pub use state::{WindowSpec, WmConfig, WmState};
 pub use store::{
     OutputSnapshot, StoreError, WindowSnapshot, WmSnapshot, WorkspaceSnapshot, STORE_VERSION,
