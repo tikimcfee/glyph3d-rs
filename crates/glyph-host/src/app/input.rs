@@ -1317,7 +1317,7 @@ impl StageApp {
             }
             self.clear_pending_latencies_for_output(output_id);
         }
-        self.sync_provider_visibility();
+        self.sync_provider_output_state();
     }
 
     /// If `input` is discrete user activity targeting `output_id` and that output is currently
@@ -1333,7 +1333,7 @@ impl StageApp {
         }
         let released = self.screens.note_output_input_activity(output_id);
         if released {
-            self.sync_provider_visibility();
+            self.sync_provider_output_state();
         }
         released
     }
@@ -1384,7 +1384,7 @@ impl StageApp {
             }
             WindowEvent::Moved(_) => {
                 self.screens.refresh_output_rate(output_id);
-                self.sync_provider_pace_hz();
+                self.sync_provider_output_state();
             }
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
@@ -1587,8 +1587,7 @@ impl StageApp {
         let Some((out_id, logical_size, scale)) =
             self.screens.resize(gpu, window_id, size, scale_factor)
         else {
-            self.sync_provider_visibility();
-            self.sync_provider_pace_hz();
+            self.sync_provider_output_state();
             return;
         };
         self.apply_output_resize_state(out_id, logical_size, scale, scale_factor.is_some());
@@ -1612,13 +1611,9 @@ impl StageApp {
             if let Some(out) = self.wm.outputs.get_mut(&out_id) {
                 out.scale_factor = scale.max(0.25);
             }
-            for provider in self.providers.values_mut() {
-                provider.set_scale_factor(scale);
-            }
             self.wayland.set_output_scale(f64::from(scale));
             self.screens.mark_redraw(out_id);
-            self.sync_provider_visibility();
-            self.sync_provider_pace_hz();
+            self.sync_provider_output_state();
             return;
         }
 
@@ -1641,9 +1636,7 @@ impl StageApp {
         });
         let _ = self.wm.snap_views_for_output(out_id);
         self.sync_dock_layers_all();
-        for provider in self.providers.values_mut() {
-            provider.set_scale_factor(scale);
-        }
+        self.sync_provider_output_state();
         self.wayland.set_output_scale(f64::from(scale));
         // Snap `WindowAnimator` bounds for this output immediately so slabs track the OS swapchain
         // 1:1 with zero rubber-band lag.
@@ -1674,7 +1667,7 @@ impl StageApp {
         );
         if size.0 == 0 || size.1 == 0 {
             self.clear_pending_latencies_for_output(output_id);
-            self.sync_provider_visibility();
+            self.sync_provider_output_state();
             return;
         }
         let scale = scale_factor

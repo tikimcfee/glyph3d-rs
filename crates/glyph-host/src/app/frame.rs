@@ -122,120 +122,67 @@ impl StageApp {
         out_id.map_or(term_session::DEFAULT_PACE_HZ, |o| self.output_pace_hz(o))
     }
 
-    /// Idempotently reconcile every visibility-aware provider (`Terminal` -> `Op::Suspend`,
-    /// `RemoteStream` -> `RemotePacket::Visibility` pausing hidden streams at `0 bps`) with
-    /// `shown_output_of_surface(sid).is_some_and(|out| screens.is_output_renderable(out))`.
+    /// Single-pass idempotent reconciliation of every provider's per-output state:
+    /// visibility (`CompositorMessage::Visibility`), presentation cadence
+    /// (`SurfaceProvider::set_target_pace_hz`), and owning output's display DPI scale factor
+    /// (`SurfaceProvider::set_scale_factor`).
     ///
-    /// Hidden windows (inactive workspace/tab) and windows on occluded, `0x0`, or acquire-held
-    /// outputs suspend cleanly at 0 Hz without touching durable ownership or PTY size; revealing
-    /// them unsuspends and requests an authoritative full refresh.
-    pub(super) fn sync_provider_visibility(&mut self) {
-        let mut updates = Vec::new();
-        for (&sid, provider) in &self.providers {
-            let last_sent = match provider {
-                HostProvider::Terminal(term) => {
-                    if !term.accepts_session_sync() {
-                        continue;
-                    }
-                    term.last_visible_sent()
-                }
-                HostProvider::RemoteStream(remote) => {
-                    if !remote.is_open() {
-                        continue;
-                    }
-                    remote.last_visible_sent()
-                }
-                HostProvider::RemoteMedia(media) => {
-                    if !media.is_open() {
-                        continue;
-                    }
-                    media.last_visible_sent()
-                }
-                _ => continue,
-            };
-            let shown_out = self
-                .wm
-                .surface_window
-                .get(&sid)
-                .copied()
-                .filter(|&wid| self.wm.window_shown(wid))
+    /// - Hidden windows (inactive workspace/tab) and windows on occluded, `0x0`, or acquire-held
+    ///   outputs converge every provider (including `Scene3D`, `Terminal`, `RemoteStream`, and
+    ///   `RemoteMedia`) to `visible = false` without touching durable ownership or PTY size.
+    /// - Each provider receives strictly its OWN hosting output's `pace_hz` and `scale_factor`,
+    ///   preventing multi-output DPI clobbering and updating scale immediately when a window moves
+    ///   across outputs of different DPIs.
+    pub(super) fn sync_provider_output_state(&mut self) {
+        let output_ids: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
+        let output_states: Vec<(OutputId, bool, u16, f32)> = output_ids
+            .into_iter()
+            .map(|out_id| {
+                let renderable = self.screens.is_output_renderable(out_id);
+                let pace_hz =
+                    Self::pace_hz_for_interval(self.screens.output_refresh_interval(out_id));
+                let scale = self
+                    .screens
+                    .get(out_id)
+                    .map(|s| s.scale_factor)
+                    .or_else(|| self.wm.outputs.get(&out_id).map(|o| o.scale_factor))
+                    .unwrap_or(1.0)
+                    .max(0.25);
+                (out_id, renderable, pace_hz, scale)
+            })
+            .collect();
+
+        for (&sid, provider) in &mut self.providers {
+            let win_id = self.wm.surface_window.get(&sid).copied();
+            let owner_out = win_id
                 .and_then(|wid| self.wm.window_workspace.get(&wid))
                 .and_then(|ws_id| self.wm.workspaces.get(ws_id))
                 .map(|ws| ws.output);
-            let visible = shown_out.is_some_and(|out_id| self.screens.is_output_renderable(out_id));
-            if last_sent != Some(visible) {
-                updates.push((sid, visible));
-            }
-        }
-        for (sid, visible) in updates {
-            if let Some(provider) = self.providers.get_mut(&sid) {
-                provider
-                    .as_provider_mut()
-                    .handle_message(CompositorMessage::Visibility {
-                        surface: sid,
-                        visible,
-                    });
+            let out_state = owner_out
+                .and_then(|out_id| output_states.iter().find(|(id, ..)| *id == out_id).copied());
+            let is_shown = win_id.is_some_and(|wid| self.wm.window_shown(wid));
+            let visible = is_shown && out_state.is_some_and(|(_, renderable, ..)| renderable);
+
+            let p = provider.as_provider_mut();
+            p.handle_message(CompositorMessage::Visibility {
+                surface: sid,
+                visible,
+            });
+            if let Some((_, _, pace_hz, scale)) = out_state {
+                p.set_target_pace_hz(pace_hz);
+                p.set_scale_factor(scale);
             }
         }
     }
 
-    /// Idempotently reconcile every pace-aware provider (`Terminal` -> `Op::SetPace`,
-    /// `RemoteStream` -> `RemotePacket::SetPace`) with its owning output's cached refresh rate
-    /// (`1..=1000` Hz).
+    #[inline]
+    pub(super) fn sync_provider_visibility(&mut self) {
+        self.sync_provider_output_state();
+    }
+
+    #[inline]
     pub(super) fn sync_provider_pace_hz(&mut self) {
-        let mut updates = Vec::new();
-        for (&sid, provider) in &self.providers {
-            let last_sent = match provider {
-                HostProvider::Terminal(term) => {
-                    if !term.accepts_session_sync() {
-                        continue;
-                    }
-                    term.last_pace_hz_sent()
-                }
-                HostProvider::RemoteStream(remote) => {
-                    if !remote.is_open() {
-                        continue;
-                    }
-                    remote.last_pace_hz_sent()
-                }
-                HostProvider::RemoteMedia(media) => {
-                    if !media.is_open() {
-                        continue;
-                    }
-                    media.last_pace_hz_sent()
-                }
-                _ => continue,
-            };
-            let Some(out_id) = self
-                .wm
-                .surface_window
-                .get(&sid)
-                .copied()
-                .and_then(|wid| self.wm.window_workspace.get(&wid))
-                .and_then(|ws_id| self.wm.workspaces.get(ws_id))
-                .map(|ws| ws.output)
-            else {
-                continue;
-            };
-            let hz = Self::pace_hz_for_interval(self.screens.output_refresh_interval(out_id));
-            if last_sent != Some(hz) {
-                updates.push((sid, hz));
-            }
-        }
-        for (sid, hz) in updates {
-            if let Some(provider) = self.providers.get_mut(&sid) {
-                match provider {
-                    HostProvider::Terminal(term) => term.set_pace_hz(hz),
-                    HostProvider::RemoteStream(remote) => {
-                        glyph_port::SurfaceProvider::set_target_pace_hz(remote.as_mut(), hz);
-                    }
-                    HostProvider::RemoteMedia(media) => {
-                        glyph_port::SurfaceProvider::set_target_pace_hz(media.as_mut(), hz);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        self.sync_provider_output_state();
     }
 
     /// Drain incoming decoded events (`Connected`, `Hello`, `TileBatch`, `Closed`, 1-slot
@@ -683,8 +630,7 @@ impl StageApp {
                 }
             }
         }
-        self.sync_provider_visibility();
-        self.sync_provider_pace_hz();
+        self.sync_provider_output_state();
     }
 
     /// Cancel any active or pending window drag/resize in both [`DragController`] and [`WmState`],
@@ -1214,7 +1160,7 @@ impl StageApp {
             self.screens
                 .on_output_vsync(output_id, timestamp, duration, output_animating);
         if self.screens.output_refresh_interval(output_id) != prev_interval {
-            self.sync_provider_pace_hz();
+            self.sync_provider_output_state();
         }
         requested
     }
@@ -1659,10 +1605,9 @@ impl StageApp {
             providers_damaged |= self.poll_providers(0.0);
             self.drain_wm_effects();
         }
-        // Idempotent safety reconciliation for visibility (`Op::Suspend` / `Visibility`) and
-        // per-output `pace_hz` (`Op::SetPace` / `SetPace`): zero RPCs when unchanged.
-        self.sync_provider_visibility();
-        self.sync_provider_pace_hz();
+        // Idempotent safety reconciliation for visibility, per-output `pace_hz`, and per-output
+        // display DPI `scale_factor`: zero RPCs when unchanged.
+        self.sync_provider_output_state();
 
         // Phase 1 & 2: Resident-program `on_tick` + deferred render-phase effects -> immediate
         // bounded micro-drain reconcile (cap = 3 passes).
@@ -3674,5 +3619,176 @@ mod pacing_tests {
             app.screens.sync_state(out_slow).unwrap().dl_state,
             DisplayLinkState::Idle
         );
+    }
+
+    #[test]
+    fn hidden_scene3d_workspace_switch_suspends_and_reveal_redraws() {
+        let dir = crate::app::control::tests::private_dir("scene3d-vis-sync");
+        let (mut app, out_a, ws_a1, _out_b, _ws_b1) = two_output_app(&dir.0);
+        let ws_a2 = app
+            .wm
+            .create_workspace(out_a, "ws-a2")
+            .expect("second workspace on out_a");
+
+        let sid = app.alloc_surface_id();
+        let tex = app.alloc_texture_id();
+        let (scene, counts) =
+            crate::providers::Scene3DProvider::new_spy_for_test(sid, tex, "Spy3D", (640, 480));
+        app.register_provider_window_split(
+            HostProvider::Scene3D(Box::new(scene)),
+            Some(ws_a1),
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("register Scene3D window");
+
+        let mut clock = Instant::now();
+        let _ = app.tick_frame(clock);
+        clock += Duration::from_millis(16);
+        let _ = app.tick_frame(clock);
+        let before_hide = *counts.lock().unwrap();
+        assert!(
+            before_hide.0 >= 1 && before_hide.1 >= 1,
+            "visible Scene3D must tick and animate: {before_hide:?}"
+        );
+
+        // Switch away to ws_a2: Scene3D receives Visibility(false) and stops ticking/animating.
+        app.wm.dispatch(WmAction::SwitchWorkspace(ws_a2));
+        app.drain_wm_effects();
+        if let Some(HostProvider::Scene3D(s)) = app.providers.get(&sid) {
+            assert!(
+                !s.is_visible(),
+                "Scene3D on inactive workspace must be hidden"
+            );
+        }
+        let at_hide = *counts.lock().unwrap();
+        for _ in 0..4 {
+            clock += Duration::from_millis(16);
+            let _ = app.tick_frame(clock);
+        }
+        assert_eq!(
+            *counts.lock().unwrap(),
+            at_hide,
+            "hidden Scene3D must not run tick/animate across subsequent frames"
+        );
+
+        // Switch back to ws_a1: Scene3D receives Visibility(true), resumes ticking, and marks redraw.
+        app.screens.clear_redraw(out_a);
+        app.wm.dispatch(WmAction::SwitchWorkspace(ws_a1));
+        app.drain_wm_effects();
+        if let Some(HostProvider::Scene3D(s)) = app.providers.get(&sid) {
+            assert!(s.is_visible(), "revealed Scene3D must be visible again");
+        }
+        clock += Duration::from_millis(16);
+        let _ = app.tick_frame(clock);
+        let after_reveal = *counts.lock().unwrap();
+        assert!(
+            after_reveal.0 > at_hide.0 && after_reveal.1 > at_hide.1,
+            "revealed Scene3D must resume tick/animate: before={at_hide:?} after={after_reveal:?}"
+        );
+        assert!(
+            app.screens.needs_redraw(out_a),
+            "revealed Scene3D commit must mark owning output for redraw"
+        );
+    }
+
+    #[test]
+    fn multi_output_resize_isolates_dpi_and_window_move_updates_scale() {
+        let dir = crate::app::control::tests::private_dir("multi-output-dpi");
+        let (mut app, out_a, ws_a1, _out_b, ws_b1) = two_output_app(&dir.0);
+
+        // Mount one Scene3D on Output A and one Scene3D on Output B.
+        let sid_a = app.alloc_surface_id();
+        let tex_a = app.alloc_texture_id();
+        let (scene_a, _) =
+            crate::providers::Scene3DProvider::new_spy_for_test(sid_a, tex_a, "SceneA", (640, 480));
+        let (win_a, _) = app
+            .register_provider_window_split(
+                HostProvider::Scene3D(Box::new(scene_a)),
+                Some(ws_a1),
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("register SceneA on out_a");
+
+        let sid_b = app.alloc_surface_id();
+        let tex_b = app.alloc_texture_id();
+        let (scene_b, _) =
+            crate::providers::Scene3DProvider::new_spy_for_test(sid_b, tex_b, "SceneB", (640, 480));
+        let _win_b = app
+            .register_provider_window_split(
+                HostProvider::Scene3D(Box::new(scene_b)),
+                Some(ws_b1),
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("register SceneB on out_b");
+
+        let scale_of = |app: &StageApp, sid: SurfaceId| -> f32 {
+            match app.providers.get(&sid) {
+                Some(HostProvider::Scene3D(s)) => s.scale_factor(),
+                _ => panic!("expected Scene3D provider for {sid:?}"),
+            }
+        };
+        let desired_of = |app: &StageApp, sid: SurfaceId| -> (u32, u32) {
+            match app.providers.get(&sid) {
+                Some(HostProvider::Scene3D(s)) => s.desired_px(),
+                _ => panic!("expected Scene3D provider for {sid:?}"),
+            }
+        };
+
+        // 1. Resize Output A to 2.0x Retina (physical 2560x1600 -> logical 1280x800, scale-only
+        //    branch with unchanged logical size): ONLY Provider A gets 2.0; Provider B stays 1.0!
+        app.on_output_resized_for_test(out_a, (2560, 1600), Some(2.0));
+        assert_eq!(scale_of(&app, sid_a), 2.0);
+        assert_eq!(
+            scale_of(&app, sid_b),
+            1.0,
+            "scale change on output A must NEVER overwrite provider scale on output B"
+        );
+        let desired_a_at_2x = desired_of(&app, sid_a);
+
+        // 2. Full logical+scale resize on Output A (physical 2800x1800 @ 2.0x): Provider B still 1.0!
+        app.on_output_resized_for_test(out_a, (2800, 1800), Some(2.0));
+        assert_eq!(scale_of(&app, sid_a), 2.0);
+        assert_eq!(
+            scale_of(&app, sid_b),
+            1.0,
+            "full resize on output A must NEVER overwrite provider scale on output B"
+        );
+
+        // 3. Move Window A from Output A (2.0x) to Output B (1.0x): Provider A's scale updates to 1.0!
+        app.wm.dispatch(WmAction::DropWindow {
+            window: win_a,
+            workspace: ws_b1,
+            local_x: 100.0,
+            local_y: 100.0,
+        });
+        app.drain_wm_effects();
+        assert_eq!(
+            scale_of(&app, sid_a),
+            1.0,
+            "moving window from 2x output A to 1x output B must update its provider scale to 1.0"
+        );
+        assert_eq!(scale_of(&app, sid_b), 1.0);
+        assert!(
+            desired_of(&app, sid_a).0 < desired_a_at_2x.0,
+            "moving 2x Scene3D to 1x output must downscale desired_px"
+        );
+
+        // 4. Move Window A back to Output A (2.0x): Provider A's scale returns to 2.0!
+        app.wm.dispatch(WmAction::DropWindow {
+            window: win_a,
+            workspace: ws_a1,
+            local_x: 100.0,
+            local_y: 100.0,
+        });
+        app.drain_wm_effects();
+        assert_eq!(
+            scale_of(&app, sid_a),
+            2.0,
+            "moving window back to 2x output A must restore its provider scale to 2.0"
+        );
+        assert_eq!(scale_of(&app, sid_b), 1.0);
     }
 }

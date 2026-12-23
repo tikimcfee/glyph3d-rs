@@ -444,16 +444,6 @@ impl HostProvider {
             _ => false,
         }
     }
-
-    /// Update the display DPI scale factor for offscreen GPU render targets and HiDPI remote streams.
-    pub fn set_scale_factor(&mut self, scale_factor: f32) {
-        match self {
-            Self::Scene3D(s) => s.set_scale_factor(scale_factor),
-            Self::RemoteStream(r) => r.set_scale_factor(scale_factor),
-            Self::RemoteMedia(m) => m.set_scale_factor(scale_factor),
-            _ => {}
-        }
-    }
 }
 
 #[cfg(test)]

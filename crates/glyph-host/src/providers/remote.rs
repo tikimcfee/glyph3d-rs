@@ -188,24 +188,6 @@ impl RemoteStreamProvider {
         &mut self.pixels
     }
 
-    /// Whether this remote stream has not closed yet.
-    #[must_use]
-    pub fn is_open(&self) -> bool {
-        !self.closed
-    }
-
-    /// Last visibility state forwarded to the remote peer (for idempotent `sync_provider_visibility`).
-    #[must_use]
-    pub fn last_visible_sent(&self) -> Option<bool> {
-        self.last_visible_sent
-    }
-
-    /// Last presentation pace in Hz forwarded to the remote peer (for idempotent `sync_provider_pace_hz`).
-    #[must_use]
-    pub fn last_pace_hz_sent(&self) -> Option<u16> {
-        self.last_pace_hz_sent
-    }
-
     /// Number of decoded batches queued and waiting for GPU upload.
     #[cfg(test)]
     #[must_use]
@@ -528,6 +510,10 @@ impl SurfaceProvider for RemoteStreamProvider {
         if self.connected {
             self.send(RemotePacket::SetPace { hz });
         }
+    }
+
+    fn set_scale_factor(&mut self, scale: f32) {
+        RemoteStreamProvider::set_scale_factor(self, scale);
     }
 }
 

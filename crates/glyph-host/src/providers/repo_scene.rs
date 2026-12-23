@@ -734,6 +734,7 @@ pub struct Scene3DProvider {
     runtime: MainThreadOnly<SceneGpuRuntime>,
     desired_px: (u32, u32),
     rendered_px: (u32, u32),
+    last_configure_logical: Option<(f32, f32)>,
     scale_factor: f32,
     focused: bool,
     visible: bool,
@@ -845,6 +846,7 @@ impl Scene3DProvider {
             }),
             desired_px: (w, h),
             rendered_px: (w, h),
+            last_configure_logical: None,
             scale_factor: 1.0,
             focused: false,
             visible: true,
@@ -929,6 +931,7 @@ impl Scene3DProvider {
             }),
             desired_px: (w, h),
             rendered_px: (w, h),
+            last_configure_logical: None,
             scale_factor: 1.0,
             focused: false,
             visible: true,
@@ -1205,8 +1208,45 @@ impl Scene3DProvider {
         Ok(())
     }
 
+    /// Update this scene's display DPI scale factor, rescaling the desired offscreen target
+    /// resolution when a logical configure size is already known. Idempotent when unchanged.
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
-        self.scale_factor = scale_factor.max(0.25);
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return;
+        }
+        let clamped = scale_factor.max(0.25);
+        if (clamped - self.scale_factor).abs() < 1e-4 {
+            return;
+        }
+        self.scale_factor = clamped;
+        if let Some((lw, lh)) = self.last_configure_logical {
+            let w = ((lw * self.scale_factor).round() as u32).clamp(MIN_SCENE_PX, MAX_SCENE_PX);
+            let h = ((lh * self.scale_factor).round() as u32).clamp(MIN_SCENE_PX, MAX_SCENE_PX);
+            if (w, h) != self.desired_px {
+                self.desired_px = (w, h);
+                if self.runtime.get().ready.is_some() {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn desired_px(&self) -> (u32, u32) {
+        self.desired_px
     }
 
     #[must_use]
@@ -1442,13 +1482,15 @@ impl SurfaceProvider for Scene3DProvider {
             });
         }
 
-        let dt = dt_secs.clamp(0.0, 0.1);
-        if dt > 0.0 {
-            if let Some(ready) = self.runtime.get_mut().ready.as_mut() {
-                ready.scene.tick(dt);
-                ready.scene.animate(dt);
-                if !self.held_fly_keys.is_empty() {
-                    self.dirty = true;
+        if self.visible {
+            let dt = dt_secs.clamp(0.0, 0.1);
+            if dt > 0.0 {
+                if let Some(ready) = self.runtime.get_mut().ready.as_mut() {
+                    ready.scene.tick(dt);
+                    ready.scene.animate(dt);
+                    if !self.held_fly_keys.is_empty() {
+                        self.dirty = true;
+                    }
                 }
             }
         }
@@ -1474,6 +1516,7 @@ impl SurfaceProvider for Scene3DProvider {
     fn handle_message(&mut self, msg: CompositorMessage) {
         match msg {
             CompositorMessage::Configure { configure, .. } => {
+                self.last_configure_logical = Some((configure.width, configure.height));
                 let w = ((configure.width * self.scale_factor).round() as u32)
                     .clamp(MIN_SCENE_PX, MAX_SCENE_PX);
                 let h = ((configure.height * self.scale_factor).round() as u32)
@@ -1487,9 +1530,16 @@ impl SurfaceProvider for Scene3DProvider {
                 }
             }
             CompositorMessage::Visibility { visible, .. } => {
+                if visible == self.visible {
+                    return;
+                }
                 self.visible = visible;
-                if visible && self.runtime.get().ready.is_some() {
-                    self.dirty = true;
+                if visible {
+                    if self.runtime.get().ready.is_some() {
+                        self.dirty = true;
+                    }
+                } else {
+                    self.release_all_fly_keys();
                 }
             }
             CompositorMessage::Focus { focused, .. } => {
@@ -1519,6 +1569,10 @@ impl SurfaceProvider for Scene3DProvider {
             expect_px: self.desired_px,
             premultiplied: false,
         })
+    }
+
+    fn set_scale_factor(&mut self, scale: f32) {
+        Scene3DProvider::set_scale_factor(self, scale);
     }
 }
 
@@ -1580,7 +1634,7 @@ mod tests {
 
     impl Scene3DProvider {
         /// Build a headless/mock-friendly `Scene3DProvider` around any [`SceneLike`] (for unit tests).
-        fn from_scene_for_test(
+        pub(crate) fn from_scene_for_test(
             surface_id: SurfaceId,
             texture_id: u64,
             title: impl Into<String>,
@@ -1619,6 +1673,7 @@ mod tests {
                 }),
                 desired_px: (w, h),
                 rendered_px: (w, h),
+                last_configure_logical: None,
                 scale_factor: 1.0,
                 focused: false,
                 visible: true,
@@ -1635,6 +1690,23 @@ mod tests {
                 dragged: false,
             }
         }
+        /// Build a headless spy-backed `Scene3DProvider` returning `(provider, (ticks, animates))`
+        /// counters for deterministic visibility/DPI unit tests in `glyph-host`.
+        pub(crate) fn new_spy_for_test(
+            surface_id: SurfaceId,
+            texture_id: u64,
+            title: impl Into<String>,
+            initial_px: (u32, u32),
+        ) -> (Self, Arc<Mutex<(usize, usize)>>) {
+            let counts = Arc::new(Mutex::new((0usize, 0usize)));
+            let spy = SpyScene {
+                log: Arc::new(Mutex::new(RecordedEvents::default())),
+                counts: Some(Arc::clone(&counts)),
+            };
+            let provider =
+                Self::from_scene_for_test(surface_id, texture_id, title, Box::new(spy), initial_px);
+            (provider, counts)
+        }
     }
 
     #[derive(Default)]
@@ -1644,10 +1716,12 @@ mod tests {
         scrolls: Vec<f32>,
         clicks: Vec<(f32, f32)>,
         ticks: usize,
+        animates: usize,
     }
 
     struct SpyScene {
         log: Arc<Mutex<RecordedEvents>>,
+        counts: Option<Arc<Mutex<(usize, usize)>>>,
     }
 
     impl SceneLike for SpyScene {
@@ -1673,6 +1747,16 @@ mod tests {
 
         fn tick(&mut self, _dt: f32) {
             self.log.lock().expect("lock").ticks += 1;
+            if let Some(c) = &self.counts {
+                c.lock().expect("lock").0 += 1;
+            }
+        }
+
+        fn animate(&mut self, _dt: f32) {
+            self.log.lock().expect("lock").animates += 1;
+            if let Some(c) = &self.counts {
+                c.lock().expect("lock").1 += 1;
+            }
         }
 
         fn make_renderer(
@@ -1689,6 +1773,7 @@ mod tests {
         let log = Arc::new(Mutex::new(RecordedEvents::default()));
         let spy = SpyScene {
             log: Arc::clone(&log),
+            counts: None,
         };
         let mut provider = Scene3DProvider::from_scene_for_test(
             SurfaceId(5),
@@ -1821,6 +1906,7 @@ mod tests {
         let log = Arc::new(Mutex::new(RecordedEvents::default()));
         let scene = Box::new(SpyScene {
             log: Arc::clone(&log),
+            counts: None,
         });
         let mut provider =
             Scene3DProvider::from_scene_for_test(SurfaceId(6), 11, "test", scene, (320, 240));
@@ -2247,5 +2333,88 @@ mod tests {
             wrap2.ink.min[2]
         );
         assert_eq!(wrap2.ink.max[2], 0.0);
+    }
+
+    #[test]
+    fn hidden_scene3d_stops_ticking_and_committing_and_redraws_on_reveal() {
+        let log = Arc::new(Mutex::new(RecordedEvents::default()));
+        let spy = SpyScene {
+            log: Arc::clone(&log),
+            counts: None,
+        };
+        let mut provider = Scene3DProvider::from_scene_for_test(
+            SurfaceId(9),
+            99,
+            "Hidden 3D",
+            Box::new(spy),
+            (640, 480),
+        );
+
+        // Initial visible poll ticks, animates, and emits Register + Commit.
+        let init = provider.poll(0.016);
+        assert!(init
+            .iter()
+            .any(|m| matches!(m, SurfaceMessage::Register { .. })));
+        assert!(init
+            .iter()
+            .any(|m| matches!(m, SurfaceMessage::Commit { .. })));
+        assert_eq!(log.lock().unwrap().ticks, 1);
+        assert_eq!(log.lock().unwrap().animates, 1);
+
+        // Press a fly key so the scene would keep dirtied while animating, then hide it.
+        provider.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(9),
+            event: SurfaceInput::Key {
+                key: "w".to_owned(),
+                code: Some("KeyW".to_owned()),
+                text: None,
+                pressed: true,
+                repeat: false,
+                mods: Modifiers::default(),
+            },
+        });
+        assert!(provider.is_animating());
+
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(9),
+            visible: false,
+        });
+        assert!(!provider.is_visible());
+        assert!(!provider.is_animating());
+
+        // Clear dirty to simulate an already-rendered hidden surface, then poll repeatedly:
+        // zero ticks, zero animates, zero commits.
+        provider.dirty = false;
+        for _ in 0..5 {
+            let msgs = provider.poll(0.016);
+            assert!(
+                msgs.is_empty(),
+                "hidden Scene3D must emit no Commit while hidden: {msgs:?}"
+            );
+        }
+        assert_eq!(log.lock().unwrap().ticks, 1);
+        assert_eq!(log.lock().unwrap().animates, 1);
+
+        // Reveal marks dirty and resumes ticking + emitting Commit.
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(9),
+            visible: true,
+        });
+        assert!(provider.is_visible());
+        assert!(provider.dirty);
+        let revealed = provider.poll(0.016);
+        assert!(revealed
+            .iter()
+            .any(|m| matches!(m, SurfaceMessage::Commit { .. })));
+        assert_eq!(log.lock().unwrap().ticks, 2);
+        assert_eq!(log.lock().unwrap().animates, 2);
+
+        // Idempotent Visibility(true) when already visible and clean must NOT re-dirty.
+        provider.dirty = false;
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(9),
+            visible: true,
+        });
+        assert!(!provider.dirty);
     }
 }

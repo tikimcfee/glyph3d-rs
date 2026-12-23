@@ -251,7 +251,6 @@ pub struct WaylandSurfaceProvider {
     input_region: Option<Vec<InputRegionOp>>,
     frame_requested: bool,
     focused: bool,
-    visible: bool,
     /// The surface (toplevel or popup) the pointer is on.
     pointer_target: Option<SurfaceKey>,
     /// The surface (toplevel or grabbing popup) holding keyboard focus.
@@ -328,7 +327,6 @@ impl WaylandSurfaceProvider {
             input_region: None,
             frame_requested: false,
             focused: false,
-            visible: true,
             pointer_target: None,
             kb_target: None,
             swallowed_buttons: HashSet::new(),
@@ -517,8 +515,7 @@ impl WaylandSurfaceProvider {
             }
             WaylandEvent::PopupClosed { surface } => self.popup_closed(surface),
             WaylandEvent::SubsurfaceTree { parent, stack } => self.tree_changed(parent, stack),
-            WaylandEvent::Mapped { .. } => self.visible = true,
-            WaylandEvent::Unmapped { .. } => self.visible = false,
+            WaylandEvent::Mapped { .. } | WaylandEvent::Unmapped { .. } => {}
             WaylandEvent::ToplevelClosed { .. } | WaylandEvent::ClientDisconnected { .. } => {
                 self.mark_closed();
             }
@@ -661,9 +658,7 @@ impl SurfaceProvider for WaylandSurfaceProvider {
                     self.send_configure(&configure);
                 }
             }
-            CompositorMessage::Visibility { visible, .. } => {
-                self.visible = visible;
-            }
+            CompositorMessage::Visibility { .. } => {}
             CompositorMessage::Input { event, .. } => self.handle_input(event),
             CompositorMessage::CloseRequested { .. } => {
                 if self.focused {

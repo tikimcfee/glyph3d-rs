@@ -1394,6 +1394,10 @@ impl SurfaceProvider for RemoteMediaProvider {
             });
         }
     }
+
+    fn set_scale_factor(&mut self, scale: f32) {
+        RemoteMediaProvider::set_scale_factor(self, scale);
+    }
 }
 
 #[cfg(test)]

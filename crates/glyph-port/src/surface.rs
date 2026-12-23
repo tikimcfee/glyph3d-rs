@@ -286,6 +286,8 @@ pub trait SurfaceProvider: Send {
     }
     /// Hint the provider's target presentation cadence in Hz (`1..=1000`).
     fn set_target_pace_hz(&mut self, _hz: u16) {}
+    /// Notify the provider of its hosting output's display DPI scale factor (e.g. `1.0`, `2.0`).
+    fn set_scale_factor(&mut self, _scale: f32) {}
     /// Take the latest pending zero-copy GPU surface handle (Linux DMA-BUF or macOS IOSurface).
     fn take_gpu_surface(&mut self) -> Option<crate::gpu_handle::GpuSurfaceHandle> {
         None

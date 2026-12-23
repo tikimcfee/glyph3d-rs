@@ -1628,29 +1628,13 @@ impl TerminalProvider {
         matches!(self.backend, TerminalBackend::Live(_))
     }
 
-    /// Whether this provider currently has a session backend that accepts visibility (`Op::Suspend`)
-    /// and pace (`Op::SetPace`) synchronization.
-    #[must_use]
-    pub(crate) fn accepts_session_sync(&self) -> bool {
-        !matches!(self.backend, TerminalBackend::Waiting { .. })
-    }
-
-    /// Last visibility state dispatched to the current session backend (`None` while waiting).
-    #[must_use]
-    pub(crate) const fn last_visible_sent(&self) -> Option<bool> {
-        self.last_visible_sent
-    }
-
-    /// Last `pace_hz` known to be active on the current session backend (`None` while waiting).
-    #[must_use]
-    pub(crate) const fn last_pace_hz_sent(&self) -> Option<u16> {
-        self.last_pace_hz_sent
-    }
-
     /// Update the daemon's token-bucket cell pacing rate (`Op::SetPace`, clamped `1..=1000` Hz)
-    /// for this terminal's owning output refresh rate.
+    /// for this terminal's owning output refresh rate. Idempotent when unchanged.
     pub fn set_pace_hz(&mut self, hz: u16) {
         let hz = hz.clamp(term_session::MIN_PACE_HZ, term_session::MAX_PACE_HZ);
+        if self.last_pace_hz_sent == Some(hz) {
+            return;
+        }
         match &mut self.backend {
             TerminalBackend::Live(session) => {
                 self.last_pace_hz_sent = Some(hz);
@@ -2541,18 +2525,23 @@ impl SurfaceProvider for TerminalProvider {
                 };
                 self.send_size(trigger);
             }
-            CompositorMessage::Visibility { visible, .. } => match &mut self.backend {
-                TerminalBackend::Live(session) => {
-                    self.last_visible_sent = Some(visible);
-                    session.set_visible(visible);
+            CompositorMessage::Visibility { visible, .. } => {
+                if self.last_visible_sent == Some(visible) {
+                    return;
                 }
-                TerminalBackend::Waiting { .. } => {}
-                #[cfg(test)]
-                TerminalBackend::Mock { sent, .. } => {
-                    self.last_visible_sent = Some(visible);
-                    sent.push(MockSent::Visibility(visible));
+                match &mut self.backend {
+                    TerminalBackend::Live(session) => {
+                        self.last_visible_sent = Some(visible);
+                        session.set_visible(visible);
+                    }
+                    TerminalBackend::Waiting { .. } => {}
+                    #[cfg(test)]
+                    TerminalBackend::Mock { sent, .. } => {
+                        self.last_visible_sent = Some(visible);
+                        sent.push(MockSent::Visibility(visible));
+                    }
                 }
-            },
+            }
             CompositorMessage::Focus { focused, .. } => {
                 self.focused = focused;
                 if focused {
@@ -2573,6 +2562,10 @@ impl SurfaceProvider for TerminalProvider {
 
     fn cell_screen(&self) -> Option<Arc<Screen>> {
         Some(Arc::clone(&self.cached_screen))
+    }
+
+    fn set_target_pace_hz(&mut self, hz: u16) {
+        self.set_pace_hz(hz);
     }
 }
 
