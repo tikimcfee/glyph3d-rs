@@ -536,6 +536,15 @@ impl FrameBuffers {
 /// One world or HUD render-pass descriptor encoded by `StageCompositor::encode_pass`.
 type PassDesc<'a> = (&'a str, bool, wgpu::LoadOp<wgpu::Color>, &'a [Cmd]);
 
+/// Borrowed single-pass view shared by [`StageCompositor::render_inner`] and
+/// [`StageCompositor::render_batch`].
+#[derive(Clone, Copy)]
+struct PassRef<'a> {
+    target: &'a StageTarget<'a>,
+    frame: &'a ComposeFrame<'a>,
+    preserve_background: bool,
+}
+
 /// Accumulated GPU upload byte counts across sub-batches in [`StageCompositor::render_batch`].
 #[derive(Default)]
 struct BatchUploadTotals {
@@ -2438,32 +2447,96 @@ impl StageCompositor {
         (format, encoding, force_opaque)
     }
 
-    fn upload_pixel_rect(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single-texture allocation helper threading dimensions, format, encoding, opacity, and label"
+    )]
+    fn ensure_owned_single_texture(
+        &mut self,
+        gpu: &GpuContext,
+        id: u64,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        encoding: TextureEncoding,
+        force_opaque: bool,
+        label: &'static str,
+    ) {
+        let needs_alloc = self.owned_textures.get(&id).is_none_or(|o| {
+            o.imported
+                || o.width != width
+                || o.height != height
+                || o.single_format() != Some(format)
+        });
+        if needs_alloc {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.owned_textures.insert(
+                id,
+                OwnedTexture {
+                    backing: OwnedTextureBacking::Single { texture, format },
+                    width,
+                    height,
+                    imported: false,
+                },
+            );
+            self.textures.insert(
+                id,
+                RegisteredTexture {
+                    views: RegisteredViews::Single(view),
+                    encoding,
+                    force_opaque,
+                    bind_group: None,
+                },
+            );
+        } else if let Some(reg) = self.textures.get_mut(&id) {
+            reg.encoding = encoding;
+            reg.force_opaque = force_opaque;
+        }
+    }
+
+    fn write_texture_region(
         gpu: &GpuContext,
         texture: &wgpu::Texture,
-        rect: &glyph_port::PixelRectUpdate,
+        origin: (u32, u32),
+        size: (u32, u32),
+        stride: u32,
+        data: &[u8],
     ) {
-        let needed = (rect.stride as usize) * (rect.height as usize);
+        let needed = (stride as usize) * (size.1 as usize);
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
-                    x: rect.x,
-                    y: rect.y,
+                    x: origin.0,
+                    y: origin.1,
                     z: 0,
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &rect.data[..needed],
+            &data[..needed],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(rect.stride),
-                rows_per_image: Some(rect.height),
+                bytes_per_row: Some(stride),
+                rows_per_image: Some(size.1),
             },
             wgpu::Extent3d {
-                width: rect.width,
-                height: rect.height,
+                width: size.0,
+                height: size.1,
                 depth_or_array_layers: 1,
             },
         );
@@ -2494,74 +2567,29 @@ impl StageCompositor {
         }
         let (format, encoding, force_opaque) =
             Self::pixel_format_to_wgpu(frame.format, frame.premultiplied);
-        let needs_alloc = self.owned_textures.get(&id).is_none_or(|o| {
-            o.imported
-                || o.width != frame.width
-                || o.height != frame.height
-                || o.single_format() != Some(format)
-        });
-        if needs_alloc {
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("glyph-compose uploaded pixel surface"),
-                size: wgpu::Extent3d {
-                    width: frame.width,
-                    height: frame.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.owned_textures.insert(
-                id,
-                OwnedTexture {
-                    backing: OwnedTextureBacking::Single { texture, format },
-                    width: frame.width,
-                    height: frame.height,
-                    imported: false,
-                },
-            );
-            self.textures.insert(
-                id,
-                RegisteredTexture {
-                    views: RegisteredViews::Single(view),
-                    encoding,
-                    force_opaque,
-                    bind_group: None,
-                },
-            );
-        } else if let Some(reg) = self.textures.get_mut(&id) {
-            reg.encoding = encoding;
-            reg.force_opaque = force_opaque;
-        }
+        self.ensure_owned_single_texture(
+            gpu,
+            id,
+            frame.width,
+            frame.height,
+            format,
+            encoding,
+            force_opaque,
+            "glyph-compose uploaded pixel surface",
+        );
 
         if let Some(texture) = self
             .owned_textures
             .get(&id)
             .and_then(OwnedTexture::single_texture)
         {
-            gpu.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &frame.data[..needed],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(frame.stride),
-                    rows_per_image: Some(frame.height),
-                },
-                wgpu::Extent3d {
-                    width: frame.width,
-                    height: frame.height,
-                    depth_or_array_layers: 1,
-                },
+            Self::write_texture_region(
+                gpu,
+                texture,
+                (0, 0),
+                (frame.width, frame.height),
+                frame.stride,
+                &frame.data,
             );
             return true;
         }
@@ -2654,50 +2682,16 @@ impl StageCompositor {
                 return false;
             }
         } else {
-            let needs_alloc = self.owned_textures.get(&id).is_none_or(|o| {
-                o.imported
-                    || o.width != batch.width
-                    || o.height != batch.height
-                    || o.single_format() != Some(format)
-            });
-            if needs_alloc {
-                let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("glyph-compose uploaded tile surface"),
-                    size: wgpu::Extent3d {
-                        width: batch.width,
-                        height: batch.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                self.owned_textures.insert(
-                    id,
-                    OwnedTexture {
-                        backing: OwnedTextureBacking::Single { texture, format },
-                        width: batch.width,
-                        height: batch.height,
-                        imported: false,
-                    },
-                );
-                self.textures.insert(
-                    id,
-                    RegisteredTexture {
-                        views: RegisteredViews::Single(view),
-                        encoding,
-                        force_opaque,
-                        bind_group: None,
-                    },
-                );
-            } else if let Some(reg) = self.textures.get_mut(&id) {
-                reg.encoding = encoding;
-                reg.force_opaque = force_opaque;
-            }
+            self.ensure_owned_single_texture(
+                gpu,
+                id,
+                batch.width,
+                batch.height,
+                format,
+                encoding,
+                force_opaque,
+                "glyph-compose uploaded tile surface",
+            );
         }
 
         let Some(texture) = self
@@ -2708,7 +2702,14 @@ impl StageCompositor {
             return false;
         };
         for rect in &batch.rects {
-            Self::upload_pixel_rect(gpu, texture, rect);
+            Self::write_texture_region(
+                gpu,
+                texture,
+                (rect.x, rect.y),
+                (rect.width, rect.height),
+                rect.stride,
+                &rect.data,
+            );
         }
         true
     }
@@ -3024,13 +3025,24 @@ impl StageCompositor {
                 }
                 end += 1;
             }
+            let sub_refs: Vec<PassRef<'_>> = passes[start..end]
+                .iter()
+                .map(|p| PassRef {
+                    target: &p.target,
+                    frame: &p.frame,
+                    preserve_background: p.preserve_background,
+                })
+                .collect();
+            let min_ring_slots = (sub_refs.len() * 2).clamp(2, MAX_BATCH_SUB_PASSES * 2);
             self.render_sub_batch(
                 gpu,
-                &passes[start..end],
+                &sub_refs,
                 now,
                 &mut batch_stats,
                 &mut batch_sync,
                 &mut batch_upload,
+                false,
+                min_ring_slots,
             );
             start = end;
         }
@@ -3117,7 +3129,7 @@ impl StageCompositor {
     fn plan_batch_slice(
         &mut self,
         gpu: &GpuContext,
-        sub: &[StageBatchPass<'_>],
+        sub: &[PassRef<'_>],
         field_targets: &[FieldTargets],
         force_analytic: bool,
         now: Instant,
@@ -3145,7 +3157,7 @@ impl StageCompositor {
             let view_proj = pass.frame.camera.view_proj(viewport);
             let mut plan = self.plan(
                 gpu,
-                &pass.frame,
+                pass.frame,
                 viewport,
                 scale,
                 target_srgb,
@@ -3158,7 +3170,7 @@ impl StageCompositor {
                 }
             }
             if outlines {
-                self.plan_debug_overlays(&mut plan, &pass.frame, view_proj, viewport, target_srgb);
+                self.plan_debug_overlays(&mut plan, pass.frame, view_proj, viewport, target_srgb);
                 self.stats.draws = plan.draws.len() as u32;
                 self.stats.shape_instances = plan.shapes.len() as u32;
             }
@@ -3196,18 +3208,24 @@ impl StageCompositor {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared single/multi-pass render core threading state preservation and ring-slot sizing"
+    )]
     fn render_sub_batch(
         &mut self,
         gpu: &GpuContext,
-        sub: &[StageBatchPass<'_>],
+        sub: &[PassRef<'_>],
         now: Instant,
         batch_stats: &mut ComposeStats,
         batch_sync: &mut SyncStats,
         batch_upload: &mut BatchUploadTotals,
+        preserve_state: bool,
+        min_ring_slots: usize,
     ) {
         let field_targets: Vec<FieldTargets> = sub
             .iter()
-            .map(|p| self.ensure_pass_resources(gpu, &p.target, &p.frame))
+            .map(|p| self.ensure_pass_resources(gpu, p.target, p.frame))
             .collect();
 
         let epoch0 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
@@ -3216,6 +3234,8 @@ impl StageCompositor {
         let epoch1 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
         if epoch1 != epoch0 {
             self.return_prepared_plans(prepared);
+            // Coverage atlas wrapped mid-frame: reset to empty and replan once so every window
+            // and HUD layer references the same epoch.
             if let Some(cache) = self.glyph_cache.as_mut() {
                 cache.atlas.clear();
             }
@@ -3231,6 +3251,7 @@ impl StageCompositor {
                 if sub.len() > 1 {
                     // Combined batch exceeded full coverage-atlas capacity: flush each pass
                     // individually so every pass renders cleanly without dropping glyphs.
+                    let split_ring_slots = min_ring_slots.clamp(1, 2);
                     for i in 0..sub.len() {
                         self.render_sub_batch(
                             gpu,
@@ -3239,12 +3260,14 @@ impl StageCompositor {
                             batch_stats,
                             batch_sync,
                             batch_upload,
+                            preserve_state,
+                            split_ring_slots,
                         );
                     }
                     return;
                 }
                 log::warn!(
-                    "glyph-compose: batch pass exceeded glyph coverage atlas capacity; falling back to AnalyticSlug for this pass"
+                    "glyph-compose: frame exceeded glyph coverage atlas capacity; falling back to AnalyticSlug for this pass"
                 );
                 let (p3, s3, sync3, f3, c3) =
                     self.plan_batch_slice(gpu, sub, &field_targets, true, now);
@@ -3274,13 +3297,15 @@ impl StageCompositor {
             .glyph_texels_uploaded
             .saturating_add(added_texels);
 
-        // Double-buffer slots across submits so back-to-back batches never stall or overwrite
+        // Single-pass renders pass `min_ring_slots = 1` (preserving lazy 1-slot VRAM); batched
+        // multi-target submits request `>= 2` slots so consecutive batches never overwrite
         // in-flight buffers on Freedreno GLES 3.1 TBDR.
-        let need_slots = (sub.len() * 2).clamp(2, MAX_BATCH_SUB_PASSES * 2);
-        self.ensure_frame_slots(gpu, need_slots);
+        self.ensure_frame_slots(gpu, min_ring_slots);
         let ring_len = self.frame_slots.len();
         let base_slot = self.frame_slot_cursor % ring_len;
-        self.frame_slot_cursor = (base_slot + sub.len()) % ring_len;
+        if !preserve_state {
+            self.frame_slot_cursor = (base_slot + sub.len()) % ring_len;
+        }
 
         let overdraw = self.debug_overlay.overdraw;
         for (i, item) in prepared.iter().enumerate() {
@@ -3321,22 +3346,33 @@ impl StageCompositor {
                 .saturating_add(sync.bakes.len() as u32);
         }
 
-        if let (Some(last_pass), Some(last_prepared)) = (sub.last(), prepared.last()) {
-            self.stats = *batch_stats;
-            self.record_scene_dump(
-                &last_prepared.plan,
-                &last_pass.frame,
-                last_prepared.view_proj,
-                [last_pass.target.width, last_pass.target.height],
-            );
+        if !preserve_state {
+            if let (Some(last_pass), Some(last_prepared)) = (sub.last(), prepared.last()) {
+                self.stats = *batch_stats;
+                self.record_scene_dump(
+                    &last_prepared.plan,
+                    last_pass.frame,
+                    last_prepared.view_proj,
+                    [last_pass.target.width, last_pass.target.height],
+                );
+            }
         }
 
+        let encoder_label = if sub.len() == 1 && min_ring_slots == 1 {
+            "glyph-compose-frame"
+        } else {
+            "glyph-compose-batch"
+        };
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("glyph-compose-batch"),
+                label: Some(encoder_label),
             });
-        let profiler = gpu.profiler.as_ref();
+        let profiler = if preserve_state {
+            None
+        } else {
+            gpu.profiler.as_ref()
+        };
         if let Some(sync) = cache_sync {
             let query = profiler.map(|p| {
                 p.borrow()
@@ -3355,6 +3391,9 @@ impl StageCompositor {
             }
         }
 
+        // Skip empty passes so TBDR GPUs (Adreno/Apple) never pay a redundant GMEM<->DRAM
+        // load/store round-trip for a HUD-only or world-only frame; merge the colour clear into
+        // `stage_hud` when `plan.world` is empty and `plan.hud` is non-empty.
         for (i, (pass, item)) in sub.iter().zip(&prepared).enumerate() {
             let slot_idx = (base_slot + i) % ring_len;
             let first_load = if item.preserve_background && !overdraw {
@@ -3381,7 +3420,7 @@ impl StageCompositor {
                 self.encode_pass(
                     &mut encoder,
                     slot_idx,
-                    &pass.target,
+                    pass.target,
                     item.field_targets,
                     label,
                     is_hud,
@@ -3438,179 +3477,25 @@ impl StageCompositor {
         self.last_frame_bytes_uploaded = 0;
         self.last_terminal_fills_bytes_uploaded = 0;
         self.last_terminal_cached_bytes_uploaded = 0;
-        let overlay = self.debug_overlay;
-        let overdraw = overlay.overdraw;
-        let outlines = overlay.wireframe_bounds || overlay.hit_boxes || overlay.clip_boxes;
-        let field_targets = self.ensure_pass_resources(gpu, &target, frame);
-        let target_srgb = target.color_format.is_srgb();
-        let scale = if target.scale_factor > 0.0 {
-            target.scale_factor
-        } else {
-            1.0
-        };
-        let viewport = (target.width as f32 / scale, target.height as f32 / scale);
-        let view_proj = frame.camera.view_proj(viewport);
 
-        let mut plan = {
-            let epoch0 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-            let p1 = self.plan(gpu, frame, viewport, scale, target_srgb, false, now);
-            let epoch1 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-            if epoch1 != epoch0 {
-                self.return_plan(p1);
-                // Coverage atlas wrapped mid-frame: reset to empty and replan once so every window
-                // and HUD layer references the same epoch.
-                if let Some(cache) = self.glyph_cache.as_mut() {
-                    cache.atlas.clear();
-                }
-                let epoch2 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-                let p2 = self.plan(gpu, frame, viewport, scale, target_srgb, false, now);
-                let epoch3 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-                if epoch3 != epoch2 {
-                    self.return_plan(p2);
-                    // Single frame exceeded full coverage-atlas capacity: drop partial bakes and
-                    // render this frame via analytic Slug so no glyph is ever lost or clipped.
-                    if let Some(cache) = self.glyph_cache.as_mut() {
-                        cache.atlas.clear();
-                    }
-                    log::warn!(
-                        "glyph-compose: frame exceeded glyph coverage atlas capacity; falling back to AnalyticSlug for this frame"
-                    );
-                    self.plan(gpu, frame, viewport, scale, target_srgb, true, now)
-                } else {
-                    p2
-                }
-            } else {
-                p1
-            }
+        let pass = PassRef {
+            target: &target,
+            frame,
+            preserve_background,
         };
-        if overdraw {
-            for d in &mut plan.draws {
-                d.add_flags(FLAG_DEBUG_OVERDRAW);
-            }
-        }
-        if outlines {
-            self.plan_debug_overlays(&mut plan, frame, view_proj, viewport, target_srgb);
-            self.stats.draws = plan.draws.len() as u32;
-            self.stats.shape_instances = plan.shapes.len() as u32;
-        }
-        let _ = self.sync_glyphs(gpu, now);
-        let slot_idx = self.frame_slot_cursor % self.frame_slots.len();
-        if !preserve_state {
-            self.frame_slot_cursor = (slot_idx + 1) % self.frame_slots.len();
-        }
-        self.last_frame_bytes_uploaded = self.upload_slot(
+        let mut batch_stats = ComposeStats::default();
+        let mut batch_sync = SyncStats::default();
+        let mut batch_upload = BatchUploadTotals::default();
+        self.render_sub_batch(
             gpu,
-            slot_idx,
-            &plan,
-            view_proj,
-            viewport,
-            (target.width as f32, target.height as f32),
-            scale,
-            target_srgb,
-            overdraw,
+            &[pass],
+            now,
+            &mut batch_stats,
+            &mut batch_sync,
+            &mut batch_upload,
+            preserve_state,
+            1,
         );
-        self.prepare_textures(&gpu.device, &plan);
-        let plan_uses_cache = !plan.cached_cells.is_empty()
-            || plan
-                .world
-                .iter()
-                .any(|c| matches!(c, Cmd::TerminalCached { .. }));
-        let cache_sync = if plan_uses_cache {
-            self.glyph_cache
-                .as_mut()
-                .map(|c| c.atlas.take_bakes())
-                .filter(GlyphCacheSync::has_work)
-        } else {
-            None
-        };
-        if let Some(sync) = cache_sync.as_ref() {
-            self.stats.glyph_cache_bakes = sync.bakes.len() as u32;
-        }
-        if !preserve_state {
-            self.record_scene_dump(&plan, frame, view_proj, [target.width, target.height]);
-        }
-
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("glyph-compose-frame"),
-            });
-        // Overdraw heat accumulates over black so its brightness reads as layer count.
-        let clear = if overdraw {
-            wgpu::Color::BLACK
-        } else {
-            clear_color(frame.clear_color, target_srgb)
-        };
-        let profiler = if preserve_state {
-            None
-        } else {
-            gpu.profiler.as_ref()
-        };
-        if let Some(sync) = cache_sync {
-            let query = profiler.map(|p| {
-                p.borrow()
-                    .begin_pass_query("stage_glyph_bake", &mut encoder)
-            });
-            self.encode_glyph_bake_pass(
-                gpu,
-                &mut encoder,
-                &sync,
-                query
-                    .as_ref()
-                    .and_then(|q| q.render_pass_timestamp_writes()),
-            );
-            if let (Some(p), Some(q)) = (profiler, query) {
-                p.borrow().end_query(&mut encoder, q);
-            }
-        }
-        // Skip empty passes so TBDR GPUs (Adreno/Apple) never pay a redundant GMEM<->DRAM
-        // load/store round-trip for a HUD-only or world-only frame; merge the colour clear into
-        // `stage_hud` when `plan.world` is empty and `plan.hud` is non-empty.
-        let first_load = if preserve_background && !overdraw {
-            wgpu::LoadOp::Load
-        } else {
-            wgpu::LoadOp::Clear(clear)
-        };
-        let passes: [Option<PassDesc<'_>>; 2] = if !plan.world.is_empty() || plan.hud.is_empty() {
-            [
-                Some(("stage_world", false, first_load, &plan.world)),
-                (!plan.hud.is_empty()).then_some((
-                    "stage_hud",
-                    true,
-                    wgpu::LoadOp::Load,
-                    &plan.hud,
-                )),
-            ]
-        } else {
-            [Some(("stage_hud", true, first_load, &plan.hud)), None]
-        };
-        for (label, is_hud, load, cmds) in passes.into_iter().flatten() {
-            let query = profiler.map(|p| p.borrow().begin_pass_query(label, &mut encoder));
-            self.encode_pass(
-                &mut encoder,
-                slot_idx,
-                &target,
-                field_targets,
-                label,
-                is_hud,
-                load,
-                cmds,
-                query
-                    .as_ref()
-                    .and_then(|q| q.render_pass_timestamp_writes()),
-            );
-            if let (Some(p), Some(q)) = (profiler, query) {
-                p.borrow().end_query(&mut encoder, q);
-            }
-        }
-        if let Some(p) = profiler {
-            p.borrow_mut().resolve_queries(&mut encoder);
-        }
-        gpu.queue.submit(std::iter::once(encoder.finish()));
-        self.return_plan(plan);
-        if profiler.is_some() {
-            self.collect_gpu_timings(gpu);
-        }
 
         if let Some(prev) = saved_stats {
             self.stats = prev;
@@ -3624,6 +3509,11 @@ impl StageCompositor {
             }
             self.render_index = saved_render_index;
         } else {
+            self.stats = batch_stats;
+            self.last_terminal_sync_stats = batch_sync;
+            self.last_frame_bytes_uploaded = batch_upload.frame_bytes;
+            self.last_terminal_fills_bytes_uploaded = batch_upload.fills_bytes;
+            self.last_terminal_cached_bytes_uploaded = batch_upload.cached_bytes;
             self.evict_idle_terminals(now);
         }
     }

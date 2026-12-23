@@ -8687,3 +8687,68 @@ fn stage_quad_nv12_bt709_limited_full_and_external_planes_render_accurately() {
     assert_rgb(pixel(&buf_ext, blx, bly), [20, 180, 160], "ext NV12 teal");
     assert_rgb(pixel(&buf_ext, brx, bry), [255, 255, 255], "ext NV12 white");
 }
+
+#[test]
+fn single_pass_render_keeps_one_frame_slot_and_preserve_state_is_non_intrusive() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    assert_eq!(comp.frame_slots.len(), 1);
+
+    let (w, h) = (64u32, 64u32);
+    let color = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("single-slot test color"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&Default::default());
+    let depth_view = glyph_gpu::create_depth(&gpu.device, STAGE_DEPTH_FORMAT, w, h);
+    let make_target = || StageTarget {
+        color_view: &color_view,
+        depth_view: &depth_view,
+        color_format: OFFSCREEN_FORMAT,
+        width: w,
+        height: h,
+        scale_factor: 1.0,
+    };
+    let cam = ortho_camera();
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: [0.1, 0.2, 0.3, 1.0],
+        windows: &[],
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+
+    comp.render(&gpu, make_target(), &frame);
+    assert_eq!(
+        comp.frame_slots.len(),
+        1,
+        "single-pass render must keep lazy 1-slot frame_slots allocation"
+    );
+    let stats_after = comp.stats();
+    let index_after = comp.render_index;
+    let cursor_after = comp.frame_slot_cursor;
+
+    comp.render_inner(&gpu, make_target(), &frame, true, false, Instant::now());
+    assert_eq!(comp.frame_slots.len(), 1);
+    assert_eq!(comp.stats(), stats_after);
+    assert_eq!(comp.render_index, index_after);
+    assert_eq!(comp.frame_slot_cursor, cursor_after);
+
+    comp.render_batch(&gpu, &[StageBatchPass::new(make_target(), frame)]);
+    assert!(
+        comp.frame_slots.len() >= 2,
+        "render_batch must double-buffer frame_slots for TBDR safety"
+    );
+}

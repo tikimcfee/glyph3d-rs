@@ -163,14 +163,30 @@ mod tests {
             "aspect {}",
             font.aspect
         );
-        let mut out = Vec::new();
-        let n = font.push_text("Hi 3D", 0.0, 0.0, 16.0, [1.0; 4], None, 0.0, &mut out);
+        let metrics = font.metrics();
+        let mut slots = Vec::new();
+        let n = crate::batch::push_text_unified(
+            &mut font.atlas,
+            &metrics,
+            "Hi 3D",
+            0.0,
+            0.0,
+            16.0,
+            [1.0; 4],
+            None,
+            0.0,
+            0,
+            &mut slots,
+            None,
+        );
         assert_eq!(n, 4, "four inked glyphs, the space skipped");
-        assert!(out.iter().all(|g| g.slot != glyph_font::BLANK_SLOT));
+        assert!(slots.iter().all(|g| g.glyph_id() != glyph_font::BLANK_SLOT));
         // Truncation drops what does not fit.
         let adv = font.advance(16.0);
-        out.clear();
-        let n = font.push_text(
+        slots.clear();
+        let n = crate::batch::push_text_unified(
+            &mut font.atlas,
+            &metrics,
             "abcdef",
             0.0,
             0.0,
@@ -178,7 +194,9 @@ mod tests {
             [1.0; 4],
             Some(adv * 3.0),
             0.0,
-            &mut out,
+            0,
+            &mut slots,
+            None,
         );
         assert_eq!(n, 3);
     }

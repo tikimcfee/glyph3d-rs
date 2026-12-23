@@ -71,9 +71,7 @@ pub const HAZARD_BAR_HEIGHT_PX: f32 = 3.5;
 /// Default subtle translucent diagonal interior caution wash alpha (keeps text legible).
 pub const HAZARD_WASH_ALPHA: f32 = 0.09;
 
-/// `CellInstance::kind`: solid fill (panel, cell background, cursor, style line).
-pub const KIND_FILL: u32 = 0;
-/// `CellInstance::kind`: one Slug glyph from the font atlas.
+/// `CellInstance::kind`: one cached monochrome glyph tile from the coverage atlas.
 pub const KIND_GLYPH: u32 = 1;
 
 /// Default luminance-aware perceptual gamma applied to glyph coverage on sRGB targets
@@ -329,24 +327,13 @@ pub struct CellInstance {
     pub slot: u32,
     /// sRGB RGBA8 colour, red in the low byte (`term_cells::rgba` packing).
     pub color: u32,
-    /// [`KIND_FILL`] or [`KIND_GLYPH`].
+    /// [`KIND_GLYPH`] (cached coverage glyph tile).
     pub kind: u32,
     /// Local z bias.
     pub z: f32,
 }
 
 impl CellInstance {
-    #[must_use]
-    pub const fn fill(rect: [f32; 4], color: u32, z: f32) -> Self {
-        Self {
-            rect,
-            slot: 0,
-            color,
-            kind: KIND_FILL,
-            z,
-        }
-    }
-
     #[must_use]
     pub const fn glyph(rect: [f32; 4], slot: u32, color: u32, z: f32) -> Self {
         Self {
@@ -455,34 +442,6 @@ pub fn push_ui_rects(
             .iter()
             .map(|r| ShapeInstance::from_ui(r, dx, dy, z_base)),
     );
-}
-
-/// Default fraction of cell height occupied by a colour-emoji bitmap (matching
-/// `EmojiRasterWorker.js` and commit `70c4cb89`'s ~8% top/bottom breathing room).
-const EMOJI_HEIGHT_FRAC: f32 = 0.84;
-
-/// Fit a bitmap of native aspect ratio `tex_aspect` (`width / height`) centered and aspect-true
-/// inside `[box_x, box_y, box_w, box_h]`, preserving vertical breathing room without overflowing
-/// horizontally or vertically.
-#[must_use]
-fn fit_bitmap_rect_in_box(
-    box_x: f32,
-    box_y: f32,
-    box_w: f32,
-    box_h: f32,
-    tex_aspect: f32,
-) -> [f32; 4] {
-    let aspect = if tex_aspect.is_finite() && tex_aspect > 0.0 {
-        tex_aspect
-    } else {
-        1.0
-    };
-    let max_h = (box_h * EMOJI_HEIGHT_FRAC).max(0.0);
-    let fit_h = max_h.min(box_w / aspect).max(0.0);
-    let fit_w = fit_h * aspect;
-    let dx = 0.5 * (box_w - fit_w);
-    let dy = 0.5 * (box_h - fit_h);
-    [box_x + dx, box_y + dy, fit_w, fit_h]
 }
 
 /// Extract `(aspect, underline, strike)` cell metrics for `family` from `atlas`.
@@ -1232,16 +1191,6 @@ impl StageFont {
         true
     }
 
-    /// Native width/height aspect ratio of emoji bitmap cells (`1.0` without an emoji source).
-    #[must_use]
-    fn emoji_aspect(&self) -> f32 {
-        self.emoji_source
-            .as_ref()
-            .map(|s| s.cell_dims())
-            .filter(|&(w, h)| w > 0 && h > 0)
-            .map_or(1.0, |(w, h)| w as f32 / h as f32)
-    }
-
     /// Advance of one monospace column at `font_px` line height.
     #[must_use]
     pub fn advance(&self, font_px: f32) -> f32 {
@@ -1249,218 +1198,10 @@ impl StageFont {
     }
 
     /// Width in px of `text` at `font_px` using grapheme-cluster display columns (matching
-    /// [`Self::push_text`] and terminal wide/ZWJ/VS16/combining width rules).
+    /// [`push_text_unified`] and terminal wide/ZWJ/VS16/combining width rules).
     #[must_use]
     pub fn measure(&self, text: &str, font_px: f32) -> f32 {
         text_display_cols(text) as f32 * self.advance(font_px)
-    }
-
-    /// Append Slug / colour-emoji glyph instances for a text run with its top-left at `(x, y)` px,
-    /// in grid units of one px. Uses grapheme-cluster shaping (`FontAtlas::resolve_text`) so UI
-    /// chrome renders emojis, ZWJ/VS16/skin-tone/flag clusters, combining marks, and wide CJK
-    /// identically to terminals. Clusters past `max_width` are dropped. Returns the glyph count.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a text run's full placement: position, size, colour, clip width and layer"
-    )]
-    pub fn push_text(
-        &mut self,
-        text: &str,
-        x: f32,
-        y: f32,
-        font_px: f32,
-        color: [f32; 4],
-        max_width: Option<f32>,
-        z: f32,
-        out: &mut Vec<CellInstance>,
-    ) -> usize {
-        if font_px <= 0.0 || text.is_empty() {
-            return 0;
-        }
-        let adv = self.advance(font_px);
-        let color = pack_rgba(color);
-        let tex_aspect = self.emoji_aspect();
-        let glyphs = self
-            .atlas
-            .resolve_text(self.family, glyph_font::Face::Regular, text);
-        let mut n = 0;
-        for g in glyphs {
-            let col_x = g.col_offset as f32 * adv;
-            let span_w = f32::from(g.span_cols.max(1)) * adv;
-            if max_width.is_some_and(|m| col_x + span_w > m + 0.01) {
-                break;
-            }
-            let rect = if g.is_bitmap {
-                fit_bitmap_rect_in_box(x + col_x, y, span_w, font_px, tex_aspect)
-            } else {
-                [x + col_x, y, span_w, font_px]
-            };
-            out.push(CellInstance::glyph(rect, g.slot, color, z));
-            n += 1;
-        }
-        n
-    }
-
-    /// Append all texts of a `glyph-ui` list, offset by `(dx, dy)` and lifted by `z_base`.
-    pub fn push_ui_texts(
-        &mut self,
-        list: &UiDrawList,
-        dx: f32,
-        dy: f32,
-        z_base: f32,
-        out: &mut Vec<CellInstance>,
-    ) {
-        for t in &list.texts {
-            self.push_text(
-                &t.text,
-                t.pos[0] + dx,
-                t.pos[1] + dy,
-                t.font_px,
-                t.color,
-                t.max_width,
-                z_base + t.z * z::UI_SCALE + z::UI_TEXT_BIAS,
-                out,
-            );
-        }
-    }
-
-    /// Build a single terminal row's instances in grid units (cell fills, underline/strike lines,
-    /// and Slug ink — excluding the whole-panel background and cursor fill).
-    ///
-    /// Pass `block_cursor_col = Some(col)` when a visible block cursor sits on `row` so the glyph
-    /// underneath reads inverted against `screen.default_bg`, and `selection` when cells on `row`
-    /// carry an active text-selection highlight.
-    pub fn build_terminal_row(
-        &mut self,
-        screen: &Screen,
-        row: usize,
-        block_cursor_col: Option<usize>,
-        selection: Option<RowSelection>,
-        out: &mut Vec<CellInstance>,
-    ) {
-        self.build_terminal_row_fitted(screen, row, None, block_cursor_col, selection, out);
-    }
-
-    /// Like [`Self::build_terminal_row`], optionally fitting non-sprite outline glyphs to their
-    /// integer-pixel-snapped natural aspect ratio inside `cell_size` (preserving airy vertical
-    /// breathing room without stretching letters, while keeping box-drawing/block sprites full-cell
-    /// so adjacent rows tile seamlessly).
-    pub fn build_terminal_row_fitted(
-        &mut self,
-        screen: &Screen,
-        row: usize,
-        cell_size: Option<(f32, f32)>,
-        block_cursor_col: Option<usize>,
-        selection: Option<RowSelection>,
-        out: &mut Vec<CellInstance>,
-    ) {
-        // Compute vertical inset `(y_off, h_frac)` in cell units for non-sprite outline glyphs.
-        // Snapping height and offset to integer logical pixels keeps `CachedAtlas` and
-        // `AnalyticSlug` aligned pixel-for-pixel on integer cell grids.
-        let (glyph_y_off, glyph_h) = match cell_size {
-            Some((cw, ch)) if cw > 0.5 && ch > 0.5 && self.aspect > 0.0 => {
-                let nat_h = (cw / self.aspect).round().clamp(1.0, ch);
-                if nat_h + 0.5 < ch {
-                    let y_off_px = ((ch - nat_h) * 0.5).floor();
-                    (y_off_px / ch, nat_h / ch)
-                } else {
-                    (0.0, 1.0)
-                }
-            }
-            _ => (0.0, 1.0),
-        };
-
-        let cols = usize::from(screen.cols);
-        let default_bg_opaque = screen.default_bg | 0xFF00_0000;
-        let cells = screen
-            .cells
-            .get(row * cols..(row + 1) * cols)
-            .unwrap_or(&[]);
-        let sel_span = selection.and_then(|s| {
-            let (lo, hi) = snap_row_span_to_wide(cells, (s.start_col, s.end_col))?;
-            let bg = if (s.bg >> 24) == 0 {
-                s.bg | 0xFF00_0000
-            } else {
-                s.bg
-            };
-            let fg =
-                s.fg.map(|c| if (c >> 24) == 0 { c | 0xFF00_0000 } else { c });
-            Some((usize::from(lo), usize::from(hi), bg, fg))
-        });
-        let y = row as f32;
-        for (col, cell) in cells.iter().enumerate() {
-            let x = col as f32;
-            let span = f32::from(cell.width.max(1));
-            let selected = sel_span.is_some_and(|(lo, hi, _, _)| col >= lo && col < hi);
-            if selected {
-                if cell.width != 0 {
-                    let (_, _, sel_bg, _) = sel_span.expect("selected implies Some");
-                    out.push(CellInstance::fill([x, y, span, 1.0], sel_bg, z::TERM_FILL));
-                }
-            } else if cell.bg >> 24 != 0 && cell.bg != default_bg_opaque {
-                out.push(CellInstance::fill([x, y, span, 1.0], cell.bg, z::TERM_FILL));
-            }
-            if cell.width == 0 {
-                continue;
-            }
-            let mut fg = if selected {
-                sel_span
-                    .and_then(|(_, _, _, sel_fg)| sel_fg)
-                    .unwrap_or(cell.fg)
-            } else {
-                cell.fg
-            };
-            let custom_sel_fg = selected && sel_span.is_some_and(|(_, _, _, f)| f.is_some());
-            if !custom_sel_fg && cell.attrs & attrs::DIM != 0 {
-                let a = (fg >> 24) / 2;
-                fg = (fg & 0x00FF_FFFF) | (a << 24);
-            }
-            if block_cursor_col == Some(col) {
-                // Ink under a block cursor reads inverted.
-                fg = default_bg_opaque;
-            }
-            if attrs::underline(cell.attrs) != attrs::UNDERLINE_NONE {
-                let color = if cell.attrs & attrs::UNDERLINE_COLOR != 0 {
-                    cell.ul
-                } else {
-                    fg
-                };
-                let (top, h) = self.underline;
-                out.push(CellInstance::fill(
-                    [x, y + glyph_y_off + top * glyph_h, span, h * glyph_h],
-                    color,
-                    z::TERM_LINES,
-                ));
-            }
-            if cell.attrs & attrs::STRIKE != 0 {
-                let (top, h) = self.strike;
-                out.push(CellInstance::fill(
-                    [x, y + glyph_y_off + top * glyph_h, span, h * glyph_h],
-                    fg,
-                    z::TERM_LINES,
-                ));
-            }
-            if cell.attrs & attrs::CONCEAL != 0 {
-                continue;
-            }
-            let resolved = self.atlas.resolve_cell(self.family, screen, cell);
-            if resolved.slot != BLANK_SLOT {
-                let w = f32::from(resolved.span_cols.max(1));
-                let rect = if self.atlas.is_bitmap_slot(resolved.slot) {
-                    let (cw, ch) = cell_size
-                        .filter(|(cw, ch)| *cw > 0.5 && *ch > 0.5)
-                        .unwrap_or((self.aspect, 1.0));
-                    let [fx, fy, fw, fh] =
-                        fit_bitmap_rect_in_box(x * cw, y * ch, w * cw, ch, self.emoji_aspect());
-                    [fx / cw, fy / ch, fw / cw, fh / ch]
-                } else if self.atlas.is_sprite_slot(resolved.slot) {
-                    [x, y, w, 1.0]
-                } else {
-                    [x, y + glyph_y_off, w, glyph_h]
-                };
-                out.push(CellInstance::glyph(rect, resolved.slot, fg, z::TERM_INK));
-            }
-        }
     }
 }
 
@@ -1730,21 +1471,41 @@ mod tests {
     }
 
     #[test]
-    fn terminal_row_fitted_insets_outlines_and_keeps_sprites_full_cell() {
+    fn terminal_row_unified_insets_outlines_and_keeps_sprites_full_cell() {
         let dir = crate::fonts::find_bundled_fonts_dir().expect("bundled fonts");
         let mut font = crate::fonts::load_stage_font(Some(&dir)).expect("load stage font");
+        let metrics = font.metrics();
         let mut screen = Screen::new(4, 1);
         screen.row_mut(0)[0].content = 'H' as u32;
         screen.row_mut(0)[1].content = '│' as u32;
         screen.row_mut(0)[2].content = '█' as u32;
 
-        let mut out = Vec::new();
-        font.build_terminal_row_fitted(&screen, 0, Some((9.0, 20.0)), None, None, &mut out);
-        let glyphs: Vec<&CellInstance> = out.iter().filter(|c| c.kind == KIND_GLYPH).collect();
-        assert_eq!(glyphs.len(), 3, "H + box-drawing │ + block █");
+        let mut fills = Vec::new();
+        let mut lines = Vec::new();
+        let mut slots = Vec::new();
+        let mut cache = GlyphCacheAtlas::new(512, 512);
+        let mut cached = Vec::new();
+        let stats = build_terminal_row_unified(
+            &mut font.atlas,
+            &metrics,
+            &screen,
+            0,
+            (9.0, 20.0),
+            None,
+            None,
+            &mut fills,
+            &mut lines,
+            &mut slots,
+            Some((&mut cache, 1.0, &mut cached)),
+        );
+        assert_eq!(stats.cached_glyphs, 3, "H + box-drawing │ + block █");
+        assert_eq!(stats.field_slots, 0, "all 3 fit in CachedAtlas");
+        assert_eq!(cached[0].kind, KIND_GLYPH);
+        assert_eq!(cached[1].kind, KIND_GLYPH);
+        assert_eq!(cached[2].kind, KIND_GLYPH);
 
         // Outline glyph 'H' fits naturally inside the 20px cell with symmetric breathing room.
-        let h_rect = glyphs[0].rect;
+        let h_rect = cached[0].rect;
         assert!(
             h_rect[1] > 0.0 && h_rect[3] < 1.0,
             "outline rect {h_rect:?}"
@@ -1756,82 +1517,121 @@ mod tests {
         assert!((h_px - h_px.round()).abs() < 1e-4, "h_px={h_px}");
 
         // Box-drawing & block sprites stay full-cell [x, 0, 1, 1] so rows join with zero seams.
-        assert_eq!(glyphs[1].rect, [1.0, 0.0, 1.0, 1.0]);
-        assert_eq!(glyphs[2].rect, [2.0, 0.0, 1.0, 1.0]);
+        assert_eq!(cached[1].rect, [1.0, 0.0, 1.0, 1.0]);
+        assert_eq!(cached[2].rect, [2.0, 0.0, 1.0, 1.0]);
+
+        // Analytic mode emits all 3 glyphs into fixed-grid DerivedSlots.
+        let analytic = build_terminal_row_unified(
+            &mut font.atlas,
+            &metrics,
+            &screen,
+            0,
+            (9.0, 20.0),
+            None,
+            None,
+            &mut fills,
+            &mut lines,
+            &mut slots,
+            None,
+        );
+        assert_eq!(analytic.field_slots, 3);
+        assert_ne!(slots[0].glyph_id(), BLANK_SLOT);
+        assert_ne!(slots[1].glyph_id(), BLANK_SLOT);
+        assert_ne!(slots[2].glyph_id(), BLANK_SLOT);
+        assert_eq!(slots[3].glyph_id(), BLANK_SLOT);
     }
 
     #[test]
-    fn push_text_and_measure_support_emoji_zwj_cjk_and_aspect_true_centering() {
+    fn push_text_unified_and_measure_support_emoji_zwj_cjk_and_cache_overflow() {
         let dir = crate::fonts::find_bundled_fonts_dir().expect("bundled fonts");
         let mut font = crate::fonts::load_stage_font(Some(&dir)).expect("load stage font");
-        let emoji = font
-            .emoji_source()
-            .expect("bundled emoji sheet wired")
-            .cell_dims();
-        let emoji_aspect = emoji.0 as f32 / emoji.1 as f32;
+        let metrics = font.metrics();
+        assert!(font.emoji_source().is_some(), "bundled emoji sheet wired");
 
-        // Pure helper checks: wide box keeps EMOJI_HEIGHT_FRAC height; narrow box clamps to width.
-        let wide = fit_bitmap_rect_in_box(10.0, 20.0, 24.0, 22.0, emoji_aspect);
-        assert!((wide[3] - 22.0 * EMOJI_HEIGHT_FRAC).abs() < 1e-4);
-        assert!((wide[2] / wide[3] - emoji_aspect).abs() < 1e-4);
-        let dx_l = wide[0] - 10.0;
-        let dx_r = (10.0 + 24.0) - (wide[0] + wide[2]);
-        let dy_t = wide[1] - 20.0;
-        let dy_b = (20.0 + 22.0) - (wide[1] + wide[3]);
-        assert!((dx_l - dx_r).abs() < 1e-4 && dx_l > 0.5);
-        assert!((dy_t - dy_b).abs() < 1e-4 && dy_t > 1.0);
-
-        let narrow = fit_bitmap_rect_in_box(0.0, 0.0, 10.0, 22.0, emoji_aspect);
-        assert!((narrow[2] - 10.0).abs() < 1e-4);
-        assert!((narrow[2] / narrow[3] - emoji_aspect).abs() < 1e-4);
-        assert!(narrow[0].abs() < 1e-4 && narrow[1] > 0.0);
-
-        // Cluster-aware measure + push_text: "A"(1) + "🔥"(2) + "漢"(2) + "👨‍👩‍👧"(2) + "👍🏽"(2) = 9 cols.
+        // Cluster-aware measure + push_text_unified: "A"(1) + "🔥"(2) + "漢"(2) + "👨‍👩‍👧"(2) + "👍🏽"(2) = 9 cols.
         let sample = "A🔥漢👨\u{200D}👩\u{200D}👧👍🏽";
         let font_px = 20.0;
         let adv = font.advance(font_px);
         assert_eq!(glyph_font::text_display_cols(sample), 9);
         assert!((font.measure(sample, font_px) - 9.0 * adv).abs() < 1e-3);
 
-        let mut out = Vec::new();
-        let n = font.push_text(sample, 10.0, 30.0, font_px, [1.0; 4], None, 0.5, &mut out);
-        assert_eq!(n, 5, "five clusters emit five glyph instances: {out:?}");
-        assert!(!font.atlas.is_bitmap_slot(out[0].slot), "A is outline");
-        assert!(font.atlas.is_bitmap_slot(out[1].slot), "🔥 is bitmap");
-        assert!(!font.atlas.is_bitmap_slot(out[2].slot), "漢 is outline");
-        assert!(font.atlas.is_bitmap_slot(out[3].slot), "👨‍👩‍👧 is bitmap");
-        assert!(font.atlas.is_bitmap_slot(out[4].slot), "👍🏽 is bitmap");
-
-        // Every glyph stays strictly inside its column span and never overlaps the next cluster.
-        for pair in out.windows(2) {
-            let right = pair[0].rect[0] + pair[0].rect[2];
+        // Analytic mode: all 5 clusters emit non-overlapping DerivedSlots with exact column spans.
+        let mut slots = Vec::new();
+        let n = push_text_unified(
+            &mut font.atlas,
+            &metrics,
+            sample,
+            10.0,
+            30.0,
+            font_px,
+            [1.0; 4],
+            None,
+            0.5,
+            7,
+            &mut slots,
+            None,
+        );
+        assert_eq!(n, 5, "five clusters emit five glyph slots: {slots:?}");
+        assert_eq!(slots.len(), 5);
+        assert!(!font.atlas.is_bitmap_slot(slots[0].glyph_id()), "A outline");
+        assert!(font.atlas.is_bitmap_slot(slots[1].glyph_id()), "🔥 bitmap");
+        assert!(
+            !font.atlas.is_bitmap_slot(slots[2].glyph_id()),
+            "漢 outline"
+        );
+        assert!(font.atlas.is_bitmap_slot(slots[3].glyph_id()), "👨‍👩‍👧 bitmap");
+        assert!(font.atlas.is_bitmap_slot(slots[4].glyph_id()), "👍🏽 bitmap");
+        assert_eq!(
+            slots.iter().map(DerivedSlot::span_cols).collect::<Vec<_>>(),
+            vec![1, 2, 2, 2, 2]
+        );
+        for pair in slots.windows(2) {
+            let right = pair[0].x + pair[0].span_cols() as f32 * adv;
             assert!(
-                right <= pair[1].rect[0] + 1e-3,
+                right <= pair[1].x + 1e-3,
                 "adjacent glyphs overlapped: {:?} vs {:?}",
-                pair[0].rect,
-                pair[1].rect
+                pair[0],
+                pair[1]
             );
         }
-        // Bitmap glyphs preserve native aspect ratio and vertical breathing room.
-        for idx in [1usize, 3, 4] {
-            let r = out[idx].rect;
-            assert!(
-                (r[2] / r[3] - emoji_aspect).abs() < 1e-4,
-                "bitmap {idx} distorted: {r:?} (want aspect {emoji_aspect})"
-            );
-            assert!(r[1] > 30.0 + 0.5 && r[1] + r[3] < 30.0 + font_px - 0.5);
-        }
+
+        // CachedAtlas mode: monochrome outlines ("A", "漢") land in `cached_out`, while
+        // colour-emoji bitmaps ("🔥", "👨‍👩‍👧", "👍🏽") route into `slots` overflow.
+        slots.clear();
+        let mut cache = GlyphCacheAtlas::new(512, 512);
+        let mut cached_out = Vec::new();
+        let n_cached = push_text_unified(
+            &mut font.atlas,
+            &metrics,
+            sample,
+            10.0,
+            30.0,
+            font_px,
+            [1.0; 4],
+            None,
+            0.5,
+            7,
+            &mut slots,
+            Some((&mut cache, 1.0, &mut cached_out)),
+        );
+        assert_eq!(n_cached, 5);
+        assert_eq!(cached_out.len(), 2, "A and 漢 cached as monochrome tiles");
+        assert_eq!(
+            slots.len(),
+            3,
+            "3 colour-emoji clusters route to field overflow"
+        );
+        assert!(slots
+            .iter()
+            .all(|s| font.atlas.is_bitmap_slot(s.glyph_id())));
     }
 
     #[test]
-    fn terminal_row_fitted_centers_emoji_aspect_true() {
+    fn terminal_row_unified_routes_wide_emoji_to_field_overflow() {
         let dir = crate::fonts::find_bundled_fonts_dir().expect("bundled fonts");
         let mut font = crate::fonts::load_stage_font(Some(&dir)).expect("load stage font");
-        let emoji = font
-            .emoji_source()
-            .expect("bundled emoji sheet wired")
-            .cell_dims();
-        let emoji_aspect = emoji.0 as f32 / emoji.1 as f32;
+        let metrics = font.metrics();
+        assert!(font.emoji_source().is_some(), "bundled emoji sheet wired");
 
         let mut screen = Screen::new(6, 1);
         screen.row_mut(0)[0].content = 'A' as u32;
@@ -1848,25 +1648,53 @@ mod tests {
         };
 
         let cell = (12.0f32, 22.0f32);
-        let mut out = Vec::new();
-        font.build_terminal_row_fitted(&screen, 0, Some(cell), None, None, &mut out);
-        let fire = out
-            .iter()
-            .find(|c| c.kind == KIND_GLYPH && font.atlas.is_bitmap_slot(c.slot))
-            .expect("🔥 bitmap glyph emitted");
-        let px_w = fire.rect[2] * cell.0;
-        let px_h = fire.rect[3] * cell.1;
-        assert!(
-            (px_w / px_h - emoji_aspect).abs() < 1e-4,
-            "pixel aspect {} != {}",
-            px_w / px_h,
-            emoji_aspect
+        let mut fills = Vec::new();
+        let mut lines = Vec::new();
+        let mut slots = Vec::new();
+        let mut cache = GlyphCacheAtlas::new(512, 512);
+        let mut cached = Vec::new();
+
+        // CachedAtlas mode: outline 'A' caches in `cached[0]`, wide bitmap '🔥' routes to `slots[1]`.
+        let stats = build_terminal_row_unified(
+            &mut font.atlas,
+            &metrics,
+            &screen,
+            0,
+            cell,
+            None,
+            None,
+            &mut fills,
+            &mut lines,
+            &mut slots,
+            Some((&mut cache, 1.0, &mut cached)),
         );
-        // Symmetric top/bottom margin (~8% each) and centered horizontally across cols 1..3.
-        assert!(fire.rect[1] > 0.05 && fire.rect[1] + fire.rect[3] < 0.95);
-        let left_margin = fire.rect[0] - 1.0;
-        let right_margin = 3.0 - (fire.rect[0] + fire.rect[2]);
-        assert!((left_margin - right_margin).abs() < 1e-4 && left_margin > 0.05);
+        assert_eq!(stats.cached_glyphs, 1);
+        assert_eq!(stats.field_slots, 1);
+        assert_eq!(cached[0].kind, KIND_GLYPH);
+        assert_eq!(cached[1], CellInstance::zeroed());
+        assert_eq!(slots[0].glyph_id(), BLANK_SLOT);
+        assert!(font.atlas.is_bitmap_slot(slots[1].glyph_id()));
+        assert_eq!(slots[1].span_cols(), 2);
+        assert!((slots[1].x - cell.0).abs() < 1e-4);
+
+        // Analytic mode: both 'A' and '🔥' emit DerivedSlots with exact column spans.
+        let analytic = build_terminal_row_unified(
+            &mut font.atlas,
+            &metrics,
+            &screen,
+            0,
+            cell,
+            None,
+            None,
+            &mut fills,
+            &mut lines,
+            &mut slots,
+            None,
+        );
+        assert_eq!(analytic.field_slots, 2);
+        assert_eq!(slots[0].span_cols(), 1);
+        assert_eq!(slots[1].span_cols(), 2);
+        assert!(font.atlas.is_bitmap_slot(slots[1].glyph_id()));
     }
 
     #[test]

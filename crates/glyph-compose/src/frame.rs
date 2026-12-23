@@ -43,7 +43,7 @@ pub struct CellSelection {
     pub fg: Option<u32>,
 }
 
-/// Per-row selected column span and highlight colours passed into `StageFont::build_terminal_row`.
+/// Per-row selected column span and highlight colours passed into [`crate::batch::build_terminal_row_unified`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowSelection {
     pub start_col: u16,
