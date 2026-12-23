@@ -540,6 +540,21 @@ impl HostProvider {
             _ => false,
         }
     }
+
+    /// Whether Stage's host `Paste` keybind should read the host clipboard and forward
+    /// `SurfaceInput::Paste` to this provider (`Terminal`, `ExternalRing`, `RemoteStream`,
+    /// `RemoteMedia`). Nested Wayland apps manage clipboard via `wl_data_device`, and `Scene3D`
+    /// does not accept pasted text.
+    #[must_use]
+    pub const fn accepts_host_paste(&self) -> bool {
+        matches!(
+            self,
+            Self::Terminal(_)
+                | Self::ExternalRing(_)
+                | Self::RemoteStream(_)
+                | Self::RemoteMedia(_)
+        )
+    }
 }
 
 #[cfg(test)]

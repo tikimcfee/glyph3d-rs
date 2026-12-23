@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use glyph_port::remote::{validate_remote_addr, RemoteStreamClient, RemoteStreamEvent};
 use glyph_port::{
-    ColorSpace, CompositorMessage, ContentKind, ExternalTextureDesc, PixelBatch, PixelFormat,
-    RemotePacket, SurfaceMessage, SurfaceMeta, SurfaceProvider, DEFAULT_INFLIGHT_WINDOW_DESKTOP,
-    DEFAULT_SCALE_FP8, MAX_RING_DIM, MAX_SCALE_FP8, MIN_SCALE_FP8,
+    ColorSpace, CompositorMessage, ContentKind, ExternalTextureDesc, Modifiers, PixelBatch,
+    PixelFormat, RemotePacket, SurfaceInput, SurfaceMessage, SurfaceMeta, SurfaceProvider,
+    DEFAULT_INFLIGHT_WINDOW_DESKTOP, DEFAULT_SCALE_FP8, MAX_RING_DIM, MAX_SCALE_FP8, MIN_SCALE_FP8,
 };
 use glyph_wm::SurfaceId;
 
@@ -80,6 +80,9 @@ pub struct RemoteStreamProvider {
     awaiting_full: bool,
     dropped_max_ack: Option<u64>,
     connected: bool,
+    /// Keys currently depressed on this remote stream (`(id, logical_key, physical_code)`),
+    /// released synthetically on focus loss, hide, or close so remote peers never latch keys.
+    held_keys: Vec<(String, String, Option<String>)>,
     lifecycle: SurfaceLifecycle,
 }
 
@@ -117,6 +120,7 @@ impl RemoteStreamProvider {
             awaiting_full: false,
             dropped_max_ack: None,
             connected: false,
+            held_keys: Vec::new(),
             lifecycle: SurfaceLifecycle::new(),
         }
     }
@@ -216,6 +220,30 @@ impl RemoteStreamProvider {
         }
     }
 
+    /// Release all currently depressed keys synthetically so focus loss, hiding, or closing never
+    /// leaves latched keys on the remote peer.
+    fn release_held_keys(&mut self) {
+        if self.held_keys.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut self.held_keys);
+        if !self.connected || self.lifecycle.is_closed() {
+            return;
+        }
+        for (_, key, code) in held {
+            self.send(RemotePacket::Input {
+                event: SurfaceInput::Key {
+                    key,
+                    code,
+                    text: None,
+                    pressed: false,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                },
+            });
+        }
+    }
+
     fn record_dropped_ack(&mut self, ack: Option<u64>) {
         if let Some(a) = ack {
             self.dropped_max_ack = Some(self.dropped_max_ack.map_or(a, |cur| cur.max(a)));
@@ -311,6 +339,7 @@ impl RemoteStreamProvider {
                     if let Some(reason) = reason {
                         log::info!("glyph-host: remote stream {} closed: {reason}", self.addr);
                     }
+                    self.held_keys.clear();
                     self.lifecycle.mark_closed();
                 }
             }
@@ -428,6 +457,9 @@ impl SurfaceProvider for RemoteStreamProvider {
                 }
             }
             CompositorMessage::Visibility { visible, .. } => {
+                if !visible {
+                    self.release_held_keys();
+                }
                 if self.last_visible_sent != Some(visible) {
                     self.last_visible_sent = Some(visible);
                     if self.connected {
@@ -435,12 +467,38 @@ impl SurfaceProvider for RemoteStreamProvider {
                     }
                 }
             }
-            CompositorMessage::Input { event, .. } => self.send(RemotePacket::Input { event }),
+            CompositorMessage::Input { event, .. } => {
+                if let SurfaceInput::Key {
+                    ref key,
+                    ref code,
+                    pressed,
+                    ..
+                } = event
+                {
+                    let id = code.as_deref().unwrap_or(key.as_str());
+                    if pressed {
+                        if let Some(slot) = self.held_keys.iter_mut().find(|(k, _, _)| k == id) {
+                            slot.1.clone_from(key);
+                            slot.2.clone_from(code);
+                        } else {
+                            self.held_keys
+                                .push((id.to_owned(), key.clone(), code.clone()));
+                        }
+                    } else {
+                        self.held_keys.retain(|(k, _, _)| k != id);
+                    }
+                }
+                self.send(RemotePacket::Input { event });
+            }
             CompositorMessage::CloseRequested { .. } => {
+                self.release_held_keys();
                 self.send(RemotePacket::Close);
                 self.lifecycle.mark_closed_by_compositor();
             }
-            CompositorMessage::Focus { .. } => {}
+            CompositorMessage::Focus { focused: false, .. } => {
+                self.release_held_keys();
+            }
+            CompositorMessage::Focus { focused: true, .. } => {}
         }
     }
 
@@ -924,6 +982,134 @@ mod tests {
         assert!(
             RemoteStreamProvider::connect(SurfaceId(72), 702, "bogus", None, Arc::new(|| {}))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn remote_stream_releases_held_keys_on_blur_and_hide() {
+        let (client_sock, mut server_sock) = UnixStream::pair().expect("pair");
+        server_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wake_tx = Mutex::new(wake_tx);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = wake_tx.lock().expect("wake").send(());
+        });
+
+        let mut p = RemoteStreamProvider::from_unix_stream(
+            SurfaceId(90),
+            900,
+            client_sock,
+            "unix:blur-test".to_owned(),
+            Some("blur".to_owned()),
+            wake,
+        )
+        .expect("from_unix_stream");
+        // Wait for Connected event.
+        while !p.is_connected() {
+            let _ = wake_rx.recv_timeout(Duration::from_secs(5));
+            let _ = p.drain_client_events();
+        }
+
+        // Use an in-band `SurfaceInput::Paste` barrier (FIFO on the `input` lane, which drains
+        // strictly AFTER the `control` lane) so every prior `Visibility` and `Input` packet
+        // reaches `server_sock` deterministically with zero races or sleeps.
+        let mut barrier_seq = 0u64;
+        let mut flush_packets = |provider: &mut RemoteStreamProvider,
+                                 server: &mut UnixStream|
+         -> Vec<RemotePacket> {
+            barrier_seq += 1;
+            let tag = format!("__barrier_{barrier_seq}__");
+            provider.handle_message(CompositorMessage::Input {
+                surface: SurfaceId(90),
+                event: SurfaceInput::Paste(tag.clone()),
+            });
+            let mut pkts = Vec::new();
+            loop {
+                let pkt = read_packet(server).expect("read packet before barrier");
+                if matches!(&pkt, RemotePacket::Input { event: SurfaceInput::Paste(s) } if s == &tag)
+                {
+                    break;
+                }
+                pkts.push(pkt);
+            }
+            pkts
+        };
+
+        // Press KeyA and KeyB, release KeyB normally, then blur -> only KeyA releases synthetically.
+        let key_evt = |key: &str, code: &str, pressed: bool| CompositorMessage::Input {
+            surface: SurfaceId(90),
+            event: SurfaceInput::Key {
+                key: key.to_owned(),
+                code: Some(code.to_owned()),
+                text: pressed.then(|| key.to_owned()),
+                pressed,
+                repeat: false,
+                mods: Modifiers::default(),
+            },
+        };
+        p.handle_message(key_evt("a", "KeyA", true));
+        p.handle_message(key_evt("b", "KeyB", true));
+        p.handle_message(key_evt("b", "KeyB", false));
+        let _ = flush_packets(&mut p, &mut server_sock);
+
+        p.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(90),
+            focused: false,
+        });
+        let blur_pkts = flush_packets(&mut p, &mut server_sock);
+        assert_eq!(
+            blur_pkts,
+            vec![RemotePacket::Input {
+                event: SurfaceInput::Key {
+                    key: "a".to_owned(),
+                    code: Some("KeyA".to_owned()),
+                    text: None,
+                    pressed: false,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                }
+            }],
+            "Focus(false) must synthetically release only still-held KeyA"
+        );
+
+        // Second Focus(false) emits zero duplicate key releases.
+        p.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(90),
+            focused: false,
+        });
+        assert!(flush_packets(&mut p, &mut server_sock).is_empty());
+
+        // Press KeyC then hide via Visibility(false) -> KeyC released + Visibility(false) forwarded.
+        p.handle_message(key_evt("c", "KeyC", true));
+        let _ = flush_packets(&mut p, &mut server_sock);
+        p.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(90),
+            visible: false,
+        });
+        let hide_pkts = flush_packets(&mut p, &mut server_sock);
+        assert_eq!(
+            hide_pkts.len(),
+            2,
+            "expected release + Visibility(false): {hide_pkts:?}"
+        );
+        assert!(
+            hide_pkts.contains(&RemotePacket::Input {
+                event: SurfaceInput::Key {
+                    key: "c".to_owned(),
+                    code: Some("KeyC".to_owned()),
+                    text: None,
+                    pressed: false,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                }
+            }),
+            "Visibility(false) must synthetically release held KeyC: {hide_pkts:?}"
+        );
+        assert!(
+            hide_pkts.contains(&RemotePacket::Visibility { visible: false }),
+            "Visibility(false) must still be forwarded to the remote peer: {hide_pkts:?}"
         );
     }
 }

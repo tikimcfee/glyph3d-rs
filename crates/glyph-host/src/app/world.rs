@@ -16,17 +16,18 @@ use glam::Vec2;
 use winit::keyboard::KeyCode;
 
 use glyph_engine::glyph_scene::GlyphRenderer;
+use glyph_engine::repo::try_load_repo_from_prefetched_with_atlas;
 use glyph_engine::scene::FrameTarget;
 use glyph_engine::world::{
-    build_repo_world_scene, build_repo_world_scene_shared, build_world_blocks_scene,
-    build_world_blocks_scene_shared, load_default_world_atlas, world_mesh_instance,
-    EnvironmentMode, GlyphFieldMode, MeshInstance, WorldBlockSpec,
+    build_world_blocks_scene, build_world_blocks_scene_shared, load_default_world_atlas,
+    world_mesh_instance, EnvironmentMode, GlyphFieldMode, MeshInstance, WorldBlockSpec,
 };
-use glyph_engine::{GlyphScene, SceneLike, SceneRenderer};
+use glyph_engine::{repo_family_id, CameraMode, GlyphScene, SceneLike, SceneRenderer};
 use glyph_field_derived::DerivedPipelines;
 use glyph_gpu::budget::SlotHome;
 use glyph_gpu::gpu::GpuContext;
-use glyph_layout::repo::RepoLayoutMode;
+use glyph_layout::layout::GlyphArena;
+use glyph_layout::repo::{RepoLayoutMode, RepoParams, Strategy};
 use glyph_live_api::{
     HookKind, HostSnapshot, WorldInputSnapshot, WorldOutput, WorldPluginArc, WorldStatsSnapshot,
     WorldTreeFileBlock, WORLD_ENV_OFF, WORLD_LAYOUT_CARREL, WORLD_LAYOUT_LIBRARY,
@@ -37,7 +38,7 @@ use glyph_wm::OutputId;
 use super::StageApp;
 use crate::live::runtime::LiveGuestCodeSnapshot;
 use crate::live::tree::read_tree_source;
-use crate::providers::repo_scene::validate_stage_repo_dir;
+use crate::providers::repo_scene::walk_stage_repo;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WorldSource {
@@ -382,30 +383,96 @@ impl WorldFieldHost {
                     .as_ref()
                     .is_some_and(|(p, l, _)| p == &repo.path && *l == repo.layout);
                 if !already_failed {
-                    match validate_stage_repo_dir(Path::new(&canon)) {
-                        Ok(_) => {
-                            let layout_mode = match repo.layout {
-                                WORLD_LAYOUT_CARREL => RepoLayoutMode::Carrel,
-                                WORLD_LAYOUT_LIBRARY => RepoLayoutMode::Library,
-                                _ => RepoLayoutMode::Shelf,
-                            };
+                    let layout_mode = match repo.layout {
+                        WORLD_LAYOUT_CARREL => RepoLayoutMode::Carrel,
+                        WORLD_LAYOUT_LIBRARY => RepoLayoutMode::Library,
+                        _ => RepoLayoutMode::Shelf,
+                    };
+                    let field_mode = GlyphFieldMode::Derived;
+                    let params = RepoParams {
+                        field_mode,
+                        layout_mode,
+                        ..Default::default()
+                    };
+                    match walk_stage_repo(Path::new(&canon), params) {
+                        Ok((walked_dir, prefetched)) => {
                             let home = gpu.map(SlotHome::of);
-                            let built = match &self.shared {
-                                Some(shared) => build_repo_world_scene_shared(
-                                    Arc::clone(&shared.pipelines),
-                                    Arc::clone(&shared.atlas),
-                                    &canon,
-                                    layout_mode,
-                                    GlyphFieldMode::Derived,
-                                    home.as_ref(),
-                                ),
-                                None => build_repo_world_scene(
-                                    load_default_world_atlas(),
-                                    &canon,
-                                    layout_mode,
-                                    GlyphFieldMode::Derived,
-                                    home.as_ref(),
-                                ),
+                            let built: Result<GlyphScene, String> = match &self.shared {
+                                Some(shared) => {
+                                    let loaded: Result<_, String> = {
+                                        let mut atlas =
+                                            shared.atlas.lock().unwrap_or_else(|e| e.into_inner());
+                                        let family = repo_family_id(atlas.font_atlas());
+                                        let emoji = atlas.emoji_source().cloned();
+                                        try_load_repo_from_prefetched_with_atlas(
+                                            &walked_dir,
+                                            prefetched,
+                                            &params,
+                                            Strategy::Hyper,
+                                            home.as_ref(),
+                                            GlyphArena::new(),
+                                            None,
+                                            atlas.font_atlas_mut(),
+                                            family,
+                                            emoji.as_deref().map(|s| s.index()),
+                                        )
+                                        .map(|load| {
+                                            let trie = Arc::clone(&load.trie);
+                                            let slot_ink = load
+                                                .needs_slot_ink()
+                                                .then(|| atlas.slot_ink_table());
+                                            let staged = load.into_staged(
+                                                None,
+                                                slot_ink.as_deref().unwrap_or(&[]),
+                                            );
+                                            (staged, trie)
+                                        })
+                                    };
+                                    loaded.map(|(staged, trie)| {
+                                        let mut scene = GlyphScene::new_shared(
+                                            Arc::clone(&shared.pipelines),
+                                            Arc::clone(&shared.atlas),
+                                            trie,
+                                            staged,
+                                            CameraMode::Fly,
+                                            true,
+                                            field_mode,
+                                        );
+                                        scene.set_environment(EnvironmentMode::Ground, None);
+                                        scene
+                                    })
+                                }
+                                None => {
+                                    let mut atlas = load_default_world_atlas();
+                                    let emoji = atlas.emoji_source.clone();
+                                    try_load_repo_from_prefetched_with_atlas(
+                                        &walked_dir,
+                                        prefetched,
+                                        &params,
+                                        Strategy::Hyper,
+                                        home.as_ref(),
+                                        GlyphArena::new(),
+                                        None,
+                                        &mut atlas.font_atlas,
+                                        atlas.family,
+                                        emoji.as_deref().map(|s| s.index()),
+                                    )
+                                    .map(|load| {
+                                        let slot_ink =
+                                            load.needs_slot_ink().then(|| atlas.slot_ink_table());
+                                        let staged = load
+                                            .into_staged(None, slot_ink.as_deref().unwrap_or(&[]));
+                                        let mut scene = GlyphScene::new(
+                                            atlas,
+                                            staged,
+                                            CameraMode::Fly,
+                                            true,
+                                            field_mode,
+                                        );
+                                        scene.set_environment(EnvironmentMode::Ground, None);
+                                        scene
+                                    })
+                                }
                             };
                             match built {
                                 Ok(scene) => {

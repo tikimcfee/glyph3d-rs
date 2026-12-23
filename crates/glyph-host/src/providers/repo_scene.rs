@@ -18,10 +18,7 @@ use glyph_engine::{
 use glyph_field_derived::DerivedPipelines;
 use glyph_gpu::budget::SlotHome;
 use glyph_gpu::gpu::GpuContext;
-use glyph_layout::repo::{
-    PrefetchedRepo, RepoLayoutMode, RepoParams, Strategy, MAX_FILE_BYTES, SKIP_DIRS,
-    SOURCE_EXTENSIONS,
-};
+use glyph_layout::repo::{PrefetchedRepo, RepoLayoutMode, RepoParams, Strategy};
 use glyph_port::{
     CompositorMessage, ContentKind, ExternalTextureDesc, MouseButton, SurfaceInput, SurfaceMessage,
     SurfaceMeta, SurfaceProvider,
@@ -54,14 +51,6 @@ pub const STAGE_REPO_WALK_LIMITS: RepoWalkLimits = RepoWalkLimits {
     max_bytes: MAX_STAGE_REPO_BYTES,
     max_dirs: MAX_STAGE_REPO_DIRS,
 };
-
-/// Summary counts returned by [`validate_stage_repo_dir`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RepoPreflightStats {
-    pub source_files: usize,
-    pub source_bytes: u64,
-    pub dirs_visited: usize,
-}
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -162,8 +151,17 @@ pub fn default_stage_repo_params() -> RepoParams {
 }
 
 /// Single-pass path-policy guard + bounded filesystem walk + parallel UTF-8 file read
+/// using Stage's default [`STAGE_REPO_WALK_LIMITS`] and `$HOME`.
+pub fn walk_stage_repo(
+    dir: &Path,
+    params: RepoParams,
+) -> Result<(PathBuf, PrefetchedRepo), String> {
+    let home = env_home_dir();
+    walk_stage_repo_with_limits(dir, home.as_deref(), params, STAGE_REPO_WALK_LIMITS)
+}
+
+/// Single-pass path-policy guard + bounded filesystem walk + parallel UTF-8 file read
 /// returning `(canonical_dir, PrefetchedRepo)` with zero redundant directory traversal.
-#[cfg(test)]
 pub fn walk_stage_repo_with_limits(
     dir: &Path,
     home: Option<&Path>,
@@ -174,99 +172,6 @@ pub fn walk_stage_repo_with_limits(
     let prefetched = walk_only_prefetched_with_limits(&canon, params, limits)
         .map_err(format_stage_walk_error)?;
     Ok((canon, prefetched))
-}
-
-/// Validate a target directory before launching Stage's 3D Repo loader:
-/// - rejects non-directories, filesystem root (`/`), and `$HOME` outright;
-/// - performs a fast metadata-only bounded walk enforcing [`MAX_STAGE_REPO_FILES`],
-///   [`MAX_STAGE_REPO_BYTES`], and [`MAX_STAGE_REPO_DIRS`] before HyperLayout runs.
-pub fn validate_stage_repo_dir(dir: &Path) -> Result<RepoPreflightStats, String> {
-    let home = env_home_dir();
-    validate_stage_repo_dir_with_limits(
-        dir,
-        home.as_deref(),
-        MAX_STAGE_REPO_FILES,
-        MAX_STAGE_REPO_BYTES,
-        MAX_STAGE_REPO_DIRS,
-    )
-}
-
-/// Parameterized version of [`validate_stage_repo_dir`] for deterministic unit tests.
-pub fn validate_stage_repo_dir_with_limits(
-    dir: &Path,
-    home: Option<&Path>,
-    max_files: usize,
-    max_bytes: u64,
-    max_dirs: usize,
-) -> Result<RepoPreflightStats, String> {
-    let canon = validate_stage_repo_path_with_home(dir, home)?;
-
-    let mut stats = RepoPreflightStats::default();
-    let mut stack: Vec<PathBuf> = vec![canon.clone()];
-    while let Some(current) = stack.pop() {
-        let rd = match std::fs::read_dir(&current) {
-            Ok(rd) => rd,
-            Err(_) => continue,
-        };
-        stats.dirs_visited += 1;
-        if stats.dirs_visited > max_dirs {
-            return Err(format!(
-                "repo '{}' exceeds Stage preflight limit (>{max_dirs} directories) — open a narrower repository subdirectory",
-                canon.display()
-            ));
-        }
-        for entry in rd.flatten() {
-            let file_name_os = entry.file_name();
-            let Some(name) = file_name_os.to_str() else {
-                continue;
-            };
-            if name.starts_with('.') && name != ".github" {
-                continue;
-            }
-            let ft = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(_) => continue,
-            };
-            if ft.is_dir() {
-                if SKIP_DIRS.contains(&name) {
-                    continue;
-                }
-                stack.push(entry.path());
-            } else if ft.is_file() {
-                let Some((_, ext)) = name.rsplit_once('.') else {
-                    continue;
-                };
-                let ext_lower = ext.to_ascii_lowercase();
-                if !SOURCE_EXTENSIONS.contains(&ext_lower.as_str()) {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let len = meta.len();
-                if len > MAX_FILE_BYTES {
-                    continue;
-                }
-                stats.source_files += 1;
-                stats.source_bytes = stats.source_bytes.saturating_add(len);
-                if stats.source_files > max_files {
-                    return Err(format!(
-                        "repo '{}' exceeds Stage preflight limit (>{max_files} source files) — open a narrower repository subdirectory",
-                        canon.display()
-                    ));
-                }
-                if stats.source_bytes > max_bytes {
-                    let max_mib = max_bytes / (1024 * 1024);
-                    return Err(format!(
-                        "repo '{}' exceeds Stage preflight limit (>{max_mib} MiB of source text) — open a narrower repository subdirectory",
-                        canon.display()
-                    ));
-                }
-            }
-        }
-    }
-
-    Ok(stats)
 }
 
 /// Resolve the default repository directory for interactive `+Repo` / `SpawnRepoScene`:
@@ -2006,60 +1911,100 @@ mod tests {
         std::fs::write(repo.join("src").join("b.rs"), "fn b() {}\n").expect("write b.rs");
         std::fs::write(repo.join("src").join("ignored.bin"), [0u8; 64]).expect("write bin");
         std::fs::write(repo.join("target").join("gen.rs"), "fn skip() {}\n").expect("write target");
+        let params = default_stage_repo_params();
 
         // Filesystem root is always refused.
-        let root_err = validate_stage_repo_dir_with_limits(
+        let root_err = walk_stage_repo_with_limits(
             Path::new("/"),
             Some(&fake_home),
-            MAX_STAGE_REPO_FILES,
-            MAX_STAGE_REPO_BYTES,
-            MAX_STAGE_REPO_DIRS,
+            params,
+            STAGE_REPO_WALK_LIMITS,
         )
-        .expect_err("filesystem root must be refused");
+        .err()
+        .expect("filesystem root must be refused");
         assert!(
             root_err.contains("filesystem root"),
             "unexpected: {root_err}"
         );
 
         // $HOME is always refused even if it contains source files.
-        let home_err = validate_stage_repo_dir_with_limits(
+        let home_err = walk_stage_repo_with_limits(
             &fake_home,
             Some(&fake_home),
-            MAX_STAGE_REPO_FILES,
-            MAX_STAGE_REPO_BYTES,
-            MAX_STAGE_REPO_DIRS,
+            params,
+            STAGE_REPO_WALK_LIMITS,
         )
-        .expect_err("home directory must be refused");
+        .err()
+        .expect("home directory must be refused");
         assert!(
             home_err.contains("home directory"),
             "unexpected: {home_err}"
         );
 
         // Normal repo passes and skips `target/` and `.bin`.
-        let ok = validate_stage_repo_dir_with_limits(&repo, Some(&fake_home), 10, 1024, 10)
-            .expect("normal small repo must pass preflight");
-        assert_eq!(ok.source_files, 2);
-        assert_eq!(ok.source_bytes, 20);
+        let (_, ok) = walk_stage_repo_with_limits(
+            &repo,
+            Some(&fake_home),
+            params,
+            RepoWalkLimits {
+                max_files: 10,
+                max_bytes: 1024,
+                max_dirs: 10,
+            },
+        )
+        .expect("normal small repo must pass preflight");
+        assert_eq!(ok.walk.files.len(), 2);
+        assert_eq!(ok.walk.total_bytes, 20);
 
         // File-count cap triggers fast Err.
-        let files_err = validate_stage_repo_dir_with_limits(&repo, Some(&fake_home), 1, 1024, 10)
-            .expect_err("exceeding max_files must return Err");
+        let files_err = walk_stage_repo_with_limits(
+            &repo,
+            Some(&fake_home),
+            params,
+            RepoWalkLimits {
+                max_files: 1,
+                max_bytes: 1024,
+                max_dirs: 10,
+            },
+        )
+        .err()
+        .expect("exceeding max_files must return Err");
         assert!(
             files_err.contains("source files"),
             "unexpected: {files_err}"
         );
 
         // Byte-count cap triggers fast Err.
-        let bytes_err = validate_stage_repo_dir_with_limits(&repo, Some(&fake_home), 10, 15, 10)
-            .expect_err("exceeding max_bytes must return Err");
+        let bytes_err = walk_stage_repo_with_limits(
+            &repo,
+            Some(&fake_home),
+            params,
+            RepoWalkLimits {
+                max_files: 10,
+                max_bytes: 15,
+                max_dirs: 10,
+            },
+        )
+        .err()
+        .expect("exceeding max_bytes must return Err");
         assert!(
             bytes_err.contains("preflight limit"),
             "unexpected: {bytes_err}"
         );
 
         // Dir-count cap triggers fast Err.
-        let dirs_err = validate_stage_repo_dir_with_limits(&repo, Some(&fake_home), 10, 1024, 1)
-            .expect_err("exceeding max_dirs must return Err");
+        let dirs_err = walk_stage_repo_with_limits(
+            &repo,
+            Some(&fake_home),
+            params,
+            RepoWalkLimits {
+                max_files: 10,
+                max_bytes: 1024,
+                max_dirs: 1,
+            },
+        )
+        .err()
+        .expect("exceeding max_dirs must return Err");
         assert!(dirs_err.contains("directories"), "unexpected: {dirs_err}");
     }
 

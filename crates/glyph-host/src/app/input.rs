@@ -932,7 +932,8 @@ impl StageApp {
         }
     }
 
-    /// Queue an asynchronous OS clipboard paste into the focused terminal surface.
+    /// Queue an asynchronous OS clipboard paste into the focused paste-capable surface
+    /// (`Terminal`, `ExternalRing`, `RemoteStream`, or `RemoteMedia`).
     pub(super) fn handle_host_paste(&mut self) {
         let Some(win_id) = self.wm.seat.keyboard_focus else {
             return;
@@ -940,11 +941,47 @@ impl StageApp {
         let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
             return;
         };
-        if matches!(
-            self.providers.get(&surface),
-            Some(HostProvider::Terminal(_))
-        ) {
+        if self
+            .providers
+            .get(&surface)
+            .is_some_and(HostProvider::accepts_host_paste)
+        {
             self.queue_clipboard_paste(PasteTarget::Surface(surface), ClipboardTarget::Clipboard);
+        }
+    }
+
+    /// Whether Stage should intercept `cmd` as a host keybind for the current focus target.
+    ///
+    /// - `Copy` is intercepted for Stage UI text inputs and terminals (Wayland/remote apps keep
+    ///   their own copy shortcuts).
+    /// - `Paste` is intercepted for Stage UI text inputs and any provider supporting wire
+    ///   `SurfaceInput::Paste` (`Terminal`, `ExternalRing`, `RemoteStream`, `RemoteMedia`), while
+    ///   nested Wayland GUI apps keep `wl_data_device` shortcuts and `Scene3D` is unaffected.
+    /// - `ContentZoom*` passes through to a focused Wayland app whenever no Stage overlay, chrome
+    ///   modal, or Overview intercepts keyboard focus.
+    pub(super) fn should_intercept_keybind(
+        &self,
+        cmd: &HostKeyCommand,
+        ui_text_focused: bool,
+    ) -> bool {
+        let focused_provider = self
+            .wm
+            .seat
+            .keyboard_focus
+            .and_then(|win_id| self.wm.windows.get(&win_id))
+            .and_then(|win| self.providers.get(&win.surface));
+        match cmd {
+            HostKeyCommand::Copy => {
+                ui_text_focused
+                    || focused_provider.is_some_and(|p| matches!(p, HostProvider::Terminal(_)))
+            }
+            HostKeyCommand::Paste => {
+                ui_text_focused || focused_provider.is_some_and(HostProvider::accepts_host_paste)
+            }
+            HostKeyCommand::ContentZoomIn
+            | HostKeyCommand::ContentZoomOut
+            | HostKeyCommand::ContentZoomReset => !self.should_pass_zoom_to_wayland(),
+            _ => true,
         }
     }
 
@@ -1696,26 +1733,8 @@ impl StageApp {
         let guide_blocked_by_settings_search =
             !self.guide.is_search_focused() && self.settings.is_search_focused();
         let ui_text_focused = self.active_ui_text_target().is_some();
-        let focused_is_terminal = self
-            .wm
-            .seat
-            .keyboard_focus
-            .and_then(|win_id| self.wm.windows.get(&win_id))
-            .and_then(|win| self.providers.get(&win.surface))
-            .is_some_and(|p| matches!(p, HostProvider::Terminal(_)));
         let looked_up = code.and_then(|c| self.keybinds.lookup_command(c, mods));
-        // Only intercept `Copy`/`Paste` keybinds when a Stage UI text field or a Stage terminal
-        // owns focus so nested Wayland GUI apps keep their own `Ctrl+Shift+C/V` shortcuts.
-        // Pass `ContentZoom*` chords through to a focused Wayland app whenever no Stage overlay,
-        // chrome modal, or Overview intercepts keyboard focus.
-        let zoom_passes_to_wayland = self.should_pass_zoom_to_wayland();
-        let keybind = looked_up.filter(|cmd| match cmd {
-            HostKeyCommand::Copy | HostKeyCommand::Paste => ui_text_focused || focused_is_terminal,
-            HostKeyCommand::ContentZoomIn
-            | HostKeyCommand::ContentZoomOut
-            | HostKeyCommand::ContentZoomReset => !zoom_passes_to_wayland,
-            _ => true,
-        });
+        let keybind = looked_up.filter(|cmd| self.should_intercept_keybind(cmd, ui_text_focused));
         let view = KeyView {
             pressed,
             repeat: event.repeat,
@@ -2856,5 +2875,135 @@ mod tests {
         );
         assert!(app.screens.needs_redraw(out_a));
         assert_eq!(app.screens.redraw_requests(out_b), req_b_sel);
+    }
+
+    #[test]
+    fn host_paste_intercepts_external_remote_and_media_surfaces_but_preserves_wayland() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use glyph_port::{SurfaceMeta, SurfacePortResponse};
+        use glyph_wayland::{ClientId, SurfaceKey};
+        use glyph_wm::SurfaceId;
+
+        use crate::input::HostKeyCommand;
+
+        let dir = crate::app::control::tests::private_dir("host-paste-providers");
+        let mut app = crate::app::control::tests::test_app(&dir.0);
+        let out_a = *app.wm.outputs.keys().next().expect("output A");
+        let ws_a = app.wm.outputs[&out_a].active_workspace;
+
+        // 1. ExternalRing: Paste intercepted and forwarded via SurfacePortResponse::Input(Paste).
+        let ring_sid = app.alloc_surface_id();
+        let ring_tex = app.alloc_texture_id();
+        let ring = crate::providers::ExternalRingProvider::new(
+            ring_sid,
+            SurfaceId(1),
+            ring_tex,
+            SurfaceMeta::default(),
+        );
+        let (ring_win, _) = app
+            .register_provider_window_split(
+                HostProvider::ExternalRing(Box::new(ring)),
+                Some(ws_a),
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("register ExternalRing");
+        app.wm.dispatch(WmAction::FocusWindow(ring_win));
+        assert!(app.should_intercept_keybind(&HostKeyCommand::Paste, false));
+        assert!(!app.should_intercept_keybind(&HostKeyCommand::Copy, false));
+        app.route_surface_events(vec![(
+            ring_sid,
+            SurfaceInput::Paste("hello ring".to_owned()),
+        )]);
+        if let Some(HostProvider::ExternalRing(r)) = app.providers.get_mut(&ring_sid) {
+            assert!(r.take_responses().contains(&SurfacePortResponse::Input {
+                event: SurfaceInput::Paste("hello ring".to_owned()),
+            }));
+        }
+
+        // 2. RemoteStream: Paste intercepted, Copy not intercepted.
+        let (rs_client, _rs_server) = UnixStream::pair().expect("pair");
+        let rs_sid = app.alloc_surface_id();
+        let rs_tex = app.alloc_texture_id();
+        let rs = crate::providers::RemoteStreamProvider::from_unix_stream(
+            rs_sid,
+            rs_tex,
+            rs_client,
+            "unix:paste".to_owned(),
+            Some("paste".to_owned()),
+            Arc::new(|| {}),
+        )
+        .expect("remote stream");
+        let (rs_win, _) = app
+            .register_provider_window_split(
+                HostProvider::RemoteStream(Box::new(rs)),
+                Some(ws_a),
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("register RemoteStream");
+        app.wm.dispatch(WmAction::FocusWindow(rs_win));
+        assert!(app.should_intercept_keybind(&HostKeyCommand::Paste, false));
+        assert!(!app.should_intercept_keybind(&HostKeyCommand::Copy, false));
+
+        // 3. RemoteMedia: Paste intercepted, Copy not intercepted.
+        let (ctrl_c, _ctrl_s) = UnixStream::pair().expect("ctrl pair");
+        let (data_c, _data_s) = UnixStream::pair().expect("data pair");
+        let media_sid = app.alloc_surface_id();
+        let media_tex = app.alloc_texture_id();
+        let media = crate::media::RemoteMediaProvider::from_split_streams(
+            media_sid,
+            media_tex,
+            ctrl_c,
+            data_c,
+            Box::new(glyph_media::RawBgraCodec::new()),
+            "media:peer/stage.desk.v1".to_owned(),
+            Some("desk".to_owned()),
+            Arc::new(|| {}),
+        )
+        .expect("remote media");
+        let (media_win, _) = app
+            .register_provider_window_split(
+                HostProvider::RemoteMedia(Box::new(media)),
+                Some(ws_a),
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("register RemoteMedia");
+        app.wm.dispatch(WmAction::FocusWindow(media_win));
+        assert!(app.should_intercept_keybind(&HostKeyCommand::Paste, false));
+        assert!(!app.should_intercept_keybind(&HostKeyCommand::Copy, false));
+
+        // 4. Wayland: Paste MUST NOT be intercepted (preserves wl_data_device shortcuts).
+        let wl_sid = app.alloc_surface_id();
+        let wl_tex = app.alloc_texture_id();
+        let wl = crate::providers::WaylandSurfaceProvider::new(
+            wl_sid,
+            SurfaceKey {
+                client: ClientId(7),
+                object_id: 3,
+            },
+            wl_tex,
+            "app".to_owned(),
+            "org.example.App".to_owned(),
+            Instant::now(),
+        );
+        let (wl_win, _) = app
+            .register_provider_window_split(
+                HostProvider::Wayland(Box::new(wl)),
+                Some(ws_a),
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("register Wayland");
+        app.wm.dispatch(WmAction::FocusWindow(wl_win));
+        assert!(
+            !app.should_intercept_keybind(&HostKeyCommand::Paste, false),
+            "nested Wayland surfaces must keep their own wl_data_device Paste shortcut"
+        );
+        assert!(!app.should_intercept_keybind(&HostKeyCommand::Copy, false));
     }
 }

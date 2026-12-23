@@ -1060,10 +1060,13 @@ impl StageApp {
         delta: MouseScrollDelta,
     ) {
         self.clear_hovered_terminal_link();
-        let (dx, dy) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => (x, y),
-            MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 24.0, p.y as f32 / 24.0),
-        };
+        let scale = self
+            .screens
+            .get(output_id)
+            .map(|s| s.scale_factor)
+            .or_else(|| self.wm.outputs.get(&output_id).map(|o| o.scale_factor))
+            .unwrap_or(1.0);
+        let (dx, dy) = crate::input::logical_scroll_delta(delta, scale);
         let pt = self
             .cursor_pos
             .get(&window_id)

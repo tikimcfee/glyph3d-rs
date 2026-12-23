@@ -24,6 +24,29 @@ const ORBIT_SENSITIVITY_RAD_PER_PX: f32 = 0.0065;
 const MIN_PITCH_RAD: f32 = -1.45;
 const MAX_PITCH_RAD: f32 = 1.45;
 
+fn normalize_scroll_scale(scale_factor: f32) -> f32 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.max(0.5)
+    } else {
+        1.0
+    }
+}
+
+/// Convert a raw winit [`MouseScrollDelta`] into DPI-normalized logical scroll units:
+/// `LineDelta` passes through unchanged; physical `PixelDelta` divides by `24.0 * scale_factor`
+/// so 2× Retina trackpads scroll at the same logical speed as 1× displays.
+#[must_use]
+pub fn logical_scroll_delta(delta: MouseScrollDelta, scale_factor: f32) -> (f32, f32) {
+    let scale = normalize_scroll_scale(scale_factor);
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (x, y),
+        MouseScrollDelta::PixelDelta(p) => {
+            let denom = 24.0 * scale;
+            (p.x as f32 / denom, p.y as f32 / denom)
+        }
+    }
+}
+
 /// Normalized vertical scroll wheel input preserving exact trackpad logical pixels vs discrete
 /// mouse-wheel line notches. Positive values scroll **down** (increasing `ScrollState::offset_px`
 /// for top-anchored lists and documents).
@@ -38,11 +61,7 @@ impl VerticalWheel {
     /// output's `scale_factor`.
     #[must_use]
     pub fn from_winit(delta: MouseScrollDelta, scale_factor: f32) -> Self {
-        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-            scale_factor.max(0.5)
-        } else {
-            1.0
-        };
+        let scale = normalize_scroll_scale(scale_factor);
         match delta {
             MouseScrollDelta::PixelDelta(p) => Self::Pixels(-(p.y as f32) / scale),
             MouseScrollDelta::LineDelta(_, y) => Self::Lines(-y),
@@ -1995,5 +2014,25 @@ mod tests {
             tracker.effective_macos_option_as_alt_for_os(MacosOptionAsAlt::Right, true),
             OptionAsAlt::True
         );
+    }
+
+    #[test]
+    fn logical_scroll_delta_normalizes_retina_pixel_delta_by_scale_factor() {
+        use winit::dpi::PhysicalPosition;
+
+        let line = MouseScrollDelta::LineDelta(1.5, -3.0);
+        assert_eq!(logical_scroll_delta(line, 1.0), (1.5, -3.0));
+        assert_eq!(logical_scroll_delta(line, 2.0), (1.5, -3.0));
+
+        // Same logical gesture produces 2x physical pixels on a 2.0x Retina output and must
+        // normalize to the exact same logical scroll units as 1.0x.
+        let phys_1x = MouseScrollDelta::PixelDelta(PhysicalPosition::new(24.0, -48.0));
+        let phys_2x = MouseScrollDelta::PixelDelta(PhysicalPosition::new(48.0, -96.0));
+        assert_eq!(logical_scroll_delta(phys_1x, 1.0), (1.0, -2.0));
+        assert_eq!(logical_scroll_delta(phys_2x, 2.0), (1.0, -2.0));
+
+        // Invalid / non-positive scale falls back safely to 1.0.
+        assert_eq!(logical_scroll_delta(phys_1x, 0.0), (1.0, -2.0));
+        assert_eq!(logical_scroll_delta(phys_1x, f32::NAN), (1.0, -2.0));
     }
 }
