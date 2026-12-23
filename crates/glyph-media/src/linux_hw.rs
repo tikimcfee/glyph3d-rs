@@ -17,6 +17,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use super::nvenc_ffi::NvencSession;
 use super::{
     CodecId, DecodedSurface, EncodedUnit, MediaDecoder, MediaDecoderConfig, MediaEncoder,
     MediaEncoderConfig, MediaFrameInput,
@@ -376,13 +377,15 @@ impl SharedLinuxVideoContext {
     }
 }
 
-/// Linux shared-context hardware video encoder scaffold implementing [`MediaEncoder`].
+/// Linux shared-context hardware video encoder implementing [`MediaEncoder`] via `dlopen` NVENC
+/// 12.2 (`libcuda.so.1` + `libnvidia-encode.so.1`) on one refcounted shared primary CUDA context.
 pub struct LinuxHwEncoder {
     ctx: Arc<SharedLinuxVideoContext>,
     codec: CodecId,
     configured: bool,
     cfg: Option<MediaEncoderConfig>,
     force_idr: bool,
+    nvenc: Option<NvencSession>,
 }
 
 impl LinuxHwEncoder {
@@ -401,6 +404,7 @@ impl LinuxHwEncoder {
             configured: false,
             cfg: None,
             force_idr: true,
+            nvenc: None,
         }
     }
 
@@ -413,6 +417,7 @@ impl LinuxHwEncoder {
 
 impl Drop for LinuxHwEncoder {
     fn drop(&mut self) {
+        self.nvenc = None;
         if self.configured {
             self.ctx.active_sessions.fetch_sub(1, Ordering::AcqRel);
         }
@@ -441,6 +446,23 @@ impl MediaEncoder for LinuxHwEncoder {
                 self.ctx.caps.cuda_primary_ctx_present,
             ));
         }
+        // Only open a live NVENC CUDA session when NVENC libraries are actually present on this host
+        // (keeps synthetic capability unit tests 100% GPU-free while opening real NVENC when live).
+        let need_reopen = self.nvenc.as_ref().is_none_or(|s| {
+            s.config().codec_id != cfg.codec_id
+                || s.config().width != cfg.width
+                || s.config().height != cfg.height
+                || s.config().target_fps != cfg.target_fps
+        });
+        if self.ctx.caps.nvenc_lib_present && self.ctx.caps.cuda_primary_ctx_present {
+            if need_reopen {
+                self.nvenc = None;
+                self.nvenc = Some(NvencSession::open(cfg.clone())?);
+            } else if let Some(sess) = self.nvenc.as_mut() {
+                sess.reconfigure_bitrate(cfg.bitrate_kbps)?;
+                sess.request_idr();
+            }
+        }
         if !self.configured {
             self.ctx.active_sessions.fetch_add(1, Ordering::AcqRel);
             self.configured = true;
@@ -458,20 +480,33 @@ impl MediaEncoder for LinuxHwEncoder {
         if bitrate_kbps == 0 {
             return Err("bitrate_kbps must be > 0".to_owned());
         }
+        if let Some(sess) = self.nvenc.as_mut() {
+            sess.reconfigure_bitrate(bitrate_kbps)?;
+        }
         cfg.bitrate_kbps = bitrate_kbps;
         Ok(())
     }
 
     fn request_idr(&mut self) {
         self.force_idr = true;
+        if let Some(sess) = self.nvenc.as_mut() {
+            sess.request_idr();
+        }
     }
 
-    fn encode(&mut self, _frame: &MediaFrameInput) -> Result<Vec<EncodedUnit>, String> {
+    fn encode(&mut self, frame: &MediaFrameInput) -> Result<Vec<EncodedUnit>, String> {
         if !self.configured {
             return Err("LinuxHwEncoder not configured".to_owned());
         }
+        if let Some(sess) = self.nvenc.as_mut() {
+            if self.force_idr {
+                sess.request_idr();
+                self.force_idr = false;
+            }
+            return sess.encode(frame);
+        }
         Err(format!(
-            "LinuxHwEncoder ({:?}, shared_ctx={}, sessions={}) bitstream submission requires live Vulkan Video encode queue / NVENC session binding; use DirtyTiles or CustomFleetCodec for software fallback",
+            "LinuxHwEncoder ({:?}, shared_ctx={}, sessions={}) requires NVENC (`libnvidia-encode.so.1` + `libcuda.so.1`) for live bitstream encoding; use DirtyTiles or CustomFleetCodec for software fallback",
             self.ctx.backend,
             self.ctx.context_id,
             self.ctx.active_sessions(),
@@ -572,7 +607,7 @@ impl MediaDecoder for LinuxHwDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{MediaColorInfo, UnitFlags};
+    use crate::{MediaColorInfo, UnitFlags};
 
     #[test]
     fn linux_hw_scaffold_shares_context_counts_sessions_and_reports_unimplemented_decode() {
@@ -654,5 +689,68 @@ mod tests {
             Arc::ptr_eq(&ctx_a, &ctx_b),
             "all windows must share ONE single host context (never per-window CUDA contexts)"
         );
+    }
+
+    #[test]
+    #[ignore = "exercises live NVIDIA NVENC 12.2 H.264 and HEVC hardware encoding"]
+    fn linux_hw_live_nvenc_encodes_h264_and_hevc_annex_b_with_reconfigure() {
+        for codec in [CodecId::H264AnnexB, CodecId::HevcAnnexB] {
+            let mut enc = LinuxHwEncoder::new(codec);
+            let cfg = MediaEncoderConfig {
+                codec_id: codec,
+                width: 1280,
+                height: 720,
+                color_info: MediaColorInfo::Bt709Limited,
+                target_fps: 60,
+                bitrate_kbps: 8_000,
+                max_gop_frames: 120,
+            };
+            enc.configure(cfg).expect("NVENC configure");
+
+            let mut bgra = vec![0u8; 1280 * 720 * 4];
+            for i in 0..8u32 {
+                for (px_idx, chunk) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    chunk[0] = ((px_idx + i as usize * 17) & 0xff) as u8;
+                    chunk[1] = ((px_idx / 1280 + i as usize * 31) & 0xff) as u8;
+                    chunk[2] = 0x40;
+                    chunk[3] = 0xff;
+                }
+                if i == 4 {
+                    enc.reconfigure_bitrate(12_000)
+                        .expect("dynamic bitrate reconfigure");
+                    enc.request_idr();
+                }
+                let frame = MediaFrameInput::BgraCpu {
+                    width: 1280,
+                    height: 720,
+                    stride: 1280 * 4,
+                    pts_us: u64::from(i) * 16_666,
+                    data: bgra.clone(),
+                };
+                let units = enc.encode(&frame).expect("NVENC encode");
+                assert_eq!(units.len(), 1);
+                let u = &units[0];
+                assert_eq!(u.codec_id, codec);
+                assert!(u.payload.starts_with(&[0, 0, 0, 1]), "Annex-B start code");
+                if i == 0 || i == 4 {
+                    assert!(u.flags.is_idr(), "frame {i} must be IDR for {codec:?}");
+                }
+            }
+
+            // Also verify NV12 input format switch works cleanly on the same session.
+            let nv12 = MediaFrameInput::Nv12Cpu {
+                width: 1280,
+                height: 720,
+                y_stride: 1280,
+                uv_stride: 1280,
+                color_info: MediaColorInfo::Bt709Limited,
+                pts_us: 200_000,
+                y_plane: vec![128u8; 1280 * 720],
+                uv_plane: vec![128u8; 1280 * 360],
+            };
+            let units = enc.encode(&nv12).expect("NVENC NV12 encode");
+            assert_eq!(units.len(), 1);
+            assert!(units[0].payload.starts_with(&[0, 0, 0, 1]));
+        }
     }
 }

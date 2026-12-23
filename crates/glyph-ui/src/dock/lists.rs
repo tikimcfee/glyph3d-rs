@@ -421,7 +421,7 @@ impl Painter<'_> {
         self.y += GROUPS_HEADER_H + 4.0;
     }
 
-    /// Lightweight calm Machine section header (`▾ ● WORKSTATION  local  [+]`).
+    /// Lightweight calm Machine section header (`▾ ● WORKSTATION  [DESK] [VIRT] [+]`).
     fn machine_row(&mut self, rect: [f32; 4], entry: &DockHiddenTerminalEntry) {
         let t = self.theme;
         let folded = entry.machine.unwrap_or(false);
@@ -461,6 +461,42 @@ impl Painter<'_> {
                 border_width: 0.0,
             },
         );
+        if online && !entry.is_local {
+            if row.right - row.left >= 148.0 {
+                self.end_button(
+                    &mut row,
+                    EndButton {
+                        id: join_prefix_str("dock:stream_virtual:", &entry.termd_id),
+                        label: "VIRT",
+                        max_px: self.caption_px,
+                        wide: true,
+                        ink: Ink {
+                            fill: t.bg_raised.with_alpha(0.50),
+                            border: Color([0.0; 4]),
+                            text: t.text_muted.with_alpha(0.92),
+                        },
+                        border_width: 0.0,
+                    },
+                );
+            }
+            if row.right - row.left >= 110.0 {
+                self.end_button(
+                    &mut row,
+                    EndButton {
+                        id: join_prefix_str("dock:stream_desk:", &entry.termd_id),
+                        label: "DESK",
+                        max_px: self.caption_px,
+                        wide: true,
+                        ink: Ink {
+                            fill: t.accent.with_alpha(0.18),
+                            border: Color([0.0; 4]),
+                            text: t.accent.with_alpha(0.95),
+                        },
+                        border_width: 0.0,
+                    },
+                );
+            }
+        }
 
         let w = (row.right - row.left).max(0.0);
         if w <= 8.0 {

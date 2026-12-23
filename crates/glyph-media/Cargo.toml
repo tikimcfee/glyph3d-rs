@@ -1,0 +1,23 @@
+[package]
+name = "glyph-media"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+description = "UI-free codec-agnostic video wire protocol, hardware codecs (VideoToolbox / dlopen NVENC), KVM keymap, and desktop snapshot framing."
+
+[dependencies]
+glyph-port = { path = "../glyph-port" }
+local-sock = { path = "../local-sock" }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.10", features = ["v0_3_49"] }
+
+[lints]
+workspace = true

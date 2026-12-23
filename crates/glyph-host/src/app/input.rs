@@ -202,12 +202,89 @@ impl StageApp {
         let Some(out) = self.outputs.get_mut(&output_id) else {
             return;
         };
-        if out.cursor == Some(icon) {
+        if out.cursor == Some(icon) && out.custom_cursor_hash.is_none() && !out.cursor_hidden {
             return;
         }
         if let Some(screen) = self.screens.get(output_id) {
+            if out.cursor_hidden {
+                screen.window.set_cursor_visible(true);
+                out.cursor_hidden = false;
+            }
             screen.window.set_cursor(icon);
             out.cursor = Some(icon);
+            out.custom_cursor_hash = None;
+        }
+    }
+
+    pub(super) fn set_output_remote_cursor(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+        output_id: OutputId,
+        host: &str,
+        shape: &crate::media::RemoteCursorShape,
+    ) {
+        let Some(out) = self.outputs.get_mut(&output_id) else {
+            return;
+        };
+        let eff_hash = if shape.width == 0 || shape.height == 0 {
+            0
+        } else {
+            shape.hash
+        };
+        if out
+            .custom_cursor_hash
+            .as_ref()
+            .is_some_and(|(h, cur)| h == host && *cur == eff_hash)
+        {
+            return;
+        }
+        let Some(screen) = self.screens.get(output_id) else {
+            return;
+        };
+        let key = (host.to_owned(), eff_hash);
+        if shape.width == 0 || shape.height == 0 {
+            if !out.cursor_hidden {
+                screen.window.set_cursor_visible(false);
+                out.cursor_hidden = true;
+            }
+            out.cursor = None;
+            out.custom_cursor_hash = Some(key);
+            return;
+        }
+        let custom = if let Some(cached) = self.remote_custom_cursors.get(&key) {
+            Some(cached.clone())
+        } else if let Some(el) = event_loop {
+            winit::window::CustomCursor::from_rgba(
+                shape.rgba.clone(),
+                shape.width,
+                shape.height,
+                shape.hotspot_x,
+                shape.hotspot_y,
+            )
+            .ok()
+            .map(|src| {
+                let cc = el.create_custom_cursor(src);
+                if self.remote_custom_cursors.len() >= 32 {
+                    self.remote_custom_cursors.clear();
+                }
+                self.remote_custom_cursors.insert(key.clone(), cc.clone());
+                cc
+            })
+        } else {
+            None
+        };
+        if out.cursor_hidden {
+            screen.window.set_cursor_visible(true);
+            out.cursor_hidden = false;
+        }
+        if let Some(cc) = custom {
+            screen.window.set_cursor(winit::window::Cursor::Custom(cc));
+            out.cursor = None;
+            out.custom_cursor_hash = Some(key);
+        } else {
+            screen.window.set_cursor(CursorIcon::Default);
+            out.cursor = Some(CursorIcon::Default);
+            out.custom_cursor_hash = None;
         }
     }
 
@@ -325,6 +402,38 @@ impl StageApp {
             }
             HostKeyCommand::SpawnInGroup(key) => {
                 let _ = self.spawn_in_group(&key);
+            }
+            HostKeyCommand::ConnectRemoteStream(uri) => {
+                match self.connect_remote_stream(&uri, None) {
+                    Ok(_) => {
+                        self.diagnostics.record(
+                            "info",
+                            "desk",
+                            format!("connecting stream '{uri}'"),
+                        );
+                    }
+                    Err(err) => {
+                        let tag = if uri.contains("/virtual") {
+                            "VIRT ERR"
+                        } else {
+                            "DESK ERR"
+                        };
+                        self.record_diagnostic_error("desk", tag, err);
+                    }
+                }
+            }
+            HostKeyCommand::ToggleRemoteAudioMute => {
+                self.desk_audio_muted = !self.desk_audio_muted;
+                for client in self.desk_audio.values() {
+                    client.set_muted(self.desk_audio_muted);
+                }
+                let label = if self.desk_audio_muted {
+                    "AUDIO MUTED"
+                } else {
+                    "AUDIO ON"
+                };
+                self.diagnostics.record("info", "desk", label.to_owned());
+                self.screens.mark_redraw_all();
             }
             HostKeyCommand::TogglePerfHud => {
                 let mut next = self.debug_overlay;
@@ -1304,7 +1413,7 @@ impl StageApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(wid) = window_id {
-                    self.on_cursor_moved(output_id, wid, (position.x, position.y));
+                    self.on_cursor_moved(event_loop, output_id, wid, (position.x, position.y));
                 }
             }
             WindowEvent::CursorLeft { .. } => {

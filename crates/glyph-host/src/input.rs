@@ -104,6 +104,10 @@ pub enum HostKeyCommand {
     },
     /// Spawn a new shell inside a local or remote `ns@host` group key.
     SpawnInGroup(String),
+    /// Connect a remote desktop, media, data, or 3D scene stream (`desk://`, `media://`, `data://`, `scene://`).
+    ConnectRemoteStream(String),
+    /// Toggle mute on active remote desktop audio streams (`stage.desk.rt/v1`).
+    ToggleRemoteAudioMute,
     /// Toggle the native `glyph-ui` performance & telemetry HUD (`Mod+F1`).
     TogglePerfHud,
     /// Open or close the native floating Stage Settings window (`Mod+,`).

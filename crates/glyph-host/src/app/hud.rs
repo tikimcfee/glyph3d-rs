@@ -118,7 +118,32 @@ impl StageApp {
                         host: Some(h.name.clone()),
                     },
                 });
+                dynamic.push(PaletteCommand {
+                    label: format!("Stream Desktop from {}", h.name),
+                    shortcut: "desk".to_owned(),
+                    command: HostKeyCommand::ConnectRemoteStream(format!("desk://{}", h.name)),
+                });
+                dynamic.push(PaletteCommand {
+                    label: format!("Stream Virtual Monitor from {}", h.name),
+                    shortcut: "virt".to_owned(),
+                    command: HostKeyCommand::ConnectRemoteStream(format!(
+                        "desk://{}/virtual",
+                        h.name
+                    )),
+                });
             }
+        }
+        if !self.desk_audio.is_empty() {
+            let label = if self.desk_audio_muted {
+                "Unmute Remote Desktop Audio".to_owned()
+            } else {
+                "Mute Remote Desktop Audio".to_owned()
+            };
+            dynamic.push(PaletteCommand {
+                label,
+                shortcut: "audio".to_owned(),
+                command: HostKeyCommand::ToggleRemoteAudioMute,
+            });
         }
         for info in self.launcher.list_running() {
             dynamic.push(running_app_command(&info));
@@ -341,6 +366,20 @@ impl StageApp {
                             mode: Some(mode),
                             host: Some(host),
                         },
+                    );
+                }
+                DockAction::StreamDesk(host) => {
+                    self.dispatch_host_key_command(
+                        event_loop,
+                        output_id,
+                        HostKeyCommand::ConnectRemoteStream(format!("desk://{host}")),
+                    );
+                }
+                DockAction::StreamVirtual(host) => {
+                    self.dispatch_host_key_command(
+                        event_loop,
+                        output_id,
+                        HostKeyCommand::ConnectRemoteStream(format!("desk://{host}/virtual")),
                     );
                 }
                 DockAction::StopGroup(key) => {

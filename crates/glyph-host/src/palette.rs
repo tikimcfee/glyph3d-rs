@@ -80,6 +80,8 @@ pub fn categorize_command(command: &HostKeyCommand, label: &str) -> PaletteCateg
         | HostKeyCommand::SplitTerminalHorizontal
         | HostKeyCommand::OpenSpawnModal { .. }
         | HostKeyCommand::SpawnInGroup(_)
+        | HostKeyCommand::ConnectRemoteStream(_)
+        | HostKeyCommand::ToggleRemoteAudioMute
         | HostKeyCommand::StopGroup(_) => PaletteCategory::FleetAndTerminals,
         HostKeyCommand::Wm(WmAction::FocusWindow(_))
             if label.starts_with("Agent:") || label.starts_with("Jump:") =>

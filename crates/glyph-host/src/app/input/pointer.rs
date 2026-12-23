@@ -28,6 +28,7 @@ use crate::settings::SettingsOutcome;
 impl StageApp {
     pub(super) fn on_cursor_moved(
         &mut self,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         window_id: WinitWindowId,
         position: (f64, f64),
@@ -105,7 +106,7 @@ impl StageApp {
                     true
                 }
                 MotionStage::Hover => {
-                    self.hover_motion(output_id, pt);
+                    self.hover_motion(event_loop, output_id, pt);
                     true
                 }
             };
@@ -246,7 +247,12 @@ impl StageApp {
 
     /// Hover over popups, windows, title bars, the dock and the canvas: pointer focus and the
     /// cursor. Borrows last frame's HUD regions instead of cloning their draw lists.
-    fn hover_motion(&mut self, output_id: OutputId, pt: Vec2) {
+    fn hover_motion(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+        output_id: OutputId,
+        pt: Vec2,
+    ) {
         let Some((viewport, camera)) = self
             .screens
             .get(output_id)
@@ -300,6 +306,8 @@ impl StageApp {
         let over_empty_cue_btn = !over_popup
             && dock_cursor.is_none()
             && self.empty_viewport_cue_hit(output_id, pt).is_some();
+        let mut remote_cursor: Option<(String, crate::media::RemoteCursorShape)> = None;
+        let mut remote_cursor_unchanged = false;
         let icon = if let Some(icon) = dock_cursor {
             icon
         } else if over_empty_cue_btn || over_terminal_link {
@@ -320,12 +328,37 @@ impl StageApp {
                         CursorIcon::Default
                     }
                 }
+                Some(HostProvider::RemoteMedia(m)) => {
+                    if let Some(shape) = m.cursor_shape() {
+                        let host = m.remote_host().unwrap_or("");
+                        let eff_hash = if shape.width == 0 || shape.height == 0 {
+                            0
+                        } else {
+                            shape.hash
+                        };
+                        let already_active = self
+                            .outputs
+                            .get(&output_id)
+                            .and_then(|o| o.custom_cursor_hash.as_ref())
+                            .is_some_and(|(h, cur)| h == host && *cur == eff_hash);
+                        if already_active {
+                            remote_cursor_unchanged = true;
+                        } else {
+                            remote_cursor = Some((host.to_owned(), shape.clone()));
+                        }
+                    }
+                    CursorIcon::Default
+                }
                 _ => CursorIcon::Default,
             }
         } else {
             CursorIcon::Default
         };
-        self.set_output_cursor(output_id, icon);
+        if let Some((ref host, ref shape)) = remote_cursor {
+            self.set_output_remote_cursor(event_loop, output_id, host, shape);
+        } else if !remote_cursor_unchanged {
+            self.set_output_cursor(output_id, icon);
+        }
         if !res.surface_events.is_empty() {
             // `route_surface_events` drains terminal side effects (including selection drags) and
             // marks redraw only when visible state actually mutated; passive cursor travel over an

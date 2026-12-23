@@ -261,6 +261,26 @@ pub fn parse_au(bytes: &[u8], codec_id: CodecId, gop_id: u32) -> Result<EncodedU
     })
 }
 
+/// Capability name for physical desktop KVM video + input (`latest_wins` + `paired_control`).
+pub const CAP_DESK_SCREEN: &str = "stage.desk.screen/v1";
+/// Capability name for on-demand virtual monitor KVM (`latest_wins` + `paired_control`).
+pub const CAP_DESK_VIRTUAL: &str = "stage.desk.virtual/v1";
+/// Capability name for ultra-low-latency audio + hardware cursor (`datagram` + `paired_control`).
+pub const CAP_DESK_RT: &str = "stage.desk.rt/v1";
+
+/// Metadata for one monitor stream exposed by a multi-monitor `g3d-desk` session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskMonitorSpec {
+    pub index: u16,
+    pub label: String,
+    /// `data.sock` capability name for this monitor's dedicated split channel.
+    pub capability: String,
+    pub width: u16,
+    pub height: u16,
+    pub x: i32,
+    pub y: i32,
+}
+
 /// Reliable paired control messages carried over `ctrl_fd` (`Priority +20`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -279,6 +299,9 @@ pub enum PairedControlMsg {
         height: u16,
         target_hz: u16,
         max_kbps: u32,
+        /// Viewer display scale percentage (`100` = 1.0x, `200` = 2.0x Retina, `0` = unspecified).
+        #[serde(default)]
+        scale_pct: u16,
     },
     Visibility {
         visible: bool,
@@ -290,7 +313,252 @@ pub enum PairedControlMsg {
         last_good_gop: u32,
         reason: String,
     },
+    /// Release all currently pressed keys and mouse buttons on the remote host (sent on viewer
+    /// focus loss or disconnect so stuck keys cannot occur).
+    ReleaseKeys,
+    /// Host -> viewer authoritative desktop coordinate geometry so pointer events map accurately
+    /// under aspect-ratio letterboxing or virtual-output resize.
+    DeskGeometry {
+        width: u16,
+        height: u16,
+        scale_fp8: u16,
+        virtual_output: bool,
+    },
+    /// Host -> viewer hardware cursor RGBA bitmap update, keyed by `hash` so unchanged cursors
+    /// never resend pixel bytes.
+    CursorShape {
+        hash: u64,
+        width: u16,
+        height: u16,
+        hotspot_x: i16,
+        hotspot_y: i16,
+        rgba_b64: String,
+    },
+    /// Viewer <-> host pointer lock toggle (relative motion vs absolute desktop coordinates).
+    PointerMode {
+        relative: bool,
+    },
+    /// Bidirectional clipboard synchronization with monotonic sequence for loop suppression.
+    Clipboard {
+        seq: u64,
+        mime: String,
+        text: String,
+    },
+    /// Audio session negotiation for paired `stage.desk.rt/v1` Opus datagrams.
+    AudioConfig {
+        enabled: bool,
+        sample_rate: u32,
+        channels: u8,
+        frame_ms: u8,
+        /// Exact samples per channel per packet (`120` = 2.5 ms @ 48 kHz, `0` = legacy `frame_ms`).
+        #[serde(default)]
+        frame_samples: u16,
+        mute_local: bool,
+    },
+    /// Host -> viewer advertisement of additional monitor streams belonging to the same portal
+    /// session (`index >= 1`), allowing Stage to spawn one independent pane per monitor.
+    DeskMonitors {
+        monitors: Vec<DeskMonitorSpec>,
+    },
     Close,
+}
+
+/// Binary tag for `stage.desk.rt/v1` RFC 9221 QUIC datagrams (zero JSON on the 200 Hz hot path).
+pub const RT_TAG_AUDIO_OPUS: u8 = 0x01;
+pub const RT_TAG_CURSOR_POS: u8 = 0x02;
+pub const RT_TAG_INPUT_REL_MOTION: u8 = 0x03;
+pub const RT_TAG_CLOCK_PING: u8 = 0x04;
+pub const RT_TAG_CLOCK_PONG: u8 = 0x05;
+
+/// Hard cap on a single `stage.desk.rt/v1` datagram payload (fits one UDP/QUIC MTU cleanly).
+pub const MAX_DESK_RT_DATAGRAM_BYTES: usize = 1100;
+
+/// Ultra-low-latency binary datagram carried on `stage.desk.rt/v1`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeskRtDatagram {
+    /// 5 ms 48 kHz stereo Opus frame (`~76–96 B` total on the wire).
+    AudioOpus {
+        seq: u32,
+        timestamp_48k: u32,
+        capture_mono_us: u64,
+        payload: Vec<u8>,
+    },
+    /// Separate hardware cursor position (`18 B` total on the wire).
+    CursorPos {
+        seq: u32,
+        x_norm_u16: u16,
+        y_norm_u16: u16,
+        visible: bool,
+        shape_hash: u64,
+    },
+    /// Optional ultra-low-latency relative pointer delta when pointer-locked (`13 B`).
+    InputRelMotion { seq: u32, dx: f32, dy: f32 },
+    /// One-way latency measurement ping (`21 B`).
+    ClockPing {
+        ping_id: u32,
+        t0_us: u64,
+        t1_us: u64,
+    },
+    /// One-way latency measurement pong (`21 B`).
+    ClockPong {
+        ping_id: u32,
+        t0_us: u64,
+        t1_us: u64,
+    },
+}
+
+impl DeskRtDatagram {
+    /// Encode to compact binary datagram bytes.
+    ///
+    /// # Errors
+    /// Returns an error if the encoded datagram would exceed [`MAX_DESK_RT_DATAGRAM_BYTES`].
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let out = match self {
+            Self::AudioOpus {
+                seq,
+                timestamp_48k,
+                capture_mono_us,
+                payload,
+            } => {
+                if payload.is_empty() {
+                    return Err("AudioOpus datagram payload must not be empty".to_owned());
+                }
+                let total = 17 + payload.len();
+                if total > MAX_DESK_RT_DATAGRAM_BYTES {
+                    return Err(format!(
+                        "AudioOpus datagram {total} B exceeds {MAX_DESK_RT_DATAGRAM_BYTES} B cap"
+                    ));
+                }
+                let mut v = Vec::with_capacity(total);
+                v.push(RT_TAG_AUDIO_OPUS);
+                v.extend_from_slice(&seq.to_le_bytes());
+                v.extend_from_slice(&timestamp_48k.to_le_bytes());
+                v.extend_from_slice(&capture_mono_us.to_le_bytes());
+                v.extend_from_slice(payload);
+                v
+            }
+            Self::CursorPos {
+                seq,
+                x_norm_u16,
+                y_norm_u16,
+                visible,
+                shape_hash,
+            } => {
+                let mut v = Vec::with_capacity(18);
+                v.push(RT_TAG_CURSOR_POS);
+                v.extend_from_slice(&seq.to_le_bytes());
+                v.extend_from_slice(&x_norm_u16.to_le_bytes());
+                v.extend_from_slice(&y_norm_u16.to_le_bytes());
+                v.push(u8::from(*visible));
+                v.extend_from_slice(&shape_hash.to_le_bytes());
+                v
+            }
+            Self::InputRelMotion { seq, dx, dy } => {
+                let mut v = Vec::with_capacity(13);
+                v.push(RT_TAG_INPUT_REL_MOTION);
+                v.extend_from_slice(&seq.to_le_bytes());
+                v.extend_from_slice(&dx.to_le_bytes());
+                v.extend_from_slice(&dy.to_le_bytes());
+                v
+            }
+            Self::ClockPing {
+                ping_id,
+                t0_us,
+                t1_us,
+            } => {
+                let mut v = Vec::with_capacity(21);
+                v.push(RT_TAG_CLOCK_PING);
+                v.extend_from_slice(&ping_id.to_le_bytes());
+                v.extend_from_slice(&t0_us.to_le_bytes());
+                v.extend_from_slice(&t1_us.to_le_bytes());
+                v
+            }
+            Self::ClockPong {
+                ping_id,
+                t0_us,
+                t1_us,
+            } => {
+                let mut v = Vec::with_capacity(21);
+                v.push(RT_TAG_CLOCK_PONG);
+                v.extend_from_slice(&ping_id.to_le_bytes());
+                v.extend_from_slice(&t0_us.to_le_bytes());
+                v.extend_from_slice(&t1_us.to_le_bytes());
+                v
+            }
+        };
+        Ok(out)
+    }
+
+    /// Decode a binary `stage.desk.rt/v1` datagram.
+    ///
+    /// # Errors
+    /// Returns an error on empty, truncated, oversized, or unknown-tag payloads.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() || bytes.len() > MAX_DESK_RT_DATAGRAM_BYTES {
+            return Err(format!("invalid DeskRtDatagram length {}", bytes.len()));
+        }
+        match bytes[0] {
+            RT_TAG_AUDIO_OPUS => {
+                if bytes.len() < 18 {
+                    return Err(format!("truncated AudioOpus datagram ({} B)", bytes.len()));
+                }
+                Ok(Self::AudioOpus {
+                    seq: u32::from_le_bytes(bytes[1..5].try_into().expect("4")),
+                    timestamp_48k: u32::from_le_bytes(bytes[5..9].try_into().expect("4")),
+                    capture_mono_us: u64::from_le_bytes(bytes[9..17].try_into().expect("8")),
+                    payload: bytes[17..].to_vec(),
+                })
+            }
+            RT_TAG_CURSOR_POS => {
+                if bytes.len() != 18 {
+                    return Err(format!("invalid CursorPos length {}", bytes.len()));
+                }
+                Ok(Self::CursorPos {
+                    seq: u32::from_le_bytes(bytes[1..5].try_into().expect("4")),
+                    x_norm_u16: u16::from_le_bytes(bytes[5..7].try_into().expect("2")),
+                    y_norm_u16: u16::from_le_bytes(bytes[7..9].try_into().expect("2")),
+                    visible: bytes[9] != 0,
+                    shape_hash: u64::from_le_bytes(bytes[10..18].try_into().expect("8")),
+                })
+            }
+            RT_TAG_INPUT_REL_MOTION => {
+                if bytes.len() != 13 {
+                    return Err(format!("invalid InputRelMotion length {}", bytes.len()));
+                }
+                let dx = f32::from_le_bytes(bytes[5..9].try_into().expect("4"));
+                let dy = f32::from_le_bytes(bytes[9..13].try_into().expect("4"));
+                if !dx.is_finite() || !dy.is_finite() {
+                    return Err("non-finite InputRelMotion delta".to_owned());
+                }
+                Ok(Self::InputRelMotion {
+                    seq: u32::from_le_bytes(bytes[1..5].try_into().expect("4")),
+                    dx,
+                    dy,
+                })
+            }
+            RT_TAG_CLOCK_PING => {
+                if bytes.len() != 21 {
+                    return Err(format!("invalid ClockPing length {}", bytes.len()));
+                }
+                Ok(Self::ClockPing {
+                    ping_id: u32::from_le_bytes(bytes[1..5].try_into().expect("4")),
+                    t0_us: u64::from_le_bytes(bytes[5..13].try_into().expect("8")),
+                    t1_us: u64::from_le_bytes(bytes[13..21].try_into().expect("8")),
+                })
+            }
+            RT_TAG_CLOCK_PONG => {
+                if bytes.len() != 21 {
+                    return Err(format!("invalid ClockPong length {}", bytes.len()));
+                }
+                Ok(Self::ClockPong {
+                    ping_id: u32::from_le_bytes(bytes[1..5].try_into().expect("4")),
+                    t0_us: u64::from_le_bytes(bytes[5..13].try_into().expect("8")),
+                    t1_us: u64::from_le_bytes(bytes[13..21].try_into().expect("8")),
+                })
+            }
+            other => Err(format!("unknown DeskRtDatagram tag 0x{other:02x}")),
+        }
+    }
 }
 
 /// Write one length-prefixed JSON [`PairedControlMsg`] (`[len: u32 LE][json]`) to `ctrl_fd`.
@@ -516,6 +784,13 @@ impl MediaGopSender {
             }
             PairedControlMsg::Hello { .. }
             | PairedControlMsg::Input { .. }
+            | PairedControlMsg::ReleaseKeys
+            | PairedControlMsg::DeskGeometry { .. }
+            | PairedControlMsg::CursorShape { .. }
+            | PairedControlMsg::PointerMode { .. }
+            | PairedControlMsg::Clipboard { .. }
+            | PairedControlMsg::AudioConfig { .. }
+            | PairedControlMsg::DeskMonitors { .. }
             | PairedControlMsg::Close => {}
         }
         Ok(())
@@ -944,7 +1219,7 @@ mod tests {
     use local_sock::TELEMETRY_FLAG_STALLED_50MS;
 
     use super::*;
-    use crate::media::{CustomFleetCodec, RawBgraCodec, CUSTOM_FLEET_DEMO_CODEC_ID};
+    use crate::{CustomFleetCodec, RawBgraCodec, CUSTOM_FLEET_DEMO_CODEC_ID};
 
     fn test_frame(w: u16, h: u16, bgra: [u8; 4], pts_us: u64) -> MediaFrameInput {
         MediaFrameInput::BgraCpu {
@@ -1309,5 +1584,54 @@ mod tests {
         );
         assert_eq!(dec_app_err.reset_frame, expected_reset);
         assert_eq!(toggle_dec.flushes, 1);
+    }
+
+    #[test]
+    fn desk_rt_datagram_roundtrips_and_rejects_malformed_inputs() {
+        let cases = [
+            DeskRtDatagram::AudioOpus {
+                seq: 42,
+                timestamp_48k: 9600,
+                capture_mono_us: 123_456_789,
+                payload: vec![0xaa, 0xbb, 0xcc, 0xdd],
+            },
+            DeskRtDatagram::CursorPos {
+                seq: 7,
+                x_norm_u16: 32768,
+                y_norm_u16: 16384,
+                visible: true,
+                shape_hash: 0xdead_beef_cafe_babe,
+            },
+            DeskRtDatagram::InputRelMotion {
+                seq: 9,
+                dx: -12.5,
+                dy: 4.25,
+            },
+            DeskRtDatagram::ClockPing {
+                ping_id: 3,
+                t0_us: 1000,
+                t1_us: 0,
+            },
+            DeskRtDatagram::ClockPong {
+                ping_id: 3,
+                t0_us: 1000,
+                t1_us: 2500,
+            },
+        ];
+        for c in cases {
+            let bytes = c.to_bytes().expect("encode");
+            let decoded = DeskRtDatagram::from_bytes(&bytes).expect("decode");
+            assert_eq!(decoded, c);
+        }
+        assert!(DeskRtDatagram::from_bytes(&[]).is_err());
+        assert!(DeskRtDatagram::from_bytes(&[0x99, 1, 2, 3]).is_err());
+        assert!(DeskRtDatagram::from_bytes(&[RT_TAG_AUDIO_OPUS; 10]).is_err());
+        let nan_rel = DeskRtDatagram::InputRelMotion {
+            seq: 1,
+            dx: f32::NAN,
+            dy: 0.0,
+        };
+        let nan_bytes = nan_rel.to_bytes().expect("encode nan");
+        assert!(DeskRtDatagram::from_bytes(&nan_bytes).is_err());
     }
 }

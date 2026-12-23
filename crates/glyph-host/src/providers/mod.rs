@@ -450,6 +450,7 @@ impl HostProvider {
         match self {
             Self::Scene3D(s) => s.set_scale_factor(scale_factor),
             Self::RemoteStream(r) => r.set_scale_factor(scale_factor),
+            Self::RemoteMedia(m) => m.set_scale_factor(scale_factor),
             _ => {}
         }
     }

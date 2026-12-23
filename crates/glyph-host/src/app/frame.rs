@@ -244,11 +244,55 @@ impl StageApp {
     /// renders on the very same tick without stranding.
     pub(super) fn drain_remote_stream_events(&mut self) -> bool {
         let mut any = false;
+        let mut sibling_spawns: Vec<(String, crate::media::DeskMonitorSpec)> = Vec::new();
         for provider in self.providers.values_mut() {
             match provider {
                 HostProvider::RemoteStream(remote) => any |= remote.drain_client_events(),
-                HostProvider::RemoteMedia(media) => any |= media.drain_mailbox(),
+                HostProvider::RemoteMedia(media) => {
+                    any |= media.drain_mailbox();
+                    // Only honor `DeskMonitors` sibling-pane announcements from `desk://` streams
+                    // (`D15`), never arbitrary non-desk `media://` streams.
+                    let is_desk =
+                        media.app_id() == "glyph.desk" || media.label().contains("/stage.desk.");
+                    let specs = media.take_pending_monitors();
+                    if is_desk && !specs.is_empty() {
+                        if let Some(host) = media.remote_host() {
+                            let host = host.to_owned();
+                            for spec in specs {
+                                sibling_spawns.push((host.clone(), spec));
+                            }
+                        }
+                    }
+                }
                 _ => {}
+            }
+        }
+        for (host, spec) in sibling_spawns {
+            let expected_label = format!("media:{host}/{}", spec.capability);
+            let already_open = self.providers.values().any(|p| {
+                matches!(
+                    p,
+                    HostProvider::RemoteMedia(m) if m.is_open() && m.label() == expected_label
+                )
+            });
+            if already_open {
+                continue;
+            }
+            match self.connect_remote_media_via_data_socket(
+                &host,
+                &spec.capability,
+                Some(spec.label.clone()),
+            ) {
+                Ok(_) => {
+                    any = true;
+                }
+                Err(err) => {
+                    log::warn!(
+                        "glyph-host: failed opening sibling monitor '{}' ({host}/{}): {err}",
+                        spec.label,
+                        spec.capability
+                    );
+                }
             }
         }
         let mut closed_bridges = Vec::new();
@@ -264,6 +308,9 @@ impl StageApp {
         }
         for sid in closed_bridges {
             self.remote_scenes.remove(&sid);
+        }
+        if any {
+            self.sync_desk_audio_sessions();
         }
         any
     }
@@ -547,6 +594,7 @@ impl StageApp {
             }
         }
 
+        let had_unregistered = !unregistered.is_empty();
         for sid in unregistered {
             let win_id = self.wm.surface_window.get(&sid).copied();
             if let Some(win_id) = win_id {
@@ -571,6 +619,9 @@ impl StageApp {
             if let Some(win_id) = win_id {
                 self.wm.dispatch(WmAction::CloseWindow(win_id));
             }
+        }
+        if had_unregistered {
+            self.sync_desk_audio_sessions();
         }
         self.schedule_pending_gpu_releases();
         if self.drain_terminal_side_effects() {
@@ -681,7 +732,9 @@ impl StageApp {
         self.mark_state_dirty();
         self.forget_port_surface(surface);
         self.remote_scenes.remove(&surface);
+        let mut closed_remote_media = false;
         if let Some(mut provider) = self.providers.remove(&surface) {
+            closed_remote_media = matches!(provider, HostProvider::RemoteMedia(_));
             provider
                 .as_provider_mut()
                 .handle_message(CompositorMessage::CloseRequested { surface });
@@ -696,9 +749,23 @@ impl StageApp {
         } else if let Some(comp) = self.compositor.as_mut() {
             comp.forget_window(window);
         }
+        if closed_remote_media {
+            // Restore the OS cursor immediately if the closed desktop pane left a hidden or
+            // custom remote cursor active on any Stage output (J4b).
+            let reset_outputs: Vec<OutputId> = self
+                .outputs
+                .iter()
+                .filter(|(_, out)| out.custom_cursor_hash.is_some() || out.cursor_hidden)
+                .map(|(&oid, _)| oid)
+                .collect();
+            for oid in reset_outputs {
+                self.set_output_cursor(oid, winit::window::CursorIcon::Default);
+            }
+        }
         if let Some(ctrl) = &self.control_server {
             ctrl.broadcast_event(&WmEvent::WindowClosed { window });
         }
+        self.sync_desk_audio_sessions();
         self.screens.mark_redraw_all();
     }
 

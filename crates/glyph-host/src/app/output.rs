@@ -113,6 +113,10 @@ pub(super) struct OutputState {
     /// The last frame here came straight after another (no idle wait between).
     pub(super) continuous_frame: bool,
     pub(super) cursor: Option<CursorIcon>,
+    /// `(host, hash)` of the active remote `CustomCursor` when hovering a `desk://` stream (`hash == 0` = hidden, `m7`).
+    pub(super) custom_cursor_hash: Option<(String, u64)>,
+    /// True when the OS cursor is hidden over a remote desktop pane whose remote cursor is hidden.
+    pub(super) cursor_hidden: bool,
     /// Pixel scroll bounds for all three scrollable lists inside the dock sidebar.
     pub(super) dock_scroll_bounds: DockListScrollBounds,
     /// The user turned or zoomed the 3D camera here (`Alt+drag` / `Alt+scroll`), so animation
@@ -139,6 +143,8 @@ impl OutputState {
             last_anim_step: None,
             continuous_frame: false,
             cursor: None,
+            custom_cursor_hash: None,
+            cursor_hidden: false,
             dock_scroll_bounds: DockListScrollBounds::default(),
             user_orbited_3d: false,
         }
@@ -235,6 +241,8 @@ mod tests {
             last_anim_step: None,
             continuous_frame: true,
             cursor: Some(CursorIcon::Grab),
+            custom_cursor_hash: None,
+            cursor_hidden: false,
             dock_scroll_bounds: DockListScrollBounds {
                 open_surfaces: glyph_ui::DockViewportBounds {
                     content_height: 400.0,

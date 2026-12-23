@@ -1177,3 +1177,105 @@ fn traffic_light_inset_shifts_left_dock_header_and_ignores_right_dock() {
         right_grip.rect[0]
     );
 }
+
+#[test]
+fn remote_online_machine_row_exposes_desk_virt_and_spawn_buttons_without_overlap() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.surfaces.clear();
+    model.hidden_terminals = vec![
+        DockHiddenTerminalEntry {
+            termd_id: "local-box".to_owned(),
+            title: "local-box".to_owned(),
+            open: true,
+            is_local: true,
+            machine: Some(false),
+            ..DockHiddenTerminalEntry::default()
+        },
+        DockHiddenTerminalEntry {
+            termd_id: "remote-box".to_owned(),
+            title: "remote-box".to_owned(),
+            open: true,
+            is_local: false,
+            machine: Some(false),
+            ..DockHiddenTerminalEntry::default()
+        },
+        DockHiddenTerminalEntry {
+            termd_id: "sleepy-box".to_owned(),
+            title: "sleepy-box".to_owned(),
+            open: false,
+            is_local: false,
+            machine: Some(false),
+            ..DockHiddenTerminalEntry::default()
+        },
+    ];
+
+    let dl = build_dock_sidebar(&model, (240.0, 900.0), &theme);
+    validate_draw_list(&dl).expect("machine rows dock valid");
+
+    let desk = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:stream_desk:remote-box")
+        .expect("missing dock:stream_desk:remote-box");
+    let virt = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:stream_virtual:remote-box")
+        .expect("missing dock:stream_virtual:remote-box");
+    let plus = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:spawn_host:remote-box")
+        .expect("missing dock:spawn_host:remote-box");
+
+    assert!(desk.rect[0] + desk.rect[2] < virt.rect[0]);
+    assert!(virt.rect[0] + virt.rect[2] < plus.rect[0]);
+    for (id, rect) in [
+        ("dock:stream_desk:remote-box", desk.rect),
+        ("dock:stream_virtual:remote-box", virt.rect),
+        ("dock:spawn_host:remote-box", plus.rect),
+    ] {
+        let (cx, cy) = center_of(rect);
+        assert_eq!(dl.hit_test(cx, cy), Some(id));
+    }
+
+    // Left edge of remote machine header still folds/unfolds the machine section.
+    let mach = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:machine:remote-box")
+        .expect("missing dock:machine:remote-box");
+    assert_eq!(
+        dl.hit_test(mach.rect[0] + 12.0, mach.rect[1] + mach.rect[3] * 0.5),
+        Some("dock:machine:remote-box")
+    );
+
+    // Local and offline machines do not expose DESK/VIRT buttons.
+    for forbidden in [
+        "dock:stream_desk:local-box",
+        "dock:stream_virtual:local-box",
+        "dock:stream_desk:sleepy-box",
+        "dock:stream_virtual:sleepy-box",
+    ] {
+        assert!(
+            !dl.hit_boxes.iter().any(|h| h.id == forbidden),
+            "unexpected button {forbidden}"
+        );
+    }
+
+    // At minimum dock width (180 px), DESK and + still fit cleanly without overlap.
+    let narrow = build_dock_sidebar(&model, (180.0, 900.0), &theme);
+    validate_draw_list(&narrow).expect("narrow dock valid");
+    let n_desk = narrow
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:stream_desk:remote-box")
+        .expect("narrow dock should keep DESK");
+    let n_plus = narrow
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:spawn_host:remote-box")
+        .expect("narrow dock should keep +");
+    assert!(n_desk.rect[0] + n_desk.rect[2] < n_plus.rect[0]);
+}

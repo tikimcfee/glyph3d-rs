@@ -152,8 +152,9 @@ The full map, with each crate's history and contracts, is
     index, `FontAtlas`. No wgpu, no window.
   - Stage and its terminals: `term-cells`, `glyph-vt`, `termd-client`,
     `term-session`, `local-sock`, `fleet-client`, `glyph-wm`, `glyph-port`,
-    `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
-    `glyph-ui-live`, `glyph-live-api` and `glyph-host` (`glyph3d-stage`).
+    `glyph-media`, `glyph-desk` (`g3d-desk`), `glyph-ui`, `glyph-compose`,
+    `glyph-wayland`, `glyph-plugin-abi`, `glyph-ui-live`, `glyph-live-api`
+    and `glyph-host` (`glyph3d-stage`).
     `docs/stage.md` is their one guide: what each owns, the arrows between
     them, and what each must not depend on. None of them depends on `egui`.
 - `tools/`: check scripts and generators (Python and JS; tools of our own are Rust, not

@@ -38,10 +38,10 @@ sockets fall back to a private `0700` `/tmp/glyph-stage-uid-<uid>` directory).
 ```
 term-cells ──> glyph-vt ──> term-session <── termd-client <── local-sock
                                 │                                 │
-glyph-wm ──> glyph-port ──┐     │            fleet-client <───────┘
-glyph-ui ─────────────────┼──> glyph-compose      │
-                          │         │             │
-                          └──> glyph-host <───────┘   (binary: glyph3d-stage)
+glyph-wm ──> glyph-port ──┬─────┼───────────────────> glyph-media ├──> glyph-desk (binary: g3d-desk)
+glyph-ui ─────────────────┼──> glyph-compose      │               │
+                          │         │             │               │
+                          └──> glyph-host <───────┴── fleet-client┘   (binary: glyph3d-stage)
 glyph-plugin-abi, glyph-wayland ──> glyph-host
 glyph-ui ──> glyph-live-api ──> glyph-host
 ```
@@ -63,6 +63,14 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
   `glam` and serde only.
 - `glyph-port`: the protocols between Stage and the outside (`SurfacePort`, `ControlPort`,
   `FrameRing`, the remote pixel stream) and the `stagectl` binary. No GPU, window or agents.
+- `glyph-media`: UI-free media wire (`MediaGopSender`/`MediaGopReceiver`, `PairedControlMsg`,
+  `DeskRtDatagram`), `MediaEncoder`/`MediaDecoder` traits, macOS VideoToolbox + Linux `dlopen`
+  NVENC codecs, 2.5 ms low-latency Opus + lock-free SPSC playout ring, and OS audio output
+  (`CoreAudio` / `PipeWire`). No `wgpu`, `winit`, `glyph-compose`, `glyph-wm` or `egui`.
+- `glyph-desk`: zero-idle-VRAM host desktop KVM supervisor and ephemeral `--worker` binary
+  (`g3d-desk`), serving `stage.desk.screen/v1`, `stage.desk.virtual/v1`, `stage.desk.rt/v1`,
+  and `stage.desk.snapshot/v1` over `<bus_dir>/data.sock`, plus `shot` and `audio-test` CLIs.
+  No `wgpu`, `winit`, `glyph-compose`, `glyph-wm` or `egui`.
 - `glyph-ui`: draw lists for chrome, dock, palette, settings, templates. No GPU or window.
 - `glyph-compose`: the `wgpu` compositor: cameras, slabs, Slug text cells, HUD layers.
   No window, termd or agents.
@@ -263,14 +271,17 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
 - **Templates and probes.** JSON cards drawn over Stage (`UiTemplate`) and alert rules over live
   `Inspect` data (`ProbeRule`), both in `crates/glyph-ui/src/template.rs`. App side:
   `app/templates.rs`. Driven with `stagectl template ...` and `stagectl probe ...`.
-- **Remote data-plane streams (`DirtyTiles` v2, per-GOP media, Profile 3A 3D state).**
+- **Remote data-plane streams (`DirtyTiles` v2, per-GOP media, desktop KVM + audio, Profile 3A 3D state).**
   Windows and scene bridges fed over another process or over the fleet bus's authenticated
   `<bus_dir>/data.sock`: `DirtyTiles` v2 codec, RLE4/Deflate/SOLID_FILL, and address rules in
-  `crates/glyph-port/src/remote.rs` (`providers/remote.rs`); per-GOP media (`media://`) in
-  `glyph-host/src/media/`; Profile 3A authoritative 3D state (`scene://`) in
+  `crates/glyph-port/src/remote.rs` (`providers/remote.rs`); shared media codecs, wire protocol,
+  and 2.5 ms Opus audio playout in `crates/glyph-media` with Stage's `RemoteMediaProvider` and
+  per-host `DeskAudioClient` in `glyph-host/src/media/`; host desktop KVM daemon (`g3d-desk`) in
+  `crates/glyph-desk`; Profile 3A authoritative 3D state (`scene://`) in
   `glyph-host/src/remote_scene.rs`; opened by `ConnectRemoteStream` (`app/remote_stream.rs`,
-  handling direct Unix / loopback TCP as well as `data://`, `media://`, and `scene://` over
-  `data.sock`). Direct unauthenticated TCP remains loopback-only.
+  handling direct Unix / loopback TCP as well as `data://`, `media://`, `desk://`, and `scene://`
+  over `data.sock`) or from the Dock's per-host `[DESK]` / `[VIRT]` controls and Command Palette.
+  Direct unauthenticated TCP remains loopback-only.
 
 Shaders and stage.json also reload live (`live_config.rs`): a WGSL edit is validated before it
 reaches the GPU, so a bad edit leaves the running pipelines alone.
@@ -369,6 +380,6 @@ its PID, then `g3d --ns <unique> stop` with the same `G3D_TERMD_DIR`. Judge the 
   transport.
 - `SurfaceInput::Key` is one event with `pressed: bool`, not separate press and release.
 - A slow event subscriber is dropped without a closing frame (`control_server.rs`).
-- `stream.sock` carries terminals only; cross-host pixel (`data://`), media (`media://`), and
-  3D state (`scene://`) streams require the bus's authenticated `<bus_dir>/data.sock`, while
-  direct unauthenticated TCP remote streams remain loopback-only.
+- `stream.sock` carries terminals only; cross-host pixel (`data://`), media (`media://`),
+  desktop KVM (`desk://`), and 3D state (`scene://`) streams require the bus's authenticated
+  `<bus_dir>/data.sock`, while direct unauthenticated TCP remote streams remain loopback-only.

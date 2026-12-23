@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use glyph_port::{GpuSurfaceHandle, PixelFormat};
 
-use super::fence::{SurfaceLease, SurfaceSlotPool};
+use super::lease::{SurfaceLease, SurfaceSlotPool};
 use super::vt_common::{
     annex_b_to_avcc, avcc_contains_idr, avcc_to_annex_b, extract_parameter_sets,
     VideoToolboxPolicy, CV_PIXEL_FORMAT_32BGRA,

@@ -279,7 +279,13 @@ pub fn provider_kind_badge(provider: Option<&HostProvider>, app_id: &str) -> Str
         Some(HostProvider::Wayland(_)) => "APP".to_owned(),
         Some(HostProvider::ExternalRing(_)) => "RING".to_owned(),
         Some(HostProvider::RemoteStream(_)) => "STRM".to_owned(),
-        Some(HostProvider::RemoteMedia(_)) => "VID".to_owned(),
+        Some(HostProvider::RemoteMedia(m)) => {
+            if m.app_id() == "glyph.desk" {
+                "DESK".to_owned()
+            } else {
+                "VID".to_owned()
+            }
+        }
         None => {
             let clean: String = app_id
                 .chars()
@@ -385,6 +391,10 @@ pub enum DockAction {
     ToggleMachine(String),
     /// Open the Spawn Modal pre-targeted to `<host>` (`dock:spawn_host:<host>`).
     SpawnOnHost(String),
+    /// Start a per-monitor remote desktop KVM stream from `<host>` (`dock:stream_desk:<host>`).
+    StreamDesk(String),
+    /// Start an on-demand virtual monitor stream from `<host>` (`dock:stream_virtual:<host>`).
+    StreamVirtual(String),
     /// Toggle visibility of hidden (unmounted/background) terminal rows (`dock:toggle_hidden_terminals`).
     ToggleHiddenTerminals,
     /// Cycle the `GROUPS` tree sort mode (`Host -> Active -> Name`, `dock:cycle_group_sort`).
@@ -520,6 +530,12 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
     }
     if let Some(rest) = hit_id.strip_prefix("dock:spawn_host:") {
         return (!rest.is_empty()).then(|| DockAction::SpawnOnHost(rest.to_owned()));
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:stream_desk:") {
+        return (!rest.is_empty()).then(|| DockAction::StreamDesk(rest.to_owned()));
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:stream_virtual:") {
+        return (!rest.is_empty()).then(|| DockAction::StreamVirtual(rest.to_owned()));
     }
     if let Some(rest) = hit_id.strip_prefix("dock:app:toggle:") {
         return (!rest.is_empty()).then(|| DockAction::ToggleLiveApp(rest.to_owned()));
@@ -2019,6 +2035,16 @@ mod tests {
         assert_eq!(parse_dock_hit_action("dock:app:toggle:"), None);
         assert_eq!(parse_dock_hit_action("dock:app:keep:"), None);
         assert_eq!(parse_dock_hit_action("dock:app:unload:"), None);
+        assert_eq!(
+            parse_dock_hit_action("dock:stream_desk:workstation"),
+            Some(DockAction::StreamDesk("workstation".into()))
+        );
+        assert_eq!(
+            parse_dock_hit_action("dock:stream_virtual:workstation"),
+            Some(DockAction::StreamVirtual("workstation".into()))
+        );
+        assert_eq!(parse_dock_hit_action("dock:stream_desk:"), None);
+        assert_eq!(parse_dock_hit_action("dock:stream_virtual:"), None);
 
         let theme = ThemeTokens::dark();
         let mut ctrl = DockController::new(DockConfig::default());
