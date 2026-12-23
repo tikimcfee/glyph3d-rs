@@ -16,11 +16,15 @@ use glyph_port::{
 };
 use glyph_ui::links::{classify_uri, is_same_host, link_at_byte, resolve_file_ref, LinkKind};
 use glyph_wm::{ConfigureSerial, SizeConstraints, SurfaceId};
-use term_cells::{rgb, Cell, LogicalCellSpan, MouseTracking, Screen};
+#[cfg(test)]
+use term_cells::LogicalCellSpan;
+use term_cells::{rgb, Cell, MouseTracking, Screen};
 use term_session::{
+    build_remote_shell_spawn, find_screen_link_with, plan_scroll_dispatch, validate_shell_name,
     ClipboardWrite, Key, KeyAction, Mouse, MouseAction, MouseButton as WireMouseButton,
-    OptionAsAlt, PanelConnState, Role, SelectionBounds, SelectionMode, SpawnOptions, TakeOptions,
-    Target, TerminalSelection, TerminalSession, View,
+    OptionAsAlt, PanelConnState, PlainLinkMatch, Role, ScrollDetentAccum, ScrollDispatch,
+    SelectionBounds, SelectionMode, SpawnOptions, TakeOptions, Target, TerminalSelection,
+    TerminalSession, View, MAX_SEGMENT_LEN,
 };
 
 use crate::links::{local_machine_hostname, LinkOrigin, ResolvedTerminalLink};
@@ -243,13 +247,7 @@ impl RemoteTtyTarget {
 /// One path segment of a remote destination: termd's name rule (1 to 64 bytes of
 /// `[A-Za-z0-9._-]`), and never `.`, `..` or a leading `-`.
 fn validate_remote_segment(what: &str, seg: &str) -> Result<(), String> {
-    termd_client::validate_name(what, seg).map_err(|e| format!("remote tty: {e}"))?;
-    if seg == "." || seg == ".." || seg.starts_with('-') {
-        return Err(format!(
-            "remote tty: {what} {seg:?} may not be '.', '..' or start with '-'"
-        ));
-    }
-    Ok(())
+    validate_shell_name(what, seg, MAX_SEGMENT_LEN).map_err(|e| format!("remote tty: {e}"))
 }
 
 /// Parse `<host>`, `<host>/<ns>` or `<host>/<ns>/<terminal_id>`.
@@ -450,13 +448,7 @@ impl TerminalSpawner {
         command: Option<Vec<String>>,
         cwd: Option<String>,
     ) -> SpawnOptions {
-        let mut opts = SpawnOptions::shell(id, DEFAULT_COLS, DEFAULT_ROWS);
-        opts.argv = command.filter(|argv| !argv.is_empty());
-        opts.cwd = cwd.and_then(|dir| {
-            let trimmed = dir.trim();
-            (!trimmed.is_empty() && trimmed != "~").then(|| trimmed.to_owned())
-        });
-        opts
+        build_remote_shell_spawn(id, command, cwd.as_deref(), DEFAULT_COLS, DEFAULT_ROWS)
     }
 }
 
@@ -693,7 +685,7 @@ pub struct TerminalProvider {
     last_configure_size: Option<(f32, f32)>,
     desired_cells: (u16, u16),
     last_sent_cells: (u16, u16),
-    scroll_accum: f32,
+    scroll_accum: ScrollDetentAccum,
     focused: bool,
     pointer_capture: PointerCapture,
     last_mouse_cell: Option<(u16, u16)>,
@@ -851,7 +843,7 @@ impl TerminalProvider {
             last_configure_size: None,
             desired_cells: (DEFAULT_COLS, DEFAULT_ROWS),
             last_sent_cells: (DEFAULT_COLS, DEFAULT_ROWS),
-            scroll_accum: 0.0,
+            scroll_accum: ScrollDetentAccum::new(),
             focused: false,
             pointer_capture: PointerCapture::None,
             last_mouse_cell: None,
@@ -2021,46 +2013,39 @@ impl TerminalProvider {
                 }
                 self.pointer_capture = PointerCapture::None;
                 self.last_mouse_cell = None;
-                self.scroll_accum = 0.0;
+                self.scroll_accum.reset();
             }
             SurfaceInput::Scroll { dy, x, y, mods, .. } => {
                 let Some(handle) = self.backend_handle() else {
                     return;
                 };
-                if !dy.is_finite() || dy == 0.0 {
-                    return;
-                }
-                if self.scroll_accum != 0.0 && self.scroll_accum.signum() != dy.signum() {
-                    self.scroll_accum = 0.0;
-                }
-                self.scroll_accum += dy;
-                let lines = self.scroll_accum.trunc() as i32;
+                let lines = self.scroll_accum.consume_lines(dy);
                 if lines == 0 {
                     return;
                 }
-                self.scroll_accum -= lines as f32;
                 let modes = self.backend_modes();
-                let (fx, fy) = self.px_to_frac_cell(x, y);
-                let cell = self.frac_cell_to_cell(fx, fy);
-                if modes.alt_screen || modes.mouse != MouseTracking::Off {
-                    let button = if lines > 0 {
-                        WireMouseButton::WheelUp
-                    } else {
-                        WireMouseButton::WheelDown
-                    };
-                    let wire_mods = wire_mod_names(mods);
-                    for _ in 0..lines.unsigned_abs().min(32) {
-                        self.send_wire_mouse(Mouse {
-                            handle,
-                            action: MouseAction::Press,
-                            button,
-                            col: f64::from(cell.0),
-                            row: f64::from(cell.1),
-                            mods: wire_mods.clone(),
-                        });
+                let Some(dispatch) = plan_scroll_dispatch(&modes, i64::from(lines), 32) else {
+                    return;
+                };
+                match dispatch {
+                    ScrollDispatch::MouseWheel { button, clicks } => {
+                        let (fx, fy) = self.px_to_frac_cell(x, y);
+                        let cell = self.frac_cell_to_cell(fx, fy);
+                        let wire_mods = wire_mod_names(mods);
+                        for _ in 0..clicks {
+                            self.send_wire_mouse(Mouse {
+                                handle,
+                                action: MouseAction::Press,
+                                button,
+                                col: f64::from(cell.0),
+                                row: f64::from(cell.1),
+                                mods: wire_mods.clone(),
+                            });
+                        }
                     }
-                } else {
-                    self.send_wire_view(View::Delta(i64::from(lines)));
+                    ScrollDispatch::ViewDelta(delta) => {
+                        self.send_wire_view(View::Delta(delta));
+                    }
                 }
             }
         }
@@ -2650,14 +2635,19 @@ pub fn resolve_screen_link_at_cell(
     origin: LinkOrigin,
     local_host: Option<&str>,
 ) -> Option<ResolvedTerminalLink> {
-    if col >= screen.cols || row >= screen.rows {
-        return None;
-    }
-
-    let enrich_file_ref = |kind: &LinkKind, origin: &LinkOrigin| match kind {
+    let matched = find_screen_link_with(screen, col, row, classify_uri, |text, byte_idx| {
+        let detected = link_at_byte(text, byte_idx)?;
+        Some(PlainLinkMatch {
+            kind: detected.kind,
+            raw: detected.raw,
+            byte_start: detected.byte_start,
+            byte_end: detected.byte_end,
+        })
+    })?;
+    let resolved_file = match &matched.kind {
         LinkKind::FileRef(target) => {
             let mut resolved = resolve_file_ref(target, cwd);
-            match origin {
+            match &origin {
                 LinkOrigin::Local => {
                     if let (Some(h), Some(local)) = (resolved.host.as_deref(), local_host) {
                         if is_same_host(h, local) {
@@ -2675,60 +2665,13 @@ pub fn resolve_screen_link_at_cell(
         }
         _ => None,
     };
-
-    // 1. Explicit OSC 8 hyperlink takes precedence over plain-text scanning.
-    if let Some(osc8) = screen.hyperlink_range_at(col, row) {
-        if let Some(kind) = classify_uri(osc8.uri) {
-            let mut cell_spans = Vec::new();
-            for r in osc8.start_row..=osc8.end_row {
-                let cs = if r == osc8.start_row {
-                    osc8.start_col
-                } else {
-                    0
-                };
-                let ce = if r == osc8.end_row {
-                    osc8.end_col
-                } else {
-                    screen.cols
-                };
-                if ce > cs {
-                    cell_spans.push(LogicalCellSpan {
-                        row: r,
-                        col_start: cs,
-                        col_end: ce,
-                    });
-                }
-            }
-            if !cell_spans.is_empty() {
-                let resolved_file = enrich_file_ref(&kind, &origin);
-                return Some(ResolvedTerminalLink {
-                    kind,
-                    raw: osc8.uri.to_owned(),
-                    resolved_file,
-                    origin,
-                    cell_spans,
-                    from_osc8: true,
-                });
-            }
-        }
-    }
-
-    // 2. Soft-wrapped plain-text URL or file reference.
-    let logical = screen.logical_line_at(row);
-    let byte_idx = logical.byte_at_cell(row, col)?;
-    let detected = link_at_byte(&logical.text, byte_idx)?;
-    let cell_spans = logical.cell_spans_for_bytes(detected.byte_start, detected.byte_end);
-    if cell_spans.is_empty() {
-        return None;
-    }
-    let resolved_file = enrich_file_ref(&detected.kind, &origin);
     Some(ResolvedTerminalLink {
-        kind: detected.kind,
-        raw: detected.raw,
+        kind: matched.kind,
+        raw: matched.raw,
         resolved_file,
         origin,
-        cell_spans,
-        from_osc8: false,
+        cell_spans: matched.cell_spans,
+        from_osc8: matched.from_osc8,
     })
 }
 

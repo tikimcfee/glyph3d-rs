@@ -1416,6 +1416,44 @@ impl TerminalSession {
         });
     }
 
+    /// Dispatch already-quantized whole scroll detents (`lines > 0` scrolls up / older, `lines < 0`
+    /// scrolls down / newer) against this session's current [`Modes`]:
+    /// - Alt-screen or mouse-tracking TUIs receive up to `max_wheel_clicks` SGR wheel button
+    ///   presses at `(col, row)` with `mods`.
+    /// - Primary-screen shells receive `View::Delta(lines)`.
+    ///
+    /// Returns `true` when at least one wire command was queued.
+    pub fn send_scroll_steps(
+        &self,
+        lines: i64,
+        col: f64,
+        row: f64,
+        mods: Vec<String>,
+        max_wheel_clicks: u32,
+    ) -> bool {
+        let modes = self.modes();
+        match crate::scroll::plan_scroll_dispatch(&modes, lines, max_wheel_clicks) {
+            None => false,
+            Some(crate::scroll::ScrollDispatch::MouseWheel { button, clicks }) => {
+                for _ in 0..clicks {
+                    self.send_mouse(Mouse {
+                        handle: self.handle,
+                        action: termd_client::MouseAction::Press,
+                        button,
+                        col,
+                        row,
+                        mods: mods.clone(),
+                    });
+                }
+                true
+            }
+            Some(crate::scroll::ScrollDispatch::ViewDelta(delta)) => {
+                self.send_view(View::Delta(delta));
+                true
+            }
+        }
+    }
+
     pub fn send_release(&self, restore: Option<(u16, u16)>) {
         if self.meta.closed || self.meta.conn_state.is_ended() {
             return;

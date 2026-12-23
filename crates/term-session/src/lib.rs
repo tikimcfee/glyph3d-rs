@@ -16,9 +16,12 @@ pub mod conn;
 mod directory;
 mod hub;
 mod inbox;
+pub mod links;
 mod screen_text;
+pub mod scroll;
 pub mod selection;
 mod session;
+pub mod spawn;
 
 pub use bus_links::default_stream_socket_path;
 pub use capture::{
@@ -32,12 +35,18 @@ pub use conn::{PanelConnState, PanelExitInfo};
 pub use directory::{Acked, Captured, Done, NsState, Snapshot, TerminalDirectory, Ticket};
 pub use glyph_vt::Theme;
 pub use hub::{DaemonState, HubOptions, SessionHub, SpawnOptions, SubscribeMode};
+pub use links::{find_screen_link_with, PlainLinkMatch, ScreenLinkMatch};
 pub use local_sock::fs_watch;
+pub use scroll::{plan_scroll_dispatch, uses_tui_wheel, ScrollDetentAccum, ScrollDispatch};
 pub use selection::{SelectionBounds, SelectionMode, TerminalSelection, WORD_BOUNDARY_DEFAULT};
 pub use session::{
     merge_wire_modes, merge_wire_modes_for_proto, CachedLease, ClipboardWrite, ExitInfo,
     ScreenFillDelta, ScrollbackState, SessionStats, StateCursor, TakeRefusal, TerminalSession,
     MAX_CLIPBOARD_WRITE_BYTES,
+};
+pub use spawn::{
+    build_remote_shell_spawn, build_shell_spawn_options, normalize_remote_cwd, validate_shell_name,
+    MAX_COMMAND_LEN, MAX_CWD_LEN, MAX_SEGMENT_LEN,
 };
 pub use term_cells::{Modes, MouseTracking, Screen};
 pub use termd_client::{
