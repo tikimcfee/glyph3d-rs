@@ -5,7 +5,7 @@
 //! Watches git metadata (HEAD, index, loose ref or packed-refs), every tracked top-level working
 //! tree path, and any currently-present untracked root entries using `git --no-optional-locks`,
 //! so unstaged tracked edits always re-run `build.rs` and update `G3D_DESK_LOCAL_CHANGES` without
-//! walking gitignored build outputs (`target/`, `out/`).
+//! walking gitignored build outputs (`target/`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

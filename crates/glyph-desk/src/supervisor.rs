@@ -1071,23 +1071,44 @@ mod tests {
         });
 
         let stop = StopSignal::new().expect("stop");
-        let (mut watcher, wake) = SocketWatcher::new(sock_path.clone(), None).expect("watcher");
-        let _reg = stop.register_wake(wake);
-        let listener = register_with_watch_inner(
-            &sock_path,
-            "stage.desk.test/v1",
-            &["latest_wins"],
-            true,
-            1,
-            &stop,
-            Some(&mut watcher),
-            Duration::from_millis(20),
-            Duration::from_millis(100),
-            || {},
-        )
-        .expect("register ok")
-        .expect("must succeed after transient rejection without FS events");
+        let stop_bg = Arc::clone(&stop);
+        let sock_bg = sock_path.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reg_thread = thread::spawn(move || {
+            let (mut watcher, wake) = SocketWatcher::new(sock_bg.clone(), None).expect("watcher");
+            let _reg = stop_bg.register_wake(wake);
+            let res = register_with_watch_inner(
+                &sock_bg,
+                "stage.desk.test/v1",
+                &["latest_wins"],
+                true,
+                1,
+                &stop_bg,
+                Some(&mut watcher),
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+                || {},
+            );
+            let _ = done_tx.send(res);
+        });
+        let listener = match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => {
+                let _ = reg_thread.join();
+                panic!("registration unexpectedly stopped before succeeding");
+            }
+            Ok(Err(err)) => {
+                let _ = reg_thread.join();
+                panic!("registration returned error: {err}");
+            }
+            Err(err) => {
+                stop.trigger();
+                let _ = reg_thread.join();
+                panic!("must succeed after transient rejection without FS events ({err})");
+            }
+        };
         drop(listener);
+        reg_thread.join().expect("reg thread 1");
         let _c2 = server.join().expect("server 1");
 
         // Second phase: persistent rejection must still unwind immediately on StopSignal::trigger()

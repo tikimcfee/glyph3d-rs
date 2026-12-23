@@ -253,9 +253,20 @@ mod tests {
 
             // 1. Malformed JSON without FDs -> BadDelivery (listener stays alive, D7).
             peer_w.write_all(b"{not-json\n").expect("write bad json");
-            // 2. Valid JSON with 0 FDs instead of paired_control=2 FDs -> BadDelivery.
+            // 2. Complete valid ListenerAcceptNotice JSON with 0 FDs instead of paired_control=2 FDs -> BadDelivery.
+            let valid_notice = serde_json::to_string(&ListenerAcceptNotice {
+                caller: "peer".to_owned(),
+                capability: "stage.desk.test/v1".to_owned(),
+                channel_id: 1,
+                mode: DataChannelMode::LatestWins,
+                paired_control: true,
+                framing: DataChannelFraming::Raw,
+                max_datagram_payload: 1200,
+                meta: None,
+            })
+            .expect("serialize notice");
             peer_w
-                .write_all(b"{\"caller\":\"peer\",\"channel_id\":1,\"mode\":\"latest_wins\"}\n")
+                .write_all(format!("{valid_notice}\n").as_bytes())
                 .expect("write missing fds");
             // 3. Peer drops socket -> BusClosed so supervisor knows to reconnect.
             drop(peer_w);
@@ -285,8 +296,8 @@ mod tests {
             .accept_or_stop(stop.read_fd())
             .expect_err("wrong fd count");
         assert!(
-            matches!(err2, AcceptError::BadDelivery(_)),
-            "expected BadDelivery for missing FDs, got {err2:?}"
+            matches!(err2, AcceptError::BadDelivery(ref msg) if msg.contains("FD") || msg.contains("fd")),
+            "expected BadDelivery citing wrong FD count, got {err2:?}"
         );
 
         let err3 = listener.accept_or_stop(stop.read_fd()).expect_err("eof");
