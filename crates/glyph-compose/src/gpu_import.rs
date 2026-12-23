@@ -367,6 +367,88 @@ mod macos {
     const CV_420V: u32 = u32::from_be_bytes(*b"420v");
     const CV_420F: u32 = u32::from_be_bytes(*b"420f");
 
+    /// Validated per-plane parameters for wrapping a macOS `IOSurface` plane as a sampled
+    /// Metal `wgpu::Texture`.
+    struct IoSurfacePlaneSpec<'a> {
+        iosurface_id: u32,
+        surface: &'a IOSurfaceRef,
+        plane: usize,
+        plane_label: &'static str,
+        width: u32,
+        height: u32,
+        bytes_per_row: usize,
+        mtl_format: MTLPixelFormat,
+        wgpu_format: wgpu::TextureFormat,
+    }
+
+    /// Wrap one validated `IOSurface` plane as a sampled `wgpu::Texture` on the Metal backend.
+    ///
+    /// Callers must validate the `IOSurface`'s plane count, pixel format, plane dimensions,
+    /// bytes-per-element, bytes-per-row, and total `alloc_size` before calling.
+    fn wrap_iosurface_plane(
+        gpu: &GpuContext,
+        spec: &IoSurfacePlaneSpec<'_>,
+    ) -> Result<wgpu::Texture, String> {
+        let plane_desc = if spec.plane_label.is_empty() {
+            format!("IOSurface {}", spec.iosurface_id)
+        } else {
+            format!("IOSurface {} {} plane", spec.iosurface_id, spec.plane_label)
+        };
+        // SAFETY: `gpu.device.as_hal::<Metal>()` borrows the live Metal device while `gpu.device`
+        // lives; `spec` describes a caller-validated `IOSurface` plane whose dimensions, stride,
+        // and backing allocation fit `spec.mtl_format`/`spec.wgpu_format`; Metal linear texture
+        // alignment is checked before creation; and `Device::texture_from_raw` transfers ownership
+        // of the retained 2D single-mip `ShaderRead` Metal texture into `wgpu::hal::metal`.
+        let hal_texture = unsafe {
+            let Some(hal_device) = gpu.device.as_hal::<wgpu::hal::api::Metal>() else {
+                return Err("IOSurface import requires the Metal backend".to_owned());
+            };
+            let raw_device = hal_device.raw_device();
+            let min_align = raw_device.minimumLinearTextureAlignmentForPixelFormat(spec.mtl_format);
+            if min_align > 0 && !spec.bytes_per_row.is_multiple_of(min_align) {
+                return Err(format!(
+                    "{plane_desc} bytes_per_row {} is not aligned to Metal minimum {min_align}",
+                    spec.bytes_per_row
+                ));
+            }
+            let desc =
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    spec.mtl_format,
+                    spec.width as usize,
+                    spec.height as usize,
+                    false,
+                );
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+            let raw = raw_device
+                .newTextureWithDescriptor_iosurface_plane(&desc, spec.surface, spec.plane)
+                .ok_or_else(|| format!("Metal refused a texture over {plane_desc}"))?;
+            wgpu::hal::metal::Device::texture_from_raw(
+                raw,
+                spec.wgpu_format,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent {
+                    width: spec.width,
+                    height: spec.height,
+                    depth: 1,
+                },
+                None,
+            )
+        };
+        let wgpu_desc = sampled_desc(spec.width, spec.height, spec.wgpu_format);
+        // SAFETY: `hal_texture` wraps a texture made on this device matching `wgpu_desc`; its
+        // memory is the producer's rendered IOSurface (initialised). Metal tracks no layouts.
+        let texture = unsafe {
+            gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                hal_texture,
+                &wgpu_desc,
+                wgpu::TextureUses::RESOURCE,
+            )
+        };
+        Ok(texture)
+    }
+
     pub(super) fn import_iosurface(
         gpu: &GpuContext,
         iosurface_id: u32,
@@ -433,57 +515,20 @@ mod macos {
             ));
         }
 
-        // SAFETY: the hal device is used only inside this block while `gpu.device` lives.
-        let hal_texture = unsafe {
-            let Some(hal_device) = gpu.device.as_hal::<wgpu::hal::api::Metal>() else {
-                return Err("IOSurface import requires the Metal backend".to_owned());
-            };
-            // SAFETY: plain descriptor construction with a valid pixel format and sizes
-            // bounded by the device texture limit (checked by the caller).
-            let desc =
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    mtl_format,
-                    width as usize,
-                    height as usize,
-                    false,
-                );
-            desc.setUsage(MTLTextureUsage::ShaderRead);
-            let raw_device = hal_device.raw_device();
-            let min_align = raw_device.minimumLinearTextureAlignmentForPixelFormat(mtl_format);
-            if min_align > 0 && !bpr.is_multiple_of(min_align) {
-                return Err(format!(
-                    "IOSurface {iosurface_id} bytes_per_row {bpr} is not aligned to Metal minimum {min_align}"
-                ));
-            }
-            let raw = raw_device
-                .newTextureWithDescriptor_iosurface_plane(&desc, &surface, 0)
-                .ok_or_else(|| format!("Metal refused a texture over IOSurface {iosurface_id}"))?;
-            // SAFETY: `raw` is a 2D, single-mip, single-layer texture of `wgpu_format`'s
-            // Metal format and `width`x`height`, created on this device.
-            wgpu::hal::metal::Device::texture_from_raw(
-                raw,
+        let texture = wrap_iosurface_plane(
+            gpu,
+            &IoSurfacePlaneSpec {
+                iosurface_id,
+                surface: &surface,
+                plane: 0,
+                plane_label: "",
+                width,
+                height,
+                bytes_per_row: bpr,
+                mtl_format,
                 wgpu_format,
-                MTLTextureType::Type2D,
-                1,
-                1,
-                wgpu::hal::CopyExtent {
-                    width,
-                    height,
-                    depth: 1,
-                },
-                None,
-            )
-        };
-        let wgpu_desc = sampled_desc(width, height, wgpu_format);
-        // SAFETY: `hal_texture` wraps a texture made on this device matching `wgpu_desc`; its
-        // memory is the producer's rendered IOSurface (initialised). Metal tracks no layouts.
-        let texture = unsafe {
-            gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
-                hal_texture,
-                &wgpu_desc,
-                wgpu::TextureUses::RESOURCE,
-            )
-        };
+            },
+        )?;
         Ok(ImportedGpuTexture {
             texture,
             width,
@@ -562,111 +607,34 @@ mod macos {
             ));
         }
 
-        // SAFETY: `surface` is a validated 2-plane NV12 `IOSurface` whose plane counts, pixel
-        // format, dimensions, bytes-per-element, bytes-per-row, and total `alloc_size` were
-        // verified above; `as_hal::<Metal>()` returns the live Metal device while `gpu.device`
-        // lives, Metal linear texture alignments are checked for both planes before creation, and
-        // `Device::texture_from_raw` transfers ownership of the retained Metal Y (`R8Unorm`) and
-        // UV (`Rg8Unorm`) plane textures into `wgpu::hal::metal::Texture` wrappers.
-        let (y_hal, uv_hal) = unsafe {
-            let Some(hal_device) = gpu.device.as_hal::<wgpu::hal::api::Metal>() else {
-                return Err("IOSurface NV12 import requires the Metal backend".to_owned());
-            };
-            let raw_device = hal_device.raw_device();
-
-            let y_align =
-                raw_device.minimumLinearTextureAlignmentForPixelFormat(MTLPixelFormat::R8Unorm);
-            if y_align > 0 && !y_bpr.is_multiple_of(y_align) {
-                return Err(format!(
-                    "IOSurface {iosurface_id} Y bytes_per_row {y_bpr} not aligned to Metal minimum {y_align}"
-                ));
-            }
-            let uv_align =
-                raw_device.minimumLinearTextureAlignmentForPixelFormat(MTLPixelFormat::RG8Unorm);
-            if uv_align > 0 && !uv_bpr.is_multiple_of(uv_align) {
-                return Err(format!(
-                    "IOSurface {iosurface_id} UV bytes_per_row {uv_bpr} not aligned to Metal minimum {uv_align}"
-                ));
-            }
-
-            let y_desc =
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    MTLPixelFormat::R8Unorm,
-                    width as usize,
-                    height as usize,
-                    false,
-                );
-            y_desc.setUsage(MTLTextureUsage::ShaderRead);
-            let y_raw = raw_device
-                .newTextureWithDescriptor_iosurface_plane(&y_desc, &surface, 0)
-                .ok_or_else(|| {
-                    format!("Metal refused Y plane texture over IOSurface {iosurface_id}")
-                })?;
-
-            let uv_desc =
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    MTLPixelFormat::RG8Unorm,
-                    uv_w as usize,
-                    uv_h as usize,
-                    false,
-                );
-            uv_desc.setUsage(MTLTextureUsage::ShaderRead);
-            let uv_raw = raw_device
-                .newTextureWithDescriptor_iosurface_plane(&uv_desc, &surface, 1)
-                .ok_or_else(|| {
-                    format!("Metal refused UV plane texture over IOSurface {iosurface_id}")
-                })?;
-
-            let y_hal = wgpu::hal::metal::Device::texture_from_raw(
-                y_raw,
-                wgpu::TextureFormat::R8Unorm,
-                MTLTextureType::Type2D,
-                1,
-                1,
-                wgpu::hal::CopyExtent {
-                    width,
-                    height,
-                    depth: 1,
-                },
-                None,
-            );
-            let uv_hal = wgpu::hal::metal::Device::texture_from_raw(
-                uv_raw,
-                wgpu::TextureFormat::Rg8Unorm,
-                MTLTextureType::Type2D,
-                1,
-                1,
-                wgpu::hal::CopyExtent {
-                    width: uv_w,
-                    height: uv_h,
-                    depth: 1,
-                },
-                None,
-            );
-            (y_hal, uv_hal)
-        };
-        let y_wgpu_desc = sampled_desc(width, height, wgpu::TextureFormat::R8Unorm);
-        let uv_wgpu_desc = sampled_desc(uv_w, uv_h, wgpu::TextureFormat::Rg8Unorm);
-        // SAFETY: `y_hal` wraps a Metal `R8Unorm` texture created on this `gpu.device` with extent
-        // `(width, height, 1)` matching `y_wgpu_desc`, backed by the validated IOSurface plane 0
-        // and used strictly as a sampled `RESOURCE` texture.
-        let y_texture = unsafe {
-            gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
-                y_hal,
-                &y_wgpu_desc,
-                wgpu::TextureUses::RESOURCE,
-            )
-        };
-        // SAFETY: `uv_hal` wraps a Metal `Rg8Unorm` texture created on this `gpu.device` with
-        // extent `(uv_w, uv_h, 1)` matching `uv_wgpu_desc`, backed by the validated IOSurface
-        // plane 1 and used strictly as a sampled `RESOURCE` texture.
-        let uv_texture = unsafe {
-            gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
-                uv_hal,
-                &uv_wgpu_desc,
-                wgpu::TextureUses::RESOURCE,
-            )
-        };
+        let y_texture = wrap_iosurface_plane(
+            gpu,
+            &IoSurfacePlaneSpec {
+                iosurface_id,
+                surface: &surface,
+                plane: 0,
+                plane_label: "Y",
+                width,
+                height,
+                bytes_per_row: y_bpr,
+                mtl_format: MTLPixelFormat::R8Unorm,
+                wgpu_format: wgpu::TextureFormat::R8Unorm,
+            },
+        )?;
+        let uv_texture = wrap_iosurface_plane(
+            gpu,
+            &IoSurfacePlaneSpec {
+                iosurface_id,
+                surface: &surface,
+                plane: 1,
+                plane_label: "UV",
+                width: uv_w,
+                height: uv_h,
+                bytes_per_row: uv_bpr,
+                mtl_format: MTLPixelFormat::RG8Unorm,
+                wgpu_format: wgpu::TextureFormat::Rg8Unorm,
+            },
+        )?;
         Ok(ImportedNv12Textures {
             y_texture,
             uv_texture,
