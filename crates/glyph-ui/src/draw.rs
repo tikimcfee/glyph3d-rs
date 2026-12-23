@@ -542,7 +542,13 @@ mod tests {
         // Clip region preserves full widget geometry and clips hit boxes against viewport.
         let vp = [10.0, 40.0, 280.0, 120.0];
         c.begin_clip(vp, 4, 4);
-        let kept = c.boxed([10.0, 25.0, 280.0, 30.0], theme.bg_panel, (Color([0.0; 4]), 0.0), 4.0, 0.1);
+        let kept = c.boxed(
+            [10.0, 25.0, 280.0, 30.0],
+            theme.bg_panel,
+            (Color([0.0; 4]), 0.0),
+            4.0,
+            0.1,
+        );
         assert_eq!(kept, Some([10.0, 25.0, 280.0, 30.0]));
         c.set_last_rect_corners(1 | 2);
         c.text([14.0, 30.0], "row", theme.text_primary, 13.0, 200.0, 0.2);
@@ -561,7 +567,13 @@ mod tests {
     #[test]
     fn ui_canvas_drops_empty_clips_and_clips_unclipped_boxes_to_bounds() {
         let mut c = UiCanvas::with_capacity(100.0, 80.0, 2, 2, 2);
-        let clipped = c.boxed([-10.0, 10.0, 50.0, 40.0], Color([1.0; 4]), (Color([0.0; 4]), 0.0), 2.0, 0.0);
+        let clipped = c.boxed(
+            [-10.0, 10.0, 50.0, 40.0],
+            Color([1.0; 4]),
+            (Color([0.0; 4]), 0.0),
+            2.0,
+            0.0,
+        );
         assert_eq!(clipped, Some([0.0, 10.0, 40.0, 40.0]));
         // Empty clip region is dropped on finish.
         c.begin_clip([0.0, 0.0, 100.0, 80.0], 2, 2);

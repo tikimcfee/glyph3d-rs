@@ -2267,13 +2267,16 @@ mod tests {
             parse_rich_inline("**Bold** `code` ~~old~~ *(note)* [docs](https://example.org)");
         assert_eq!(text, "Bold code old (note) docs");
         assert!(styles.iter().any(|s| {
-            s.kind == StyledRunKind::Bold && slice_chars(&text, s.char_start, s.char_end) == Some("Bold")
+            s.kind == StyledRunKind::Bold
+                && slice_chars(&text, s.char_start, s.char_end) == Some("Bold")
         }));
         assert!(styles.iter().any(|s| {
-            s.kind == StyledRunKind::Code && slice_chars(&text, s.char_start, s.char_end) == Some("code")
+            s.kind == StyledRunKind::Code
+                && slice_chars(&text, s.char_start, s.char_end) == Some("code")
         }));
         assert!(styles.iter().any(|s| {
-            s.kind == StyledRunKind::Strike && slice_chars(&text, s.char_start, s.char_end) == Some("old")
+            s.kind == StyledRunKind::Strike
+                && slice_chars(&text, s.char_start, s.char_end) == Some("old")
         }));
         assert_eq!(links.len(), 1);
         assert_eq!(

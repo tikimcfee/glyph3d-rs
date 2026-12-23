@@ -3,7 +3,7 @@
 //! truncation shared across `glyph-vt`, `glyph-font`, and `glyph-ui`.
 //!
 //! All consumers share one set of sorted, merged inclusive range tables in
-//! [`tables`] so terminal cell grids (`glyph-vt`), Slug font text shaping
+//! `tables` so terminal cell grids (`glyph-vt`), Slug font text shaping
 //! (`glyph-font`), and Stage/TinyTab UI layout (`glyph-ui`) agree on widths
 //! and cluster boundaries.
 

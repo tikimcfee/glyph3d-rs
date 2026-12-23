@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use winit::window::CursorIcon;
 
 use crate::context_menu::MenuTarget;
-use crate::input::{parse_hud_hit_action, VerticalWheel};
+use crate::input::{parse_hud_hit_action, HostKeyCommand, VerticalWheel};
 use crate::providers::HostProvider;
 
 /// Minimum expanded dock sidebar width in logical pixels.
@@ -139,12 +139,16 @@ impl Default for DockConfig {
 }
 
 impl DockConfig {
-    /// Check this dock config against its entries in the settings table (`settings/table.rs`).
+    /// Validate this dock config directly without constructing a full `StageLiveConfig`.
     pub fn validate(&self) -> Result<(), String> {
-        crate::settings::table::validate(&crate::live_config::StageLiveConfig {
-            dock: self.clone(),
-            ..Default::default()
-        })
+        if self.width.is_finite() && (DOCK_MIN_WIDTH..=DOCK_MAX_WIDTH).contains(&self.width) {
+            Ok(())
+        } else {
+            Err(format!(
+                "dock.width must be in [{DOCK_MIN_WIDTH}, {DOCK_MAX_WIDTH}] (got {})",
+                self.width
+            ))
+        }
     }
 }
 
@@ -381,6 +385,8 @@ where
 #[derive(Clone, Debug, PartialEq)]
 pub enum DockAction {
     Wm(WmAction),
+    /// Direct host command forwarded straight to `StageApp::dispatch_host_key_command`.
+    Host(HostKeyCommand),
     FocusSurface(WindowId),
     CloseSurface(WindowId),
     AttachHidden(String),
@@ -391,30 +397,17 @@ pub enum DockAction {
     ToggleMachine(String),
     /// Open the Spawn Modal pre-targeted to `<host>` (`dock:spawn_host:<host>`).
     SpawnOnHost(String),
-    /// Start a per-monitor remote desktop KVM stream from `<host>` (`dock:stream_desk:<host>`).
-    StreamDesk(String),
-    /// Start an on-demand virtual monitor stream from `<host>` (`dock:stream_virtual:<host>`).
-    StreamVirtual(String),
     /// Toggle visibility of hidden (unmounted/background) terminal rows (`dock:toggle_hidden_terminals`).
     ToggleHiddenTerminals,
     /// Cycle the `GROUPS` tree sort mode (`Host -> Active -> Name`, `dock:cycle_group_sort`).
     CycleGroupSort,
-    /// Spawn a new shell terminal inside a local or remote `ns@host` group (`dock:spawn_group:*`).
-    SpawnInGroup(String),
     /// Two-step stop of a whole group.
     StopGroup(String),
-    /// Open the native Fleet Spawn Modal (`dock:spawn_agent`).
-    OpenSpawnModal,
     ToggleCollapse,
     FlipSide,
     SetSide(DockSide),
     SetWidth(f32),
-    ToggleFitAllOverview,
     ToggleMinimap,
-    ToggleSettings,
-    SpawnTerminal,
-    SpawnRepoScene,
-    TogglePalette,
     /// Switch active sidebar tab (`Workspace` or `Apps`).
     SetTab(DockTab),
     /// Toggle Pause/Resume (`enabled`) on a loaded resident live program.
@@ -512,15 +505,20 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
     match hit_id {
         "dock:toggle_collapse" => return Some(DockAction::ToggleCollapse),
         "dock:flip_side" => return Some(DockAction::FlipSide),
-        "dock:toggle_fit_all" => return Some(DockAction::ToggleFitAllOverview),
+        "dock:toggle_fit_all" => return Some(DockAction::Wm(WmAction::ToggleFitAllOverview)),
         "dock:toggle_minimap" => return Some(DockAction::ToggleMinimap),
-        "dock:toggle_settings" => return Some(DockAction::ToggleSettings),
+        "dock:toggle_settings" => return Some(DockAction::Host(HostKeyCommand::ToggleSettings)),
         "dock:toggle_hidden_terminals" => return Some(DockAction::ToggleHiddenTerminals),
         "dock:cycle_group_sort" => return Some(DockAction::CycleGroupSort),
-        "dock:spawn_terminal" => return Some(DockAction::SpawnTerminal),
-        "dock:spawn_agent" => return Some(DockAction::OpenSpawnModal),
-        "dock:spawn_repo" => return Some(DockAction::SpawnRepoScene),
-        "dock:toggle_palette" => return Some(DockAction::TogglePalette),
+        "dock:spawn_terminal" => return Some(DockAction::Host(HostKeyCommand::SpawnTerminal)),
+        "dock:spawn_agent" => {
+            return Some(DockAction::Host(HostKeyCommand::OpenSpawnModal {
+                mode: Some(glyph_ui::SpawnMode::Agent),
+                host: None,
+            }))
+        }
+        "dock:spawn_repo" => return Some(DockAction::Host(HostKeyCommand::SpawnRepoScene)),
+        "dock:toggle_palette" => return Some(DockAction::Host(HostKeyCommand::TogglePalette)),
         "dock:tab:workspace" => return Some(DockAction::SetTab(DockTab::Workspace)),
         "dock:tab:apps" => return Some(DockAction::SetTab(DockTab::Apps)),
         _ => {}
@@ -532,10 +530,18 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
         return (!rest.is_empty()).then(|| DockAction::SpawnOnHost(rest.to_owned()));
     }
     if let Some(rest) = hit_id.strip_prefix("dock:stream_desk:") {
-        return (!rest.is_empty()).then(|| DockAction::StreamDesk(rest.to_owned()));
+        return (!rest.is_empty()).then(|| {
+            DockAction::Host(HostKeyCommand::ConnectRemoteStream(format!(
+                "desk://{rest}"
+            )))
+        });
     }
     if let Some(rest) = hit_id.strip_prefix("dock:stream_virtual:") {
-        return (!rest.is_empty()).then(|| DockAction::StreamVirtual(rest.to_owned()));
+        return (!rest.is_empty()).then(|| {
+            DockAction::Host(HostKeyCommand::ConnectRemoteStream(format!(
+                "desk://{rest}/virtual"
+            )))
+        });
     }
     if let Some(rest) = hit_id.strip_prefix("dock:app:toggle:") {
         return (!rest.is_empty()).then(|| DockAction::ToggleLiveApp(rest.to_owned()));
@@ -564,7 +570,8 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
         return (!rest.is_empty()).then(|| DockAction::FoldGroup(rest.to_owned()));
     }
     if let Some(rest) = hit_id.strip_prefix("dock:spawn_group:") {
-        return (!rest.is_empty()).then(|| DockAction::SpawnInGroup(rest.to_owned()));
+        return (!rest.is_empty())
+            .then(|| DockAction::Host(HostKeyCommand::SpawnInGroup(rest.to_owned())));
     }
     if let Some(rest) = hit_id.strip_prefix("dock:stop_group:") {
         return (!rest.is_empty()).then(|| DockAction::StopGroup(rest.to_owned()));
@@ -1546,7 +1553,10 @@ mod tests {
 
         let r = click_id(&mut ctrl, "dock:toggle_settings");
         assert!(!r.config_mutated && !r.config_committed);
-        assert_eq!(r.actions, vec![DockAction::ToggleSettings]);
+        assert_eq!(
+            r.actions,
+            vec![DockAction::Host(HostKeyCommand::ToggleSettings)]
+        );
 
         let r = click_id(&mut ctrl, "dock:close:42");
         assert_eq!(r.actions, vec![DockAction::CloseSurface(WindowId(42))]);
@@ -1878,7 +1888,7 @@ mod tests {
         );
         assert_eq!(
             parse_dock_hit_action("dock:toggle_fit_all"),
-            Some(DockAction::ToggleFitAllOverview)
+            Some(DockAction::Wm(WmAction::ToggleFitAllOverview))
         );
         assert_eq!(parse_dock_hit_action("dock:attach:"), None);
         assert_eq!(parse_dock_hit_action("dock:kill_hidden:"), None);
@@ -2037,11 +2047,15 @@ mod tests {
         assert_eq!(parse_dock_hit_action("dock:app:unload:"), None);
         assert_eq!(
             parse_dock_hit_action("dock:stream_desk:workstation"),
-            Some(DockAction::StreamDesk("workstation".into()))
+            Some(DockAction::Host(HostKeyCommand::ConnectRemoteStream(
+                "desk://workstation".into(),
+            )))
         );
         assert_eq!(
             parse_dock_hit_action("dock:stream_virtual:workstation"),
-            Some(DockAction::StreamVirtual("workstation".into()))
+            Some(DockAction::Host(HostKeyCommand::ConnectRemoteStream(
+                "desk://workstation/virtual".into(),
+            )))
         );
         assert_eq!(parse_dock_hit_action("dock:stream_desk:"), None);
         assert_eq!(parse_dock_hit_action("dock:stream_virtual:"), None);

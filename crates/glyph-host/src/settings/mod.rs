@@ -10,10 +10,10 @@ use std::path::Path;
 use glam::Vec2;
 use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
-    build_settings, settings_list_metrics, ScrollState, SettingsKeybindRow, SettingsListMetrics,
-    SettingsModel, SettingsPaneContent, SettingsPropertyRow, SettingsRecorderModel,
-    SettingsSearchItem, SettingsSearchModel, SettingsStatusTone, SettingsTabItem, ThemeTokens,
-    UiDrawList, SETTINGS_DEFAULT_SIZE,
+    build_settings, settings_list_metrics, Color, ScrollState, SettingsKeybindRow,
+    SettingsListMetrics, SettingsModel, SettingsPaneContent, SettingsPropertyRow,
+    SettingsRecorderModel, SettingsSearchItem, SettingsSearchModel, SettingsStatusTone,
+    SettingsTabItem, TextInputState, ThemeTokens, UiDrawList, SETTINGS_DEFAULT_SIZE,
 };
 use glyph_wm::Rect2D;
 use winit::keyboard::{Key, KeyCode, NamedKey};
@@ -156,18 +156,17 @@ impl SettingsTab {
 
 mod input;
 mod model;
-mod search;
 pub(crate) mod table;
 #[cfg(test)]
 mod tests;
 
-use search::*;
+use crate::fuzzy::*;
 use table::{Setting, WM_MOD_KEY};
 
 #[derive(Clone, Debug)]
 struct TextEditState {
     prop: &'static Setting,
-    buffer: String,
+    buffer: TextInputState,
     has_error: bool,
 }
 
@@ -191,59 +190,8 @@ pub enum SettingsOutcome {
 }
 
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
+const MAX_EDIT_CHARS: usize = 32;
 const SETTINGS_WHEEL_STEP_PX: f32 = 58.0;
-
-pub(super) fn rgb_to_hsv(r: f32, g: f32, b: f32) -> [f32; 3] {
-    let unit = |v: f32| {
-        if v.is_finite() {
-            v.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    };
-    let (r, g, b) = (unit(r), unit(g), unit(b));
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let d = max - min;
-    let h = if d <= 1e-6 {
-        0.0
-    } else if (max - r).abs() <= 1e-6 {
-        60.0 * (((g - b) / d).rem_euclid(6.0))
-    } else if (max - g).abs() <= 1e-6 {
-        60.0 * ((b - r) / d + 2.0)
-    } else {
-        60.0 * ((r - g) / d + 4.0)
-    };
-    let s = if max <= 1e-6 { 0.0 } else { d / max };
-    [h, s, max]
-}
-
-pub(super) fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> [f32; 3] {
-    let h_deg = if h_deg.is_finite() { h_deg } else { 0.0 };
-    let h = h_deg.rem_euclid(360.0) / 60.0;
-    let s = if s.is_finite() {
-        s.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let v = if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let c = v * s;
-    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match h as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    [r + m, g + m, b + m]
-}
 
 /// Pure, headless-testable state machine for the native floating two-pane Settings window.
 #[derive(Clone, Debug)]
@@ -255,7 +203,7 @@ pub struct SettingsWindow {
     captured_buttons: Vec<MouseButton>,
     scroll: ScrollState,
     last_metrics: SettingsListMetrics,
-    search_query: String,
+    search_query: TextInputState,
     search_focused: bool,
     search_scope_all: bool,
     recorder: Option<LiveKeyRecorder>,
@@ -286,7 +234,7 @@ impl SettingsWindow {
             captured_buttons: Vec::new(),
             scroll: ScrollState::with_line_height(SETTINGS_WHEEL_STEP_PX),
             last_metrics: SettingsListMetrics::default(),
-            search_query: String::new(),
+            search_query: TextInputState::with_max_chars(MAX_SEARCH_QUERY_CHARS),
             search_focused: false,
             search_scope_all: true,
             recorder: None,
@@ -371,9 +319,9 @@ impl SettingsWindow {
     #[must_use]
     pub fn active_text(&self) -> Option<&str> {
         if let Some(ed) = self.editing.as_ref().filter(|_| self.open) {
-            Some(&ed.buffer)
+            Some(ed.buffer.as_str())
         } else if self.is_search_focused() {
-            Some(&self.search_query)
+            Some(self.search_query.as_str())
         } else {
             None
         }
@@ -385,15 +333,13 @@ impl SettingsWindow {
             return SettingsOutcome::Ignored;
         }
         if let Some(ed) = self.editing.as_mut() {
-            if ed.buffer.is_empty() {
+            if !ed.buffer.clear() {
                 return SettingsOutcome::Ignored;
             }
-            ed.buffer.clear();
             ed.has_error = false;
             return SettingsOutcome::Redraw;
         }
-        if self.is_search_focused() && !self.search_query.is_empty() {
-            self.search_query.clear();
+        if self.is_search_focused() && self.search_query.clear() {
             self.search_scope_all = true;
             self.scroll.reset();
             return SettingsOutcome::Redraw;
@@ -404,7 +350,7 @@ impl SettingsWindow {
     /// Current fuzzy search query text.
     #[cfg(test)]
     pub(crate) fn search_query(&self) -> &str {
-        &self.search_query
+        self.search_query.as_str()
     }
 
     /// Whether the search input box currently has active focus.
@@ -416,7 +362,7 @@ impl SettingsWindow {
     /// Whether a non-empty fuzzy search query is currently active.
     #[must_use]
     pub fn has_search_query(&self) -> bool {
-        !self.search_query.trim().is_empty()
+        !self.search_query.as_str().trim().is_empty()
     }
 
     /// Whether a key press while Settings is open should be routed to Settings search

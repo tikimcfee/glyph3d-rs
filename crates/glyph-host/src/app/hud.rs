@@ -342,6 +342,9 @@ impl StageApp {
                 DockAction::Wm(wm_action) => {
                     self.dispatch_wm_action(wm_action);
                 }
+                DockAction::Host(cmd) => {
+                    self.dispatch_host_key_command(event_loop, output_id, cmd);
+                }
                 DockAction::FocusSurface(win_id) => self.focus_and_raise(win_id),
                 DockAction::CloseSurface(win_id) => {
                     self.dispatch_wm_action(WmAction::CloseWindow(win_id));
@@ -368,20 +371,6 @@ impl StageApp {
                         },
                     );
                 }
-                DockAction::StreamDesk(host) => {
-                    self.dispatch_host_key_command(
-                        event_loop,
-                        output_id,
-                        HostKeyCommand::ConnectRemoteStream(format!("desk://{host}")),
-                    );
-                }
-                DockAction::StreamVirtual(host) => {
-                    self.dispatch_host_key_command(
-                        event_loop,
-                        output_id,
-                        HostKeyCommand::ConnectRemoteStream(format!("desk://{host}/virtual")),
-                    );
-                }
                 DockAction::StopGroup(key) => {
                     let _ = self.trigger_stop_group(&key, ArmedBy::Ui);
                 }
@@ -392,61 +381,12 @@ impl StageApp {
                 | DockAction::ToggleMinimap
                 | DockAction::ToggleHiddenTerminals
                 | DockAction::CycleGroupSort
-                | DockAction::SetTab(_) => {}
+                | DockAction::SetTab(_)
+                | DockAction::ContextMenu(_) => {}
                 DockAction::ToggleLiveApp(_)
                 | DockAction::ToggleKeepLiveApp(_)
                 | DockAction::UnloadLiveApp(_) => {
                     let _ = self.apply_dock_live_action(&action);
-                }
-                DockAction::ToggleFitAllOverview => {
-                    self.dispatch_wm_action(WmAction::ToggleFitAllOverview);
-                }
-                DockAction::ToggleSettings => {
-                    self.dispatch_host_key_command(
-                        event_loop,
-                        output_id,
-                        HostKeyCommand::ToggleSettings,
-                    );
-                }
-                DockAction::SpawnTerminal => {
-                    self.dispatch_host_key_command(
-                        event_loop,
-                        output_id,
-                        HostKeyCommand::SpawnTerminal,
-                    );
-                }
-                DockAction::OpenSpawnModal => {
-                    self.dispatch_host_key_command(
-                        event_loop,
-                        output_id,
-                        HostKeyCommand::OpenSpawnModal {
-                            mode: Some(glyph_ui::SpawnMode::Agent),
-                            host: None,
-                        },
-                    );
-                }
-                DockAction::SpawnInGroup(key) => {
-                    self.dispatch_host_key_command(
-                        event_loop,
-                        output_id,
-                        HostKeyCommand::SpawnInGroup(key),
-                    );
-                }
-                DockAction::SpawnRepoScene => {
-                    self.dispatch_host_key_command(
-                        event_loop,
-                        output_id,
-                        HostKeyCommand::SpawnRepoScene,
-                    );
-                }
-                // `dock_press` opens the menu itself, at the pointer.
-                DockAction::ContextMenu(_) => {}
-                DockAction::TogglePalette => {
-                    self.dispatch_host_key_command(
-                        event_loop,
-                        output_id,
-                        HostKeyCommand::TogglePalette,
-                    );
                 }
             }
         }

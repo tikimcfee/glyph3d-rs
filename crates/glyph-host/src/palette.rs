@@ -13,8 +13,8 @@ use glam::Vec2;
 use glyph_port::SurfaceInput;
 use glyph_ui::scroll::ScrollState;
 use glyph_ui::{
-    palette_list_metrics, PaletteEntry, PaletteListMetrics, PaletteModel, ThemeTokens,
-    PALETTE_DEFAULT_HEIGHT, PALETTE_DEFAULT_WIDTH,
+    palette_list_metrics, PaletteEntry, PaletteListMetrics, PaletteModel, TextInputState,
+    ThemeTokens, PALETTE_DEFAULT_HEIGHT, PALETTE_DEFAULT_WIDTH,
 };
 use glyph_wm::WmAction;
 use winit::window::CursorIcon;
@@ -346,79 +346,6 @@ pub fn parse_palette_hit(hit_id: &str) -> Option<usize> {
     idx.parse().ok()
 }
 
-fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
-    if char_idx == 0 {
-        return 0;
-    }
-    s.char_indices()
-        .nth(char_idx)
-        .map_or(s.len(), |(byte_idx, _)| byte_idx)
-}
-
-/// True when `word` appears at a word boundary inside `haystack` (start of string or preceded by
-/// a non-alphanumeric separator).
-fn matches_word_boundary(haystack: &str, word: &str) -> bool {
-    if word.is_empty() {
-        return true;
-    }
-    let mut start = 0usize;
-    while let Some(rel) = haystack[start..].find(word) {
-        let pos = start + rel;
-        let boundary = pos == 0
-            || haystack[..pos]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !c.is_alphanumeric());
-        if boundary {
-            return true;
-        }
-        let step = haystack[pos..].chars().next().map_or(1, char::len_utf8);
-        start = pos + step;
-    }
-    false
-}
-
-/// Ordered character subsequence fuzzy match score on lowercased strings (`None` when `needle`
-/// is not an ordered subsequence of `haystack`). Rewards word-start hits and contiguous runs.
-fn fuzzy_subsequence_score(needle: &str, haystack: &str) -> Option<i32> {
-    let n_chars: Vec<char> = needle.chars().collect();
-    if n_chars.len() < 2 {
-        return None;
-    }
-    let h_chars: Vec<char> = haystack.chars().collect();
-    let mut ni = 0usize;
-    let mut score = 0i32;
-    let mut prev_match: Option<usize> = None;
-    for (hi, &hc) in h_chars.iter().enumerate() {
-        if hc == n_chars[ni] {
-            let at_boundary = hi == 0 || !h_chars[hi - 1].is_alphanumeric();
-            if at_boundary {
-                score += 24;
-            }
-            if let Some(prev) = prev_match {
-                if hi == prev + 1 {
-                    score += 18;
-                } else {
-                    score -= ((hi - prev - 1) as i32).min(12);
-                }
-            } else if hi == 0 {
-                score += 30;
-            }
-            prev_match = Some(hi);
-            ni += 1;
-            if ni == n_chars.len() {
-                // Penalize very long labels slightly so concise matches rank higher.
-                score -= (h_chars.len() as i32 / 3).min(40);
-                return Some(score);
-            }
-        }
-    }
-    None
-}
-
-/// Multi-tier fuzzy ranker:
-/// exact (`5000`) > prefix (`4000`) > word-boundary (`3000`) > substring (`2000`) >
-/// fuzzy subsequence (`1100`) > category / metadata keyword match (`900`).
 fn score_catalog_match(
     query_lower: &str,
     words: &[String],
@@ -426,67 +353,7 @@ fn score_catalog_match(
     category: PaletteCategory,
     extra_blob: Option<&str>,
 ) -> Option<i32> {
-    let lbl = label.to_lowercase();
-    let cat = category.label().to_lowercase();
-
-    if words.is_empty() {
-        return Some(0);
-    }
-
-    if lbl == query_lower {
-        return Some(5000);
-    }
-    if lbl.starts_with(query_lower) {
-        return Some(4000 - (lbl.len() as i32).min(200));
-    }
-
-    let all_label_word_boundary = words.iter().all(|w| matches_word_boundary(&lbl, w));
-    if all_label_word_boundary {
-        let len_pen = (lbl.len() as i32).min(150);
-        return Some(3000 - len_pen);
-    }
-
-    let all_label_substring = words.iter().all(|w| lbl.contains(w.as_str()));
-    if all_label_substring {
-        let boundary_bonus = words
-            .iter()
-            .filter(|w| matches_word_boundary(&lbl, w))
-            .count() as i32
-            * 40;
-        let len_pen = (lbl.len() as i32).min(150);
-        return Some(2000 + boundary_bonus - len_pen);
-    }
-
-    // Fuzzy subsequence on label when every word matches via substring or subsequence.
-    let mut fuzzy_sum = 0i32;
-    let mut all_label_fuzzy = true;
-    for w in words {
-        if lbl.contains(w.as_str()) {
-            fuzzy_sum += 50;
-        } else if let Some(fs) = fuzzy_subsequence_score(w, &lbl) {
-            fuzzy_sum += fs;
-        } else {
-            all_label_fuzzy = false;
-            break;
-        }
-    }
-    if all_label_fuzzy {
-        return Some(1100 + fuzzy_sum.clamp(-200, 500));
-    }
-
-    // Category + app metadata / keyword search (e.g. `"fleet"`, `"app fire"`, `"browser"`).
-    let combined = match extra_blob {
-        Some(blob) => format!("{lbl} {cat} {blob}"),
-        None => format!("{lbl} {cat}"),
-    };
-    let all_meta_substring = words.iter().all(|w| combined.contains(w.as_str()));
-    if all_meta_substring {
-        let label_hits = words.iter().filter(|w| lbl.contains(w.as_str())).count() as i32;
-        let cat_exact = i32::from(cat.starts_with(query_lower)) * 120;
-        return Some(900 + label_hits * 60 + cat_exact - (lbl.len() as i32).min(120));
-    }
-
-    None
+    crate::fuzzy::score_catalog_entry(query_lower, words, label, category.label(), extra_blob)
 }
 
 #[derive(Clone, Debug)]
@@ -520,8 +387,7 @@ struct ResolvedView {
 #[derive(Clone, Debug)]
 pub struct CommandPalette {
     open: bool,
-    query: String,
-    query_cursor: usize,
+    query: TextInputState,
     selected: usize,
     hovered: Option<usize>,
     last_pointer_pt: Option<Vec2>,
@@ -555,8 +421,7 @@ impl CommandPalette {
     pub fn with_commands(commands: Vec<PaletteCommand>) -> Self {
         Self {
             open: false,
-            query: String::new(),
-            query_cursor: 0,
+            query: TextInputState::new(),
             selected: 0,
             hovered: None,
             last_pointer_pt: None,
@@ -671,7 +536,6 @@ impl CommandPalette {
     pub fn open(&mut self) {
         self.open = true;
         self.query.clear();
-        self.query_cursor = 0;
         self.selected = 0;
         self.hovered = None;
         self.scroll.reset();
@@ -681,8 +545,7 @@ impl CommandPalette {
     /// Opens as the rename prompt for `prompt`, its query the current label.
     pub fn open_rename(&mut self, prompt: RenamePrompt) {
         self.open = true;
-        self.query.clone_from(&prompt.current);
-        self.query_cursor = self.query.chars().count();
+        self.query.set_text(prompt.current.clone());
         self.selected = 0;
         self.hovered = None;
         self.scroll.reset();
@@ -698,8 +561,7 @@ impl CommandPalette {
     /// Open pre-populated with `prefix` (e.g. `"repo "` when `+Repo` has no default git root).
     pub fn open_prefilled(&mut self, prefix: &str) {
         self.open = true;
-        self.query = prefix.to_owned();
-        self.query_cursor = self.query.chars().count();
+        self.query.set_text(prefix);
         self.selected = 0;
         self.hovered = None;
         self.scroll.reset();
@@ -709,7 +571,6 @@ impl CommandPalette {
     pub fn close(&mut self) {
         self.open = false;
         self.query.clear();
-        self.query_cursor = 0;
         self.selected = 0;
         self.hovered = None;
         self.last_pointer_pt = None;
@@ -1011,11 +872,11 @@ impl CommandPalette {
 
     fn resolve_view(&self) -> ResolvedView {
         if let Some(prompt) = &self.prompt {
-            let rows = Self::rename_rows(prompt, self.query.trim());
+            let rows = Self::rename_rows(prompt, self.query.as_str().trim());
             return Self::flat_view(rows, 1, false);
         }
         let total_count = self.total_catalog_count();
-        let trimmed_start = self.query.trim_start();
+        let trimmed_start = self.query.as_str().trim_start();
         let trimmed = trimmed_start.trim();
 
         // Empty query -> grouped browsing view (`Recent` + categorized sections).
@@ -1156,8 +1017,8 @@ impl CommandPalette {
             "↑↓ move  ·  ↵ run  ·  Esc close".to_owned()
         };
         PaletteModel {
-            query: self.query.clone(),
-            query_cursor: Some(self.query_cursor.min(self.query.chars().count())),
+            query: self.query.as_str().to_owned(),
+            query_cursor: Some(self.query.cursor_chars()),
             placeholder,
             entries: view.entries,
             selected: self.selected.min(len.saturating_sub(1)),
@@ -1196,7 +1057,7 @@ impl CommandPalette {
                 action: ResolvedAction::Rename,
                 ..
             }) => {
-                let label = self.query.trim().to_owned();
+                let label = self.query.as_str().trim().to_owned();
                 let key = self.prompt.take().map(|p| p.key).unwrap_or_default();
                 self.close();
                 PaletteOutcome::Rename { key, label }
@@ -1232,22 +1093,21 @@ impl CommandPalette {
     /// Current palette query text (for Copy/Cut).
     #[must_use]
     pub fn query_text(&self) -> &str {
-        &self.query
+        self.query.as_str()
     }
 
     /// Current character-index caret inside `query`.
+    #[cfg(test)]
     #[must_use]
-    pub fn query_cursor(&self) -> usize {
-        self.query_cursor.min(self.query.chars().count())
+    pub(crate) fn query_cursor(&self) -> usize {
+        self.query.cursor_chars()
     }
 
     /// Clear the palette query text (returns `Updated` if non-empty).
     pub fn clear_query(&mut self) -> PaletteOutcome {
-        if !self.open || self.query.is_empty() {
+        if !self.open || !self.query.clear() {
             return PaletteOutcome::Ignored;
         }
-        self.query.clear();
-        self.query_cursor = 0;
         self.selected = 0;
         self.hovered = None;
         self.scroll.reset();
@@ -1256,17 +1116,9 @@ impl CommandPalette {
 
     /// Insert committed IME/composed or pasted text at the current cursor position while open.
     pub fn handle_text(&mut self, text: &str) -> PaletteOutcome {
-        if !self.open {
+        if !self.open || !self.query.insert_str(text) {
             return PaletteOutcome::Ignored;
         }
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        if clean.is_empty() {
-            return PaletteOutcome::Ignored;
-        }
-        let cur = self.query_cursor();
-        let byte_idx = char_to_byte_idx(&self.query, cur);
-        self.query.insert_str(byte_idx, &clean);
-        self.query_cursor = cur + clean.chars().count();
         self.selected = 0;
         self.hovered = None;
         self.scroll.reset();
@@ -1274,22 +1126,9 @@ impl CommandPalette {
     }
 
     fn delete_prev_word(&mut self) -> bool {
-        let cur = self.query_cursor();
-        if cur == 0 {
+        if !self.query.delete_prev_word() {
             return false;
         }
-        let chars: Vec<char> = self.query.chars().collect();
-        let mut new_cur = cur;
-        while new_cur > 0 && chars[new_cur - 1].is_whitespace() {
-            new_cur -= 1;
-        }
-        while new_cur > 0 && !chars[new_cur - 1].is_whitespace() {
-            new_cur -= 1;
-        }
-        let start_b = char_to_byte_idx(&self.query, new_cur);
-        let end_b = char_to_byte_idx(&self.query, cur);
-        self.query.replace_range(start_b..end_b, "");
-        self.query_cursor = new_cur;
         self.selected = 0;
         self.hovered = None;
         self.scroll.reset();
@@ -1410,44 +1249,38 @@ impl CommandPalette {
         }
 
         // Query caret movement (`Left`/`Right`/`Home`/`End`).
-        let char_len = self.query.chars().count();
-        let cur = self.query_cursor.min(char_len);
         if named("ArrowLeft") {
-            if cur > 0 {
-                self.query_cursor = cur - 1;
-                return PaletteOutcome::Updated;
-            }
-            return PaletteOutcome::Ignored;
+            return if self.query.move_left() {
+                PaletteOutcome::Updated
+            } else {
+                PaletteOutcome::Ignored
+            };
         }
         if named("ArrowRight") {
-            if cur < char_len {
-                self.query_cursor = cur + 1;
-                return PaletteOutcome::Updated;
-            }
-            return PaletteOutcome::Ignored;
+            return if self.query.move_right() {
+                PaletteOutcome::Updated
+            } else {
+                PaletteOutcome::Ignored
+            };
         }
         if named("Home") {
-            if cur > 0 {
-                self.query_cursor = 0;
-                return PaletteOutcome::Updated;
-            }
-            return PaletteOutcome::Ignored;
+            return if self.query.move_home() {
+                PaletteOutcome::Updated
+            } else {
+                PaletteOutcome::Ignored
+            };
         }
         if named("End") {
-            if cur < char_len {
-                self.query_cursor = char_len;
-                return PaletteOutcome::Updated;
-            }
-            return PaletteOutcome::Ignored;
+            return if self.query.move_end() {
+                PaletteOutcome::Updated
+            } else {
+                PaletteOutcome::Ignored
+            };
         }
 
-        // `Backspace` and `Delete` around `query_cursor`.
+        // `Backspace` and `Delete` around `query` caret.
         if named("Backspace") {
-            if cur > 0 {
-                let start_b = char_to_byte_idx(&self.query, cur - 1);
-                let end_b = char_to_byte_idx(&self.query, cur);
-                self.query.replace_range(start_b..end_b, "");
-                self.query_cursor = cur - 1;
+            if self.query.backspace() {
                 self.selected = 0;
                 self.hovered = None;
                 self.scroll.reset();
@@ -1456,10 +1289,7 @@ impl CommandPalette {
             return PaletteOutcome::Ignored;
         }
         if named("Delete") {
-            if cur < char_len {
-                let start_b = char_to_byte_idx(&self.query, cur);
-                let end_b = char_to_byte_idx(&self.query, cur + 1);
-                self.query.replace_range(start_b..end_b, "");
+            if self.query.delete_forward() {
                 self.selected = 0;
                 self.hovered = None;
                 self.scroll.reset();
@@ -1522,7 +1352,7 @@ mod tests {
 
     impl CommandPalette {
         pub(crate) fn query(&self) -> &str {
-            &self.query
+            self.query.as_str()
         }
 
         pub(crate) fn selected(&self) -> usize {
@@ -1553,6 +1383,7 @@ mod tests {
         pub(crate) fn filtered(&self) -> Vec<usize> {
             let words: Vec<String> = self
                 .query
+                .as_str()
                 .split_whitespace()
                 .map(str::to_lowercase)
                 .collect();

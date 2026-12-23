@@ -413,7 +413,7 @@ impl Look {
 /// Build the native floating two-pane Stage Settings window surface.
 ///
 /// All geometry is deterministic, finite, clamped inside `(0..size.0, 0..size.1)`, and renders
-/// scrolled rows inside a hardware-clipped [`UiClipRegion`] with strictly clipped hit boxes.
+/// scrolled rows inside a hardware-clipped [`crate::UiClipRegion`] with strictly clipped hit boxes.
 #[must_use]
 pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
     let (w, h) = (clean_non_neg(size.0), clean_non_neg(size.1));
@@ -485,14 +485,7 @@ impl Painter<'_> {
     }
 
     /// A box with a `(color, width)` outline.
-    fn outlined(
-        &mut self,
-        rect: [f32; 4],
-        fill: Color,
-        border: (Color, f32),
-        radius: f32,
-        z: f32,
-    ) {
+    fn outlined(&mut self, rect: [f32; 4], fill: Color, border: (Color, f32), radius: f32, z: f32) {
         self.canvas.outlined_raw(rect, fill, border, radius, z);
     }
 

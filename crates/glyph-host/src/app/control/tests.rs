@@ -1416,11 +1416,18 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
     // Verify dock group `+` hit ID parsing & local group spawn routing.
     assert_eq!(
         parse_dock_hit_action("dock:spawn_agent"),
-        Some(DockAction::OpenSpawnModal)
+        Some(DockAction::Host(
+            crate::input::HostKeyCommand::OpenSpawnModal {
+                mode: Some(glyph_ui::SpawnMode::Agent),
+                host: None,
+            }
+        ))
     );
     assert_eq!(
         parse_dock_hit_action("dock:spawn_group:work@laptop"),
-        Some(DockAction::SpawnInGroup("work@laptop".into()))
+        Some(DockAction::Host(
+            crate::input::HostKeyCommand::SpawnInGroup("work@laptop".into())
+        ))
     );
 
     // Open Spawn Modal via ControlCommand::SetSpawnModal (Agent mode, then Shell mode on laptop).

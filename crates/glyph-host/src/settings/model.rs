@@ -209,7 +209,7 @@ impl SettingsWindow {
         let defaults = StageLiveConfig::default();
         let active_wm_mod = keybinds.wm_mod();
         let view = table::view(cfg, active_wm_mod);
-        let query = self.search_query.trim();
+        let query = self.search_query.as_str().trim();
         let searching = !query.is_empty();
         let total_searchable = SettingsTab::total_searchable_count();
 
@@ -410,7 +410,7 @@ impl SettingsWindow {
             active_title,
             active_subtitle,
             search: SettingsSearchModel {
-                query: self.search_query.clone(),
+                query: self.search_query.as_str().to_owned(),
                 focused: self.is_search_focused(),
                 scope_all: self.search_scope_all,
                 match_count,

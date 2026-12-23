@@ -104,9 +104,13 @@ impl Painter<'_> {
                     }
                     self.end_clip();
                     if has_sb {
-                        let _ = self
-                            .canvas
-                            .paint_scrollbar(vp, content_height, scroll, self.theme, 0.28);
+                        let _ = self.canvas.paint_scrollbar(
+                            vp,
+                            content_height,
+                            scroll,
+                            self.theme,
+                            0.28,
+                        );
                     }
                 }
             }

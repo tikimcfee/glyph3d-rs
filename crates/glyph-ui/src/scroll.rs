@@ -745,7 +745,8 @@ pub fn paint_scrollbar(
         pad_y: ScrollbarMetrics::STAGE.pad_y.min(viewport[3] * 0.15),
         ..ScrollbarMetrics::STAGE
     };
-    let Some(g) = ScrollbarGeom::compute(viewport[1], viewport[3], content_height, offset_px, metrics)
+    let Some(g) =
+        ScrollbarGeom::compute(viewport[1], viewport[3], content_height, offset_px, metrics)
     else {
         return false;
     };
@@ -1232,7 +1233,13 @@ mod tests {
             None
         );
         assert_eq!(
-            ScrollbarGeom::y_to_thumb_fraction(f32::NAN, 0.0, 400.0, 1200.0, ScrollbarMetrics::TOUCH),
+            ScrollbarGeom::y_to_thumb_fraction(
+                f32::NAN,
+                0.0,
+                400.0,
+                1200.0,
+                ScrollbarMetrics::TOUCH
+            ),
             None
         );
     }

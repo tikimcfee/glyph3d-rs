@@ -11,7 +11,8 @@ use glam::Vec2;
 use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
     build_spawn_modal, SpawnField, SpawnHarnessChoice, SpawnHostChoice, SpawnModalModel, SpawnMode,
-    SpawnModelChoice, ThemeTokens, UiDrawList, DEFAULT_EFFORT_LEVELS, DEFAULT_PICK_KINDS,
+    SpawnModelChoice, TextInputState, ThemeTokens, UiDrawList, DEFAULT_EFFORT_LEVELS,
+    DEFAULT_PICK_KINDS,
 };
 use glyph_wm::Rect2D;
 use winit::keyboard::KeyCode;
@@ -58,15 +59,13 @@ pub struct SpawnModalWindow {
     harnesses: Vec<SpawnHarnessChoice>,
     selected_harness: Option<usize>,
     custom_harness_active: bool,
-    custom_harness: String,
-    custom_harness_cursor: usize,
+    custom_harness: TextInputState,
     auto_pick_active: bool,
     pick_kinds: Vec<String>,
     selected_pick: Option<String>,
     /// Deduplicated model chips currently projected for `(selected_host, active_harness)`.
     models: Vec<SpawnModelChoice>,
-    model_input: String,
-    model_cursor: usize,
+    model_input: TextInputState,
     model_user_edited: bool,
     selected_effort: Option<String>,
     /// Persisted per-harness MRU models (mirrored to/from `state.json`).
@@ -75,22 +74,18 @@ pub struct SpawnModalWindow {
     last_choice: Option<SavedSpawnChoice>,
     roster_loading: bool,
     roster_error: Option<String>,
-    name: String,
-    name_cursor: usize,
+    name: TextInputState,
     name_placeholder: String,
-    cwd: String,
-    cwd_cursor: usize,
+    cwd: TextInputState,
     cwd_user_edited: bool,
     local_default_cwd: String,
     local_cwd_chips: Vec<String>,
     trust_workspace: bool,
     skip_permissions: bool,
-    namespace: String,
-    namespace_cursor: usize,
+    namespace: TextInputState,
     namespace_user_edited: bool,
     local_default_ns: String,
-    command: String,
-    command_cursor: usize,
+    command: TextInputState,
     error: Option<String>,
     submitting: bool,
     last_draw: Option<UiDrawList>,
@@ -109,36 +104,30 @@ impl SpawnModalWindow {
             harnesses: Vec::new(),
             selected_harness: None,
             custom_harness_active: false,
-            custom_harness: String::new(),
-            custom_harness_cursor: 0,
+            custom_harness: TextInputState::new(),
             auto_pick_active: false,
             pick_kinds: DEFAULT_PICK_KINDS.iter().map(|s| (*s).to_owned()).collect(),
             selected_pick: None,
             models: Vec::new(),
-            model_input: String::new(),
-            model_cursor: 0,
+            model_input: TextInputState::new(),
             model_user_edited: false,
             selected_effort: None,
             recent_models: BTreeMap::new(),
             last_choice: None,
             roster_loading: false,
             roster_error: None,
-            name: String::new(),
-            name_cursor: 0,
+            name: TextInputState::new(),
             name_placeholder: "agent-1".to_owned(),
-            cwd: String::new(),
-            cwd_cursor: 0,
+            cwd: TextInputState::new(),
             cwd_user_edited: false,
             local_default_cwd: "~/dev".to_owned(),
             local_cwd_chips: Vec::new(),
             trust_workspace: true,
             skip_permissions: true,
-            namespace: "default".to_owned(),
-            namespace_cursor: "default".chars().count(),
+            namespace: TextInputState::with_text("default"),
             namespace_user_edited: false,
             local_default_ns: "default".to_owned(),
-            command: String::new(),
-            command_cursor: 0,
+            command: TextInputState::new(),
             error: None,
             submitting: false,
             last_draw: None,
@@ -256,22 +245,18 @@ impl SpawnModalWindow {
             local_default_ns
         };
         self.name.clear();
-        self.name_cursor = 0;
         self.name_placeholder = name_placeholder;
         self.cwd_user_edited = false;
         self.namespace_user_edited = false;
         self.command.clear();
-        self.command_cursor = 0;
         self.trust_workspace = true;
         self.skip_permissions = true;
         self.auto_pick_active = false;
         self.custom_harness_active = false;
         self.custom_harness.clear();
-        self.custom_harness_cursor = 0;
         self.selected_harness = None;
         self.selected_pick = None;
         self.model_input.clear();
-        self.model_cursor = 0;
         self.model_user_edited = false;
         self.selected_effort = None;
         self.error = None;
@@ -318,7 +303,7 @@ impl SpawnModalWindow {
 
     fn active_harness_name(&self) -> &str {
         if self.custom_harness_active {
-            self.custom_harness.trim()
+            self.custom_harness.as_str().trim()
         } else {
             self.selected_harness
                 .and_then(|idx| self.harnesses.get(idx))
@@ -329,7 +314,7 @@ impl SpawnModalWindow {
     fn apply_host_defaults(&mut self) {
         let is_local = self.selected_host_is_local();
         if !self.cwd_user_edited {
-            self.cwd = if is_local {
+            let next_cwd = if is_local {
                 self.local_default_cwd.clone()
             } else if self.mode == SpawnMode::Agent {
                 "~".to_owned()
@@ -338,10 +323,10 @@ impl SpawnModalWindow {
                 // reject a literal `"~"`.
                 String::new()
             };
-            self.cwd_cursor = self.cwd.chars().count();
+            self.cwd.set_text(next_cwd);
         }
         if !self.namespace_user_edited {
-            self.namespace = if is_local {
+            let next_ns = if is_local {
                 self.local_default_ns.clone()
             } else {
                 self.namespace_chips_for_selected_host()
@@ -350,7 +335,7 @@ impl SpawnModalWindow {
                     .or_else(|| self.namespace_chips_for_selected_host().into_iter().next())
                     .unwrap_or_else(|| "default".to_owned())
             };
-            self.namespace_cursor = self.namespace.chars().count();
+            self.namespace.set_text(next_ns);
         }
     }
 
@@ -407,13 +392,11 @@ impl SpawnModalWindow {
             } else {
                 self.selected_harness = None;
                 self.custom_harness_active = true;
-                self.custom_harness = saved.harness.clone();
-                self.custom_harness_cursor = self.custom_harness.chars().count();
+                self.custom_harness.set_text(saved.harness.clone());
             }
             self.models =
                 roster.models_for_harness(&host_name, &saved.harness, &self.recent_models);
-            self.model_input = saved.model;
-            self.model_cursor = self.model_input.chars().count();
+            self.model_input.set_text(saved.model);
             self.selected_effort = saved.effort;
             return;
         }
@@ -459,7 +442,7 @@ impl SpawnModalWindow {
         // model once roster entries arrive unless the user already typed or had a saved choice.
         if !self.auto_pick_active
             && !self.model_user_edited
-            && self.model_input.trim().is_empty()
+            && self.model_input.as_str().trim().is_empty()
             && self.last_choice.is_none()
         {
             self.select_default_model_for_active_harness();
@@ -474,8 +457,7 @@ impl SpawnModalWindow {
             .filter(|s| s.harness.eq_ignore_ascii_case(active_harness))
             .cloned()
         {
-            self.model_input = saved.model;
-            self.model_cursor = self.model_input.chars().count();
+            self.model_input.set_text(saved.model);
             self.selected_effort = saved.effort;
             return;
         }
@@ -487,12 +469,10 @@ impl SpawnModalWindow {
             .or_else(|| self.models.iter().skip(1).find(|m| m.available))
             .cloned()
         {
-            self.model_input = choice.model;
-            self.model_cursor = self.model_input.chars().count();
+            self.model_input.set_text(choice.model);
             self.selected_effort = choice.default_effort;
         } else {
             self.model_input.clear();
-            self.model_cursor = 0;
             self.selected_effort = None;
         }
     }
@@ -523,7 +503,7 @@ impl SpawnModalWindow {
             self.harnesses.clone()
         };
         let models = self.current_models(roster);
-        let trimmed_model = self.model_input.trim();
+        let trimmed_model = self.model_input.as_str().trim();
         let selected_model = if trimmed_model.is_empty() {
             models
                 .first()
@@ -547,32 +527,32 @@ impl SpawnModalWindow {
                 self.selected_harness
             },
             custom_harness_active: self.custom_harness_active,
-            custom_harness: self.custom_harness.clone(),
-            custom_harness_cursor: Some(self.custom_harness_cursor),
+            custom_harness: self.custom_harness.as_str().to_owned(),
+            custom_harness_cursor: Some(self.custom_harness.cursor_chars()),
             auto_pick_active: self.auto_pick_active,
             pick_kinds: self.pick_kinds.clone(),
             selected_pick: self.selected_pick.clone(),
             models,
             selected_model,
-            model_input: self.model_input.clone(),
-            model_cursor: Some(self.model_cursor),
+            model_input: self.model_input.as_str().to_owned(),
+            model_cursor: Some(self.model_input.cursor_chars()),
             model_placeholder: "harness default — or type any model id".to_owned(),
             selected_effort: self.selected_effort.clone(),
             roster_loading: self.roster_loading,
             roster_error: self.roster_error.clone(),
-            name: self.name.clone(),
-            name_cursor: Some(self.name_cursor),
+            name: self.name.as_str().to_owned(),
+            name_cursor: Some(self.name.cursor_chars()),
             name_placeholder: self.name_placeholder.clone(),
-            cwd: self.cwd.clone(),
-            cwd_cursor: Some(self.cwd_cursor),
+            cwd: self.cwd.as_str().to_owned(),
+            cwd_cursor: Some(self.cwd.cursor_chars()),
             cwd_chips,
             trust_workspace: self.trust_workspace,
             skip_permissions: self.skip_permissions,
-            namespace: self.namespace.clone(),
-            namespace_cursor: Some(self.namespace_cursor),
+            namespace: self.namespace.as_str().to_owned(),
+            namespace_cursor: Some(self.namespace.cursor_chars()),
             namespace_chips: self.namespace_chips_for_selected_host(),
-            command: self.command.clone(),
-            command_cursor: Some(self.command_cursor),
+            command: self.command.as_str().to_owned(),
+            command_cursor: Some(self.command.cursor_chars()),
             error: self.error.clone(),
             submitting: self.submitting,
         }
@@ -598,12 +578,12 @@ impl SpawnModalWindow {
     #[must_use]
     pub fn active_text(&self) -> &str {
         match self.focused_field {
-            SpawnField::Name => &self.name,
-            SpawnField::Backend => &self.custom_harness,
-            SpawnField::Model => &self.model_input,
-            SpawnField::Cwd => &self.cwd,
-            SpawnField::Namespace => &self.namespace,
-            SpawnField::Command => &self.command,
+            SpawnField::Name => self.name.as_str(),
+            SpawnField::Backend => self.custom_harness.as_str(),
+            SpawnField::Model => self.model_input.as_str(),
+            SpawnField::Cwd => self.cwd.as_str(),
+            SpawnField::Namespace => self.namespace.as_str(),
+            SpawnField::Command => self.command.as_str(),
         }
     }
 
@@ -613,9 +593,7 @@ impl SpawnModalWindow {
             return SpawnModalOutcome::Ignored;
         }
         let field = self.focused_field;
-        let (buf, cursor) = self.active_field_mut();
-        buf.clear();
-        *cursor = 0;
+        self.active_field_mut().clear();
         self.note_field_edited(field);
         self.error = None;
         SpawnModalOutcome::Redraw
@@ -626,18 +604,10 @@ impl SpawnModalWindow {
         if !self.open {
             return SpawnModalOutcome::Ignored;
         }
-        let clean: String = text
-            .chars()
-            .filter(|c| !c.is_control() && *c != '\n' && *c != '\r')
-            .collect();
-        if clean.is_empty() {
+        let field = self.focused_field;
+        if !self.active_field_mut().insert_str(text) {
             return SpawnModalOutcome::Ignored;
         }
-        let field = self.focused_field;
-        let (buf, cursor) = self.active_field_mut();
-        let byte_idx = char_to_byte_idx(buf, *cursor);
-        buf.insert_str(byte_idx, &clean);
-        *cursor += clean.chars().count();
         self.note_field_edited(field);
         self.error = None;
         SpawnModalOutcome::Redraw
@@ -652,14 +622,14 @@ impl SpawnModalWindow {
         }
     }
 
-    fn active_field_mut(&mut self) -> (&mut String, &mut usize) {
+    fn active_field_mut(&mut self) -> &mut TextInputState {
         match self.focused_field {
-            SpawnField::Name => (&mut self.name, &mut self.name_cursor),
-            SpawnField::Backend => (&mut self.custom_harness, &mut self.custom_harness_cursor),
-            SpawnField::Model => (&mut self.model_input, &mut self.model_cursor),
-            SpawnField::Cwd => (&mut self.cwd, &mut self.cwd_cursor),
-            SpawnField::Namespace => (&mut self.namespace, &mut self.namespace_cursor),
-            SpawnField::Command => (&mut self.command, &mut self.command_cursor),
+            SpawnField::Name => &mut self.name,
+            SpawnField::Backend => &mut self.custom_harness,
+            SpawnField::Model => &mut self.model_input,
+            SpawnField::Cwd => &mut self.cwd,
+            SpawnField::Namespace => &mut self.namespace,
+            SpawnField::Command => &mut self.command,
         }
     }
 
@@ -720,36 +690,24 @@ impl SpawnModalWindow {
                 return self.submit();
             }
             Some(KeyCode::ArrowLeft) => {
-                let (_, cursor) = self.active_field_mut();
-                *cursor = cursor.saturating_sub(1);
+                self.active_field_mut().move_left();
                 return SpawnModalOutcome::Redraw;
             }
             Some(KeyCode::ArrowRight) => {
-                let (buf, cursor) = self.active_field_mut();
-                let len = buf.chars().count();
-                if *cursor < len {
-                    *cursor += 1;
-                }
+                self.active_field_mut().move_right();
                 return SpawnModalOutcome::Redraw;
             }
             Some(KeyCode::Home) => {
-                let (_, cursor) = self.active_field_mut();
-                *cursor = 0;
+                self.active_field_mut().move_home();
                 return SpawnModalOutcome::Redraw;
             }
             Some(KeyCode::End) => {
-                let (buf, cursor) = self.active_field_mut();
-                *cursor = buf.chars().count();
+                self.active_field_mut().move_end();
                 return SpawnModalOutcome::Redraw;
             }
             Some(KeyCode::Backspace) => {
                 let field = self.focused_field;
-                let (buf, cursor) = self.active_field_mut();
-                if *cursor > 0 {
-                    let end = char_to_byte_idx(buf, *cursor);
-                    let start = char_to_byte_idx(buf, *cursor - 1);
-                    buf.drain(start..end);
-                    *cursor -= 1;
+                if self.active_field_mut().backspace() {
                     self.note_field_edited(field);
                     self.error = None;
                 }
@@ -757,12 +715,7 @@ impl SpawnModalWindow {
             }
             Some(KeyCode::Delete) => {
                 let field = self.focused_field;
-                let (buf, cursor) = self.active_field_mut();
-                let len = buf.chars().count();
-                if *cursor < len {
-                    let start = char_to_byte_idx(buf, *cursor);
-                    let end = char_to_byte_idx(buf, *cursor + 1);
-                    buf.drain(start..end);
+                if self.active_field_mut().delete_forward() {
                     self.note_field_edited(field);
                     self.error = None;
                 }
@@ -850,32 +803,32 @@ impl SpawnModalWindow {
             }
             "spawn:field:name" => {
                 self.focused_field = SpawnField::Name;
-                self.name_cursor = self.name.chars().count();
+                self.name.move_end();
                 return SpawnModalOutcome::Redraw;
             }
             "spawn:field:backend" => {
                 self.focused_field = SpawnField::Backend;
-                self.custom_harness_cursor = self.custom_harness.chars().count();
+                self.custom_harness.move_end();
                 return SpawnModalOutcome::Redraw;
             }
             "spawn:field:model" => {
                 self.focused_field = SpawnField::Model;
-                self.model_cursor = self.model_input.chars().count();
+                self.model_input.move_end();
                 return SpawnModalOutcome::Redraw;
             }
             "spawn:field:cwd" => {
                 self.focused_field = SpawnField::Cwd;
-                self.cwd_cursor = self.cwd.chars().count();
+                self.cwd.move_end();
                 return SpawnModalOutcome::Redraw;
             }
             "spawn:field:ns" => {
                 self.focused_field = SpawnField::Namespace;
-                self.namespace_cursor = self.namespace.chars().count();
+                self.namespace.move_end();
                 return SpawnModalOutcome::Redraw;
             }
             "spawn:field:cmd" => {
                 self.focused_field = SpawnField::Command;
-                self.command_cursor = self.command.chars().count();
+                self.command.move_end();
                 return SpawnModalOutcome::Redraw;
             }
             "spawn:harness:custom" => {
@@ -883,7 +836,7 @@ impl SpawnModalWindow {
                 self.auto_pick_active = false;
                 self.selected_harness = None;
                 self.focused_field = SpawnField::Backend;
-                self.custom_harness_cursor = self.custom_harness.chars().count();
+                self.custom_harness.move_end();
                 self.models = self.current_models(roster);
                 self.error = None;
                 return SpawnModalOutcome::Redraw;
@@ -974,8 +927,7 @@ impl SpawnModalWindow {
                 if let Some(choice) = models.get(idx).cloned() {
                     self.models = models;
                     self.auto_pick_active = false;
-                    self.model_input = choice.model;
-                    self.model_cursor = self.model_input.chars().count();
+                    self.model_input.set_text(choice.model);
                     self.model_user_edited = true;
                     self.selected_effort = choice.default_effort;
                     self.error = None;
@@ -1003,8 +955,7 @@ impl SpawnModalWindow {
             if let Ok(idx) = rest.parse::<usize>() {
                 let chips = self.cwd_chips_for_current();
                 if let Some(chip) = chips.get(idx) {
-                    self.cwd = chip.clone();
-                    self.cwd_cursor = self.cwd.chars().count();
+                    self.cwd.set_text(chip.clone());
                     self.cwd_user_edited = true;
                     self.focused_field = SpawnField::Cwd;
                     self.error = None;
@@ -1016,8 +967,7 @@ impl SpawnModalWindow {
             if let Ok(idx) = rest.parse::<usize>() {
                 let chips = self.namespace_chips_for_selected_host();
                 if let Some(chip) = chips.get(idx) {
-                    self.namespace = chip.clone();
-                    self.namespace_cursor = self.namespace.chars().count();
+                    self.namespace.set_text(chip.clone());
                     self.namespace_user_edited = true;
                     self.focused_field = SpawnField::Namespace;
                     self.error = None;
@@ -1064,10 +1014,10 @@ impl SpawnModalWindow {
                     self.error = Some(format!("Host '{}' is offline", host_info.name));
                     return SpawnModalOutcome::Redraw;
                 }
-                let raw_name = if self.name.trim().is_empty() {
+                let raw_name = if self.name.as_str().trim().is_empty() {
                     self.name_placeholder.clone()
                 } else {
-                    self.name.trim().to_owned()
+                    self.name.as_str().trim().to_owned()
                 };
                 let selection = if self.auto_pick_active {
                     let kind = self
@@ -1077,7 +1027,7 @@ impl SpawnModalWindow {
                     AgentModelSelection::Pick(kind)
                 } else {
                     let backend = if self.custom_harness_active {
-                        let b = self.custom_harness.trim().to_owned();
+                        let b = self.custom_harness.as_str().trim().to_owned();
                         if b.is_empty() {
                             self.error = Some(
                                 "Enter a harness/backend name (e.g. claude, agy, codex)".to_owned(),
@@ -1092,7 +1042,7 @@ impl SpawnModalWindow {
                             .unwrap_or_else(|| "claude".to_owned())
                     };
                     let model = {
-                        let t = self.model_input.trim();
+                        let t = self.model_input.as_str().trim();
                         (!t.is_empty()).then(|| t.to_owned())
                     };
                     let effort = self
@@ -1108,7 +1058,7 @@ impl SpawnModalWindow {
                     }
                 };
                 let cwd = {
-                    let t = self.cwd.trim();
+                    let t = self.cwd.as_str().trim();
                     (!t.is_empty()).then(|| t.to_owned())
                 };
                 let req = AgentSpawnRequest {
@@ -1144,7 +1094,7 @@ impl SpawnModalWindow {
                 }
             }
             SpawnMode::Shell => {
-                let ns = self.namespace.trim();
+                let ns = self.namespace.as_str().trim();
                 let namespace = if ns.is_empty() {
                     if host_info.is_local {
                         self.local_default_ns.clone()
@@ -1163,7 +1113,7 @@ impl SpawnModalWindow {
                     ns.to_owned()
                 };
                 let cwd = {
-                    let t = self.cwd.trim();
+                    let t = self.cwd.as_str().trim();
                     if host_info.is_local {
                         if t.is_empty() {
                             None
@@ -1186,7 +1136,7 @@ impl SpawnModalWindow {
                         }
                     }
                 };
-                let command = match split_shell_command(&self.command) {
+                let command = match split_shell_command(self.command.as_str()) {
                     Ok(argv) => argv,
                     Err(err) => {
                         self.error = Some(err);
@@ -1212,84 +1162,14 @@ impl Default for SpawnModalWindow {
     }
 }
 
-fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map_or(s.len(), |(byte_idx, _)| byte_idx)
-}
-
-/// Split an optional shell command string with basic single/double-quote support.
+/// Split an optional shell command string with single/double-quote and backslash support
+/// (delegating to [`crate::launcher::parse_command_line`]).
 pub fn split_shell_command(raw: &str) -> Result<Option<Vec<String>>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut has_token = false;
-
-    for ch in trimmed.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            has_token = true;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                cur.push(ch);
-            }
-            has_token = true;
-            continue;
-        }
-        if in_double {
-            match ch {
-                '"' => in_double = false,
-                '\\' => escaped = true,
-                _ => cur.push(ch),
-            }
-            has_token = true;
-            continue;
-        }
-        match ch {
-            '\\' => {
-                escaped = true;
-                has_token = true;
-            }
-            '\'' => {
-                in_single = true;
-                has_token = true;
-            }
-            '"' => {
-                in_double = true;
-                has_token = true;
-            }
-            c if c.is_whitespace() => {
-                if has_token {
-                    args.push(std::mem::take(&mut cur));
-                    has_token = false;
-                }
-            }
-            _ => {
-                cur.push(ch);
-                has_token = true;
-            }
-        }
-    }
-    if in_single || in_double {
-        return Err("unterminated quote in shell command".to_owned());
-    }
-    if escaped {
-        return Err("trailing backslash in shell command".to_owned());
-    }
-    if has_token {
-        args.push(cur);
-    }
+    let args = crate::launcher::parse_command_line(trimmed)?;
     Ok((!args.is_empty()).then_some(args))
 }
 

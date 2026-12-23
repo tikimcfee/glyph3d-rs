@@ -671,7 +671,10 @@ mod tests {
             }
         }
         let clean = Color::from_hsv(f32::NAN, -2.0, 5.0, f32::INFINITY);
-        assert!(clean.0.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        assert!(clean
+            .0
+            .iter()
+            .all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
         let hsv_bad = Color::rgba(f32::NAN, f32::INFINITY, -1.0, 1.0).to_hsv();
         assert!(hsv_bad.iter().all(|c| c.is_finite()));
     }

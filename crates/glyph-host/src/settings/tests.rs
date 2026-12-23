@@ -2114,15 +2114,15 @@ fn gpu_scrolled_settings_dock_and_guide_render_clipped_with_scrollbars() {
 
 #[test]
 fn color_picker_toggles_drags_hsv_and_applies_preset_swatch_live() {
-    // Round-trip sanity check for rgb_to_hsv <-> hsv_to_rgb.
+    // Round-trip sanity check for glyph_ui::Color::to_hsv <-> from_hsv.
     for rgb in [
         [0.46, 0.70, 0.95],
         [0.96, 0.44, 0.34],
         [0.05, 0.06, 0.09],
         [0.91, 0.93, 0.97],
     ] {
-        let [h, s, v] = super::rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
-        let back = super::hsv_to_rgb(h, s, v);
+        let [h, s, v] = Color([rgb[0], rgb[1], rgb[2], 1.0]).to_hsv();
+        let back = Color::from_hsv(h, s, v, 1.0).0;
         for i in 0..3 {
             assert!(
                 (rgb[i] - back[i]).abs() < 1e-3,

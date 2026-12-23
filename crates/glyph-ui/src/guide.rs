@@ -578,14 +578,7 @@ impl Painter<'_> {
         self.canvas.clip(rect)
     }
 
-    fn outlined(
-        &mut self,
-        rect: [f32; 4],
-        fill: Color,
-        border: (Color, f32),
-        radius: f32,
-        z: f32,
-    ) {
+    fn outlined(&mut self, rect: [f32; 4], fill: Color, border: (Color, f32), radius: f32, z: f32) {
         self.canvas.outlined_raw(rect, fill, border, radius, z);
     }
 
@@ -871,7 +864,8 @@ impl Painter<'_> {
         };
         self.hit("guide:body", vp);
 
-        let (start, end) = rendered_line_range_for(model, self.canvas.bounds(), self.content_font_px);
+        let (start, end) =
+            rendered_line_range_for(model, self.canvas.bounds(), self.content_font_px);
         if start >= end {
             return;
         }

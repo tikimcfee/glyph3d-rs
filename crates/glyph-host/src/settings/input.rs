@@ -69,7 +69,7 @@ impl SettingsWindow {
                 || matches!(logical, Key::Named(NamedKey::Backspace))
             {
                 if let Some(ed) = self.editing.as_mut() {
-                    ed.buffer.pop();
+                    ed.buffer.backspace();
                     ed.has_error = false;
                 }
                 return SettingsOutcome::Redraw;
@@ -167,9 +167,9 @@ impl SettingsWindow {
         if code == Some(KeyCode::Backspace) || matches!(logical, Key::Named(NamedKey::Backspace)) {
             let mut changed = !self.search_focused;
             self.search_focused = true;
-            if self.search_query.pop().is_some() {
+            if self.search_query.backspace() {
                 self.scroll.reset();
-                if self.search_query.trim().is_empty() {
+                if self.search_query.as_str().trim().is_empty() {
                     self.search_scope_all = true;
                 }
                 changed = true;
@@ -203,17 +203,7 @@ impl SettingsWindow {
     }
 
     fn append_search_text(&mut self, text: &str) -> SettingsOutcome {
-        let mut added = false;
-        let mut char_count = self.search_query.chars().count();
-        for ch in text.chars() {
-            if ch.is_control() || char_count >= MAX_SEARCH_QUERY_CHARS {
-                continue;
-            }
-            self.search_query.push(ch);
-            char_count += 1;
-            added = true;
-        }
-        if added {
+        if self.search_query.insert_str(text) {
             self.search_focused = true;
             self.scroll.reset();
             SettingsOutcome::Redraw
@@ -226,19 +216,11 @@ impl SettingsWindow {
         let Some(ed) = self.editing.as_mut() else {
             return SettingsOutcome::Ignored;
         };
-        let mut added = false;
-        for ch in text.chars() {
-            if ch.is_control() || ed.buffer.len() >= 32 {
-                continue;
-            }
-            let allowed = ed.prop.accepts_edit_char(ch);
-            if allowed {
-                ed.buffer.push(ch);
-                ed.has_error = false;
-                added = true;
-            }
-        }
-        if added {
+        if ed
+            .buffer
+            .insert_filtered(text, |ch| ed.prop.accepts_edit_char(ch))
+        {
+            ed.has_error = false;
             SettingsOutcome::Redraw
         } else {
             SettingsOutcome::Ignored
@@ -250,7 +232,7 @@ impl SettingsWindow {
             return SettingsOutcome::Ignored;
         };
         let mut next = cfg.clone();
-        match ed.prop.apply_text(&mut next, &ed.buffer) {
+        match ed.prop.apply_text(&mut next, ed.buffer.as_str()) {
             Ok(()) => {
                 self.editing = None;
                 self.sync_color_picker_hsv(&next);
@@ -433,7 +415,7 @@ impl SettingsWindow {
             {
                 self.color_picker = None;
             } else {
-                let hsv = super::rgb_to_hsv(rgba[0], rgba[1], rgba[2]);
+                let hsv = Color(rgba).to_hsv();
                 self.color_picker = Some((prop_key.to_owned(), hsv));
             }
             return Some(SettingsOutcome::Redraw);
@@ -442,23 +424,13 @@ impl SettingsWindow {
         if let Some((prop_key, hex)) = rest.split_once(":swatch:") {
             let prop = Setting::find(prop_key)?;
             let prev = prop.color_value(cfg)?.0;
-            if hex.len() != 6 {
-                return Some(SettingsOutcome::Ignored);
-            }
-            let b = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-            let (Some(r), Some(g), Some(bl)) = (b(0), b(2), b(4)) else {
+            let Ok(parsed) = Color::parse_hex(&format!("#{hex}")) else {
                 return Some(SettingsOutcome::Ignored);
             };
-            let rgb = [r as f32 / 255.0, g as f32 / 255.0, bl as f32 / 255.0];
+            let color = parsed.with_alpha(prev[3]);
             let mut next = cfg.clone();
-            prop.set_color(
-                &mut next,
-                glyph_ui::Color([rgb[0], rgb[1], rgb[2], prev[3]]),
-            );
-            self.color_picker = Some((
-                prop_key.to_owned(),
-                super::rgb_to_hsv(rgb[0], rgb[1], rgb[2]),
-            ));
+            prop.set_color(&mut next, color);
+            self.color_picker = Some((prop_key.to_owned(), color.to_hsv()));
             self.editing = None;
             self.recorder = None;
             self.dirty = true;
@@ -501,7 +473,7 @@ impl SettingsWindow {
     fn sync_color_picker_hsv(&mut self, cfg: &StageLiveConfig) {
         if let Some((key, hsv)) = self.color_picker.as_mut() {
             if let Some(rgba) = Setting::find(key).and_then(|s| s.color_value(cfg)) {
-                *hsv = super::rgb_to_hsv(rgba.0[0], rgba.0[1], rgba.0[2]);
+                *hsv = rgba.to_hsv();
             }
         }
     }
@@ -525,7 +497,7 @@ impl SettingsWindow {
             .color_picker
             .as_ref()
             .filter(|(k, _)| k == prop_key)
-            .map_or_else(|| super::rgb_to_hsv(prev[0], prev[1], prev[2]), |(_, h)| *h);
+            .map_or_else(|| Color(prev).to_hsv(), |(_, h)| *h);
         let mut alpha = prev[3];
         match ch {
             'h' => hsv[0] = t * 360.0,
@@ -534,12 +506,12 @@ impl SettingsWindow {
             'a' => alpha = t,
             _ => return None,
         }
-        let rgb = super::hsv_to_rgb(hsv[0], hsv[1], hsv[2]);
+        let color = Color::from_hsv(hsv[0], hsv[1], hsv[2], alpha);
         self.color_picker = Some((prop_key.to_owned(), hsv));
         self.editing = None;
         self.recorder = None;
         let mut next = cfg.clone();
-        prop.set_color(&mut next, glyph_ui::Color([rgb[0], rgb[1], rgb[2], alpha]));
+        prop.set_color(&mut next, color);
         self.dirty = true;
         self.set_status(
             format!("Updated {} (click Save to persist)", prop.label),
@@ -720,9 +692,11 @@ impl SettingsWindow {
                 }
                 if let Some(initial) = prop.initial_edit_text(cfg) {
                     self.recorder = None;
+                    let mut buffer = TextInputState::with_max_chars(MAX_EDIT_CHARS);
+                    buffer.set_text(initial);
                     self.editing = Some(TextEditState {
                         prop,
-                        buffer: initial,
+                        buffer,
                         has_error: false,
                     });
                     self.set_status(
@@ -843,7 +817,7 @@ impl SettingsWindow {
             self.recorder = None;
             let mut to_save = cfg.clone();
             if let Some(ed) = self.editing.clone() {
-                if let Err(err) = ed.prop.apply_text(&mut to_save, &ed.buffer) {
+                if let Err(err) = ed.prop.apply_text(&mut to_save, ed.buffer.as_str()) {
                     if let Some(cur) = self.editing.as_mut() {
                         cur.has_error = true;
                     }

@@ -5,10 +5,10 @@
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glyph_port::StageShaderKind;
-use glyph_ui::{Color, ThemeTokens};
+use glyph_ui::{theme_preset_by_name, Color, ThemePresetSpec, ThemeTokens, THEME_PRESETS};
 use glyph_wm::WmConfig;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -20,7 +20,7 @@ use crate::keybinds::{KeybindConfig, KeybindConfigPatch};
 use crate::links::LinksConfig;
 
 /// Default Stage clear color (sRGB RGBA, matching the compositor's slate canvas).
-pub const DEFAULT_CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
+pub const DEFAULT_CLEAR_COLOR: [f32; 4] = THEME_PRESETS[0].clear_color;
 /// Default 3D Perspective landing yaw in degrees (`+16°`: eye to the right, looking left).
 pub const DEFAULT_PERSPECTIVE_YAW_DEG: f32 = 16.0;
 /// Default 3D Perspective landing pitch in degrees (`-19.5°`: eye above, looking down).
@@ -36,17 +36,17 @@ pub const DEFAULT_TEXT_GAMMA: f32 = glyph_compose::batch::DEFAULT_TEXT_GAMMA;
 /// Default Slug reconstruction filter width multiplier (`1.0` = 1 px box; `1.6` = smooth AA).
 pub const DEFAULT_TEXT_SOFTNESS: f32 = glyph_compose::batch::DEFAULT_TEXT_SOFTNESS;
 /// Default Stage 3D perspective floor grid color (`[r, g, b, a]`).
-pub const DEFAULT_FLOOR_GRID_COLOR: [f32; 4] = [0.28, 0.32, 0.40, 0.5];
+pub const DEFAULT_FLOOR_GRID_COLOR: [f32; 4] = THEME_PRESETS[0].floor_grid_color;
 /// Default terminal background color when `terminal.override_colors` is enabled.
-pub const DEFAULT_TERMINAL_BG_COLOR: [f32; 4] = [0.04, 0.05, 0.07, 1.0];
+pub const DEFAULT_TERMINAL_BG_COLOR: [f32; 4] = THEME_PRESETS[0].terminal_bg;
 /// Default terminal foreground color when `terminal.override_colors` is enabled.
-pub const DEFAULT_TERMINAL_FG_COLOR: [f32; 4] = [0.91, 0.93, 0.97, 1.0];
+pub const DEFAULT_TERMINAL_FG_COLOR: [f32; 4] = THEME_PRESETS[0].terminal_fg;
 /// Default terminal cursor color when `terminal.override_colors` is enabled.
-pub const DEFAULT_TERMINAL_CURSOR_COLOR: [f32; 4] = [0.46, 0.70, 0.95, 1.0];
+pub const DEFAULT_TERMINAL_CURSOR_COLOR: [f32; 4] = THEME_PRESETS[0].terminal_cursor;
 /// Default terminal selection background color when `terminal.override_colors` is enabled.
-pub const DEFAULT_TERMINAL_SELECTION_BG: [f32; 4] = [0.18, 0.25, 0.37, 0.92];
+pub const DEFAULT_TERMINAL_SELECTION_BG: [f32; 4] = THEME_PRESETS[0].terminal_selection_bg;
 /// Default terminal selection foreground color when `terminal.override_colors` is enabled.
-pub const DEFAULT_TERMINAL_SELECTION_FG: [f32; 4] = [0.91, 0.93, 0.97, 1.0];
+pub const DEFAULT_TERMINAL_SELECTION_FG: [f32; 4] = THEME_PRESETS[0].terminal_selection_fg;
 
 /// Default Monaspace Neon optical weight (`wght` axis in `[200, 800]`).
 pub const DEFAULT_FONT_WEIGHT: f32 = glyph_compose::fonts::DEFAULT_STAGE_FONT_WEIGHT;
@@ -236,170 +236,45 @@ impl StageThemeBundle {
     }
 }
 
-/// Canonical list of built-in Stage theme preset names in Settings order.
-pub const THEME_PRESET_NAMES: [&str; 12] = [
-    "dark",
-    "high_contrast",
-    "warm",
-    "catppuccin_mocha",
-    "tokyo_night",
-    "gruvbox_dark",
-    "nord",
-    "dracula",
-    "solarized_dark",
-    "kanagawa",
-    "one_dark",
-    "rose_pine",
-];
+/// Canonical list of built-in Stage theme preset names in Settings order (sourced from
+/// [`glyph_ui::THEME_PRESETS`]).
+pub const THEME_PRESET_NAMES: [&str; THEME_PRESETS.len()] = {
+    let mut names = [""; THEME_PRESETS.len()];
+    let mut i = 0;
+    while i < THEME_PRESETS.len() {
+        names[i] = THEME_PRESETS[i].name;
+        i += 1;
+    }
+    names
+};
 
-fn rgb(hex: u32, a: f32) -> [f32; 4] {
-    Color::rgb_hex(hex, a).0
+impl From<&ThemePresetSpec> for StageThemeBundle {
+    fn from(spec: &ThemePresetSpec) -> Self {
+        Self {
+            name: spec.name,
+            theme: (spec.build_tokens)(),
+            clear_color: spec.clear_color,
+            floor_grid_color: spec.floor_grid_color,
+            terminal_bg: spec.terminal_bg,
+            terminal_fg: spec.terminal_fg,
+            terminal_cursor: spec.terminal_cursor,
+            terminal_selection_bg: spec.terminal_selection_bg,
+            terminal_selection_fg: spec.terminal_selection_fg,
+        }
+    }
 }
 
 /// Resolve a named theme preset into its full [`StageThemeBundle`].
 pub fn resolve_theme_bundle(name: &str) -> Result<StageThemeBundle, String> {
-    let key = name.trim().to_ascii_lowercase();
-    let bundle = match key.as_str() {
-        "dark" => StageThemeBundle {
-            name: "dark",
-            theme: ThemeTokens::dark(),
-            clear_color: DEFAULT_CLEAR_COLOR,
-            floor_grid_color: DEFAULT_FLOOR_GRID_COLOR,
-            terminal_bg: DEFAULT_TERMINAL_BG_COLOR,
-            terminal_fg: DEFAULT_TERMINAL_FG_COLOR,
-            terminal_cursor: DEFAULT_TERMINAL_CURSOR_COLOR,
-            terminal_selection_bg: DEFAULT_TERMINAL_SELECTION_BG,
-            terminal_selection_fg: DEFAULT_TERMINAL_SELECTION_FG,
-        },
-        "high_contrast" => StageThemeBundle {
-            name: "high_contrast",
-            theme: ThemeTokens::high_contrast(),
-            clear_color: [0.01, 0.01, 0.02, 1.0],
-            floor_grid_color: [0.48, 0.52, 0.62, 0.6],
-            terminal_bg: [0.02, 0.02, 0.03, 1.0],
-            terminal_fg: [1.0, 1.0, 1.0, 1.0],
-            terminal_cursor: [0.35, 0.88, 1.0, 1.0],
-            terminal_selection_bg: [0.14, 0.30, 0.56, 1.0],
-            terminal_selection_fg: [1.0, 1.0, 1.0, 1.0],
-        },
-        "warm" => StageThemeBundle {
-            name: "warm",
-            theme: ThemeTokens::warm(),
-            clear_color: [0.07, 0.06, 0.05, 1.0],
-            floor_grid_color: [0.35, 0.31, 0.27, 0.5],
-            terminal_bg: [0.09, 0.08, 0.07, 1.0],
-            terminal_fg: [0.96, 0.93, 0.88, 1.0],
-            terminal_cursor: [0.95, 0.70, 0.38, 1.0],
-            terminal_selection_bg: [0.38, 0.27, 0.18, 0.98],
-            terminal_selection_fg: [0.96, 0.93, 0.88, 1.0],
-        },
-        "catppuccin_mocha" => StageThemeBundle {
-            name: "catppuccin_mocha",
-            theme: ThemeTokens::catppuccin_mocha(),
-            clear_color: rgb(0x11111b, 1.0),
-            floor_grid_color: rgb(0x45475a, 0.5),
-            terminal_bg: rgb(0x1e1e2e, 1.0),
-            terminal_fg: rgb(0xcdd6f4, 1.0),
-            terminal_cursor: rgb(0xf5e0dc, 1.0),
-            terminal_selection_bg: rgb(0x45475a, 0.95),
-            terminal_selection_fg: rgb(0xcdd6f4, 1.0),
-        },
-        "tokyo_night" => StageThemeBundle {
-            name: "tokyo_night",
-            theme: ThemeTokens::tokyo_night(),
-            clear_color: rgb(0x16161e, 1.0),
-            floor_grid_color: rgb(0x3b4261, 0.5),
-            terminal_bg: rgb(0x1a1b26, 1.0),
-            terminal_fg: rgb(0xc0caf5, 1.0),
-            terminal_cursor: rgb(0xc0caf5, 1.0),
-            terminal_selection_bg: rgb(0x283457, 0.95),
-            terminal_selection_fg: rgb(0xc0caf5, 1.0),
-        },
-        "gruvbox_dark" => StageThemeBundle {
-            name: "gruvbox_dark",
-            theme: ThemeTokens::gruvbox_dark(),
-            clear_color: rgb(0x1d2021, 1.0),
-            floor_grid_color: rgb(0x504945, 0.5),
-            terminal_bg: rgb(0x282828, 1.0),
-            terminal_fg: rgb(0xebdbb2, 1.0),
-            terminal_cursor: rgb(0xfabd2f, 1.0),
-            terminal_selection_bg: rgb(0x504945, 0.95),
-            terminal_selection_fg: rgb(0xebdbb2, 1.0),
-        },
-        "nord" => StageThemeBundle {
-            name: "nord",
-            theme: ThemeTokens::nord(),
-            clear_color: rgb(0x242933, 1.0),
-            floor_grid_color: rgb(0x4c566a, 0.5),
-            terminal_bg: rgb(0x2e3440, 1.0),
-            terminal_fg: rgb(0xd8dee9, 1.0),
-            terminal_cursor: rgb(0x88c0d0, 1.0),
-            terminal_selection_bg: rgb(0x434c5e, 0.95),
-            terminal_selection_fg: rgb(0xeceff4, 1.0),
-        },
-        "dracula" => StageThemeBundle {
-            name: "dracula",
-            theme: ThemeTokens::dracula(),
-            clear_color: rgb(0x1e1f29, 1.0),
-            floor_grid_color: rgb(0x44475a, 0.5),
-            terminal_bg: rgb(0x282a36, 1.0),
-            terminal_fg: rgb(0xf8f8f2, 1.0),
-            terminal_cursor: rgb(0xf8f8f2, 1.0),
-            terminal_selection_bg: rgb(0x44475a, 0.95),
-            terminal_selection_fg: rgb(0xf8f8f2, 1.0),
-        },
-        "solarized_dark" => StageThemeBundle {
-            name: "solarized_dark",
-            theme: ThemeTokens::solarized_dark(),
-            clear_color: rgb(0x00212b, 1.0),
-            floor_grid_color: rgb(0x586e75, 0.5),
-            terminal_bg: rgb(0x002b36, 1.0),
-            terminal_fg: rgb(0x839496, 1.0),
-            terminal_cursor: rgb(0x93a1a1, 1.0),
-            terminal_selection_bg: rgb(0x073642, 0.95),
-            terminal_selection_fg: rgb(0x93a1a1, 1.0),
-        },
-        "kanagawa" => StageThemeBundle {
-            name: "kanagawa",
-            theme: ThemeTokens::kanagawa(),
-            clear_color: rgb(0x16161d, 1.0),
-            floor_grid_color: rgb(0x54546d, 0.5),
-            terminal_bg: rgb(0x1f1f28, 1.0),
-            terminal_fg: rgb(0xdcd7ba, 1.0),
-            terminal_cursor: rgb(0xc8c093, 1.0),
-            terminal_selection_bg: rgb(0x2d4f67, 0.95),
-            terminal_selection_fg: rgb(0xdcd7ba, 1.0),
-        },
-        "one_dark" => StageThemeBundle {
-            name: "one_dark",
-            theme: ThemeTokens::one_dark(),
-            clear_color: rgb(0x1e222a, 1.0),
-            floor_grid_color: rgb(0x4b5263, 0.5),
-            terminal_bg: rgb(0x282c34, 1.0),
-            terminal_fg: rgb(0xabb2bf, 1.0),
-            terminal_cursor: rgb(0x528bff, 1.0),
-            terminal_selection_bg: rgb(0x3e4451, 0.95),
-            terminal_selection_fg: rgb(0xabb2bf, 1.0),
-        },
-        "rose_pine" => StageThemeBundle {
-            name: "rose_pine",
-            theme: ThemeTokens::rose_pine(),
-            clear_color: rgb(0x14121d, 1.0),
-            floor_grid_color: rgb(0x403d52, 0.5),
-            terminal_bg: rgb(0x191724, 1.0),
-            terminal_fg: rgb(0xe0def4, 1.0),
-            terminal_cursor: rgb(0xc4a7e7, 1.0),
-            terminal_selection_bg: rgb(0x403d52, 0.95),
-            terminal_selection_fg: rgb(0xe0def4, 1.0),
-        },
-        other => {
-            return Err(format!(
-                "unknown theme_preset '{other}' (expected one of: {})",
+    theme_preset_by_name(name)
+        .map(StageThemeBundle::from)
+        .ok_or_else(|| {
+            format!(
+                "unknown theme_preset '{}' (expected one of: {})",
+                name.trim().to_ascii_lowercase(),
                 THEME_PRESET_NAMES.join(", ")
-            ));
-        }
-    };
-    Ok(bundle)
+            )
+        })
 }
 
 /// Resolve a named theme preset to its canonical name and [`ThemeTokens`].
@@ -602,7 +477,7 @@ impl StageConfigPatch {
         };
         let mut unknown = Vec::new();
         let shape = file_shape()?;
-        drop_unknown_keys(&mut fields, &shape, "", &mut unknown);
+        drop_unknown_keys(&mut fields, shape, "", &mut unknown);
         let theme_preset = match fields.remove("theme_preset") {
             None | Some(Value::Null) => None,
             Some(Value::String(name)) => Some(name),
@@ -669,18 +544,24 @@ fn config_tree(cfg: &StageLiveConfig) -> Result<Value, String> {
     Ok(tree)
 }
 
-/// Every key a stage.json may hold, shaped like the file. `keybinds.overrides` is a map of
-/// actions, which its own parser checks.
-fn file_shape() -> Result<serde_json::Map<String, Value>, String> {
-    let mut shape = config_tree(&StageLiveConfig::default())?;
-    let mut keybinds =
-        serde_json::to_value(KeybindConfigPatch::default()).map_err(|e| e.to_string())?;
-    keybinds["overrides"] = Value::Null;
-    shape["keybinds"] = keybinds;
-    match shape {
-        Value::Object(map) => Ok(map),
-        _ => Err("stage config is not an object".to_owned()),
-    }
+/// Every key a stage.json may hold, shaped like the file (`OnceLock`-cached). `keybinds.overrides`
+/// is a map of actions, which its own parser checks.
+fn file_shape() -> Result<&'static serde_json::Map<String, Value>, String> {
+    static FILE_SHAPE: OnceLock<Result<serde_json::Map<String, Value>, String>> = OnceLock::new();
+    FILE_SHAPE
+        .get_or_init(|| {
+            let mut shape = config_tree(&StageLiveConfig::default())?;
+            let mut keybinds =
+                serde_json::to_value(KeybindConfigPatch::default()).map_err(|e| e.to_string())?;
+            keybinds["overrides"] = Value::Null;
+            shape["keybinds"] = keybinds;
+            match shape {
+                Value::Object(map) => Ok(map),
+                _ => Err("stage config is not an object".to_owned()),
+            }
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Remove every key of `patch` (at any depth) that `shape` does not have, pushing its path.

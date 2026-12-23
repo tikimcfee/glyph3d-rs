@@ -1205,7 +1205,10 @@ pub extern "C" fn glyph_plugin_invoke(
         })
         .unwrap();
         let t: TitleBarInput = serde_json::from_slice(&t).unwrap();
-        assert_eq!((t.model, t.width, t.theme), (title_model(), 11.0, theme.clone()));
+        assert_eq!(
+            (t.model, t.width, t.theme),
+            (title_model(), 11.0, theme.clone())
+        );
         let m = serde_json::to_vec(&MinimapInputRef {
             model: &minimap_model(),
             size: (1.0, 2.0),

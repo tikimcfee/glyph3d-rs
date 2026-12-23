@@ -14,6 +14,7 @@ mod dock;
 mod drag;
 mod fleet_bridge;
 mod fleet_spawn;
+mod fuzzy;
 mod guide;
 mod input;
 mod keybinds;
