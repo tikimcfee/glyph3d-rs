@@ -7,8 +7,8 @@
 //! compositor actually holds.
 
 use glyph_port::{
-    full_frame_covers_surface, ColorSpace, ExternalTextureDesc, PixelBatch, PixelFrame,
-    SurfaceMessage, MAX_SCALE_FP8, MIN_SCALE_FP8,
+    ExternalTextureDesc, PixelBatch, PixelFrame, SurfaceMessage, SurfaceMeta, MAX_SCALE_FP8,
+    MIN_SCALE_FP8,
 };
 use glyph_wm::{ConfigureSerial, SurfaceId, WindowConfigure};
 
@@ -183,6 +183,108 @@ impl PixelSurface {
     }
 }
 
+/// Shared Register / UpdateMeta / Commit / Unregister lifecycle state machine for pixel-backed
+/// [`glyph_port::SurfaceProvider`]s (`ExternalRing`, `RemoteStream`, `Wayland`, `RemoteMedia`).
+#[derive(Debug, Default)]
+pub struct SurfaceLifecycle {
+    registered_emitted: bool,
+    closed: bool,
+    unregister_emitted: bool,
+    title_dirty: bool,
+    app_id_dirty: bool,
+    pending_urgent: Option<bool>,
+    constraints_dirty: bool,
+}
+
+impl SurfaceLifecycle {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            registered_emitted: false,
+            closed: false,
+            unregister_emitted: false,
+            title_dirty: false,
+            app_id_dirty: false,
+            pending_urgent: None,
+            constraints_dirty: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn mark_title_dirty(&mut self) {
+        self.title_dirty = true;
+    }
+
+    pub fn mark_app_id_dirty(&mut self) {
+        self.app_id_dirty = true;
+    }
+
+    pub fn mark_urgent(&mut self, urgent: bool) {
+        self.pending_urgent = Some(urgent);
+    }
+
+    pub fn mark_constraints_dirty(&mut self) {
+        self.constraints_dirty = true;
+    }
+
+    /// Mark the surface closed by its external/remote producer so the next
+    /// [`Self::poll_lifecycle`] emits [`SurfaceMessage::Unregister`] once.
+    pub fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+
+    /// Mark the surface closed due to a compositor-initiated `CloseRequested`, suppressing a
+    /// redundant [`SurfaceMessage::Unregister`].
+    pub fn mark_closed_by_compositor(&mut self) {
+        self.closed = true;
+        self.unregister_emitted = true;
+    }
+
+    /// Run the shared 4-step `Register` -> `UpdateMeta` -> `Commit` -> `Unregister` sequence.
+    pub fn poll_lifecycle(
+        &mut self,
+        surface_id: SurfaceId,
+        meta: &SurfaceMeta,
+        pixels: &mut PixelSurface,
+    ) -> Vec<SurfaceMessage> {
+        let mut out = Vec::new();
+        if !self.registered_emitted {
+            self.registered_emitted = true;
+            out.push(SurfaceMessage::Register {
+                surface: surface_id,
+                meta: meta.clone(),
+            });
+        }
+        let title_dirty = std::mem::take(&mut self.title_dirty);
+        let app_id_dirty = std::mem::take(&mut self.app_id_dirty);
+        let urgent = self.pending_urgent.take();
+        let constraints_dirty = std::mem::take(&mut self.constraints_dirty);
+        if title_dirty || app_id_dirty || urgent.is_some() || constraints_dirty {
+            out.push(SurfaceMessage::UpdateMeta {
+                surface: surface_id,
+                title: title_dirty.then(|| meta.title.clone()),
+                app_id: app_id_dirty.then(|| meta.app_id.clone()),
+                urgent,
+                constraints: constraints_dirty.then_some(meta.constraints),
+            });
+        }
+        if let Some(commit) = pixels.poll_commit(surface_id) {
+            out.push(commit);
+        }
+        if self.closed && !self.unregister_emitted {
+            self.unregister_emitted = true;
+            out.push(SurfaceMessage::Unregister {
+                surface: surface_id,
+            });
+        }
+        out
+    }
+}
+
 /// Round a configure's logical size to whole buffer pixels (at least 1×1).
 #[must_use]
 pub fn configure_px(configure: &WindowConfigure) -> (u32, u32) {
@@ -198,99 +300,12 @@ pub fn configure_px(configure: &WindowConfigure) -> (u32, u32) {
 
 /// Check a batch's geometry, color space, scale, and every rect's bounds/stride/data length.
 pub fn validate_batch(batch: &PixelBatch) -> Result<(), String> {
-    if batch.width == 0 || batch.height == 0 {
-        return Err(format!("empty batch {}x{}", batch.width, batch.height));
-    }
-    if batch.width > MAX_PIXEL_DIM || batch.height > MAX_PIXEL_DIM {
-        return Err(format!(
-            "batch {}x{} exceeds {MAX_PIXEL_DIM}px limit",
-            batch.width, batch.height
-        ));
-    }
-    if batch.scale_fp8 == 0 {
-        return Err("batch scale_fp8 must be non-zero".to_owned());
-    }
-    if batch.color_space != ColorSpace::Srgb {
-        return Err(format!(
-            "unsupported batch color space {:?}",
-            batch.color_space
-        ));
-    }
-    if batch.rects.is_empty() {
-        return Err("batch has zero rects".to_owned());
-    }
-    for (idx, rect) in batch.rects.iter().enumerate() {
-        if rect.width == 0 || rect.height == 0 {
-            return Err(format!(
-                "batch rect[{idx}] is empty {}x{}",
-                rect.width, rect.height
-            ));
-        }
-        let end_x = u64::from(rect.x) + u64::from(rect.width);
-        let end_y = u64::from(rect.y) + u64::from(rect.height);
-        if end_x > u64::from(batch.width) || end_y > u64::from(batch.height) {
-            return Err(format!(
-                "batch rect[{idx}] ({},{} {}x{}) exceeds {}x{}",
-                rect.x, rect.y, rect.width, rect.height, batch.width, batch.height
-            ));
-        }
-        let min_stride = u64::from(rect.width) * 4;
-        if u64::from(rect.stride) < min_stride {
-            return Err(format!(
-                "batch rect[{idx}] stride {} below width*4 = {min_stride}",
-                rect.stride
-            ));
-        }
-        let needed = u64::from(rect.stride) * u64::from(rect.height);
-        if (rect.data.len() as u64) < needed {
-            return Err(format!(
-                "batch rect[{idx}] data {} bytes, needs {needed}",
-                rect.data.len()
-            ));
-        }
-    }
-    if batch.full_frame {
-        let rect_bounds: Vec<(u32, u32, u32, u32)> = batch
-            .rects
-            .iter()
-            .map(|r| (r.x, r.y, r.width, r.height))
-            .collect();
-        if !full_frame_covers_surface(batch.width, batch.height, &rect_bounds) {
-            return Err(format!(
-                "FULL_FRAME batch rects do not cover full surface {}x{}",
-                batch.width, batch.height
-            ));
-        }
-    }
-    Ok(())
+    batch.validate(MAX_PIXEL_DIM)
 }
 
 /// Check a frame's geometry against its byte length and the provider dimension limit.
 pub fn validate_frame(frame: &PixelFrame) -> Result<(), String> {
-    if frame.width == 0 || frame.height == 0 {
-        return Err(format!("empty frame {}x{}", frame.width, frame.height));
-    }
-    if frame.width > MAX_PIXEL_DIM || frame.height > MAX_PIXEL_DIM {
-        return Err(format!(
-            "frame {}x{} exceeds {MAX_PIXEL_DIM}px limit",
-            frame.width, frame.height
-        ));
-    }
-    let min_stride = u64::from(frame.width) * 4;
-    if u64::from(frame.stride) < min_stride {
-        return Err(format!(
-            "stride {} below width*4 = {min_stride}",
-            frame.stride
-        ));
-    }
-    let needed = u64::from(frame.stride) * u64::from(frame.height);
-    if (frame.data.len() as u64) < needed {
-        return Err(format!(
-            "frame data {} bytes, needs {needed}",
-            frame.data.len()
-        ));
-    }
-    Ok(())
+    frame.validate(MAX_PIXEL_DIM)
 }
 
 #[cfg(test)]
@@ -388,5 +403,61 @@ mod tests {
         let mut huge = frame(1, 1);
         huge.width = MAX_PIXEL_DIM + 1;
         assert!(validate_frame(&huge).is_err());
+    }
+
+    #[test]
+    fn surface_lifecycle_poll_order_coalesces_meta_and_respects_close_origin() {
+        let mut lc = SurfaceLifecycle::new();
+        let mut px = PixelSurface::new(9, AckMode::NextFrame);
+        let mut meta = SurfaceMeta {
+            title: "init".to_owned(),
+            app_id: "glyph.remote-media".to_owned(),
+            ..SurfaceMeta::default()
+        };
+
+        // First poll emits Register once.
+        let msgs = lc.poll_lifecycle(SurfaceId(3), &meta, &mut px);
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(msgs[0], SurfaceMessage::Register { .. }));
+        assert!(lc.poll_lifecycle(SurfaceId(3), &meta, &mut px).is_empty());
+
+        // Coalesced UpdateMeta (title + app_id + urgent) + Commit in canonical order.
+        meta.title = "desk".to_owned();
+        meta.app_id = "glyph.desk".to_owned();
+        lc.mark_title_dirty();
+        lc.mark_app_id_dirty();
+        lc.mark_urgent(true);
+        px.push_frame(frame(4, 4), None);
+        let msgs = lc.poll_lifecycle(SurfaceId(3), &meta, &mut px);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0],
+            SurfaceMessage::UpdateMeta {
+                surface: SurfaceId(3),
+                title: Some("desk".to_owned()),
+                app_id: Some("glyph.desk".to_owned()),
+                urgent: Some(true),
+                constraints: None,
+            }
+        );
+        assert!(matches!(msgs[1], SurfaceMessage::Commit { .. }));
+
+        // Peer close emits Unregister exactly once.
+        lc.mark_closed();
+        let close_msgs = lc.poll_lifecycle(SurfaceId(3), &meta, &mut px);
+        assert_eq!(
+            close_msgs,
+            vec![SurfaceMessage::Unregister {
+                surface: SurfaceId(3)
+            }]
+        );
+        assert!(lc.poll_lifecycle(SurfaceId(3), &meta, &mut px).is_empty());
+
+        // Compositor-initiated close suppresses Unregister.
+        let mut lc2 = SurfaceLifecycle::new();
+        let _ = lc2.poll_lifecycle(SurfaceId(4), &meta, &mut px);
+        lc2.mark_closed_by_compositor();
+        assert!(lc2.is_closed());
+        assert!(lc2.poll_lifecycle(SurfaceId(4), &meta, &mut px).is_empty());
     }
 }

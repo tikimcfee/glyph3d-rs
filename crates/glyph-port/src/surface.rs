@@ -106,6 +106,39 @@ pub struct PixelFrame {
     pub data: Vec<u8>,
 }
 
+impl PixelFrame {
+    /// Validate this frame's dimensions, stride, and byte length against `max_dim` without
+    /// arithmetic overflow.
+    pub fn validate(&self, max_dim: u32) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err(format!("empty frame {}x{}", self.width, self.height));
+        }
+        if self.width > max_dim || self.height > max_dim {
+            return Err(format!(
+                "frame {}x{} exceeds {max_dim}px limit",
+                self.width, self.height
+            ));
+        }
+        let min_stride = u64::from(self.width) * 4;
+        if u64::from(self.stride) < min_stride {
+            return Err(format!(
+                "stride {} below width*4 = {min_stride}",
+                self.stride
+            ));
+        }
+        let needed = u64::from(self.stride)
+            .checked_mul(u64::from(self.height))
+            .ok_or_else(|| "frame byte length overflow".to_owned())?;
+        if (self.data.len() as u64) < needed {
+            return Err(format!(
+                "frame data {} bytes, needs {needed}",
+                self.data.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// One dirty rectangle update inside an atomic [`PixelBatch`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PixelRectUpdate {
@@ -146,6 +179,81 @@ pub struct PixelBatch {
     pub ack_configure: Option<u64>,
     /// Non-empty list of decoded pixel rectangles in physical coordinates.
     pub rects: Vec<PixelRectUpdate>,
+}
+
+impl PixelBatch {
+    /// Validate this batch's dimensions, scale, color space, every rect's bounds/stride/byte
+    /// length (overflow-safe), and full-surface coverage when `full_frame` is `true` without
+    /// allocating an intermediate rect-bounds `Vec`.
+    pub fn validate(&self, max_dim: u32) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err(format!("empty batch {}x{}", self.width, self.height));
+        }
+        if self.width > max_dim || self.height > max_dim {
+            return Err(format!(
+                "batch {}x{} exceeds {max_dim}px limit",
+                self.width, self.height
+            ));
+        }
+        if self.scale_fp8 == 0 {
+            return Err("batch scale_fp8 must be non-zero".to_owned());
+        }
+        if self.color_space != ColorSpace::Srgb {
+            return Err(format!(
+                "unsupported batch color space {:?}",
+                self.color_space
+            ));
+        }
+        if self.rects.is_empty() {
+            return Err("batch has zero rects".to_owned());
+        }
+        for (idx, rect) in self.rects.iter().enumerate() {
+            if rect.width == 0 || rect.height == 0 {
+                return Err(format!(
+                    "batch rect[{idx}] is empty {}x{}",
+                    rect.width, rect.height
+                ));
+            }
+            let end_x = u64::from(rect.x) + u64::from(rect.width);
+            let end_y = u64::from(rect.y) + u64::from(rect.height);
+            if end_x > u64::from(self.width) || end_y > u64::from(self.height) {
+                return Err(format!(
+                    "batch rect[{idx}] ({},{} {}x{}) exceeds {}x{}",
+                    rect.x, rect.y, rect.width, rect.height, self.width, self.height
+                ));
+            }
+            let min_stride = u64::from(rect.width) * 4;
+            if u64::from(rect.stride) < min_stride {
+                return Err(format!(
+                    "batch rect[{idx}] stride {} below width*4 = {min_stride}",
+                    rect.stride
+                ));
+            }
+            let needed = u64::from(rect.stride)
+                .checked_mul(u64::from(rect.height))
+                .ok_or_else(|| format!("batch rect[{idx}] byte length overflow"))?;
+            if (rect.data.len() as u64) < needed {
+                return Err(format!(
+                    "batch rect[{idx}] data {} bytes, needs {needed}",
+                    rect.data.len()
+                ));
+            }
+        }
+        if self.full_frame
+            && !crate::remote::full_frame_rects_cover_surface(
+                self.width,
+                self.height,
+                &self.rects,
+                |r| (r.x, r.y, r.width, r.height),
+            )
+        {
+            return Err(format!(
+                "FULL_FRAME batch rects do not cover full surface {}x{}",
+                self.width, self.height
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Generic input event routed from the compositor to a surface provider.
@@ -206,6 +314,8 @@ pub enum SurfaceMessage {
     UpdateMeta {
         surface: SurfaceId,
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_id: Option<String>,
         urgent: Option<bool>,
         constraints: Option<SizeConstraints>,
     },
@@ -356,6 +466,7 @@ mod tests {
             SurfaceMessage::UpdateMeta {
                 surface: SurfaceId(10),
                 title: Some("vim Cargo.toml".to_owned()),
+                app_id: Some("glyph.terminal".to_owned()),
                 urgent: Some(true),
                 constraints: None,
             },
@@ -554,5 +665,131 @@ mod tests {
             focused: true,
         });
         assert_eq!(p.received.len(), 1);
+    }
+
+    #[test]
+    fn update_meta_app_id_wire_compat_and_roundtrip() {
+        // Legacy JSON without `app_id` must deserialize cleanly with `app_id: None`.
+        let legacy =
+            r#"{"UpdateMeta":{"surface":10,"title":"hi","urgent":null,"constraints":null}}"#;
+        let parsed: SurfaceMessage = serde_json::from_str(legacy).expect("parse legacy UpdateMeta");
+        assert_eq!(
+            parsed,
+            SurfaceMessage::UpdateMeta {
+                surface: SurfaceId(10),
+                title: Some("hi".to_owned()),
+                app_id: None,
+                urgent: None,
+                constraints: None,
+            }
+        );
+        // When `app_id` is None, it is omitted from serialized JSON for wire compatibility.
+        let serialized = serde_json::to_string(&parsed).expect("serialize");
+        assert!(
+            !serialized.contains("app_id"),
+            "unexpected app_id: {serialized}"
+        );
+
+        let with_app_id = SurfaceMessage::UpdateMeta {
+            surface: SurfaceId(10),
+            title: None,
+            app_id: Some("glyph.desk".to_owned()),
+            urgent: None,
+            constraints: None,
+        };
+        let json = serde_json::to_string(&with_app_id).expect("serialize with app_id");
+        let back: SurfaceMessage = serde_json::from_str(&json).expect("deserialize with app_id");
+        assert_eq!(back, with_app_id);
+    }
+
+    #[test]
+    fn pixel_frame_validate_checks_bounds_stride_length_and_overflow() {
+        let valid = PixelFrame {
+            width: 4,
+            height: 3,
+            stride: 20,
+            format: PixelFormat::Bgra8,
+            premultiplied: true,
+            data: vec![0; 60],
+        };
+        assert!(valid.validate(64).is_ok());
+
+        let mut zero_w = valid.clone();
+        zero_w.width = 0;
+        assert!(zero_w.validate(64).is_err());
+
+        let mut too_big = valid.clone();
+        too_big.height = 65;
+        assert!(too_big.validate(64).is_err());
+
+        let mut bad_stride = valid.clone();
+        bad_stride.stride = 12;
+        assert!(bad_stride.validate(64).is_err());
+
+        let mut short = valid.clone();
+        short.data.truncate(59);
+        assert!(short.validate(64).is_err());
+
+        // Large stride/height overflow check (must not wrap u32::MAX * 4).
+        let huge = PixelFrame {
+            width: u32::MAX,
+            height: 2,
+            stride: u32::MAX,
+            format: PixelFormat::Rgba8,
+            premultiplied: false,
+            data: vec![0; 16],
+        };
+        assert!(huge.validate(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn pixel_batch_validate_checks_overflow_rects_and_full_vs_partial_coverage() {
+        let rect = |x: u32, y: u32, w: u32, h: u32| PixelRectUpdate {
+            x,
+            y,
+            width: w,
+            height: h,
+            stride: w * 4,
+            data: vec![0; (w * h * 4) as usize],
+        };
+        let base = |full_frame: bool, rects: Vec<PixelRectUpdate>| PixelBatch {
+            batch_seq: 1,
+            surface_gen: 1,
+            width: 8,
+            height: 8,
+            scale_fp8: 256,
+            format: PixelFormat::Bgra8,
+            color_space: ColorSpace::Srgb,
+            premultiplied: true,
+            full_frame,
+            ack_configure: None,
+            rects,
+        };
+
+        // Valid single-rect FULL_FRAME and 2-rect full cover.
+        assert!(base(true, vec![rect(0, 0, 8, 8)]).validate(64).is_ok());
+        assert!(base(true, vec![rect(0, 0, 8, 4), rect(0, 4, 8, 4)])
+            .validate(64)
+            .is_ok());
+
+        // Partial rect rejected when full_frame == true, accepted when full_frame == false.
+        assert!(base(true, vec![rect(0, 0, 4, 8)]).validate(64).is_err());
+        assert!(base(false, vec![rect(0, 0, 4, 8)]).validate(64).is_ok());
+
+        // Out-of-bounds rect including u32::MAX overflow.
+        let mut oob = base(false, vec![rect(6, 0, 4, 4)]);
+        assert!(oob.validate(64).is_err());
+        oob.rects[0].x = u32::MAX;
+        assert!(oob.validate(64).is_err());
+
+        // Zero scale, empty rects, non-sRGB color space, over max_dim.
+        let mut zero_scale = base(false, vec![rect(0, 0, 2, 2)]);
+        zero_scale.scale_fp8 = 0;
+        assert!(zero_scale.validate(64).is_err());
+        assert!(base(false, vec![]).validate(64).is_err());
+        let mut p3 = base(false, vec![rect(0, 0, 2, 2)]);
+        p3.color_space = ColorSpace::DisplayP3;
+        assert!(p3.validate(64).is_err());
+        assert!(base(true, vec![rect(0, 0, 8, 8)]).validate(4).is_err());
     }
 }

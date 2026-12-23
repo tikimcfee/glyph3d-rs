@@ -493,35 +493,41 @@ impl StageApp {
                 SurfaceMessage::UpdateMeta {
                     surface,
                     title,
+                    app_id,
                     urgent,
                     constraints,
                 } => {
                     if let Some(&win_id) = self.wm.surface_window.get(&surface) {
-                        let (title_changed, urgent_changed, constraints_changed) =
+                        let (title_changed, app_id_changed, urgent_changed, constraints_changed) =
                             if let Some(win) = self.wm.windows.get_mut(&win_id) {
                                 let tc = title.as_ref().is_some_and(|t| *t != win.title);
+                                let ac = app_id.as_ref().is_some_and(|a| *a != win.app_id);
                                 let uc = urgent.is_some_and(|u| u != win.flags.urgent);
                                 let cc = constraints.is_some_and(|c| c != win.constraints);
                                 if let Some(t) = title {
                                     win.title = t;
                                 }
+                                if let Some(a) = app_id {
+                                    win.app_id = a;
+                                }
                                 if let Some(u) = urgent {
                                     win.flags.urgent = u;
                                 }
-                                (tc, uc, cc)
+                                (tc, ac, uc, cc)
                             } else {
-                                (false, false, false)
+                                (false, false, false, false)
                             };
                         if constraints_changed {
                             if let Some(c) = constraints {
                                 self.wm.set_window_constraints(win_id, c);
                             }
                         }
-                        if title_changed || urgent_changed || constraints_changed {
+                        if title_changed || app_id_changed || urgent_changed || constraints_changed
+                        {
                             any_changed |= self.mark_outputs_for_window_meta(
                                 win_id,
                                 surface,
-                                title_changed,
+                                title_changed || app_id_changed,
                                 urgent_changed,
                                 constraints_changed,
                             );
@@ -3790,5 +3796,62 @@ mod pacing_tests {
             "moving window back to 2x output A must restore its provider scale to 2.0"
         );
         assert_eq!(scale_of(&app, sid_b), 1.0);
+    }
+
+    #[test]
+    fn update_meta_app_id_updates_wm_window_and_marks_output_for_desk_stream() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = crate::app::control::tests::private_dir("update-meta-app-id");
+        let (mut app, out_a, ws_a1, _out_b, _ws_b1) = two_output_app(&dir.0);
+
+        let (ctrl_client, _ctrl_peer) = UnixStream::pair().expect("ctrl socket pair");
+        let (data_client, _data_peer) = UnixStream::pair().expect("data socket pair");
+        let sid = app.alloc_surface_id();
+        let tex = app.alloc_texture_id();
+        let media = crate::media::RemoteMediaProvider::from_split_streams(
+            sid,
+            tex,
+            ctrl_client,
+            data_client,
+            Box::new(glyph_media::RawBgraCodec::new()),
+            "media:peer/stage.desk.v1".to_owned(),
+            Some("Remote Desk".to_owned()),
+            Arc::new(|| {}),
+        )
+        .expect("create RemoteMediaProvider");
+        let (win_id, _) = app
+            .register_provider_window_split(
+                HostProvider::RemoteMedia(Box::new(media)),
+                Some(ws_a1),
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("register RemoteMediaProvider window");
+
+        assert_eq!(
+            app.wm.windows[&win_id].app_id, "glyph.remote-media",
+            "initial app_id starts as glyph.remote-media before Hello"
+        );
+
+        // Drain initial Register and clear redraw so we observe the Hello app_id update cleanly.
+        let clock = Instant::now();
+        let _ = app.tick_frame(clock);
+        app.screens.clear_redraw(out_a);
+
+        // Simulate PairedControlMsg::Hello promoting app_id -> "glyph.desk".
+        if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+            m.inject_meta_app_id_for_test("glyph.desk".to_owned());
+        }
+        let _ = app.tick_frame(clock + Duration::from_millis(16));
+
+        assert_eq!(
+            app.wm.windows[&win_id].app_id, "glyph.desk",
+            "UpdateMeta.app_id must update WmState::Window.app_id so stagectl tree and DockCacheKey stay in sync"
+        );
+        assert!(
+            app.screens.needs_redraw(out_a),
+            "app_id promotion on shown window must mark owning output dirty for titlebar/dock redraw"
+        );
     }
 }

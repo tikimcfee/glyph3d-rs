@@ -20,7 +20,7 @@ use glyph_port::{
 };
 use glyph_wm::SurfaceId;
 
-use super::pixels::{validate_batch, AckMode, PixelSurface};
+use super::pixels::{validate_batch, AckMode, PixelSurface, SurfaceLifecycle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActiveSurfaceState {
@@ -80,10 +80,7 @@ pub struct RemoteStreamProvider {
     awaiting_full: bool,
     dropped_max_ack: Option<u64>,
     connected: bool,
-    meta_dirty: bool,
-    registered_emitted: bool,
-    closed: bool,
-    unregister_emitted: bool,
+    lifecycle: SurfaceLifecycle,
 }
 
 impl RemoteStreamProvider {
@@ -120,10 +117,7 @@ impl RemoteStreamProvider {
             awaiting_full: false,
             dropped_max_ack: None,
             connected: false,
-            meta_dirty: false,
-            registered_emitted: false,
-            closed: false,
-            unregister_emitted: false,
+            lifecycle: SurfaceLifecycle::new(),
         }
     }
 
@@ -203,7 +197,7 @@ impl RemoteStreamProvider {
             return;
         }
         self.output_scale_fp8 = next;
-        if self.connected && !self.closed {
+        if self.connected && !self.lifecycle.is_closed() {
             let (width, height) = self.pixels.expect_px();
             if width > 0 && height > 0 {
                 self.send(RemotePacket::Configure {
@@ -217,7 +211,7 @@ impl RemoteStreamProvider {
     }
 
     fn send(&self, packet: RemotePacket) {
-        if !self.closed {
+        if !self.lifecycle.is_closed() {
             let _ = self.client.send(packet);
         }
     }
@@ -282,7 +276,7 @@ impl RemoteStreamProvider {
                     }
                     if !meta.title.trim().is_empty() && meta.title != self.meta.title {
                         self.meta.title = meta.title;
-                        self.meta_dirty = true;
+                        self.lifecycle.mark_title_dirty();
                     }
                 }
                 RemoteStreamEvent::Batch(mut batch) => match validate_batch(&batch) {
@@ -317,7 +311,7 @@ impl RemoteStreamProvider {
                     if let Some(reason) = reason {
                         log::info!("glyph-host: remote stream {} closed: {reason}", self.addr);
                     }
-                    self.closed = true;
+                    self.lifecycle.mark_closed();
                 }
             }
         }
@@ -411,37 +405,12 @@ impl SurfaceProvider for RemoteStreamProvider {
     }
 
     fn poll(&mut self, _dt_secs: f32) -> Vec<SurfaceMessage> {
-        let mut out = Vec::new();
-        if !self.registered_emitted {
-            self.registered_emitted = true;
-            out.push(SurfaceMessage::Register {
-                surface: self.surface_id,
-                meta: self.meta.clone(),
-            });
-        }
-        if self.meta_dirty {
-            self.meta_dirty = false;
-            out.push(SurfaceMessage::UpdateMeta {
-                surface: self.surface_id,
-                title: Some(self.meta.title.clone()),
-                urgent: None,
-                constraints: None,
-            });
-        }
-        if let Some(commit) = self.pixels.poll_commit(self.surface_id) {
-            out.push(commit);
-        }
-        if self.closed && !self.unregister_emitted {
-            self.unregister_emitted = true;
-            out.push(SurfaceMessage::Unregister {
-                surface: self.surface_id,
-            });
-        }
-        out
+        self.lifecycle
+            .poll_lifecycle(self.surface_id, &self.meta, &mut self.pixels)
     }
 
     fn handle_message(&mut self, msg: CompositorMessage) {
-        if self.closed {
+        if self.lifecycle.is_closed() {
             return;
         }
         match msg {
@@ -469,8 +438,7 @@ impl SurfaceProvider for RemoteStreamProvider {
             CompositorMessage::Input { event, .. } => self.send(RemotePacket::Input { event }),
             CompositorMessage::CloseRequested { .. } => {
                 self.send(RemotePacket::Close);
-                self.closed = true;
-                self.unregister_emitted = true;
+                self.lifecycle.mark_closed_by_compositor();
             }
             CompositorMessage::Focus { .. } => {}
         }
@@ -503,7 +471,7 @@ impl SurfaceProvider for RemoteStreamProvider {
     }
 
     fn set_target_pace_hz(&mut self, hz: u16) {
-        if self.closed || self.last_pace_hz_sent == Some(hz) {
+        if self.lifecycle.is_closed() || self.last_pace_hz_sent == Some(hz) {
             return;
         }
         self.last_pace_hz_sent = Some(hz);
@@ -532,7 +500,7 @@ mod tests {
 
     impl RemoteStreamProvider {
         pub(crate) fn is_connected(&self) -> bool {
-            self.connected && !self.closed
+            self.connected && !self.lifecycle.is_closed()
         }
     }
 

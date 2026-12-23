@@ -60,6 +60,110 @@ impl ProviderCounts {
     }
 }
 
+/// Crate-private CPU/GPU upload & presentation acknowledgement contract shared by pixel-backed
+/// [`HostProvider`]s, keeping `wgpu`/`StageCompositor` strictly out of `glyph-port`.
+trait PixelUploader {
+    fn texture_id(&mut self) -> u64;
+    fn take_cpu_frame(&mut self) -> Option<PixelFrame>;
+    fn on_cpu_presented(&mut self, frame: &PixelFrame);
+    fn on_cpu_failed(&mut self);
+    fn take_gpu_handle(&mut self) -> Option<GpuSurfaceHandle>;
+    fn on_gpu_presented(&mut self, width: u32, height: u32, premultiplied: bool);
+    fn on_gpu_failed(&mut self, error: String);
+}
+
+impl PixelUploader for WaylandSurfaceProvider {
+    fn texture_id(&mut self) -> u64 {
+        self.pixels().texture_id()
+    }
+    fn take_cpu_frame(&mut self) -> Option<PixelFrame> {
+        SurfaceProvider::take_pixel_frame(self)
+    }
+    fn on_cpu_presented(&mut self, frame: &PixelFrame) {
+        self.mark_shm_presented(frame);
+    }
+    fn on_cpu_failed(&mut self) {
+        self.pixels_mut().cancel_pending_commit();
+    }
+    fn take_gpu_handle(&mut self) -> Option<GpuSurfaceHandle> {
+        SurfaceProvider::take_gpu_surface(self)
+    }
+    fn on_gpu_presented(&mut self, width: u32, height: u32, premultiplied: bool) {
+        self.mark_gpu_presented(width, height, premultiplied);
+    }
+    fn on_gpu_failed(&mut self, _error: String) {
+        self.mark_gpu_import_failed();
+    }
+}
+
+impl PixelUploader for ExternalRingProvider {
+    fn texture_id(&mut self) -> u64 {
+        self.pixels_mut().texture_id()
+    }
+    fn take_cpu_frame(&mut self) -> Option<PixelFrame> {
+        SurfaceProvider::take_pixel_frame(self)
+    }
+    fn on_cpu_presented(&mut self, frame: &PixelFrame) {
+        self.pixels_mut().mark_presented(frame);
+    }
+    fn on_cpu_failed(&mut self) {
+        self.pixels_mut().cancel_pending_commit();
+    }
+    fn take_gpu_handle(&mut self) -> Option<GpuSurfaceHandle> {
+        SurfaceProvider::take_gpu_surface(self)
+    }
+    fn on_gpu_presented(&mut self, width: u32, height: u32, premultiplied: bool) {
+        self.mark_gpu_presented(width, height, premultiplied);
+    }
+    fn on_gpu_failed(&mut self, error: String) {
+        self.mark_gpu_import_failed(error);
+    }
+}
+
+impl PixelUploader for RemoteStreamProvider {
+    fn texture_id(&mut self) -> u64 {
+        self.pixels_mut().texture_id()
+    }
+    fn take_cpu_frame(&mut self) -> Option<PixelFrame> {
+        SurfaceProvider::take_pixel_frame(self)
+    }
+    fn on_cpu_presented(&mut self, frame: &PixelFrame) {
+        self.pixels_mut().mark_presented(frame);
+    }
+    fn on_cpu_failed(&mut self) {
+        self.pixels_mut().cancel_pending_commit();
+    }
+    fn take_gpu_handle(&mut self) -> Option<GpuSurfaceHandle> {
+        SurfaceProvider::take_gpu_surface(self)
+    }
+    fn on_gpu_presented(&mut self, _width: u32, _height: u32, _premultiplied: bool) {}
+    fn on_gpu_failed(&mut self, _error: String) {}
+}
+
+impl PixelUploader for RemoteMediaProvider {
+    fn texture_id(&mut self) -> u64 {
+        self.pixels_mut().texture_id()
+    }
+    fn take_cpu_frame(&mut self) -> Option<PixelFrame> {
+        SurfaceProvider::take_pixel_frame(self)
+    }
+    fn on_cpu_presented(&mut self, frame: &PixelFrame) {
+        self.mark_cpu_presented(frame);
+    }
+    fn on_cpu_failed(&mut self) {
+        self.pixels_mut().cancel_pending_commit();
+    }
+    fn take_gpu_handle(&mut self) -> Option<GpuSurfaceHandle> {
+        SurfaceProvider::take_gpu_surface(self)
+    }
+    fn on_gpu_presented(&mut self, width: u32, height: u32, premultiplied: bool) {
+        self.mark_gpu_presented(width, height, premultiplied);
+    }
+    fn on_gpu_failed(&mut self, _error: String) {
+        self.mark_gpu_import_failed();
+    }
+}
+
 impl HostProvider {
     #[must_use]
     pub fn as_provider(&self) -> &dyn SurfaceProvider {
@@ -84,6 +188,16 @@ impl HostProvider {
         }
     }
 
+    fn as_pixel_uploader_mut(&mut self) -> Option<&mut dyn PixelUploader> {
+        match self {
+            Self::Wayland(w) => Some(w.as_mut()),
+            Self::ExternalRing(r) => Some(r.as_mut()),
+            Self::RemoteStream(r) => Some(r.as_mut()),
+            Self::RemoteMedia(m) => Some(m.as_mut()),
+            Self::Terminal(_) | Self::Scene3D(_) => None,
+        }
+    }
+
     /// The CPU pixel state of a pixel-uploading provider.
     pub fn pixel_surface_mut(&mut self) -> Option<&mut PixelSurface> {
         match self {
@@ -98,27 +212,18 @@ impl HostProvider {
     /// Upload this provider's pending [`PixelFrame`] through `upload(texture_id, frame)`,
     /// recording it as presented when the upload succeeds. Returns `true` on upload.
     pub fn upload_pixels_with(&mut self, upload: &mut dyn FnMut(u64, &PixelFrame) -> bool) -> bool {
-        let Some(frame) = self.as_provider_mut().take_pixel_frame() else {
+        let Some(uploader) = self.as_pixel_uploader_mut() else {
             return false;
         };
-        let Some(texture_id) = self.pixel_surface_mut().map(|px| px.texture_id()) else {
+        let Some(frame) = uploader.take_cpu_frame() else {
             return false;
         };
+        let texture_id = uploader.texture_id();
         if upload(texture_id, &frame) {
-            match self {
-                Self::Wayland(w) => w.mark_shm_presented(&frame),
-                Self::RemoteMedia(m) => m.mark_cpu_presented(&frame),
-                _ => {
-                    if let Some(px) = self.pixel_surface_mut() {
-                        px.mark_presented(&frame);
-                    }
-                }
-            }
+            uploader.on_cpu_presented(&frame);
             true
         } else {
-            if let Some(px) = self.pixel_surface_mut() {
-                px.cancel_pending_commit();
-            }
+            uploader.on_cpu_failed();
             log::debug!(
                 "glyph-host: upload of {}x{} frame to texture {texture_id} refused",
                 frame.width,
@@ -136,22 +241,18 @@ impl HostProvider {
         import: &mut dyn FnMut(u64, GpuSurfaceHandle) -> Result<(), String>,
         gpu_errors: Option<&mut Vec<String>>,
     ) -> bool {
-        let Some(handle) = self.as_provider_mut().take_gpu_surface() else {
+        let Some(uploader) = self.as_pixel_uploader_mut() else {
+            return false;
+        };
+        let Some(handle) = uploader.take_gpu_handle() else {
             return false;
         };
         let (width, height) = handle.size_px();
         let premultiplied = handle.premultiplied();
-        let Some(texture_id) = self.pixel_surface_mut().map(|px| px.texture_id()) else {
-            return false;
-        };
+        let texture_id = uploader.texture_id();
         match import(texture_id, handle) {
             Ok(()) => {
-                match self {
-                    Self::Wayland(w) => w.mark_gpu_presented(width, height, premultiplied),
-                    Self::ExternalRing(r) => r.mark_gpu_presented(width, height, premultiplied),
-                    Self::RemoteMedia(m) => m.mark_gpu_presented(width, height, premultiplied),
-                    Self::Terminal(_) | Self::Scene3D(_) | Self::RemoteStream(_) => {}
-                }
+                uploader.on_gpu_presented(width, height, premultiplied);
                 true
             }
             Err(err) => {
@@ -167,12 +268,7 @@ impl HostProvider {
                         "DMA-BUF import failed ({width}x{height}, tex={texture_id}): {err}"
                     ));
                 }
-                match self {
-                    Self::Wayland(w) => w.mark_gpu_import_failed(),
-                    Self::ExternalRing(r) => r.mark_gpu_import_failed(err),
-                    Self::RemoteMedia(m) => m.mark_gpu_import_failed(),
-                    Self::Terminal(_) | Self::Scene3D(_) | Self::RemoteStream(_) => {}
-                }
+                uploader.on_gpu_failed(err);
                 false
             }
         }

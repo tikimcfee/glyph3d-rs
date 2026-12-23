@@ -16,7 +16,7 @@ use glyph_port::{
 };
 use glyph_wm::SurfaceId;
 
-use super::pixels::{validate_frame, AckMode, PixelSurface, MAX_PIXEL_DIM};
+use super::pixels::{validate_frame, AckMode, PixelSurface, SurfaceLifecycle, MAX_PIXEL_DIM};
 
 /// The SurfacePort socket of the Stage running `group`, inside the user's private `0o700` runtime
 /// directory (`<runtime dir>/<APP_NAME>-<group>-surface.sock`, see
@@ -162,10 +162,7 @@ pub struct ExternalRingProvider {
     /// The latest GPU frame not yet taken for import.
     pending_gpu: Option<GpuSurfaceHandle>,
     outbox: Vec<SurfacePortResponse>,
-    pending_meta: Option<(Option<String>, Option<bool>)>,
-    registered_emitted: bool,
-    closed: bool,
-    unregister_emitted: bool,
+    lifecycle: SurfaceLifecycle,
 }
 
 impl ExternalRingProvider {
@@ -195,10 +192,7 @@ impl ExternalRingProvider {
             pixels: PixelSurface::new(texture_id, AckMode::Explicit),
             pending_gpu: None,
             outbox: Vec::new(),
-            pending_meta: None,
-            registered_emitted: false,
-            closed: false,
-            unregister_emitted: false,
+            lifecycle: SurfaceLifecycle::new(),
         }
     }
 
@@ -217,7 +211,7 @@ impl ExternalRingProvider {
     }
 
     pub fn mark_closed(&mut self) {
-        self.closed = true;
+        self.lifecycle.mark_closed();
     }
 
     /// Record that the GPU frame last taken with `take_gpu_surface` was imported
@@ -268,12 +262,15 @@ impl ExternalRingProvider {
                 }
             }
             ExternalSurfaceEvent::MetaUpdated { title, urgent, .. } => {
-                if let Some(t) = &title {
-                    self.meta.title.clone_from(t);
+                if let Some(t) = title {
+                    self.meta.title = t;
+                    self.lifecycle.mark_title_dirty();
                 }
-                self.pending_meta = Some((title, urgent));
+                if let Some(u) = urgent {
+                    self.lifecycle.mark_urgent(u);
+                }
             }
-            ExternalSurfaceEvent::Disconnected { .. } => self.closed = true,
+            ExternalSurfaceEvent::Disconnected { .. } => self.lifecycle.mark_closed(),
             ExternalSurfaceEvent::Connected { .. } => {}
         }
     }
@@ -289,36 +286,12 @@ impl SurfaceProvider for ExternalRingProvider {
     }
 
     fn poll(&mut self, _dt_secs: f32) -> Vec<SurfaceMessage> {
-        let mut out = Vec::new();
-        if !self.registered_emitted {
-            self.registered_emitted = true;
-            out.push(SurfaceMessage::Register {
-                surface: self.surface_id,
-                meta: self.meta.clone(),
-            });
-        }
-        if let Some((title, urgent)) = self.pending_meta.take() {
-            out.push(SurfaceMessage::UpdateMeta {
-                surface: self.surface_id,
-                title,
-                urgent,
-                constraints: None,
-            });
-        }
-        if let Some(commit) = self.pixels.poll_commit(self.surface_id) {
-            out.push(commit);
-        }
-        if self.closed && !self.unregister_emitted {
-            self.unregister_emitted = true;
-            out.push(SurfaceMessage::Unregister {
-                surface: self.surface_id,
-            });
-        }
-        out
+        self.lifecycle
+            .poll_lifecycle(self.surface_id, &self.meta, &mut self.pixels)
     }
 
     fn handle_message(&mut self, msg: CompositorMessage) {
-        if self.closed {
+        if self.lifecycle.is_closed() {
             return;
         }
         match msg {
@@ -335,8 +308,7 @@ impl SurfaceProvider for ExternalRingProvider {
             }
             CompositorMessage::CloseRequested { .. } => {
                 self.outbox.push(SurfacePortResponse::CloseRequested);
-                self.closed = true;
-                self.unregister_emitted = true;
+                self.lifecycle.mark_closed_by_compositor();
             }
             CompositorMessage::Visibility { .. } => {}
         }

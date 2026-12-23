@@ -36,7 +36,7 @@ use glyph_port::{
 use glyph_wm::SurfaceId;
 use local_sock::{read_data_frame, write_data_frame, DataFrame, RESET_INBOUND};
 
-use crate::providers::pixels::{AckMode, PixelSurface};
+use crate::providers::pixels::{AckMode, PixelSurface, SurfaceLifecycle};
 
 use super::fence::SurfaceLease;
 use super::wire::{
@@ -318,10 +318,7 @@ pub struct RemoteMediaProvider {
     scale_factor: f32,
     max_kbps: u32,
     reveal_pli_limiter: PliRateLimiter,
-    meta_dirty: bool,
-    registered_emitted: bool,
-    closed: bool,
-    unregister_emitted: bool,
+    lifecycle: SurfaceLifecycle,
     _session_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -864,10 +861,7 @@ impl RemoteMediaProvider {
             scale_factor: 1.0,
             max_kbps: 20_000,
             reveal_pli_limiter: PliRateLimiter::new(),
-            meta_dirty: false,
-            registered_emitted: false,
-            closed: false,
-            unregister_emitted: false,
+            lifecycle: SurfaceLifecycle::new(),
             _session_thread: Some(session_thread),
         })
     }
@@ -880,7 +874,7 @@ impl RemoteMediaProvider {
     /// Whether this media stream is still open.
     #[must_use]
     pub const fn is_open(&self) -> bool {
-        !self.closed
+        !self.lifecycle.is_closed()
     }
 
     /// Last visibility state forwarded over `ctrl_fd`.
@@ -950,7 +944,7 @@ impl RemoteMediaProvider {
         }
         self.scale_factor = clamped;
         let (pw, ph) = self.physical_configure_dims();
-        if !self.closed && pw > 0 && ph > 0 {
+        if !self.lifecycle.is_closed() && pw > 0 && ph > 0 {
             self.send_ctrl(PairedControlMsg::Configure {
                 serial: self.last_configure_serial,
                 width: pw,
@@ -1063,7 +1057,7 @@ impl RemoteMediaProvider {
     }
 
     fn send_ctrl(&self, msg: PairedControlMsg) {
-        if self.closed {
+        if self.lifecycle.is_closed() {
             return;
         }
         let _ = self.ctrl_outbound.push(msg);
@@ -1082,7 +1076,7 @@ impl RemoteMediaProvider {
         {
             if title != self.meta.title {
                 self.meta.title = title;
-                self.meta_dirty = true;
+                self.lifecycle.mark_title_dirty();
                 changed = true;
             }
         }
@@ -1095,6 +1089,7 @@ impl RemoteMediaProvider {
         {
             if app_id != self.meta.app_id {
                 self.meta.app_id = app_id;
+                self.lifecycle.mark_app_id_dirty();
                 changed = true;
             }
         }
@@ -1181,8 +1176,8 @@ impl RemoteMediaProvider {
                 }
             }
         }
-        if self.mailbox.closed.load(Ordering::Acquire) && !self.closed {
-            self.closed = true;
+        if self.mailbox.closed.load(Ordering::Acquire) && !self.lifecycle.is_closed() {
+            self.lifecycle.mark_closed();
             if let Some(active) = self.active_gpu_lease.take() {
                 self.retired_gpu_leases.push(active);
             }
@@ -1248,6 +1243,18 @@ impl RemoteMediaProvider {
             .unwrap_or_else(|e| e.into_inner());
         *slot = Some(surface);
     }
+
+    /// Directly queue a `Hello`-derived `app_id` update into this provider's mailbox (for
+    /// deterministic zero-socket tests of `UpdateMeta.app_id` propagation).
+    #[cfg(test)]
+    pub fn inject_meta_app_id_for_test(&self, app_id: String) {
+        let mut slot = self
+            .mailbox
+            .latest_meta_app_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(app_id);
+    }
 }
 
 impl Drop for RemoteMediaProvider {
@@ -1271,37 +1278,12 @@ impl SurfaceProvider for RemoteMediaProvider {
     }
 
     fn poll(&mut self, _dt_secs: f32) -> Vec<SurfaceMessage> {
-        let mut out = Vec::new();
-        if !self.registered_emitted {
-            self.registered_emitted = true;
-            out.push(SurfaceMessage::Register {
-                surface: self.surface_id,
-                meta: self.meta.clone(),
-            });
-        }
-        if self.meta_dirty {
-            self.meta_dirty = false;
-            out.push(SurfaceMessage::UpdateMeta {
-                surface: self.surface_id,
-                title: Some(self.meta.title.clone()),
-                urgent: None,
-                constraints: None,
-            });
-        }
-        if let Some(commit) = self.pixels.poll_commit(self.surface_id) {
-            out.push(commit);
-        }
-        if self.closed && !self.unregister_emitted {
-            self.unregister_emitted = true;
-            out.push(SurfaceMessage::Unregister {
-                surface: self.surface_id,
-            });
-        }
-        out
+        self.lifecycle
+            .poll_lifecycle(self.surface_id, &self.meta, &mut self.pixels)
     }
 
     fn handle_message(&mut self, msg: CompositorMessage) {
-        if self.closed {
+        if self.lifecycle.is_closed() {
             return;
         }
         match msg {
@@ -1346,8 +1328,7 @@ impl SurfaceProvider for RemoteMediaProvider {
             CompositorMessage::CloseRequested { .. } => {
                 self.send_ctrl(PairedControlMsg::ReleaseKeys);
                 self.send_ctrl(PairedControlMsg::Close);
-                self.closed = true;
-                self.unregister_emitted = true;
+                self.lifecycle.mark_closed_by_compositor();
                 if let Some(active) = self.active_gpu_lease.take() {
                     self.retired_gpu_leases.push(active);
                 }
@@ -1378,7 +1359,7 @@ impl SurfaceProvider for RemoteMediaProvider {
     }
 
     fn set_target_pace_hz(&mut self, hz: u16) {
-        if self.closed || self.last_pace_hz_sent == Some(hz) {
+        if self.lifecycle.is_closed() || self.last_pace_hz_sent == Some(hz) {
             return;
         }
         self.last_pace_hz_sent = Some(hz);

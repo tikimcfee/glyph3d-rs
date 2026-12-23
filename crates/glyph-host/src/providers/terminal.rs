@@ -2359,6 +2359,7 @@ impl SurfaceProvider for TerminalProvider {
                     out.push(SurfaceMessage::UpdateMeta {
                         surface: self.surface_id,
                         title: Some(self.meta.title.clone()),
+                        app_id: None,
                         urgent: None,
                         constraints: None,
                     });
@@ -2469,6 +2470,7 @@ impl SurfaceProvider for TerminalProvider {
             out.push(SurfaceMessage::UpdateMeta {
                 surface: self.surface_id,
                 title: None,
+                app_id: None,
                 urgent: None,
                 constraints: Some(self.meta.constraints),
             });
@@ -2481,6 +2483,7 @@ impl SurfaceProvider for TerminalProvider {
             out.push(SurfaceMessage::UpdateMeta {
                 surface: self.surface_id,
                 title,
+                app_id: None,
                 urgent,
                 constraints: None,
             });

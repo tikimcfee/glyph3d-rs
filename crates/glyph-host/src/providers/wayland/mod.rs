@@ -36,7 +36,7 @@ use glyph_wayland::{
 };
 use glyph_wm::{Rect2D, SizeConstraints, SurfaceId, WindowConfigure};
 
-use super::pixels::{validate_frame, AckMode, PixelSurface};
+use super::pixels::{validate_frame, AckMode, PixelSurface, SurfaceLifecycle};
 
 mod codes;
 mod frames;
@@ -260,11 +260,7 @@ pub struct WaylandSurfaceProvider {
     /// Mouse buttons currently depressed inside this window (implicit Wayland pointer grab).
     buttons_down: HashSet<u32>,
     keys_down: HashSet<u32>,
-    meta_dirty: bool,
-    constraints_dirty: bool,
-    registered_emitted: bool,
-    closed: bool,
-    unregister_emitted: bool,
+    lifecycle: SurfaceLifecycle,
     gpu_pending: Option<(GpuSurfaceHandle, DmabufRef)>,
     gpu_in_flight: Option<DmabufRef>,
     gpu_displayed: Option<DmabufRef>,
@@ -332,11 +328,7 @@ impl WaylandSurfaceProvider {
             swallowed_buttons: HashSet::new(),
             buttons_down: HashSet::new(),
             keys_down: HashSet::new(),
-            meta_dirty: false,
-            constraints_dirty: false,
-            registered_emitted: false,
-            closed: false,
-            unregister_emitted: false,
+            lifecycle: SurfaceLifecycle::new(),
             gpu_pending: None,
             gpu_in_flight: None,
             gpu_displayed: None,
@@ -365,7 +357,7 @@ impl WaylandSurfaceProvider {
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.closed
+        self.lifecycle.is_closed()
     }
 
     /// DMA-BUF frames of the toplevel reported presented (diagnostics and smokes).
@@ -388,7 +380,7 @@ impl WaylandSurfaceProvider {
     /// Request a graceful close via `xdg_toplevel.close` without immediately marking the surface
     /// closed (so a client showing a "Save changes?" dialog stays visible and interactive).
     pub fn request_graceful_close(&mut self) {
-        if !self.closed {
+        if !self.lifecycle.is_closed() {
             self.outbox
                 .push(WaylandCommand::CloseToplevel { surface: self.key });
         }
@@ -412,7 +404,7 @@ impl WaylandSurfaceProvider {
     /// Queue `wl_surface.frame` completion after a rendered frame that drew this surface: the
     /// toplevel (whose subsurface tree the server completes with it) and every open popup.
     pub fn frame_done(&mut self, time_ms: u32) {
-        if self.closed {
+        if self.lifecycle.is_closed() {
             return;
         }
         self.outbox.push(WaylandCommand::FrameDone {
@@ -430,8 +422,8 @@ impl WaylandSurfaceProvider {
     /// The toplevel is gone server-side: unregister on the next poll; the only commands still
     /// sent are the releases of held DMA-BUFs.
     pub fn mark_closed(&mut self) {
-        if !self.closed {
-            self.closed = true;
+        if !self.lifecycle.is_closed() {
+            self.lifecycle.mark_closed();
             self.release_all();
         }
     }
@@ -442,20 +434,24 @@ impl WaylandSurfaceProvider {
             WaylandEvent::ToplevelNew { title, app_id, .. } => {
                 if !title.trim().is_empty() && title != self.meta.title {
                     self.meta.title = title;
-                    self.meta_dirty = true;
+                    self.lifecycle.mark_title_dirty();
                 }
-                if !app_id.is_empty() {
+                if !app_id.is_empty() && app_id != self.meta.app_id {
                     self.meta.app_id = app_id;
+                    self.lifecycle.mark_app_id_dirty();
                 }
             }
             WaylandEvent::ToplevelTitle { title, .. } => {
                 if title != self.meta.title {
                     self.meta.title = title;
-                    self.meta_dirty = true;
+                    self.lifecycle.mark_title_dirty();
                 }
             }
             WaylandEvent::ToplevelAppId { app_id, .. } => {
-                self.meta.app_id = app_id;
+                if app_id != self.meta.app_id {
+                    self.meta.app_id = app_id;
+                    self.lifecycle.mark_app_id_dirty();
+                }
             }
             WaylandEvent::ToplevelLimits {
                 min_size, max_size, ..
@@ -545,7 +541,7 @@ impl WaylandSurfaceProvider {
         c.max_height = (max_size.1 > 0).then_some(max_size.1 as f32);
         if c != self.meta.constraints {
             self.meta.constraints = c;
-            self.constraints_dirty = true;
+            self.lifecycle.mark_constraints_dirty();
         }
     }
 
@@ -575,7 +571,7 @@ impl WaylandSurfaceProvider {
     /// Re-emit the last compositor configure (per `xdg-shell`, client state requests such as
     /// `set_maximized` or `set_fullscreen` always expect a configure reply even on no-op).
     pub fn resend_last_configure(&mut self) {
-        if self.closed {
+        if self.lifecycle.is_closed() {
             return;
         }
         if let Some(cfg) = self.last_configure {
@@ -594,38 +590,12 @@ impl SurfaceProvider for WaylandSurfaceProvider {
     }
 
     fn poll(&mut self, _dt_secs: f32) -> Vec<SurfaceMessage> {
-        let mut out = Vec::new();
-        if !self.registered_emitted {
-            self.registered_emitted = true;
-            out.push(SurfaceMessage::Register {
-                surface: self.surface_id,
-                meta: self.meta.clone(),
-            });
-        }
-        if self.meta_dirty || self.constraints_dirty {
-            out.push(SurfaceMessage::UpdateMeta {
-                surface: self.surface_id,
-                title: self.meta_dirty.then(|| self.meta.title.clone()),
-                urgent: None,
-                constraints: self.constraints_dirty.then_some(self.meta.constraints),
-            });
-            self.meta_dirty = false;
-            self.constraints_dirty = false;
-        }
-        if let Some(commit) = self.pixels.poll_commit(self.surface_id) {
-            out.push(commit);
-        }
-        if self.closed && !self.unregister_emitted {
-            self.unregister_emitted = true;
-            out.push(SurfaceMessage::Unregister {
-                surface: self.surface_id,
-            });
-        }
-        out
+        self.lifecycle
+            .poll_lifecycle(self.surface_id, &self.meta, &mut self.pixels)
     }
 
     fn handle_message(&mut self, msg: CompositorMessage) {
-        if self.closed {
+        if self.lifecycle.is_closed() {
             return;
         }
         match msg {
@@ -669,8 +639,7 @@ impl SurfaceProvider for WaylandSurfaceProvider {
                 }
                 self.outbox
                     .push(WaylandCommand::CloseToplevel { surface: self.key });
-                self.closed = true;
-                self.unregister_emitted = true;
+                self.lifecycle.mark_closed_by_compositor();
                 self.release_all();
             }
         }

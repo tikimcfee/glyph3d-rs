@@ -1062,22 +1062,25 @@ pub fn encode_tile_rect(x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) -> Result
     }
 }
 
-/// Verify that a `FULL_FRAME` rect set completely covers every pixel of `(0, 0, surface_w, surface_h)`.
+/// Generic zero-allocation scanline cover check over any rectangle slice.
 ///
-/// Accepts either one full-surface rect (O(1) fast path) or an exact/overlapping multi-rect
-/// cover (e.g. 4 quadrants) via scanline interval merging, rejecting partial-only `FULL_FRAME`s
-/// that would drop older queued patches or leave freshly allocated textures uninitialized.
+/// Accepts either one full-surface rect (O(N) bounds check, zero heap allocation) or an
+/// exact/overlapping multi-rect cover (e.g. 4 quadrants) via scanline interval merging,
+/// rejecting any out-of-bounds/empty rect or partial-only `FULL_FRAME`.
 #[must_use]
-pub fn full_frame_covers_surface(
+pub(crate) fn full_frame_rects_cover_surface<T>(
     surface_w: u32,
     surface_h: u32,
-    rects: &[(u32, u32, u32, u32)],
+    rects: &[T],
+    bounds: impl Fn(&T) -> (u32, u32, u32, u32),
 ) -> bool {
     if surface_w == 0 || surface_h == 0 || rects.is_empty() {
         return false;
     }
     let mut area_sum: u64 = 0;
-    for &(x, y, w, h) in rects {
+    let mut has_full = false;
+    for rect in rects {
+        let (x, y, w, h) = bounds(rect);
         if w == 0 || h == 0 {
             return false;
         }
@@ -1091,9 +1094,12 @@ pub fn full_frame_covers_surface(
             return false;
         }
         if x == 0 && y == 0 && w == surface_w && h == surface_h {
-            return true;
+            has_full = true;
         }
         area_sum = area_sum.saturating_add(u64::from(w) * u64::from(h));
+    }
+    if has_full {
+        return true;
     }
     let surface_area = u64::from(surface_w) * u64::from(surface_h);
     if area_sum < surface_area {
@@ -1101,7 +1107,8 @@ pub fn full_frame_covers_surface(
     }
 
     let mut ys: Vec<u32> = Vec::with_capacity(rects.len() * 2);
-    for &(_, y, _, h) in rects {
+    for rect in rects {
+        let (_, y, _, h) = bounds(rect);
         ys.push(y);
         ys.push(y + h);
     }
@@ -1118,7 +1125,8 @@ pub fn full_frame_covers_surface(
             continue;
         }
         xs.clear();
-        for &(rx, ry, rw, rh) in rects {
+        for rect in rects {
+            let (rx, ry, rw, rh) = bounds(rect);
             if ry <= y0 && ry + rh >= y1 {
                 xs.push((rx, rx + rw));
             }
@@ -1139,6 +1147,20 @@ pub fn full_frame_covers_surface(
         }
     }
     true
+}
+
+/// Verify that a `FULL_FRAME` rect set completely covers every pixel of `(0, 0, surface_w, surface_h)`.
+///
+/// Accepts either one full-surface rect (O(1) fast path) or an exact/overlapping multi-rect
+/// cover (e.g. 4 quadrants) via scanline interval merging, rejecting partial-only `FULL_FRAME`s
+/// that would drop older queued patches or leave freshly allocated textures uninitialized.
+#[must_use]
+pub fn full_frame_covers_surface(
+    surface_w: u32,
+    surface_h: u32,
+    rects: &[(u32, u32, u32, u32)],
+) -> bool {
+    full_frame_rects_cover_surface(surface_w, surface_h, rects, |&r| r)
 }
 
 /// Validate and decode a wire [`TileBatch`] into an atomic CPU [`PixelBatch`].
@@ -1164,29 +1186,25 @@ pub fn decode_tile_batch(batch: TileBatch, max_dim: u32) -> Result<PixelBatch, S
             batch.rects.len()
         ));
     }
-    if batch.full_frame {
-        let rect_bounds: Vec<(u32, u32, u32, u32)> = batch
-            .rects
-            .iter()
-            .map(|r| {
+    if batch.full_frame
+        && !full_frame_rects_cover_surface(
+            u32::from(batch.surface_w),
+            u32::from(batch.surface_h),
+            &batch.rects,
+            |r| {
                 (
                     u32::from(r.x),
                     u32::from(r.y),
                     u32::from(r.w),
                     u32::from(r.h),
                 )
-            })
-            .collect();
-        if !full_frame_covers_surface(
-            u32::from(batch.surface_w),
-            u32::from(batch.surface_h),
-            &rect_bounds,
-        ) {
-            return Err(format!(
-                "remote FULL_FRAME TileBatch rects do not cover full surface {}x{}",
-                batch.surface_w, batch.surface_h
-            ));
-        }
+            },
+        )
+    {
+        return Err(format!(
+            "remote FULL_FRAME TileBatch rects do not cover full surface {}x{}",
+            batch.surface_w, batch.surface_h
+        ));
     }
 
     let mut total_decoded_bytes: usize = 0;
