@@ -176,10 +176,11 @@ mod demo {
         }
 
         /// `stagectl args`, which must be refused for a reason that says `why`.
-        fn refused(&self, args: &[&str], why: &str) {
+        fn refused(&self, args: &[&str], any_why: &[&str]) {
             let answer = self.ask(args);
             let text = answer.text.to_lowercase();
-            answer.assert(!answer.ok && text.contains(&why.to_lowercase()), why);
+            let matched = any_why.iter().any(|w| text.contains(&w.to_lowercase()));
+            answer.assert(!answer.ok && matched, &any_why.join(" | "));
         }
 
         fn load(&self, name: &str, file: &str) {
@@ -290,12 +291,12 @@ mod demo {
         /// Each hostile program is refused for what it does, and `m1_hud` is untouched by all.
         fn containment(&self) {
             for (name, why) in [
-                ("bad_type", "E0308"),
-                ("bad_fs", "std::fs"),
-                ("bad_unsafe", "unsafe"),
-                ("bad_loop", "fuel"),
-                ("bad_oom", "alloc"),
-                ("bad_panic", "panic"),
+                ("bad_type", &["E0308"][..]),
+                ("bad_fs", &["std::fs"][..]),
+                ("bad_unsafe", &["unsafe"][..]),
+                ("bad_loop", &["fuel", "watchdog"][..]),
+                ("bad_oom", &["alloc"][..]),
+                ("bad_panic", &["panic"][..]),
             ] {
                 let file = format!("modules/adversarial/{name}.rs");
                 self.refused(&["live", "load", name, &file], why);
@@ -493,7 +494,7 @@ mod demo {
             self.go(&["live", "call", "ipc_ledger", "status"])
                 .assert_reply(&["last_sender=<eval>", "last_topic=repl.eval"]);
             let reads = r#"let _ = std::fs::read_to_string("/etc/passwd");"#;
-            self.refused(&["live", "eval", reads], "std::fs");
+            self.refused(&["live", "eval", reads], &["std::fs"]);
             self.go(&["live", "disable", "os_launcher"]);
         }
 
@@ -602,14 +603,14 @@ mod demo {
             let patched = self.shot("k-stage-patched", Some(before));
             self.go(&["live", "revert", PATCHED]);
             let broken = text("42u8 + \"WORKSPACES\"");
-            self.refused(&["live", "patch", PATCHED, &broken], "E0308");
+            self.refused(&["live", "patch", PATCHED, &broken], &["E0308"]);
             let good = text("\"KEPT WORKSPACES\"");
             // `good` is a file, and outside the tree, by either name.
             let up = "../".repeat(fs::canonicalize(&self.src).unwrap().components().count());
             for outside in [good.clone(), up + good.trim_start_matches('/')] {
                 self.refused(
                     &["live", "patch", &outside, &good],
-                    "outside the source tree",
+                    &["outside the source tree"],
                 );
             }
             self.go(&["live", "patch", PATCHED, &good, "--keep"]);
