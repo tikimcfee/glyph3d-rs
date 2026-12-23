@@ -269,68 +269,18 @@ impl WindowState {
         frame: &wgpu::SurfaceTexture,
         path: &std::path::Path,
     ) {
-        let (w, h) = (self.config.width, self.config.height);
-        let unpadded_bpr = w * 4;
-        let padded_bpr = unpadded_bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("windowed shot readback"),
-            size: (padded_bpr * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("windowed shot copy"), // Stage L (O2)
-            });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &frame.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bpr),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
+        let (w, h) = (frame.texture.width(), frame.texture.height());
+        let swizzle_bgra = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
         );
-        ctx.queue.submit([encoder.finish()]);
-
-        let slice = readback.slice(..);
-        glyph_field::map_read(
-            &ctx.device,
-            &slice,
+        let pixels = glyph_gpu::readback_rgba8(
+            ctx,
+            &frame.texture,
+            swizzle_bgra,
             glyph_config::settings().gpu.wait_limit(),
-            "the windowed shot's readback",
-        );
-
-        let data = slice
-            .get_mapped_range()
-            .expect("windowed-shot range not mapped");
-        let mut pixels = Vec::with_capacity((unpadded_bpr * h) as usize);
-        for row in 0..h {
-            let start = (row * padded_bpr) as usize;
-            for px in data[start..start + unpadded_bpr as usize]
-                .as_chunks::<4>()
-                .0
-            {
-                // BGRA → RGBA swizzle.
-                pixels.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
-        }
-        drop(data);
-        readback.unmap();
+        )
+        .expect("windowed shot readback failed");
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create windowed-shot directory");

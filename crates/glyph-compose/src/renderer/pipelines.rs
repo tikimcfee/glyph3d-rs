@@ -14,8 +14,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use glyph_field::{FieldLayouts, FieldTargets, PipeMode as FieldPipeMode};
-use glyph_field_derived::DERIVED_SLOT_VERTEX_LAYOUT;
 use glyph_port::StageShaderKind;
 
 use crate::batch::{CellInstance, ShapeInstance};
@@ -248,97 +246,6 @@ impl PipelineFactory<'_> {
                     bias: Default::default(),
                 }),
                 multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: self.cache,
-            })
-    }
-
-    /// Build a hot-reloaded unified `glyph_field_derived` pipeline for `targets` from a custom
-    /// WGSL module (`StageCompositor::reload_shader(StageShaderKind::Cells, ...)`).
-    pub fn build_derived_override(
-        &self,
-        layouts: &FieldLayouts,
-        module: &wgpu::ShaderModule,
-        targets: FieldTargets,
-    ) -> wgpu::RenderPipeline {
-        let (layout, vertex_buffers): (
-            &wgpu::PipelineLayout,
-            &[Option<wgpu::VertexBufferLayout<'_>>],
-        ) = if targets.gles_downlevel {
-            (
-                &layouts.gles_pipeline_layout,
-                &[Some(DERIVED_SLOT_VERTEX_LAYOUT)],
-            )
-        } else {
-            let desktop = layouts
-                .desktop
-                .as_ref()
-                .expect("desktop glyph pipeline requires storage-buffer layouts");
-            (&desktop.pipeline_layout, &[])
-        };
-        let blend = match targets.pipe_mode {
-            FieldPipeMode::Normal => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            FieldPipeMode::Overdraw => {
-                let add = wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                };
-                Some(wgpu::BlendState {
-                    color: add,
-                    alpha: add,
-                })
-            }
-            FieldPipeMode::Mask => None,
-        };
-        let depth_stencil = match (targets.pipe_mode, targets.depth_format) {
-            (FieldPipeMode::Normal, Some(format)) => Some(wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            (FieldPipeMode::Overdraw, Some(format)) => Some(wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            _ => None,
-        };
-        let label = format!("glyph-compose derived override {:?}", targets.pipe_mode);
-        self.device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: vertex_buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: targets.color_format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil,
-                multisample: wgpu::MultisampleState {
-                    count: targets.sample_count,
-                    ..Default::default()
-                },
                 multiview_mask: None,
                 cache: self.cache,
             })

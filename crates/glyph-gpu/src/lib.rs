@@ -9,12 +9,16 @@ pub mod budget;
 pub mod external;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
+#[cfg(feature = "wgpu")]
+mod readback;
 
 #[cfg(feature = "wgpu")]
 pub use external::query_dmabuf_capabilities;
 pub use external::DmabufCapabilities;
 #[cfg(feature = "wgpu")]
 pub use gpu::*;
+#[cfg(feature = "wgpu")]
+pub use readback::readback_rgba8;
 
 pub const OFFSCREEN_WIDTH: u32 = 1600;
 pub const OFFSCREEN_HEIGHT: u32 = 1000;

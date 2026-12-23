@@ -1979,35 +1979,21 @@ impl StageCompositor {
         }
         let target_kind = PipeKind::from_stage(kind).expect("handled Cells above");
 
-        let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(kind.file_name()),
-            source: wgpu::ShaderSource::Wgsl(src.into()),
-        });
-        let factory = self.pipeline_factory(device);
-        let mut rebuilt: Vec<(wgpu::TextureFormat, PipeKey, wgpu::RenderPipeline)> = Vec::new();
-        for (format, pipes) in &self.pipelines {
-            for key in pipes.0.keys().filter(|k| k.kind == target_kind) {
-                rebuilt.push((*format, *key, factory.build(*key, &module, *format)));
+        let (module, rebuilt) = with_validation_error_scope(device, || {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(kind.file_name()),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            let factory = self.pipeline_factory(device);
+            let mut rebuilt: Vec<(wgpu::TextureFormat, PipeKey, wgpu::RenderPipeline)> = Vec::new();
+            for (format, pipes) in &self.pipelines {
+                for key in pipes.0.keys().filter(|k| k.kind == target_kind) {
+                    rebuilt.push((*format, *key, factory.build(*key, &module, *format)));
+                }
             }
-        }
-        let err_oom = pollster::block_on(scope_oom.pop());
-        let err_int = pollster::block_on(scope_int.pop());
-        let err_val = pollster::block_on(scope_val.pop());
-        if let Some(err) = err_val {
-            return Err(format!(
-                "{}: GPU pipeline validation failed: {err}",
-                kind.file_name()
-            ));
-        }
-        if let Some(err) = err_int.or(err_oom) {
-            return Err(format!(
-                "{}: GPU pipeline build failed: {err}",
-                kind.file_name()
-            ));
-        }
+            (module, rebuilt)
+        })
+        .map_err(|err| format_reload_gpu_error(kind.file_name(), &err))?;
         let compile_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut formats: Vec<wgpu::TextureFormat> = Vec::new();
         for (format, key, pipeline) in rebuilt {
@@ -2062,37 +2048,29 @@ impl StageCompositor {
             target_keys.push(self.bake_field_targets(cache.format));
         }
 
-        let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(StageShaderKind::Cells.file_name()),
-            source: wgpu::ShaderSource::Wgsl(effective_src.into()),
-        });
-        let factory = self.pipeline_factory(device);
-        let built: HashMap<FieldTargets, wgpu::RenderPipeline> = {
+        let (module, built) = with_validation_error_scope(device, || {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(StageShaderKind::Cells.file_name()),
+                source: wgpu::ShaderSource::Wgsl(effective_src.into()),
+            });
             let shared = self.lock_pipelines();
-            let layouts = shared.layouts();
-            target_keys
+            let built: HashMap<FieldTargets, wgpu::RenderPipeline> = target_keys
                 .into_iter()
-                .map(|t| (t, factory.build_derived_override(layouts, &module, t)))
-                .collect()
-        };
-        let err_oom = pollster::block_on(scope_oom.pop());
-        let err_int = pollster::block_on(scope_int.pop());
-        let err_val = pollster::block_on(scope_val.pop());
-        if let Some(err) = err_val {
-            return Err(format!(
-                "{}: GPU pipeline validation failed: {err}",
-                StageShaderKind::Cells.file_name()
-            ));
-        }
-        if let Some(err) = err_int.or(err_oom) {
-            return Err(format!(
-                "{}: GPU pipeline build failed: {err}",
-                StageShaderKind::Cells.file_name()
-            ));
-        }
+                .map(|t| {
+                    let label = format!("glyph-compose derived override {:?}", t.pipe_mode);
+                    let pipe = shared.build_pipeline_with_module(
+                        device,
+                        &module,
+                        t,
+                        &label,
+                        self.pipeline_cache.as_ref(),
+                    );
+                    (t, pipe)
+                })
+                .collect();
+            (module, built)
+        })
+        .map_err(|err| format_reload_gpu_error(StageShaderKind::Cells.file_name(), &err))?;
         let compile_ms = started.elapsed().as_secs_f64() * 1000.0;
         let (desktop_module, gles_module) = if self.gles_downlevel {
             (None, Some(module))
@@ -2850,41 +2828,42 @@ impl StageCompositor {
                     .clone();
                 match lower_cells_src(&src, targets.gles_downlevel, self.footprint) {
                     Ok(effective_src) => {
-                        let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                        let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
-                        let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some(StageShaderKind::Cells.file_name()),
-                            source: wgpu::ShaderSource::Wgsl(effective_src.into()),
-                        });
-                        let factory = PipelineFactory {
-                            device,
-                            cache: self.pipeline_cache.as_ref(),
-                            shapes_layout: &self.shapes_layout,
-                            quad_layout: &self.quad_layout,
-                            quad_nv12_layout: &self.quad_nv12_layout,
-                        };
-                        let pipe = {
+                        let label =
+                            format!("glyph-compose derived override {:?}", targets.pipe_mode);
+                        match with_validation_error_scope(device, || {
+                            let module =
+                                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                                    label: Some(StageShaderKind::Cells.file_name()),
+                                    source: wgpu::ShaderSource::Wgsl(effective_src.into()),
+                                });
                             let shared = lock_or_recover(&self.shared_pipelines);
-                            factory.build_derived_override(shared.layouts(), &module, targets)
-                        };
-                        let err_oom = pollster::block_on(scope_oom.pop());
-                        let err_int = pollster::block_on(scope_int.pop());
-                        let err_val = pollster::block_on(scope_val.pop());
-                        if let Some(err) = err_val.or(err_int).or(err_oom) {
-                            log::warn!(
-                                "glyph-compose: hot-reloaded glyph_field_derived.wgsl failed for gles_downlevel={} ({err}); reverting to shared pipelines",
-                                targets.gles_downlevel
+                            let pipe = shared.build_pipeline_with_module(
+                                device,
+                                &module,
+                                targets,
+                                &label,
+                                self.pipeline_cache.as_ref(),
                             );
-                            self.cells_override = None;
-                        } else if let Some(ov) = self.cells_override.as_mut() {
-                            if targets.gles_downlevel {
-                                ov.gles_module = Some(module);
-                            } else {
-                                ov.desktop_module = Some(module);
+                            (module, pipe)
+                        }) {
+                            Err(err) => {
+                                log::warn!(
+                                    "glyph-compose: hot-reloaded glyph_field_derived.wgsl failed for gles_downlevel={} ({err}); reverting to shared pipelines",
+                                    targets.gles_downlevel
+                                );
+                                self.cells_override = None;
                             }
-                            ov.pipelines.insert(targets, pipe);
-                            return;
+                            Ok((module, pipe)) => {
+                                if let Some(ov) = self.cells_override.as_mut() {
+                                    if targets.gles_downlevel {
+                                        ov.gles_module = Some(module);
+                                    } else {
+                                        ov.desktop_module = Some(module);
+                                    }
+                                    ov.pipelines.insert(targets, pipe);
+                                    return;
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -2901,15 +2880,15 @@ impl StageCompositor {
                 } else {
                     ov.desktop_module.as_ref().expect("checked above")
                 };
-                let factory = PipelineFactory {
-                    device,
-                    cache: self.pipeline_cache.as_ref(),
-                    shapes_layout: &self.shapes_layout,
-                    quad_layout: &self.quad_layout,
-                    quad_nv12_layout: &self.quad_nv12_layout,
-                };
+                let label = format!("glyph-compose derived override {:?}", targets.pipe_mode);
                 let shared = lock_or_recover(&self.shared_pipelines);
-                let pipe = factory.build_derived_override(shared.layouts(), module, targets);
+                let pipe = shared.build_pipeline_with_module(
+                    device,
+                    module,
+                    targets,
+                    &label,
+                    self.pipeline_cache.as_ref(),
+                );
                 ov.pipelines.insert(targets, pipe);
                 return;
             }
@@ -5617,70 +5596,40 @@ fn draw_bind_group(
     })
 }
 
+/// Run `f` inside `Validation`, `Internal`, and `OutOfMemory` wgpu error scopes, returning
+/// `Ok(output)` when all three scopes are clean or `Err(first_error)` (preferring validation
+/// errors over internal/OOM errors) while dropping partial GPU objects built inside `f`.
+fn with_validation_error_scope<T>(
+    device: &wgpu::Device,
+    f: impl FnOnce() -> T,
+) -> Result<T, wgpu::Error> {
+    let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let output = f();
+    let err_oom = pollster::block_on(scope_oom.pop());
+    let err_int = pollster::block_on(scope_int.pop());
+    let err_val = pollster::block_on(scope_val.pop());
+    if let Some(err) = err_val.or(err_int).or(err_oom) {
+        return Err(err);
+    }
+    Ok(output)
+}
+
+fn format_reload_gpu_error(file_name: &str, err: &wgpu::Error) -> String {
+    match err {
+        wgpu::Error::Validation { .. } => {
+            format!("{file_name}: GPU pipeline validation failed: {err}")
+        }
+        wgpu::Error::Internal { .. } | wgpu::Error::OutOfMemory { .. } => {
+            format!("{file_name}: GPU pipeline build failed: {err}")
+        }
+    }
+}
+
 /// Wait for the GPU and read `color` (four bytes a texel) back, rows tightly packed.
 fn read_pixels(gpu: &GpuContext, color: &wgpu::Texture) -> Result<Vec<u8>, String> {
-    let size = color.size();
-    let (width, height) = (size.width, size.height);
-    let unpadded = width * 4;
-    let padded =
-        unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("glyph-compose readback"),
-        size: u64::from(padded) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("glyph-compose readback"),
-        });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: color,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(height),
-            },
-        },
-        size,
-    );
-    let submission = gpu.queue.submit(std::iter::once(encoder.finish()));
-
-    let slice = readback.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    gpu.device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(READBACK_WAIT),
-        })
-        .map_err(|e| format!("GPU wait failed: {e}"))?;
-    match rx.recv_timeout(READBACK_WAIT) {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(format!("readback map failed: {e}")),
-        Err(e) => return Err(format!("readback map callback never ran: {e}")),
-    }
-    let data = slice
-        .get_mapped_range()
-        .map_err(|e| format!("readback get_mapped_range failed: {e}"))?;
-    let mut pixels = Vec::with_capacity((unpadded * height) as usize);
-    for row in 0..height {
-        let start = (row * padded) as usize;
-        pixels.extend_from_slice(&data[start..start + unpadded as usize]);
-    }
-    drop(data);
-    readback.unmap();
-    Ok(pixels)
+    glyph_gpu::readback_rgba8(gpu, color, false, READBACK_WAIT)
 }
 
 /// The clear colour: `frame.clear_color` is sRGB; an sRGB target clears in linear.

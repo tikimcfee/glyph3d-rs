@@ -106,4 +106,18 @@ impl DerivedPipelines {
     ) -> wgpu::RenderPipeline {
         self.inner.build_pipeline_uncached(device, targets, cache)
     }
+
+    /// Build a standalone pipeline for `targets` from a caller-supplied shader
+    /// `module` (e.g. hot-reloaded `glyph_field_derived.wgsl`), without caching.
+    pub fn build_pipeline_with_module(
+        &self,
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        targets: FieldTargets,
+        label: &str,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::RenderPipeline {
+        self.inner
+            .build_pipeline_with_module(device, module, targets, label, cache)
+    }
 }

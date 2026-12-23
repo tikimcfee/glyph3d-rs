@@ -167,17 +167,6 @@ pub fn run_scene(
     let mut repeat_first: Option<Vec<u8>> = None;
     let mut repeat_differing = 0u32;
 
-    // Readback buffer: copy_texture_to_buffer requires 256-byte-aligned rows.
-    let unpadded_bpr = size.width * 4;
-    let padded_bpr = unpadded_bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: (padded_bpr * size.height) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-
     let frames = frames.max(1);
     log::info!(
         "offscreen: {}x{} {:?}, rendering {} frame(s) of {} instances",
@@ -257,28 +246,15 @@ pub fn run_scene(
         if let Some(p) = &ctx.profiler {
             p.borrow_mut().resolve_queries(&mut encoder);
         }
-        if frame == frames - 1 || repeat_check {
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &readback,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(padded_bpr),
-                        rows_per_image: Some(size.height),
-                    },
-                },
-                size,
-            );
-        }
         let submitted = ctx.queue.submit([encoder.finish()]);
         if repeat_check {
-            let px = read_frame(device, &readback, padded_bpr, unpadded_bpr, size.height);
+            let px = glyph_gpu::readback_rgba8(
+                ctx,
+                &texture,
+                shader_composite,
+                glyph_config::settings().gpu.wait_limit(),
+            )
+            .expect("repeat-check frame readback failed");
             match &repeat_first {
                 None => repeat_first = Some(px),
                 Some(first) => {
@@ -331,35 +307,17 @@ pub fn run_scene(
         println!("repeat: {frames} frames, {repeat_differing} differ from frame 0");
     }
 
-    // Block until the copy lands in the readback buffer.
+    // Copy the rendered texture to staging, wait boundedly, strip row padding,
+    // and swizzle BGRA -> RGBA when the L3 shader-composite hook is active.
     let map_t0 = std::time::Instant::now();
-    let slice = readback.slice(..);
-    glyph_field::map_read(
-        device,
-        &slice,
+    let pixels = glyph_gpu::readback_rgba8(
+        ctx,
+        &texture,
+        shader_composite,
         glyph_config::settings().gpu.wait_limit(),
-        "the offscreen frame's readback",
-    );
+    )
+    .expect("offscreen frame readback failed");
     let map_time = map_t0.elapsed();
-
-    // Strip row padding and write the PNG.
-    let data = slice.get_mapped_range().expect("readback range not mapped");
-    let mut pixels = Vec::with_capacity((unpadded_bpr * size.height) as usize);
-    for row in 0..size.height {
-        let start = (row * padded_bpr) as usize;
-        let row_bytes = &data[start..start + unpadded_bpr as usize];
-        if shader_composite {
-            // The hook's target is BGRA — swizzle back to RGBA so the PNG
-            // compares directly against the Rgba baselines.
-            for px in row_bytes.as_chunks::<4>().0 {
-                pixels.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
-        } else {
-            pixels.extend_from_slice(row_bytes);
-        }
-    }
-    drop(data);
-    readback.unmap();
 
     // Stage G debug: GLYPH_G_DUMP reads slot bytes back after the frames, to
     // verify a verb's upload landed: `<slot>[,<len>]`. It runs after the
@@ -554,33 +512,6 @@ pub fn parse_frame_script(spec: &str) -> Result<Vec<(u32, FrameStep)>, String> {
         steps.push((frame, step));
     }
     Ok(steps)
-}
-
-/// One frame's pixels from the readback buffer, row padding stripped (the
-/// GLYPH_REPEAT_CHECK path; it waits for the GPU).
-fn read_frame(
-    device: &wgpu::Device,
-    readback: &wgpu::Buffer,
-    padded_bpr: u32,
-    unpadded_bpr: u32,
-    height: u32,
-) -> Vec<u8> {
-    let slice = readback.slice(..);
-    glyph_field::map_read(
-        device,
-        &slice,
-        glyph_config::settings().gpu.wait_limit(),
-        "a repeat-check frame's readback",
-    );
-    let data = slice.get_mapped_range().expect("readback range not mapped");
-    let mut px = Vec::with_capacity((unpadded_bpr * height) as usize);
-    for row in 0..height {
-        let start = (row * padded_bpr) as usize;
-        px.extend_from_slice(&data[start..start + unpadded_bpr as usize]);
-    }
-    drop(data);
-    readback.unmap();
-    px
 }
 
 /// Pixels (4-byte texels) that differ between two frames, and the largest

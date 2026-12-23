@@ -135,18 +135,11 @@ impl FieldPipelines {
                     }));
             }
             let shader = self.gles_shader.as_ref().expect("gles shader initialized");
-            let vlayout = self
-                .gles_vertex_layout
-                .as_ref()
-                .expect("GLES downlevel pipeline requested without gles_vertex_layout");
-            let vbufs = [Some(vlayout.clone())];
-            return create_render_pipeline(
+            return self.build_pipeline_with_module(
                 device,
-                &format!("{p}gles {:?} pipeline", targets.pipe_mode),
-                &self.layouts.gles_pipeline_layout,
                 shader,
-                &vbufs,
                 targets,
+                &format!("{p}gles {:?} pipeline", targets.pipe_mode),
                 cache,
             );
         }
@@ -177,19 +170,55 @@ impl FieldPipelines {
             }
         };
 
-        let desktop = self.layouts.desktop.as_ref().expect(
-            "desktop glyph pipeline requested on a GLES 3.1 device without storage buffers",
-        );
-
-        create_render_pipeline(
+        self.build_pipeline_with_module(
             device,
-            &format!("{p}{:?} pipeline", targets.pipe_mode),
-            &desktop.pipeline_layout,
             shader,
-            &[],
             targets,
+            &format!("{p}{:?} pipeline", targets.pipe_mode),
             cache,
         )
+    }
+
+    /// Build a render pipeline for `targets` from a caller-supplied shader
+    /// `module` (e.g. hot-reloaded WGSL) against this cache's bind-group
+    /// layouts and GLES vertex-buffer layout, without caching.
+    pub fn build_pipeline_with_module(
+        &self,
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        targets: FieldTargets,
+        label: &str,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::RenderPipeline {
+        if targets.gles_downlevel {
+            let vlayout = self
+                .gles_vertex_layout
+                .as_ref()
+                .expect("GLES downlevel pipeline requested without gles_vertex_layout");
+            let vbufs = [Some(vlayout.clone())];
+            create_render_pipeline(
+                device,
+                label,
+                &self.layouts.gles_pipeline_layout,
+                module,
+                &vbufs,
+                targets,
+                cache,
+            )
+        } else {
+            let desktop = self.layouts.desktop.as_ref().expect(
+                "desktop glyph pipeline requested on a GLES 3.1 device without storage buffers",
+            );
+            create_render_pipeline(
+                device,
+                label,
+                &desktop.pipeline_layout,
+                module,
+                &[],
+                targets,
+                cache,
+            )
+        }
     }
 }
 
