@@ -1,36 +1,19 @@
-//! Native chrome surface builders (status bar, window titlebar, minimap, command palette,
-//! and window frame).
+//! Native chrome surface builders (window titlebar, minimap, command palette, perf HUD, and
+//! empty-viewport cue).
 //!
-//! Every surface uses [`crate::layout::solve_layout`] to compute deterministic, non-overlapping
-//! geometry and emits pure GPU-ready [`UiDrawList`] primitives (SDF rects, Slug text runs, and
-//! interactive [`UiHitBox`] regions).
+//! Every surface emits pure GPU-ready [`UiDrawList`] primitives (SDF rects, Slug text runs, and
+//! interactive [`UiHitBox`] regions) bounded to the canvas.
 
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_color, clean_finite, clip_to_bounds, join_prefix_u64, safe_border,
-    safe_radius, text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
+    approx_text_width, clean_color, clean_finite, clip_to_bounds, intersect_rects, join_prefix_u64,
+    safe_border, safe_radius, text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
 };
-use crate::layout::{
-    clean_non_neg, find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, Walk,
-};
-use crate::theme::{Color, ThemeTokens};
-
-/// Data model for the top/bottom status bar layer surface.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct StatusBarModel {
-    pub output_name: String,
-    pub workspaces: Vec<(u64, String, bool)>,
-    pub focused_title: String,
-    pub projection_label: String,
-    pub overview: bool,
-    pub window_count: usize,
-    /// Optional compact status notice pill (e.g. shader reload error): `(label, sRGB accent color)`.
-    #[serde(default)]
-    pub notice: Option<(String, [f32; 4])>,
-}
+use crate::layout::clean_non_neg;
+use crate::theme::ThemeTokens;
 
 /// Data model for one window's native titlebar surface.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -152,286 +135,6 @@ pub struct PerfHudModel {
     pub config_gen: u64,
     pub shader_gen: u64,
     pub notices: Vec<(String, [f32; 4])>,
-}
-
-/// Clip `rect` inside `container = [cx, cy, cw, ch]`.
-fn clip_to_rect(rect: [f32; 4], container: [f32; 4]) -> Option<[f32; 4]> {
-    let cx0 = clean_finite(container[0]);
-    let cy0 = clean_finite(container[1]);
-    let cx1 = cx0 + clean_non_neg(container[2]);
-    let cy1 = cy0 + clean_non_neg(container[3]);
-    if cx1 <= cx0 || cy1 <= cy0 {
-        return None;
-    }
-    let x0 = clean_finite(rect[0]).clamp(cx0, cx1);
-    let y0 = clean_finite(rect[1]).clamp(cy0, cy1);
-    let x1 = (clean_finite(rect[0]) + clean_non_neg(rect[2])).clamp(cx0, cx1);
-    let y1 = (clean_finite(rect[1]) + clean_non_neg(rect[3])).clamp(cy0, cy1);
-    let w = x1 - x0;
-    let h = y1 - y0;
-    if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
-        Some([x0, y0, w, h])
-    } else {
-        None
-    }
-}
-
-/// Height of the status bar [`build_status_bar`] draws, in logical px.
-const STATUS_BAR_HEIGHT: f32 = 28.0;
-
-/// Build the top/bottom status bar HUD surface.
-#[must_use]
-pub fn build_status_bar(model: &StatusBarModel, width: f32, theme: &ThemeTokens) -> UiDrawList {
-    build_status_bar_ext(model, &[], width, theme)
-}
-
-/// One status bar pill: its look, and how its label sits inside it.
-struct BarPill {
-    /// Layout name, and hit id when `clickable`.
-    id: String,
-    label: String,
-    width: f32,
-    fill: Color,
-    border: Color,
-    border_width: f32,
-    text: Color,
-    /// Label inset, given the inset that would center it and the pill's width.
-    inset: fn(f32, f32) -> f32,
-    /// How much narrower than the pill its label stays.
-    margin: f32,
-    clickable: bool,
-}
-
-impl BarPill {
-    /// An unlit, clickable pill with a centered label.
-    fn new(id: impl Into<String>, label: &str, width: f32, theme: &ThemeTokens) -> Self {
-        Self {
-            id: id.into(),
-            label: label.to_owned(),
-            width,
-            fill: theme.bg_raised.with_alpha(0.55),
-            border: Color([0.0; 4]),
-            border_width: 0.0,
-            text: theme.text_muted,
-            inset: |centered, _| centered,
-            margin: 8.0,
-            clickable: true,
-        }
-    }
-
-    fn node(&self) -> LayoutNode {
-        LayoutNode::new(self.id.clone()).with_walk(Walk {
-            width: Size::Fixed(self.width),
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        })
-    }
-
-    fn draw(self, dl: &mut UiDrawList, rect: [f32; 4], font_px: f32, radius: f32) {
-        dl.rects.push(UiRect {
-            rect,
-            fill: self.fill.0,
-            border: self.border.0,
-            border_width: safe_border(self.border_width, rect),
-            radius: safe_radius(radius, rect),
-            corners: 0,
-            z: 0.1,
-        });
-        if rect[2] > 6.0 {
-            let centered = (rect[2] - approx_text_width(&self.label, font_px)).max(0.0) * 0.5;
-            let x = rect[0] + (self.inset)(centered, rect[2]);
-            dl.texts.push(UiText {
-                pos: [x, text_y_centered(rect, font_px)],
-                text: self.label,
-                color: self.text.0,
-                font_px,
-                max_width: Some((rect[2] - self.margin).max(0.0)),
-                z: 0.2,
-            });
-        }
-        if self.clickable {
-            dl.hit_boxes.push(UiHitBox { id: self.id, rect });
-        }
-    }
-}
-
-/// Output badge (on a wide bar), then one pill per workspace.
-fn status_bar_left(
-    model: &StatusBarModel,
-    urgent_workspaces: &[u64],
-    (w, font_px): (f32, f32),
-    theme: &ThemeTokens,
-) -> Vec<BarPill> {
-    let mut pills = Vec::new();
-    let output = &model.output_name;
-    if !output.is_empty() && w >= 360.0 {
-        let width = (approx_text_width(output, font_px) + 12.0).max(32.0);
-        pills.push(BarPill {
-            fill: theme.bg_panel,
-            inset: |_, _| 6.0,
-            margin: 12.0,
-            clickable: false,
-            ..BarPill::new("bar:output", output, width, theme)
-        });
-    }
-    for (id, name, active) in &model.workspaces {
-        let width = (approx_text_width(name, font_px) + 16.0).max(26.0);
-        let mut pill = BarPill::new(format!("ws:{id}"), name, width, theme);
-        pill.inset = |centered, _| centered.min(8.0);
-        let urgent = urgent_workspaces.contains(id);
-        if urgent || *active {
-            pill.text = theme.text_primary;
-            (pill.fill, pill.border, pill.border_width) = if urgent {
-                (
-                    theme.border_urgent.with_alpha(0.24),
-                    theme.border_urgent,
-                    1.0,
-                )
-            } else {
-                (theme.bg_selected, Color([0.0; 4]), 0.0)
-            };
-        }
-        pills.push(pill);
-    }
-    pills
-}
-
-/// Notice, projection toggle, overview toggle and window count.
-fn status_bar_right(
-    model: &StatusBarModel,
-    (w, font_px): (f32, f32),
-    theme: &ThemeTokens,
-) -> Vec<BarPill> {
-    let fitted =
-        |label: &str, pad: f32, min: f32| (approx_text_width(label, font_px) + pad).max(min);
-    let mut pills = Vec::with_capacity(4);
-    if let Some((label, color)) = &model.notice {
-        let label = label.trim();
-        if !label.is_empty() {
-            let color = Color(clean_color(*color));
-            // First in the row and capped, so it never starves the mode pills.
-            let width = fitted(label, 16.0, 32.0).min((w * 0.3).max(0.0));
-            pills.push(BarPill {
-                fill: color.with_alpha(0.28),
-                border: color.with_alpha(1.0),
-                border_width: 1.5,
-                text: theme.text_primary,
-                inset: |_, width| 8.0_f32.min(width * 0.25),
-                margin: 10.0,
-                clickable: false,
-                ..BarPill::new("bar:notice", label, width, theme)
-            });
-        }
-    }
-
-    let projection = match model.projection_label.trim() {
-        "" => "ORTHO",
-        label => label,
-    };
-    let width = fitted(projection, 16.0, 46.0);
-    let mut pill = BarPill::new("toggle_projection", projection, width, theme);
-    pill.text = theme.text_primary;
-    let lower = projection.to_ascii_lowercase();
-    if lower.contains("3d") || lower.contains("persp") {
-        (pill.fill, pill.border, pill.border_width) = (theme.bg_selected, Color([0.0; 4]), 0.0);
-    }
-    pills.push(pill);
-
-    let width = fitted("OVERVIEW", 16.0, 66.0);
-    let mut pill = BarPill::new("toggle_overview", "OVERVIEW", width, theme);
-    if model.overview {
-        (pill.fill, pill.border) = (theme.bg_selected, Color([0.0; 4]));
-        (pill.border_width, pill.text) = (0.0, theme.text_primary);
-    }
-    pills.push(pill);
-
-    let count = format!("{} win", model.window_count);
-    pills.push(BarPill {
-        fill: theme.bg_panel,
-        clickable: false,
-        ..BarPill::new("bar:win_count", &count, fitted(&count, 14.0, 42.0), theme)
-    });
-    pills
-}
-
-/// Build the status bar HUD surface with an explicit list of urgent workspace IDs.
-#[must_use]
-pub fn build_status_bar_ext(
-    model: &StatusBarModel,
-    urgent_workspaces: &[u64],
-    width: f32,
-    theme: &ThemeTokens,
-) -> UiDrawList {
-    let (w, h) = (clean_non_neg(width), STATUS_BAR_HEIGHT);
-    let mut dl = UiDrawList::new(w, h);
-    let Some(bar_rect) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
-        return dl;
-    };
-    let font_px = clean_non_neg(theme.font_px).max(8.0);
-    let pill_px = (font_px - 1.0).max(8.0);
-    let pad_x = clean_non_neg(theme.spacing).min(w * 0.25);
-    let gap = clean_non_neg(theme.spacing).clamp(4.0, 10.0).min(w * 0.1);
-    dl.rects.push(UiRect {
-        rect: bar_rect,
-        fill: theme.bg_bar.0,
-        border: theme.border_subtle.0,
-        border_width: safe_border(1.0, bar_rect),
-        radius: 0.0,
-        corners: 0,
-        z: 0.0,
-    });
-
-    let left = status_bar_left(model, urgent_workspaces, (w, pill_px), theme);
-    let right = status_bar_right(model, (w, pill_px), theme);
-    let group = |id: &str, width: Size, pills: &[BarPill]| {
-        LayoutNode::new(id)
-            .with_flow(Flow::Row)
-            .with_align(Align::Center)
-            .with_gap(6.0_f32.min(w * 0.05))
-            .with_walk(Walk {
-                width,
-                height: Size::Fill { weight: 1.0 },
-                ..Walk::default()
-            })
-            .with_children(pills.iter().map(BarPill::node).collect())
-    };
-    let root = LayoutNode::new("bar:root")
-        .with_flow(Flow::Row)
-        .with_align(Align::Center)
-        .with_padding(Edges::xy(pad_x, 3.0))
-        .with_gap(gap)
-        .with_walk(Walk::fixed(w, h))
-        .with_children(vec![
-            group("bar:left", Size::Fit, &left),
-            group("bar:center", Size::Fill { weight: 1.0 }, &[]),
-            group("bar:right", Size::Fit, &right),
-        ]);
-    let solved = solve_layout(&root, (w, h));
-    let place = |id: &str| find_rect(&solved, id).and_then(|r| clip_to_bounds(r, (w, h)));
-
-    for pill in left {
-        if let Some(rect) = place(&pill.id) {
-            pill.draw(&mut dl, rect, pill_px, theme.radius_sm);
-        }
-    }
-    let title = &model.focused_title;
-    if let Some(rect) = place("bar:center").filter(|r| r[2] > 8.0 && !title.is_empty()) {
-        let inset = (rect[2] - approx_text_width(title, font_px)).max(0.0) * 0.5;
-        dl.texts.push(UiText {
-            pos: [rect[0] + inset, text_y_centered(rect, font_px)],
-            text: title.clone(),
-            color: theme.text_primary.0,
-            font_px,
-            max_width: Some(rect[2]),
-            z: 0.2,
-        });
-    }
-    for pill in right {
-        if let Some(rect) = place(&pill.id) {
-            pill.draw(&mut dl, rect, pill_px, theme.radius_sm);
-        }
-    }
-    dl
 }
 
 /// Width of the floating [`build_perf_hud`] card before clamping to the surface.
@@ -613,7 +316,7 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
     );
 
     let place = |local: [f32; 4]| {
-        clip_to_rect(
+        intersect_rects(
             [local[0] + origin.0, local[1] + origin.1, local[2], local[3]],
             card,
         )
@@ -753,13 +456,7 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
                 if let Some(row_r) = place(row_local) {
                     let pill_w = (approx_text_width(&s, small_px) + 12.0).min(row_r[2]);
                     let r = [row_r[0], row_r[1], pill_w, row_r[3]];
-                    let color = color.map(|c| {
-                        if c.is_finite() {
-                            c.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        }
-                    });
+                    let color = clean_color(color);
                     dl.rects.push(UiRect {
                         rect: r,
                         fill: [color[0], color[1], color[2], 0.28],
@@ -1239,7 +936,7 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
         };
 
         let Some(track_rect) =
-            clip_to_rect(raw_track, row_rect).and_then(|r| clip_to_bounds(r, (w, h)))
+            intersect_rects(raw_track, row_rect).and_then(|r| clip_to_bounds(r, (w, h)))
         else {
             continue;
         };
@@ -1306,7 +1003,7 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
             let mw = (ww * scale_x).max(2.0_f32.min(tw));
             let mh = (wh * scale_y).max(2.0_f32.min(th));
 
-            if let Some(mrect) = clip_to_rect([mx, my, mw, mh], track_rect) {
+            if let Some(mrect) = intersect_rects([mx, my, mw, mh], track_rect) {
                 let (wfill, wborder, wbw) = if win.urgent {
                     (
                         theme.border_urgent.with_alpha(0.42).0,
@@ -1338,7 +1035,7 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
         if vw > 0.0 {
             let vx = tx + (v0 - min_x) * scale_x;
             let v_rect_w = (vw * scale_x).max(2.0_f32.min(tw));
-            if let Some(vrect) = clip_to_rect([vx, ty, v_rect_w, th], track_rect) {
+            if let Some(vrect) = intersect_rects([vx, ty, v_rect_w, th], track_rect) {
                 let (vfill, vborder) = if ws.active {
                     (theme.accent.with_alpha(0.10).0, theme.accent.0)
                 } else {
@@ -1749,119 +1446,10 @@ pub fn build_empty_viewport_cue(
     dl
 }
 
-/// Emit a crisp SDF outer border/shadow frame around a window slab.
-///
-/// All emitted rects have transparent interior fills (`alpha = 0.0`) so they frame the window
-/// content without occluding it, and stay strictly inside `[0..width, 0..height]`.
-#[must_use]
-pub fn build_window_frame(
-    width: f32,
-    height: f32,
-    focused: bool,
-    urgent: bool,
-    theme: &ThemeTokens,
-) -> UiDrawList {
-    let w = clean_non_neg(width);
-    let h = clean_non_neg(height);
-    let mut dl = UiDrawList::new(w, h);
-    if w <= 0.0 || h <= 0.0 {
-        return dl;
-    }
-
-    let max_inset = (w.min(h) * 0.25).max(0.0);
-    let halo_inset = 1.0_f32.min(max_inset);
-    let border_inset = 2.0_f32.min(max_inset);
-
-    let mut children = vec![LayoutNode::new("frame:shadow").with_walk(Walk::fill())];
-    if focused || urgent {
-        children.push(LayoutNode::new("frame:halo").with_walk(Walk {
-            margin: Edges::all(halo_inset),
-            ..Walk::fill()
-        }));
-    }
-    children.push(LayoutNode::new("frame:border").with_walk(Walk {
-        margin: Edges::all(border_inset),
-        ..Walk::fill()
-    }));
-
-    let root = LayoutNode::new("frame:root")
-        .with_flow(Flow::Overlay)
-        .with_align(Align::Center)
-        .with_walk(Walk::fixed(w, h))
-        .with_children(children);
-
-    let solved = solve_layout(&root, (w, h));
-    let transparent = [0.0, 0.0, 0.0, 0.0];
-
-    // Soft outer drop-shadow ring.
-    if let Some(srect) = find_rect(&solved, "frame:shadow").and_then(|r| clip_to_bounds(r, (w, h)))
-    {
-        dl.rects.push(UiRect {
-            rect: srect,
-            fill: transparent,
-            border: theme
-                .bg_scrim
-                .with_alpha(if focused || urgent { 0.55 } else { 0.35 })
-                .0,
-            border_width: safe_border(clean_non_neg(theme.border_width) * 2.0, srect),
-            radius: safe_radius(theme.radius_md, srect),
-            corners: 0,
-            z: 0.0,
-        });
-    }
-
-    // Subtle focus/urgent halo ring.
-    if focused || urgent {
-        if let Some(hrect) =
-            find_rect(&solved, "frame:halo").and_then(|r| clip_to_bounds(r, (w, h)))
-        {
-            let halo_color = if urgent {
-                theme.border_urgent.with_alpha(0.38).0
-            } else {
-                theme.border_focused.with_alpha(0.32).0
-            };
-            dl.rects.push(UiRect {
-                rect: hrect,
-                fill: transparent,
-                border: halo_color,
-                border_width: safe_border(clean_non_neg(theme.border_width) * 1.35, hrect),
-                radius: safe_radius(theme.radius_md, hrect),
-                corners: 0,
-                z: 0.1,
-            });
-        }
-    }
-
-    // Crisp inner SDF border.
-    if let Some(brect) = find_rect(&solved, "frame:border").and_then(|r| clip_to_bounds(r, (w, h)))
-    {
-        let (border_color, bw) = if urgent {
-            (theme.border_urgent.0, clean_non_neg(theme.border_width))
-        } else if focused {
-            (theme.border_focused.0, clean_non_neg(theme.border_width))
-        } else {
-            (
-                theme.border_subtle.0,
-                (clean_non_neg(theme.border_width) * 0.75).max(1.0),
-            )
-        };
-        dl.rects.push(UiRect {
-            rect: brect,
-            fill: transparent,
-            border: border_color,
-            border_width: safe_border(bw, brect),
-            radius: safe_radius(theme.radius_sm, brect),
-            corners: 0,
-            z: 0.2,
-        });
-    }
-
-    dl
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{solve_layout, Edges, Flow, LayoutNode, Walk};
 
     fn center_of(rect: [f32; 4]) -> (f32, f32) {
         (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
@@ -1914,71 +1502,6 @@ mod tests {
             assert!(hb.rect[0] + hb.rect[2] <= dl.size.0 + eps);
             assert!(hb.rect[1] + hb.rect[3] <= dl.size.1 + eps);
         }
-    }
-
-    #[test]
-    fn status_bar_pills_do_not_overlap_and_hit_test_accurately() {
-        let theme = ThemeTokens::dark();
-        let model = StatusBarModel {
-            output_name: "DP-1".into(),
-            workspaces: vec![
-                (1, "code".into(), true),
-                (2, "term".into(), false),
-                (3, "alert".into(), false),
-            ],
-            focused_title: "glyph-ui/chrome.rs".into(),
-            projection_label: "3D".into(),
-            overview: true,
-            window_count: 5,
-            notice: None,
-        };
-
-        let dl = build_status_bar_ext(&model, &[3], 1280.0, &theme);
-        assert_valid_draw_list(&dl);
-
-        // Expect workspace pills + projection toggle + overview toggle hit boxes.
-        let expected_ids = [
-            "ws:1",
-            "ws:2",
-            "ws:3",
-            "toggle_projection",
-            "toggle_overview",
-        ];
-        assert_eq!(dl.hit_boxes.len(), expected_ids.len());
-
-        // No two interactive pills overlap.
-        for i in 0..dl.hit_boxes.len() {
-            for j in (i + 1)..dl.hit_boxes.len() {
-                assert!(
-                    !rects_overlap(dl.hit_boxes[i].rect, dl.hit_boxes[j].rect),
-                    "hit boxes overlap: {:?} vs {:?}",
-                    dl.hit_boxes[i],
-                    dl.hit_boxes[j]
-                );
-            }
-        }
-
-        // Hitting each pill center returns its exact id.
-        for id in expected_ids {
-            let hb = dl.hit_boxes.iter().find(|h| h.id == id).expect(id);
-            let (cx, cy) = center_of(hb.rect);
-            assert_eq!(dl.hit_test(cx, cy), Some(id));
-        }
-
-        // Verify urgent workspace highlight, focused title, mode pills, and window count badge.
-        assert!(dl.rects.iter().any(|r| r.border == theme.border_urgent.0));
-        assert!(dl.texts.iter().any(|t| t.text == "glyph-ui/chrome.rs"));
-        assert!(dl.texts.iter().any(|t| t.text == "3D"));
-        assert!(dl.texts.iter().any(|t| t.text == "OVERVIEW"));
-        assert!(dl.texts.iter().any(|t| t.text == "5 win"));
-
-        // Empty projection_label falls back to ORTHO.
-        let ortho_model = StatusBarModel {
-            projection_label: String::new(),
-            ..model
-        };
-        let dl_ortho = build_status_bar(&ortho_model, 1280.0, &theme);
-        assert!(dl_ortho.texts.iter().any(|t| t.text == "ORTHO"));
     }
 
     #[test]
@@ -2432,48 +1955,8 @@ mod tests {
     }
 
     #[test]
-    fn window_frame_emits_transparent_sdf_rings_for_states() {
-        let theme = ThemeTokens::dark();
-
-        let unfocused = build_window_frame(400.0, 300.0, false, false, &theme);
-        assert_valid_draw_list(&unfocused);
-        assert_eq!(unfocused.rects.len(), 2);
-        assert!(unfocused.rects.iter().all(|r| r.fill[3] == 0.0));
-        assert!(unfocused
-            .rects
-            .iter()
-            .any(|r| r.border == theme.border_subtle.0));
-
-        let focused = build_window_frame(400.0, 300.0, true, false, &theme);
-        assert_valid_draw_list(&focused);
-        assert_eq!(focused.rects.len(), 3);
-        assert!(focused.rects.iter().all(|r| r.fill[3] == 0.0));
-        assert!(focused
-            .rects
-            .iter()
-            .any(|r| r.border == theme.border_focused.0));
-
-        let urgent = build_window_frame(400.0, 300.0, true, true, &theme);
-        assert_valid_draw_list(&urgent);
-        assert_eq!(urgent.rects.len(), 3);
-        assert!(urgent
-            .rects
-            .iter()
-            .any(|r| r.border == theme.border_urgent.0));
-    }
-
-    #[test]
     fn tiny_and_degenerate_viewports_never_emit_nan_or_negative_rects() {
         let theme = ThemeTokens::dark();
-        let status = StatusBarModel {
-            output_name: "DP-1".into(),
-            workspaces: vec![(1, "1".into(), true), (2, "2".into(), false)],
-            focused_title: "Window".into(),
-            projection_label: "ORTHO".into(),
-            overview: false,
-            window_count: 2,
-            notice: None,
-        };
         let title = TitleBarModel {
             window_id: 1,
             title: "Tiny".into(),
@@ -2519,11 +2002,9 @@ mod tests {
             (-10.0, -5.0),
             (f32::NAN, f32::INFINITY),
         ] {
-            assert_valid_draw_list(&build_status_bar(&status, w, &theme));
             assert_valid_draw_list(&build_title_bar(&title, w, &theme));
             assert_valid_draw_list(&build_minimap(&minimap, (w, h), &theme));
             assert_valid_draw_list(&build_palette(&palette, (w, h), &theme));
-            assert_valid_draw_list(&build_window_frame(w, h, true, true, &theme));
         }
     }
 
@@ -2677,65 +2158,6 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_notice_pill_sits_left_of_the_mode_pills_without_overlap() {
-        let theme = ThemeTokens::dark();
-        let mut model = StatusBarModel {
-            output_name: "DP-1".into(),
-            workspaces: vec![(1, "code".into(), true), (2, "term".into(), false)],
-            focused_title: "a long focused window title for the centre".into(),
-            projection_label: "3D".into(),
-            overview: false,
-            window_count: 3,
-            notice: Some(("shader error: stage_quad.wgsl".into(), [1.0, 0.3, 0.2, 1.0])),
-        };
-        for width in [1920.0, 1280.0, 900.0, 640.0, 420.0] {
-            let dl = build_status_bar_ext(&model, &[], width, &theme);
-            assert_valid_draw_list(&dl);
-            let notice = dl
-                .texts
-                .iter()
-                .find(|t| t.text == "shader error: stage_quad.wgsl")
-                .unwrap_or_else(|| panic!("{width}: notice text missing"));
-            let pill = dl
-                .rects
-                .iter()
-                .find(|r| r.border == [1.0, 0.3, 0.2, 1.0])
-                .unwrap_or_else(|| panic!("{width}: notice pill missing"))
-                .rect;
-            assert!(notice.pos[0] >= pill[0] && notice.pos[0] < pill[0] + pill[2]);
-            let proj = dl
-                .hit_boxes
-                .iter()
-                .find(|h| h.id == "toggle_projection")
-                .expect("projection pill")
-                .rect;
-            assert!(
-                pill[0] + pill[2] <= proj[0] + 1e-3,
-                "{width}: {pill:?} vs {proj:?}"
-            );
-            for hb in &dl.hit_boxes {
-                assert!(
-                    !rects_overlap(pill, hb.rect),
-                    "{width}: {pill:?} overlaps {hb:?}"
-                );
-            }
-            for r in &dl.rects {
-                if r.rect != pill && r.rect != dl.rects[0].rect {
-                    assert!(
-                        !rects_overlap(pill, r.rect),
-                        "{width}: {pill:?} overlaps {r:?}"
-                    );
-                }
-            }
-        }
-        // Blank notices draw nothing.
-        model.notice = Some(("   ".into(), [1.0, 0.0, 0.0, 1.0]));
-        let blank = build_status_bar_ext(&model, &[], 1280.0, &theme);
-        model.notice = None;
-        assert_eq!(blank, build_status_bar_ext(&model, &[], 1280.0, &theme));
-    }
-
-    #[test]
     fn chrome_models_and_layout_types_round_trip_through_json() {
         fn round_trip<T>(v: &T)
         where
@@ -2745,15 +2167,6 @@ mod tests {
             let back: T = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(&back, v, "{json}");
         }
-        round_trip(&StatusBarModel {
-            output_name: "DP-1".into(),
-            workspaces: vec![(1, "a".into(), true)],
-            focused_title: "t".into(),
-            projection_label: "3D".into(),
-            overview: true,
-            window_count: 2,
-            notice: Some(("n".into(), [0.5, 0.25, 1.0, 1.0])),
-        });
         round_trip(&TitleBarModel {
             window_id: 9,
             title: "shell".into(),
@@ -2794,12 +2207,6 @@ mod tests {
         // A model missing newer fields still parses (all `#[serde(default)]`).
         let old: PerfHudModel = serde_json::from_str(r#"{"fps": 30.0}"#).expect("partial");
         assert_eq!(old.fps, 30.0);
-        let bar: StatusBarModel = serde_json::from_str(
-            r#"{"output_name":"o","workspaces":[],"focused_title":"","projection_label":"",
-                "overview":false,"window_count":0}"#,
-        )
-        .expect("no notice field");
-        assert_eq!(bar.notice, None);
     }
 
     #[test]

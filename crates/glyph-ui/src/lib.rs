@@ -21,10 +21,9 @@ pub mod template;
 pub mod theme;
 
 pub use chrome::{
-    build_empty_viewport_cue, build_minimap, build_perf_hud, build_status_bar,
-    build_status_bar_ext, build_title_bar, build_window_frame, EmptyViewportCueModel, MinimapModel,
-    MinimapWindow, MinimapWorkspace, PerfHudModel, StatusBarModel, TitleBarModel,
-    EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID, EMPTY_VIEWPORT_SPAWN_HIT_ID,
+    build_empty_viewport_cue, build_minimap, build_perf_hud, build_title_bar,
+    EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, PerfHudModel,
+    TitleBarModel, EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID, EMPTY_VIEWPORT_SPAWN_HIT_ID,
 };
 pub use context_menu::{
     build_context_menu, context_menu_rect, context_menu_size, parse_context_menu_hit,
@@ -66,8 +65,8 @@ pub use palette::{
     PALETTE_MAX_WIDTH, PALETTE_MIN_HEIGHT, PALETTE_MIN_WIDTH,
 };
 pub use plugin_wire::{
-    validate_draw_list, MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput,
-    WindowFrameInput, MAX_PLUGIN_CLIPS,
+    validate_draw_list, MinimapInput, MinimapInputRef, PaletteInput, PaletteInputRef, PerfHudInput,
+    PerfHudInputRef, TitleBarInput, TitleBarInputRef, MAX_PLUGIN_CLIPS,
 };
 pub use scroll::{
     paint_scrollbar, ScrollAnchor, ScrollConfig, ScrollState, DEFAULT_LINE_HEIGHT_PX,

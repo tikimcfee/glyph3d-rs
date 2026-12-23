@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::chrome::{MinimapModel, PerfHudModel, StatusBarModel, TitleBarModel};
+use crate::chrome::{MinimapModel, PerfHudModel, TitleBarModel};
 use crate::draw::{UiDrawList, UiRect, UiText};
 use crate::palette::PaletteModel;
 use crate::theme::ThemeTokens;
@@ -37,20 +37,20 @@ pub const MAX_PLUGIN_HIT_ID_BYTES: usize = 256;
 /// Valid corner bitmask (`0` = all corners, bits `1=BL, 2=BR, 4=TR, 8=TL`).
 pub const MAX_PLUGIN_CORNER_MASK: u32 = 0b1111;
 
-/// Input payload for `OP_UI_STATUS_BAR`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StatusBarInput {
-    pub model: StatusBarModel,
-    pub width: f32,
-    pub theme: ThemeTokens,
-}
-
 /// Input payload for `OP_UI_TITLE_BAR`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TitleBarInput {
     pub model: TitleBarModel,
     pub width: f32,
     pub theme: ThemeTokens,
+}
+
+/// Borrowing encoder matching [`TitleBarInput`] field for field (avoids cloning models on host).
+#[derive(Serialize)]
+pub struct TitleBarInputRef<'a> {
+    pub model: &'a TitleBarModel,
+    pub width: f32,
+    pub theme: &'a ThemeTokens,
 }
 
 /// Input payload for `OP_UI_MINIMAP`.
@@ -61,12 +61,28 @@ pub struct MinimapInput {
     pub theme: ThemeTokens,
 }
 
+/// Borrowing encoder matching [`MinimapInput`] field for field.
+#[derive(Serialize)]
+pub struct MinimapInputRef<'a> {
+    pub model: &'a MinimapModel,
+    pub size: (f32, f32),
+    pub theme: &'a ThemeTokens,
+}
+
 /// Input payload for `OP_UI_PALETTE`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PaletteInput {
     pub model: PaletteModel,
     pub size: (f32, f32),
     pub theme: ThemeTokens,
+}
+
+/// Borrowing encoder matching [`PaletteInput`] field for field.
+#[derive(Serialize)]
+pub struct PaletteInputRef<'a> {
+    pub model: &'a PaletteModel,
+    pub size: (f32, f32),
+    pub theme: &'a ThemeTokens,
 }
 
 /// Input payload for `OP_UI_PERF_HUD`.
@@ -77,14 +93,12 @@ pub struct PerfHudInput {
     pub theme: ThemeTokens,
 }
 
-/// Input payload for `OP_UI_WINDOW_FRAME`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WindowFrameInput {
-    pub width: f32,
-    pub height: f32,
-    pub focused: bool,
-    pub urgent: bool,
-    pub theme: ThemeTokens,
+/// Borrowing encoder matching [`PerfHudInput`] field for field.
+#[derive(Serialize)]
+pub struct PerfHudInputRef<'a> {
+    pub model: &'a PerfHudModel,
+    pub output_size: (f32, f32),
+    pub theme: &'a ThemeTokens,
 }
 
 fn validate_rect(r: &UiRect, label: &str) -> Result<(), String> {
@@ -254,7 +268,7 @@ pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chrome::{build_status_bar, build_title_bar, MinimapWindow, MinimapWorkspace};
+    use crate::chrome::{build_title_bar, MinimapWindow, MinimapWorkspace};
     use crate::draw::{UiHitBox, UiRect, UiText};
     use serde::de::DeserializeOwned;
 
@@ -265,18 +279,6 @@ mod tests {
         let json = serde_json::to_string(v).expect("serialize");
         let back: T = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(&back, v, "round trip through {json}");
-    }
-
-    fn status_model() -> StatusBarModel {
-        StatusBarModel {
-            output_name: "DP-1".into(),
-            workspaces: vec![(1, "main".into(), true), (2, "logs".into(), false)],
-            focused_title: "wall — glyph".into(),
-            projection_label: "ortho".into(),
-            overview: true,
-            window_count: 3,
-            notice: Some(("2 probes".into(), [0.98, 0.72, 0.28, 1.0])),
-        }
     }
 
     fn title_model() -> TitleBarModel {
@@ -293,13 +295,8 @@ mod tests {
     }
 
     #[test]
-    fn all_six_inputs_round_trip_through_json() {
+    fn all_four_inputs_round_trip_through_json() {
         let theme = ThemeTokens::warm();
-        round_trip(&StatusBarInput {
-            model: status_model(),
-            width: 1920.0,
-            theme: theme.clone(),
-        });
         round_trip(&TitleBarInput {
             model: title_model(),
             width: 640.5,
@@ -352,30 +349,12 @@ mod tests {
                 ..PerfHudModel::default()
             },
             output_size: (2560.0, 1440.0),
-            theme: theme.clone(),
-        });
-        round_trip(&WindowFrameInput {
-            width: 800.0,
-            height: 600.0,
-            focused: true,
-            urgent: true,
             theme,
         });
     }
 
     #[test]
     fn input_field_names_are_the_wire_contract() {
-        let v = serde_json::to_value(WindowFrameInput {
-            width: 1.0,
-            height: 2.0,
-            focused: false,
-            urgent: true,
-            theme: ThemeTokens::dark(),
-        })
-        .unwrap();
-        for key in ["width", "height", "focused", "urgent", "theme"] {
-            assert!(v.get(key).is_some(), "missing {key}");
-        }
         let v = serde_json::to_value(PerfHudInput {
             model: PerfHudModel::default(),
             output_size: (3.0, 4.0),
@@ -383,7 +362,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v["output_size"], serde_json::json!([3.0, 4.0]));
-        assert!(serde_json::from_str::<StatusBarInput>(r#"{"width": 1.0}"#).is_err());
+        assert!(serde_json::from_str::<TitleBarInput>(r#"{"width": 1.0}"#).is_err());
     }
 
     fn rect() -> UiRect {
@@ -426,9 +405,6 @@ mod tests {
         validate_draw_list(&UiDrawList::new(0.0, 0.0)).unwrap();
         validate_draw_list(&UiDrawList::new(MAX_PLUGIN_CANVAS_PX, MAX_PLUGIN_CANVAS_PX)).unwrap();
         let theme = ThemeTokens::dark();
-        let sb = build_status_bar(&status_model(), 1920.0, &theme);
-        assert!(!sb.rects.is_empty() && !sb.texts.is_empty());
-        validate_draw_list(&sb).unwrap();
         let tb = build_title_bar(&title_model(), 640.0, &theme);
         assert!(!tb.hit_boxes.is_empty());
         validate_draw_list(&tb).unwrap();

@@ -38,11 +38,10 @@ pub const MAX_PLUGIN_NAME_BYTES: usize = 128;
 
 /// Explicit wire schema version for `glyph_ui::plugin_wire` + `UiDrawList` payloads.
 /// Bump whenever any request/response struct field changes so old plugins fail at descriptor check.
-pub const UI_CHROME_WIRE_VERSION: u32 = 1;
+pub const UI_CHROME_WIRE_VERSION: u32 = 2;
 
 /// Canonical versioned schema tag for `PLUGIN_KIND_UI_CHROME`.
-pub const UI_CHROME_SCHEMA_TAG: &str =
-    "glyph-ui-chrome:wire=1:status_bar,title_bar,minimap,palette,perf_hud,window_frame";
+pub const UI_CHROME_SCHEMA_TAG: &str = "glyph-ui-chrome:wire=2:title_bar,minimap,palette,perf_hud";
 
 /// Deterministic 64-bit FNV-1a hash used to stamp schema compatibility at compile time.
 #[must_use]
@@ -79,8 +78,6 @@ pub const RC_WRITE_ERR: i32 = 4;
 /// Return code: plugin caught a Rust panic before crossing `extern "C"`.
 pub const RC_PANIC: i32 = -2;
 
-/// Operation code: build top/bottom status bar `UiDrawList`.
-pub const OP_UI_STATUS_BAR: u32 = 1;
 /// Operation code: build window titlebar `UiDrawList`.
 pub const OP_UI_TITLE_BAR: u32 = 2;
 /// Operation code: build workspace minimap `UiDrawList`.
@@ -89,19 +86,15 @@ pub const OP_UI_MINIMAP: u32 = 3;
 pub const OP_UI_PALETTE: u32 = 4;
 /// Operation code: build performance HUD card `UiDrawList`.
 pub const OP_UI_PERF_HUD: u32 = 5;
-/// Operation code: build decorative window frame `UiDrawList`.
-pub const OP_UI_WINDOW_FRAME: u32 = 6;
 
 /// Typed operation selector for `PLUGIN_KIND_UI_CHROME`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum UiPluginOp {
-    StatusBar = OP_UI_STATUS_BAR,
     TitleBar = OP_UI_TITLE_BAR,
     Minimap = OP_UI_MINIMAP,
     Palette = OP_UI_PALETTE,
     PerfHud = OP_UI_PERF_HUD,
-    WindowFrame = OP_UI_WINDOW_FRAME,
 }
 
 impl UiPluginOp {
@@ -109,12 +102,10 @@ impl UiPluginOp {
     #[must_use]
     pub const fn from_u32(raw: u32) -> Option<Self> {
         match raw {
-            OP_UI_STATUS_BAR => Some(Self::StatusBar),
             OP_UI_TITLE_BAR => Some(Self::TitleBar),
             OP_UI_MINIMAP => Some(Self::Minimap),
             OP_UI_PALETTE => Some(Self::Palette),
             OP_UI_PERF_HUD => Some(Self::PerfHud),
-            OP_UI_WINDOW_FRAME => Some(Self::WindowFrame),
             _ => None,
         }
     }
@@ -129,12 +120,10 @@ impl UiPluginOp {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::StatusBar => "status_bar",
             Self::TitleBar => "title_bar",
             Self::Minimap => "minimap",
             Self::Palette => "palette",
             Self::PerfHud => "perf_hud",
-            Self::WindowFrame => "window_frame",
         }
     }
 }
@@ -289,17 +278,17 @@ mod tests {
     #[test]
     fn ui_plugin_op_roundtrips() {
         for op in [
-            UiPluginOp::StatusBar,
             UiPluginOp::TitleBar,
             UiPluginOp::Minimap,
             UiPluginOp::Palette,
             UiPluginOp::PerfHud,
-            UiPluginOp::WindowFrame,
         ] {
             assert_eq!(UiPluginOp::from_u32(op.as_u32()), Some(op));
             assert!(!op.as_str().is_empty());
         }
         assert_eq!(UiPluginOp::from_u32(0), None);
+        assert_eq!(UiPluginOp::from_u32(1), None);
+        assert_eq!(UiPluginOp::from_u32(6), None);
         assert_eq!(UiPluginOp::from_u32(999), None);
     }
 

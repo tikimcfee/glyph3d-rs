@@ -1072,7 +1072,7 @@ pub fn parse_hud_hit_action(hit_id: &str) -> Option<WmAction> {
 
 #[cfg(test)]
 mod tests {
-    use glyph_ui::{build_status_bar, StatusBarModel, ThemeTokens};
+    use glyph_ui::{build_minimap, MinimapModel, MinimapWorkspace, ThemeTokens};
     use glyph_wm::{Direction, Side, WindowSpec};
 
     use super::*;
@@ -1598,17 +1598,18 @@ mod tests {
             .expect("open w2");
 
         let theme = ThemeTokens::default();
-        let bar_dl = build_status_bar(
-            &StatusBarModel {
-                output_name: "out-1".to_owned(),
-                workspaces: vec![(ws_id.0, "1".to_owned(), true)],
-                focused_title: "term-2".to_owned(),
-                projection_label: "Ortho".to_owned(),
-                overview: false,
-                window_count: 2,
-                notice: None,
+        let bar_dl = build_minimap(
+            &MinimapModel {
+                workspaces: vec![MinimapWorkspace {
+                    workspace_id: ws_id.0,
+                    name: "1".to_owned(),
+                    active: true,
+                    view_offset: 0.0,
+                    view_width: viewport.0,
+                    windows: Vec::new(),
+                }],
             },
-            viewport.0,
+            (viewport.0, 28.0),
             &theme,
         );
         let bar_height = bar_dl.size.1;
@@ -1667,14 +1668,14 @@ mod tests {
             (s, SurfaceInput::PointerMotion { .. }) if s == s2
         ));
 
-        // 3. Move onto top status bar workspace pill -> HUD wins and emits PointerLeave for s2!
-        let ws_hit_id = format!("ws:{}", ws_id.0);
+        // 3. Move onto top HUD minimap workspace strip -> HUD wins and emits PointerLeave for s2!
+        let ws_hit_id = format!("minimap:ws:{}", ws_id.0);
         let ws_hb = hud[0]
             .draw_list
             .hit_boxes
             .iter()
             .find(|hb| hb.id == ws_hit_id)
-            .expect("status bar must emit ws:<id> hitbox");
+            .expect("minimap must emit minimap:ws:<id> hitbox");
         let ws_center = Vec2::new(
             ws_hb.rect[0] + ws_hb.rect[2] * 0.5,
             ws_hb.rect[1] + ws_hb.rect[3] * 0.5,

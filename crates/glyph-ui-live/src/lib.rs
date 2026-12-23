@@ -13,20 +13,13 @@ use glyph_plugin_abi::{
     PLUGIN_ABI_VERSION, PLUGIN_KIND_UI_CHROME, RC_BAD_OP, RC_DECODE_ERR, RC_OK, RC_PANIC,
     RC_WRITE_ERR, UI_CHROME_SCHEMA_HASH,
 };
-use glyph_ui::plugin_wire::{
-    MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput, WindowFrameInput,
-};
+use glyph_ui::plugin_wire::{MinimapInput, PaletteInput, PerfHudInput, TitleBarInput};
 
 const PLUGIN_NAME: &[u8] = b"glyph-ui-live";
 
 /// Pure Rust dispatch helper invoked by [`glyph_plugin_invoke`] and unit tests.
 pub fn dispatch_ui_op(op: u32, input: &[u8]) -> Result<Vec<u8>, (i32, String)> {
     let dl = match glyph_plugin_abi::UiPluginOp::from_u32(op) {
-        Some(glyph_plugin_abi::UiPluginOp::StatusBar) => {
-            let req: StatusBarInput = serde_json::from_slice(input)
-                .map_err(|e| (RC_DECODE_ERR, format!("status_bar decode: {e}")))?;
-            glyph_ui::build_status_bar(&req.model, req.width, &req.theme)
-        }
         Some(glyph_plugin_abi::UiPluginOp::TitleBar) => {
             let req: TitleBarInput = serde_json::from_slice(input)
                 .map_err(|e| (RC_DECODE_ERR, format!("title_bar decode: {e}")))?;
@@ -46,11 +39,6 @@ pub fn dispatch_ui_op(op: u32, input: &[u8]) -> Result<Vec<u8>, (i32, String)> {
             let req: PerfHudInput = serde_json::from_slice(input)
                 .map_err(|e| (RC_DECODE_ERR, format!("perf_hud decode: {e}")))?;
             glyph_ui::build_perf_hud(&req.model, req.output_size, &req.theme)
-        }
-        Some(glyph_plugin_abi::UiPluginOp::WindowFrame) => {
-            let req: WindowFrameInput = serde_json::from_slice(input)
-                .map_err(|e| (RC_DECODE_ERR, format!("window_frame decode: {e}")))?;
-            glyph_ui::build_window_frame(req.width, req.height, req.focused, req.urgent, &req.theme)
         }
         None => {
             #[cfg(test)]
@@ -157,21 +145,9 @@ mod tests {
     use super::*;
     use glyph_plugin_abi::{validate_descriptor_fields, UiPluginOp, OP_UI_PALETTE};
     use glyph_ui::{
-        MinimapModel, MinimapWindow, MinimapWorkspace, PaletteModel, PerfHudModel, StatusBarModel,
-        ThemeTokens, TitleBarModel, UiDrawList,
+        MinimapModel, MinimapWindow, MinimapWorkspace, PaletteModel, PerfHudModel, ThemeTokens,
+        TitleBarModel, UiDrawList,
     };
-
-    fn status_model() -> StatusBarModel {
-        StatusBarModel {
-            output_name: "out-1".into(),
-            workspaces: vec![(1, "main".into(), true), (2, "logs".into(), false)],
-            focused_title: "shell — editor".into(),
-            projection_label: "ortho".into(),
-            overview: false,
-            window_count: 3,
-            notice: Some(("reloaded".into(), [0.2, 0.8, 0.3, 1.0])),
-        }
-    }
 
     fn title_model() -> TitleBarModel {
         TitleBarModel {
@@ -248,16 +224,6 @@ mod tests {
         let theme = ThemeTokens::default();
         vec![
             (
-                UiPluginOp::StatusBar,
-                serde_json::to_vec(&StatusBarInput {
-                    model: status_model(),
-                    width: 1600.0,
-                    theme: theme.clone(),
-                })
-                .unwrap(),
-                glyph_ui::build_status_bar(&status_model(), 1600.0, &theme),
-            ),
-            (
                 UiPluginOp::TitleBar,
                 serde_json::to_vec(&TitleBarInput {
                     model: title_model(),
@@ -296,18 +262,6 @@ mod tests {
                 })
                 .unwrap(),
                 glyph_ui::build_perf_hud(&perf_model(), (1600.0, 1000.0), &theme),
-            ),
-            (
-                UiPluginOp::WindowFrame,
-                serde_json::to_vec(&WindowFrameInput {
-                    width: 800.0,
-                    height: 600.0,
-                    focused: true,
-                    urgent: true,
-                    theme: theme.clone(),
-                })
-                .unwrap(),
-                glyph_ui::build_window_frame(800.0, 600.0, true, true, &theme),
             ),
         ]
     }
@@ -357,9 +311,9 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_matches_builtin_for_all_six_ops() {
+    fn dispatch_matches_builtin_for_all_four_ops() {
         let cases = cases();
-        assert_eq!(cases.len(), 6);
+        assert_eq!(cases.len(), 4);
         for (op, input, expected) in cases {
             assert!(
                 !expected.rects.is_empty(),
@@ -376,8 +330,10 @@ mod tests {
     #[test]
     fn dispatch_rejects_unknown_op_and_bad_json() {
         assert_eq!(dispatch_ui_op(0, b"{}").unwrap_err().0, RC_BAD_OP);
+        assert_eq!(dispatch_ui_op(1, b"{}").unwrap_err().0, RC_BAD_OP);
+        assert_eq!(dispatch_ui_op(6, b"{}").unwrap_err().0, RC_BAD_OP);
         assert_eq!(dispatch_ui_op(99, b"{}").unwrap_err().0, RC_BAD_OP);
-        for op in 1..=6 {
+        for op in 2..=5 {
             assert_eq!(
                 dispatch_ui_op(op, b"{not json").unwrap_err().0,
                 RC_DECODE_ERR
@@ -396,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn c_abi_roundtrip_matches_builtin_for_all_six_ops() {
+    fn c_abi_roundtrip_matches_builtin_for_all_four_ops() {
         for (op, input, expected) in cases() {
             let (rc, out, err) = call(op.as_u32(), input.as_ptr(), input.len(), sink_accept);
             assert_eq!(rc, RC_OK, "{}: {err}", op.as_str());

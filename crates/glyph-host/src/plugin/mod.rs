@@ -41,11 +41,9 @@ use std::time::Instant;
 use glyph_plugin_abi::{ByteSlicePlugin, UiPluginOp};
 use glyph_ui::{
     build_minimap, build_palette, build_perf_hud, build_title_bar, validate_draw_list,
-    MinimapModel, PaletteModel, PerfHudModel, StatusBarModel, ThemeTokens, TitleBarModel,
-    UiDrawList,
+    MinimapInputRef, MinimapModel, MinimapWindow, MinimapWorkspace, PaletteInputRef, PaletteModel,
+    PerfHudInputRef, PerfHudModel, ThemeTokens, TitleBarInputRef, TitleBarModel, UiDrawList,
 };
-#[cfg(test)]
-use glyph_ui::{build_status_bar, build_window_frame};
 use serde::{Deserialize, Serialize};
 use term_session::fs_watch::PathWatcher;
 
@@ -452,24 +450,6 @@ impl UiPluginHost {
         });
     }
 
-    /// Build the status bar via the active plugin (with automatic rollback) or built-in `glyph-ui`.
-    #[cfg(test)]
-    pub(crate) fn build_status_bar(
-        &mut self,
-        model: &StatusBarModel,
-        width: f32,
-        theme: &ThemeTokens,
-    ) -> UiDrawList {
-        let input = wire::StatusBar {
-            model,
-            width,
-            theme,
-        };
-        self.build_via(UiPluginOp::StatusBar, &input, || {
-            build_status_bar(model, width, theme)
-        })
-    }
-
     /// Build a window titlebar via the active plugin (with automatic rollback) or built-in `glyph-ui`.
     pub fn build_title_bar(
         &mut self,
@@ -477,7 +457,7 @@ impl UiPluginHost {
         width: f32,
         theme: &ThemeTokens,
     ) -> UiDrawList {
-        let input = wire::TitleBar {
+        let input = TitleBarInputRef {
             model,
             width,
             theme,
@@ -494,7 +474,7 @@ impl UiPluginHost {
         size: (f32, f32),
         theme: &ThemeTokens,
     ) -> UiDrawList {
-        let input = wire::Minimap { model, size, theme };
+        let input = MinimapInputRef { model, size, theme };
         self.build_via(UiPluginOp::Minimap, &input, || {
             build_minimap(model, size, theme)
         })
@@ -507,7 +487,7 @@ impl UiPluginHost {
         size: (f32, f32),
         theme: &ThemeTokens,
     ) -> UiDrawList {
-        let input = wire::Palette { model, size, theme };
+        let input = PaletteInputRef { model, size, theme };
         self.build_via(UiPluginOp::Palette, &input, || {
             build_palette(model, size, theme)
         })
@@ -520,35 +500,13 @@ impl UiPluginHost {
         output_size: (f32, f32),
         theme: &ThemeTokens,
     ) -> UiDrawList {
-        let input = wire::PerfHud {
+        let input = PerfHudInputRef {
             model,
             output_size,
             theme,
         };
         self.build_via(UiPluginOp::PerfHud, &input, || {
             build_perf_hud(model, output_size, theme)
-        })
-    }
-
-    /// Build a decorative window frame via the active plugin (with automatic rollback) or built-in `glyph-ui`.
-    #[cfg(test)]
-    pub(crate) fn build_window_frame(
-        &mut self,
-        width: f32,
-        height: f32,
-        focused: bool,
-        urgent: bool,
-        theme: &ThemeTokens,
-    ) -> UiDrawList {
-        let input = wire::WindowFrame {
-            width,
-            height,
-            focused,
-            urgent,
-            theme,
-        };
-        self.build_via(UiPluginOp::WindowFrame, &input, || {
-            build_window_frame(width, height, focused, urgent, theme)
         })
     }
 }
@@ -559,60 +517,6 @@ impl Drop for UiPluginHost {
         if self.staged {
             unix_loader::remove_staging_dir();
         }
-    }
-}
-
-/// Borrowing serializers matching `glyph_ui::plugin_wire::*Input` field for field, so the plugin
-/// path encodes without cloning models (tests assert they decode as the owned wire types).
-mod wire {
-    use super::{
-        MinimapModel, PaletteModel, PerfHudModel, StatusBarModel, ThemeTokens, TitleBarModel,
-    };
-    use serde::Serialize;
-
-    #[derive(Serialize)]
-    pub(super) struct StatusBar<'a> {
-        pub model: &'a StatusBarModel,
-        pub width: f32,
-        pub theme: &'a ThemeTokens,
-    }
-
-    #[derive(Serialize)]
-    pub(super) struct TitleBar<'a> {
-        pub model: &'a TitleBarModel,
-        pub width: f32,
-        pub theme: &'a ThemeTokens,
-    }
-
-    #[derive(Serialize)]
-    pub(super) struct Minimap<'a> {
-        pub model: &'a MinimapModel,
-        pub size: (f32, f32),
-        pub theme: &'a ThemeTokens,
-    }
-
-    #[derive(Serialize)]
-    pub(super) struct Palette<'a> {
-        pub model: &'a PaletteModel,
-        pub size: (f32, f32),
-        pub theme: &'a ThemeTokens,
-    }
-
-    #[derive(Serialize)]
-    pub(super) struct PerfHud<'a> {
-        pub model: &'a PerfHudModel,
-        pub output_size: (f32, f32),
-        pub theme: &'a ThemeTokens,
-    }
-
-    #[cfg(test)]
-    #[derive(Serialize)]
-    pub(super) struct WindowFrame<'a> {
-        pub width: f32,
-        pub height: f32,
-        pub focused: bool,
-        pub urgent: bool,
-        pub theme: &'a ThemeTokens,
     }
 }
 
@@ -641,15 +545,6 @@ fn call_plugin(
 /// Run the three canned smoke invocations a candidate must pass before it is installed.
 fn smoke_test(backend: &dyn ByteSlicePlugin) -> Result<(), String> {
     let theme = ThemeTokens::default();
-    let status = StatusBarModel {
-        output_name: "smoke-output".into(),
-        workspaces: vec![(1, "one".into(), true), (2, "two".into(), false)],
-        focused_title: "smoke window".into(),
-        projection_label: "ortho".into(),
-        overview: false,
-        window_count: 2,
-        notice: Some(("smoke notice".into(), [0.3, 0.8, 0.4, 1.0])),
-    };
     let title = TitleBarModel {
         window_id: 1,
         title: "smoke tab".into(),
@@ -659,6 +554,21 @@ fn smoke_test(backend: &dyn ByteSlicePlugin) -> Result<(), String> {
         tabs: vec![(1, "smoke tab".into(), true), (2, "other".into(), false)],
         status_badge: Some(("3".into(), [0.9, 0.5, 0.1, 1.0])),
         leading_inset: 0.0,
+    };
+    let minimap = MinimapModel {
+        workspaces: vec![MinimapWorkspace {
+            workspace_id: 1,
+            name: "smoke".into(),
+            active: true,
+            view_offset: 0.0,
+            view_width: 1280.0,
+            windows: vec![MinimapWindow {
+                window_id: 1,
+                rect: [0.0, 0.0, 640.0, 480.0],
+                focused: true,
+                urgent: false,
+            }],
+        }],
     };
     let perf = PerfHudModel {
         fps: 60.0,
@@ -672,24 +582,24 @@ fn smoke_test(backend: &dyn ByteSlicePlugin) -> Result<(), String> {
     };
     let cases: [(UiPluginOp, serde_json::Result<Vec<u8>>); 3] = [
         (
-            UiPluginOp::StatusBar,
-            serde_json::to_vec(&wire::StatusBar {
-                model: &status,
-                width: 1280.0,
-                theme: &theme,
-            }),
-        ),
-        (
             UiPluginOp::TitleBar,
-            serde_json::to_vec(&wire::TitleBar {
+            serde_json::to_vec(&TitleBarInputRef {
                 model: &title,
                 width: 640.0,
                 theme: &theme,
             }),
         ),
         (
+            UiPluginOp::Minimap,
+            serde_json::to_vec(&MinimapInputRef {
+                model: &minimap,
+                size: (240.0, 96.0),
+                theme: &theme,
+            }),
+        ),
+        (
             UiPluginOp::PerfHud,
-            serde_json::to_vec(&wire::PerfHud {
+            serde_json::to_vec(&PerfHudInputRef {
                 model: &perf,
                 output_size: (1280.0, 800.0),
                 theme: &theme,
@@ -794,13 +704,10 @@ mod unix_loader;
 mod tests {
     use super::*;
     use glyph_plugin_abi::{
-        PluginCallError, OP_UI_PALETTE, OP_UI_STATUS_BAR, PLUGIN_ABI_MAGIC, RC_PANIC,
+        PluginCallError, OP_UI_PALETTE, OP_UI_TITLE_BAR, PLUGIN_ABI_MAGIC, RC_PANIC,
         UI_CHROME_SCHEMA_HASH,
     };
-    use glyph_ui::{
-        MinimapInput, MinimapWindow, MinimapWorkspace, PaletteInput, PerfHudInput, StatusBarInput,
-        TitleBarInput, WindowFrameInput,
-    };
+    use glyph_ui::{MinimapInput, PaletteInput, PerfHudInput, TitleBarInput};
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     use std::sync::atomic::AtomicUsize;
@@ -848,18 +755,6 @@ mod tests {
     }
 
     // ── Canned models ──────────────────────────────────────────────────────────
-
-    fn status_model() -> StatusBarModel {
-        StatusBarModel {
-            output_name: "out-1".into(),
-            workspaces: vec![(1, "main".into(), true), (2, "logs".into(), false)],
-            focused_title: "editor".into(),
-            projection_label: "ortho".into(),
-            window_count: 2,
-            notice: Some(("hi".into(), [0.2, 0.8, 0.3, 1.0])),
-            ..StatusBarModel::default()
-        }
-    }
 
     fn title_model() -> TitleBarModel {
         TitleBarModel {
@@ -929,13 +824,9 @@ mod tests {
         }
     }
 
-    /// Build all six surfaces through `host` and compare each with the built-in builder.
-    fn assert_all_six_match_builtin(host: &mut UiPluginHost) {
+    /// Build all four surfaces through `host` and compare each with the built-in builder.
+    fn assert_all_four_match_builtin(host: &mut UiPluginHost) {
         let theme = ThemeTokens::default();
-        assert_eq!(
-            host.build_status_bar(&status_model(), 1600.0, &theme),
-            build_status_bar(&status_model(), 1600.0, &theme)
-        );
         assert_eq!(
             host.build_title_bar(&title_model(), 800.0, &theme),
             build_title_bar(&title_model(), 800.0, &theme)
@@ -952,10 +843,6 @@ mod tests {
             host.build_perf_hud(&perf_model(), (1600.0, 1000.0), &theme),
             build_perf_hud(&perf_model(), (1600.0, 1000.0), &theme)
         );
-        assert_eq!(
-            host.build_window_frame(800.0, 600.0, true, false, &theme),
-            build_window_frame(800.0, 600.0, true, false, &theme)
-        );
     }
 
     // ── In-process mock backends ──────────────────────────────────────────────
@@ -964,10 +851,6 @@ mod tests {
     fn faithful(op: u32, input: &[u8]) -> Result<Vec<u8>, PluginCallError> {
         let bad = |e: serde_json::Error| PluginCallError::new(2, e.to_string());
         let dl = match UiPluginOp::from_u32(op) {
-            Some(UiPluginOp::StatusBar) => {
-                let r: StatusBarInput = serde_json::from_slice(input).map_err(bad)?;
-                build_status_bar(&r.model, r.width, &r.theme)
-            }
             Some(UiPluginOp::TitleBar) => {
                 let r: TitleBarInput = serde_json::from_slice(input).map_err(bad)?;
                 build_title_bar(&r.model, r.width, &r.theme)
@@ -983,10 +866,6 @@ mod tests {
             Some(UiPluginOp::PerfHud) => {
                 let r: PerfHudInput = serde_json::from_slice(input).map_err(bad)?;
                 build_perf_hud(&r.model, r.output_size, &r.theme)
-            }
-            Some(UiPluginOp::WindowFrame) => {
-                let r: WindowFrameInput = serde_json::from_slice(input).map_err(bad)?;
-                build_window_frame(r.width, r.height, r.focused, r.urgent, &r.theme)
             }
             None => return Err(PluginCallError::new(1, "bad op")),
         };
@@ -1195,7 +1074,7 @@ pub extern "C" fn glyph_plugin_invoke(
         let st = host.status();
         assert!(!st.loaded && st.using_builtin_fallback);
         assert_eq!(st.gen, 0);
-        assert_all_six_match_builtin(&mut host);
+        assert_all_four_match_builtin(&mut host);
     }
 
     #[test]
@@ -1319,26 +1198,15 @@ pub extern "C" fn glyph_plugin_invoke(
     #[test]
     fn plugin_wire_structs_decode_as_glyph_ui_inputs() {
         let theme = ThemeTokens::default();
-        let s = serde_json::to_vec(&wire::StatusBar {
-            model: &status_model(),
-            width: 10.0,
-            theme: &theme,
-        })
-        .unwrap();
-        let s: StatusBarInput = serde_json::from_slice(&s).unwrap();
-        assert_eq!(
-            (s.model, s.width, s.theme),
-            (status_model(), 10.0, theme.clone())
-        );
-        let t = serde_json::to_vec(&wire::TitleBar {
+        let t = serde_json::to_vec(&TitleBarInputRef {
             model: &title_model(),
             width: 11.0,
             theme: &theme,
         })
         .unwrap();
         let t: TitleBarInput = serde_json::from_slice(&t).unwrap();
-        assert_eq!((t.model, t.width), (title_model(), 11.0));
-        let m = serde_json::to_vec(&wire::Minimap {
+        assert_eq!((t.model, t.width, t.theme), (title_model(), 11.0, theme.clone()));
+        let m = serde_json::to_vec(&MinimapInputRef {
             model: &minimap_model(),
             size: (1.0, 2.0),
             theme: &theme,
@@ -1346,7 +1214,7 @@ pub extern "C" fn glyph_plugin_invoke(
         .unwrap();
         let m: MinimapInput = serde_json::from_slice(&m).unwrap();
         assert_eq!((m.model, m.size), (minimap_model(), (1.0, 2.0)));
-        let p = serde_json::to_vec(&wire::Palette {
+        let p = serde_json::to_vec(&PaletteInputRef {
             model: &palette_model(),
             size: (3.0, 4.0),
             theme: &theme,
@@ -1354,7 +1222,7 @@ pub extern "C" fn glyph_plugin_invoke(
         .unwrap();
         let p: PaletteInput = serde_json::from_slice(&p).unwrap();
         assert_eq!((p.model, p.size), (palette_model(), (3.0, 4.0)));
-        let h = serde_json::to_vec(&wire::PerfHud {
+        let h = serde_json::to_vec(&PerfHudInputRef {
             model: &perf_model(),
             output_size: (5.0, 6.0),
             theme: &theme,
@@ -1362,19 +1230,6 @@ pub extern "C" fn glyph_plugin_invoke(
         .unwrap();
         let h: PerfHudInput = serde_json::from_slice(&h).unwrap();
         assert_eq!((h.model, h.output_size), (perf_model(), (5.0, 6.0)));
-        let f = serde_json::to_vec(&wire::WindowFrame {
-            width: 7.0,
-            height: 8.0,
-            focused: true,
-            urgent: false,
-            theme: &theme,
-        })
-        .unwrap();
-        let f: WindowFrameInput = serde_json::from_slice(&f).unwrap();
-        assert_eq!(
-            (f.width, f.height, f.focused, f.urgent),
-            (7.0, 8.0, true, false)
-        );
     }
 
     /// Locate `libglyph_ui_live.{so,dylib}` next to the test binary, building it fresh when
@@ -1480,21 +1335,21 @@ pub extern "C" fn glyph_plugin_invoke(
         let st = host.status();
         assert!(st.loaded && !st.using_builtin_fallback);
         assert_eq!(st.name.as_deref(), Some("glyph-ui-live"));
-        assert_all_six_match_builtin(&mut host);
+        assert_all_four_match_builtin(&mut host);
         assert!(host.take_runtime_events().is_empty());
 
         // Reload (bare: the last loaded path) is a fresh generation.
         let second = host.load_from_path(None).unwrap();
         assert_eq!((second.gen, second.generations_loaded), (2, 2));
         assert!(unix_loader::staged_entries().is_empty());
-        assert_all_six_match_builtin(&mut host);
+        assert_all_four_match_builtin(&mut host);
 
         let gen = host.reset_to_builtin();
         assert_eq!(gen, 3);
         let st = host.status();
         assert!(!st.loaded && st.using_builtin_fallback && st.name.is_none());
         assert_eq!(st.generations_loaded, 2);
-        assert_all_six_match_builtin(&mut host);
+        assert_all_four_match_builtin(&mut host);
         assert!(host.take_runtime_events().is_empty());
     }
 
@@ -1566,10 +1421,11 @@ pub extern "C" fn glyph_plugin_invoke(
         host.load_backend(mock.clone(), "mock:steady").unwrap();
         let calls_after_smoke = mock.calls();
 
-        let mut huge = status_model();
-        huge.focused_title = "x".repeat(glyph_plugin_abi::MAX_PLUGIN_INPUT_BYTES + 1024);
-        let dl = host.build_status_bar(&huge, 1280.0, &theme);
-        assert_eq!(dl, build_status_bar(&huge, 1280.0, &theme));
+        let mut huge = title_model();
+        huge.tabs.clear();
+        huge.title = "x".repeat(glyph_plugin_abi::MAX_PLUGIN_INPUT_BYTES + 1024);
+        let dl = host.build_title_bar(&huge, 1280.0, &theme);
+        assert_eq!(dl, build_title_bar(&huge, 1280.0, &theme));
         // Plugin was never invoked and never rolled back.
         assert_eq!(mock.calls(), calls_after_smoke);
         assert_eq!(host.active_name(), Some("steady"));
@@ -1599,8 +1455,8 @@ pub extern "C" fn glyph_plugin_invoke(
         let at_load = build_cdylib(
             &dir,
             &CdylibSpec {
-                panic_op: OP_UI_STATUS_BAR,
-                ..good_spec("panic_status", &output)
+                panic_op: OP_UI_TITLE_BAR,
+                ..good_spec("panic_title", &output)
             },
         );
         let err = host.load_from_path(Some(&at_load)).unwrap_err();
@@ -1666,7 +1522,7 @@ pub extern "C" fn glyph_plugin_invoke(
 
         // Fast path: nothing active, nothing invoked.
         let a = Mock::new("a", usize::MAX, Failure::Panic);
-        assert_all_six_match_builtin(&mut host);
+        assert_all_four_match_builtin(&mut host);
 
         host.load_backend(a.clone(), "mock:a").unwrap();
         assert_eq!(a.calls(), 3, "three smoke calls");
@@ -1678,8 +1534,8 @@ pub extern "C" fn glyph_plugin_invoke(
         );
 
         // 4th call on b fails -> rolled back to a, which answers the retry.
-        let dl = host.build_status_bar(&status_model(), 1600.0, &theme);
-        assert_eq!(dl, build_status_bar(&status_model(), 1600.0, &theme));
+        let dl = host.build_title_bar(&title_model(), 1600.0, &theme);
+        assert_eq!(dl, build_title_bar(&title_model(), 1600.0, &theme));
         assert_eq!((b.calls(), a.calls()), (4, 4));
         assert_eq!(host.active_name(), Some("a"));
         let ev = host.take_runtime_events();
@@ -1691,7 +1547,7 @@ pub extern "C" fn glyph_plugin_invoke(
         assert!(ev[0].error.as_deref().unwrap().contains("rolled back to a"));
 
         // a keeps serving; b is gone for good.
-        assert_all_six_match_builtin(&mut host);
+        assert_all_four_match_builtin(&mut host);
         assert_eq!(b.calls(), 4);
 
         // Previous fails too: active (c) and previous (d) both fail -> built-in, two events.
@@ -1746,11 +1602,11 @@ pub extern "C" fn glyph_plugin_invoke(
         let theme = ThemeTokens::default();
         // A 5 KiB window title exceeds MAX_PLUGIN_TEXT_RUN_BYTES (4 KiB) in both the plugin and
         // the built-in builder: host must fall back cleanly WITHOUT rolling back `glyph-ui-live`.
-        let mut long_model = status_model();
-        long_model.focused_title =
-            "T".repeat(glyph_ui::plugin_wire::MAX_PLUGIN_TEXT_RUN_BYTES + 1024);
-        let dl = host.build_status_bar(&long_model, 1280.0, &theme);
-        assert_eq!(dl, build_status_bar(&long_model, 1280.0, &theme));
+        let mut long_model = title_model();
+        long_model.tabs.clear();
+        long_model.title = "T".repeat(glyph_ui::plugin_wire::MAX_PLUGIN_TEXT_RUN_BYTES + 1024);
+        let dl = host.build_title_bar(&long_model, 1280.0, &theme);
+        assert_eq!(dl, build_title_bar(&long_model, 1280.0, &theme));
         assert_eq!(host.active_name(), Some("glyph-ui-live"));
         assert!(host.take_runtime_events().is_empty());
         assert_eq!(host.last_error(), None);
