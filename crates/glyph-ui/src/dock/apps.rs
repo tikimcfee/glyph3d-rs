@@ -4,7 +4,7 @@
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
 use super::{DockListScrollBounds, DockLiveAppEntry, DockViewportBounds};
 use crate::draw::{approx_text_width, clip_to_bounds, join_prefix_str};
-use crate::scroll::{paint_scrollbar, SCROLLBAR_GUTTER_PX};
+use crate::scroll::SCROLLBAR_GUTTER_PX;
 use crate::theme::Color;
 
 /// Height of one resident-app row (name + inline actions on top, status/hooks/fuel below).
@@ -104,15 +104,9 @@ impl Painter<'_> {
                     }
                     self.end_clip();
                     if has_sb {
-                        let _ = paint_scrollbar(
-                            &mut self.dl,
-                            vp,
-                            content_height,
-                            scroll,
-                            self.bounds,
-                            self.theme,
-                            0.28,
-                        );
+                        let _ = self
+                            .canvas
+                            .paint_scrollbar(vp, content_height, scroll, self.theme, 0.28);
                     }
                 }
             }

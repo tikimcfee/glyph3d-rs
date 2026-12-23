@@ -332,7 +332,7 @@ pub fn build_dock_sidebar_with_bounds(
 ) -> (UiDrawList, DockListScrollBounds) {
     let mut dock = Painter::new(model, size, theme);
     if dock.background().is_none() {
-        return (dock.dl, DockListScrollBounds::default());
+        return (dock.canvas.finish(), DockListScrollBounds::default());
     }
     dock.header();
     dock.tab_bar();
@@ -347,7 +347,7 @@ pub fn build_dock_sidebar_with_bounds(
     };
     dock.footer();
     dock.resize_edge();
-    (dock.dl, bounds)
+    (dock.canvas.finish(), bounds)
 }
 
 /// Build the compact vertically centered edge pull-tab shown when the dock sidebar is collapsed.

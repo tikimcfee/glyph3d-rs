@@ -588,6 +588,141 @@ impl ScrollState {
     }
 }
 
+/// Tuning parameters for computing scrollbar track and thumb geometry ([`ScrollbarGeom`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarMetrics {
+    /// Vertical padding inset from the viewport top and bottom edges.
+    pub pad_y: f32,
+    /// Minimum track height (px) when viewport is very short.
+    pub min_track_h: f32,
+    /// Minimum thumb height (px) for legibility/touchability.
+    pub min_thumb_h: f32,
+}
+
+impl ScrollbarMetrics {
+    /// Slim Stage desktop scrollbar metrics.
+    pub const STAGE: Self = Self {
+        pad_y: 4.0,
+        min_track_h: 8.0,
+        min_thumb_h: 20.0,
+    };
+
+    /// Wider touch-friendly scrollbar metrics (e.g. E-Ink / tablet scrub rail).
+    pub const TOUCH: Self = Self {
+        pad_y: 14.0,
+        min_track_h: 40.0,
+        min_thumb_h: 56.0,
+    };
+}
+
+/// Shared vertical track & thumb geometry for a scrollable viewport, usable by both desktop HUD
+/// scrollbars ([`paint_scrollbar`]) and touch-scrubbed scroll rails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarGeom {
+    pub track_y: f32,
+    pub track_h: f32,
+    pub thumb_y: f32,
+    pub thumb_h: f32,
+}
+
+impl ScrollbarGeom {
+    /// Compute scrollbar track and thumb geometry relative to `origin_y` for top-referenced
+    /// `view_top` (`0.0..=max_scroll`). Returns `None` when content fits inside `viewport_h`.
+    #[must_use]
+    pub fn compute(
+        origin_y: f32,
+        viewport_h: f32,
+        content_h: f32,
+        view_top: f32,
+        metrics: ScrollbarMetrics,
+    ) -> Option<Self> {
+        if !origin_y.is_finite()
+            || !viewport_h.is_finite()
+            || !content_h.is_finite()
+            || viewport_h <= 0.0
+            || content_h <= 0.0
+        {
+            return None;
+        }
+        let max_s = (content_h - viewport_h).max(0.0);
+        if max_s <= 0.5 {
+            return None;
+        }
+        let pad_y = if metrics.pad_y.is_finite() {
+            metrics.pad_y.max(0.0)
+        } else {
+            0.0
+        };
+        let min_track = if metrics.min_track_h.is_finite() {
+            metrics.min_track_h.max(1.0)
+        } else {
+            1.0
+        };
+        let min_thumb = if metrics.min_thumb_h.is_finite() {
+            metrics.min_thumb_h.max(1.0)
+        } else {
+            1.0
+        };
+        let track_y = origin_y + pad_y;
+        let track_h = (viewport_h - pad_y * 2.0).max(min_track);
+        let thumb_h = ((viewport_h / content_h.max(viewport_h)) * track_h)
+            .clamp(min_thumb.min(track_h), track_h);
+        let clean_top = if view_top.is_finite() {
+            view_top.clamp(0.0, max_s)
+        } else {
+            0.0
+        };
+        let frac = (clean_top / max_s).clamp(0.0, 1.0);
+        let thumb_y = track_y + frac * (track_h - thumb_h);
+        Some(Self {
+            track_y,
+            track_h,
+            thumb_y,
+            thumb_h,
+        })
+    }
+
+    /// Compute scrollbar track and thumb geometry from a [`ScrollState`] (supports both
+    /// [`ScrollAnchor::Top`] and [`ScrollAnchor::Bottom`]). Returns `None` when content fits.
+    #[must_use]
+    pub fn compute_for_scroll(
+        origin_y: f32,
+        scroll: &ScrollState,
+        metrics: ScrollbarMetrics,
+    ) -> Option<Self> {
+        let max_s = scroll.max_scroll_px();
+        if max_s <= 0.5 {
+            return None;
+        }
+        Self::compute(
+            origin_y,
+            scroll.viewport_height(),
+            scroll.content_height(),
+            scroll.thumb_fraction() * max_s,
+            metrics,
+        )
+    }
+
+    /// Map a pointer/touch `screen_y` along the track to a normalized visual thumb fraction
+    /// (`0.0` = visual top, `1.0` = visual bottom) for [`ScrollState::set_thumb_fraction`].
+    #[must_use]
+    pub fn y_to_thumb_fraction(
+        screen_y: f32,
+        origin_y: f32,
+        viewport_h: f32,
+        content_h: f32,
+        metrics: ScrollbarMetrics,
+    ) -> Option<f32> {
+        if !screen_y.is_finite() {
+            return None;
+        }
+        let g = Self::compute(origin_y, viewport_h, content_h, 0.0, metrics)?;
+        let travel = (g.track_h - g.thumb_h).max(1.0);
+        let frac = ((screen_y - (g.track_y + g.thumb_h * 0.5)) / travel).clamp(0.0, 1.0);
+        Some(frac)
+    }
+}
+
 /// Paint Stage's shared slim rounded scrollbar thumb along the right edge of `viewport` whenever
 /// `content_height > viewport[3] + 0.5`. Returns `true` when a thumb was emitted.
 pub fn paint_scrollbar(
@@ -599,32 +734,23 @@ pub fn paint_scrollbar(
     theme: &ThemeTokens,
     z: f32,
 ) -> bool {
-    if !content_height.is_finite()
-        || !viewport[2].is_finite()
+    if !viewport[2].is_finite()
         || !viewport[3].is_finite()
-        || content_height <= 0.0
         || viewport[2] <= SCROLLBAR_WIDTH_PX + 4.0
         || viewport[3] < 12.0
     {
         return false;
     }
-    let max_scroll = (content_height - viewport[3]).max(0.0);
-    if max_scroll <= 0.5 {
-        return false;
-    }
-    let pad_y = 4.0_f32.min(viewport[3] * 0.15);
-    let track_h = (viewport[3] - pad_y * 2.0).max(8.0);
-    let min_thumb = 20.0_f32.min(track_h);
-    let thumb_h = (track_h * (viewport[3] / content_height)).clamp(min_thumb, track_h);
-    let clean_offset = if offset_px.is_finite() {
-        offset_px.clamp(0.0, max_scroll)
-    } else {
-        0.0
+    let metrics = ScrollbarMetrics {
+        pad_y: ScrollbarMetrics::STAGE.pad_y.min(viewport[3] * 0.15),
+        ..ScrollbarMetrics::STAGE
     };
-    let frac = (clean_offset / max_scroll).clamp(0.0, 1.0);
+    let Some(g) = ScrollbarGeom::compute(viewport[1], viewport[3], content_height, offset_px, metrics)
+    else {
+        return false;
+    };
     let thumb_x = viewport[0] + viewport[2] - SCROLLBAR_WIDTH_PX - 2.0;
-    let thumb_y = viewport[1] + pad_y + (track_h - thumb_h) * frac;
-    let Some(thumb) = clip_to_bounds([thumb_x, thumb_y, SCROLLBAR_WIDTH_PX, thumb_h], bounds)
+    let Some(thumb) = clip_to_bounds([thumb_x, g.thumb_y, SCROLLBAR_WIDTH_PX, g.thumb_h], bounds)
     else {
         return false;
     };
@@ -1093,5 +1219,55 @@ mod tests {
         assert!((dl.rects[0].rect[2] - SCROLLBAR_WIDTH_PX).abs() < 1e-4);
         assert!(dl.rects[1].rect[1] > dl.rects[0].rect[1]);
         crate::validate_draw_list(&dl).expect("scrollbar draw list valid");
+    }
+
+    #[test]
+    fn scrollbar_geom_returns_none_when_content_fits_or_non_finite() {
+        assert_eq!(
+            ScrollbarGeom::compute(0.0, 400.0, 400.0, 0.0, ScrollbarMetrics::TOUCH),
+            None
+        );
+        assert_eq!(
+            ScrollbarGeom::compute(0.0, 400.0, f32::NAN, 0.0, ScrollbarMetrics::STAGE),
+            None
+        );
+        assert_eq!(
+            ScrollbarGeom::y_to_thumb_fraction(f32::NAN, 0.0, 400.0, 1200.0, ScrollbarMetrics::TOUCH),
+            None
+        );
+    }
+
+    #[test]
+    fn scrollbar_geom_unifies_top_and_bottom_scroll_states_and_scrub_fraction() {
+        let origin_y = 240.0;
+        let viewport_h = 1360.0;
+        let content_h = 4000.0;
+        let m = ScrollbarMetrics::TOUCH;
+        let g0 = ScrollbarGeom::compute(origin_y, viewport_h, content_h, 0.0, m).unwrap();
+
+        let mut top = ScrollState::new_anchored(ScrollAnchor::Top);
+        top.set_bounds(content_h, viewport_h);
+        let mut bot = ScrollState::new_anchored(ScrollAnchor::Bottom);
+        bot.set_bounds(content_h, viewport_h);
+
+        let y_mid = g0.track_y + g0.thumb_h * 0.5 + 150.0;
+        let f_mid =
+            ScrollbarGeom::y_to_thumb_fraction(y_mid, origin_y, viewport_h, content_h, m).unwrap();
+        top.set_thumb_fraction(f_mid);
+        bot.set_thumb_fraction(f_mid);
+
+        let gt = ScrollbarGeom::compute_for_scroll(origin_y, &top, m).unwrap();
+        let gb = ScrollbarGeom::compute_for_scroll(origin_y, &bot, m).unwrap();
+        assert!((gt.thumb_y + gt.thumb_h * 0.5 - y_mid).abs() < 1e-2);
+        assert!((gb.thumb_y + gb.thumb_h * 0.5 - y_mid).abs() < 1e-2);
+    }
+
+    #[test]
+    fn scrollbar_geom_clamps_thumb_to_track_bounds() {
+        let g = ScrollbarGeom::compute(10.0, 100.0, 100_000.0, 50_000.0, ScrollbarMetrics::STAGE)
+            .unwrap();
+        assert!(g.thumb_h >= ScrollbarMetrics::STAGE.min_thumb_h - 1e-4);
+        assert!(g.thumb_y >= g.track_y);
+        assert!(g.thumb_y + g.thumb_h <= g.track_y + g.track_h + 1e-4);
     }
 }

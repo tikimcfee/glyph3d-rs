@@ -8,12 +8,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::display_width::display_width;
-use crate::draw::{
-    clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiClipRegion,
-    UiDrawList, UiHitBox, UiRect, UiText,
-};
+use crate::draw::{clip_to_bounds, text_y_centered, UiCanvas, UiDrawList};
 use crate::layout::clean_non_neg;
-use crate::scroll::{paint_scrollbar, SCROLLBAR_GUTTER_PX};
+use crate::scroll::SCROLLBAR_GUTTER_PX;
 use crate::theme::{Color, ThemeTokens};
 
 pub use crate::markdown::{
@@ -488,8 +485,7 @@ pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) ->
     let line_h = guide_line_height(content_font_px);
     let source_gutter_w = guide_source_gutter_width(content_font_px);
     let mut p = Painter {
-        dl: UiDrawList::new(w, h),
-        active_clip: None,
+        canvas: UiCanvas::new(w, h),
         theme,
         font_px,
         small_px: (font_px - 1.5).clamp(8.5, 15.0),
@@ -503,7 +499,7 @@ pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) ->
         next_link_idx: 0,
     };
     let Some(card) = p.clip([0.0, 0.0, w, h]) else {
-        return p.dl;
+        return p.canvas.finish();
     };
     let roomy = w >= 120.0 && h >= 120.0;
     let outline = theme.border_width.max(if roomy { 1.5 } else { 0.0 });
@@ -516,7 +512,7 @@ pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) ->
         0.0,
     );
     if !roomy {
-        return p.dl;
+        return p.canvas.finish();
     }
 
     let header_h = HEADER_H.min(h * 0.2);
@@ -543,12 +539,11 @@ pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) ->
     if let Some(rect) = p.clip([0.0, header_h + body_h, w, footer_h]) {
         p.footer(rect, model);
     }
-    p.dl
+    p.canvas.finish()
 }
 
 struct Painter<'a> {
-    dl: UiDrawList,
-    active_clip: Option<UiClipRegion>,
+    canvas: UiCanvas,
     theme: &'a ThemeTokens,
     font_px: f32,
     small_px: f32,
@@ -564,30 +559,15 @@ struct Painter<'a> {
 
 impl Painter<'_> {
     fn begin_clip(&mut self, rect: [f32; 4], est_rows: usize) {
-        debug_assert!(self.active_clip.is_none());
-        self.active_clip = Some(UiClipRegion {
-            rect,
-            rects: Vec::with_capacity(est_rows * 2),
-            texts: Vec::with_capacity(est_rows * 2),
-        });
+        self.canvas.begin_clip(rect, est_rows * 2, est_rows * 2);
     }
 
     fn end_clip(&mut self) {
-        if let Some(clip) = self.active_clip.take() {
-            if !clip.rects.is_empty() || !clip.texts.is_empty() {
-                self.dl.clips.push(clip);
-            }
-        }
+        self.canvas.end_clip();
     }
 
     fn set_last_rect_corners(&mut self, corners: u32) {
-        if let Some(clip) = self.active_clip.as_mut() {
-            if let Some(last) = clip.rects.last_mut() {
-                last.corners = corners;
-            }
-        } else if let Some(last) = self.dl.rects.last_mut() {
-            last.corners = corners;
-        }
+        self.canvas.set_last_rect_corners(corners);
     }
 
     fn text_width(&self, text: &str, font_px: f32) -> f32 {
@@ -595,55 +575,26 @@ impl Painter<'_> {
     }
 
     fn clip(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
-        if self.active_clip.is_some() {
-            if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
-                Some(rect)
-            } else {
-                None
-            }
-        } else {
-            clip_to_bounds(rect, self.dl.size)
-        }
+        self.canvas.clip(rect)
     }
 
     fn outlined(
         &mut self,
         rect: [f32; 4],
         fill: Color,
-        (border, border_width): (Color, f32),
+        border: (Color, f32),
         radius: f32,
         z: f32,
     ) {
-        let prim = UiRect {
-            rect,
-            fill: clean_color(fill.0),
-            border: clean_color(border.0),
-            border_width: safe_border(border_width, rect),
-            radius: safe_radius(radius, rect),
-            corners: 0,
-            z,
-        };
-        if let Some(clip) = self.active_clip.as_mut() {
-            clip.rects.push(prim);
-        } else {
-            self.dl.rects.push(prim);
-        }
+        self.canvas.outlined_raw(rect, fill, border, radius, z);
     }
 
     fn flat(&mut self, rect: [f32; 4], fill: Color, radius: f32, z: f32) {
-        self.outlined(rect, fill, (Color([0.0; 4]), 0.0), radius, z);
+        self.canvas.flat_raw(rect, fill, radius, z);
     }
 
     fn bar(&mut self, rect: [f32; 4], fill: Color, corners: u32) {
-        let t = self.theme;
-        self.outlined(
-            rect,
-            fill.with_alpha(1.0),
-            (t.border_subtle, 1.0),
-            t.radius_md,
-            0.05,
-        );
-        self.set_last_rect_corners(corners);
+        self.canvas.bar(rect, fill, self.theme, corners);
     }
 
     fn text(
@@ -659,30 +610,18 @@ impl Painter<'_> {
         if s.is_empty() || max_width <= 0.0 {
             return;
         }
-        let prim = UiText {
+        self.canvas.text(
             pos,
-            text: s,
-            color: clean_color(color.0),
-            font_px: font_px.clamp(7.0, CONTENT_MAX_FONT_PX),
-            max_width: Some(clean_non_neg(max_width)),
+            s,
+            color,
+            font_px.clamp(7.0, CONTENT_MAX_FONT_PX),
+            max_width,
             z,
-        };
-        if let Some(clip) = self.active_clip.as_mut() {
-            clip.texts.push(prim);
-        } else {
-            self.dl.texts.push(prim);
-        }
+        );
     }
 
     fn hit(&mut self, id: impl Into<String>, rect: [f32; 4]) {
-        if let Some(clip) = &self.active_clip {
-            self.dl.push_clipped_hit_box(id, rect, clip.rect);
-        } else {
-            self.dl.hit_boxes.push(UiHitBox {
-                id: id.into(),
-                rect,
-            });
-        }
+        self.canvas.hit(id, rect);
     }
 
     fn button(&mut self, rect: [f32; 4], label: &str, id: &str, look: Look, font_px: f32, z: f32) {
@@ -788,8 +727,8 @@ impl Painter<'_> {
             self.flat(divider, t.border_subtle, 0.0, 0.08);
         }
 
-        let metrics = guide_layout_metrics_for(model, self.dl.size, self.content_font_px);
-        let Some(vp) = clip_to_bounds(metrics.sidebar_viewport, self.dl.size) else {
+        let metrics = guide_layout_metrics_for(model, self.canvas.bounds(), self.content_font_px);
+        let Some(vp) = clip_to_bounds(metrics.sidebar_viewport, self.canvas.bounds()) else {
             return;
         };
         self.hit("guide:sidebar", vp);
@@ -821,13 +760,10 @@ impl Painter<'_> {
         }
 
         if has_sb {
-            let bounds = self.dl.size;
-            let _ = paint_scrollbar(
-                &mut self.dl,
+            let _ = self.canvas.paint_scrollbar(
                 vp,
                 metrics.sidebar_content_height,
                 scroll,
-                bounds,
                 self.theme,
                 0.28,
             );
@@ -930,12 +866,12 @@ impl Painter<'_> {
         if view_h < line_h || w <= 4.0 {
             return;
         }
-        let Some(vp) = clip_to_bounds([x, y, w, view_h], self.dl.size) else {
+        let Some(vp) = clip_to_bounds([x, y, w, view_h], self.canvas.bounds()) else {
             return;
         };
         self.hit("guide:body", vp);
 
-        let (start, end) = rendered_line_range_for(model, self.dl.size, self.content_font_px);
+        let (start, end) = rendered_line_range_for(model, self.canvas.bounds(), self.content_font_px);
         if start >= end {
             return;
         }
@@ -955,16 +891,9 @@ impl Painter<'_> {
         self.end_clip();
 
         if has_sb {
-            let bounds = self.dl.size;
-            let _ = paint_scrollbar(
-                &mut self.dl,
-                vp,
-                content_h,
-                scroll,
-                bounds,
-                self.theme,
-                0.28,
-            );
+            let _ = self
+                .canvas
+                .paint_scrollbar(vp, content_h, scroll, self.theme, 0.28);
         }
     }
 

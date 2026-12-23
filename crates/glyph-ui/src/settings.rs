@@ -8,11 +8,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered,
-    UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText,
+    approx_text_width, clean_color, clip_to_bounds, text_y_centered, UiCanvas, UiDrawList,
 };
 use crate::layout::clean_non_neg;
-use crate::scroll::{paint_scrollbar, SCROLLBAR_GUTTER_PX};
+use crate::scroll::SCROLLBAR_GUTTER_PX;
 use crate::theme::{Color, ThemeTokens};
 
 /// Default logical window size `(width, height)` for the floating Stage Settings window.
@@ -31,42 +30,6 @@ const SUBHEADER_TOP_GAP: f32 = 10.0;
 const KEYBIND_ROW_H: f32 = 48.0;
 const PROPERTY_ROW_H: f32 = 52.0;
 const COLOR_PICKER_H: f32 = 122.0;
-
-fn hsv_to_rgb_ui(h_deg: f32, s: f32, v: f32) -> [f32; 3] {
-    let h_deg = if h_deg.is_finite() { h_deg } else { 0.0 };
-    let h = h_deg.rem_euclid(360.0) / 60.0;
-    let s = if s.is_finite() {
-        s.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let v = if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let c = v * s;
-    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match h as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    [r + m, g + m, b + m]
-}
-
-fn parse_hex6_rgb(hex: &str) -> [f32; 3] {
-    let b = hex.as_bytes();
-    if b.len() != 6 {
-        return [0.5, 0.5, 0.5];
-    }
-    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(128) as f32 / 255.0;
-    [byte(0), byte(2), byte(4)]
-}
 const ROW_GAP: f32 = 6.0;
 const ROW_PAD: f32 = 10.0;
 const RESET_W: f32 = 42.0;
@@ -456,15 +419,14 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     let (w, h) = (clean_non_neg(size.0), clean_non_neg(size.1));
     let font_px = clean_non_neg(theme.font_px).clamp(9.0, 18.0);
     let mut p = Painter {
-        dl: UiDrawList::new(w, h),
-        active_clip: None,
+        canvas: UiCanvas::new(w, h),
         theme,
         font_px,
         small_px: (font_px - 1.5).clamp(8.5, 15.0),
         tiny_px: (font_px - 2.5).clamp(8.0, 14.0),
     };
     let Some(card) = p.clip([0.0, 0.0, w, h]) else {
-        return p.dl;
+        return p.canvas.finish();
     };
     let roomy = w >= 120.0 && h >= 120.0;
     let outline = theme.border_width.max(if roomy { 1.5 } else { 0.0 });
@@ -478,7 +440,7 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
         0.0,
     );
     if !roomy {
-        return p.dl;
+        return p.canvas.finish();
     }
 
     let header_h = HEADER_H.min(h * 0.2);
@@ -497,13 +459,12 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     if let Some(rect) = p.clip([0.0, header_h + body_h, w, footer_h]) {
         p.footer(rect, model);
     }
-    p.dl
+    p.canvas.finish()
 }
 
-/// One Settings surface being drawn: the list so far, active clip region, theme, and type sizes.
+/// One Settings surface being drawn: shared canvas, theme, and type sizes.
 struct Painter<'a> {
-    dl: UiDrawList,
-    active_clip: Option<UiClipRegion>,
+    canvas: UiCanvas,
     theme: &'a ThemeTokens,
     font_px: f32,
     small_px: f32,
@@ -512,34 +473,15 @@ struct Painter<'a> {
 
 impl Painter<'_> {
     fn begin_clip(&mut self, rect: [f32; 4], est_rows: usize) {
-        debug_assert!(self.active_clip.is_none());
-        self.active_clip = Some(UiClipRegion {
-            rect,
-            rects: Vec::with_capacity(est_rows * 6),
-            texts: Vec::with_capacity(est_rows * 6),
-        });
+        self.canvas.begin_clip(rect, est_rows * 6, est_rows * 6);
     }
 
     fn end_clip(&mut self) {
-        if let Some(clip) = self.active_clip.take() {
-            if !clip.rects.is_empty() || !clip.texts.is_empty() {
-                self.dl.clips.push(clip);
-            }
-        }
+        self.canvas.end_clip();
     }
 
     fn clip(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
-        if self.active_clip.is_some() {
-            // Inside a hardware-clipped scroll viewport, preserve full widget geometry so
-            // partially scrolled cards keep intact rounded corners and borders under GPU scissor.
-            if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
-                Some(rect)
-            } else {
-                None
-            }
-        } else {
-            clip_to_bounds(rect, self.dl.size)
-        }
+        self.canvas.clip(rect)
     }
 
     /// A box with a `(color, width)` outline.
@@ -547,43 +489,20 @@ impl Painter<'_> {
         &mut self,
         rect: [f32; 4],
         fill: Color,
-        (border, border_width): (Color, f32),
+        border: (Color, f32),
         radius: f32,
         z: f32,
     ) {
-        let prim = UiRect {
-            rect,
-            fill: clean_color(fill.0),
-            border: clean_color(border.0),
-            border_width: safe_border(border_width, rect),
-            radius: safe_radius(radius, rect),
-            corners: 0,
-            z,
-        };
-        if let Some(clip) = self.active_clip.as_mut() {
-            clip.rects.push(prim);
-        } else {
-            self.dl.rects.push(prim);
-        }
+        self.canvas.outlined_raw(rect, fill, border, radius, z);
     }
 
     fn flat(&mut self, rect: [f32; 4], fill: Color, radius: f32, z: f32) {
-        self.outlined(rect, fill, (Color([0.0; 4]), 0.0), radius, z);
+        self.canvas.flat_raw(rect, fill, radius, z);
     }
 
     /// The header or footer bar, rounded only at the window's own `corners`.
     fn bar(&mut self, rect: [f32; 4], fill: Color, corners: u32) {
-        let t = self.theme;
-        self.outlined(
-            rect,
-            fill.with_alpha(1.0),
-            (t.border_subtle, 1.0),
-            t.radius_md,
-            0.05,
-        );
-        if let Some(bar) = self.dl.rects.last_mut() {
-            bar.corners = corners;
-        }
+        self.canvas.bar(rect, fill, self.theme, corners);
     }
 
     fn text(
@@ -595,19 +514,7 @@ impl Painter<'_> {
         max_width: f32,
         z: f32,
     ) {
-        let prim = UiText {
-            pos,
-            text: text.into(),
-            color: clean_color(color.0),
-            font_px,
-            max_width: Some(clean_non_neg(max_width)),
-            z,
-        };
-        if let Some(clip) = self.active_clip.as_mut() {
-            clip.texts.push(prim);
-        } else {
-            self.dl.texts.push(prim);
-        }
+        self.canvas.text(pos, text, color, font_px, max_width, z);
     }
 
     /// Tiny text in the middle of `rect`, at least `margin` narrower than it.
@@ -626,14 +533,7 @@ impl Painter<'_> {
     }
 
     fn hit(&mut self, id: impl Into<String>, rect: [f32; 4]) {
-        if let Some(clip) = &self.active_clip {
-            self.dl.push_clipped_hit_box(id, rect, clip.rect);
-        } else {
-            self.dl.hit_boxes.push(UiHitBox {
-                id: id.into(),
-                rect,
-            });
-        }
+        self.canvas.hit(id, rect);
     }
 
     fn button(&mut self, rect: [f32; 4], label: &str, id: &str, look: Look, font_px: f32, z: f32) {
@@ -852,7 +752,7 @@ impl Painter<'_> {
         if vp_h <= 2.0 || w <= 4.0 {
             return;
         }
-        let Some(vp) = clip_to_bounds([x, y, w, vp_h], self.dl.size) else {
+        let Some(vp) = clip_to_bounds([x, y, w, vp_h], self.canvas.bounds()) else {
             return;
         };
 
@@ -913,16 +813,9 @@ impl Painter<'_> {
         self.end_clip();
 
         if has_scrollbar {
-            let bounds = self.dl.size;
-            let _ = paint_scrollbar(
-                &mut self.dl,
-                vp,
-                content_height,
-                scroll,
-                bounds,
-                self.theme,
-                0.28,
-            );
+            let _ = self
+                .canvas
+                .paint_scrollbar(vp, content_height, scroll, self.theme, 0.28);
         }
     }
 
@@ -1453,20 +1346,20 @@ impl Painter<'_> {
             let seg_w = track_w / segs as f32;
             for i in 0..segs {
                 let u = (i as f32 + 0.5) / segs as f32;
-                let rgb = match ch {
-                    'h' => hsv_to_rgb_ui(u * 360.0, 0.85, 0.92),
-                    's' => hsv_to_rgb_ui(h_deg, u, val.max(0.25)),
-                    'v' => hsv_to_rgb_ui(h_deg, sat, u),
+                let color = match ch {
+                    'h' => Color::from_hsv(u * 360.0, 0.85, 0.92, 1.0),
+                    's' => Color::from_hsv(h_deg, u, val.max(0.25), 1.0),
+                    'v' => Color::from_hsv(h_deg, sat, u, 1.0),
                     _ => {
-                        let base = hsv_to_rgb_ui(h_deg, sat, val);
+                        let base = Color::from_hsv(h_deg, sat, val, 1.0).0;
                         let bg = 0.14 * (1.0 - u);
-                        [base[0] * u + bg, base[1] * u + bg, base[2] * u + bg]
+                        Color([base[0] * u + bg, base[1] * u + bg, base[2] * u + bg, 1.0])
                     }
                 };
                 if let Some(sr) =
                     self.clip([track_x + i as f32 * seg_w, track[1], seg_w + 0.5, track[3]])
                 {
-                    self.flat(sr, Color([rgb[0], rgb[1], rgb[2], 1.0]), 0.0, 0.15);
+                    self.flat(sr, color, 0.0, 0.15);
                 }
             }
             self.outlined(
@@ -1505,25 +1398,32 @@ impl Painter<'_> {
             y += row_h + slider_gap;
         }
         // Quick preset swatches row (1 tap to test backgrounds & accents).
-        const SWATCHES: [&str; 10] = [
-            "0d1017", "111827", "18181b", "1c1917", "0f1f1a", "1e1b2e", "e8edf7", "75b3f2",
-            "f57057", "f2b046",
+        const SWATCHES: [(&str, u32); 10] = [
+            ("0d1017", 0x0d1017),
+            ("111827", 0x111827),
+            ("18181b", 0x18181b),
+            ("1c1917", 0x1c1917),
+            ("0f1f1a", 0x0f1f1a),
+            ("1e1b2e", 0x1e1b2e),
+            ("e8edf7", 0xe8edf7),
+            ("75b3f2", 0x75b3f2),
+            ("f57057", 0xf57057),
+            ("f2b046", 0xf2b046),
         ];
         let sw_y = y + 4.0;
         let sw_h = 18.0;
         let sw_gap = 6.0;
         let sw_w =
             ((w - sw_gap * (SWATCHES.len() as f32 - 1.0)) / SWATCHES.len() as f32).clamp(8.0, 28.0);
-        for (i, hex) in SWATCHES.iter().enumerate() {
+        for (i, (hex, rgb)) in SWATCHES.iter().enumerate() {
             let sx = x0 + i as f32 * (sw_w + sw_gap);
             if sx + sw_w > x0 + w + 0.5 {
                 break;
             }
-            let rgb = parse_hex6_rgb(hex);
             if let Some(rect) = self.clip([sx, sw_y, sw_w, sw_h]) {
                 self.outlined(
                     rect,
-                    Color([rgb[0], rgb[1], rgb[2], 1.0]),
+                    Color::rgb_hex(*rgb, 1.0),
                     (t.border_subtle.with_alpha(0.8), 1.0),
                     3.0,
                     0.16,
@@ -1664,6 +1564,7 @@ pub const fn super_pill_label(is_macos: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use crate::draw::UiRect;
     use crate::plugin_wire::validate_draw_list;
 
     use super::*;

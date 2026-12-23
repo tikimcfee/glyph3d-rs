@@ -7,7 +7,7 @@ use crate::draw::{
     approx_cols_width, approx_text_width, clean_color, clip_to_bounds, decimal_digits,
     join_prefix_str, join_prefix_u64, join_u64_suffix,
 };
-use crate::scroll::{paint_scrollbar, SCROLLBAR_GUTTER_PX};
+use crate::scroll::SCROLLBAR_GUTTER_PX;
 use crate::theme::Color;
 
 const LIST_PAD_Y: f32 = 2.0;
@@ -229,15 +229,9 @@ impl Painter<'_> {
             }
             self.end_clip();
             if has_sb {
-                let _ = paint_scrollbar(
-                    &mut self.dl,
-                    vp,
-                    content_height,
-                    scroll,
-                    self.bounds,
-                    self.theme,
-                    0.28,
-                );
+                let _ = self
+                    .canvas
+                    .paint_scrollbar(vp, content_height, scroll, self.theme, 0.28);
             }
         }
         self.y += h;
@@ -280,15 +274,9 @@ impl Painter<'_> {
             }
             self.end_clip();
             if has_sb {
-                let _ = paint_scrollbar(
-                    &mut self.dl,
-                    vp,
-                    content_height,
-                    scroll,
-                    self.bounds,
-                    self.theme,
-                    0.28,
-                );
+                let _ = self
+                    .canvas
+                    .paint_scrollbar(vp, content_height, scroll, self.theme, 0.28);
             }
         }
         DockViewportBounds {

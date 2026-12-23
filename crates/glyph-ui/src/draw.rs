@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::display_width::display_width;
 use crate::layout::clean_non_neg;
+use crate::theme::{Color, ThemeTokens};
 
 /// Instanced rounded/bordered rectangle emitted by `glyph-ui`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -278,6 +279,209 @@ pub(crate) fn safe_border(border_width: f32, rect: [f32; 4]) -> f32 {
         .min(rect[3] * 0.5)
 }
 
+/// Shared stateful builder for emitting primitives into a [`UiDrawList`] with an optional
+/// hardware-clipped scroll region ([`UiClipRegion`]).
+///
+/// Consolidates the clip-stack, rect/text/hit-box routing, and scrollbar painting shared by the
+/// dock sidebar, Settings window, User Guide / File Viewer, and Fleet Spawn modal.
+pub(crate) struct UiCanvas {
+    pub dl: UiDrawList,
+    active_clip: Option<UiClipRegion>,
+}
+
+impl UiCanvas {
+    #[must_use]
+    pub fn new(width: f32, height: f32) -> Self {
+        Self {
+            dl: UiDrawList::new(width, height),
+            active_clip: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_capacity(
+        width: f32,
+        height: f32,
+        rects: usize,
+        texts: usize,
+        hit_boxes: usize,
+    ) -> Self {
+        Self {
+            dl: UiDrawList::with_capacity(width, height, rects, texts, hit_boxes),
+            active_clip: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn bounds(&self) -> (f32, f32) {
+        self.dl.size
+    }
+
+    /// Open a hardware-clipped scroll viewport so subsequent shapes and text runs route into a
+    /// [`UiClipRegion`] and hit boxes are clipped strictly to `rect`.
+    pub fn begin_clip(&mut self, rect: [f32; 4], rects_cap: usize, texts_cap: usize) {
+        debug_assert!(self.active_clip.is_none());
+        self.active_clip = Some(UiClipRegion {
+            rect,
+            rects: Vec::with_capacity(rects_cap),
+            texts: Vec::with_capacity(texts_cap),
+        });
+    }
+
+    /// Close the active scroll viewport and append it to `dl.clips` when non-empty.
+    pub fn end_clip(&mut self) {
+        if let Some(clip) = self.active_clip.take() {
+            if !clip.rects.is_empty() || !clip.texts.is_empty() {
+                self.dl.clips.push(clip);
+            }
+        }
+    }
+
+    /// Clip `rect` to canvas bounds when unclipped, or preserve full widget geometry inside an
+    /// active [`UiClipRegion`] so GPU scissor clips rounded borders cleanly.
+    #[must_use]
+    pub fn clip(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
+        if self.active_clip.is_some() {
+            (rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0).then_some(rect)
+        } else {
+            clip_to_bounds(rect, self.dl.size)
+        }
+    }
+
+    /// Emit a sanitized [`UiRect`] directly (caller already clipped `rect`).
+    pub fn outlined_raw(
+        &mut self,
+        rect: [f32; 4],
+        fill: Color,
+        (border, border_width): (Color, f32),
+        radius: f32,
+        z: f32,
+    ) {
+        let prim = UiRect {
+            rect,
+            fill: clean_color(fill.0),
+            border: clean_color(border.0),
+            border_width: safe_border(border_width, rect),
+            radius: safe_radius(radius, rect),
+            corners: 0,
+            z,
+        };
+        if let Some(clip) = self.active_clip.as_mut() {
+            clip.rects.push(prim);
+        } else {
+            self.dl.rects.push(prim);
+        }
+    }
+
+    /// Emit a borderless [`UiRect`] directly (caller already clipped `rect`).
+    pub fn flat_raw(&mut self, rect: [f32; 4], fill: Color, radius: f32, z: f32) {
+        self.outlined_raw(rect, fill, (Color([0.0; 4]), 0.0), radius, z);
+    }
+
+    /// Clip `rect` via [`Self::clip`] and emit a sanitized [`UiRect`], returning the clipped rect.
+    pub fn boxed(
+        &mut self,
+        rect: [f32; 4],
+        fill: Color,
+        border: (Color, f32),
+        radius: f32,
+        z: f32,
+    ) -> Option<[f32; 4]> {
+        let r = self.clip(rect)?;
+        self.outlined_raw(r, fill, border, radius, z);
+        Some(r)
+    }
+
+    /// Update the `corners` mask on the most recently pushed rect (active clip or top-level).
+    pub fn set_last_rect_corners(&mut self, corners: u32) {
+        if let Some(clip) = self.active_clip.as_mut() {
+            if let Some(last) = clip.rects.last_mut() {
+                last.corners = corners;
+            }
+        } else if let Some(last) = self.dl.rects.last_mut() {
+            last.corners = corners;
+        }
+    }
+
+    /// Emit a header/footer bar rounded only on the specified `corners`.
+    pub fn bar(&mut self, rect: [f32; 4], fill: Color, theme: &ThemeTokens, corners: u32) {
+        self.outlined_raw(
+            rect,
+            fill.with_alpha(1.0),
+            (theme.border_subtle, 1.0),
+            theme.radius_md,
+            0.05,
+        );
+        self.set_last_rect_corners(corners);
+    }
+
+    /// Emit a [`UiText`] run routed to the active clip region or top-level draw list.
+    pub fn text(
+        &mut self,
+        pos: [f32; 2],
+        text: impl Into<String>,
+        color: Color,
+        font_px: f32,
+        max_width: f32,
+        z: f32,
+    ) {
+        let prim = UiText {
+            pos,
+            text: text.into(),
+            color: clean_color(color.0),
+            font_px,
+            max_width: Some(clean_non_neg(max_width)),
+            z,
+        };
+        if let Some(clip) = self.active_clip.as_mut() {
+            clip.texts.push(prim);
+        } else {
+            self.dl.texts.push(prim);
+        }
+    }
+
+    /// Emit a hit box, intersecting it with the active clip viewport when inside a clip region.
+    pub fn hit(&mut self, id: impl Into<String>, rect: [f32; 4]) {
+        if let Some(clip) = &self.active_clip {
+            self.dl.push_clipped_hit_box(id, rect, clip.rect);
+        } else {
+            self.dl.hit_boxes.push(UiHitBox {
+                id: id.into(),
+                rect,
+            });
+        }
+    }
+
+    /// Paint Stage's shared slim rounded scrollbar thumb on the canvas's draw list.
+    pub fn paint_scrollbar(
+        &mut self,
+        viewport: [f32; 4],
+        content_height: f32,
+        offset_px: f32,
+        theme: &ThemeTokens,
+        z: f32,
+    ) -> bool {
+        let bounds = self.dl.size;
+        crate::scroll::paint_scrollbar(
+            &mut self.dl,
+            viewport,
+            content_height,
+            offset_px,
+            bounds,
+            theme,
+            z,
+        )
+    }
+
+    /// Close any open clip region and return the built [`UiDrawList`].
+    #[must_use]
+    pub fn finish(mut self) -> UiDrawList {
+        self.end_clip();
+        self.dl
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +529,44 @@ mod tests {
         assert!(!json.contains("\"clips\""));
         let back: UiDrawList = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, dl);
+    }
+
+    #[test]
+    fn ui_canvas_routes_clips_corners_and_hit_boxes() {
+        let theme = ThemeTokens::dark();
+        let mut c = UiCanvas::new(300.0, 200.0);
+        c.bar([0.0, 0.0, 300.0, 32.0], theme.bg_raised, &theme, 4 | 8);
+        assert_eq!(c.dl.rects.len(), 1);
+        assert_eq!(c.dl.rects[0].corners, 4 | 8);
+
+        // Clip region preserves full widget geometry and clips hit boxes against viewport.
+        let vp = [10.0, 40.0, 280.0, 120.0];
+        c.begin_clip(vp, 4, 4);
+        let kept = c.boxed([10.0, 25.0, 280.0, 30.0], theme.bg_panel, (Color([0.0; 4]), 0.0), 4.0, 0.1);
+        assert_eq!(kept, Some([10.0, 25.0, 280.0, 30.0]));
+        c.set_last_rect_corners(1 | 2);
+        c.text([14.0, 30.0], "row", theme.text_primary, 13.0, 200.0, 0.2);
+        c.hit("row:0", [10.0, 25.0, 280.0, 30.0]);
+        c.end_clip();
+
+        let dl = c.finish();
+        assert_eq!(dl.clips.len(), 1);
+        assert_eq!(dl.clips[0].rects.len(), 1);
+        assert_eq!(dl.clips[0].rects[0].corners, 1 | 2);
+        assert_eq!(dl.clips[0].texts.len(), 1);
+        assert_eq!(dl.hit_boxes.len(), 1);
+        assert_eq!(dl.hit_boxes[0].rect, [10.0, 40.0, 280.0, 15.0]);
+    }
+
+    #[test]
+    fn ui_canvas_drops_empty_clips_and_clips_unclipped_boxes_to_bounds() {
+        let mut c = UiCanvas::with_capacity(100.0, 80.0, 2, 2, 2);
+        let clipped = c.boxed([-10.0, 10.0, 50.0, 40.0], Color([1.0; 4]), (Color([0.0; 4]), 0.0), 2.0, 0.0);
+        assert_eq!(clipped, Some([0.0, 10.0, 40.0, 40.0]));
+        // Empty clip region is dropped on finish.
+        c.begin_clip([0.0, 0.0, 100.0, 80.0], 2, 2);
+        let dl = c.finish();
+        assert!(dl.clips.is_empty());
+        assert_eq!(dl.rects.len(), 1);
     }
 }

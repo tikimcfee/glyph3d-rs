@@ -88,6 +88,67 @@ impl Color {
             a,
         )
     }
+
+    /// Construct an sRGB [`Color`] from HSV (`h_deg` in degrees, `s` and `v` in `0..=1`) and alpha.
+    #[must_use]
+    pub fn from_hsv(h_deg: f32, s: f32, v: f32, a: f32) -> Self {
+        let h_deg = if h_deg.is_finite() { h_deg } else { 0.0 };
+        let h = h_deg.rem_euclid(360.0) / 60.0;
+        let s = if s.is_finite() {
+            s.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = if a.is_finite() {
+            a.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let c = v * s;
+        let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+        let m = v - c;
+        let (r, g, b) = match h as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        Self([r + m, g + m, b + m, a])
+    }
+
+    /// Convert this color's RGB channels to `[hue_deg (0..360), saturation (0..=1), value (0..=1)]`.
+    #[must_use]
+    pub fn to_hsv(self) -> [f32; 3] {
+        let unit = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let (r, g, b) = (unit(self.0[0]), unit(self.0[1]), unit(self.0[2]));
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let h = if d <= 1e-6 {
+            0.0
+        } else if (max - r).abs() <= 1e-6 {
+            60.0 * (((g - b) / d).rem_euclid(6.0))
+        } else if (max - g).abs() <= 1e-6 {
+            60.0 * ((b - r) / d + 2.0)
+        } else {
+            60.0 * ((r - g) / d + 4.0)
+        };
+        let s = if max <= 1e-6 { 0.0 } else { d / max };
+        [h, s, max]
+    }
 }
 
 /// Complete theme token set used by all native `glyph-ui` surfaces.
@@ -363,6 +424,166 @@ impl ThemeTokens {
     }
 }
 
+/// Complete specification for one built-in Stage theme preset (canonical source shared by
+/// `glyph-ui`, `glyph-host::live_config`, and Settings enum choices).
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePresetSpec {
+    pub name: &'static str,
+    pub build_tokens: fn() -> ThemeTokens,
+    pub clear_color: [f32; 4],
+    pub floor_grid_color: [f32; 4],
+    pub terminal_bg: [f32; 4],
+    pub terminal_fg: [f32; 4],
+    pub terminal_cursor: [f32; 4],
+    pub terminal_selection_bg: [f32; 4],
+    pub terminal_selection_fg: [f32; 4],
+}
+
+/// Canonical ordered registry of all 12 built-in Stage theme presets.
+pub const THEME_PRESETS: [ThemePresetSpec; 12] = [
+    ThemePresetSpec {
+        name: "dark",
+        build_tokens: ThemeTokens::dark,
+        clear_color: [0.05, 0.06, 0.09, 1.0],
+        floor_grid_color: [0.28, 0.32, 0.40, 0.5],
+        terminal_bg: [0.04, 0.05, 0.07, 1.0],
+        terminal_fg: [0.91, 0.93, 0.97, 1.0],
+        terminal_cursor: [0.46, 0.70, 0.95, 1.0],
+        terminal_selection_bg: [0.18, 0.25, 0.37, 0.92],
+        terminal_selection_fg: [0.91, 0.93, 0.97, 1.0],
+    },
+    ThemePresetSpec {
+        name: "high_contrast",
+        build_tokens: ThemeTokens::high_contrast,
+        clear_color: [0.01, 0.01, 0.02, 1.0],
+        floor_grid_color: [0.48, 0.52, 0.62, 0.6],
+        terminal_bg: [0.02, 0.02, 0.03, 1.0],
+        terminal_fg: [1.0, 1.0, 1.0, 1.0],
+        terminal_cursor: [0.35, 0.88, 1.0, 1.0],
+        terminal_selection_bg: [0.14, 0.30, 0.56, 1.0],
+        terminal_selection_fg: [1.0, 1.0, 1.0, 1.0],
+    },
+    ThemePresetSpec {
+        name: "warm",
+        build_tokens: ThemeTokens::warm,
+        clear_color: [0.07, 0.06, 0.05, 1.0],
+        floor_grid_color: [0.35, 0.31, 0.27, 0.5],
+        terminal_bg: [0.09, 0.08, 0.07, 1.0],
+        terminal_fg: [0.96, 0.93, 0.88, 1.0],
+        terminal_cursor: [0.95, 0.70, 0.38, 1.0],
+        terminal_selection_bg: [0.38, 0.27, 0.18, 0.98],
+        terminal_selection_fg: [0.96, 0.93, 0.88, 1.0],
+    },
+    ThemePresetSpec {
+        name: "catppuccin_mocha",
+        build_tokens: ThemeTokens::catppuccin_mocha,
+        clear_color: Color::rgb_hex(0x11111b, 1.0).0,
+        floor_grid_color: Color::rgb_hex(0x45475a, 0.5).0,
+        terminal_bg: Color::rgb_hex(0x1e1e2e, 1.0).0,
+        terminal_fg: Color::rgb_hex(0xcdd6f4, 1.0).0,
+        terminal_cursor: Color::rgb_hex(0xf5e0dc, 1.0).0,
+        terminal_selection_bg: Color::rgb_hex(0x45475a, 0.95).0,
+        terminal_selection_fg: Color::rgb_hex(0xcdd6f4, 1.0).0,
+    },
+    ThemePresetSpec {
+        name: "tokyo_night",
+        build_tokens: ThemeTokens::tokyo_night,
+        clear_color: Color::rgb_hex(0x16161e, 1.0).0,
+        floor_grid_color: Color::rgb_hex(0x3b4261, 0.5).0,
+        terminal_bg: Color::rgb_hex(0x1a1b26, 1.0).0,
+        terminal_fg: Color::rgb_hex(0xc0caf5, 1.0).0,
+        terminal_cursor: Color::rgb_hex(0xc0caf5, 1.0).0,
+        terminal_selection_bg: Color::rgb_hex(0x283457, 0.95).0,
+        terminal_selection_fg: Color::rgb_hex(0xc0caf5, 1.0).0,
+    },
+    ThemePresetSpec {
+        name: "gruvbox_dark",
+        build_tokens: ThemeTokens::gruvbox_dark,
+        clear_color: Color::rgb_hex(0x1d2021, 1.0).0,
+        floor_grid_color: Color::rgb_hex(0x504945, 0.5).0,
+        terminal_bg: Color::rgb_hex(0x282828, 1.0).0,
+        terminal_fg: Color::rgb_hex(0xebdbb2, 1.0).0,
+        terminal_cursor: Color::rgb_hex(0xfabd2f, 1.0).0,
+        terminal_selection_bg: Color::rgb_hex(0x504945, 0.95).0,
+        terminal_selection_fg: Color::rgb_hex(0xebdbb2, 1.0).0,
+    },
+    ThemePresetSpec {
+        name: "nord",
+        build_tokens: ThemeTokens::nord,
+        clear_color: Color::rgb_hex(0x242933, 1.0).0,
+        floor_grid_color: Color::rgb_hex(0x4c566a, 0.5).0,
+        terminal_bg: Color::rgb_hex(0x2e3440, 1.0).0,
+        terminal_fg: Color::rgb_hex(0xd8dee9, 1.0).0,
+        terminal_cursor: Color::rgb_hex(0x88c0d0, 1.0).0,
+        terminal_selection_bg: Color::rgb_hex(0x434c5e, 0.95).0,
+        terminal_selection_fg: Color::rgb_hex(0xeceff4, 1.0).0,
+    },
+    ThemePresetSpec {
+        name: "dracula",
+        build_tokens: ThemeTokens::dracula,
+        clear_color: Color::rgb_hex(0x1e1f29, 1.0).0,
+        floor_grid_color: Color::rgb_hex(0x44475a, 0.5).0,
+        terminal_bg: Color::rgb_hex(0x282a36, 1.0).0,
+        terminal_fg: Color::rgb_hex(0xf8f8f2, 1.0).0,
+        terminal_cursor: Color::rgb_hex(0xf8f8f2, 1.0).0,
+        terminal_selection_bg: Color::rgb_hex(0x44475a, 0.95).0,
+        terminal_selection_fg: Color::rgb_hex(0xf8f8f2, 1.0).0,
+    },
+    ThemePresetSpec {
+        name: "solarized_dark",
+        build_tokens: ThemeTokens::solarized_dark,
+        clear_color: Color::rgb_hex(0x00212b, 1.0).0,
+        floor_grid_color: Color::rgb_hex(0x586e75, 0.5).0,
+        terminal_bg: Color::rgb_hex(0x002b36, 1.0).0,
+        terminal_fg: Color::rgb_hex(0x839496, 1.0).0,
+        terminal_cursor: Color::rgb_hex(0x93a1a1, 1.0).0,
+        terminal_selection_bg: Color::rgb_hex(0x073642, 0.95).0,
+        terminal_selection_fg: Color::rgb_hex(0x93a1a1, 1.0).0,
+    },
+    ThemePresetSpec {
+        name: "kanagawa",
+        build_tokens: ThemeTokens::kanagawa,
+        clear_color: Color::rgb_hex(0x16161d, 1.0).0,
+        floor_grid_color: Color::rgb_hex(0x54546d, 0.5).0,
+        terminal_bg: Color::rgb_hex(0x1f1f28, 1.0).0,
+        terminal_fg: Color::rgb_hex(0xdcd7ba, 1.0).0,
+        terminal_cursor: Color::rgb_hex(0xc8c093, 1.0).0,
+        terminal_selection_bg: Color::rgb_hex(0x2d4f67, 0.95).0,
+        terminal_selection_fg: Color::rgb_hex(0xdcd7ba, 1.0).0,
+    },
+    ThemePresetSpec {
+        name: "one_dark",
+        build_tokens: ThemeTokens::one_dark,
+        clear_color: Color::rgb_hex(0x1e222a, 1.0).0,
+        floor_grid_color: Color::rgb_hex(0x4b5263, 0.5).0,
+        terminal_bg: Color::rgb_hex(0x282c34, 1.0).0,
+        terminal_fg: Color::rgb_hex(0xabb2bf, 1.0).0,
+        terminal_cursor: Color::rgb_hex(0x528bff, 1.0).0,
+        terminal_selection_bg: Color::rgb_hex(0x3e4451, 0.95).0,
+        terminal_selection_fg: Color::rgb_hex(0xabb2bf, 1.0).0,
+    },
+    ThemePresetSpec {
+        name: "rose_pine",
+        build_tokens: ThemeTokens::rose_pine,
+        clear_color: Color::rgb_hex(0x14121d, 1.0).0,
+        floor_grid_color: Color::rgb_hex(0x403d52, 0.5).0,
+        terminal_bg: Color::rgb_hex(0x191724, 1.0).0,
+        terminal_fg: Color::rgb_hex(0xe0def4, 1.0).0,
+        terminal_cursor: Color::rgb_hex(0xc4a7e7, 1.0).0,
+        terminal_selection_bg: Color::rgb_hex(0x403d52, 0.95).0,
+        terminal_selection_fg: Color::rgb_hex(0xe0def4, 1.0).0,
+    },
+];
+
+/// Look up a built-in [`ThemePresetSpec`] by case-insensitive name.
+#[must_use]
+pub fn theme_preset_by_name(name: &str) -> Option<&'static ThemePresetSpec> {
+    let key = name.trim();
+    THEME_PRESETS
+        .iter()
+        .find(|spec| spec.name.eq_ignore_ascii_case(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +648,45 @@ mod tests {
                 for ch in c.0 {
                     assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn hsv_round_trip_and_non_finite_sanitization() {
+        for sample in [
+            Color::rgba(0.95, 0.25, 0.15, 0.8),
+            Color::rgba(0.20, 0.82, 0.44, 1.0),
+            Color::rgba(0.18, 0.42, 0.96, 0.5),
+            Color::rgba(0.5, 0.5, 0.5, 1.0),
+            Color::rgba(0.0, 0.0, 0.0, 1.0),
+        ] {
+            let [h, s, v] = sample.to_hsv();
+            let back = Color::from_hsv(h, s, v, sample.0[3]);
+            for i in 0..4 {
+                assert!(
+                    (back.0[i] - sample.0[i]).abs() < 1e-4,
+                    "channel {i} drifted: {sample:?} -> [{h},{s},{v}] -> {back:?}"
+                );
+            }
+        }
+        let clean = Color::from_hsv(f32::NAN, -2.0, 5.0, f32::INFINITY);
+        assert!(clean.0.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        let hsv_bad = Color::rgba(f32::NAN, f32::INFINITY, -1.0, 1.0).to_hsv();
+        assert!(hsv_bad.iter().all(|c| c.is_finite()));
+    }
+
+    #[test]
+    fn theme_preset_registry_names_are_unique_and_lookup_is_case_insensitive() {
+        assert_eq!(THEME_PRESETS.len(), 12);
+        assert_eq!(THEME_PRESETS[0].name, "dark");
+        assert!(theme_preset_by_name("  Tokyo_Night ").is_some());
+        assert!(theme_preset_by_name("nonexistent").is_none());
+        for (i, a) in THEME_PRESETS.iter().enumerate() {
+            let tokens = (a.build_tokens)();
+            assert!(tokens.font_px > 0.0);
+            for b in &THEME_PRESETS[i + 1..] {
+                assert_ne!(a.name, b.name);
             }
         }
     }

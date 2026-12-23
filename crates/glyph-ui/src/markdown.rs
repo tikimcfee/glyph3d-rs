@@ -1588,6 +1588,475 @@ fn format_record_row(headers: &[String], row: &[String]) -> (String, String) {
     }
 }
 
+// ── Rich Inline Formatting, Wrapping & GFM Pipe Tables ────────────────────
+
+/// Column alignment parsed from a GFM pipe-table separator row (`:---`, `:---:`, `---:`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Inline visual emphasis kind for one run inside a [`StyledLine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StyledRunKind {
+    Bold,
+    Code,
+    Strike,
+}
+
+/// Character-indexed style span inside a [`StyledLine`]'s `text`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedStyleSpan {
+    pub char_start: usize,
+    pub char_end: usize,
+    pub kind: StyledRunKind,
+}
+
+/// One wrapped visual line carrying both [`WrappedStyleSpan`]s and clickable [`WrappedLinkSpan`]s.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyledLine {
+    pub text: String,
+    pub styles: Vec<WrappedStyleSpan>,
+    pub links: Vec<WrappedLinkSpan>,
+}
+
+/// UTF-8 safe slice by Unicode scalar indices `[char_start, char_end)` without allocating `Vec<char>`.
+#[must_use]
+pub fn slice_chars(text: &str, char_start: usize, char_end: usize) -> Option<&str> {
+    if char_end <= char_start {
+        return None;
+    }
+    let mut byte_start = None;
+    let mut byte_end = text.len();
+    for (ci, (bi, _)) in text.char_indices().enumerate() {
+        if ci == char_start {
+            byte_start = Some(bi);
+        }
+        if ci == char_end {
+            byte_end = bi;
+            break;
+        }
+    }
+    let bs = byte_start?;
+    (bs < byte_end && byte_end <= text.len()).then(|| &text[bs..byte_end])
+}
+
+/// Convert `scan_links` byte spans inside `text` into Unicode scalar [`WrappedLinkSpan`]s.
+#[must_use]
+pub fn autolinks_char_spans(text: &str) -> Vec<WrappedLinkSpan> {
+    let detected = scan_links(text);
+    if detected.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(detected.len());
+    let mut prev_b = 0usize;
+    let mut prev_c = 0usize;
+    for d in detected {
+        let start_c = prev_c + text[prev_b..d.byte_start].chars().count();
+        let len_c = text[d.byte_start..d.byte_end].chars().count();
+        prev_b = d.byte_end;
+        prev_c = start_c + len_c;
+        if len_c > 0 {
+            out.push(WrappedLinkSpan {
+                char_start: start_c,
+                char_end: start_c + len_c,
+                target: d.kind,
+                raw: d.raw,
+            });
+        }
+    }
+    out
+}
+
+/// Parse inline Markdown (`**bold**`, `` `code` ``, `[label](url)`, bare autolinks, `~~strike~~`,
+/// and unambiguous `*italic*` marker stripping) into flat text plus char-indexed style & link spans.
+#[must_use]
+pub fn parse_rich_inline(raw: &str) -> (String, Vec<WrappedStyleSpan>, Vec<WrappedLinkSpan>) {
+    let spans = parse_inline_spans(raw);
+    let mut text = String::with_capacity(raw.len());
+    let mut styles = Vec::new();
+    let mut links = Vec::new();
+    let mut char_cursor = 0usize;
+
+    for span in spans {
+        if span.target.is_some() || span.style == InlineStyle::Code {
+            let clen = span.text.chars().count();
+            if clen == 0 {
+                continue;
+            }
+            if span.style == InlineStyle::Code {
+                styles.push(WrappedStyleSpan {
+                    char_start: char_cursor,
+                    char_end: char_cursor + clen,
+                    kind: StyledRunKind::Code,
+                });
+            }
+            if let Some(target) = span.target {
+                links.push(WrappedLinkSpan {
+                    char_start: char_cursor,
+                    char_end: char_cursor + clen,
+                    target,
+                    raw: span.text.clone(),
+                });
+            }
+            text.push_str(&span.text);
+            char_cursor += clen;
+        } else {
+            let base_bold = span.style == InlineStyle::Bold;
+            push_plain_with_extra_inline(
+                &span.text,
+                base_bold,
+                &mut text,
+                &mut styles,
+                &mut char_cursor,
+            );
+        }
+    }
+    (text, styles, links)
+}
+
+fn push_plain_with_extra_inline(
+    s: &str,
+    base_bold: bool,
+    out: &mut String,
+    styles: &mut Vec<WrappedStyleSpan>,
+    char_cursor: &mut usize,
+) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let seg_start = *char_cursor;
+    while i < len {
+        if bytes[i] == b'~' && i + 1 < len && bytes[i + 1] == b'~' {
+            if let Some(rel_end) = s[i + 2..].find("~~") {
+                if rel_end > 0 {
+                    let inner = &s[i + 2..i + 2 + rel_end];
+                    let st = *char_cursor;
+                    let clen = inner.chars().count();
+                    out.push_str(inner);
+                    *char_cursor += clen;
+                    styles.push(WrappedStyleSpan {
+                        char_start: st,
+                        char_end: *char_cursor,
+                        kind: StyledRunKind::Strike,
+                    });
+                    i += rel_end + 4;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'*'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && i + 1 < len
+            && !bytes[i + 1].is_ascii_whitespace()
+            && bytes[i + 1] != b'*'
+        {
+            if let Some(rel_end) = find_closing_single_star(&s[i + 1..]) {
+                let inner = &s[i + 1..i + 1 + rel_end];
+                let clen = inner.chars().count();
+                out.push_str(inner);
+                *char_cursor += clen;
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        *char_cursor += 1;
+        i += ch.len_utf8();
+    }
+    if base_bold && *char_cursor > seg_start {
+        styles.push(WrappedStyleSpan {
+            char_start: seg_start,
+            char_end: *char_cursor,
+            kind: StyledRunKind::Bold,
+        });
+    }
+}
+
+fn find_closing_single_star(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'*' && idx > 0 && !bytes[idx - 1].is_ascii_whitespace() {
+            if idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+                continue;
+            }
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Word/character wrap `text` to `max_cols` (UTF-8 safe, zero `Vec<char>`), remapping both
+/// [`WrappedStyleSpan`]s and [`WrappedLinkSpan`]s accurately to each wrapped [`StyledLine`].
+#[must_use]
+pub fn wrap_rich_text(
+    text: &str,
+    styles: &[WrappedStyleSpan],
+    links: &[WrappedLinkSpan],
+    max_cols: usize,
+) -> Vec<StyledLine> {
+    let cap = max_cols.max(1);
+    if text.is_empty() {
+        return vec![StyledLine {
+            text: String::new(),
+            styles: Vec::new(),
+            links: Vec::new(),
+        }];
+    }
+
+    let mut out = Vec::new();
+    let mut b_pos = 0usize;
+    let mut c_pos = 0usize;
+    let len = text.len();
+
+    while b_pos < len {
+        if !out.is_empty() {
+            while b_pos < len {
+                let ch = text[b_pos..].chars().next().unwrap_or('\0');
+                if ch == ' ' {
+                    b_pos += 1;
+                    c_pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if b_pos >= len {
+                break;
+            }
+        }
+
+        let line_b_start = b_pos;
+        let line_c_start = c_pos;
+        let mut scan_b = b_pos;
+        let mut scan_c = 0usize;
+        let mut last_break: Option<(usize, usize)> = None;
+
+        while scan_b < len {
+            let ch = text[scan_b..].chars().next().unwrap_or('\0');
+            let ch_len = ch.len_utf8();
+            if scan_c >= cap {
+                break;
+            }
+            if ch == ' ' && scan_c > 0 {
+                last_break = Some((scan_b, scan_c));
+            }
+            scan_b += ch_len;
+            scan_c += 1;
+        }
+
+        let (line_b_end, line_c_len, next_b, next_c) = if scan_b >= len {
+            (len, scan_c, len, line_c_start + scan_c)
+        } else {
+            let next_ch = text[scan_b..].chars().next().unwrap_or('\0');
+            if next_ch == ' ' {
+                (scan_b, scan_c, scan_b + 1, line_c_start + scan_c + 1)
+            } else if let Some((brk_b, brk_c)) = last_break {
+                (brk_b, brk_c, brk_b + 1, line_c_start + brk_c + 1)
+            } else {
+                (scan_b, scan_c, scan_b, line_c_start + scan_c)
+            }
+        };
+
+        let line_c_end = line_c_start + line_c_len;
+        let line_styles = remap_style_spans(styles, line_c_start, line_c_end);
+        let line_links = remap_rich_link_spans(links, line_c_start, line_c_end);
+        out.push(StyledLine {
+            text: text[line_b_start..line_b_end].to_owned(),
+            styles: line_styles,
+            links: line_links,
+        });
+
+        b_pos = next_b;
+        c_pos = next_c;
+    }
+
+    if out.is_empty() {
+        out.push(StyledLine {
+            text: String::new(),
+            styles: Vec::new(),
+            links: Vec::new(),
+        });
+    }
+    out
+}
+
+fn remap_style_spans(
+    spans: &[WrappedStyleSpan],
+    line_start: usize,
+    line_end: usize,
+) -> Vec<WrappedStyleSpan> {
+    if spans.is_empty() || line_end <= line_start {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for s in spans {
+        if s.char_end <= line_start || s.char_start >= line_end {
+            continue;
+        }
+        let lo = s.char_start.max(line_start) - line_start;
+        let hi = s.char_end.min(line_end) - line_start;
+        if hi > lo {
+            out.push(WrappedStyleSpan {
+                char_start: lo,
+                char_end: hi,
+                kind: s.kind,
+            });
+        }
+    }
+    out
+}
+
+fn remap_rich_link_spans(
+    links: &[WrappedLinkSpan],
+    line_start: usize,
+    line_end: usize,
+) -> Vec<WrappedLinkSpan> {
+    if links.is_empty() || line_end <= line_start {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for l in links {
+        if l.char_end <= line_start || l.char_start >= line_end {
+            continue;
+        }
+        let lo = l.char_start.max(line_start) - line_start;
+        let hi = l.char_end.min(line_end) - line_start;
+        if hi > lo {
+            out.push(WrappedLinkSpan {
+                char_start: lo,
+                char_end: hi,
+                target: l.target.clone(),
+                raw: l.raw.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Split a GFM pipe-table row into trimmed cell strings, respecting `\|` escapes and `` `a | b` ``
+/// inline code spans so pipes inside code or escaped pipes never split columns.
+#[must_use]
+pub fn split_gfm_table_row(line: &str) -> Vec<String> {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix('|') {
+        s = rest;
+    }
+    if s.ends_with('|') {
+        let mut backslashes = 0usize;
+        for b in s[..s.len() - 1].bytes().rev() {
+            if b == b'\\' {
+                backslashes += 1;
+            } else {
+                break;
+            }
+        }
+        if backslashes.is_multiple_of(2) {
+            s = &s[..s.len() - 1];
+        }
+    }
+
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_code = false;
+
+    while i < len {
+        match bytes[i] {
+            b'\\' if i + 1 < len && bytes[i + 1] == b'|' => {
+                cur.push('|');
+                i += 2;
+            }
+            b'`' => {
+                in_code = !in_code;
+                cur.push('`');
+                i += 1;
+            }
+            b'|' if !in_code => {
+                cells.push(cur.trim().to_owned());
+                cur.clear();
+                i += 1;
+            }
+            _ => {
+                let ch = s[i..].chars().next().unwrap_or('\0');
+                cur.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    cells.push(cur.trim().to_owned());
+    cells
+}
+
+/// True when `line` contains at least one unescaped `|` outside inline code spans.
+#[must_use]
+pub fn has_unescaped_pipe(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_code = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if !in_code && i + 1 < bytes.len() => i += 2,
+            b'`' => {
+                in_code = !in_code;
+                i += 1;
+            }
+            b'|' if !in_code => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Parse a GFM alignment separator row (`|---|:---:|---:|`). Returns `None` if any cell is not a
+/// valid separator.
+#[must_use]
+pub fn parse_gfm_separator_row(line: &str) -> Option<Vec<TableAlign>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('-') || !has_unescaped_pipe(trimmed) {
+        return None;
+    }
+    let cells = split_gfm_table_row(trimmed);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for c in cells {
+        let t = c.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let left_colon = t.starts_with(':');
+        let right_colon = t.ends_with(':');
+        let inner = t.strip_prefix(':').unwrap_or(t);
+        let inner = inner.strip_suffix(':').unwrap_or(inner);
+        if inner.is_empty() || !inner.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        let align = match (left_colon, right_colon) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        };
+        aligns.push(align);
+    }
+    Some(aligns)
+}
+
+/// True if `line` is a streaming/partial GFM separator being typed (e.g. `|---` or `|---|---`).
+#[must_use]
+pub fn is_streaming_gfm_separator(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('|')
+        && t.contains('-')
+        && t.bytes()
+            .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1790,5 +2259,80 @@ mod tests {
                 "literal line overflowed: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_rich_inline_extracts_bold_code_strike_italic_and_links() {
+        let (text, styles, links) =
+            parse_rich_inline("**Bold** `code` ~~old~~ *(note)* [docs](https://example.org)");
+        assert_eq!(text, "Bold code old (note) docs");
+        assert!(styles.iter().any(|s| {
+            s.kind == StyledRunKind::Bold && slice_chars(&text, s.char_start, s.char_end) == Some("Bold")
+        }));
+        assert!(styles.iter().any(|s| {
+            s.kind == StyledRunKind::Code && slice_chars(&text, s.char_start, s.char_end) == Some("code")
+        }));
+        assert!(styles.iter().any(|s| {
+            s.kind == StyledRunKind::Strike && slice_chars(&text, s.char_start, s.char_end) == Some("old")
+        }));
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            slice_chars(&text, links[0].char_start, links[0].char_end),
+            Some("docs")
+        );
+    }
+
+    #[test]
+    fn wrap_rich_text_remaps_style_and_link_spans_across_lines() {
+        let (text, styles, links) =
+            parse_rich_inline("Check **super important** [reference](https://example.org/r) now");
+        let lines = wrap_rich_text(&text, &styles, &links, 14);
+        assert!(lines.len() >= 3);
+        let bold_parts: Vec<&str> = lines
+            .iter()
+            .flat_map(|l| {
+                l.styles
+                    .iter()
+                    .filter(|s| s.kind == StyledRunKind::Bold)
+                    .filter_map(|s| slice_chars(&l.text, s.char_start, s.char_end))
+            })
+            .collect();
+        assert_eq!(bold_parts.join(" "), "super important");
+        let link_parts: Vec<&str> = lines
+            .iter()
+            .flat_map(|l| {
+                l.links
+                    .iter()
+                    .filter_map(|sp| slice_chars(&l.text, sp.char_start, sp.char_end))
+            })
+            .collect();
+        assert_eq!(link_parts.concat(), "reference");
+    }
+
+    #[test]
+    fn gfm_table_row_respects_code_spans_and_escaped_pipes() {
+        assert_eq!(
+            split_gfm_table_row(r"| `a | b` | c \| d | plain |"),
+            vec!["`a | b`", "c | d", "plain"]
+        );
+        assert!(has_unescaped_pipe("a | b"));
+        assert!(!has_unescaped_pipe(r"`a | b` and c \| d"));
+    }
+
+    #[test]
+    fn gfm_separator_row_parses_alignments_and_detects_streaming() {
+        assert_eq!(
+            parse_gfm_separator_row("| :--- | :---: | ---: | --- |"),
+            Some(vec![
+                TableAlign::Left,
+                TableAlign::Center,
+                TableAlign::Right,
+                TableAlign::Left,
+            ])
+        );
+        assert_eq!(parse_gfm_separator_row("| a | b |"), None);
+        assert!(is_streaming_gfm_separator("|---"));
+        assert!(is_streaming_gfm_separator("| --- | :--"));
+        assert!(!is_streaming_gfm_separator("| foo | bar |"));
     }
 }

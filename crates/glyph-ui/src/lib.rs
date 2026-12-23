@@ -18,6 +18,7 @@ pub mod scroll;
 pub mod settings;
 pub mod spawn_modal;
 pub mod template;
+pub mod text_input;
 pub mod theme;
 
 pub use chrome::{
@@ -59,6 +60,11 @@ pub use links::{
     LinkOrigin, LoadedViewerFile, LoopbackAuthTarget, LoopbackKind, RemoteFileFetcher,
     ResolvedFilePath, MAX_VIEWER_FILE_BYTES,
 };
+pub use markdown::{
+    autolinks_char_spans, has_unescaped_pipe, is_streaming_gfm_separator, parse_gfm_separator_row,
+    parse_rich_inline, slice_chars, split_gfm_table_row, wrap_rich_text, StyledLine, StyledRunKind,
+    TableAlign, WrappedStyleSpan,
+};
 pub use palette::{
     build_palette, palette_height_for_rows, palette_list_metrics, PaletteEntry, PaletteListMetrics,
     PaletteModel, PALETTE_DEFAULT_HEIGHT, PALETTE_DEFAULT_WIDTH, PALETTE_MAX_HEIGHT,
@@ -69,9 +75,9 @@ pub use plugin_wire::{
     PerfHudInputRef, TitleBarInput, TitleBarInputRef, MAX_PLUGIN_CLIPS,
 };
 pub use scroll::{
-    paint_scrollbar, ScrollAnchor, ScrollConfig, ScrollState, DEFAULT_LINE_HEIGHT_PX,
-    DISCRETE_SCROLL_EASE_RATE, RAPID_FLICK_MAX_MULT, RAPID_FLICK_STEP, RAPID_FLICK_WINDOW,
-    SCROLLBAR_GUTTER_PX, SCROLLBAR_WIDTH_PX, SCROLL_SNAP_EPSILON_PX,
+    paint_scrollbar, ScrollAnchor, ScrollConfig, ScrollState, ScrollbarGeom, ScrollbarMetrics,
+    DEFAULT_LINE_HEIGHT_PX, DISCRETE_SCROLL_EASE_RATE, RAPID_FLICK_MAX_MULT, RAPID_FLICK_STEP,
+    RAPID_FLICK_WINDOW, SCROLLBAR_GUTTER_PX, SCROLLBAR_WIDTH_PX, SCROLL_SNAP_EPSILON_PX,
 };
 pub use settings::{
     build_settings, settings_list_metrics, SettingsColorPickerModel, SettingsKeybindRow,
@@ -88,4 +94,5 @@ pub use template::{
     CompiledProbe, ProbeEval, ProbeExpr, ProbeRule, ProbeSeverity, ProbeStatus, ProbeValue,
     TemplateAnchor, TemplateNode, UiTemplate,
 };
-pub use theme::{Color, ThemeTokens};
+pub use text_input::TextInputState;
+pub use theme::{theme_preset_by_name, Color, ThemePresetSpec, ThemeTokens, THEME_PRESETS};

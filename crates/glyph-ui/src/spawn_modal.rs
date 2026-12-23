@@ -10,8 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_color, clip_to_bounds, join_prefix_str, join_prefix_u64, safe_border,
-    safe_radius, text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
+    approx_text_width, join_prefix_str, join_prefix_u64, text_y_centered, UiCanvas, UiDrawList,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
@@ -377,7 +376,7 @@ struct PillStyle {
 }
 
 struct ModalPainter<'a> {
-    dl: UiDrawList,
+    canvas: UiCanvas,
     theme: &'a ThemeTokens,
     bounds: (f32, f32),
     font_px: f32,
@@ -405,7 +404,7 @@ impl<'a> ModalPainter<'a> {
                 SpawnMode::Shell => model.namespace_chips.len() + model.cwd_chips.len() + 6,
             };
         Self {
-            dl: UiDrawList::with_capacity(
+            canvas: UiCanvas::with_capacity(
                 bounds.0,
                 bounds.1,
                 item_est + 8,
@@ -420,10 +419,6 @@ impl<'a> ModalPainter<'a> {
         }
     }
 
-    fn clip(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
-        clip_to_bounds(rect, self.bounds)
-    }
-
     fn boxed(
         &mut self,
         rect: [f32; 4],
@@ -433,17 +428,8 @@ impl<'a> ModalPainter<'a> {
         radius: f32,
         z: f32,
     ) -> Option<[f32; 4]> {
-        let r = self.clip(rect)?;
-        self.dl.rects.push(UiRect {
-            rect: r,
-            fill: clean_color(fill.0),
-            border: clean_color(border.0),
-            border_width: safe_border(border_width, r),
-            radius: safe_radius(radius, r),
-            corners: 0,
-            z,
-        });
-        Some(r)
+        self.canvas
+            .boxed(rect, fill, (border, border_width), radius, z)
     }
 
     fn flat(&mut self, rect: [f32; 4], fill: Color, radius: f32, z: f32) -> Option<[f32; 4]> {
@@ -451,11 +437,8 @@ impl<'a> ModalPainter<'a> {
     }
 
     fn hit(&mut self, id: impl Into<String>, rect: [f32; 4]) {
-        if let Some(r) = self.clip(rect) {
-            self.dl.hit_boxes.push(UiHitBox {
-                id: id.into(),
-                rect: r,
-            });
+        if let Some(r) = self.canvas.clip(rect) {
+            self.canvas.hit(id, r);
         }
     }
 
@@ -474,14 +457,8 @@ impl<'a> ModalPainter<'a> {
         }
         let x = pos[0].clamp(0.0, self.bounds.0);
         let y = pos[1].clamp(0.0, self.bounds.1);
-        self.dl.texts.push(UiText {
-            pos: [x, y],
-            text,
-            color: clean_color(color.0),
-            font_px: font_px.clamp(8.0, 24.0),
-            max_width: Some(clean_non_neg(max_width)),
-            z,
-        });
+        self.canvas
+            .text([x, y], text, color, font_px.clamp(8.0, 24.0), max_width, z);
     }
 
     fn text_centered(
@@ -971,12 +948,12 @@ pub fn build_spawn_modal(
         theme.radius_md.max(8.0),
         0.10,
     ) else {
-        return p.dl;
+        return p.canvas.finish();
     };
     p.hit("spawn:card", card);
 
     if card[2] < 80.0 || card[3] < 80.0 {
-        return p.dl;
+        return p.canvas.finish();
     }
 
     let x = card[0] + pad_x;
@@ -1140,7 +1117,7 @@ pub fn build_spawn_modal(
         render_footer(&mut p, model, x, footer_y, inner_w);
     }
 
-    p.dl
+    p.canvas.finish()
 }
 
 fn render_header(p: &mut ModalPainter<'_>, model: &SpawnModalModel, x: f32, y: f32, w: f32) {
