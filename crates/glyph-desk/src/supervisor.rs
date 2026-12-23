@@ -16,13 +16,14 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use glyph_media::CAP_DESK_VIRTUAL;
 use glyph_media::{create_media_encoder, CAP_DESK_RT, CAP_DESK_SCREEN, CAP_DESK_SNAPSHOT};
 use local_sock::{recv_with_fds, send_with_fds, SelfPipe, SocketWatcher, WatchEvent, WatchWake};
 
-use crate::data_sock::{AcceptError, DataSockListener};
+use crate::data_sock::{AcceptError, DataSockListener, RegisterError};
 #[cfg(target_os = "linux")]
 use crate::session::MultiMonitorWorkerConfig;
 use crate::session::{
@@ -46,14 +47,52 @@ pub(crate) struct ServeOpts {
 /// Process-wide write FD written by the async-signal-safe `SIGTERM`/`SIGINT` handler.
 static SIG_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg(target_os = "linux")]
+#[inline]
+fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `__errno_location` is async-signal-safe and returns this thread's errno slot.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+#[inline]
+fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `__error` is async-signal-safe and returns this thread's errno slot.
+    unsafe { libc::__error() }
+}
+
+fn restore_default_termination_signals() {
+    // SAFETY: restoring `SIG_DFL` for `SIGTERM`/`SIGINT`.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        let _ = libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
+    }
+    SIG_PIPE_WRITE_FD.store(-1, Ordering::Release);
+}
+
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
-    let fd = SIG_PIPE_WRITE_FD.load(Ordering::Relaxed);
+    let err_p = errno_ptr();
+    // SAFETY: `err_p` points to this thread's valid `errno` storage.
+    let saved_errno = unsafe { *err_p };
+    let fd = SIG_PIPE_WRITE_FD.load(Ordering::Acquire);
     if fd >= 0 {
         let byte: u8 = 1;
-        // SAFETY: `libc::write` is async-signal-safe (POSIX.1-2008); `fd` is an open
-        // `O_NONBLOCK` self-pipe write descriptor for the lifetime of `SignalGuard`.
+        // SAFETY: `libc::write` is async-signal-safe (POSIX.1-2008); `fd` stays open for the
+        // entire lifetime of `SignalGuard` (which owns `_sig_pipe`).
         let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
     }
+    // SAFETY: restore `errno` before returning from the signal handler.
+    unsafe { *err_p = saved_errno };
 }
 
 /// Coordinated shutdown state for `g3d-desk serve`: wakes `DataSockListener::accept_or_stop`,
@@ -209,7 +248,11 @@ impl Drop for ReaperSlot {
 
 /// RAII guard installing `SIGTERM`/`SIGINT` handlers wired to `StopSignal` via an async-signal-safe
 /// self-pipe and restoring default disposition on drop.
+///
+/// `_sig_pipe` is retained for the full lifetime of `SignalGuard` so even a signal racing with
+/// `restore_default_termination_signals()` writes into an open pipe FD rather than a closed/reused FD.
 struct SignalGuard {
+    _sig_pipe: Arc<SelfPipe>,
     done_pipe: Arc<SelfPipe>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -220,9 +263,9 @@ impl SignalGuard {
         let done_pipe = Arc::new(SelfPipe::new().map_err(|e| format!("create done pipe: {e}"))?);
         SIG_PIPE_WRITE_FD.store(sig_pipe.write_fd(), Ordering::Release);
 
-        // SAFETY: `handle_termination_signal` is strictly async-signal-safe (`AtomicI32::load` +
-        // `libc::write` to an `O_NONBLOCK` pipe) and `sa` is zero-initialized before setting
-        // `sa_sigaction` and `SA_RESTART`.
+        // SAFETY: `handle_termination_signal` is strictly async-signal-safe (saves/restores
+        // `errno`, loads `AtomicI32`, writes 1 byte to an `O_NONBLOCK` pipe held open by
+        // `SignalGuard::_sig_pipe`) and `sa` is zero-initialized before configuring `SA_RESTART`.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handle_termination_signal as *const () as usize;
@@ -265,6 +308,9 @@ impl SignalGuard {
                     }
                     if (fds[0].revents & libc::POLLIN) != 0 {
                         bg_sig.drain();
+                        // Disarm immediately so a second Ctrl-C/SIGTERM force-exits via SIG_DFL
+                        // while `SignalGuard::_sig_pipe` still keeps the pipe FD valid until drop.
+                        restore_default_termination_signals();
                         log::info!(
                             "g3d-desk serve: received termination signal; draining listeners and active workers"
                         );
@@ -276,6 +322,7 @@ impl SignalGuard {
             .map_err(|e| format!("spawn signal waiter thread: {e}"))?;
 
         Ok(Self {
+            _sig_pipe: sig_pipe,
             done_pipe,
             join: Some(join),
         })
@@ -284,16 +331,9 @@ impl SignalGuard {
 
 impl Drop for SignalGuard {
     fn drop(&mut self) {
-        // Restore default handlers BEFORE invalidating `SIG_PIPE_WRITE_FD` and closing `sig_pipe`.
-        // SAFETY: restoring `SIG_DFL` for `SIGTERM`/`SIGINT`.
-        unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&raw mut sa.sa_mask);
-            let _ = libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
-            let _ = libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
-        }
-        SIG_PIPE_WRITE_FD.store(-1, Ordering::Release);
+        // Restore default handlers and clear `SIG_PIPE_WRITE_FD` BEFORE joining `sigwait` and
+        // before `_sig_pipe` drops at the end of `Drop`.
+        restore_default_termination_signals();
         self.done_pipe.signal();
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -301,28 +341,73 @@ impl Drop for SignalGuard {
     }
 }
 
-/// Register `capability` on `sock_path`, waiting strictly via [`SocketWatcher`] (`inotify` /
-/// `kqueue`, zero polling timers) whenever `data.sock` does not exist yet (cold boot) or while
-/// `agent-busd` is restarting. Returns `Ok(None)` immediately when `stop` triggers.
-pub(crate) fn register_with_watch(
+const RETRY_BACKOFF_MIN: Duration = Duration::from_millis(250);
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+/// Sleep up to `delay` while remaining immediately interruptible by `stop_fd` (`poll(2)`).
+/// Returns `true` if `stop_fd` fired before `delay` elapsed.
+fn wait_stop_or_backoff(stop_fd: RawFd, delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        let timeout_ms = rem.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: stop_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` references `StopSignal`'s live pipe read FD.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms.max(1)) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return true;
+        }
+        if rc > 0 {
+            return true;
+        }
+    }
+}
+
+/// Register `capability` on `sock_path` using an optional reused [`SocketWatcher`]:
+/// - Missing/refused `data.sock` (`RegisterError::WaitSocket`) waits strictly via OS `fs_watch`
+///   (`inotify` / `kqueue`, zero polling timers).
+/// - Non-filesystem failures (`RegisterError::RetryBackoff`, e.g. duplicate listener while an
+///   earlier instance drains, handshake timeout, or `EMFILE`) retry on a stop-interruptible
+///   exponential backoff (`backoff_min..=backoff_max`) logging each distinct error at `warn`.
+///
+/// Returns `Ok(None)` immediately when `stop` triggers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading reused SocketWatcher, backoff bounds, and deterministic test hook"
+)]
+fn register_with_watch_inner(
     sock_path: &Path,
     capability: &str,
     modes: &[&str],
     paired_control: bool,
     max_channels: usize,
     stop: &Arc<StopSignal>,
+    mut watcher: Option<&mut SocketWatcher>,
+    backoff_min: Duration,
+    backoff_max: Duration,
+    mut on_before_wait: impl FnMut(),
 ) -> Result<Option<DataSockListener>, String> {
-    let (mut watcher, wake) = SocketWatcher::new(sock_path.to_path_buf(), None)
-        .map_err(|e| format!("init fs_watch for {}: {e}", sock_path.display()))?;
-    let _reg = stop.register_wake(wake);
-    let mut logged_wait = false;
+    let mut last_err: Option<String> = None;
+    let mut backoff = backoff_min;
 
     loop {
         if stop.is_stopped() {
             return Ok(None);
         }
         // Arm OS filesystem watch BEFORE connecting so a concurrent `agent-busd` bind is never missed.
-        watcher.arm();
+        if let Some(ref mut w) = watcher {
+            w.arm();
+        }
         match DataSockListener::register_or_stop(
             sock_path,
             capability,
@@ -333,25 +418,51 @@ pub(crate) fn register_with_watch(
         ) {
             Ok(Some(listener)) => return Ok(Some(listener)),
             Ok(None) => return Ok(None),
-            Err(err) => {
+            Err(RegisterError::WaitSocket(err)) => {
                 if stop.is_stopped() {
                     return Ok(None);
                 }
-                if !logged_wait {
+                backoff = backoff_min;
+                if last_err.as_deref() != Some(err.as_str()) {
                     log::info!(
                         "g3d-desk: waiting via fs_watch for {} ({capability}: {err})",
                         sock_path.display()
                     );
-                    logged_wait = true;
+                    last_err = Some(err);
                 }
-                match watcher.wait() {
-                    WatchEvent::Changed => {}
-                    WatchEvent::Woken | WatchEvent::Closed => {
-                        if stop.is_stopped() {
-                            return Ok(None);
+                on_before_wait();
+                if let Some(ref mut w) = watcher {
+                    match w.wait() {
+                        WatchEvent::Changed => {}
+                        WatchEvent::Woken | WatchEvent::Closed => {
+                            if stop.is_stopped() {
+                                return Ok(None);
+                            }
                         }
                     }
+                } else {
+                    if wait_stop_or_backoff(stop.stop_fd(), backoff) || stop.is_stopped() {
+                        return Ok(None);
+                    }
+                    backoff = backoff.saturating_mul(2).min(backoff_max);
                 }
+            }
+            Err(RegisterError::RetryBackoff(err)) => {
+                if stop.is_stopped() {
+                    return Ok(None);
+                }
+                if last_err.as_deref() != Some(err.as_str()) {
+                    log::warn!(
+                        "g3d-desk: registration failed for {capability} on {} ({err}); retrying with backoff",
+                        sock_path.display()
+                    );
+                    last_err = Some(err);
+                }
+                on_before_wait();
+                if wait_stop_or_backoff(stop.stop_fd(), backoff) || stop.is_stopped() {
+                    return Ok(None);
+                }
+                backoff = backoff.saturating_mul(2).min(backoff_max);
             }
         }
     }
@@ -439,14 +550,30 @@ fn spawn_accept_thread(
         .name(format!("g3d-desk-accept-{}", spec.mode.as_str()))
         .spawn(move || {
             let cap_name = spec.capability;
+            // Allocate ONE OS SocketWatcher per capability accept thread for its entire lifetime
+            // (falling back to supervised stop-interruptible backoff if inotify/kqueue setup fails).
+            let (mut watcher, _wake_reg) =
+                match SocketWatcher::new(opts.data_sock.clone(), None) {
+                    Ok((w, wake)) => (Some(w), Some(stop.register_wake(wake))),
+                    Err(err) => {
+                        log::warn!(
+                            "g3d-desk: fs_watch unavailable for {cap_name} ({err}); using supervised backoff"
+                        );
+                        (None, None)
+                    }
+                };
             while !stop.is_stopped() {
-                let mut listener = match register_with_watch(
+                let mut listener = match register_with_watch_inner(
                     &opts.data_sock,
                     &cap_name,
                     spec.modes,
                     spec.paired_control,
                     spec.max_channels,
                     &stop,
+                    watcher.as_mut(),
+                    RETRY_BACKOFF_MIN,
+                    RETRY_BACKOFF_MAX,
+                    || {},
                 ) {
                     Ok(Some(l)) => {
                         log::info!("g3d-desk serve: listening on {cap_name} (0 MiB VRAM idle)");
@@ -454,7 +581,7 @@ fn spawn_accept_thread(
                     }
                     Ok(None) => break,
                     Err(err) => {
-                        log::warn!("g3d-desk: watcher setup failed for {cap_name}: {err}");
+                        log::warn!("g3d-desk: registration failed for {cap_name}: {err}");
                         break;
                     }
                 };
@@ -780,41 +907,53 @@ mod tests {
 
     use super::*;
 
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Short `/tmp/g3d-d-...` scratch directory guaranteed well under macOS `SUN_LEN` (104 bytes).
     fn private_temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "g3d-desk-sup-{tag}-{}-{}",
+        let dir = PathBuf::from(format!(
+            "/tmp/g3d-d-{tag}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         dir
     }
 
-    /// Proves zero-poll cold-boot `fs_watch`: `register_with_watch` blocks while `data.sock`
-    /// does not exist yet, wakes immediately once `data.sock` binds, registers the capability,
-    /// and exits cleanly on `StopSignal::trigger()` while blocked in `accept_or_stop`.
+    /// Proves zero-poll cold-boot `fs_watch`: `register_with_watch_inner` fails its first connect
+    /// on missing `d.sock`, enters `SocketWatcher::wait()`, wakes immediately once `d.sock` binds,
+    /// registers the capability, and exits cleanly on `StopSignal::trigger()` while blocked in
+    /// `accept_or_stop`.
     #[test]
     fn cold_boot_fs_watch_registers_on_socket_appear_and_stops_cleanly() {
-        let dir = private_temp_dir("cold-boot");
-        let sock_path = dir.join("data.sock");
+        let dir = private_temp_dir("cb");
+        let sock_path = dir.join("d.sock");
         let stop = StopSignal::new().expect("stop");
         let stop_bg = Arc::clone(&stop);
         let sock_bg = sock_path.clone();
 
+        let (entered_wait_tx, entered_wait_rx) = mpsc::channel::<()>();
         let (registered_tx, registered_rx) = mpsc::channel::<()>();
         let worker = thread::spawn(move || {
-            let mut listener = register_with_watch(
+            let (mut watcher, wake) = SocketWatcher::new(sock_bg.clone(), None).expect("watcher");
+            let _reg = stop_bg.register_wake(wake);
+            let mut listener = register_with_watch_inner(
                 &sock_bg,
                 "stage.desk.test/v1",
                 &["latest_wins"],
                 true,
                 1,
                 &stop_bg,
+                Some(&mut watcher),
+                RETRY_BACKOFF_MIN,
+                RETRY_BACKOFF_MAX,
+                || {
+                    let _ = entered_wait_tx.send(());
+                },
             )
-            .expect("register_with_watch")
+            .expect("register_with_watch_inner")
             .expect("listener registered");
             let _ = registered_tx.send(());
             // Block in accept_or_stop until StopSignal triggers.
@@ -827,8 +966,11 @@ mod tests {
             );
         });
 
-        // Give watcher a moment to arm on the missing socket, then bind fake data.sock!
-        thread::sleep(Duration::from_millis(40));
+        // Deterministically wait until `watcher.arm()` + first missing-socket attempt completed
+        // before binding fake `d.sock` (zero wall-clock sleeps!).
+        entered_wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("register loop must arm fs_watch on missing socket");
         let srv = UnixListener::bind(&sock_path).expect("bind fake data.sock");
         let (mut conn, _) = srv.accept().expect("accept listen req");
         let mut line = String::new();
@@ -858,28 +1000,144 @@ mod tests {
 
     #[test]
     fn stop_signal_interrupts_missing_socket_watch_immediately() {
-        let dir = private_temp_dir("stop-watch");
-        let sock_path = dir.join("missing.sock");
+        let dir = private_temp_dir("sw");
+        let sock_path = dir.join("m.sock");
         let stop = StopSignal::new().expect("stop");
         let stop_bg = Arc::clone(&stop);
         let sock_bg = sock_path.clone();
 
+        let (entered_wait_tx, entered_wait_rx) = mpsc::channel::<()>();
         let worker = thread::spawn(move || {
-            register_with_watch(
+            let (mut watcher, wake) = SocketWatcher::new(sock_bg.clone(), None).expect("watcher");
+            let _reg = stop_bg.register_wake(wake);
+            register_with_watch_inner(
                 &sock_bg,
                 "stage.desk.test/v1",
                 &["latest_wins"],
                 true,
                 1,
                 &stop_bg,
+                Some(&mut watcher),
+                RETRY_BACKOFF_MIN,
+                RETRY_BACKOFF_MAX,
+                || {
+                    let _ = entered_wait_tx.send(());
+                },
             )
         });
-        thread::sleep(Duration::from_millis(40));
+        entered_wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter fs_watch wait");
         let t0 = Instant::now();
         stop.trigger();
         let res = worker.join().expect("join").expect("ok");
         assert!(res.is_none());
         assert!(t0.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Proves I2 fix: a transient busd `Rejected` reply (e.g. duplicate listener while an older
+    /// instance exits) produces ZERO filesystem events on `d.sock`, yet `register_with_watch_inner`
+    /// retries on supervised backoff and registers cleanly; and `StopSignal::trigger()` interrupts
+    /// an active backoff wait immediately.
+    #[test]
+    fn transient_rejected_retries_without_fs_events_and_stops_cleanly() {
+        let dir = private_temp_dir("rej");
+        let sock_path = dir.join("d.sock");
+        let srv = UnixListener::bind(&sock_path).expect("bind fake data.sock");
+
+        let server = thread::spawn(move || {
+            // Attempt 1: busd rejects with duplicate-listener error (no FS event on d.sock!).
+            let (mut c1, _) = srv.accept().expect("accept 1");
+            let mut l1 = String::new();
+            BufReader::new(c1.try_clone().expect("clone 1"))
+                .read_line(&mut l1)
+                .expect("read 1");
+            c1.write_all(
+                b"{\"ok\":false,\"code\":\"refused\",\"error\":\"capability already active\"}\n",
+            )
+            .expect("reject 1");
+            drop(c1);
+
+            // Attempt 2: backoff retry succeeds!
+            let (mut c2, _) = srv.accept().expect("accept 2");
+            let mut l2 = String::new();
+            BufReader::new(c2.try_clone().expect("clone 2"))
+                .read_line(&mut l2)
+                .expect("read 2");
+            c2.write_all(b"{\"ok\":true,\"channel_id\":2}\n")
+                .expect("ack 2");
+            c2
+        });
+
+        let stop = StopSignal::new().expect("stop");
+        let (mut watcher, wake) = SocketWatcher::new(sock_path.clone(), None).expect("watcher");
+        let _reg = stop.register_wake(wake);
+        let listener = register_with_watch_inner(
+            &sock_path,
+            "stage.desk.test/v1",
+            &["latest_wins"],
+            true,
+            1,
+            &stop,
+            Some(&mut watcher),
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            || {},
+        )
+        .expect("register ok")
+        .expect("must succeed after transient rejection without FS events");
+        drop(listener);
+        let _c2 = server.join().expect("server 1");
+
+        // Second phase: persistent rejection must still unwind immediately on StopSignal::trigger()
+        // even during a long 2-second backoff window.
+        let sock2 = dir.join("d2.sock");
+        let srv2 = UnixListener::bind(&sock2).expect("bind fake data.sock 2");
+        let server2 = thread::spawn(move || {
+            let (mut c1, _) = srv2.accept().expect("accept persist");
+            let mut l1 = String::new();
+            BufReader::new(c1.try_clone().expect("clone"))
+                .read_line(&mut l1)
+                .expect("read");
+            c1.write_all(b"{\"ok\":false,\"code\":\"refused\",\"error\":\"still active\"}\n")
+                .expect("reject");
+        });
+        let stop2 = StopSignal::new().expect("stop2");
+        let stop2_bg = Arc::clone(&stop2);
+        let sock2_bg = sock2.clone();
+        let (entered_backoff_tx, entered_backoff_rx) = mpsc::channel::<()>();
+        let w2 = thread::spawn(move || {
+            let (mut watcher, wake) = SocketWatcher::new(sock2_bg.clone(), None).expect("w2");
+            let _reg = stop2_bg.register_wake(wake);
+            register_with_watch_inner(
+                &sock2_bg,
+                "stage.desk.test/v1",
+                &["latest_wins"],
+                true,
+                1,
+                &stop2_bg,
+                Some(&mut watcher),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                || {
+                    let _ = entered_backoff_tx.send(());
+                },
+            )
+        });
+        entered_backoff_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("must enter retry backoff");
+        let t0 = Instant::now();
+        stop2.trigger();
+        let res2 = w2.join().expect("join w2").expect("ok");
+        assert!(res2.is_none());
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "StopSignal must interrupt backoff wait immediately (elapsed={:?})",
+            t0.elapsed()
+        );
+        server2.join().expect("server 2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

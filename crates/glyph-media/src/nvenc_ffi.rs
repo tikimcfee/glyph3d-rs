@@ -298,7 +298,7 @@ impl NvencSession {
     }
 
     fn apply_enc_cfg(&mut self, cfg: &MediaEncoderConfig) {
-        let bps = cfg.bitrate_kbps.saturating_mul(1_000).max(500_000);
+        let bps = cfg.bitrate_kbps.saturating_mul(1_000).max(250_000);
         let fps = u32::from(cfg.target_fps.max(1));
         let vbv = (bps / fps).max(32_000);
 

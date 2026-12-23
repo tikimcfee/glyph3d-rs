@@ -4,6 +4,8 @@
 //! inheriting `O_NOFOLLOW` `0700` parent checks, kernel peer-UID verification, single total
 //! handshake deadlines, and chunk-safe `SCM_RIGHTS` line reassembly (`A-B2`, `A-B3`, `A-B4`).
 
+use std::fmt;
+use std::io::ErrorKind;
 use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -12,11 +14,53 @@ use std::time::Duration;
 pub use agent_dp_wire::{AcceptError, ListenerAcceptNotice};
 use agent_dp_wire::{
     DataChannelFraming, DataChannelMode, DataListenParams, DataOpenParams, DataSockClient,
-    DataSockListener as WireDataSockListener,
+    DataSockError, DataSockListener as WireDataSockListener,
 };
 
 /// Default wall-clock deadline for `data.sock` register/open handshakes.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Classified registration failure separating filesystem-waitable `data.sock` absence/refusal
+/// from non-filesystem protocol/rejection/timeout failures that require supervised backoff.
+#[derive(Debug)]
+pub enum RegisterError {
+    /// `data.sock` is absent, its parent directory isn't ready yet, or connect returned
+    /// `ECONNREFUSED`/`ENOENT`/`EACCES` — wait on `SocketWatcher` for the socket to appear/rebind.
+    WaitSocket(String),
+    /// `agent-busd` answered and rejected registration (e.g. duplicate listener while an earlier
+    /// instance is exiting), timed out, or errored mid-handshake — retry with supervised backoff.
+    RetryBackoff(String),
+}
+
+impl fmt::Display for RegisterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WaitSocket(msg) | Self::RetryBackoff(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn classify_register_error(err: DataSockError) -> RegisterError {
+    let msg = err.to_string();
+    match err {
+        DataSockError::UnsafeParent { .. } => RegisterError::WaitSocket(msg),
+        DataSockError::Connect { ref source, .. }
+            if matches!(
+                source.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::PermissionDenied
+            ) =>
+        {
+            RegisterError::WaitSocket(msg)
+        }
+        DataSockError::Connect { .. }
+        | DataSockError::PeerUid { .. }
+        | DataSockError::Io(_)
+        | DataSockError::Json(_)
+        | DataSockError::Rejected { .. }
+        | DataSockError::WrongFdCount { .. }
+        | DataSockError::InvalidRequest(_) => RegisterError::RetryBackoff(msg),
+    }
+}
 
 /// Resolve `<bus_dir>/data.sock` using an explicit path, `RMUXAI_DATA_SOCK`, `RMUXAI_BUS_DIR`,
 /// or the standard `$HOME/.local/bin/.rmuxai/bus/data.sock` location.
@@ -29,12 +73,8 @@ pub fn resolve_data_socket(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn parse_mode(mode: &str) -> Result<DataChannelMode, String> {
-    match mode.trim() {
-        "reliable_stream" => Ok(DataChannelMode::ReliableStream),
-        "datagram" => Ok(DataChannelMode::Datagram),
-        "latest_wins" => Ok(DataChannelMode::LatestWins),
-        other => Err(format!("unsupported data.sock channel mode {other:?}")),
-    }
+    DataChannelMode::parse(mode.trim())
+        .ok_or_else(|| format!("unsupported data.sock channel mode {mode:?}"))
 }
 
 /// One active ephemeral FD-bound listener on `<bus_dir>/data.sock`.
@@ -68,7 +108,8 @@ impl DataSockListener {
             paired_control,
             max_channels,
             None,
-        )?
+        )
+        .map_err(|e| e.to_string())?
         .ok_or_else(|| "listener registration interrupted".to_owned())
     }
 
@@ -76,7 +117,8 @@ impl DataSockListener {
     /// while waiting for `agent-busd`'s registration ack.
     ///
     /// # Errors
-    /// Returns an error if `data.sock` fails verification, is unreachable, or refuses registration.
+    /// Returns [`RegisterError::WaitSocket`] for missing/refused socket paths and
+    /// [`RegisterError::RetryBackoff`] for rejections, timeouts, or mid-handshake I/O failures.
     pub fn register_or_stop(
         data_sock_path: &Path,
         capability: &str,
@@ -84,11 +126,12 @@ impl DataSockListener {
         paired_control: bool,
         max_channels: usize,
         stop_fd: Option<RawFd>,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, RegisterError> {
         let parsed_modes = modes
             .iter()
             .map(|m| parse_mode(m))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(RegisterError::RetryBackoff)?;
         let params = DataListenParams {
             capability: capability.to_owned(),
             modes: parsed_modes,
@@ -99,7 +142,7 @@ impl DataSockListener {
         };
         WireDataSockListener::register_or_stop(data_sock_path, params, HANDSHAKE_TIMEOUT, stop_fd)
             .map(|opt| opt.map(|inner| Self { inner }))
-            .map_err(|e| format!("{e}"))
+            .map_err(classify_register_error)
     }
 
     /// Wait up to `timeout` using `poll(2)` for one incoming peer channel on this listener.
@@ -164,4 +207,95 @@ pub fn open_split_stream(
     let mode = parse_mode(mode)?;
     DataSockClient::open_split(data_sock_path, host, capability, mode, HANDSHAKE_TIMEOUT)
         .map_err(|e| format!("{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    use local_sock::SelfPipe;
+
+    use super::*;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn short_test_dir() -> PathBuf {
+        let dir = PathBuf::from(format!(
+            "/tmp/g3d-ds-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        dir
+    }
+
+    #[test]
+    fn accept_classifies_bad_delivery_separately_from_bus_eof() {
+        let dir = short_test_dir();
+        let sock_path = dir.join("d.sock");
+        let srv = UnixListener::bind(&sock_path).expect("bind fake data.sock");
+
+        let server = thread::spawn(move || {
+            let (mut peer_w, _) = srv.accept().expect("accept");
+            let mut req = String::new();
+            BufReader::new(peer_w.try_clone().expect("clone"))
+                .read_line(&mut req)
+                .expect("read listen");
+            peer_w
+                .write_all(b"{\"ok\":true,\"channel_id\":1}\n")
+                .expect("ack");
+
+            // 1. Malformed JSON without FDs -> BadDelivery (listener stays alive, D7).
+            peer_w.write_all(b"{not-json\n").expect("write bad json");
+            // 2. Valid JSON with 0 FDs instead of paired_control=2 FDs -> BadDelivery.
+            peer_w
+                .write_all(b"{\"caller\":\"peer\",\"channel_id\":1,\"mode\":\"latest_wins\"}\n")
+                .expect("write missing fds");
+            // 3. Peer drops socket -> BusClosed so supervisor knows to reconnect.
+            drop(peer_w);
+        });
+
+        let stop = SelfPipe::new().expect("stop pipe");
+        let mut listener = DataSockListener::register_or_stop(
+            &sock_path,
+            "stage.desk.test/v1",
+            &["latest_wins"],
+            true,
+            1,
+            Some(stop.read_fd()),
+        )
+        .expect("register")
+        .expect("listener");
+
+        let err1 = listener
+            .accept_or_stop(stop.read_fd())
+            .expect_err("bad json");
+        assert!(
+            matches!(err1, AcceptError::BadDelivery(_)),
+            "expected BadDelivery for malformed JSON, got {err1:?}"
+        );
+
+        let err2 = listener
+            .accept_or_stop(stop.read_fd())
+            .expect_err("wrong fd count");
+        assert!(
+            matches!(err2, AcceptError::BadDelivery(_)),
+            "expected BadDelivery for missing FDs, got {err2:?}"
+        );
+
+        let err3 = listener.accept_or_stop(stop.read_fd()).expect_err("eof");
+        assert!(
+            matches!(err3, AcceptError::BusClosed(_)),
+            "expected BusClosed on peer EOF, got {err3:?}"
+        );
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -433,8 +433,11 @@ impl MediaEncoder for LinuxHwEncoder {
         });
         if self.ctx.caps.nvenc_lib_present && self.ctx.caps.cuda_primary_ctx_present {
             if need_reopen {
-                self.nvenc = None;
+                // Acquire the new CUDA primary-ctx lease BEFORE dropping the previous NVENC
+                // session so refcount stays >= 1 across resize instead of tearing down and
+                // recreating the CUDA primary context.
                 let lease = self.ctx.acquire_cuda_primary_ctx()?;
+                self.nvenc = None;
                 self.nvenc = Some(NvencSession::open(lease, cfg.clone())?);
             } else if let Some(sess) = self.nvenc.as_mut() {
                 sess.reconfigure_bitrate(cfg.bitrate_kbps)?;

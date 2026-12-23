@@ -56,9 +56,11 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
   No emulator, window, GPU or async runtime.
 - `term-session`: live terminals; `TerminalDirectory` owns every termd connection of an app.
   No window or GPU.
-- `local-sock`: hardened Unix sockets, private directories, atomic writes, file watches,
-  `SCM_RIGHTS` FD passing, and the 5-op binary `data_fd` framing codec.
-  `libc` only: no serialization crates or async runtime.
+- `local-sock`: thin re-export facade over `rmux-ipc` (hardened Unix sockets, private directories,
+  atomic writes, file watches, `SCM_RIGHTS` FD passing) plus `ProcessExit` / `Locked` helpers.
+  `libc` and `rmux-ipc` only: no serialization crates or async runtime.
+- `glyph-media` & `glyph-desk` wire: share `agent-dp-wire` (from `rmuxai`) for the 5-op binary
+  `data_fd` framing codec, `<bus_dir>/data.sock` / `stream.sock` handshakes, and path telemetry.
 - `fleet-client`: the one client of the bus's `control.sock`; `Fleet` keeps the fleet model.
   No terminal, window, GPU or `egui`.
 - `glyph-wm`: the window manager as pure data (`WmState`: outputs, workspaces, strips, slabs).

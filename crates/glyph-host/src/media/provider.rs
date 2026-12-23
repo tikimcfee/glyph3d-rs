@@ -1240,15 +1240,17 @@ impl SurfaceProvider for RemoteMediaProvider {
                 });
             }
             CompositorMessage::Visibility { visible, .. } => {
+                let was_hidden = self.last_visible_sent == Some(false);
                 if self.last_visible_sent != Some(visible) {
                     self.last_visible_sent = Some(visible);
                     if !visible {
                         self.send_ctrl(PairedControlMsg::ReleaseKeys);
                     }
                     self.send_ctrl(PairedControlMsg::Visibility { visible });
-                    if visible {
-                        // Wake the decode thread immediately so `MediaGopReceiver::on_reveal`
-                        // flushes stale decoder GOP refs and emits a PLI paced by real SRTT (A-B9).
+                    if visible && was_hidden {
+                        // Wake the decode thread immediately on false -> true transitions so
+                        // `MediaGopReceiver::on_reveal` flushes stale decoder GOP refs and emits
+                        // a PLI paced by real SRTT (A-B9).
                         self.mailbox.reveal_pending.store(true, Ordering::Release);
                         self.wake_pipe.signal();
                     }
@@ -1672,18 +1674,22 @@ mod tests {
             .all(|s| s.capability.starts_with("stage.desk.") && !s.capability.contains(' ')));
     }
 
-    /// Proves A-B9 fix: `CompositorMessage::Visibility { visible: true }` immediately wakes the
-    /// decode thread to call `MediaGopReceiver::on_reveal`, flushing stale decoder GOP references
-    /// AND pacing reveal PLIs using live `PathTelemetry` SRTT (not `Duration::ZERO`).
+    /// Proves A-B9 fix (fixed decoder): `Visibility(false -> true)` flushes stale decoder GOP
+    /// references AND paces reveal PLIs using live `PathTelemetry` SRTT (`2 * 250 ms = 500 ms`
+    /// suppresses a 2nd reveal at `300 ms`, which a `Duration::ZERO` `250 ms` floor would emit),
+    /// while initial `None -> true` does not emit a spurious flush/PLI.
     #[test]
     fn reveal_flushes_decoder_and_paces_pli_with_live_telemetry_srtt() {
         use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
 
-        use crate::media::wire::write_ctrl_msg;
-        use crate::media::{EncodedUnit, MediaDecoderConfig};
+        use crate::media::wire::encode_gop_stream_new;
+        use crate::media::{EncodedUnit, MediaDecoderConfig, UnitFlags};
 
         struct CountingFlushDecoder {
             flushes: Arc<AtomicUsize>,
+            flush_tx: mpsc::Sender<usize>,
+            decode_tx: mpsc::Sender<()>,
         }
         impl MediaDecoder for CountingFlushDecoder {
             fn codec_id(&self) -> CodecId {
@@ -1693,10 +1699,12 @@ mod tests {
                 Ok(())
             }
             fn decode(&mut self, _unit: &EncodedUnit) -> Result<Option<DecodedSurface>, String> {
+                let _ = self.decode_tx.send(());
                 Ok(None)
             }
             fn flush_gop(&mut self) {
-                self.flushes.fetch_add(1, Ordering::AcqRel);
+                let n = self.flushes.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = self.flush_tx.send(n);
             }
         }
 
@@ -1706,6 +1714,8 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
         let flushes = Arc::new(AtomicUsize::new(0));
+        let (flush_tx, flush_rx) = mpsc::channel();
+        let (decode_tx, decode_rx) = mpsc::channel();
         let mut provider = RemoteMediaProvider::from_split_streams(
             SurfaceId(77),
             770,
@@ -1713,6 +1723,8 @@ mod tests {
             host_data,
             Box::new(CountingFlushDecoder {
                 flushes: Arc::clone(&flushes),
+                flush_tx,
+                decode_tx,
             }),
             "test-reveal".to_owned(),
             None,
@@ -1720,30 +1732,55 @@ mod tests {
         )
         .expect("spawn media provider");
 
-        // Feed live PathTelemetry with 200 ms SRTT (PLI cooldown = 400 ms > 250 ms floor).
+        // 1. Feed PathTelemetry(srtt = 250 ms -> 2 * srtt = 500 ms PLI cooldown) followed by a
+        //    StreamNew barrier so we know deterministically that `receiver.srtt` was updated.
         write_data_frame(
             &mut peer_data,
             &DataFrame::PathTelemetry(agent_dp_wire::PathTelemetry {
-                srtt_us: 200_000,
+                srtt_us: 250_000,
                 ..agent_dp_wire::PathTelemetry::default()
             }),
         )
         .expect("write telemetry");
-        // Send Hello so peer_ctrl is confirmed live, then toggle Visibility false -> true.
-        write_ctrl_msg(
-            &mut peer_ctrl,
-            &PairedControlMsg::Hello {
+        let barrier = encode_gop_stream_new(
+            GopStreamHeader {
+                version: crate::media::MEDIA_WIRE_VERSION,
+                kind: crate::media::MEDIA_STREAM_KIND_GOP,
                 session_id: 1,
-                meta: SurfaceMeta::default(),
-                codec_id: CodecId::Raw.to_u8(),
-                color_info: crate::media::MediaColorInfo::Srgb.to_u8(),
-                width: 64,
-                height: 64,
+                gop_id: 1,
+                codec_id: CodecId::Raw,
+                color_info: crate::media::MediaColorInfo::Srgb,
+                width: 4,
+                height: 4,
+            },
+            &EncodedUnit {
+                codec_id: CodecId::Raw,
+                gop_id: 1,
+                frame_seq: 1,
+                pts_us: 1,
+                flags: UnitFlags::IDR,
+                payload: vec![0u8; 4 * 4 * 4],
             },
         )
-        .expect("write hello");
-        // Wait briefly for telemetry frame to be consumed before reveal (poll-free check on
-        // Peer socket readiness is guaranteed once we send a reveal after hide).
+        .expect("encode barrier");
+        write_data_frame(&mut peer_data, &DataFrame::StreamNew(barrier)).expect("write barrier");
+        decode_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("decode thread must consume PathTelemetry + StreamNew barrier");
+
+        // Initial None -> true must NOT trigger reveal flush.
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(77),
+            visible: true,
+        });
+        assert_eq!(
+            read_ctrl_msg(&mut peer_ctrl).expect("initial Visibility(true)"),
+            PairedControlMsg::Visibility { visible: true }
+        );
+        assert_eq!(flushes.load(Ordering::Acquire), 0);
+
+        // 2. First false -> true reveal MUST flush decoder AND emit Pli { reason: "reveal" }.
+        let first_reveal_at = Instant::now();
         provider.handle_message(CompositorMessage::Visibility {
             surface: SurfaceId(77),
             visible: false,
@@ -1752,13 +1789,17 @@ mod tests {
             surface: SurfaceId(77),
             visible: true,
         });
-
-        // Read ctrl messages until we observe the reveal PLI (after ReleaseKeys/Visibility).
-        let mut saw_reveal_pli = false;
+        assert_eq!(
+            flush_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first reveal flush"),
+            1
+        );
+        let mut saw_first_pli = false;
         for _ in 0..8 {
             match read_ctrl_msg(&mut peer_ctrl) {
                 Ok(PairedControlMsg::Pli { reason, .. }) if reason == "reveal" => {
-                    saw_reveal_pli = true;
+                    saw_first_pli = true;
                     break;
                 }
                 Ok(_) => continue,
@@ -1766,12 +1807,201 @@ mod tests {
             }
         }
         assert!(
-            saw_reveal_pli,
-            "expected reveal PLI from MediaGopReceiver::on_reveal"
+            saw_first_pli,
+            "expected first reveal PLI from MediaGopReceiver::on_reveal"
         );
+
+        // 3. Second reveal at ~300 ms: PAST the 250 ms Duration::ZERO floor, INSIDE the 500 ms
+        //    real-SRTT cooldown (`2 * 250 ms`). Decoder MUST flush, PLI MUST be suppressed!
+        let mid_target = first_reveal_at + Duration::from_millis(300);
+        if let Some(rem) = mid_target.checked_duration_since(Instant::now()) {
+            thread::sleep(rem);
+        }
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(77),
+            visible: false,
+        });
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(77),
+            visible: true,
+        });
+        assert_eq!(
+            flush_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second reveal must still flush decoder"),
+            2
+        );
+        // Drain control messages up to Visibility(true) and confirm NO Pli follows inside 500 ms.
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .expect("short timeout");
+        loop {
+            match read_ctrl_msg(&mut peer_ctrl) {
+                Ok(PairedControlMsg::Pli { reason, .. }) => {
+                    panic!(
+                        "reveal PLI ({reason}) must be suppressed by 500 ms SRTT cooldown at 300 ms!"
+                    );
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+
+        // 4. Third reveal past 540 ms (> 500 ms SRTT cooldown): PLI MUST now be emitted.
+        let past_target = first_reveal_at + Duration::from_millis(540);
+        if let Some(rem) = past_target.checked_duration_since(Instant::now()) {
+            thread::sleep(rem);
+        }
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("restore timeout");
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(77),
+            visible: false,
+        });
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(77),
+            visible: true,
+        });
+        assert_eq!(
+            flush_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("third reveal flush"),
+            3
+        );
+        let mut saw_after_cooldown = false;
+        for _ in 0..8 {
+            match read_ctrl_msg(&mut peer_ctrl) {
+                Ok(PairedControlMsg::Pli { reason, .. }) if reason == "reveal" => {
+                    saw_after_cooldown = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
         assert!(
-            flushes.load(Ordering::Acquire) >= 1,
-            "reveal MUST flush stale decoder GOP references (A-B9)"
+            saw_after_cooldown,
+            "expected reveal PLI once 500 ms SRTT cooldown elapsed"
+        );
+    }
+
+    /// Proves the pre-decoder auto-select `PathTelemetry` wiring in `RemoteMediaProvider`:
+    /// even BEFORE any `Hello` or `StreamNew` instantiates a decoder, incoming `PathTelemetry`
+    /// updates `MediaGopReceiver::srtt` so reveal PLIs are paced by real SRTT (500 ms) rather
+    /// than falling back to the 250 ms floor.
+    #[test]
+    fn reveal_auto_select_paces_pli_with_pre_decoder_telemetry_srtt() {
+        let (mut peer_ctrl, host_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (mut peer_data, host_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+
+        let mut provider = RemoteMediaProvider::from_split_streams_auto(
+            SurfaceId(78),
+            780,
+            host_ctrl,
+            host_data,
+            "test-reveal-auto".to_owned(),
+            None,
+            Arc::new(|| {}),
+        )
+        .expect("spawn auto media provider");
+
+        // Send PathTelemetry(srtt = 250 ms) with NO Hello and NO StreamNew (decoder stays None).
+        write_data_frame(
+            &mut peer_data,
+            &DataFrame::PathTelemetry(agent_dp_wire::PathTelemetry {
+                srtt_us: 250_000,
+                ..agent_dp_wire::PathTelemetry::default()
+            }),
+        )
+        .expect("write telemetry");
+
+        // First false -> true reveal emits reveal PLI (and wakes the loop which also drains
+        // PathTelemetry into `receiver.on_telemetry(t)` before our 300 ms checkpoint).
+        let first_reveal_at = Instant::now();
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(78),
+            visible: false,
+        });
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(78),
+            visible: true,
+        });
+        let mut saw_first = false;
+        for _ in 0..8 {
+            match read_ctrl_msg(&mut peer_ctrl) {
+                Ok(PairedControlMsg::Pli { reason, .. }) if reason == "reveal" => {
+                    saw_first = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(saw_first, "expected first auto-select reveal PLI");
+
+        // At 300 ms (past 250 ms default floor, inside 500 ms SRTT cooldown), second reveal MUST
+        // be suppressed (fails if `receiver.on_telemetry(t)` in the `decoder == None` branch is removed!).
+        let mid_target = first_reveal_at + Duration::from_millis(300);
+        if let Some(rem) = mid_target.checked_duration_since(Instant::now()) {
+            thread::sleep(rem);
+        }
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(78),
+            visible: false,
+        });
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(78),
+            visible: true,
+        });
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .expect("short timeout");
+        loop {
+            match read_ctrl_msg(&mut peer_ctrl) {
+                Ok(PairedControlMsg::Pli { reason, .. }) => {
+                    panic!(
+                        "auto-select reveal PLI ({reason}) must be paced by pre-decoder 500 ms SRTT cooldown"
+                    );
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+
+        // Past 540 ms, the next reveal PLI succeeds.
+        let past_target = first_reveal_at + Duration::from_millis(540);
+        if let Some(rem) = past_target.checked_duration_since(Instant::now()) {
+            thread::sleep(rem);
+        }
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("restore timeout");
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(78),
+            visible: false,
+        });
+        provider.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(78),
+            visible: true,
+        });
+        let mut saw_after = false;
+        for _ in 0..8 {
+            match read_ctrl_msg(&mut peer_ctrl) {
+                Ok(PairedControlMsg::Pli { reason, .. }) if reason == "reveal" => {
+                    saw_after = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_after,
+            "expected auto-select reveal PLI once 500 ms SRTT cooldown elapsed"
         );
     }
 }

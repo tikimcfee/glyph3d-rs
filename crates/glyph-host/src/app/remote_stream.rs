@@ -16,12 +16,8 @@ use crate::providers::{HostProvider, RemoteStreamProvider};
 const DATA_SOCK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn parse_data_channel_mode(mode: &str) -> Result<DataChannelMode, String> {
-    match mode.trim() {
-        "reliable_stream" => Ok(DataChannelMode::ReliableStream),
-        "datagram" => Ok(DataChannelMode::Datagram),
-        "latest_wins" => Ok(DataChannelMode::LatestWins),
-        other => Err(format!("unsupported data.sock channel mode {other:?}")),
-    }
+    DataChannelMode::parse(mode.trim())
+        .ok_or_else(|| format!("unsupported data.sock channel mode {mode:?}"))
 }
 
 /// Dial `<bus_dir>/data.sock`, verify parent directory & peer UID, send the 1-line JSON

@@ -336,6 +336,8 @@ fn extract_nv12(
 ) -> Option<MediaFrameInput> {
     let w_usize = usize::from(w);
     let h_usize = usize::from(h);
+    let uv_row_bytes = w_usize.div_ceil(2) * 2;
+    let uv_rows = (h_usize / 2).max(1);
     if datas.len() >= 2 {
         let (y_stride, y_plane) = {
             let d = &mut datas[0];
@@ -354,9 +356,9 @@ fn extract_nv12(
             let c = d.chunk();
             let off = c.offset() as usize;
             let sz = c.size() as usize;
-            let st = (c.stride().max(0) as usize).max(w_usize);
+            let st = (c.stride().max(0) as usize).max(uv_row_bytes);
             let slice = d.data()?;
-            if off + sz > slice.len() || sz < st * (h_usize / 2).saturating_sub(1) + w_usize {
+            if off + sz > slice.len() || sz < st * uv_rows.saturating_sub(1) + uv_row_bytes {
                 return None;
             }
             (st as u32, slice[off..off + sz].to_vec())
@@ -376,10 +378,10 @@ fn extract_nv12(
         let c = d.chunk();
         let off = c.offset() as usize;
         let sz = c.size() as usize;
-        let st = (c.stride().max(0) as usize).max(w_usize);
+        let st = (c.stride().max(0) as usize).max(uv_row_bytes);
         let slice = d.data()?;
         let y_bytes = st * h_usize;
-        let uv_bytes = st * (h_usize / 2);
+        let uv_bytes = st * uv_rows;
         if off + sz > slice.len() || sz < y_bytes + uv_bytes {
             return None;
         }

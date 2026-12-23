@@ -147,11 +147,10 @@ impl SplitStreamCtl {
 
     /// Shut down both installed sockets (`Shutdown::Both`), waking any blocked readers/writers.
     pub fn shutdown_both(&self) {
-        if let Ok(guard) = self.pair.lock() {
-            if let Some((ctrl, data)) = guard.as_ref() {
-                let _ = ctrl.shutdown(Shutdown::Both);
-                let _ = data.shutdown(Shutdown::Both);
-            }
+        let guard = self.pair.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ctrl, data)) = guard.as_ref() {
+            let _ = ctrl.shutdown(Shutdown::Both);
+            let _ = data.shutdown(Shutdown::Both);
         }
     }
 

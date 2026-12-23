@@ -261,6 +261,7 @@ impl CudaCtxLease {
         }
         Ok(CudaPushGuard {
             primary: Arc::clone(&self.primary),
+            _not_send: std::marker::PhantomData,
         })
     }
 }
@@ -281,8 +282,11 @@ impl Drop for CudaCtxLease {
 }
 
 /// RAII guard popping the CUDA context pushed by [`CudaCtxLease::push`] on drop.
+///
+/// Deliberately `!Send` because `cuCtxPopCurrent_v2` pops from the calling thread's CUDA stack.
 pub struct CudaPushGuard {
     primary: Arc<CudaPrimaryCtx>,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for CudaPushGuard {

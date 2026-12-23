@@ -227,7 +227,7 @@ impl DeskAudioClient {
 
 impl Drop for DeskAudioClient {
     fn drop(&mut self) {
-        self.ctl.request_shutdown();
         let _ = self.ctrl_tx.try_send(PairedControlMsg::Close);
+        self.ctl.request_shutdown();
     }
 }

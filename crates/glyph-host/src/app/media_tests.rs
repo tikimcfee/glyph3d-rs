@@ -154,10 +154,10 @@ fn media_encoder_decoder_swappability_raw_and_custom_codec_128_roundtrip() {
 /// Verifies the full per-GOP stall/recovery & control lifecycle on custom `codec_id = 128`:
 /// 1. `GOP #14` streams IDR + P-frame cleanly.
 /// 2. `0x05 PATH_TELEMETRY` with `STALLED_50MS` proactively sheds `GOP #14`, emitting
-///    `0x04 STREAM_RESET(RESET_OUTBOUND, ERR_STALE_GOP)`.
-/// 3. Receiver ignores `RESET_OUTBOUND` for inbound GOP flush, flushes `GOP #14` when `busd`
-///    delivers `RESET_INBOUND`, and rejects any late `GOP #14` P-frame with
-///    `STREAM_RESET(RESET_INBOUND, ERR_STALE_GOP)`.
+///    `0x04 STREAM_RESET(ResetDirection::Outbound, ERR_STALE_GOP)`.
+/// 3. Receiver ignores `ResetDirection::Outbound` for inbound GOP flush, flushes `GOP #14` when
+///    `busd` delivers `ResetDirection::Inbound`, and rejects any late `GOP #14` P-frame with
+///    `STREAM_RESET(ResetDirection::Inbound, ERR_STALE_GOP)`.
 /// 4. Next frame opens `GOP #15` via `0x02 STREAM_NEW` carrying a fresh IDR and recovers cleanly!
 /// 5. Rate-limited `Pli` strictly enforces `>= max(250 ms, 2 * srtt)` (both at 10 ms and 200 ms SRTT).
 /// 6. `Visibility(false)` drops encode count and wire output to `0` immediately; `Visibility(true)`
@@ -227,7 +227,7 @@ fn gop14_stall_shed_err_stale_gop_to_gop15_idr_pli_rate_limit_and_visibility_zer
         }]
     );
 
-    // Outbound STOP_SENDING (`RESET_OUTBOUND`) MUST NOT flush receiver's active inbound GOP #14.
+    // Outbound STOP_SENDING (`ResetDirection::Outbound`) MUST NOT flush receiver's active inbound GOP #14.
     let ignored_out = receiver.on_data_frame(shed_frames[0].clone(), &mut decoder, t0);
     assert!(ignored_out.surface.is_none());
     assert_eq!(
@@ -235,7 +235,7 @@ fn gop14_stall_shed_err_stale_gop_to_gop15_idr_pli_rate_limit_and_visibility_zer
         14
     );
 
-    // Once `busd` delivers peer's QUIC RESET_STREAM as `RESET_INBOUND`, receiver flushes GOP #14.
+    // Once `busd` delivers peer's QUIC RESET_STREAM as `ResetDirection::Inbound`, receiver flushes GOP #14.
     let reset_out = receiver.on_data_frame(
         DataFrame::StreamReset {
             direction: ResetDirection::Inbound,
@@ -921,7 +921,7 @@ fn media_codec_selection_rejects_unsupported_and_auto_negotiates_from_stream() {
 }
 
 /// `I7` regression test: monotonic `frame_seq` gap flushes GOP + sends PLI, duplicate orphan
-/// appends do not spam `StreamReset(RESET_INBOUND)`, RFC 1982 `gop_id` wraparound works cleanly,
+/// appends do not spam `StreamReset(ResetDirection::Inbound)`, RFC 1982 `gop_id` wraparound works cleanly,
 /// and a restarted `session_id` on the same channel resets GOP tracking cleanly.
 #[test]
 fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wrap_and_session_restart(
@@ -964,7 +964,7 @@ fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wra
         .on_data_frame(f1[0].clone(), &mut decoder, t0)
         .surface
         .is_some());
-    // Frame 3 (seq 3, gap after seq 1!) MUST flush GOP, emit StreamReset(RESET_INBOUND), and emit PLI!
+    // Frame 3 (seq 3, gap after seq 1!) MUST flush GOP, emit StreamReset(ResetDirection::Inbound), and emit PLI!
     let gap = receiver.on_data_frame(f3[0].clone(), &mut decoder, t0 + Duration::from_millis(16));
     assert!(gap.surface.is_none());
     assert_eq!(
@@ -980,13 +980,13 @@ fn media_receiver_detects_frame_seq_gap_suppresses_orphan_resets_and_handles_wra
     ));
 
     // Subsequent orphan append (Frame 4) from the already-reset GOP MUST NOT emit a duplicate
-    // StreamReset(RESET_INBOUND) that could clobber recovery GOP 2!
+    // StreamReset(ResetDirection::Inbound) that could clobber recovery GOP 2!
     let orphan =
         receiver.on_data_frame(f4[0].clone(), &mut decoder, t0 + Duration::from_millis(32));
     assert!(orphan.surface.is_none());
     assert!(
         orphan.reset_frame.is_none(),
-        "orphan append after already-reset GOP must suppress duplicate StreamReset(RESET_INBOUND)"
+        "orphan append after already-reset GOP must suppress duplicate StreamReset(ResetDirection::Inbound)"
     );
 
     // RFC 1982 wraparound: starting near u32::MAX, stepping u32::MAX -> 1 -> 2 MUST be accepted
