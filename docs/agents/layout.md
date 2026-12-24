@@ -211,16 +211,23 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   vendored) answer a selected word at once, before any agent
   (`definition_engine::dictionary`).
 - **Stage and its terminals** (`term-cells`, `glyph-unicode`, `glyph-vt`, `termd-client`,
-  `term-session`, `local-sock`, `fleet-client`, `glyph-motion`, `glyph-wm`, `glyph-port`,
-  `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
+  `term-session`, `local-sock`, `fleet-client`, `glyph-motion`, `glyph-verify`, `glyph-wm`,
+  `glyph-port`, `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
   `glyph-ui-live`, `glyph-host`): `docs/stage.md` has the
   crate map, what each owns and must not depend on, and how a terminal
   reaches the screen. `crates/glyph-unicode/NOTICE`, `crates/glyph-vt/NOTICE`,
-  `crates/glyph-motion/NOTICE`, `crates/glyph-ui/NOTICE`, and
-  `crates/glyph-plugin-abi/NOTICE` hold the Unicode-3.0 and MIT third-party
+  `crates/glyph-motion/NOTICE`, `crates/glyph-verify/NOTICE`, `crates/glyph-ui/NOTICE`,
+  and `crates/glyph-plugin-abi/NOTICE` hold the Unicode-3.0 and MIT third-party
   attributions. Shared with the renderer:
   - `crates/glyph-motion` — zero-dependency closed-form analytical springs, motion tokens,
     analytic easing curves with exact derivatives, and measured `Reach`/`Pulse` timelines.
+    No external dependencies, no GPU, no window, no `serde`.
+  - `crates/glyph-verify` — zero-dependency formal verification and deterministic testing
+    suite (BFS + certified symmetry folding, iterative Tarjan SCC Weak/Strong fairness
+    liveness, Wing–Gong linearizability with Lowe's memo and `:info` calls, stateless
+    DFS/DPOR with sleep sets + `RelayDetector` + `WeakMem`, SUT conformance/refinement,
+    Antithesis `ReachTracker` + 64-bit Groce `SwarmMask`, `Tape` + `bt1_` codec +
+    ShortLex `ShrinkCursor`, PBT/compare/simulate, `break_gate`, Mermaid statecharts).
     No external dependencies, no GPU, no window, no `serde`.
   - `crates/glyph-unicode` — zero-dependency UCD 15.1.0 display-width, grapheme-cluster,
     and width-truncation tables shared by `glyph-vt`, `glyph-font`, and `glyph-ui`.

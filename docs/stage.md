@@ -66,6 +66,10 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
 - `glyph-motion`: zero-dependency closed-form analytical springs, motion tokens, easing curves
   with exact first derivatives, and measured spline timelines. No external dependencies, no GPU
   or window.
+- `glyph-verify`: zero-dependency formal verification & deterministic testing crate (BFS/symmetry
+  model checking, Tarjan SCC fairness liveness, Wing–Gong linearizability, DPOR, SUT refinement,
+  Antithesis reachability/swarm, ShortLex tape shrinking, fail-first mutation gates). No external
+  dependencies, no GPU or window.
 - `glyph-wm`: the window manager as pure data (`WmState`: outputs, workspaces, strips, slabs).
   `glam` and serde only.
 - `glyph-port`: the protocols between Stage and the outside (`SurfacePort`, `ControlPort`,

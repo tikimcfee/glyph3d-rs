@@ -14,10 +14,16 @@
 //! - [`space`]: exhaustive BFS exploration with shortest-path traces & certified symmetry folding.
 //! - [`liveness`]: iterative Tarjan SCC temporal liveness under Weak/Strong fairness.
 //! - [`conform`]: exact SUT conformance replay and snapshot-based refinement checking.
+//! - [`linear`]: Wing–Gong linearizability with Lowe's memo, coupled key components, and
+//!   Porcupine `:info` indeterminate calls.
+//! - [`conc`]: stateless DFS & DPOR concurrency exploration with sleep sets, [`RelayDetector`],
+//!   and view-based [`WeakMem`].
 //! - [`mermaid`]: Mermaid `stateDiagram-v2` statechart export.
 
 pub mod break_gate;
+pub mod conc;
 pub mod conform;
+pub mod linear;
 pub mod liveness;
 pub mod mermaid;
 pub mod model;
@@ -30,7 +36,13 @@ pub mod tape;
 pub use break_gate::{
     all_break, assert_all_break, breaks, BreakOptions, BreakVerdict, SurvivedKind,
 };
+pub use conc::{
+    count_preemptions, explore_dfs, explore_dpor, format_conc_failure, shrink_choices, ConcAccess,
+    ConcConfig, ConcEvent, ConcFailure, ConcRunEnd, ConcRunResult, ConcVerdict, RelayDetector,
+    RelayStatus, WeakMem, SC_OBJ,
+};
 pub use conform::{ConformOptions, RefineOptions, Refused, Snapshot, Sut, SweepMode};
+pub use linear::{Call, LinearOptions};
 pub use liveness::{Fairness, LivenessOptions, Property, Temporal};
 pub use mermaid::render_statechart;
 pub use model::{
