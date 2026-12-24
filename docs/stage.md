@@ -70,6 +70,10 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
   model checking, Tarjan SCC fairness liveness, Wing–Gong linearizability, DPOR, SUT refinement,
   Antithesis reachability/swarm, ShortLex tape shrinking, fail-first mutation gates). No external
   dependencies, no GPU or window.
+- `glyph-sim`: zero-dependency `#![forbid(unsafe_code)]` deterministic simulation harness
+  (`ChoiceSource`, `SimTape`, `SimClock`, `SimEnv`, crash-consistent `SimFs` with intra-512 B
+  subsector tears and cut sweeps, and partitionable virtual `SimNet`/`SimPoll`). No external
+  dependencies, no real OS I/O, no GPU or window.
 - `glyph-wm`: the window manager as pure data (`WmState`: outputs, workspaces, strips, slabs).
   `glam` and serde only.
 - `glyph-port`: the protocols between Stage and the outside (`SurfacePort`, `ControlPort`,
