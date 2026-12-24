@@ -922,6 +922,45 @@ mod tests {
         dir
     }
 
+    /// Wait up to `timeout` for a client connection on `srv` via `poll(2)` (zero sleeps) so a
+    /// lost watcher wakeup fails cleanly in 2 s instead of blocking `srv.accept()` forever.
+    fn accept_with_timeout(
+        srv: &UnixListener,
+        timeout: Duration,
+    ) -> std::os::unix::net::UnixStream {
+        use std::os::fd::AsRawFd as _;
+        let mut pfd = libc::pollfd {
+            fd: srv.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: `pfd` points to one valid `pollfd` entry for the live `UnixListener` fd.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        assert!(
+            rc > 0,
+            "timed out after {timeout:?} waiting for watcher to connect to fake data.sock (rc={rc})"
+        );
+        srv.accept().expect("accept listen req").0
+    }
+
+    /// Publish a fake `data.sock` atomically after `listen(2)` (bind a temp sibling, chmod `0600`,
+    /// then `rename(2)` into place), matching production `DataSockServer::bind`. Plain
+    /// `UnixListener::bind(&sock_path)` emits `IN_CREATE` between `bind(2)` and `listen(2)`, so a
+    /// racing watcher that connects before `listen(2)` gets `ECONNREFUSED` and has no later
+    /// filesystem event to wake on.
+    fn publish_fake_data_sock(sock_path: &Path) -> UnixListener {
+        let mut tmp_name = sock_path.file_name().expect("sock filename").to_os_string();
+        tmp_name.push("~");
+        let tmp_path = sock_path.with_file_name(tmp_name);
+        let _ = std::fs::remove_file(&tmp_path);
+        let srv = UnixListener::bind(&tmp_path).expect("bind temp fake data.sock");
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod temp fake data.sock");
+        std::fs::rename(&tmp_path, sock_path).expect("atomically publish fake data.sock");
+        srv
+    }
+
     /// Proves zero-poll cold-boot `fs_watch`: `register_with_watch_inner` fails its first connect
     /// on missing `d.sock`, enters `SocketWatcher::wait()`, wakes immediately once `d.sock` binds,
     /// registers the capability, and exits cleanly on `StopSignal::trigger()` while blocked in
@@ -967,12 +1006,12 @@ mod tests {
         });
 
         // Deterministically wait until `watcher.arm()` + first missing-socket attempt completed
-        // before binding fake `d.sock` (zero wall-clock sleeps!).
+        // before publishing fake `d.sock` (zero wall-clock sleeps!).
         entered_wait_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("register loop must arm fs_watch on missing socket");
-        let srv = UnixListener::bind(&sock_path).expect("bind fake data.sock");
-        let (mut conn, _) = srv.accept().expect("accept listen req");
+        let srv = publish_fake_data_sock(&sock_path);
+        let mut conn = accept_with_timeout(&srv, Duration::from_secs(2));
         let mut line = String::new();
         BufReader::new(conn.try_clone().expect("clone"))
             .read_line(&mut line)
@@ -996,6 +1035,145 @@ mod tests {
             "StopSignal must interrupt accept_or_stop immediately"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Proves `register_with_watch_inner` recovers from a dead stale `d.sock` (`ECONNREFUSED`)
+    /// once a fresh server atomically replaces the socket via bind-temp + rename.
+    #[test]
+    fn cold_boot_fs_watch_registers_when_stale_socket_is_atomically_replaced() {
+        let dir = private_temp_dir("stale");
+        let sock_path = dir.join("d.sock");
+        {
+            // Leave a dead socket inode on disk so initial connect returns ECONNREFUSED.
+            let _dead = UnixListener::bind(&sock_path).expect("bind stale socket");
+        }
+        assert!(sock_path.exists(), "stale socket path must remain on disk");
+
+        let stop = StopSignal::new().expect("stop");
+        let stop_bg = Arc::clone(&stop);
+        let sock_bg = sock_path.clone();
+        let (entered_wait_tx, entered_wait_rx) = mpsc::channel::<()>();
+        let (registered_tx, registered_rx) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let (mut watcher, wake) = SocketWatcher::new(sock_bg.clone(), None).expect("watcher");
+            let _reg = stop_bg.register_wake(wake);
+            let mut listener = register_with_watch_inner(
+                &sock_bg,
+                "stage.desk.test/v1",
+                &["latest_wins"],
+                true,
+                1,
+                &stop_bg,
+                Some(&mut watcher),
+                RETRY_BACKOFF_MIN,
+                RETRY_BACKOFF_MAX,
+                || {
+                    let _ = entered_wait_tx.send(());
+                },
+            )
+            .expect("register_with_watch_inner")
+            .expect("listener registered");
+            let _ = registered_tx.send(());
+            let accepted = listener
+                .accept_or_stop(stop_bg.stop_fd())
+                .expect("accept_or_stop");
+            assert!(
+                accepted.is_none(),
+                "StopSignal must interrupt accept_or_stop"
+            );
+        });
+
+        entered_wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("register loop must wait on stale ECONNREFUSED socket");
+        let srv = publish_fake_data_sock(&sock_path);
+        let mut conn = accept_with_timeout(&srv, Duration::from_secs(2));
+        let mut line = String::new();
+        BufReader::new(conn.try_clone().expect("clone"))
+            .read_line(&mut line)
+            .expect("read listen req");
+        assert!(
+            line.contains("stage.desk.test/v1"),
+            "unexpected req: {line}"
+        );
+        conn.write_all(b"{\"ok\":true,\"channel_id\":1}\n")
+            .expect("write ack");
+
+        registered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("fs_watch must wake on atomic socket replacement");
+        stop.trigger();
+        worker.join().expect("worker exit cleanly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Proves `register_with_watch_inner` wakes without polling when `d.sock`'s parent directory
+    /// does not exist at startup and is later created before `d.sock` is published.
+    #[test]
+    fn cold_boot_fs_watch_registers_when_missing_parent_dir_appears() {
+        let root = private_temp_dir("nodir");
+        let bus_dir = root.join("bus");
+        let sock_path = bus_dir.join("d.sock");
+
+        let stop = StopSignal::new().expect("stop");
+        let stop_bg = Arc::clone(&stop);
+        let sock_bg = sock_path.clone();
+        let (entered_wait_tx, entered_wait_rx) = mpsc::channel::<()>();
+        let (registered_tx, registered_rx) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let (mut watcher, wake) = SocketWatcher::new(sock_bg.clone(), None).expect("watcher");
+            let _reg = stop_bg.register_wake(wake);
+            let mut listener = register_with_watch_inner(
+                &sock_bg,
+                "stage.desk.test/v1",
+                &["latest_wins"],
+                true,
+                1,
+                &stop_bg,
+                Some(&mut watcher),
+                RETRY_BACKOFF_MIN,
+                RETRY_BACKOFF_MAX,
+                || {
+                    let _ = entered_wait_tx.send(());
+                },
+            )
+            .expect("register_with_watch_inner")
+            .expect("listener registered");
+            let _ = registered_tx.send(());
+            let accepted = listener
+                .accept_or_stop(stop_bg.stop_fd())
+                .expect("accept_or_stop");
+            assert!(
+                accepted.is_none(),
+                "StopSignal must interrupt accept_or_stop"
+            );
+        });
+
+        entered_wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("register loop must arm ancestor watch when parent dir is missing");
+        std::fs::create_dir(&bus_dir).expect("mkdir bus");
+        std::fs::set_permissions(&bus_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod bus");
+        let srv = publish_fake_data_sock(&sock_path);
+        let mut conn = accept_with_timeout(&srv, Duration::from_secs(2));
+        let mut line = String::new();
+        BufReader::new(conn.try_clone().expect("clone"))
+            .read_line(&mut line)
+            .expect("read listen req");
+        assert!(
+            line.contains("stage.desk.test/v1"),
+            "unexpected req: {line}"
+        );
+        conn.write_all(b"{\"ok\":true,\"channel_id\":1}\n")
+            .expect("write ack");
+
+        registered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("fs_watch must wake once missing parent dir and socket appear");
+        stop.trigger();
+        worker.join().expect("worker exit cleanly");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
