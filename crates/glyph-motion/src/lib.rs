@@ -2,11 +2,11 @@
 //! derivatives, and arc-length measured spline timelines.
 //!
 //! Algorithms and numerical formulations (rationalized overdamped roots, C2 quintic settle taper,
-//! certified upper-bound settle horizon, closed-form ease derivatives, and measured `Reach`/`Pulse`
-//! timelines) are adapted from `anomalyco/blood` (`pkg/motion`, MIT License).
+//! envelope upper-bound settle horizon, closed-form ease derivatives, and measured `Reach`/`Pulse`
+//! timelines) are adapted from `anomalyco/blood` (`pkg/motion`, MIT License — see `NOTICE`).
 //!
 //! Every hot-path evaluation (`pose`, `sample`, `retarget_at`, `ease_eval`, `Reach::at`,
-//! `Pulse::at`, `Pulse::when`) is allocation-free, `f32`-clean on non-finite inputs, and
+//! `Pulse::at`, `Pulse::when`) is allocation-free, sanitizes non-finite inputs cleanly, and is
 //! frame-rate independent.
 
 pub mod ease;

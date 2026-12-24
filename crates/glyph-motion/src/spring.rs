@@ -36,9 +36,10 @@ const EXP_ZERO_CUTOFF: f64 = 105.0;
 /// Designer-parameterized spring: settles in roughly `duration` seconds; `bounce == 0.0` is
 /// critically damped (no overshoot), `bounce > 0.0` is underdamped, `bounce < 0.0` is overdamped.
 ///
-/// `duration` is clamped to `[0.01, 1.0e6]` (non-finite maps to `0.01`), `bounce` is clamped to
-/// `[-0.999, 0.999]` (NaN maps to `0.0`), `omega = 2π / duration`, and `zeta = 1 - bounce` for
-/// `bounce >= 0` or `1 / (1 + bounce)` for `bounce < 0`.
+/// `duration` is clamped to `[0.01, 1.0e6]` by [`omega`] (non-finite maps to `0.01` there, while
+/// [`segment`] and [`sample`] treat non-finite `duration` as an immediate snap to [`Form::Rest`]).
+/// `bounce` is clamped to `[-0.999, 0.999]` (NaN maps to `0.0`), `omega = 2π / duration`, and
+/// `zeta = 1 - bounce` for `bounce >= 0` or `1 / (1 + bounce)` for `bounce < 0`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spring {
     pub duration: f32,
@@ -87,7 +88,7 @@ impl Spring {
         sample(self, x0, v0, target, t)
     }
 
-    /// Certified upper bound (seconds) for a unit step `0 -> 1` from rest to stay within `eps`
+    /// Envelope upper bound (seconds) for a unit step `0 -> 1` from rest to stay within `eps`
     /// in position and `10 * eps` in speed.
     #[inline]
     #[must_use]
@@ -173,7 +174,7 @@ impl Segment {
         retarget_at(spring, self, t, target)
     }
 
-    /// Certified upper bound (seconds) after which `|x - target| <= ep` and `|v| <= ev` forever.
+    /// Envelope upper bound (seconds) after which `|x - target| <= ep` and `|v| <= ev` forever.
     #[inline]
     #[must_use]
     pub fn settle_within(self, ep: f32, ev: f32) -> f32 {
@@ -293,7 +294,9 @@ pub fn moving(m: Value) -> bool {
 }
 
 /// Advance `m` exactly `dt` seconds along spring `s` (no substeps), snapping to `(to, 0.0)` once
-/// `|x - to| < eps` and `|v| < eps * omega(s)`. Returns `true` if still moving.
+/// `|x - to| < eps` and `|v| < eps * omega(s)` (or when `dt > 0` makes no floating-point
+/// progress at `f32` precision, preventing infinite stall when `eps <= 0.0`). Returns `true` if
+/// still moving.
 #[inline]
 pub fn advance(m: &mut Value, s: Spring, dt: f32, eps: f32) -> bool {
     if !m.to.is_finite() {
@@ -302,10 +305,19 @@ pub fn advance(m: &mut Value, s: Spring, dt: f32, eps: f32) -> bool {
     if !moving(*m) {
         return false;
     }
-    let p = sample(s, m.x, m.v, m.to, dt);
+    let prev_x = m.x;
+    let prev_v = m.v;
+    let p = sample(s, prev_x, prev_v, m.to, dt);
     m.x = p.x;
     m.v = p.v;
-    if eps > 0.0 && (m.x - m.to).abs() < eps && m.v.abs() < eps * omega(s) {
+    let w = omega(s);
+    let stalled = dt.is_finite()
+        && dt > 0.0
+        && ((m.x == prev_x && m.v == prev_v)
+            || (m.x == prev_x
+                && (m.x - m.to).abs() <= 4.0 * f32::EPSILON * m.to.abs().max(1.0)
+                && m.v.abs() <= 4.0 * f32::EPSILON * m.to.abs().max(1.0) * w));
+    if stalled || (eps > 0.0 && (m.x - m.to).abs() < eps && m.v.abs() < eps * w) {
         m.x = m.to;
         m.v = 0.0;
     }
@@ -794,7 +806,7 @@ fn time_scale(form: Form) -> f32 {
     }
 }
 
-/// Certified upper bound (seconds into `seg`) after which `|x(u) - target| <= ep` and
+/// Envelope upper bound (seconds into `seg`) after which `|x(u) - target| <= ep` and
 /// `|v(u)| <= ev` for all `u >= returned`, capped at [`MAX_SETTLE`].
 ///
 /// Performs ~70 `exp` evaluations (bracket doubling + 32 bisections); compute once when a segment
@@ -851,7 +863,7 @@ pub fn settle_after(seg: Segment, eps: f32) -> f32 {
     settle_within(seg, eps, eps * 10.0)
 }
 
-/// Certified upper bound (seconds) until a unit step `0 -> 1` from rest along `s` stays within
+/// Envelope upper bound (seconds) until a unit step `0 -> 1` from rest along `s` stays within
 /// `eps` in position and `10.0 * eps` in speed.
 #[inline]
 #[must_use]
@@ -1020,5 +1032,25 @@ mod tests {
         };
         let _ = bad.advance(GLIDE.enter, 1.0 / 60.0, 0.25);
         assert!(bad.x.is_finite() && bad.v.is_finite() && bad.to.is_finite());
+    }
+
+    #[test]
+    fn value_advance_with_zero_eps_terminates_cleanly() {
+        for sp in [GLIDE.enter, POP.enter, Spring::new(0.25, -0.4)] {
+            let mut v = Value::rest(0.0);
+            v.retarget(100.0);
+            let mut steps = 0usize;
+            while v.advance(sp, 1.0 / 60.0, 0.0) {
+                steps += 1;
+                assert!(
+                    steps < 2_000,
+                    "Value::advance with eps=0.0 stalled at x={}, v={} for {sp:?}",
+                    v.x,
+                    v.v
+                );
+            }
+            assert_eq!(v.x, 100.0);
+            assert_eq!(v.v, 0.0);
+        }
     }
 }

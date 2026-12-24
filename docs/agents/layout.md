@@ -211,12 +211,17 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   vendored) answer a selected word at once, before any agent
   (`definition_engine::dictionary`).
 - **Stage and its terminals** (`term-cells`, `glyph-unicode`, `glyph-vt`, `termd-client`,
-  `term-session`, `local-sock`, `fleet-client`, `glyph-wm`, `glyph-port`,
+  `term-session`, `local-sock`, `fleet-client`, `glyph-motion`, `glyph-wm`, `glyph-port`,
   `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
   `glyph-ui-live`, `glyph-host`): `docs/stage.md` has the
   crate map, what each owns and must not depend on, and how a terminal
-  reaches the screen. `crates/glyph-unicode/NOTICE` and `crates/glyph-vt/NOTICE`
-  hold the Unicode-3.0 and vendored VT core attributions. Shared with the renderer:
+  reaches the screen. `crates/glyph-unicode/NOTICE`, `crates/glyph-vt/NOTICE`,
+  `crates/glyph-motion/NOTICE`, `crates/glyph-ui/NOTICE`, and
+  `crates/glyph-plugin-abi/NOTICE` hold the Unicode-3.0 and MIT third-party
+  attributions. Shared with the renderer:
+  - `crates/glyph-motion` — zero-dependency closed-form analytical springs, motion tokens,
+    analytic easing curves with exact derivatives, and measured `Reach`/`Pulse` timelines.
+    No external dependencies, no GPU, no window, no `serde`.
   - `crates/glyph-unicode` — zero-dependency UCD 15.1.0 display-width, grapheme-cluster,
     and width-truncation tables shared by `glyph-vt`, `glyph-font`, and `glyph-ui`.
   - `crates/glyph-font` — runtime TrueType / variable-TTF / OpenType-CFF font

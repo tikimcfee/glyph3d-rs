@@ -291,18 +291,36 @@ impl Pulse {
         self.speed
     }
 
-    /// Distance coordinate at `seconds`.
+    /// Distance coordinate at `seconds` (non-finite `seconds` returns the anchor distance).
     #[inline]
     #[must_use]
     pub fn at(self, seconds: f64) -> f32 {
-        (f64::from(self.anchor) + (seconds - self.at_s) * f64::from(self.speed)) as f32
+        if !seconds.is_finite() {
+            return self.anchor;
+        }
+        let d = (f64::from(self.anchor) + (seconds - self.at_s) * f64::from(self.speed)) as f32;
+        if d.is_finite() {
+            d
+        } else {
+            self.anchor
+        }
     }
 
-    /// Exact instant (seconds) when the pulse crosses `mark`.
+    /// Exact instant (seconds) when the pulse crosses `mark` (non-finite `mark.distance` returns
+    /// the anchor time).
     #[inline]
     #[must_use]
     pub fn when(self, mark: Mark) -> f64 {
-        self.at_s + (f64::from(mark.distance) - f64::from(self.anchor)) / f64::from(self.speed)
+        if !mark.distance.is_finite() {
+            return self.at_s;
+        }
+        let t =
+            self.at_s + (f64::from(mark.distance) - f64::from(self.anchor)) / f64::from(self.speed);
+        if t.is_finite() {
+            t
+        } else {
+            self.at_s
+        }
     }
 }
 
@@ -329,5 +347,14 @@ mod tests {
         // Degenerate inputs fail cleanly.
         assert_eq!(start.through(&[]), Err(FlowError::Timeline));
         assert_eq!(Pulse::cross(start, 0.0, 0.0), Err(FlowError::Timeline));
+        // Non-finite query inputs sanitize back to finite anchors.
+        assert!(pulse.at(f64::NAN).is_finite());
+        assert!(pulse.at(f64::INFINITY).is_finite());
+        assert!(pulse
+            .when(Mark {
+                site: start.site,
+                distance: f32::NAN
+            })
+            .is_finite());
     }
 }

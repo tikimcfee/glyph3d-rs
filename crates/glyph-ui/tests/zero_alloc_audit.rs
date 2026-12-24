@@ -243,10 +243,19 @@ fn counterfactual_counting_allocator_observes_real_allocations() {
 #[test]
 fn real_stage_ui_surfaces_audit_clean_with_zero_allocations() {
     let surfaces = sample_surfaces();
-    let cfg = AuditConfig::default();
+    let cfg = AuditConfig::strict();
     let mut warnings = Vec::with_capacity(8);
 
     for (name, dl) in &surfaces {
+        assert!(
+            !dl.rects.is_empty(),
+            "surface '{name}' emitted 0 rects (vacuous audit guard)"
+        );
+        let total_texts = dl.texts.len() + dl.clips.iter().map(|c| c.texts.len()).sum::<usize>();
+        assert!(
+            total_texts > 0,
+            "surface '{name}' emitted 0 text runs (vacuous audit guard)"
+        );
         warnings.clear();
         assert_zero_allocs(name, || {
             audit_draw_list(dl, &cfg, &mut warnings);
@@ -254,7 +263,7 @@ fn real_stage_ui_surfaces_audit_clean_with_zero_allocations() {
         });
         assert!(
             warnings.is_empty(),
-            "surface '{name}' emitted audit warnings: {warnings:?}"
+            "surface '{name}' emitted strict audit warnings: {warnings:?}"
         );
     }
 }

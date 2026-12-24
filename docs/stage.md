@@ -63,6 +63,9 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
   `data_fd` framing codec, `<bus_dir>/data.sock` / `stream.sock` handshakes, and path telemetry.
 - `fleet-client`: the one client of the bus's `control.sock`; `Fleet` keeps the fleet model.
   No terminal, window, GPU or `egui`.
+- `glyph-motion`: zero-dependency closed-form analytical springs, motion tokens, easing curves
+  with exact first derivatives, and measured spline timelines. No external dependencies, no GPU
+  or window.
 - `glyph-wm`: the window manager as pure data (`WmState`: outputs, workspaces, strips, slabs).
   `glam` and serde only.
 - `glyph-port`: the protocols between Stage and the outside (`SurfacePort`, `ControlPort`,

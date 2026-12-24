@@ -2,13 +2,19 @@
 //! resizes, tab switches, and floating window transitions.
 //!
 //! Supports closed-form analytical spring physics ([`AnimCurveMode::Spring`], default — powered
-//! by `glyph-motion` for velocity-preserving mid-flight retargets and zero frame-rate drift) as
-//! well as classic 1st-order exponential easing ([`AnimCurveMode::Exponential`]).
+//! by `glyph-motion` using persistent `(Segment, elapsed)` channels so mid-flight retargets
+//! preserve velocity, frames never accumulate integrator drift, and every config settles within
+//! `MAX_SETTLE` via the C2 quintic settle taper) as well as classic 1st-order exponential easing
+//! ([`AnimCurveMode::Exponential`]).
+//!
+//! Translation and rotation honor `spring_bounce`; window sizes (`bounds`, `clip_bounds`) and
+//! `scale` use critically damped `spring.flat()` with non-negative floors so shrinking a slab
+//! never produces negative extents or bleeds past neighboring columns.
 
 use std::collections::HashMap;
 
 use glam::Vec3;
-use glyph_motion::{omega, sample, Spring, GLIDE};
+use glyph_motion::{omega, pose, retarget_at, segment, Form, Segment, Spring, GLIDE};
 use glyph_wm::{Bounds3D, ClipBox, OutputId, Transform3D, Window, WindowId, WmState, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +36,8 @@ pub const GEOM_SNAP_PX: f32 = 0.5;
 pub const OPACITY_SNAP: f32 = 0.005;
 /// Snap threshold for uniform scale deltas.
 pub const SCALE_SNAP: f32 = 1e-3;
+/// Minimum positive animated uniform scale floor.
+const MIN_ANIM_SCALE: f32 = 1e-3;
 /// Snap threshold for quaternion rotation angle (radians).
 pub const ROTATION_SNAP_RAD: f32 = 1e-3;
 /// Initial Z offset applied to freshly opened windows before easing into place.
@@ -43,8 +51,10 @@ pub const TAB_REVEAL_OPACITY: f32 = 0.55;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnimCurveMode {
-    /// Closed-form analytical spring (`glyph-motion`): preserves velocity on mid-flight
-    /// retargets with zero frame-rate integrator drift and C2 quintic settle taper.
+    /// Closed-form analytical spring (`glyph-motion`): persistent `(Segment, elapsed)` channels
+    /// preserving velocity across mid-flight translation/size retargets (and collinear-exact
+    /// tangent-space angular velocity for rotation), with zero frame-rate drift and bounded
+    /// `MAX_SETTLE` C2 quintic settle taper.
     #[default]
     Spring,
     /// Classic 1st-order exponential lerp (`1 - exp(-pose_ease_rate * dt)`).
@@ -104,28 +114,162 @@ pub struct AnimatedWindow {
     pub opacity: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct WindowVelocities {
-    translation: Vec3,
-    rotation: Vec3,
-    scale: f32,
-    bounds: [f32; 3],
-    clip_bounds: [f32; 3],
+/// Persistent closed-form spring segment paired with its elapsed clock so `pose(seg, elapsed)`
+/// accumulates zero per-frame re-segmentation drift and reaches `SETTLE_TAPER_START` /
+/// `MAX_SETTLE` cleanly.
+#[derive(Clone, Copy, Debug)]
+struct SpringChannel {
+    seg: Segment,
+    elapsed: f32,
+    spring: Spring,
 }
 
-impl WindowVelocities {
+impl SpringChannel {
     #[inline]
-    fn clear(&mut self) {
-        *self = Self::default();
+    fn rest(at: f32) -> Self {
+        let x = if at.is_finite() { at } else { 0.0 };
+        Self {
+            seg: Segment {
+                target: x,
+                x0: x,
+                v0: 0.0,
+                form: Form::Rest,
+            },
+            elapsed: 0.0,
+            spring: GLIDE.enter,
+        }
     }
 
     #[inline]
-    fn any_nonzero(&self) -> bool {
-        self.translation != Vec3::ZERO
-            || self.rotation != Vec3::ZERO
-            || self.scale != 0.0
-            || self.bounds.iter().any(|&v| v != 0.0)
-            || self.clip_bounds.iter().any(|&v| v != 0.0)
+    fn is_active(&self) -> bool {
+        !matches!(self.seg.form, Form::Rest)
+    }
+
+    #[inline]
+    fn snap(&mut self, at: f32) {
+        *self = Self::rest(at);
+    }
+
+    #[inline]
+    fn current_vel(&self) -> f32 {
+        if self.is_active() {
+            pose(self.seg, self.elapsed).v
+        } else {
+            0.0
+        }
+    }
+
+    /// Advance this scalar channel toward `target` under `spring` by `dt`, returning `true` if
+    /// the scalar moved or is still settling.
+    fn step(
+        &mut self,
+        cur: &mut f32,
+        target: f32,
+        spring: Spring,
+        w: f32,
+        dt: f32,
+        snap: f32,
+    ) -> bool {
+        if !target.is_finite() {
+            self.snap(if cur.is_finite() { *cur } else { 0.0 });
+            return false;
+        }
+        if !cur.is_finite() {
+            *cur = target;
+            self.snap(target);
+            return true;
+        }
+
+        // Re-anchor segment if starting from rest, if target/spring changed, or if `cur` was
+        // modified externally (e.g. spawn offset or clamp).
+        if !self.is_active() {
+            let diff = target - *cur;
+            if diff == 0.0 {
+                return false;
+            }
+            if diff.abs() <= snap {
+                *cur = target;
+                self.snap(target);
+                return true;
+            }
+            self.seg = segment(spring, *cur, 0.0, target);
+            self.elapsed = 0.0;
+            self.spring = spring;
+        } else if self.seg.target != target || self.spring != spring {
+            self.seg = retarget_at(spring, self.seg, self.elapsed, target);
+            self.elapsed = 0.0;
+            self.spring = spring;
+        }
+
+        let prev_x = *cur;
+        let prev_v = self.current_vel();
+        self.elapsed += dt;
+        let next = pose(self.seg, self.elapsed);
+        let vel_snap = snap * w;
+
+        if self.elapsed >= glyph_motion::MAX_SETTLE
+            || (dt > 0.0 && next.x == prev_x && next.v == prev_v)
+            || ((target - next.x).abs() <= snap && next.v.abs() <= vel_snap)
+        {
+            *cur = target;
+            self.snap(target);
+        } else {
+            *cur = next.x;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowSprings {
+    translation: [SpringChannel; 3],
+    rot_target: glam::Quat,
+    rotation: [SpringChannel; 3],
+    scale: SpringChannel,
+    bounds: [SpringChannel; 3],
+    clip_bounds: [SpringChannel; 3],
+}
+
+impl WindowSprings {
+    fn rest(pose: Transform3D, bounds: Bounds3D, clip: Bounds3D) -> Self {
+        Self {
+            translation: [
+                SpringChannel::rest(pose.translation.x),
+                SpringChannel::rest(pose.translation.y),
+                SpringChannel::rest(pose.translation.z),
+            ],
+            rot_target: pose.rotation,
+            rotation: [
+                SpringChannel::rest(0.0),
+                SpringChannel::rest(0.0),
+                SpringChannel::rest(0.0),
+            ],
+            scale: SpringChannel::rest(pose.scale),
+            bounds: [
+                SpringChannel::rest(bounds.width),
+                SpringChannel::rest(bounds.height),
+                SpringChannel::rest(bounds.depth),
+            ],
+            clip_bounds: [
+                SpringChannel::rest(clip.width),
+                SpringChannel::rest(clip.height),
+                SpringChannel::rest(clip.depth),
+            ],
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self, pose: Transform3D, bounds: Bounds3D, clip: Bounds3D) {
+        *self = Self::rest(pose, bounds, clip);
+    }
+
+    #[inline]
+    fn any_active(&self) -> bool {
+        self.translation.iter().any(SpringChannel::is_active)
+            || self.rotation.iter().any(SpringChannel::is_active)
+            || self.scale.is_active()
+            || self.bounds.iter().any(SpringChannel::is_active)
+            || self.clip_bounds.iter().any(SpringChannel::is_active)
     }
 }
 
@@ -134,7 +278,7 @@ struct WindowAnimState {
     pose: Transform3D,
     bounds: Bounds3D,
     clip_bounds: Bounds3D,
-    vel: WindowVelocities,
+    springs: WindowSprings,
     opacity: f32,
     was_visible: bool,
     last_seen_frame: u64,
@@ -174,7 +318,9 @@ impl WindowAnimator {
     pub fn set_config(&mut self, cfg: AnimConfig) {
         if cfg.curve != self.config.curve && cfg.curve == AnimCurveMode::Exponential {
             for entry in self.entries.values_mut() {
-                entry.vel.clear();
+                entry
+                    .springs
+                    .clear(entry.pose, entry.bounds, entry.clip_bounds);
             }
         }
         self.config = cfg;
@@ -187,13 +333,14 @@ impl WindowAnimator {
         self.frame = self.frame.wrapping_add(1);
         let frame = self.frame;
         for (&id, win) in &wm.windows {
+            let target_clip = target_clip_bounds(win);
             self.entries.insert(
                 id,
                 WindowAnimState {
                     pose: win.pose,
                     bounds: win.bounds,
-                    clip_bounds: target_clip_bounds(win),
-                    vel: WindowVelocities::default(),
+                    clip_bounds: target_clip,
+                    springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                     opacity: win.opacity,
                     was_visible: win.visible,
                     last_seen_frame: frame,
@@ -218,7 +365,7 @@ impl WindowAnimator {
                 pose: win.pose,
                 bounds: win.bounds,
                 clip_bounds: target_clip,
-                vel: WindowVelocities::default(),
+                springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                 opacity: win.opacity,
                 was_visible: win.visible,
                 last_seen_frame: frame,
@@ -258,7 +405,7 @@ impl WindowAnimator {
                 pose: win.pose,
                 bounds: win.bounds,
                 clip_bounds: target_clip,
-                vel: WindowVelocities::default(),
+                springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                 opacity: win.opacity,
                 was_visible: win.visible,
                 last_seen_frame: frame,
@@ -284,7 +431,7 @@ impl WindowAnimator {
     }
 
     /// Whether any currently shown window on `output` has an unsettled pose, bounds, clip,
-    /// velocity, or opacity animation (or needs an initial spawn / tab-reveal step).
+    /// active spring segment, or opacity animation (or needs an initial spawn / tab-reveal step).
     #[must_use]
     pub fn has_pending_for_output(
         &self,
@@ -317,7 +464,7 @@ impl WindowAnimator {
             if !entry.was_visible {
                 return true;
             }
-            if (self.config.curve == AnimCurveMode::Spring && entry.vel.any_nonzero())
+            if (self.config.curve == AnimCurveMode::Spring && entry.springs.any_active())
                 || vec3_pending(entry.pose.translation, win.pose.translation)
                 || quat_pending(entry.pose.rotation, win.pose.rotation)
                 || scalar_pending(entry.pose.scale, win.pose.scale)
@@ -477,6 +624,7 @@ struct StepParams {
     dt: f32,
     curve: AnimCurveMode,
     spring: Spring,
+    spring_flat: Spring,
     spring_omega: f32,
     alpha_pose: f32,
     alpha_opacity: f32,
@@ -499,6 +647,7 @@ impl StepParams {
             dt,
             curve: cfg.curve,
             spring,
+            spring_flat: spring.flat(),
             spring_omega: omega(spring),
             alpha_pose: 1.0 - (-cfg.pose_ease_rate * dt).exp(),
             alpha_opacity: 1.0 - (-cfg.opacity_ease_rate * dt).exp(),
@@ -524,7 +673,7 @@ fn step_one_window(
                 pose: win.pose,
                 bounds: win.bounds,
                 clip_bounds: target_clip,
-                vel: WindowVelocities::default(),
+                springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                 opacity: win.opacity,
                 was_visible: win.visible,
                 last_seen_frame: p.frame,
@@ -536,7 +685,7 @@ fn step_one_window(
                 pose: spawn_pose,
                 bounds: win.bounds,
                 clip_bounds: target_clip,
-                vel: WindowVelocities::default(),
+                springs: WindowSprings::rest(spawn_pose, win.bounds, target_clip),
                 opacity: 0.0,
                 was_visible: true,
                 last_seen_frame: p.frame,
@@ -550,7 +699,7 @@ fn step_one_window(
         entry.pose = win.pose;
         entry.bounds = win.bounds;
         entry.clip_bounds = target_clip;
-        entry.vel.clear();
+        entry.springs.clear(win.pose, win.bounds, target_clip);
         entry.opacity = win.opacity;
         entry.was_visible = false;
         return false;
@@ -562,7 +711,7 @@ fn step_one_window(
         entry.pose = win.pose;
         entry.bounds = win.bounds;
         entry.clip_bounds = target_clip;
-        entry.vel.clear();
+        entry.springs.clear(win.pose, win.bounds, target_clip);
         if snap_directly {
             entry.opacity = win.opacity;
         } else {
@@ -572,7 +721,6 @@ fn step_one_window(
 
     let mut win_moved = false;
     if snap_directly {
-        entry.vel.clear();
         win_moved |= snap_vec3(&mut entry.pose.translation, win.pose.translation);
         win_moved |= snap_quat(&mut entry.pose.rotation, win.pose.rotation);
         win_moved |= snap_scalar(&mut entry.pose.scale, win.pose.scale);
@@ -583,12 +731,16 @@ fn step_one_window(
         win_moved |= snap_scalar(&mut entry.clip_bounds.height, target_clip.height);
         win_moved |= snap_scalar(&mut entry.clip_bounds.depth, target_clip.depth);
         win_moved |= snap_scalar(&mut entry.opacity, win.opacity);
+        entry
+            .springs
+            .clear(entry.pose, entry.bounds, entry.clip_bounds);
     } else {
         match p.curve {
             AnimCurveMode::Spring => {
+                // Translation & rotation honor user `spring_bounce`.
                 win_moved |= step_vec3_spring(
                     &mut entry.pose.translation,
-                    &mut entry.vel.translation,
+                    &mut entry.springs.translation,
                     win.pose.translation,
                     p.spring,
                     p.spring_omega,
@@ -597,75 +749,85 @@ fn step_one_window(
                 );
                 win_moved |= step_quat_spring(
                     &mut entry.pose.rotation,
-                    &mut entry.vel.rotation,
+                    &mut entry.springs.rot_target,
+                    &mut entry.springs.rotation,
                     win.pose.rotation,
                     p.spring,
                     p.spring_omega,
                     p.dt,
                     ROTATION_SNAP_RAD,
                 );
-                win_moved |= step_scalar_spring(
+                // Scale, bounds, and clip_bounds use critically damped `spring_flat` + non-negative
+                // floors so shrinking a slab never drives extents negative or bleeds past slots.
+                win_moved |= step_clamped_scalar_spring(
                     &mut entry.pose.scale,
-                    &mut entry.vel.scale,
+                    &mut entry.springs.scale,
                     win.pose.scale,
-                    p.spring,
+                    p.spring_flat,
                     p.spring_omega,
                     p.dt,
                     SCALE_SNAP,
+                    MIN_ANIM_SCALE,
                 );
-                win_moved |= step_scalar_spring(
+                win_moved |= step_clamped_scalar_spring(
                     &mut entry.bounds.width,
-                    &mut entry.vel.bounds[0],
+                    &mut entry.springs.bounds[0],
                     win.bounds.width,
-                    p.spring,
+                    p.spring_flat,
                     p.spring_omega,
                     p.dt,
                     p.geom_snap,
+                    0.0,
                 );
-                win_moved |= step_scalar_spring(
+                win_moved |= step_clamped_scalar_spring(
                     &mut entry.bounds.height,
-                    &mut entry.vel.bounds[1],
+                    &mut entry.springs.bounds[1],
                     win.bounds.height,
-                    p.spring,
+                    p.spring_flat,
                     p.spring_omega,
                     p.dt,
                     p.geom_snap,
+                    0.0,
                 );
-                win_moved |= step_scalar_spring(
+                win_moved |= step_clamped_scalar_spring(
                     &mut entry.bounds.depth,
-                    &mut entry.vel.bounds[2],
+                    &mut entry.springs.bounds[2],
                     win.bounds.depth,
-                    p.spring,
+                    p.spring_flat,
                     p.spring_omega,
                     p.dt,
                     p.geom_snap,
+                    0.0,
                 );
-                win_moved |= step_scalar_spring(
+                win_moved |= step_clamped_scalar_spring(
                     &mut entry.clip_bounds.width,
-                    &mut entry.vel.clip_bounds[0],
+                    &mut entry.springs.clip_bounds[0],
                     target_clip.width,
-                    p.spring,
+                    p.spring_flat,
                     p.spring_omega,
                     p.dt,
                     p.geom_snap,
+                    0.0,
                 );
-                win_moved |= step_scalar_spring(
+                win_moved |= step_clamped_scalar_spring(
                     &mut entry.clip_bounds.height,
-                    &mut entry.vel.clip_bounds[1],
+                    &mut entry.springs.clip_bounds[1],
                     target_clip.height,
-                    p.spring,
+                    p.spring_flat,
                     p.spring_omega,
                     p.dt,
                     p.geom_snap,
+                    0.0,
                 );
-                win_moved |= step_scalar_spring(
+                win_moved |= step_clamped_scalar_spring(
                     &mut entry.clip_bounds.depth,
-                    &mut entry.vel.clip_bounds[2],
+                    &mut entry.springs.clip_bounds[2],
                     target_clip.depth,
-                    p.spring,
+                    p.spring_flat,
                     p.spring_omega,
                     p.dt,
                     p.geom_snap,
+                    0.0,
                 );
             }
             AnimCurveMode::Exponential => {
@@ -745,7 +907,19 @@ fn vec3_pending(cur: Vec3, target: Vec3) -> bool {
 }
 
 fn quat_pending(cur: glam::Quat, target: glam::Quat) -> bool {
-    target.is_finite() && (!cur.is_finite() || cur != target)
+    if !target.is_finite() {
+        return false;
+    }
+    if !cur.is_finite() {
+        return true;
+    }
+    // Treat antipodal double-cover quaternions (`q` and `-q`) as identical rotations.
+    let aligned = if cur.dot(target) < 0.0 {
+        -target
+    } else {
+        target
+    };
+    cur != aligned && cur.angle_between(aligned) > 0.0
 }
 
 fn snap_scalar(cur: &mut f32, target: f32) -> bool {
@@ -784,55 +958,30 @@ fn snap_quat(cur: &mut glam::Quat, target: glam::Quat) -> bool {
     }
 }
 
-fn step_scalar_spring(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring non-negative clamp around SpringChannel::step"
+)]
+fn step_clamped_scalar_spring(
     cur: &mut f32,
-    vel: &mut f32,
+    ch: &mut SpringChannel,
     target: f32,
     spring: Spring,
     w: f32,
     dt: f32,
     snap: f32,
+    min_val: f32,
 ) -> bool {
-    if !target.is_finite() {
-        *vel = 0.0;
-        return false;
+    let moved = ch.step(cur, target, spring, w, dt, snap);
+    if cur.is_finite() && *cur < min_val {
+        *cur = min_val;
     }
-    if !cur.is_finite() {
-        *cur = target;
-        *vel = 0.0;
-        return true;
-    }
-    if !vel.is_finite() {
-        *vel = 0.0;
-    }
-    let diff = target - *cur;
-    let vel_snap = snap * w;
-    if diff == 0.0 && *vel == 0.0 {
-        return false;
-    }
-    if diff.abs() <= snap && vel.abs() <= vel_snap {
-        *cur = target;
-        *vel = 0.0;
-        return true;
-    }
-    let prev_x = *cur;
-    let prev_v = *vel;
-    let next = sample(spring, prev_x, prev_v, target, dt);
-    if (dt > 0.0 && next.x == prev_x && next.v == prev_v)
-        || ((target - next.x).abs() <= snap && next.v.abs() <= vel_snap)
-    {
-        *cur = target;
-        *vel = 0.0;
-    } else {
-        *cur = next.x;
-        *vel = next.v;
-    }
-    true
+    moved
 }
 
 fn step_vec3_spring(
     cur: &mut Vec3,
-    vel: &mut Vec3,
+    chs: &mut [SpringChannel; 3],
     target: Vec3,
     spring: Spring,
     w: f32,
@@ -840,42 +989,22 @@ fn step_vec3_spring(
     snap: f32,
 ) -> bool {
     if !target.is_finite() {
-        *vel = Vec3::ZERO;
+        for (ch, v) in chs.iter_mut().zip([cur.x, cur.y, cur.z]) {
+            ch.snap(v);
+        }
         return false;
     }
     if !cur.is_finite() {
         *cur = target;
-        *vel = Vec3::ZERO;
+        for (ch, v) in chs.iter_mut().zip([target.x, target.y, target.z]) {
+            ch.snap(v);
+        }
         return true;
     }
-    if !vel.is_finite() {
-        *vel = Vec3::ZERO;
-    }
-    let diff = target - *cur;
-    let vel_snap = snap * w;
-    if diff == Vec3::ZERO && *vel == Vec3::ZERO {
-        return false;
-    }
-    if diff.length() <= snap && vel.length() <= vel_snap {
-        *cur = target;
-        *vel = Vec3::ZERO;
-        return true;
-    }
-    let px = sample(spring, cur.x, vel.x, target.x, dt);
-    let py = sample(spring, cur.y, vel.y, target.y, dt);
-    let pz = sample(spring, cur.z, vel.z, target.z, dt);
-    let next_pos = Vec3::new(px.x, py.x, pz.x);
-    let next_vel = Vec3::new(px.v, py.v, pz.v);
-    if (dt > 0.0 && next_pos == *cur && next_vel == *vel)
-        || ((target - next_pos).length() <= snap && next_vel.length() <= vel_snap)
-    {
-        *cur = target;
-        *vel = Vec3::ZERO;
-    } else {
-        *cur = next_pos;
-        *vel = next_vel;
-    }
-    true
+    let mx = chs[0].step(&mut cur.x, target.x, spring, w, dt, snap);
+    let my = chs[1].step(&mut cur.y, target.y, spring, w, dt, snap);
+    let mz = chs[2].step(&mut cur.z, target.z, spring, w, dt, snap);
+    mx || my || mz
 }
 
 /// Shortest-arc axis-angle vector taking `target` to `cur` (`cur ≈ from_scaled_axis(log) * target`).
@@ -895,9 +1024,14 @@ fn quat_offset_axis_angle(cur: glam::Quat, target: glam::Quat) -> Vec3 {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper stepping 3 persistent tangent-space quaternion spring channels"
+)]
 fn step_quat_spring(
     cur: &mut glam::Quat,
-    vel: &mut Vec3,
+    rot_target: &mut glam::Quat,
+    chs: &mut [SpringChannel; 3],
     target: glam::Quat,
     spring: Spring,
     w: f32,
@@ -905,46 +1039,92 @@ fn step_quat_spring(
     snap_rad: f32,
 ) -> bool {
     if !target.is_finite() {
-        *vel = Vec3::ZERO;
+        for ch in chs.iter_mut() {
+            ch.snap(0.0);
+        }
         return false;
     }
     if !cur.is_finite() {
         *cur = target;
-        *vel = Vec3::ZERO;
+        *rot_target = target;
+        for ch in chs.iter_mut() {
+            ch.snap(0.0);
+        }
         return true;
     }
-    if !vel.is_finite() {
-        *vel = Vec3::ZERO;
-    }
-    let offset = quat_offset_axis_angle(*cur, target);
-    let angle = offset.length();
-    let vel_snap = snap_rad * w;
-    if angle == 0.0 && *vel == Vec3::ZERO {
-        return false;
-    }
-    if angle <= snap_rad && vel.length() <= vel_snap {
-        *cur = target;
-        *vel = Vec3::ZERO;
-        return true;
-    }
-    let px = sample(spring, offset.x, vel.x, 0.0, dt);
-    let py = sample(spring, offset.y, vel.y, 0.0, dt);
-    let pz = sample(spring, offset.z, vel.z, 0.0, dt);
-    let next_off = Vec3::new(px.x, py.x, pz.x);
-    let next_vel = Vec3::new(px.v, py.v, pz.v);
-    if (dt > 0.0 && next_off == offset && next_vel == *vel)
-        || (next_off.length() <= snap_rad && next_vel.length() <= vel_snap)
-    {
-        *cur = target;
-        *vel = Vec3::ZERO;
+
+    let aligned_target = if cur.dot(target) < 0.0 {
+        -target
     } else {
-        let aligned_target = if cur.dot(target) < 0.0 {
-            -target
+        target
+    };
+    let same_target = rot_target.is_finite()
+        && rot_target.angle_between(if rot_target.dot(aligned_target) < 0.0 {
+            -aligned_target
         } else {
-            target
-        };
-        *cur = (glam::Quat::from_scaled_axis(next_off) * aligned_target).normalize();
-        *vel = next_vel;
+            aligned_target
+        }) <= 1e-6;
+    let active = chs.iter().any(SpringChannel::is_active);
+
+    if !active {
+        let offset = quat_offset_axis_angle(*cur, aligned_target);
+        let angle = offset.length();
+        if angle == 0.0 {
+            *rot_target = aligned_target;
+            return false;
+        }
+        if angle <= snap_rad {
+            *cur = target;
+            *rot_target = target;
+            return true;
+        }
+        *rot_target = aligned_target;
+        for (ch, axis_off) in chs.iter_mut().zip([offset.x, offset.y, offset.z]) {
+            ch.seg = segment(spring, axis_off, 0.0, 0.0);
+            ch.elapsed = 0.0;
+            ch.spring = spring;
+        }
+    } else if !same_target || chs[0].spring != spring {
+        let offset = quat_offset_axis_angle(*cur, aligned_target);
+        let v_prev = [
+            chs[0].current_vel(),
+            chs[1].current_vel(),
+            chs[2].current_vel(),
+        ];
+        *rot_target = aligned_target;
+        for ((ch, axis_off), v0) in chs
+            .iter_mut()
+            .zip([offset.x, offset.y, offset.z])
+            .zip(v_prev)
+        {
+            ch.seg = segment(spring, axis_off, v0, 0.0);
+            ch.elapsed = 0.0;
+            ch.spring = spring;
+        }
+    }
+
+    let mut off = Vec3::ZERO;
+    let mut vel = Vec3::ZERO;
+    let mut any_max = true;
+    for (i, ch) in chs.iter_mut().enumerate() {
+        ch.elapsed += dt;
+        let p = pose(ch.seg, ch.elapsed);
+        off[i] = p.x;
+        vel[i] = p.v;
+        if ch.elapsed < glyph_motion::MAX_SETTLE {
+            any_max = false;
+        }
+    }
+
+    let vel_snap = snap_rad * w;
+    if any_max || (off.length() <= snap_rad && vel.length() <= vel_snap) {
+        *cur = target;
+        *rot_target = target;
+        for ch in chs.iter_mut() {
+            ch.snap(0.0);
+        }
+    } else {
+        *cur = (glam::Quat::from_scaled_axis(off) * aligned_target).normalize();
     }
     true
 }
@@ -1424,7 +1604,7 @@ mod tests {
         let (out2_anim, _) = anim.sync_and_step_outputs(&wm, 1.0 / 60.0, None);
         assert!(out2_anim);
         let mid_w3 = anim.visual_window(&wm.windows[&w3]).bounds.width;
-        assert!((mid_w3 - wm.windows[&wm.windows[&w3].id].bounds.width).abs() > 1.0);
+        assert!((mid_w3 - wm.windows[&w3].bounds.width).abs() > 1.0);
 
         assert!(anim.snap_output(&wm, out1));
         assert_eq!(
@@ -1514,8 +1694,8 @@ mod tests {
             .translation
             .x;
         assert!(
-            (x_60 - x_240).abs() < 0.05,
-            "closed-form spring must be frame-rate independent: 60Hz={x_60}, 240Hz={x_240}"
+            (x_60 - x_240).abs() < 1e-3,
+            "persistent Segment+elapsed must be frame-rate independent: 60Hz={x_60}, 240Hz={x_240}"
         );
 
         // Mid-flight reversal: move w2 back right while carrying strong negative velocity.
@@ -1534,39 +1714,117 @@ mod tests {
     }
 
     #[test]
-    fn underdamped_spring_overshoots_and_keeps_output_pending_until_velocity_settles() {
-        let (mut wm, w1, _w2) = test_wm();
+    fn underdamped_spring_bounces_translation_while_clamping_shrink_bounds_non_negative() {
+        let (mut wm, w1, w2) = test_wm();
         let out1 = wm.workspaces[&wm.window_workspace[&w1]].output;
         let mut anim = WindowAnimator::new();
         anim.set_config(AnimConfig {
             curve: AnimCurveMode::Spring,
-            spring_duration: 0.25,
-            spring_bounce: 0.35,
+            spring_duration: 0.28,
+            spring_bounce: 0.60,
             ..AnimConfig::default()
         });
         anim.snap_all(&wm);
 
-        wm.dispatch(WmAction::FocusWindow(w1));
-        wm.dispatch(WmAction::ToggleFullscreen);
-        let target_w = wm.windows[&w1].bounds.width;
+        // 1. Translation move under bounce=0.60 overshoots target X and keeps output pending.
+        let start_x = wm.windows[&w2].pose.translation.x;
+        wm.dispatch(WmAction::FocusWindow(w2));
+        wm.dispatch(WmAction::MoveDir(Direction::Left));
+        let target_x = wm.windows[&w2].pose.translation.x;
+        assert!(target_x < start_x);
 
-        let mut max_w = 0.0f32;
+        let mut min_x = f32::INFINITY;
         let mut settled = false;
-        for _ in 0..240 {
+        for _ in 0..300 {
             let moving = anim.sync_and_step_output(&wm, out1, 1.0 / 120.0, None);
-            let cur_w = anim.visual_window(&wm.windows[&w1]).bounds.width;
-            max_w = max_w.max(cur_w);
+            min_x = min_x.min(anim.visual_window(&wm.windows[&w2]).transform.translation.x);
             if !moving {
                 settled = true;
                 break;
             }
         }
-        assert!(settled, "bouncy spring must eventually settle");
+        assert!(settled, "bouncy translation must settle");
         assert!(
-            max_w > target_w + 5.0,
-            "underdamped spring should overshoot target width {target_w}: peak={max_w}"
+            min_x < target_x - 5.0,
+            "bouncy translation should overshoot target_x={target_x}: min_x={min_x}"
         );
         assert!(!anim.has_pending_for_output(&wm, out1, None));
+
+        // 2. Extreme shrink (1600 -> 120) with bounce=0.95 MUST NEVER go negative on bounds/clip/scale.
+        anim.set_config(AnimConfig {
+            curve: AnimCurveMode::Spring,
+            spring_duration: 0.28,
+            spring_bounce: 0.95,
+            ..AnimConfig::default()
+        });
+        wm.windows.get_mut(&w1).unwrap().bounds.width = 1600.0;
+        wm.windows.get_mut(&w1).unwrap().local_rect.width = 1600.0;
+        anim.snap_all(&wm);
+        wm.windows.get_mut(&w1).unwrap().bounds.width = 120.0;
+        wm.windows.get_mut(&w1).unwrap().local_rect.width = 120.0;
+        wm.windows.get_mut(&w1).unwrap().pose.scale = 0.05;
+
+        for _ in 0..300 {
+            let moving = anim.sync_and_step_output(&wm, out1, 1.0 / 120.0, None);
+            let v = anim.visual_window(&wm.windows[&w1]);
+            assert!(
+                v.bounds.width >= 119.5 && v.bounds.height >= 0.0 && v.transform.scale > 0.0,
+                "shrink under bounce=0.95 must stay critically damped and non-negative: {v:?}"
+            );
+            if !moving {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_spring_config_settles_within_max_settle_horizon_via_c2_taper() {
+        let (mut wm, w1, w2) = test_wm();
+        let out1 = wm.workspaces[&wm.window_workspace[&w1]].output;
+        let mut anim = WindowAnimator::new();
+        anim.set_config(AnimConfig {
+            curve: AnimCurveMode::Spring,
+            spring_duration: 10.0,
+            spring_bounce: 0.95,
+            ..AnimConfig::default()
+        });
+        anim.snap_all(&wm);
+
+        wm.dispatch(WmAction::FocusWindow(w2));
+        wm.dispatch(WmAction::MoveDir(Direction::Left));
+
+        // At 60 Hz, MAX_SETTLE = 4.0 s is 240 frames; must settle within <= 245 frames, never 233 s.
+        let mut frames = 0usize;
+        let mut settled = false;
+        while frames < 260 {
+            frames += 1;
+            if !anim.sync_and_step_output(&wm, out1, 1.0 / 60.0, None) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "extreme spring (duration=10, bounce=0.95) must settle by MAX_SETTLE (4s), still moving after {frames} frames"
+        );
+        assert!(!anim.has_pending_for_output(&wm, out1, None));
+        assert_eq!(
+            anim.visual_window(&wm.windows[&w2]).transform.translation,
+            wm.windows[&w2].pose.translation
+        );
+    }
+
+    #[test]
+    fn antipodal_quaternion_sign_flip_never_latches_has_pending() {
+        let (mut wm, w1, _w2) = test_wm();
+        let out1 = wm.workspaces[&wm.window_workspace[&w1]].output;
+        let mut anim = WindowAnimator::new();
+        anim.snap_all(&wm);
+        // Flip quaternion sign in-place (`-q` represents the identical 3D rotation as `q`).
+        let q = wm.windows[&w1].pose.rotation;
+        wm.windows.get_mut(&w1).unwrap().pose.rotation = -q;
+        assert!(!anim.has_pending_for_output(&wm, out1, None));
+        assert!(!anim.sync_and_step_output(&wm, out1, 1.0 / 60.0, None));
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Zero-allocation-on-clean post-encode layout auditor for [`UiDrawList`].
 //!
-//! Adapted from `anomalyco/blood` (`pkg/ui/inspect/audit.blood`, MIT License) to validate emitted
-//! `glyph-ui` draw primitives (`rects`, `texts`, `hit_boxes`, `clips`) for non-finite coordinates,
-//! degenerate zero-size draws, viewport clip spills, single-line text overflow, offscreen hit
-//! boxes, duplicate hit IDs, and unintended hit-box overlaps.
+//! Adapted from `anomalyco/blood` (`pkg/ui/inspect/audit.blood`, MIT License — see `NOTICE`) to
+//! validate emitted `glyph-ui` draw primitives (`rects`, `texts`, `hit_boxes`, `clips`) for
+//! non-finite coordinates, degenerate zero-size draws, viewport clip spills, single-line text
+//! overflow, offscreen hit boxes, duplicate hit IDs, and unintended hit-box overlaps.
 //!
 //! Clean draw lists trigger **zero** heap allocations when `out` is reused by the caller.
 
@@ -57,10 +57,11 @@ pub struct AuditWarning {
 /// Tolerance and opt-in check configuration for [`audit_draw_list`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuditConfig {
-    /// Allowed subpixel tolerance (px) outside surface bounds before reporting [`AuditKind::ClipViolation`]
-    /// or [`AuditKind::OffscreenHitBox`].
+    /// Allowed subpixel tolerance (px) outside surface bounds before reporting
+    /// [`AuditKind::ClipViolation`] or [`AuditKind::OffscreenHitBox`].
     pub clip_tol: f32,
-    /// Allowed advance excess (px) past `UiText::max_width` before reporting [`AuditKind::TextOverflow`].
+    /// Allowed advance excess (px) past `UiText::max_width` before reporting
+    /// [`AuditKind::TextOverflow`].
     pub text_overflow_tol: f32,
     /// Minimum intersection area (px²) before reporting [`AuditKind::InteractiveOverlap`].
     pub overlap_area_tol: f32,
@@ -110,11 +111,12 @@ fn color_finite(c: [f32; 4]) -> bool {
 
 #[inline]
 fn rect_violates(r: [f32; 4], lim: [f32; 4], tol: f32) -> bool {
-    if !rect_finite(r) {
+    if !rect_finite(r) || !rect_finite(lim) {
         return true;
     }
+    // A zero-area surface/limit cannot contain any positive-size primitive.
     if lim[2] <= 0.0 || lim[3] <= 0.0 {
-        return false;
+        return r[2] > 0.0 || r[3] > 0.0;
     }
     r[0] < lim[0] - tol
         || r[1] < lim[1] - tol
@@ -135,19 +137,29 @@ fn rect_contains(outer: [f32; 4], inner: [f32; 4], tol: f32) -> bool {
         && inner[1] + inner[3] <= outer[1] + outer[3] + tol
 }
 
+#[derive(Clone, Copy)]
+struct PrimRef {
+    clip: Option<usize>,
+    prefix: &'static str,
+    index: usize,
+}
+
 #[cold]
 fn push_indexed(
     out: &mut Vec<AuditWarning>,
     kind: AuditKind,
-    prefix: &str,
-    index: usize,
+    prim: PrimRef,
     detail: &str,
     rect: [f32; 4],
     limit_rect: [f32; 4],
 ) {
+    let target = match prim.clip {
+        Some(ci) => format!("clip:{ci}/{}:{}", prim.prefix, prim.index),
+        None => format!("{}:{}", prim.prefix, prim.index),
+    };
     out.push(AuditWarning {
         kind,
-        target: format!("{prefix}:{index}"),
+        target,
         detail: detail.to_owned(),
         rect,
         limit_rect,
@@ -174,10 +186,9 @@ fn push_named(
 
 fn check_ui_rect(
     r: &UiRect,
-    prefix: &str,
+    clip_index: Option<usize>,
     index: usize,
-    viewport: [f32; 4],
-    clipped: bool,
+    limit: [f32; 4],
     cfg: &AuditConfig,
     out: &mut Vec<AuditWarning>,
 ) {
@@ -187,15 +198,19 @@ fn check_ui_rect(
         && r.border_width.is_finite()
         && r.radius.is_finite()
         && r.z.is_finite();
+    let prim = PrimRef {
+        clip: clip_index,
+        prefix: "rect",
+        index,
+    };
     if !finite {
         push_indexed(
             out,
             AuditKind::NonFiniteDraw,
-            prefix,
-            index,
+            prim,
             "non-finite rect geometry, color, border, radius, or z",
             r.rect,
-            viewport,
+            limit,
         );
         return;
     }
@@ -206,32 +221,43 @@ fn check_ui_rect(
         push_indexed(
             out,
             AuditKind::ZeroSizeDraw,
-            prefix,
-            index,
+            prim,
             "visible rect has non-positive width or height",
             r.rect,
-            viewport,
+            limit,
         );
         return;
     }
-    if !clipped && rect_violates(r.rect, viewport, cfg.clip_tol) {
+    if clip_index.is_some() {
+        // A rect inside a clip region may straddle the clip edges (smooth scrolling), but one
+        // with zero intersection against its enclosing clip is wholly invisible by mistake.
+        if intersect_rects(r.rect, limit).is_none() {
+            push_indexed(
+                out,
+                AuditKind::ClipViolation,
+                prim,
+                "clipped rect lies completely outside its clip viewport",
+                r.rect,
+                limit,
+            );
+        }
+    } else if rect_violates(r.rect, limit, cfg.clip_tol) {
         push_indexed(
             out,
             AuditKind::ClipViolation,
-            prefix,
-            index,
+            prim,
             "unclipped visible rect spills outside surface bounds",
             r.rect,
-            viewport,
+            limit,
         );
     }
 }
 
 fn check_ui_text(
     t: &UiText,
-    prefix: &str,
+    clip_index: Option<usize>,
     index: usize,
-    viewport: [f32; 4],
+    limit: [f32; 4],
     cfg: &AuditConfig,
     out: &mut Vec<AuditWarning>,
 ) {
@@ -241,15 +267,19 @@ fn check_ui_text(
         && t.font_px.is_finite()
         && t.z.is_finite()
         && t.max_width.is_none_or(f32::is_finite);
+    let prim = PrimRef {
+        clip: clip_index,
+        prefix: "text",
+        index,
+    };
     if !finite {
         push_indexed(
             out,
             AuditKind::NonFiniteDraw,
-            prefix,
-            index,
+            prim,
             "non-finite text position, color, font_px, max_width, or z",
             [t.pos[0], t.pos[1], t.max_width.unwrap_or(0.0), t.font_px],
-            viewport,
+            limit,
         );
         return;
     }
@@ -260,29 +290,59 @@ fn check_ui_text(
         push_indexed(
             out,
             AuditKind::ZeroSizeDraw,
-            prefix,
-            index,
+            prim,
             "visible text run has non-positive font_px",
             [t.pos[0], t.pos[1], t.max_width.unwrap_or(0.0), t.font_px],
-            viewport,
+            limit,
         );
         return;
     }
+
+    let adv = approx_text_width(&t.text, t.font_px);
+    let box_w = match t.max_width {
+        Some(max_w) if max_w > 0.0 => adv.min(max_w),
+        _ => adv,
+    };
+    let text_rect = [t.pos[0], t.pos[1], box_w.max(1e-3), t.font_px];
+    if clip_index.is_some() {
+        if intersect_rects(text_rect, limit).is_none() {
+            push_indexed(
+                out,
+                AuditKind::ClipViolation,
+                prim,
+                "clipped text run lies completely outside its clip viewport",
+                text_rect,
+                limit,
+            );
+        }
+    } else if limit[2] <= 0.0
+        || limit[3] <= 0.0
+        || t.pos[0] < limit[0] - cfg.clip_tol
+        || t.pos[1] < limit[1] - cfg.clip_tol
+        || t.pos[0] >= limit[0] + limit[2] + cfg.clip_tol
+        || t.pos[1] >= limit[1] + limit[3] + cfg.clip_tol
+    {
+        push_indexed(
+            out,
+            AuditKind::ClipViolation,
+            prim,
+            "unclipped visible text anchor falls outside surface bounds",
+            text_rect,
+            limit,
+        );
+    }
+
     if cfg.check_text_overflow {
         if let Some(max_w) = t.max_width {
-            if max_w > 0.0 {
-                let adv = approx_text_width(&t.text, t.font_px);
-                if adv > max_w + cfg.text_overflow_tol {
-                    push_indexed(
-                        out,
-                        AuditKind::TextOverflow,
-                        prefix,
-                        index,
-                        "estimated text width exceeds max_width",
-                        [t.pos[0], t.pos[1], adv, t.font_px],
-                        [t.pos[0], t.pos[1], max_w, t.font_px],
-                    );
-                }
+            if max_w > 0.0 && adv > max_w + cfg.text_overflow_tol {
+                push_indexed(
+                    out,
+                    AuditKind::TextOverflow,
+                    prim,
+                    "estimated text width exceeds max_width",
+                    [t.pos[0], t.pos[1], adv, t.font_px],
+                    [t.pos[0], t.pos[1], max_w, t.font_px],
+                );
             }
         }
     }
@@ -307,19 +367,23 @@ pub fn audit_draw_list(dl: &UiDrawList, cfg: &AuditConfig, out: &mut Vec<AuditWa
     let viewport = [0.0, 0.0, w, h];
 
     for (i, r) in dl.rects.iter().enumerate() {
-        check_ui_rect(r, "rect", i, viewport, false, cfg, out);
+        check_ui_rect(r, None, i, viewport, cfg, out);
     }
     for (i, t) in dl.texts.iter().enumerate() {
-        check_ui_text(t, "text", i, viewport, cfg, out);
+        check_ui_text(t, None, i, viewport, cfg, out);
     }
 
     for (ci, clip) in dl.clips.iter().enumerate() {
+        let clip_prim = PrimRef {
+            clip: None,
+            prefix: "clip",
+            index: ci,
+        };
         if !rect_finite(clip.rect) {
             push_indexed(
                 out,
                 AuditKind::NonFiniteDraw,
-                "clip",
-                ci,
+                clip_prim,
                 "non-finite clip viewport coordinate",
                 clip.rect,
                 viewport,
@@ -330,8 +394,7 @@ pub fn audit_draw_list(dl: &UiDrawList, cfg: &AuditConfig, out: &mut Vec<AuditWa
             push_indexed(
                 out,
                 AuditKind::ZeroSizeDraw,
-                "clip",
-                ci,
+                clip_prim,
                 "degenerate zero-size clip region",
                 clip.rect,
                 viewport,
@@ -342,18 +405,17 @@ pub fn audit_draw_list(dl: &UiDrawList, cfg: &AuditConfig, out: &mut Vec<AuditWa
             push_indexed(
                 out,
                 AuditKind::ClipViolation,
-                "clip",
-                ci,
+                clip_prim,
                 "clip region escapes surface bounds",
                 clip.rect,
                 viewport,
             );
         }
         for (ri, r) in clip.rects.iter().enumerate() {
-            check_ui_rect(r, "clip_rect", ri, clip.rect, true, cfg, out);
+            check_ui_rect(r, Some(ci), ri, clip.rect, cfg, out);
         }
         for (ti, t) in clip.texts.iter().enumerate() {
-            check_ui_text(t, "clip_text", ti, clip.rect, cfg, out);
+            check_ui_text(t, Some(ci), ti, clip.rect, cfg, out);
         }
     }
 
@@ -395,8 +457,12 @@ pub fn audit_draw_list(dl: &UiDrawList, cfg: &AuditConfig, out: &mut Vec<AuditWa
     for i in 0..dl.hit_boxes.len() {
         let a = &dl.hit_boxes[i];
         let a_valid = rect_finite(a.rect) && a.rect[2] > 0.0 && a.rect[3] > 0.0;
+        let already_reported_dup =
+            !a.id.is_empty() && dl.hit_boxes[..i].iter().any(|prev| prev.id == a.id);
+        let mut emitted_dup_for_i = false;
         for b in &dl.hit_boxes[(i + 1)..] {
-            if !a.id.is_empty() && a.id == b.id {
+            if !a.id.is_empty() && !already_reported_dup && !emitted_dup_for_i && a.id == b.id {
+                emitted_dup_for_i = true;
                 push_named(
                     out,
                     AuditKind::DuplicateHitId,
@@ -481,12 +547,21 @@ mod tests {
         assert!(out.iter().any(|w| w.kind == AuditKind::ZeroSizeDraw));
         out.clear();
 
-        // 4. ClipViolation (both rect and clip region)
+        // 4. ClipViolation (rect, clip region, offscreen text, wholly-outside clip child, zero-size surface)
         let mut bad = clean.clone();
         bad.rects[0].rect = [180.0, 4.0, 40.0, 20.0];
+        bad.texts[0].pos = [5000.0, -900.0];
         bad.clips.push(UiClipRegion {
             rect: [0.0, 0.0, 250.0, 50.0],
-            rects: Vec::new(),
+            rects: vec![UiRect {
+                rect: [9000.0, 9000.0, 20.0, 20.0],
+                fill: [1.0, 1.0, 1.0, 1.0],
+                border: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                corners: 0,
+                z: 0.0,
+            }],
             texts: Vec::new(),
         });
         audit_draw_list(&bad, &strict, &mut out);
@@ -494,7 +569,23 @@ mod tests {
             out.iter()
                 .filter(|w| w.kind == AuditKind::ClipViolation)
                 .count(),
-            2
+            4,
+            "expected rect, text, clip region, and off-clip child violations: {out:?}"
+        );
+        assert!(
+            out.iter().any(|w| w.target == "clip:0/rect:0"),
+            "clip child target must include clip index: {out:?}"
+        );
+        out.clear();
+
+        // Zero-area surface with visible primitives must NOT skip bounds checks.
+        let mut zero_surf = clean.clone();
+        zero_surf.size = (0.0, 100.0);
+        audit_draw_list(&zero_surf, &strict, &mut out);
+        assert!(
+            out.iter().any(|w| w.kind == AuditKind::ClipViolation)
+                && out.iter().any(|w| w.kind == AuditKind::OffscreenHitBox),
+            "zero-area surface must report violations: {out:?}"
         );
         out.clear();
 
@@ -513,11 +604,21 @@ mod tests {
         assert!(out.iter().any(|w| w.kind == AuditKind::OffscreenHitBox));
         out.clear();
 
-        // 7. DuplicateHitId
+        // 7. DuplicateHitId — three identical IDs emit exactly ONE deduplicated warning.
         let mut bad = clean.clone();
         bad.hit_boxes[1].id = "btn:a".to_owned();
+        bad.hit_boxes.push(UiHitBox {
+            id: "btn:a".to_owned(),
+            rect: [130.0, 10.0, 50.0, 24.0],
+        });
         audit_draw_list(&bad, &strict, &mut out);
-        assert!(out.iter().any(|w| w.kind == AuditKind::DuplicateHitId));
+        assert_eq!(
+            out.iter()
+                .filter(|w| w.kind == AuditKind::DuplicateHitId)
+                .count(),
+            1,
+            "duplicate id should be reported once per unique id: {out:?}"
+        );
         out.clear();
 
         // 8. InteractiveOverlap (partial sibling overlap caught; full containment allowed)

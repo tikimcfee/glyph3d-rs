@@ -1,6 +1,6 @@
 //! Deterministic headless UI replay tape and harness.
 //!
-//! Adapted from `anomalyco/blood` (`pkg/ui/inspect/tape.blood`, MIT License): lets any pure
+//! Adapted from `anomalyco/blood` (`pkg/ui/inspect/tape.blood`, MIT License — see `NOTICE`): lets any pure
 //! `glyph-ui` surface model be driven frame-by-frame across a serializable [`UiTape`] of resize,
 //! pointer, scroll, keyboard, and timer events while running [`audit_draw_list`] on every emitted
 //! [`UiDrawList`] without opening an OS window or GPU device.
@@ -221,13 +221,15 @@ mod tests {
 
     #[test]
     fn tape_replays_palette_interaction_deterministically_with_zero_warnings() {
+        // Place click directly inside the first visible palette item row (top-anchored card at
+        // ~14.5% of 800 = 116 px, header ~48 px -> first item row around y = 180..205 px).
         let mut tape = UiTape::new();
         tape.resize(1280.0, 800.0)
             .type_text("term")
-            .scroll(640.0, 260.0, 0.0, 2.0)
+            .scroll(640.0, 220.0, 0.0, 2.0)
             .tick(1.0 / 60.0)
             .tick(1.0 / 60.0)
-            .click(640.0, 220.0);
+            .click(640.0, 185.0);
 
         // Tape round-trips cleanly through JSON for reproducible failure artifacts.
         let json = serde_json::to_string(&tape).expect("serialize tape");
@@ -289,6 +291,10 @@ mod tests {
         let (r1, c1, q1) = run_once();
         let (r2, c2, q2) = run_once();
         assert_eq!(r1, r2, "replay must be bit-for-bit deterministic");
+        assert!(
+            c1 >= 1,
+            "expected click to hit a live palette row; clicks={c1}"
+        );
         assert_eq!(c1, c2);
         assert_eq!(q1, "term");
         assert_eq!(q1, q2);

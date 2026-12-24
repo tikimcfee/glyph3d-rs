@@ -3,7 +3,7 @@
 //! color spaces.
 //!
 //! Numerical formulations, continuous transfer knees, precomputed 5x5 primary matrices, and
-//! bit-threshold sRGB byte tables are adapted from `anomalyco/blood` (`pkg/color`, MIT License).
+//! bit-threshold sRGB byte tables are adapted from `anomalyco/blood` (`pkg/color`, MIT License — see `NOTICE`).
 //! Curves evaluate in `f64` and round only at the `f32` channel boundary; negative and HDR
 //! excursions survive via odd reflection through the origin, and non-finite inputs sanitize to
 //! `0.0`.
