@@ -973,8 +973,13 @@ fn step_clamped_scalar_spring(
     min_val: f32,
 ) -> bool {
     let moved = ch.step(cur, target, spring, w, dt, snap);
-    if cur.is_finite() && *cur < min_val {
-        *cur = min_val;
+    let floor = if target.is_finite() {
+        min_val.min(target)
+    } else {
+        min_val
+    };
+    if cur.is_finite() && *cur < floor {
+        *cur = floor;
     }
     moved
 }
@@ -1058,12 +1063,14 @@ fn step_quat_spring(
     } else {
         target
     };
-    let same_target = rot_target.is_finite()
-        && rot_target.angle_between(if rot_target.dot(aligned_target) < 0.0 {
-            -aligned_target
+    let same_target = rot_target.is_finite() && {
+        let aligned_prev = if rot_target.dot(aligned_target) < 0.0 {
+            -*rot_target
         } else {
-            aligned_target
-        }) <= 1e-6;
+            *rot_target
+        };
+        aligned_prev == aligned_target || (aligned_prev - aligned_target).length_squared() <= 1e-12
+    };
     let active = chs.iter().any(SpringChannel::is_active);
 
     if !active {
@@ -1850,5 +1857,72 @@ mod tests {
             (got - expected).abs() < 1e-3,
             "got={got}, expected={expected}"
         );
+    }
+
+    #[test]
+    fn two_axis_rotation_spring_reaches_max_settle_without_resegmenting() {
+        // Multi-axis unit quaternion where `q.angle_between(q)` can exceed `1e-6` in f32
+        // due to `acos` precision loss near 1.0 (C1): must not re-segment every frame.
+        let mut cur = glam::Quat::IDENTITY;
+        let target = glam::Quat::from_euler(glam::EulerRot::YXZ, 0.73, -0.41, 0.29).normalize();
+        let mut rot_target = glam::Quat::IDENTITY;
+        let mut chs = [SpringChannel::rest(0.0); 3];
+        let spring = Spring::new(10.0, 0.95);
+        let w = spring.omega();
+        let dt = 1.0 / 60.0;
+        let mut elapsed = 0.0f32;
+        let mut settled = false;
+        for _ in 0..300 {
+            let moved = step_quat_spring(
+                &mut cur,
+                &mut rot_target,
+                &mut chs,
+                target,
+                spring,
+                w,
+                dt,
+                ROTATION_SNAP_RAD,
+            );
+            elapsed += dt;
+            if !moved || !quat_pending(cur, target) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled && elapsed <= glyph_motion::MAX_SETTLE + dt * 2.0,
+            "two-axis rotation failed to reach MAX_SETTLE taper (settled={settled}, elapsed={elapsed})"
+        );
+    }
+
+    #[test]
+    fn clamped_scale_spring_settles_when_target_below_min_anim_scale() {
+        // When target scale is below MIN_ANIM_SCALE (e.g. 0.0), clamping must not pin cur above
+        // target and leave scalar_pending stuck true forever (C2).
+        let mut cur = 1.0f32;
+        let mut ch = SpringChannel::rest(1.0);
+        let target = 0.0f32;
+        let spring = Spring::new(SPRING_DURATION_DEFAULT, 0.0);
+        let w = spring.omega();
+        let dt = 1.0 / 60.0;
+        let mut settled = false;
+        for _ in 0..300 {
+            let moved = step_clamped_scalar_spring(
+                &mut cur,
+                &mut ch,
+                target,
+                spring,
+                w,
+                dt,
+                SCALE_SNAP,
+                MIN_ANIM_SCALE,
+            );
+            if !moved && !scalar_pending(cur, target) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "scale spring stuck pending at cur={cur}");
+        assert_eq!(cur, 0.0);
     }
 }
