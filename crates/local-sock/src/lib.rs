@@ -23,7 +23,8 @@ pub use rmux_ipc::creds::{
 };
 pub use rmux_ipc::dir::{
     check_replaceable, ensure_private_dir, ensure_trusted_output_parent, read_bounded,
-    sweep_stale_tmp_files, verify_existing_private_dir, write_atomic,
+    sweep_stale_tmp_files, verify_existing_private_dir, write_atomic, write_atomic_with, AtomicFs,
+    StdAtomicFs,
 };
 #[cfg(unix)]
 pub use rmux_ipc::dir::{

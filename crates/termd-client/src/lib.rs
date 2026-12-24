@@ -73,7 +73,7 @@ pub use g3d_wire::msg::{
     CELLS_INFLIGHT_WINDOW, DAEMON_FEATURES, DEFAULT_PACE_HZ, FEATURES, MAX_CLIPBOARD_BYTES,
     MAX_PACE_HZ, MIN_PACE_HZ, PROTO,
 };
-pub use g3d_wire::{sanitize_label, MAX_LABEL_BYTES};
+pub use g3d_wire::{sanitize_label, InflightWindow, MAX_LABEL_BYTES};
 pub use paths::{
     find_termd, scan_local_namespaces, try_scan_local_namespaces, validate_name, Target,
     MAX_SOCKET_PATH_BYTES,

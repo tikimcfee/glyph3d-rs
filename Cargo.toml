@@ -39,13 +39,13 @@ license = "AGPL-3.0-or-later"
 #   agent-dp-wire = { path = "../rmuxai/crates/agent-dp-wire" }
 #   agent-manager-core = { path = "../rmuxai/crates/agent-manager-core" }
 #   agent-wire = { path = "../rmuxai/crates/agent-wire" }
-rmux-ipc = { git = "https://github.com/tikimcfee/rmuxai", rev = "1dcf64f8cf2afd93a9391b918ddb07f1fb325154" }
-agent-dp-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "1dcf64f8cf2afd93a9391b918ddb07f1fb325154" }
-agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "1dcf64f8cf2afd93a9391b918ddb07f1fb325154" }
-agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "1dcf64f8cf2afd93a9391b918ddb07f1fb325154" }
-push-scan = { git = "https://github.com/tikimcfee/rmuxai", rev = "1dcf64f8cf2afd93a9391b918ddb07f1fb325154" }
-# Canonical g3d-termd wire protocol 1.16 crate (zero I/O, serde-only; g3d-termd main 92c2da5).
-g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "92c2da547b78290f9153c39d4c6a06b6acbaf2f2" }
+rmux-ipc = { git = "https://github.com/tikimcfee/rmuxai", rev = "9a121496a7782d940008331290ffb0ab76327cde" }
+agent-dp-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "9a121496a7782d940008331290ffb0ab76327cde" }
+agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "9a121496a7782d940008331290ffb0ab76327cde" }
+agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "9a121496a7782d940008331290ffb0ab76327cde" }
+push-scan = { git = "https://github.com/tikimcfee/rmuxai", rev = "9a121496a7782d940008331290ffb0ab76327cde" }
+# Canonical g3d-termd wire protocol 1.16 crate (zero I/O, serde-only; g3d-termd main 484a717).
+g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "484a717382dafa470cebda2d8820c1f48032e138" }
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning
