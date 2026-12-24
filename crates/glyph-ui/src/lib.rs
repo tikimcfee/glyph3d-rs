@@ -3,6 +3,7 @@
 //! Emits pure GPU-ready [`draw::UiDrawList`] primitives (SDF shapes + Slug text + hit boxes)
 //! used by both screen-space HUD layer surfaces and in-world window chrome/panels.
 
+pub mod audit;
 pub mod chrome;
 pub mod color_space;
 pub mod context_menu;
@@ -10,6 +11,7 @@ pub mod display_width;
 pub mod dock;
 pub mod draw;
 pub mod guide;
+pub mod inspect;
 pub mod layout;
 pub mod links;
 pub mod markdown;
@@ -22,6 +24,7 @@ pub mod template;
 pub mod text_input;
 pub mod theme;
 
+pub use audit::{audit_draw_list, AuditConfig, AuditKind, AuditWarning};
 pub use chrome::{
     build_empty_viewport_cue, build_minimap, build_perf_hud, build_title_bar,
     EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, PerfHudModel,
@@ -57,6 +60,7 @@ pub use guide::{
     InlineStyle, RenderedGuideLink, WrappedLinkSpan, CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX,
     DEFAULT_CHAR_ASPECT, GUIDE_DEFAULT_SIZE,
 };
+pub use inspect::{FrameReport, PointerButton, UiEvent, UiHarness, UiTape};
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
 pub use links::{
     classify_uri, decode_viewer_text, detect_document_mode, detect_oauth_loopback, document_title,

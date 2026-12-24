@@ -2369,6 +2369,7 @@ dependencies = [
 name = "glyph-ui"
 version = "0.1.0"
 dependencies = [
+ "glyph-motion",
  "glyph-unicode",
  "serde",
  "serde_json",
