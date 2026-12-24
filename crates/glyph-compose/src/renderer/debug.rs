@@ -210,22 +210,26 @@ impl StageCompositor {
         view_proj: Mat4,
         viewport_px: [u32; 2],
     ) {
-        let mut dump = self.last_dump.take().unwrap_or_else(|| SceneDump {
-            render_index: 0,
-            projection: frame.camera.projection,
-            viewport_px,
-            view_proj: [0.0; 16],
-            stats: ComposeStats::default(),
-            draws: Vec::new(),
-            hud_rects: 0,
-            hud_texts: 0,
-            hud_hit_boxes: 0,
-        });
-        dump.render_index = self.render_index;
+        let mut dump = self
+            .telemetry
+            .last_dump
+            .take()
+            .unwrap_or_else(|| SceneDump {
+                render_index: 0,
+                projection: frame.camera.projection,
+                viewport_px,
+                view_proj: [0.0; 16],
+                stats: ComposeStats::default(),
+                draws: Vec::new(),
+                hud_rects: 0,
+                hud_texts: 0,
+                hud_hit_boxes: 0,
+            });
+        dump.render_index = self.telemetry.render_index;
         dump.projection = frame.camera.projection;
         dump.viewport_px = viewport_px;
         dump.view_proj = view_proj.to_cols_array();
-        dump.stats = self.stats;
+        dump.stats = self.telemetry.stats;
         dump.draws.clear();
         for (pass, cmds) in [("world", &plan.world), ("hud", &plan.hud)] {
             for cmd in cmds {
@@ -285,25 +289,15 @@ impl StageCompositor {
         dump.hud_rects = lists.clone().map(|l| l.rects.len()).sum();
         dump.hud_texts = lists.clone().map(|l| l.texts.len()).sum();
         dump.hud_hit_boxes = lists.map(|l| l.hit_boxes.len()).sum();
-        self.last_dump = Some(dump);
+        self.telemetry.last_dump = Some(dump);
     }
 
     pub(super) fn compute_memory_stats(&self) -> GpuMemoryStats {
         let mut s = GpuMemoryStats::default();
-        for t in self.owned_textures.values() {
-            if t.imported {
-                s.imported_texture_count += 1;
-            } else {
-                s.owned_texture_bytes += t.byte_size();
-                s.owned_texture_count += 1;
-            }
-        }
-        // Views registered from outside (`register_texture*`) alias memory someone else owns.
-        s.imported_texture_count += self
-            .textures
-            .keys()
-            .filter(|id| !self.owned_textures.contains_key(id))
-            .count();
+        let (owned_bytes, owned_count, imported_count) = self.textures.memory_stats();
+        s.owned_texture_bytes = owned_bytes;
+        s.owned_texture_count = owned_count;
+        s.imported_texture_count = imported_count;
         s.terminal_cache_count = self.terminals.len();
         s.terminal_buffer_bytes = self
             .terminals

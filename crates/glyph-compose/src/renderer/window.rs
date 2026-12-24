@@ -484,7 +484,7 @@ impl StageCompositor {
         };
         // A square slab its terminal fills would only paint the same pixels twice.
         let covered =
-            theme.radius_md <= 0.0 && self.font_metrics.is_some() && slab.is_all_terminal();
+            theme.radius_md <= 0.0 && self.atlas.font_metrics.is_some() && slab.is_all_terminal();
         let shapes = plan.shapes(slab.draw, |out| {
             if !covered {
                 out.push(ShapeInstance::new(
@@ -547,7 +547,7 @@ impl StageCompositor {
         else {
             return cmds;
         };
-        let Some(metrics) = self.font_metrics.as_ref().map(|m| m.layout_copy()) else {
+        let Some(metrics) = self.atlas.font_metrics.as_ref().map(|m| m.layout_copy()) else {
             return cmds;
         };
         let window = slab.w.id;
@@ -613,15 +613,18 @@ impl StageCompositor {
             )
         };
 
-        self.last_terminal_sync_stats.slot_bytes_uploaded += outcome.sync_stats.slot_bytes_uploaded;
-        self.last_terminal_sync_stats.item_bytes_uploaded += outcome.sync_stats.item_bytes_uploaded;
-        self.last_terminal_sync_stats.override_bytes_uploaded +=
-            outcome.sync_stats.override_bytes_uploaded;
-        self.last_terminal_fills_bytes_uploaded += outcome.fills_bytes_uploaded;
-        self.last_terminal_cached_bytes_uploaded += outcome.cached_bytes_uploaded;
+        self.telemetry.last_terminal_sync_stats.slot_bytes_uploaded +=
+            outcome.sync_stats.slot_bytes_uploaded;
+        self.telemetry.last_terminal_sync_stats.item_bytes_uploaded +=
+            outcome.sync_stats.item_bytes_uploaded;
+        self.telemetry
+            .last_terminal_sync_stats
+            .override_bytes_uploaded += outcome.sync_stats.override_bytes_uploaded;
+        self.telemetry.last_terminal_fills_bytes_uploaded += outcome.fills_bytes_uploaded;
+        self.telemetry.last_terminal_cached_bytes_uploaded += outcome.cached_bytes_uploaded;
         if let Some(rows) = outcome.rows_rebuilt {
-            self.stats.terminal_uploads += 1;
-            self.stats.terminal_rows_rebuilt += rows;
+            self.telemetry.stats.terminal_uploads += 1;
+            self.telemetry.stats.terminal_rows_rebuilt += rows;
         }
 
         // Terminal fills draw in terminal-content-local pixels (`content.xy` folded into model)
@@ -640,7 +643,7 @@ impl StageCompositor {
         }
 
         if slab.atlas.is_none() {
-            self.stats.terminal_instances += grid_slots;
+            self.telemetry.stats.terminal_instances += grid_slots;
             if grid_slots > 0 {
                 let gles_draw = self.gles_downlevel.then(|| {
                     plan.push_gles_draw(GlesDrawUniform::new(
@@ -659,7 +662,7 @@ impl StageCompositor {
             return cmds;
         }
 
-        self.stats.terminal_instances += cached_count + field_non_blank;
+        self.telemetry.stats.terminal_instances += cached_count + field_non_blank;
         if cached_count > 0 {
             let mut grid = slab.base;
             grid.rect = [slab.content.x, slab.content.y, 0.0, 0.0];
@@ -785,8 +788,8 @@ impl StageCompositor {
 
     /// The flags a quad reads registered texture `id` with; `None`, and counted, without one.
     fn texture_flags(&mut self, id: u64, premultiplied: bool) -> Option<u32> {
-        let Some(tex) = self.textures.get(&id) else {
-            self.stats.missing_textures += 1;
+        let Some(tex) = self.textures.get(id) else {
+            self.telemetry.stats.missing_textures += 1;
             log::debug!("glyph-compose: texture {id} not registered");
             return None;
         };
@@ -822,7 +825,7 @@ impl StageCompositor {
         slab: &Slab<'_>,
         gles_spans: &mut Vec<(u32, Range<u32>)>,
     ) {
-        let Some(metrics) = self.font_metrics.as_ref().map(|m| m.layout_copy()) else {
+        let Some(metrics) = self.atlas.font_metrics.as_ref().map(|m| m.layout_copy()) else {
             return;
         };
         let (color, font_px) = (self.theme.text_primary.0, self.theme.font_px);
@@ -902,7 +905,7 @@ impl StageCompositor {
 
     /// Text on the slab: the content's, a placeholder's centred label, and the title bar's.
     fn plan_slab_text(&mut self, plan: &mut Plan, slab: &Slab<'_>) {
-        if self.font_metrics.is_none() {
+        if self.atlas.font_metrics.is_none() {
             return;
         }
         let cached_start = plan.cached_cells.len() as u32;
