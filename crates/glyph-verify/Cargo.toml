@@ -1,0 +1,12 @@
+[package]
+name = "glyph-verify"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+description = "Zero-dependency formal verification and testing crate: BFS/symmetry model checking, Tarjan SCC fairness liveness, Wing-Gong linearizability, stateless DPOR, SUT refinement, Antithesis reachability/swarm, ShortLex tape shrinking, and fail-first mutation gates."
+
+[dependencies]
+
+[lints]
+workspace = true

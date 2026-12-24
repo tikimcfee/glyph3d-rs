@@ -1,0 +1,40 @@
+//! `glyph-verify` — zero-dependency formal verification and deterministic testing suite.
+//!
+//! Adapted from `anomalyco/blood` (`pkg/verify` and `std/tape.blood`, MIT License — see `NOTICE`).
+//!
+//! Engines included:
+//! - [`tape`]: deterministic recorded choice [`Tape`] + `bt1_` replay token codec.
+//! - [`shrink`]: pull-based ShortLex + ddmin [`ShrinkCursor`].
+//! - [`reach`]: zero-ambient-state Antithesis [`ReachTracker`] + 64-bit Groce [`SwarmMask`].
+//! - [`pbt`]: property testing ([`property`]/[`check`]), differential comparison
+//!   ([`compare`]/[`check_compare`]), and reachability simulations ([`simulate`]).
+//! - [`break_gate`]: fail-first counterfactual mutation gate ([`breaks`]/[`assert_all_break`]).
+//! - [`model`]: unified [`Model`], [`Symmetric`], [`Named`], [`Spec`], [`FailureId`], [`Witness`],
+//!   and [`Proof`] vocabulary.
+
+pub mod break_gate;
+pub mod model;
+pub mod pbt;
+pub mod reach;
+pub mod shrink;
+pub mod tape;
+
+pub use break_gate::{
+    all_break, assert_all_break, breaks, BreakOptions, BreakVerdict, SurvivedKind,
+};
+pub use model::{
+    spec, Exact, FailureId, FailureKind, Folded, Model, Named, Proof, ProofStats, Spec, StopReason,
+    Symmetric, SymmetryMode, TapeWitness, UnknownReason, Witness,
+};
+pub use pbt::{
+    check, check_compare, compare, property, replay_simulate, simulate, SimOutcome, TrialOptions,
+};
+pub use reach::{
+    swarm_fault_mask, swarm_mask, ReachBreach, ReachFailure, ReachKind, ReachMismatch, ReachSite,
+    ReachTracker, SwarmMask, Watermark, WatermarkDir,
+};
+pub use shrink::{shortlex_less, ShrinkCursor, ShrinkStats};
+pub use tape::{
+    decode_token, delete_span, encode_token, replace_slot, Drift, Note, ReplayToken, Rng, Span,
+    Tape, TapeMode,
+};

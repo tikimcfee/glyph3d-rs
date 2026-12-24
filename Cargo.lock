@@ -2389,6 +2389,10 @@ name = "glyph-unicode"
 version = "0.1.0"
 
 [[package]]
+name = "glyph-verify"
+version = "0.1.0"
+
+[[package]]
 name = "glyph-vt"
 version = "0.1.0"
 dependencies = [
