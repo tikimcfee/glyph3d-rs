@@ -39,11 +39,11 @@ license = "AGPL-3.0-or-later"
 #   agent-dp-wire = { path = "../rmuxai/crates/agent-dp-wire" }
 #   agent-manager-core = { path = "../rmuxai/crates/agent-manager-core" }
 #   agent-wire = { path = "../rmuxai/crates/agent-wire" }
-rmux-ipc = { git = "https://github.com/tikimcfee/rmuxai", rev = "8ae95994d3b24e8eb70bd56a550fc355294df339" }
-agent-dp-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "8ae95994d3b24e8eb70bd56a550fc355294df339" }
-agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "8ae95994d3b24e8eb70bd56a550fc355294df339" }
-agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "8ae95994d3b24e8eb70bd56a550fc355294df339" }
-push-scan = { git = "https://github.com/tikimcfee/rmuxai", rev = "8ae95994d3b24e8eb70bd56a550fc355294df339" }
+rmux-ipc = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
+agent-dp-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
+agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
+agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
+push-scan = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
 # Canonical g3d-termd wire protocol 1.16 crate (zero I/O, serde-only; g3d-termd main 84870f2).
 g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "84870f25b7210e9f37d799df1153e5b6146b563a" }
 
