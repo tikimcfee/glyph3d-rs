@@ -59,7 +59,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 [dev-dependencies]
 fleet-client = { path = "../fleet-client", features = ["test-support"] }
 glyph-sim = { path = "../glyph-sim" }
-glyph-verify = { path = "../glyph-verify" }
+glyph-verify = { path = "../glyph-verify", features = ["sim"] }
 
 [lints]
 workspace = true

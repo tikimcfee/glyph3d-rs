@@ -82,6 +82,21 @@ struct Refusals {
     reclaim: bool,
 }
 
+/// Result of one publish decision and dispatch step ([`SessionWorker::step_publish`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublishStepOutcome {
+    /// Published screen (and metadata) and recorded completion on the coalescer.
+    PublishedScreen,
+    /// Published non-screen metadata only (screen held) and recorded completion on the coalescer.
+    PublishedMeta,
+    /// Screen publish is held; wait for inbox activity until this deadline.
+    WaitUntil(Instant),
+    /// Nothing to publish now; wait for inbox activity until this optional grow-repaint deadline.
+    Idle(Option<Instant>),
+    /// Inbox closed (after flushing any final held screen) or terminal closed while idle.
+    Exit,
+}
+
 pub(super) struct SessionWorker {
     handle: u32,
     session_id: String,
@@ -260,53 +275,70 @@ impl SessionWorker {
             self.recover_ownership();
             self.repaint_after_grow(alive);
 
-            let sync_active = self.sync_active();
-            let now = Instant::now();
-            let decision = self.decide(now, sync_active);
-            self.zero_view_offset();
             if self.publish_suppressed() {
                 return;
             }
-            let proto_1_11 = self.daemon_proto_1_11();
-            match decision {
-                PublishDecision::PublishNow => {
-                    self.publish(sync_active, proto_1_11, true);
-                    if self.coalescer.sync_timed_out(now) {
-                        release_clear_hold_on_safety_timeout(
-                            sync_active,
-                            &mut self.uses_sync_frames,
-                            &mut self.clear_awaits_frame,
-                        );
-                    }
-                    self.coalescer.record_published();
-                }
-                PublishDecision::PublishMeta => {
-                    self.publish(sync_active, proto_1_11, false);
-                    self.coalescer.record_meta_published();
-                }
-                PublishDecision::WaitUntil(deadline) => {
-                    if !alive {
-                        if !self.publish_suppressed() {
-                            self.publish(sync_active, proto_1_11, true);
-                        }
-                        return;
-                    }
-                    let wake_at = self.grow_repaint_due.map_or(deadline, |g| deadline.min(g));
+            match self.step_publish(alive, Instant::now()) {
+                PublishStepOutcome::PublishedScreen | PublishStepOutcome::PublishedMeta => {}
+                PublishStepOutcome::WaitUntil(wake_at) => {
                     let _ = self.inbox.wait_for_activity(Some(wake_at));
                 }
-                PublishDecision::Idle => {
-                    if !alive || self.closed {
-                        return;
-                    }
-                    if !self.inbox.wait_for_activity(self.grow_repaint_due) {
+                PublishStepOutcome::Idle(wake_at) => {
+                    if !self.inbox.wait_for_activity(wake_at) {
                         return;
                     }
                 }
+                PublishStepOutcome::Exit => return,
             }
         }
     }
 
-    /// Replenishes the daemon's IO sliding window (`CREDIT`, protocol 1.15) by `count` frames via
+    /// Evaluates [`Self::decide`], dispatches the resulting screen or metadata publish, updates
+    /// clear-hold safety-timeout state, and records completion on the coalescer.
+    ///
+    /// Called by [`Self::run`] once `publish_suppressed()` is checked; also invoked directly by
+    /// synchronous verification suites with synthetic `Instant` offsets.
+    pub(crate) fn step_publish(&mut self, alive: bool, now: Instant) -> PublishStepOutcome {
+        let sync_active = self.sync_active();
+        let decision = self.decide(now, sync_active);
+        self.zero_view_offset();
+        let proto_1_11 = self.daemon_proto_1_11();
+        match decision {
+            PublishDecision::PublishNow => {
+                self.publish(sync_active, proto_1_11, true);
+                if self.coalescer.sync_timed_out(now) {
+                    release_clear_hold_on_safety_timeout(
+                        sync_active,
+                        &mut self.uses_sync_frames,
+                        &mut self.clear_awaits_frame,
+                    );
+                }
+                self.coalescer.record_published();
+                PublishStepOutcome::PublishedScreen
+            }
+            PublishDecision::PublishMeta => {
+                self.publish(sync_active, proto_1_11, false);
+                self.coalescer.record_meta_published();
+                PublishStepOutcome::PublishedMeta
+            }
+            PublishDecision::WaitUntil(deadline) => {
+                if !alive {
+                    self.publish(sync_active, proto_1_11, true);
+                    return PublishStepOutcome::Exit;
+                }
+                let wake_at = self.grow_repaint_due.map_or(deadline, |g| deadline.min(g));
+                PublishStepOutcome::WaitUntil(wake_at)
+            }
+            PublishDecision::Idle => {
+                if !alive || self.closed {
+                    return PublishStepOutcome::Exit;
+                }
+                PublishStepOutcome::Idle(self.grow_repaint_due)
+            }
+        }
+    }
+
+    /// Replenishes the daemon's protocol 1.15 IO sliding window (`FRAME_ACK`) by `count` frames via
     /// the hub's dedicated `"term-session-ack"` thread.
     fn ack_cells(&self, count: u32) {
         if count == 0 {
@@ -3394,3 +3426,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "verify_worker.rs"]
+mod verify_worker;

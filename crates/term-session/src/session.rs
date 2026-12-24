@@ -132,7 +132,7 @@ pub struct SessionStats {
     /// Times the session thread fell so far behind its stream that the hub dropped the unread
     /// screen content and the screen was asked for whole again.
     pub inbox_overflows: u64,
-    /// Protocol 1.15 IO sliding-window acks sent to the daemon (`CREDIT`, cells subscriptions
+    /// Protocol 1.15 IO sliding-window acks sent to the daemon (`FRAME_ACK`, cells subscriptions
     /// only): total live non-`VIEW` `CELLS` frames acknowledged.
     pub window_acks: u64,
     /// Active leading-edge `pace_hz` configured for this session (`1..=1000` for `Mode::Cells`,
@@ -471,7 +471,7 @@ struct AsyncQueueState {
     closed: bool,
 }
 
-/// IO sliding-window acks (`CREDIT`, protocol 1.15) waiting to be written: accumulated per
+/// IO sliding-window acks (`FRAME_ACK`, protocol 1.15) waiting to be written: accumulated per
 /// handle (saturating on add, never deduplicated to 1) and flushed in one socket write by a
 /// dedicated thread ([`run_ack_worker`], `"term-session-ack"`).
 ///
@@ -554,7 +554,7 @@ impl AckQueue {
 /// handles start with a fresh daemon window.
 pub(crate) fn run_ack_worker(termd: TermdHandle, queue: Arc<AckQueue>) {
     while let Some(acks) = queue.take() {
-        if let Err(e) = termd.credit(&acks) {
+        if let Err(e) = termd.frame_ack(&acks) {
             log::debug!("{} CELLS window ack(s) were not sent: {e}", acks.len());
         }
     }
@@ -2821,7 +2821,7 @@ mod tests {
     }
 
     /// A request the daemon does not answer holds the hub's command thread, and no IO window ack:
-    /// the dedicated `"term-session-ack"` thread writes accumulated `CREDIT(handle, count)` while
+    /// the dedicated `"term-session-ack"` thread writes accumulated `FRAME_ACK(handle, count)` while
     /// the command thread waits.
     #[test]
     fn an_ack_does_not_wait_behind_an_unanswered_request() {
@@ -2871,10 +2871,10 @@ mod tests {
                 .unwrap();
             let mut pending = None;
             while let Some(f) = next(&mut s) {
-                let credit = (f.ty == ty::FRAME_ACK)
+                let ack = (f.ty == ty::FRAME_ACK)
                     .then(|| frame::parse_frame_ack(&f.payload))
                     .flatten();
-                let _ = seen_tx.send((f.ty, f.stream, credit));
+                let _ = seen_tx.send((f.ty, f.stream, ack));
                 if f.ty == ty::REQUEST {
                     pending =
                         Some(serde_json::from_slice::<serde_json::Value>(&f.payload).unwrap());

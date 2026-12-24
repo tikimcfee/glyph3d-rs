@@ -12,6 +12,9 @@
 //!   snapshot change, when its namespace is live; once attached it is like any other.
 //! - At boot, the first answer about the local namespace decides: live, it adopts what
 //!   [`select_boot_terminals`] picks; down, it spawns the initial shell, which starts termd.
+//!   When a saved layout reopened waiting windows at boot and the user closes every waiting
+//!   saved window whose terminal is still live before the daemon answers, those terminals
+//!   intentionally stay closed (no fallback `SpawnInitial`).
 //!   When the saved layout reopened windows from other groups, the boot also waits for those
 //!   groups to answer, and wants no initial shell if one of the windows shows its terminal.
 //! - A local terminal Stage has not seen before (not in the last live list, nor in the one the
@@ -98,31 +101,60 @@ pub fn plan(
 
     let mut opens: Vec<String> = Vec::new();
     let mut spawn_initial = false;
-    // Windows restored from other groups decide once every group shown has answered: when one
-    // of them shows its terminal, Stage has something to show and wants no initial shell.
+    // Windows restored from other groups decide once every group shown has answered: as soon as
+    // any restored window shows its terminal, Stage has something to show and wants no initial
+    // shell (even if that daemon flaps down before every remaining group answers).
     if let Some(pending) = boot.as_mut().filter(|p| p.saved_elsewhere) {
         let state = |w: &WindowView<'_>| snapshot.namespaces.get(w.target);
         let answered =
             |w: &WindowView<'_>| matches!(state(w), Some(NsState::Live(_) | NsState::Down(_)));
+        pending.shell_decided |= windows.iter().any(|w| {
+            w.live
+                || w.in_flight
+                || matches!(state(w), Some(NsState::Live(terms)) if terms.iter().any(|t| t.id == w.id))
+        });
         if windows.iter().all(answered) {
             pending.saved_elsewhere = false;
-            pending.shell_decided |= windows.iter().any(|w| {
-                w.live
-                    || w.in_flight
-                    || matches!(state(w), Some(NsState::Live(terms)) if terms.iter().any(|t| t.id == w.id))
-            });
         }
     }
     // The boot decision waits for a live list: a down namespace only asks for the daemon,
     // through the initial shell, once.
+    let mut boot_saved_local: Option<HashSet<String>> = None;
     match (boot.as_mut(), local_state) {
         (Some(pending), Some(NsState::Live(terms))) => {
             let ids: Vec<String> = terms.iter().map(|t| t.id.clone()).collect();
             let picked = select_boot_terminals(&ids, pending.saved.as_ref());
-            opens.extend(picked.adopt_ids);
+            if pending.saved.is_none() {
+                // First boot with no saved layout: open a window for every live terminal.
+                opens.extend(picked.adopt_ids.iter().cloned());
+            } else {
+                // Saved layout: Stage already created waiting windows for saved terminals at boot
+                // (which attach below). Any saved id absent from `windows` was closed by the user
+                // while waiting and stays closed rather than being re-opened. Intentionally, if
+                // the user closed every waiting saved window whose terminal is still live before
+                // the daemon answered, `picked.adopt_ids` is non-empty so `picked.spawn_initial`
+                // stays false and Stage emits no fallback `SpawnInitial`: what the user closed
+                // stays closed.
+                boot_saved_local = pending.saved.clone();
+            }
+            let adopted_local = if pending.saved.is_none() {
+                !picked.adopt_ids.is_empty()
+            } else {
+                picked.adopt_ids.iter().any(|id| has_local_window(id))
+            };
             if pending.saved_elsewhere {
-                // Adopted once; later passes wait for the other groups to answer.
-                pending.saved = Some(HashSet::new());
+                if adopted_local {
+                    // Stage already adopted a local terminal; do not spawn an initial shell later
+                    // even if the local daemon flaps down before other groups answer.
+                    pending.shell_decided = true;
+                    pending.saved = Some(HashSet::new());
+                } else if !picked.adopt_ids.is_empty() || pending.saved.is_none() {
+                    // Adopted once; later passes wait for the other groups to answer.
+                    pending.saved = Some(HashSet::new());
+                }
+                // When `picked.adopt_ids` is empty and `pending.saved` held dead saved ids, keep
+                // `pending.saved` so `select_boot_terminals` still knows saved terminals existed
+                // if all other groups also answer dead/empty (daemon-order confluence).
             } else {
                 spawn_initial = picked.spawn_initial && !pending.shell_decided;
                 *boot = None;
@@ -139,7 +171,10 @@ pub fn plan(
     let adopted = opens.len();
     if let (Some(known), Some(NsState::Live(terms))) = (known_local, local_state) {
         for t in terms {
-            if !known.contains(&t.id) && !opens.contains(&t.id) {
+            let saved_local = boot_saved_local
+                .as_ref()
+                .is_some_and(|saved| saved.contains(&t.id));
+            if !known.contains(&t.id) && !opens.contains(&t.id) && !saved_local {
                 opens.push(t.id.clone());
             }
         }
@@ -1032,3 +1067,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod verify_restore;

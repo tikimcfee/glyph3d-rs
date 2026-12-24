@@ -25,7 +25,7 @@ struct Rig {
     session: TerminalSession,
     handle: u32,
     next_frame: u64,
-    /// Total `CREDIT` counts summed across all `CREDIT` frames read by the mock daemon so far.
+    /// Total `FRAME_ACK` counts summed across all `FRAME_ACK` frames read by the mock daemon so far.
     acks_read: u64,
 }
 
@@ -94,8 +94,8 @@ impl Rig {
         }
     }
 
-    /// Drains `Sent::Credit` frames from the mock daemon until total acknowledged count reaches
-    /// `want_total` (accumulating `add` across coalesced `CREDIT(handle, add)` frames).
+    /// Drains `Sent::FrameAck` frames from the mock daemon until total acknowledged count reaches
+    /// `want_total` (accumulating `add` across coalesced `FRAME_ACK(handle, add)` frames).
     fn wait_wire_acks(&mut self, want_total: u64) {
         let deadline = Instant::now() + WAIT;
         while self.acks_read < want_total {
@@ -108,18 +108,18 @@ impl Rig {
                     )
                 });
             match self.mock.sent.recv_timeout(rem).expect("mock sent frame") {
-                Sent::Credit(h, Some(add)) => {
+                Sent::FrameAck(h, Some(add)) => {
                     assert_eq!(h, self.handle);
                     assert!(add >= 1);
                     self.acks_read += u64::from(add);
                 }
-                Sent::Credit(h, None) => panic!("malformed CREDIT frame on handle {h}"),
+                Sent::FrameAck(h, None) => panic!("malformed FRAME_ACK frame on handle {h}"),
                 _ => {}
             }
         }
         assert_eq!(
             self.acks_read, want_total,
-            "wire CREDIT total exceeded expected count"
+            "wire FRAME_ACK total exceeded expected count"
         );
     }
 }
@@ -211,14 +211,14 @@ fn what_is_not_screen_content_publishes_while_sync_hold_keeps_screen_back() {
     assert_eq!(rig.session.row_text(0), "half");
 }
 
-/// Accumulating IO `AckQueue` sends the exact total credit count for every non-`VIEW` `CELLS`
+/// Accumulating IO `AckQueue` sends the exact total frame-ack count for every non-`VIEW` `CELLS`
 /// frame (even when burst-decoded back-to-back or skipped during gap resync wait), and NEVER
 /// acks `VIEW` frames.
 #[test]
 fn gap_wait_dropped_deltas_still_ack_and_view_frames_never_ack() {
     let mut rig = Rig::cells("ack-exact");
 
-    // Send a VIEW frame: must NOT produce any wire CREDIT.
+    // Send a VIEW frame: must NOT produce any wire FRAME_ACK.
     let mut page = frame_with(1, 1, (80, 24), &[(0, "history".into())]);
     page.header.flags = cells_flags::FULL | cells_flags::VIEW;
     page.header.cursor_flags =
@@ -338,10 +338,10 @@ fn attach_pace_hz_and_set_pace_hz_send_op_set_pace_and_clamp() {
     assert_eq!(got_max, (Some(rig.handle), None, 1000));
 }
 
-/// A raw subscription publishes latest-wins without sending any `CREDIT` frames or `SetPace`.
+/// A raw subscription publishes latest-wins without sending any `FRAME_ACK` frames or `SetPace`.
 #[test]
-fn raw_session_never_sends_credit() {
-    let mut rig = Rig::new("raw-no-credit", SubscribeMode::Raw, None);
+fn raw_session_never_sends_frame_ack() {
+    let mut rig = Rig::new("raw-no-ack", SubscribeMode::Raw, None);
     assert_eq!(rig.session.pace_hz(), 0);
     rig.mock.state(rig.handle);
     let head = RepaintHead {

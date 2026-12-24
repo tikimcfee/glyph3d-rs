@@ -1382,7 +1382,7 @@ fn surface_title_pwd_modes_bell_sync2026_selection_and_exit() {
 
     session.pump();
     let bytes_before_2026 = session.stats().bytes_parsed;
-    // A daemon that streams cells by credit sends no screen while the update is open (it
+    // A daemon that streams paced cells sends no screen while the update is open (it
     // holds the half-drawn frame itself, for a second at most), so a cells session is fed
     // nothing until the update ends; a raw session is fed the bytes at once and holds them.
     let held_by_the_daemon = session.stats().cells_frames > 0;

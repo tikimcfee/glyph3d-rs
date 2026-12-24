@@ -58,6 +58,25 @@ pub fn scale_factor_to_fp8(scale_factor: f32) -> u16 {
         .clamp(64.0, f64::from(u16::MAX)) as u16
 }
 
+/// 2-impl transport seam for [`RemoteStreamProvider`]:
+/// - Production: [`RemoteStreamClient`] (threaded Unix/TCP stream).
+/// - Verification tests: `SimRemoteLink` backed by [`glyph_port::remote::RemoteStreamEndpoint`]
+///   over `glyph_sim::SimNet`.
+pub(crate) trait RemoteStreamLink: Send {
+    fn send(&self, packet: RemotePacket) -> bool;
+    fn drain_events(&self) -> Vec<RemoteStreamEvent>;
+}
+
+impl RemoteStreamLink for RemoteStreamClient {
+    fn send(&self, packet: RemotePacket) -> bool {
+        RemoteStreamClient::send(self, packet)
+    }
+
+    fn drain_events(&self) -> Vec<RemoteStreamEvent> {
+        RemoteStreamClient::drain_events(self)
+    }
+}
+
 /// A remote dirty-tile pixel stream presented as an [`ContentKind::ExternalTexture`] surface.
 ///
 /// Wraps [`glyph_port::remote::RemoteStreamClient`]: all transport I/O, framing, and tile
@@ -67,7 +86,7 @@ pub struct RemoteStreamProvider {
     addr: String,
     meta: SurfaceMeta,
     pixels: PixelSurface,
-    client: RemoteStreamClient,
+    client: Box<dyn RemoteStreamLink>,
     pending_batches: VecDeque<PixelBatch>,
     active_state: Option<ActiveSurfaceState>,
     shown_scale_fp8: u16,
@@ -93,6 +112,16 @@ impl RemoteStreamProvider {
         addr: String,
         title: Option<String>,
         client: RemoteStreamClient,
+    ) -> Self {
+        Self::from_link(surface_id, texture_id, addr, title, Box::new(client))
+    }
+
+    fn from_link(
+        surface_id: SurfaceId,
+        texture_id: u64,
+        addr: String,
+        title: Option<String>,
+        client: Box<dyn RemoteStreamLink>,
     ) -> Self {
         let title = title
             .filter(|t| !t.trim().is_empty())
@@ -186,6 +215,40 @@ impl RemoteStreamProvider {
         &mut self.pixels
     }
 
+    /// Attach a deterministic test transport implementing [`RemoteStreamLink`].
+    #[cfg(test)]
+    pub(crate) fn from_link_for_test(
+        surface_id: SurfaceId,
+        texture_id: u64,
+        label: String,
+        title: Option<String>,
+        link: Box<dyn RemoteStreamLink>,
+    ) -> Self {
+        Self::from_link(surface_id, texture_id, label, title, link)
+    }
+
+    /// Currently depressed keys tracked by this provider (`(id, logical_key, physical_code)`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn held_keys(&self) -> &[(String, String, Option<String>)] {
+        &self.held_keys
+    }
+
+    /// Whether this provider's lifecycle has transitioned to closed.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lifecycle.is_closed()
+    }
+
+    /// Raw `connected` flag (independent of `lifecycle.is_closed()`) for verifying that late
+    /// `Connected` events never mutate closed providers.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_raw_connected(&self) -> bool {
+        self.connected
+    }
+
     /// Number of decoded batches queued and waiting for GPU upload.
     #[cfg(test)]
     #[must_use]
@@ -214,10 +277,8 @@ impl RemoteStreamProvider {
         }
     }
 
-    fn send(&self, packet: RemotePacket) {
-        if !self.lifecycle.is_closed() {
-            let _ = self.client.send(packet);
-        }
+    fn send(&self, packet: RemotePacket) -> bool {
+        !self.lifecycle.is_closed() && self.client.send(packet)
     }
 
     /// Release all currently depressed keys synthetically so focus loss, hiding, or closing never
@@ -267,7 +328,7 @@ impl RemoteStreamProvider {
     /// the very same tick without stranding.
     pub fn drain_client_events(&mut self) -> bool {
         let events = self.client.drain_events();
-        if events.is_empty() {
+        if events.is_empty() || self.lifecycle.is_closed() {
             return false;
         }
         for ev in events {
@@ -339,6 +400,7 @@ impl RemoteStreamProvider {
                     if let Some(reason) = reason {
                         log::info!("glyph-host: remote stream {} closed: {reason}", self.addr);
                     }
+                    self.connected = false;
                     self.held_keys.clear();
                     self.lifecycle.mark_closed();
                 }
@@ -468,31 +530,42 @@ impl SurfaceProvider for RemoteStreamProvider {
                 }
             }
             CompositorMessage::Input { event, .. } => {
-                if let SurfaceInput::Key {
-                    ref key,
-                    ref code,
-                    pressed,
-                    ..
-                } = event
-                {
-                    let id = code.as_deref().unwrap_or(key.as_str());
+                if !self.connected {
+                    return;
+                }
+                let key_info = match &event {
+                    SurfaceInput::Key {
+                        key, code, pressed, ..
+                    } => Some((
+                        code.as_deref().unwrap_or(key.as_str()).to_owned(),
+                        key.clone(),
+                        code.clone(),
+                        *pressed,
+                    )),
+                    _ => None,
+                };
+                if !self.send(RemotePacket::Input { event }) {
+                    // Underlying transport already closed before `drain_client_events` ran.
+                    self.held_keys.clear();
+                    return;
+                }
+                if let Some((id, key, code, pressed)) = key_info {
                     if pressed {
-                        if let Some(slot) = self.held_keys.iter_mut().find(|(k, _, _)| k == id) {
-                            slot.1.clone_from(key);
-                            slot.2.clone_from(code);
+                        if let Some(slot) = self.held_keys.iter_mut().find(|(k, _, _)| k == &id) {
+                            slot.1 = key;
+                            slot.2 = code;
                         } else {
-                            self.held_keys
-                                .push((id.to_owned(), key.clone(), code.clone()));
+                            self.held_keys.push((id, key, code));
                         }
                     } else {
-                        self.held_keys.retain(|(k, _, _)| k != id);
+                        self.held_keys.retain(|(k, _, _)| k != &id);
                     }
                 }
-                self.send(RemotePacket::Input { event });
             }
             CompositorMessage::CloseRequested { .. } => {
                 self.release_held_keys();
                 self.send(RemotePacket::Close);
+                self.connected = false;
                 self.lifecycle.mark_closed_by_compositor();
             }
             CompositorMessage::Focus { focused: false, .. } => {
@@ -542,6 +615,9 @@ impl SurfaceProvider for RemoteStreamProvider {
         RemoteStreamProvider::set_scale_factor(self, scale);
     }
 }
+
+#[cfg(test)]
+mod verify_remote_keys;
 
 #[cfg(test)]
 mod tests {

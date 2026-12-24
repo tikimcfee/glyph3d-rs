@@ -66,7 +66,7 @@ pub trait WelcomeExt {
 
     /// Whether this daemon streams screens (`Mode::Cells`) the way this client reads them:
     /// feature `cells` at protocol 1.15 or newer (leading-edge `pace_hz` token bucket + IO
-    /// sliding-window [`TermdHandle::credit`]). Subscribing or reconnecting a cells handle
+    /// sliding-window [`TermdHandle::frame_ack`]). Subscribing or reconnecting a cells handle
     /// against an older daemon is an error.
     fn paces_cells(&self) -> bool;
 }
@@ -106,7 +106,7 @@ pub fn subscribe_raw(id: impl Into<String>, role: Role) -> Subscribe {
 /// Constructs a protocol 1.15 `Mode::Cells` [`Subscribe`] request (features `cells`, `pace`):
 /// the daemon pushes binary `CELLS` frames ([`Event::Cells`]) paced at `pace_hz` (`1..=1000`,
 /// daemon default `60` when `None`) over an IO sliding window replenished via
-/// [`TermdHandle::credit`].
+/// [`TermdHandle::frame_ack`].
 ///
 /// `history_rows` stays unset (the daemon ignores it for `cells`; scrollback is pulled with
 /// `Op::View`) and `flow` keeps the daemon's role-based default.
@@ -1140,17 +1140,17 @@ impl TermdHandle {
     }
 
     /// Replenishes the daemon's IO sliding window (`FRAME_ACK`, protocol 1.15/1.16) by `count`
-    /// frames for each `(handle, count)` entry in `grants`. One write for all of them, and no answer.
+    /// frames for each `(handle, count)` entry in `acks`. One write for all of them, and no answer.
     ///
     /// Entries with `count == 0` are skipped; counts larger than `u16::MAX` are chunked across
     /// multiple `FRAME_ACK` frames (`add >= 1`). While the connection is down the acks are dropped,
     /// not kept: a re-subscribed handle starts with a fresh daemon window.
-    pub fn credit(&self, grants: &[(u32, u32)]) -> Result<(), Error> {
-        if grants.is_empty() || !self.is_writable() {
+    pub fn frame_ack(&self, acks: &[(u32, u32)]) -> Result<(), Error> {
+        if acks.is_empty() || !self.is_writable() {
             return Ok(());
         }
-        let mut burst = Vec::with_capacity(grants.len() * (frame::HEADER_LEN + 2));
-        for &(handle, mut count) in grants {
+        let mut burst = Vec::with_capacity(acks.len() * (frame::HEADER_LEN + 2));
+        for &(handle, mut count) in acks {
             while count > 0 {
                 let add = count.min(u32::from(u16::MAX)) as u16;
                 burst.extend_from_slice(&frame::encode_frame_ack(handle, add));
@@ -3627,7 +3627,7 @@ mod tests {
     }
 
     /// A daemon streams cells the way this client reads them from protocol 1.15, where it paces
-    /// frames by `pace_hz` over an IO sliding window replenished via `CREDIT`.
+    /// frames by `pace_hz` over an IO sliding window replenished via `FRAME_ACK`.
     #[test]
     fn a_daemon_paces_cells_from_protocol_1_15() {
         for (proto, has_cells, paces) in [
@@ -3649,11 +3649,11 @@ mod tests {
         }
     }
 
-    /// `credit` writes one `CREDIT` frame per `(handle, count)` entry in order, skips zero
+    /// `frame_ack` writes one `FRAME_ACK` frame per `(handle, count)` entry in order, skips zero
     /// counts, and chunks counts above `u16::MAX`.
     #[test]
-    fn credit_sends_per_handle_counts_skips_zero_and_chunks_above_u16_max() {
-        let scratch = ScratchDir::new("credit");
+    fn frame_ack_sends_per_handle_counts_skips_zero_and_chunks_above_u16_max() {
+        let scratch = ScratchDir::new("frame-ack");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let server = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
@@ -3678,10 +3678,10 @@ mod tests {
         });
         let client =
             Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
-        client.credit(&[]).unwrap();
-        client.credit(&[(5, 0)]).unwrap();
+        client.frame_ack(&[]).unwrap();
+        client.frame_ack(&[(5, 0)]).unwrap();
         client
-            .credit(&[(3, 2), (4, 0), (9, 3), (7, u32::from(u16::MAX) + 5)])
+            .frame_ack(&[(3, 2), (4, 0), (9, 3), (7, u32::from(u16::MAX) + 5)])
             .unwrap();
         client.ping().unwrap();
         assert_eq!(
@@ -3695,11 +3695,11 @@ mod tests {
         );
     }
 
-    /// `credit` writes `CREDIT` unconditionally on a writable connection (no version guard under
-    /// the writer lock) and drops grants once the connection is closed.
+    /// `frame_ack` writes `FRAME_ACK` unconditionally on a writable connection (no version guard
+    /// under the writer lock) and drops acks once the connection is closed.
     #[test]
-    fn credit_writes_without_daemon_version_guard_and_drops_when_closed() {
-        let scratch = ScratchDir::new("credit-unconditional");
+    fn frame_ack_writes_without_daemon_version_guard_and_drops_when_closed() {
+        let scratch = ScratchDir::new("frame-ack-unconditional");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let server = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
@@ -3726,17 +3726,17 @@ mod tests {
         let client =
             Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
         assert!(!client.welcome().paces_cells());
-        client.credit(&[(3, 1)]).unwrap();
+        client.frame_ack(&[(3, 1)]).unwrap();
         client.ping().unwrap();
         let handle = client.handle();
         drop(client);
         assert_eq!(
             server.join().unwrap(),
             [(3, Some(1))],
-            "credit must write directly without a version guard"
+            "frame_ack must write directly without a version guard"
         );
-        // After close, grants are silently dropped as a no-op.
-        handle.credit(&[(3, 1)]).unwrap();
+        // After close, acks are silently dropped as a no-op.
+        handle.frame_ack(&[(3, 1)]).unwrap();
     }
 
     /// Subscribing `Mode::Cells` against a daemon older than 1.15 fails immediately with a 1.15
@@ -3989,7 +3989,7 @@ mod tests {
 
     /// A daemon older than 1.15 that advertises `cells` (including 1.14) must be refused on
     /// `Mode::Cells` reconnect with a 1.15 upgrade error rather than downgrading to `raw`, and
-    /// must receive neither `subscribe` nor `CREDIT`.
+    /// must receive neither `subscribe` nor `FRAME_ACK`.
     #[test]
     fn reconnect_of_cells_handle_to_a_daemon_older_than_1_15_fails_with_upgrade_error() {
         for proto in [[1, 13], [1, 14]] {
@@ -4067,17 +4067,17 @@ mod tests {
                 && disconnected_msg.contains("t1"),
             "missing 1.15/upgrade/id in disconnect message: {disconnected_msg}"
         );
-        // Any subsequent RPC surfaces the same 1.15 upgrade error; credit is a no-op.
+        // Any subsequent RPC surfaces the same 1.15 upgrade error; frame_ack is a no-op.
         let ping_err = client.ping().unwrap_err().to_string();
         assert!(
             ping_err.contains("1.15") && ping_err.contains("upgrade"),
             "ping error after disconnect: {ping_err}"
         );
-        client.credit(&[(3, 1)]).unwrap();
+        client.frame_ack(&[(3, 1)]).unwrap();
         drop(client);
         assert!(
             server.join().unwrap().is_empty(),
-            "older daemon must receive neither subscribe nor CREDIT after WELCOME"
+            "older daemon must receive neither subscribe nor FRAME_ACK after WELCOME"
         );
     }
 

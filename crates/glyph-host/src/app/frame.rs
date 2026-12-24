@@ -2462,7 +2462,7 @@ mod pacing_tests {
     }
 
     #[test]
-    fn event_driven_frame_pacer_gates_releases_preserves_credits_and_separates_outputs() {
+    fn event_driven_frame_pacer_gates_releases_suspends_on_occlude_and_separates_outputs() {
         use crate::providers::terminal::DEFAULT_CELL_SIZE;
         use crate::screens::RedrawSchedule;
         use term_cells::Screen;
@@ -2479,7 +2479,7 @@ mod pacing_tests {
         app.screens
             .set_test_output_pacing(out_b, false, interval_60);
 
-        // Mount a Mock terminal on out_a to prove credit soundness across deferral & occlusion.
+        // Mount a Mock terminal on out_a to verify visibility/suspend behavior across deferral & occlusion.
         let sid_a = app.alloc_surface_id();
         let mock_a = TerminalProvider::mock_for_stage_test(
             sid_a,

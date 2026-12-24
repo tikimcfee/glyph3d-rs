@@ -1,21 +1,21 @@
-//! Formal verification, real-filesystem persistence guards, and 512 B `SimFs` durability
-//! protocol suite for `state_store` (`StageStateFile`, `save_stage_state`,
-//! `load_stage_state_detailed`, `quarantine_corrupt_state`, `StateAutosave`,
-//! `match_restored_windows`).
+//! Crash-durability, fault-resilience, autosave, and window-restoration verification suite for
+//! `state_store`.
 //!
-//! Each test doc comment explicitly labels whether it drives **real `state_store` production
-//! code** directly or verifies a **`SimFs` / abstract-model protocol specification**.
+//! Every durability test drives real production [`save_stage_state_with`] ->
+//! [`local_sock::write_atomic_with`] through [`SimAtomicFs`] (`SimFs`) or [`save_stage_state`]
+//! (`StdAtomicFs`), with zero stand-in mirrors of `write_atomic`.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use glyph_sim::{
-    run_cut_sweep, ChoiceSource, CutSweepResult, FileKind, OpenHow, SimFs, SimFsFaults, SimIoError,
-    SimIoKind, SimResult, SyncMode, SIMFS_SECTOR,
+    run_cut_sweep, CutSweepResult, FileKind, OpenHow, SimFs, SimFsFaults, SimIoError, SimIoKind,
+    SimResult, SyncMode, SIMFS_SECTOR,
 };
 use glyph_verify::break_gate::{assert_all_break, breaks, BreakOptions};
 use glyph_verify::conform::{ConformOptions, RefineOptions, Refused, Snapshot, Sut};
@@ -26,11 +26,16 @@ use glyph_verify::reach::{ReachKind, ReachTracker};
 use glyph_verify::space::ExploreOptions;
 use glyph_verify::Tape;
 use glyph_wm::{SplitPlacement, SurfaceId, WindowId, WindowSpec, WmState};
+use local_sock::AtomicFs;
 
 use super::*;
 
+const SIM_STATE_DIR: &str = "/state";
+const SIM_STATE_PATH: &str = "/state/state-default.json";
+const SIM_SEEDED_PATH: &str = "/state/.seeded";
+
 // =============================================================================
-// Shared helpers: RAII temp dir, Tape <-> ChoiceSource seam, SimFs atomic models
+// Shared helpers: RAII temp dir, Tape <-> ChoiceSource seam, SimAtomicFs
 // =============================================================================
 
 /// Unique scratch directory under `std::env::temp_dir()`, removed unconditionally on `Drop`.
@@ -66,66 +71,22 @@ impl Drop for TempDirGuard {
     }
 }
 
-struct TapeChoice<'a>(&'a mut Tape);
-
-impl ChoiceSource for TapeChoice<'_> {
-    fn pick(&mut self, bound: u64) -> u64 {
-        if bound <= 1 {
-            0
-        } else {
-            self.0.uint_span(0, bound - 1)
-        }
-    }
+fn simfs_path_str(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("non-UTF-8 SimFs path {}", path.display()),
+        )
+    })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SimWriteMode {
-    /// Strict atomic durability protocol: `check_replaceable` -> `create_new` tmp -> `write_all` ->
-    /// `sync(Stable)` tmp -> close -> `rename` -> `open(dir)` -> `sync(Stable)` dir -> close,
-    /// propagating `open(dir)` / `sync(dir)` errors.
-    AtomicStrictDirSync,
-    /// Mirror of production `local_sock::write_atomic` (`rmux-ipc/src/dir.rs:671-707`):
-    /// `check_replaceable` -> `create_new` tmp -> `write_all` -> `sync(Stable)` tmp -> close ->
-    /// `rename` -> best-effort `open(dir)` + `sync(Stable)` dir (ignoring OS/I/O errors and
-    /// returning `Ok(())`; upstream note filed as `t615`).
-    AtomicBestEffortDirSync,
-    /// Mutant 1: direct truncate + in-place write over the live target path.
-    InPlaceOverwrite,
-    /// Mutant 2: atomic temp + rename + dir sync, omitting `fsync(tmp)` before `rename`.
-    MissingTmpFsync,
-    /// Mutant 3: atomic temp + `fsync(tmp)` + rename, omitting `fsync(parent_dir)`.
-    MissingDirFsync,
-    /// Mutant 4: `SyncMode::Ordered` barriers on tmp and parent dir with no final `Stable` sync.
-    OrderedOnly,
-}
-
-fn simfs_check_replaceable(fs: &mut SimFs, path: &str) -> SimResult<()> {
-    match fs.symlink_stat(path) {
-        Ok(st) if st.kind == FileKind::File => Ok(()),
-        Ok(_) => Err(SimIoError::new(SimIoKind::InvalidInput, path)),
-        Err(e) if e.kind == SimIoKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-fn simfs_parent_dir(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(0) | None => "/",
-        Some(pos) => &path[..pos],
-    }
-}
-
-/// Write loop mirroring `std::io::Write::write_all` on `SimFs`: advances through partial `Ok(n)`
-/// writes and retries `Interrupted`. Note that `SimFs`'s `short_write_at` fault applies a leading
-/// `len / 2` prefix and returns `Err(SimIoKind::Io)`, which aborts the write before `rename` so
-/// the prior durable file remains intact.
 fn simfs_write_all(fs: &mut SimFs, fd: i32, mut remaining: &[u8]) -> SimResult<()> {
     while !remaining.is_empty() {
         match fs.write_fd(fd, remaining) {
             Ok(0) => {
                 return Err(SimIoError::new(
                     SimIoKind::Io,
-                    "write_all made zero progress",
+                    "SimFs write_fd made zero progress",
                 ));
             }
             Ok(n) => remaining = &remaining[n..],
@@ -136,130 +97,136 @@ fn simfs_write_all(fs: &mut SimFs, fd: i32, mut remaining: &[u8]) -> SimResult<(
     Ok(())
 }
 
-/// Execute an atomic-write protocol model (strict, best-effort, or controlled mutant) on `SimFs`.
-fn simfs_write_with_mode(
-    fs: &mut SimFs,
-    path: &str,
-    tmp_path: &str,
-    bytes: &[u8],
-    mode: SimWriteMode,
-) -> SimResult<()> {
-    simfs_check_replaceable(fs, path)?;
-    let parent = simfs_parent_dir(path);
+/// Real [`local_sock::AtomicFs`] implementation backed by [`SimFs`] so production
+/// [`save_stage_state_with`] -> [`local_sock::write_atomic_with`] executes its exact check,
+/// temp-file, sync, close, rename, cleanup, and parent-dir sync sequence deterministically.
+///
+/// Production-faithful runs use [`SimAtomicFs::stable`] (`SyncMode::Stable` for both file and
+/// parent directory). The break gate supplies [`SimAtomicFs::with_sync`] to inject dropped or
+/// `Ordered`-only sync faults through the same real `save_stage_state_with` path.
+struct SimAtomicFs<'a> {
+    fs: &'a mut SimFs,
+    seq: u64,
+    file_sync_mode: Option<SyncMode>,
+    dir_sync_mode: Option<SyncMode>,
+    fail_rename_with: Option<io::ErrorKind>,
+}
 
-    match mode {
-        SimWriteMode::InPlaceOverwrite => {
-            let fd = fs.open(path, OpenHow::write_create_trunc())?;
-            let res = (|| -> SimResult<()> {
-                simfs_write_all(fs, fd, bytes)?;
-                fs.sync_as(fd, SyncMode::Stable)?;
-                Ok(())
-            })();
-            let close_res = fs.close(fd);
-            res?;
-            close_res
+impl<'a> SimAtomicFs<'a> {
+    fn stable(fs: &'a mut SimFs) -> Self {
+        Self::with_sync(fs, Some(SyncMode::Stable), Some(SyncMode::Stable))
+    }
+
+    fn with_sync(
+        fs: &'a mut SimFs,
+        file_sync_mode: Option<SyncMode>,
+        dir_sync_mode: Option<SyncMode>,
+    ) -> Self {
+        Self {
+            fs,
+            seq: 0,
+            file_sync_mode,
+            dir_sync_mode,
+            fail_rename_with: None,
         }
-        SimWriteMode::AtomicStrictDirSync
-        | SimWriteMode::AtomicBestEffortDirSync
-        | SimWriteMode::MissingTmpFsync
-        | SimWriteMode::MissingDirFsync
-        | SimWriteMode::OrderedOnly => {
-            let tmp_fd = fs.open(tmp_path, OpenHow::create_new())?;
-            let write_and_sync = (|| -> SimResult<()> {
-                simfs_write_all(fs, tmp_fd, bytes)?;
-                match mode {
-                    SimWriteMode::AtomicStrictDirSync
-                    | SimWriteMode::AtomicBestEffortDirSync
-                    | SimWriteMode::MissingDirFsync => {
-                        fs.sync_as(tmp_fd, SyncMode::Stable)?;
-                    }
-                    SimWriteMode::OrderedOnly => {
-                        fs.sync_as(tmp_fd, SyncMode::Ordered)?;
-                    }
-                    SimWriteMode::MissingTmpFsync | SimWriteMode::InPlaceOverwrite => {}
-                }
-                Ok(())
-            })();
-            let close_tmp = fs.close(tmp_fd);
-            if let Err(err) = write_and_sync.and(close_tmp) {
-                let _ = fs.remove_file(tmp_path);
-                return Err(err);
-            }
-            if let Err(err) = fs.rename(tmp_path, path) {
-                let _ = fs.remove_file(tmp_path);
-                return Err(err);
-            }
-            match mode {
-                SimWriteMode::AtomicStrictDirSync | SimWriteMode::MissingTmpFsync => {
-                    let dir_fd = fs.open(parent, OpenHow::dir())?;
-                    let sync_res = fs.sync_as(dir_fd, SyncMode::Stable);
-                    let close_dir = fs.close(dir_fd);
-                    sync_res?;
-                    close_dir?;
-                }
-                SimWriteMode::AtomicBestEffortDirSync => {
-                    // Matches `rmux-ipc/src/dir.rs:700-705`: best-effort `open(parent)` +
-                    // `dir.sync_all()`, ignoring OS/I/O errors and returning `Ok(())`.
-                    // A simulated `SimFs` power cut still terminates the process rather than
-                    // returning `Ok(())` after power loss.
-                    match fs.open(parent, OpenHow::dir()) {
-                        Ok(dir_fd) => {
-                            let sync_res = fs.sync_as(dir_fd, SyncMode::Stable);
-                            let close_dir = fs.close(dir_fd);
-                            if fs.cut_state().1 {
-                                sync_res?;
-                                close_dir?;
-                            }
-                        }
-                        Err(err) if fs.cut_state().1 => return Err(err),
-                        Err(_) => {}
-                    }
-                }
-                SimWriteMode::OrderedOnly => {
-                    let dir_fd = fs.open(parent, OpenHow::dir())?;
-                    let sync_res = fs.sync_as(dir_fd, SyncMode::Ordered);
-                    let close_dir = fs.close(dir_fd);
-                    sync_res?;
-                    close_dir?;
-                }
-                SimWriteMode::MissingDirFsync | SimWriteMode::InPlaceOverwrite => {}
-            }
-            Ok(())
+    }
+
+    fn with_rename_error(fs: &'a mut SimFs, kind: io::ErrorKind) -> Self {
+        Self {
+            fs,
+            seq: 0,
+            file_sync_mode: Some(SyncMode::Stable),
+            dir_sync_mode: Some(SyncMode::Stable),
+            fail_rename_with: Some(kind),
         }
     }
 }
 
-/// Strict `SimFs` atomic-write protocol (`tmp -> write_all -> fsync(tmp) -> rename -> fsync(dir)`)
-/// that propagates parent-directory `fsync` errors.
-fn sim_write_atomic_strict(
-    fs: &mut SimFs,
-    path: &str,
-    tmp_path: &str,
-    bytes: &[u8],
-) -> SimResult<()> {
-    simfs_write_with_mode(fs, path, tmp_path, bytes, SimWriteMode::AtomicStrictDirSync)
+impl AtomicFs for SimAtomicFs<'_> {
+    type File = i32;
+
+    fn next_tmp_name(&mut self, base_name: &str) -> String {
+        self.seq += 1;
+        format!("{base_name}.tmp.sim.{}", self.seq)
+    }
+
+    /// Models `StdAtomicFs::check_replaceable`'s symlink and non-regular-file refusal over
+    /// `SimFs` so `write_atomic_with`'s early-abort path is exercised deterministically here.
+    /// Real OS symlink and directory refusal through production `StdAtomicFs` is tested directly
+    /// in [`stage_state_real_disk_save_load_quarantine_and_guards`].
+    fn check_replaceable(&mut self, path: &Path) -> io::Result<()> {
+        let p = simfs_path_str(path)?;
+        match self.fs.symlink_stat(p) {
+            Ok(st) if st.kind == FileKind::File => Ok(()),
+            Ok(st) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to replace {:?} {}", st.kind, path.display()),
+            )),
+            Err(e) if e.kind == SimIoKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn create_new_private(&mut self, tmp_path: &Path) -> io::Result<Self::File> {
+        let p = simfs_path_str(tmp_path)?;
+        self.fs.open(p, OpenHow::create_new()).map_err(Into::into)
+    }
+
+    fn write_all(&mut self, file: &mut Self::File, bytes: &[u8]) -> io::Result<()> {
+        simfs_write_all(self.fs, *file, bytes).map_err(Into::into)
+    }
+
+    fn sync_file(&mut self, file: &mut Self::File) -> io::Result<()> {
+        match self.file_sync_mode {
+            Some(SyncMode::Stable) => self.fs.sync(*file).map_err(Into::into),
+            Some(mode) => self.fs.sync_as(*file, mode).map_err(Into::into),
+            None => Ok(()),
+        }
+    }
+
+    fn close_file(&mut self, file: Self::File) -> io::Result<()> {
+        self.fs.close(file).map_err(Into::into)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        if let Some(kind) = self.fail_rename_with {
+            return Err(io::Error::new(kind, "injected rename failure"));
+        }
+        let src = simfs_path_str(from)?;
+        let dst = simfs_path_str(to)?;
+        self.fs.rename(src, dst).map_err(Into::into)
+    }
+
+    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+        let p = simfs_path_str(path)?;
+        self.fs.remove_file(p).map_err(Into::into)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        let Some(mode) = self.dir_sync_mode else {
+            return Ok(());
+        };
+        let p = simfs_path_str(dir)?;
+        let dfd = self.fs.open(p, OpenHow::dir()).map_err(io::Error::from)?;
+        let sync_res = self.fs.sync_as(dfd, mode);
+        let close_res = self.fs.close(dfd);
+        sync_res.map_err(io::Error::from)?;
+        close_res.map_err(io::Error::from)?;
+        Ok(())
+    }
 }
 
-/// Best-effort dir-fsync `SimFs` mirror of real `local_sock::write_atomic`
-/// (`rmux-ipc/src/dir.rs:671-707`), where parent-directory `fsync` errors are ignored and `Ok(())`
-/// is still returned (upstream note filed as `t615`).
-fn sim_write_atomic_best_effort(
-    fs: &mut SimFs,
-    path: &str,
-    tmp_path: &str,
-    bytes: &[u8],
-) -> SimResult<()> {
-    simfs_write_with_mode(
-        fs,
-        path,
-        tmp_path,
-        bytes,
-        SimWriteMode::AtomicBestEffortDirSync,
-    )
+fn list_sim_tmp_siblings(fs: &mut SimFs, dir: &str) -> Vec<String> {
+    fs.list(dir)
+        .expect("list SimFs directory")
+        .into_iter()
+        .map(|entry| entry.name)
+        .filter(|name| name.contains(".tmp."))
+        .collect()
 }
 
 /// Build a realistic multi-kilobyte `StageStateFile` (> 4 KiB, spanning >= 8 512 B sectors)
-/// driven by a real `glyph_wm::WmState` snapshot and all optional persisted fields populated.
+/// driven by a real `glyph_wm::WmState` snapshot with all optional persisted fields populated.
 fn realistic_stage_state(variant: u32) -> (StageStateFile, Vec<u8>) {
     let mut wm = WmState::new();
     let (_out_a, ws_a) = wm.add_output(
@@ -405,37 +372,36 @@ fn count_differing_sectors(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
-fn verify_stage_state_cut_sweep(
+fn run_stage_state_cut_sweep<W>(
     faults: SimFsFaults,
     seeds: &[u64],
-    mode: SimWriteMode,
     old_state: &StageStateFile,
     old_bytes: &[u8],
     new_state: &StageStateFile,
-    new_bytes: &[u8],
-) -> CutSweepResult {
-    const STATE_PATH: &str = "/state/state-default.json";
-    const TMP_PATH: &str = "/state/state-default.json.tmp.1.0";
-    const SEEDED_PATH: &str = "/state/.seeded";
-
+    mut write_new: W,
+) -> CutSweepResult
+where
+    W: FnMut(&mut SimFs, &Path, &StageStateFile) -> Result<(), String>,
+{
     let completed = Cell::new(false);
     run_cut_sweep(
         faults,
         seeds,
         |fs| {
             completed.set(false);
-            fs.create_dir_all("/state")?;
-            fs.write_atomic(STATE_PATH, old_bytes)?;
-            fs.write_atomic(SEEDED_PATH, b"1")?;
-            simfs_write_with_mode(fs, STATE_PATH, TMP_PATH, new_bytes, mode)?;
+            fs.create_dir_all(SIM_STATE_DIR)?;
+            fs.write_atomic(SIM_STATE_PATH, old_bytes)?;
+            fs.write_atomic(SIM_SEEDED_PATH, b"1")?;
+            write_new(fs, Path::new(SIM_STATE_PATH), new_state)
+                .map_err(|msg| SimIoError::new(SimIoKind::Other, msg))?;
             completed.set(true);
             Ok(())
         },
         |fs| {
-            let seeded = fs.exists(SEEDED_PATH).map_err(|e| format!("io:{e}"))?;
+            let seeded = fs.exists(SIM_SEEDED_PATH).map_err(|e| format!("io:{e}"))?;
             if !seeded {
-                if fs.exists(STATE_PATH).map_err(|e| format!("io:{e}"))? {
-                    let bytes = fs.read(STATE_PATH).map_err(|e| format!("io:{e}"))?;
+                if fs.exists(SIM_STATE_PATH).map_err(|e| format!("io:{e}"))? {
+                    let bytes = fs.read(SIM_STATE_PATH).map_err(|e| format!("io:{e}"))?;
                     let parsed: StageStateFile = serde_json::from_slice(&bytes)
                         .map_err(|e| format!("corrupt_or_torn_json: pre-seed parse: {e}"))?;
                     if &parsed != old_state {
@@ -445,10 +411,10 @@ fn verify_stage_state_cut_sweep(
                 return Ok(());
             }
 
-            if !fs.exists(STATE_PATH).map_err(|e| format!("io:{e}"))? {
+            if !fs.exists(SIM_STATE_PATH).map_err(|e| format!("io:{e}"))? {
                 return Err("corrupt_or_torn_json: state file missing after crash".to_owned());
             }
-            let bytes = fs.read(STATE_PATH).map_err(|e| format!("io:{e}"))?;
+            let bytes = fs.read(SIM_STATE_PATH).map_err(|e| format!("io:{e}"))?;
             if bytes.is_empty() {
                 return Err("corrupt_or_torn_json: state file empty after crash".to_owned());
             }
@@ -476,15 +442,456 @@ fn verify_stage_state_cut_sweep(
 }
 
 // =============================================================================
-// 1. Real production `state_store` filesystem save / load / quarantine / guards
+// 1. Atomic save crash-tear durability (real `save_stage_state_with` + `SimFs`)
 // =============================================================================
 
-/// **Drives real `state_store` production code** (`save_stage_state`, `load_stage_state_detailed`,
-/// `quarantine_corrupt_state`, `local_sock::write_atomic`, `local_sock::ensure_private_dir`,
-/// `local_sock::read_bounded`) directly against real filesystem storage in an RAII-cleaned scratch
-/// directory under `std::env::temp_dir()`.
+/// Drives real [`save_stage_state_with`] -> [`local_sock::write_atomic_with`] over [`SimAtomicFs`]
+/// on multi-KiB `StageStateFile` snapshots (>= 8 differing 512 B sectors) through exhaustive
+/// per-edge `run_cut_sweep` (`subsector_tear: true, ordered_volatile: true`) across 32 crash
+/// seeds and 96 `Tape`-driven `crash_from` PBT trials with `ReachTracker` coverage.
 #[test]
-fn stage_state_real_save_load_quarantine_and_guards() {
+fn stage_state_atomic_save_survives_512b_subsector_crash_tears() {
+    let (old_state, old_bytes) = realistic_stage_state(1);
+    let (new_state, new_bytes) = realistic_stage_state(2);
+
+    assert!(
+        old_bytes.len() > 4096 && new_bytes.len() > 4096,
+        "expected multi-kilobyte payloads (>4 KiB), got {} and {}",
+        old_bytes.len(),
+        new_bytes.len()
+    );
+    assert!(
+        old_bytes.len() >= 8 * SIMFS_SECTOR && new_bytes.len() >= 8 * SIMFS_SECTOR,
+        "expected payloads spanning >= 8 512 B sectors"
+    );
+    assert!(
+        count_differing_sectors(&old_bytes, &new_bytes) >= 8,
+        "expected >= 8 differing 512 B sectors between old and new StageStateFile"
+    );
+
+    let faults = SimFsFaults {
+        subsector_tear: true,
+        ordered_volatile: true,
+        ..SimFsFaults::clean()
+    };
+    let seeds: Vec<u64> = (0..32).collect();
+
+    let sweep = run_stage_state_cut_sweep(
+        faults,
+        &seeds,
+        &old_state,
+        &old_bytes,
+        &new_state,
+        |fs, path, state| save_stage_state_with(&mut SimAtomicFs::stable(fs), path, state),
+    );
+    assert!(sweep.baseline_ok);
+    assert!(
+        sweep.passed,
+        "real save_stage_state_with cut sweep failed: {:?}",
+        sweep.first_failure
+    );
+    assert!(
+        sweep.edges >= 8,
+        "expected >= 8 mutating edges, got {}",
+        sweep.edges
+    );
+
+    // Measure setup vs save mutating edges once for tape-driven `crash_from` PBT, and confirm
+    // uncut `save_stage_state_with` leaks zero FDs and zero `.tmp.*` siblings.
+    let setup_edges = {
+        let mut fs = SimFs::new(faults);
+        fs.arm_cut(0, false);
+        fs.create_dir_all(SIM_STATE_DIR).unwrap();
+        fs.write_atomic(SIM_STATE_PATH, &old_bytes).unwrap();
+        fs.cut_state().0
+    };
+    let total_edges = {
+        let mut fs = SimFs::new(faults);
+        fs.arm_cut(0, false);
+        fs.create_dir_all(SIM_STATE_DIR).unwrap();
+        fs.write_atomic(SIM_STATE_PATH, &old_bytes).unwrap();
+        save_stage_state_with(
+            &mut SimAtomicFs::stable(&mut fs),
+            Path::new(SIM_STATE_PATH),
+            &new_state,
+        )
+        .expect("uncut real save_stage_state_with");
+        assert_eq!(fs.open_fd_count(), 0, "save_stage_state_with leaked an fd");
+        assert!(
+            list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty(),
+            "uncut save_stage_state_with left a .tmp.* sibling"
+        );
+        assert_eq!(
+            fs.read(SIM_STATE_PATH).unwrap(),
+            new_bytes,
+            "uncut save_stage_state_with bytes must match pretty JSON + newline"
+        );
+        fs.cut_state().0
+    };
+    let save_edges = total_edges - setup_edges;
+    assert!(
+        save_edges >= 5,
+        "expected >= 5 save edges, got {save_edges}"
+    );
+
+    let mut reach = ReachTracker::new();
+    reach.expect(ReachKind::Always, "atomic_recovered_valid_state");
+    reach.expect(ReachKind::Always, "post_complete_recovers_new");
+    reach.expect(ReachKind::Sometimes, "cut_recovered_old");
+    reach.expect(ReachKind::Sometimes, "cut_recovered_new");
+    reach.expect(ReachKind::Sometimes, "mid_flight_cut_hit");
+    reach.expect(ReachKind::Reachable, "post_completion_crash");
+
+    let pbt_proof = check(
+        &TrialOptions {
+            name: "stage_state_atomic_crash_from".to_owned(),
+            seed: 0x51A6_E001,
+            trials: 96,
+            ..TrialOptions::default()
+        },
+        |tape| {
+            let cut_slot = tape.uint_span(0, save_edges);
+            let before = tape.bool();
+            let mut fs = SimFs::new(faults);
+            if cut_slot == 0 {
+                fs.arm_cut(0, false);
+            } else {
+                fs.arm_cut(setup_edges + cut_slot, before);
+            }
+            let finished = (|| -> Result<(), String> {
+                fs.create_dir_all(SIM_STATE_DIR)
+                    .map_err(|e| e.to_string())?;
+                fs.write_atomic(SIM_STATE_PATH, &old_bytes)
+                    .map_err(|e| e.to_string())?;
+                save_stage_state_with(
+                    &mut SimAtomicFs::stable(&mut fs),
+                    Path::new(SIM_STATE_PATH),
+                    &new_state,
+                )
+            })()
+            .is_ok();
+
+            if cut_slot == 0 {
+                reach.reachable("post_completion_crash");
+            } else {
+                reach.sometimes("mid_flight_cut_hit", fs.cut_state().1);
+            }
+
+            fs.crash_from(tape);
+
+            let Ok(bytes) = fs.read(SIM_STATE_PATH) else {
+                reach.unreachable("torn_or_missing_state");
+                return false;
+            };
+            let Ok(parsed) = serde_json::from_slice::<StageStateFile>(&bytes) else {
+                reach.unreachable("torn_or_missing_state");
+                return false;
+            };
+
+            let valid = parsed == old_state || parsed == new_state;
+            reach.always("atomic_recovered_valid_state", valid);
+            if finished {
+                let is_new = parsed == new_state;
+                reach.always("post_complete_recovers_new", is_new);
+                is_new
+            } else {
+                reach.sometimes("cut_recovered_old", parsed == old_state);
+                reach.sometimes("cut_recovered_new", parsed == new_state);
+                valid
+            }
+        },
+    );
+    pbt_proof.assert_ok();
+    reach.assert_all();
+}
+
+// =============================================================================
+// 2. Atomic save fault injection (EIO, short write, ENOSPC, symlink, version)
+// =============================================================================
+
+/// Drives real [`save_stage_state_with`] -> [`local_sock::write_atomic_with`] over [`SimAtomicFs`]
+/// under `SimFs` fault injection: pre-rename `eio_at` on `write_fd` and `sync(tmp)`, post-rename
+/// `eio_at` on `sync_dir` (confirming real error propagation mentioning `"syncing parent
+/// directory"` while prior durable content stays uncorrupted), `short_write_at`, `space` ENOSPC,
+/// symlink/directory refusal, and unsupported schema version guard.
+#[test]
+fn stage_state_atomic_save_preserves_prior_state_on_eio_short_write_nospace_and_symlink() {
+    let (old_state, old_bytes) = realistic_stage_state(1);
+    let (new_state, new_bytes) = realistic_stage_state(2);
+
+    // Pre-rename EIO during tmp `write_fd` (op #2) and `sync(tmp)` (op #3): setup `write_atomic`
+    // is op #1. Real `save_stage_state_with` returns `Err`, cleans up the temp file, closes all
+    // FDs, and crash recovery always restores exact `old_state`.
+    for eio_op in [2u64, 3u64] {
+        for seed in 0..16u64 {
+            let mut fs = SimFs::new(SimFsFaults {
+                eio_at: eio_op,
+                subsector_tear: true,
+                ordered_volatile: true,
+                ..SimFsFaults::clean()
+            });
+            fs.create_dir_all(SIM_STATE_DIR).unwrap();
+            fs.write_atomic(SIM_STATE_PATH, &old_bytes).unwrap();
+
+            let err = save_stage_state_with(
+                &mut SimAtomicFs::stable(&mut fs),
+                Path::new(SIM_STATE_PATH),
+                &new_state,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("writing /state/state-default.json") && err.contains("EIO"),
+                "expected pre-rename EIO error (op={eio_op}), got: {err}"
+            );
+            assert_eq!(fs.open_fd_count(), 0, "pre-rename EIO must close temp fd");
+            assert!(
+                list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty(),
+                "pre-rename EIO (op={eio_op}) must unlink temp sibling"
+            );
+
+            fs.crash(seed);
+            let recovered: StageStateFile =
+                serde_json::from_slice(&fs.read(SIM_STATE_PATH).unwrap()).expect("valid old state");
+            assert_eq!(
+                recovered, old_state,
+                "pre-rename EIO (op={eio_op}, seed={seed}) must preserve prior StageStateFile"
+            );
+        }
+    }
+
+    // Post-rename EIO on `sync_dir` (op #4): real `save_stage_state_with` propagates the
+    // parent-directory sync failure (`"syncing parent directory"`), closes `dfd`, leaves prior
+    // durable content intact on disk, and never yields torn JSON across crashes.
+    let mut dir_eio_reverted_to_old = 0usize;
+    for seed in 0..16u64 {
+        let mut fs = SimFs::new(SimFsFaults {
+            eio_at: 4,
+            subsector_tear: true,
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        fs.create_dir_all(SIM_STATE_DIR).unwrap();
+        fs.write_atomic(SIM_STATE_PATH, &old_bytes).unwrap();
+
+        let err = save_stage_state_with(
+            &mut SimAtomicFs::stable(&mut fs),
+            Path::new(SIM_STATE_PATH),
+            &new_state,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("syncing parent directory") && err.contains("EIO"),
+            "expected propagated parent-dir sync EIO error, got: {err}"
+        );
+        assert_eq!(
+            fs.open_fd_count(),
+            0,
+            "sync_dir failure must still close directory fd"
+        );
+        assert_eq!(
+            fs.durable_snapshot().get(SIM_STATE_PATH).map(Vec::as_slice),
+            Some(old_bytes.as_slice()),
+            "dir-sync EIO must leave prior durable snapshot uncorrupted on disk"
+        );
+
+        fs.crash(seed);
+        let recovered: StageStateFile =
+            serde_json::from_slice(&fs.read(SIM_STATE_PATH).unwrap()).expect("non-torn state");
+        assert!(recovered == old_state || recovered == new_state);
+        if recovered == old_state {
+            dir_eio_reverted_to_old += 1;
+        }
+    }
+    assert!(
+        dir_eio_reverted_to_old > 0,
+        "expected unsynced dir-fsync EIO seeds to recover intact old_state"
+    );
+
+    // `short_write_at = 1`: partial prefix + EIO aborts before rename, unlinks temp, and leaves
+    // prior `old_state` 100% intact across crash.
+    for seed in 0..16u64 {
+        let mut fs = SimFs::new(SimFsFaults {
+            short_write_at: 1,
+            subsector_tear: true,
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        fs.create_dir_all(SIM_STATE_DIR).unwrap();
+        fs.write_atomic(SIM_STATE_PATH, &old_bytes).unwrap();
+
+        let err = save_stage_state_with(
+            &mut SimAtomicFs::stable(&mut fs),
+            Path::new(SIM_STATE_PATH),
+            &new_state,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("EIO"),
+            "expected EIO on short_write_at, got: {err}"
+        );
+        assert_eq!(fs.open_fd_count(), 0);
+        assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
+
+        fs.crash(seed);
+        let recovered: StageStateFile =
+            serde_json::from_slice(&fs.read(SIM_STATE_PATH).unwrap()).expect("valid old state");
+        assert_eq!(recovered, old_state);
+    }
+
+    // `space` (`NoSpace`): disk cannot hold old + full new temp -> aborts with ENOSPC, cleans up
+    // temp, and preserves prior `old_state` across crash.
+    let tight_space = old_bytes.len() as u64 + (new_bytes.len() as u64 / 2);
+    for seed in 0..16u64 {
+        let mut fs = SimFs::new(SimFsFaults {
+            space: tight_space,
+            subsector_tear: true,
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        fs.create_dir_all(SIM_STATE_DIR).unwrap();
+        fs.write_atomic(SIM_STATE_PATH, &old_bytes).unwrap();
+
+        let err = save_stage_state_with(
+            &mut SimAtomicFs::stable(&mut fs),
+            Path::new(SIM_STATE_PATH),
+            &new_state,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("ENOSPC"),
+            "expected ENOSPC on tight space cap, got: {err}"
+        );
+        assert_eq!(fs.open_fd_count(), 0);
+        assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
+
+        fs.crash(seed);
+        let recovered: StageStateFile =
+            serde_json::from_slice(&fs.read(SIM_STATE_PATH).unwrap()).expect("valid old state");
+        assert_eq!(recovered, old_state);
+    }
+
+    // Symlink/directory target refusal (modeled by `SimAtomicFs::check_replaceable` to verify
+    // `write_atomic_with` aborts before creating any temp file; real OS `StdAtomicFs` refusal is
+    // checked directly in `stage_state_real_disk_save_load_quarantine_and_guards`) and unsupported
+    // schema version guard through real `save_stage_state_with`.
+    {
+        let mut fs = SimFs::new(SimFsFaults::clean());
+        fs.create_dir_all(SIM_STATE_DIR).unwrap();
+        fs.write_atomic("/state/real.json", &old_bytes).unwrap();
+        fs.symlink("/state/real.json", SIM_STATE_PATH).unwrap();
+
+        let err = save_stage_state_with(
+            &mut SimAtomicFs::stable(&mut fs),
+            Path::new(SIM_STATE_PATH),
+            &new_state,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("refusing to replace"),
+            "expected symlink refusal error, got: {err}"
+        );
+        assert_eq!(fs.open_fd_count(), 0);
+        assert_eq!(fs.read("/state/real.json").unwrap(), old_bytes);
+        assert_eq!(
+            fs.symlink_stat(SIM_STATE_PATH).unwrap().kind,
+            FileKind::Symlink
+        );
+        assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
+
+        fs.create_dir_all("/state/as-dir").unwrap();
+        let dir_err = save_stage_state_with(
+            &mut SimAtomicFs::stable(&mut fs),
+            Path::new("/state/as-dir"),
+            &new_state,
+        )
+        .unwrap_err();
+        assert!(
+            dir_err.contains("refusing to replace"),
+            "expected directory refusal error, got: {dir_err}"
+        );
+        assert_eq!(fs.open_fd_count(), 0);
+        assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
+
+        let mut bad_ver = new_state.clone();
+        bad_ver.version = STAGE_STATE_VERSION + 98;
+        let ver_err = save_stage_state_with(
+            &mut SimAtomicFs::stable(&mut fs),
+            Path::new("/state/real.json"),
+            &bad_ver,
+        )
+        .unwrap_err();
+        assert!(
+            ver_err.contains("unsupported stage state version"),
+            "expected version guard error, got: {ver_err}"
+        );
+        assert_eq!(fs.read("/state/real.json").unwrap(), old_bytes);
+        assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
+    }
+}
+
+/// Promise: when `AtomicFs::rename` fails inside [`local_sock::write_atomic_with`], real
+/// [`save_stage_state_with`] returns `Err`, unlinks the staged `.tmp.*` sibling (pinning
+/// `rmux-ipc` `dir.rs`'s post-rename-error cleanup), closes all descriptors, and leaves the
+/// prior durable `StageStateFile` untouched both immediately and across crash recovery.
+#[test]
+fn stage_state_failed_rename_unlinks_temp_file_and_preserves_prior_state() {
+    let (old_state, old_bytes) = realistic_stage_state(1);
+    let (new_state, _new_bytes) = realistic_stage_state(2);
+
+    for kind in [io::ErrorKind::Other, io::ErrorKind::PermissionDenied] {
+        for seed in 0..16u64 {
+            let mut fs = SimFs::new(SimFsFaults {
+                subsector_tear: true,
+                ordered_volatile: true,
+                ..SimFsFaults::clean()
+            });
+            fs.create_dir_all(SIM_STATE_DIR).unwrap();
+            fs.write_atomic(SIM_STATE_PATH, &old_bytes).unwrap();
+
+            let err = save_stage_state_with(
+                &mut SimAtomicFs::with_rename_error(&mut fs, kind),
+                Path::new(SIM_STATE_PATH),
+                &new_state,
+            )
+            .expect_err("failed rename must propagate Err from save_stage_state_with");
+            assert!(
+                err.contains("writing /state/state-default.json")
+                    && err.contains("injected rename failure"),
+                "unexpected rename-failure error for {kind:?}: {err}"
+            );
+            assert_eq!(fs.open_fd_count(), 0, "failed rename must leak zero fds");
+            assert!(
+                list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty(),
+                "failed rename ({kind:?}) must unlink staged .tmp.* sibling in {SIM_STATE_DIR}"
+            );
+            assert_eq!(
+                fs.read(SIM_STATE_PATH).unwrap(),
+                old_bytes,
+                "failed rename must leave prior state file untouched"
+            );
+
+            fs.crash(seed);
+            let recovered: StageStateFile =
+                serde_json::from_slice(&fs.read(SIM_STATE_PATH).unwrap()).expect("valid old state");
+            assert_eq!(
+                recovered, old_state,
+                "failed rename ({kind:?}, seed={seed}) must recover prior StageStateFile"
+            );
+        }
+    }
+}
+
+// =============================================================================
+// 3. Real OS disk save / load / quarantine / permission & schema guards
+// =============================================================================
+
+/// Drives real [`save_stage_state`], [`load_stage_state_detailed`], and
+/// [`quarantine_corrupt_state`] directly against OS filesystem storage in an RAII-cleaned
+/// temporary directory, verifying missing-file load, multi-KiB overwrite round-trips, `0o600` /
+/// `0o700` permissions, inode replacement, symlink refusal, unsupported-version preservation, and
+/// corrupt-file quarantine.
+#[test]
+fn stage_state_real_disk_save_load_quarantine_and_guards() {
     let guard = TempDirGuard::new("real-fs");
     let state_dir = guard.path().join("state");
     let state_path = state_dir.join("state-default.json");
@@ -492,6 +899,16 @@ fn stage_state_real_save_load_quarantine_and_guards() {
     let (state_v1, bytes_v1) = realistic_stage_state(1);
     let (state_v2, bytes_v2) = realistic_stage_state(2);
     assert!(bytes_v1.len() > 4096 && bytes_v2.len() > 4096);
+
+    // Unsupported save version is rejected before creating a missing parent directory.
+    let mut bad_save = state_v1.clone();
+    bad_save.version = 99;
+    let ver_err = save_stage_state(&state_path, &bad_save).unwrap_err();
+    assert!(ver_err.contains("99"));
+    assert!(
+        !state_dir.exists(),
+        "rejected save version must not create parent directory"
+    );
 
     // Missing file returns `Ok(None)`.
     assert_eq!(
@@ -593,6 +1010,19 @@ fn stage_state_real_save_load_quarantine_and_guards() {
         );
     }
 
+    // Directory at the target path must also be refused by real `StdAtomicFs::check_replaceable`.
+    let dir_target = state_dir.join("dir-state.json");
+    fs::create_dir(&dir_target).expect("create target directory");
+    assert!(
+        save_stage_state(&dir_target, &state_v1).is_err(),
+        "save_stage_state must refuse to replace a directory target"
+    );
+    assert!(dir_target.is_dir(), "directory target must remain intact");
+    assert!(
+        list_tmp_siblings(&state_dir).is_empty(),
+        "failed directory save must not leave .tmp.* siblings"
+    );
+
     // Truncated / corrupt JSON returns `LoadStateError::Corrupt`, and `quarantine_corrupt_state`
     // moves it aside so a subsequent load cleanly returns `Ok(None)`.
     let truncated = &bytes_v2[..bytes_v2.len() / 2];
@@ -639,334 +1069,7 @@ fn stage_state_real_save_load_quarantine_and_guards() {
 }
 
 // =============================================================================
-// 2. `SimFs` durability protocol cut sweep + PBT + fault injection
-// =============================================================================
-
-/// **Verifies the `SimFs` durability protocol model** (`tmp -> write_all -> fsync(tmp) ->
-/// rename -> fsync(dir)`) over real serialized `StageStateFile` + `glyph_wm::WmState` JSON bytes
-/// under 512 B subsector tear and fault injection (`eio_at`, `short_write_at`, `space`).
-///
-/// Explicitly distinguishes strict dir-fsync (`sim_write_atomic_strict`) from real
-/// `local_sock::write_atomic`'s best-effort dir-fsync (`sim_write_atomic_best_effort`, matching
-/// `rmux-ipc/src/dir.rs:671-707`, upstream note `t615`). Real filesystem `save_stage_state` /
-/// `load_stage_state_detailed` / `quarantine_corrupt_state` behavior is exercised directly by
-/// [`stage_state_real_save_load_quarantine_and_guards`].
-#[test]
-fn stage_state_file_atomic_512b_subsector_tear_cut_sweep() {
-    let (old_state, old_bytes) = realistic_stage_state(1);
-    let (new_state, new_bytes) = realistic_stage_state(2);
-
-    assert!(
-        old_bytes.len() > 4096 && new_bytes.len() > 4096,
-        "expected multi-kilobyte payloads (>4 KiB), got {} and {}",
-        old_bytes.len(),
-        new_bytes.len()
-    );
-    assert!(
-        old_bytes.len() >= 8 * SIMFS_SECTOR && new_bytes.len() >= 8 * SIMFS_SECTOR,
-        "expected payloads spanning >= 8 512 B sectors"
-    );
-    assert!(
-        count_differing_sectors(&old_bytes, &new_bytes) >= 8,
-        "expected >= 8 differing 512 B sectors between old and new StageStateFile"
-    );
-
-    let faults = SimFsFaults {
-        subsector_tear: true,
-        ordered_volatile: true,
-        ..SimFsFaults::clean()
-    };
-    let seeds: Vec<u64> = (0..32).collect();
-
-    // Exhaustive per-edge (before/after) + post-completion cut sweep across 32 seeds on the
-    // strict protocol, plus 16-seed verification on the best-effort production mirror (identical
-    // on clean disks when `eio_at == 0`).
-    let strict_sweep = verify_stage_state_cut_sweep(
-        faults,
-        &seeds,
-        SimWriteMode::AtomicStrictDirSync,
-        &old_state,
-        &old_bytes,
-        &new_state,
-        &new_bytes,
-    );
-    assert!(strict_sweep.baseline_ok);
-    assert!(
-        strict_sweep.passed,
-        "strict StageStateFile cut sweep failed: {:?}",
-        strict_sweep.first_failure
-    );
-    assert!(
-        strict_sweep.edges >= 8,
-        "expected >= 8 edges, got {}",
-        strict_sweep.edges
-    );
-
-    let best_effort_sweep = verify_stage_state_cut_sweep(
-        faults,
-        &seeds[..16],
-        SimWriteMode::AtomicBestEffortDirSync,
-        &old_state,
-        &old_bytes,
-        &new_state,
-        &new_bytes,
-    );
-    assert!(best_effort_sweep.baseline_ok);
-    assert!(
-        best_effort_sweep.passed,
-        "best-effort StageStateFile cut sweep failed: {:?}",
-        best_effort_sweep.first_failure
-    );
-
-    // Measure setup vs save mutating edges once for tape-driven `crash_from` PBT sweep.
-    const STATE_PATH: &str = "/state/state-default.json";
-    const TMP_PATH: &str = "/state/state-default.json.tmp.1.0";
-    let setup_edges = {
-        let mut fs = SimFs::new(faults);
-        fs.arm_cut(0, false);
-        fs.create_dir_all("/state").unwrap();
-        fs.write_atomic(STATE_PATH, &old_bytes).unwrap();
-        fs.cut_state().0
-    };
-    let total_edges = {
-        let mut fs = SimFs::new(faults);
-        fs.arm_cut(0, false);
-        fs.create_dir_all("/state").unwrap();
-        fs.write_atomic(STATE_PATH, &old_bytes).unwrap();
-        sim_write_atomic_strict(&mut fs, STATE_PATH, TMP_PATH, &new_bytes).unwrap();
-        fs.cut_state().0
-    };
-    let save_edges = total_edges - setup_edges;
-    assert!(
-        save_edges >= 5,
-        "expected >= 5 save edges, got {save_edges}"
-    );
-
-    // Tape-driven `glyph_verify::pbt::check` + `fs.crash_from(&mut TapeChoice(tape))` + `ReachTracker`.
-    let mut reach = ReachTracker::new();
-    reach.expect(ReachKind::Always, "atomic_recovered_valid_state");
-    reach.expect(ReachKind::Always, "post_complete_recovers_new");
-    reach.expect(ReachKind::Sometimes, "cut_recovered_old");
-    reach.expect(ReachKind::Sometimes, "cut_recovered_new");
-    reach.expect(ReachKind::Sometimes, "mid_flight_cut_hit");
-    reach.expect(ReachKind::Reachable, "post_completion_crash");
-
-    let pbt_proof = check(
-        &TrialOptions {
-            name: "stage_state_atomic_crash_from".to_owned(),
-            seed: 0x51A6_E001,
-            trials: 96,
-            ..TrialOptions::default()
-        },
-        |tape| {
-            let cut_slot = tape.uint_span(0, save_edges);
-            let before = tape.bool();
-            let mut fs = SimFs::new(faults);
-            if cut_slot == 0 {
-                fs.arm_cut(0, false);
-            } else {
-                fs.arm_cut(setup_edges + cut_slot, before);
-            }
-            let finished = (|| -> SimResult<()> {
-                fs.create_dir_all("/state")?;
-                fs.write_atomic(STATE_PATH, &old_bytes)?;
-                sim_write_atomic_strict(&mut fs, STATE_PATH, TMP_PATH, &new_bytes)?;
-                Ok(())
-            })()
-            .is_ok();
-
-            if cut_slot == 0 {
-                reach.reachable("post_completion_crash");
-            } else {
-                reach.sometimes("mid_flight_cut_hit", fs.cut_state().1);
-            }
-
-            fs.crash_from(&mut TapeChoice(tape));
-
-            let Ok(bytes) = fs.read(STATE_PATH) else {
-                reach.unreachable("torn_or_missing_state");
-                return false;
-            };
-            let Ok(parsed) = serde_json::from_slice::<StageStateFile>(&bytes) else {
-                reach.unreachable("torn_or_missing_state");
-                return false;
-            };
-
-            let valid = parsed == old_state || parsed == new_state;
-            reach.always("atomic_recovered_valid_state", valid);
-            if finished {
-                let is_new = parsed == new_state;
-                reach.always("post_complete_recovers_new", is_new);
-                is_new
-            } else {
-                reach.sometimes("cut_recovered_old", parsed == old_state);
-                reach.sometimes("cut_recovered_new", parsed == new_state);
-                valid
-            }
-        },
-    );
-    pbt_proof.assert_ok();
-    reach.assert_all();
-
-    // Symlink target refusal in the `SimFs` mirror matches `local_sock::write_atomic`
-    // (`check_replaceable`); real OS symlink refusal is verified in
-    // `stage_state_real_save_load_quarantine_and_guards`.
-    {
-        let mut fs = SimFs::new(faults);
-        fs.create_dir_all("/state").unwrap();
-        fs.write_atomic("/state/real.json", &old_bytes).unwrap();
-        fs.symlink("/state/real.json", STATE_PATH).unwrap();
-        let err =
-            sim_write_atomic_best_effort(&mut fs, STATE_PATH, TMP_PATH, &new_bytes).unwrap_err();
-        assert_eq!(err.kind, SimIoKind::InvalidInput);
-    }
-
-    // Fault resilience: `eio_at` during tmp write / tmp fsync (before rename) keeps old state
-    // 100% intact under both strict and best-effort dir-fsync modes.
-    // Note: setup `write_atomic` is op #1; save `write_fd` is op #2, `sync(tmp)` is op #3,
-    // `sync(dir)` is op #4.
-    for eio_op in [2u64, 3u64] {
-        for seed in 0..16u64 {
-            for mode in [
-                SimWriteMode::AtomicStrictDirSync,
-                SimWriteMode::AtomicBestEffortDirSync,
-            ] {
-                let mut fs = SimFs::new(SimFsFaults {
-                    eio_at: eio_op,
-                    subsector_tear: true,
-                    ordered_volatile: true,
-                    ..SimFsFaults::clean()
-                });
-                fs.create_dir_all("/state").unwrap();
-                fs.write_atomic(STATE_PATH, &old_bytes).unwrap();
-                let err = simfs_write_with_mode(&mut fs, STATE_PATH, TMP_PATH, &new_bytes, mode)
-                    .unwrap_err();
-                assert_eq!(err.kind, SimIoKind::Io, "eio_at={eio_op} must fail with Io");
-                fs.crash(seed);
-                let recovered: StageStateFile =
-                    serde_json::from_slice(&fs.read(STATE_PATH).unwrap()).expect("valid old state");
-                assert_eq!(
-                    recovered, old_state,
-                    "pre-rename EIO (mode={mode:?}, op={eio_op}, seed={seed}) must preserve prior StageStateFile"
-                );
-            }
-        }
-    }
-
-    // Post-rename `eio_at = 4` (on `sync(dir)`):
-    // 1) Under strict dir-fsync (`sim_write_atomic_strict`), `eio_at = 4` propagates `Err(Io)`,
-    //    the durable on-disk image still holds `old_bytes`, and crash recovery never tears JSON
-    //    (reverting to intact `old_state` whenever the unsynced dir entry is dropped).
-    let mut strict_reverted_to_old = 0usize;
-    for seed in 0..16u64 {
-        let mut fs = SimFs::new(SimFsFaults {
-            eio_at: 4,
-            subsector_tear: true,
-            ordered_volatile: true,
-            ..SimFsFaults::clean()
-        });
-        fs.create_dir_all("/state").unwrap();
-        fs.write_atomic(STATE_PATH, &old_bytes).unwrap();
-        let err = sim_write_atomic_strict(&mut fs, STATE_PATH, TMP_PATH, &new_bytes).unwrap_err();
-        assert_eq!(err.kind, SimIoKind::Io);
-        assert_eq!(
-            fs.durable_snapshot().get(STATE_PATH).map(Vec::as_slice),
-            Some(old_bytes.as_slice()),
-            "strict dir-fsync EIO leaves prior durable state intact on disk"
-        );
-        fs.crash(seed);
-        let recovered: StageStateFile =
-            serde_json::from_slice(&fs.read(STATE_PATH).unwrap()).expect("non-torn state");
-        assert!(recovered == old_state || recovered == new_state);
-        if recovered == old_state {
-            strict_reverted_to_old += 1;
-        }
-    }
-    assert!(
-        strict_reverted_to_old > 0,
-        "expected unsynced dir-fsync EIO seeds to keep old_state intact"
-    );
-
-    // 2) Under best-effort dir-fsync (`sim_write_atomic_best_effort`, matching production
-    //    `rmux-ipc/src/dir.rs:700-705`, upstream note `t615`), `eio_at = 4` on `sync(dir)` STILL
-    //    returns `Ok(())`: JSON is still never torn/corrupt across crash (tmp inode was synced
-    //    before rename), but crash CAN revert to the prior durable `old_state` after `Ok(())`.
-    let mut best_effort_reverted_to_old = 0usize;
-    for seed in 0..16u64 {
-        let mut fs = SimFs::new(SimFsFaults {
-            eio_at: 4,
-            subsector_tear: true,
-            ordered_volatile: true,
-            ..SimFsFaults::clean()
-        });
-        fs.create_dir_all("/state").unwrap();
-        fs.write_atomic(STATE_PATH, &old_bytes).unwrap();
-        sim_write_atomic_best_effort(&mut fs, STATE_PATH, TMP_PATH, &new_bytes)
-            .expect("best-effort dir-fsync returns Ok(()) even when sync(dir) fails with EIO");
-        assert_eq!(
-            fs.durable_snapshot().get(STATE_PATH).map(Vec::as_slice),
-            Some(old_bytes.as_slice()),
-            "durable disk still holds old_bytes when dir sync failed"
-        );
-        fs.crash(seed);
-        let recovered: StageStateFile =
-            serde_json::from_slice(&fs.read(STATE_PATH).unwrap()).expect("never corrupt/torn JSON");
-        assert!(
-            recovered == old_state || recovered == new_state,
-            "crash after best-effort dir-fsync EIO must yield clean old or new snapshot"
-        );
-        if recovered == old_state {
-            best_effort_reverted_to_old += 1;
-        }
-    }
-    assert!(
-        best_effort_reverted_to_old > 0,
-        "best-effort dir-fsync EIO must exhibit revert-to-prior-durable-snapshot after Ok(())"
-    );
-
-    // Fault resilience: `short_write_at = 1` applies a leading `len / 2` prefix to tmp and returns
-    // `Err(Io)` inside `simfs_write_all`, aborting before rename -> old state 100% intact.
-    for seed in 0..16u64 {
-        let mut fs = SimFs::new(SimFsFaults {
-            short_write_at: 1,
-            subsector_tear: true,
-            ordered_volatile: true,
-            ..SimFsFaults::clean()
-        });
-        fs.create_dir_all("/state").unwrap();
-        fs.write_atomic(STATE_PATH, &old_bytes).unwrap();
-        let err =
-            sim_write_atomic_best_effort(&mut fs, STATE_PATH, TMP_PATH, &new_bytes).unwrap_err();
-        assert_eq!(err.kind, SimIoKind::Io);
-        fs.crash(seed);
-        let recovered: StageStateFile =
-            serde_json::from_slice(&fs.read(STATE_PATH).unwrap()).expect("valid old state");
-        assert_eq!(recovered, old_state);
-    }
-
-    // Fault resilience: `space` (`NoSpace`) cannot hold old + full new tmp -> old state 100% intact.
-    let tight_space = old_bytes.len() as u64 + (new_bytes.len() as u64 / 2);
-    for seed in 0..16u64 {
-        let mut fs = SimFs::new(SimFsFaults {
-            space: tight_space,
-            subsector_tear: true,
-            ordered_volatile: true,
-            ..SimFsFaults::clean()
-        });
-        fs.create_dir_all("/state").unwrap();
-        fs.write_atomic(STATE_PATH, &old_bytes).unwrap();
-        let err =
-            sim_write_atomic_best_effort(&mut fs, STATE_PATH, TMP_PATH, &new_bytes).unwrap_err();
-        assert_eq!(err.kind, SimIoKind::NoSpace);
-        fs.crash(seed);
-        let recovered: StageStateFile =
-            serde_json::from_slice(&fs.read(STATE_PATH).unwrap()).expect("valid old state");
-        assert_eq!(recovered, old_state);
-    }
-}
-
-// =============================================================================
-// 3. StateAutosave exact BFS + Tarjan SCC liveness + real SUT conform/refine
+// 4. StateAutosave exact BFS + Tarjan SCC liveness + real SUT conform/refine
 // =============================================================================
 
 const AUTOSAVE_TICK_MS: u64 = 500;
@@ -1019,7 +1122,13 @@ enum AutosaveAct {
     Tick,
     TakeIfDue,
     SaveSucceeded,
+    /// Runtime save failure (`app/boot.rs:691-697`): caller re-arms the debounce timer via
+    /// `autosave.mark_dirty(now)` so the next autosave retries automatically.
     SaveFailed,
+    /// Save skipped before calling `write_stage_state` (`app/boot.rs:665`, e.g. no outputs or
+    /// shutdown): neither `mark_saved()` nor `mark_dirty()` runs, so `StateAutosave::is_dirty()`
+    /// itself must remain `true` for the exit flush (`app/mod.rs:616,627`).
+    SaveSkipped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1059,6 +1168,7 @@ impl Model<AutosaveState, AutosaveAct> for AutosaveModel {
         out.push(AutosaveAct::TakeIfDue);
         out.push(AutosaveAct::SaveSucceeded);
         out.push(AutosaveAct::SaveFailed);
+        out.push(AutosaveAct::SaveSkipped);
     }
 
     fn step(&self, s: &AutosaveState, a: &AutosaveAct) -> Option<AutosaveState> {
@@ -1093,7 +1203,7 @@ impl Model<AutosaveState, AutosaveAct> for AutosaveModel {
                 schedule: None,
                 phase: SavePhase::DueInFlight,
             }),
-            // Exit flush on an unscheduled dirty state (failed save waiting for exit flush).
+            // Exit flush on an unscheduled dirty state (`app/mod.rs:616,627` checks `is_dirty()`).
             (SavePhase::Idle, AutosaveAct::SaveSucceeded) if s.dirty && s.schedule.is_none() => {
                 Some(AutosaveState {
                     dirty: false,
@@ -1108,7 +1218,17 @@ impl Model<AutosaveState, AutosaveAct> for AutosaveModel {
                 schedule: None,
                 phase: SavePhase::Idle,
             }),
+            // Matches production `app/boot.rs:691-697`: a failed save calls `mark_dirty(now)` so
+            // the next debounced autosave retries automatically.
             (SavePhase::DueInFlight, AutosaveAct::SaveFailed) => Some(AutosaveState {
+                dirty: true,
+                unsaved: s.unsaved,
+                schedule: Some((0, 0)),
+                phase: SavePhase::Idle,
+            }),
+            // Matches `app/boot.rs:665` early-return / shutdown where `mark_dirty` is not called:
+            // `StateAutosave::is_dirty()` itself must stay true until `mark_saved()`.
+            (SavePhase::DueInFlight, AutosaveAct::SaveSkipped) => Some(AutosaveState {
                 dirty: s.dirty,
                 unsaved: s.unsaved,
                 schedule: None,
@@ -1156,6 +1276,7 @@ impl Named<AutosaveAct> for AutosaveModel {
             AutosaveAct::TakeIfDue => "take_if_due".to_owned(),
             AutosaveAct::SaveSucceeded => "save_succeeded".to_owned(),
             AutosaveAct::SaveFailed => "save_failed".to_owned(),
+            AutosaveAct::SaveSkipped => "save_skipped".to_owned(),
         }
     }
 }
@@ -1175,7 +1296,7 @@ impl Temporal<AutosaveState, AutosaveAct, AutosavePred, AutosaveLaw> for Autosav
             AutosaveAct::Tick => Some(AutosaveLaw::ClockTick),
             AutosaveAct::TakeIfDue => Some(AutosaveLaw::PollDue),
             AutosaveAct::SaveSucceeded => Some(AutosaveLaw::SaveSucceeds),
-            AutosaveAct::MarkDirty | AutosaveAct::SaveFailed => None,
+            AutosaveAct::MarkDirty | AutosaveAct::SaveFailed | AutosaveAct::SaveSkipped => None,
         }
     }
 
@@ -1285,7 +1406,7 @@ impl Sut<AutosaveState, AutosaveAct> for RealAutosaveSut {
                 let now = self.now();
                 if self.auto.take_if_due(now) {
                     if self.bug_clear_dirty_on_take {
-                        // Mutant 5: prematurely clears `dirty = false` before save succeeds!
+                        // Fault injection: prematurely clears `dirty = false` before save succeeds.
                         self.auto.mark_saved();
                     }
                     self.first_dirty_tick = None;
@@ -1314,7 +1435,18 @@ impl Sut<AutosaveState, AutosaveAct> for RealAutosaveSut {
                 Ok(())
             }
             (SavePhase::DueInFlight, AutosaveAct::SaveFailed) => {
-                // Intentionally do NOT call `mark_saved()`: `is_dirty()` must remain true!
+                // Match production `app/boot.rs:691-697`: a failed save while running calls
+                // `autosave.mark_dirty(now)` to reschedule the next debounced retry.
+                let now = self.now();
+                self.auto.mark_dirty(now);
+                self.first_dirty_tick = Some(self.now_ticks);
+                self.dirty_since_tick = Some(self.now_ticks);
+                self.phase = SavePhase::Idle;
+                Ok(())
+            }
+            (SavePhase::DueInFlight, AutosaveAct::SaveSkipped) => {
+                // Early-return / shutdown path (`app/boot.rs:665`): neither `mark_saved()` nor
+                // `mark_dirty()` is called, so `is_dirty()` itself must remain true.
                 self.phase = SavePhase::Idle;
                 Ok(())
             }
@@ -1373,13 +1505,12 @@ impl Snapshot<AutosaveState> for RealAutosaveSut {
     }
 }
 
-/// **Combines abstract spec verification with real `StateAutosave` SUT conformance/refinement:**
-/// exhaustively explores the 63-state `AutosaveModel` quotient (BFS safety + Tarjan SCC liveness
-/// under Weak/Strong fairness), then drives the **real production `StateAutosave`** step-for-step
-/// across every explored state and transition via `conform` and `refine_out` using synthetic
-/// `Instant` offsets (zero real sleeps).
+/// Verifies [`StateAutosave`] via exhaustive 63-state BFS + Tarjan SCC liveness under Weak/Strong
+/// fairness (`ScheduledDirty ~> DueInFlight`, `Unsaved ~> Persisted`, plus unfair-disk lasso),
+/// then checks step-for-step `conform` and `refine_out` directly on the real production
+/// `StateAutosave` with synthetic `Instant` offsets (zero sleeps).
 #[test]
-fn stage_state_autosave_bfs_liveness_and_sut_refinement() {
+fn autosave_fires_within_max_wait_and_retains_dirty_on_failed_save() {
     assert_eq!(
         Duration::from_millis(u64::from(DEBOUNCE_TICKS) * AUTOSAVE_TICK_MS),
         DEFAULT_AUTOSAVE_DEBOUNCE
@@ -1399,7 +1530,7 @@ fn stage_state_autosave_bfs_liveness_and_sut_refinement() {
     assert_eq!(space.states_len(), 63);
 
     // Liveness 1 (pure Weak fairness): every scheduled dirty state eventually becomes due
-    // (`take_if_due() == true`) within `max_wait`, even under continuous `MarkDirty` edits!
+    // (`take_if_due() == true`) within `max_wait`, even under continuous `MarkDirty` edits.
     sp.liveness_of(
         &space,
         &[Property::LeadsTo {
@@ -1419,9 +1550,8 @@ fn stage_state_autosave_bfs_liveness_and_sut_refinement() {
         },
     );
 
-    // Liveness 2: if clock ticks & due polling are weakly fair and saves fairly succeed
-    // (Strong fairness on `SaveSucceeds`, since disk saves are attempted intermittently across
-    // retry cycles), EVERY dirty/unsaved state returns to clean persisted quiescence.
+    // Liveness 2 (Strong fairness on `SaveSucceeds`): every unsaved state returns to persisted
+    // quiescence once saves fairly succeed.
     sp.liveness_of(
         &space,
         &[Property::LeadsTo {
@@ -1444,8 +1574,8 @@ fn stage_state_autosave_bfs_liveness_and_sut_refinement() {
         },
     );
 
-    // Counterfactual check: without Strong fairness on `SaveSucceeds`, an adversarial disk that
-    // fails every single save forever yields a genuine `SaveFailed` lasso!
+    // Counterfactual check: without `SaveSucceeds` fairness, an adversarial disk that fails every
+    // save yields a genuine `SaveFailed` lasso.
     let persistent_disk_fail = sp.try_liveness_of(
         &space,
         &[Property::LeadsTo {
@@ -1469,8 +1599,6 @@ fn stage_state_autosave_bfs_liveness_and_sut_refinement() {
         "expected unfair SaveFailed cycle without SaveSucceeds fairness"
     );
 
-    // Exact step-for-step SUT conformance (`conform`) and snapshot refinement (`refine_out`)
-    // directly driving the REAL `StateAutosave` with synthetic `Instant` offsets.
     let mut sut = RealAutosaveSut::new(false);
     sp.conform(
         &space,
@@ -1491,7 +1619,14 @@ fn stage_state_autosave_bfs_liveness_and_sut_refinement() {
         |before, act, real_sut| {
             let timing_ok = match act {
                 AutosaveAct::TakeIfDue => before.is_due(),
-                AutosaveAct::SaveFailed => real_sut.auto.is_dirty(),
+                AutosaveAct::SaveFailed => {
+                    real_sut.auto.is_dirty()
+                        && real_sut.auto.next_deadline()
+                            == Some(real_sut.now() + DEFAULT_AUTOSAVE_DEBOUNCE)
+                }
+                AutosaveAct::SaveSkipped => {
+                    real_sut.auto.is_dirty() && real_sut.auto.next_deadline().is_none()
+                }
                 _ => true,
             };
             timing_ok && real_sut.check_concrete_invariants()
@@ -1500,13 +1635,10 @@ fn stage_state_autosave_bfs_liveness_and_sut_refinement() {
 }
 
 // =============================================================================
-// 4. Real `match_restored_windows` + `read_groups` PBT (completeness & isolation)
+// 5. Real `match_restored_windows` + `read_groups` PBT (bijection & isolation)
 // =============================================================================
 
-/// Independent greedy reference oracle for [`match_restored_windows`] on non-canonicalized paths:
-/// iterates saved bindings in order (skipping duplicate `binding.window_id` and `Ephemeral`),
-/// claiming the first unclaimed live terminal with exact `(group, termd_id)` or the first
-/// unclaimed live repo with exact `path`.
+/// Independent greedy reference oracle for [`match_restored_windows`] on non-canonicalized paths.
 fn reference_match_restored_windows(
     saved: &StageStateFile,
     live_terminals: &[(WindowId, String, String)],
@@ -1658,17 +1790,16 @@ fn gen_match_scenario(tape: &mut Tape) -> MatchScenario {
     }
 }
 
-/// **Drives real `state_store` production code** (`StageStateFile::read_groups` and
-/// `match_restored_windows`) under ShortLex PBT, checking full soundness + completeness against
-/// [`reference_match_restored_windows`], exact before/after `read_groups()` remote `ns`
-/// preservation, bijection/namespace/host isolation, and ShortLex shrinking + `bt1_` token replay.
+/// Drives real [`StageStateFile::read_groups`] and [`match_restored_windows`] under deterministic
+/// edge-case checks and 256-trial ShortLex PBT verified against [`reference_match_restored_windows`],
+/// asserting 1-to-1 group bijection, remote namespace preservation, `ReachTracker` coverage, and
+/// ShortLex shrinking + `bt1_` replay.
 #[test]
-fn match_restored_windows_pbt_bijection_and_isolation() {
+fn match_restored_windows_bijects_each_group_and_preserves_remote_namespaces() {
     let empty_wm = WmState::new().snapshot();
 
-    // Deterministic regression guards for remote `read_groups()` preservation (`ns: None` stays
-    // `None`, `ns: Some("custom")` stays `Some("custom")`), duplicate `binding.window_id`, and
-    // matching live terminals beyond index 2.
+    // Deterministic regression guards for remote `read_groups()` preservation, duplicate
+    // `binding.window_id`, and live terminals beyond index 2.
     {
         let mut det = StageStateFile::new(
             "default",
@@ -1692,7 +1823,6 @@ fn match_restored_windows_pbt_bijection_and_isolation() {
                         host: Some("peer-a".to_owned()),
                     },
                 },
-                // Duplicate `window_id: WindowId(2)` must be ignored after WindowId(2) matches.
                 WindowBinding {
                     window_id: WindowId(2),
                     kind: WindowBindingKind::Terminal {
@@ -1715,7 +1845,6 @@ fn match_restored_windows_pbt_bijection_and_isolation() {
         );
         let before = det.bindings.clone();
         det.read_groups();
-        // Remote `ns: None` stays `None`; remote `ns: Some("custom")` stays `Some("custom")`.
         assert_eq!(det.bindings[0], before[0]);
         assert_eq!(det.bindings[1], before[1]);
         assert!(matches!(
@@ -1734,7 +1863,6 @@ fn match_restored_windows_pbt_bijection_and_isolation() {
                 ..
             } if g == "custom" && h == "peer-a"
         ));
-        // Local legacy entry receives the file's namespace.
         assert!(matches!(
             &det.bindings[3].kind,
             WindowBindingKind::Terminal {
@@ -1806,11 +1934,6 @@ fn match_restored_windows_pbt_bijection_and_isolation() {
             let bindings_before = state.bindings.clone();
             state.read_groups();
 
-            // Verify BEFORE and AFTER `read_groups()`:
-            // - legacy local (`ns: None, host: None`) entries become `Some(state.namespace)`,
-            // - explicit local (`ns: Some(x), host: None`) entries keep `Some(x)`,
-            // - every remote entry (`host: Some(_)`) keeps its EXACT original `ns` (`None` stays
-            //   `None`, `Some(x)` stays `Some(x)`).
             let mut legacy_ok = true;
             let mut remote_ns_ok = true;
             for (before, after) in bindings_before.iter().zip(&state.bindings) {
@@ -1899,7 +2022,6 @@ fn match_restored_windows_pbt_bijection_and_isolation() {
             let live_repo_by_id: BTreeMap<WindowId, &PathBuf> =
                 sc.live_repos.iter().map(|(w, p)| (*w, p)).collect();
 
-            // 1. Strict 1-to-1 bijection (unique live targets).
             let mut seen_live = BTreeSet::new();
             let mut unique_live = true;
             let mut all_saved_exist = true;
@@ -1964,7 +2086,6 @@ fn match_restored_windows_pbt_bijection_and_isolation() {
                 }
             }
 
-            // Record negative-path coverage (collisions actually probed and isolated!).
             let mut term_key_counts: BTreeMap<(Option<String>, Option<String>, String), usize> =
                 BTreeMap::new();
             for b in &state.bindings {
@@ -2035,8 +2156,7 @@ fn match_restored_windows_pbt_bijection_and_isolation() {
     proof.assert_ok();
     reach.assert_all();
 
-    // Verify ShortLex shrinking + strict `bt1_` token replay over the same generator using a
-    // deliberate bug (forgetting to call `read_groups()` before `match_restored_windows`).
+    // ShortLex shrinking + strict `bt1_` token replay over a missing `read_groups()` bug.
     let shrunk = check(
         &TrialOptions {
             name: "missing_read_groups_shrink".to_owned(),
@@ -2063,25 +2183,13 @@ fn match_restored_windows_pbt_bijection_and_isolation() {
         panic!("expected missing read_groups() counterexample, got {shrunk:?}");
     };
     assert!(tw.token.starts_with("bt1_"));
-    // Minimal counterexample: 1 saved legacy terminal + 1 live terminal + 0 live repos!
     let mut replay_tape = Tape::replaying_strict(tw.draws.clone());
     let min_sc = gen_match_scenario(&mut replay_tape);
     assert_eq!(replay_tape.check_exact(), None);
-    assert_eq!(
-        min_sc.bindings.len(),
-        1,
-        "ShortLex should shrink to 1 binding"
-    );
-    assert_eq!(
-        min_sc.live_terminals.len(),
-        1,
-        "ShortLex should shrink to 1 live terminal"
-    );
-    assert!(
-        min_sc.live_repos.is_empty(),
-        "ShortLex should shrink unused live_repos to 0"
-    );
-    // Strict `bt1_` token replay reproduces the exact violation.
+    assert_eq!(min_sc.bindings.len(), 1);
+    assert_eq!(min_sc.live_terminals.len(), 1);
+    assert!(min_sc.live_repos.is_empty());
+
     let replayed = check(
         &TrialOptions {
             name: "missing_read_groups_shrink".to_owned(),
@@ -2102,8 +2210,24 @@ fn match_restored_windows_pbt_bijection_and_isolation() {
 }
 
 // =============================================================================
-// 5. Fail-first oracle break gate (`SimFs` protocol & `StateAutosave` mutants)
+// 6. Oracle sensitivity break gate (real `save_stage_state_with` & `StateAutosave`)
 // =============================================================================
+
+fn fault_in_place_overwrite(
+    fs: &mut SimFs,
+    path: &Path,
+    state: &StageStateFile,
+) -> Result<(), String> {
+    let p = path.to_str().ok_or_else(|| "non-UTF-8 path".to_owned())?;
+    let mut payload = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    let fd = fs
+        .open(p, OpenHow::write_create_trunc())
+        .map_err(|e| e.to_string())?;
+    let write_res = simfs_write_all(fs, fd, &payload).and_then(|()| fs.sync(fd));
+    let close_res = fs.close(fd);
+    write_res.and(close_res).map_err(|e| e.to_string())
+}
 
 fn cut_sweep_to_proof(suite: &str, op: &str, res: &CutSweepResult) -> Proof<String> {
     if res.passed {
@@ -2134,15 +2258,15 @@ fn cut_sweep_to_proof(suite: &str, op: &str, res: &CutSweepResult) -> Proof<Stri
     }
 }
 
-/// **Oracle sensitivity break gate (protocol models + real `StateAutosave` driver):**
-/// proves our `SimFs` durability oracle catches 4 protocol mutants (`InPlaceOverwrite`,
-/// `MissingTmpFsync`, `MissingDirFsync`, `OrderedOnly`) and proves our BFS/liveness/conform
-/// oracles catch a premature-dirty-clear bug in `AutosaveModel` (5a/5b) and in the real
-/// `StateAutosave` SUT driver (5c).
+/// Concise `glyph_verify::break_gate` proving the real `SimFs` cut-sweep oracle catches in-place
+/// overwrite, missing tmp `fsync`, missing parent-dir `fsync`, and `SyncMode::Ordered` without
+/// `Stable` (driving real [`save_stage_state_with`] via [`SimAtomicFs::with_sync`]), and proving
+/// the `StateAutosave` BFS safety, Tarjan SCC liveness, and real `StateAutosave` `conform` oracles
+/// catch prematurely clearing `dirty` in `take_if_due`.
 #[test]
-fn crash_durability_break_gate_mutations() {
+fn durability_and_autosave_oracles_catch_missing_fsync_and_dirty_clear_faults() {
     let (old_state, old_bytes) = realistic_stage_state(1);
-    let (new_state, new_bytes) = realistic_stage_state(2);
+    let (new_state, _new_bytes) = realistic_stage_state(2);
     let faults = SimFsFaults {
         subsector_tear: true,
         ordered_volatile: true,
@@ -2150,52 +2274,61 @@ fn crash_durability_break_gate_mutations() {
     };
     let seeds: Vec<u64> = (0..16).collect();
 
-    // Mutant 1: in-place `StageStateFile` overwrite (`write_fd` directly to `state.json`).
-    let m1_sweep = verify_stage_state_cut_sweep(
+    // Fault 1: in-place overwrite over the live target path fails mid-flight with torn JSON.
+    let m1_sweep = run_stage_state_cut_sweep(
         faults,
         &seeds,
-        SimWriteMode::InPlaceOverwrite,
         &old_state,
         &old_bytes,
         &new_state,
-        &new_bytes,
+        fault_in_place_overwrite,
     );
     let m1_first = m1_sweep
         .first_failure
         .as_ref()
-        .expect("mutant 1 must fail mid-flight");
+        .expect("in-place overwrite must fail mid-flight");
     assert!(
         m1_first.0 > 0,
         "in-place overwrite should fail on a mid-flight cut edge, got {m1_first:?}"
     );
     let m1_proof = cut_sweep_to_proof("break_gate", "stage_state_cut_sweep", &m1_sweep);
 
-    // Mutant 2: missing `fsync(tmp)` before `rename`.
-    let m2_sweep = verify_stage_state_cut_sweep(
+    // Fault 2: real `save_stage_state_with` with dropped tmp `fsync` yields torn/empty JSON.
+    let m2_sweep = run_stage_state_cut_sweep(
         faults,
         &seeds,
-        SimWriteMode::MissingTmpFsync,
         &old_state,
         &old_bytes,
         &new_state,
-        &new_bytes,
+        |fs, path, state| {
+            save_stage_state_with(
+                &mut SimAtomicFs::with_sync(fs, None, Some(SyncMode::Stable)),
+                path,
+                state,
+            )
+        },
     );
     let m2_proof = cut_sweep_to_proof("break_gate", "stage_state_cut_sweep", &m2_sweep);
 
-    // Mutant 3: missing `fsync(parent_dir)` after `rename` -> reverts to stale state post-Ok.
-    let m3_sweep = verify_stage_state_cut_sweep(
+    // Fault 3: real `save_stage_state_with` with dropped parent-dir `fsync` reverts post-Ok.
+    let m3_sweep = run_stage_state_cut_sweep(
         faults,
         &seeds,
-        SimWriteMode::MissingDirFsync,
         &old_state,
         &old_bytes,
         &new_state,
-        &new_bytes,
+        |fs, path, state| {
+            save_stage_state_with(
+                &mut SimAtomicFs::with_sync(fs, Some(SyncMode::Stable), None),
+                path,
+                state,
+            )
+        },
     );
     let m3_first = m3_sweep
         .first_failure
         .as_ref()
-        .expect("mutant 3 must fail post-completion");
+        .expect("missing dir fsync must fail post-completion");
     assert_eq!(
         (m3_first.0, m3_first.1),
         (0, true),
@@ -2203,20 +2336,25 @@ fn crash_durability_break_gate_mutations() {
     );
     let m3_proof = cut_sweep_to_proof("break_gate", "stage_state_cut_sweep", &m3_sweep);
 
-    // Mutant 4: `SyncMode::Ordered` without final `Stable` sync under `ordered_volatile: true`.
-    let m4_sweep = verify_stage_state_cut_sweep(
+    // Fault 4: real `save_stage_state_with` with volatile `Ordered` sync reverts post-Ok.
+    let m4_sweep = run_stage_state_cut_sweep(
         faults,
         &seeds,
-        SimWriteMode::OrderedOnly,
         &old_state,
         &old_bytes,
         &new_state,
-        &new_bytes,
+        |fs, path, state| {
+            save_stage_state_with(
+                &mut SimAtomicFs::with_sync(fs, Some(SyncMode::Ordered), Some(SyncMode::Ordered)),
+                path,
+                state,
+            )
+        },
     );
     let m4_first = m4_sweep
         .first_failure
         .as_ref()
-        .expect("mutant 4 must fail post-completion");
+        .expect("ordered-only sync must fail post-completion");
     assert_eq!(
         (m4_first.0, m4_first.1),
         (0, true),
@@ -2224,18 +2362,18 @@ fn crash_durability_break_gate_mutations() {
     );
     let m4_proof = cut_sweep_to_proof("break_gate", "stage_state_cut_sweep", &m4_sweep);
 
-    // Mutant 5a: `StateAutosave` clearing `dirty = false` inside `take_if_due` caught by BFS safety.
-    let m5_bfs_spec = spec(AutosaveModel {
+    // Fault 5a/5b/5c: clearing `dirty` inside `take_if_due` caught by BFS safety, Tarjan SCC
+    // liveness, and real `StateAutosave` `conform`.
+    let m5_bfs = spec(AutosaveModel {
         bug_clear_dirty_on_take: true,
         skip_safety_checks: false,
-    });
-    let m5_bfs = m5_bfs_spec.try_explore(&ExploreOptions {
+    })
+    .try_explore(&ExploreOptions {
         name: "mutant_autosave_bfs".to_owned(),
         deadlock: true,
         ..ExploreOptions::default()
     });
 
-    // Mutant 5b: same bug caught by Tarjan SCC liveness (`Unsaved ~> Persisted` fails after SaveFailed).
     let m5_live_spec = spec(AutosaveModel {
         bug_clear_dirty_on_take: true,
         skip_safety_checks: true,
@@ -2266,7 +2404,6 @@ fn crash_durability_break_gate_mutations() {
         },
     );
 
-    // Mutant 5c: same bug on real `StateAutosave` SUT caught by `conform` / `refine` against clean spec.
     let clean_spec = spec(AutosaveModel::default());
     let clean_space = clean_spec.explore(&ExploreOptions {
         name: "clean_autosave_space".to_owned(),
@@ -2284,47 +2421,47 @@ fn crash_durability_break_gate_mutations() {
 
     let verdicts = [
         breaks(
-            "mutant_1_in_place_stage_state_overwrite",
+            "fault_1_in_place_stage_state_overwrite",
             &m1_proof,
             BreakOptions::default()
                 .op("stage_state_cut_sweep")
                 .kind(FailureKind::Custom("corrupt_or_torn_json".to_owned())),
         ),
         breaks(
-            "mutant_2_missing_tmp_fsync_before_rename",
+            "fault_2_missing_tmp_fsync_before_rename",
             &m2_proof,
             BreakOptions::default()
                 .op("stage_state_cut_sweep")
                 .kind(FailureKind::Custom("corrupt_or_torn_json".to_owned())),
         ),
         breaks(
-            "mutant_3_missing_parent_dir_fsync_after_rename",
+            "fault_3_missing_parent_dir_fsync_after_rename",
             &m3_proof,
             BreakOptions::default()
                 .op("stage_state_cut_sweep")
                 .kind(FailureKind::Custom("stale_after_ok".to_owned())),
         ),
         breaks(
-            "mutant_4_ordered_sync_without_stable",
+            "fault_4_ordered_sync_without_stable",
             &m4_proof,
             BreakOptions::default()
                 .op("stage_state_cut_sweep")
                 .kind(FailureKind::Custom("stale_after_ok".to_owned())),
         ),
         breaks(
-            "mutant_5a_autosave_clears_dirty_in_take_if_due_bfs",
+            "fault_5a_autosave_clears_dirty_in_take_if_due_bfs",
             &m5_bfs.verdict,
             BreakOptions::default()
                 .op("autosave")
                 .kind(FailureKind::Custom("in_flight_cleared_dirty".to_owned())),
         ),
         breaks(
-            "mutant_5b_autosave_clears_dirty_in_take_if_due_liveness",
+            "fault_5b_autosave_clears_dirty_in_take_if_due_liveness",
             &m5_liveness,
             BreakOptions::default().op("~>").kind(FailureKind::Liveness),
         ),
         breaks(
-            "mutant_5c_autosave_clears_dirty_in_take_if_due_conform",
+            "fault_5c_autosave_clears_dirty_in_take_if_due_conform",
             &m5_conform,
             BreakOptions::default()
                 .op("take_if_due")

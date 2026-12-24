@@ -18,7 +18,7 @@ termd-client = { path = "../termd-client" }
 
 [dev-dependencies]
 glyph-sim = { path = "../glyph-sim" }
-glyph-verify = { path = "../glyph-verify" }
+glyph-verify = { path = "../glyph-verify", features = ["sim"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

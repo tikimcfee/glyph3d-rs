@@ -1735,7 +1735,7 @@ fn terminals_follow_snapshot_and_live_created_exited_closed_events() {
 }
 
 #[test]
-fn cells_1_15_pace_hz_set_pace_and_windowed_credit_live() {
+fn cells_1_15_pace_hz_set_pace_and_windowed_frame_ack_live() {
     let Some(bin) = require_termd_bin() else {
         return;
     };
@@ -1743,7 +1743,7 @@ fn cells_1_15_pace_hz_set_pace_and_windowed_credit_live() {
     let client = scratch.start_client(Box::new(|| {}));
     if !client.welcome().paces_cells() {
         eprintln!(
-            "SKIP cells_1_15_pace_hz_set_pace_and_windowed_credit_live: daemon proto {:?} < 1.15",
+            "SKIP cells_1_15_pace_hz_set_pace_and_windowed_frame_ack_live: daemon proto {:?} < 1.15",
             client.welcome().proto
         );
         return;
@@ -1783,7 +1783,7 @@ fn cells_1_15_pace_hz_set_pace_and_windowed_credit_live() {
         "set_pace(0) must return bad_request, got {zero_err:?}"
     );
 
-    // Drain CELLS frames and replenish the IO window via `credit(&[(handle, 1)])` until the
+    // Drain CELLS frames and replenish the IO window via `frame_ack(&[(handle, 1)])` until the
     // final marker lands in the decoded screen.
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_full = false;
@@ -1793,7 +1793,7 @@ fn cells_1_15_pace_hz_set_pace_and_windowed_credit_live() {
         match client.events().recv_timeout(rem) {
             Ok(Event::Cells { handle, payload }) if handle == sub.handle => {
                 if !termd_client::cells_payload_is_view(&payload) {
-                    client.credit(&[(sub.handle, 1)]).unwrap();
+                    client.frame_ack(&[(sub.handle, 1)]).unwrap();
                 }
                 let decoded = termd_client::cells::decode_cells(&payload).unwrap();
                 if decoded.header.is_full() {
@@ -1815,9 +1815,6 @@ fn cells_1_15_pace_hz_set_pace_and_windowed_credit_live() {
         }
     }
     assert!(saw_full, "expected initial FULL CELLS frame");
-    assert!(
-        saw_final,
-        "expected PACE-LINE-12 after windowed CREDIT acks"
-    );
+    assert!(saw_final, "expected PACE-LINE-12 after windowed frame acks");
     client.kill("t-pace").unwrap();
 }

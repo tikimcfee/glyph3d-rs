@@ -19,7 +19,7 @@
 //!
 //! A 1.15 daemon paces `mode: "cells"` with a per-subscription leading-edge token bucket
 //! (`pace_hz`, default 60 Hz; override with `RATE_PACE_HZ=120`) and an IO sliding window
-//! replenished by `CREDIT`. This tool immediately acks every non-`VIEW` `CELLS` frame as it
+//! replenished by `FRAME_ACK`. This tool immediately acks every non-`VIEW` `CELLS` frame as it
 //! arrives so the daemon's token bucket governs the delivered frame rate.
 //!
 //! Measured with it (a Linux workstation, `sh -c 'while :; do seq 1 10000; done'` on 160x48):
@@ -170,12 +170,12 @@ fn main() {
         .and_then(|doc| doc.get("daemon")?.get("brain")?.get("pid")?.as_u64())
         .map(|pid| pid as u32);
 
-    // Protocol 1.15 paces frames via `Subscribe.pace_hz` and expects one IO `CREDIT` ack per
+    // Protocol 1.15 paces frames via `Subscribe.pace_hz` and expects one IO `FRAME_ACK` per
     // non-`VIEW` `CELLS` frame received.
     let paced = !raw && client.welcome().paces_cells();
     let ack = |payload: &[u8]| {
         if paced && !cells_payload_is_view(payload) {
-            let _ = client.credit(&[(sub.handle, 1)]);
+            let _ = client.frame_ack(&[(sub.handle, 1)]);
             true
         } else {
             false

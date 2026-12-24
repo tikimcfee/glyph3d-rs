@@ -1,7 +1,7 @@
 //! Deterministic, zero-sleep tests for Protocol `1.15` decoupled terminal streaming,
 //! idempotent visibility (`Op::Suspend`) and per-output `pace_hz` (`Op::SetPace`) synchronization,
 //! and swapchain acquire-hold / recovery / observability in `glyph-host`:
-//! - Latest-wins mailbox without GPU `frame_presented()` gating + accumulating IO `CREDIT` acks
+//! - Latest-wins mailbox without GPU `frame_presented()` gating + accumulating IO `FRAME_ACK`s
 //!   + `stagectl tree` (`publishes`, `cells_frames`, `window_acks`, `pace_hz`).
 //! - Idempotent `sync_terminal_visibility()` (`Op::Suspend`) across workspace switch, tab switch,
 //!   `WindowEvent::Occluded`, `0x0` resize, and `acquire_hold` enter/leave (leaving durable
@@ -236,11 +236,11 @@ enum ClientCmd {
 
 /// Scripted Protocol `1.15` mock `g3d-termd` supporting `terminals_follow`, `cells` subscribe
 /// with `pace_hz`, `suspend`, `set_pace`, `EVENT state`, `EVENT bell`, `CELLS` frames, and
-/// recording wire `CREDIT` counts separately from FIFO `AsyncCmdQueue` RPCs (`ClientCmd`).
+/// recording wire `FRAME_ACK` counts separately from FIFO `AsyncCmdQueue` RPCs (`ClientCmd`).
 pub(super) struct MockTermd115 {
     writer: Arc<Mutex<UnixStream>>,
-    credits: mpsc::Receiver<(u32, u16)>,
-    credit_buf: HashMap<u32, u32>,
+    frame_acks: mpsc::Receiver<(u32, u16)>,
+    ack_buf: HashMap<u32, u32>,
     cmds: mpsc::Receiver<ClientCmd>,
     resizes: mpsc::Receiver<(u32, u16, u16)>,
     next_frame_id: HashMap<u32, u64>,
@@ -251,7 +251,7 @@ pub(super) struct MockTermd115 {
 
 pub(super) struct MockPending {
     writer_rx: mpsc::Receiver<Arc<Mutex<UnixStream>>>,
-    credits_rx: mpsc::Receiver<(u32, u16)>,
+    frame_acks_rx: mpsc::Receiver<(u32, u16)>,
     cmds_rx: mpsc::Receiver<ClientCmd>,
     resize_rx: mpsc::Receiver<(u32, u16, u16)>,
 }
@@ -264,8 +264,8 @@ impl MockPending {
             .expect("Stage connects to mock 1.15 termd");
         MockTermd115 {
             writer,
-            credits: self.credits_rx,
-            credit_buf: HashMap::new(),
+            frame_acks: self.frame_acks_rx,
+            ack_buf: HashMap::new(),
             cmds: self.cmds_rx,
             resizes: self.resize_rx,
             next_frame_id: HashMap::new(),
@@ -339,7 +339,7 @@ impl MockTermd115 {
         let listener = UnixListener::bind(&sock).expect("bind mock 1.15 socket");
         let ids: Vec<String> = term_ids.iter().map(|s| (*s).to_owned()).collect();
         let (writer_tx, writer_rx) = mpsc::channel();
-        let (credits_tx, credits_rx) = mpsc::channel();
+        let (frame_acks_tx, frame_acks_rx) = mpsc::channel();
         let (cmds_tx, cmds_rx) = mpsc::channel();
         let (resize_tx, resize_rx) = mpsc::channel();
         let (init_cols, init_rows) = initial_size;
@@ -364,7 +364,7 @@ impl MockTermd115 {
                     ty::FRAME_ACK => {
                         let add =
                             frame::parse_frame_ack(&f.payload).expect("valid FRAME_ACK payload");
-                        let _ = credits_tx.send((f.stream, add));
+                        let _ = frame_acks_tx.send((f.stream, add));
                     }
                     ty::INPUT => {
                         let _ = cmds_tx.send(ClientCmd::Input(f.stream, f.payload));
@@ -479,7 +479,7 @@ impl MockTermd115 {
         });
         MockPending {
             writer_rx,
-            credits_rx,
+            frame_acks_rx,
             cmds_rx,
             resize_rx,
         }
@@ -661,25 +661,25 @@ impl MockTermd115 {
         }
     }
 
-    pub(super) fn expect_credit_at_least(&mut self, handle: u32, min_count: u32) -> u32 {
+    pub(super) fn expect_frame_ack_at_least(&mut self, handle: u32, min_count: u32) -> u32 {
         let deadline = Instant::now() + WAIT;
         loop {
-            let buffered = self.credit_buf.get(&handle).copied().unwrap_or(0);
+            let buffered = self.ack_buf.get(&handle).copied().unwrap_or(0);
             if buffered >= min_count {
-                self.credit_buf.insert(handle, buffered - min_count);
+                self.ack_buf.insert(handle, buffered - min_count);
                 return buffered;
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !rem.is_zero(),
-                "timed out waiting for CREDIT >= {min_count} on handle {handle} (buffered {buffered})"
+                "timed out waiting for FRAME_ACK >= {min_count} on handle {handle} (buffered {buffered})"
             );
             let (h, add) = self
-                .credits
+                .frame_acks
                 .recv_timeout(rem)
-                .expect("expected IO CREDIT from Stage");
-            assert!(add >= 1, "CREDIT add must be >= 1");
-            *self.credit_buf.entry(h).or_insert(0) += u32::from(add);
+                .expect("expected IO FRAME_ACK from Stage");
+            assert!(add >= 1, "FRAME_ACK add must be >= 1");
+            *self.ack_buf.entry(h).or_insert(0) += u32::from(add);
         }
     }
 
@@ -869,7 +869,7 @@ fn stage_app_latest_wins_mailbox_and_tree_stats() {
         term_row0(a, sid) == "one"
     });
     // Without calling `present()`, subsequent frames publish immediately via latest-wins mailbox
-    // and IO `CREDIT` acks flow automatically from `term-session-ack`!
+    // and IO `FRAME_ACK`s flow automatically from `term-session-ack`!
     mock.send_cells_row0(h, "two");
     mock.send_cells_row0(h, "three");
     tick_until(
@@ -879,7 +879,7 @@ fn stage_app_latest_wins_mailbox_and_tree_stats() {
         "frame three without present",
         |a| term_row0(a, sid) == "three",
     );
-    mock.expect_credit_at_least(h, 3);
+    mock.expect_frame_ack_at_least(h, 3);
     assert!(term_window_acks(&app, sid) >= 3);
     assert_eq!(term_pace_hz(&app, sid), 60);
 
@@ -1346,7 +1346,7 @@ fn gpu_capture_output_png_renders_without_deadlocking_other_outputs() {
     });
 
     // Capture Output A: PNG writes cleanly, and both Output A and Output B continue receiving
-    // frames without GPU-credit coupling or starvation.
+    // frames without GPU-ack coupling or starvation.
     let shot_path = dir.0.join("out-a.png");
     let info = app
         .capture_output_png_with_gpu(&gpu, Some(out_a), shot_path.to_str().unwrap())
@@ -1359,8 +1359,8 @@ fn gpu_capture_output_png_renders_without_deadlocking_other_outputs() {
     tick_until(&mut app, &wake, &mut clock, "c2 on both outputs", |a| {
         term_row0(a, sid_a) == "c2-a" && term_row0(a, sid_b) == "c2-b"
     });
-    mock.expect_credit_at_least(ha, 2);
-    mock.expect_credit_at_least(hb, 2);
+    mock.expect_frame_ack_at_least(ha, 2);
+    mock.expect_frame_ack_at_least(hb, 2);
 }
 
 #[test]

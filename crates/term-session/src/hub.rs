@@ -47,7 +47,7 @@ pub enum DaemonState {
 /// Which `subscribe.mode` a [`SessionHub`] asks for on the terminals it shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SubscribeMode {
-    /// `cells` (protocol 1.15 leading-edge `pace_hz` + IO sliding-window `CREDIT`, no local VT
+    /// `cells` (protocol 1.15 leading-edge `pace_hz` + IO sliding-window `FRAME_ACK`, no local VT
     /// parse); requires a daemon advertising [`WelcomeExt::paces_cells`] (feature `cells` at
     /// protocol 1.15 or newer), and fails with an error before anything is asked of an older
     /// daemon.
@@ -211,7 +211,7 @@ pub(crate) struct HubInner {
     daemon: Mutex<DaemonTracking>,
     async_queue: Arc<AsyncCmdQueue>,
     async_worker: Mutex<Option<JoinHandle<()>>>,
-    /// Accumulating IO sliding-window acks (`CREDIT`), and the dedicated thread that writes them
+    /// Accumulating IO sliding-window acks (`FRAME_ACK`), and the dedicated thread that writes them
     /// ([`AckQueue`]).
     acks: Arc<AckQueue>,
     ack_worker: Mutex<Option<JoinHandle<()>>>,
@@ -314,7 +314,7 @@ impl HubInner {
         self.async_queue.push(cmd);
     }
 
-    /// Accumulates `count` IO sliding-window acks (`CREDIT`) for `handle`, written on the
+    /// Accumulates `count` IO sliding-window acks (`FRAME_ACK`) for `handle`, written on the
     /// dedicated `"term-session-ack"` thread.
     pub(crate) fn send_ack(&self, handle: u32, count: u32) {
         self.acks.push(handle, count);

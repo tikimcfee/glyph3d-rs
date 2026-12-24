@@ -4,7 +4,7 @@
 //! - Latest-wins mailbox: whenever no hold applies, the session publishes its latest screen
 //!   directly into the shared slot, overwriting any un-pumped screen without waiting for a
 //!   renderer present callback. Pacing is handled upstream by `g3d-termd` protocol 1.15's
-//!   leading-edge `pace_hz` token bucket + IO sliding window (`CREDIT`), and downstream by the
+//!   leading-edge `pace_hz` token bucket + IO sliding window (`FRAME_ACK`), and downstream by the
 //!   compositor's per-output VSync loop.
 //! - What is not screen content (a bell, a title, the terminal's state, a clipboard write)
 //!   publishes immediately even while a hold keeps the screen back.

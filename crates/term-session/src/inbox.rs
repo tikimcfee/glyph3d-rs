@@ -117,7 +117,7 @@ pub(crate) struct Backlog {
     gap: bool,
     /// Number of non-`VIEW` `Event::Cells` frames dropped before reaching `SessionWorker`,
     /// drained alongside events so the worker replenishes the daemon's IO sliding window without
-    /// leaking credits across inbox overflow.
+    /// leaking window slots across inbox overflow.
     dropped_live_cells: u32,
     /// How often the others were thinned, for a test of how often they are.
     #[cfg(test)]
@@ -319,7 +319,7 @@ pub(crate) struct Drained {
     /// be taken for a continuation of what the thread applied before.
     pub(crate) gap: bool,
     /// Count of non-`VIEW` `Event::Cells` frames dropped by the inbox since the last drain,
-    /// so the worker can replenish the daemon's IO sliding window without leaking credits.
+    /// so the worker can replenish the daemon's IO sliding window without leaking window slots.
     pub(crate) dropped_live_cells: u32,
 }
 

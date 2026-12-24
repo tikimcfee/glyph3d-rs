@@ -300,86 +300,21 @@ impl StageApp {
         if let Some(saved) = preloaded_state.as_mut() {
             saved.read_groups();
         }
-        // Saved windows reopen from whichever group they belong to; the start group's decide
-        // what boot adopts there.
-        let start_group = Some(self.opts.termd_ns.clone());
-        let saved_termd_ids: Option<HashSet<String>> = preloaded_state.as_ref().map(|saved| {
-            saved
-                .bindings
-                .iter()
-                .filter_map(|b| match &b.kind {
-                    WindowBindingKind::Terminal {
-                        termd_id, ns, host, ..
-                    } if host.is_none() && *ns == start_group => Some(termd_id.clone()),
-                    _ => None,
-                })
-                .collect()
-        });
-
         self.sync_terminal_env();
-        let local = self.terms.local.clone();
-        if let Some(saved) = preloaded_state.as_ref() {
-            // Restore saved per-pane font sizes BEFORE opening saved terminal windows so every
-            // restored terminal starts with its saved `(cw, ch)` and `SizeConstraints`.
-            self.restore_pane_font_sizes(&saved.pane_font_sizes);
-            // The ids the file saw are its own namespace's.
-            if saved.namespace == self.opts.termd_ns {
-                self.terms.known_local = saved
-                    .known_terminals
-                    .as_ref()
-                    .map(|ids| ids.iter().cloned().collect());
+        let (saved_termd_ids, saved_elsewhere) = match preloaded_state.as_ref() {
+            Some(saved) => {
+                let (ids, elsewhere) = self.open_saved_terminal_windows(saved);
+                (Some(ids), elsewhere)
             }
-            for binding in &saved.bindings {
-                if let WindowBindingKind::Terminal {
-                    termd_id,
-                    title,
-                    ns: Some(ns),
-                    host,
-                } = &binding.kind
-                {
-                    let (target, is_home, why) = if let Some(remote_host) = host {
-                        let Some(sock) = resolve_bus_stream_socket(self.fleet.stream_socket())
-                        else {
-                            log::warn!(
-                                "glyph-host: skipping restored remote terminal {remote_host}/{ns}/{termd_id}: no bus stream.sock found"
-                            );
-                            continue;
-                        };
-                        let target = Target::bus_stream(sock, remote_host, ns);
-                        self.terms.dir.watch(&target);
-                        (target, false, format!("dialing {remote_host}/{ns}"))
-                    } else if *ns == self.opts.termd_ns {
-                        (local.clone(), true, "connecting to g3d-termd".to_owned())
-                    } else {
-                        let target = Target::namespace(ns.as_str());
-                        self.terms.dir.watch_and_start(&target);
-                        (target, false, "connecting to g3d-termd".to_owned())
-                    };
-                    let _ = self.open_terminal_window(
-                        target,
-                        termd_id.clone(),
-                        Some(title.clone()),
-                        &why,
-                        SplitPlacement::Default,
-                        is_home,
-                    );
-                }
-            }
-        }
-        let saved_elsewhere = preloaded_state.as_ref().is_some_and(|saved| {
-            saved.bindings.iter().any(|b| match &b.kind {
-                WindowBindingKind::Terminal { ns, host, .. } => {
-                    host.is_some() || *ns != start_group
-                }
-                _ => false,
-            })
-        });
+            None => (None, false),
+        };
         let has_saved_local = saved_termd_ids.as_ref().is_some_and(|s| !s.is_empty());
         self.terms.boot = Some(BootPending {
             saved: saved_termd_ids,
             shell_decided: false,
             saved_elsewhere,
         });
+        let local = self.terms.local.clone();
         if has_saved_local {
             self.terms.dir.watch_and_start(&local);
         } else {
@@ -387,6 +322,88 @@ impl StageApp {
         }
         self.terms.dir.watch_local_groups(None);
         preloaded_state
+    }
+
+    /// Open waiting windows for persisted terminal bindings, returning `(saved_local_ids,
+    /// saved_elsewhere)` for windows that actually opened. Any saved local binding whose waiting
+    /// window failed to open at boot is omitted from `saved_local_ids` (and dropped from
+    /// `known_local`) so [`crate::terminal_plan::plan`] can recover by emitting `Step::Open` once
+    /// the daemon answers, while a window that opened at boot and was later closed by the user
+    /// stays in `saved_local_ids` and stays closed.
+    fn open_saved_terminal_windows(&mut self, saved: &StageStateFile) -> (HashSet<String>, bool) {
+        let local = self.terms.local.clone();
+        // Restore saved per-pane font sizes BEFORE opening saved terminal windows so every
+        // restored terminal starts with its saved `(cw, ch)` and `SizeConstraints`.
+        self.restore_pane_font_sizes(&saved.pane_font_sizes);
+        // The ids the file saw are its own namespace's.
+        if saved.namespace == self.opts.termd_ns {
+            self.terms.known_local = saved
+                .known_terminals
+                .as_ref()
+                .map(|ids| ids.iter().cloned().collect());
+        }
+        let mut saved_local_ids: HashSet<String> = HashSet::new();
+        let mut failed_home_ids: Vec<String> = Vec::new();
+        let mut saved_elsewhere = false;
+        for binding in &saved.bindings {
+            if let WindowBindingKind::Terminal {
+                termd_id,
+                title,
+                ns: Some(ns),
+                host,
+            } = &binding.kind
+            {
+                let (target, is_home, why) = if let Some(remote_host) = host {
+                    let Some(sock) = resolve_bus_stream_socket(self.fleet.stream_socket()) else {
+                        log::warn!(
+                            "glyph-host: skipping restored remote terminal {remote_host}/{ns}/{termd_id}: no bus stream.sock found"
+                        );
+                        continue;
+                    };
+                    let target = Target::bus_stream(sock, remote_host, ns);
+                    self.terms.dir.watch(&target);
+                    (target, false, format!("dialing {remote_host}/{ns}"))
+                } else if *ns == self.opts.termd_ns {
+                    (local.clone(), true, "connecting to g3d-termd".to_owned())
+                } else {
+                    let target = Target::namespace(ns.as_str());
+                    self.terms.dir.watch_and_start(&target);
+                    (target, false, "connecting to g3d-termd".to_owned())
+                };
+                if self
+                    .open_terminal_window(
+                        target,
+                        termd_id.clone(),
+                        Some(title.clone()),
+                        &why,
+                        SplitPlacement::Default,
+                        is_home,
+                    )
+                    .is_some()
+                {
+                    if is_home {
+                        saved_local_ids.insert(termd_id.clone());
+                    } else {
+                        saved_elsewhere = true;
+                    }
+                } else {
+                    log::warn!(
+                        "glyph-host: failed opening waiting window for saved terminal {ns}/{termd_id}"
+                    );
+                    if is_home {
+                        failed_home_ids.push(termd_id.clone());
+                    }
+                }
+            }
+        }
+        if let Some(known) = self.terms.known_local.as_mut() {
+            for id in failed_home_ids {
+                if !saved_local_ids.contains(&id) {
+                    known.remove(&id);
+                }
+            }
+        }
+        (saved_local_ids, saved_elsewhere)
     }
 
     /// An initial 3D Repo window right next to the terminals.
@@ -1184,5 +1201,151 @@ mod tests {
             &[],
         );
         assert_eq!(remap_ok.get(&remote_win), Some(&WindowId(88)));
+    }
+
+    #[test]
+    fn failed_boot_waiting_window_is_dropped_from_saved_ids_so_plan_can_recover() {
+        let dir = private_dir("boot-open-failure-recovery");
+        let wm_snap = WmState::new().snapshot();
+        let mut saved = StageStateFile::new(
+            "control-test",
+            wm_snap,
+            vec![
+                WindowBinding {
+                    window_id: WindowId(1),
+                    kind: WindowBindingKind::Terminal {
+                        termd_id: "t1".to_owned(),
+                        title: "t1".to_owned(),
+                        ns: Some("control-test".to_owned()),
+                        host: None,
+                    },
+                },
+                WindowBinding {
+                    window_id: WindowId(2),
+                    kind: WindowBindingKind::Terminal {
+                        termd_id: "t2".to_owned(),
+                        title: "t2".to_owned(),
+                        ns: Some("control-test".to_owned()),
+                        host: None,
+                    },
+                },
+            ],
+        );
+        saved.known_terminals = Some(["t1", "t2", "hid"].into_iter().map(str::to_owned).collect());
+
+        let term_info = |id: &str| -> term_session::TermInfo {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "handle": 1, "pid": 2, "argv": [], "cwd": "/", "cols": 80, "rows": 24,
+                "title": id, "alt": false, "seq": 0, "created_at": 0,
+                "subscribers": { "own": 0, "attach": 0, "watch": 0 }
+            }))
+            .expect("TermInfo")
+        };
+
+        // 1. When `open_terminal_window` fails at boot (no active workspace), failed local ids are
+        //    dropped from `saved_local_ids` and `known_local` so `plan()` recovers via `Step::Open`
+        //    while hidden terminals stay hidden.
+        let mut app_fail = test_app(&dir.0);
+        app_fail.wm.dispatch(WmAction::RemoveOutput(OutputId(1)));
+        let (saved_ids, saved_elsewhere) = app_fail.open_saved_terminal_windows(&saved);
+        assert!(saved_ids.is_empty());
+        assert!(!saved_elsewhere);
+        assert_eq!(
+            app_fail.terms.known_local,
+            Some(HashSet::from(["hid".to_owned()]))
+        );
+
+        let local = app_fail.terms.local.clone();
+        let snap = term_session::Snapshot {
+            version: 2,
+            namespaces: BTreeMap::from([(
+                local.clone(),
+                term_session::NsState::Live(vec![
+                    term_info("t1"),
+                    term_info("t2"),
+                    term_info("hid"),
+                ]),
+            )]),
+        };
+        let mut boot = Some(BootPending {
+            saved: Some(saved_ids),
+            shell_decided: false,
+            saved_elsewhere,
+        });
+        let steps = crate::terminal_plan::plan(
+            &snap,
+            &local,
+            &[],
+            &mut boot,
+            app_fail.terms.known_local.as_ref(),
+        );
+        assert_eq!(
+            steps,
+            vec![
+                crate::terminal_plan::Step::Open {
+                    id: "t1".to_owned(),
+                    new: true,
+                },
+                crate::terminal_plan::Step::Open {
+                    id: "t2".to_owned(),
+                    new: true,
+                },
+            ]
+        );
+
+        // 2. When `open_terminal_window` succeeds at boot and the user intentionally closes `t1`'s
+        //    waiting window before the daemon answers, `t1` stays in `saved` and stays closed.
+        let mut app_ok = test_app(&dir.0);
+        let (saved_ids, saved_elsewhere) = app_ok.open_saved_terminal_windows(&saved);
+        assert_eq!(saved_ids, HashSet::from(["t1".to_owned(), "t2".to_owned()]));
+        assert!(!saved_elsewhere);
+
+        let t2_sid = app_ok
+            .providers
+            .iter()
+            .find_map(|(&sid, p)| match p {
+                HostProvider::Terminal(t) if t.id() == "t2" => Some(sid),
+                _ => None,
+            })
+            .expect("boot waiting window for t2");
+        let local_ok = app_ok.terms.local.clone();
+        let snap_ok = term_session::Snapshot {
+            version: 2,
+            namespaces: BTreeMap::from([(
+                local_ok.clone(),
+                term_session::NsState::Live(vec![
+                    term_info("t1"),
+                    term_info("t2"),
+                    term_info("hid"),
+                ]),
+            )]),
+        };
+        let views = [crate::terminal_plan::WindowView {
+            surface: t2_sid,
+            target: &local_ok,
+            id: "t2",
+            live: false,
+            waiting_why: Some("connecting to g3d-termd"),
+            in_flight: false,
+            tried_at: None,
+            unborn: false,
+            live_since: None,
+        }];
+        let mut boot_ok = Some(BootPending {
+            saved: Some(saved_ids),
+            shell_decided: false,
+            saved_elsewhere,
+        });
+        let steps_ok = crate::terminal_plan::plan(
+            &snap_ok,
+            &local_ok,
+            &views,
+            &mut boot_ok,
+            app_ok.terms.known_local.as_ref(),
+        );
+        assert_eq!(
+            steps_ok,
+            vec![crate::terminal_plan::Step::Attach { surface: t2_sid }]
+        );
     }
 }

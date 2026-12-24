@@ -1,4 +1,4 @@
-//! `CELLS` sessions (protocol 1.15 leading-edge `pace_hz` + IO sliding-window `CREDIT`) against
+//! `CELLS` sessions (protocol 1.15 leading-edge `pace_hz` + IO sliding-window `FRAME_ACK`) against
 //! a scripted mock `g3d-termd`: `cells` negotiation and refusal of daemons older than 1.15 (while
 //! explicit `SubscribeMode::Raw` stays raw), `FULL` / delta / `HAS_SCROLL` / `VIEW` unpacking
 //! into the published `Screen`, 1.11 `EVENT state` modes, 0-RTT theme switches, `frame_id` gap
@@ -145,8 +145,8 @@ fn welcome(proto: [u32; 2], cells: bool, instance: &str, generation: u64) -> Wel
 struct Mock {
     writers: mpsc::Receiver<Arc<Mutex<UnixStream>>>,
     reqs: mpsc::Receiver<serde_json::Value>,
-    credits: mpsc::Receiver<u32>,
-    credits_on_old: Arc<AtomicUsize>,
+    frame_acks: mpsc::Receiver<u32>,
+    acks_on_old: Arc<AtomicUsize>,
     server: Option<thread::JoinHandle<()>>,
 }
 
@@ -165,9 +165,9 @@ impl Mock {
         let listener = UnixListener::bind(&sock).unwrap();
         let (w_tx, writers) = mpsc::channel();
         let (r_tx, reqs) = mpsc::channel();
-        let (c_tx, credits) = mpsc::channel();
-        let credits_on_old = Arc::new(AtomicUsize::new(0));
-        let credits_on_old_bg = Arc::clone(&credits_on_old);
+        let (ack_tx, frame_acks) = mpsc::channel();
+        let acks_on_old = Arc::new(AtomicUsize::new(0));
+        let acks_on_old_bg = Arc::clone(&acks_on_old);
         let server = thread::spawn(move || {
             for w in welcomes {
                 let Ok((mut s, _)) = listener.accept() else {
@@ -184,8 +184,8 @@ impl Mock {
                 while let Some(f) = read_frame(&mut s, &mut dec) {
                     if f.ty == ty::FRAME_ACK {
                         if w.proto < [1, 15] {
-                            credits_on_old_bg.fetch_add(1, Ordering::Relaxed);
-                            // What an older daemon does with an unexpected protocol 1.15 credit.
+                            acks_on_old_bg.fetch_add(1, Ordering::Relaxed);
+                            // What an older daemon does with an unexpected protocol 1.15 frame ack.
                             let err = serde_json::json!({
                                 "code": "bad_frame", "message": "unknown frame type 0x04"
                             });
@@ -197,7 +197,7 @@ impl Mock {
                             let _ = s.shutdown(Shutdown::Both);
                             break;
                         }
-                        let _ = c_tx.send(f.stream);
+                        let _ = ack_tx.send(f.stream);
                         continue;
                     }
                     if f.ty != ty::REQUEST {
@@ -248,8 +248,8 @@ impl Mock {
         Self {
             writers,
             reqs,
-            credits,
-            credits_on_old,
+            frame_acks,
+            acks_on_old,
             server: Some(server),
         }
     }
@@ -786,7 +786,7 @@ fn hidden_cursor_position_hidden_panel_kitty_clear_and_lag_resync_work_end_to_en
 fn auto_and_cells_refuse_a_daemon_older_than_1_15_without_subscribing() {
     let wake = Arc::new(WakeSignal::default());
     // Neither `SubscribeMode::Auto` nor `SubscribeMode::Cells` falls back to raw against a
-    // daemon older than 1.15 (1.10 without cells, 1.13 unpaced cells, or 1.14 credit-only).
+    // daemon older than 1.15 (1.10 without cells, 1.13 unpaced cells, or 1.14 without pace_hz).
     // Both fail locally naming 1.15 and the upgrade before sending `subscribe` or `create`.
     for mode in [SubscribeMode::Auto, SubscribeMode::Cells] {
         for (proto, has_cells) in [([1, 10], false), ([1, 13], true), ([1, 14], true)] {
@@ -828,7 +828,7 @@ fn auto_and_cells_refuse_a_daemon_older_than_1_15_without_subscribing() {
                 before.is_empty(),
                 "{mode:?} {proto:?}: expected no requests before ping, saw {before:?}"
             );
-            assert_eq!(mock.credits_on_old.load(Ordering::Relaxed), 0);
+            assert_eq!(mock.acks_on_old.load(Ordering::Relaxed), 0);
 
             let _ = hub.stop();
             w.lock().unwrap().shutdown(Shutdown::Both).ok();
@@ -968,8 +968,8 @@ fn a_cells_reconnect_to_a_daemon_older_than_1_15_loses_the_session_with_upgrade_
     drop(session);
     drop(hub);
     drop(_w2);
-    // Server joins on drop once conn 2 sees EOF; prove zero subscribe/CREDIT reached conn 2.
-    let credits_on_old = Arc::clone(&mock.credits_on_old);
+    // Server joins on drop once conn 2 sees EOF; prove zero subscribe/FRAME_ACK reached conn 2.
+    let acks_on_old = Arc::clone(&mock.acks_on_old);
     let leftover_reqs: Vec<_> = mock.reqs.try_iter().collect();
     drop(mock);
     assert!(
@@ -977,9 +977,9 @@ fn a_cells_reconnect_to_a_daemon_older_than_1_15_loses_the_session_with_upgrade_
         "no subscribe or other request may reach the < 1.15 daemon: {leftover_reqs:?}"
     );
     assert_eq!(
-        credits_on_old.load(Ordering::Relaxed),
+        acks_on_old.load(Ordering::Relaxed),
         0,
-        "no CREDIT frame may reach the < 1.15 daemon"
+        "no FRAME_ACK frame may reach the < 1.15 daemon"
     );
 }
 
@@ -1044,7 +1044,7 @@ fn a_raw_reconnect_to_a_daemon_older_than_1_15_stays_live_in_raw_mode() {
         session.row_text(0) == "after"
             && matches!(session.conn_state(), PanelConnState::Live { .. })
     }));
-    assert_eq!(mock.credits_on_old.load(Ordering::Relaxed), 0);
+    assert_eq!(mock.acks_on_old.load(Ordering::Relaxed), 0);
     drop(session);
     let _ = hub.stop();
     w2.lock().unwrap().shutdown(Shutdown::Both).ok();
@@ -1151,7 +1151,7 @@ fn open_cells_hub_with(
 
 /// End-to-end live-drag test: 8 consecutive resizes publish resized `CELLS (FULL)` screens
 /// immediately with ZERO quiet-window stall (even with a huge `resize_redraw_quiet = 2 s`) and
-/// immediately replenish the daemon's IO sliding window with one wire `CREDIT` per frame.
+/// immediately replenish the daemon's IO sliding window with one wire `FRAME_ACK` per frame.
 #[test]
 fn continuous_live_drag_reflows_every_step_immediately() {
     let scratch = ScratchDir::new("rsz-live-drag");
@@ -1185,7 +1185,12 @@ fn continuous_live_drag_reflows_every_step_immediately() {
         session.pump();
         session.row_text(0) == "init"
     }));
-    assert_eq!(mock.credits.recv_timeout(WAIT).expect("initial CREDIT"), 1);
+    assert_eq!(
+        mock.frame_acks
+            .recv_timeout(WAIT)
+            .expect("initial FRAME_ACK"),
+        1
+    );
 
     let drag_start = Instant::now();
     for step in 1u16..=8 {
@@ -1218,7 +1223,12 @@ fn continuous_live_drag_reflows_every_step_immediately() {
             .take_fill_delta()
             .expect("resized drag step must emit fill delta");
         assert!(delta.resized, "drag step {step} must report resized = true");
-        assert_eq!(mock.credits.recv_timeout(WAIT).expect("CREDIT for step"), 1);
+        assert_eq!(
+            mock.frame_acks
+                .recv_timeout(WAIT)
+                .expect("FRAME_ACK for step"),
+            1
+        );
     }
     assert!(
         drag_start.elapsed() < Duration::from_secs(1),

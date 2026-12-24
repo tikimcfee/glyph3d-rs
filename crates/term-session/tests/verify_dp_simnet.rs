@@ -5,16 +5,25 @@
 //!
 //! 1. `rmux-dp/1` (`agent-dp-wire`, real production crate under test): `DataFrame`,
 //!    `DataFrameOutbox` (`I10` `1+1`), `DataFrameReader`, `PathTelemetry`, `ResetDirection`.
-//!    `OutboxShadow` is a test-local reference shadow paired with independent wire-level checks
+//!    `OutboxShadow` is a test-local reference oracle paired with independent wire-level checks
 //!    on `DataFrameReader`'s decoded output (`dp_reset_preserves_started_frame`,
 //!    `dp_reset_precedes_later_stream`, `dp_stream_never_evicts_dgram`,
 //!    `dp_append_never_overwrites_stream_new`).
-//! 2. `g3d-wire` (`termd-client::{frame, cells}`, real production codecs under test):
-//!    `FrameDecoder`, `encode_cells` / `decode_cells` / `peek_flags`, `encode_output` /
-//!    `parse_output`, and `encode_frame_ack` / `parse_frame_ack`. The `W = 3`
-//!    (`CELLS_INFLIGHT_WINDOW`) sliding-window credit controller and ack batching in the
-//!    `SimNet` harness model the protocol 1.15/1.16 window contract rather than driving the
-//!    daemon's live subscriber loop directly.
+//! 2. `g3d-wire` (`termd-client::{frame, cells, InflightWindow}`, real production codecs and
+//!    pure sliding-window state machine under test): `FrameDecoder`, `encode_cells` /
+//!    `decode_cells` / `peek_flags`, `encode_output` / `parse_output`, `encode_frame_ack` /
+//!    `parse_frame_ack`, and `termd_client::InflightWindow`
+//!    (`CAPACITY == CELLS_INFLIGHT_WINDOW == 3`).
+//!
+//! Scope boundary for `g3d-wire`: `termd_client::InflightWindow` owns only the sliding-window
+//! arithmetic, saturation, suspend/unsuspend, and reset state machine (`on_send`, `on_ack`,
+//! `on_suspend`, `on_unsuspend`, `reset`). The SimNet `CELLS` driver in Section 2 supplies a
+//! test-harness protocol schedule (not calling `on_send` on `VIEW`, discarding pre-suspend acks
+//! while `suspended`, and batching client `FRAME_ACK`s) to exercise those real wire codecs and
+//! `InflightWindow` transitions end-to-end under transport faults. Production `VIEW`
+//! non-consumption and pre-suspend ack filtering live in `g3d-termd/src/owner.rs` (covered by
+//! `g3d-termd`'s integration suite), and production client `FRAME_ACK` emission lives in
+//! `term_session::session::worker::SessionWorker` (covered by `verify_worker.rs`).
 
 #![forbid(unsafe_code)]
 
@@ -27,9 +36,7 @@ use agent_dp_wire::{
     OP_PATH_TELEMETRY, OP_STREAM_NEW, OP_STREAM_RESET, TELEMETRY_FLAG_CONGESTED,
     TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS,
 };
-use glyph_sim::{
-    ChoiceSource, Endpoint, Interest, NetFaults, SimAddr, SimClock, SimIoKind, SimNet, SimPoll,
-};
+use glyph_sim::{Endpoint, Interest, NetFaults, SimAddr, SimClock, SimIoKind, SimNet, SimPoll};
 use glyph_verify::break_gate::{assert_all_break, breaks, BreakOptions};
 use glyph_verify::model::FailureKind;
 use glyph_verify::pbt::{check, simulate, TrialOptions};
@@ -45,29 +52,29 @@ use termd_client::frame::{
     encode, encode_frame_ack, encode_output, parse_frame_ack, parse_output, ty, FrameDecoder,
     FrameError, HEADER_LEN,
 };
-use termd_client::{cells_payload_is_full, cells_payload_is_view, CELLS_INFLIGHT_WINDOW};
+use termd_client::{
+    cells_payload_is_full, cells_payload_is_view, InflightWindow, CELLS_INFLIGHT_WINDOW,
+};
 
-const CELLS_WINDOW: usize = CELLS_INFLIGHT_WINDOW as usize;
+const CELLS_WINDOW: usize = InflightWindow::CAPACITY as usize;
+const _: () = assert!(InflightWindow::CAPACITY == CELLS_INFLIGHT_WINDOW);
 
 /// Explicit upper bound for every single-phase I/O, poll, and decoder drain loop in this suite
 /// so a broken reader/writer fails immediately instead of spinning forever.
 const MAX_IO_STEPS: usize = 4096;
 
-// ── Tape <-> ChoiceSource seam & SimNet I/O adapters ────────────────────────────────────────────
-
-/// Bridges `glyph_verify::Tape` into `glyph_sim::ChoiceSource` while preserving the
-/// choice-`0`-is-healthy invariant so ShortLex shrinking minimizes failing `SimNet` schedules.
-struct TapeChoice<'a>(&'a mut Tape);
-
-impl ChoiceSource for TapeChoice<'_> {
-    fn pick(&mut self, bound: u64) -> u64 {
-        if bound <= 1 {
-            0
-        } else {
-            self.0.uint_span(0, bound - 1)
-        }
-    }
+/// Transport-level write corruption used by the counterfactual wire-decoder gate to confirm real
+/// decoders (`DataFrameReader`, `FrameDecoder`, `decode_cells`) catch dropped bytes under
+/// `short_io`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireFault {
+    None,
+    /// Silently drops 1 unsent byte whenever `SimNet::send` returns a short write
+    /// (`0 < n < buf.len()`).
+    DropByteUnderShortIo,
 }
+
+// ── SimNet I/O adapters (uses glyph_verify's `sim` feature ChoiceSource impl for Tape) ──────────
 
 fn simnet_send_io(
     net: &mut SimNet,
@@ -76,9 +83,7 @@ fn simnet_send_io(
     now_ns: u64,
     tape: &mut Tape,
 ) -> io::Result<usize> {
-    let mut choices = TapeChoice(tape);
-    net.send(fd, buf, now_ns, &mut choices)
-        .map_err(io::Error::from)
+    net.send(fd, buf, now_ns, tape).map_err(io::Error::from)
 }
 
 fn simnet_recv_io(
@@ -88,9 +93,8 @@ fn simnet_recv_io(
     now_ns: u64,
     tape: &mut Tape,
 ) -> io::Result<usize> {
-    let mut choices = TapeChoice(tape);
     let chunk = net
-        .recv(fd, dst.len(), now_ns, &mut choices)
+        .recv(fd, dst.len(), now_ns, tape)
         .map_err(io::Error::from)?;
     debug_assert!(chunk.len() <= dst.len());
     dst[..chunk.len()].copy_from_slice(&chunk);
@@ -113,16 +117,12 @@ fn setup_ipv4_pair(net: &mut SimNet, clock: &SimClock, tape: &mut Tape) -> Conne
         .listen(SimAddr::loopback_v4(0), 16)
         .expect("listen loopback");
     let listen_addr = net.local_addr(listener).expect("listener local_addr");
-    let writer_fd = {
-        let mut choices = TapeChoice(tape);
-        net.connect(listen_addr, clock.now_ns(), &mut choices)
-            .expect("connect loopback")
-    };
-    let reader_fd = {
-        let mut choices = TapeChoice(tape);
-        net.accept(listener, true, clock.now_ns(), &mut choices)
-            .expect("accept loopback")
-    };
+    let writer_fd = net
+        .connect(listen_addr, clock.now_ns(), tape)
+        .expect("connect loopback");
+    let reader_fd = net
+        .accept(listener, true, clock.now_ns(), tape)
+        .expect("accept loopback");
     net.set_nonblocking(writer_fd, true)
         .expect("writer nonblocking");
     net.set_nonblocking(reader_fd, true)
@@ -498,101 +498,6 @@ impl OutboxShadow {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DpMutant {
-    None,
-    /// Silently drops 1 byte whenever `SimNet::send` returns a short write (`0 < n < buf.len()`).
-    DropByteUnderShortIo,
-}
-
-/// Faulty outbox mutant used exclusively by `simnet_wire_break_gate_mutations` to verify that
-/// evicting an in-progress (`offset > 0`) frame on `StreamReset` splices the wire and is caught
-/// by `DataFrameReader`.
-#[derive(Default)]
-struct BuggyEvictActiveOutbox {
-    active: Option<(Vec<u8>, usize)>,
-    pending_reset: Option<Vec<u8>>,
-    pending_stream: Option<Vec<u8>>,
-    evicted_in_progress: bool,
-}
-
-impl BuggyEvictActiveOutbox {
-    fn has_pending(&self) -> bool {
-        self.active.is_some() || self.pending_reset.is_some() || self.pending_stream.is_some()
-    }
-
-    fn push(&mut self, frame: &DataFrame) {
-        let wire = frame.encode_wire().expect("valid frame");
-        match frame {
-            DataFrame::StreamReset {
-                direction: ResetDirection::Both | ResetDirection::Inbound,
-                ..
-            } => {
-                // INJECTED BUG: omits `*off == 0` check and drops mid-write `active`!
-                if let Some((_, off)) = self.active.take() {
-                    if off > 0 {
-                        self.evicted_in_progress = true;
-                    }
-                }
-                self.pending_stream = None;
-                self.pending_reset = Some(wire);
-            }
-            _ => {
-                if self.active.is_none() && self.pending_reset.is_none() {
-                    self.active = Some((wire, 0));
-                } else {
-                    self.pending_stream = Some(wire);
-                }
-            }
-        }
-    }
-
-    fn flush_with<F>(&mut self, mut write_fn: F) -> io::Result<bool>
-    where
-        F: FnMut(&[u8]) -> io::Result<usize>,
-    {
-        for _ in 0..8 {
-            if self.active.is_none() {
-                if let Some(r) = self.pending_reset.take() {
-                    self.active = Some((r, 0));
-                } else if let Some(s) = self.pending_stream.take() {
-                    self.active = Some((s, 0));
-                } else {
-                    return Ok(true);
-                }
-            }
-            let Some((bytes, off)) = self.active.as_mut() else {
-                unreachable!();
-            };
-            let max_writes = bytes.len().saturating_add(1);
-            for _ in 0..max_writes {
-                if *off >= bytes.len() {
-                    break;
-                }
-                match write_fn(&bytes[*off..]) {
-                    Ok(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "short write returned 0",
-                        ));
-                    }
-                    Ok(n) => *off += n,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                    Err(e) => return Err(e),
-                }
-            }
-            assert!(
-                *off >= bytes.len(),
-                "BuggyEvictActiveOutbox::flush_with did not finish {}-byte frame within {max_writes} writes (off={})",
-                bytes.len(),
-                *off
-            );
-            self.active = None;
-        }
-        panic!("BuggyEvictActiveOutbox::flush_with exceeded 8 slot promotions");
-    }
-}
-
 fn register_dp_reach_expectations(rt: &mut ReachTracker) {
     for name in [
         "outbox_evicted_matches_model",
@@ -633,12 +538,12 @@ fn register_dp_reach_expectations(rt: &mut ReachTracker) {
     }
 }
 
-fn run_dp_simnet_trial(tape: &mut Tape, reach: &mut ReachTracker, mutant: DpMutant) -> bool {
+fn run_dp_simnet_trial(tape: &mut Tape, reach: &mut ReachTracker, fault: WireFault) -> bool {
     let op_mask = swarm_mask(tape, 5);
-    let fault_mask = if mutant == DpMutant::None {
+    let fault_mask = if fault == WireFault::None {
         swarm_fault_mask(tape, 4)
     } else {
-        // Force short_io + eagain on mutation runs so the injected bugs trigger rapidly.
+        // Force short_io + eagain on counterfactual runs so the dropped byte triggers rapidly.
         glyph_verify::reach::SwarmMask::from_bits(0b0011, 4)
     };
 
@@ -829,8 +734,8 @@ fn run_dp_simnet_trial(tape: &mut Tape, reach: &mut ReachTracker, mutant: DpMuta
                 reach.always("dp_shadow_active_on_tx", promoted);
                 match simnet_send_io(&mut net, pair.writer_fd, buf, now, tape) {
                     Ok(n) => {
-                        if mutant == DpMutant::DropByteUnderShortIo && n > 0 && n < buf.len() {
-                            // INJECTED BUG: advance caller past an extra unsent byte on short_io.
+                        if fault == WireFault::DropByteUnderShortIo && n > 0 && n < buf.len() {
+                            // Counterfactual wire fault: advance caller past 1 unsent byte.
                             shadow.observe_tx_slice(&buf[..n + 1], reach);
                             return Ok(n + 1);
                         }
@@ -923,7 +828,7 @@ fn run_dp_simnet_trial(tape: &mut Tape, reach: &mut ReachTracker, mutant: DpMuta
                 reach.always("dp_shadow_active_on_tx", promoted);
                 match simnet_send_io(&mut net, pair.writer_fd, buf, now, tape) {
                     Ok(n) => {
-                        if mutant == DpMutant::DropByteUnderShortIo && n > 0 && n < buf.len() {
+                        if fault == WireFault::DropByteUnderShortIo && n > 0 && n < buf.len() {
                             shadow.observe_tx_slice(&buf[..n + 1], reach);
                             return Ok(n + 1);
                         }
@@ -944,8 +849,7 @@ fn run_dp_simnet_trial(tape: &mut Tape, reach: &mut ReachTracker, mutant: DpMuta
                 break;
             }
         } else if !shutdown_sent {
-            let mut choices = TapeChoice(tape);
-            net.shutdown_write(pair.writer_fd, clock.now_ns(), &mut choices)
+            net.shutdown_write(pair.writer_fd, clock.now_ns(), tape)
                 .expect("shutdown_write");
             shutdown_sent = true;
         }
@@ -1115,146 +1019,20 @@ fn run_dp_simnet_trial(tape: &mut Tape, reach: &mut ReachTracker, mutant: DpMuta
     !reach.failed()
 }
 
-/// Runs the `EvictInProgressOnReset` mutant path against real `SimNet` + real `DataFrameReader`.
-fn run_dp_evict_active_mutant_trial(
-    tape: &mut Tape,
-    reach: &mut ReachTracker,
-    buggy: bool,
-) -> bool {
-    let mut clock = SimClock::new();
-    let mut net = SimNet::new();
-    let pair = setup_ipv4_pair(&mut net, &clock, tape);
-    net.set_faults(NetFaults {
-        short_io: true,
-        eagain_one_in: 3,
-        base_delay_ns: 500_000,
-        max_jitter_ns: 1_000_000,
-        ..NetFaults::none()
-    });
-    let poller = SimPoll::new(&mut net);
-    poller
-        .register(&mut net, pair.reader_fd, Interest::READABLE.edge())
-        .expect("register reader");
-
-    let mut real_outbox = DataFrameOutbox::new();
-    let mut buggy_outbox = BuggyEvictActiveOutbox::default();
-    let mut reader = DataFrameReader::new();
-    let mut pushed: BTreeMap<u64, DataFrame> = BTreeMap::new();
-    let mut decoded = Vec::new();
-    let mut decode_ok = true;
-
-    for step in 1u64..=12 {
-        let f = if step % 3 == 0 {
-            DataFrame::StreamReset {
-                direction: ResetDirection::Inbound,
-                error_code: step as u32,
-            }
-        } else {
-            gen_dp_frame(tape, 0, step)
-        };
-        pushed.insert(step, f.clone());
-        let mut wrote_chunk = false;
-        if buggy {
-            buggy_outbox.push(&f);
-            let now = clock.now_ns();
-            let _ = buggy_outbox.flush_with(|buf| {
-                // Emit at most one short chunk per step so active remains mid-frame (offset > 0)
-                // when the subsequent StreamReset arrives.
-                if wrote_chunk {
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
-                }
-                wrote_chunk = true;
-                let cap = buf.len().min(3);
-                simnet_send_io(&mut net, pair.writer_fd, &buf[..cap], now, tape)
-            });
-        } else {
-            real_outbox.push(&f).expect("push");
-            let now = clock.now_ns();
-            let _ = real_outbox.flush_with(|buf| {
-                if wrote_chunk {
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
-                }
-                wrote_chunk = true;
-                let cap = buf.len().min(3);
-                simnet_send_io(&mut net, pair.writer_fd, &buf[..cap], now, tape)
-            });
-        }
-    }
-
-    // Drain completely and decode with real DataFrameReader.
-    let mut shutdown_sent = false;
-    let mut saw_eof = false;
-    for _ in 0..2048 {
-        let pending = if buggy {
-            buggy_outbox.has_pending()
-        } else {
-            real_outbox.has_pending()
-        };
-        if pending {
-            let now = clock.now_ns();
-            let _ = if buggy {
-                buggy_outbox.flush_with(|b| simnet_send_io(&mut net, pair.writer_fd, b, now, tape))
-            } else {
-                real_outbox.flush_with(|b| simnet_send_io(&mut net, pair.writer_fd, b, now, tape))
-            };
-        } else if !shutdown_sent {
-            let mut choices = TapeChoice(tape);
-            net.shutdown_write(pair.writer_fd, clock.now_ns(), &mut choices)
-                .expect("shutdown_write");
-            shutdown_sent = true;
-        }
-        let _ = poller.poll(&mut net, &mut clock, Some(5_000_000));
-        let now = clock.now_ns();
-        let mut settled = false;
-        for _ in 0..MAX_IO_STEPS {
-            match reader
-                .try_read_with(|dst| simnet_recv_io(&mut net, pair.reader_fd, dst, now, tape))
-            {
-                Ok(DataFrameReadStep::Frame(f)) => decoded.push(f),
-                Ok(DataFrameReadStep::WouldBlock) => {
-                    settled = true;
-                    break;
-                }
-                Ok(DataFrameReadStep::Eof) => {
-                    saw_eof = true;
-                    settled = true;
-                    break;
-                }
-                Err(_) => {
-                    decode_ok = false;
-                    settled = true;
-                    break;
-                }
-            }
-        }
-        assert!(
-            settled,
-            "run_dp_evict_active_mutant_trial: DataFrameReader drain exceeded {MAX_IO_STEPS} steps without WouldBlock/Eof/Err"
-        );
-        if saw_eof || !decode_ok {
-            break;
-        }
-    }
-
-    if buggy {
-        debug_assert!(buggy_outbox.evicted_in_progress);
-    }
-    let frames_match = decode_ok
-        && saw_eof
-        && decoded
-            .iter()
-            .all(|f| dp_frame_seq_id(f).and_then(|id| pushed.get(&id)) == Some(f));
-    reach.always("dp_reset_no_wire_splice", frames_match);
-    !reach.failed()
-}
-
-// ── Section 2: g3d-wire CELLS (0x86) + FRAME_ACK (0x04) codecs + W=3 window SimNet harness ─────
+// ── Section 2: g3d-wire CELLS (0x86) + FRAME_ACK (0x04) + real InflightWindow SimNet harness ───
 //
-// Production crates under test: `termd_client::frame::{FrameDecoder, encode_frame_ack,
-// parse_frame_ack, encode_output, parse_output}` and `termd_client::cells::{encode_cells,
-// decode_cells, peek_flags}`. The `W = 3` (`CELLS_INFLIGHT_WINDOW`) sliding-window credit
-// controller and ack batching inside `run_cells_simnet_trial` are a test-harness model of the
-// protocol 1.15/1.16 window contract.
+// Production code exercised here: `termd_client::frame::{FrameDecoder, encode_frame_ack,
+// parse_frame_ack, encode_output, parse_output}`, `termd_client::cells::{encode_cells,
+// decode_cells, peek_flags}`, `termd_client::{cells_payload_is_full, cells_payload_is_view}`, and
+// `termd_client::InflightWindow` (`CAPACITY == CELLS_INFLIGHT_WINDOW == 3`), which owns the pure
+// sliding-window arithmetic, saturation, suspend/unsuspend, and reset state machine.
+//
+// Harness-modeled protocol schedule: the SimNet loop below models `g3d-termd`'s daemon side
+// (not calling `on_send` for `VIEW` replies, discarding pre-suspend acks while `suspended`) and
+// client `FRAME_ACK` batching solely to drive the real wire codecs and `InflightWindow` over
+// faulty `SimNet` + `SimPoll`. Production `VIEW` non-consumption and pre-suspend ack filtering
+// live in `g3d-termd/src/owner.rs` (covered by `g3d-termd`'s integration suite), and production
+// client `FRAME_ACK` emission lives in `SessionWorker` (covered by `verify_worker.rs`).
 
 const SAMPLE_WIDE_CHARS: [char; 4] = ['漢', '字', '🚀', '⚡'];
 const SAMPLE_CLUSTERS: [&str; 4] = ["e\u{0301}", "a\u{0308}", "👍\u{1f3fd}", "o\u{0302}"];
@@ -1541,37 +1319,49 @@ fn gen_cells_frame(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CellsMutant {
-    None,
-    /// Drops 1 byte on a short write from daemon -> client, exercising real `FrameDecoder` /
-    /// `decode_cells` wire-corruption detection.
-    DropByteUnderShortIo,
-    /// Mutates the harness's `W = 3` window model: receiver skips emitting `FRAME_ACK` for live
-    /// frames, verifying that the oracle catches window-liveness stalls.
-    SkipFrameAck,
-    /// Mutates the harness's `W = 3` window model: sender mistakenly charges a live credit for
-    /// `VIEW` frames, verifying that the oracle catches credit-conservation leaks.
-    ChargeCreditForView,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CellsTranscript {
     live_sent: usize,
     view_sent: usize,
     total_decoded: usize,
-    live_acked: usize,
+    live_acked_applied: usize,
+    stale_acks_discarded: usize,
+    suspend_cycles: usize,
+    lag_resyncs: usize,
+    final_window_available: u16,
     d2c_bytes: Vec<u8>,
     c2d_bytes: Vec<u8>,
     final_clock_ns: u64,
+}
+
+fn check_cells_window_invariants(
+    window: InflightWindow,
+    suspended: bool,
+    reach: &mut ReachTracker,
+) {
+    let bounds_ok = window.available() <= InflightWindow::CAPACITY
+        && window.in_flight() <= InflightWindow::CAPACITY
+        && window.available().checked_add(window.in_flight()) == Some(InflightWindow::CAPACITY)
+        && window.can_send() == (window.available() > 0);
+    reach.always("cells_window_bounds", bounds_ok);
+    if suspended {
+        reach.always(
+            "cells_suspended_window_closed",
+            window.available() == 0
+                && window.in_flight() == InflightWindow::CAPACITY
+                && !window.can_send(),
+        );
+    }
 }
 
 fn register_cells_reach_expectations(rt: &mut ReachTracker) {
     for name in [
         "cells_roundtrip_bit_identical",
         "cells_peek_flags_exact",
-        "cells_credit_bounds",
-        "cells_credit_conservation",
+        "cells_window_bounds",
+        "cells_suspended_window_closed",
+        "cells_view_leaves_window_unchanged",
+        "cells_frame_ack_conservation",
         "cells_window_liveness",
         "cells_frame_decode_ok",
         "cells_drain_clean",
@@ -1590,6 +1380,10 @@ fn register_cells_reach_expectations(rt: &mut ReachTracker) {
         "cells_grapheme_cluster",
         "cells_view_sent_while_window_full",
         "cells_batched_frame_ack",
+        "cells_suspend_cycle",
+        "cells_stale_ack_discarded_while_suspended",
+        "cells_unsuspend_full_resync",
+        "cells_lag_resync_reset",
         "cells_short_io_or_eagain",
         "cells_partition_then_heal",
         "cells_all_faults_combined",
@@ -1601,12 +1395,12 @@ fn register_cells_reach_expectations(rt: &mut ReachTracker) {
 fn run_cells_simnet_trial(
     tape: &mut Tape,
     reach: &mut ReachTracker,
-    mutant: CellsMutant,
+    fault: WireFault,
     force_all_faults: bool,
 ) -> (bool, CellsTranscript) {
     let fault_mask = if force_all_faults {
         glyph_verify::reach::SwarmMask::all(4)
-    } else if mutant != CellsMutant::None {
+    } else if fault != WireFault::None {
         glyph_verify::reach::SwarmMask::from_bits(0b0011, 4)
     } else {
         swarm_fault_mask(tape, 4)
@@ -1640,7 +1434,7 @@ fn run_cells_simnet_trial(
     let stream_id: u32 = 1 + (tape.pick(16) as u32);
     let cols = tape.uint_span(6, 16) as u16;
     let rows = tape.uint_span(4, 9) as u16;
-    // Always target >= CELLS_WINDOW + 3 live frames so the W=3 window must turn over!
+    // Always target >= CELLS_WINDOW + 3 live frames so the W=3 window must turn over.
     let target_live = (CELLS_WINDOW + 3) + (tape.pick(10) as usize);
     let target_views = 2 + (tape.pick(5) as usize);
 
@@ -1655,10 +1449,17 @@ fn run_cells_simnet_trial(
     let mut c2d_bytes: Vec<u8> = Vec::new();
     let mut expected_rx: VecDeque<(u32, CellsFrame)> = VecDeque::new();
 
-    let mut in_flight: usize = 0;
+    // Real production g3d-wire sliding window (`InflightWindow`, CAPACITY == 3).
+    let mut window = InflightWindow::new();
+    let mut suspended = false;
+    let mut suspended_rounds: usize = 0;
+    let mut saw_discard_this_suspend = false;
+    let mut suspend_cycles: usize = 0;
+    let mut lag_resyncs: usize = 0;
     let mut live_sent: usize = 0;
     let mut view_sent: usize = 0;
-    let mut live_acked_by_daemon: usize = 0;
+    let mut daemon_acks_applied: usize = 0;
+    let mut daemon_acks_discarded_suspended: usize = 0;
     let mut total_decoded: usize = 0;
     let mut pending_acks: u16 = 0;
     let mut seq: u64 = 1;
@@ -1669,53 +1470,131 @@ fn run_cells_simnet_trial(
     let mut decode_err = false;
     let mut dropped_a_byte = false;
 
+    check_cells_window_invariants(window, suspended, reach);
+
     let mut recv_buf = [0u8; 512];
 
     let max_rounds = 128 + target_live * 8;
     for round in 0..max_rounds {
-        // 1. Daemon considers queueing a VIEW or live (FULL/DELTA) CELLS frame.
-        let want_view = view_sent < target_views
-            && (in_flight == CELLS_WINDOW || live_sent >= target_live || tape.pick(4) == 0);
-        if want_view {
-            if in_flight == CELLS_WINDOW {
-                reach.sometimes("cells_view_sent_while_window_full", true);
-            }
-            let frame = gen_cells_frame(tape, CellsKind::View, seq, 1, cols, rows, reach);
-            seq += 1;
-            let wire = encode_cells(stream_id, &frame).expect("encode VIEW CELLS");
-            daemon_tx.extend_from_slice(&wire);
-            expected_rx.push_back((stream_id, frame));
-            view_sent += 1;
-            if mutant == CellsMutant::ChargeCreditForView {
-                // INJECTED BUG: erroneously charge a live credit for a VIEW frame!
-                in_flight += 1;
-            }
-            reach.always(
-                "cells_credit_conservation",
-                in_flight == live_sent.saturating_sub(live_acked_by_daemon),
-            );
-            reach.always("cells_credit_bounds", in_flight <= CELLS_WINDOW);
-        } else if live_sent < target_live && in_flight < CELLS_WINDOW {
-            let kind = if !has_sent_live_full || tape.pick(5) == 0 {
+        // 1. Daemon lifecycle + queueing via real `termd_client::InflightWindow`:
+        //    suspend/unsuspend (discarding stale pre-suspend acks), lag-resync `reset()`,
+        //    uncounted `VIEW` replies, and paced live `FULL`/`DELTA` `CELLS` frames.
+        if suspended {
+            suspended_rounds += 1;
+            check_cells_window_invariants(window, suspended, reach);
+            let should_unsuspend = (saw_discard_this_suspend && tape.bool())
+                || suspended_rounds >= 12
+                || round >= max_rounds / 2;
+            if should_unsuspend {
+                suspended = false;
+                suspended_rounds = 0;
+                saw_discard_this_suspend = false;
+                window.on_unsuspend();
+                reach.always(
+                    "cells_window_bounds",
+                    window.available() == InflightWindow::CAPACITY
+                        && window.in_flight() == 0
+                        && window.can_send(),
+                );
+                // Match `g3d-termd` `apply_suspend(false)`: immediately emit a fresh `FULL`.
                 live_frame_id = 1;
                 has_sent_live_full = true;
-                CellsKind::Full
+                let frame =
+                    gen_cells_frame(tape, CellsKind::Full, seq, live_frame_id, cols, rows, reach);
+                seq += 1;
+                let wire = encode_cells(stream_id, &frame).expect("encode unsuspend FULL CELLS");
+                daemon_tx.extend_from_slice(&wire);
+                expected_rx.push_back((stream_id, frame));
+                window.on_send();
+                live_sent += 1;
+                reach.sometimes("cells_unsuspend_full_resync", true);
+                check_cells_window_invariants(window, suspended, reach);
+            }
+        } else {
+            let can_lifecycle_event =
+                round < max_rounds / 2 && live_sent > 0 && live_sent < target_live;
+            let enter_suspend = can_lifecycle_event
+                && !active_partition
+                && suspend_cycles < 2
+                && (window.in_flight() > 0 || pending_acks > 0 || client_tx_off < client_tx.len())
+                && tape.pick(8) == 0;
+            let trigger_lag_resync = !enter_suspend
+                && can_lifecycle_event
+                && lag_resyncs < 2
+                && window.in_flight() > 0
+                && tape.pick(10) == 0;
+
+            if enter_suspend {
+                suspended = true;
+                suspended_rounds = 0;
+                saw_discard_this_suspend = false;
+                suspend_cycles += 1;
+                window.on_suspend();
+                reach.sometimes("cells_suspend_cycle", true);
+                check_cells_window_invariants(window, suspended, reach);
+            } else if trigger_lag_resync {
+                lag_resyncs += 1;
+                window.reset();
+                reach.always(
+                    "cells_window_bounds",
+                    window.available() == InflightWindow::CAPACITY
+                        && window.in_flight() == 0
+                        && window.can_send(),
+                );
+                // Match `g3d-termd` `resync_drained`: reset window ahead of a lag-resync `FULL`.
+                live_frame_id = 1;
+                has_sent_live_full = true;
+                let frame =
+                    gen_cells_frame(tape, CellsKind::Full, seq, live_frame_id, cols, rows, reach);
+                seq += 1;
+                let wire = encode_cells(stream_id, &frame).expect("encode lag-resync FULL CELLS");
+                daemon_tx.extend_from_slice(&wire);
+                expected_rx.push_back((stream_id, frame));
+                window.on_send();
+                live_sent += 1;
+                reach.sometimes("cells_lag_resync_reset", true);
+                check_cells_window_invariants(window, suspended, reach);
             } else {
-                live_frame_id += 1;
-                CellsKind::Delta
-            };
-            let frame = gen_cells_frame(tape, kind, seq, live_frame_id, cols, rows, reach);
-            seq += 1;
-            let wire = encode_cells(stream_id, &frame).expect("encode live CELLS");
-            daemon_tx.extend_from_slice(&wire);
-            expected_rx.push_back((stream_id, frame));
-            live_sent += 1;
-            in_flight += 1;
-            reach.always("cells_credit_bounds", in_flight <= CELLS_WINDOW);
-            reach.always(
-                "cells_credit_conservation",
-                in_flight == live_sent.saturating_sub(live_acked_by_daemon),
-            );
+                let want_view = view_sent < target_views
+                    && (!window.can_send() || live_sent >= target_live || tape.pick(4) == 0);
+                if want_view {
+                    if !window.can_send() {
+                        reach.sometimes("cells_view_sent_while_window_full", true);
+                    }
+                    let window_before = window;
+                    let frame = gen_cells_frame(tape, CellsKind::View, seq, 1, cols, rows, reach);
+                    seq += 1;
+                    let wire = encode_cells(stream_id, &frame).expect("encode VIEW CELLS");
+                    daemon_tx.extend_from_slice(&wire);
+                    expected_rx.push_back((stream_id, frame));
+                    view_sent += 1;
+                    // Harness schedule: `VIEW` replies skip `window.on_send()` (mirroring
+                    // `g3d-termd/src/owner.rs`, covered by `g3d-termd`'s integration suite) so
+                    // `VIEW` frames exercise the real codec even when `!window.can_send()`.
+                    reach.always(
+                        "cells_view_leaves_window_unchanged",
+                        window == window_before,
+                    );
+                    check_cells_window_invariants(window, suspended, reach);
+                } else if live_sent < target_live && window.can_send() {
+                    let kind = if !has_sent_live_full || tape.pick(5) == 0 {
+                        live_frame_id = 1;
+                        has_sent_live_full = true;
+                        CellsKind::Full
+                    } else {
+                        live_frame_id += 1;
+                        CellsKind::Delta
+                    };
+                    let frame = gen_cells_frame(tape, kind, seq, live_frame_id, cols, rows, reach);
+                    seq += 1;
+                    let wire = encode_cells(stream_id, &frame).expect("encode live CELLS");
+                    daemon_tx.extend_from_slice(&wire);
+                    expected_rx.push_back((stream_id, frame));
+                    window.on_send();
+                    live_sent += 1;
+                    check_cells_window_invariants(window, suspended, reach);
+                }
+            }
         }
 
         // 2. Transient mid-stream partition toggle (never keep partitioned past the first half).
@@ -1758,7 +1637,7 @@ fn run_cells_simnet_trial(
                         reach.sometimes("cells_short_io_or_eagain", true);
                     }
                     d2c_bytes.extend_from_slice(&daemon_tx[daemon_tx_off..daemon_tx_off + n]);
-                    if mutant == CellsMutant::DropByteUnderShortIo
+                    if fault == WireFault::DropByteUnderShortIo
                         && !dropped_a_byte
                         && n > 0
                         && n < rem
@@ -1835,7 +1714,9 @@ fn run_cells_simnet_trial(
                     reach.always("cells_roundtrip_bit_identical", exact);
                     total_decoded += 1;
 
-                    if !decoded.header.is_view() && mutant != CellsMutant::SkipFrameAck {
+                    // Harness client-side ack counter (real Stage client acking is verified in
+                    // `verify_worker.rs` against `SessionWorker`).
+                    if !decoded.header.is_view() {
                         pending_acks += 1;
                     }
                 }
@@ -1857,8 +1738,8 @@ fn run_cells_simnet_trial(
         );
 
         // 6. Client emits immediate or coalesced FRAME_ACK back to daemon.
-        let flush_ack_now =
-            pending_acks >= 2 || (pending_acks > 0 && (live_sent >= target_live || tape.bool()));
+        let flush_ack_now = pending_acks >= 2
+            || (pending_acks > 0 && (live_sent >= target_live || round % 3 == 0 || tape.bool()));
         if flush_ack_now {
             if pending_acks >= 2 {
                 reach.sometimes("cells_batched_frame_ack", true);
@@ -1894,7 +1775,8 @@ fn run_cells_simnet_trial(
             }
         }
 
-        // 7. Daemon reads FRAME_ACK frames and releases sliding-window credits.
+        // 7. Daemon reads FRAME_ACK frames: discard stale pre-suspend acks while suspended;
+        //    otherwise replenish real `InflightWindow` slots via `on_ack`.
         let now = clock.now_ns();
         for _ in 0..8 {
             match simnet_recv_io(&mut net, pair.daemon_fd, &mut recv_buf, now, tape) {
@@ -1921,20 +1803,17 @@ fn run_cells_simnet_trial(
                         daemon_decode_settled = true;
                         break;
                     };
-                    let cnt = usize::from(count);
-                    let underflow_free = cnt <= in_flight;
-                    reach.always("cells_credit_conservation", underflow_free);
-                    if !underflow_free {
-                        daemon_decode_settled = true;
-                        break;
+                    if suspended {
+                        // Harness schedule mirroring `g3d-termd/src/owner.rs::drain_frame_acks`
+                        // (real daemon filtering is covered by `g3d-termd`'s integration suite).
+                        daemon_acks_discarded_suspended += usize::from(count);
+                        saw_discard_this_suspend = true;
+                        reach.sometimes("cells_stale_ack_discarded_while_suspended", true);
+                    } else {
+                        window.on_ack(u32::from(count));
+                        daemon_acks_applied += usize::from(count);
                     }
-                    in_flight -= cnt;
-                    live_acked_by_daemon += cnt;
-                    reach.always("cells_credit_bounds", in_flight <= CELLS_WINDOW);
-                    reach.always(
-                        "cells_credit_conservation",
-                        in_flight == live_sent.saturating_sub(live_acked_by_daemon),
-                    );
+                    check_cells_window_invariants(window, suspended, reach);
                 }
                 Ok(None) => {
                     daemon_decode_settled = true;
@@ -1958,8 +1837,9 @@ fn run_cells_simnet_trial(
         }
 
         // Once all target frames are queued & settled, finish cleanly.
-        if live_sent == target_live
-            && view_sent == target_views
+        if !suspended
+            && live_sent >= target_live
+            && view_sent >= target_views
             && daemon_tx_off == daemon_tx.len()
             && client_tx_off == client_tx.len()
             && pending_acks == 0
@@ -1978,7 +1858,22 @@ fn run_cells_simnet_trial(
         }
     }
 
-    // Final heal + bidirectional quiescence drain.
+    // Final unsuspend + heal + bidirectional quiescence drain.
+    if suspended && !decode_err && !reach.failed() {
+        suspended = false;
+        window.on_unsuspend();
+        live_frame_id = 1;
+        has_sent_live_full = true;
+        let frame = gen_cells_frame(tape, CellsKind::Full, seq, live_frame_id, cols, rows, reach);
+        seq += 1;
+        let wire = encode_cells(stream_id, &frame).expect("encode drain unsuspend FULL CELLS");
+        daemon_tx.extend_from_slice(&wire);
+        expected_rx.push_back((stream_id, frame));
+        window.on_send();
+        live_sent += 1;
+        reach.sometimes("cells_unsuspend_full_resync", true);
+        check_cells_window_invariants(window, suspended, reach);
+    }
     if active_partition {
         net.heal_all();
         if saw_partition_traffic {
@@ -1989,6 +1884,39 @@ fn run_cells_simnet_trial(
         if decode_err || reach.failed() {
             break;
         }
+        if view_sent < target_views {
+            let window_before = window;
+            let frame = gen_cells_frame(tape, CellsKind::View, seq, 1, cols, rows, reach);
+            seq += 1;
+            let wire = encode_cells(stream_id, &frame).expect("encode drain VIEW CELLS");
+            daemon_tx.extend_from_slice(&wire);
+            expected_rx.push_back((stream_id, frame));
+            view_sent += 1;
+            reach.always(
+                "cells_view_leaves_window_unchanged",
+                window == window_before,
+            );
+            check_cells_window_invariants(window, suspended, reach);
+        }
+        if live_sent < target_live && window.can_send() {
+            let kind = if !has_sent_live_full {
+                live_frame_id = 1;
+                has_sent_live_full = true;
+                CellsKind::Full
+            } else {
+                live_frame_id += 1;
+                CellsKind::Delta
+            };
+            let frame = gen_cells_frame(tape, kind, seq, live_frame_id, cols, rows, reach);
+            seq += 1;
+            let wire = encode_cells(stream_id, &frame).expect("encode drain CELLS");
+            daemon_tx.extend_from_slice(&wire);
+            expected_rx.push_back((stream_id, frame));
+            window.on_send();
+            live_sent += 1;
+            check_cells_window_invariants(window, suspended, reach);
+        }
+
         if daemon_tx_off < daemon_tx.len() {
             let now = clock.now_ns();
             if let Ok(n) = simnet_send_io(
@@ -2071,7 +1999,9 @@ fn run_cells_simnet_trial(
                         .is_some_and(|(es, ef)| es == wf.stream && ef == decoded);
                     reach.always("cells_roundtrip_bit_identical", exact);
                     total_decoded += 1;
-                    if !decoded.header.is_view() && mutant != CellsMutant::SkipFrameAck {
+                    // Harness client-side ack counter (real Stage client acking is verified in
+                    // `verify_worker.rs` against `SessionWorker`).
+                    if !decoded.header.is_view() {
                         pending_acks += 1;
                     }
                 }
@@ -2122,10 +2052,9 @@ fn run_cells_simnet_trial(
                         .then(|| parse_frame_ack(&af.payload))
                         .flatten()
                     {
-                        let c = usize::from(cnt);
-                        reach.always("cells_credit_conservation", c <= in_flight);
-                        in_flight = in_flight.saturating_sub(c);
-                        live_acked_by_daemon += c;
+                        window.on_ack(u32::from(cnt));
+                        daemon_acks_applied += usize::from(cnt);
+                        check_cells_window_invariants(window, suspended, reach);
                     } else {
                         decode_err = true;
                         daemon_dec_settled = true;
@@ -2148,25 +2077,6 @@ fn run_cells_simnet_trial(
             "run_cells_simnet_trial: drain daemon FrameDecoder exceeded {MAX_IO_STEPS} steps"
         );
 
-        // Continue pumping any remaining live frames once credits come back during drain.
-        if live_sent < target_live && in_flight < CELLS_WINDOW {
-            let kind = if !has_sent_live_full {
-                live_frame_id = 1;
-                has_sent_live_full = true;
-                CellsKind::Full
-            } else {
-                live_frame_id += 1;
-                CellsKind::Delta
-            };
-            let frame = gen_cells_frame(tape, kind, seq, live_frame_id, cols, rows, reach);
-            seq += 1;
-            let wire = encode_cells(stream_id, &frame).expect("encode drain CELLS");
-            daemon_tx.extend_from_slice(&wire);
-            expected_rx.push_back((stream_id, frame));
-            live_sent += 1;
-            in_flight += 1;
-        }
-
         if daemon_tx_off == daemon_tx.len()
             && client_tx_off == client_tx.len()
             && pending_acks == 0
@@ -2179,7 +2089,8 @@ fn run_cells_simnet_trial(
                 .readable_bytes(pair.daemon_fd, clock.now_ns())
                 .unwrap_or(1)
                 == 0
-            && (live_sent == target_live || in_flight >= CELLS_WINDOW)
+            && view_sent >= target_views
+            && (live_sent >= target_live || !window.can_send())
         {
             break;
         }
@@ -2189,12 +2100,16 @@ fn run_cells_simnet_trial(
         "cells_frame_decode_ok",
         !decode_err && client_decoder.pending() == 0 && daemon_decoder.pending() == 0,
     );
-    reach.always("cells_window_liveness", live_sent == target_live);
     reach.always(
-        "cells_credit_conservation",
-        in_flight == 0 && live_acked_by_daemon == live_sent,
+        "cells_window_liveness",
+        live_sent >= target_live && view_sent >= target_views,
     );
-    reach.always("cells_credit_bounds", in_flight <= CELLS_WINDOW);
+    reach.always(
+        "cells_frame_ack_conservation",
+        daemon_acks_applied + daemon_acks_discarded_suspended == live_sent
+            && window == InflightWindow::new(),
+    );
+    check_cells_window_invariants(window, suspended, reach);
     let clean = expected_rx.is_empty()
         && client_decoder.pending() == 0
         && daemon_decoder.pending() == 0
@@ -2214,7 +2129,11 @@ fn run_cells_simnet_trial(
         live_sent,
         view_sent,
         total_decoded,
-        live_acked: live_acked_by_daemon,
+        live_acked_applied: daemon_acks_applied,
+        stale_acks_discarded: daemon_acks_discarded_suspended,
+        suspend_cycles,
+        lag_resyncs,
+        final_window_available: window.available(),
         d2c_bytes,
         c2d_bytes,
         final_clock_ns: clock.now_ns(),
@@ -2222,10 +2141,17 @@ fn run_cells_simnet_trial(
     (!reach.failed(), transcript)
 }
 
-// ── Test 1: real rmux-dp/1 DataFrameOutbox + DataFrameReader SimNet torture PBT ────────────────
+// ── Test 1: real rmux-dp/1 DataFrameOutbox + DataFrameReader over faulty SimNet ───────────────
 
+/// Promise: [`DataFrameOutbox`] preserves every started in-flight frame across short writes,
+/// `WouldBlock`, latency/jitter, and partitions; keeps `StreamReset` strictly ahead of later
+/// stream data; preserves lane isolation between datagrams, stream frames, and outbound resets;
+/// and delivers the exact un-evicted frame sequence to [`DataFrameReader`] once healed.
+///
+/// Method: ShortLex + Groce swarm-masked `Tape` PBT with `ReachTracker` driving real
+/// `agent_dp_wire::{DataFrameOutbox, DataFrameReader}` over `SimNet` + edge-triggered `SimPoll`.
 #[test]
-fn dp_outbox_i10_simnet_short_io_eagain_and_partition_pbt() {
+fn data_frame_outbox_preserves_in_flight_frames_and_lane_isolation_over_faulty_simnet() {
     let mut campaign_reach = ReachTracker::new();
     register_dp_reach_expectations(&mut campaign_reach);
 
@@ -2239,7 +2165,7 @@ fn dp_outbox_i10_simnet_short_io_eagain_and_partition_pbt() {
 
     let proof = check(&opts, |tape| {
         let mut trial_reach = ReachTracker::new();
-        let ok = run_dp_simnet_trial(tape, &mut trial_reach, DpMutant::None);
+        let ok = run_dp_simnet_trial(tape, &mut trial_reach, WireFault::None);
         if !tape.is_rejected() {
             campaign_reach.merge(&trial_reach);
         }
@@ -2249,10 +2175,25 @@ fn dp_outbox_i10_simnet_short_io_eagain_and_partition_pbt() {
     campaign_reach.assert_all();
 }
 
-// ── Test 2: real g3d-wire CELLS/FRAME_ACK codecs + harness W=3 window SimNet PBT + bt1_ replay ─
+// ── Test 2: real g3d-wire CELLS + FRAME_ACK codecs & InflightWindow over SimNet + bt1_ replay ─
 
+/// Promise: real `g3d-wire` `CELLS` (`FULL`, `DELTA`, `VIEW`) and `FRAME_ACK` codecs roundtrip
+/// bit-identically through [`FrameDecoder`] and `peek_flags` over faulty `SimNet` while real
+/// [`InflightWindow`] maintains its `W = 3` slot bounds across sends, batched acks,
+/// `on_suspend`/`on_unsuspend`, and `reset()`, reproducing bit-exact wire transcripts from a
+/// recorded `bt1_` token.
+///
+/// Scope note: [`InflightWindow`] owns the sliding-window arithmetic, saturation,
+/// suspend/unsuspend, and reset state machine; `VIEW` non-consumption and pre-suspend ack
+/// filtering are harness-scheduled here to exercise the wire codecs under realistic traffic
+/// (their production implementations live in `g3d-termd/src/owner.rs` — covered by `g3d-termd`'s
+/// integration suite — and `SessionWorker` — covered by `verify_worker.rs`).
+///
+/// Method: ShortLex + Groce swarm-masked `Tape` PBT with `ReachTracker` driving real
+/// `termd_client::{frame, cells, InflightWindow}` over `SimNet` + `SimPoll`, plus strict `bt1_`
+/// record/replay verification.
 #[test]
-fn g3d_wire_cells_and_frame_ack_simnet_torture_pbt() {
+fn g3d_wire_cells_and_frame_ack_roundtrip_bit_exact_with_inflight_window_over_simnet() {
     let mut campaign_reach = ReachTracker::new();
     register_cells_reach_expectations(&mut campaign_reach);
 
@@ -2266,7 +2207,7 @@ fn g3d_wire_cells_and_frame_ack_simnet_torture_pbt() {
 
     let proof = check(&opts, |tape| {
         let mut trial_reach = ReachTracker::new();
-        let (ok, _) = run_cells_simnet_trial(tape, &mut trial_reach, CellsMutant::None, false);
+        let (ok, _) = run_cells_simnet_trial(tape, &mut trial_reach, WireFault::None, false);
         if !tape.is_rejected() {
             campaign_reach.merge(&trial_reach);
         }
@@ -2279,11 +2220,17 @@ fn g3d_wire_cells_and_frame_ack_simnet_torture_pbt() {
     let mut record_tape = Tape::fresh_biased(0x5147_BEEF);
     let mut record_reach = ReachTracker::new();
     let (ok_orig, orig_transcript) =
-        run_cells_simnet_trial(&mut record_tape, &mut record_reach, CellsMutant::None, true);
+        run_cells_simnet_trial(&mut record_tape, &mut record_reach, WireFault::None, true);
     assert!(ok_orig, "recorded all-faults CELLS trial must succeed");
     assert_eq!(
-        CELLS_WINDOW, 3,
-        "protocol 1.15/1.16 CELLS sliding window is 3"
+        InflightWindow::CAPACITY,
+        3,
+        "protocol 1.15/1.16 CELLS sliding window capacity is 3"
+    );
+    assert_eq!(
+        orig_transcript.final_window_available,
+        InflightWindow::CAPACITY,
+        "quiesced InflightWindow must return to full capacity"
     );
     assert!(
         orig_transcript.total_decoded >= CELLS_WINDOW + 5,
@@ -2305,7 +2252,7 @@ fn g3d_wire_cells_and_frame_ack_simnet_torture_pbt() {
     let mut replay_tape = Tape::replaying_strict(decoded_tok.draws);
     let mut replay_reach = ReachTracker::new();
     let (ok_replay, replay_transcript) =
-        run_cells_simnet_trial(&mut replay_tape, &mut replay_reach, CellsMutant::None, true);
+        run_cells_simnet_trial(&mut replay_tape, &mut replay_reach, WireFault::None, true);
     assert!(ok_replay, "strict bt1_ replay must succeed");
     assert_eq!(
         replay_tape.check_exact(),
@@ -2318,10 +2265,17 @@ fn g3d_wire_cells_and_frame_ack_simnet_torture_pbt() {
     );
 }
 
-// ── Test 3: real DataFrameOutbox/DataFrameReader reset, half-close, and DataFrameError taxonomy ─
+// ── Test 3a: real DataFrameOutbox/DataFrameReader half-close, truncation, and peer reset ──────
 
+/// Promise: [`DataFrameOutbox`] and [`DataFrameReader`] deliver all buffered frames (including
+/// empty payloads) before clean `Eof` on half-close, fail subsequent writes with `BrokenPipe`,
+/// report `UnexpectedEof` on truncated headers or payloads, and propagate `ConnectionReset` on
+/// peer reset.
+///
+/// Method: Deterministic `SimNet` + `SimPoll` transport lifecycle fault matrix with bounded I/O
+/// loops.
 #[test]
-fn dp_outbox_reset_and_half_close_simnet_error_taxonomy() {
+fn data_frame_stream_handles_half_close_truncation_and_reset_cleanly() {
     // 1. Clean half-close: buffered DataFrames (including empty payloads) arrive intact, then Eof;
     //    subsequent writes to the half-closed writer return BrokenPipe.
     {
@@ -2375,11 +2329,8 @@ fn dp_outbox_reset_and_half_close_simnet_error_taxonomy() {
                 "outbox failed to flush {f:?} within {MAX_IO_STEPS} steps"
             );
         }
-        {
-            let mut choices = TapeChoice(&mut tape);
-            net.shutdown_write(pair.writer_fd, clock.now_ns(), &mut choices)
-                .expect("shutdown_write");
-        }
+        net.shutdown_write(pair.writer_fd, clock.now_ns(), &mut tape)
+            .expect("shutdown_write");
 
         // Writing after shutdown_write fails with BrokenPipe.
         outbox
@@ -2430,10 +2381,9 @@ fn dp_outbox_reset_and_half_close_simnet_error_taxonomy() {
         let clock = SimClock::new();
         let mut net = SimNet::new();
         let pair = setup_ipv4_pair(&mut net, &clock, &mut tape);
-        let mut choices = TapeChoice(&mut tape);
-        net.send(pair.writer_fd, &raw, clock.now_ns(), &mut choices)
+        net.send(pair.writer_fd, &raw, clock.now_ns(), &mut tape)
             .expect("send truncated bytes");
-        net.shutdown_write(pair.writer_fd, clock.now_ns(), &mut choices)
+        net.shutdown_write(pair.writer_fd, clock.now_ns(), &mut tape)
             .expect("shutdown_write");
         let mut reader = DataFrameReader::new();
         let err = reader
@@ -2495,14 +2445,24 @@ fn dp_outbox_reset_and_half_close_simnet_error_taxonomy() {
             reset_one_in: 1,
             ..NetFaults::none()
         });
-        let mut choices = TapeChoice(&mut tape);
         let sim_err = net2
-            .send(a, b"hi", 0, &mut choices)
+            .send(a, b"hi", 0, &mut tape)
             .expect_err("reset_one_in=1 must fail");
         assert_eq!(sim_err.kind, SimIoKind::ConnectionReset);
     }
+}
 
-    // 4. DataFrameError taxonomy over SimNet (including short_io):
+// ── Test 3b: real DataFrameReader/DataFrameOutbox DataFrameError negative taxonomy ──────────────
+
+/// Promise: [`DataFrameReader`] (under `short_io` over `SimNet`) and [`DataFrameOutbox::push`]
+/// classify every malformed header or oversized payload into its exact [`DataFrameError`]
+/// variant.
+///
+/// Method: Deterministic malformed-wire matrix driving real `agent_dp_wire::{DataFrameReader,
+/// DataFrameOutbox}` over `SimNet` with `short_io: true`.
+#[test]
+fn data_frame_reader_and_outbox_reject_malformed_headers_and_oversized_payloads() {
+    // 1. DataFrameError taxonomy over SimNet (including short_io):
     //    UnknownOp, InvalidResetDirection, BadResetLen, BadTelemetryLen, PayloadTooLarge.
     let bad_cases: Vec<(&str, Vec<u8>, DataFrameError)> = vec![
         (
@@ -2616,10 +2576,16 @@ fn dp_outbox_reset_and_half_close_simnet_error_taxonomy() {
     );
 }
 
-// ── Test 4: real g3d-wire negative taxonomy & FrameDecoder >64 KiB compaction over SimNet ──────
+// ── Test 4a: real g3d-wire negative taxonomy (FrameDecoder, parse_frame_ack, decode_cells) ────
 
+/// Promise: real `g3d-wire` codecs reject every invalid `FRAME_ACK`, bad frame header length,
+/// oversized frame, and malformed or truncated `CELLS` payload with its exact error variant
+/// (`FrameError` / `CellsError` / `None`).
+///
+/// Method: Deterministic negative & boundary taxonomy assertions against real `parse_frame_ack`,
+/// [`FrameDecoder`], `peek_flags`, and `decode_cells`.
 #[test]
-fn g3d_wire_error_taxonomy_and_decoder_compaction() {
+fn g3d_wire_rejects_malformed_frame_headers_frame_acks_and_cells_payloads() {
     // 1. Real termd_client::frame::parse_frame_ack negative & boundary taxonomy:
     //    accepts only exact 2-byte little-endian non-zero u16 counts (1..=u16::MAX).
     assert_eq!(parse_frame_ack(&0u16.to_le_bytes()), None);
@@ -2835,12 +2801,23 @@ fn g3d_wire_error_taxonomy_and_decoder_compaction() {
         bad.push(0);
         assert_eq!(decode_cells(&bad), Err(CellsError::TrailingBytes(1)));
     }
+}
 
-    // 3. Real FrameDecoder >64 KiB compaction over SimNet with short_io: true:
-    //    pump >220 KiB of real CELLS / OUTPUT / FRAME_ACK frames in small chunks while keeping
-    //    unread bytes straddling FrameDecoder::feed's compaction threshold
-    //    (`start > 64 * 1024 && start * 2 > buf.len()`) multiple times, asserting every frame's
-    //    type, stream ID, raw payload, and semantic decode match bit-for-bit.
+// ── Test 4b: real FrameDecoder >64 KiB compaction over short_io SimNet ────────────────────────
+
+/// Promise: real [`FrameDecoder`] compacts past its 64 KiB buffer threshold repeatedly without
+/// corrupting `CELLS`, `OUTPUT`, or `FRAME_ACK` frames whose unread bytes straddle compaction
+/// boundaries under `short_io`.
+///
+/// Method: Deterministic >220 KiB `short_io` `SimNet` stream driving real `FrameDecoder`,
+/// `decode_cells`, `parse_output`, and `parse_frame_ack` across at least 3 live `>64 KiB`
+/// compactions.
+#[test]
+fn frame_decoder_compacts_past_64kib_without_corrupting_straddling_frames() {
+    // Pump >220 KiB of real CELLS / OUTPUT / FRAME_ACK frames in small chunks while keeping
+    // unread bytes straddling FrameDecoder::feed's compaction threshold
+    // (`start > 64 * 1024 && start * 2 > buf.len()`) multiple times, asserting every frame's
+    // type, stream ID, raw payload, and semantic decode match bit-for-bit.
     enum ExpectedWire {
         Cells {
             stream: u32,
@@ -3033,8 +3010,7 @@ fn g3d_wire_error_taxonomy_and_decoder_compaction() {
                 Err(e) => panic!("unexpected compaction send error: {e}"),
             }
         } else if !shutdown_sent {
-            let mut choices = TapeChoice(&mut tape);
-            net.shutdown_write(pair.daemon_fd, clock.now_ns(), &mut choices)
+            net.shutdown_write(pair.daemon_fd, clock.now_ns(), &mut tape)
                 .expect("shutdown_write");
             shutdown_sent = true;
         }
@@ -3130,16 +3106,277 @@ fn g3d_wire_error_taxonomy_and_decoder_compaction() {
     );
 }
 
-// ── Test 5: Fail-first counterfactual mutation gate (break_gate) ────────────────────────────────
-//
-// `dp_drop_byte_under_short_io`, `cells_drop_byte_under_short_io`, and
-// `evict_in_progress_frame_on_reset` verify real wire-decoder corruption detection
-// (`DataFrameReader`, `FrameDecoder`, `decode_cells`). `skip_frame_ack_stalls_window` and
-// `charge_credit_for_view_frame` mutate the harness's `W = 3` sliding-window credit model to
-// confirm the PBT oracle catches window-liveness and credit-conservation regressions.
+// ── Test 5: real termd_client::InflightWindow direct Tape PBT against u64 reference oracle ────
 
+/// Mathematical reference oracle for [`InflightWindow`] using `u64` arithmetic so any `u16`/`u32`
+/// overflow, truncation, or wrap bug in production is caught immediately.
+struct InflightWindowRef {
+    available: u64,
+}
+
+impl InflightWindowRef {
+    const CAP: u64 = InflightWindow::CAPACITY as u64;
+
+    fn from_available(avail: u16) -> Self {
+        Self {
+            available: u64::from(avail).min(Self::CAP),
+        }
+    }
+
+    fn on_send(&mut self) {
+        self.available = self.available.saturating_sub(1);
+    }
+
+    fn on_ack(&mut self, acked: u32) {
+        self.available = (self.available + u64::from(acked)).min(Self::CAP);
+    }
+
+    fn on_suspend(&mut self) {
+        self.available = 0;
+    }
+
+    fn on_unsuspend(&mut self) {
+        self.available = Self::CAP;
+    }
+
+    fn reset(&mut self) {
+        self.available = Self::CAP;
+    }
+}
+
+fn register_inflight_window_reach_expectations(rt: &mut ReachTracker) {
+    for name in [
+        "window_matches_ref",
+        "window_conservation",
+        "window_can_send_iff_open",
+        "window_within_capacity",
+    ] {
+        rt.expect(ReachKind::Always, name);
+    }
+    for name in [
+        "window_init_new",
+        "window_init_suspended",
+        "window_init_with_available_clamped",
+        "window_send_drains_to_zero",
+        "window_send_saturates_at_zero",
+        "window_ack_zero_noop",
+        "window_ack_partial_reopen",
+        "window_ack_caps_at_capacity",
+        "window_ack_u16_overflow_boundary",
+        "window_ack_u32_max_no_wrap",
+        "window_suspend_closes_open",
+        "window_unsuspend_restores_full",
+        "window_reset_restores_full",
+    ] {
+        rt.expect(ReachKind::Sometimes, name);
+    }
+}
+
+fn check_inflight_window_step(w: InflightWindow, r: &InflightWindowRef, reach: &mut ReachTracker) {
+    reach.always(
+        "window_matches_ref",
+        u64::from(w.available()) == r.available,
+    );
+    reach.always(
+        "window_conservation",
+        w.available().checked_add(w.in_flight()) == Some(InflightWindow::CAPACITY),
+    );
+    reach.always(
+        "window_can_send_iff_open",
+        w.can_send() == (w.available() > 0),
+    );
+    reach.always(
+        "window_within_capacity",
+        w.available() <= InflightWindow::CAPACITY && w.in_flight() <= InflightWindow::CAPACITY,
+    );
+}
+
+fn run_inflight_window_pbt_trial(tape: &mut Tape, reach: &mut ReachTracker) -> bool {
+    let (mut w, mut r) = match tape.pick(3) {
+        0 => {
+            reach.sometimes("window_init_new", true);
+            let w = InflightWindow::new();
+            reach.always("window_matches_ref", w == InflightWindow::default());
+            (
+                w,
+                InflightWindowRef::from_available(InflightWindow::CAPACITY),
+            )
+        }
+        1 => {
+            reach.sometimes("window_init_suspended", true);
+            (
+                InflightWindow::suspended(),
+                InflightWindowRef::from_available(0),
+            )
+        }
+        _ => {
+            let init_avail = match tape.pick(8) {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => InflightWindow::CAPACITY,
+                4 => InflightWindow::CAPACITY + 1,
+                5 => InflightWindow::CAPACITY + 100,
+                6 => u16::MAX,
+                _ => tape.uint_span(0, 16) as u16,
+            };
+            if init_avail > InflightWindow::CAPACITY {
+                reach.sometimes("window_init_with_available_clamped", true);
+            }
+            (
+                InflightWindow::with_available(init_avail),
+                InflightWindowRef::from_available(init_avail),
+            )
+        }
+    };
+    check_inflight_window_step(w, &r, reach);
+
+    let op_mask = swarm_mask(tape, 6);
+    let steps = tape.uint_span(24, 64) as usize;
+
+    for _ in 0..steps {
+        let before = w.available();
+        match op_mask.pick_enabled(tape).unwrap_or(0) {
+            0 => {
+                w.on_send();
+                r.on_send();
+                if before > 0 && w.available() == 0 {
+                    reach.sometimes("window_send_drains_to_zero", true);
+                } else if before == 0 && w.available() == 0 {
+                    reach.sometimes("window_send_saturates_at_zero", true);
+                }
+            }
+            1 => {
+                let acked = tape.uint_span(0, 6) as u32;
+                w.on_ack(acked);
+                r.on_ack(acked);
+                if acked == 0 {
+                    reach.sometimes("window_ack_zero_noop", w.available() == before);
+                } else if before == 0
+                    && w.available() > 0
+                    && w.available() < InflightWindow::CAPACITY
+                {
+                    reach.sometimes("window_ack_partial_reopen", true);
+                }
+                if u64::from(before) + u64::from(acked) > u64::from(InflightWindow::CAPACITY)
+                    && w.available() == InflightWindow::CAPACITY
+                {
+                    reach.sometimes("window_ack_caps_at_capacity", true);
+                }
+            }
+            2 => {
+                let acked = match tape.pick(7) {
+                    0 => u32::from(u16::MAX),
+                    1 => u32::from(u16::MAX) + 1,
+                    2 => u32::from(u16::MAX) + 2,
+                    3 => 1u32 << 20,
+                    4 => u32::MAX - 1,
+                    5 => u32::MAX,
+                    _ => tape.uint_span(0, u64::from(u32::MAX)) as u32,
+                };
+                w.on_ack(acked);
+                r.on_ack(acked);
+                if before < InflightWindow::CAPACITY && acked == u32::from(u16::MAX) + 1 {
+                    reach.sometimes(
+                        "window_ack_u16_overflow_boundary",
+                        w.available() == InflightWindow::CAPACITY,
+                    );
+                }
+                if before < InflightWindow::CAPACITY && acked == u32::MAX {
+                    reach.sometimes(
+                        "window_ack_u32_max_no_wrap",
+                        w.available() == InflightWindow::CAPACITY,
+                    );
+                }
+                if u64::from(before) + u64::from(acked) > u64::from(InflightWindow::CAPACITY)
+                    && w.available() == InflightWindow::CAPACITY
+                {
+                    reach.sometimes("window_ack_caps_at_capacity", true);
+                }
+            }
+            3 => {
+                w.on_suspend();
+                r.on_suspend();
+                if before > 0 && w.available() == 0 {
+                    reach.sometimes("window_suspend_closes_open", true);
+                }
+            }
+            4 => {
+                w.on_unsuspend();
+                r.on_unsuspend();
+                if before == 0 && w.available() == InflightWindow::CAPACITY {
+                    reach.sometimes("window_unsuspend_restores_full", true);
+                }
+            }
+            _ => {
+                w.reset();
+                r.reset();
+                if before < InflightWindow::CAPACITY && w.available() == InflightWindow::CAPACITY {
+                    reach.sometimes("window_reset_restores_full", true);
+                }
+            }
+        }
+        check_inflight_window_step(w, &r, reach);
+        if reach.failed() {
+            return false;
+        }
+    }
+
+    !reach.failed()
+}
+
+/// Promise: real [`termd_client::InflightWindow`] preserves `available() + in_flight() == CAPACITY`
+/// and `can_send() == (available() > 0)` across every sequence of sends, `0..=u32::MAX` ack
+/// floods, suspends, unsuspends, and resets, saturating cleanly at `0` and `CAPACITY` without
+/// underflow, `u16` truncation, or `u32::MAX` wraparound.
+///
+/// Scope note: [`InflightWindow`] owns this pure sliding-window state machine; `VIEW`
+/// non-consumption and pre-suspend ack filtering live in `g3d-termd/src/owner.rs` (covered by
+/// `g3d-termd`'s integration suite), and client `FRAME_ACK` emission lives in `SessionWorker`
+/// (covered by `verify_worker.rs`).
+///
+/// Method: ShortLex + Groce swarm-masked `Tape` PBT with `ReachTracker` driving real
+/// [`termd_client::InflightWindow`] directly against a `u64` mathematical reference model.
 #[test]
-fn simnet_wire_break_gate_mutations() {
+fn inflight_window_saturates_and_recovers_across_suspend_ack_flood_and_reset() {
+    assert_eq!(InflightWindow::CAPACITY, CELLS_INFLIGHT_WINDOW);
+    assert_eq!(InflightWindow::CAPACITY, 3);
+
+    let mut campaign_reach = ReachTracker::new();
+    register_inflight_window_reach_expectations(&mut campaign_reach);
+
+    let opts = TrialOptions {
+        name: "inflight_window_pbt".to_owned(),
+        seed: 0x1F10_0003,
+        trials: 256,
+        shrink_replays: 256,
+        ..TrialOptions::default()
+    };
+
+    let proof = check(&opts, |tape| {
+        let mut trial_reach = ReachTracker::new();
+        let ok = run_inflight_window_pbt_trial(tape, &mut trial_reach);
+        if !tape.is_rejected() {
+            campaign_reach.merge(&trial_reach);
+        }
+        ok && !trial_reach.failed()
+    });
+    proof.assert_ok();
+    campaign_reach.assert_all();
+}
+
+// ── Test 6: Honest counterfactual wire-corruption gate (`assert_all_break`) ──────────────────
+
+/// Promise: Both real wire decoders (`agent_dp_wire::DataFrameReader` and
+/// `termd_client::frame::FrameDecoder` / `decode_cells`) catch a single dropped byte under
+/// `short_io` over `SimNet`, failing their wire-integrity oracles with shrunk `bt1_` replay
+/// tokens.
+///
+/// Method: Fail-first `assert_all_break` counterfactual gate injecting a 1-byte short-write drop
+/// into the `SimNet` transport shim against both real production wire decoders (zero stand-in
+/// copies or fake production mutants).
+#[test]
+fn wire_decoders_catch_short_io_byte_drops_and_emit_shrunk_bt1_witnesses() {
     let base_opts = |name: &str, trials: u64| TrialOptions {
         name: name.to_owned(),
         seed: 0xB4EA_6A7E,
@@ -3148,86 +3385,47 @@ fn simnet_wire_break_gate_mutations() {
         ..TrialOptions::default()
     };
 
-    // Baseline sanity: unmutated harnesses pass cleanly before testing mutants.
+    // Baseline sanity: uncorrupted SimNet runs pass cleanly before injecting transport faults.
     let mut clean_dp_tmpl = ReachTracker::new();
     clean_dp_tmpl.expect(ReachKind::Always, "dp_wire_integrity");
     simulate(&base_opts("dp_clean_base", 8), &clean_dp_tmpl, |t, rt| {
-        let _ = run_dp_simnet_trial(t, rt, DpMutant::None);
+        let _ = run_dp_simnet_trial(t, rt, WireFault::None);
     })
-    .verdict
-    .assert_ok();
-
-    let mut clean_reset_tmpl = ReachTracker::new();
-    clean_reset_tmpl.expect(ReachKind::Always, "dp_reset_no_wire_splice");
-    simulate(
-        &base_opts("dp_reset_clean_base", 8),
-        &clean_reset_tmpl,
-        |t, rt| {
-            let _ = run_dp_evict_active_mutant_trial(t, rt, false);
-        },
-    )
     .verdict
     .assert_ok();
 
     let mut clean_cells_tmpl = ReachTracker::new();
     clean_cells_tmpl.expect(ReachKind::Always, "cells_window_liveness");
-    clean_cells_tmpl.expect(ReachKind::Always, "cells_credit_conservation");
+    clean_cells_tmpl.expect(ReachKind::Always, "cells_frame_ack_conservation");
+    clean_cells_tmpl.expect(ReachKind::Always, "cells_window_bounds");
     clean_cells_tmpl.expect(ReachKind::Always, "cells_frame_decode_ok");
     simulate(
         &base_opts("cells_clean_base", 8),
         &clean_cells_tmpl,
         |t, rt| {
-            let _ = run_cells_simnet_trial(t, rt, CellsMutant::None, false);
+            let _ = run_cells_simnet_trial(t, rt, WireFault::None, false);
         },
     )
     .verdict
     .assert_ok();
 
-    // Mutant 1: Dropping a byte under short_io corrupts DataFrameReader / wire integrity.
+    // Counterfactual 1: Dropping 1 byte under short_io corrupts DataFrameReader / wire integrity.
     let m1_dp = simulate(
-        &base_opts("mutant_dp_drop_byte", 16),
+        &base_opts("fault_dp_drop_byte", 16),
         &clean_dp_tmpl,
         |t, rt| {
-            let _ = run_dp_simnet_trial(t, rt, DpMutant::DropByteUnderShortIo);
+            let _ = run_dp_simnet_trial(t, rt, WireFault::DropByteUnderShortIo);
         },
     );
 
-    // Mutant 1b: Dropping a byte under short_io also corrupts g3d-wire FrameDecoder / CELLS.
-    let mut m1_cells_tmpl = ReachTracker::new();
-    m1_cells_tmpl.expect(ReachKind::Always, "cells_frame_decode_ok");
-    let m1_cells = simulate(
-        &base_opts("mutant_cells_drop_byte", 16),
-        &m1_cells_tmpl,
+    // Counterfactual 2: Dropping 1 byte under short_io corrupts g3d-wire FrameDecoder / CELLS.
+    let mut m2_cells_tmpl = ReachTracker::new();
+    m2_cells_tmpl.expect(ReachKind::Always, "cells_frame_decode_ok");
+    let m2_cells = simulate(
+        &base_opts("fault_cells_drop_byte", 16),
+        &m2_cells_tmpl,
         |t, rt| {
-            let _ = run_cells_simnet_trial(t, rt, CellsMutant::DropByteUnderShortIo, false);
-        },
-    );
-
-    // Mutant 2: Evicting an in-progress (offset > 0) frame on StreamReset splices the wire and
-    // fails DataFrameReader.
-    let m2_evict = simulate(
-        &base_opts("mutant_evict_in_progress_on_reset", 16),
-        &clean_reset_tmpl,
-        |t, rt| {
-            let _ = run_dp_evict_active_mutant_trial(t, rt, true);
-        },
-    );
-
-    // Mutant 3: Skipping FRAME_ACK return on live CELLS stalls the W=3 window (liveness failure).
-    let mut m3_tmpl = ReachTracker::new();
-    m3_tmpl.expect(ReachKind::Always, "cells_window_liveness");
-    let m3_skip_ack = simulate(&base_opts("mutant_skip_frame_ack", 8), &m3_tmpl, |t, rt| {
-        let _ = run_cells_simnet_trial(t, rt, CellsMutant::SkipFrameAck, false);
-    });
-
-    // Mutant 4: Charging a live credit for a VIEW CELLS frame violates credit conservation.
-    let mut m4_tmpl = ReachTracker::new();
-    m4_tmpl.expect(ReachKind::Always, "cells_credit_conservation");
-    let m4_view_credit = simulate(
-        &base_opts("mutant_view_charges_credit", 8),
-        &m4_tmpl,
-        |t, rt| {
-            let _ = run_cells_simnet_trial(t, rt, CellsMutant::ChargeCreditForView, false);
+            let _ = run_cells_simnet_trial(t, rt, WireFault::DropByteUnderShortIo, false);
         },
     );
 
@@ -3244,42 +3442,12 @@ fn simnet_wire_break_gate_mutations() {
         ),
         breaks(
             "cells_drop_byte_under_short_io",
-            &m1_cells.verdict,
+            &m2_cells.verdict,
             BreakOptions::default()
                 .op("reach")
                 .kind(FailureKind::Reach {
                     kind: ReachKind::Always,
                     name: "cells_frame_decode_ok".to_owned(),
-                }),
-        ),
-        breaks(
-            "evict_in_progress_frame_on_reset",
-            &m2_evict.verdict,
-            BreakOptions::default()
-                .op("reach")
-                .kind(FailureKind::Reach {
-                    kind: ReachKind::Always,
-                    name: "dp_reset_no_wire_splice".to_owned(),
-                }),
-        ),
-        breaks(
-            "skip_frame_ack_stalls_window",
-            &m3_skip_ack.verdict,
-            BreakOptions::default()
-                .op("reach")
-                .kind(FailureKind::Reach {
-                    kind: ReachKind::Always,
-                    name: "cells_window_liveness".to_owned(),
-                }),
-        ),
-        breaks(
-            "charge_credit_for_view_frame",
-            &m4_view_credit.verdict,
-            BreakOptions::default()
-                .op("reach")
-                .kind(FailureKind::Reach {
-                    kind: ReachKind::Always,
-                    name: "cells_credit_conservation".to_owned(),
                 }),
         ),
     ];

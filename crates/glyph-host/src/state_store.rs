@@ -242,22 +242,46 @@ pub fn resolve_state_path(explicit: Option<&Path>, namespace: &str) -> PathBuf {
     }
 }
 
-/// Write `state` to `path` with [`local_sock::write_atomic`] (`0o600`), creating a missing
-/// parent directory `0o700` and refusing an untrusted one.
-pub fn save_stage_state(path: &Path, state: &StageStateFile) -> Result<(), String> {
+fn check_save_version(state: &StageStateFile) -> Result<(), String> {
     if state.version != STAGE_STATE_VERSION {
         return Err(format!(
             "cannot save unsupported stage state version {} (expected {STAGE_STATE_VERSION})",
             state.version
         ));
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        local_sock::ensure_private_dir(parent, "stage state parent")?;
-    }
+    Ok(())
+}
+
+/// Write `state` to `path` via `afs` using [`local_sock::write_atomic_with`].
+///
+/// Enforces [`STAGE_STATE_VERSION`], serializes pretty JSON terminated with `\n`, and runs the
+/// atomic write sequence (`check_replaceable` -> temp create -> write -> sync -> close -> rename
+/// -> parent-dir sync) through `afs`. Callers targeting the OS filesystem should use
+/// [`save_stage_state`], which also ensures a private `0o700` parent directory.
+pub fn save_stage_state_with<F: local_sock::AtomicFs>(
+    afs: &mut F,
+    path: &Path,
+    state: &StageStateFile,
+) -> Result<(), String> {
+    // Also validated here (in addition to `save_stage_state`) so direct `save_stage_state_with`
+    // callers using a custom `AtomicFs` cannot bypass schema-version enforcement.
+    check_save_version(state)?;
     let mut payload = serde_json::to_vec_pretty(state)
         .map_err(|e| format!("failed serializing stage state: {e}"))?;
     payload.push(b'\n');
-    local_sock::write_atomic(path, &payload).map_err(|e| format!("failed saving stage state: {e}"))
+    local_sock::write_atomic_with(afs, path, &payload)
+        .map_err(|e| format!("failed saving stage state: {e}"))
+}
+
+/// Write `state` to `path` with [`local_sock::write_atomic_with`] via [`local_sock::StdAtomicFs`]
+/// (`0o600`), creating a missing parent directory `0o700` and refusing an untrusted one.
+pub fn save_stage_state(path: &Path, state: &StageStateFile) -> Result<(), String> {
+    // Validate before `ensure_private_dir` so unsupported versions never create directories.
+    check_save_version(state)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        local_sock::ensure_private_dir(parent, "stage state parent")?;
+    }
+    save_stage_state_with(&mut local_sock::StdAtomicFs, path, state)
 }
 
 /// Rename a malformed state file aside to `<path>.corrupt.<unix_secs>` so a bad edit or crash

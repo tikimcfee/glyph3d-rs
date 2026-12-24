@@ -123,9 +123,12 @@ struct Place {
     hub: Option<SessionHub>,
     /// Counts connections, so a refresh finishing late cannot touch a newer one.
     conn: u64,
+    /// Pure sans-IO namespace list and label state mirrored into [`Snapshot::namespaces`].
+    list: NamespaceList,
     refresh: Refresh,
-    /// A refresh's new follow, for the controller to take over when the old feed ends.
-    handoff: Option<TerminalsFollow>,
+    /// A refresh's new follow and its pre-RPC sequence watermark, for the controller to take
+    /// over when the old feed ends.
+    handoff: Option<(TerminalsFollow, u64)>,
     /// Wakes the namespace's controller (`None`: it has none, its target cannot be watched).
     nudge: Option<WatchWake>,
     start_wanted: bool,
@@ -139,6 +142,355 @@ struct Place {
     pinned: bool,
     /// Discovery lists it now (its socket is in the local scan, or its host serves it).
     found: bool,
+}
+
+/// A `Relabel` (or accepted local `set_label`) received before the terminal was present in
+/// `NsState::Live(terms)` (either because the namespace was still `Connecting` or because the
+/// terminal's `Created` / `Snapshot` had not arrived yet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingRelabel {
+    handle: Option<u32>,
+    label: String,
+    seq: u64,
+}
+
+/// A local `TerminalDirectory::set_label` RPC currently in flight on this connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InFlightLabel {
+    id: String,
+    label: String,
+    observed_on_feed: bool,
+}
+
+/// Pure sans-IO state machine for one watched namespace's terminal list and labels.
+///
+/// Mirrors the namespace's [`NsState`] (`Connecting` / `Live` / `Down`) and reconciles
+/// follow-feed edits (`Replace`, `Upsert`, `Relabel`, `Remove`) with locally queued `set_label`
+/// replies and connection/generation transitions without performing any I/O.
+#[derive(Clone, Debug)]
+struct NamespaceList {
+    state: NsState,
+    /// Active live connection number (`0` while initially `Connecting`).
+    conn: u64,
+    /// Monotonic sequence bumped on every label update (`Relabel` or accepted `set_label`).
+    seq: u64,
+    /// For terminals currently in `NsState::Live(terms)`, the `seq` at which their label was
+    /// last updated by a `Relabel` or accepted `set_label`.
+    label_seq: BTreeMap<String, u64>,
+    /// Labels received while `Connecting` or before the terminal appeared in `terms`.
+    pending_relabels: BTreeMap<String, PendingRelabel>,
+    /// Local `set_label` calls currently in flight on `conn`.
+    in_flight_labels: BTreeMap<Ticket, InFlightLabel>,
+    /// Highest `set_label` ticket already applied per terminal on `conn` (prevents an older
+    /// job thread waking late from overwriting a newer ticket's completion).
+    last_acked_ticket: BTreeMap<String, Ticket>,
+}
+
+impl Default for NamespaceList {
+    fn default() -> Self {
+        Self::new(NsState::Connecting)
+    }
+}
+
+impl NamespaceList {
+    fn new(state: NsState) -> Self {
+        Self {
+            state,
+            conn: 0,
+            seq: 0,
+            label_seq: BTreeMap::new(),
+            pending_relabels: BTreeMap::new(),
+            in_flight_labels: BTreeMap::new(),
+            last_acked_ticket: BTreeMap::new(),
+        }
+    }
+
+    fn state(&self) -> &NsState {
+        &self.state
+    }
+
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn clear_conn_state(&mut self) {
+        self.seq = 0;
+        self.label_seq.clear();
+        self.pending_relabels.clear();
+        self.in_flight_labels.clear();
+        self.last_acked_ticket.clear();
+    }
+
+    fn mark_observed_on_feed(&mut self, id: &str, label: &str) {
+        for entry in self.in_flight_labels.values_mut() {
+            if entry.id == id && entry.label == label {
+                entry.observed_on_feed = true;
+            }
+        }
+    }
+
+    fn take_pending_for(&mut self, id: &str, handle: u32) -> Option<PendingRelabel> {
+        if let Some(p) = self.pending_relabels.remove(id) {
+            return Some(p);
+        }
+        if handle != 0 {
+            let key = self
+                .pending_relabels
+                .iter()
+                .find(|(_, p)| p.handle == Some(handle))
+                .map(|(k, _)| k.clone());
+            if let Some(k) = key {
+                return self.pending_relabels.remove(&k);
+            }
+        }
+        None
+    }
+
+    fn go_live(&mut self, conn: u64, terms: Vec<TermInfo>, as_of: u64) -> bool {
+        if self.conn != 0 && self.conn != conn {
+            self.clear_conn_state();
+        }
+        self.conn = conn;
+        let mut next_terms = sorted(terms);
+        let mut next_label_seq = BTreeMap::new();
+        for t in &mut next_terms {
+            self.mark_observed_on_feed(&t.id, &t.label);
+            if let Some(p) = self.take_pending_for(&t.id, t.handle) {
+                if p.seq > as_of {
+                    t.label = p.label;
+                    next_label_seq.insert(t.id.clone(), p.seq);
+                }
+            }
+        }
+        self.pending_relabels.retain(|_, p| p.seq > as_of);
+        self.label_seq = next_label_seq;
+        let next = NsState::Live(next_terms);
+        if self.state == next {
+            return false;
+        }
+        self.state = next;
+        true
+    }
+
+    fn go_down(&mut self, reason: String, is_not_running: bool) -> bool {
+        self.clear_conn_state();
+        if is_not_running && matches!(self.state, NsState::Down(_)) {
+            return false;
+        }
+        let next = NsState::Down(reason);
+        if self.state == next {
+            return false;
+        }
+        self.state = next;
+        true
+    }
+
+    fn apply_relabel(&mut self, id: String, handle: u32, label: String, from_feed: bool) -> bool {
+        if matches!(self.state, NsState::Down(_)) {
+            return false;
+        }
+        if from_feed {
+            self.mark_observed_on_feed(&id, &label);
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        match &mut self.state {
+            NsState::Live(terms) => {
+                let idx = if !id.is_empty() {
+                    terms.iter().position(|t| t.id == id)
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    (handle != 0)
+                        .then(|| terms.iter().position(|t| t.handle == handle))
+                        .flatten()
+                });
+                if let Some(t) = idx.map(|i| &mut terms[i]) {
+                    let tid = t.id.clone();
+                    let changed = t.label != label;
+                    t.label = label;
+                    self.label_seq.insert(tid.clone(), seq);
+                    self.pending_relabels.remove(&tid);
+                    changed
+                } else {
+                    self.pending_relabels.insert(
+                        id,
+                        PendingRelabel {
+                            handle: (handle != 0).then_some(handle),
+                            label,
+                            seq,
+                        },
+                    );
+                    false
+                }
+            }
+            NsState::Connecting => {
+                self.pending_relabels.insert(
+                    id,
+                    PendingRelabel {
+                        handle: (handle != 0).then_some(handle),
+                        label,
+                        seq,
+                    },
+                );
+                false
+            }
+            NsState::Down(_) => false,
+        }
+    }
+
+    fn apply_edit(&mut self, edit: Edit) -> bool {
+        match edit {
+            Edit::Relabel { id, handle, label } => self.apply_relabel(id, handle, label, true),
+            Edit::Remove(id) => {
+                self.pending_relabels.remove(&id);
+                self.label_seq.remove(&id);
+                self.last_acked_ticket.remove(&id);
+                self.in_flight_labels.retain(|_, f| f.id != id);
+                let NsState::Live(terms) = &mut self.state else {
+                    return false;
+                };
+                let before = terms.len();
+                terms.retain(|t| t.id != id);
+                terms.len() != before
+            }
+            Edit::Upsert(mut info) => {
+                if !matches!(self.state, NsState::Live(_)) {
+                    return false;
+                }
+                self.mark_observed_on_feed(&info.id, &info.label);
+                let pending = self.take_pending_for(&info.id, info.handle);
+                let NsState::Live(terms) = &self.state else {
+                    return false;
+                };
+                if let Some(p) = pending {
+                    info.label = p.label;
+                    self.label_seq.insert(info.id.clone(), p.seq);
+                } else if let Some(existing) = terms.iter().find(|t| t.id == info.id) {
+                    if info.label.is_empty() && !existing.label.is_empty() {
+                        info.label = existing.label.clone();
+                    } else if !info.label.is_empty() && info.label != existing.label {
+                        self.seq += 1;
+                        self.label_seq.insert(info.id.clone(), self.seq);
+                    }
+                }
+                let mut next_terms = terms.clone();
+                next_terms.retain(|t| t.id != info.id);
+                next_terms.push(info);
+                let next = NsState::Live(sorted(next_terms));
+                if self.state == next {
+                    return false;
+                }
+                self.state = next;
+                true
+            }
+            Edit::Replace { list, as_of } => {
+                if !matches!(self.state, NsState::Live(_)) {
+                    return false;
+                }
+                let effective_as_of = as_of.unwrap_or(self.seq);
+                let mut next_terms = sorted(list);
+                let mut next_label_seq = BTreeMap::new();
+                for t in &mut next_terms {
+                    self.mark_observed_on_feed(&t.id, &t.label);
+                    if let Some(p) = self.take_pending_for(&t.id, t.handle) {
+                        if p.seq > effective_as_of {
+                            t.label = p.label;
+                            next_label_seq.insert(t.id.clone(), p.seq);
+                        }
+                    } else if let Some(&prev_seq) = self.label_seq.get(&t.id) {
+                        // `effective_as_of` is a client-local pre-RPC sequence watermark captured
+                        // before `terminals_follow` runs (`refresh()`, `Lagged`, `ended()`).
+                        // Narrow multi-writer bound: without a daemon-side monotonic label
+                        // generation, a pre-RPC `as_of` cannot distinguish a snapshot taken
+                        // before vs after our own `set_label` ack if a second client also
+                        // relabels the same terminal during that refresh window (our newer local
+                        // `prev_seq` wins until a subsequent event or refresh).
+                        if prev_seq > effective_as_of {
+                            if let NsState::Live(old_terms) = &self.state {
+                                if let Some(old) = old_terms.iter().find(|o| o.id == t.id) {
+                                    t.label = old.label.clone();
+                                    next_label_seq.insert(t.id.clone(), prev_seq);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.pending_relabels.retain(|_, p| p.seq > effective_as_of);
+                self.label_seq = next_label_seq;
+                self.last_acked_ticket.retain(|id, _| {
+                    next_terms.iter().any(|t| &t.id == id) || self.pending_relabels.contains_key(id)
+                });
+                let next = NsState::Live(next_terms);
+                if self.state == next {
+                    return false;
+                }
+                self.state = next;
+                true
+            }
+        }
+    }
+
+    fn queue_local_label(&mut self, ticket: Ticket, id: &str, label: &str) {
+        let NsState::Live(terms) = &self.state else {
+            return;
+        };
+        let has_other_in_flight = self.in_flight_labels.values().any(|f| f.id == id);
+        let observed_on_feed =
+            !has_other_in_flight && terms.iter().any(|t| t.id == id && t.label == label);
+        self.in_flight_labels.insert(
+            ticket,
+            InFlightLabel {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                observed_on_feed,
+            },
+        );
+    }
+
+    fn complete_local_label(
+        &mut self,
+        ticket: Ticket,
+        result: Result<(String, String), ()>,
+    ) -> bool {
+        let entry = self.in_flight_labels.remove(&ticket);
+        let Ok((id, label)) = result else {
+            return false;
+        };
+        if matches!(self.state, NsState::Down(_)) {
+            return false;
+        }
+        if let Some(entry) = entry {
+            if entry.observed_on_feed {
+                return false;
+            }
+        }
+        if self
+            .last_acked_ticket
+            .get(&id)
+            .is_some_and(|&prev| ticket < prev)
+        {
+            return false;
+        }
+        self.last_acked_ticket.insert(id.clone(), ticket);
+        self.apply_relabel(id, 0, label, false)
+    }
+
+    #[cfg(test)]
+    fn pending_relabels_len(&self) -> usize {
+        self.pending_relabels.len()
+    }
+
+    #[cfg(test)]
+    fn label_seq_len(&self) -> usize {
+        self.label_seq.len()
+    }
+
+    #[cfg(test)]
+    fn in_flight_labels_len(&self) -> usize {
+        self.in_flight_labels.len()
+    }
 }
 
 /// Refreshes in flight for one namespace: calls during one cause at most one more.
@@ -164,7 +516,13 @@ enum Job {
     Session(SessionJob),
     Capture(Box<Capture>),
     Kill(String),
-    SetLabel { id: String, label: String },
+    SetLabel {
+        id: String,
+        label: String,
+        generation: u64,
+        conn: u64,
+        ticket: Ticket,
+    },
     Stop,
 }
 
@@ -187,7 +545,10 @@ enum Outcome {
 }
 
 enum Edit {
-    Replace(Vec<TermInfo>),
+    Replace {
+        list: Vec<TermInfo>,
+        as_of: Option<u64>,
+    },
     Upsert(TermInfo),
     Relabel {
         id: String,
@@ -389,17 +750,41 @@ impl TerminalDirectory {
     /// (1.13) Sets or clears (`""`) terminal `id`'s shared label off the caller's thread;
     /// termd's answer comes through [`Self::take_acked`], and the snapshot updates live from the
     /// `labeled` follow event. `Err` when the group is not live.
-    pub fn set_label(&self, target: &Target, id: &str, label: &str) -> Result<Ticket, String> {
-        self.shared
-            .live_hub(target)
-            .map_err(|err| format!("{err}; cannot label {id:?}"))?;
-        Ok(self.request(
-            target,
-            Job::SetLabel {
-                id: id.to_owned(),
-                label: label.to_owned(),
-            },
-        ))
+    pub fn set_label(&self, target: &Target, id: &str, label_text: &str) -> Result<Ticket, String> {
+        let key = target.clone();
+        let clean = termd_client::sanitize_label(label_text);
+        let (ticket, generation, conn) = {
+            let mut st = self.shared.lock();
+            if st.closed {
+                return Err(format!(
+                    "{} is not live; cannot label {id:?}",
+                    label(target)
+                ));
+            }
+            let Some(place) = st.places.get(target).filter(|p| p.hub.is_some()) else {
+                return Err(format!(
+                    "{} is not live; cannot label {id:?}",
+                    label(target)
+                ));
+            };
+            let generation = place.generation;
+            let conn = place.conn;
+            st.next_ticket += 1;
+            let ticket = Ticket(st.next_ticket);
+            if let Some(place) = st.places.get_mut(target) {
+                place.list.queue_local_label(ticket, id, &clean);
+            }
+            (ticket, generation, conn)
+        };
+        let job = Job::SetLabel {
+            id: id.to_owned(),
+            label: label_text.to_owned(),
+            generation,
+            conn,
+            ticket,
+        };
+        self.spawn_job(ticket, key, job);
+        Ok(ticket)
     }
 
     /// Suspends (or resumes) output on every connection, now and on those made later.
@@ -415,7 +800,7 @@ impl TerminalDirectory {
     /// for one fresh connection attempt. The fresh list replaces the current one in order with
     /// the namespace's other events; a refresh that fails leaves the list as it is.
     pub fn refresh(&self) {
-        let runs: Vec<(Target, SessionHub, u64, u64)> = {
+        let runs: Vec<(Target, SessionHub, u64, u64, u64)> = {
             let mut st = self.shared.lock();
             st.places
                 .iter_mut()
@@ -430,7 +815,13 @@ impl TerminalDirectory {
                     match place.refresh {
                         Refresh::Idle => {
                             place.refresh = Refresh::Running;
-                            Some((key.clone(), hub.clone(), place.generation, place.conn))
+                            Some((
+                                key.clone(),
+                                hub.clone(),
+                                place.generation,
+                                place.conn,
+                                place.list.seq(),
+                            ))
                         }
                         Refresh::Running | Refresh::Again => {
                             place.refresh = Refresh::Again;
@@ -440,12 +831,12 @@ impl TerminalDirectory {
                 })
                 .collect()
         };
-        for (key, hub, generation, conn) in runs {
+        for (key, hub, generation, conn, as_of) in runs {
             let shared = Arc::clone(&self.shared);
             let job_key = key.clone();
             let spawned = thread::Builder::new()
                 .name("term-dir-refresh".into())
-                .spawn(move || run_refresh(&shared, &job_key, &hub, generation, conn));
+                .spawn(move || run_refresh(&shared, &job_key, &hub, generation, conn, as_of));
             if spawned.is_err() {
                 if let Some(place) = self.shared.lock().place(&key, generation) {
                     place.refresh = Refresh::Idle;
@@ -500,6 +891,17 @@ impl TerminalDirectory {
             st.next_ticket += 1;
             Ticket(st.next_ticket)
         };
+        self.spawn_job(ticket, key, job);
+        ticket
+    }
+
+    fn spawn_job(&self, ticket: Ticket, key: Target, job: Job) {
+        let set_label_meta = match &job {
+            Job::SetLabel {
+                generation, conn, ..
+            } => Some((*generation, *conn)),
+            _ => None,
+        };
         let failed: fn(String) -> Outcome = match job {
             Job::Capture(_) => |e| Outcome::Capture(Err(e)),
             Job::Session(_) => |e| Outcome::Session(Err(e)),
@@ -514,10 +916,13 @@ impl TerminalDirectory {
                 shared.finish(ticket, job_key, outcome);
             });
         if let Err(err) = spawned {
+            if let Some((generation, conn)) = set_label_meta {
+                self.shared
+                    .complete_set_label(&key, generation, conn, ticket, Err(()));
+            }
             let outcome = failed(format!("cannot start a job thread: {err}"));
             self.shared.finish(ticket, key, outcome);
         }
-        ticket
     }
 }
 
@@ -630,17 +1035,18 @@ impl Shared {
 
     /// Numbers the attempt about to begin and takes the start request for it; `None` once
     /// closed.
-    fn begin_attempt(&self, key: &Target, generation: u64) -> Option<(u64, bool)> {
+    fn begin_attempt(&self, key: &Target, generation: u64) -> Option<(u64, bool, u64)> {
         let mut st = self.lock();
         let place = st.place(key, generation)?;
         place.attempts_begun += 1;
         Some((
             place.attempts_begun,
             std::mem::take(&mut place.start_wanted),
+            place.list.seq(),
         ))
     }
 
-    /// The namespace is live on `hub`; `false` once closed or replaced (the caller drops `hub`).
+    /// The namespace is live on `hub`; `None` once closed or replaced (the caller drops `hub`).
     fn go_live(
         &self,
         key: &Target,
@@ -648,23 +1054,25 @@ impl Shared {
         hub: &SessionHub,
         terms: Vec<TermInfo>,
         attempt: u64,
-    ) -> bool {
-        let changed = {
+        as_of: u64,
+    ) -> Option<u64> {
+        let (conn, changed) = {
             let mut st = self.lock();
             let suspended = st.suspended;
-            let Some(place) = st.place(key, generation) else {
-                return false;
-            };
+            let place = st.place(key, generation)?;
             if suspended {
                 hub.send_suspend_all(true);
             }
             place.hub = Some(hub.clone());
             place.conn += 1;
+            let conn = place.conn;
             place.attempt_done = attempt;
-            self.publish(&mut st, key, NsState::Live(sorted(terms)))
+            place.list.go_live(conn, terms, as_of);
+            let next = place.list.state().clone();
+            (conn, self.publish(&mut st, key, next))
         };
         self.after_change(changed);
-        true
+        Some(conn)
     }
 
     /// The namespace is down. A "not running" failure keeps an earlier `Down` reason, which says
@@ -679,43 +1087,64 @@ impl Shared {
             if let Some(attempt) = attempt {
                 place.attempt_done = attempt;
             }
-            let keep = err.is_not_running()
-                && matches!(st.snapshot.namespaces.get(key), Some(NsState::Down(_)));
-            !keep && self.publish(&mut st, key, NsState::Down(err.to_string()))
+            if place.list.go_down(err.to_string(), err.is_not_running()) {
+                let next = place.list.state().clone();
+                self.publish(&mut st, key, next)
+            } else {
+                false
+            }
         };
         self.after_change(changed);
         true
     }
 
-    /// Applies one follow event to a live namespace; `false` once closed or replaced.
+    /// Applies one follow event to a namespace; `false` once closed or replaced.
     fn edit(&self, key: &Target, generation: u64, edit: Edit) -> bool {
         let changed = {
             let mut st = self.lock();
-            if st.place(key, generation).is_none() {
+            let Some(place) = st.place(key, generation) else {
                 return false;
-            }
-            let Some(NsState::Live(terms)) = st.snapshot.namespaces.get(key) else {
-                return true;
             };
-            let mut terms = terms.clone();
-            match edit {
-                Edit::Replace(list) => terms = sorted(list),
-                Edit::Upsert(info) => {
-                    terms.retain(|t| t.id != info.id);
-                    terms.push(info);
-                    terms = sorted(terms);
-                }
-                Edit::Relabel { id, handle, label } => {
-                    if let Some(t) = terms.iter_mut().find(|t| t.handle == handle || t.id == id) {
-                        t.label = label;
-                    }
-                }
-                Edit::Remove(id) => terms.retain(|t| t.id != id),
+            if place.list.apply_edit(edit) {
+                let next = place.list.state().clone();
+                self.publish(&mut st, key, next)
+            } else {
+                false
             }
-            self.publish(&mut st, key, NsState::Live(terms))
         };
         self.after_change(changed);
         true
+    }
+
+    /// Records the completion of a local `set_label` RPC against connection `conn`.
+    fn complete_set_label(
+        &self,
+        key: &Target,
+        generation: u64,
+        conn: u64,
+        ticket: Ticket,
+        result: Result<(String, String), ()>,
+    ) {
+        let changed = {
+            let mut st = self.lock();
+            let Some(place) = st.place(key, generation).filter(|p| p.conn == conn) else {
+                return;
+            };
+            if place.list.complete_local_label(ticket, result) {
+                let next = place.list.state().clone();
+                self.publish(&mut st, key, next)
+            } else {
+                false
+            }
+        };
+        self.after_change(changed);
+    }
+
+    fn list_seq(&self, key: &Target, generation: u64, conn: u64) -> Option<u64> {
+        let mut st = self.lock();
+        st.place(key, generation)
+            .filter(|p| p.conn == conn)
+            .map(|p| p.list.seq())
     }
 
     /// A started daemon has not bound yet: keep the start request for the next attempt.
@@ -729,16 +1158,20 @@ impl Shared {
     }
 
     /// When a feed ends, a refresh may be replacing it: waits for that refresh and returns its
-    /// follow (`Ok(None)`: no refresh, the feed really ended; `Err`: the directory closed or the
-    /// place was replaced).
-    fn take_handoff(&self, key: &Target, generation: u64) -> Result<Option<TerminalsFollow>, ()> {
+    /// follow and pre-RPC sequence watermark (`Ok(None)`: no refresh, the feed really ended;
+    /// `Err`: the directory closed or the place was replaced).
+    fn take_handoff(
+        &self,
+        key: &Target,
+        generation: u64,
+    ) -> Result<Option<(TerminalsFollow, u64)>, ()> {
         let mut st = self.lock();
         loop {
             let Some(place) = st.place(key, generation) else {
                 return Err(());
             };
-            if let Some(follow) = place.handoff.take() {
-                return Ok(Some(follow));
+            if let Some(handoff) = place.handoff.take() {
+                return Ok(Some(handoff));
             }
             if place.refresh == Refresh::Idle {
                 return Ok(None);
@@ -797,6 +1230,15 @@ impl Shared {
         hub.ok_or_else(|| format!("{} is not live", label(key)))
     }
 
+    /// The live hub of `key` together with its `(generation, conn)`.
+    fn live_hub_with_meta(&self, key: &Target) -> Result<(SessionHub, u64, u64), String> {
+        let st = self.lock();
+        st.places
+            .get(key)
+            .and_then(|p| p.hub.clone().map(|h| (h, p.generation, p.conn)))
+            .ok_or_else(|| format!("{} is not live", label(key)))
+    }
+
     /// Hands a job's outcome to the app; once closed it is dropped here, after the lock.
     fn finish(&self, ticket: Ticket, target: Target, outcome: Outcome) {
         let refused = {
@@ -839,23 +1281,23 @@ impl Shared {
     }
 
     /// Hands a refresh's follow to the place `generation` made, if it is still on connection
-    /// `conn`; returns whether to run once more (`Again`). A place replaced since is not touched.
+    /// `conn`; returns the next pre-RPC sequence watermark when another pass (`Again`) should run.
+    /// A place replaced since is not touched.
     fn refreshed(
         &self,
         key: &Target,
         generation: u64,
         conn: u64,
         fresh: Result<TerminalsFollow, Error>,
-    ) -> bool {
+        as_of: u64,
+    ) -> Option<u64> {
         let mut stale = None;
-        let again = {
+        let next_as_of = {
             let mut st = self.lock();
-            let Some(place) = st.place(key, generation) else {
-                return false;
-            };
+            let place = st.place(key, generation)?;
             let current = place.conn == conn && place.hub.is_some();
             match fresh {
-                Ok(follow) if current => place.handoff = Some(follow),
+                Ok(follow) if current => place.handoff = Some((follow, as_of)),
                 Ok(follow) => stale = Some(follow),
                 Err(err) => log::info!("term-session: refreshing {} failed: {err}", label(key)),
             }
@@ -865,11 +1307,11 @@ impl Shared {
             } else {
                 Refresh::Idle
             };
-            again
+            again.then(|| place.list.seq())
         };
         self.changed.notify_all();
         drop(stale);
-        again
+        next_as_of
     }
 
     /// Nudges the down remote namespaces behind `socket` whose host (or every host, for `None`)
@@ -962,6 +1404,7 @@ fn watch(shared: &Arc<Shared>, key: &Target, pin: bool, start: bool) {
                 }
             },
         };
+        place.list = NamespaceList::new(state.clone());
         st.places.insert(key.clone(), place);
         if let Target::BusStream { socket_path, .. } = key {
             if !st.links.contains_key(socket_path) {
@@ -1009,16 +1452,19 @@ fn run_controller(
         // Armed before connecting, so a daemon binding during the attempt stays queued.
         watcher.arm();
         let sig = path_signature(socket);
-        let Some((attempt, start)) = shared.begin_attempt(key, generation) else {
+        let Some((attempt, start, as_of)) = shared.begin_attempt(key, generation) else {
             return;
         };
         match connect(shared, key, start) {
             Ok((hub, mut follow)) => {
-                if !shared.go_live(key, generation, &hub, follow.take_initial(), attempt) {
+                let Some(conn) =
+                    shared.go_live(key, generation, &hub, follow.take_initial(), attempt, as_of)
+                else {
                     hub.shutdown();
                     return;
-                }
-                let Some(err) = follow_until_down(shared, key, generation, &hub, follow) else {
+                };
+                let Some(err) = follow_until_down(shared, key, generation, conn, &hub, follow)
+                else {
                     return;
                 };
                 // Another instance answered the reconnect: it is up now, and a remote group's
@@ -1119,13 +1565,14 @@ fn follow_until_down(
     shared: &Shared,
     key: &Target,
     generation: u64,
+    conn: u64,
     hub: &SessionHub,
     mut follow: TerminalsFollow,
 ) -> Option<Error> {
     let mut leaving: Option<String> = None;
     loop {
         let edit = match follow.recv() {
-            Ok(TerminalsFollowEvent::Snapshot(list)) => Edit::Replace(list),
+            Ok(TerminalsFollowEvent::Snapshot(list)) => Edit::Replace { list, as_of: None },
             Ok(TerminalsFollowEvent::Created(info)) => Edit::Upsert(*info),
             Ok(TerminalsFollowEvent::Labeled { id, handle, label }) => {
                 Edit::Relabel { id, handle, label }
@@ -1136,23 +1583,32 @@ fn follow_until_down(
                 leaving = Some(namespace_left(exit_reason.as_deref()));
                 continue;
             }
-            Ok(TerminalsFollowEvent::Lagged) => match refollow(hub, &mut follow) {
-                Ok(edit) => edit,
-                Err(err) => return Some(err),
-            },
+            Ok(TerminalsFollowEvent::Lagged) => {
+                let as_of = shared.list_seq(key, generation, conn);
+                match refollow(hub, &mut follow, as_of) {
+                    Ok(edit) => edit,
+                    Err(err) => return Some(err),
+                }
+            }
             Err(_) => {
                 // A refresh's reply replaced this feed: everything before it has been applied,
                 // its list comes next, and its feed carries what follows.
                 match shared.take_handoff(key, generation) {
                     Err(()) => return None,
-                    Ok(Some(next)) => {
+                    Ok(Some((next, as_of))) => {
                         follow = next;
-                        Edit::Replace(follow.take_initial())
+                        Edit::Replace {
+                            list: follow.take_initial(),
+                            as_of: Some(as_of),
+                        }
                     }
-                    Ok(None) => match ended(hub, leaving.take(), &mut follow) {
-                        Ok(edit) => edit,
-                        Err(err) => return Some(err),
-                    },
+                    Ok(None) => {
+                        let as_of = shared.list_seq(key, generation, conn);
+                        match ended(hub, leaving.take(), &mut follow, as_of) {
+                            Ok(edit) => edit,
+                            Err(err) => return Some(err),
+                        }
+                    }
                 }
             }
         };
@@ -1169,25 +1625,50 @@ fn ended(
     hub: &SessionHub,
     leaving: Option<String>,
     follow: &mut TerminalsFollow,
+    as_of: Option<u64>,
 ) -> Result<Edit, Error> {
     if let Some(why) = leaving {
         return Err(Error::Start(why));
     }
     match hub.daemon_state() {
         DaemonState::Gone { message, .. } => Err(Error::Start(message)),
-        DaemonState::Connected { .. } | DaemonState::Reconnecting { .. } => refollow(hub, follow),
+        DaemonState::Connected { .. } | DaemonState::Reconnecting { .. } => {
+            refollow(hub, follow, as_of)
+        }
     }
 }
 
 /// One refresh run for `key` on connection `conn` of place `generation`, repeated once per
 /// `Again`.
-fn run_refresh(shared: &Shared, key: &Target, hub: &SessionHub, generation: u64, conn: u64) {
-    while shared.refreshed(key, generation, conn, hub.client().terminals_follow()) {}
+fn run_refresh(
+    shared: &Shared,
+    key: &Target,
+    hub: &SessionHub,
+    generation: u64,
+    conn: u64,
+    mut as_of: u64,
+) {
+    while let Some(next_as_of) = shared.refreshed(
+        key,
+        generation,
+        conn,
+        hub.client().terminals_follow(),
+        as_of,
+    ) {
+        as_of = next_as_of;
+    }
 }
 
-fn refollow(hub: &SessionHub, follow: &mut TerminalsFollow) -> Result<Edit, Error> {
+fn refollow(
+    hub: &SessionHub,
+    follow: &mut TerminalsFollow,
+    as_of: Option<u64>,
+) -> Result<Edit, Error> {
     *follow = hub.client().terminals_follow()?;
-    Ok(Edit::Replace(follow.take_initial()))
+    Ok(Edit::Replace {
+        list: follow.take_initial(),
+        as_of,
+    })
 }
 
 fn run_job(shared: &Shared, key: &Target, job: Job) -> Outcome {
@@ -1202,12 +1683,38 @@ fn run_job(shared: &Shared, key: &Target, job: Job) -> Outcome {
                 .kill(&id)
                 .map_err(|err| format!("kill {id:?} in {}: {err}", label(key)))
         })),
-        Job::SetLabel { id, label: text } => Outcome::Ack(shared.live_hub(key).and_then(|hub| {
-            hub.client()
-                .set_label(&id, &text)
-                .map(|_| ())
-                .map_err(|err| format!("label {id:?} in {}: {err}", label(key)))
-        })),
+        Job::SetLabel {
+            id,
+            label: text,
+            generation,
+            conn,
+            ticket,
+        } => {
+            let res = shared
+                .live_hub_with_meta(key)
+                .and_then(|(hub, cur_gen, cur_conn)| {
+                    hub.client()
+                        .set_label(&id, &text)
+                        .map(|reply| (reply, cur_gen, cur_conn))
+                        .map_err(|err| format!("label {id:?} in {}: {err}", label(key)))
+                });
+            match res {
+                Ok((reply, cur_gen, cur_conn)) => {
+                    shared.complete_set_label(
+                        key,
+                        cur_gen,
+                        cur_conn,
+                        ticket,
+                        Ok((reply.id, reply.label)),
+                    );
+                    Outcome::Ack(Ok(()))
+                }
+                Err(err) => {
+                    shared.complete_set_label(key, generation, conn, ticket, Err(()));
+                    Outcome::Ack(Err(err))
+                }
+            }
+        }
         Job::Stop => Outcome::Ack(shared.live_hub(key).and_then(|hub| {
             hub.stop()
                 .map_err(|err| format!("stop {}: {err}", label(key)))
@@ -1378,7 +1885,7 @@ mod generation_tests {
         // Both places are on their first connection: only the generation tells them apart.
         sh.lock().places.get_mut(&key).unwrap().refresh = Refresh::Running;
         let failed = Err(Error::Start("the old refresh failed".into()));
-        assert!(!sh.refreshed(&key, old, 0, failed));
+        assert!(!sh.refreshed(&key, old, 0, failed, 0).is_some());
         assert!(sh.lock().places[&key].refresh == Refresh::Running);
         assert_eq!(state(&sh, &key), Some(NsState::Connecting));
         assert!(sh.go_down(&key, new, &err, None));
@@ -1394,7 +1901,7 @@ mod generation_tests {
         watch(&sh, &local, true, true);
         assert!(sh.lock().places[&local].pinned);
         assert!(sh.lock().places[&local].start_wanted);
-        assert_eq!(sh.begin_attempt(&local, gen), Some((1, true)));
+        assert_eq!(sh.begin_attempt(&local, gen), Some((1, true, 0)));
         // Consumed by begin_attempt.
         assert!(!sh.lock().places[&local].start_wanted);
 
@@ -1407,3 +1914,6 @@ mod generation_tests {
         assert!(!dir.shared.lock().places[&remote].start_wanted);
     }
 }
+
+#[cfg(test)]
+mod verify_directory;

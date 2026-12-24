@@ -1426,9 +1426,9 @@ fn new_terminal_spawn_predicts_slot_cells_and_floating_zoom_relayouts_bounds() {
 /// Combined 3-crate end-to-end test (`term-session` + `glyph-wm` + `glyph-host`, zero sleeps):
 /// `Super + =` (including key repeat!) updates `cell_size` immediately and sends `RESIZE` on EVERY
 /// step with zero debounce timer; `MockTermd115` delivers resized `CELLS (FULL)` + follow-up TUI
-/// redraw and Stage displays both live while IO `CREDIT` acks flow cleanly without GPU coupling.
+/// redraw and Stage displays both live while IO `FRAME_ACK`s flow cleanly without GPU coupling.
 #[test]
-fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_termd() {
+fn e2e_instant_live_font_zoom_updates_immediately_and_acks_frames_with_mock_termd() {
     let scratch = ShortScratch::new("e2e-zoom");
     let dir = private_dir("e2e-zoom");
     let wake = Arc::new(WakeSignal::default());
@@ -1492,7 +1492,7 @@ fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_te
         term_row0(a, sid) == "before-zoom"
     });
     assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
-    mock.expect_credit_at_least(handle, 1);
+    mock.expect_frame_ack_at_least(handle, 1);
     assert!(
         mock.try_next_resize().is_none(),
         "initial attach at matching slot size must send 0 resizes"
@@ -1546,9 +1546,9 @@ fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_te
         assert_eq!((scr.cols, scr.rows), (z2_c, z2_r));
     }
     assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
-    mock.expect_credit_at_least(handle, 1);
+    mock.expect_frame_ack_at_least(handle, 1);
 
-    // Follow-up TUI redraw delta displays immediately on the next tick and earns CREDIT on present.
+    // Follow-up TUI redraw delta displays immediately on the next tick and acks its window slot.
     mock.send_cells_sized_row0(handle, z2_c, z2_r, false, "tui-sigwinch");
     assert!(
         wake.wait_until(WAIT, || {
@@ -1559,7 +1559,7 @@ fn e2e_instant_live_font_zoom_updates_immediately_and_paces_credits_with_mock_te
         "timed out waiting for follow-up TUI redraw"
     );
     assert_eq!(app.present_output_for_test(out_id), Some(vec![win]));
-    mock.expect_credit_at_least(handle, 1);
+    mock.expect_frame_ack_at_least(handle, 1);
 }
 
 /// Combined end-to-end split-seam and floating drag test (`DragController` -> `WmState` ->

@@ -395,7 +395,7 @@ fn roundtrip_29(mode: SubscribeMode) {
     let cells = mode == SubscribeMode::Cells;
     if cells && !hub.welcome().paces_cells() {
         println!(
-            "SKIP cells round trip: g3d-termd {:?} does not stream cells by credit (protocol \
+            "SKIP cells round trip: g3d-termd {:?} does not support paced cells (protocol \
              1.15); set G3D_TERMD_BIN to one that does",
             hub.welcome().proto
         );

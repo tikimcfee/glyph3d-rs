@@ -193,7 +193,7 @@ swapchain never starves the other:
   `g3d-termd` (`>= [1, 15]`, refused with an upgrade error if older) paces `mode: cells`
   output with a per-handle token bucket (`Subscribe.pace_hz` / `Op::SetPace`, `1..=1000` Hz,
   burst `3.0`) and caps in-flight wire bytes with a small IO sliding window (`W = 3`, replenished
-  by `CREDIT(handle, count)`). `SessionWorker` unconditionally counts every non-`VIEW` `CELLS`
+  by `FRAME_ACK(handle, count)`). `SessionWorker` unconditionally counts every non-`VIEW` `CELLS`
   frame (including gap-wait or inbox-overflow drops, never `VIEW` frames) into an accumulating
   per-handle `AckQueue` on its own `term-session-ack` thread (never sharing `AsyncCmdQueue`),
   keeping the pipe full without touching the GPU loop.

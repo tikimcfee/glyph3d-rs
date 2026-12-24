@@ -118,8 +118,8 @@ pub fn welcome() -> Welcome {
 /// What the client sent that is not a normal subscribe/view reply, in the order the daemon read it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Sent {
-    /// A `CREDIT` frame: the handle, and the count it carried (`None` if malformed).
-    Credit(u32, Option<u16>),
+    /// A `FRAME_ACK` frame: the handle, and the count it carried (`None` if malformed).
+    FrameAck(u32, Option<u16>),
     /// An `INPUT` frame: the handle and the bytes.
     Input(u32, Vec<u8>),
     /// An `Op::SetPace` request: `(handle, all, hz)`.
@@ -133,7 +133,7 @@ pub enum Sent {
 pub struct Mock {
     writer: Arc<Mutex<UnixStream>>,
     pub release_slow: mpsc::Sender<()>,
-    /// Every `CREDIT` and `INPUT` frame read, in order.
+    /// Every `FRAME_ACK` and `INPUT` frame read, in order.
     pub sent: mpsc::Receiver<Sent>,
 }
 
@@ -196,7 +196,7 @@ impl Mock {
             while let Some(f) = read_frame(&mut s, &mut dec) {
                 if f.ty == ty::FRAME_ACK {
                     let _ =
-                        sent_tx.send(Sent::Credit(f.stream, frame::parse_frame_ack(&f.payload)));
+                        sent_tx.send(Sent::FrameAck(f.stream, frame::parse_frame_ack(&f.payload)));
                     continue;
                 }
                 if f.ty == ty::INPUT {

@@ -1677,6 +1677,40 @@ pub fn read_packet<R: Read>(r: &mut R) -> Result<RemotePacket, String> {
     }
 }
 
+/// Attempt to decode one length-prefixed [`RemotePacket`] from the front of `buf`, draining
+/// its exact wire bytes on success and returning `Ok(None)` when more bytes are needed.
+///
+/// Validates header length bounds immediately so corrupt frames fail fast without waiting for
+/// oversized buffers, and delegates full frame parsing to [`read_packet`].
+pub fn try_read_packet_from_buf(buf: &mut Vec<u8>) -> Result<Option<RemotePacket>, String> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let wire_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if wire_len == 0 {
+        return Err("empty remote packet (length 0)".to_owned());
+    }
+    if wire_len > MAX_REMOTE_PACKET_BYTES {
+        return Err(format!(
+            "remote packet size {wire_len} exceeds maximum {MAX_REMOTE_PACKET_BYTES}"
+        ));
+    }
+    if buf.len() >= 5 && buf[4] == WIRE_KIND_JSON && wire_len > MAX_REMOTE_JSON_BYTES {
+        return Err(format!(
+            "remote JSON packet size {wire_len} exceeds maximum {MAX_REMOTE_JSON_BYTES}"
+        ));
+    }
+    let Some(total) = 4usize.checked_add(wire_len) else {
+        return Err("remote packet size overflow".to_owned());
+    };
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let pkt = read_packet(&mut std::io::Cursor::new(&buf[..total]))?;
+    buf.drain(..total);
+    Ok(Some(pkt))
+}
+
 /// Validate a remote stream endpoint address (`host:port`, `unix:/path`, or `/path`).
 ///
 /// Unauthenticated TCP endpoints are restricted to loopback hosts (`localhost`, `127.0.0.0/8`,
@@ -2055,6 +2089,171 @@ struct OutboundState {
     closed: bool,
 }
 
+impl OutboundState {
+    fn push(&mut self, packet: RemotePacket) -> bool {
+        match packet {
+            RemotePacket::BatchAck {
+                last_batch_seq,
+                window,
+            } => {
+                if self.closed || self.close_requested {
+                    return false;
+                }
+                let prev_window = self.pending_batch_ack.and_then(|(_, w)| w);
+                self.pending_batch_ack = Some((last_batch_seq, window.or(prev_window)));
+                true
+            }
+            RemotePacket::Input { event } => {
+                if self.closed || self.close_requested {
+                    return false;
+                }
+                if matches!(event, SurfaceInput::PointerMotion { .. }) {
+                    if let Some(last) = self.input.back_mut() {
+                        if matches!(last, SurfaceInput::PointerMotion { .. }) {
+                            *last = event;
+                            return true;
+                        }
+                    }
+                }
+                if self.input.len() >= OUTBOUND_INPUT_CAP {
+                    // Never evict a queued key/button release while any non-release event can be
+                    // dropped instead; otherwise a backpressured burst can drop the release for an
+                    // already-sent press and permanently latch that key on the remote peer.
+                    let evict = self
+                        .input
+                        .iter()
+                        .position(|ev| matches!(ev, SurfaceInput::PointerMotion { .. }))
+                        .or_else(|| {
+                            self.input.iter().position(|ev| {
+                                matches!(
+                                    ev,
+                                    SurfaceInput::Scroll { .. }
+                                        | SurfaceInput::Key { repeat: true, .. }
+                                )
+                            })
+                        })
+                        .or_else(|| {
+                            self.input.iter().position(|ev| {
+                                !matches!(
+                                    ev,
+                                    SurfaceInput::Key { pressed: false, .. }
+                                        | SurfaceInput::PointerButton { pressed: false, .. }
+                                )
+                            })
+                        });
+                    if let Some(pos) = evict {
+                        self.input.remove(pos);
+                    } else {
+                        self.input.pop_front();
+                    }
+                }
+                self.input.push_back(event);
+                true
+            }
+            RemotePacket::Close => {
+                if self.closed {
+                    return false;
+                }
+                self.close_requested = true;
+                true
+            }
+            RemotePacket::Pong { nonce } => {
+                if self.closed || self.close_requested {
+                    return false;
+                }
+                // Coalesce pending Pongs while pushing the latest nonce at the back so Ping
+                // barrier ordering behind earlier control packets is preserved and a Ping flood
+                // under a stalled writer stays O(1).
+                self.control
+                    .retain(|p| !matches!(p, RemotePacket::Pong { .. }));
+                if self.control.len() >= OUTBOUND_CONTROL_CAP {
+                    if let Some(pos) = self
+                        .control
+                        .iter()
+                        .position(|p| matches!(p, RemotePacket::Ping { .. }))
+                    {
+                        self.control.remove(pos);
+                    } else {
+                        self.control.pop_front();
+                    }
+                }
+                self.control.push_back(RemotePacket::Pong { nonce });
+                true
+            }
+            other => {
+                if self.closed || self.close_requested {
+                    return false;
+                }
+                if self.control.len() >= OUTBOUND_CONTROL_CAP {
+                    let evicted = match &other {
+                        RemotePacket::Configure { .. } => self
+                            .control
+                            .iter()
+                            .position(|p| matches!(p, RemotePacket::Configure { .. })),
+                        RemotePacket::Visibility { .. } => self
+                            .control
+                            .iter()
+                            .position(|p| matches!(p, RemotePacket::Visibility { .. })),
+                        RemotePacket::SetPace { .. } => self
+                            .control
+                            .iter()
+                            .position(|p| matches!(p, RemotePacket::SetPace { .. })),
+                        RemotePacket::RequestFull { .. } => self
+                            .control
+                            .iter()
+                            .position(|p| matches!(p, RemotePacket::RequestFull { .. })),
+                        _ => None,
+                    }
+                    .or_else(|| {
+                        self.control.iter().position(|p| {
+                            matches!(p, RemotePacket::Pong { .. } | RemotePacket::Ping { .. })
+                        })
+                    });
+                    if let Some(pos) = evicted {
+                        self.control.remove(pos);
+                    } else {
+                        self.control.pop_front();
+                    }
+                }
+                self.control.push_back(other);
+                true
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_batch_ack.is_some()
+            || !self.control.is_empty()
+            || !self.input.is_empty()
+            || self.close_requested
+    }
+
+    fn try_pop(&mut self) -> Option<RemotePacket> {
+        if let Some((last_batch_seq, window)) = self.pending_batch_ack.take() {
+            return Some(RemotePacket::BatchAck {
+                last_batch_seq,
+                window,
+            });
+        }
+        if let Some(ctrl) = self.control.pop_front() {
+            return Some(ctrl);
+        }
+        if let Some(ev) = self.input.pop_front() {
+            return Some(RemotePacket::Input { event: ev });
+        }
+        if self.close_requested {
+            self.close_requested = false;
+            self.closed = true;
+            return Some(RemotePacket::Close);
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 struct OutboundChannel {
     state: Mutex<OutboundState>,
@@ -2063,139 +2262,15 @@ struct OutboundChannel {
 
 impl OutboundChannel {
     fn push(&self, packet: RemotePacket) -> bool {
-        match packet {
-            RemotePacket::BatchAck {
-                last_batch_seq,
-                window,
-            } => {
-                let mut q = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if q.closed || q.close_requested {
-                    return false;
-                }
-                let prev_window = q.pending_batch_ack.and_then(|(_, w)| w);
-                q.pending_batch_ack = Some((last_batch_seq, window.or(prev_window)));
-                self.ready.notify_one();
-                true
-            }
-            RemotePacket::Input { event } => {
-                let mut q = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if q.closed || q.close_requested {
-                    return false;
-                }
-                if matches!(event, SurfaceInput::PointerMotion { .. }) {
-                    if let Some(last) = q.input.back_mut() {
-                        if matches!(last, SurfaceInput::PointerMotion { .. }) {
-                            *last = event;
-                            self.ready.notify_one();
-                            return true;
-                        }
-                    }
-                }
-                if q.input.len() >= OUTBOUND_INPUT_CAP {
-                    if let Some(pos) = q
-                        .input
-                        .iter()
-                        .position(|ev| matches!(ev, SurfaceInput::PointerMotion { .. }))
-                    {
-                        q.input.remove(pos);
-                    } else {
-                        q.input.pop_front();
-                    }
-                }
-                q.input.push_back(event);
-                self.ready.notify_one();
-                true
-            }
-            RemotePacket::Close => {
-                let mut q = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if q.closed {
-                    return false;
-                }
-                q.close_requested = true;
-                self.ready.notify_one();
-                true
-            }
-            RemotePacket::Pong { nonce } => {
-                let mut q = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if q.closed || q.close_requested {
-                    return false;
-                }
-                // Coalesce pending Pongs while pushing the latest nonce at the back so Ping
-                // barrier ordering behind earlier control packets is preserved and a Ping flood
-                // under a stalled writer stays O(1).
-                q.control
-                    .retain(|p| !matches!(p, RemotePacket::Pong { .. }));
-                if q.control.len() >= OUTBOUND_CONTROL_CAP {
-                    if let Some(pos) = q
-                        .control
-                        .iter()
-                        .position(|p| matches!(p, RemotePacket::Ping { .. }))
-                    {
-                        q.control.remove(pos);
-                    } else {
-                        q.control.pop_front();
-                    }
-                }
-                q.control.push_back(RemotePacket::Pong { nonce });
-                self.ready.notify_one();
-                true
-            }
-            other => {
-                let mut q = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if q.closed || q.close_requested {
-                    return false;
-                }
-                if q.control.len() >= OUTBOUND_CONTROL_CAP {
-                    let evicted = match &other {
-                        RemotePacket::Configure { .. } => q
-                            .control
-                            .iter()
-                            .position(|p| matches!(p, RemotePacket::Configure { .. })),
-                        RemotePacket::Visibility { .. } => q
-                            .control
-                            .iter()
-                            .position(|p| matches!(p, RemotePacket::Visibility { .. })),
-                        RemotePacket::SetPace { .. } => q
-                            .control
-                            .iter()
-                            .position(|p| matches!(p, RemotePacket::SetPace { .. })),
-                        RemotePacket::RequestFull { .. } => q
-                            .control
-                            .iter()
-                            .position(|p| matches!(p, RemotePacket::RequestFull { .. })),
-                        _ => None,
-                    }
-                    .or_else(|| {
-                        q.control.iter().position(|p| {
-                            matches!(p, RemotePacket::Pong { .. } | RemotePacket::Ping { .. })
-                        })
-                    });
-                    if let Some(pos) = evicted {
-                        q.control.remove(pos);
-                    } else {
-                        q.control.pop_front();
-                    }
-                }
-                q.control.push_back(other);
-                self.ready.notify_one();
-                true
-            }
+        let mut q = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let accepted = q.push(packet);
+        if accepted {
+            self.ready.notify_one();
         }
+        accepted
     }
 
     fn close(&self) {
@@ -2203,7 +2278,7 @@ impl OutboundChannel {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.closed = true;
+        q.close();
         self.ready.notify_all();
     }
 
@@ -2213,22 +2288,8 @@ impl OutboundChannel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some((last_batch_seq, window)) = q.pending_batch_ack.take() {
-                return Some(RemotePacket::BatchAck {
-                    last_batch_seq,
-                    window,
-                });
-            }
-            if let Some(ctrl) = q.control.pop_front() {
-                return Some(ctrl);
-            }
-            if let Some(ev) = q.input.pop_front() {
-                return Some(RemotePacket::Input { event: ev });
-            }
-            if q.close_requested {
-                q.close_requested = false;
-                q.closed = true;
-                return Some(RemotePacket::Close);
+            if let Some(pkt) = q.try_pop() {
+                return Some(pkt);
             }
             if q.closed {
                 return None;
@@ -2251,28 +2312,336 @@ impl OutboundChannel {
 
     #[cfg(test)]
     fn try_pop(&self) -> Option<RemotePacket> {
-        let mut q = self
-            .state
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((last_batch_seq, window)) = q.pending_batch_ack.take() {
-            return Some(RemotePacket::BatchAck {
-                last_batch_seq,
-                window,
-            });
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_pop()
+    }
+}
+
+/// Transport half-close/full-close action requested by [`OutboundTxFramer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxShutdown {
+    Write,
+    Both,
+}
+
+/// Shared outbound close/shutdown side effects emitted by [`OutboundTxFramer`] for both
+/// `writer_loop` and [`RemoteStreamEndpoint`].
+#[derive(Debug, PartialEq, Eq)]
+struct OutboundTxEffects {
+    mark_closed: bool,
+    close_outbound: bool,
+    shutdown: Option<TxShutdown>,
+    emit_closed: Option<String>,
+}
+
+/// Outcome of staging the next outbound packet in [`OutboundTxFramer`].
+#[derive(Debug, PartialEq, Eq)]
+enum OutboundTxStep {
+    /// Framed bytes are staged and ready in [`OutboundTxFramer::buffered`].
+    WriteReady,
+    /// Outbound queue currently has no pending packets.
+    Idle,
+    /// Outbound transmission must stop after applying these state transitions.
+    Stop(OutboundTxEffects),
+}
+
+/// Shared sans-IO outbound framing and close state machine used by both production `writer_loop`
+/// and [`RemoteStreamEndpoint`].
+///
+/// Guarantees that packet framing, `DroppedPacket` handling (including dropped `Close`), `Close`
+/// write half-close signaling, and transport I/O error close-and-emit-once decisions execute one
+/// identical code path across threaded and sans-IO drivers.
+#[derive(Default)]
+struct OutboundTxFramer {
+    buf: Vec<u8>,
+    offset: usize,
+    is_close: bool,
+    shutdown_write_pending: bool,
+}
+
+impl OutboundTxFramer {
+    fn has_buffered(&self) -> bool {
+        self.offset < self.buf.len()
+    }
+
+    fn buffered(&self) -> Option<&[u8]> {
+        (self.offset < self.buf.len()).then(|| &self.buf[self.offset..])
+    }
+
+    fn reset_frame(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > 256 * 1024 {
+            self.buf.shrink_to(64 * 1024);
         }
-        if let Some(ctrl) = q.control.pop_front() {
-            return Some(ctrl);
+        self.offset = 0;
+        self.is_close = false;
+    }
+
+    fn prepare_tx<P, L>(&mut self, pop_next: P, on_dropped: L) -> OutboundTxStep
+    where
+        P: FnMut() -> Option<RemotePacket>,
+        L: FnMut(&str),
+    {
+        self.prepare_tx_with(pop_next, write_packet_inner, on_dropped)
+    }
+
+    fn prepare_tx_with<P, E, L>(
+        &mut self,
+        mut pop_next: P,
+        mut encode: E,
+        mut on_dropped: L,
+    ) -> OutboundTxStep
+    where
+        P: FnMut() -> Option<RemotePacket>,
+        E: FnMut(&mut Vec<u8>, &RemotePacket) -> Result<(), WritePacketError>,
+        L: FnMut(&str),
+    {
+        if self.has_buffered() {
+            return OutboundTxStep::WriteReady;
         }
-        if let Some(ev) = q.input.pop_front() {
-            return Some(RemotePacket::Input { event: ev });
+        self.reset_frame();
+        while let Some(packet) = pop_next() {
+            let is_close = matches!(packet, RemotePacket::Close);
+            match encode(&mut self.buf, &packet) {
+                Ok(()) => {
+                    self.is_close = is_close;
+                    return OutboundTxStep::WriteReady;
+                }
+                Err(WritePacketError::DroppedPacket(msg)) => {
+                    self.reset_frame();
+                    on_dropped(&msg);
+                    if is_close {
+                        self.shutdown_write_pending = true;
+                        return OutboundTxStep::Stop(OutboundTxEffects {
+                            mark_closed: true,
+                            close_outbound: true,
+                            shutdown: Some(TxShutdown::Write),
+                            emit_closed: None,
+                        });
+                    }
+                }
+                Err(WritePacketError::Io(err)) => {
+                    self.is_close = is_close;
+                    return OutboundTxStep::Stop(self.on_io_error(err));
+                }
+            }
         }
-        if q.close_requested {
-            q.close_requested = false;
-            q.closed = true;
-            return Some(RemotePacket::Close);
+        OutboundTxStep::Idle
+    }
+
+    fn advance(&mut self, written: usize) -> Option<OutboundTxEffects> {
+        self.offset = self.offset.saturating_add(written).min(self.buf.len());
+        if self.offset >= self.buf.len() {
+            let finished_close = self.is_close;
+            self.reset_frame();
+            if finished_close {
+                self.shutdown_write_pending = true;
+                return Some(OutboundTxEffects {
+                    mark_closed: false,
+                    close_outbound: false,
+                    shutdown: Some(TxShutdown::Write),
+                    emit_closed: None,
+                });
+            }
         }
         None
+    }
+
+    fn on_io_error(&mut self, err: String) -> OutboundTxEffects {
+        let was_close = self.is_close;
+        self.reset_frame();
+        OutboundTxEffects {
+            mark_closed: true,
+            close_outbound: true,
+            shutdown: Some(TxShutdown::Both),
+            emit_closed: (!was_close).then_some(err),
+        }
+    }
+
+    fn take_shutdown_write(&mut self) -> bool {
+        std::mem::take(&mut self.shutdown_write_pending)
+    }
+}
+
+/// Sans-IO protocol driver sharing [`RemoteStreamClient`]'s production protocol components without
+/// spawning OS threads or owning OS sockets.
+///
+/// Directly shares `OutboundState`, `OutboundTxFramer`, `RemoteEventQueue`, the wire codec
+/// (`write_packet_inner` / `read_packet` / `decode_tile_batch`), `decode_inbound_packet`, and
+/// `apply_decoded_inbound` with [`RemoteStreamClient`].
+///
+/// Used by deterministic `SimNet` verification suites to drive real `RemoteStreamProvider` and
+/// real `glyph-port` wire framing through partial I/O, `WouldBlock`, partitions, half-close, and
+/// abrupt resets.
+pub struct RemoteStreamEndpoint {
+    outbound: OutboundState,
+    tx: OutboundTxFramer,
+    events: RemoteEventQueue,
+    rx_buf: Vec<u8>,
+    max_dim: u32,
+    closed: bool,
+    closed_emitted: bool,
+}
+
+impl Default for RemoteStreamEndpoint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RemoteStreamEndpoint {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            outbound: OutboundState::default(),
+            tx: OutboundTxFramer::default(),
+            events: RemoteEventQueue::default(),
+            rx_buf: Vec::new(),
+            max_dim: MAX_RING_DIM,
+            closed: false,
+            closed_emitted: false,
+        }
+    }
+
+    /// Record transport connect completion, queueing [`RemoteStreamEvent::Connected`].
+    pub fn on_connected(&mut self) {
+        if !self.closed {
+            self.events.push_event(RemoteStreamEvent::Connected);
+        }
+    }
+
+    /// Queue any [`RemotePacket`] through the production outbound priority queue.
+    pub fn send(&mut self, packet: RemotePacket) -> bool {
+        self.outbound.push(packet)
+    }
+
+    /// Drain all decoded [`RemoteStreamEvent`]s received since the last drain.
+    pub fn drain_events(&mut self) -> Vec<RemoteStreamEvent> {
+        self.events.drain()
+    }
+
+    #[must_use]
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    #[must_use]
+    pub fn has_pending_tx(&self) -> bool {
+        !self.closed && (self.tx.has_buffered() || self.outbound.has_pending())
+    }
+
+    fn apply_tx_effects(&mut self, effects: OutboundTxEffects) -> bool {
+        if effects.mark_closed {
+            self.closed = true;
+        }
+        if effects.close_outbound {
+            self.outbound.close();
+        }
+        if let Some(reason) = effects.emit_closed {
+            self.emit_closed_once(Some(reason));
+        }
+        matches!(effects.shutdown, Some(TxShutdown::Write))
+    }
+
+    /// Return the next unsent framed byte slice from the outbound queue via the shared
+    /// `OutboundTxFramer` state machine.
+    pub fn next_tx_bytes(&mut self) -> Option<&[u8]> {
+        if self.closed {
+            return None;
+        }
+        match self.tx.prepare_tx(|| self.outbound.try_pop(), |_| {}) {
+            OutboundTxStep::WriteReady => self.tx.buffered(),
+            OutboundTxStep::Idle => None,
+            OutboundTxStep::Stop(effects) => {
+                let _ = self.apply_tx_effects(effects);
+                None
+            }
+        }
+    }
+
+    /// Consume any pending half-close (`Shutdown::Write`) request raised when a `Close` frame
+    /// finishes transmitting or is dropped during framing.
+    pub fn take_shutdown_write(&mut self) -> bool {
+        self.tx.take_shutdown_write()
+    }
+
+    /// Advance outbound byte progress after a partial or full nonblocking write.
+    ///
+    /// Returns `true` when a [`RemotePacket::Close`] frame just finished transmitting so the
+    /// transport driver can half-close its write side (`shutdown_write`).
+    pub fn advance_tx(&mut self, written: usize) -> bool {
+        if let Some(effects) = self.tx.advance(written) {
+            let _ = self.tx.take_shutdown_write();
+            return self.apply_tx_effects(effects);
+        }
+        false
+    }
+
+    /// Handle a fatal outbound transport I/O error (`ConnectionReset`, `BrokenPipe`, etc.).
+    pub fn on_tx_io_error(&mut self, err: String) {
+        let effects = self.tx.on_io_error(err);
+        let _ = self.apply_tx_effects(effects);
+    }
+
+    /// Feed newly read raw wire bytes from the transport and advance protocol state.
+    pub fn on_rx_bytes(&mut self, bytes: &[u8]) {
+        if self.closed || bytes.is_empty() {
+            return;
+        }
+        self.rx_buf.extend_from_slice(bytes);
+        loop {
+            match try_read_packet_from_buf(&mut self.rx_buf) {
+                Ok(Some(packet)) => match decode_inbound_packet(packet, &mut self.max_dim) {
+                    Ok(decoded) => {
+                        let action = apply_decoded_inbound(decoded, &mut self.events);
+                        if let Some(reply) = action.reply {
+                            let _ = self.outbound.push(reply);
+                        }
+                        if action.close {
+                            self.close_from_rx(None);
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        self.close_from_rx(Some(err));
+                        break;
+                    }
+                },
+                Ok(None) => break,
+                Err(err) => {
+                    self.close_from_rx(Some(err));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Handle clean peer EOF on the read side (`recv` returned 0 bytes).
+    pub fn on_rx_eof(&mut self) {
+        let reason =
+            (!self.rx_buf.is_empty()).then(|| "unexpected EOF mid-remote-packet".to_owned());
+        self.close_from_rx(reason);
+    }
+
+    /// Handle a fatal read-side transport error (`ConnectionReset`, etc.).
+    pub fn on_rx_error(&mut self, err: String) {
+        self.close_from_rx(Some(err));
+    }
+
+    fn close_from_rx(&mut self, reason: Option<String>) {
+        self.closed = true;
+        self.tx.reset_frame();
+        self.outbound.close();
+        self.emit_closed_once(reason);
+    }
+
+    fn emit_closed_once(&mut self, reason: Option<String>) {
+        if !self.closed_emitted {
+            self.closed_emitted = true;
+            self.events.push_event(RemoteStreamEvent::Closed { reason });
+        }
     }
 }
 
@@ -2321,6 +2690,16 @@ impl RemoteStreamClient {
         let events = Arc::new((Mutex::new(RemoteEventQueue::default()), Condvar::new()));
         let outbound = Arc::new(OutboundChannel::default());
 
+        // Queue `Connected` before spawning I/O threads so an immediate peer reset/EOF on the
+        // writer or reader thread can never enqueue `Closed` ahead of `Connected`.
+        {
+            let mut q = events
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push_event(RemoteStreamEvent::Connected);
+        }
+
         let shutdown_w = Arc::clone(&shutdown);
         let closed_w = Arc::clone(&closed);
         let closed_emitted_w = Arc::clone(&closed_emitted);
@@ -2342,7 +2721,8 @@ impl RemoteStreamClient {
             })
             .map_err(|e| format!("failed spawning remote stream writer thread: {e}"))?;
 
-        push_remote_event(&events, RemoteStreamEvent::Connected, &*wake);
+        wake();
+        events.1.notify_one();
 
         let shutdown_r = Arc::clone(&shutdown);
         let closed_r = Arc::clone(&closed);
@@ -2486,6 +2866,10 @@ impl RemoteStreamClient {
                     *guard = Some(transport);
                 }
 
+                // Emit `Connected` before spawning the writer thread so an immediate write failure
+                // can never enqueue `Closed` ahead of `Connected`.
+                push_remote_event(&events_bg, RemoteStreamEvent::Connected, &*wake);
+
                 let shutdown_w = Arc::clone(&shutdown_bg);
                 let closed_w = Arc::clone(&closed_bg);
                 let closed_emitted_w = Arc::clone(&closed_emitted_bg);
@@ -2507,7 +2891,6 @@ impl RemoteStreamClient {
                     })
                     .ok();
 
-                push_remote_event(&events_bg, RemoteStreamEvent::Connected, &*wake);
                 reader_loop(
                     read_transport,
                     shutdown_bg,
@@ -2674,6 +3057,41 @@ fn emit_closed_once(
     }
 }
 
+struct WriterIo<'a> {
+    transport: &'a mut RemoteTransport,
+    shutdown: &'a AtomicBool,
+    closed: &'a AtomicBool,
+    closed_emitted: &'a AtomicBool,
+    events: &'a (Mutex<RemoteEventQueue>, Condvar),
+    outbound: &'a OutboundChannel,
+    wake: &'a (dyn Fn() + Send + Sync),
+}
+
+fn apply_writer_effects(io: &mut WriterIo<'_>, effects: OutboundTxEffects) {
+    if effects.mark_closed {
+        io.closed.store(true, Ordering::Release);
+    }
+    if effects.close_outbound {
+        io.outbound.close();
+    }
+    if let Some(reason) = effects.emit_closed {
+        emit_closed_once(
+            io.shutdown,
+            io.closed_emitted,
+            io.events,
+            io.wake,
+            Some(reason),
+        );
+    }
+    if let Some(how) = effects.shutdown {
+        let how = match how {
+            TxShutdown::Write => Shutdown::Write,
+            TxShutdown::Both => Shutdown::Both,
+        };
+        let _ = io.transport.shutdown(how);
+    }
+}
+
 fn writer_loop(
     write_transport: &mut RemoteTransport,
     shutdown: &AtomicBool,
@@ -2683,34 +3101,56 @@ fn writer_loop(
     outbound: &OutboundChannel,
     wake: &(dyn Fn() + Send + Sync),
 ) {
-    while let Some(packet) = outbound.pop() {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let is_close = matches!(packet, RemotePacket::Close);
-        match write_packet_inner(write_transport, &packet) {
-            Ok(()) => {
-                if is_close {
-                    let _ = write_transport.shutdown(Shutdown::Write);
-                    break;
-                }
-            }
-            Err(WritePacketError::DroppedPacket(msg)) => {
+    let mut io = WriterIo {
+        transport: write_transport,
+        shutdown,
+        closed,
+        closed_emitted,
+        events,
+        outbound,
+        wake,
+    };
+    let mut framer = OutboundTxFramer::default();
+    loop {
+        let step = framer.prepare_tx(
+            || {
+                let packet = io.outbound.pop()?;
+                (!io.shutdown.load(Ordering::Acquire)).then_some(packet)
+            },
+            |msg| {
                 // Oversized or unserializable outbound control packet (e.g. > 64 KiB paste):
                 // no bytes were written, so drop & log without wedging or closing the stream.
                 eprintln!("glyph-port: dropping outbound remote packet: {msg}");
-                if is_close {
-                    let _ = write_transport.shutdown(Shutdown::Write);
+            },
+        );
+        match step {
+            OutboundTxStep::Idle => break,
+            OutboundTxStep::Stop(effects) => {
+                let _ = framer.take_shutdown_write();
+                apply_writer_effects(&mut io, effects);
+                break;
+            }
+            OutboundTxStep::WriteReady => {}
+        }
+
+        let write_res = {
+            let bytes = framer.buffered().unwrap_or(&[]);
+            io.transport
+                .write_all(bytes)
+                .and_then(|()| io.transport.flush())
+                .map(|()| bytes.len())
+        };
+        match write_res {
+            Ok(written) => {
+                if let Some(effects) = framer.advance(written) {
+                    let _ = framer.take_shutdown_write();
+                    apply_writer_effects(&mut io, effects);
                     break;
                 }
             }
-            Err(WritePacketError::Io(err)) => {
-                let _ = write_transport.shutdown(Shutdown::Both);
-                closed.store(true, Ordering::Release);
-                outbound.close();
-                if !is_close {
-                    emit_closed_once(shutdown, closed_emitted, events, wake, Some(err));
-                }
+            Err(e) => {
+                let effects = framer.on_io_error(format!("failed writing remote packet: {e}"));
+                apply_writer_effects(&mut io, effects);
                 break;
             }
         }
@@ -2733,6 +3173,136 @@ fn push_remote_event(
     events.1.notify_one();
 }
 
+enum DecodedInbound {
+    Hello {
+        version: u32,
+        meta: SurfaceMeta,
+        inflight_window: u16,
+        max_dim: u32,
+    },
+    Batch(PixelBatch),
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
+    Close,
+    Ignore,
+}
+
+fn decode_inbound_packet(
+    packet: RemotePacket,
+    max_dim: &mut u32,
+) -> Result<DecodedInbound, String> {
+    match packet {
+        RemotePacket::Hello {
+            version,
+            meta,
+            inflight_window,
+            max_dim: peer_max_dim,
+        } => {
+            if version != REMOTE_PROTOCOL_VERSION {
+                return Err(format!(
+                    "unsupported remote protocol version {version} (expected {REMOTE_PROTOCOL_VERSION})"
+                ));
+            }
+            if peer_max_dim > 0 {
+                *max_dim = peer_max_dim.min(MAX_RING_DIM);
+            }
+            Ok(DecodedInbound::Hello {
+                version,
+                meta,
+                inflight_window,
+                max_dim: *max_dim,
+            })
+        }
+        RemotePacket::TileBatch(batch) => {
+            decode_tile_batch(batch, *max_dim).map(DecodedInbound::Batch)
+        }
+        RemotePacket::Ping { nonce } => Ok(DecodedInbound::Ping { nonce }),
+        RemotePacket::Pong { nonce } => Ok(DecodedInbound::Pong { nonce }),
+        RemotePacket::Close => Ok(DecodedInbound::Close),
+        RemotePacket::Configure { .. }
+        | RemotePacket::BatchAck { .. }
+        | RemotePacket::Visibility { .. }
+        | RemotePacket::SetPace { .. }
+        | RemotePacket::RequestFull { .. }
+        | RemotePacket::Input { .. } => Ok(DecodedInbound::Ignore),
+    }
+}
+
+struct InboundAction {
+    wake: bool,
+    reply: Option<RemotePacket>,
+    close: bool,
+}
+
+fn apply_decoded_inbound(decoded: DecodedInbound, events: &mut RemoteEventQueue) -> InboundAction {
+    match decoded {
+        DecodedInbound::Hello {
+            version,
+            meta,
+            inflight_window,
+            max_dim,
+        } => {
+            events.push_event(RemoteStreamEvent::Hello {
+                version,
+                meta,
+                inflight_window,
+                max_dim,
+            });
+            InboundAction {
+                wake: true,
+                reply: None,
+                close: false,
+            }
+        }
+        DecodedInbound::Batch(batch) => match events.push_batch(batch) {
+            PushBatchOutcome::Queued => InboundAction {
+                wake: true,
+                reply: None,
+                close: false,
+            },
+            PushBatchOutcome::DroppedAwaitingFull => InboundAction {
+                wake: false,
+                reply: None,
+                close: false,
+            },
+            PushBatchOutcome::OverflowRequestFull => InboundAction {
+                wake: false,
+                reply: Some(RemotePacket::RequestFull {
+                    reason: "mailbox_overflow".to_owned(),
+                }),
+                close: false,
+            },
+        },
+        DecodedInbound::Ping { nonce } => InboundAction {
+            wake: false,
+            reply: Some(RemotePacket::Pong { nonce }),
+            close: false,
+        },
+        DecodedInbound::Pong { nonce } => {
+            events.push_event(RemoteStreamEvent::Pong { nonce });
+            InboundAction {
+                wake: true,
+                reply: None,
+                close: false,
+            }
+        }
+        DecodedInbound::Close => InboundAction {
+            wake: false,
+            reply: None,
+            close: true,
+        },
+        DecodedInbound::Ignore => InboundAction {
+            wake: false,
+            reply: None,
+            close: false,
+        },
+    }
+}
+
 fn reader_loop(
     transport: RemoteTransport,
     shutdown: Arc<AtomicBool>,
@@ -2752,79 +3322,35 @@ fn reader_loop(
         if shutdown.load(Ordering::Acquire) {
             break None;
         }
-        match read_packet(&mut reader) {
-            Ok(RemotePacket::Hello {
-                version,
-                meta,
-                inflight_window,
-                max_dim: peer_max_dim,
-            }) => {
-                if version != REMOTE_PROTOCOL_VERSION {
-                    break Some(format!(
-                        "unsupported remote protocol version {version} (expected {REMOTE_PROTOCOL_VERSION})"
-                    ));
-                }
-                if peer_max_dim > 0 {
-                    max_dim = peer_max_dim.min(MAX_RING_DIM);
-                }
-                push_remote_event(
-                    &events,
-                    RemoteStreamEvent::Hello {
-                        version,
-                        meta,
-                        inflight_window,
-                        max_dim,
-                    },
-                    &*wake,
-                );
-            }
-            Ok(RemotePacket::TileBatch(batch)) => match decode_tile_batch(batch, max_dim) {
-                Ok(decoded) => {
-                    let outcome = {
-                        let mut q = events
-                            .0
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        q.push_batch(decoded)
-                    };
-                    match outcome {
-                        PushBatchOutcome::Queued => {
-                            wake();
-                            events.1.notify_one();
-                        }
-                        PushBatchOutcome::DroppedAwaitingFull => {}
-                        PushBatchOutcome::OverflowRequestFull => {
-                            let _ = outbound.push(RemotePacket::RequestFull {
-                                reason: "mailbox_overflow".to_owned(),
-                            });
-                        }
-                    }
-                }
-                Err(err) => break Some(err),
-            },
-            Ok(RemotePacket::Ping { nonce }) => {
-                let _ = outbound.push(RemotePacket::Pong { nonce });
-            }
-            Ok(RemotePacket::Pong { nonce }) => {
-                push_remote_event(&events, RemoteStreamEvent::Pong { nonce }, &*wake);
-            }
-            Ok(RemotePacket::Close) => {
-                break None;
-            }
-            Ok(
-                RemotePacket::Configure { .. }
-                | RemotePacket::BatchAck { .. }
-                | RemotePacket::Visibility { .. }
-                | RemotePacket::SetPace { .. }
-                | RemotePacket::RequestFull { .. }
-                | RemotePacket::Input { .. },
-            ) => {}
+        let packet = match read_packet(&mut reader) {
+            Ok(p) => p,
             Err(err) => {
                 if shutdown.load(Ordering::Acquire) {
                     break None;
                 }
                 break Some(err);
             }
+        };
+        let decoded = match decode_inbound_packet(packet, &mut max_dim) {
+            Ok(d) => d,
+            Err(err) => break Some(err),
+        };
+        let action = {
+            let mut q = events
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            apply_decoded_inbound(decoded, &mut q)
+        };
+        if let Some(reply) = action.reply {
+            let _ = outbound.push(reply);
+        }
+        if action.wake {
+            wake();
+            events.1.notify_one();
+        }
+        if action.close {
+            break None;
         }
     };
 
@@ -4521,5 +5047,563 @@ mod tests {
         )
         .expect("huge scale clamped");
         assert_eq!(huge_scale.scale_fp8, MAX_SCALE_FP8);
+    }
+
+    /// Promise: queued `Key { pressed: false }` releases are never evicted when `OutboundChannel`
+    /// saturates past `OUTBOUND_INPUT_CAP` with `Scroll`, key repeats, or non-repeat key presses.
+    #[test]
+    fn outbound_input_queue_preserves_key_releases_under_saturation() {
+        let release_a = SurfaceInput::Key {
+            key: "a".to_owned(),
+            code: Some("KeyA".to_owned()),
+            text: None,
+            pressed: false,
+            repeat: false,
+            mods: Modifiers::default(),
+        };
+
+        let ch = OutboundChannel::default();
+        assert!(ch.push(RemotePacket::Input {
+            event: release_a.clone(),
+        }));
+        for i in 0..OUTBOUND_INPUT_CAP + 40 {
+            let ev = match i % 3 {
+                0 => SurfaceInput::Scroll {
+                    dx: 0.0,
+                    dy: i as f32,
+                    x: 1.0,
+                    y: 1.0,
+                    mods: Modifiers::default(),
+                },
+                1 => SurfaceInput::Key {
+                    key: "b".to_owned(),
+                    code: Some("KeyB".to_owned()),
+                    text: Some("b".to_owned()),
+                    pressed: true,
+                    repeat: true,
+                    mods: Modifiers::default(),
+                },
+                _ => SurfaceInput::Key {
+                    key: "c".to_owned(),
+                    code: Some("KeyC".to_owned()),
+                    text: Some("c".to_owned()),
+                    pressed: true,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                },
+            };
+            assert!(ch.push(RemotePacket::Input { event: ev }));
+        }
+
+        let mut drained = Vec::new();
+        while let Some(pkt) = ch.try_pop() {
+            drained.push(pkt);
+        }
+        assert_eq!(drained.len(), OUTBOUND_INPUT_CAP);
+        assert!(
+            drained.contains(&RemotePacket::Input { event: release_a }),
+            "KeyA release must survive > OUTBOUND_INPUT_CAP discrete input saturation"
+        );
+    }
+
+    /// Promise: sans-IO [`RemoteStreamEndpoint`] handles 1-byte-at-a-time wire framing,
+    /// `Ping -> Pong` replies, `Close` flush ordering, and clean EOF identically to the threaded
+    /// client.
+    #[test]
+    fn remote_stream_endpoint_roundtrips_byte_by_byte_framing_ping_pong_and_close() {
+        let mut ep = RemoteStreamEndpoint::new();
+        ep.on_connected();
+
+        let mut incoming = Vec::new();
+        write_packet(
+            &mut incoming,
+            &RemotePacket::Hello {
+                version: REMOTE_PROTOCOL_VERSION,
+                meta: SurfaceMeta {
+                    title: "sans-io".to_owned(),
+                    ..SurfaceMeta::default()
+                },
+                inflight_window: DEFAULT_INFLIGHT_WINDOW_DESKTOP,
+                max_dim: MAX_RING_DIM,
+            },
+        )
+        .expect("encode Hello");
+        write_packet(&mut incoming, &RemotePacket::Ping { nonce: 77 }).expect("encode Ping");
+        for byte in incoming {
+            ep.on_rx_bytes(&[byte]);
+        }
+
+        let events = ep.drain_events();
+        assert!(matches!(events.first(), Some(RemoteStreamEvent::Connected)));
+        assert!(events.iter().any(
+            |ev| matches!(ev, RemoteStreamEvent::Hello { meta, .. } if meta.title == "sans-io")
+        ));
+
+        assert!(ep.send(RemotePacket::Close));
+        let mut wire_out = Vec::new();
+        let mut saw_close_done = false;
+        while let Some(chunk) = ep.next_tx_bytes() {
+            let b = chunk[0];
+            wire_out.push(b);
+            if ep.advance_tx(1) {
+                saw_close_done = true;
+            }
+        }
+        assert!(
+            saw_close_done,
+            "advancing past Close must signal shutdown_write"
+        );
+
+        let mut decoded = Vec::new();
+        while let Some(pkt) = try_read_packet_from_buf(&mut wire_out).expect("decode outbound") {
+            decoded.push(pkt);
+        }
+        assert_eq!(
+            decoded,
+            vec![RemotePacket::Pong { nonce: 77 }, RemotePacket::Close]
+        );
+
+        ep.on_rx_eof();
+        assert!(ep.is_closed());
+        assert_eq!(
+            ep.drain_events(),
+            vec![RemoteStreamEvent::Closed { reason: None }]
+        );
+    }
+
+    /// Promise (tier 3): saturating `OutboundState` past `OUTBOUND_INPUT_CAP` with ONLY plain
+    /// non-repeat key presses (`pressed: true, repeat: false`; no `PointerMotion`, `Scroll`, or
+    /// repeats) evicts an older plain press and NEVER evicts a queued key release.
+    #[test]
+    fn outbound_input_queue_tier3_evicts_plain_key_press_before_key_release() {
+        let release_a = SurfaceInput::Key {
+            key: "a".to_owned(),
+            code: Some("KeyA".to_owned()),
+            text: None,
+            pressed: false,
+            repeat: false,
+            mods: Modifiers::default(),
+        };
+
+        let ch = OutboundChannel::default();
+        assert!(ch.push(RemotePacket::Input {
+            event: release_a.clone(),
+        }));
+        for i in 0..(OUTBOUND_INPUT_CAP + 40) {
+            assert!(ch.push(RemotePacket::Input {
+                event: SurfaceInput::Key {
+                    key: format!("k{i}"),
+                    code: Some(format!("Key{i}")),
+                    text: Some("x".to_owned()),
+                    pressed: true,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                },
+            }));
+        }
+
+        let mut drained = Vec::new();
+        while let Some(pkt) = ch.try_pop() {
+            drained.push(pkt);
+        }
+        assert_eq!(drained.len(), OUTBOUND_INPUT_CAP);
+        assert_eq!(
+            drained.first(),
+            Some(&RemotePacket::Input { event: release_a }),
+            "tier-3 eviction must preserve queued KeyA release ahead of plain key presses"
+        );
+        // Earliest plain press (`Key0`) must have been evicted to make room while `KeyA` release stayed.
+        assert!(
+            !drained.iter().any(|p| matches!(
+                p,
+                RemotePacket::Input {
+                    event: SurfaceInput::Key {
+                        code: Some(c),
+                        pressed: true,
+                        ..
+                    }
+                } if c == "Key0"
+            )),
+            "tier-3 eviction must evict the oldest plain key press"
+        );
+    }
+
+    /// Promise (tier 3 pointer-button release protection): saturating `OutboundState` with ONLY
+    /// plain non-repeat presses preserves a queued `PointerButton { pressed: false }` release.
+    #[test]
+    fn outbound_input_queue_tier3_preserves_pointer_button_release_under_plain_press_saturation() {
+        let button_release = SurfaceInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+            x: 12.0,
+            y: 34.0,
+            mods: Modifiers::default(),
+        };
+
+        let ch = OutboundChannel::default();
+        assert!(ch.push(RemotePacket::Input {
+            event: button_release.clone(),
+        }));
+        for i in 0..(OUTBOUND_INPUT_CAP + 40) {
+            let ev = if i % 2 == 0 {
+                SurfaceInput::Key {
+                    key: format!("k{i}"),
+                    code: Some(format!("Key{i}")),
+                    text: None,
+                    pressed: true,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                }
+            } else {
+                SurfaceInput::PointerButton {
+                    button: MouseButton::Right,
+                    pressed: true,
+                    x: i as f32,
+                    y: 0.0,
+                    mods: Modifiers::default(),
+                }
+            };
+            assert!(ch.push(RemotePacket::Input { event: ev }));
+        }
+
+        let mut drained = Vec::new();
+        while let Some(pkt) = ch.try_pop() {
+            drained.push(pkt);
+        }
+        assert_eq!(drained.len(), OUTBOUND_INPUT_CAP);
+        assert_eq!(
+            drained.first(),
+            Some(&RemotePacket::Input {
+                event: button_release
+            }),
+            "tier-3 eviction must never evict a queued PointerButton release"
+        );
+    }
+
+    /// Promise: `on_tx_io_error` suppresses `RemoteStreamEvent::Closed` during a `Close` drain
+    /// and emits `Closed { reason: Some(_) }` once on a non-`Close` transmit I/O error.
+    #[test]
+    fn remote_stream_endpoint_tx_io_error_suppresses_closed_only_during_close_drain() {
+        // Branch A: fatal tx I/O error while draining `RemotePacket::Close` -> marks closed and
+        // closes outbound, but emits NO `Closed` error event.
+        let mut ep_close = RemoteStreamEndpoint::new();
+        ep_close.on_connected();
+        let _ = ep_close.drain_events();
+        assert!(ep_close.send(RemotePacket::Close));
+        let close_bytes = ep_close.next_tx_bytes().expect("Close bytes");
+        assert!(!close_bytes.is_empty());
+        assert!(!ep_close.advance_tx(1));
+        ep_close.on_tx_io_error("broken pipe during close".to_owned());
+        assert!(ep_close.is_closed());
+        assert!(!ep_close.send(RemotePacket::Visibility { visible: true }));
+        assert!(
+            ep_close.drain_events().is_empty(),
+            "tx I/O error while draining Close must not emit RemoteStreamEvent::Closed"
+        );
+
+        // Branch B: fatal tx I/O error while draining a non-`Close` packet -> emits `Closed`
+        // once with the error reason, marks closed, and closes outbound.
+        let mut ep_data = RemoteStreamEndpoint::new();
+        ep_data.on_connected();
+        let _ = ep_data.drain_events();
+        assert!(ep_data.send(RemotePacket::Visibility { visible: false }));
+        let _ = ep_data.next_tx_bytes().expect("Visibility bytes");
+        ep_data.on_tx_io_error("connection reset".to_owned());
+        assert!(ep_data.is_closed());
+        assert!(!ep_data.send(RemotePacket::Visibility { visible: true }));
+        assert_eq!(
+            ep_data.drain_events(),
+            vec![RemoteStreamEvent::Closed {
+                reason: Some("connection reset".to_owned()),
+            }]
+        );
+        ep_data.on_tx_io_error("second reset".to_owned());
+        assert!(ep_data.drain_events().is_empty());
+    }
+
+    /// Promise: every read-side close path (`on_rx_eof`, `on_rx_error`, peer `Close`) closes the
+    /// outbound queue so subsequent `send()` calls return `false`.
+    #[test]
+    fn remote_stream_endpoint_rx_close_rejects_subsequent_outbound_sends() {
+        // 1. Clean peer EOF
+        let mut ep_eof = RemoteStreamEndpoint::new();
+        ep_eof.on_connected();
+        ep_eof.on_rx_eof();
+        assert!(ep_eof.is_closed());
+        assert!(!ep_eof.send(RemotePacket::Visibility { visible: true }));
+        assert!(!ep_eof.send(RemotePacket::Close));
+
+        // 2. Fatal read-side transport error
+        let mut ep_err = RemoteStreamEndpoint::new();
+        ep_err.on_connected();
+        ep_err.on_rx_error("peer reset".to_owned());
+        assert!(ep_err.is_closed());
+        assert!(!ep_err.send(RemotePacket::Visibility { visible: true }));
+        assert!(!ep_err.send(RemotePacket::Close));
+
+        // 3. Protocol `RemotePacket::Close` from peer
+        let mut ep_peer_close = RemoteStreamEndpoint::new();
+        ep_peer_close.on_connected();
+        let mut wire = Vec::new();
+        write_packet(&mut wire, &RemotePacket::Close).expect("encode Close");
+        ep_peer_close.on_rx_bytes(&wire);
+        assert!(ep_peer_close.is_closed());
+        assert!(!ep_peer_close.send(RemotePacket::Visibility { visible: true }));
+        assert!(!ep_peer_close.send(RemotePacket::Close));
+    }
+
+    /// Promise: `RemoteStreamEndpoint` emits `RemoteStreamEvent::Closed` at most once even when
+    /// both rx EOF/error and tx I/O error trigger in either order.
+    #[test]
+    fn remote_stream_endpoint_emits_closed_at_most_once_across_rx_and_tx_errors() {
+        // Order 1: rx EOF -> tx I/O error -> rx error
+        let mut ep1 = RemoteStreamEndpoint::new();
+        ep1.on_connected();
+        let _ = ep1.drain_events();
+        assert!(ep1.send(RemotePacket::Visibility { visible: false }));
+        let _ = ep1.next_tx_bytes().expect("staged Visibility");
+        ep1.on_rx_eof();
+        ep1.on_tx_io_error("tx broken pipe".to_owned());
+        ep1.on_rx_error("late rx error".to_owned());
+        assert_eq!(
+            ep1.drain_events(),
+            vec![RemoteStreamEvent::Closed { reason: None }],
+            "must emit exactly one Closed across rx EOF + tx error + rx error"
+        );
+
+        // Order 2: tx I/O error -> rx EOF -> rx error
+        let mut ep2 = RemoteStreamEndpoint::new();
+        ep2.on_connected();
+        let _ = ep2.drain_events();
+        assert!(ep2.send(RemotePacket::Visibility { visible: false }));
+        let _ = ep2.next_tx_bytes().expect("staged Visibility");
+        ep2.on_tx_io_error("tx broken pipe".to_owned());
+        ep2.on_rx_eof();
+        ep2.on_rx_error("rx reset".to_owned());
+        assert_eq!(
+            ep2.drain_events(),
+            vec![RemoteStreamEvent::Closed {
+                reason: Some("tx broken pipe".to_owned()),
+            }],
+            "must emit exactly one Closed across tx error + rx EOF + rx error"
+        );
+    }
+
+    /// Promise: a dropped `RemotePacket::Close` in the shared `OutboundTxFramer` marks `closed`,
+    /// closes `outbound`, and requests `Shutdown::Write` identically across both
+    /// `RemoteStreamEndpoint` and `writer_loop`'s `apply_writer_effects`.
+    #[test]
+    fn outbound_tx_framer_dropped_close_marks_closed_closes_outbound_and_requests_shutdown_write() {
+        let mut framer = OutboundTxFramer::default();
+        let mut packets = VecDeque::from([RemotePacket::Close]);
+        let mut dropped_msg = String::new();
+        let step = framer.prepare_tx_with(
+            || packets.pop_front(),
+            |_, _| {
+                Err(WritePacketError::DroppedPacket(
+                    "injected close drop".to_owned(),
+                ))
+            },
+            |msg| dropped_msg = msg.to_owned(),
+        );
+        assert_eq!(dropped_msg, "injected close drop");
+        assert!(framer.take_shutdown_write());
+        assert!(!framer.take_shutdown_write());
+        assert_eq!(
+            step,
+            OutboundTxStep::Stop(OutboundTxEffects {
+                mark_closed: true,
+                close_outbound: true,
+                shutdown: Some(TxShutdown::Write),
+                emit_closed: None,
+            })
+        );
+
+        // Verify `RemoteStreamEndpoint::apply_tx_effects` matches the contract.
+        let mut ep = RemoteStreamEndpoint::new();
+        assert!(ep.apply_tx_effects(OutboundTxEffects {
+            mark_closed: true,
+            close_outbound: true,
+            shutdown: Some(TxShutdown::Write),
+            emit_closed: None,
+        }));
+        assert!(ep.is_closed());
+        assert!(!ep.send(RemotePacket::Visibility { visible: true }));
+        assert!(ep.drain_events().is_empty());
+
+        // Verify `apply_writer_effects` matches the exact same contract on a real Unix socketpair.
+        let (client_sock, mut server_sock) = UnixStream::pair().expect("pair");
+        server_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let mut transport = RemoteTransport::Unix(client_sock);
+        let shutdown = AtomicBool::new(false);
+        let closed = AtomicBool::new(false);
+        let closed_emitted = AtomicBool::new(false);
+        let events = (Mutex::new(RemoteEventQueue::default()), Condvar::new());
+        let outbound = OutboundChannel::default();
+        let wake = || {};
+        let mut io = WriterIo {
+            transport: &mut transport,
+            shutdown: &shutdown,
+            closed: &closed,
+            closed_emitted: &closed_emitted,
+            events: &events,
+            outbound: &outbound,
+            wake: &wake,
+        };
+        apply_writer_effects(
+            &mut io,
+            OutboundTxEffects {
+                mark_closed: true,
+                close_outbound: true,
+                shutdown: Some(TxShutdown::Write),
+                emit_closed: None,
+            },
+        );
+        assert!(closed.load(Ordering::Acquire));
+        assert!(!outbound.push(RemotePacket::Visibility { visible: true }));
+        assert!(events.0.lock().expect("events").drain().is_empty());
+        // Peer observes clean EOF from `Shutdown::Write`.
+        let mut buf = [0u8; 8];
+        assert_eq!(server_sock.read(&mut buf).expect("peer read"), 0);
+    }
+
+    /// Promise: a real OS write error in `writer_loop` (with the peer's write half kept open so
+    /// `reader_loop` stays blocked) deterministically emits `RemoteStreamEvent::Closed { reason: Some(_) }`
+    /// originating from `writer_loop`, wakes the host, closes outbound, and marks `client.is_closed()`.
+    #[test]
+    fn writer_loop_real_unix_write_error_emits_closed_and_marks_client_closed() {
+        let (client_sock, server_sock) = UnixStream::pair().expect("unix socketpair");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let client = RemoteStreamClient::from_unix_stream(
+            client_sock,
+            "writer-epipe-test".to_owned(),
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .expect("from_unix_stream");
+        assert_eq!(
+            client.recv_event_timeout(Duration::from_secs(2)),
+            Some(RemoteStreamEvent::Connected)
+        );
+
+        // Half-close ONLY the peer's read end while keeping `server_sock` alive so `reader_loop`
+        // cannot see EOF; writing from `writer_loop` hits real OS `EPIPE` immediately.
+        server_sock
+            .shutdown(Shutdown::Read)
+            .expect("shutdown server read half");
+        let wakes_before = wakes.load(Ordering::SeqCst);
+        assert!(client.send_visibility(false));
+
+        match client
+            .recv_event_timeout(Duration::from_secs(3))
+            .expect("Closed event from writer_loop")
+        {
+            RemoteStreamEvent::Closed {
+                reason: Some(reason),
+            } => {
+                assert!(
+                    reason.contains("failed writing"),
+                    "expected Closed reason from writer_loop write error, got: {reason}"
+                );
+            }
+            other => panic!("expected Closed with write error reason, got {other:?}"),
+        }
+        assert!(client.is_closed());
+        assert!(!client.send_visibility(true));
+        assert!(wakes.load(Ordering::SeqCst) > wakes_before);
+
+        drop(server_sock);
+        drop(client);
+    }
+
+    /// Promise: when the peer is already closed or read-shutdown at connect time (including with
+    /// queued outbound packets ready for `writer_loop`), `RemoteStreamClient` always emits
+    /// `Connected` strictly before `Closed` on both `from_unix_stream` and background openers.
+    #[test]
+    fn remote_stream_client_always_emits_connected_before_closed_on_immediate_peer_drop() {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        // 1. Direct `from_unix_stream` with an already-dropped peer socket.
+        for iter in 0..16 {
+            let (client_sock, server_sock) = UnixStream::pair().expect("pair");
+            drop(server_sock);
+            let client = RemoteStreamClient::from_unix_stream(
+                client_sock,
+                format!("immediate-drop-{iter}"),
+                Arc::clone(&wake),
+            )
+            .expect("from_unix_stream");
+            let _ = client.send_visibility(false);
+
+            let first = client
+                .recv_event_timeout(Duration::from_secs(3))
+                .expect("first event");
+            let second = client
+                .recv_event_timeout(Duration::from_secs(3))
+                .expect("second event");
+            assert_eq!(
+                first,
+                RemoteStreamEvent::Connected,
+                "iter {iter}: Connected must precede Closed (got {first:?}, then {second:?})"
+            );
+            assert!(
+                matches!(second, RemoteStreamEvent::Closed { .. }),
+                "iter {iter}: expected Closed after Connected, got {second:?}"
+            );
+            assert!(client.is_closed());
+            drop(client);
+        }
+
+        // 2. Background opener (`connect_background_inner`) with an outbound packet already
+        // queued BEFORE connect completes and a peer socket that immediately fails writes/reads.
+        for iter in 0..16 {
+            let (client_sock, server_sock) = UnixStream::pair().expect("pair");
+            let keep_server = if iter % 2 == 0 {
+                server_sock
+                    .shutdown(Shutdown::Read)
+                    .expect("shutdown server read");
+                Some(server_sock)
+            } else {
+                drop(server_sock);
+                None
+            };
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let client = RemoteStreamClient::from_unix_opener_background(
+                format!("bg-immediate-drop-{iter}"),
+                Arc::clone(&wake),
+                move || {
+                    go_rx.recv().map_err(|e| format!("gate canceled: {e}"))?;
+                    Ok(client_sock)
+                },
+            )
+            .expect("from_unix_opener_background");
+            // Queue a packet BEFORE the opener returns so `writer_thread` immediately hits EPIPE
+            // the moment it starts.
+            assert!(client.send_visibility(false));
+            go_tx.send(()).expect("release opener");
+
+            let first = client
+                .recv_event_timeout(Duration::from_secs(3))
+                .expect("first bg event");
+            let second = client
+                .recv_event_timeout(Duration::from_secs(3))
+                .expect("second bg event");
+            assert_eq!(
+                first,
+                RemoteStreamEvent::Connected,
+                "bg iter {iter}: Connected must precede Closed (got {first:?}, then {second:?})"
+            );
+            assert!(
+                matches!(second, RemoteStreamEvent::Closed { .. }),
+                "bg iter {iter}: expected Closed after Connected, got {second:?}"
+            );
+            assert!(client.is_closed());
+            drop(keep_server);
+            drop(client);
+        }
     }
 }
