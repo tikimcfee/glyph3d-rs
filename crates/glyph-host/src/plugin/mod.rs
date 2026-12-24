@@ -370,8 +370,8 @@ impl UiPluginHost {
         let name = backend.name().to_owned();
         let abi_digest = backend.abi_digest();
         // Insert before mutating `active`/`previous` so an exhausted table leaves current state
-        // intact. (Table capacity is 8 and at most 2 slots stay live at rest, so space is
-        // guaranteed unless a single process retires all 8 * 1_048_575 slots.)
+        // intact. (Table capacity is 64 and at most 2 slots stay live at rest, so space is
+        // guaranteed unless a single process retires all 64 * 1_048_575 slots.)
         let handle = match self.table.insert_pinned(backend, abi_digest) {
             Ok(h) => h,
             Err(_) => {

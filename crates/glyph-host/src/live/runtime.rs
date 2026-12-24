@@ -1624,11 +1624,9 @@ mod relax_impl {
                         };
                         let hooks = probed.names();
                         let activation_seq = self.next_activation();
-                        let state_abi = if inst.is_some() {
-                            source_state_abi_digest(name, text)
-                        } else {
-                            None
-                        };
+                        // Initial stream prefix is not a committed complete source yet;
+                        // `state_abi` is recorded once `finish_stream` commits the full module.
+                        let state_abi = None;
                         let handle = Self::register_handle(&self.registry, name, 1, state_abi);
                         let entry = LoadedModule {
                             name: name.to_owned(),
@@ -1682,8 +1680,17 @@ mod relax_impl {
             }
 
             if finish {
-                let (rollback_src, prev_gen, prev_probed, had_inst, prev_state_abi, module) = {
+                let (
+                    rollback_src,
+                    had_complete,
+                    prev_gen,
+                    prev_probed,
+                    had_inst,
+                    prev_state_abi,
+                    module,
+                ) = {
                     let entry = &self.modules[name];
+                    let had_complete = entry.last_complete_source.is_some();
                     let rb = entry.last_complete_source.clone().or_else(|| {
                         if entry.probed.has_any_hook() {
                             Some(entry.source.clone())
@@ -1693,6 +1700,7 @@ mod relax_impl {
                     });
                     (
                         rb,
+                        had_complete,
                         entry.gen,
                         entry.probed.clone(),
                         entry.inst.is_some(),
@@ -1701,25 +1709,27 @@ mod relax_impl {
                     )
                 };
                 let next_state_abi = source_state_abi_digest(name, text);
-                if let StatePatchDecision::ReloadRequired { reason } =
-                    evaluate_state_patch(prev_state_abi, next_state_abi, had_inst)
-                {
-                    log::info!("live runtime: '{name}' finish_stream: {reason}");
-                    let v = self.load_fresh(name, text, Some(prev_gen), t0);
-                    return StreamVerdict {
-                        ok: v.ok,
-                        name: v.name,
-                        status: if v.ok {
-                            StreamStatus::Reloaded
-                        } else {
-                            StreamStatus::Refused
-                        },
-                        kept_items: 0,
-                        gen: v.gen,
-                        hooks: v.hooks,
-                        elapsed_ms: v.compile_ms,
-                        error: v.error,
-                    };
+                if had_complete {
+                    if let StatePatchDecision::ReloadRequired { reason } =
+                        evaluate_state_patch(prev_state_abi, next_state_abi, had_inst)
+                    {
+                        log::info!("live runtime: '{name}' finish_stream: {reason}");
+                        let v = self.load_fresh(name, text, Some(prev_gen), t0);
+                        return StreamVerdict {
+                            ok: v.ok,
+                            name: v.name,
+                            status: if v.ok {
+                                StreamStatus::Reloaded
+                            } else {
+                                StreamStatus::Refused
+                            },
+                            kept_items: 0,
+                            gen: v.gen,
+                            hooks: v.hooks,
+                            elapsed_ms: v.compile_ms,
+                            error: v.error,
+                        };
+                    }
                 }
                 return match module.finish_stream(text) {
                     Ok(Edit::Patched) => {
