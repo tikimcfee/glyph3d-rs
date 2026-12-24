@@ -1,0 +1,12 @@
+[package]
+name = "glyph-sim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+description = "Zero-dependency deterministic fault-injection simulation harness: virtual clock, choice tape, crash-consistent filesystem with 512 B subsector tears, and partitionable virtual sockets/poll."
+
+[dependencies]
+
+[lints]
+workspace = true
