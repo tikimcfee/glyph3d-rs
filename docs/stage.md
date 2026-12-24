@@ -68,8 +68,9 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
   or window.
 - `glyph-verify`: zero-dependency formal verification & deterministic testing crate (BFS/symmetry
   model checking, Tarjan SCC fairness liveness, Wing–Gong linearizability, DPOR, SUT refinement,
-  Antithesis reachability/swarm, ShortLex tape shrinking, fail-first mutation gates). No external
-  dependencies, no GPU or window.
+  Antithesis reachability/swarm, ShortLex tape shrinking, fail-first mutation gates; optional `sim`
+  feature bridges `Tape` onto `glyph-sim::ChoiceSource`). No external dependencies, no GPU or
+  window.
 - `glyph-sim`: zero-dependency `#![forbid(unsafe_code)]` deterministic simulation harness
   (`ChoiceSource`, `SimTape`, `SimClock`, `SimEnv`, crash-consistent `SimFs` with intra-512 B
   subsector tears and cut sweeps, and partitionable virtual `SimNet`/`SimPoll`). No external

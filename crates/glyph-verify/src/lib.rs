@@ -19,6 +19,9 @@
 //! - [`conc`]: stateless DFS & DPOR concurrency exploration with sleep sets, [`RelayDetector`],
 //!   and view-based [`WeakMem`].
 //! - [`mermaid`]: Mermaid `stateDiagram-v2` statechart export.
+//! - `sim_bridge` (optional `sim` feature, off by default so `glyph-verify` stays zero-dependency):
+//!   implements `glyph_sim::ChoiceSource` for [`Tape`] plus strict-replay converters so `SimFs` /
+//!   `SimNet` fault runs shrink directly into `bt1_` tokens.
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +35,8 @@ pub mod model;
 pub mod pbt;
 pub mod reach;
 pub mod shrink;
+#[cfg(feature = "sim")]
+pub mod sim_bridge;
 pub mod space;
 pub mod tape;
 
@@ -59,6 +64,8 @@ pub use reach::{
     ReachTracker, SwarmMask, Watermark, WatermarkDir,
 };
 pub use shrink::{shortlex_less, ShrinkCursor, ShrinkStats};
+#[cfg(feature = "sim")]
+pub use sim_bridge::{sim_tape_to_verify_tape, tape_to_sim_replay};
 pub use space::{Arrival, ExploreOptions, Explored, Space, SpaceEdge, StateId, SYM_CONCRETE_LIMIT};
 pub use tape::{
     decode_token, delete_span, encode_token, replace_slot, Drift, Note, ReplayToken, Rng, Span,

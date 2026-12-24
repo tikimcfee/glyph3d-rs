@@ -2395,6 +2395,9 @@ version = "0.1.0"
 [[package]]
 name = "glyph-verify"
 version = "0.1.0"
+dependencies = [
+ "glyph-sim",
+]
 
 [[package]]
 name = "glyph-vt"
@@ -2413,6 +2416,8 @@ name = "glyph-wm"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "glyph-sim",
+ "glyph-verify",
  "serde",
  "serde_json",
 ]
