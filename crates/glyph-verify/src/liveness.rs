@@ -1646,4 +1646,135 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn liveness_rejects_incomplete_folded_and_duplicate_law_bit_spaces() {
+        use crate::model::{Symmetric, UnknownReason};
+
+        #[derive(Clone, Copy)]
+        struct TinySym;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum TwoLaws {
+            A,
+            B,
+        }
+        impl Model<u8, u8> for TinySym {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+            }
+            fn actions(&self, _: &u8, out: &mut Vec<u8>) {
+                out.push(0);
+                out.push(1);
+            }
+            fn step(&self, &s: &u8, &a: &u8) -> Option<u8> {
+                Some((s + a) % 2)
+            }
+        }
+        impl Symmetric<u8> for TinySym {
+            fn canonical(&self, _: &u8) -> u8 {
+                0
+            }
+        }
+        impl Temporal<u8, u8, (), TwoLaws> for TinySym {
+            fn holds(&self, _: &(), _: &u8) -> bool {
+                true
+            }
+            fn law(&self, &a: &u8) -> Option<TwoLaws> {
+                Some(if a == 0 { TwoLaws::A } else { TwoLaws::B })
+            }
+            fn law_bit(&self, _: &TwoLaws) -> u8 {
+                0 // deliberate collision between A and B!
+            }
+        }
+
+        let sp = spec(TinySym);
+        let prop = [Property::AlwaysEventually { pred: () }];
+
+        // 1. Incomplete space (max_depth: Some(1) already discovers {0, 1} so `csr_of` closes,
+        //    leaving `space.exhausted == false` as the sole guard!) -> IncompleteSpace.
+        let incomplete = sp
+            .try_explore(&ExploreOptions {
+                max_depth: Some(1),
+                ..ExploreOptions::default()
+            })
+            .space;
+        assert!(!incomplete.exhausted);
+        assert!(matches!(
+            sp.try_liveness_of(&incomplete, &prop, &[], &LivenessOptions::default()),
+            Proof::Unknown {
+                reason: UnknownReason::IncompleteSpace,
+                ..
+            }
+        ));
+
+        // 2. Folded symmetry space -> FoldedLiveness (cannot prove liveness on a quotient).
+        let folded_sp = spec(TinySym).fold();
+        let folded_space = folded_sp.explore(&ExploreOptions::default());
+        assert!(matches!(
+            folded_sp.try_liveness_of(&folded_space, &prop, &[], &LivenessOptions::default()),
+            Proof::Unknown {
+                reason: UnknownReason::FoldedLiveness,
+                ..
+            }
+        ));
+
+        // 3. Duplicate law bit: both two distinct laws colliding AND a repeated fairness entry for
+        //    the same law MUST return DuplicateLawBit (exercising both `owners` and `csr.acts`).
+        let full_space = sp.explore(&ExploreOptions::default());
+        let dup_fair = [
+            Fairness::Weak { law: TwoLaws::A },
+            Fairness::Weak { law: TwoLaws::B },
+        ];
+        assert!(matches!(
+            sp.try_liveness_of(&full_space, &prop, &dup_fair, &LivenessOptions::default()),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::DuplicateLawBit,
+                    ..
+                },
+                ..
+            }
+        ));
+        // Also verify duplicate same-law fairness entry when `csr.acts` has NO colliding action law,
+        // exercising the `owners` loop guard directly.
+        struct SingleLaw;
+        impl Model<u8, ()> for SingleLaw {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+            }
+            fn actions(&self, _: &u8, out: &mut Vec<()>) {
+                out.push(());
+            }
+            fn step(&self, _: &u8, _: &()) -> Option<u8> {
+                Some(0)
+            }
+        }
+        impl Temporal<u8, (), (), TwoLaws> for SingleLaw {
+            fn holds(&self, _: &(), _: &u8) -> bool {
+                true
+            }
+            fn law(&self, _: &()) -> Option<TwoLaws> {
+                Some(TwoLaws::A)
+            }
+            fn law_bit(&self, _: &TwoLaws) -> u8 {
+                0
+            }
+        }
+        let sl_sp = spec(SingleLaw);
+        let sl_space = sl_sp.explore(&ExploreOptions::default());
+        let same_law_dup = [
+            Fairness::Weak { law: TwoLaws::A },
+            Fairness::Weak { law: TwoLaws::A },
+        ];
+        assert!(matches!(
+            sl_sp.try_liveness_of(&sl_space, &prop, &same_law_dup, &LivenessOptions::default()),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::DuplicateLawBit,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
 }

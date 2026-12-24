@@ -108,6 +108,8 @@ fn hot_verify_primitives_run_with_zero_heap_allocations() {
     relay.record_progress(1);
 
     assert_zero_allocs("verify_hot_primitives", || {
+        // `RelayDetector::new` must perform no eager heap allocation.
+        let _ = black_box(RelayDetector::new(64));
         for i in 0..64u64 {
             let _ = black_box(rt.always("in_bounds", true));
             let _ = black_box(rt.sometimes("saturated", i == 3));

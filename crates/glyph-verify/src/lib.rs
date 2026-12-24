@@ -1,8 +1,6 @@
 //! `glyph-verify` — zero-dependency formal verification and deterministic testing suite.
 //!
 //! Adapted from `anomalyco/blood` (`pkg/verify` and `std/tape.blood`, MIT License — see `NOTICE`).
-
-#![forbid(unsafe_code)]
 //!
 //! Engines included:
 //! - [`tape`]: deterministic recorded choice [`Tape`] + `bt1_` replay token codec.
@@ -21,6 +19,8 @@
 //! - [`conc`]: stateless DFS & DPOR concurrency exploration with sleep sets, [`RelayDetector`],
 //!   and view-based [`WeakMem`].
 //! - [`mermaid`]: Mermaid `stateDiagram-v2` statechart export.
+
+#![forbid(unsafe_code)]
 
 pub mod break_gate;
 pub mod conc;

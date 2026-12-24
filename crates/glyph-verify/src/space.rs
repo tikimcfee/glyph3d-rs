@@ -1068,5 +1068,74 @@ mod tests {
                 ..
             }
         ));
+
+        // 5. Folded BFS checks concrete safety on every reachable state (both canonical & peer).
+        struct FoldedUnsafe;
+        impl Model<u8, ()> for FoldedUnsafe {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+            }
+            fn actions(&self, _: &u8, out: &mut Vec<()>) {
+                out.push(());
+            }
+            fn step(&self, &s: &u8, _: &()) -> Option<u8> {
+                Some((s + 1) % 2)
+            }
+            fn check(&self, _: &u8, out: &mut Vec<FailureId>) {
+                out.push(FailureId::custom("folded", "always_broken"));
+            }
+        }
+        impl Symmetric<u8> for FoldedUnsafe {
+            fn canonical(&self, _: &u8) -> u8 {
+                0
+            }
+        }
+        assert!(matches!(
+            spec(FoldedUnsafe)
+                .fold()
+                .try_explore(&ExploreOptions::default())
+                .verdict,
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::Custom(_),
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 6. Exceeding `SYM_CONCRETE_LIMIT` in folded BFS MUST return Unknown(BudgetExceeded), never Proved.
+        struct ManyConcrete;
+        impl Model<u32, ()> for ManyConcrete {
+            fn init(&self, out: &mut Vec<u32>) {
+                out.push(0);
+            }
+            fn actions(&self, _: &u32, out: &mut Vec<()>) {
+                out.push(());
+            }
+            fn step(&self, &s: &u32, _: &()) -> Option<u32> {
+                let cap = (SYM_CONCRETE_LIMIT as u32) + 8;
+                Some((s + 1) % cap)
+            }
+        }
+        impl Symmetric<u32> for ManyConcrete {
+            fn canonical(&self, _: &u32) -> u32 {
+                0
+            }
+        }
+        assert!(matches!(
+            spec(ManyConcrete)
+                .fold()
+                .try_explore(&ExploreOptions {
+                    max_states: None,
+                    max_depth: None,
+                    ..ExploreOptions::default()
+                })
+                .verdict,
+            Proof::Unknown {
+                reason: UnknownReason::BudgetExceeded,
+                ..
+            }
+        ));
     }
 }

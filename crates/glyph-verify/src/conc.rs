@@ -733,9 +733,10 @@ pub enum RelayStatus {
 /// Detects wake-relay livelocks: actors repeatedly waking one another while `progress_hash` stays
 /// unchanged.
 ///
-/// Pre-allocates a reusable BFS scratch buffer so steady-state [`Self::record_wake`] and
-/// [`Self::record_progress`] calls perform **zero heap allocations** once capacities are warmed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// [`Self::new`] performs no up-front heap allocation; call [`Self::with_capacity`] to pre-reserve
+/// the edge list and reusable BFS scratch buffer for strictly zero-allocation steady-state
+/// [`Self::record_wake`] calls. Equality compares only logical wake state (ignoring BFS scratch).
+#[derive(Clone, Debug)]
 pub struct RelayDetector {
     max_wakes: u64,
     wakes: u64,
@@ -744,10 +745,28 @@ pub struct RelayDetector {
     scratch: Vec<u16>,
 }
 
+impl PartialEq for RelayDetector {
+    fn eq(&self, other: &Self) -> bool {
+        self.max_wakes == other.max_wakes
+            && self.wakes == other.wakes
+            && self.progress == other.progress
+            && self.edges == other.edges
+    }
+}
+
+impl Eq for RelayDetector {}
+
 impl RelayDetector {
+    /// Construct an empty detector without eager heap allocation.
     #[must_use]
     pub fn new(max_wakes_without_progress: u64) -> Self {
-        Self::with_capacity(max_wakes_without_progress, 16)
+        Self {
+            max_wakes: max_wakes_without_progress,
+            wakes: 0,
+            progress: 0,
+            edges: Vec::new(),
+            scratch: Vec::new(),
+        }
     }
 
     /// Construct with pre-reserved edge and BFS scratch capacity for zero-allocation steady-state
@@ -1270,17 +1289,25 @@ mod tests {
             ConcVerdict::Bounded { .. }
         ));
 
-        // 2. Indirect 3-actor reversal_starts:
-        //    Actor 0: Write(X=1).
-        //    Actor 1 (enabled at step 0!): if Y==0 does a harmless no-op Read(obj=3) and loops;
-        //      once Y==1 does Read(X) -> FAILS if X==0!
-        //    Actor 2: Write(Y=1).
-        //    Because Actor 1 IS enabled at step 0, starting reversal with Actor 1 alone runs 1's
-        //    no-op before 2 sets Y=1; ONLY `reversal_starts` selecting Actor 2 reaches 2 -> 1 -> 0!
+        // 2. True indirect 3-actor `reversal_starts` soundness test:
+        //    Default trace (`enabled = [0, 2, 1]`):
+        //      step 0 (j=0): Actor 0 writes X=1 (obj=1)
+        //      step 1 (m=1): Actor 2 writes Y=1 (obj=2)
+        //      step 2 (m=2): Actor 1 reads Y==1 (obj=2 -> establishes happens-before 1 -> 2)
+        //      step 3 (i=3): Actor 1 reads X (obj=1 -> races with j=0, fails iff X==0)
+        //    If Actor 1 runs BEFORE Actor 2 sets Y=1, Actor 1 performs an unrelated Read(obj=99)
+        //    and exits with NO conflict against Actor 0 or Actor 2!
+        //    Because Actor 1 IS enabled at step 0, a broken `reversal_starts` that only tries
+        //    `choices[i]` (Actor 1) returns non-empty `[1]` (no fallback to all enabled actors),
+        //    takes the harmless obj=99 branch, sees zero further races, and falsely returns Proved!
+        //    Correct `reversal_starts` finds the minimal predecessor `m=1` (Actor 2) and hits
+        //    `2 -> 1(Y==1) -> 1(X==0)` on schedule 2!
         let indirect_run = |prefix: &[u16]| -> ConcRunResult {
             let mut x = 0u64;
             let mut y = 0u64;
-            let mut done = [false; 3];
+            let mut a0_done = false;
+            let mut a2_done = false;
+            let mut a1_pc = 0u8; // 0: start, 1: saw Y==1 ready to read X, 2: done
             let mut saw_zero = false;
             let mut choices = Vec::new();
             let mut events = Vec::new();
@@ -1288,14 +1315,14 @@ mod tests {
             let mut last = 0u16;
             for step in 0..8usize {
                 let mut en = Vec::new();
-                if !done[0] {
+                if !a0_done {
                     en.push(0);
                 }
-                if !done[1] {
-                    en.push(1);
-                }
-                if !done[2] {
+                if !a2_done {
                     en.push(2);
+                }
+                if a1_pc < 2 {
+                    en.push(1);
                 }
                 if en.is_empty() {
                     break;
@@ -1310,7 +1337,7 @@ mod tests {
                 choices.push(actor);
                 let ev = match actor {
                     0 => {
-                        done[0] = true;
+                        a0_done = true;
                         x = 1;
                         ConcEvent {
                             actor: 0,
@@ -1322,7 +1349,7 @@ mod tests {
                         }
                     }
                     2 => {
-                        done[2] = true;
+                        a2_done = true;
                         y = 1;
                         ConcEvent {
                             actor: 2,
@@ -1334,8 +1361,31 @@ mod tests {
                         }
                     }
                     _ => {
-                        done[1] = true;
-                        if y == 1 {
+                        if a1_pc == 0 {
+                            if y == 1 {
+                                a1_pc = 1;
+                                ConcEvent {
+                                    actor: 1,
+                                    obj: 2,
+                                    access: ConcAccess::Read,
+                                    site: 3,
+                                    value: 1,
+                                    progress: 3,
+                                }
+                            } else {
+                                // Independent obj=99 read when Y==0: does NOT conflict with 0 or 2!
+                                a1_pc = 2;
+                                ConcEvent {
+                                    actor: 1,
+                                    obj: 99,
+                                    access: ConcAccess::Read,
+                                    site: 4,
+                                    value: 0,
+                                    progress: 4,
+                                }
+                            }
+                        } else {
+                            a1_pc = 2;
                             if x == 0 {
                                 saw_zero = true;
                             }
@@ -1343,19 +1393,9 @@ mod tests {
                                 actor: 1,
                                 obj: 1,
                                 access: ConcAccess::Read,
-                                site: 3,
+                                site: 5,
                                 value: x,
-                                progress: 3,
-                            }
-                        } else {
-                            // If 1 runs before 2, it checks Y==0 and exits cleanly!
-                            ConcEvent {
-                                actor: 1,
-                                obj: 2,
-                                access: ConcAccess::Read,
-                                site: 4,
-                                value: 0,
-                                progress: 4,
+                                progress: 5,
                             }
                         }
                     }
@@ -1895,6 +1935,135 @@ mod tests {
         assert!(matches!(
             rd.record_wake(1, 2, 101),
             RelayStatus::Cycle { a: 1, b: 2, .. }
+        ));
+
+        // Logical equality must ignore internal BFS scratch state.
+        let mut a = RelayDetector::new(10);
+        let mut b = RelayDetector::with_capacity(10, 32);
+        assert_eq!(a.record_wake(0, 1, 5), RelayStatus::Ok);
+        assert_eq!(a.record_wake(1, 2, 5), RelayStatus::Ok);
+        a.record_progress(6);
+        b.record_progress(6);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn conc_boundary_guards_report_bounded_and_harness_breach() {
+        let two_actor_race = |prefix: &[u16]| -> ConcRunResult {
+            let mut pc = [0u8; 2];
+            let mut choices = Vec::new();
+            let mut events = Vec::new();
+            let mut enabled_at = Vec::new();
+            let mut last = 0u16;
+            for step in 0..4usize {
+                let mut en = Vec::new();
+                if pc[0] < 2 {
+                    en.push(0);
+                }
+                if pc[1] < 1 {
+                    en.push(1);
+                }
+                if en.is_empty() {
+                    break;
+                }
+                let actor = prefix
+                    .get(step)
+                    .copied()
+                    .filter(|a| en.contains(a))
+                    .unwrap_or_else(|| if en.contains(&last) { last } else { en[0] });
+                last = actor;
+                enabled_at.push(en);
+                choices.push(actor);
+                pc[actor as usize] += 1;
+                events.push(ConcEvent {
+                    actor,
+                    obj: 1,
+                    access: ConcAccess::Write,
+                    site: 1,
+                    value: step as u64,
+                    progress: step as u64,
+                });
+            }
+            ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: ConcRunEnd::Ok,
+                pending: Vec::new(),
+            }
+        };
+
+        // 1. `max_schedules` exhaustion MUST return Bounded (never Proved) in both DPOR & DFS.
+        let cap_cfg = ConcConfig {
+            max_actors: 2,
+            max_preemptions: 4,
+            max_schedules: 1,
+            max_steps: 16,
+        };
+        assert!(matches!(
+            explore_dpor(cap_cfg, two_actor_race),
+            ConcVerdict::Bounded { schedules: 1, .. }
+        ));
+        assert!(matches!(
+            explore_dfs(cap_cfg, two_actor_race),
+            ConcVerdict::Bounded { schedules: 1, .. }
+        ));
+
+        // 2. DFS preemption cut MUST return Bounded (never Proved).
+        let zero_preempt = ConcConfig {
+            max_actors: 2,
+            max_preemptions: 0,
+            max_schedules: 64,
+            max_steps: 16,
+        };
+        assert!(matches!(
+            explore_dfs(zero_preempt, two_actor_race),
+            ConcVerdict::Bounded { .. }
+        ));
+
+        // 3. `ConcRunEnd::StepLimit` MUST mark run truncated -> Bounded (never Proved).
+        let step_limit_run = |_prefix: &[u16]| ConcRunResult {
+            events: vec![ConcEvent {
+                actor: 0,
+                obj: 1,
+                access: ConcAccess::Write,
+                site: 1,
+                value: 1,
+                progress: 1,
+            }],
+            choices: vec![0],
+            enabled_at: vec![vec![0]],
+            end: ConcRunEnd::StepLimit,
+            pending: Vec::new(),
+        };
+        assert!(matches!(
+            explore_dpor(ConcConfig::default(), step_limit_run),
+            ConcVerdict::Bounded { .. }
+        ));
+        assert!(matches!(
+            explore_dfs(ConcConfig::default(), step_limit_run),
+            ConcVerdict::Bounded { .. }
+        ));
+
+        // 4. Harness contract breach (mismatched events/choices lengths) MUST fail with HARNESS_TAG.
+        let bad_harness = |_prefix: &[u16]| ConcRunResult {
+            events: Vec::new(),
+            choices: vec![0],
+            enabled_at: vec![vec![0]],
+            end: ConcRunEnd::Ok,
+            pending: Vec::new(),
+        };
+        assert!(matches!(
+            explore_dpor(ConcConfig::default(), bad_harness),
+            ConcVerdict::Failed {
+                failure: ConcFailure { ref tag, .. }
+            } if tag == HARNESS_TAG
+        ));
+        assert!(matches!(
+            explore_dfs(ConcConfig::default(), bad_harness),
+            ConcVerdict::Failed {
+                failure: ConcFailure { ref tag, .. }
+            } if tag == HARNESS_TAG
         ));
     }
 }

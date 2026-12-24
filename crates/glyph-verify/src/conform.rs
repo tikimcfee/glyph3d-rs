@@ -1116,5 +1116,121 @@ mod tests {
                 ..
             }
         ));
+
+        // Multi-root model: reset only covers 1 root -> conform & refine MUST return Unknown(IncompleteSpace).
+        struct MultiRoot;
+        impl Model<u8, ()> for MultiRoot {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+                out.push(1);
+            }
+            fn actions(&self, _: &u8, out: &mut Vec<()>) {
+                out.push(());
+            }
+            fn step(&self, &s: &u8, _: &()) -> Option<u8> {
+                Some(s)
+            }
+        }
+        impl Named<()> for MultiRoot {
+            fn action_name(&self, _: &()) -> String {
+                "noop".to_owned()
+            }
+        }
+        struct SingleRootSut(u8);
+        impl Sut<u8, ()> for SingleRootSut {
+            fn reset(&mut self) {
+                self.0 = 0;
+            }
+            fn apply(&mut self, _: &()) -> Result<(), Refused> {
+                Ok(())
+            }
+            fn observe(&self) -> u8 {
+                self.0
+            }
+        }
+        impl Snapshot<u8> for SingleRootSut {
+            fn save(&self) -> u8 {
+                self.0
+            }
+            fn restore(&mut self, s: u8) {
+                self.0 = s;
+            }
+        }
+        let mr_sp = spec(MultiRoot);
+        let mr_space = mr_sp.explore(&ExploreOptions::default());
+        assert!(matches!(
+            mr_sp.try_conform(&mr_space, &mut SingleRootSut(0), &ConformOptions::default()),
+            Proof::Unknown {
+                reason: UnknownReason::IncompleteSpace,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mr_sp.try_refine(
+                &mr_space,
+                &mut SingleRootSut(0),
+                &RefineOptions::default(),
+                |&s| s
+            ),
+            Proof::Unknown {
+                reason: UnknownReason::IncompleteSpace,
+                ..
+            }
+        ));
+
+        // Per-state concrete cap (`MAX_CONCRETE_PER_STATE = 64`): SUT with >64 concrete states
+        // mapping to one abstract state MUST return Unknown(BudgetExceeded), never Proved!
+        struct OneState;
+        impl Model<u8, ()> for OneState {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+            }
+            fn actions(&self, _: &u8, out: &mut Vec<()>) {
+                out.push(());
+            }
+            fn step(&self, _: &u8, _: &()) -> Option<u8> {
+                Some(0)
+            }
+        }
+        impl Named<()> for OneState {
+            fn action_name(&self, _: &()) -> String {
+                "tick".to_owned()
+            }
+        }
+        struct ManyConcreteSut(u32);
+        impl Sut<u32, ()> for ManyConcreteSut {
+            fn reset(&mut self) {
+                self.0 = 0;
+            }
+            fn apply(&mut self, _: &()) -> Result<(), Refused> {
+                self.0 = (self.0 + 1) % 200;
+                Ok(())
+            }
+            fn observe(&self) -> u32 {
+                self.0
+            }
+        }
+        impl Snapshot<u32> for ManyConcreteSut {
+            fn save(&self) -> u32 {
+                self.0
+            }
+            fn restore(&mut self, s: u32) {
+                self.0 = s;
+            }
+        }
+        let os_sp = spec(OneState);
+        let os_space = os_sp.explore(&ExploreOptions::default());
+        assert!(matches!(
+            os_sp.try_refine(
+                &os_space,
+                &mut ManyConcreteSut(0),
+                &RefineOptions::default(),
+                |_| 0u8
+            ),
+            Proof::Unknown {
+                reason: UnknownReason::BudgetExceeded,
+                ..
+            }
+        ));
     }
 }

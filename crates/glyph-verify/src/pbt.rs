@@ -657,6 +657,40 @@ mod tests {
         };
         assert_eq!(accepted + rejected, 20);
         assert!(rejected > 0 && accepted > 0);
+
+        // Shrinker must NEVER accept a candidate rejected by `assume()` even when pred returns false!
+        let rejected_shrink = check(
+            &TrialOptions {
+                name: "shrink_respects_assume".to_owned(),
+                seed: 1,
+                trials: 64,
+                shrink_replays: 400,
+                ..TrialOptions::default()
+            },
+            |t| {
+                let x = t.int_span(0, 100);
+                t.assume(x >= 10);
+                if x < 10 {
+                    return false;
+                }
+                x < 20
+            },
+        );
+        let Proof::Violated {
+            witness: Witness::Tape(tw),
+            ..
+        } = rejected_shrink
+        else {
+            panic!("expected Violated witness");
+        };
+        let mut rt = Tape::replaying(tw.draws);
+        let x = rt.int_span(0, 100);
+        rt.assume(x >= 10);
+        assert!(
+            !rt.is_rejected(),
+            "shrunk witness must never be rejected by assume()"
+        );
+        assert_eq!(x, 20, "minimal non-rejected failing value must be 20");
     }
 
     #[test]

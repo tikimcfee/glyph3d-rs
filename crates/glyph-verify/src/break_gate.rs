@@ -276,6 +276,50 @@ mod tests {
                 ..
             }
         ));
+
+        let proved: Proof<()> = Proof::Proved {
+            stats: ProofStats::Graph {
+                states: 1,
+                edges: 1,
+                depth: 0,
+                folded: 0,
+                sccs: 0,
+                fair: 0,
+            },
+        };
+        assert!(matches!(
+            breaks("m4", &proved, BreakOptions::default()),
+            BreakVerdict::Survived {
+                kind: SurvivedKind::Proved,
+                ..
+            }
+        ));
+
+        let bounded: Proof<()> = Proof::Bounded {
+            states: 1,
+            edges: 1,
+            depth: 1,
+            reason: crate::model::StopReason::MaxStates,
+        };
+        assert!(matches!(
+            breaks("m5", &bounded, BreakOptions::default()),
+            BreakVerdict::Survived {
+                kind: SurvivedKind::Bounded,
+                ..
+            }
+        ));
+
+        let unknown: Proof<()> = Proof::Unknown {
+            reason: crate::model::UnknownReason::NoTrials,
+            detail: "zero trials".to_owned(),
+        };
+        assert!(matches!(
+            breaks("m6", &unknown, BreakOptions::default()),
+            BreakVerdict::Survived {
+                kind: SurvivedKind::Unknown,
+                ..
+            }
+        ));
         assert!(all_break(&[]).is_err());
     }
 }
